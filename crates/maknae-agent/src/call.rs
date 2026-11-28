@@ -1088,6 +1088,19 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_is_not_a_string_is_refused_as_a_field_identifier() {
+        let seed = FieldSeed {
+            fields: &[],
+            expected: &[],
+        };
+        let key = serde::de::value::U64Deserializer::<serde::de::value::Error>::new(1);
+        assert_eq!(
+            seed.deserialize(key).unwrap_err().to_string(),
+            "invalid type: integer `1`, expected field identifier"
+        );
+    }
+
+    #[test]
     fn each_argument_fault_is_refused_with_serdes_own_text() {
         for (name, args, want) in [
             (

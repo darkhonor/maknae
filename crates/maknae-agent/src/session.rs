@@ -1183,7 +1183,10 @@ mod tests {
         let before = p.log.iter().filter(|l| l.starts_with("prompt")).count();
         let halt = async { halt_rx.await.unwrap() };
         let fire = async {
-            started_rx.await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+                .await
+                .expect("the write never started")
+                .unwrap();
             release_tx.send(()).unwrap();
             halt_tx.send(9).unwrap();
         };
