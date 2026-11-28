@@ -812,7 +812,7 @@ pub enum Verb {
         new: bool,
     },
     /// A tool call by entry (#770). A kernel entry is unwrapped to today's verb and decided
-    /// as it; any other entry is decided as `tool.invoke`.
+    /// as it; any other entry is refused before the PDP until #771.
     ToolInvoke {
         call: crate::ToolCall,
         #[serde(default, skip_serializing_if = "Option::is_none")]

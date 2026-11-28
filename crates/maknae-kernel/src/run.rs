@@ -1063,6 +1063,37 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             return;
         }
     };
+    if let Verb::ToolInvoke { call, conversation } = &mut request.verb {
+        let taken = maknae_proto::ToolCall {
+            entry: call.entry.clone(),
+            shape: std::mem::take(&mut call.shape),
+            slots: std::mem::take(&mut call.slots),
+        };
+        match maknae_proto::tool::unwrap_call(taken, conversation.clone()) {
+            maknae_proto::tool::Unwrapped::Kernel(verb) => request.verb = verb,
+            maknae_proto::tool::Unwrapped::NotKernel => {}
+            maknae_proto::tool::Unwrapped::Malformed(e) => {
+                emit_request_deny(
+                    &emit,
+                    &host,
+                    &socket,
+                    peer_uid,
+                    peer_uri.as_deref(),
+                    peer_user.as_deref(),
+                    None,
+                    session_id,
+                    seq.next(),
+                    "decode",
+                    &format!("malformed request: {}", e.category()),
+                    "unauthorized",
+                    &au3_1,
+                )
+                .await;
+                close_bounded(&mut stream).await;
+                return;
+            }
+        }
+    }
     if !admits(class, &request.verb) {
         emit_request_deny(
             &emit,
@@ -1341,6 +1372,42 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 class,
                 ProtoErrCode::BadRequest,
                 "invalid request",
+            )
+            .await;
+        }
+        close_bounded(&mut stream).await;
+        return;
+    }
+
+    // Only a configured entry is still a `ToolInvoke` here; a kernel entry was unwrapped at decode.
+    if let Verb::ToolInvoke { .. } = request.verb {
+        let appended = emit_request_outcome(
+            &emit,
+            &host,
+            &socket,
+            peer_uid,
+            peer_uri.as_deref(),
+            peer_user.as_deref(),
+            None,
+            None,
+            session_id,
+            seq.next(),
+            "tool.invoke",
+            None,
+            None,
+            "deny",
+            "tool.invoke: entry not available",
+            "unauthorized",
+            &au3_1,
+        )
+        .await;
+        if may_respond(appended) {
+            write_error_bounded(
+                &mut stream,
+                &cfg,
+                class,
+                ProtoErrCode::Unauthorized,
+                "not authorized",
             )
             .await;
         }
