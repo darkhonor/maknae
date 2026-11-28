@@ -11,6 +11,7 @@
 //! cannot open a file or a socket" would be false of the shipped graph.
 pub mod board;
 pub mod budget;
+pub mod call;
 pub mod conversations;
 pub mod drive;
 pub mod halt;
