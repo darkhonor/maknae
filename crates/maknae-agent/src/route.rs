@@ -1,5 +1,5 @@
 //! Tool name → kernel verb. A ROUTING TABLE, closed and exact: the six names
-//! the compiled baseline-tools.json publishes, and nothing else. Never a
+//! `maknae_proto::tool`'s table publishes, and nothing else. Never a
 //! decision — the kernel decides the verb this produces.
 use maknae_proto::ProposedToolCall;
 use serde::Deserialize;

@@ -6,7 +6,7 @@
 //! of it, and that a write whose outcome is unknown must not be retried.
 //! `APPLIED`, `NOT_WRITTEN_STALE`, `NOT_WRITTEN_UNREAD` and `UNAVAILABLE` are
 //! the same kind of contract with `write_file`'s description in
-//! `baseline-tools.json`, which names each result (#388: write results live in
+//! `maknae_proto::tool`, which names each result (#388: write results live in
 //! the tool's description, the core prompt keeps only the rules that hold for
 //! every tool). `LIST_CONTINUE` and `UNAVAILABLE` are the same contract with
 //! `list_directory`'s and `stat_path`'s descriptions; `MKDIR_EXISTS`,
@@ -107,7 +107,7 @@ pub const CHANGE_UNKNOWN: &str = "outcome unknown: the change may have happened;
 /// Names no list and no entry: the user is told those, the model never is.
 pub const PROTECTED: &str = "protected by policy — ask the user to do this outside Maknae";
 /// Followed by the last released name as a JSON string. Half of the contract with
-/// `list_directory`'s description in `baseline-tools.json`.
+/// `list_directory`'s description in `maknae_proto::tool`.
 pub const LIST_CONTINUE: &str = "truncated — continue with after: ";
 /// A call skipped because the host stopped the loop: not the model's error.
 pub const NOT_RUN: &str = "not run: the loop was stopped";
@@ -505,7 +505,7 @@ mod tests {
     #[test]
     fn the_strings_the_compiled_prompt_promises_are_exact() {
         // Duplicated BY CONTRACT with crates/maknae-llm/prompt/core-prompt.txt and
-        // write_file's description in baseline-tools.json (this crate must never
+        // write_file's description in maknae_proto::tool (this crate must never
         // link maknae-llm). Wording changes there change here.
         assert_eq!(
             render(&ToolOutcome::ReadRefused, 3).as_str(),

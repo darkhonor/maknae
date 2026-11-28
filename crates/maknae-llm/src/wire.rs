@@ -10,6 +10,7 @@
 //! A shape we do not recognise is a REFUSAL the loop sees, never an empty
 //! success — #240's scope says so in terms.
 
+use maknae_proto::tool::{Carriage, KernelTool, Signature, SlotKind};
 use serde::{Deserialize, Serialize};
 
 /// What we send. Only the fields Maknae actually sets: no temperature, no
@@ -119,11 +120,11 @@ pub struct OutboundToolFn {
     pub arguments: maknae_proto::SecretText,
 }
 
-/// Deserialized ONLY from the compiled-in `baseline-tools.json`; a provider's
-/// tool CALLS come back as `RespToolCall`. `deny_unknown_fields` is what makes
-/// "the file determines what ships" true: without it a key added to the
-/// reviewable artifact -- OpenAI's function-level `"strict": true` is the
-/// realistic case -- would show in review and be silently dropped on the wire.
+/// Built from `maknae_proto::tool`'s table and deserialized only in the golden
+/// test; a provider's tool CALLS come back as `RespToolCall`.
+/// `deny_unknown_fields` keeps a key added to the golden file -- OpenAI's
+/// function-level `"strict": true` is the realistic case -- from being
+/// silently dropped when the test parses it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolDef {
@@ -484,9 +485,6 @@ pub fn take_capped(buf: &mut zeroize::Zeroizing<Vec<u8>>, chunk: &[u8], cap: usi
 /// no out-of-crate consumer and stays private.
 pub const CORE_PROMPT: &str = include_str!("../prompt/core-prompt.txt");
 
-/// The baseline tool definitions, as the provider's `tools` array.
-const BASELINE_TOOLS_JSON: &str = include_str!("../prompt/baseline-tools.json");
-
 /// Prepend the trusted preamble in THIS provider's shape.
 ///
 /// OpenAI-compatible carries the system instruction as message zero with role
@@ -530,24 +528,64 @@ pub fn with_preamble(content: Vec<ChatMessage>) -> Vec<ChatMessage> {
 /// none of them -- a tool's description never determines what it is permitted
 /// to do, because the decision is made on the verb by the reference monitor.
 ///
-/// Panics only on a malformed compiled-in constant, which is a build-time
-/// programming error a test makes unshippable, never a runtime condition.
+/// Rendered from the kernel tool table, once per process.
 pub fn baseline_catalog() -> Vec<ToolDef> {
-    // Parsed ONCE per process, not once per request: the parse leaves the hot
-    // path of the most sensitive process in the tree. The `expect` can only
-    // fire on a malformed compiled-in constant, which is a build-time
-    // programming error `baseline_catalog_is_exactly_the_two_maknae_tools`
-    // makes unshippable. (Not "at most once": `get_or_init` leaves the cell
-    // uninitialized if its closure panics, so it would fire on every
-    // subsequent call. Unreachable given the test, and stated correctly rather
-    // than conveniently.)
     static CATALOG: std::sync::OnceLock<Vec<ToolDef>> = std::sync::OnceLock::new();
     CATALOG
         .get_or_init(|| {
-            serde_json::from_str(BASELINE_TOOLS_JSON)
-                .expect("compiled-in baseline-tools.json is malformed; a test pins this")
+            KernelTool::ALL
+                .into_iter()
+                .map(|tool| tool_def(tool.signature()))
+                .collect()
         })
         .clone()
+}
+
+fn tool_def(sig: &Signature) -> ToolDef {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    for slot in sig.slots {
+        let (description, is_required) = match slot.carriage {
+            Carriage::Model {
+                required,
+                description,
+                ..
+            } => (description, required),
+            Carriage::Local { description } => (description, true),
+            Carriage::Bound => continue,
+        };
+        let mut property = serde_json::Map::new();
+        match slot.kind {
+            SlotKind::Integer { min, .. } => {
+                property.insert("type".into(), "integer".into());
+                property.insert("minimum".into(), min.into());
+            }
+            SlotKind::Bool => {
+                property.insert("type".into(), "boolean".into());
+            }
+            _ => {
+                property.insert("type".into(), "string".into());
+            }
+        }
+        property.insert("description".into(), description.into());
+        properties.insert(slot.name.into(), property.into());
+        if is_required {
+            required.push(serde_json::Value::from(slot.name));
+        }
+    }
+    let mut parameters = serde_json::Map::new();
+    parameters.insert("type".into(), "object".into());
+    parameters.insert("properties".into(), properties.into());
+    parameters.insert("required".into(), required.into());
+    parameters.insert("additionalProperties".into(), false.into());
+    ToolDef {
+        kind: "function".into(),
+        function: ToolFn {
+            name: sig.entry.into(),
+            description: sig.description.into(),
+            parameters: parameters.into(),
+        },
+    }
 }
 
 /// ADVERTISEMENT: which of the catalog goes on THIS request.
@@ -595,10 +633,11 @@ mod tests {
         maknae_proto::SecretText::from(zeroize::Zeroizing::new(s.to_string()))
     }
 
+    fn rendered_menu() -> String {
+        serde_json::to_string(&baseline_catalog()).unwrap()
+    }
+
     fn offered() -> Vec<String> {
-        // DERIVED from the compiled-in catalog, not a second copy of the
-        // vocabulary: a rename in `baseline-tools.json` must not leave these
-        // tests passing against a stale tool name.
         offered_names(&advertise(&baseline_catalog()))
     }
 
@@ -1061,6 +1100,16 @@ mod tests {
     }
 
     #[test]
+    fn the_rendered_menu_is_todays_tool_file_byte_for_byte() {
+        let golden: Vec<ToolDef> =
+            serde_json::from_str(include_str!("../testdata/baseline-tools.golden.json")).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&baseline_catalog()).unwrap(),
+            serde_json::to_vec(&golden).unwrap()
+        );
+    }
+
+    #[test]
     fn baseline_catalog_is_exactly_the_seven_maknae_tools() {
         let catalog = baseline_catalog();
         let names: Vec<&str> = catalog.iter().map(|t| t.function.name.as_str()).collect();
@@ -1451,8 +1500,8 @@ mod tests {
         let paths = ["~/", "/home", "/users", "$home", ".ssh"];
 
         for (what, text) in [
-            ("core-prompt.txt", CORE_PROMPT),
-            ("baseline-tools.json", BASELINE_TOOLS_JSON),
+            ("core-prompt.txt", CORE_PROMPT.to_string()),
+            ("the rendered tool menu", rendered_menu()),
         ] {
             let lower = text.to_lowercase();
             for verb in &verbs {
@@ -1506,7 +1555,7 @@ mod tests {
         ] {
             assert!(!CORE_PROMPT.contains(gone), "{gone:?}");
         }
-        assert!(BASELINE_TOOLS_JSON.contains("unavailable — do not retry"));
+        assert!(rendered_menu().contains("unavailable — do not retry"));
     }
 
     #[test]
@@ -1599,7 +1648,7 @@ mod tests {
 
     #[test]
     fn the_preamble_allowance_covers_the_preamble() {
-        let bytes = (CORE_PROMPT.len() + BASELINE_TOOLS_JSON.len()) as u64;
+        let bytes = (CORE_PROMPT.len() + rendered_menu().len()) as u64;
         assert!(
             maknae_proto::PREAMBLE_ALLOWANCE_TOKENS >= bytes / 3,
             "{bytes} bytes need a larger allowance"
