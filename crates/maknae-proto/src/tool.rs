@@ -156,57 +156,47 @@ impl Fallback {
     }
 }
 
-const fn required(description: &'static str) -> Carriage {
-    Carriage::Model {
-        required: true,
-        fallback: None,
-        description,
-    }
-}
-
-const fn defaulted(fallback: Fallback, description: &'static str) -> Carriage {
-    Carriage::Model {
-        required: false,
-        fallback: Some(fallback),
-        description,
-    }
-}
-
-const fn slot(name: &'static str, kind: SlotKind, carriage: Carriage) -> Slot {
-    Slot {
-        name,
-        kind,
-        carriage,
-    }
-}
-
 static READ_FILE: Signature = Signature {
     entry: "read_file",
     shape: DEFAULT_SHAPE,
     description: "Returns one page of one existing file as JSON. The page starts at line `offset` (1-based), `column` bytes into that line, and holds up to `limit` lines; a long line continues on the next page. The file's text is in `content` (null for bytes that are not text, with their count in `binary`; a smaller `limit` may isolate them). To continue, call again with `next.line` as `offset` and `next.column` as `column`; `eof` is true at the end of the file, and `changed` is true when the file changed since your last page of it, so read it again from the start. One file per call. No globs, no directories, no recursion. May be refused.",
     slots: &[
-        slot("path", SlotKind::Path, required("Absolute path to the file to read.")),
-        slot(
-            "offset",
-            SlotKind::Integer { min: 1, max: u64::MAX },
-            defaulted(Fallback::Integer(1), "First line to read, 1-based. Default 1."),
-        ),
-        slot(
-            "limit",
-            SlotKind::Integer {
-                min: 1,
-                max: u32::MAX as u64,
+        Slot {
+            name: "path",
+            kind: SlotKind::Path,
+            carriage: Carriage::Model {
+                required: true,
+                fallback: None,
+                description: "Absolute path to the file to read.",
             },
-            defaulted(Fallback::Integer(2000), "Most lines to return. Default 2000."),
-        ),
-        slot(
-            "column",
-            SlotKind::Integer { min: 0, max: u64::MAX },
-            defaulted(
-                Fallback::Integer(0),
-                "Byte offset into the first line, from a previous page's next.column. Default 0.",
-            ),
-        ),
+        },
+        Slot {
+            name: "offset",
+            kind: SlotKind::Integer { min: 1, max: u64::MAX },
+            carriage: Carriage::Model {
+                required: false,
+                fallback: Some(Fallback::Integer(1)),
+                description: "First line to read, 1-based. Default 1.",
+            },
+        },
+        Slot {
+            name: "limit",
+            kind: SlotKind::Integer { min: 1, max: u32::MAX as u64 },
+            carriage: Carriage::Model {
+                required: false,
+                fallback: Some(Fallback::Integer(2000)),
+                description: "Most lines to return. Default 2000.",
+            },
+        },
+        Slot {
+            name: "column",
+            kind: SlotKind::Integer { min: 0, max: u64::MAX },
+            carriage: Carriage::Model {
+                required: false,
+                fallback: Some(Fallback::Integer(0)),
+                description: "Byte offset into the first line, from a previous page's next.column. Default 0.",
+            },
+        },
     ],
     model_fields: &["path", "offset", "limit", "column"],
     class: FrameClass::Attempt,
@@ -218,20 +208,32 @@ static WRITE_FILE: Signature = Signature {
     shape: DEFAULT_SHAPE,
     description: "Replaces the entire contents of path with content. The file's directory must already exist; create it first with make_directory. This is not an edit, patch, or append — whatever was there is gone. Read the file before replacing it, every page until `eof` is true if you need all of its contents. Returns one of: applied; not written — nothing was written because the file exists and you have not read it, or it changed since you read it: read it, then write again; unavailable — do not retry; or outcome unknown — the write may have happened: do not retry it. The call's arguments, as JSON with `content` escaped, may be at most 61440 bytes, and a longer call is not run: you get an error giving its size, and the other calls in the reply still run. A large write, even within that limit, must be the only call in its reply; otherwise the reply may be refused, nothing in it is written, and the task ends.",
     slots: &[
-        slot("path", SlotKind::Path, required("Absolute path to the file to replace.")),
-        slot(
-            "content",
-            SlotKind::Secret,
-            Carriage::Local {
+        Slot {
+            name: "path",
+            kind: SlotKind::Path,
+            carriage: Carriage::Model {
+                required: true,
+                fallback: None,
+                description: "Absolute path to the file to replace.",
+            },
+        },
+        Slot {
+            name: "content",
+            kind: SlotKind::Secret,
+            carriage: Carriage::Local {
                 description: "The complete new contents of the file.",
             },
-        ),
-        slot(
-            "content_length",
-            SlotKind::Integer { min: 0, max: u64::MAX },
-            Carriage::Bound,
-        ),
-        slot("mode", SlotKind::Mode, Carriage::Bound),
+        },
+        Slot {
+            name: "content_length",
+            kind: SlotKind::Integer { min: 0, max: u64::MAX },
+            carriage: Carriage::Bound,
+        },
+        Slot {
+            name: "mode",
+            kind: SlotKind::Mode,
+            carriage: Carriage::Bound,
+        },
     ],
     model_fields: &["path", "content"],
     class: FrameClass::Attempt,
@@ -243,16 +245,24 @@ static LIST_DIRECTORY: Signature = Signature {
     shape: DEFAULT_SHAPE,
     description: "Lists one directory: one name per line, in byte order, each name a JSON string, with `/` after a directory's closing quote. Up to 1024 names per page, fewer when names are long; if there are more, the last line is `truncated — continue with after: \"<name>\"`, and calling again with that name as `after` returns the next page. Entries you may not see are simply absent, exactly as if they did not exist, up to the 65,536-name bound; a larger directory answers unavailable. The result has no count or total of anything. An empty result means there is nothing here you may see. Not recursive. May be refused: unavailable — do not retry.",
     slots: &[
-        slot("path", SlotKind::Path, required("Absolute path to the directory to list.")),
-        slot(
-            "after",
-            SlotKind::Cursor,
-            Carriage::Model {
+        Slot {
+            name: "path",
+            kind: SlotKind::Path,
+            carriage: Carriage::Model {
+                required: true,
+                fallback: None,
+                description: "Absolute path to the directory to list.",
+            },
+        },
+        Slot {
+            name: "after",
+            kind: SlotKind::Cursor,
+            carriage: Carriage::Model {
                 required: false,
                 fallback: None,
                 description: "Return only names after this one: the name from the previous page's truncated line.",
             },
-        ),
+        },
     ],
     model_fields: &["path", "after"],
     class: FrameClass::Attempt,
@@ -263,7 +273,15 @@ static STAT_PATH: Signature = Signature {
     entry: "stat_path",
     shape: DEFAULT_SHAPE,
     description: "Returns what is at one path as JSON: `kind` (file, directory, symlink or other), `size` in bytes, and `mtime_secs`, the last modification in seconds since the Unix epoch. A symlink is reported as itself and is not followed. Nothing else about the path is returned. May be refused: unavailable — do not retry.",
-    slots: &[slot("path", SlotKind::Path, required("Absolute path to inspect."))],
+    slots: &[Slot {
+            name: "path",
+            kind: SlotKind::Path,
+            carriage: Carriage::Model {
+                required: true,
+                fallback: None,
+                description: "Absolute path to inspect.",
+            },
+        }],
     model_fields: &["path"],
     class: FrameClass::Attempt,
     takes_conversation: true,
@@ -274,9 +292,25 @@ static MAKE_DIRECTORY: Signature = Signature {
     shape: DEFAULT_SHAPE,
     description: "Creates the directory at path, and any missing directories above it. Returns one of: the directory exists — it was created, or was already there; unavailable — do not retry; or outcome unknown: the change may have happened; do not retry it.",
     slots: &[
-        slot("path", SlotKind::Path, required("Absolute path to the directory to create.")),
-        slot("parents", SlotKind::Bool, Carriage::Bound),
-        slot("components", SlotKind::Components, Carriage::Bound),
+        Slot {
+            name: "path",
+            kind: SlotKind::Path,
+            carriage: Carriage::Model {
+                required: true,
+                fallback: None,
+                description: "Absolute path to the directory to create.",
+            },
+        },
+        Slot {
+            name: "parents",
+            kind: SlotKind::Bool,
+            carriage: Carriage::Bound,
+        },
+        Slot {
+            name: "components",
+            kind: SlotKind::Components,
+            carriage: Carriage::Bound,
+        },
     ],
     model_fields: &["path"],
     class: FrameClass::Attempt,
@@ -288,15 +322,24 @@ static DELETE_PATH: Signature = Signature {
     shape: DEFAULT_SHAPE,
     description: "Deletes the file or empty directory at path; with recursive true, a directory and everything beneath it. This cannot be undone. Returns one of: deleted; unavailable — do not retry; or outcome unknown: the change may have happened; do not retry it.",
     slots: &[
-        slot("path", SlotKind::Path, required("Absolute path to delete.")),
-        slot(
-            "recursive",
-            SlotKind::Bool,
-            defaulted(
-                Fallback::Bool(false),
-                "Delete a directory and everything in it. Default false: only a file or an empty directory.",
-            ),
-        ),
+        Slot {
+            name: "path",
+            kind: SlotKind::Path,
+            carriage: Carriage::Model {
+                required: true,
+                fallback: None,
+                description: "Absolute path to delete.",
+            },
+        },
+        Slot {
+            name: "recursive",
+            kind: SlotKind::Bool,
+            carriage: Carriage::Model {
+                required: false,
+                fallback: Some(Fallback::Bool(false)),
+                description: "Delete a directory and everything in it. Default false: only a file or an empty directory.",
+            },
+        },
     ],
     model_fields: &["path", "recursive"],
     class: FrameClass::Attempt,
@@ -308,13 +351,29 @@ static TASK_AGENT: Signature = Signature {
     shape: DEFAULT_SHAPE,
     description: "Gives a task to another agent and waits until it reports or its task ends. The other agent cannot see your files and you cannot see its files: put what it needs in the prompt, and ask for what you need in its report. Returns the start of its report and the path of a file holding all of it, or exactly one of: \"not accepted, or its outcome is unknown; do not retry it\"; \"outcome unknown: the other agent may have the task; do not retry it\"; \"stopped\"; \"dropped\"; \"the agent was removed\"; \"the agent stopped responding\"; \"withdrawn\"; \"the task that asked for it ended\"; \"on hold — its agent or tasker was contained\"; \"the wait ended; the other agent's task may still run until it is closed; do not retry it\"; or, outside an agent's own task, \"unavailable — do not retry\".",
     slots: &[
-        slot("agent", SlotKind::Text, required("The id of the agent to give the task to.")),
-        slot(
-            "prompt",
-            SlotKind::Secret,
-            required("The task, with everything the other agent needs to do it."),
-        ),
-        slot("bindings", SlotKind::Bindings, Carriage::Bound),
+        Slot {
+            name: "agent",
+            kind: SlotKind::Text,
+            carriage: Carriage::Model {
+                required: true,
+                fallback: None,
+                description: "The id of the agent to give the task to.",
+            },
+        },
+        Slot {
+            name: "prompt",
+            kind: SlotKind::Secret,
+            carriage: Carriage::Model {
+                required: true,
+                fallback: None,
+                description: "The task, with everything the other agent needs to do it.",
+            },
+        },
+        Slot {
+            name: "bindings",
+            kind: SlotKind::Bindings,
+            carriage: Carriage::Bound,
+        },
     ],
     model_fields: &["agent", "prompt"],
     class: FrameClass::Prompt,
@@ -465,18 +524,20 @@ pub fn unwrap_call(call: ToolCall, conversation: Option<String>) -> Unwrapped {
         return Unwrapped::NotKernel;
     };
     match checked(tool.signature(), call, conversation.is_some())
-        .and_then(|mut slots| tool.verb(&mut slots, conversation))
+        .and_then(|values| tool.verb(values, conversation))
     {
         Ok(verb) => Unwrapped::Kernel(verb),
         Err(fault) => Unwrapped::Malformed(fault),
     }
 }
 
+/// The call's values in the signature's slot order, fallbacks filled; `None` only for an
+/// absent optional slot or a `Local` one.
 fn checked(
     sig: &Signature,
     call: ToolCall,
     has_conversation: bool,
-) -> Result<BTreeMap<String, SlotValue>, SignatureError> {
+) -> Result<Vec<Option<SlotValue>>, SignatureError> {
     if call.shape != sig.shape {
         return Err(SignatureError::UnknownShape);
     }
@@ -490,136 +551,120 @@ fn checked(
     }) {
         return Err(SignatureError::UnknownSlot);
     }
-    for slot in sig.slots {
-        match (slots.get(slot.name), slot.carriage) {
-            (Some(value), _) => admits(slot.kind, value)?,
+    sig.slots
+        .iter()
+        .map(|slot| match (slots.remove(slot.name), slot.carriage) {
+            (Some(value), _) => in_range(slot.kind, &value).map(|()| Some(value)),
             (None, Carriage::Model { required: true, .. } | Carriage::Bound) => {
-                return Err(SignatureError::MissingSlot)
+                Err(SignatureError::MissingSlot)
             }
-            (
-                None,
-                Carriage::Model {
-                    fallback: Some(fallback),
-                    ..
-                },
-            ) => {
-                slots.insert(slot.name.to_owned(), fallback.value());
-            }
-            (None, Carriage::Model { .. } | Carriage::Local { .. }) => {}
-        }
-    }
-    Ok(slots)
+            (None, Carriage::Model { fallback, .. }) => Ok(fallback.map(Fallback::value)),
+            (None, Carriage::Local { .. }) => Ok(None),
+        })
+        .collect()
 }
 
-fn admits(kind: SlotKind, value: &SlotValue) -> Result<(), SignatureError> {
+fn in_range(kind: SlotKind, value: &SlotValue) -> Result<(), SignatureError> {
     match (kind, value) {
         (SlotKind::Integer { max, .. }, SlotValue::Integer(n)) if *n > max => {
             Err(SignatureError::OutOfRange)
         }
-        (SlotKind::Path | SlotKind::Text | SlotKind::Cursor, SlotValue::Text(_))
-        | (SlotKind::Secret, SlotValue::Secret(_))
-        | (SlotKind::Integer { .. }, SlotValue::Integer(_))
-        | (SlotKind::Bool, SlotValue::Bool(_))
-        | (SlotKind::Mode, SlotValue::Mode(_))
-        | (SlotKind::Components, SlotValue::Components(_))
-        | (SlotKind::Bindings, SlotValue::Bindings(_)) => Ok(()),
-        _ => Err(SignatureError::WrongType),
+        _ => Ok(()),
     }
 }
 
-type Slots = BTreeMap<String, SlotValue>;
-
-fn take(slots: &mut Slots, name: &str) -> Result<SlotValue, SignatureError> {
-    slots.remove(name).ok_or(SignatureError::MissingSlot)
-}
-
-fn text(slots: &mut Slots, name: &str) -> Result<String, SignatureError> {
-    match take(slots, name)? {
-        SlotValue::Text(text) => Ok(text),
-        _ => Err(SignatureError::WrongType),
-    }
-}
-
-fn integer(slots: &mut Slots, name: &str) -> Result<u64, SignatureError> {
-    match take(slots, name)? {
-        SlotValue::Integer(n) => Ok(n),
-        _ => Err(SignatureError::WrongType),
-    }
-}
-
-fn boolean(slots: &mut Slots, name: &str) -> Result<bool, SignatureError> {
-    match take(slots, name)? {
-        SlotValue::Bool(b) => Ok(b),
-        _ => Err(SignatureError::WrongType),
-    }
-}
+const U32_MAX: u64 = u32::MAX as u64;
 
 impl KernelTool {
-    fn verb(self, slots: &mut Slots, conversation: Option<String>) -> Result<Verb, SignatureError> {
+    /// Each arm's pattern is the signature's slot kinds in order; anything else is a wrong type.
+    fn verb(
+        self,
+        values: Vec<Option<SlotValue>>,
+        conversation: Option<String>,
+    ) -> Result<Verb, SignatureError> {
+        use SlotValue::{Bindings, Bool, Components, Integer, Mode, Secret, Text};
+        let mut values = values.into_iter();
+        let mut next = || values.next().flatten();
         Ok(match self {
-            KernelTool::ReadFile => Verb::Read {
-                path: text(slots, "path")?,
-                conversation,
-                page: Some(PageRequest {
-                    offset_line: integer(slots, "offset")?,
-                    limit_lines: u32::try_from(integer(slots, "limit")?)
-                        .map_err(|_| SignatureError::OutOfRange)?,
-                    column: integer(slots, "column")?,
-                }),
-            },
-            KernelTool::WriteFile => Verb::FsWrite {
-                path: text(slots, "path")?,
-                content_length: integer(slots, "content_length")?,
-                mode: match take(slots, "mode")? {
-                    SlotValue::Mode(mode) => mode,
-                    _ => return Err(SignatureError::WrongType),
+            KernelTool::ReadFile => match (next(), next(), next(), next()) {
+                (
+                    Some(Text(path)),
+                    Some(Integer(offset_line)),
+                    Some(Integer(limit @ 0..=U32_MAX)),
+                    Some(Integer(column)),
+                ) => Verb::Read {
+                    path,
+                    conversation,
+                    page: Some(PageRequest {
+                        offset_line,
+                        limit_lines: u32::try_from(limit).unwrap_or(u32::MAX),
+                        column,
+                    }),
                 },
-                conversation,
+                _ => return Err(SignatureError::WrongType),
             },
-            KernelTool::ListDirectory => Verb::FsList {
-                path: text(slots, "path")?,
-                after: slots
-                    .contains_key("after")
-                    .then(|| text(slots, "after"))
-                    .transpose()?,
-                conversation,
+            KernelTool::WriteFile => match (next(), next(), next(), next()) {
+                (Some(Text(path)), None, Some(Integer(content_length)), Some(Mode(mode))) => {
+                    Verb::FsWrite {
+                        path,
+                        content_length,
+                        mode,
+                        conversation,
+                    }
+                }
+                _ => return Err(SignatureError::WrongType),
             },
-            KernelTool::StatPath => Verb::FsStat {
-                path: text(slots, "path")?,
-                conversation,
-            },
-            KernelTool::MakeDirectory => Verb::FsMkdir {
-                path: text(slots, "path")?,
-                parents: boolean(slots, "parents")?,
-                components: match take(slots, "components")? {
-                    SlotValue::Components(components) => components,
-                    _ => return Err(SignatureError::WrongType),
+            KernelTool::ListDirectory => match (next(), next()) {
+                (Some(Text(path)), None) => Verb::FsList {
+                    path,
+                    after: None,
+                    conversation,
                 },
-                conversation,
+                (Some(Text(path)), Some(Text(after))) => Verb::FsList {
+                    path,
+                    after: Some(after),
+                    conversation,
+                },
+                _ => return Err(SignatureError::WrongType),
             },
-            KernelTool::DeletePath => Verb::FsDelete {
-                path: text(slots, "path")?,
-                recursive: boolean(slots, "recursive")?,
-                conversation,
+            KernelTool::StatPath => match next() {
+                Some(Text(path)) => Verb::FsStat { path, conversation },
+                _ => return Err(SignatureError::WrongType),
             },
-            KernelTool::TaskAgent => Verb::TaskSubmit {
-                task: TaskSubmission {
-                    schema: TASK_SCHEMA.into(),
-                    version: TASK_VERSION,
-                    agent: text(slots, "agent")?,
-                    ask: Ask::Prompt {
-                        prompt: match take(slots, "prompt")? {
-                            SlotValue::Secret(prompt) => prompt,
-                            _ => return Err(SignatureError::WrongType),
+            KernelTool::MakeDirectory => match (next(), next(), next()) {
+                (Some(Text(path)), Some(Bool(parents)), Some(Components(components))) => {
+                    Verb::FsMkdir {
+                        path,
+                        parents,
+                        components,
+                        conversation,
+                    }
+                }
+                _ => return Err(SignatureError::WrongType),
+            },
+            KernelTool::DeletePath => match (next(), next()) {
+                (Some(Text(path)), Some(Bool(recursive))) => Verb::FsDelete {
+                    path,
+                    recursive,
+                    conversation,
+                },
+                _ => return Err(SignatureError::WrongType),
+            },
+            KernelTool::TaskAgent => match (next(), next(), next()) {
+                (Some(Text(agent)), Some(Secret(prompt)), Some(Bindings(bindings))) => {
+                    Verb::TaskSubmit {
+                        task: TaskSubmission {
+                            schema: TASK_SCHEMA.into(),
+                            version: TASK_VERSION,
+                            agent,
+                            ask: Ask::Prompt { prompt },
+                            labels: Labels {},
+                            bindings,
                         },
-                    },
-                    labels: Labels {},
-                    bindings: match take(slots, "bindings")? {
-                        SlotValue::Bindings(bindings) => bindings,
-                        _ => return Err(SignatureError::WrongType),
-                    },
-                },
-                forge_tokens: ForgeTokens::default(),
+                        forge_tokens: ForgeTokens::default(),
+                    }
+                }
+                _ => return Err(SignatureError::WrongType),
             },
         })
     }
@@ -769,6 +814,8 @@ mod tests {
         };
         let mut later = task.clone();
         later.version = TASK_VERSION + 1;
+        let mut other_schema = task.clone();
+        other_schema.schema = "maknae.other".into();
         let refused = vec![
             Verb::Read {
                 path: "/r".into(),
@@ -782,6 +829,10 @@ mod tests {
             },
             Verb::TaskSubmit {
                 task: later,
+                forge_tokens: crate::ForgeTokens::default(),
+            },
+            Verb::TaskSubmit {
+                task: other_schema,
                 forge_tokens: crate::ForgeTokens::default(),
             },
             Verb::Ping,
@@ -917,6 +968,31 @@ mod tests {
                 None,
                 OutOfRange,
             ),
+            (
+                call(
+                    "write_file",
+                    vec![
+                        ("path", text("/w")),
+                        ("content_length", SlotValue::Integer(1)),
+                        ("mode", SlotValue::Bool(true)),
+                    ],
+                ),
+                None,
+                WrongType,
+            ),
+            (
+                call(
+                    "list_directory",
+                    vec![("path", text("/d")), ("after", SlotValue::Integer(1))],
+                ),
+                None,
+                WrongType,
+            ),
+            (
+                call("stat_path", vec![("path", SlotValue::Bool(false))]),
+                None,
+                WrongType,
+            ),
             (good_task(), Some("c-1".into()), ConversationNotTaken),
         ];
         for (call, conversation, fault) in cases {
@@ -927,9 +1003,9 @@ mod tests {
             );
         }
         let narrow = SlotKind::Integer { min: 1, max: 5 };
-        assert_eq!(admits(narrow, &SlotValue::Integer(6)), Err(OutOfRange));
-        assert_eq!(admits(narrow, &SlotValue::Integer(5)), Ok(()));
-        assert_eq!(admits(narrow, &SlotValue::Integer(0)), Ok(()));
+        assert_eq!(in_range(narrow, &SlotValue::Integer(6)), Err(OutOfRange));
+        assert_eq!(in_range(narrow, &SlotValue::Integer(5)), Ok(()));
+        assert_eq!(in_range(narrow, &SlotValue::Integer(0)), Ok(()));
         assert!(matches!(
             unwrap_call(good_task(), None),
             Unwrapped::Kernel(Verb::TaskSubmit { .. })
@@ -1079,5 +1155,55 @@ mod tests {
             assert_eq!(sig.model_fields, fields.as_slice(), "{}", sig.entry);
             assert_eq!(sig.shape, DEFAULT_SHAPE);
         }
+    }
+
+    #[test]
+    fn an_absent_defaulted_slot_takes_its_fallback() {
+        assert_eq!(
+            unwrap_call(call("delete_path", vec![("path", text("/x"))]), None),
+            Unwrapped::Kernel(Verb::FsDelete {
+                path: "/x".into(),
+                recursive: false,
+                conversation: None,
+            })
+        );
+    }
+
+    #[test]
+    fn each_signature_error_names_its_category() {
+        use SignatureError::*;
+        assert_eq!(
+            [
+                UnknownShape,
+                UnknownSlot,
+                MissingSlot,
+                WrongType,
+                OutOfRange,
+                ConversationNotTaken
+            ]
+            .map(SignatureError::category),
+            [
+                "tool signature: unknown shape",
+                "tool signature: unknown slot",
+                "tool signature: missing slot",
+                "tool signature: wrong type",
+                "tool signature: out of range",
+                "tool signature: conversation not taken",
+            ]
+        );
+    }
+
+    #[test]
+    fn slots_that_are_not_a_map_are_refused_at_decode() {
+        use serde::de::IntoDeserializer;
+        let err = unique_slots::<serde::de::value::StrDeserializer<serde::de::value::Error>>(
+            "path".into_deserializer(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("a map of slot names to slot values"),
+            "{err}"
+        );
     }
 }
