@@ -20,7 +20,7 @@ pub struct ToolCall {
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum SlotValue {
-    Text(String),
+    Text(SecretText),
     Secret(SecretText),
     Integer(u64),
     Bool(bool),
@@ -145,15 +145,6 @@ pub enum Carriage {
 pub enum Fallback {
     Integer(u64),
     Bool(bool),
-}
-
-impl Fallback {
-    fn value(self) -> SlotValue {
-        match self {
-            Fallback::Integer(n) => SlotValue::Integer(n),
-            Fallback::Bool(b) => SlotValue::Bool(b),
-        }
-    }
 }
 
 static READ_FILE: Signature = Signature {
@@ -393,7 +384,7 @@ pub fn wrap(verb: Verb) -> Result<Verb, Verb> {
         } => (
             KernelTool::ReadFile,
             vec![
-                ("path", V::Text(path)),
+                ("path", V::Text(SecretText::new(path))),
                 ("offset", V::Integer(page.offset_line)),
                 ("limit", V::Integer(page.limit_lines.into())),
                 ("column", V::Integer(page.column)),
@@ -408,7 +399,7 @@ pub fn wrap(verb: Verb) -> Result<Verb, Verb> {
         } => (
             KernelTool::WriteFile,
             vec![
-                ("path", V::Text(path)),
+                ("path", V::Text(SecretText::new(path))),
                 ("content_length", V::Integer(content_length)),
                 ("mode", V::Mode(mode)),
             ],
@@ -419,13 +410,13 @@ pub fn wrap(verb: Verb) -> Result<Verb, Verb> {
             after,
             conversation,
         } => {
-            let mut slots = vec![("path", V::Text(path))];
-            slots.extend(after.map(|after| ("after", V::Text(after))));
+            let mut slots = vec![("path", V::Text(SecretText::new(path)))];
+            slots.extend(after.map(|after| ("after", V::Text(SecretText::new(after)))));
             (KernelTool::ListDirectory, slots, conversation)
         }
         Verb::FsStat { path, conversation } => (
             KernelTool::StatPath,
-            vec![("path", V::Text(path))],
+            vec![("path", V::Text(SecretText::new(path)))],
             conversation,
         ),
         Verb::FsMkdir {
@@ -436,7 +427,7 @@ pub fn wrap(verb: Verb) -> Result<Verb, Verb> {
         } => (
             KernelTool::MakeDirectory,
             vec![
-                ("path", V::Text(path)),
+                ("path", V::Text(SecretText::new(path))),
                 ("parents", V::Bool(parents)),
                 ("components", V::Components(components)),
             ],
@@ -448,7 +439,10 @@ pub fn wrap(verb: Verb) -> Result<Verb, Verb> {
             conversation,
         } => (
             KernelTool::DeletePath,
-            vec![("path", V::Text(path)), ("recursive", V::Bool(recursive))],
+            vec![
+                ("path", V::Text(SecretText::new(path))),
+                ("recursive", V::Bool(recursive)),
+            ],
             conversation,
         ),
         Verb::TaskSubmit { task, forge_tokens }
@@ -465,7 +459,7 @@ pub fn wrap(verb: Verb) -> Result<Verb, Verb> {
             (
                 KernelTool::TaskAgent,
                 vec![
-                    ("agent", V::Text(agent)),
+                    ("agent", V::Text(SecretText::new(agent))),
                     ("prompt", V::Secret(prompt)),
                     ("bindings", V::Bindings(bindings)),
                 ],
@@ -531,8 +525,8 @@ pub fn unwrap_call(call: ToolCall, conversation: Option<String>) -> Unwrapped {
     }
 }
 
-/// The call's values in the signature's slot order, fallbacks filled; `None` only for an
-/// absent optional slot or a `Local` one.
+/// The call's values in the signature's slot order; `None` only for an absent optional
+/// slot or a `Local` one. A slot with a fallback is required on the wire.
 fn checked(
     sig: &Signature,
     call: ToolCall,
@@ -555,11 +549,16 @@ fn checked(
         .iter()
         .map(|slot| match (slots.remove(slot.name), slot.carriage) {
             (Some(value), _) => in_range(slot.kind, &value).map(|()| Some(value)),
-            (None, Carriage::Model { required: true, .. } | Carriage::Bound) => {
-                Err(SignatureError::MissingSlot)
-            }
-            (None, Carriage::Model { fallback, .. }) => Ok(fallback.map(Fallback::value)),
-            (None, Carriage::Local { .. }) => Ok(None),
+            (
+                None,
+                Carriage::Model {
+                    required: false,
+                    fallback: None,
+                    ..
+                }
+                | Carriage::Local { .. },
+            ) => Ok(None),
+            (None, Carriage::Model { .. } | Carriage::Bound) => Err(SignatureError::MissingSlot),
         })
         .collect()
 }
@@ -574,6 +573,11 @@ fn in_range(kind: SlotKind, value: &SlotValue) -> Result<(), SignatureError> {
 }
 
 const U32_MAX: u64 = u32::MAX as u64;
+
+/// A non-secret slot's text, moved out of its zeroizing owner.
+fn plain(text: SecretText) -> String {
+    std::mem::take(&mut *text.into_inner())
+}
 
 impl KernelTool {
     /// Each arm's pattern is the signature's slot kinds in order; anything else is a wrong type.
@@ -593,7 +597,7 @@ impl KernelTool {
                     Some(Integer(limit @ 0..=U32_MAX)),
                     Some(Integer(column)),
                 ) => Verb::Read {
-                    path,
+                    path: plain(path),
                     conversation,
                     page: Some(PageRequest {
                         offset_line,
@@ -606,7 +610,7 @@ impl KernelTool {
             KernelTool::WriteFile => match (next(), next(), next(), next()) {
                 (Some(Text(path)), None, Some(Integer(content_length)), Some(Mode(mode))) => {
                     Verb::FsWrite {
-                        path,
+                        path: plain(path),
                         content_length,
                         mode,
                         conversation,
@@ -616,25 +620,28 @@ impl KernelTool {
             },
             KernelTool::ListDirectory => match (next(), next()) {
                 (Some(Text(path)), None) => Verb::FsList {
-                    path,
+                    path: plain(path),
                     after: None,
                     conversation,
                 },
                 (Some(Text(path)), Some(Text(after))) => Verb::FsList {
-                    path,
-                    after: Some(after),
+                    path: plain(path),
+                    after: Some(plain(after)),
                     conversation,
                 },
                 _ => return Err(SignatureError::WrongType),
             },
             KernelTool::StatPath => match next() {
-                Some(Text(path)) => Verb::FsStat { path, conversation },
+                Some(Text(path)) => Verb::FsStat {
+                    path: plain(path),
+                    conversation,
+                },
                 _ => return Err(SignatureError::WrongType),
             },
             KernelTool::MakeDirectory => match (next(), next(), next()) {
                 (Some(Text(path)), Some(Bool(parents)), Some(Components(components))) => {
                     Verb::FsMkdir {
-                        path,
+                        path: plain(path),
                         parents,
                         components,
                         conversation,
@@ -644,7 +651,7 @@ impl KernelTool {
             },
             KernelTool::DeletePath => match (next(), next()) {
                 (Some(Text(path)), Some(Bool(recursive))) => Verb::FsDelete {
-                    path,
+                    path: plain(path),
                     recursive,
                     conversation,
                 },
@@ -656,7 +663,7 @@ impl KernelTool {
                         task: TaskSubmission {
                             schema: TASK_SCHEMA.into(),
                             version: TASK_VERSION,
-                            agent,
+                            agent: plain(agent),
                             ask: Ask::Prompt { prompt },
                             labels: Labels {},
                             bindings,
@@ -792,7 +799,7 @@ mod tests {
     }
 
     fn text(s: &str) -> SlotValue {
-        SlotValue::Text(s.into())
+        SlotValue::Text(SecretText::new(s))
     }
 
     #[test]
@@ -921,7 +928,15 @@ mod tests {
                 MissingSlot,
             ),
             (
-                call("read_file", vec![("path", SlotValue::Integer(1))]),
+                call(
+                    "read_file",
+                    vec![
+                        ("path", SlotValue::Integer(1)),
+                        ("offset", SlotValue::Integer(1)),
+                        ("limit", SlotValue::Integer(1)),
+                        ("column", SlotValue::Integer(0)),
+                    ],
+                ),
                 None,
                 WrongType,
             ),
@@ -962,7 +977,9 @@ mod tests {
                     "read_file",
                     vec![
                         ("path", text("/r")),
+                        ("offset", SlotValue::Integer(1)),
                         ("limit", SlotValue::Integer(u64::from(u32::MAX) + 1)),
+                        ("column", SlotValue::Integer(0)),
                     ],
                 ),
                 None,
@@ -1010,18 +1027,21 @@ mod tests {
             unwrap_call(good_task(), None),
             Unwrapped::Kernel(Verb::TaskSubmit { .. })
         ));
+        let relative = |column: Option<u64>| {
+            let mut slots = vec![
+                ("path", text("rel")),
+                ("offset", SlotValue::Integer(0)),
+                ("limit", SlotValue::Integer(u64::from(u32::MAX))),
+            ];
+            slots.extend(column.map(|c| ("column", SlotValue::Integer(c))));
+            call("read_file", slots)
+        };
         assert_eq!(
-            unwrap_call(
-                call(
-                    "read_file",
-                    vec![
-                        ("path", text("rel")),
-                        ("offset", SlotValue::Integer(0)),
-                        ("limit", SlotValue::Integer(u64::from(u32::MAX))),
-                    ],
-                ),
-                None,
-            ),
+            unwrap_call(relative(None), None),
+            Unwrapped::Malformed(MissingSlot)
+        );
+        assert_eq!(
+            unwrap_call(relative(Some(0)), None),
             Unwrapped::Kernel(Verb::Read {
                 path: "rel".into(),
                 conversation: None,
@@ -1158,14 +1178,43 @@ mod tests {
     }
 
     #[test]
-    fn an_absent_defaulted_slot_takes_its_fallback() {
+    fn an_absent_defaulted_slot_is_missing() {
         assert_eq!(
             unwrap_call(call("delete_path", vec![("path", text("/x"))]), None),
-            Unwrapped::Kernel(Verb::FsDelete {
-                path: "/x".into(),
-                recursive: false,
-                conversation: None,
-            })
+            Unwrapped::Malformed(SignatureError::MissingSlot)
+        );
+        assert_eq!(
+            unwrap_call(
+                call(
+                    "read_file",
+                    vec![
+                        ("path", text("/r")),
+                        ("limit", SlotValue::Integer(1)),
+                        ("column", SlotValue::Integer(0)),
+                    ],
+                ),
+                None,
+            ),
+            Unwrapped::Malformed(SignatureError::MissingSlot)
+        );
+    }
+
+    #[test]
+    fn a_slots_debug_never_prints_its_text() {
+        let prompt_as_text = call(
+            "task_agent",
+            vec![
+                ("agent", text("sentinel-770-agent")),
+                ("prompt", text("sentinel-770-secret")),
+                ("bindings", SlotValue::Bindings(vec![])),
+            ],
+        );
+        let shown = format!("{prompt_as_text:?}");
+        assert!(shown.contains("Text(<19 bytes>)"), "{shown}");
+        assert!(!shown.contains("sentinel-770"), "{shown}");
+        assert_eq!(
+            unwrap_call(prompt_as_text, None),
+            Unwrapped::Malformed(SignatureError::WrongType)
         );
     }
 
