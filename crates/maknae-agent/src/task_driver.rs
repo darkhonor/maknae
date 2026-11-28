@@ -150,6 +150,13 @@ pub trait TaskPlane: Plane {
     fn cite(&mut self, task: Option<TaskId>);
     /// Creates mode 0700. An existing directory is `Applied`.
     fn make_partition_dir(&mut self, path: &str) -> impl Future<Output = WriteOutcome> + Send;
+    /// A delivered report, stored as Maknae's own write rather than the model's tool call.
+    fn store_report(
+        &mut self,
+        conversation: &str,
+        path: &str,
+        content: &[u8],
+    ) -> impl Future<Output = WriteOutcome> + Send;
     fn verify(&mut self, signed: &Bytes) -> Result<SignedTask, Unverified>;
     /// An addendum verifies only for `task`, the one held.
     fn verify_addendum(
@@ -1450,6 +1457,10 @@ mod tests {
             Err(TaskerFail::Refused)
         }
         async fn end_sub(&mut self, _: &TaskRef, _: bool) {}
+        async fn store_report(&mut self, _: &str, p: &str, _: &[u8]) -> WriteOutcome {
+            self.log(format!("write {p}"));
+            WriteOutcome::Unavailable
+        }
         async fn make_partition_dir(&mut self, path: &str) -> WriteOutcome {
             self.log(format!("mkdir {path} true"));
             self.mkdirs

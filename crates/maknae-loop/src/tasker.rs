@@ -1,6 +1,7 @@
 //! The tasker's verbs and the agent list, one connection each.
 use crate::outcome::SentOutcome;
 use crate::plane::{Dial, Link, PlaneDial};
+use crate::send::Carry;
 use maknae_agent::hints::Forge;
 use maknae_config::AgentId;
 use maknae_proto::{
@@ -63,7 +64,10 @@ impl<D: Dial> TaskerClient<D> {
     }
 
     pub async fn agents(&self, after: Option<String>) -> Result<AgentPage, TaskerError> {
-        match self.call(Verb::AgentList { after }, false).await? {
+        match self
+            .call(Verb::AgentList { after }, false, Carry::Verb)
+            .await?
+        {
             Payload::Agents(page) => Ok(page),
             other => Err(unexpected("agent.list", &other)),
         }
@@ -103,6 +107,35 @@ impl<D: Dial> TaskerClient<D> {
         bindings: Vec<BindingRequest>,
         forge_tokens: ForgeTokens,
     ) -> Result<TaskView, TaskerError> {
+        self.submitted(agent, prompt, bindings, forge_tokens, Carry::Verb)
+            .await
+    }
+
+    /// The model's `task_agent` call: the submit, carried on `ToolInvoke`, with no tokens.
+    pub async fn task_agent(
+        &self,
+        agent: &AgentId,
+        prompt: SecretText,
+        bindings: Vec<BindingRequest>,
+    ) -> Result<TaskView, TaskerError> {
+        self.submitted(
+            agent,
+            prompt,
+            bindings,
+            ForgeTokens::default(),
+            Carry::ToolInvoke,
+        )
+        .await
+    }
+
+    async fn submitted(
+        &self,
+        agent: &AgentId,
+        prompt: SecretText,
+        bindings: Vec<BindingRequest>,
+        forge_tokens: ForgeTokens,
+        carry: Carry,
+    ) -> Result<TaskView, TaskerError> {
         let task = TaskSubmission {
             schema: TASK_SCHEMA.into(),
             version: TASK_VERSION,
@@ -112,7 +145,7 @@ impl<D: Dial> TaskerClient<D> {
             bindings,
         };
         match self
-            .call(Verb::TaskSubmit { task, forge_tokens }, true)
+            .call(Verb::TaskSubmit { task, forge_tokens }, true, carry)
             .await?
         {
             Payload::TaskAccepted(view) => Ok(view),
@@ -122,7 +155,7 @@ impl<D: Dial> TaskerClient<D> {
 
     /// The `git` forges of the caller's catalog, once its bytes match their digest.
     pub async fn forges(&self) -> Result<Vec<Forge>, TaskerError> {
-        match self.call(Verb::ToolCatalog {}, false).await? {
+        match self.call(Verb::ToolCatalog {}, false, Carry::Verb).await? {
             Payload::ToolCatalog(reply) => crate::catalog::verify(&reply)
                 .map(|g| crate::catalog::forges(&g))
                 .map_err(|e| TaskerError::Protocol(format!("tool.catalog: {e:?}"))),
@@ -148,7 +181,7 @@ impl<D: Dial> TaskerClient<D> {
 
     pub async fn status(&self, task: &TaskRef) -> Result<TaskView, TaskerError> {
         let verb = Verb::TaskStatus { task: task.clone() };
-        match self.call(verb, false).await? {
+        match self.call(verb, false, Carry::Verb).await? {
             Payload::TaskState(view) => Ok(view),
             other => Err(unexpected("task.status", &other)),
         }
@@ -163,7 +196,7 @@ impl<D: Dial> TaskerClient<D> {
             agent: agent.as_str().into(),
             after,
         };
-        match self.call(verb, false).await? {
+        match self.call(verb, false, Carry::Verb).await? {
             Payload::TaskList(page) => Ok(page),
             other => Err(unexpected("task.list", &other)),
         }
@@ -226,22 +259,30 @@ impl<D: Dial> TaskerClient<D> {
             after,
             task,
         };
-        match self.call(verb, true).await? {
+        match self.call(verb, true, Carry::Verb).await? {
             Payload::TaskReports(page) => Ok(page),
             other => Err(unexpected("task.collect", &other)),
         }
     }
 
     async fn acknowledged(&self, name: &str, verb: Verb) -> Result<TaskView, TaskerError> {
-        match self.call(verb, true).await? {
+        match self.call(verb, true, Carry::Verb).await? {
             Payload::TaskAcknowledged(view) => Ok(view),
             other => Err(unexpected(name, &other)),
         }
     }
 
-    async fn call(&self, verb: Verb, outcome_unknown: bool) -> Result<Payload, TaskerError> {
+    async fn call(
+        &self,
+        verb: Verb,
+        outcome_unknown: bool,
+        carry: Carry,
+    ) -> Result<Payload, TaskerError> {
         let counted = maknae_proto::carries_board_unseen(&verb);
-        let sent = self.link.send_located(verb).await;
+        let sent = match carry {
+            Carry::Verb => self.link.send_located(verb).await,
+            Carry::ToolInvoke => self.link.invoke_located(verb).await,
+        };
         *self.unseen.lock().unwrap_or_else(PoisonError::into_inner) = match &sent {
             Ok(sent) if counted && matches!(sent.outcome, SentOutcome::Payload(_)) => {
                 sent.board_unseen
@@ -426,6 +467,47 @@ mod tests {
         let seen = c.link.dial_for_test().finish().await;
         match &seen.requests[0].verb {
             Verb::TaskSubmit { task, .. } => assert_eq!(task.bindings, given),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn task_agent_sends_the_submit_on_tool_invoke() {
+        let given = vec![git("github.com", "o/r", Some(7))];
+        let cited = TaskId([0x77; 16]);
+        let c = TaskerClient::over(
+            FakeKernel::scripted(vec![counted(
+                RespResult::Ok(Payload::TaskAccepted(view(1))),
+                Some(BoardUnseen::Exact(6)),
+            )]),
+            Default::default(),
+        );
+        *c.link.cite_for_test() = Some(cited);
+        assert_eq!(
+            c.task_agent(&agent(), text("sentinel-770-ask"), given.clone())
+                .await,
+            Ok(view(1))
+        );
+        assert_eq!(c.take_board_unseen(), Some(BoardUnseen::Exact(6)));
+        let seen = c.link.dial_for_test().finish().await;
+        assert_eq!(seen.requests.len(), 1);
+        assert_eq!(seen.requests[0].task, Some(cited));
+        let Verb::ToolInvoke { call, conversation } = &seen.requests[0].verb else {
+            panic!("{:?}", seen.requests[0].verb);
+        };
+        assert_eq!(
+            maknae_proto::KernelTool::from_entry(&call.entry),
+            Some(maknae_proto::KernelTool::TaskAgent)
+        );
+        match maknae_proto::tool::unwrap_call(call.clone(), conversation.clone()) {
+            maknae_proto::tool::Unwrapped::Kernel(Verb::TaskSubmit { task, forge_tokens }) => {
+                assert_eq!(task.agent, "hobi");
+                assert!(
+                    matches!(&task.ask, Ask::Prompt { prompt } if prompt.expose() == "sentinel-770-ask")
+                );
+                assert_eq!(task.bindings, given);
+                assert!(forge_tokens.is_empty());
+            }
             other => panic!("{other:?}"),
         }
     }

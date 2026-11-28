@@ -2,7 +2,7 @@
 //! working, and waits for its report or its end. Agent Daemon only; every request
 //! carries the working task's cite, so each poll renews that task's lease.
 use crate::hints::{choose, Links};
-use crate::plane::{ReadBasis, TaskAgentOutcome, WriteOutcome};
+use crate::plane::{TaskAgentOutcome, WriteOutcome};
 use crate::task::TaskerFail;
 use crate::task_driver::{Clock, TaskPlane};
 use maknae_proto::{Binding, SecretText, TaskRef, TaskReportView, TaskState};
@@ -136,12 +136,7 @@ async fn reported<P: TaskPlane + Send, C: Clock>(
         && !wait.shutdown.load(Ordering::Acquire)
         && matches!(
             plane
-                .write(
-                    conversation,
-                    &path,
-                    entry.text.expose().as_bytes(),
-                    ReadBasis::Unread
-                )
+                .store_report(conversation, &path, entry.text.expose().as_bytes())
                 .await,
             WriteOutcome::Applied(_)
         );
@@ -269,18 +264,8 @@ mod tests {
         async fn read(&mut self, _: &str, _: &str, _: maknae_proto::PageRequest) -> ReadOutcome {
             unreachable!()
         }
-        async fn write(
-            &mut self,
-            conversation: &str,
-            path: &str,
-            content: &[u8],
-            basis: ReadBasis,
-        ) -> WriteOutcome {
-            assert_eq!(conversation, CONV);
-            assert_eq!(basis, ReadBasis::Unread, "never over an existing file");
-            self.cite(format!("write {path} {}", content.len()));
-            self.written = Some(Zeroizing::new(content.to_vec()));
-            self.write.clone().unwrap_or(WriteOutcome::Applied(None))
+        async fn write(&mut self, _: &str, _: &str, _: &[u8], _: ReadBasis) -> WriteOutcome {
+            unreachable!()
         }
         async fn list(&mut self, _: &str, _: &str, _: Option<&str>) -> ListOutcome {
             unreachable!()
@@ -312,6 +297,17 @@ mod tests {
         async fn make_partition_dir(&mut self, path: &str) -> WriteOutcome {
             self.cite(format!("mkdir {path}"));
             self.mkdir.clone().unwrap_or(WriteOutcome::Applied(None))
+        }
+        async fn store_report(
+            &mut self,
+            conversation: &str,
+            path: &str,
+            content: &[u8],
+        ) -> WriteOutcome {
+            assert_eq!(conversation, CONV);
+            self.cite(format!("write {path} {}", content.len()));
+            self.written = Some(Zeroizing::new(content.to_vec()));
+            self.write.clone().unwrap_or(WriteOutcome::Applied(None))
         }
         fn verify(&mut self, _: &Bytes) -> Result<SignedTask, Unverified> {
             unreachable!()

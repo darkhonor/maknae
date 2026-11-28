@@ -724,7 +724,7 @@ impl Fixture {
         }
         let turn = self.take_turns
             && (maknae_kernel::is_filesystem_verb(&verb)
-                || matches!(verb, Verb::SessionNew { .. }));
+                || matches!(verb, Verb::SessionNew { .. } | Verb::ToolInvoke { .. }));
         let (client, task) = self.serve(
             session,
             authz,

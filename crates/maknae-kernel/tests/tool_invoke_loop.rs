@@ -131,8 +131,8 @@ impl maknae_loop::send::Wire for Conn {
     }
 }
 
-/// The loop's own client over the real kernel, its request frame rewritten to the
-/// verb's `ToolInvoke` when `as_tool`; every later frame passes through untouched.
+/// The loop's own client over the real kernel, its request frame checked to be on
+/// `ToolInvoke` exactly when `as_tool`; every frame passes through untouched.
 struct RelayDial<'a> {
     fx: &'a Fixture,
     records: Arc<Records>,
@@ -155,13 +155,15 @@ async fn relay(
     let Ok((class, request)) = maknae_proto::read_frame_zeroizing(&mut near, &caps).await else {
         return;
     };
-    let mut request = maknae_proto::decode_request(&request).unwrap();
-    if as_tool {
-        request.verb = wrapped(&request.verb);
-    }
-    assert_eq!(maknae_proto::class_of(&request.verb), class);
-    let sent = maknae_proto::encode_request(&request).unwrap();
-    maknae_proto::write_frame(&mut kernel, class, &sent)
+    let decoded = maknae_proto::decode_request(&request).unwrap();
+    assert_eq!(
+        matches!(decoded.verb, Verb::ToolInvoke { .. }),
+        as_tool,
+        "{:?}",
+        decoded.verb
+    );
+    assert_eq!(maknae_proto::class_of(&decoded.verb), class);
+    maknae_proto::write_frame(&mut kernel, class, &request)
         .await
         .unwrap();
     let Ok((class, answer)) = maknae_proto::read_frame_zeroizing(&mut kernel, &caps).await else {
@@ -201,8 +203,9 @@ enum Mutation {
 }
 
 /// A permitted mutation driven to completion through the loop's client, in its own
-/// fixture: the first answer, the outcome's kind, the trail and the tree it left, each
-/// with the fixture's root named `<root>`.
+/// fixture, as Maknae's own request or, `as_tool`, as the model's tool call: the first
+/// answer, the outcome's kind, the trail and the tree it left, each with the fixture's
+/// root named `<root>`.
 async fn mutate(tag: &str, op: Mutation, as_tool: bool) -> [Vec<String>; 4] {
     let fx = Fixture::with_rules(tag, &["Read", "Write"], &[], "");
     std::fs::write(fx.root.join("doomed.txt"), "doomed").unwrap();
@@ -224,20 +227,42 @@ async fn mutate(tag: &str, op: Mutation, as_tool: bool) -> [Vec<String>; 4] {
     );
     let root = fx.root.clone();
     let path = |leaf: &str| root.join(leaf).to_str().unwrap().to_owned();
-    let outcome = match op {
-        Mutation::Write => format!(
+    use maknae_agent::plane::{DeleteOutcome, MkdirOutcome, Plane, ReadBasis};
+    let conv = Some(common::CONV);
+    let outcome = match (op, as_tool) {
+        (Mutation::Write, false) => format!(
             "{:?}",
-            maknae_agent::plane::Plane::write(
+            plane
+                .store(conv, &path("new.txt"), b"new body", ReadBasis::Unread)
+                .await
+        ),
+        (Mutation::Write, true) => format!(
+            "{:?}",
+            Plane::write(
                 &mut plane,
                 common::CONV,
                 &path("new.txt"),
                 b"new body",
-                maknae_agent::plane::ReadBasis::Unread,
+                ReadBasis::Unread,
             )
             .await
         ),
-        Mutation::Mkdir => format!("{:?}", plane.mkdir(&path("made"), false, None).await),
-        Mutation::Delete => format!("{:?}", plane.delete(&path("doomed.txt"), false, None).await),
+        (Mutation::Mkdir, false) => format!(
+            "{:?}",
+            MkdirOutcome::from(plane.mkdir(&path("made"), true, conv).await)
+        ),
+        (Mutation::Mkdir, true) => format!(
+            "{:?}",
+            Plane::mkdir(&mut plane, common::CONV, &path("made")).await
+        ),
+        (Mutation::Delete, false) => format!(
+            "{:?}",
+            DeleteOutcome::from(plane.delete(&path("doomed.txt"), false, conv).await)
+        ),
+        (Mutation::Delete, true) => format!(
+            "{:?}",
+            Plane::delete(&mut plane, common::CONV, &path("doomed.txt"), false).await
+        ),
     };
     drop(plane);
     let handles = std::mem::take(&mut *served.lock().unwrap());
@@ -409,7 +434,12 @@ async fn each_kernel_tool_on_tool_invoke_is_answered_and_recorded_as_its_own_ver
             Mutation::Mkdir => ("fs.mkdir", "made/"),
             Mutation::Delete => ("fs.delete", "doomed.txt"),
         };
-        assert_eq!(plain[1], ["Applied"], "{op:?}");
+        let done = match op {
+            Mutation::Write => "Applied",
+            Mutation::Mkdir => "Exists",
+            Mutation::Delete => "Deleted",
+        };
+        assert_eq!(plain[1], [done], "{op:?}");
         assert!(
             plain[2]
                 .iter()
