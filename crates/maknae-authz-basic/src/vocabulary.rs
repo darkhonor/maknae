@@ -4,7 +4,7 @@ use maknae_graph::record::{AttrValue, Attrs};
 use maknae_graph::schema::{CompiledNode, CompiledSet};
 
 #[rustfmt::skip]
-pub const ACTION_TERMS: [&str; 63] = [
+pub const ACTION_TERMS: [&str; 64] = [
     "liveness.ping",
     "admin.whoami", "admin.status", "admin.config.show", "admin.audit.tail", "admin.policy.reload",
     "admin.subject.list", "admin.subject.bind", "admin.subject.unbind", "admin.contain", "admin.release",
@@ -18,7 +18,7 @@ pub const ACTION_TERMS: [&str; 63] = [
     "fs.read", "fs.write", "fs.delete", "fs.move", "fs.list", "fs.stat", "fs.mkdir", "fs.link", "fs.chmod", "fs.chown",
     "terminal.create", "terminal.output", "terminal.wait_for_exit", "terminal.kill", "terminal.release", "terminal.input",
     "mcp.connect", "mcp.disconnect", "mcp.message", "mcp.tool.call", "mcp.resource.read", "mcp.prompt.get", "mcp.sampling.create",
-    "tool.catalog",
+    "tool.catalog", "tool.invoke",
     "board.post", "board.read", "board.manage",
 ];
 pub const KERNEL_TERMS: [&str; 2] = ["kernel.contain", "kernel.session.terminate"];
@@ -164,7 +164,7 @@ mod tests {
             set.iter()
                 .filter(|c| c.kind == maknae_graph::kernel::TERM)
                 .count(),
-            65
+            66
         );
         assert_eq!(
             set.iter()

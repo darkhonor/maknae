@@ -195,7 +195,8 @@ pub fn dispatch_verb(verb: &Verb) -> Dispatch {
         | Verb::McpToolCall
         | Verb::McpResourceRead
         | Verb::McpPromptGet
-        | Verb::McpSamplingCreate => Dispatch::NoBehaviour,
+        | Verb::McpSamplingCreate
+        | Verb::ToolInvoke { .. } => Dispatch::NoBehaviour,
         Verb::ToolCatalog {} => Dispatch::ToolCatalogRequested,
         Verb::BoardPost { .. }
         | Verb::BoardRead { .. }
@@ -299,7 +300,8 @@ pub fn board_op(verb: &Verb) -> Option<&'static str> {
         | Verb::McpToolCall
         | Verb::McpResourceRead
         | Verb::McpPromptGet
-        | Verb::McpSamplingCreate => None,
+        | Verb::McpSamplingCreate
+        | Verb::ToolInvoke { .. } => None,
     }
 }
 
@@ -380,7 +382,8 @@ pub fn task_op(verb: &Verb) -> Option<&'static str> {
         | Verb::McpToolCall
         | Verb::McpResourceRead
         | Verb::McpPromptGet
-        | Verb::McpSamplingCreate => None,
+        | Verb::McpSamplingCreate
+        | Verb::ToolInvoke { .. } => None,
     }
 }
 
@@ -570,6 +573,7 @@ pub fn verb_to_action(verb: &Verb) -> &'static str {
         Verb::BoardRead { .. } => "board.read",
         Verb::BoardManage { .. } => "board.manage",
         Verb::BoardList { .. } => "board.read",
+        Verb::ToolInvoke { .. } => "tool.invoke",
     }
 }
 
@@ -3054,6 +3058,14 @@ mod tests {
                 before: None,
                 new: false,
             },
+            Verb::ToolInvoke {
+                call: maknae_proto::ToolCall {
+                    entry: "sentinel-770-configured".into(),
+                    shape: maknae_proto::tool::DEFAULT_SHAPE.into(),
+                    slots: Default::default(),
+                },
+                conversation: None,
+            },
         ]
     }
 
@@ -3219,11 +3231,11 @@ mod tests {
 
     /// #67 D4: the vocabulary is the size the spec says.
     #[test]
-    fn the_vocabulary_is_sixty_three_client_reachable_terms() {
+    fn the_vocabulary_is_sixty_four_client_reachable_terms() {
         let terms: std::collections::BTreeSet<&str> =
             all_verbs().iter().map(verb_to_action).collect();
-        assert_eq!(terms.len(), 63);
-        assert_eq!(all_verbs().len(), 78);
+        assert_eq!(terms.len(), 64);
+        assert_eq!(all_verbs().len(), 79);
     }
 
     /// Two terms sharing an action string would be decided as one another —

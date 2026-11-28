@@ -249,6 +249,8 @@ files = [
   "crates/maknae-proto/src/board.rs",
   # #746: the agent control channel wire types; the reply cap and the notice bound are the controls.
   "crates/maknae-proto/src/control.rs",
+  # #770: the one tool verb; unwrap_call's refusals and the kernel signatures are the control.
+  "crates/maknae-proto/src/tool.rs",
   # #240a D3-A: the PURE peer-identity decision. It is a separate file from
   # peercred.rs because that one is whole-file mutation-excluded (syscall I/O),
   # which would make a T1 tier there vacuous — zero mutants, zero missed.

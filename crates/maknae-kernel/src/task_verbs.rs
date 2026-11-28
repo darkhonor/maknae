@@ -210,7 +210,8 @@ pub(crate) fn task_verb(verb: &Verb) -> Option<TaskVerb<'_>> {
         | Verb::McpToolCall
         | Verb::McpResourceRead
         | Verb::McpPromptGet
-        | Verb::McpSamplingCreate => None,
+        | Verb::McpSamplingCreate
+        | Verb::ToolInvoke { .. } => None,
     }
 }
 
