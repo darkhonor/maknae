@@ -31,7 +31,7 @@ serde = { workspace = true, features = ["derive"] }
 # Tool ARGUMENTS arrive as a JSON string the model produced; parsing them is the
 # one place this crate reads untrusted structure. Already in the workspace graph
 # via maknae-llm — no new supply-chain surface. Same major as that pin.
-# (serde and serde_json are first USED by route.rs; declared here so
+# (serde and serde_json are first USED by call.rs; declared here so
 # the manifest is written once.)
 serde_json = "1"
 # Same pin form as maknae-proto's: tool arguments and write content are
@@ -39,7 +39,7 @@ serde_json = "1"
 # alloc-only, no defaults. The qualifier is load-bearing (scoped 2026-09-22,
 # #344): on the write lane serde_json un-escapes an escaped JSON string into
 # its own scratch allocation and frees it unwiped before this crate sees the
-# bytes — accepted residual, #241, stated in full at `route.rs`'s
+# bytes — accepted residual, #241, stated at `call.rs`'s
 # `ZeroizingString`.
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # The session screen's display-width table (#630). Exact pin: a table change moves

@@ -46,7 +46,7 @@ pub enum ToolOutcome {
     TaskAgent(TaskAgentOutcome),
 }
 
-/// Redacting, by hand — the crate convention (`route.rs`'s `ToolRequest`,
+/// Redacting, by hand — the crate convention (`call.rs`'s `ToolRequest`,
 /// `maknae-proto`'s `Bytes` and `SecretText`): a derived `Debug` prints
 /// `ReadContent(Zeroizing([83, 69, …]))`, dumping home-file
 /// content into any `{:?}`, including a test's `panic!("{other:?}")`.
@@ -879,7 +879,7 @@ mod tests {
 
     /// The read bytes are home-file content, so
     /// `ToolOutcome`'s `Debug` is hand-written and redacting — the crate
-    /// convention `route.rs`'s `ToolRequest` already follows.
+    /// convention `call.rs`'s `ToolRequest` already follows.
     #[test]
     fn a_read_results_debug_never_prints_the_served_bytes() {
         let d = format!(

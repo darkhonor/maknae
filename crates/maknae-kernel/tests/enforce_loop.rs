@@ -3579,8 +3579,8 @@ fn routed_home_path(home: &std::path::Path, tilde: &str) -> std::path::PathBuf {
         ))),
         refused: None,
     };
-    match maknae_agent::route::route(&call, home.to_str()) {
-        Ok(maknae_agent::route::ToolRequest::Read { path, .. }) => path.into(),
+    match maknae_agent::call::parse(&call, home.to_str()) {
+        Ok(maknae_agent::call::ToolRequest::Read { path, .. }) => path.into(),
         other => panic!("{other:?}"),
     }
 }

@@ -19,7 +19,6 @@ pub mod hints;
 pub mod notice;
 pub mod plane;
 pub mod render;
-pub mod route;
 pub mod screen;
 pub mod session;
 pub mod task;

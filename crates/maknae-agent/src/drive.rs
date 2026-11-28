@@ -4,12 +4,12 @@
 //! nothing here fails closed against a hostile loop, and nothing here claims
 //! to. The kernel decides every verb this asks for.
 use crate::budget::{Gate, Meter, Notice};
+use crate::call::{parse, CallError, ToolRequest};
 use crate::plane::{
     same_content, DeleteOutcome, ListOutcome, MkdirOutcome, Plane, PlaneError, ReadBasis,
     ReadOutcome, StatOutcome, WriteOutcome,
 };
 use crate::render::{render, ToolOutcome};
-use crate::route::{route, RouteError, ToolRequest};
 use crate::transcript::Transcript;
 use maknae_proto::{ContentBlock, PromptReply, ProposedToolCall, SecretText};
 use std::future::Future;
@@ -310,20 +310,20 @@ pub async fn drive_session<P: Plane>(
                         );
                         continue;
                     }
-                    let outcome = match route(call, home) {
-                        Err(RouteError::UnknownTool(n)) => {
+                    let outcome = match parse(call, home) {
+                        Err(CallError::UnknownTool(n)) => {
                             ToolOutcome::BadCall(format!("unknown tool {n}"))
                         }
-                        Err(RouteError::BadArguments(m)) => ToolOutcome::BadCall(m),
-                        Err(RouteError::ArgumentsOverBound(n)) => ToolOutcome::BadCall(format!(
+                        Err(CallError::BadArguments(m)) => ToolOutcome::BadCall(m),
+                        Err(CallError::ArgumentsOverBound(n)) => ToolOutcome::BadCall(format!(
                             "arguments were {n} bytes, over the {max}-byte limit; nothing was run. A single call cannot carry more than {max} bytes; retrying the same content will be refused again.",
                             max = maknae_proto::MAX_TOOL_CALL_ARGS_BYTES
                         )),
-                        Err(RouteError::EmptyPath) => ToolOutcome::BadCall("empty path".into()),
-                        Err(RouteError::RelativePath) => ToolOutcome::BadCall(
+                        Err(CallError::EmptyPath) => ToolOutcome::BadCall("empty path".into()),
+                        Err(CallError::RelativePath) => ToolOutcome::BadCall(
                             "path must be absolute, or start with ~/ for your home".into(),
                         ),
-                        Err(RouteError::HomeUnavailable) => ToolOutcome::BadCall(
+                        Err(CallError::HomeUnavailable) => ToolOutcome::BadCall(
                             "home-relative paths are unavailable in this session; use an absolute path"
                                 .into(),
                         ),
@@ -335,7 +335,7 @@ pub async fn drive_session<P: Plane>(
                         // segments (codex round 1, R44). Built at runtime
                         // so the bound IS the constant's value and cannot
                         // drift from it.
-                        Err(RouteError::MalformedPath) => ToolOutcome::BadCall(format!(
+                        Err(CallError::MalformedPath) => ToolOutcome::BadCall(format!(
                             "path must be canonical: no empty, \".\" or \"..\" segments and no trailing \"/\"; at most {} bytes and no NUL byte",
                             maknae_proto::MAX_MUTATION_PATH_BYTES
                         )),
@@ -983,7 +983,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_then_write_then_answer_drives_to_completion_with_the_right_transcript() {
-        // Absolute paths throughout: `route()` refuses relative ones.
+        // Absolute paths throughout: `parse()` refuses relative ones.
         let mut p = scripted(vec![
             PromptReply {
                 reasoning: None,
@@ -1761,7 +1761,7 @@ mod tests {
     }
     #[tokio::test]
     async fn a_bad_tool_call_is_answered_as_a_tool_error_with_no_plane_call() {
-        // Every RouteError arm, by name and by args (each is a render
+        // Every CallError arm, by name and by args (each is a render
         // arm in `drive`, and the T1 floor is measured on this module alone).
         for (name, bad) in [
             ("read_file", "not json"),

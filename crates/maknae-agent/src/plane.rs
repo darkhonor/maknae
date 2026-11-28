@@ -23,7 +23,7 @@ use std::path::Path;
 /// the deputy hands the same bytes to `reqwest`'s `.json()`, which serialises
 /// into a plain body buffer. The WRITE direction has a known residue: escapes
 /// in the model's JSON write content are un-escaped into a scratch allocation
-/// serde_json owns — accepted residual, #241, stated in full at `route.rs`'s
+/// serde_json owns — accepted residual, #241, stated at `call.rs`'s
 /// `ZeroizingString`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReadPage {
@@ -66,7 +66,7 @@ pub enum ReadOutcome {
     Protected(ProtectedBy),
 }
 
-/// Redacting, by hand — the crate convention (`route.rs`'s `ToolRequest`,
+/// Redacting, by hand — the crate convention (`call.rs`'s `ToolRequest`,
 /// `maknae-proto`'s `Bytes` and `SecretText`): a derived `Debug` prints
 /// `Content(Zeroizing([83, 69, …]))`, dumping home-file content
 /// into any `{:?}`, including a test's `panic!("{other:?}")`. Length
@@ -485,7 +485,7 @@ mod tests {
 
     /// The served bytes are home-file content, so
     /// `ReadOutcome`'s `Debug` is hand-written and redacting — the crate
-    /// convention `route.rs`'s `ToolRequest` already follows.
+    /// convention `call.rs`'s `ToolRequest` already follows.
     #[test]
     fn a_read_outcomes_debug_never_prints_the_served_bytes() {
         let d = format!(

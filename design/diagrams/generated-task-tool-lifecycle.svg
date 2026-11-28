@@ -211,7 +211,7 @@
 <text x="233" y="2108.5" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#2C2C2A">ref</text>
 <text x="774.5" y="2110" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">25. «live» model turns and tool calls,</text>
 <text x="774.5" y="2122" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">each citing the task</text>
-<text x="774.5" y="2139" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-agent/src/route.rs</text>
+<text x="774.5" y="2139" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-agent/src/call.rs</text>
 <text x="774.5" y="2151" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">test: crates/maknae-kernel/tests/agent_loop.rs::a_denied_read_reaches_the_model_as_unavailable_and_is_a_deny_in_the_trail</text>
 <text x="774.5" y="2163" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#26215C">generated-tool-invocation.svg</text>
 <path d="M 677 2186 h 30 v 20 h -30" fill="none" stroke="#2C2C2A" stroke-width="1" marker-end="url(#call)"/>
@@ -372,5 +372,5 @@
 <text x="60" y="4658" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">No kernel caller sends this until step 44 is built; an ADR-0038 as-built line follows then. The reach driver's metadata-read token is already revoked live (step 15).</text>
 <text x="40" y="4685" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#B3452F">46.</text>
 <text x="60" y="4685" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">Nothing is pushed: the open session pulls. On opening a session, it first shows what came while you were away.</text>
-<text x="24" y="4717" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/task-tool-lifecycle.toml@f26d36f805 · maknae 7d94170f · 2026-11-28</text><text x="1338" y="4717" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
+<text x="24" y="4717" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/task-tool-lifecycle.toml@527353ca1d · maknae 4e8ae0e8 · 2026-11-28</text><text x="1338" y="4717" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
 </svg>

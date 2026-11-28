@@ -42,10 +42,7 @@ pub enum ToolRequest {
     },
 }
 
-/// Redacting, by hand — the crate convention (`maknae-proto/src/bytes.rs:25-32`,
-/// and `impl Debug for SecretText` at `wire.rs:44-48`): a derived `Debug` would
-/// dump the model's write bytes into any `{:?}`, including a test's
-/// `panic!("{other:?}")`.
+/// Redacting by hand: a derived `Debug` would print the write content and the prompt.
 impl std::fmt::Debug for ToolRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -563,10 +560,6 @@ mod tests {
     }
     #[test]
     fn a_relative_path_is_a_tool_error_never_silently_resolved_against_the_cwd() {
-        // Resolving against the CLI's CWD would let the launch directory
-        // decide what the model's path means, and would make the delegated
-        // descriptor's path differ from the wire's — the `object_requested`
-        // symlink-probe signal. Refused here, as a tool error the model can fix.
         assert!(matches!(
             parse(&call("read_file", r#"{"path":"notes.txt"}"#), None),
             Err(CallError::RelativePath)
@@ -575,8 +568,6 @@ mod tests {
             parse(&call("write_file", r#"{"path":"./a","content":"x"}"#), None),
             Err(CallError::RelativePath)
         ));
-        // This crate reads no environment: `~` expands only against a home
-        // the host hands it (#596), and without one it is refused.
         assert!(matches!(
             parse(&call("read_file", r#"{"path":"~/foo"}"#), None),
             Err(CallError::HomeUnavailable)
@@ -663,11 +654,6 @@ mod tests {
             parse(&call("read_file", r#"{"path":""}"#), None),
             Err(CallError::EmptyPath)
         ));
-        // The kernel's `lexical_pregate` (maknae-kernel/src/handler.rs) refuses
-        // these LEXICALLY, before the PDP and before anything is opened; either
-        // leg renders as `unavailable — do not retry`, unappealable, for a typo
-        // the model could have fixed from a tool error. Mirrored here rule for
-        // rule (never imported - the brain links no kernel).
         for bad in [
             "/home/u/p/../q/f.txt",
             "/home/u//f.txt",
@@ -695,10 +681,6 @@ mod tests {
                 "write {bad}"
             );
         }
-        // Bare `/` is what the kernel's pre-gate ACCEPTS - vacuously, it matches
-        // no glob downstream, so the kernel answers it with a real DECISION
-        // (deny) rather than a shape fault. Mirrored: accepted here too, so the
-        // model sees the decision and not a router opinion.
         assert!(matches!(
             parse(&call("read_file", r#"{"path":"/"}"#), None),
             Ok(ToolRequest::Read { .. })
@@ -707,29 +689,7 @@ mod tests {
             parse(&call("write_file", r#"{"path":"/","content":"x"}"#), None),
             Ok(ToolRequest::Write { .. })
         ));
-        // The kernel's WRITE gate adds two rules its READ pre-gate does not
-        // state (`maknae-kernel/src/mutation.rs`'s `checked`, run BEFORE
-        // `authorize`): a NUL byte, and a path longer than
-        // `MAX_MUTATION_PATH_BYTES`. Pre-PDP they answer `Unauthorized`, which
-        // the write lane cannot tell from a decision — so a typo rendered as
-        // "the write may have happened … do not touch that file again".
-        //
-        // Applied to READS too, and that is NOT the router being stricter than
-        // the kernel: neither shape can ever be SERVED. The read leg states no
-        // NUL or length rule, so such a read travels — and then the subject's
-        // own `open_path_for_delegation` cannot open it (a NUL byte is not a
-        // filename; the constant is 4096, which is the whole of Linux's
-        // PATH_MAX and four times macOS's), the request goes UNARMED — and,
-        // if the path is otherwise lexically canonical, the kernel denies it
-        // for want of a descriptor; if it also carries an empty, `.` or `..`
-        // segment, the lexical pre-gate answers `BadRequest` for the shape
-        // first. Both render as `unavailable — do not retry`, equally
-        // unappealable, which is the point. Refused here, on both legs, as a
-        // tool error the model can fix.
-        //
-        // A NUL rides in as JSON's `\u0000`, which serde decodes to the byte;
-        // a raw NUL in the JSON would be a control character serde rejects
-        // first, and would prove nothing about this rule.
+        // JSON's `\u0000` decodes to a NUL byte; a raw NUL is a control character serde rejects first.
         assert!(matches!(
             parse(
                 &call("read_file", r#"{"path":"/home/u/a\u0000.txt"}"#),
@@ -747,8 +707,6 @@ mod tests {
             ),
             Err(CallError::MalformedPath)
         ));
-        // Built the way the kernel's own `checked` vector table builds them
-        // (mutation.rs): the leading `/` counts toward the length.
         let over = format!("/{}", "x".repeat(maknae_proto::MAX_MUTATION_PATH_BYTES));
         let exact = format!("/{}", "x".repeat(maknae_proto::MAX_MUTATION_PATH_BYTES - 1));
         assert_eq!(over.len(), maknae_proto::MAX_MUTATION_PATH_BYTES + 1);
@@ -767,10 +725,6 @@ mod tests {
             ),
             Err(CallError::MalformedPath)
         ));
-        // The comparator is the kernel's `>`, not `>=`: a path of EXACTLY
-        // `MAX_MUTATION_PATH_BYTES` is accepted, on both legs. Without these
-        // two rows a `>` → `>=` mutant survives, and the router would refuse
-        // a write the kernel would have taken.
         assert!(matches!(
             parse(
                 &call("read_file", &format!(r#"{{"path":"{exact}"}}"#)),
@@ -1004,30 +958,16 @@ mod tests {
         .unwrap();
         let d = format!("{r:?}");
         assert!(!d.contains("SECRET-BYTES"), "{d}");
-        // A `#[derive(Debug)]` substitution prints `Zeroizing([...])`, so the
-        // absence assertion fails on its own — not only the `<12 bytes>` marker.
         assert!(!d.contains("Zeroizing"), "{d}");
         assert!(d.contains("<12 bytes>"), "{d}");
-        // The Read arm of the hand-written impl is a T1 region too (measured:
-        // without this, route.rs sits at 88% against the 95 floor).
         let rd = format!(
             "{:?}",
             parse(&call("read_file", r#"{"path":"/a"}"#), None).unwrap()
         );
         assert!(rd.contains("Read") && rd.contains("/a"), "{rd}");
     }
-    /// codex round 1, critical 1 — the REFUSAL path. `checked_path` is
-    /// consulted only after the whole argument object has been deserialized,
-    /// so on a bad path the model's write bytes are already an owned
-    /// allocation that nothing wipes; a deserialization failure occurring
-    /// after `content` was read is the same shape. The bytes must sit in a
-    /// zeroizing owner from the moment serde hands them over, not from the
-    /// success path onward — and the value that exists before `checked_path`
-    /// runs must redact, because that is the one a `{:?}` of a parse error
-    /// or a debug line would print.
     #[test]
     fn a_write_refused_for_its_path_never_owned_the_content_in_a_plain_string() {
-        // The refusal itself, unchanged.
         assert!(matches!(
             parse(
                 &call(
@@ -1045,18 +985,9 @@ mod tests {
         .unwrap();
         let d = format!("{args:?}");
         assert!(!d.contains("SECRET-CONTENT"), "{d}");
-        // A `#[derive(Debug)]` substitution on the newtype prints
-        // `Zeroizing("SECRET-CONTENT")` (zeroize 1.9 derives `Debug` on
-        // `Zeroizing` and names it), so the marker assertion below fails on
-        // its own, not only the absence one.
         assert!(!d.contains("Zeroizing"), "{d}");
         assert!(d.contains("<14 bytes>"), "{d}");
     }
-    /// The visitor's two arms and its `expecting` text. `visit_string` — the
-    /// arm that MOVES an owned `String` instead of copying it — is
-    /// unreachable through `serde_json::from_str`, which hands out `&str`
-    /// for every input, so it is exercised directly rather than left as an
-    /// uncovered region in a T1 file.
     #[test]
     fn the_content_visitor_takes_an_owned_string_by_move_and_a_borrowed_one_by_copy() {
         use serde::de::Visitor;
@@ -1068,8 +999,6 @@ mod tests {
             .visit_str::<serde_json::Error>("SECRET-COPIED")
             .unwrap();
         assert_eq!(&*copied.0, "SECRET-COPIED");
-        // `expecting` reaches the model as the tool error's own text, and a
-        // non-string `content` is the input that produces it.
         let e = deserialize_args(
             KernelTool::WriteFile.signature(),
             r#"{"path":"/a","content":7}"#,
@@ -1138,24 +1067,12 @@ mod tests {
             );
         }
     }
-    /// codex round 1, important 1: serde's DERIVED struct visitor accepts a
-    /// positional ARRAY as well as a map, and `deny_unknown_fields` does not
-    /// turn that representation off — `["/allowed/file"]` deserialized into
-    /// `ReadArgs` and EXECUTED. The tool schemas the model is handed declare
-    /// objects with named properties, so an array is a malformed call, and it
-    /// is refused before anything is deserialized: parsing it into a
-    /// `serde_json::Value` first to inspect its shape would copy the model's
-    /// write bytes into a plain `String`, which is the very thing critical 1
-    /// above closes.
     #[test]
     fn positional_array_arguments_are_refused_never_deserialized_by_position() {
         for (name, args) in [
             ("read_file", r#"["/allowed/file"]"#),
             ("write_file", r#"["/allowed/file","SECRET-POSITIONAL"]"#),
-            // Leading whitespace is skipped exactly as the parser would skip
-            // it, so a padded array is still an array.
             ("read_file", "  [\"/allowed/file\"]"),
-            // Every other JSON value meets the same check.
             ("read_file", "null"),
             ("write_file", r#""just a string""#),
         ] {
@@ -1164,8 +1081,6 @@ mod tests {
                 "{name} {args} routed"
             );
         }
-        // And a padded OBJECT still routes — the check trims first, so this
-        // row is the discriminator against a mutant dropping the trim.
         assert!(matches!(
             parse(&call("read_file", "\n\t {\"path\":\"/a\"}"), None),
             Ok(ToolRequest::Read { .. })
@@ -1298,264 +1213,5 @@ mod tests {
         );
         let e = deserialize_args(&BOUND_KIND, "[1]").unwrap_err();
         assert!(e.to_string().contains("expected a JSON object"), "{e}");
-    }
-
-    const PORTED_ARGUMENTS: &[&str] = &[
-        r#"{"path":"/home/u/notes.txt"}"#,
-        r#"{"path":"/h/f"}"#,
-        r#"{"path":"/h/f","offset":42,"limit":5,"column":65536}"#,
-        r#"{"path":"/h/f","offset":0}"#,
-        r#"{"path":"/h/f","limit":0}"#,
-        r#"{"path":"/h/f","offset":"2"}"#,
-        r#"{"path":"/h/f","limit":-1}"#,
-        r#"{"path":"/home/u/a.txt","content":"héllo\n"}"#,
-        r#"{"path":"notes.txt"}"#,
-        r#"{"path":"./a","content":"x"}"#,
-        r#"{"path":"~/foo"}"#,
-        r#"{"path":"~/maknae-470.txt","content":"hello"}"#,
-        r#"{"path":"x"}"#,
-        r#"{"path":"x","extra":1}"#,
-        r#"{"path":""}"#,
-        r#"{"path":"/"}"#,
-        r#"{"path":"/","content":"x"}"#,
-        r#"{"path":"/home/u/a\u0000.txt"}"#,
-        r#"{"path":"/home/u/a\u0000.txt","content":"x"}"#,
-        r#"{"path":"~/proj","after":"b-161"}"#,
-        r#"{"path":"/w/link"}"#,
-        r#"{"path":"/a","after":"z"}"#,
-        r#"{"path":"/b"}"#,
-        r#"{"path":"~/proj/src-158"}"#,
-        r#"{"path":"/w/gone-158"}"#,
-        r#"{"path":"/w/gone-158","recursive":false}"#,
-        r#"{"path":"/w/gone-158","recursive":true}"#,
-        r#"{"path":"/a"}"#,
-        r#"{"path":"/b","recursive":true}"#,
-        r#"{"path":"rel"}"#,
-        r#"{"path":"/a/../b"}"#,
-        r#"{"path":"/a/"}"#,
-        r#"{"path":"~/a"}"#,
-        r#"{"path":"~u/a"}"#,
-        r#"{"path":"/a","extra":1}"#,
-        r#"["/a"]"#,
-        r#"{}"#,
-        r#"{"path":7}"#,
-        r#"{"path":"/a","recursive":"yes"}"#,
-        r#"{"path":"/a","recursive":1}"#,
-        r#"{"path":"/a","recursive":null}"#,
-        r#"{"path":"/a","recursive":[true]}"#,
-        r#"{"path":"/a","recursive":true}"#,
-        r#"{"path":"/a","after":"b"}"#,
-        r#"{"path":"/a","content":"SECRET-BYTES"}"#,
-        r#"{"path":"relative.txt","content":"SECRET-CONTENT"}"#,
-        r#"{"path":"/a","content":7}"#,
-        r#"{"agent":"jin","prompt":"sentinel-609-route"}"#,
-        r#"{"agent":"jin"}"#,
-        r#"{"prompt":"p"}"#,
-        r#"{"agent":"jin","prompt":"p","path":"/x"}"#,
-        r#"["jin","p"]"#,
-        r#"["/allowed/file"]"#,
-        r#"["/allowed/file","SECRET-POSITIONAL"]"#,
-        "  [\"/allowed/file\"]",
-        "null",
-        r#""just a string""#,
-        "\n\t {\"path\":\"/a\"}",
-        "not json",
-    ];
-
-    const TOOLS: &[(&str, &[(&str, &str)])] = &[
-        (
-            "read_file",
-            &[
-                ("path", r#""/a""#),
-                ("offset", "3"),
-                ("limit", "5"),
-                ("column", "7"),
-            ],
-        ),
-        ("write_file", &[("path", r#""/a""#), ("content", r#""x""#)]),
-        (
-            "list_directory",
-            &[("path", r#""/a""#), ("after", r#""b""#)],
-        ),
-        ("stat_path", &[("path", r#""/a""#)]),
-        ("make_directory", &[("path", r#""/a""#)]),
-        ("delete_path", &[("path", r#""/a""#), ("recursive", "true")]),
-        ("task_agent", &[("agent", r#""jin""#), ("prompt", r#""p""#)]),
-    ];
-
-    fn object(fields: &[(&str, &str)]) -> String {
-        let body: Vec<String> = fields.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
-        format!("{{{}}}", body.join(","))
-    }
-
-    fn wrong_type(v: &str) -> &'static str {
-        if v.starts_with('"') {
-            "7"
-        } else if v == "true" {
-            r#""true""#
-        } else {
-            r#""7""#
-        }
-    }
-
-    fn corpus() -> Vec<String> {
-        let mut c: Vec<String> = PORTED_ARGUMENTS.iter().map(|s| s.to_string()).collect();
-        let over = format!("/{}", "x".repeat(maknae_proto::MAX_MUTATION_PATH_BYTES));
-        let exact = format!("/{}", "x".repeat(maknae_proto::MAX_MUTATION_PATH_BYTES - 1));
-        let tilde_over = format!(
-            "~/{}",
-            "a".repeat(maknae_proto::MAX_MUTATION_PATH_BYTES - 2)
-        );
-        let longest = "c".repeat(maknae_proto::LIST_CURSOR_MAX_BYTES);
-        for path in [
-            "~",
-            "~/a/b",
-            "~user/a",
-            "~~/a",
-            "~foo",
-            "~\u{0}x",
-            "~/../etc",
-            "~/a//b",
-            "~/./a",
-            "~/a/",
-            "/a/~/b",
-            "/abs",
-            "/home/u/p/../q/f.txt",
-            "/home/u//f.txt",
-            "/home/u/./f.txt",
-            "/home/u/dir/",
-            &over,
-            &exact,
-            &tilde_over,
-        ] {
-            c.push(serde_json::json!({ "path": path }).to_string());
-            c.push(serde_json::json!({ "path": path, "content": "x" }).to_string());
-        }
-        for after in [
-            "",
-            ".",
-            "..",
-            "a/b",
-            "/",
-            "a\u{0}b",
-            "a",
-            "...",
-            ".hidden",
-            "name with spaces",
-            "\"q",
-            &longest,
-            &format!("{longest}c"),
-        ] {
-            c.push(serde_json::json!({ "path": "/w", "after": after }).to_string());
-            c.push(serde_json::json!({ "path": "rel", "after": after }).to_string());
-        }
-        c.extend(
-            [
-                r#"{"path":"rel","offset":0}"#,
-                r#"{"recursive":true,"recursive":false}"#,
-                r#"{"path":"/a","column":-1}"#,
-                r#"{"path":"/a","after":null}"#,
-                r#"{"after":"b"}"#,
-                r#"{"content":"x"}"#,
-                r#"{"path":"rel","limit":0}"#,
-                r#"{"path":"","limit":0}"#,
-                r#"{"path":"/a","offset":0,"limit":0}"#,
-                r#"{"path":"rel","after":"a/b"}"#,
-                r#"{"path":"rel","content":7}"#,
-                r#"{"extra":1,"path":"/a"}"#,
-                r#"{"extra":1}"#,
-                r#"{"path":"/a"}"#,
-                r#"{"path":"/a",}"#,
-                r#"{"path":"/a""#,
-                r#"{"path":"/a","path":7}"#,
-                r#"{"path":7,"path":"/a"}"#,
-                r#"{"path":"/a","content":"é\n"}"#,
-                r#"{"path":"/a","offset":18446744073709551615}"#,
-                r#"{"path":"/a","offset":18446744073709551616}"#,
-                r#"{"path":"/a","column":1.5}"#,
-                r#"{"path":"/a","limit":4294967295}"#,
-                "[]",
-                "\"str\"",
-                "\u{0b}{\"path\":\"/a\"}",
-                "\u{a0}{\"path\":\"/a\"}",
-                "",
-                "   ",
-                "{",
-            ]
-            .map(String::from),
-        );
-        for (_, fields) in TOOLS {
-            let base = object(fields);
-            c.push(base.clone());
-            c.push(format!("{base} x"));
-            c.push(format!(" \n\t{base}"));
-            let mut with_extra = fields.to_vec();
-            with_extra.push(("extra", "1"));
-            c.push(object(&with_extra));
-            for extra in [("limit", "4294967296"), ("offset", "-1")] {
-                let mut v = fields.to_vec();
-                v.push(extra);
-                c.push(object(&v));
-            }
-            let values: Vec<&str> = fields.iter().map(|(_, v)| *v).collect();
-            c.push(format!("[{}]", values.join(",")));
-            for i in 0..fields.len() {
-                let mut missing = fields.to_vec();
-                missing.remove(i);
-                c.push(object(&missing));
-                let mut dup = fields.to_vec();
-                dup.push(fields[i]);
-                c.push(object(&dup));
-                let mut null = fields.to_vec();
-                null[i].1 = "null";
-                c.push(object(&null));
-                let mut wrong = fields.to_vec();
-                wrong[i].1 = wrong_type(fields[i].1);
-                c.push(object(&wrong));
-            }
-        }
-        c
-    }
-
-    #[test]
-    fn parse_answers_every_call_exactly_as_route_did() {
-        let mut names: Vec<&str> = TOOLS.iter().map(|(n, _)| *n).collect();
-        names.extend(["read", "fs.read", ""]);
-        let mut compared = 0;
-        for args in corpus() {
-            for name in &names {
-                for refused in [
-                    None,
-                    Some(maknae_proto::CallRefusal::ArgumentsOverBound { bytes: 70_000 }),
-                ] {
-                    let c = ProposedToolCall {
-                        refused,
-                        ..call(name, &args)
-                    };
-                    for home in [None, Some("/home/u")] {
-                        let got = parse(&c, home);
-                        let want = crate::route::route(&c, home);
-                        assert_eq!(
-                            format!("{got:?}"),
-                            format!("{want:?}"),
-                            "{name} {args:?} home={home:?}"
-                        );
-                        match (got, want) {
-                            (
-                                Ok(ToolRequest::Write { content: a, .. }),
-                                Ok(crate::route::ToolRequest::Write { content: b, .. }),
-                            ) => assert_eq!(&a[..], &b[..], "{name} {args:?}"),
-                            (
-                                Ok(ToolRequest::TaskAgent { prompt: a, .. }),
-                                Ok(crate::route::ToolRequest::TaskAgent { prompt: b, .. }),
-                            ) => assert_eq!(a.as_str(), b.as_str(), "{name} {args:?}"),
-                            _ => {}
-                        }
-                        compared += 1;
-                    }
-                }
-            }
-        }
-        assert!(compared > 4000, "{compared}");
     }
 }
