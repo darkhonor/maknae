@@ -648,6 +648,28 @@ struct KernelDial {
     conversations: Arc<dyn maknae_kernel::ConversationStore>,
     records: Arc<Records>,
     tap: Arc<Tap>,
+    hold: Option<Arc<Hold>>,
+}
+
+type HoldOn = Box<dyn Fn(&Hold, &Verb) -> bool + Send + Sync>;
+
+/// Holds the first data-plane request `on` matches: it reaches the kernel, and its
+/// answer is never relayed until `release`.
+struct Hold {
+    on: HoldOn,
+    taken: AtomicBool,
+    seen: Mutex<Vec<String>>,
+    release: tokio::sync::Notify,
+}
+
+impl Hold {
+    fn taken(&self) -> bool {
+        self.taken.load(Ordering::SeqCst)
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
 }
 
 /// The client end; a delegated descriptor joins the connection's queue, as SCM_RIGHTS does.
@@ -697,6 +719,10 @@ impl maknae_loop::send::Wire for Conn {
 impl Dial for KernelDial {
     type Stream = Conn;
     fn dial(&self) -> impl Future<Output = Result<Conn, maknae_vault::VaultError>> + Send {
+        let held = self
+            .hold
+            .clone()
+            .filter(|_| self.plane == ChannelPlane::Data);
         let (agents, garble) = {
             let mut k = self.kernel.lock().unwrap();
             if self.plane == ChannelPlane::Control {
@@ -733,12 +759,16 @@ impl Dial for KernelDial {
         );
         let delegated = maknae_io::DelegatedFds::new(4);
         let (client, server) = tokio::io::duplex(1 << 20);
-        let (kernel_end, relay) = match garble {
-            Some(flag) => {
+        let (kernel_end, relay, holding) = match (garble, held) {
+            (Some(flag), _) => {
                 let (inner, kernel_end) = tokio::io::duplex(1 << 20);
-                (kernel_end, Some((server, inner, flag)))
+                (kernel_end, Some((server, inner, flag)), None)
             }
-            None => (server, None),
+            (None, Some(hold)) => {
+                let (inner, kernel_end) = tokio::io::duplex(1 << 20);
+                (kernel_end, None, Some((server, inner, hold)))
+            }
+            (None, None) => (server, None, None),
         };
         let served = maknae_kernel::handle_with_attempt_caps(
             kernel_end,
@@ -765,6 +795,9 @@ impl Dial for KernelDial {
         tokio::spawn(served);
         if let Some((outer, inner, garble)) = relay {
             tokio::spawn(relay_one_exchange(outer, inner, garble));
+        }
+        if let Some((outer, inner, hold)) = holding {
+            tokio::spawn(relay_holding(outer, inner, hold));
         }
         std::future::ready(Ok(Conn {
             stream: client,
@@ -802,6 +835,38 @@ async fn relay_one_exchange(
     }
     let body = maknae_proto::encode_response(&resp).unwrap();
     let _ = maknae_proto::write_frame(&mut outer, class, &body).await;
+}
+
+/// Relays a connection; the first request `hold` takes is forwarded and then the
+/// connection is held, both ends dropped on release.
+async fn relay_holding(
+    mut outer: tokio::io::DuplexStream,
+    mut inner: tokio::io::DuplexStream,
+    hold: Arc<Hold>,
+) {
+    let caps = maknae_proto::FrameCaps {
+        control: 1 << 26,
+        attempt: 1 << 26,
+        prompt: 1 << 26,
+    };
+    let Ok((class, body)) = maknae_proto::read_frame_zeroizing(&mut outer, &caps).await else {
+        return;
+    };
+    let verb = maknae_proto::decode_request(&body).unwrap().verb;
+    if let Verb::ToolInvoke { call, .. } = &verb {
+        hold.seen.lock().unwrap().push(call.entry.clone());
+    }
+    maknae_proto::write_frame(&mut inner, class, &body)
+        .await
+        .unwrap();
+    if !hold.taken() && (hold.on)(&hold, &verb) {
+        let released = hold.release.notified();
+        hold.taken.store(true, Ordering::SeqCst);
+        released.await;
+        drop((outer, inner));
+        return;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut outer, &mut inner).await;
 }
 
 /// The agent's Vault login: a wrapping token for whatever path it is asked for.
@@ -960,6 +1025,7 @@ fn dial_for(w: &World, agent: &'static str, model: &Arc<Model>, plane: ChannelPl
         conversations: Arc::clone(&w.conversations),
         records: Arc::clone(&w.records),
         tap: Arc::clone(&w.tap),
+        hold: None,
     }
 }
 
@@ -968,9 +1034,13 @@ fn plane_for(
     agent: &'static str,
     model: &Arc<Model>,
     events: &Arc<Mutex<Vec<DriverEvent>>>,
+    hold: Option<Arc<Hold>>,
 ) -> Plane {
     let home = home_of(w, agent);
-    let dial = dial_for(w, agent, model, ChannelPlane::Data);
+    let dial = KernelDial {
+        hold,
+        ..dial_for(w, agent, model, ChannelPlane::Data)
+    };
     let hobi = maknae_config::AgentId::parse(agent).unwrap();
     let recipient = maknae_seal::SealPrivateKey::generate().unwrap();
     let keys = AgentKeys::new(
@@ -1027,9 +1097,20 @@ fn start_agent(
     ticks: Ticks,
     budget: Budget,
 ) -> Daemon {
+    start_holding(w, agent, model, ticks, budget, None)
+}
+
+fn start_holding(
+    w: &World,
+    agent: &'static str,
+    model: &Arc<Model>,
+    ticks: Ticks,
+    budget: Budget,
+    hold: Option<Arc<Hold>>,
+) -> Daemon {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut driver = TaskDriver::new(
-        plane_for(w, agent, model, &events),
+        plane_for(w, agent, model, &events, hold),
         ticks.clone(),
         DriverConfig {
             home: home_of(w, agent).to_str().unwrap().to_string(),
@@ -2014,6 +2095,82 @@ async fn a_tasker_stop_cuts_the_agents_step_within_one_poll_interval() {
     );
     assert!(p.failures.lock().unwrap().is_empty());
     end(d, p).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_cuts_each_kernel_tool_call_held_on_tool_invoke() {
+    let cases = [
+        ("read_file", false),
+        ("write_file", false),
+        ("list_directory", false),
+        ("stat_path", false),
+        ("make_directory", false),
+        ("delete_path", false),
+        ("task_agent", false),
+        ("task_agent", true),
+    ];
+    for (n, (entry, wait)) in cases.into_iter().enumerate() {
+        let _one = ONE_DAEMON.lock().await;
+        let w = two_agents(&format!("tool-invoke-stop-{n}"), "\"agent:hobi\"");
+        let id = w.submit("sentinel-770-stopped-prompt").await;
+        let path = w.partition().join("a");
+        let reply = match entry {
+            "write_file" => write_file("c1", path.to_str().unwrap(), "x"),
+            "task_agent" => task_agent("c1", "jin", "sentinel-770-sub"),
+            _ => tool(entry, "c1", serde_json::json!({ "path": path }).to_string()),
+        };
+        let model = Model::script(vec![reply, answer("sentinel-770-answer")]);
+        let on: HoldOn = match wait {
+            false => Box::new(
+                move |_, v| matches!(v, Verb::ToolInvoke { call, .. } if call.entry == entry),
+            ),
+            true => Box::new(|h, v| {
+                matches!(v, Verb::TaskStatus { .. }) && h.seen().iter().any(|e| e == "task_agent")
+            }),
+        };
+        let hold = Arc::new(Hold {
+            on,
+            taken: AtomicBool::new(false),
+            seen: Mutex::default(),
+            release: tokio::sync::Notify::new(),
+        });
+        let d = start_holding(
+            &w,
+            "hobi",
+            &model,
+            Ticks::new(),
+            BUDGET,
+            Some(Arc::clone(&hold)),
+        );
+        let p = start_poller(&w, &model, &d);
+        d.until("the tool call is held", |_| hold.taken()).await;
+        p.until_polls(1).await;
+        let stopped = w
+            .ask(Verb::TaskStop {
+                task: maknae_proto::TaskRef::from_id(&id),
+            })
+            .await;
+        assert!(
+            matches!(stopped, RespResult::Ok(Payload::TaskAcknowledged(_))),
+            "{entry}: {stopped:?}"
+        );
+        p.step();
+        d.until("the stop ends the task", |d| !d.endings().is_empty())
+            .await;
+        assert_eq!(d.endings(), [(Some(id), Ending::Gone)], "{entry}");
+        assert!(
+            hold.seen().iter().any(|e| e == entry),
+            "{entry}: {:?}",
+            hold.seen()
+        );
+        assert_eq!(
+            w.collected().await,
+            [(id, Some(TaskClose::Stopped), String::new())],
+            "{entry}"
+        );
+        hold.release.notify_waiters();
+        end(d, p).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1238,7 +1238,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum HaltAt {
         Prompt(usize),
-        ToolCall,
+        Call(&'static str),
         Beat,
     }
 
@@ -1250,7 +1250,7 @@ mod tests {
             };
             let mut w = self.w.lock().unwrap();
             let due = match when {
-                HaltAt::Prompt(_) | HaltAt::ToolCall => at == when,
+                HaltAt::Prompt(_) | HaltAt::Call(_) => at == when,
                 HaltAt::Beat => at == when && !w.sent.is_empty(),
             };
             if !due {
@@ -1337,30 +1337,45 @@ mod tests {
         }
         async fn read(&mut self, _: &str, p: &str, _: maknae_proto::PageRequest) -> ReadOutcome {
             self.log(format!("read {p}"));
-            if self.halts_at(HaltAt::ToolCall) {
+            if self.halts_at(HaltAt::Call("read")) {
                 std::future::pending::<()>().await;
             }
             ReadOutcome::Unavailable
         }
         async fn write(&mut self, _: &str, p: &str, _: &[u8], _: ReadBasis) -> WriteOutcome {
             self.log(format!("write {p}"));
+            if self.halts_at(HaltAt::Call("write")) {
+                std::future::pending::<()>().await;
+            }
             WriteOutcome::Unavailable
         }
         async fn list(&mut self, _: &str, p: &str, _: Option<&str>) -> ListOutcome {
             self.log(format!("list {p}"));
+            if self.halts_at(HaltAt::Call("list")) {
+                std::future::pending::<()>().await;
+            }
             self.diagnostics.push(format!("listed {p}"));
             ListOutcome::Unavailable
         }
         async fn stat(&mut self, _: &str, p: &str) -> StatOutcome {
             self.log(format!("stat {p}"));
+            if self.halts_at(HaltAt::Call("stat")) {
+                std::future::pending::<()>().await;
+            }
             StatOutcome::Unavailable
         }
         async fn mkdir(&mut self, _: &str, p: &str) -> crate::plane::MkdirOutcome {
             self.log(format!("mkdir {p}"));
+            if self.halts_at(HaltAt::Call("mkdir")) {
+                std::future::pending::<()>().await;
+            }
             crate::plane::MkdirOutcome::Unavailable
         }
         async fn delete(&mut self, _: &str, p: &str, r: bool) -> crate::plane::DeleteOutcome {
             self.log(format!("delete {p} {r}"));
+            if self.halts_at(HaltAt::Call("delete")) {
+                std::future::pending::<()>().await;
+            }
             crate::plane::DeleteOutcome::Unavailable
         }
         fn take_diagnostics(&mut self) -> Vec<String> {
@@ -1439,6 +1454,9 @@ mod tests {
         ) -> Result<TaskView, TaskerFail> {
             self.w.lock().unwrap().submitted.push(bindings);
             self.log(format!("submit {agent}"));
+            if self.halts_at(HaltAt::Call("submit")) {
+                std::future::pending::<()>().await;
+            }
             match self.accept_subs {
                 true => Ok(view(TaskState::Queued)),
                 false => Err(TaskerFail::Refused),
@@ -1446,6 +1464,9 @@ mod tests {
         }
         async fn sub_status(&mut self, _: &TaskRef) -> Result<TaskView, TaskerFail> {
             self.log("sub status".into());
+            if self.halts_at(HaltAt::Call("sub status")) {
+                std::future::pending::<()>().await;
+            }
             Err(TaskerFail::Refused)
         }
         async fn collect_one(
@@ -3711,15 +3732,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stop_cuts_the_tool_call_in_flight() {
-        let mut f = halting(HaltAt::ToolCall, Halt::Stop);
-        f.replies = VecDeque::from([read("c1", "/w/a")]);
-        let (log, events, after, taken) = halted(f).await;
-        assert!(taken);
-        assert_eq!(log[log.len() - after.len() - 1], "read /w/a");
-        assert_eq!(events, vec![ended(1, Ending::Gone)]);
-        assert_eq!(after, stopped_then_idle(), "{log:?}");
-        assert!(reports(&log).is_empty());
+    async fn a_stop_cuts_each_kernel_tool_call_in_flight() {
+        let file = |name: &str| call(name, "c1", r#"{"path":"/w/a"}"#);
+        let cases = [
+            (read("c1", "/w/a"), "read", false, "read /w/a"),
+            (
+                call("write_file", "c1", r#"{"path":"/w/a","content":"x"}"#),
+                "write",
+                false,
+                "write /w/a",
+            ),
+            (file("list_directory"), "list", false, "list /w/a"),
+            (file("stat_path"), "stat", false, "stat /w/a"),
+            (file("make_directory"), "mkdir", false, "mkdir /w/a"),
+            (file("delete_path"), "delete", false, "delete /w/a false"),
+            (task_agent_call(), "submit", false, "submit jin"),
+            (task_agent_call(), "sub status", true, "sub status"),
+        ];
+        for (reply, op, accept_subs, line) in cases {
+            let mut f = halting(HaltAt::Call(op), Halt::Stop);
+            f.accept_subs = accept_subs;
+            f.replies = VecDeque::from([reply]);
+            let (log, events, after, taken) = halted(f).await;
+            assert!(taken, "{op}");
+            assert_eq!(log[log.len() - after.len() - 1], line, "{op}");
+            assert_eq!(events, vec![ended(1, Ending::Gone)], "{op}");
+            assert_eq!(after, stopped_then_idle(), "{op}: {log:?}");
+            assert!(reports(&log).is_empty(), "{op}");
+        }
     }
 
     #[tokio::test]

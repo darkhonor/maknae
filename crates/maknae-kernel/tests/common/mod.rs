@@ -237,8 +237,13 @@ impl AuditEmit for Records {
 /// every fixture is the test euid, so filesystem requests take turns.
 static FS_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+fn takes_fs_turn(verb: &Verb) -> bool {
+    maknae_kernel::is_filesystem_verb(verb)
+        || matches!(verb, Verb::SessionNew { .. } | Verb::ToolInvoke { .. })
+}
+
 pub async fn fs_turn(verb: &Verb) -> Option<tokio::sync::MutexGuard<'static, ()>> {
-    if maknae_kernel::is_filesystem_verb(verb) || matches!(verb, Verb::SessionNew { .. }) {
+    if takes_fs_turn(verb) {
         Some(FS_TURN.lock().await)
     } else {
         None
@@ -722,9 +727,7 @@ impl Fixture {
         if let Some(fd) = fd {
             fds.push(fd);
         }
-        let turn = self.take_turns
-            && (maknae_kernel::is_filesystem_verb(&verb)
-                || matches!(verb, Verb::SessionNew { .. } | Verb::ToolInvoke { .. }));
+        let turn = self.take_turns && takes_fs_turn(&verb);
         let (client, task) = self.serve(
             session,
             authz,

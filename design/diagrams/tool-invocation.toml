@@ -113,8 +113,8 @@ to = "kernel"
 kind = "call"
 label = "ToolInvoke: fs.* or session.task, citing the task when there is one"
 status = "live"
-evidence = "ADR-0023 decision 4 · crates/maknae-agent/src/call.rs"
-test = "crates/maknae-agent/src/call.rs::task_agent_routes_its_agent_and_prompt_and_never_prints_the_prompt"
+evidence = "ADR-0023 decision 4 · crates/maknae-loop/src/plane.rs"
+test = "crates/maknae-loop/src/plane.rs::every_plane_tool_call_crosses_the_wire_on_tool_invoke"
 
 [[step]]
 id = "verb-decide"
