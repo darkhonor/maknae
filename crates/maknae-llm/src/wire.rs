@@ -563,7 +563,13 @@ fn tool_def(sig: &Signature) -> ToolDef {
             SlotKind::Bool => {
                 property.insert("type".into(), "boolean".into());
             }
-            _ => {
+            SlotKind::Path
+            | SlotKind::Text
+            | SlotKind::Secret
+            | SlotKind::Cursor
+            | SlotKind::Mode
+            | SlotKind::Components
+            | SlotKind::Bindings => {
                 property.insert("type".into(), "string".into());
             }
         }

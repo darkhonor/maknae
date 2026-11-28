@@ -328,7 +328,7 @@ pub async fn drive_session<P: Plane>(
                                 .into(),
                         ),
                         // Every cause, by name: the segment rules, AND the
-                        // length and NUL rules the router mirrors from the
+                        // length and NUL rules the call parser mirrors from the
                         // kernel's write gate, which land on this same
                         // variant. Naming only the segments told a model
                         // that had sent a 5000-byte path to fix its
@@ -1769,7 +1769,7 @@ mod tests {
             ("read_file", r#"{"path":""}"#),
             // Non-canonical: the kernel would answer this `BadRequest` before
             // the PDP, which renders as an unappealable `unavailable`.
-            // The router refuses it as a fixable tool error instead.
+            // The call parser refuses it as a fixable tool error instead.
             ("read_file", r#"{"path":"/home/u/p/../q/f.txt"}"#),
             ("nope", r#"{"path":"/a"}"#),
             // codex round 1, important 1: serde's derived struct visitor
@@ -1809,7 +1809,7 @@ mod tests {
     /// The tool-error TEXT is the whole of what the model is told, so it must
     /// name every rule that actually produces the variant. codex round 1
     /// observed that this line named the segment rules only, while
-    /// `MalformedPath` is also how the router refuses an over-length path and
+    /// `MalformedPath` is also how the call parser refuses an over-length path and
     /// a NUL-bearing one — so a model that sent a 5000-byte path was told to
     /// fix its segments. Pinned by value, on all three causes.
     #[tokio::test]
@@ -1840,7 +1840,7 @@ mod tests {
             assert!(got.starts_with("tool error: path must be canonical: no empty, \".\" or \"..\" segments and no trailing \"/\"; at most 4096 bytes and no NUL byte"), "{got}");
         }
         // By VALUE, so a mutant substituting another number for the constant
-        // is caught here too, not only at the router's own boundary table.
+        // is caught here too, not only at the call parser's own boundary table.
         assert_eq!(maknae_proto::MAX_MUTATION_PATH_BYTES, 4096);
     }
     #[test]

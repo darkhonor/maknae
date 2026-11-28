@@ -615,6 +615,7 @@ mod tests {
             ("~/./a", home, Err(CallError::MalformedPath)),
             ("~/a/", home, Err(CallError::MalformedPath)),
             (&over, home, Err(CallError::MalformedPath)),
+            ("rel\u{0}", home, Err(CallError::MalformedPath)),
             ("/a/~/b", home, Ok("/a/~/b".into())),
             ("~/a", None, Err(CallError::HomeUnavailable)),
             ("~", None, Err(CallError::HomeUnavailable)),

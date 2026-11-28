@@ -511,8 +511,8 @@ impl SignatureError {
     }
 }
 
-/// A kernel tool's call as today's verb. Only the signature is checked here; every
-/// value rule stays with the verb's own pregate.
+/// A kernel tool's call as today's verb. The signature and each integer slot's `max` are
+/// checked here; every other value rule stays with the verb's own pregate.
 pub fn unwrap_call(call: ToolCall, conversation: Option<String>) -> Unwrapped {
     let Some(tool) = KernelTool::from_entry(&call.entry) else {
         return Unwrapped::NotKernel;
@@ -564,11 +564,25 @@ fn checked(
 }
 
 fn in_range(kind: SlotKind, value: &SlotValue) -> Result<(), SignatureError> {
-    match (kind, value) {
-        (SlotKind::Integer { max, .. }, SlotValue::Integer(n)) if *n > max => {
-            Err(SignatureError::OutOfRange)
-        }
-        _ => Ok(()),
+    match kind {
+        SlotKind::Integer { max, .. } => match value {
+            SlotValue::Integer(n) if *n > max => Err(SignatureError::OutOfRange),
+            SlotValue::Integer(_)
+            | SlotValue::Text(_)
+            | SlotValue::Secret(_)
+            | SlotValue::Bool(_)
+            | SlotValue::Mode(_)
+            | SlotValue::Components(_)
+            | SlotValue::Bindings(_) => Ok(()),
+        },
+        SlotKind::Path
+        | SlotKind::Text
+        | SlotKind::Secret
+        | SlotKind::Cursor
+        | SlotKind::Bool
+        | SlotKind::Mode
+        | SlotKind::Components
+        | SlotKind::Bindings => Ok(()),
     }
 }
 
@@ -677,7 +691,6 @@ impl KernelTool {
     }
 }
 
-/// The kernel tool a `ToolInvoke` names, if it names one.
 pub(crate) fn kernel_tool_of(verb: &Verb) -> Option<KernelTool> {
     match verb {
         Verb::ToolInvoke { call, .. } => KernelTool::from_entry(&call.entry),

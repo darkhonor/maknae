@@ -271,8 +271,6 @@ pub async fn send_verb(
     .await
 }
 
-/// How a request's verb crosses the wire: as itself, or as the `ToolInvoke` its kernel
-/// tool sends (#770).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Carry {
     Verb,

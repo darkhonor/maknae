@@ -111,7 +111,6 @@ impl<D: Dial> TaskerClient<D> {
             .await
     }
 
-    /// The model's `task_agent` call: the submit, carried on `ToolInvoke`, with no tokens.
     pub async fn task_agent(
         &self,
         agent: &AgentId,

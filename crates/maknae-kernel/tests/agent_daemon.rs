@@ -610,11 +610,7 @@ impl Tap {
             .iter()
             .map(|(plane, written)| (*plane, written.lock().unwrap().clone()))
             .collect();
-        let caps = maknae_proto::FrameCaps {
-            control: 1 << 26,
-            attempt: 1 << 26,
-            prompt: 1 << 26,
-        };
+        let caps = relay_caps();
         let mut sent = Vec::new();
         for (plane, written) in conns {
             let mut bytes = written.as_slice();
@@ -649,6 +645,14 @@ struct KernelDial {
     records: Arc<Records>,
     tap: Arc<Tap>,
     hold: Option<Arc<Hold>>,
+}
+
+fn relay_caps() -> maknae_proto::FrameCaps {
+    maknae_proto::FrameCaps {
+        control: 1 << 26,
+        attempt: 1 << 26,
+        prompt: 1 << 26,
+    }
 }
 
 type HoldOn = Box<dyn Fn(&Hold, &Verb) -> bool + Send + Sync>;
@@ -814,11 +818,7 @@ async fn relay_one_exchange(
     mut inner: tokio::io::DuplexStream,
     garble: Option<Arc<AtomicBool>>,
 ) {
-    let caps = maknae_proto::FrameCaps {
-        control: 1 << 26,
-        attempt: 1 << 26,
-        prompt: 1 << 26,
-    };
+    let caps = relay_caps();
     let Ok((class, body)) = maknae_proto::read_frame_zeroizing(&mut outer, &caps).await else {
         return;
     };
@@ -837,18 +837,12 @@ async fn relay_one_exchange(
     let _ = maknae_proto::write_frame(&mut outer, class, &body).await;
 }
 
-/// Relays a connection; the first request `hold` takes is forwarded and then the
-/// connection is held, both ends dropped on release.
 async fn relay_holding(
     mut outer: tokio::io::DuplexStream,
     mut inner: tokio::io::DuplexStream,
     hold: Arc<Hold>,
 ) {
-    let caps = maknae_proto::FrameCaps {
-        control: 1 << 26,
-        attempt: 1 << 26,
-        prompt: 1 << 26,
-    };
+    let caps = relay_caps();
     let Ok((class, body)) = maknae_proto::read_frame_zeroizing(&mut outer, &caps).await else {
         return;
     };

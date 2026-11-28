@@ -50,7 +50,7 @@ pub enum ToolOutcome {
 /// `maknae-proto`'s `Bytes` and `SecretText`): a derived `Debug` prints
 /// `ReadContent(Zeroizing([83, 69, …]))`, dumping home-file
 /// content into any `{:?}`, including a test's `panic!("{other:?}")`.
-/// Length only. `BadCall`'s `String` IS printed — it is router-authored text
+/// Length only. `BadCall`'s `String` IS printed — it is call-parser-authored text
 /// (a tool name, a serde message), and it carries nothing this crate received
 /// as `ReadContent`.
 ///
@@ -406,7 +406,7 @@ pub fn render(outcome: &ToolOutcome, steps_remaining: u32) -> Zeroizing<String> 
         // original, which is not freed at all, so
         // nothing secret is freed and headroom would buy nothing. One arm is
         // different, and is the reason this is written down: `BadCall(why)`
-        // formats router-authored text that can
+        // formats call-parser-authored text that can
         // quote the model's own tool arguments through a serde message, so its
         // realloc frees model-authored bytes. Accepted — those bytes already
         // transit the deputy's plain HTTP buffers, the same deferred residual
@@ -439,7 +439,7 @@ pub fn render(outcome: &ToolOutcome, steps_remaining: u32) -> Zeroizing<String> 
     // headroom the read arm reserved, so a SERVED body is never
     // copied into a second buffer and the first one is never freed. The other
     // arms reserve no headroom and may grow right here; what they hold is a
-    // compiled-in constant's heap copy or the router's error text, which MAY quote
+    // compiled-in constant's heap copy or the call parser's error text, which MAY quote
     // the model's own arguments through a serde diagnostic (`BadCall` above
     // says so, and why it is accepted). What none of these arms holds is
     // content this renderer received DIRECTLY as `ReadContent` — that is the
@@ -891,7 +891,7 @@ mod tests {
         // the ABSENCE line fails on its own — not only the `<19 bytes>` marker.
         assert!(!d.contains("Zeroizing"), "{d}");
         assert!(d.contains("<19 bytes>"), "{d}");
-        // `BadCall` carries ROUTER-authored text, not content: it is printed.
+        // `BadCall` carries CALL-PARSER-authored text, not content: it is printed.
         assert_eq!(
             format!("{:?}", ToolOutcome::BadCall("unknown tool nope".into())),
             "BadCall(\"unknown tool nope\")"
