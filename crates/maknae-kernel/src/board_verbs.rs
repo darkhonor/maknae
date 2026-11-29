@@ -2231,6 +2231,8 @@ mod tests {
         let session = Verb::SessionNew {
             cwd: "/p".into(),
             sensitive: vec![],
+            bindings: Vec::new(),
+            forges: Vec::new(),
         };
         let hobi = AgentId::parse("hobi").unwrap();
         assert!(counts(&status, None));

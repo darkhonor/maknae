@@ -99,6 +99,10 @@ always	conversation.last_active	session.new and session.close (#170): the caller
 always	conversation.turns	session.new and session.close (#170): the caller's own conversation: how many request turns its chain covers; a count, never content
 always	conversation.bytes	session.new and session.close (#170): the caller's own conversation: the bytes counted against its cap; a count, never content
 always	conversation.chain_head	session.new and session.close (#170): the caller's own conversation: the chain digest over turns the caller sent; derived from the caller's own content, discloses none of it
+always	conversation.bindings.server	session.new (#768): the caller's own conversation: one snapshot git binding: the forge server the binding names, grammar-validated; repository coordinates, not secret-class (ADR-0037 decision 2, amendment 2026-11-22)
+always	conversation.bindings.base	session.new (#768): the caller's own conversation: one snapshot git binding: the base repository on that server, grammar-validated; repository coordinates, not secret-class (ADR-0037 decision 2, amendment 2026-11-22)
+always	conversation.bindings.head	session.new (#768): the caller's own conversation: one snapshot git binding: the repository the change head lives in, grammar-validated, absent when not known; repository coordinates, not secret-class (ADR-0037 decision 2, amendment 2026-11-22)
+always	conversation.bindings.change	session.new (#768): the caller's own conversation: one snapshot git binding: the change number on the base repository, absent when the binding names none; repository coordinates, not secret-class (ADR-0037 decision 2, amendment 2026-11-22)
 always	conversation_list.entries.conversation	session.list (#170): one of the caller's own conversations: its kernel-assigned id, which the caller cites on every later request
 always	conversation_list.entries.cwd	session.list (#170): one of the caller's own conversations: the working directory the caller opened it in, as the PDP decided it
 always	conversation_list.entries.opened_at	session.list (#170): one of the caller's own conversations: when it was opened, epoch seconds
@@ -106,6 +110,10 @@ always	conversation_list.entries.last_active	session.list (#170): one of the cal
 always	conversation_list.entries.turns	session.list (#170): one of the caller's own conversations: how many request turns its chain covers; a count, never content
 always	conversation_list.entries.bytes	session.list (#170): one of the caller's own conversations: the bytes counted against its cap; a count, never content
 always	conversation_list.entries.chain_head	session.list (#170): one of the caller's own conversations: the chain digest over turns the caller sent; derived from the caller's own content, discloses none of it
+always	conversation_list.entries.bindings.server	session.list (#170): one of the caller's own conversations: always empty; a conversation's bindings are released only in the session.new reply (#768)
+always	conversation_list.entries.bindings.base	session.list (#170): one of the caller's own conversations: always empty; a conversation's bindings are released only in the session.new reply (#768)
+always	conversation_list.entries.bindings.head	session.list (#170): one of the caller's own conversations: always empty; a conversation's bindings are released only in the session.new reply (#768)
+always	conversation_list.entries.bindings.change	session.list (#170): one of the caller's own conversations: always empty; a conversation's bindings are released only in the session.new reply (#768)
 always	conversation_list.next	session.list (#170): the cursor for the next page, the id of one of the caller's own conversations
 always	stat.size	fs.stat (#161): the byte size of an object whose Read the caller is permitted (ADR-0034 releases size, mtime and kind only)
 always	stat.mtime_secs	fs.stat (#161): the modification time, epoch seconds, of an object whose Read the caller is permitted

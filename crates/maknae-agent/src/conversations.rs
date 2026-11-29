@@ -77,6 +77,7 @@ mod tests {
             turns: 3,
             bytes: 4,
             chain_head: "h".into(),
+            bindings: Vec::new(),
         }
     }
 

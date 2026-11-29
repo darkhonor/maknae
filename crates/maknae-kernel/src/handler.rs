@@ -2367,6 +2367,8 @@ mod tests {
             dispatch_verb(&Verb::SessionNew {
                 cwd: "/home/sentinel-170".into(),
                 sensitive: vec![],
+                bindings: Vec::new(),
+                forges: Vec::new(),
             }),
             Dispatch::ConversationNewRequested
         );
@@ -2389,6 +2391,8 @@ mod tests {
         assert!(!is_filesystem_verb(&Verb::SessionNew {
             cwd: "/home/sentinel-170".into(),
             sensitive: vec![],
+            bindings: Vec::new(),
+            forges: Vec::new(),
         }));
     }
 
@@ -2504,6 +2508,8 @@ mod tests {
         let new = Verb::SessionNew {
             cwd: "/home/sentinel-170/as-sent".into(),
             sensitive: vec![],
+            bindings: Vec::new(),
+            forges: Vec::new(),
         };
         let r = build_authz_request(
             &new,
@@ -2926,6 +2932,8 @@ mod tests {
             Verb::SessionNew {
                 cwd: "/w".into(),
                 sensitive: vec![],
+                bindings: Vec::new(),
+                forges: Vec::new(),
             },
             Verb::SessionResume,
             Verb::SessionClose {

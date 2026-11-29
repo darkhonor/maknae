@@ -213,6 +213,8 @@ impl Rig {
             Verb::SessionNew {
                 cwd: cwd.to_str().unwrap().into(),
                 sensitive,
+                bindings: Vec::new(),
+                forges: Vec::new(),
             },
             fd,
             records,
@@ -1221,6 +1223,8 @@ async fn a_non_local_lane_session_new_is_denied() {
         Verb::SessionNew {
             cwd: cwd.to_str().unwrap().into(),
             sensitive: vec![],
+            bindings: Vec::new(),
+            forges: Vec::new(),
         },
         Some(maknae_io::open_directory_for_delegation(&cwd).unwrap()),
         Arc::clone(&records),
@@ -1632,6 +1636,8 @@ async fn the_largest_personal_list_one_frame_carries_is_stored_and_read_back() {
             verb: Verb::SessionNew {
                 cwd: cwd.to_str().unwrap().into(),
                 sensitive: entries.to_vec(),
+                bindings: Vec::new(),
+                forges: Vec::new(),
             },
         })
         .unwrap()

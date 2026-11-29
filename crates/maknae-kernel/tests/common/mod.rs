@@ -975,6 +975,8 @@ impl Fixture {
             Verb::SessionNew {
                 cwd: cwd.to_str().unwrap().into(),
                 sensitive: vec![],
+                bindings: Vec::new(),
+                forges: Vec::new(),
             },
             Some(fd),
             Arc::clone(&records),

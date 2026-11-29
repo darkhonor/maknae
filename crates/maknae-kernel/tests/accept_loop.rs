@@ -2487,6 +2487,8 @@ async fn an_agents_session_new_is_decided_by_its_role() {
         maknae_proto::Verb::SessionNew {
             cwd: home.to_str().unwrap().into(),
             sensitive: vec![],
+            bindings: Vec::new(),
+            forges: Vec::new(),
         },
         None,
         directory_fd(&home),

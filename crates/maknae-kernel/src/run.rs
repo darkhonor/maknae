@@ -3695,6 +3695,7 @@ async fn serve_conversation_verb<S, E, P>(
         Verb::SessionNew {
             cwd: requested,
             sensitive,
+            ..
         } => {
             let refuse_cwd = |why: &str| decided("deny", why, "unauthorized");
             if let Err(why) = crate::mutation::checked(requested) {

@@ -182,6 +182,8 @@ impl Plane for FixturePlane {
         let verb = Verb::SessionNew {
             cwd: cwd.to_str().unwrap().into(),
             sensitive: sensitive.to_vec(),
+            bindings: Vec::new(),
+            forges: Vec::new(),
         };
         match self.verb(verb, fd).await.result {
             RespResult::Ok(Payload::ConversationOpened(v)) => Ok(v.conversation),

@@ -93,6 +93,7 @@ pub fn view(rec: &ConversationRecord) -> maknae_proto::ConversationView {
         turns: rec.turns,
         bytes: rec.bytes,
         chain_head: rec.chain.to_hex(),
+        bindings: Vec::new(),
     }
 }
 
@@ -206,6 +207,7 @@ mod tests {
                 turns: 3,
                 bytes: 77,
                 chain_head: ChainHead::genesis(&id).to_hex(),
+                bindings: Vec::new(),
             }
         );
     }

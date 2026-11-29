@@ -4658,6 +4658,7 @@ mod tests {
             turns: 3,
             bytes: 4,
             chain_head: "h".into(),
+            bindings: Vec::new(),
         };
         assert_eq!(
             print_payload_for_verb(verb.clone(), Payload::ConversationClosed(closed(&id))),
@@ -4739,6 +4740,7 @@ mod tests {
             turns: 3,
             bytes: 4,
             chain_head: "h".into(),
+            bindings: Vec::new(),
         };
         let line = conversation_line(&v);
         assert!(!line.contains('\u{1b}'), "{line}");

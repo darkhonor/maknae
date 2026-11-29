@@ -1351,6 +1351,7 @@ mod tests {
                     turns: 0,
                     bytes: 0,
                     chain_head: String::new(),
+                    bindings: Vec::new(),
                 }),
             }
         }

@@ -545,6 +545,8 @@ pub fn personal_sensitive(
         verb: maknae_proto::Verb::SessionNew {
             cwd: cwd.to_string_lossy().into_owned(),
             sensitive: entries.clone(),
+            bindings: Vec::new(),
+            forges: Vec::new(),
         },
     })
     .map_err(|e| format!("{file}: {e}"))?
@@ -882,6 +884,8 @@ mod tests {
                 sensitive: (0..17)
                     .map(|n| format!("/s{n:02}/{}", "a".repeat(4000)))
                     .collect(),
+                bindings: Vec::new(),
+                forges: Vec::new(),
             },
         })
         .unwrap()
@@ -1945,6 +1949,7 @@ mod tests {
             turns: 0,
             bytes: 0,
             chain_head: "h".into(),
+            bindings: Vec::new(),
         };
         assert_eq!(close_line(&Closed::Closed(view), id), None);
         assert_eq!(close_line(&Closed::NotOpened, id), None);

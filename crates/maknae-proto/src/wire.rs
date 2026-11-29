@@ -529,6 +529,10 @@ pub enum Verb {
         cwd: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sensitive: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bindings: Vec<crate::BindingRequest>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        forges: Vec<crate::PersonalForge>,
     },
     /// Reattach to an existing conversation. The caller obtains its content and
     /// history — a disclosure, and for a conversation the caller may not have
@@ -3868,6 +3872,7 @@ mod tests {
                 turns: u64::MAX,
                 bytes: u64::MAX,
                 chain_head: "f".repeat(64),
+                bindings: Vec::new(),
             }
         }
 
@@ -3888,6 +3893,8 @@ mod tests {
                     Verb::SessionNew {
                         cwd: "/work".into(),
                         sensitive: vec![],
+                        bindings: Vec::new(),
+                        forges: Vec::new(),
                     },
                     FrameClass::Attempt,
                 ),
@@ -3922,6 +3929,8 @@ mod tests {
             let listed = Verb::SessionNew {
                 cwd: "/work".into(),
                 sensitive: vec!["~/sentinel-617/**".into()],
+                bindings: Vec::new(),
+                forges: Vec::new(),
             };
             assert_eq!(round_trip(listed.clone()), listed);
             let encode = |v: &ciborium::Value| {
@@ -3948,6 +3957,8 @@ mod tests {
             let unlisted = Verb::SessionNew {
                 cwd: "/work".into(),
                 sensitive: vec![],
+                bindings: Vec::new(),
+                forges: Vec::new(),
             };
             assert_eq!(decode_request(&encode(&before)).unwrap().verb, unlisted);
             assert_eq!(
@@ -3959,6 +3970,89 @@ mod tests {
                 .unwrap(),
                 encode(&before)
             );
+        }
+
+        fn git(server: &str, base: &str) -> crate::BindingRequest {
+            crate::BindingRequest::Git(crate::GitRef {
+                server: server.into(),
+                base: base.into(),
+                change: None,
+            })
+        }
+
+        #[test]
+        fn session_new_without_scope_encodes_as_before() {
+            let bytes = encode_request(&Request {
+                protocol_version: PROTOCOL_VERSION,
+                task: None,
+                verb: Verb::SessionNew {
+                    cwd: "/work".into(),
+                    sensitive: vec![],
+                    bindings: vec![],
+                    forges: vec![],
+                },
+            })
+            .unwrap();
+            let expected: Vec<u8> = [
+                &[0xa2, 0x70][..],
+                b"protocol_version",
+                &[PROTOCOL_VERSION as u8, 0x64],
+                b"verb",
+                &[0xa1, 0x6a],
+                b"SessionNew",
+                &[0xa1, 0x63],
+                b"cwd",
+                &[0x65],
+                b"/work",
+            ]
+            .concat();
+            assert_eq!(bytes, expected);
+        }
+
+        #[test]
+        fn session_new_round_trips_bindings_and_forges() {
+            let verb = Verb::SessionNew {
+                cwd: "/work".into(),
+                sensitive: vec![],
+                bindings: vec![git("git.example", "o/r")],
+                forges: vec![crate::PersonalForge {
+                    name: "mine".into(),
+                    kind: "gitea".into(),
+                    host: "git.example".into(),
+                    provider: "gitea".into(),
+                }],
+            };
+            assert_eq!(round_trip(verb.clone()), verb);
+        }
+
+        #[test]
+        fn session_new_carries_no_cap_on_bindings() {
+            let nine: Vec<_> = (0..9)
+                .map(|i| git("git.example", &format!("o/r{i}")))
+                .collect();
+            assert!(nine.len() > crate::TASK_BINDINGS_MAX);
+            let verb = Verb::SessionNew {
+                cwd: "/work".into(),
+                sensitive: vec![],
+                bindings: nine,
+                forges: vec![],
+            };
+            assert_eq!(round_trip(verb.clone()), verb);
+        }
+
+        #[test]
+        fn a_conversation_view_without_bindings_decodes() {
+            let mut v = view("/work".into());
+            let bytes = encode_response(&Response::new(
+                PROTOCOL_VERSION,
+                RespResult::Ok(Payload::ConversationOpened(v.clone())),
+                None,
+            ))
+            .unwrap();
+            let back = decode_response(&bytes).unwrap();
+            v.bindings = vec![];
+            assert_eq!(back.result, RespResult::Ok(Payload::ConversationOpened(v)));
+            assert!(!String::from_utf8_lossy(&bytes).contains("bindings"));
         }
 
         #[test]
@@ -4024,6 +4118,8 @@ mod tests {
                 verb: Verb::SessionNew {
                     cwd: "a".repeat(MAX_MUTATION_PATH_BYTES),
                     sensitive: vec![],
+                    bindings: Vec::new(),
+                    forges: Vec::new(),
                 },
             })
             .unwrap();
@@ -4111,6 +4207,8 @@ mod tests {
                     Verb::SessionNew {
                         cwd: "/p".into(),
                         sensitive: vec![],
+                        bindings: Vec::new(),
+                        forges: Vec::new(),
                     },
                     FrameClass::Attempt,
                 ),

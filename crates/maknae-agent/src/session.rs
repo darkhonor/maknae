@@ -387,6 +387,7 @@ mod tests {
             turns: 1,
             bytes: 2,
             chain_head: "h".into(),
+            bindings: Vec::new(),
         }
     }
     impl Plane for Fake {

@@ -690,6 +690,8 @@ impl<K: KeySupply, D: Dial, L: Launcher> Plane for LoopPlane<K, D, L> {
                 Verb::SessionNew {
                     cwd: cwd.into(),
                     sensitive: sensitive.to_vec(),
+                    bindings: Vec::new(),
+                    forges: Vec::new(),
                 },
                 &mut |l| diagnostics.push(l),
             )
@@ -1081,6 +1083,7 @@ mod tests {
                     turns: 0,
                     bytes: 0,
                     chain_head: String::new(),
+                    bindings: Vec::new(),
                 },
             )),
             None,
@@ -1721,6 +1724,7 @@ mod tests {
             turns: 0,
             bytes: 0,
             chain_head: String::new(),
+            bindings: Vec::new(),
         };
         let ok = |p| fake::Scripted::Answer(Box::new((maknae_proto::RespResult::Ok(p), None)));
         let reply = maknae_proto::PromptReply {
@@ -2144,6 +2148,7 @@ mod tests {
                 turns: 0,
                 bytes: 0,
                 chain_head: String::new(),
+                bindings: Vec::new(),
             }));
             let first = catalog("gh");
             let held = first.digest;
