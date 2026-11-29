@@ -244,11 +244,6 @@ pub(crate) fn launch_obligation(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn shape_sha256(launch: &Launch) -> Result<String, NoImage> {
-    Ok(digest(&fixed(launch)?, &launch.call))
-}
-
 pub(crate) fn wire_obligation(ob: &Obligation) -> WireObligation {
     WireObligation {
         id: ob.id.clone(),
@@ -279,6 +274,10 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     const GRAMMAR: &str = include_str!("testdata/tool_launch_grammar.yaml");
+
+    fn shape_sha256(launch: &Launch) -> Result<String, NoImage> {
+        Ok(digest(&fixed(launch)?, &launch.call))
+    }
 
     const IMAGE: &str =
         "registry.example/gh@sha256:0000000000000000000000000000000000000000000000000000000000000000";
