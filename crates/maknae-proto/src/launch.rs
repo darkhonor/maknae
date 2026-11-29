@@ -208,6 +208,11 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_launch_span_is_a_day() {
+        assert_eq!(MAX_OBLIGATION_SPAN.as_millis(), 86_400_000);
+    }
+
+    #[test]
     fn an_invocation_id_hex_round_trips_and_refuses_bad_text() {
         let id = InvocationId([0xab; 16]);
         assert_eq!(id.to_hex(), "ab".repeat(16));
