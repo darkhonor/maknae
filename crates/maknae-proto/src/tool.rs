@@ -12,6 +12,8 @@ pub const ARGV_SHAPE: &str = ":argv";
 pub const ARGV_SLOT: &str = "argv";
 pub const BINDING_SLOT: &str = ":binding";
 pub const TOOL_ARGS_MAX: usize = 64;
+/// `maknae_config::SHAPE_CALL_MAX`, which a maknae-kernel test pins equal.
+pub const SHAPE_CALL_MAX: usize = 524_288;
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1425,22 +1427,31 @@ mod tests {
         assert!(!shown.contains("sentinel-771-secret"), "{shown}");
     }
 
+    /// A program name and a shape name as long as the longest shipped ones, with margin.
+    const NAME_LEN: usize = 64;
+    const BODY_MAX: usize = 65_536;
+
     #[test]
     fn a_configured_call_at_the_grammar_maxima_fits_its_frame_class() {
-        let wide_text = ToolCall {
-            entry: "sentinel-771-tool".into(),
-            program: Some("p".repeat(255)),
-            shape: "s".repeat(255),
-            slots: BTreeMap::from([(
-                "stdin".to_owned(),
-                SlotValue::Text(SecretText::new("x".repeat(65_536))),
-            )]),
+        let wide_slots = ToolCall {
+            entry: "e".repeat(NAME_LEN),
+            program: Some("p".repeat(NAME_LEN)),
+            shape: "s".repeat(NAME_LEN),
+            slots: (0..SHAPE_CALL_MAX / BODY_MAX)
+                .map(|i| {
+                    (
+                        format!("slot-{i:02}"),
+                        SlotValue::Text(SecretText::new("x".repeat(BODY_MAX))),
+                    )
+                })
+                .collect(),
         };
         let wide_argv = argv_call(
-            &"p".repeat(255),
+            &"p".repeat(NAME_LEN),
             (0..TOOL_ARGS_MAX).map(|_| "x".repeat(4096)).collect(),
         );
-        for call in [wide_text, wide_argv] {
+        let cap = crate::prompt_request_cap(1 << 20);
+        for call in [wide_slots, wide_argv] {
             let verb = Verb::ToolInvoke {
                 call,
                 conversation: Some("c".repeat(crate::MAX_CONVERSATION_ID_BYTES)),
@@ -1452,11 +1463,46 @@ mod tests {
                 task: Some(crate::TaskId([0xff; 16])),
             })
             .unwrap();
-            assert!(
-                bytes.len() <= crate::prompt_request_cap(1 << 20),
-                "{}",
-                bytes.len()
-            );
+            assert!(bytes.len() <= cap, "{}", bytes.len());
         }
+    }
+
+    #[test]
+    fn the_signed_launch_of_a_worst_case_call_fits_its_reply() {
+        use crate::{Payload, RespResult, Response, WireAttr, WireObligation};
+        let argv: Vec<String> = (0..TOOL_ARGS_MAX)
+            .map(|_| "x".repeat(SHAPE_CALL_MAX / TOOL_ARGS_MAX))
+            .collect();
+        let held = |n: usize| crate::Bytes::new(zeroize::Zeroizing::new(vec![0xff; n]));
+        let ob = WireObligation {
+            id: "tool.launch".into(),
+            params: BTreeMap::from([
+                ("argv".to_owned(), WireAttr::List(argv)),
+                ("program".to_owned(), WireAttr::Str("p".repeat(NAME_LEN))),
+                ("shape".to_owned(), WireAttr::Str("s".repeat(NAME_LEN))),
+                ("invocation.id".to_owned(), WireAttr::Str("f".repeat(32))),
+                ("deadline".to_owned(), WireAttr::Int(i64::MAX)),
+            ]),
+            signature: Some(crate::TaskSignature {
+                alg: "a".repeat(32),
+                leaf: held(8 * 1024),
+                chain: vec![held(8 * 1024), held(8 * 1024)],
+                sig: held(4 * 1024),
+            }),
+        };
+        let reply = Response {
+            obligations: Some(vec![ob]),
+            ..Response::new(
+                PROTOCOL_VERSION,
+                RespResult::Ok(Payload::ToolPermitted),
+                None,
+            )
+        };
+        let bytes = crate::encode_response(&reply).unwrap();
+        assert!(
+            bytes.len() <= crate::prompt_request_cap(1 << 20),
+            "{}",
+            bytes.len()
+        );
     }
 }

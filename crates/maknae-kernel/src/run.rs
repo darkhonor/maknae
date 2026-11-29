@@ -14846,6 +14846,14 @@ mod tests {
     }
 
     #[test]
+    fn the_wire_and_the_grammar_agree_on_the_call_bound() {
+        assert_eq!(
+            maknae_proto::tool::SHAPE_CALL_MAX,
+            maknae_config::SHAPE_CALL_MAX
+        );
+    }
+
+    #[test]
     fn a_kernel_entry_carrying_a_program_is_refused_at_the_unwrap() {
         let mut verb = Verb::ToolInvoke {
             call: maknae_proto::ToolCall {

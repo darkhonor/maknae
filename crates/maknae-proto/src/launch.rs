@@ -45,10 +45,13 @@ impl<'de> Deserialize<'de> for InvocationId {
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("a 16-byte byte string")
             }
-            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<InvocationId, E> {
-                <[u8; 16]>::try_from(v.as_slice())
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<InvocationId, E> {
+                <[u8; 16]>::try_from(v)
                     .map(InvocationId)
                     .map_err(|_| E::invalid_length(v.len(), &self))
+            }
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<InvocationId, E> {
+                self.visit_bytes(&v)
             }
         }
         d.deserialize_byte_buf(V)
@@ -91,7 +94,13 @@ pub fn decode_launch_frame(b: &[u8]) -> Result<WireObligation, ProtoCodecError> 
     if body.len() != len {
         return Err(bad("launch frame length does not match its body"));
     }
-    ciborium::from_reader(body).map_err(|e| ProtoCodecError::Decode(e.to_string()))
+    let mut rest = body;
+    let ob =
+        ciborium::from_reader(&mut rest).map_err(|e| ProtoCodecError::Decode(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(bad("trailing launch frame data"));
+    }
+    Ok(ob)
 }
 
 #[cfg(test)]
@@ -178,6 +187,12 @@ mod tests {
         let mut long = frame.clone();
         long.push(0);
         assert!(decode_launch_frame(&long).is_err());
+        let mut inside = Vec::new();
+        ciborium::into_writer(&sent, &mut inside).unwrap();
+        inside.push(0);
+        let mut padded = (inside.len() as u32).to_be_bytes().to_vec();
+        padded.extend(&inside);
+        assert!(decode_launch_frame(&padded).is_err());
         let mut over = vec![0u8; 4];
         over.copy_from_slice(&((LAUNCH_FRAME_MAX + 1) as u32).to_be_bytes());
         over.extend(vec![0u8; LAUNCH_FRAME_MAX + 1]);
@@ -218,6 +233,8 @@ mod tests {
             ciborium::from_reader::<InvocationId, _>(b.as_slice()).unwrap(),
             id
         );
+        let from_slice: InvocationId = ciborium::from_reader(b.as_slice()).unwrap();
+        assert_eq!(from_slice, id);
         let mut short = Vec::new();
         ciborium::into_writer(&ciborium::Value::Bytes(vec![1; 15]), &mut short).unwrap();
         assert!(ciborium::from_reader::<InvocationId, _>(short.as_slice()).is_err());

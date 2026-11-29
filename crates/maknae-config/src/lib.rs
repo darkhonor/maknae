@@ -149,7 +149,8 @@ pub use grammar::shipped_grammars;
 pub use grammar::{
     check_open_argv, load_grammars, shape_name_ok, ArgvToken, CallRefusal, Constraint,
     DisabledGrammar, ForgeNeed, Grammar, GrammarError, GrammarLoadError, GrammarName, GrammarSet,
-    Rendered, Shape, ShapeClass, Slot, SlotAt, SlotFile, Tested, GRAMMARS_DIR, VENDOR_GRAMMAR_DIR,
+    Rendered, Shape, ShapeClass, Slot, SlotAt, SlotFile, Tested, GRAMMARS_DIR, SHAPE_CALL_MAX,
+    VENDOR_GRAMMAR_DIR,
 };
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use grammar::{load_grammars_with_requirement, GrammarRequirement};
