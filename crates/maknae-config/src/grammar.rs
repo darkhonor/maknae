@@ -545,17 +545,41 @@ pub enum CallRefusal {
     OpenTooMany,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SlotFile {
     pub path: String,
     pub content: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl std::fmt::Debug for SlotFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotFile")
+            .field("path", &self.path)
+            .field("content", &format_args!("<{} bytes>", self.content.len()))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Rendered {
     pub argv: Vec<String>,
     pub stdin: Option<Vec<u8>>,
     pub files: Vec<SlotFile>,
+}
+
+impl std::fmt::Debug for Rendered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let argv = format!("<{} tokens>", self.argv.len());
+        let stdin = self
+            .stdin
+            .as_ref()
+            .map_or_else(|| "None".to_owned(), |b| format!("<{} bytes>", b.len()));
+        f.debug_struct("Rendered")
+            .field("argv", &format_args!("{argv}"))
+            .field("stdin", &format_args!("{stdin}"))
+            .field("files", &self.files)
+            .finish()
+    }
 }
 
 fn check_value(name: &str, slot: &Slot, value: &str) -> Result<(), CallRefusal> {
@@ -926,6 +950,34 @@ fn load_required(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rendered_calls_debug_prints_its_shape_and_never_a_slot_value() {
+        let r = Rendered {
+            argv: vec!["sentinel-771-argv".into(), "x".into(), "y".into()],
+            stdin: Some(b"sentinel-771-stdin".to_vec()),
+            files: vec![SlotFile {
+                path: "body.md".into(),
+                content: b"sentinel-771-file".to_vec(),
+            }],
+        };
+        let shown = format!("{r:?}");
+        assert_eq!(
+            shown,
+            "Rendered { argv: <3 tokens>, stdin: <18 bytes>, files: \
+             [SlotFile { path: \"body.md\", content: <17 bytes> }] }"
+        );
+        assert!(!shown.contains("sentinel-771"), "{shown}");
+        let none = Rendered {
+            argv: Vec::new(),
+            stdin: None,
+            files: Vec::new(),
+        };
+        assert_eq!(
+            format!("{none:?}"),
+            "Rendered { argv: <0 tokens>, stdin: None, files: [] }"
+        );
+    }
 
     const PR_COMMENT_AND_ISSUE_LIST: &str =
         include_str!("testdata/grammar_pr_comment_and_issue_list.yaml");
