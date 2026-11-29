@@ -29,6 +29,7 @@ use maknae_audit_append::AuditEmit;
 const ACTION: &str = "tool.invoke";
 const NO_PIN: &str = "tool: the authorizer pins no policy";
 const NO_DESCRIPTOR: &str = "workspace: descriptor missing";
+const NO_TASK: &str = "tool: the agent's request cites no task";
 
 pub(crate) trait Wipe {
     fn wipe(&mut self);
@@ -298,6 +299,10 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         stamped,
         timeout,
     } = deciding;
+    if stamped.is_some() && cited.is_none() {
+        let (cited, posture) = (Citation::default(), Posture::Unauthorized);
+        return refuse_tool_invoke(stream, trail, recorded, &cited, NO_TASK, posture).await;
+    }
     let home = match home {
         Ok(home) => home,
         Err(cause) => {

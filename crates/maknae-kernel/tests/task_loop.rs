@@ -2441,9 +2441,10 @@ async fn every_configured_refusal_on_the_agent_channel_answers_the_same_bytes() 
     let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
     let answer = maknae_proto::decode_response(&frame).unwrap();
     assert!(unauthorized(&answer.result), "{answer:?}");
-    let cases: Vec<(Verb, &str)> = vec![
+    let cases: Vec<(Verb, Option<maknae_proto::TaskId>, &str)> = vec![
         (
             configured_call("sentinel-771-issues", "gh", "sentinel-771-shape", vec![]),
+            Some(id),
             "tool: shape not enabled for sentinel-771-issues/gh",
         ),
         (
@@ -2453,20 +2454,28 @@ async fn every_configured_refusal_on_the_agent_channel_answers_the_same_bytes() 
                 "issue.view",
                 vec![("number", maknae_proto::SlotValue::Bool(true))],
             ),
+            Some(id),
             "tool: malformed request: slot kind",
         ),
         (
             cargo_argv("sentinel-771-open", &["build", "--release"]),
+            Some(id),
             "denied by policy entry Tool(sentinel-771-open cargo build --release*)",
         ),
         (
             cargo_argv("sentinel-771-forever", &["build"]),
+            Some(id),
             "tool.invoke: no deadline",
         ),
+        (
+            cargo_argv("sentinel-771-open", &["build", "x"]),
+            None,
+            "tool: the agent's request cites no task",
+        ),
     ];
-    for (verb, reason) in cases {
+    for (verb, task, reason) in cases {
         let records = Records::new(0);
-        let bytes = w.agent_raw("hobi", verb, Some(id), &records).await;
+        let bytes = w.agent_raw("hobi", verb, task, &records).await;
         assert_eq!(bytes, unknown, "{reason}");
         let recs = tool_records(&records);
         assert_eq!(recs.len(), 1, "{reason}: {recs:?}");
@@ -2496,6 +2505,57 @@ async fn every_configured_refusal_on_the_agent_channel_answers_the_same_bytes() 
             recs[0].outcome.reason.as_str()
         ),
         ("deny", "role user: no capability entry for tool.invoke")
+    );
+}
+
+/// The same call, granted and cited, is permitted: only the missing citation refuses it.
+#[tokio::test]
+async fn an_agents_configured_call_that_cites_no_task_is_refused() {
+    use maknae_crypto::plane_key::PlaneKey;
+    let mut w = tool_world("tool771-uncited");
+    let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+    w.agents.signer = Arc::new(CaSigner(ca.kernel(PlaneKey::MlDsa87, None)));
+    let id = w.submit("hobi", "a").await;
+    assert_eq!(w.claimed("hobi").await, id);
+    let records = Records::new(0);
+    let got = w
+        .agent_with(
+            "hobi",
+            cargo_argv("sentinel-771-open", &["build", "x"]),
+            None,
+            &records,
+        )
+        .await;
+    assert!(got.as_ref().is_some_and(unauthorized), "{got:?}");
+    let recs = tool_records(&records);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(
+        (
+            recs[0].outcome.result.as_str(),
+            recs[0].outcome.reason.as_str(),
+            recs[0].outcome.posture.as_str()
+        ),
+        (
+            "deny",
+            "tool: the agent's request cites no task",
+            "unauthorized"
+        )
+    );
+    assert_eq!(recs[0].subject.task_id, None);
+    let records = Records::new(0);
+    let got = w
+        .agent_with(
+            "hobi",
+            cargo_argv("sentinel-771-open", &["build", "x"]),
+            Some(id),
+            &records,
+        )
+        .await;
+    assert!(
+        got.as_ref()
+            .is_some_and(|r| matches!(r, RespResult::Ok(Payload::ToolPermitted))),
+        "{got:?} {:?}",
+        reasons(&records)
     );
 }
 
