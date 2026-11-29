@@ -938,6 +938,12 @@ impl maknae_kernel::TaskSigner for CaSigner {
     fn current_leaf(&self) -> Option<[u8; 32]> {
         maknae_vault::task_sig::identity_fingerprint(&self.0).ok()
     }
+    fn sign_launch(
+        &self,
+        ob: maknae_proto::WireObligation,
+    ) -> Result<maknae_proto::WireObligation, TaskRefusal> {
+        maknae_vault::launch_sig::sign_launch(&self.0, ob).map_err(|_| TaskRefusal::Unsigned)
+    }
 }
 
 #[tokio::test]

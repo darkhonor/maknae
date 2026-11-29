@@ -864,6 +864,20 @@ const SIZE_UNITS: &[&str] = &[
     "TiB",
 ];
 
+pub fn duration_ms(text: &str) -> Option<u64> {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let (n, unit) = text.split_at(digits);
+    let per = match unit {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    n.parse::<u64>().ok()?.checked_mul(per)
+}
+
 fn duration(v: &Value, what: &str) -> Result<String, String> {
     quantity(v, what, DURATION_UNITS)
 }
@@ -1505,6 +1519,38 @@ fn resolve_shapes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_ms_parses_each_unit_and_refuses_the_rest() {
+        for (text, ms) in [
+            ("250ms", 250),
+            ("5s", 5_000),
+            ("10m", 600_000),
+            ("2h", 7_200_000),
+            ("1d", 86_400_000),
+        ] {
+            assert_eq!(duration_ms(text), Some(ms), "{text}");
+        }
+        for text in [
+            "",
+            "m",
+            "5",
+            "5x",
+            "-1s",
+            "1.5m",
+            "99999999999999999999d",
+            "213503982335d",
+        ] {
+            assert_eq!(duration_ms(text), None, "{text}");
+        }
+        assert_eq!(
+            duration_ms("213503982334d"),
+            Some(213_503_982_334 * 86_400_000)
+        );
+        for unit in DURATION_UNITS {
+            assert!(duration_ms(&format!("1{unit}")).is_some(), "{unit}");
+        }
+    }
     use crate::first_denied;
 
     const HOMELAB: &str = include_str!("../../../packaging/common/tools-homelab.yaml");

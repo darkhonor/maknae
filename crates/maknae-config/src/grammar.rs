@@ -484,7 +484,7 @@ const BODY_MAX: usize = 65_536;
 /// The most a shape's call may carry: the slot bytes its grammar admits plus its argv literals.
 /// `maknae-proto` fits a call of this size in its prompt-class frame.
 pub const SHAPE_CALL_MAX: usize = 524_288;
-const OPEN_TOKENS_MAX: usize = 64;
+pub const OPEN_TOKENS_MAX: usize = 64;
 const OPEN_TOKEN_MAX: usize = 4096;
 
 fn worst_case_call_bytes(argv: &[ArgvToken], slots: &BTreeMap<String, Slot>) -> usize {

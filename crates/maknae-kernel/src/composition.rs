@@ -1750,6 +1750,7 @@ mod tests {
                                 key::FORGE_HEAD,
                                 key::GRAMMAR_SHA256,
                                 key::SHAPE_SHA256,
+                                key::EXECUTES_WORKSPACE,
                             ]
                         };
                         let params: Vec<String> = fields

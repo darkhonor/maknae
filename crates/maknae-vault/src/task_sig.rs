@@ -67,7 +67,10 @@ pub fn sign_addendum(
     })
 }
 
-fn signature_over(identity: &PlaneIdentity, msg: &[u8]) -> Result<TaskSignature, VaultError> {
+pub(crate) fn signature_over(
+    identity: &PlaneIdentity,
+    msg: &[u8],
+) -> Result<TaskSignature, VaultError> {
     let sig = identity.sign(msg)?;
     let (leaf, chain) = certificates(identity)?;
     Ok(TaskSignature {
@@ -154,7 +157,7 @@ pub fn verify_addendum(
     verify_signed(trust, trust_domain, &signed.signature, &msg, now)
 }
 
-fn verify_signed(
+pub(crate) fn verify_signed(
     trust: &TrustBundle,
     trust_domain: &str,
     sig: &TaskSignature,

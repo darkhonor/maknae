@@ -98,6 +98,10 @@ fn fixed(launch: &Launch) -> Result<Attributes, NoImage> {
         }
     }
     p.insert(key::ISOLATION, text(entry.isolation.as_str()));
+    p.insert(
+        key::EXECUTES_WORKSPACE,
+        AttrValue::Bool(entry.executes_workspace),
+    );
     let (via, sites) = match &entry.network {
         ToolNetwork::None => ("none", Default::default()),
         ToolNetwork::Proxy { sites } => ("maknae-proxy", sites.iter().cloned().collect()),
@@ -426,13 +430,14 @@ mod tests {
         .unwrap();
         assert_eq!(ob.id, "tool.launch");
         let p = &ob.params;
-        let want: [(&str, AttrValue); 27] = [
+        let want: [(&str, AttrValue); 28] = [
             (
                 "argv",
                 s(&["pr", "comment", "42", "-R", "octo/repo", "--body-file", "-"]),
             ),
             ("credential", str_("post")),
             ("entry", str_("gh-post")),
+            ("executes_workspace", AttrValue::Bool(false)),
             ("forge.base", set(&["read", "review"])),
             ("forge.head", set(&["push-head"])),
             (
@@ -484,6 +489,7 @@ mod tests {
         for (k, v) in [
             ("argv", s(&["build", "--release"])),
             ("entry", str_("scratch")),
+            ("executes_workspace", AttrValue::Bool(true)),
             ("forge.base", set(&[])),
             ("forge.head", set(&[])),
             ("image.ref", str_(IMAGE)),
@@ -628,6 +634,7 @@ mod tests {
             each.push(shape_sha256(&on(&call, &e)).unwrap());
         };
         variant(&|e| e.isolation = maknae_config::ToolIsolation::Container);
+        variant(&|e| e.executes_workspace = true);
         for verify in maknae_config::ToolVerify::ALL {
             variant(&|e| e.image.as_mut().unwrap().signature = Some(verify));
             variant(&|e| e.image.as_mut().unwrap().sbom = Some(verify));
@@ -863,8 +870,9 @@ mod tests {
         "files.sha256",
     ];
 
-    const NOT_RENDERED: [&str; 19] = [
+    const NOT_RENDERED: [&str; 20] = [
         "entry",
+        "executes_workspace",
         "image.verify.signature",
         "image.verify.sbom",
         "mode",
@@ -1087,6 +1095,59 @@ mod tests {
             ToolCallDecision::Permitted { obligations, .. } => obligations,
             ToolCallDecision::Refused { audit, .. } => panic!("refused: {audit}"),
         }
+    }
+
+    #[test]
+    fn the_launch_carries_executes_workspace() {
+        let homelab = ToolsCatalog::parse_with(
+            include_str!("../../../packaging/common/tools-homelab.yaml"),
+            &grammars(include_str!("../../../packaging/common/grammars/gh.yaml")),
+        )
+        .unwrap();
+        let flag = |entry: &str, shape: &str, values: &[(&str, &str)]| {
+            let entry = homelab.entry(entry).unwrap();
+            let maknae_config::CommandForm::Grammar {
+                shapes,
+                grammar_canonical,
+                ..
+            } = &entry.commands["gh"].form
+            else {
+                panic!("gh is a grammar command");
+            };
+            let call = launch_of(
+                entry,
+                "gh",
+                LaunchCall::Shape {
+                    name: shape,
+                    shape: &shapes[shape],
+                    grammar_canonical,
+                    rendered: shapes[shape].render(&slots(values), &bound("42")).unwrap(),
+                },
+            );
+            launch_obligation(&call, &per_call("/w", None, 1))
+                .unwrap()
+                .params
+                .get(key::EXECUTES_WORKSPACE)
+                .cloned()
+        };
+        assert_eq!(
+            flag("github-read", "pr.view", &[]),
+            Some(AttrValue::Bool(true))
+        );
+        assert_eq!(
+            flag("github-post", "pr.comment", &[("body", "LGTM")]),
+            Some(AttrValue::Bool(false))
+        );
+
+        let c = catalog();
+        let call = comment(&c, "b", "1");
+        let mut flipped = c.entry("gh-post").unwrap().clone();
+        assert!(!flipped.executes_workspace);
+        flipped.executes_workspace = true;
+        assert_ne!(
+            shape_sha256(&on(&call, &flipped)).unwrap(),
+            shape_sha256(&call).unwrap()
+        );
     }
 
     #[test]

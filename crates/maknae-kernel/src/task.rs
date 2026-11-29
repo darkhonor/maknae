@@ -352,6 +352,12 @@ pub trait TaskSigner: Send + Sync {
         addendum: maknae_proto::TaskAddendum,
     ) -> Result<maknae_proto::SignedAddendum, TaskRefusal>;
     fn current_leaf(&self) -> Option<[u8; 32]>;
+    fn sign_launch(
+        &self,
+        _ob: maknae_proto::WireObligation,
+    ) -> Result<maknae_proto::WireObligation, TaskRefusal> {
+        Err(TaskRefusal::Unsigned)
+    }
 }
 
 /// Signs with the kernel's current `plane/kernel` leaf.
@@ -371,6 +377,14 @@ impl TaskSigner for PlaneSigner {
     }
     fn current_leaf(&self) -> Option<[u8; 32]> {
         leaf_of(self.0.current_identity().as_ref())
+    }
+    fn sign_launch(
+        &self,
+        ob: maknae_proto::WireObligation,
+    ) -> Result<maknae_proto::WireObligation, TaskRefusal> {
+        let identity = self.0.current_identity();
+        let identity = identity.as_ref().ok_or(TaskRefusal::Unsigned)?;
+        maknae_vault::launch_sig::sign_launch(identity, ob).map_err(|_| TaskRefusal::Unsigned)
     }
 }
 
@@ -397,6 +411,13 @@ impl TaskSigner for UnverifiedSigner {
     }
     fn current_leaf(&self) -> Option<[u8; 32]> {
         None
+    }
+    fn sign_launch(
+        &self,
+        mut ob: maknae_proto::WireObligation,
+    ) -> Result<maknae_proto::WireObligation, TaskRefusal> {
+        ob.signature = Some(unverified());
+        Ok(ob)
     }
 }
 
@@ -10330,9 +10351,26 @@ mod tests {
         );
         let plane = PlaneSigner(Arc::clone(&client));
         assert_eq!(plane.current_leaf(), None, "no leaf before the first mint");
+        let unminted = maknae_proto::WireObligation {
+            id: "tool.launch".into(),
+            params: Default::default(),
+            signature: None,
+        };
+        assert!(matches!(
+            plane.sign_launch(unminted),
+            Err(TaskRefusal::Unsigned)
+        ));
         let minted = client.mint().await.unwrap();
         let want = maknae_vault::task_sig::identity_fingerprint(&minted).unwrap();
         assert_eq!(plane.current_leaf(), Some(want));
+        let launch = maknae_proto::WireObligation {
+            id: "tool.launch".into(),
+            params: Default::default(),
+            signature: None,
+        };
+        let signed = plane.sign_launch(launch).unwrap();
+        let leaf = &signed.signature.expect("signed").leaf;
+        assert_eq!(maknae_vault::task_sig::leaf_fingerprint(&leaf.0), want);
     }
 
     #[test]

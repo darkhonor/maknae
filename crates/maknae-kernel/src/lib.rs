@@ -47,6 +47,7 @@ mod task;
 pub mod task_store;
 mod task_verbs;
 mod tool_call;
+mod tool_invoke;
 mod tool_launch;
 mod uid_gate;
 pub mod vocabulary;

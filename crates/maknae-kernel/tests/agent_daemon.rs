@@ -85,6 +85,13 @@ impl maknae_kernel::TaskSigner for CaSigner {
         }
         maknae_vault::task_sig::identity_fingerprint(&self.identity).ok()
     }
+    fn sign_launch(
+        &self,
+        ob: maknae_proto::WireObligation,
+    ) -> Result<maknae_proto::WireObligation, TaskRefusal> {
+        maknae_vault::launch_sig::sign_launch(&self.identity, ob)
+            .map_err(|e| TaskRefusal::Unavailable(e.to_string()))
+    }
 }
 
 struct AgentFacts {

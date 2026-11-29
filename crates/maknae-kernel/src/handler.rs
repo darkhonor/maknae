@@ -952,7 +952,7 @@ impl Forwarded {
         }
     }
 
-    fn of(id: &str) -> Option<Self> {
+    pub(crate) fn of(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|f| f.as_str() == id)
     }
 }

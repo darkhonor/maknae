@@ -67,6 +67,8 @@ files = [
   "crates/maknae-kernel/src/workspace.rs",
   "crates/maknae-kernel/src/tool_launch.rs",
   "crates/maknae-kernel/src/tool_call.rs",
+  # #771: the configured call's dispatch, uniform refusal, deadline and sealing.
+  "crates/maknae-kernel/src/tool_invoke.rs",
   # #161: fs.list's per-entry decisions, bounds and order; a wrong arm releases a
   # withheld name.
   "crates/maknae-kernel/src/listing.rs",
@@ -195,6 +197,8 @@ files = [
   "crates/maknae-vault/src/csr.rs",
   # #609: kernel-signed tasks; a wrong arm in verify_task accepts a forged or foreign task.
   "crates/maknae-vault/src/task_sig.rs",
+  # #771: the launch obligation's signature; a defect lets agentd forge or edit a launch.
+  "crates/maknae-vault/src/launch_sig.rs",
   "crates/maknae-vault/src/plane.rs",
   "crates/maknae-vault/src/config.rs",
   # maknae-crypto (ADR-0030, ADR-0031, #589): the plane signature key subset.
