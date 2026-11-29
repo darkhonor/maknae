@@ -484,6 +484,8 @@ fn admission(
         switches: Arc::new(maknae_kernel::FixedSwitches::default()),
         count_breaker: Default::default(),
         control: Default::default(),
+        homes: Default::default(),
+        mutations: Default::default(),
     }
 }
 

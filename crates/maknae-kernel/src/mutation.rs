@@ -36,16 +36,24 @@ use tokio::{
     sync::Semaphore,
 };
 
-/// No orphan reclamation: the permit follows the actual blocking worker, and the uid
-/// claim lives only as long as that worker.
-static CAPACITY: OnceLock<Arc<Semaphore>> = OnceLock::new();
-static MUTATING: OnceLock<UidGate> = OnceLock::new();
 const MAX_WORKERS: usize = 16;
-fn capacity() -> Arc<Semaphore> {
-    Arc::clone(CAPACITY.get_or_init(|| Arc::new(Semaphore::new(MAX_WORKERS))))
+
+/// The daemon's one mutation worker budget and per-uid gate, shared by every connection.
+/// No orphan reclamation: the permit follows the actual blocking worker, and the uid claim
+/// lives only as long as that worker.
+#[derive(Clone)]
+pub struct Mutations {
+    capacity: Arc<Semaphore>,
+    gate: UidGate,
 }
-pub(crate) fn mutating() -> &'static UidGate {
-    MUTATING.get_or_init(UidGate::default)
+
+impl Default for Mutations {
+    fn default() -> Self {
+        Mutations {
+            capacity: Arc::new(Semaphore::new(MAX_WORKERS)),
+            gate: UidGate::default(),
+        }
+    }
 }
 
 pub(crate) fn busy_reason(busy: Busy) -> &'static str {
@@ -915,6 +923,7 @@ pub(crate) async fn handle<S, E, P>(
     stamp: &Stamp<'_>,
     sensitive: Arc<SensitiveList>,
     arrived: tokio::time::Instant,
+    mutations: &Mutations,
 ) -> bool
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -932,7 +941,7 @@ where
             return true;
         }
     };
-    let (claim, permit) = match mutating().try_admit(uid, &capacity()) {
+    let (claim, permit) = match mutations.gate.try_admit(uid, &mutations.capacity) {
         Ok(slot) => slot.split(),
         Err(busy) => {
             refuse(stream, cfg, &*emit, record, busy_reason(busy).into()).await;
@@ -1108,6 +1117,7 @@ where
                     authorizer,
                     verb: verb.clone(),
                     uid,
+                    mutating: mutations.gate.clone(),
                     home,
                     facts,
                     personal,
@@ -1393,6 +1403,19 @@ pub(crate) async fn incomplete<E: AuditEmit>(
 
 #[cfg(test)]
 mod tests {
+    fn test_mutations() -> &'static Mutations {
+        static MUTATIONS: OnceLock<Mutations> = OnceLock::new();
+        MUTATIONS.get_or_init(Mutations::default)
+    }
+
+    fn capacity() -> Arc<Semaphore> {
+        Arc::clone(&test_mutations().capacity)
+    }
+
+    fn mutating() -> &'static UidGate {
+        &test_mutations().gate
+    }
+
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -1901,6 +1924,7 @@ mod tests {
             &Stamp::Client,
             Arc::new(SensitiveList::empty()),
             tokio::time::Instant::now(),
+            test_mutations(),
         );
         let second_emit = Arc::new(Recorder::default());
         let second = async {
@@ -1944,6 +1968,7 @@ mod tests {
                     &Stamp::Client,
                     Arc::new(SensitiveList::empty()),
                     tokio::time::Instant::now(),
+                    test_mutations(),
                 )
                 .await
             );
@@ -2006,6 +2031,7 @@ mod tests {
                     &Stamp::Client,
                     Arc::new(SensitiveList::empty()),
                     tokio::time::Instant::now(),
+                    test_mutations(),
                 )
                 .await
             );
@@ -2045,6 +2071,7 @@ mod tests {
                 &Stamp::Client,
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
+                test_mutations(),
             )
             .await
         );
@@ -2084,6 +2111,7 @@ mod tests {
                 &Stamp::Client,
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
+                test_mutations(),
             )
             .await
         );
@@ -2123,6 +2151,7 @@ mod tests {
             &Stamp::Client,
             Arc::new(SensitiveList::empty()),
             tokio::time::Instant::now(),
+            test_mutations(),
         )
         .await;
         assert!(emit
@@ -2161,6 +2190,7 @@ mod tests {
                 &Stamp::Client,
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
+                test_mutations(),
             )
             .await
         );
@@ -2194,6 +2224,7 @@ mod tests {
                 &Stamp::Client,
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
+                test_mutations(),
             )
             .await
         );
@@ -2808,6 +2839,7 @@ mod tests {
                 stamp,
                 Arc::new(sensitive),
                 tokio::time::Instant::now(),
+                test_mutations(),
             )
             .await
         );
@@ -3220,6 +3252,7 @@ mod tests {
             authorizer: Arc::new(hobi_pdp(&fx)),
             verb: list_verb(&users, None),
             uid: fx.principal.uid,
+            mutating: mutating().clone(),
             home: fx.root.clone(),
             facts: None,
             personal: None,
@@ -3491,6 +3524,7 @@ mod tests {
                     &Stamp::Client,
                     Arc::new(sensitive),
                     tokio::time::Instant::now(),
+                    test_mutations(),
                 )
                 .await
             );
@@ -4174,6 +4208,7 @@ mod tests {
                 &Stamp::Client,
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
+                test_mutations(),
             )
             .await;
             drop(server);
@@ -4284,6 +4319,7 @@ mod tests {
                 &Stamp::Client,
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
+                test_mutations(),
             )
             .await;
             drop(server);
@@ -4382,6 +4418,7 @@ mod tests {
             &Stamp::Client,
             Arc::new(SensitiveList::empty()),
             tokio::time::Instant::now(),
+            test_mutations(),
         )
         .await;
         let trail = emit.0.lock().unwrap().clone();
@@ -4435,6 +4472,7 @@ mod tests {
                 &Stamp::Client,
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
+                test_mutations(),
             )
             .await;
             drop(server);
@@ -4570,6 +4608,7 @@ mod tests {
             }),
             verb: list_verb(&fx.root, None),
             uid: fx.principal.uid,
+            mutating: mutating().clone(),
             home: fx.root.clone(),
             facts: None,
             personal: None,
@@ -4658,6 +4697,7 @@ mod tests {
                 &Stamp::Client,
                 Arc::new(SensitiveList::empty()),
                 tokio::time::Instant::now(),
+                test_mutations(),
             )
             .await;
             drop(server);

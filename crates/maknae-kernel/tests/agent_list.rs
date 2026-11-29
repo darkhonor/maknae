@@ -235,6 +235,8 @@ fn world_bound(tag: &str, agents: &[Agent], bindings: &str) -> World {
         switches: Arc::new(maknae_kernel::FixedSwitches::default()),
         count_breaker: Default::default(),
         control: Default::default(),
+        homes: Default::default(),
+        mutations: Default::default(),
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;

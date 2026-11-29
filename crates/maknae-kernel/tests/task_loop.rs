@@ -268,6 +268,8 @@ fn world_under(
         switches: Arc::new(maknae_kernel::FixedSwitches::default()),
         count_breaker: Default::default(),
         control: Default::default(),
+        homes: Default::default(),
+        mutations: Default::default(),
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -574,6 +576,8 @@ impl World {
                 switches: self.agents.switches.clone(),
                 count_breaker: Default::default(),
                 control: Default::default(),
+                homes: Default::default(),
+                mutations: Default::default(),
             },
             clock: self.clock.clone(),
             blobs: self.blobs.clone(),

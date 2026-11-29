@@ -1396,7 +1396,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             conversations: Arc::clone(&conversations),
             signer: Arc::clone(&agents.signer),
             lane,
-            home: crate::authz::admitted_home(peer_uid, peer_dir).await,
+            home: crate::authz::admitted_home(&agents.homes, peer_uid, peer_dir).await,
             cited,
             stamped: session.agent().map(|agent| (agent.clone(), task.clone())),
             timeout: authz_decide_timeout,
@@ -1580,7 +1580,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             &delegated,
             Arc::clone(&authorizer),
             Arc::clone(&emit),
-            crate::authz::admitted_home(peer_uid, peer_dir).await,
+            crate::authz::admitted_home(&agents.homes, peer_uid, peer_dir).await,
             &cfg,
             seq,
             record,
@@ -1591,6 +1591,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             &stamp,
             authorizer.sensitive_now(),
             arrived,
+            &agents.mutations,
         )
         .await;
         close_bounded(&mut stream).await;
@@ -4610,9 +4611,10 @@ async fn serve_task_verb<S, E, P>(
     };
 
     if let TaskVerb::Submit { task, tokens } = asked {
-        let home = crate::authz::admitted_home(trail.uid, tasks.peer_dir.clone())
-            .await
-            .ok();
+        let home =
+            crate::authz::admitted_home(&tasks.agents.homes, trail.uid, tasks.peer_dir.clone())
+                .await
+                .ok();
         let by = match &tasks.channel_agent {
             None => crate::task::Submitter::User {
                 uid: trail.uid,
@@ -6314,6 +6316,8 @@ pub struct AgentAdmission {
     /// Admits the unseen count's decisions; the daemon's one, never the request path's.
     pub count_breaker: Arc<tokio::sync::Mutex<BlockingBreaker>>,
     pub control: crate::control::ControlBreakers,
+    pub homes: crate::authz::Homes,
+    pub mutations: crate::mutation::Mutations,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -6332,6 +6336,8 @@ impl AgentAdmission {
             switches: Arc::new(crate::board_verbs::FixedSwitches::default()),
             count_breaker: Arc::default(),
             control: Default::default(),
+            homes: Default::default(),
+            mutations: Default::default(),
         }
     }
 }
@@ -8254,6 +8260,8 @@ where
             switches: Arc::clone(&self.switches),
             count_breaker: Arc::clone(&self.count_breaker),
             control: Default::default(),
+            homes: Default::default(),
+            mutations: Default::default(),
         }
     }
 
@@ -20286,16 +20294,6 @@ mod home_resolution_tests {
         }
     }
 
-    async fn serve(
-        verb: Verb,
-        uid: u32,
-        user: &str,
-        home: &Path,
-        authorizer: Arc<crate::Composition<maknae_authz_basic::HermeticAuthorizer>>,
-    ) -> (RespResult, Vec<AuditRecord>) {
-        serve_admitted_as(verb, uid, user, user, home, authorizer).await
-    }
-
     /// `admitted` is the name the connection was admitted under; the request's own
     /// lookup answers `user` and `home`.
     async fn serve_admitted_as(
@@ -20305,6 +20303,19 @@ mod home_resolution_tests {
         user: &str,
         home: &Path,
         authorizer: Arc<crate::Composition<maknae_authz_basic::HermeticAuthorizer>>,
+    ) -> (RespResult, Vec<AuditRecord>) {
+        let agents = crate::run::AgentAdmission::none();
+        serve_in(verb, uid, admitted, user, home, authorizer, agents).await
+    }
+
+    async fn serve_in(
+        verb: Verb,
+        uid: u32,
+        admitted: &str,
+        user: &str,
+        home: &Path,
+        authorizer: Arc<crate::Composition<maknae_authz_basic::HermeticAuthorizer>>,
+        agents: crate::run::AgentAdmission,
     ) -> (RespResult, Vec<AuditRecord>) {
         let (mut client, server) = tokio::io::duplex(256 * 1024);
         let body = maknae_proto::encode_request(&maknae_proto::Request {
@@ -20337,7 +20348,7 @@ mod home_resolution_tests {
             maknae_io::DelegatedFds::new(1),
             baseline_stub::no_baseline(),
             Arc::new(crate::conversation::mem_store::MemStore::default()),
-            crate::run::AgentAdmission::none(),
+            agents,
         )
         .await;
         let caps = maknae_proto::FrameCaps {
@@ -20514,13 +20525,24 @@ mod home_resolution_tests {
         std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o640)).unwrap();
         crate::test_fixtures::write_empty_sensitive(&dir.0);
         let authorizer = authorizer_in(&dir.0, uid);
-        let held = crate::authz::home_resolver()
+        let agents = crate::run::AgentAdmission::none();
+        let resolver = agents.homes.resolver();
+        let held = resolver
             .claim(uid)
             .expect("the fixture uid's home slot is free");
 
         for verb in [Verb::Ping, Verb::Whoami] {
-            let before = crate::authz::home_resolver().entered(uid);
-            let (result, _) = serve(verb.clone(), uid, user, &dir.0, authorizer.clone()).await;
+            let before = resolver.entered(uid);
+            let (result, _) = serve_in(
+                verb.clone(),
+                uid,
+                user,
+                user,
+                &dir.0,
+                authorizer.clone(),
+                agents.clone(),
+            )
+            .await;
             assert!(
                 matches!(
                     result,
@@ -20530,21 +20552,22 @@ mod home_resolution_tests {
                 "{verb:?}: {result:?}"
             );
             assert_eq!(
-                crate::authz::home_resolver().entered(uid),
+                resolver.entered(uid),
                 before,
                 "{verb:?} never resolves the home"
             );
         }
 
-        let before = crate::authz::home_resolver().entered(uid);
+        let before = resolver.entered(uid);
         let read = Verb::Read {
             path: dir.0.join("x").to_str().unwrap().into(),
             conversation: None,
             page: None,
         };
-        let (result, records) = serve(read, uid, user, &dir.0, authorizer).await;
+        let (result, records) =
+            serve_in(read, uid, user, user, &dir.0, authorizer, agents.clone()).await;
         assert!(matches!(result, RespResult::Err(_)), "{result:?}");
-        assert_eq!(crate::authz::home_resolver().entered(uid), before + 1);
+        assert_eq!(resolver.entered(uid), before + 1);
         assert_eq!(
             records.last().expect("a request record").outcome.reason,
             crate::authz::HomeUnavailable::RequesterAtCapacity.reason()
