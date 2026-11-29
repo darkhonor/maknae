@@ -1578,6 +1578,13 @@ mod tests {
                 "tool arguments must be a JSON object".into()
             ))
         );
+        let e = ConfiguredArgs::deserialize(&mut serde_json::Deserializer::from_str("[1]"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            e.to_string(),
+            "invalid type: sequence, expected a JSON object at line 1 column 0"
+        );
         let refused = ProposedToolCall {
             refused: Some(maknae_proto::CallRefusal::ArgumentsOverBound { bytes: 70_000 }),
             ..call("gh", r#"{"program":"gh","argv":[]}"#)
