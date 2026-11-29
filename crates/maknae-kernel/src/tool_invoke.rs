@@ -86,7 +86,10 @@ pub(crate) fn configured_request(call: ToolCall) -> Result<ToolCallRequest, &'st
     let program = program.ok_or("no program")?;
     if shape == ARGV_SHAPE {
         let tokens = match (slots.remove(ARGV_SLOT), slots.is_empty()) {
-            (Some(SlotValue::Args(tokens)), true) => tokens,
+            (Some(SlotValue::Args(argv)), true) if argv.overflowed() => {
+                return Err("too many argv tokens")
+            }
+            (Some(SlotValue::Args(argv)), true) => argv.into_tokens(),
             _ => return Err("argv call: slots"),
         };
         let mut argv = maknae_io::Zeroizing::new(Vec::with_capacity(tokens.len()));
@@ -908,7 +911,7 @@ mod tests {
             ARGV_SHAPE,
             vec![(
                 ARGV_SLOT,
-                SlotValue::Args(vec![secret("build"), secret("--release")]),
+                SlotValue::Args(vec![secret("build"), secret("--release")].into()),
             )],
         ))
         .unwrap();
@@ -922,7 +925,7 @@ mod tests {
     #[test]
     fn configured_request_refuses_each_fault() {
         let text = || SlotValue::Text(secret("x"));
-        let args = || SlotValue::Args(vec![secret("build")]);
+        let args = || SlotValue::Args(vec![secret("build")].into());
         for (call, fragment) in [
             (wire_call(None, "issue.view", vec![]), "no program"),
             (

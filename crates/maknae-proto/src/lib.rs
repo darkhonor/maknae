@@ -30,7 +30,7 @@ pub use sealed::{
     FORGE_TOKENS_MAX, SEALED_KEY_MAX_BYTES, SEALED_KEY_MIN_BYTES,
 };
 pub use task::*;
-pub use tool::{KernelTool, SlotValue, ToolCall};
+pub use tool::{Argv, KernelTool, SlotValue, ToolCall};
 pub use wire::*;
 
 #[cfg(test)]

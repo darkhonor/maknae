@@ -645,7 +645,7 @@ fn wire_call(call: ConfiguredCall) -> ToolCall {
             maknae_proto::tool::ARGV_SHAPE.into(),
             BTreeMap::from([(
                 maknae_proto::tool::ARGV_SLOT.into(),
-                SlotValue::Args(tokens),
+                SlotValue::Args(tokens.into()),
             )]),
         ),
     };

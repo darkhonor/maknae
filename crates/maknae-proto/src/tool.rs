@@ -35,25 +35,81 @@ pub enum SlotValue {
     Mode(WriteMode),
     Components(Vec<String>),
     Bindings(#[serde(deserialize_with = "crate::task::bounded_requests")] Vec<BindingRequest>),
-    Args(#[serde(deserialize_with = "bounded_args")] Vec<SecretText>),
+    Args(Argv),
 }
 
-fn bounded_args<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SecretText>, D::Error> {
+/// An open call's argv. Decoding keeps at most [`TOOL_ARGS_MAX`] tokens: a longer list is marked
+/// overflowed and its further tokens are skipped unread, for the kernel to refuse.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Argv {
+    tokens: Vec<SecretText>,
+    overflowed: bool,
+}
+
+impl Argv {
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    pub fn into_tokens(self) -> Vec<SecretText> {
+        self.tokens
+    }
+}
+
+impl From<Vec<SecretText>> for Argv {
+    fn from(tokens: Vec<SecretText>) -> Self {
+        Self {
+            tokens,
+            overflowed: false,
+        }
+    }
+}
+
+impl FromIterator<SecretText> for Argv {
+    fn from_iter<I: IntoIterator<Item = SecretText>>(iter: I) -> Self {
+        Vec::from_iter(iter).into()
+    }
+}
+
+impl std::ops::Deref for Argv {
+    type Target = [SecretText];
+
+    fn deref(&self) -> &[SecretText] {
+        &self.tokens
+    }
+}
+
+impl Serialize for Argv {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.tokens.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Argv {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        bounded_args(d)
+    }
+}
+
+fn bounded_args<'de, D: Deserializer<'de>>(d: D) -> Result<Argv, D::Error> {
     struct AtMost;
     impl<'de> de::Visitor<'de> for AtMost {
-        type Value = Vec<SecretText>;
+        type Value = Argv;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            write!(f, "a list of at most {TOOL_ARGS_MAX} argv tokens")
+            write!(f, "a list of argv tokens")
         }
         fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let mut tokens = Vec::new();
-            while let Some(token) = seq.next_element()? {
-                if tokens.len() == TOOL_ARGS_MAX {
-                    return Err(de::Error::custom("too many argv tokens"));
+            let mut argv = Argv::default();
+            while argv.tokens.len() < TOOL_ARGS_MAX {
+                match seq.next_element()? {
+                    Some(token) => argv.tokens.push(token),
+                    None => return Ok(argv),
                 }
-                tokens.push(token);
             }
-            Ok(tokens)
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {
+                argv.overflowed = true;
+            }
+            Ok(argv)
         }
     }
     d.deserialize_seq(AtMost)
@@ -1379,33 +1435,54 @@ mod tests {
     }
 
     #[test]
-    fn argv_over_the_bound_is_refused_at_decode() {
-        let request = |n: usize| Request {
-            protocol_version: PROTOCOL_VERSION,
-            verb: Verb::ToolInvoke {
-                call: argv_call("gh", vec!["a".into(); n]),
-                conversation: None,
-            },
-            task: None,
+    fn argv_over_the_bound_decodes_marked_and_keeps_only_the_bound() {
+        let decoded = |n: usize| {
+            let request = Request {
+                protocol_version: PROTOCOL_VERSION,
+                verb: Verb::ToolInvoke {
+                    call: argv_call("gh", (0..n).map(|i| format!("t{i}")).collect()),
+                    conversation: None,
+                },
+                task: None,
+            };
+            let Verb::ToolInvoke { mut call, .. } =
+                decode_request(&encode_request(&request).unwrap())
+                    .unwrap()
+                    .verb
+            else {
+                unreachable!()
+            };
+            let Some(SlotValue::Args(argv)) = call.slots.remove(ARGV_SLOT) else {
+                unreachable!()
+            };
+            argv
         };
-        let at_bound = encode_request(&request(TOOL_ARGS_MAX)).unwrap();
-        assert!(decode_request(&at_bound).is_ok());
-        let err =
-            decode_request(&encode_request(&request(TOOL_ARGS_MAX + 1)).unwrap()).unwrap_err();
-        assert!(err.to_string().contains("too many argv tokens"), "{err}");
+        for n in [0, TOOL_ARGS_MAX - 1, TOOL_ARGS_MAX] {
+            let argv = decoded(n);
+            assert!(!argv.overflowed(), "{n}");
+            assert_eq!(argv.len(), n);
+        }
+        for n in [TOOL_ARGS_MAX + 1, 4 * TOOL_ARGS_MAX] {
+            let argv = decoded(n);
+            assert!(argv.overflowed(), "{n}");
+            assert_eq!(argv.len(), TOOL_ARGS_MAX, "never collects past the bound");
+            assert_eq!(
+                argv[TOOL_ARGS_MAX - 1].expose(),
+                format!("t{}", TOOL_ARGS_MAX - 1)
+            );
+        }
     }
 
     #[test]
     fn a_wrong_type_names_what_an_args_slot_expects() {
         use serde::de::value::{Error, U64Deserializer};
         let e = bounded_args(U64Deserializer::<Error>::new(5)).unwrap_err();
-        let want = format!("a list of at most {TOOL_ARGS_MAX} argv tokens");
-        assert!(e.to_string().contains(&want), "{e}");
+        assert!(e.to_string().contains("a list of argv tokens"), "{e}");
     }
 
     #[test]
     fn args_on_a_kernel_entry_is_a_wrong_type() {
-        let args = || SlotValue::Args(vec![SecretText::new("/r")]);
+        let args = || SlotValue::Args(vec![SecretText::new("/r")].into());
         let read = |path: SlotValue, offset: SlotValue| {
             call(
                 "read_file",

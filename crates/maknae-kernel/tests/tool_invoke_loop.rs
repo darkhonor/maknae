@@ -1293,6 +1293,13 @@ async fn every_configured_refusal_answers_the_same_bytes() {
         ),
         (no_program, "tool: malformed request: no program"),
         (
+            argv_call(
+                "sentinel-771-open",
+                &["build"; maknae_proto::tool::TOOL_ARGS_MAX + 1],
+            ),
+            "tool: malformed request: too many argv tokens",
+        ),
+        (
             view_issue("7"),
             "tool: malformed request: bound git.base: unresolved",
         ),
@@ -1316,7 +1323,9 @@ async fn every_configured_refusal_answers_the_same_bytes() {
         };
         let parsed = !matches!(
             reason,
-            "tool: malformed request: slot kind" | "tool: malformed request: no program"
+            "tool: malformed request: slot kind"
+                | "tool: malformed request: no program"
+                | "tool: malformed request: too many argv tokens"
         );
         let (bytes, recs) = raw_answer(&fx, verb).await;
         assert_eq!(bytes, unknown, "{reason}");
