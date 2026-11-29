@@ -496,14 +496,6 @@ fn call_error(e: CallError) -> ToolOutcome {
             "home-relative paths are unavailable in this session; use an absolute path"
                 .into(),
         ),
-        // Every cause, by name: the segment rules, AND the
-        // length and NUL rules the call parser mirrors from the
-        // kernel's write gate, which land on this same
-        // variant. Naming only the segments told a model
-        // that had sent a 5000-byte path to fix its
-        // segments (codex round 1, R44). Built at runtime
-        // so the bound IS the constant's value and cannot
-        // drift from it.
         CallError::MalformedPath => ToolOutcome::BadCall(format!(
             "path must be canonical: no empty, \".\" or \"..\" segments and no trailing \"/\"; at most {} bytes and no NUL byte",
             maknae_proto::MAX_MUTATION_PATH_BYTES

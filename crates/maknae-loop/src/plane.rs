@@ -446,8 +446,13 @@ impl<K: KeySupply, D: Dial, L: Launcher> LoopPlane<K, D, L> {
             }
         };
         let Some(id) = invocation_of(&signed) else {
+            self.diagnostics
+                .push("the permitted launch carries no valid invocation id".into());
             return ConfiguredOutcome::NotAvailable;
         };
+        if stop.load(Ordering::Acquire) {
+            return ConfiguredOutcome::Stopped;
+        }
         let credentials = maknae_io::credential::LaunchCredentials::new(id.0);
         let launched = match self
             .launcher
@@ -460,6 +465,7 @@ impl<K: KeySupply, D: Dial, L: Launcher> LoopPlane<K, D, L> {
             }
         };
         let ended = tokio::select! {
+            biased;
             got = launched.exit() => Some(got),
             () = stop_requested(stop) => None,
         };
@@ -1997,6 +2003,7 @@ mod tests {
         #[derive(Default)]
         struct Recording {
             exit: Option<Result<LaunchExit, ()>>,
+            exit_after: Option<(std::time::Duration, LaunchExit)>,
             held: Vec<tokio::sync::oneshot::Sender<LaunchExit>>,
             log: Arc<Mutex<Vec<String>>>,
             stop_alls: Arc<AtomicUsize>,
@@ -2018,6 +2025,13 @@ mod tests {
                     workspace.is_some()
                 ));
                 let (tx, rx) = tokio::sync::oneshot::channel();
+                if let Some((after, exit)) = self.exit_after {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(after).await;
+                        let _ = tx.send(exit);
+                    });
+                    return Ok(Launched::new(id, rx));
+                }
                 match self.exit {
                     Some(Ok(exit)) => tx.send(exit).unwrap(),
                     Some(Err(())) => drop(tx),
@@ -2102,6 +2116,16 @@ mod tests {
                     )]
                 );
             }
+            let mut plane = plane_with(vec![permitted("not-hex")], Recording::default());
+            let stop = AtomicBool::new(false);
+            assert_eq!(
+                plane.configured("conv", None, &stop, argv()).await,
+                ConfiguredOutcome::NotAvailable
+            );
+            assert_eq!(
+                plane.take_diagnostics(),
+                vec!["the permitted launch carries no valid invocation id".to_string()]
+            );
             for answer in [
                 permitted("not-hex"),
                 answered(fake::refused(), None),
@@ -2257,6 +2281,47 @@ mod tests {
                 "{:?}",
                 started.elapsed()
             );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_launch_left_running_ends_with_its_own_exit_and_no_stop() {
+            let launcher = Recording {
+                exit_after: Some((3 * LAUNCH_STOP_POLL, LaunchExit::Code(5))),
+                ..Recording::default()
+            };
+            let stop_alls = Arc::clone(&launcher.stop_alls);
+            let mut plane = plane_with(vec![permitted(INVOCATION)], launcher);
+            let stop = AtomicBool::new(false);
+            let started = tokio::time::Instant::now();
+            let got = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                plane.configured("conv", None, &stop, argv()),
+            )
+            .await
+            .expect("the launch's exit was never reported");
+            assert_eq!(got, ConfiguredOutcome::Exited(5));
+            assert_eq!(stop_alls.load(Ordering::SeqCst), 0);
+            assert!(
+                started.elapsed() >= 3 * LAUNCH_STOP_POLL,
+                "{:?}",
+                started.elapsed()
+            );
+        }
+
+        #[tokio::test]
+        async fn a_stop_set_during_the_decision_launches_nothing() {
+            let launcher = Recording {
+                exit: Some(Ok(LaunchExit::Code(0))),
+                ..Recording::default()
+            };
+            let log = Arc::clone(&launcher.log);
+            let mut plane = plane_with(vec![permitted(INVOCATION)], launcher);
+            let stop = AtomicBool::new(true);
+            let got = plane.configured("conv", None, &stop, argv()).await;
+            assert_eq!(got, ConfiguredOutcome::Stopped);
+            assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+            let seen = plane.link_for_test().finish().await;
+            assert_eq!(tool_invokes(&seen).len(), 1);
         }
 
         #[tokio::test]
