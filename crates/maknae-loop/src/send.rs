@@ -435,9 +435,7 @@ fn before_grant(mutating: bool, why: String) -> Result<SentOutcome, String> {
     }
 }
 
-/// Bound the client-side TLS handshake by the configured `handshake_timeout_ms`: a
-/// process that accepts the Unix socket but never completes TLS must not hang the CLI
-/// forever (it still fails non-zero).
+/// The client-side TLS handshake, bounded by `handshake_timeout_ms`.
 async fn connected<S>(
     connect: impl std::future::Future<Output = Result<S, maknae_vault::VaultError>>,
     transport: &maknae_config::TransportConfig,

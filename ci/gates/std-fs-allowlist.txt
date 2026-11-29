@@ -103,10 +103,7 @@ crates/maknae-vault/src/stream.rs|let _ = std::fs::remove_file(&self.path);
 crates/maknae-kernel/src/handler.rs|owner: None,
 crates/maknae-kernel/src/handler.rs|mode_mask: None,
 
-# #771: the launch helper's test stand-in (cfg(test) or test-support only) checks its
-# runtime dir and seen-id file by mode only; owner checks are #755's. The agent-channel
-# test's helper uid (agent_daemon.rs HOBI_UID) is a fake account uid that cannot own a
-# test directory without root, so Some(uid) would refuse every such stand-in.
+# #771: the test-only launch stand-in checks its runtime files by mode only (owner checks are #755's).
 crates/maknae-loop/src/stand_in.rs|owner: None,
 crates/maknae-loop/src/stand_in.rs|owner: None,
 
