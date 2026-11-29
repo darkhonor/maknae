@@ -728,6 +728,20 @@ mod tests {
     }
 
     #[test]
+    fn a_gitea_forge_has_the_traits_of_a_forge_without_reach() {
+        let gitlab = ForgeTraits::of(ForgeProvider::Gitlab);
+        for p in [ForgeProvider::Gitea, ForgeProvider::Forgejo] {
+            let t = ForgeTraits::of(p);
+            assert_eq!(t.observes_reach, gitlab.observes_reach, "{p:?}");
+            assert!(!t.observes_reach, "{p:?}");
+            assert!(
+                t.agent_side.values().all(|s| *s == AgentSide::NotThisForge),
+                "{p:?}"
+            );
+        }
+    }
+
+    #[test]
     fn an_agents_credentials_classify_observe_first_then_at_hand_out_then_none() {
         let github = ForgeTraits::of(ForgeProvider::Github);
         let app = cred("github-app-installation", "app-a");

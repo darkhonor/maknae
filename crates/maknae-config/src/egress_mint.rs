@@ -407,6 +407,13 @@ mod tests {
         assert!(parse_file(&missing).is_err());
         let gitlab = "vault:\n  approle_mount: m\napis:\n  x.example:\n    provider: gitlab\n    api: https://x.example\ngithub_apps:\n  a:\n    app_id: 1\n    installation_id: 2\n    host: x.example\n    api: https://x.example\n    transit_mount: t\n    transit_key: k\n";
         assert!(parse_file(gitlab).is_err());
+        for provider in ["gitea", "forgejo"] {
+            let text = gitlab.replace("provider: gitlab", &format!("provider: {provider}"));
+            assert!(parse_file(&text).is_err(), "{provider}");
+            let apis_only = text.split("github_apps:").next().unwrap();
+            let f = parse_file(apis_only).unwrap();
+            assert_eq!(f.api("x.example").unwrap().provider.as_str(), provider);
+        }
     }
 
     #[test]

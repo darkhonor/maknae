@@ -1,10 +1,12 @@
 //! The forge seam (ADR-0038 decision 2, as amended): what is specific to one
 //! forge, behind one narrow interface. No I/O and no token enter this crate.
 
+mod gitea;
 mod github;
 mod gitlab;
 mod observe;
 
+pub use gitea::reserved_first_segment as gitea_reserved_first_segment;
 pub use github::reserved_first_segment as github_reserved_first_segment;
 pub use gitlab::{
     reserved_first_segment as gitlab_reserved_first_segment, route_segment as gitlab_route_segment,
@@ -108,6 +110,7 @@ pub fn forge(p: ForgeProvider) -> &'static dyn Forge {
     match p {
         ForgeProvider::Github => &github::GITHUB,
         ForgeProvider::Gitlab => &gitlab::GITLAB,
+        ForgeProvider::Gitea | ForgeProvider::Forgejo => &gitea::GITEA,
     }
 }
 
@@ -140,7 +143,12 @@ mod tests {
         CredentialKind::VaultDynamicSecret,
     ];
 
-    const PROVIDERS: [ForgeProvider; 2] = [ForgeProvider::Github, ForgeProvider::Gitlab];
+    const PROVIDERS: [ForgeProvider; 4] = [
+        ForgeProvider::Github,
+        ForgeProvider::Gitlab,
+        ForgeProvider::Gitea,
+        ForgeProvider::Forgejo,
+    ];
 
     #[test]
     fn the_kind_and_provider_lists_are_complete() {
@@ -156,11 +164,14 @@ mod tests {
         }
         for p in PROVIDERS {
             match p {
-                ForgeProvider::Github | ForgeProvider::Gitlab => {}
+                ForgeProvider::Github
+                | ForgeProvider::Gitlab
+                | ForgeProvider::Gitea
+                | ForgeProvider::Forgejo => {}
             }
         }
         assert_eq!(KINDS.len(), 6);
-        assert_eq!(PROVIDERS.len(), 2);
+        assert_eq!(PROVIDERS.len(), 4);
     }
 
     #[test]

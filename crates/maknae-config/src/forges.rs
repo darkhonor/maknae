@@ -24,6 +24,8 @@ impl ForgeKind {
 pub enum ForgeProvider {
     Github,
     Gitlab,
+    Gitea,
+    Forgejo,
 }
 
 impl ForgeProvider {
@@ -31,6 +33,8 @@ impl ForgeProvider {
         match s {
             "github" => Some(ForgeProvider::Github),
             "gitlab" => Some(ForgeProvider::Gitlab),
+            "gitea" => Some(ForgeProvider::Gitea),
+            "forgejo" => Some(ForgeProvider::Forgejo),
             _ => None,
         }
     }
@@ -39,6 +43,8 @@ impl ForgeProvider {
         match self {
             ForgeProvider::Github => "github",
             ForgeProvider::Gitlab => "gitlab",
+            ForgeProvider::Gitea => "gitea",
+            ForgeProvider::Forgejo => "forgejo",
         }
     }
 }
@@ -143,8 +149,11 @@ fn forge_entry(i: usize, item: &Value) -> Result<AuthorizedForge, ConfigError> {
             maknae_proto::SERVER_MAX_BYTES
         )));
     }
-    let provider = ForgeProvider::parse(required_str(m, &at, "provider")?)
-        .ok_or_else(|| err(format!("{at}.provider must be github or gitlab")))?;
+    let provider = ForgeProvider::parse(required_str(m, &at, "provider")?).ok_or_else(|| {
+        err(format!(
+            "{at}.provider must be github, gitlab, gitea or forgejo"
+        ))
+    })?;
     Ok(AuthorizedForge {
         name: name.to_string(),
         kind,
@@ -194,10 +203,20 @@ mod tests {
     fn a_provider_name_parses_only_as_written() {
         assert_eq!(ForgeProvider::parse("github"), Some(ForgeProvider::Github));
         assert_eq!(ForgeProvider::parse("gitlab"), Some(ForgeProvider::Gitlab));
-        for other in ["GitHub", "bitbucket", ""] {
+        assert_eq!(ForgeProvider::parse("gitea"), Some(ForgeProvider::Gitea));
+        assert_eq!(
+            ForgeProvider::parse("forgejo"),
+            Some(ForgeProvider::Forgejo)
+        );
+        for other in ["GitHub", "Gitea", "forgejo ", "bitbucket", ""] {
             assert_eq!(ForgeProvider::parse(other), None, "{other}");
         }
-        for p in [ForgeProvider::Github, ForgeProvider::Gitlab] {
+        for p in [
+            ForgeProvider::Github,
+            ForgeProvider::Gitlab,
+            ForgeProvider::Gitea,
+            ForgeProvider::Forgejo,
+        ] {
             assert_eq!(ForgeProvider::parse(p.as_str()), Some(p));
         }
     }
@@ -309,7 +328,7 @@ mod tests {
             let m = refusal(&entry("g", bad, "github.com", "github"));
             assert!(m.contains("forges[0].kind"), "{bad:?}: {m}");
         }
-        for bad in ["", "GitHub", "gitea", "bitbucket", "github "] {
+        for bad in ["", "GitHub", "Gitea", "bitbucket", "github ", "forgejo "] {
             let m = refusal(&entry("g", "git", "github.com", bad));
             assert!(m.contains("forges[0].provider"), "{bad:?}: {m}");
         }
