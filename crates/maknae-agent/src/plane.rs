@@ -228,12 +228,27 @@ pub enum ConfiguredOutcome {
     Stopped,
 }
 
+/// What a conversation is opened with.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OpenScope {
+    pub sensitive: Vec<String>,
+    pub bindings: Vec<maknae_proto::BindingRequest>,
+    pub forges: Vec<maknae_proto::PersonalForge>,
+}
+
+/// An opened conversation and the bindings the kernel kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Opened {
+    pub id: ConversationId,
+    pub bindings: Vec<maknae_proto::Binding>,
+}
+
 pub trait Plane {
     fn open(
         &mut self,
         cwd: &Path,
-        sensitive: &[String],
-    ) -> impl Future<Output = Result<ConversationId, PlaneError>> + Send;
+        scope: &OpenScope,
+    ) -> impl Future<Output = Result<Opened, PlaneError>> + Send;
     fn close(
         &mut self,
         conversation: &ConversationId,

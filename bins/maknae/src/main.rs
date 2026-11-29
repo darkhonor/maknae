@@ -7,6 +7,7 @@ mod agent;
 mod agent_session;
 mod audit_readers;
 mod cli;
+mod conversation_scope;
 mod enroll;
 mod forge;
 mod login;

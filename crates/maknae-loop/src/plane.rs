@@ -7,8 +7,8 @@ use crate::launch::{LaunchInputs, Launcher, NoHelper};
 use crate::send::{send_stamped, send_via, write_request, Carry, SendFailure, Sent, Wire};
 use maknae_agent::call::{ConfiguredCall, ConfiguredForm};
 use maknae_agent::plane::{
-    ConfiguredOutcome, DeleteOutcome, ListOutcome, MkdirOutcome, Plane, PlaneError, ReadBasis,
-    ReadOutcome, StatOutcome, WriteOutcome,
+    ConfiguredOutcome, DeleteOutcome, ListOutcome, MkdirOutcome, OpenScope, Opened, Plane,
+    PlaneError, ReadBasis, ReadOutcome, StatOutcome, WriteOutcome,
 };
 use maknae_agent::wire::{
     check_for, close_outcome, list_outcome, open_outcome, prompt_outcome, read_outcome,
@@ -247,6 +247,7 @@ pub struct LoopPlane<K: KeySupply, D: Dial = PlaneDial, L: Launcher = NoHelper> 
     catalog: CatalogHolder,
     catalog_answered: bool,
     stamp: Option<CatalogDigest>,
+    bound_kinds: Vec<&'static str>,
 }
 
 impl<K: KeySupply> LoopPlane<K, PlaneDial> {
@@ -370,6 +371,7 @@ impl<K: KeySupply, D: Dial> LoopPlane<K, D> {
             catalog: CatalogHolder::default(),
             catalog_answered: false,
             stamp: None,
+            bound_kinds: Vec::new(),
         }
     }
 }
@@ -388,6 +390,7 @@ impl<K: KeySupply, D: Dial, L: Launcher> LoopPlane<K, D, L> {
             catalog: self.catalog,
             catalog_answered: self.catalog_answered,
             stamp: self.stamp,
+            bound_kinds: self.bound_kinds,
         }
     }
 
@@ -413,6 +416,12 @@ impl<K: KeySupply, D: Dial, L: Launcher> LoopPlane<K, D, L> {
                 self.catalog_answered = true;
             }
         }
+    }
+
+    /// The site's `git` forges, `None` when the catalog was refused or could not be fetched.
+    pub async fn site_forges(&mut self) -> Option<Vec<maknae_agent::hints::Forge>> {
+        self.refresh_catalog().await;
+        self.catalog.current().map(|g| crate::catalog::forges(&g))
     }
 
     /// A configured call: the kernel's decision, then the signed launch, raced against `stop`.
@@ -660,9 +669,14 @@ fn wire_call(call: ConfiguredCall) -> ToolCall {
 impl<K: KeySupply, D: Dial, L: Launcher> Plane for LoopPlane<K, D, L> {
     async fn is_configured(&mut self, entry: &str) -> bool {
         self.refresh_catalog().await;
-        self.catalog
-            .current()
-            .is_some_and(|g| maknae_graph::catalog::entries(&g).contains(&entry))
+        let Some(g) = self.catalog.current() else {
+            return false;
+        };
+        if !maknae_graph::catalog::entries(&g).contains(&entry) {
+            return false;
+        }
+        self.bound_kinds.contains(&"git")
+            || !maknae_graph::catalog::entries_for_binding(&g, "git").contains(&entry)
     }
     async fn configured(
         &mut self,
@@ -678,8 +692,8 @@ impl<K: KeySupply, D: Dial, L: Launcher> Plane for LoopPlane<K, D, L> {
     async fn open(
         &mut self,
         cwd: &std::path::Path,
-        sensitive: &[String],
-    ) -> Result<ConversationId, PlaneError> {
+        scope: &OpenScope,
+    ) -> Result<Opened, PlaneError> {
         let cwd = cwd.to_str().ok_or_else(|| {
             PlaneError::Transport("the working directory is not valid UTF-8".into())
         })?;
@@ -689,9 +703,9 @@ impl<K: KeySupply, D: Dial, L: Launcher> Plane for LoopPlane<K, D, L> {
             .send_counted(
                 Verb::SessionNew {
                     cwd: cwd.into(),
-                    sensitive: sensitive.to_vec(),
-                    bindings: Vec::new(),
-                    forges: Vec::new(),
+                    sensitive: scope.sensitive.clone(),
+                    bindings: scope.bindings.clone(),
+                    forges: scope.forges.clone(),
                 },
                 &mut |l| diagnostics.push(l),
             )
@@ -703,7 +717,15 @@ impl<K: KeySupply, D: Dial, L: Launcher> Plane for LoopPlane<K, D, L> {
             }
             _ => None,
         };
-        open_outcome(sent.map(|sent| WireOutcome::from(sent.outcome)))
+        let opened = open_outcome(sent.map(|sent| WireOutcome::from(sent.outcome)));
+        if let Ok(opened) = &opened {
+            self.bound_kinds = opened
+                .bindings
+                .iter()
+                .map(|maknae_proto::Binding::Git(_)| "git")
+                .collect();
+        }
+        opened
     }
     async fn close(
         &mut self,
@@ -1045,7 +1067,7 @@ mod tests {
     ) {
         let d = dir.to_str().unwrap();
         let conversation = ConversationId::parse(&"a".repeat(32)).unwrap();
-        let _ = plane.open(dir, &[]).await;
+        let _ = plane.open(dir, &OpenScope::default()).await;
         let _ = plane.close(&conversation).await;
         let _ = plane
             .read("c", &format!("{d}/absent"), maknae_proto::WHOLE_FILE)
@@ -1096,7 +1118,13 @@ mod tests {
             4096,
             Keys,
         );
-        assert_eq!(plane.open(dir.path(), &[]).await, Ok(conversation));
+        assert_eq!(
+            plane
+                .open(dir.path(), &OpenScope::default())
+                .await
+                .map(|o| o.id),
+            Ok(conversation)
+        );
         assert_eq!(
             plane.take_board_unseen(),
             Some(maknae_proto::BoardUnseen::Over)
@@ -1117,7 +1145,7 @@ mod tests {
             4096,
             Keys,
         );
-        assert!(plane.open(dir.path(), &[]).await.is_err());
+        assert!(plane.open(dir.path(), &OpenScope::default()).await.is_err());
         assert_eq!(plane.take_board_unseen(), None);
     }
 
@@ -1755,7 +1783,7 @@ mod tests {
         let mut session = Session::open(
             &mut plane,
             std::path::Path::new("/w"),
-            &[],
+            &OpenScope::default(),
             "go",
             budget,
             context,
@@ -1845,13 +1873,21 @@ mod tests {
         }
 
         fn catalog(entry: &str) -> ToolCatalogReply {
+            catalog_binding(entry, &[], vec![])
+        }
+
+        fn catalog_binding(
+            entry: &str,
+            binds: &[&str],
+            forges: Vec<maknae_graph::catalog::CatalogForge>,
+        ) -> ToolCatalogReply {
             let bytes = maknae_graph::catalog::encode(&CatalogInput {
                 entries: vec![CatalogEntry {
                     name: entry.into(),
                     description: None,
                     executes_workspace: false,
                     output: CatalogOutput::Redacted,
-                    binds: vec![],
+                    binds: binds.iter().map(|b| (*b).into()).collect(),
                     programs: vec![("gh".into(), vec!["issue create *".into()])],
                     open: vec![],
                     shapes: vec![(
@@ -1869,7 +1905,7 @@ mod tests {
                         }],
                     )],
                 }],
-                forges: vec![],
+                forges,
             })
             .unwrap();
             ToolCatalogReply {
@@ -2166,9 +2202,21 @@ mod tests {
             assert!(plane.is_configured("gh").await);
             assert!(plane.is_configured("gh").await);
             assert!(!plane.is_configured("nope").await);
-            assert_eq!(plane.open(dir.path(), &[]).await, Ok(conversation.clone()));
+            assert_eq!(
+                plane
+                    .open(dir.path(), &OpenScope::default())
+                    .await
+                    .map(|o| o.id),
+                Ok(conversation.clone())
+            );
             assert!(plane.is_configured("gh").await);
-            assert_eq!(plane.open(dir.path(), &[]).await, Ok(conversation));
+            assert_eq!(
+                plane
+                    .open(dir.path(), &OpenScope::default())
+                    .await
+                    .map(|o| o.id),
+                Ok(conversation)
+            );
             assert!(!plane.is_configured("gh").await);
             assert!(plane.is_configured("cargo-tools").await);
             let seen = plane.link_for_test().finish().await;
@@ -2179,6 +2227,128 @@ mod tests {
                 .count();
             assert_eq!(fetches, 2);
             assert_eq!(seen.requests.len(), 4);
+        }
+
+        fn opened_with(
+            conversation: &ConversationId,
+            dir: &std::path::Path,
+            kept: Vec<maknae_proto::Binding>,
+        ) -> RespResult {
+            RespResult::Ok(Payload::ConversationOpened(ConversationView {
+                conversation: conversation.clone(),
+                cwd: dir.to_str().unwrap().into(),
+                opened_at: 0,
+                last_active: 0,
+                turns: 0,
+                bytes: 0,
+                chain_head: String::new(),
+                bindings: kept,
+            }))
+        }
+
+        fn kept_git() -> maknae_proto::Binding {
+            maknae_proto::Binding::Git(maknae_proto::GitBinding {
+                server: "github.com".into(),
+                base: "o/r".into(),
+                head: None,
+                change: None,
+            })
+        }
+
+        async fn plane_opened(
+            entry: &str,
+            binds: &[&str],
+            kept: Vec<maknae_proto::Binding>,
+        ) -> LoopPlane<Keys, fake::FakeKernel, NoHelper> {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conversation = ConversationId::parse(&"a".repeat(32)).unwrap();
+            let cat = catalog_binding(entry, binds, vec![]);
+            let held = cat.digest;
+            let mut plane = plane_with(
+                vec![
+                    answered(opened_with(&conversation, dir.path(), kept), Some(held)),
+                    answered(RespResult::Ok(Payload::ToolCatalog(cat)), None),
+                ],
+                NoHelper,
+            );
+            assert!(plane.open(dir.path(), &OpenScope::default()).await.is_ok());
+            plane
+        }
+
+        #[tokio::test]
+        async fn a_git_bound_entry_is_not_dispatched_without_a_git_binding() {
+            let mut plane = plane_opened("gh", &["git"], vec![]).await;
+            assert!(!plane.is_configured("gh").await);
+        }
+
+        #[tokio::test]
+        async fn a_git_bound_entry_is_dispatched_with_one() {
+            let mut plane = plane_opened("gh", &["git"], vec![kept_git()]).await;
+            assert!(plane.is_configured("gh").await);
+        }
+
+        #[tokio::test]
+        async fn an_entry_binding_nothing_is_dispatched_either_way() {
+            let mut without = plane_opened("gh", &[], vec![]).await;
+            assert!(without.is_configured("gh").await);
+            let mut with = plane_opened("gh", &[], vec![kept_git()]).await;
+            assert!(with.is_configured("gh").await);
+            assert!(!with.is_configured("nope").await);
+        }
+
+        #[tokio::test]
+        async fn open_returns_the_kernels_bindings_not_the_sent_ones() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conversation = ConversationId::parse(&"a".repeat(32)).unwrap();
+            let mut plane = plane_with(
+                vec![answered(
+                    opened_with(&conversation, dir.path(), vec![kept_git()]),
+                    None,
+                )],
+                NoHelper,
+            );
+            let sent = |base: &str| {
+                maknae_proto::BindingRequest::Git(maknae_proto::GitRef {
+                    server: "github.com".into(),
+                    base: base.into(),
+                    change: None,
+                })
+            };
+            let scope = OpenScope {
+                bindings: vec![sent("o/r"), sent("o/s")],
+                ..OpenScope::default()
+            };
+            let opened = plane.open(dir.path(), &scope).await.unwrap();
+            assert_eq!(opened.bindings, vec![kept_git()]);
+            let seen = plane.link_for_test().finish().await;
+            let Verb::SessionNew { bindings, .. } = &seen.requests[0].verb else {
+                panic!("not session.new")
+            };
+            assert_eq!(bindings.len(), 2);
+        }
+
+        #[tokio::test]
+        async fn site_forges_work_before_a_conversation_and_are_none_when_refused() {
+            let forge = maknae_graph::catalog::CatalogForge {
+                name: "lab".into(),
+                kind: "git".into(),
+                host: "git.lab.local".into(),
+                provider: "gitea".into(),
+            };
+            let cat = catalog_binding("gh", &["git"], vec![forge]);
+            let mut plane = plane_with(
+                vec![answered(RespResult::Ok(Payload::ToolCatalog(cat)), None)],
+                NoHelper,
+            );
+            assert_eq!(
+                plane.site_forges().await,
+                Some(vec![maknae_agent::hints::Forge {
+                    host: "git.lab.local".into(),
+                    provider: maknae_config::ForgeProvider::Gitea,
+                }])
+            );
+            let mut refused = plane_with(vec![answered(fake::refused(), None)], NoHelper);
+            assert_eq!(refused.site_forges().await, None);
         }
 
         #[tokio::test]

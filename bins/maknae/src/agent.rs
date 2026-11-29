@@ -519,13 +519,8 @@ pub fn shown(file: &Path, home: Option<&str>) -> String {
 }
 
 /// The personal `sensitive.yaml` entries `session.new` carries: refused, naming the
-/// file, when the file is malformed, an entry is longer than a path, or the list does
-/// not fit one request frame.
-pub fn personal_sensitive(
-    dir: &Path,
-    home: Option<&str>,
-    cwd: &Path,
-) -> Result<Vec<String>, String> {
+/// file, when the file is malformed or an entry is longer than a path.
+pub fn personal_sensitive(dir: &Path, home: Option<&str>) -> Result<Vec<String>, String> {
     let file = shown(&dir.join(maknae_config::SENSITIVE_FILE), home);
     let list = maknae_config::load_user_sensitive(dir).map_err(|e| match e {
         maknae_config::ConfigError::InvalidSensitive(why) => format!("{file}: {why}"),
@@ -537,24 +532,6 @@ pub fn personal_sensitive(
         return Err(format!(
             "{file}: entry '{}…' is longer than {limit} bytes",
             long.chars().take(32).collect::<String>()
-        ));
-    }
-    let size = maknae_proto::encode_request(&maknae_proto::Request {
-        protocol_version: maknae_proto::PROTOCOL_VERSION,
-        task: None,
-        verb: maknae_proto::Verb::SessionNew {
-            cwd: cwd.to_string_lossy().into_owned(),
-            sensitive: entries.clone(),
-            bindings: Vec::new(),
-            forges: Vec::new(),
-        },
-    })
-    .map_err(|e| format!("{file}: {e}"))?
-    .len();
-    let max = maknae_proto::ATTEMPT_REQUEST_MAX;
-    if size > max {
-        return Err(format!(
-            "{file} is too large to send ({size} bytes; the limit is {max})"
         ));
     }
     Ok(entries)
@@ -687,7 +664,16 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
         std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?;
     // One snapshot per session: `~` cannot change meaning for this process (#596).
     let home = snapshot_home(HOME_SNAPSHOT_TIMEOUT, maknae_io::session_home).await;
-    let sensitive = personal_sensitive(&dir, home.as_deref(), &cwd)?;
+    let sensitive = personal_sensitive(&dir, home.as_deref())?;
+    let personal = maknae_config::load_personal_forges(&dir).map_err(|e| {
+        format!(
+            "{}: {e}",
+            shown(
+                &dir.join(maknae_config::PERSONAL_FORGES_FILE),
+                home.as_deref()
+            )
+        )
+    })?;
     let (client, trust) = crate::cli::minted_plane(&document, &dir, &session.token).await?;
     let keys = UserLoginKeys {
         api: session.api,
@@ -711,7 +697,30 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
         max_steps: agent.max_steps,
         max_tool_calls_per_step: agent.max_tool_calls_per_step,
     };
-    let opened = Session::open(&mut plane, &cwd, &sensitive, &prompt, budget, context, home).await;
+    let site = plane.site_forges().await;
+    let remotes = maknae_loop::workdir::remotes(&cwd, nix::unistd::geteuid().as_raw());
+    let built = match crate::conversation_scope::build(sensitive, remotes, site, &personal, &cwd) {
+        Ok(built) => built,
+        Err(why) => {
+            if let Err(e) = plane.into_client().shutdown().await {
+                crate::stderr::line(&mut std::io::stderr(), format_args!("maknae-vault: {e}"));
+            }
+            return Err(why);
+        }
+    };
+    for note in &built.notes {
+        crate::stderr::line(&mut std::io::stderr(), format_args!("{note}"));
+    }
+    let opened = Session::open(
+        &mut plane,
+        &cwd,
+        &built.scope,
+        &prompt,
+        budget,
+        context,
+        home,
+    )
+    .await;
     print_diagnostics(&mut plane);
     let mut session = match opened {
         Ok(session) => session,
@@ -722,6 +731,9 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
             return Err(open_failure(&e, &cwd));
         }
     };
+    for line in crate::conversation_scope::echo(session.bindings()) {
+        crate::stderr::line(&mut std::io::stderr(), format_args!("{line}"));
+    }
     let mut signals = Signals::register();
     let deadline = armed_deadline(|code| std::process::exit(i32::from(code)), CLOSE_WITHIN);
     let result = converse_to(
@@ -807,7 +819,7 @@ mod tests {
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         fn personal(&self) -> Result<Vec<String>, String> {
-            super::personal_sensitive(&self.dir(), self.home(), std::path::Path::new("/w"))
+            super::personal_sensitive(&self.dir(), self.home())
         }
     }
 
@@ -866,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn a_personal_file_too_large_for_one_frame_stops_with_a_named_message() {
+    fn a_personal_file_is_checked_per_entry_and_its_frame_is_checked_with_the_scope() {
         let h = Home::new();
         let entries: Vec<String> = (0..17)
             .map(|n| format!("\"/s{n:02}/{}\"", "a".repeat(4000)))
@@ -875,32 +887,7 @@ mod tests {
             "schema_version: 1\nsensitive: [{}]\n",
             entries.join(", ")
         ));
-        let why = h.personal().unwrap_err();
-        let size = maknae_proto::encode_request(&maknae_proto::Request {
-            protocol_version: maknae_proto::PROTOCOL_VERSION,
-            task: None,
-            verb: maknae_proto::Verb::SessionNew {
-                cwd: "/w".into(),
-                sensitive: (0..17)
-                    .map(|n| format!("/s{n:02}/{}", "a".repeat(4000)))
-                    .collect(),
-                bindings: Vec::new(),
-                forges: Vec::new(),
-            },
-        })
-        .unwrap()
-        .len();
-        assert_eq!(
-            why,
-            format!(
-                "~/.maknae/sensitive.yaml is too large to send ({size} bytes; the limit is 65536)"
-            )
-        );
-        h.write(&format!(
-            "schema_version: 1\nsensitive: [{}]\n",
-            entries[..16].join(", ")
-        ));
-        assert_eq!(h.personal().map(|e| e.len()), Ok(16));
+        assert_eq!(h.personal().map(|e| e.len()), Ok(17));
     }
 
     #[test]
@@ -1522,9 +1509,12 @@ mod tests {
             async fn open(
                 &mut self,
                 _: &std::path::Path,
-                _: &[String],
-            ) -> Result<maknae_proto::ConversationId, PlaneError> {
-                Ok(maknae_proto::ConversationId::parse(KERNEL_ID).unwrap())
+                _: &maknae_agent::plane::OpenScope,
+            ) -> Result<maknae_agent::plane::Opened, PlaneError> {
+                Ok(maknae_agent::plane::Opened {
+                    id: maknae_proto::ConversationId::parse(KERNEL_ID).unwrap(),
+                    bindings: Vec::new(),
+                })
             }
             async fn close(
                 &mut self,
@@ -1897,7 +1887,7 @@ mod tests {
                 Session::open(
                     p,
                     std::path::Path::new("/w"),
-                    &[],
+                    &maknae_agent::plane::OpenScope::default(),
                     "q",
                     budget(),
                     unmetered(),
@@ -2043,9 +2033,12 @@ mod tests {
         async fn open(
             &mut self,
             _: &std::path::Path,
-            _: &[String],
-        ) -> Result<maknae_proto::ConversationId, PlaneError> {
-            Ok(maknae_proto::ConversationId::parse(&"b".repeat(32)).unwrap())
+            _: &maknae_agent::plane::OpenScope,
+        ) -> Result<maknae_agent::plane::Opened, PlaneError> {
+            Ok(maknae_agent::plane::Opened {
+                id: maknae_proto::ConversationId::parse(&"b".repeat(32)).unwrap(),
+                bindings: Vec::new(),
+            })
         }
         async fn close(
             &mut self,
@@ -2121,10 +2114,17 @@ mod tests {
             max_tool_calls_per_step: 1,
         };
         let context = ContextBudget::new(maknae_proto::MAX_CONTEXT_TOKENS, None).unwrap();
-        let mut session =
-            Session::open(&mut plane, Path::new("/w"), &[], "q", budget, context, None)
-                .await
-                .unwrap();
+        let mut session = Session::open(
+            &mut plane,
+            Path::new("/w"),
+            &Default::default(),
+            "q",
+            budget,
+            context,
+            None,
+        )
+        .await
+        .unwrap();
         let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<u8>();
         let mut signals = Signals::register();
         let conversing = async move {

@@ -1,7 +1,7 @@
 //! `task_agent` (#609): gives a task to another agent under the task this agent is
 //! working, and waits for its report or its end. Agent Daemon only; every request
 //! carries the working task's cite, so each poll renews that task's lease.
-use crate::hints::{choose, Links};
+use crate::hints::{choose, ChooseBound, Links};
 use crate::plane::{TaskAgentOutcome, WriteOutcome};
 use crate::task::TaskerFail;
 use crate::task_driver::{Clock, TaskPlane};
@@ -33,7 +33,14 @@ pub async fn run<P: TaskPlane + Send, C: Clock + Send>(
     prompt: SecretText,
 ) -> TaskAgentOutcome {
     let forges = plane.forges();
-    let bindings = choose(&[&Links], prompt.expose(), forges.as_deref(), Some(parent)).bindings;
+    let bindings = choose(
+        &[&Links],
+        prompt.expose(),
+        forges.as_deref(),
+        Some(parent),
+        Some(ChooseBound::TASK),
+    )
+    .bindings;
     let given = match plane.submit(agent, prompt, bindings).await {
         Ok(view) => view,
         Err(TaskerFail::Refused | TaskerFail::Unreachable { after_write: false }) => {
@@ -264,7 +271,11 @@ mod tests {
         ) -> crate::plane::ConfiguredOutcome {
             crate::plane::ConfiguredOutcome::NotAvailable
         }
-        async fn open(&mut self, _: &Path, _: &[String]) -> Result<ConversationId, PlaneError> {
+        async fn open(
+            &mut self,
+            _: &Path,
+            _: &crate::plane::OpenScope,
+        ) -> Result<crate::plane::Opened, PlaneError> {
             unreachable!()
         }
         async fn close(&mut self, _: &ConversationId) -> Result<ConversationView, PlaneError> {

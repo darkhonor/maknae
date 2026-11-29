@@ -707,8 +707,8 @@ mod tests {
         async fn open(
             &mut self,
             _: &std::path::Path,
-            _: &[String],
-        ) -> Result<maknae_proto::ConversationId, PlaneError> {
+            _: &crate::plane::OpenScope,
+        ) -> Result<crate::plane::Opened, PlaneError> {
             Err(PlaneError::Unavailable)
         }
         async fn close(
@@ -2299,8 +2299,8 @@ mod tests {
         async fn open(
             &mut self,
             _: &std::path::Path,
-            _: &[String],
-        ) -> Result<maknae_proto::ConversationId, PlaneError> {
+            _: &crate::plane::OpenScope,
+        ) -> Result<crate::plane::Opened, PlaneError> {
             Err(PlaneError::Unavailable)
         }
         async fn close(
@@ -2372,8 +2372,8 @@ mod tests {
         async fn open(
             &mut self,
             _: &std::path::Path,
-            _: &[String],
-        ) -> Result<maknae_proto::ConversationId, PlaneError> {
+            _: &crate::plane::OpenScope,
+        ) -> Result<crate::plane::Opened, PlaneError> {
             Err(PlaneError::Unavailable)
         }
         async fn close(
@@ -2550,8 +2550,8 @@ mod tests {
         async fn open(
             &mut self,
             _: &std::path::Path,
-            _: &[String],
-        ) -> Result<maknae_proto::ConversationId, PlaneError> {
+            _: &crate::plane::OpenScope,
+        ) -> Result<crate::plane::Opened, PlaneError> {
             Err(PlaneError::Unavailable)
         }
         async fn close(

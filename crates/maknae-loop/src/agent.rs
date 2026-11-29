@@ -209,9 +209,9 @@ impl<K: KeySupply, R: PersonaRead, D: Dial, L: Launcher> Plane for AgentPlane<K,
     async fn open(
         &mut self,
         cwd: &Path,
-        sensitive: &[String],
-    ) -> Result<ConversationId, PlaneError> {
-        self.plane.open(cwd, sensitive).await
+        scope: &maknae_agent::plane::OpenScope,
+    ) -> Result<maknae_agent::plane::Opened, PlaneError> {
+        self.plane.open(cwd, scope).await
     }
     async fn close(
         &mut self,
@@ -504,7 +504,7 @@ mod tests {
         let _ = plane
             .store_report("c", &format!("{d}/report-770.md"), b"r")
             .await;
-        let _ = plane.open(&dir, &[]).await;
+        let _ = plane.open(&dir, &Default::default()).await;
         let _ = plane.prompt("c", &turn).await;
         let _ = plane
             .read("c", &format!("{d}/absent"), maknae_proto::WHOLE_FILE)
