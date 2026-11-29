@@ -389,6 +389,11 @@
 1002 tool.catalog None -> NotApplicable { note: Some("role guest: no rule for tool.catalog") } Some("guest") None
 666 tool.catalog None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
 4242 tool.catalog None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 tool.invoke None -> Indeterminate Some("admin") None
+1001 tool.invoke None -> Indeterminate Some("user") None
+1002 tool.invoke None -> Indeterminate Some("guest") None
+666 tool.invoke None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 tool.invoke None -> NotApplicable { note: Some("subject resolves to no role") } None None
 1000 board.post None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("admin") Some("rule:roles.admin:allow:12 in /etc/maknae/authz.yaml#roles.admin")
 1001 board.post None -> Permit { obligations: [Obligation { id: "audit", params: Attributes({}) }] } Some("user") Some("rule:roles.user:allow:7 in /etc/maknae/authz.yaml#roles.user")
 1002 board.post None -> NotApplicable { note: Some("role guest: no rule for board.post") } Some("guest") None

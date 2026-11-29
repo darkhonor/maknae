@@ -318,7 +318,7 @@ kind = "ref"
 label = "model turns and tool calls, each citing the task"
 target = "generated-tool-invocation.svg"
 status = "live"
-evidence = "crates/maknae-agent/src/route.rs"
+evidence = "crates/maknae-agent/src/call.rs"
 test = "crates/maknae-kernel/tests/agent_loop.rs::a_denied_read_reaches_the_model_as_unavailable_and_is_a_deny_in_the_trail"
 note = "Live for the file tools and sub-tasks. A tool call in a container is #479: its decision is generated-tool-invocation.svg, its credential and launch generated-tool-credentials.svg."
 

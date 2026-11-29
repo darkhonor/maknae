@@ -6,7 +6,7 @@
 //! of it, and that a write whose outcome is unknown must not be retried.
 //! `APPLIED`, `NOT_WRITTEN_STALE`, `NOT_WRITTEN_UNREAD` and `UNAVAILABLE` are
 //! the same kind of contract with `write_file`'s description in
-//! `baseline-tools.json`, which names each result (#388: write results live in
+//! `maknae_proto::tool`, which names each result (#388: write results live in
 //! the tool's description, the core prompt keeps only the rules that hold for
 //! every tool). `LIST_CONTINUE` and `UNAVAILABLE` are the same contract with
 //! `list_directory`'s and `stat_path`'s descriptions; `MKDIR_EXISTS`,
@@ -46,11 +46,11 @@ pub enum ToolOutcome {
     TaskAgent(TaskAgentOutcome),
 }
 
-/// Redacting, by hand — the crate convention (`route.rs`'s `ToolRequest`,
+/// Redacting, by hand — the crate convention (`call.rs`'s `ToolRequest`,
 /// `maknae-proto`'s `Bytes` and `SecretText`): a derived `Debug` prints
 /// `ReadContent(Zeroizing([83, 69, …]))`, dumping home-file
 /// content into any `{:?}`, including a test's `panic!("{other:?}")`.
-/// Length only. `BadCall`'s `String` IS printed — it is router-authored text
+/// Length only. `BadCall`'s `String` IS printed — it is call-parser-authored text
 /// (a tool name, a serde message), and it carries nothing this crate received
 /// as `ReadContent`.
 ///
@@ -107,7 +107,7 @@ pub const CHANGE_UNKNOWN: &str = "outcome unknown: the change may have happened;
 /// Names no list and no entry: the user is told those, the model never is.
 pub const PROTECTED: &str = "protected by policy — ask the user to do this outside Maknae";
 /// Followed by the last released name as a JSON string. Half of the contract with
-/// `list_directory`'s description in `baseline-tools.json`.
+/// `list_directory`'s description in `maknae_proto::tool`.
 pub const LIST_CONTINUE: &str = "truncated — continue with after: ";
 /// A call skipped because the host stopped the loop: not the model's error.
 pub const NOT_RUN: &str = "not run: the loop was stopped";
@@ -406,7 +406,7 @@ pub fn render(outcome: &ToolOutcome, steps_remaining: u32) -> Zeroizing<String> 
         // original, which is not freed at all, so
         // nothing secret is freed and headroom would buy nothing. One arm is
         // different, and is the reason this is written down: `BadCall(why)`
-        // formats router-authored text that can
+        // formats call-parser-authored text that can
         // quote the model's own tool arguments through a serde message, so its
         // realloc frees model-authored bytes. Accepted — those bytes already
         // transit the deputy's plain HTTP buffers, the same deferred residual
@@ -439,7 +439,7 @@ pub fn render(outcome: &ToolOutcome, steps_remaining: u32) -> Zeroizing<String> 
     // headroom the read arm reserved, so a SERVED body is never
     // copied into a second buffer and the first one is never freed. The other
     // arms reserve no headroom and may grow right here; what they hold is a
-    // compiled-in constant's heap copy or the router's error text, which MAY quote
+    // compiled-in constant's heap copy or the call parser's error text, which MAY quote
     // the model's own arguments through a serde diagnostic (`BadCall` above
     // says so, and why it is accepted). What none of these arms holds is
     // content this renderer received DIRECTLY as `ReadContent` — that is the
@@ -505,7 +505,7 @@ mod tests {
     #[test]
     fn the_strings_the_compiled_prompt_promises_are_exact() {
         // Duplicated BY CONTRACT with crates/maknae-llm/prompt/core-prompt.txt and
-        // write_file's description in baseline-tools.json (this crate must never
+        // write_file's description in maknae_proto::tool (this crate must never
         // link maknae-llm). Wording changes there change here.
         assert_eq!(
             render(&ToolOutcome::ReadRefused, 3).as_str(),
@@ -879,7 +879,7 @@ mod tests {
 
     /// The read bytes are home-file content, so
     /// `ToolOutcome`'s `Debug` is hand-written and redacting — the crate
-    /// convention `route.rs`'s `ToolRequest` already follows.
+    /// convention `call.rs`'s `ToolRequest` already follows.
     #[test]
     fn a_read_results_debug_never_prints_the_served_bytes() {
         let d = format!(
@@ -891,7 +891,7 @@ mod tests {
         // the ABSENCE line fails on its own — not only the `<19 bytes>` marker.
         assert!(!d.contains("Zeroizing"), "{d}");
         assert!(d.contains("<19 bytes>"), "{d}");
-        // `BadCall` carries ROUTER-authored text, not content: it is printed.
+        // `BadCall` carries CALL-PARSER-authored text, not content: it is printed.
         assert_eq!(
             format!("{:?}", ToolOutcome::BadCall("unknown tool nope".into())),
             "BadCall(\"unknown tool nope\")"

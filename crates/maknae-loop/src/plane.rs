@@ -2,7 +2,7 @@
 //! live daemon, Vault and certificates, so it is T3; every decision it feeds
 //! is T1 in `maknae_agent::wire`.
 use crate::keys::{AgentKeys, KeySupply};
-use crate::send::{send_stamped, send_via, write_request, SendFailure, Sent, Wire};
+use crate::send::{send_stamped, send_via, write_request, Carry, SendFailure, Sent, Wire};
 use maknae_agent::plane::{
     DeleteOutcome, ListOutcome, MkdirOutcome, Plane, PlaneError, ReadBasis, ReadOutcome,
     StatOutcome, WriteOutcome,
@@ -117,8 +117,19 @@ impl<D: Dial> Link<D> {
         &self.dial
     }
 
+    #[cfg(test)]
+    pub(crate) fn cite_for_test(&self) -> std::sync::MutexGuard<'_, Option<TaskId>> {
+        self.cite.lock().unwrap()
+    }
+
     pub(crate) async fn send_located(&self, verb: Verb) -> Result<Sent, SendFailure> {
-        self.send_diagnosed(verb, &mut |_| {}).await
+        self.send_diagnosed(verb, Carry::Verb, &mut |_| {}).await
+    }
+
+    /// [`Self::send_located`] for a model tool call, carried on `ToolInvoke`.
+    pub(crate) async fn invoke_located(&self, verb: Verb) -> Result<Sent, SendFailure> {
+        self.send_diagnosed(verb, Carry::ToolInvoke, &mut |_| {})
+            .await
     }
 
     pub(crate) async fn send_stamped(&self, verb: Verb) -> Result<Sent, String> {
@@ -130,12 +141,15 @@ impl<D: Dial> Link<D> {
         verb: Verb,
         diag: &mut (dyn FnMut(String) + Send),
     ) -> Result<Sent, String> {
-        self.send_diagnosed(verb, diag).await.map_err(|f| f.why)
+        self.send_diagnosed(verb, Carry::Verb, diag)
+            .await
+            .map_err(|f| f.why)
     }
 
     async fn send_diagnosed(
         &self,
         verb: Verb,
+        carry: Carry,
         diag: &mut (dyn FnMut(String) + Send),
     ) -> Result<Sent, SendFailure> {
         send_stamped(
@@ -144,6 +158,7 @@ impl<D: Dial> Link<D> {
             verb,
             None,
             crate::mutation::WriteCheck::Unchecked,
+            carry,
             &self.transport,
             diag,
         )
@@ -157,12 +172,36 @@ impl<D: Dial> Link<D> {
         check: crate::mutation::WriteCheck,
         diag: &mut (dyn FnMut(String) + Send),
     ) -> Result<crate::outcome::SentOutcome, String> {
+        self.carried(verb, content, check, Carry::Verb, diag).await
+    }
+
+    /// [`Self::send`] for a model tool call, carried on `ToolInvoke`.
+    pub(crate) async fn invoke(
+        &self,
+        verb: Verb,
+        content: Option<maknae_proto::Bytes>,
+        check: crate::mutation::WriteCheck,
+        diag: &mut (dyn FnMut(String) + Send),
+    ) -> Result<crate::outcome::SentOutcome, String> {
+        self.carried(verb, content, check, Carry::ToolInvoke, diag)
+            .await
+    }
+
+    async fn carried(
+        &self,
+        verb: Verb,
+        content: Option<maknae_proto::Bytes>,
+        check: crate::mutation::WriteCheck,
+        carry: Carry,
+        diag: &mut (dyn FnMut(String) + Send),
+    ) -> Result<crate::outcome::SentOutcome, String> {
         send_via(
             self.dial.dial(),
             cite_for(&verb, self.cited()),
             verb,
             content,
             check,
+            carry,
             &self.transport,
             diag,
         )
@@ -349,13 +388,7 @@ impl<K: KeySupply, D: Dial> LoopPlane<K, D> {
         parents: bool,
         conversation: Option<&str>,
     ) -> WriteOutcome {
-        self.namespace(Verb::FsMkdir {
-            path: path.to_string(),
-            parents,
-            components: Vec::new(),
-            conversation: conversation.map(str::to_string),
-        })
-        .await
+        self.made(path, parents, conversation, Carry::Verb).await
     }
 
     pub async fn delete(
@@ -364,27 +397,104 @@ impl<K: KeySupply, D: Dial> LoopPlane<K, D> {
         recursive: bool,
         conversation: Option<&str>,
     ) -> WriteOutcome {
-        self.namespace(Verb::FsDelete {
-            path: path.to_string(),
-            recursive,
-            conversation: conversation.map(str::to_string),
-        })
+        self.removed(path, recursive, conversation, Carry::Verb)
+            .await
+    }
+
+    async fn made(
+        &mut self,
+        path: &str,
+        parents: bool,
+        conversation: Option<&str>,
+        carry: Carry,
+    ) -> WriteOutcome {
+        self.namespace(
+            Verb::FsMkdir {
+                path: path.to_string(),
+                parents,
+                components: Vec::new(),
+                conversation: conversation.map(str::to_string),
+            },
+            carry,
+        )
         .await
     }
 
-    async fn namespace(&mut self, verb: Verb) -> WriteOutcome {
+    async fn removed(
+        &mut self,
+        path: &str,
+        recursive: bool,
+        conversation: Option<&str>,
+        carry: Carry,
+    ) -> WriteOutcome {
+        self.namespace(
+            Verb::FsDelete {
+                path: path.to_string(),
+                recursive,
+                conversation: conversation.map(str::to_string),
+            },
+            carry,
+        )
+        .await
+    }
+
+    async fn namespace(&mut self, verb: Verb, carry: Carry) -> WriteOutcome {
         let diagnostics = &mut self.diagnostics;
         write_outcome(
             self.link
-                .send(
+                .carried(
                     verb,
                     None,
                     crate::mutation::WriteCheck::Unchecked,
+                    carry,
                     &mut |l| diagnostics.push(l),
                 )
                 .await
                 .map(WireOutcome::from),
         )
+    }
+
+    /// A file write that is not the model's tool call: Maknae's own, on `FsWrite`.
+    pub async fn store(
+        &mut self,
+        conversation: Option<&str>,
+        path: &str,
+        content: &[u8],
+        basis: ReadBasis,
+    ) -> WriteOutcome {
+        self.put(conversation, path, content, basis, Carry::Verb)
+            .await
+    }
+
+    async fn put(
+        &mut self,
+        conversation: Option<&str>,
+        path: &str,
+        content: &[u8],
+        basis: ReadBasis,
+        carry: Carry,
+    ) -> WriteOutcome {
+        // The prompt-budget refusal is LOCAL and pre-send — nothing left
+        // the process, nothing is on the trail, the file is untouched.
+        let Ok((verb, content)) = write_request(
+            path.to_string(),
+            zeroize::Zeroizing::new(content.to_vec()),
+            conversation.map(str::to_string),
+            self.write_max,
+        ) else {
+            return WriteOutcome::NotSent;
+        };
+        let diagnostics = &mut self.diagnostics;
+        let sent = self
+            .link
+            .carried(verb, Some(content), check_for(basis), carry, &mut |l| {
+                diagnostics.push(l)
+            })
+            .await;
+        if let Ok(crate::outcome::SentOutcome::NotAttempted { why }) = &sent {
+            diagnostics.push(format!("write not performed: {why}; nothing was written"));
+        }
+        write_outcome(sent.map(WireOutcome::from))
     }
 }
 
@@ -503,7 +613,7 @@ impl<K: KeySupply, D: Dial> Plane for LoopPlane<K, D> {
         let diagnostics = &mut self.diagnostics;
         read_outcome(
             self.link
-                .send(
+                .invoke(
                     Verb::Read {
                         path: path.to_string(),
                         conversation: Some(conversation.to_string()),
@@ -524,33 +634,14 @@ impl<K: KeySupply, D: Dial> Plane for LoopPlane<K, D> {
         content: &[u8],
         basis: ReadBasis,
     ) -> WriteOutcome {
-        // The prompt-budget refusal is LOCAL and pre-send — nothing left
-        // the process, nothing is on the trail, the file is untouched.
-        let Ok((verb, content)) = write_request(
-            path.to_string(),
-            zeroize::Zeroizing::new(content.to_vec()),
-            Some(conversation.to_string()),
-            self.write_max,
-        ) else {
-            return WriteOutcome::NotSent;
-        };
-        let diagnostics = &mut self.diagnostics;
-        let sent = self
-            .link
-            .send(verb, Some(content), check_for(basis), &mut |l| {
-                diagnostics.push(l)
-            })
-            .await;
-        if let Ok(crate::outcome::SentOutcome::NotAttempted { why }) = &sent {
-            diagnostics.push(format!("write not performed: {why}; nothing was written"));
-        }
-        write_outcome(sent.map(WireOutcome::from))
+        self.put(Some(conversation), path, content, basis, Carry::ToolInvoke)
+            .await
     }
     async fn list(&mut self, conversation: &str, path: &str, after: Option<&str>) -> ListOutcome {
         let diagnostics = &mut self.diagnostics;
         list_outcome(
             self.link
-                .send(
+                .invoke(
                     Verb::FsList {
                         path: path.to_string(),
                         after: after.map(str::to_string),
@@ -568,7 +659,7 @@ impl<K: KeySupply, D: Dial> Plane for LoopPlane<K, D> {
         let diagnostics = &mut self.diagnostics;
         stat_outcome(
             self.link
-                .send(
+                .invoke(
                     Verb::FsStat {
                         path: path.to_string(),
                         conversation: Some(conversation.to_string()),
@@ -582,12 +673,12 @@ impl<K: KeySupply, D: Dial> Plane for LoopPlane<K, D> {
         )
     }
     async fn mkdir(&mut self, conversation: &str, path: &str) -> MkdirOutcome {
-        LoopPlane::mkdir(self, path, true, Some(conversation))
+        self.made(path, true, Some(conversation), Carry::ToolInvoke)
             .await
             .into()
     }
     async fn delete(&mut self, conversation: &str, path: &str, recursive: bool) -> DeleteOutcome {
-        LoopPlane::delete(self, path, recursive, Some(conversation))
+        self.removed(path, recursive, Some(conversation), Carry::ToolInvoke)
             .await
             .into()
     }
@@ -614,6 +705,7 @@ pub(crate) mod fake {
     #[derive(Default)]
     pub struct Seen {
         pub requests: Vec<Request>,
+        pub classes: Vec<maknae_proto::FrameClass>,
         pub frames_per_connection: Vec<usize>,
     }
 
@@ -689,7 +781,11 @@ pub(crate) mod fake {
                 {
                     frames += 1;
                     let request = maknae_proto::decode_request(&body).unwrap();
-                    seen.lock().unwrap().requests.push(request);
+                    {
+                        let mut seen = seen.lock().unwrap();
+                        seen.requests.push(request);
+                        seen.classes.push(class);
+                    }
                     let reply = match answer.take() {
                         None | Some(Scripted::HangUp) => break,
                         Some(Scripted::Hold) => continue,
@@ -1056,8 +1152,20 @@ mod tests {
         }
     }
 
-    fn verb_name(v: &Verb) -> &'static str {
+    fn unwrapped(v: &Verb) -> Verb {
         match v {
+            Verb::ToolInvoke { call, conversation } => {
+                match maknae_proto::tool::unwrap_call(call.clone(), conversation.clone()) {
+                    maknae_proto::tool::Unwrapped::Kernel(verb) => verb,
+                    other => panic!("{other:?}"),
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn verb_name(v: &Verb) -> &'static str {
+        match &unwrapped(v) {
             Verb::SessionNew { .. } => "open",
             Verb::SessionClose { .. } => "close",
             Verb::Read { .. } => "read",
@@ -1133,21 +1241,25 @@ mod tests {
         let sent: Vec<_> = seen
             .requests
             .iter()
-            .map(|r| match &r.verb {
+            .map(|r| match unwrapped(&r.verb) {
                 Verb::FsMkdir {
                     path,
                     parents,
                     conversation,
                     ..
-                } => ("mkdir", path.clone(), *parents, conversation.clone()),
+                } => ("mkdir", path, parents, conversation),
                 Verb::FsDelete {
                     path,
                     recursive,
                     conversation,
-                } => ("delete", path.clone(), *recursive, conversation.clone()),
+                } => ("delete", path, recursive, conversation),
                 other => panic!("{other:?}"),
             })
             .collect();
+        assert!(seen
+            .requests
+            .iter()
+            .all(|r| matches!(r.verb, Verb::ToolInvoke { .. })));
         let conv = Some("conv-158".to_string());
         assert_eq!(
             sent,
@@ -1157,6 +1269,139 @@ mod tests {
                 ("delete", format!("{d}/f-158"), false, conv),
             ]
         );
+    }
+
+    fn kernel_call(verb: &Verb) -> (maknae_proto::KernelTool, Verb) {
+        let Verb::ToolInvoke { call, conversation } = verb else {
+            panic!("not on ToolInvoke: {verb:?}");
+        };
+        let tool = maknae_proto::KernelTool::from_entry(&call.entry).expect("a kernel entry");
+        match maknae_proto::tool::unwrap_call(call.clone(), conversation.clone()) {
+            maknae_proto::tool::Unwrapped::Kernel(inner) => (tool, inner),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_plane_tool_call_crosses_the_wire_on_tool_invoke() {
+        use maknae_proto::KernelTool;
+        let dir = tempfile::TempDir::new().unwrap();
+        let d = dir.path().to_str().unwrap();
+        let at = |leaf: &str| format!("{d}/{leaf}");
+        let conv = || Some("c".to_string());
+        let mut plane = fake_plane(vec![fake::refused(); 6]);
+        let _ = Plane::read(&mut plane, "c", &at("notes-770"), maknae_proto::WHOLE_FILE).await;
+        let _ = Plane::write(&mut plane, "c", &at("new-770"), b"xy", ReadBasis::Unread).await;
+        let _ = Plane::list(&mut plane, "c", d, Some("after-770")).await;
+        let _ = Plane::stat(&mut plane, "c", d).await;
+        let _ = Plane::mkdir(&mut plane, "c", &at("a-770/b")).await;
+        let _ = Plane::delete(&mut plane, "c", &at("gone-770"), true).await;
+        let expected = [
+            (
+                KernelTool::ReadFile,
+                Verb::Read {
+                    path: at("notes-770"),
+                    conversation: conv(),
+                    page: Some(maknae_proto::WHOLE_FILE),
+                },
+            ),
+            (
+                KernelTool::WriteFile,
+                Verb::FsWrite {
+                    path: at("new-770"),
+                    content_length: 2,
+                    mode: maknae_proto::WriteMode::CreateExclusive,
+                    conversation: conv(),
+                },
+            ),
+            (
+                KernelTool::ListDirectory,
+                Verb::FsList {
+                    path: d.into(),
+                    after: Some("after-770".into()),
+                    conversation: conv(),
+                },
+            ),
+            (
+                KernelTool::StatPath,
+                Verb::FsStat {
+                    path: d.into(),
+                    conversation: conv(),
+                },
+            ),
+            (
+                KernelTool::MakeDirectory,
+                Verb::FsMkdir {
+                    path: at("a-770/b"),
+                    parents: true,
+                    components: vec!["a-770".into(), "b".into()],
+                    conversation: conv(),
+                },
+            ),
+            (
+                KernelTool::DeletePath,
+                Verb::FsDelete {
+                    path: at("gone-770"),
+                    recursive: true,
+                    conversation: conv(),
+                },
+            ),
+        ];
+        let seen = plane.link.dial.finish().await;
+        assert_eq!(seen.requests.len(), expected.len());
+        for (i, (tool, verb)) in expected.iter().enumerate() {
+            assert_eq!(kernel_call(&seen.requests[i].verb), (*tool, verb.clone()));
+            assert_eq!(seen.classes[i], maknae_proto::class_of(verb), "{verb:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn maknaes_own_requests_stay_on_their_own_verbs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let d = dir.path().to_str().unwrap();
+        let mut plane = fake_plane(vec![fake::refused(); 3]);
+        let _ = plane.read_whole(&format!("{d}/persona-770.md")).await;
+        let _ = plane
+            .mkdir(&format!("{d}/tasks/users/1000"), true, None)
+            .await;
+        let _ = plane
+            .store(
+                Some("c"),
+                &format!("{d}/report-770.md"),
+                b"r",
+                ReadBasis::Unread,
+            )
+            .await;
+        let seen = plane.link.dial.finish().await;
+        let sent: Vec<_> = seen.requests.iter().map(|r| &r.verb).collect();
+        assert!(
+            matches!(
+                sent[0],
+                Verb::Read {
+                    conversation: None,
+                    ..
+                }
+            ),
+            "{:?}",
+            sent[0]
+        );
+        assert!(
+            matches!(
+                sent[1],
+                Verb::FsMkdir {
+                    conversation: None,
+                    ..
+                }
+            ),
+            "{:?}",
+            sent[1]
+        );
+        assert!(
+            matches!(sent[2], Verb::FsWrite { conversation: Some(c), .. } if c == "c"),
+            "{:?}",
+            sent[2]
+        );
+        assert_eq!(sent.len(), 3);
     }
 
     #[test]
@@ -1235,7 +1480,7 @@ mod tests {
                 "for LoopPlane"
             ))
             .unwrap()..];
-        assert_eq!(body.matches(concat!("diagnostics", ".push(l)")).count(), 7);
+        assert_eq!(body.matches(concat!("diagnostics", ".push(l)")).count(), 6);
         assert!(body.contains(concat!(
             "fn take_diagnostics(&mut self) -> Vec<String> {\n",
             "        std::mem::take(&mut self.diagnostics)"

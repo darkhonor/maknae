@@ -1063,6 +1063,26 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             return;
         }
     };
+    if let Err(e) = unwrap_tool_invoke(&mut request.verb) {
+        emit_request_deny(
+            &emit,
+            &host,
+            &socket,
+            peer_uid,
+            peer_uri.as_deref(),
+            peer_user.as_deref(),
+            None,
+            session_id,
+            seq.next(),
+            "decode",
+            &format!("malformed request: {}", e.category()),
+            "unauthorized",
+            &au3_1,
+        )
+        .await;
+        close_bounded(&mut stream).await;
+        return;
+    }
     if !admits(class, &request.verb) {
         emit_request_deny(
             &emit,
@@ -1341,6 +1361,42 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 class,
                 ProtoErrCode::BadRequest,
                 "invalid request",
+            )
+            .await;
+        }
+        close_bounded(&mut stream).await;
+        return;
+    }
+
+    // Only a configured entry is still a `ToolInvoke` here; a kernel entry was unwrapped at decode.
+    if let Verb::ToolInvoke { .. } = request.verb {
+        let appended = emit_request_outcome(
+            &emit,
+            &host,
+            &socket,
+            peer_uid,
+            peer_uri.as_deref(),
+            peer_user.as_deref(),
+            None,
+            None,
+            session_id,
+            seq.next(),
+            "tool.invoke",
+            None,
+            None,
+            "deny",
+            "tool.invoke: entry not available",
+            "unauthorized",
+            &au3_1,
+        )
+        .await;
+        if may_respond(appended) {
+            write_error_bounded(
+                &mut stream,
+                &cfg,
+                class,
+                ProtoErrCode::Unauthorized,
+                "not authorized",
             )
             .await;
         }
@@ -14739,9 +14795,53 @@ mod record_widths {
     }
 }
 
+fn unwrap_tool_invoke(verb: &mut Verb) -> Result<(), maknae_proto::tool::SignatureError> {
+    let Verb::ToolInvoke { call, conversation } = verb else {
+        return Ok(());
+    };
+    if maknae_proto::KernelTool::from_entry(&call.entry).is_none() {
+        return Ok(());
+    }
+    let taken = maknae_proto::ToolCall {
+        entry: call.entry.clone(),
+        shape: std::mem::take(&mut call.shape),
+        slots: std::mem::take(&mut call.slots),
+    };
+    match maknae_proto::tool::unwrap_call(taken, conversation.clone()) {
+        maknae_proto::tool::Unwrapped::Kernel(unwrapped) => {
+            *verb = unwrapped;
+            Ok(())
+        }
+        maknae_proto::tool::Unwrapped::NotKernel => Ok(()),
+        maknae_proto::tool::Unwrapped::Malformed(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_configured_tool_call_keeps_its_shape_and_slots_through_the_unwrap() {
+        let sent = Verb::ToolInvoke {
+            call: maknae_proto::ToolCall {
+                entry: "sentinel-770-configured".into(),
+                shape: "sentinel-770-shape".into(),
+                slots: [(
+                    "sentinel-770-slot".to_owned(),
+                    maknae_proto::SlotValue::Text(maknae_proto::SecretText::new(
+                        "sentinel-770-slot-value".to_owned(),
+                    )),
+                )]
+                .into_iter()
+                .collect(),
+            },
+            conversation: Some("c-770".into()),
+        };
+        let mut verb = sent.clone();
+        assert_eq!(unwrap_tool_invoke(&mut verb), Ok(()));
+        assert_eq!(verb, sent);
+    }
 
     #[test]
     fn the_kernel_clocks_read_the_wall_clock() {

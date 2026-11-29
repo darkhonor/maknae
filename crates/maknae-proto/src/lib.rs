@@ -11,6 +11,7 @@ mod mutation;
 mod reach;
 mod sealed;
 mod task;
+pub mod tool;
 mod wire;
 pub use board::*;
 pub use bytes::Bytes;
@@ -27,6 +28,7 @@ pub use sealed::{
     FORGE_TOKENS_MAX, SEALED_KEY_MAX_BYTES, SEALED_KEY_MIN_BYTES,
 };
 pub use task::*;
+pub use tool::{KernelTool, SlotValue, ToolCall};
 pub use wire::*;
 
 #[cfg(test)]

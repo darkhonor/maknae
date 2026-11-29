@@ -264,10 +264,17 @@ pub async fn send_verb(
         request_verb,
         content,
         check,
+        Carry::Verb,
         transport,
         diag,
     )
     .await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Carry {
+    Verb,
+    ToolInvoke,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -279,18 +286,29 @@ pub(crate) struct SendFailure {
 }
 
 /// [`send_verb`] over a stream `connect` opens, for this one verb, with `task` cited on the request.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_via<S: Wire>(
     connect: impl std::future::Future<Output = Result<S, maknae_vault::VaultError>>,
     task: Option<maknae_proto::TaskId>,
     request_verb: maknae_proto::Verb,
     content: Option<maknae_proto::Bytes>,
     check: crate::mutation::WriteCheck,
+    carry: Carry,
     transport: &maknae_config::TransportConfig,
     diag: &mut (dyn FnMut(String) + Send),
 ) -> Result<SentOutcome, String> {
-    send_located(connect, task, request_verb, content, check, transport, diag)
-        .await
-        .map_err(|f| f.why)
+    send_located(
+        connect,
+        task,
+        request_verb,
+        content,
+        check,
+        carry,
+        transport,
+        diag,
+    )
+    .await
+    .map_err(|f| f.why)
 }
 
 /// What one verb came back as, with the stamps the reply carried.
@@ -302,32 +320,56 @@ pub(crate) struct Sent {
 }
 
 /// [`send_via`], with the failure saying whether it came after the request was written.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_located<S: Wire>(
     connect: impl std::future::Future<Output = Result<S, maknae_vault::VaultError>>,
     task: Option<maknae_proto::TaskId>,
     request_verb: maknae_proto::Verb,
     content: Option<maknae_proto::Bytes>,
     check: crate::mutation::WriteCheck,
+    carry: Carry,
     transport: &maknae_config::TransportConfig,
     diag: &mut (dyn FnMut(String) + Send),
 ) -> Result<SentOutcome, SendFailure> {
-    send_stamped(connect, task, request_verb, content, check, transport, diag)
-        .await
-        .map(|sent| sent.outcome)
+    send_stamped(
+        connect,
+        task,
+        request_verb,
+        content,
+        check,
+        carry,
+        transport,
+        diag,
+    )
+    .await
+    .map(|sent| sent.outcome)
 }
 
 /// [`send_located`], keeping the stamps of the reply.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_stamped<S: Wire>(
     connect: impl std::future::Future<Output = Result<S, maknae_vault::VaultError>>,
     task: Option<maknae_proto::TaskId>,
     request_verb: maknae_proto::Verb,
     content: Option<maknae_proto::Bytes>,
     check: crate::mutation::WriteCheck,
+    carry: Carry,
     transport: &maknae_config::TransportConfig,
     diag: &mut (dyn FnMut(String) + Send),
 ) -> Result<Sent, SendFailure> {
     let mutating = mutates(&request_verb);
-    match exchange(connect, task, request_verb, content, check, transport, diag).await {
+    match exchange(
+        connect,
+        task,
+        request_verb,
+        content,
+        check,
+        carry,
+        transport,
+        diag,
+    )
+    .await
+    {
         Ok(sent) => Ok(sent),
         Err(failed) => settle_located(mutating, Err(failed)).map(|outcome| Sent {
             outcome,
@@ -393,12 +435,14 @@ fn before_grant(mutating: bool, why: String) -> Result<SentOutcome, String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exchange<S: Wire>(
     connect: impl std::future::Future<Output = Result<S, maknae_vault::VaultError>>,
     task: Option<maknae_proto::TaskId>,
     request_verb: maknae_proto::Verb,
     content: Option<maknae_proto::Bytes>,
     check: crate::mutation::WriteCheck,
+    carry: Carry,
     transport: &maknae_config::TransportConfig,
     diag: &mut (dyn FnMut(String) + Send),
 ) -> Result<Sent, Failed> {
@@ -446,30 +490,31 @@ async fn exchange<S: Wire>(
         };
     }
 
+    let inner = prepared
+        .as_ref()
+        .map(|p| p.request().clone())
+        .unwrap_or(request_verb);
+    let class = class_of(&inner);
+    let cap = request_caps(&inner, transport).cap(class);
+    let wait = reply_wait(&inner, transport);
+    let caps = reply_caps(&inner, transport);
     let request = Request {
         task,
         protocol_version: PROTOCOL_VERSION,
-        verb: prepared
-            .as_ref()
-            .map(|p| p.request().clone())
-            .unwrap_or(request_verb),
+        verb: match carry {
+            Carry::Verb => inner,
+            Carry::ToolInvoke => maknae_proto::tool::wrap(inner)
+                .map_err(|_| unsent("protocol error: not a kernel tool call".into()))?,
+        },
     };
-    let class = class_of(&request.verb);
-    let body =
-        encode_request_zeroizing(&request, request_caps(&request.verb, transport).cap(class))
-            .map_err(|e| unsent(e.to_string()))?;
+    let body = encode_request_zeroizing(&request, cap).map_err(|e| unsent(e.to_string()))?;
     let written = send_request_frame(&mut stream, class, &body, transport)
         .await
         .map_err(before)?;
 
-    let resp_body = await_reply(
-        &mut stream,
-        class,
-        reply_wait(&request.verb, transport),
-        &reply_caps(&request.verb, transport),
-    )
-    .await
-    .map_err(before)?;
+    let resp_body = await_reply(&mut stream, class, wait, &caps)
+        .await
+        .map_err(before)?;
     let response = decode_response(&resp_body).map_err(|e| Failed::Malformed(e.to_string()))?;
 
     let (catalog_digest, board_unseen) = (response.catalog_digest, response.board_unseen);
@@ -642,6 +687,148 @@ mod tests {
                 .await
                 .unwrap_err(),
             "frame class unexpected: Control, expected Prompt"
+        );
+    }
+
+    fn task_agent_submit(
+        prompt: &str,
+        bindings: Vec<maknae_proto::BindingRequest>,
+    ) -> maknae_proto::Verb {
+        maknae_proto::Verb::TaskSubmit {
+            task: maknae_proto::TaskSubmission {
+                schema: maknae_proto::TASK_SCHEMA.into(),
+                version: maknae_proto::TASK_VERSION,
+                agent: "a".repeat(32),
+                ask: maknae_proto::Ask::Prompt {
+                    prompt: maknae_proto::SecretText::from(zeroize::Zeroizing::new(prompt.into())),
+                },
+                labels: maknae_proto::Labels {},
+                bindings,
+            },
+            forge_tokens: maknae_proto::ForgeTokens::default(),
+        }
+    }
+
+    fn bindings_at(count: usize, target: usize) -> Vec<maknae_proto::BindingRequest> {
+        let make = |lens: &[usize]| -> Vec<maknae_proto::BindingRequest> {
+            lens.iter()
+                .enumerate()
+                .map(|(i, &len)| {
+                    let owner = format!("o{i}/");
+                    maknae_proto::BindingRequest::Git(maknae_proto::GitRef {
+                        server: "forge.example".into(),
+                        base: format!("{owner}{}", "r".repeat(len - owner.len())),
+                        change: Some(u64::MAX),
+                    })
+                })
+                .collect()
+        };
+        let mut lens = vec![24; count];
+        let mut i = 0;
+        while maknae_proto::bindings_encoded_len(&make(&lens)) < target {
+            lens[i % count] += 1;
+            i += 1;
+        }
+        let list = make(&lens);
+        assert_eq!(maknae_proto::bindings_encoded_len(&list), target);
+        list
+    }
+
+    #[test]
+    fn a_task_agent_call_at_the_prompt_bound_fits_the_task_request_cap() {
+        let verb = task_agent_submit(
+            &"p".repeat(maknae_config::PROMPT_MAX_CEILING),
+            bindings_at(
+                maknae_proto::TASK_BINDINGS_MAX,
+                maknae_proto::TASK_BINDING_REQUESTS_MAX_BYTES,
+            ),
+        );
+        let request = |verb| Request {
+            task: Some(maknae_proto::TaskId([0x70; 16])),
+            protocol_version: PROTOCOL_VERSION,
+            verb,
+        };
+        let plain = maknae_proto::encode_request(&request(verb.clone()))
+            .unwrap()
+            .len();
+        let wrapped =
+            maknae_proto::encode_request(&request(maknae_proto::tool::wrap(verb).unwrap()))
+                .unwrap()
+                .len();
+        assert!(
+            wrapped <= maknae_proto::task_request_cap(maknae_config::PROMPT_MAX_CEILING),
+            "{wrapped}"
+        );
+        assert!(
+            wrapped - plain < maknae_proto::FORGE_TOKENS_MAX_BYTES,
+            "{plain} -> {wrapped}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_agent_tool_invoke_reads_its_reply_with_the_prompt_cap() {
+        let transport = maknae_config::TransportConfig {
+            prompt_max_bytes: 4096,
+            ..Default::default()
+        };
+        let task = maknae_proto::TaskRef::from_id(&maknae_proto::TaskId([0x71; 16]));
+        let view = maknae_proto::TaskView {
+            task,
+            agent: "j".repeat(64 * 1024),
+            state: maknae_proto::TaskState::Queued,
+            close: None,
+            submitted_secs: 0,
+            elapsed_secs: 0,
+            actions: 0,
+            last_action_secs: None,
+            cursor: maknae_proto::TaskCursor::from_seq(1),
+            bindings: vec![],
+            reach: vec![],
+        };
+        let body = maknae_proto::encode_response(&maknae_proto::Response::new(
+            PROTOCOL_VERSION,
+            RespResult::Ok(Payload::TaskAccepted(view.clone())),
+            None,
+        ))
+        .unwrap();
+        assert!(body.len() > response_caps(&transport).prompt);
+        let (cli, mut daemon) = tokio::io::duplex(1 << 20);
+        let kernel = tokio::spawn(async move {
+            let wide = FrameCaps {
+                control: 1 << 26,
+                attempt: 1 << 26,
+                prompt: 1 << 26,
+            };
+            let (class, request) = maknae_proto::read_frame_zeroizing(&mut daemon, &wide)
+                .await
+                .unwrap();
+            let request = maknae_proto::decode_request(&request).unwrap();
+            write_frame(&mut daemon, class, &body).await.unwrap();
+            (class, request.verb)
+        });
+        let sent = exchange(
+            async { Ok(cli) },
+            None,
+            task_agent_submit("sentinel-770-reply", vec![]),
+            None,
+            crate::mutation::WriteCheck::Unchecked,
+            Carry::ToolInvoke,
+            &transport,
+            &mut |_| {},
+        )
+        .await;
+        let (class, verb) = kernel.await.unwrap();
+        assert_eq!(class, maknae_proto::FrameClass::Prompt);
+        assert!(
+            matches!(verb, maknae_proto::Verb::ToolInvoke { .. }),
+            "{verb:?}"
+        );
+        assert!(
+            matches!(
+                sent.map(|s| s.outcome),
+                Ok(SentOutcome::Payload(Payload::TaskAccepted(got))) if got == view
+            ),
+            "the reply was not read at the ceiling cap"
         );
     }
 
@@ -1190,6 +1377,7 @@ mod tests {
                 b"x".to_vec(),
             ))),
             crate::mutation::WriteCheck::Unread,
+            Carry::Verb,
             &maknae_config::TransportConfig::default(),
             &mut |_| {},
         )

@@ -893,7 +893,7 @@ mod tests {
         let s = shipped_with_bindings();
         let snap = snap(&s);
         let g = snap.graph();
-        assert_eq!(g.nodes().iter().filter(|n| n.kind == TERM).count(), 65);
+        assert_eq!(g.nodes().iter().filter(|n| n.kind == TERM).count(), 66);
         assert_eq!(g.nodes().iter().filter(|n| n.kind == CLASS).count(), 9);
         let rules: Vec<_> = g.nodes().iter().filter(|n| n.kind == RULE).collect();
         assert_eq!(rules.len(), 45);
@@ -941,7 +941,7 @@ mod tests {
         }
         assert_eq!(
             g.edges().len() - snap.persisted().edges().len(),
-            65 + 1 + 20 * 3 + 2 + 25 * 3
+            66 + 1 + 20 * 3 + 2 + 25 * 3
         );
 
         let deny0 = g.lookup(RULE, "rule:permissions:deny:0").unwrap();

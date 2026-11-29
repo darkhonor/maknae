@@ -3565,7 +3565,7 @@ async fn a_second_users_tilde_grant_does_not_reach_the_enrolled_home() {
     assert_denied_with_prefix(&emit, "role admin: no capability entry for fs.read");
 }
 
-/// The real router's `~` expansion (#596), fed to the real decision path: a
+/// The real call parser's `~` expansion (#596), fed to the real decision path: a
 /// path routed with a user's own `maknae_io::session_home`-form home is
 /// decided against that user's home, and the same routed path is refused for
 /// anyone else.
@@ -3579,8 +3579,8 @@ fn routed_home_path(home: &std::path::Path, tilde: &str) -> std::path::PathBuf {
         ))),
         refused: None,
     };
-    match maknae_agent::route::route(&call, home.to_str()) {
-        Ok(maknae_agent::route::ToolRequest::Read { path, .. }) => path.into(),
+    match maknae_agent::call::parse(&call, home.to_str()) {
+        Ok(maknae_agent::call::ToolRequest::Read { path, .. }) => path.into(),
         other => panic!("{other:?}"),
     }
 }

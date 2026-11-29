@@ -811,6 +811,13 @@ pub enum Verb {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         new: bool,
     },
+    /// A tool call by entry (#770). A kernel entry is unwrapped to today's verb and decided
+    /// as it; any other entry is refused before the PDP until #771.
+    ToolInvoke {
+        call: crate::ToolCall,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1379,6 +1386,9 @@ pub fn admits(declared: FrameClass, verb: &Verb) -> bool {
 pub fn takes_task_request_cap(verb: &Verb) -> bool {
     match verb {
         Verb::TaskSubmit { .. } | Verb::TaskAdd { .. } => true,
+        Verb::ToolInvoke { .. } => {
+            crate::tool::kernel_tool_of(verb) == Some(crate::KernelTool::TaskAgent)
+        }
         Verb::Ping
         | Verb::Whoami
         | Verb::ToolCatalog { .. }
@@ -1466,11 +1476,13 @@ pub fn carries_board_unseen(verb: &Verb) -> bool {
             | Verb::TaskStatus { .. }
             | Verb::TaskStop { .. }
             | Verb::TaskDrop { .. }
-    )
+    ) || crate::tool::kernel_tool_of(verb) == Some(crate::KernelTool::TaskAgent)
 }
 
 pub fn class_of(verb: &Verb) -> FrameClass {
     match verb {
+        Verb::ToolInvoke { .. } => crate::tool::kernel_tool_of(verb)
+            .map_or(FrameClass::Attempt, |tool| tool.signature().class),
         Verb::SessionPrompt { .. }
         | Verb::TaskSubmit { .. }
         | Verb::TaskAdd { .. }
@@ -4265,6 +4277,14 @@ mod tests {
                     },
                     FrameClass::Prompt,
                 ),
+                (
+                    crate::tool::wrap(Verb::FsStat {
+                        path: "/p".into(),
+                        conversation: None,
+                    })
+                    .unwrap(),
+                    FrameClass::Attempt,
+                ),
             ]
         }
 
@@ -4342,7 +4362,7 @@ mod tests {
         #[test]
         fn class_of_pins_every_verb() {
             let all = every_verb();
-            assert_eq!(all.len(), 70);
+            assert_eq!(all.len(), 71);
             for (verb, class) in all {
                 assert_eq!(class_of(&verb), class, "{verb:?}");
             }

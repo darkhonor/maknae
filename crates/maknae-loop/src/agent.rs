@@ -261,6 +261,16 @@ impl<K: KeySupply, R: PersonaRead, D: Dial> TaskPlane for AgentPlane<K, R, D> {
     async fn make_partition_dir(&mut self, path: &str) -> WriteOutcome {
         self.plane.mkdir(path, true, None).await
     }
+    async fn store_report(
+        &mut self,
+        conversation: &str,
+        path: &str,
+        content: &[u8],
+    ) -> WriteOutcome {
+        self.plane
+            .store(Some(conversation), path, content, ReadBasis::Unread)
+            .await
+    }
     fn verify(&mut self, signed: &Bytes) -> Result<SignedTask, Unverified> {
         self.trust.verify(signed, maknae_io::now_since_epoch())
     }
@@ -306,12 +316,7 @@ impl<K: KeySupply, R: PersonaRead, D: Dial> TaskPlane for AgentPlane<K, R, D> {
         let agent = AgentId::parse(agent).map_err(|_| TaskerFail::Refused)?;
         self.plane
             .tasker()
-            .submit(
-                &agent,
-                prompt,
-                bindings,
-                maknae_proto::ForgeTokens::default(),
-            )
+            .task_agent(&agent, prompt, bindings)
             .await
             .map_err(fail)
     }
@@ -425,7 +430,7 @@ mod tests {
         use crate::plane::fake::{refused, FakeKernel};
         use maknae_proto::Verb;
         let ca = TestCa::new(PlaneKey::MlDsa87);
-        let verbs = 20;
+        let verbs = 21;
         let lp = LoopPlane::with_dial(
             FakeKernel::answering(vec![refused(); verbs]),
             maknae_config::TransportConfig::default(),
@@ -462,6 +467,9 @@ mod tests {
             .await;
         let _ = plane
             .make_partition_dir(&format!("{d}/tasks/users/1000"))
+            .await;
+        let _ = plane
+            .store_report("c", &format!("{d}/report-770.md"), b"r")
             .await;
         let _ = plane.open(&dir, &[]).await;
         let _ = plane.prompt("c", &turn).await;
@@ -519,51 +527,89 @@ mod tests {
             .requests
             .iter()
             .map(|r| {
-                let name = match &r.verb {
-                    Verb::TaskClaim {
-                        seen_follow_ups: None,
-                    } => "claim",
-                    Verb::TaskClaim {
-                        seen_follow_ups: Some(3),
-                    } => "heartbeat",
-                    Verb::TaskReport { .. } => "report",
-                    Verb::FsMkdir {
-                        parents: true,
-                        conversation: None,
-                        ..
-                    } => "mkdir",
-                    Verb::FsMkdir {
-                        parents: true,
-                        conversation: Some(c),
-                        path,
-                        ..
-                    } if c == "c" && path.ends_with("/made-158") => "model-mkdir",
-                    Verb::FsDelete {
-                        recursive: true,
-                        conversation: Some(c),
-                        path,
-                    } if c == "c" && path.ends_with("/gone-158") => "delete",
-                    Verb::SessionNew { .. } => "open",
-                    Verb::SessionPrompt { .. } => "prompt",
-                    Verb::Read {
-                        conversation: None,
-                        path,
-                        ..
-                    } if path == "/home/hobi/tasks/users/1000/persona.md" => "persona",
-                    Verb::Read { .. } => "read",
-                    Verb::FsWrite { .. } => "write",
-                    Verb::FsList { .. } => "list",
-                    Verb::FsStat { .. } => "stat",
-                    Verb::SessionClose { .. } => "close",
-                    Verb::TaskSubmit { task, .. } if task.agent == "jin" => "submit",
-                    Verb::TaskStatus { task } if *task == sub => "status",
-                    Verb::TaskCollect {
-                        agent,
-                        after: Some(c),
-                        task: Some(t),
-                    } if agent == "jin" && c.seq() == 4 && *t == sub => "ack-one",
-                    Verb::TaskDrop { task } if *task == sub => "drop",
-                    Verb::TaskStop { task } if *task == sub => "stop",
+                let (tool, verb) = match &r.verb {
+                    Verb::ToolInvoke { call, conversation } => {
+                        match maknae_proto::tool::unwrap_call(call.clone(), conversation.clone()) {
+                            maknae_proto::tool::Unwrapped::Kernel(verb) => (true, verb),
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                    other => (false, other.clone()),
+                };
+                let name = match (tool, &verb) {
+                    (
+                        false,
+                        Verb::TaskClaim {
+                            seen_follow_ups: None,
+                        },
+                    ) => "claim",
+                    (
+                        false,
+                        Verb::TaskClaim {
+                            seen_follow_ups: Some(3),
+                        },
+                    ) => "heartbeat",
+                    (false, Verb::TaskReport { .. }) => "report",
+                    (
+                        false,
+                        Verb::FsMkdir {
+                            parents: true,
+                            conversation: None,
+                            ..
+                        },
+                    ) => "mkdir",
+                    (
+                        false,
+                        Verb::FsWrite {
+                            conversation: Some(c),
+                            path,
+                            ..
+                        },
+                    ) if c == "c" && path.ends_with("/report-770.md") => "report-write",
+                    (
+                        true,
+                        Verb::FsMkdir {
+                            parents: true,
+                            conversation: Some(c),
+                            path,
+                            ..
+                        },
+                    ) if c == "c" && path.ends_with("/made-158") => "model-mkdir",
+                    (
+                        true,
+                        Verb::FsDelete {
+                            recursive: true,
+                            conversation: Some(c),
+                            path,
+                        },
+                    ) if c == "c" && path.ends_with("/gone-158") => "delete",
+                    (false, Verb::SessionNew { .. }) => "open",
+                    (false, Verb::SessionPrompt { .. }) => "prompt",
+                    (
+                        false,
+                        Verb::Read {
+                            conversation: None,
+                            path,
+                            ..
+                        },
+                    ) if path == "/home/hobi/tasks/users/1000/persona.md" => "persona",
+                    (true, Verb::Read { .. }) => "read",
+                    (true, Verb::FsWrite { .. }) => "write",
+                    (true, Verb::FsList { .. }) => "list",
+                    (true, Verb::FsStat { .. }) => "stat",
+                    (false, Verb::SessionClose { .. }) => "close",
+                    (true, Verb::TaskSubmit { task, .. }) if task.agent == "jin" => "submit",
+                    (false, Verb::TaskStatus { task }) if *task == sub => "status",
+                    (
+                        false,
+                        Verb::TaskCollect {
+                            agent,
+                            after: Some(c),
+                            task: Some(t),
+                        },
+                    ) if agent == "jin" && c.seq() == 4 && *t == sub => "ack-one",
+                    (false, Verb::TaskDrop { task }) if *task == sub => "drop",
+                    (false, Verb::TaskStop { task }) if *task == sub => "stop",
                     other => panic!("unexpected {other:?}"),
                 };
                 (name, r.task)
@@ -577,6 +623,7 @@ mod tests {
                 ("heartbeat", None),
                 cited("report"),
                 cited("mkdir"),
+                cited("report-write"),
                 cited("open"),
                 cited("prompt"),
                 cited("read"),
@@ -944,13 +991,55 @@ mod tests {
         let _ = plane.submit("jin", asked, bound.clone()).await;
         let seen = plane.plane.link_for_test().finish().await.requests;
         assert_eq!(seen.len(), 1);
-        match &seen[0].verb {
-            Verb::TaskSubmit { task, forge_tokens } => {
+        let Verb::ToolInvoke { call, conversation } = &seen[0].verb else {
+            panic!("{:?}", seen[0].verb);
+        };
+        match maknae_proto::tool::unwrap_call(call.clone(), conversation.clone()) {
+            maknae_proto::tool::Unwrapped::Kernel(Verb::TaskSubmit { task, forge_tokens }) => {
                 assert_eq!(task.bindings, bound);
                 assert!(forge_tokens.is_empty());
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn the_report_is_stored_with_fs_write() {
+        use crate::plane::fake::{refused, FakeKernel};
+        use maknae_proto::Verb;
+        let ca = TestCa::new(PlaneKey::MlDsa87);
+        let lp = LoopPlane::with_dial(
+            FakeKernel::answering(vec![refused()]),
+            maknae_config::TransportConfig::default(),
+            None,
+            4096,
+            Keys,
+        );
+        let mut plane = AgentPlane::new(
+            lp,
+            TaskTrust {
+                trust: ca.trust(),
+                trust_domain: TRUST_DOMAIN.into(),
+                agent: hobi(),
+            },
+            PartitionPersona(PathBuf::from("/home/hobi")),
+            Box::new(|_| {}),
+        );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("report-770.md");
+        let path = path.to_str().unwrap();
+        let _ = plane.store_report("conv-770", path, b"sentinel-770").await;
+        let seen = plane.plane.link_for_test().finish().await.requests;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].verb,
+            Verb::FsWrite {
+                conversation: Some("conv-770".into()),
+                path: path.into(),
+                content_length: 12,
+                mode: maknae_proto::WriteMode::CreateExclusive,
+            }
+        );
     }
 
     #[tokio::test]

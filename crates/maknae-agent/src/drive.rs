@@ -4,12 +4,12 @@
 //! nothing here fails closed against a hostile loop, and nothing here claims
 //! to. The kernel decides every verb this asks for.
 use crate::budget::{Gate, Meter, Notice};
+use crate::call::{parse, CallError, ToolRequest};
 use crate::plane::{
     same_content, DeleteOutcome, ListOutcome, MkdirOutcome, Plane, PlaneError, ReadBasis,
     ReadOutcome, StatOutcome, WriteOutcome,
 };
 use crate::render::{render, ToolOutcome};
-use crate::route::{route, RouteError, ToolRequest};
 use crate::transcript::Transcript;
 use maknae_proto::{ContentBlock, PromptReply, ProposedToolCall, SecretText};
 use std::future::Future;
@@ -310,32 +310,32 @@ pub async fn drive_session<P: Plane>(
                         );
                         continue;
                     }
-                    let outcome = match route(call, home) {
-                        Err(RouteError::UnknownTool(n)) => {
+                    let outcome = match parse(call, home) {
+                        Err(CallError::UnknownTool(n)) => {
                             ToolOutcome::BadCall(format!("unknown tool {n}"))
                         }
-                        Err(RouteError::BadArguments(m)) => ToolOutcome::BadCall(m),
-                        Err(RouteError::ArgumentsOverBound(n)) => ToolOutcome::BadCall(format!(
+                        Err(CallError::BadArguments(m)) => ToolOutcome::BadCall(m),
+                        Err(CallError::ArgumentsOverBound(n)) => ToolOutcome::BadCall(format!(
                             "arguments were {n} bytes, over the {max}-byte limit; nothing was run. A single call cannot carry more than {max} bytes; retrying the same content will be refused again.",
                             max = maknae_proto::MAX_TOOL_CALL_ARGS_BYTES
                         )),
-                        Err(RouteError::EmptyPath) => ToolOutcome::BadCall("empty path".into()),
-                        Err(RouteError::RelativePath) => ToolOutcome::BadCall(
+                        Err(CallError::EmptyPath) => ToolOutcome::BadCall("empty path".into()),
+                        Err(CallError::RelativePath) => ToolOutcome::BadCall(
                             "path must be absolute, or start with ~/ for your home".into(),
                         ),
-                        Err(RouteError::HomeUnavailable) => ToolOutcome::BadCall(
+                        Err(CallError::HomeUnavailable) => ToolOutcome::BadCall(
                             "home-relative paths are unavailable in this session; use an absolute path"
                                 .into(),
                         ),
                         // Every cause, by name: the segment rules, AND the
-                        // length and NUL rules the router mirrors from the
+                        // length and NUL rules the call parser mirrors from the
                         // kernel's write gate, which land on this same
                         // variant. Naming only the segments told a model
                         // that had sent a 5000-byte path to fix its
                         // segments (codex round 1, R44). Built at runtime
                         // so the bound IS the constant's value and cannot
                         // drift from it.
-                        Err(RouteError::MalformedPath) => ToolOutcome::BadCall(format!(
+                        Err(CallError::MalformedPath) => ToolOutcome::BadCall(format!(
                             "path must be canonical: no empty, \".\" or \"..\" segments and no trailing \"/\"; at most {} bytes and no NUL byte",
                             maknae_proto::MAX_MUTATION_PATH_BYTES
                         )),
@@ -983,7 +983,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_then_write_then_answer_drives_to_completion_with_the_right_transcript() {
-        // Absolute paths throughout: `route()` refuses relative ones.
+        // Absolute paths throughout: `parse()` refuses relative ones.
         let mut p = scripted(vec![
             PromptReply {
                 reasoning: None,
@@ -1761,7 +1761,7 @@ mod tests {
     }
     #[tokio::test]
     async fn a_bad_tool_call_is_answered_as_a_tool_error_with_no_plane_call() {
-        // Every RouteError arm, by name and by args (each is a render
+        // Every CallError arm, by name and by args (each is a render
         // arm in `drive`, and the T1 floor is measured on this module alone).
         for (name, bad) in [
             ("read_file", "not json"),
@@ -1769,7 +1769,7 @@ mod tests {
             ("read_file", r#"{"path":""}"#),
             // Non-canonical: the kernel would answer this `BadRequest` before
             // the PDP, which renders as an unappealable `unavailable`.
-            // The router refuses it as a fixable tool error instead.
+            // The call parser refuses it as a fixable tool error instead.
             ("read_file", r#"{"path":"/home/u/p/../q/f.txt"}"#),
             ("nope", r#"{"path":"/a"}"#),
             // codex round 1, important 1: serde's derived struct visitor
@@ -1809,7 +1809,7 @@ mod tests {
     /// The tool-error TEXT is the whole of what the model is told, so it must
     /// name every rule that actually produces the variant. codex round 1
     /// observed that this line named the segment rules only, while
-    /// `MalformedPath` is also how the router refuses an over-length path and
+    /// `MalformedPath` is also how the call parser refuses an over-length path and
     /// a NUL-bearing one — so a model that sent a 5000-byte path was told to
     /// fix its segments. Pinned by value, on all three causes.
     #[tokio::test]
@@ -1840,7 +1840,7 @@ mod tests {
             assert!(got.starts_with("tool error: path must be canonical: no empty, \".\" or \"..\" segments and no trailing \"/\"; at most 4096 bytes and no NUL byte"), "{got}");
         }
         // By VALUE, so a mutant substituting another number for the constant
-        // is caught here too, not only at the router's own boundary table.
+        // is caught here too, not only at the call parser's own boundary table.
         assert_eq!(maknae_proto::MAX_MUTATION_PATH_BYTES, 4096);
     }
     #[test]

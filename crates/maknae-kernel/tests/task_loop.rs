@@ -2143,6 +2143,190 @@ async fn cited_requests_count_actions_and_renew_the_lease() {
     );
 }
 
+fn tool(verb: Verb) -> Verb {
+    maknae_proto::tool::wrap(verb).unwrap_or_else(|v| panic!("no kernel tool sends {v:?}"))
+}
+
+fn configured_tool() -> Verb {
+    Verb::ToolInvoke {
+        call: maknae_proto::ToolCall {
+            entry: "sentinel-770-configured".into(),
+            shape: maknae_proto::tool::DEFAULT_SHAPE.into(),
+            slots: Default::default(),
+        },
+        conversation: None,
+    }
+}
+
+fn malformed_tool() -> Verb {
+    let Verb::ToolInvoke {
+        mut call,
+        conversation,
+    } = tool(read_page("/r"))
+    else {
+        unreachable!("wrap answers a ToolInvoke")
+    };
+    call.shape = "argv".into();
+    Verb::ToolInvoke { call, conversation }
+}
+
+fn read_page(path: &str) -> Verb {
+    Verb::Read {
+        path: path.into(),
+        conversation: None,
+        page: Some(maknae_proto::PageRequest {
+            offset_line: 1,
+            limit_lines: 10,
+            column: 0,
+        }),
+    }
+}
+
+/// The sub-task an agent submits as `verb` under its claimed task, in its own world:
+/// the answer, the `session.task` trail and the stored sub-task, each with the world's
+/// task ids and root named.
+async fn sub_task_submitted(tag: &str, verb: Verb) -> (String, Vec<String>, String) {
+    let w = world_with(tag, "user", true, GRANTED, TASKED_BY_HOBI);
+    let parent = w.submit("hobi", "parent").await;
+    assert_eq!(w.claimed("hobi").await, parent);
+    let records = Records::new(0);
+    let got = w.agent_with("hobi", verb, Some(parent), &records).await;
+    let Some(RespResult::Ok(Payload::TaskAccepted(view))) = got else {
+        panic!("{tag}: {got:?} {:?}", reasons(&records));
+    };
+    let sub = view.task.to_id();
+    let rec = w.store().record(&sub).unwrap();
+    let named = |text: String| {
+        text.replace(&sub.to_string(), "<sub>")
+            .replace(&parent.to_string(), "<parent>")
+            .replace(w.root.to_str().unwrap(), "<root>")
+    };
+    let trail = task_records(&records)
+        .into_iter()
+        .map(|mut r| {
+            r.ts = String::new();
+            r.session_id = 0;
+            named(format!("{r:?}"))
+        })
+        .collect();
+    let maknae_proto::Ask::Prompt { prompt } = &rec.signed.task.ask;
+    let stored = format!(
+        "{:?} {} {:?} {:?}",
+        rec.agent,
+        prompt.expose(),
+        rec.signed.task.bindings,
+        rec.parent.map(|p| p.to_string())
+    );
+    let mut view = view;
+    view.task = TaskRef::from_id(&TaskId([0; 16]));
+    (format!("{view:?}"), trail, named(stored))
+}
+
+#[tokio::test]
+async fn a_task_agent_tool_invoke_submits_as_task_submit_does() {
+    let bound = maknae_config::PROMPT_MAX_BYTES_FLOOR;
+    for (tag, prompt) in [
+        ("sub", "sentinel-770-sub".to_string()),
+        ("bound", "b".repeat(bound)),
+    ] {
+        let plain = sub_task_submitted(&format!("tool-{tag}-plain"), submit("suga", &prompt)).await;
+        let wrapped =
+            sub_task_submitted(&format!("tool-{tag}-tool"), tool(submit("suga", &prompt))).await;
+        assert!(!plain.1.is_empty(), "{tag}");
+        assert_eq!(plain, wrapped, "{tag}");
+    }
+    let w = world("tool-bound-cap", "user", true);
+    assert_eq!(
+        bound, w.cfg.prompt_max_bytes,
+        "the bound is the world's own cap"
+    );
+}
+
+#[tokio::test]
+async fn a_cited_tool_invoke_counts_and_renews_as_its_verb_does() {
+    let w = world("tool-counted", "user", true);
+    let id = w.submit("hobi", "a").await;
+    assert_eq!(w.claimed("hobi").await, id);
+    let lease = CLAIM_LEASE.as_secs() as i64;
+    w.clock.set(T0 + 100);
+    let path = w.root.join("absent.txt").to_str().unwrap().to_owned();
+    w.agent_raw("hobi", tool(read_page(&path)), Some(id), &Records::new(0))
+        .await;
+    let hot = w.store().hot(&id).unwrap();
+    assert_eq!(
+        (hot.actions, hot.last_action, hot.lease_until),
+        (1, Some(T0 + 100), T0 + 100 + lease),
+        "a kernel tool's call counts and renews"
+    );
+    w.clock.set(T0 + 200);
+    for verb in [malformed_tool(), configured_tool()] {
+        w.agent_raw("hobi", verb, Some(id), &Records::new(0)).await;
+    }
+    let hot = w.store().hot(&id).unwrap();
+    assert_eq!(
+        (hot.actions, hot.last_action, hot.lease_until),
+        (1, Some(T0 + 100), T0 + 100 + lease),
+        "a malformed call and a configured entry count and renew nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_cited_configured_tool_entry_is_refused_with_the_task_stamp() {
+    let w = world("tool-configured", "user", true);
+    let id = w.submit("hobi", "a").await;
+    assert_eq!(w.claimed("hobi").await, id);
+    let records = Records::new(0);
+    let got = w
+        .agent_with("hobi", configured_tool(), Some(id), &records)
+        .await;
+    assert!(
+        matches!(&got, Some(RespResult::Err(e)) if e.code == ProtoErrCode::Unauthorized && e.message == "not authorized"),
+        "{got:?}"
+    );
+    let recs: Vec<_> = records
+        .snapshot()
+        .into_iter()
+        .filter(|r| r.event == "request")
+        .collect();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(
+        (
+            recs[0].action.as_str(),
+            recs[0].outcome.reason.as_str(),
+            recs[0].subject.agent.as_deref(),
+            recs[0].subject.task_id.clone(),
+            recs[0].subject.tasker.clone(),
+        ),
+        (
+            "tool.invoke",
+            "tool.invoke: entry not available",
+            Some("hobi"),
+            Some(id.to_string()),
+            Some(format!("uid:{}", w.me)),
+        )
+    );
+    let sugas = w.submit("suga", "theirs").await;
+    assert_eq!(w.claimed("suga").await, sugas);
+    let records = Records::new(0);
+    let got = w
+        .agent_with("hobi", configured_tool(), Some(sugas), &records)
+        .await;
+    assert!(got.as_ref().is_none_or(unauthorized), "{got:?}");
+    let reasons: Vec<_> = records
+        .snapshot()
+        .into_iter()
+        .map(|r| r.outcome.reason)
+        .collect();
+    assert!(
+        reasons.iter().any(|r| r.contains("task-other-agent")),
+        "{reasons:?}"
+    );
+    assert!(
+        !reasons.iter().any(|r| r.contains("entry not available")),
+        "{reasons:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_lapsed_lease_closes_the_task_with_agent_lost() {
     let w = world("lapsed", "user", true);

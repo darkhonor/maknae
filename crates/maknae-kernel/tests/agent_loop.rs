@@ -28,6 +28,8 @@
 //! integration test. Nothing here can go red if the hand-mapped halves
 //! change; their faithfulness to this fixture is by inspection, and the
 //! mappers' own discriminating tests live beside them in `maknae_agent::wire`.
+//! The hand-built `read_file`, `write_file`, `list_directory` and `stat_path`
+//! legs send their verb wrapped in `ToolInvoke`, as the loop's client does (#770).
 //! `make_directory` and `delete_path` are the exception: `FixturePlane` runs
 //! them through the loop's real `LoopPlane` over one kernel connection per dial.
 mod common;
@@ -134,6 +136,10 @@ impl maknae_kernel::Egress for Scripted {
     }
 }
 
+fn tool(verb: Verb) -> Verb {
+    maknae_proto::tool::wrap(verb).unwrap_or_else(|v| panic!("no kernel tool sends {v:?}"))
+}
+
 struct FixturePlane {
     fx: Fixture,
     records: Arc<Records>,
@@ -231,11 +237,11 @@ impl Plane for FixturePlane {
         // Mapped exactly as production's `read_outcome` maps `send_verb`'s outcome.
         let held = maknae_io::open_path_for_delegation(std::path::Path::new(path)).ok();
         let (mut client, task, body) = self.fx.start_egress(
-            Verb::Read {
+            tool(Verb::Read {
                 path: path.into(),
                 conversation: Some(conversation.into()),
                 page: Some(page),
-            },
+            }),
             held.as_ref().map(|fd| fd.try_clone().unwrap()),
             Arc::clone(&self.records),
             maknae_config::transport_from_section(None).unwrap(),
@@ -304,12 +310,12 @@ impl Plane for FixturePlane {
             ),
             Err(_) => (None, maknae_proto::WriteMode::Existing),
         };
-        let verb = Verb::FsWrite {
+        let verb = tool(Verb::FsWrite {
             conversation: Some(conversation.into()),
             path: path.into(),
             content_length: content.len() as u64,
             mode,
-        };
+        });
         let (mut client, task, body) = self.fx.start_egress(
             verb,
             held.as_ref().map(|fd| fd.try_clone().unwrap()),
@@ -395,11 +401,11 @@ impl Plane for FixturePlane {
         use std::os::fd::AsFd;
         let held = maknae_io::open_directory_for_delegation(std::path::Path::new(path)).ok();
         let (mut client, task, body) = self.fx.start_egress(
-            Verb::FsList {
+            tool(Verb::FsList {
                 path: path.into(),
                 after: after.map(str::to_string),
                 conversation: Some(conversation.into()),
-            },
+            }),
             held.as_ref().map(|fd| fd.try_clone().unwrap()),
             Arc::clone(&self.records),
             maknae_config::transport_from_section(None).unwrap(),
@@ -482,10 +488,10 @@ impl Plane for FixturePlane {
         use maknae_agent::wire::{stat_outcome, WireOutcome};
         let held = maknae_io::open_path_for_stat(std::path::Path::new(path)).ok();
         let armed = held.is_some();
-        let verb = Verb::FsStat {
+        let verb = tool(Verb::FsStat {
             path: path.into(),
             conversation: Some(conversation.into()),
-        };
+        });
         match self.verb(verb, held).await.result {
             RespResult::Ok(p) => stat_outcome(Ok(WireOutcome::Payload(p))),
             RespResult::Err(e) => stat_outcome(Ok(WireOutcome::Refused {
