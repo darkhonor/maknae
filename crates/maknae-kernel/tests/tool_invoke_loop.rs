@@ -1862,7 +1862,7 @@ async fn two_remotes_need_a_selection() {
         (
             "tool.invoke",
             "deny",
-            "tool: malformed request: the task has 2 bindings; the call must select one"
+            "tool: malformed request: the work has 2 bindings; the call must select one"
         )
     );
     let (bytes, recs) = raw_answer(&fx, selecting(citing(view_issue("7"), &conv), 1)).await;

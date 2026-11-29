@@ -3010,7 +3010,7 @@ async fn a_shape_call_on_two_bindings_must_select_one() {
         ),
         (
             "deny",
-            "tool: malformed request: the task has 2 bindings; the call must select one"
+            "tool: malformed request: the work has 2 bindings; the call must select one"
         )
     );
     let records = Records::new(0);

@@ -20,7 +20,7 @@ use maknae_security::{
 
 use crate::handler::{
     discharge_for_tool_call, discharge_plan, lane_context, stamp_conversation, stamp_subject,
-    stamp_task_bindings, Stamp, TaskStamp, UnhonorableObligation,
+    stamp_work_bindings, Stamp, TaskStamp, UnhonorableObligation,
 };
 use crate::reach::WorkBound;
 use crate::task::CitedTask;
@@ -161,7 +161,12 @@ fn task_agrees(stamp: &Stamp<'_>, work: Work<'_>) -> bool {
 struct Selected<'a> {
     index: i64,
     git: &'a GitBinding,
-    reach: Option<Option<&'a BindingReach>>,
+    reach: SelectedReach<'a>,
+}
+
+enum SelectedReach<'a> {
+    NotATask,
+    Task(Option<&'a BindingReach>),
 }
 
 fn select<'a>(
@@ -176,7 +181,7 @@ fn select<'a>(
         (None, 1) => 0,
         (None, _) => {
             return Err(malformed(&format!(
-                "the task has {count} bindings; the call must select one"
+                "the work has {count} bindings; the call must select one"
             )))
         }
     };
@@ -184,7 +189,10 @@ fn select<'a>(
     Ok(Some(Selected {
         index: i64::try_from(index).map_err(|_| malformed("binding index"))?,
         git,
-        reach: bound.reach.as_ref().map(|r| r.get(index).copied()),
+        reach: match &bound.reach {
+            None => SelectedReach::NotATask,
+            Some(r) => SelectedReach::Task(r.get(index).copied()),
+        },
     }))
 }
 
@@ -213,7 +221,7 @@ fn stamp_selected(
             resource.insert(key, list);
         }
         resource.insert(RESOURCE_TOOL_BINDING, AttrValue::Int(s.index));
-        if let Some(reach) = s.reach {
+        if let SelectedReach::Task(reach) = s.reach {
             stamp_reach(resource, reach);
         }
         let decoded = decode_git_bound(resource).map_err(|_| malformed("binding values"))?;
@@ -260,7 +268,7 @@ fn stamp_argv(resource: &mut Attributes, mode: &str, argv: &[String], bound: &Wo
     resource.insert(RESOURCE_TOOL_MODE, AttrValue::Str(mode.into()));
     resource.insert(RESOURCE_TOOL_ARGV, AttrValue::List(argv.to_vec()));
     resource.insert(RESOURCE_BINDING_KINDS, AttrValue::Set(BTreeSet::new()));
-    stamp_task_bindings(resource, bound);
+    stamp_work_bindings(resource, bound);
     if let ([_], Some(reach)) = (bound.bindings.as_slice(), &bound.reach) {
         stamp_reach(resource, reach.first().copied());
     }
@@ -1080,7 +1088,7 @@ mod tests {
             (
                 Some(&two),
                 None,
-                "the task has 2 bindings; the call must select one",
+                "the work has 2 bindings; the call must select one",
             ),
             (Some(&two), Some(2), "binding: out of range"),
             (Some(&one), Some(1), "binding: out of range"),

@@ -11833,7 +11833,7 @@ mod tests {
                 .working(&id, &AgentId::parse("hobi").unwrap(), HOBI)
                 .unwrap();
             let mut resource = maknae_security::Attributes::default();
-            crate::handler::stamp_task_bindings(&mut resource, &cited.bound());
+            crate::handler::stamp_work_bindings(&mut resource, &cited.bound());
             let bound = maknae_security::decode_git_bound(&resource).unwrap();
             assert_eq!(bound.len(), 2);
             assert!(bound[1].iter().any(|(_, v)| v == BETA), "{bound:?}");

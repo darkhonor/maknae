@@ -556,7 +556,7 @@ pub(crate) fn build_tool_request_in_mode(
         );
     }
     if let Some(cited) = cited {
-        crate::handler::stamp_task_bindings(&mut resource, &cited.bound());
+        crate::handler::stamp_work_bindings(&mut resource, &cited.bound());
     }
     maknae_security::Request {
         subject: crate::handler::stamp_subject(peer_uid, home, stamp),

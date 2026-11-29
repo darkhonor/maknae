@@ -628,7 +628,7 @@ impl TaskStamp {
     }
 }
 
-pub(crate) fn stamp_task_bindings(
+pub(crate) fn stamp_work_bindings(
     resource: &mut maknae_security::Attributes,
     bound: &crate::reach::WorkBound<'_>,
 ) {
@@ -1614,7 +1614,7 @@ mod tests {
             ),
         ]);
         let mut got = Attributes::new();
-        stamp_task_bindings(&mut got, &cited.bound());
+        stamp_work_bindings(&mut got, &cited.bound());
         let mut want = Attributes::new();
         want.insert("binding.kinds", AttrValue::Set(["git".to_owned()].into()));
         want.insert(
@@ -1641,7 +1641,7 @@ mod tests {
         let unbound = crate::test_fixtures::cited_task(Vec::new());
         let mut got = Attributes::new();
         got.insert("binding.kinds", AttrValue::Set(["git".to_owned()].into()));
-        stamp_task_bindings(&mut got, &unbound.bound());
+        stamp_work_bindings(&mut got, &unbound.bound());
         assert_eq!(got, empty);
 
         let call = maknae_config::ToolCall {
