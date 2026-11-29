@@ -70,7 +70,7 @@ impl Launched {
 
 /// Dropping the launcher closes its connection, and the helper then stops everything it started.
 ///
-/// A launch is registered with the helper before its first await; a stop records a cutoff, and a launch from this launcher that registers after the cutoff is stopped at once.
+/// A launch is registered with the helper before its first await. `stop_task(t)` is helper-wide and permanent: it stops `t`'s launches from every launcher, and `t` is never launched again. `stop_all` stops what this launcher registered at or before it.
 ///
 /// `launch` must return within a bound the implementation sets (#755).
 pub trait Launcher: Send {

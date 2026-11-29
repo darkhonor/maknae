@@ -392,7 +392,7 @@ impl<K: KeySupply, D: Dial, L: Launcher> LoopPlane<K, D, L> {
         }
     }
 
-    /// Stops what this plane's launcher started for `task`.
+    /// Stops every launch for `task` on this plane's helper, whichever launcher started it.
     pub async fn stop_launched(&mut self, task: TaskId) {
         self.launcher.stop_task(task).await;
     }
