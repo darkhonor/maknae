@@ -12,6 +12,8 @@ use zeroize::Zeroizing;
 pub const LAUNCH_STOP_POLL: Duration = Duration::from_millis(100);
 
 /// The call's stdin and file slot contents, which the helper checks against the signed hashes.
+/// Each file is keyed by its signed `files.path`, and the helper matches it by that path, never
+/// by position.
 #[derive(Default)]
 pub struct LaunchInputs {
     pub stdin: Option<Zeroizing<Vec<u8>>>,
@@ -70,7 +72,12 @@ impl Launched {
 
 /// Dropping the launcher closes its connection, and the helper then stops everything it started.
 ///
-/// A launch is registered with the helper before its first await. `stop_task(t)` is helper-wide and permanent: it stops `t`'s launches from every launcher, and `t` is never launched again. `stop_all` stops what this launcher registered at or before it.
+/// A launch is registered with the helper before its first await. `stop_task(t)` is helper-wide
+/// and permanent: it stops `t`'s launches from every launcher, and `t` is never launched again.
+/// `stop_all` stops what this launcher registered at or before it.
+///
+/// The helper checks `inputs` against the signed `stdin.sha256`, and each file against the
+/// `files.sha256` entry beside its own `files.path`, in any order.
 ///
 /// `launch` must return within a bound the implementation sets (#755).
 pub trait Launcher: Send {

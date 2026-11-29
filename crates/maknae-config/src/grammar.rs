@@ -639,7 +639,8 @@ fn bound_value<'a>(kind: &str, field: &str, bound: &'a Bound) -> Result<&'a str,
     Ok(value)
 }
 
-fn slot_file_path(slot: &str) -> String {
+/// Where a file slot's content is placed, which the kernel signs as its `files.path`.
+pub fn slot_file_path(slot: &str) -> String {
     format!("{SLOT_FILE_DIR}/{slot}")
 }
 

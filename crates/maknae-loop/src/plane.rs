@@ -720,7 +720,9 @@ pub(crate) fn launch_inputs(catalog: Option<&Graph>, call: &ConfiguredCall) -> L
         let bytes = || zeroize::Zeroizing::new(value.expose().as_bytes().to_vec());
         match slot.at {
             maknae_graph::catalog::CatalogSlotAt::Stdin => inputs.stdin = Some(bytes()),
-            maknae_graph::catalog::CatalogSlotAt::File => inputs.files.push((slot.name, bytes())),
+            maknae_graph::catalog::CatalogSlotAt::File => inputs
+                .files
+                .push((maknae_config::slot_file_path(&slot.name), bytes())),
             maknae_graph::catalog::CatalogSlotAt::Token
             | maknae_graph::catalog::CatalogSlotAt::Option => {}
         }
@@ -2162,7 +2164,7 @@ mod tests {
             assert_eq!(got, ConfiguredOutcome::Exited(0));
             let line = log.lock().unwrap()[0].clone();
             assert!(
-                line.ends_with(r#"LaunchInputs { stdin: Some("<17 bytes>"), files: ["notes: <18 bytes>"] } false"#),
+                line.ends_with(r#"LaunchInputs { stdin: Some("<17 bytes>"), files: ["/run/maknae/slots/notes: <18 bytes>"] } false"#),
                 "{line}"
             );
             let seen = plane.link_for_test().finish().await;
@@ -2186,7 +2188,7 @@ mod tests {
                 Some(&b"sentinel-771-body"[..])
             );
             assert_eq!(inputs.files.len(), 1);
-            assert_eq!(inputs.files[0].0, "notes");
+            assert_eq!(inputs.files[0].0, maknae_config::slot_file_path("notes"));
             assert_eq!(&inputs.files[0].1[..], b"sentinel-771-notes");
             let none = |i: LaunchInputs| i.stdin.is_none() && i.files.is_empty();
             assert!(none(launch_inputs(None, &shaped("gh"))));

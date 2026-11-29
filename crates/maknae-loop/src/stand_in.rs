@@ -656,23 +656,45 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+fn signed_list<'a>(signed: &'a WireObligation, key: &str) -> Option<&'a [String]> {
+    match signed.params.get(key) {
+        None => Some(&[]),
+        Some(WireAttr::List(items)) => Some(items),
+        Some(WireAttr::Str(_) | WireAttr::Int(_) | WireAttr::Bool(_) | WireAttr::Set(_)) => None,
+    }
+}
+
+/// Each file is matched to the signed hash beside its own `files.path`, in any order.
 fn inputs_match(signed: &WireObligation, inputs: &LaunchInputs) -> bool {
     let stdin = match (signed.params.get("stdin.sha256"), &inputs.stdin) {
         (None, None) => true,
         (Some(WireAttr::Str(want)), Some(got)) => *want == sha256_hex(got),
         _ => false,
     };
-    let want: &[String] = match signed.params.get("files.sha256") {
-        None => &[],
-        Some(WireAttr::List(want)) => want,
-        Some(_) => return false,
+    let (Some(paths), Some(hashes)) = (
+        signed_list(signed, "files.path"),
+        signed_list(signed, "files.sha256"),
+    ) else {
+        return false;
     };
+    let want: BTreeMap<&str, &str> = paths
+        .iter()
+        .map(String::as_str)
+        .zip(hashes.iter().map(String::as_str))
+        .collect();
+    let given: BTreeMap<&str, String> = inputs
+        .files
+        .iter()
+        .map(|(path, got)| (path.as_str(), sha256_hex(got)))
+        .collect();
     stdin
-        && want.len() == inputs.files.len()
+        && paths.len() == hashes.len()
+        && want.len() == paths.len()
+        && given.len() == inputs.files.len()
+        && want.len() == given.len()
         && want
             .iter()
-            .zip(&inputs.files)
-            .all(|(want, (_, got))| *want == sha256_hex(got))
+            .all(|(path, hash)| given.get(path).is_some_and(|got| got == hash))
 }
 
 fn seen_target() -> TargetRequired {
@@ -1601,6 +1623,8 @@ mod tests {
             "stdin.sha256".into(),
             WireAttr::Str(sha256_hex(b"sentinel-771-right")),
         );
+        ob.params
+            .insert("files.path".into(), WireAttr::List(vec![BODY.into()]));
         ob.params.insert(
             "files.sha256".into(),
             WireAttr::List(vec![sha256_hex(b"sentinel-771-body")]),
@@ -1608,18 +1632,32 @@ mod tests {
         let ob = r.sign(ob);
         let inputs = |stdin: &[u8], body: &[u8]| LaunchInputs {
             stdin: Some(Zeroizing::new(stdin.to_vec())),
-            files: vec![("body".into(), Zeroizing::new(body.to_vec()))],
+            files: vec![(BODY.into(), Zeroizing::new(body.to_vec()))],
+        };
+        let file = |path: &str| {
+            (
+                path.to_string(),
+                Zeroizing::new(b"sentinel-771-body".to_vec()),
+            )
         };
         let cases = [
             inputs(b"sentinel-771-wrong", b"sentinel-771-body"),
             inputs(b"sentinel-771-right", b"sentinel-771-wrong"),
             LaunchInputs {
                 stdin: None,
-                files: vec![("body".into(), Zeroizing::new(b"sentinel-771-body".to_vec()))],
+                files: vec![file(BODY)],
             },
             LaunchInputs {
                 stdin: Some(Zeroizing::new(b"sentinel-771-right".to_vec())),
                 files: vec![],
+            },
+            LaunchInputs {
+                stdin: Some(Zeroizing::new(b"sentinel-771-right".to_vec())),
+                files: vec![file("/run/maknae/slots/sentinel-771-other")],
+            },
+            LaunchInputs {
+                stdin: Some(Zeroizing::new(b"sentinel-771-right".to_vec())),
+                files: vec![file(BODY), file(BODY)],
             },
         ];
         for (n, given) in cases.into_iter().enumerate() {
@@ -1661,6 +1699,58 @@ mod tests {
             LaunchError::Refused,
             "inputs the launch never signed"
         );
+    }
+
+    const BODY: &str = "/run/maknae/slots/body";
+    const NOTES: &str = "/run/maknae/slots/notes";
+
+    #[tokio::test]
+    async fn files_are_matched_by_their_signed_path_not_their_order() {
+        let r = rig();
+        let s = r.stand_in(Behaviour::Exit(0));
+        let mut l = s.launcher();
+        let signed = |id: u8| {
+            let mut ob = r.unsigned(id, None);
+            ob.params.insert(
+                "files.path".into(),
+                WireAttr::List(vec![BODY.into(), NOTES.into()]),
+            );
+            ob.params.insert(
+                "files.sha256".into(),
+                WireAttr::List(vec![
+                    sha256_hex(b"sentinel-771-body"),
+                    sha256_hex(b"sentinel-771-notes"),
+                ]),
+            );
+            r.sign(ob)
+        };
+        let given = |files: [(&str, &[u8]); 2]| LaunchInputs {
+            stdin: None,
+            files: files
+                .into_iter()
+                .map(|(p, b)| (p.to_string(), Zeroizing::new(b.to_vec())))
+                .collect(),
+        };
+        let swapped = launch_with(
+            &mut l,
+            signed(1),
+            LaunchCredentials::new([1; 16]),
+            given([(NOTES, b"sentinel-771-notes"), (BODY, b"sentinel-771-body")]),
+            None,
+        )
+        .await;
+        assert_eq!(exit_of(swapped.unwrap()).await, LaunchExit::Code(0));
+        let crossed = launch_with(
+            &mut l,
+            signed(2),
+            LaunchCredentials::new([2; 16]),
+            given([(BODY, b"sentinel-771-notes"), (NOTES, b"sentinel-771-body")]),
+            None,
+        )
+        .await;
+        assert_eq!(crossed.unwrap_err(), LaunchError::Refused);
+        assert_eq!(s.refusals(), [StandInRefusal::Inputs]);
+        assert_eq!(s.launches().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
