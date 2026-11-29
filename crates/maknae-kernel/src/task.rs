@@ -577,6 +577,17 @@ impl Held {
         })
     }
 
+    /// The task, while it is `Working` with no close or hold owed and its parent, if any,
+    /// not ended.
+    fn working_unclosed(&self, id: &TaskId) -> Option<&TaskRecord> {
+        self.live(id).filter(|r| {
+            r.state == TaskState::Working
+                && !self.closing.contains_key(id)
+                && !self.holding.contains_key(id)
+                && !self.parent_ended(r)
+        })
+    }
+
     /// Whether `r` was given under a task that is gone, neither working, held nor due a
     /// hold, or started again since: no tasker can reach it any more.
     fn parent_ended(&self, r: &TaskRecord) -> bool {
@@ -2001,7 +2012,9 @@ impl TaskStore {
         let working = held
             .tasks
             .iter()
-            .find(|(id, r)| r.state == TaskState::Working && held.held_by(id, agent, uid).is_some())
+            .find(|(id, _)| {
+                held.working_unclosed(id).is_some() && held.held_by(id, agent, uid).is_some()
+            })
             .map(|(id, r)| {
                 let addendum = r
                     .addendum
@@ -2288,19 +2301,13 @@ impl TaskStore {
     ) -> Result<CitedTask, TaskRefusal> {
         let held = self.held();
         let signed = owned(&held, id, agent, uid)?;
-        match held.live(id).map(|r| (r.state, r)) {
-            Some((TaskState::Working, rec)) => Ok(CitedTask {
-                signed,
-                root: rec.root.clone(),
-                start: run_of(&held, id),
-                addendum: rec.addendum.clone(),
-            }),
-            Some((
-                TaskState::Queued | TaskState::Reported | TaskState::Closed | TaskState::Held,
-                _,
-            ))
-            | None => Err(TaskRefusal::NotWorking),
-        }
+        let rec = held.working_unclosed(id).ok_or(TaskRefusal::NotWorking)?;
+        Ok(CitedTask {
+            signed,
+            root: rec.root.clone(),
+            start: run_of(&held, id),
+            addendum: rec.addendum.clone(),
+        })
     }
 
     /// `read`, taken under the lock a stop takes, while `cited` is still `Working` in the run
@@ -2312,7 +2319,7 @@ impl TaskStore {
     ) -> Option<T> {
         let held = self.held();
         let id = &cited.signed.task.task_id;
-        let working = held.live(id).is_some_and(|r| r.state == TaskState::Working);
+        let working = held.working_unclosed(id).is_some();
         (working && run_of(&held, id) == cited.start).then(read)
     }
 
@@ -2959,12 +2966,7 @@ fn run_of(held: &Held, id: &TaskId) -> u64 {
 }
 
 fn working_parent<'h>(held: &'h Held, parent: &TaskId) -> Result<&'h TaskRecord, TaskRefusal> {
-    held.live(parent)
-        .filter(|p| {
-            p.state == TaskState::Working
-                && !held.holding.contains_key(parent)
-                && !held.closing.contains_key(parent)
-        })
+    held.working_unclosed(parent)
         .ok_or(TaskRefusal::ParentNotHeld)
 }
 
@@ -6894,6 +6896,37 @@ mod tests {
         assert_ne!(again.start, cited.start);
         assert_eq!(store.while_working(&cited, || 7), None, "an earlier run");
         assert_eq!(store.while_working(&again, || 7), Some(7));
+        type Mark = fn(&mut Held, TaskId, bool);
+        let marks: [(&str, Mark); 3] = [
+            ("closing", |h, t, on| {
+                if on {
+                    h.closing.insert(t, TaskClose::AgentLost);
+                } else {
+                    h.closing.remove(&t);
+                }
+            }),
+            ("due a hold", |h, t, on| {
+                if on {
+                    h.holding.insert(t, Contained::Tasker);
+                } else {
+                    h.holding.remove(&t);
+                }
+            }),
+            ("its parent ended", |h, t, on| {
+                h.tasks.get_mut(&t).unwrap().parent = on.then_some(TaskId([0x55; 16]));
+            }),
+        ];
+        for (case, mark) in marks {
+            mark(&mut store.held(), task, true);
+            assert_eq!(store.while_working(&again, || 7), None, "{case}");
+            assert_eq!(
+                store.working(&task, &hobi, HOBI).map(|_| ()),
+                Err(TaskRefusal::Unknown),
+                "{case}"
+            );
+            mark(&mut store.held(), task, false);
+            assert_eq!(store.while_working(&again, || 7), Some(7), "{case}");
+        }
         store.stop(&task, &Tasker::Uid(BOB)).unwrap();
         assert_eq!(store.while_working(&again, || 7), None, "stopped");
     }
