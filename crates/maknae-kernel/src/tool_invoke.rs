@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use maknae_config::AgentId;
 use maknae_io::DirectoryIdentity;
+use maknae_proto::launch::MAX_OBLIGATION_SPAN;
 use maknae_proto::tool::{ARGV_SHAPE, ARGV_SLOT, BINDING_SLOT};
 use maknae_proto::{InvocationId, Payload, SlotValue, ToolCall, WireObligation};
 use maknae_security::{tool_launch as key, workspace_mask, AttrValue, Lane, Obligation};
@@ -363,6 +364,7 @@ pub(crate) struct Sealed {
 pub(crate) enum SealRefusal {
     Malformed,
     NoDeadline,
+    OverSpan,
     NoWorkspace,
     Clock,
     Random,
@@ -374,6 +376,7 @@ impl SealRefusal {
         match self {
             SealRefusal::Malformed => "tool.invoke: the obligations could not be sealed",
             SealRefusal::NoDeadline => "tool.invoke: no deadline",
+            SealRefusal::OverSpan => "tool.invoke: the deadline is past the longest launch span",
             SealRefusal::NoWorkspace => "tool.invoke: the workspace was not identified",
             SealRefusal::Clock => "tool.invoke: no clock",
             SealRefusal::Random => "tool.invoke: no invocation id",
@@ -397,6 +400,10 @@ pub(crate) fn deadline_ms(
         (None, None) => return None,
     };
     now_ms.checked_add(span)
+}
+
+fn span_ms() -> u64 {
+    u64::try_from(MAX_OBLIGATION_SPAN.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn int(n: u64) -> Option<AttrValue> {
@@ -429,8 +436,12 @@ pub(crate) fn seal(
         launch.params.str(key::TIMEOUT),
         now_ms,
     )
-    .and_then(int)
     .ok_or(SealRefusal::NoDeadline)?;
+    if deadline - now_ms > span_ms() {
+        return Err(SealRefusal::OverSpan);
+    }
+    let deadline = int(deadline).ok_or(SealRefusal::NoDeadline)?;
+    let issued = int(now_ms).ok_or(SealRefusal::Clock)?;
     let mut id = [0u8; 16];
     maknae_crypto::random::fill(&mut id).map_err(|_| SealRefusal::Random)?;
     let invocation = InvocationId(id);
@@ -445,6 +456,7 @@ pub(crate) fn seal(
     let p = &mut launch.params;
     p.insert(key::INVOCATION_ID, AttrValue::Str(invocation.to_hex()));
     p.insert(key::DEADLINE, deadline);
+    p.insert(key::ISSUED, issued);
     if let Some(conversation) = conversation {
         p.insert(key::CONVERSATION, AttrValue::Str(conversation.to_string()));
     }
@@ -612,6 +624,7 @@ mod tests {
         assert!(id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         assert_eq!(*id, sealed.invocation.to_hex());
         assert_eq!(p.get(key::DEADLINE), Some(&WireAttr::Int(301_000)));
+        assert_eq!(p.get(key::ISSUED), Some(&WireAttr::Int(1_000)));
         assert_eq!(
             p.get(key::CONVERSATION),
             Some(&WireAttr::Str("sentinel-771-conv".into()))
@@ -648,6 +661,24 @@ mod tests {
         for absent in [key::CONVERSATION, key::WORKSPACE_DEV, key::WORKSPACE_INO] {
             assert_eq!(p.get(absent), None, "{absent}");
         }
+    }
+
+    #[test]
+    fn seal_refuses_a_deadline_past_the_longest_span() {
+        let signer = Recording::default();
+        let span = span_ms();
+        let at = |lifetime: String| launch(&[(key::LIFETIME_MAX, lifetime.as_str())]);
+        let got = seal(vec![at(format!("{}ms", span + 1))], None, None, 5, &signer);
+        assert_eq!(got.err(), Some(SealRefusal::OverSpan));
+        assert!(signer.0.lock().unwrap().is_empty());
+        let sealed = seal(vec![at(format!("{span}ms"))], None, None, 5, &signer).unwrap();
+        let p = &sealed.obligation.params;
+        assert_eq!(p.get(key::ISSUED), Some(&WireAttr::Int(5)));
+        assert_eq!(p.get(key::DEADLINE), Some(&WireAttr::Int(5 + span as i64)));
+        assert!(
+            span >= 30 * 60_000,
+            "the longest shipped lifetime.max is 30m"
+        );
     }
 
     #[test]
@@ -880,6 +911,10 @@ mod tests {
                 "tool.invoke: the obligations could not be sealed",
             ),
             (SealRefusal::NoDeadline, "tool.invoke: no deadline"),
+            (
+                SealRefusal::OverSpan,
+                "tool.invoke: the deadline is past the longest launch span",
+            ),
             (
                 SealRefusal::NoWorkspace,
                 "tool.invoke: the workspace was not identified",

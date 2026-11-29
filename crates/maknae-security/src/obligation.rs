@@ -77,6 +77,7 @@ pub mod tool_launch {
     pub const SUBJECT_UID: &str = "subject.uid";
     pub const INVOCATION_ID: &str = "invocation.id";
     pub const DEADLINE: &str = "deadline";
+    pub const ISSUED: &str = "issued";
     pub const CONVERSATION: &str = "conversation";
     pub const WORKSPACE_MASK: &str = "workspace.mask";
     pub const WORKSPACE_DEV: &str = "workspace.dev";

@@ -816,6 +816,11 @@ async fn a_granted_configured_call_answers_a_signed_launch_and_is_recorded() {
         "{before} {deadline} {after}"
     );
     assert_eq!(
+        ob.params.get("issued"),
+        Some(&WireAttr::Int((deadline - minute) as i64)),
+        "issued is the decision time the deadline is counted from"
+    );
+    assert_eq!(
         ob.params.get("argv"),
         Some(&WireAttr::List(vec!["build".into(), "--x".into()]))
     );

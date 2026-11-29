@@ -2496,6 +2496,64 @@ async fn a_stop_mid_launch_stops_the_launched_work() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_contained_task_released_and_reclaimed_launches_on_a_fresh_obligation() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = tool_world("tool771-contained", Behaviour::Run);
+    let id = w.submit("sentinel-771-contained-prompt").await;
+    let model = Model::script(vec![
+        cargo_call("c1", &["build", "x"]),
+        cargo_call("c2", &["build", "y"]),
+        answer("sentinel-771-answer"),
+    ]);
+    let d = start(&w, &model);
+    let p = start_poller(&w, &model, &d);
+    until_running(&w, 1).await;
+    p.until_polls(1).await;
+    let bindings = maknae_authz_basic::PolicyPaths::in_dir(&w.root).bindings;
+    let bound = std::fs::read_to_string(&bindings).unwrap();
+    common::write_0640(
+        &bindings,
+        &format!("{bound}  adversary: [{{uid: {HOBI_UID}}}]\n"),
+    );
+    w.pdp.baseline().reload_from_file().unwrap();
+    p.step();
+    d.until("the refused poll ends the task", |d| {
+        !d.endings().is_empty()
+    })
+    .await;
+    assert_eq!(d.endings(), [(Some(id), Ending::Held)]);
+    until_running(&w, 0).await;
+    assert_eq!(w.stand_in.stop_calls(), 1);
+    common::write_0640(&bindings, &bound);
+    w.pdp.baseline().reload_from_file().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while w.stand_in.launches().len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no fresh launch after the release; refusals {:?}, exits {:?}",
+            w.stand_in.refusals(),
+            w.stand_in.exits()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let launches = w.stand_in.launches();
+    let task = maknae_proto::WireAttr::Str(id.to_string());
+    assert!(launches.iter().all(|l| l.params.get("task") == Some(&task)));
+    let issued = |l: &maknae_proto::WireObligation| match l.params.get("issued") {
+        Some(maknae_proto::WireAttr::Int(n)) => *n,
+        other => panic!("issued {other:?}"),
+    };
+    assert!(issued(&launches[1]) > issued(&launches[0]));
+    until_running(&w, 1).await;
+    assert!(
+        w.stand_in.refusals().is_empty(),
+        "{:?}",
+        w.stand_in.refusals()
+    );
+    end(d, p).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_launcher_stops_its_work() {
     let _one = ONE_DAEMON.lock().await;
     let w = tool_world("tool771-dropped", Behaviour::Run);

@@ -72,9 +72,10 @@ impl Launched {
 
 /// Dropping the launcher closes its connection, and the helper then stops everything it started.
 ///
-/// A launch is registered with the helper before its first await. `stop_task(t)` is helper-wide
-/// and permanent: it stops `t`'s launches from every launcher, and `t` is never launched again.
-/// `stop_all` stops what this launcher registered at or before it.
+/// A launch is registered with the helper before its first await. `stop_task(t)` is helper-wide:
+/// it stops `t`'s launches from every launcher, and refuses every obligation for `t` whose signed
+/// `issued` is at or before the stop, across a helper restart. `stop_all` stops what this
+/// launcher registered at or before it.
 ///
 /// The helper checks `inputs` against the signed `stdin.sha256`, and each file against the
 /// `files.sha256` entry beside its own `files.path`, in any order.

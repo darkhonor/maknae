@@ -74,7 +74,7 @@ mod tests {
     }
 
     fn launch() -> WireObligation {
-        let params: [(&str, WireAttr); 41] = [
+        let params: [(&str, WireAttr); 42] = [
             ("entry", str_("github-read")),
             ("program", str_("gh")),
             ("mode", str_("shape")),
@@ -112,6 +112,7 @@ mod tests {
             ("subject.uid", WireAttr::Int(1000)),
             ("invocation.id", str_(&"ab".repeat(16))),
             ("deadline", WireAttr::Int(1_800_000_000_000)),
+            ("issued", WireAttr::Int(1_799_999_000_000)),
             ("conversation", str_("sentinel-771-conv")),
             ("workspace.mask", WireAttr::List(list(&["/w/.env"]))),
             ("workspace.dev", WireAttr::Int(7)),

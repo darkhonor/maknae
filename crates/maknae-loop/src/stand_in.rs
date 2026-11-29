@@ -1,12 +1,16 @@
 //! The launch helper's test stand-in (#771): the contract #755's helper must meet. It verifies
 //! the kernel's signature, refuses a replayed or expired launch, checks the uid, the credential
 //! frame and the workspace descriptor, and stops by task, by launcher, by the dead-man rule, by
-//! the kernel's control-plane order (held until its release) and at each launch's deadline.
+//! the kernel's control-plane order and at each launch's deadline. A scope's stop at time S
+//! refuses every obligation it covers issued at or before S, and a non-task stop holds the rest
+//! until its release; the stop records persist beside the seen ids.
 use crate::launch::{LaunchError, LaunchExit, LaunchInputs, Launched, Launcher};
 use maknae_config::AgentId;
 use maknae_io::credential::LaunchCredentials;
 use maknae_io::{AnchorRequired, IoError, IoKind, Mode, StrategyPref, TargetRequired};
-use maknae_proto::launch::{decode_launch_frame, encode_launch_frame, LAUNCH_FRAME_MAX};
+use maknae_proto::launch::{
+    decode_launch_frame, encode_launch_frame, LAUNCH_FRAME_MAX, MAX_OBLIGATION_SPAN,
+};
 use maknae_proto::{
     HelperNotice, InvocationId, Notice, StopScope, TaskId, WireAttr, WireObligation,
 };
@@ -22,7 +26,9 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 const SEEN_FILE: &str = "seen-ids";
-const SEEN_MAX: u64 = 1 << 20;
+const STOPS_FILE: &str = "stop-records";
+const RECORD_MAX: u64 = 1 << 20;
+const TASK_KEY: &str = "task:";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCH_EVERY: Duration = Duration::from_millis(20);
 
@@ -38,7 +44,9 @@ pub enum StandInRefusal {
     BadSignature(LaunchSignatureError),
     Replayed,
     Expired,
+    Issued,
     Seen,
+    Stops,
     Frame,
     Credentials,
     NotMine,
@@ -52,11 +60,14 @@ pub enum StandInError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SeenFile {
+enum FileState {
     Held,
     Damaged,
     Gone,
 }
+
+/// Each stop's scope key, its helper time and whether it still holds what it covers.
+type Stops = BTreeMap<String, (u64, bool)>;
 
 struct Running {
     launcher: u64,
@@ -87,8 +98,36 @@ enum Held {
     Site,
 }
 
+impl Held {
+    fn key(&self) -> String {
+        match self {
+            Held::Agent(a) => format!("agent:{}", a.as_str()),
+            Held::User(uid) => format!("user:{uid}"),
+            Held::Site => "site".into(),
+        }
+    }
+}
+
+fn task_key(task: TaskId) -> String {
+    format!("{TASK_KEY}{task}")
+}
+
+/// A record covers its task's obligations, and a non-task record covers every obligation here.
+fn stopped(stops: &Stops, task: Option<TaskId>, issued: u64) -> bool {
+    let own = task.map(task_key);
+    stops.iter().any(|(key, (at, held))| {
+        let covers = !key.starts_with(TASK_KEY) || own.as_ref() == Some(key);
+        covers && (*held || issued <= *at)
+    })
+}
+
+fn span_ms() -> u64 {
+    u64::try_from(MAX_OBLIGATION_SPAN.as_millis()).unwrap_or(u64::MAX)
+}
+
 struct State {
-    seen: SeenFile,
+    seen: FileState,
+    stops: FileState,
     running: BTreeMap<InvocationId, Running>,
     launchers: BTreeMap<u64, LauncherState>,
     next_launcher: u64,
@@ -96,8 +135,7 @@ struct State {
     launches: Vec<WireObligation>,
     stop_calls: usize,
     unresolved: Vec<String>,
-    stopped_tasks: std::collections::BTreeSet<TaskId>,
-    held: std::collections::BTreeSet<Held>,
+    task_cutoffs: BTreeMap<TaskId, u64>,
     registered_all: u64,
     cutoff_helper: u64,
     unheld_releases: Vec<StopScope>,
@@ -121,21 +159,16 @@ impl State {
         }
     }
 
-    /// A stopped task is never launched for again, nor anything while a scope stop is held; a
-    /// launcher's stop, and a scope stop even once released, cut what was registered before it.
+    /// Every stop cuts a launch registered at or before it, whenever its obligation was issued.
     fn cut(&self, reg: &Registration) -> bool {
-        reg.task.is_some_and(|t| self.stopped_tasks.contains(&t))
-            || !self.held.is_empty()
+        reg.task
+            .and_then(|t| self.task_cutoffs.get(&t))
+            .is_some_and(|cutoff| reg.helper_seq <= *cutoff)
             || reg.helper_seq <= self.cutoff_helper
             || self
                 .launchers
                 .get(&reg.launcher)
                 .is_none_or(|l| reg.seq <= l.cutoff_all)
-    }
-
-    fn stop_task(&mut self, task: TaskId) {
-        self.stopped_tasks.insert(task);
-        self.stop_where(|r| r.task == Some(task));
     }
 }
 
@@ -172,8 +205,8 @@ pub struct StandInLauncher {
 }
 
 impl StandIn {
-    /// `clock` is unix milliseconds. A missing seen-id file is a first run; one that cannot be
-    /// read or decoded refuses every launch and is never overwritten.
+    /// `clock` is unix milliseconds. A missing seen-id or stop-record file is a first run; one
+    /// that cannot be read or decoded refuses every launch and is never overwritten.
     pub fn new(
         runtime_dir: &Path,
         trust: Arc<TrustBundle>,
@@ -192,14 +225,8 @@ impl StandIn {
             StrategyPref::Auto,
         )
         .map_err(StandInError::RuntimeDir)?;
-        let seen = match read_seen(&runtime) {
-            Ok(Some(_)) => SeenFile::Held,
-            Ok(None) => match publish_seen(&runtime, &BTreeMap::new()) {
-                Ok(()) => SeenFile::Held,
-                Err(_) => SeenFile::Damaged,
-            },
-            Err(()) => SeenFile::Damaged,
-        };
+        let seen = first_run::<Seen>(&runtime);
+        let stops = first_run::<Stops>(&runtime);
         let shared = Arc::new(Shared {
             runtime,
             trust,
@@ -210,6 +237,7 @@ impl StandIn {
             clock,
             state: Mutex::new(State {
                 seen,
+                stops,
                 running: BTreeMap::new(),
                 launchers: BTreeMap::new(),
                 next_launcher: 0,
@@ -217,8 +245,7 @@ impl StandIn {
                 launches: Vec::new(),
                 stop_calls: 0,
                 unresolved: Vec::new(),
-                stopped_tasks: Default::default(),
-                held: Default::default(),
+                task_cutoffs: BTreeMap::new(),
                 registered_all: 0,
                 cutoff_helper: 0,
                 unheld_releases: Vec::new(),
@@ -259,21 +286,21 @@ impl StandIn {
     /// The kernel's control-plane order. A non-task stop holds until its `Release`; a task stop
     /// has none.
     pub fn order(&self, notice: &Notice<HelperNotice>) {
-        let mut st = self.shared.lock();
+        let shared = &self.shared;
+        let mut st = shared.lock();
         match &notice.body {
-            HelperNotice::Stop(StopScope::Task(t)) => st.stop_task(*t),
+            HelperNotice::Stop(StopScope::Task(t)) => shared.stop_task_in(&mut st, *t),
             HelperNotice::Stop(scope) => {
-                if let Some(held) = self.shared.covering(&mut st, scope) {
-                    st.held.insert(held);
+                if let Some(held) = shared.covering(&mut st, scope) {
+                    shared.record_stop(&mut st, held.key(), true);
                     st.cutoff_helper = st.registered_all;
                     st.stop_where(|_| true);
                 }
             }
             HelperNotice::Release(scope) => {
-                let lifted = self
-                    .shared
+                let lifted = shared
                     .covering(&mut st, scope)
-                    .is_some_and(|held| st.held.remove(&held));
+                    .is_some_and(|held| shared.release(&mut st, &held.key()));
                 if !lifted {
                     st.unheld_releases.push(scope.clone());
                 }
@@ -401,8 +428,17 @@ impl Shared {
             .and_then(|d| u64::try_from(d).ok())
             .filter(|d| *d > now)
             .ok_or(StandInRefusal::Expired)?;
+        let issued = signed_int(&signed, "issued")
+            .and_then(|i| u64::try_from(i).ok())
+            .filter(|i| {
+                deadline
+                    .checked_sub(*i)
+                    .is_some_and(|span| span <= span_ms())
+            })
+            .ok_or(StandInRefusal::Issued)?;
         let mut st = self.lock();
         let mut seen = self.seen(&mut st, now)?;
+        let stops = self.stops(&mut st, now)?;
         if seen.contains_key(&invocation.0) {
             return Err(StandInRefusal::Replayed);
         }
@@ -417,12 +453,12 @@ impl Shared {
             return Err(StandInRefusal::Inputs);
         }
         seen.insert(invocation.0, deadline);
-        if publish_seen(&self.runtime, &seen).is_err() {
-            st.seen = SeenFile::Damaged;
+        if publish(&self.runtime, &seen).is_err() {
+            st.seen = FileState::Damaged;
             return Err(StandInRefusal::Seen);
         }
         let (tx, rx) = oneshot::channel();
-        if st.cut(&reg) {
+        if st.cut(&reg) || stopped(&stops, reg.task, issued) {
             st.exits.push((invocation, LaunchExit::Stopped));
             let _ = tx.send(LaunchExit::Stopped);
             return Ok(rx);
@@ -450,25 +486,60 @@ impl Shared {
 
     /// The seen ids still inside their deadline. A file gone after start, or one that cannot be
     /// read, refuses this launch and every later one.
-    fn seen(&self, st: &mut State, now: u64) -> Result<BTreeMap<[u8; 16], u64>, StandInRefusal> {
-        match st.seen {
-            SeenFile::Held => {}
-            SeenFile::Damaged | SeenFile::Gone => return Err(StandInRefusal::Seen),
+    fn seen(&self, st: &mut State, now: u64) -> Result<Seen, StandInRefusal> {
+        let mut seen: Seen = held_file(&self.runtime, &mut st.seen).ok_or(StandInRefusal::Seen)?;
+        seen.retain(|_, deadline| *deadline > now);
+        Ok(seen)
+    }
+
+    /// The stop records, pruned of every released one older than the longest launch span, under
+    /// the seen ids' rules.
+    fn stops(&self, st: &mut State, now: u64) -> Result<Stops, StandInRefusal> {
+        let mut stops: Stops =
+            held_file(&self.runtime, &mut st.stops).ok_or(StandInRefusal::Stops)?;
+        let before = stops.len();
+        stops.retain(|_, (at, held)| *held || at.saturating_add(span_ms()) > now);
+        if stops.len() != before && publish(&self.runtime, &stops).is_err() {
+            st.stops = FileState::Damaged;
+            return Err(StandInRefusal::Stops);
         }
-        match read_seen(&self.runtime) {
-            Ok(Some(mut seen)) => {
-                seen.retain(|_, deadline| *deadline > now);
-                Ok(seen)
-            }
-            Ok(None) => {
-                st.seen = SeenFile::Gone;
-                Err(StandInRefusal::Seen)
-            }
-            Err(()) => {
-                st.seen = SeenFile::Damaged;
-                Err(StandInRefusal::Seen)
-            }
+        Ok(stops)
+    }
+
+    /// A record the stop-record file cannot take leaves it damaged, which refuses every launch.
+    fn record_stop(&self, st: &mut State, key: String, hold: bool) {
+        let now = (self.clock)();
+        let Ok(mut stops) = self.stops(st, now) else {
+            return;
+        };
+        let record = stops.entry(key).or_insert((now, hold));
+        record.0 = record.0.max(now);
+        record.1 |= hold;
+        if publish(&self.runtime, &stops).is_err() {
+            st.stops = FileState::Damaged;
         }
+    }
+
+    /// Lifts a held stop, keeping its time; false when `key` holds nothing.
+    fn release(&self, st: &mut State, key: &str) -> bool {
+        let now = (self.clock)();
+        let Ok(mut stops) = self.stops(st, now) else {
+            return false;
+        };
+        match stops.get_mut(key) {
+            Some((_, held)) if *held => *held = false,
+            Some(_) | None => return false,
+        }
+        if publish(&self.runtime, &stops).is_err() {
+            st.stops = FileState::Damaged;
+        }
+        true
+    }
+
+    fn stop_task_in(&self, st: &mut State, task: TaskId) {
+        self.record_stop(st, task_key(task), false);
+        st.task_cutoffs.insert(task, st.registered_all);
+        st.stop_where(|r| r.task == Some(task));
     }
 
     #[cfg(test)]
@@ -487,7 +558,7 @@ impl Shared {
     fn stop_task(&self, task: TaskId) {
         let mut st = self.lock();
         st.stop_calls += 1;
-        st.stop_task(task);
+        self.stop_task_in(&mut st, task);
     }
 
     fn stop_all(&self, launcher: u64) {
@@ -697,22 +768,53 @@ fn inputs_match(signed: &WireObligation, inputs: &LaunchInputs) -> bool {
             .all(|(path, hash)| given.get(path).is_some_and(|got| got == hash))
 }
 
-fn seen_target() -> TargetRequired {
+fn record_target() -> TargetRequired {
     TargetRequired {
         owner: None,
         mode_mask: Some(0o077),
         nlink_exactly_one: true,
         regular_file: true,
-        max_bytes: Some(SEEN_MAX),
+        max_bytes: Some(RECORD_MAX),
+    }
+}
+
+type Seen = BTreeMap<[u8; 16], u64>;
+
+/// One of the helper's record files: the seen ids or the stop records.
+trait Records: Sized + Default {
+    const FILE: &'static str;
+    fn decode(bytes: &[u8]) -> Option<Self>;
+    fn encode(&self) -> Option<Vec<u8>>;
+}
+
+impl Records for Seen {
+    const FILE: &'static str = SEEN_FILE;
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        ciborium::from_reader(bytes).ok()
+    }
+    fn encode(&self) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(self, &mut bytes).ok()?;
+        Some(bytes)
+    }
+}
+
+impl Records for Stops {
+    const FILE: &'static str = STOPS_FILE;
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        ciborium::from_reader(bytes).ok()
+    }
+    fn encode(&self) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(self, &mut bytes).ok()?;
+        Some(bytes)
     }
 }
 
 /// `Ok(None)` when the file does not exist.
-fn read_seen(runtime: &maknae_io::Anchor) -> Result<Option<BTreeMap<[u8; 16], u64>>, ()> {
-    match runtime.read(Path::new(SEEN_FILE), None, seen_target()) {
-        Ok(out) => ciborium::from_reader(out.value.as_slice())
-            .map(Some)
-            .map_err(|_| ()),
+fn read_records<R: Records>(runtime: &maknae_io::Anchor) -> Result<Option<R>, ()> {
+    match runtime.read(Path::new(R::FILE), None, record_target()) {
+        Ok(out) => R::decode(out.value.as_slice()).map(Some).ok_or(()),
         Err(IoError::Io {
             kind: IoKind::NotFound,
             ..
@@ -721,13 +823,44 @@ fn read_seen(runtime: &maknae_io::Anchor) -> Result<Option<BTreeMap<[u8; 16], u6
     }
 }
 
-fn publish_seen(runtime: &maknae_io::Anchor, seen: &BTreeMap<[u8; 16], u64>) -> Result<(), ()> {
-    let mut bytes = Vec::new();
-    ciborium::into_writer(seen, &mut bytes).map_err(|_| ())?;
+fn publish<R: Records>(runtime: &maknae_io::Anchor, records: &R) -> Result<(), ()> {
+    let bytes = records.encode().ok_or(())?;
     runtime
-        .publish(Path::new(SEEN_FILE), None, &bytes, Mode(0o600))
+        .publish(Path::new(R::FILE), None, &bytes, Mode(0o600))
         .map(|_| ())
         .map_err(|_| ())
+}
+
+/// A file found at start is held; a missing one is created empty, a first run.
+fn first_run<R: Records>(runtime: &maknae_io::Anchor) -> FileState {
+    match read_records::<R>(runtime) {
+        Ok(Some(_)) => FileState::Held,
+        Ok(None) => match publish(runtime, &R::default()) {
+            Ok(()) => FileState::Held,
+            Err(()) => FileState::Damaged,
+        },
+        Err(()) => FileState::Damaged,
+    }
+}
+
+/// The file's records while it is held; a file gone after start, or one that cannot be read,
+/// is `None` from then on.
+fn held_file<R: Records>(runtime: &maknae_io::Anchor, state: &mut FileState) -> Option<R> {
+    match state {
+        FileState::Held => {}
+        FileState::Damaged | FileState::Gone => return None,
+    }
+    match read_records(runtime) {
+        Ok(Some(records)) => Some(records),
+        Ok(None) => {
+            *state = FileState::Gone;
+            None
+        }
+        Err(()) => {
+            *state = FileState::Damaged;
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -810,6 +943,7 @@ mod tests {
                     "deadline".to_string(),
                     WireAttr::Int((self.now() + MINUTE) as i64),
                 ),
+                ("issued".to_string(), WireAttr::Int(self.now() as i64)),
                 (
                     "subject.uid".to_string(),
                     WireAttr::Int(i64::from(self.euid)),
@@ -935,7 +1069,7 @@ mod tests {
     #[tokio::test]
     async fn an_edited_obligation_is_refused_by_the_stand_in() {
         type Edit = fn(&mut BTreeMap<String, WireAttr>);
-        let edits: [(&str, Edit); 7] = [
+        let edits: [(&str, Edit); 8] = [
             ("workspace.mask dropped", |p| {
                 p.remove("workspace.mask");
             }),
@@ -962,6 +1096,12 @@ mod tests {
                     unreachable!()
                 };
                 p.insert("deadline".into(), WireAttr::Int(d + MINUTE as i64));
+            }),
+            ("issued moved past a stop", |p| {
+                let WireAttr::Int(i) = p["issued"] else {
+                    unreachable!()
+                };
+                p.insert("issued".into(), WireAttr::Int(i + MINUTE as i64));
             }),
             ("invocation.id swapped", |p| {
                 p.insert(
@@ -1262,7 +1402,7 @@ mod tests {
         assert_eq!(
             exit_of(later).await,
             LaunchExit::Stopped,
-            "a stopped task is never launched again"
+            "an obligation issued at the stop never launches, from any launcher"
         );
         let other = launch(&mut l, r.signed(4, Some(task(0xc)))).await.unwrap();
         assert_eq!(
@@ -1274,6 +1414,216 @@ mod tests {
         );
         assert_eq!(s.launches().len(), 3, "the cut launch never started");
         drop(other);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_task_launches_again_only_on_obligations_issued_after_the_stop() {
+        let r = rig();
+        let s = r.stand_in(Behaviour::Run);
+        let mut l = s.launcher();
+        let running = launch(&mut l, r.signed(1, Some(task(1)))).await.unwrap();
+        let unused = r.signed(2, Some(task(1)));
+        r.advance(1);
+        l.stop_task(task(1)).await;
+        assert_eq!(exit_of(running).await, LaunchExit::Stopped);
+        r.advance(1);
+        let fresh = launch(&mut l, r.signed(3, Some(task(1)))).await.unwrap();
+        assert_eq!(s.running(), [(fresh.invocation, Some(task(1)))]);
+        let stale = launch(&mut l, unused).await.unwrap();
+        assert_eq!(exit_of(stale).await, LaunchExit::Stopped);
+        assert_eq!(
+            s.launches().len(),
+            2,
+            "the pre-stop obligation never started"
+        );
+        assert!(s.refusals().is_empty(), "{:?}", s.refusals());
+    }
+
+    #[tokio::test]
+    async fn an_obligation_issued_exactly_at_the_stop_is_refused() {
+        let r = rig();
+        let s = r.stand_in(Behaviour::Run);
+        let mut l = s.launcher();
+        let at = r.signed(1, Some(task(1)));
+        l.stop_task(task(1)).await;
+        let got = launch(&mut l, at).await.unwrap();
+        assert_eq!(exit_of(got).await, LaunchExit::Stopped);
+        r.advance(1);
+        let _after = launch(&mut l, r.signed(2, Some(task(1)))).await.unwrap();
+        assert_eq!(s.running().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_stand_in_still_refuses_a_pre_stop_obligation() {
+        let r = rig();
+        let unused = r.signed(1, Some(task(1)));
+        let site = r.signed(2, Some(task(2)));
+        let first = r.stand_in(Behaviour::Run);
+        first.launcher().stop_task(task(1)).await;
+        first.order(&notice(StopScope::Site));
+        first.order(&release(StopScope::Site));
+        drop(first);
+        r.advance(1);
+        let again = r.stand_in(Behaviour::Run);
+        let mut l = again.launcher();
+        for stale in [unused, site] {
+            let got = launch(&mut l, stale).await.unwrap();
+            assert_eq!(exit_of(got).await, LaunchExit::Stopped);
+        }
+        nothing_ran(&again);
+        let _fresh = launch(&mut l, r.signed(3, Some(task(1)))).await.unwrap();
+        assert_eq!(again.running().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_stand_in_still_holds_an_unreleased_scope_stop() {
+        let r = rig();
+        let first = r.stand_in(Behaviour::Run);
+        first.order(&notice(StopScope::Site));
+        drop(first);
+        r.advance(1);
+        let again = r.stand_in(Behaviour::Run);
+        let mut l = again.launcher();
+        let got = launch(&mut l, r.signed(1, None)).await.unwrap();
+        assert_eq!(exit_of(got).await, LaunchExit::Stopped);
+        nothing_ran(&again);
+        again.order(&release(StopScope::Site));
+        assert!(again.unheld_releases().is_empty());
+        r.advance(1);
+        let _fresh = launch(&mut l, r.signed(2, None)).await.unwrap();
+        assert_eq!(again.running().len(), 1);
+    }
+
+    fn stop_records(r: &Rig) -> Stops {
+        ciborium::from_reader(
+            std::fs::read(r.runtime().join(STOPS_FILE))
+                .unwrap()
+                .as_slice(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stop_records_are_pruned_after_the_longest_span() {
+        let r = rig();
+        let s = r.stand_in(Behaviour::Exit(0));
+        let mut l = s.launcher();
+        let at = r.now();
+        l.stop_task(task(1)).await;
+        s.order(&notice(StopScope::User(r.euid)));
+        assert_eq!(
+            stop_records(&r),
+            BTreeMap::from([
+                (task_key(task(1)), (at, false)),
+                (format!("user:{}", r.euid), (at, true)),
+            ])
+        );
+        s.order(&release(StopScope::User(r.euid)));
+        r.advance(span_ms() - 1);
+        launch(&mut l, r.signed(1, Some(task(2)))).await.unwrap();
+        assert_eq!(stop_records(&r).len(), 2, "kept until S + span");
+        r.advance(1);
+        launch(&mut l, r.signed(2, Some(task(2)))).await.unwrap();
+        assert!(stop_records(&r).is_empty(), "{:?}", stop_records(&r));
+    }
+
+    #[tokio::test]
+    async fn a_held_stop_is_never_pruned() {
+        let r = rig();
+        let s = r.stand_in(Behaviour::Exit(0));
+        let mut l = s.launcher();
+        s.order(&notice(StopScope::Site));
+        r.advance(span_ms() * 2);
+        let got = launch(&mut l, r.signed(1, None)).await.unwrap();
+        assert_eq!(exit_of(got).await, LaunchExit::Stopped);
+        assert_eq!(stop_records(&r).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_stop_record_file_refuses_every_launch() {
+        let r = rig();
+        let garbage = b"\xff\x00sentinel-771-not-cbor".to_vec();
+        let path = r.runtime().join(STOPS_FILE);
+        std::fs::write(&path, &garbage).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let s = r.stand_in(Behaviour::Exit(0));
+        let mut l = s.launcher();
+        for id in [1, 2] {
+            assert_eq!(
+                launch(&mut l, r.signed(id, None)).await.unwrap_err(),
+                LaunchError::Refused
+            );
+        }
+        l.stop_task(task(1)).await;
+        assert_eq!(s.refusals(), [StandInRefusal::Stops, StandInRefusal::Stops]);
+        assert_eq!(std::fs::read(&path).unwrap(), garbage);
+        nothing_ran(&s);
+    }
+
+    #[tokio::test]
+    async fn a_stop_record_file_removed_after_start_refuses_every_launch() {
+        let r = rig();
+        let s = r.stand_in(Behaviour::Exit(0));
+        let mut l = s.launcher();
+        launch(&mut l, r.signed(1, None)).await.unwrap();
+        std::fs::remove_file(r.runtime().join(STOPS_FILE)).unwrap();
+        l.stop_task(task(1)).await;
+        for id in [2, 3] {
+            assert_eq!(
+                launch(&mut l, r.signed(id, None)).await.unwrap_err(),
+                LaunchError::Refused
+            );
+        }
+        assert_eq!(s.refusals(), [StandInRefusal::Stops, StandInRefusal::Stops]);
+        assert!(!r.runtime().join(STOPS_FILE).exists());
+        assert_eq!(s.launches().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_obligation_with_no_issued_time_or_over_the_span_is_refused() {
+        let r = rig();
+        let s = r.stand_in(Behaviour::Exit(0));
+        let mut l = s.launcher();
+        type Edit = fn(&Rig, &mut BTreeMap<String, WireAttr>);
+        let edits: [Edit; 4] = [
+            |_, p| {
+                p.remove("issued");
+            },
+            |_, p| {
+                p.insert("issued".into(), WireAttr::Str("now".into()));
+            },
+            |r, p| {
+                let deadline = r.now() + MINUTE;
+                p.insert("issued".into(), WireAttr::Int((deadline + 1) as i64));
+            },
+            |r, p| {
+                let deadline = r.now() + MINUTE;
+                p.insert(
+                    "issued".into(),
+                    WireAttr::Int((deadline - span_ms() - 1) as i64),
+                );
+            },
+        ];
+        for (n, edit) in edits.into_iter().enumerate() {
+            let mut ob = r.unsigned(n as u8 + 1, None);
+            edit(&r, &mut ob.params);
+            let got = launch(&mut l, r.sign(ob)).await;
+            assert_eq!(got.unwrap_err(), LaunchError::Refused, "case {n}");
+            assert_eq!(
+                s.refusals().last(),
+                Some(&StandInRefusal::Issued),
+                "case {n}"
+            );
+        }
+        nothing_ran(&s);
+        let mut ob = r.unsigned(9, None);
+        let deadline = r.now() + MINUTE;
+        ob.params.insert(
+            "issued".into(),
+            WireAttr::Int((deadline - span_ms()) as i64),
+        );
+        launch(&mut l, r.sign(ob)).await.unwrap();
     }
 
     #[tokio::test]
@@ -1421,19 +1771,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_helper_stop_order_stops_by_scope() {
-        let r = rig();
+        let euid = rig().euid;
         let name = |n: &str| maknae_proto::AgentName::parse(n).unwrap();
         let cases: [(StopScope, &[u8]); 8] = [
             (StopScope::Task(task(1)), &[1]),
             (StopScope::Agent(name("hobi")), &[1, 2]),
             (StopScope::Agent(name("jin")), &[]),
             (StopScope::Agent(name("sentinel-771-nobody")), &[]),
-            (StopScope::User(r.euid), &[1, 2]),
-            (StopScope::User(r.euid + 1), &[]),
+            (StopScope::User(euid), &[1, 2]),
+            (StopScope::User(euid + 1), &[]),
             (StopScope::Site, &[1, 2]),
             (StopScope::Task(task(3)), &[]),
         ];
         for (n, (scope, stopped)) in cases.into_iter().enumerate() {
+            let r = rig();
             let s = r.stand_in(Behaviour::Run);
             let mut l = s.launcher();
             let base = n as u8 * 2;
@@ -1497,6 +1848,7 @@ mod tests {
             "{scope:?}"
         );
         nothing_ran(&s);
+        r.advance(1);
         let later = launch(&mut l, r.signed(2, Some(task(1)))).await.unwrap();
         assert_eq!(
             s.running(),
@@ -1525,25 +1877,28 @@ mod tests {
 
     #[tokio::test]
     async fn a_scope_stop_holds_until_its_release() {
-        let r = rig();
-        for (n, scope) in covering_scopes(&r).into_iter().enumerate() {
+        for scope in covering_scopes(&rig()) {
+            let r = rig();
             let s = r.stand_in(Behaviour::Run);
             let mut l = s.launcher();
-            let base = n as u8 * 3;
-            let before = r.signed(base + 1, Some(task(1)));
+            let before = r.signed(1, Some(task(1)));
+            let kept = r.signed(2, Some(task(3)));
             s.order(&notice(scope.clone()));
             let got = launch(&mut l, before).await.unwrap();
             assert_eq!(exit_of(got).await, LaunchExit::Stopped, "{scope:?}");
-            let fresh = launch(&mut l, r.signed(base + 2, Some(task(2))))
-                .await
-                .unwrap();
+            r.advance(1);
+            let fresh = launch(&mut l, r.signed(3, Some(task(2)))).await.unwrap();
             assert_eq!(exit_of(fresh).await, LaunchExit::Stopped, "{scope:?}");
             nothing_ran(&s);
             s.order(&release(scope.clone()));
             assert!(s.unheld_releases().is_empty(), "{scope:?}");
-            let after = launch(&mut l, r.signed(base + 3, Some(task(1))))
-                .await
-                .unwrap();
+            let stale = launch(&mut l, kept).await.unwrap();
+            assert_eq!(
+                exit_of(stale).await,
+                LaunchExit::Stopped,
+                "an obligation issued before the stop stays refused after the release: {scope:?}"
+            );
+            let after = launch(&mut l, r.signed(4, Some(task(1)))).await.unwrap();
             assert_eq!(
                 s.running(),
                 [(after.invocation, Some(task(1)))],
@@ -1564,6 +1919,7 @@ mod tests {
         assert_eq!(exit_of(got).await, LaunchExit::Stopped);
         nothing_ran(&s);
         s.order(&release(StopScope::User(r.euid)));
+        r.advance(1);
         let _after = launch(&mut l, r.signed(2, None)).await.unwrap();
         assert_eq!(s.running().len(), 1);
     }
