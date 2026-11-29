@@ -432,7 +432,7 @@ pub fn stop_line(r: Option<&StopReason>, budget: &Budget) -> String {
         Some(StopReason::EgressUnavailable) => format!("stopped: {EGRESS_UNAVAILABLE}"),
         Some(StopReason::Transport(m)) => format!("stopped: {m}"),
         Some(StopReason::ContextBudget) => "stopped: the conversation has reached the declared context budget; compaction arrives with #171".into(),
-        Some(StopReason::Stopped) => "stopped: the loop was asked to stop".into(),
+        Some(StopReason::Stopped) => "stopped: the loop was asked to stop, and any tool it launched was stopped".into(),
         Some(StopReason::NothingPending) => "stopped: there was no prompt to answer".into(),
         None => "stopped".into(),
     }
@@ -1384,7 +1384,7 @@ mod tests {
         );
         assert_eq!(
             stop_line(Some(&StopReason::Stopped), &b),
-            "stopped: the loop was asked to stop"
+            "stopped: the loop was asked to stop, and any tool it launched was stopped"
         );
         assert_eq!(
             stop_line(Some(&StopReason::NothingPending), &b),
@@ -1503,6 +1503,18 @@ mod tests {
         }
         const KERNEL_ID: &str = "0123456789abcdef0123456789abcdef";
         impl Plane for Fake {
+            async fn is_configured(&mut self, _: &str) -> bool {
+                false
+            }
+            async fn configured(
+                &mut self,
+                _: &str,
+                _: Option<&std::path::Path>,
+                _: &std::sync::atomic::AtomicBool,
+                _: maknae_agent::call::ConfiguredCall,
+            ) -> maknae_agent::plane::ConfiguredOutcome {
+                maknae_agent::plane::ConfiguredOutcome::NotAvailable
+            }
             async fn open(
                 &mut self,
                 _: &std::path::Path,
@@ -2011,6 +2023,18 @@ mod tests {
         closes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
     impl Plane for Hanging {
+        async fn is_configured(&mut self, _: &str) -> bool {
+            false
+        }
+        async fn configured(
+            &mut self,
+            _: &str,
+            _: Option<&std::path::Path>,
+            _: &std::sync::atomic::AtomicBool,
+            _: maknae_agent::call::ConfiguredCall,
+        ) -> maknae_agent::plane::ConfiguredOutcome {
+            maknae_agent::plane::ConfiguredOutcome::NotAvailable
+        }
         async fn open(
             &mut self,
             _: &std::path::Path,

@@ -4,6 +4,7 @@
 use maknae_proto::{ConversationId, ConversationView, PromptReply, Turn};
 use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 /// `Refused` is the wire's `Unauthorized` on an ARMED read. `Unavailable` is
 /// everything else: a missing frame or a timeout, a `BadRequest`, an UNARMED
@@ -219,6 +220,14 @@ pub enum TaskAgentOutcome {
     },
 }
 
+/// How a configured tool call ended. `NotAvailable` is every refusal and every failed launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfiguredOutcome {
+    NotAvailable,
+    Exited(i32),
+    Stopped,
+}
+
 pub trait Plane {
     fn open(
         &mut self,
@@ -265,6 +274,16 @@ pub trait Plane {
         path: &str,
         recursive: bool,
     ) -> impl Future<Output = DeleteOutcome> + Send;
+    /// Whether `entry` names a tool in the held catalog: a hint for routing, never a decision.
+    fn is_configured(&mut self, entry: &str) -> impl Future<Output = bool> + Send;
+    /// `cwd` is delegated as the call's workspace. Setting `stop` ends a launch the call waits on.
+    fn configured(
+        &mut self,
+        conversation: &str,
+        cwd: Option<&Path>,
+        stop: &AtomicBool,
+        call: crate::call::ConfiguredCall,
+    ) -> impl Future<Output = ConfiguredOutcome> + Send;
     /// Lines the plane would have printed during its last call, for the host
     /// to show. Drained after every call, so order is preserved.
     fn take_diagnostics(&mut self) -> Vec<String> {

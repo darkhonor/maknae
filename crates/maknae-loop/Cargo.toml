@@ -31,8 +31,8 @@ maknae-vault = { path = "../maknae-vault" }
 maknae-seal = { path = "../maknae-seal" }
 # Conversation IDs draw from the one random source the project uses.
 maknae-crypto = { path = "../maknae-crypto" }
-# Framing timeouts, frame I/O, and the attempt worker's spawn_blocking.
-tokio = { workspace = true, features = ["rt", "time", "io-util", "macros"] }
+# Framing timeouts, frame I/O, the attempt worker's spawn_blocking, and a launch's exit channel.
+tokio = { workspace = true, features = ["rt", "time", "io-util", "macros", "sync"] }
 # A delivered task is the kernel's CBOR `SignedTask`, decoded here before its signature is checked.
 ciborium = { workspace = true }
 zeroize = "1"

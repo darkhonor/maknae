@@ -252,6 +252,18 @@ mod tests {
     }
 
     impl Plane for Fake {
+        async fn is_configured(&mut self, _: &str) -> bool {
+            false
+        }
+        async fn configured(
+            &mut self,
+            _: &str,
+            _: Option<&std::path::Path>,
+            _: &std::sync::atomic::AtomicBool,
+            _: crate::call::ConfiguredCall,
+        ) -> crate::plane::ConfiguredOutcome {
+            crate::plane::ConfiguredOutcome::NotAvailable
+        }
         async fn open(&mut self, _: &Path, _: &[String]) -> Result<ConversationId, PlaneError> {
             unreachable!()
         }
@@ -282,6 +294,7 @@ mod tests {
     }
 
     impl TaskPlane for Fake {
+        async fn stop_launched(&mut self, _: TaskId) {}
         async fn claim(&mut self) -> Result<ClaimAnswer, String> {
             unreachable!()
         }

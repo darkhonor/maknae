@@ -8,19 +8,25 @@ use crate::plane::{Plane, PlaneError};
 use crate::transcript::Transcript;
 use maknae_proto::{ConversationId, ConversationView, SecretText};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
 
-/// Stops one session before its next plane call. A cooperative courtesy: the
-/// stop that must hold without the loop's cooperation is enforced elsewhere.
+/// Stops one session before its next plane call, and ends a launch the session is
+/// waiting on. A cooperative courtesy: the stop that must hold without the loop's
+/// cooperation is enforced elsewhere.
 #[derive(Clone)]
 pub struct LoopHandle(Arc<AtomicBool>);
 
 impl LoopHandle {
     pub fn stop(&self) {
         self.0.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.0
     }
 }
 
@@ -71,6 +77,7 @@ pub struct Session {
     answered: bool,
     pending: bool,
     home: Option<String>,
+    cwd: Option<PathBuf>,
     kernel: Option<ConversationId>,
 }
 
@@ -91,6 +98,7 @@ impl Session {
             answered: false,
             pending: true,
             home,
+            cwd: None,
             kernel: None,
         }
     }
@@ -120,6 +128,7 @@ impl Session {
         first.push_str(first_prompt);
         let mut session = Session::new(id.as_str(), &first, budget, context, home);
         session.kernel = Some(id);
+        session.cwd = Some(cwd.to_path_buf());
         Ok(session)
     }
 
@@ -182,6 +191,7 @@ impl Session {
             &self.stop,
             emit,
             self.home.as_deref(),
+            self.cwd.as_deref(),
             hook,
         )
         .await;
@@ -365,6 +375,7 @@ mod tests {
         prompt_hangs: bool,
         close_error: Option<PlaneError>,
         close_hangs: bool,
+        catalog: Vec<&'static str>,
     }
     const KERNEL_ID: &str = "00112233445566778899aabbccddeeff";
     fn view(id: &ConversationId) -> ConversationView {
@@ -379,6 +390,20 @@ mod tests {
         }
     }
     impl Plane for Fake {
+        async fn is_configured(&mut self, entry: &str) -> bool {
+            self.catalog.contains(&entry)
+        }
+        async fn configured(
+            &mut self,
+            _: &str,
+            cwd: Option<&Path>,
+            _: &AtomicBool,
+            call: crate::call::ConfiguredCall,
+        ) -> crate::plane::ConfiguredOutcome {
+            let cwd = cwd.map_or("-".into(), |c| c.display().to_string());
+            self.log.push(format!("configured {} {cwd}", call.entry));
+            crate::plane::ConfiguredOutcome::Exited(0)
+        }
         async fn open(
             &mut self,
             cwd: &Path,
@@ -1210,5 +1235,54 @@ mod tests {
     #[tokio::test]
     async fn a_halt_ready_on_the_same_wake_as_the_resume_interrupts_it() {
         halted_on_the_wake_that_ends_the_write(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_resumed_sessions_configured_call_carries_its_cwd() {
+        let gh = r#"{"program":"gh","argv":["status"]}"#;
+        let follow_up = [SecretText::from(Zeroizing::new("more".into()))];
+        let mut p = fake(vec![
+            tool("c1", "gh", gh),
+            answer("a1"),
+            tool("c2", "gh", gh),
+            answer("a2"),
+            tool("c3", "gh", gh),
+            answer("a3"),
+        ]);
+        p.catalog = vec!["gh"];
+        let mut s = opened(&mut p).await.unwrap();
+        assert_eq!(run_answer(&mut s, &mut p).await.1.as_deref(), Some("a1"));
+        let out = s.resume(&mut p, &follow_up, &mut NoHook, &mut |_| {}).await;
+        assert_eq!(out.answer.unwrap().expose(), "a2");
+        let ended = s
+            .resume_until(
+                &mut p,
+                &follow_up,
+                &mut NoHook,
+                std::future::pending::<()>(),
+                &mut |_| {},
+            )
+            .await;
+        assert!(
+            matches!(ended, Ended::Ran(ref o) if o.answer.is_some()),
+            "{ended:?}"
+        );
+        let configured: Vec<&String> = p
+            .log
+            .iter()
+            .filter(|l| l.starts_with("configured"))
+            .collect();
+        assert_eq!(configured, vec!["configured gh /home/a/w"; 3]);
+
+        let mut p = fake(vec![tool("c1", "gh", gh), answer("a1")]);
+        p.catalog = vec!["gh"];
+        let mut s = Session::new("c", "go", budget(), unmetered(), None);
+        run_answer(&mut s, &mut p).await;
+        let configured: Vec<&String> = p
+            .log
+            .iter()
+            .filter(|l| l.starts_with("configured"))
+            .collect();
+        assert_eq!(configured, vec!["configured gh -"]);
     }
 }

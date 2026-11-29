@@ -2,12 +2,14 @@
 //! the signature check and the persona reads the task driver asks for.
 use crate::catalog::{CatalogFetchError, CatalogHolder};
 use crate::keys::KeySupply;
+use crate::launch::{Launcher, NoHelper};
 use crate::plane::{Dial, LoopPlane, PlaneDial};
 use crate::tasker::TaskerError;
+use maknae_agent::call::ConfiguredCall;
 use maknae_agent::hints::Forge;
 use maknae_agent::plane::{
-    DeleteOutcome, ListOutcome, MkdirOutcome, Plane, PlaneError, ReadBasis, ReadOutcome,
-    StatOutcome, WriteOutcome,
+    ConfiguredOutcome, DeleteOutcome, ListOutcome, MkdirOutcome, Plane, PlaneError, ReadBasis,
+    ReadOutcome, StatOutcome, WriteOutcome,
 };
 use maknae_agent::task::{BeatAnswer, ClaimAnswer, ReportOutcome, TaskerFail};
 use maknae_agent::task_driver::{DriverEvent, PersonaAt, TaskPlane, Unverified, VerifyClass};
@@ -22,6 +24,7 @@ use maknae_proto::{
 };
 use maknae_vault::TrustBundle;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 pub const PERSONA_MAX_BYTES: u64 = 64 * 1024;
@@ -146,17 +149,17 @@ fn text(mut bytes: Zeroizing<Vec<u8>>) -> Result<SecretText, String> {
         })
 }
 
-pub struct AgentPlane<K: KeySupply, R: PersonaRead, D: Dial = PlaneDial> {
-    plane: LoopPlane<K, D>,
+pub struct AgentPlane<K: KeySupply, R: PersonaRead, D: Dial = PlaneDial, L: Launcher = NoHelper> {
+    plane: LoopPlane<K, D, L>,
     trust: TaskTrust,
     personas: R,
     note: Box<dyn FnMut(DriverEvent) + Send>,
     catalog: CatalogHolder,
 }
 
-impl<K: KeySupply, R: PersonaRead, D: Dial> AgentPlane<K, R, D> {
+impl<K: KeySupply, R: PersonaRead, D: Dial, L: Launcher> AgentPlane<K, R, D, L> {
     pub fn new(
-        plane: LoopPlane<K, D>,
+        plane: LoopPlane<K, D, L>,
         trust: TaskTrust,
         personas: R,
         note: Box<dyn FnMut(DriverEvent) + Send>,
@@ -173,9 +176,36 @@ impl<K: KeySupply, R: PersonaRead, D: Dial> AgentPlane<K, R, D> {
     pub fn catalog(&self) -> Option<Arc<Graph>> {
         self.catalog.current()
     }
+
+    pub fn with_launcher<L2: Launcher>(self, launcher: L2) -> AgentPlane<K, R, D, L2> {
+        AgentPlane {
+            plane: self.plane.with_launcher(launcher),
+            trust: self.trust,
+            personas: self.personas,
+            note: self.note,
+            catalog: self.catalog,
+        }
+    }
 }
 
-impl<K: KeySupply, R: PersonaRead, D: Dial> Plane for AgentPlane<K, R, D> {
+impl<K: KeySupply, R: PersonaRead, D: Dial, L: Launcher> Plane for AgentPlane<K, R, D, L> {
+    async fn is_configured(&mut self, entry: &str) -> bool {
+        self.catalog
+            .current()
+            .is_some_and(|g| maknae_graph::catalog::entries(&g).contains(&entry))
+    }
+    async fn configured(
+        &mut self,
+        conversation: &str,
+        cwd: Option<&Path>,
+        stop: &AtomicBool,
+        call: ConfiguredCall,
+    ) -> ConfiguredOutcome {
+        let inputs = crate::plane::launch_inputs(self.catalog.current().as_deref(), &call);
+        self.plane
+            .launch_configured(conversation, cwd, stop, call, inputs)
+            .await
+    }
     async fn open(
         &mut self,
         cwd: &Path,
@@ -230,7 +260,10 @@ impl<K: KeySupply, R: PersonaRead, D: Dial> Plane for AgentPlane<K, R, D> {
     }
 }
 
-impl<K: KeySupply, R: PersonaRead, D: Dial> TaskPlane for AgentPlane<K, R, D> {
+impl<K: KeySupply, R: PersonaRead, D: Dial, L: Launcher> TaskPlane for AgentPlane<K, R, D, L> {
+    async fn stop_launched(&mut self, task: TaskId) {
+        self.plane.stop_launched(task).await;
+    }
     async fn claim(&mut self) -> Result<ClaimAnswer, String> {
         let tasks = self.plane.tasks();
         let (answer, stamp) = tasks.claim_stamped().await?;
@@ -1352,5 +1385,103 @@ mod tests {
             .map(|r| matches!(r.verb, Verb::ToolCatalog {}))
             .collect();
         assert_eq!(verbs, [false, true, false, true, false]);
+    }
+
+    #[derive(Default)]
+    struct StopLog(Arc<std::sync::Mutex<Vec<TaskId>>>);
+    impl Launcher for StopLog {
+        async fn launch(
+            &mut self,
+            _: maknae_proto::WireObligation,
+            _: maknae_io::credential::LaunchCredentials,
+            _: crate::launch::LaunchInputs,
+            _: Option<std::os::fd::OwnedFd>,
+        ) -> Result<crate::launch::Launched, crate::launch::LaunchError> {
+            Err(crate::launch::LaunchError::Refused)
+        }
+        async fn stop_task(&mut self, task: TaskId) {
+            self.0.lock().unwrap().push(task);
+        }
+        async fn stop_all(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn an_agent_plane_routes_configured_calls_by_the_catalog_its_claim_fetched() {
+        use crate::plane::fake::{refused, FakeKernel};
+        use maknae_graph::catalog::{self, CatalogEntry, CatalogInput, CatalogOutput};
+        use maknae_proto::{CatalogDigest, Payload, RespResult, ToolCatalogReply, Verb};
+        let bytes = catalog::encode(&CatalogInput {
+            entries: vec![CatalogEntry {
+                name: "git".into(),
+                description: None,
+                executes_workspace: false,
+                output: CatalogOutput::Redacted,
+                binds: vec![],
+                programs: vec![],
+                open: vec![],
+                shapes: vec![],
+            }],
+            forges: vec![],
+        })
+        .unwrap();
+        let view = ToolCatalogReply {
+            digest: CatalogDigest(maknae_crypto::sha256(&bytes)),
+            graph: Bytes::new(Zeroizing::new(bytes)),
+        };
+        let fake = FakeKernel::stamped(vec![
+            (RespResult::Ok(Payload::TaskIdle), Some(view.digest)),
+            (RespResult::Ok(Payload::ToolCatalog(view)), None),
+            (refused(), None),
+        ]);
+        let lp = LoopPlane::with_dial(
+            fake,
+            maknae_config::TransportConfig::default(),
+            None,
+            4096,
+            Keys,
+        );
+        let ca = TestCa::new(PlaneKey::MlDsa87);
+        let stops = StopLog::default();
+        let stopped = Arc::clone(&stops.0);
+        let mut plane = AgentPlane::new(
+            lp,
+            TaskTrust {
+                trust: ca.trust(),
+                trust_domain: TRUST_DOMAIN.into(),
+                agent: hobi(),
+            },
+            PartitionPersona(PathBuf::from("/home/hobi")),
+            Box::new(|_| {}),
+        )
+        .with_launcher(stops);
+        assert!(!plane.is_configured("git").await);
+        assert_eq!(plane.claim().await, Ok(ClaimAnswer::Idle));
+        assert!(plane.is_configured("git").await);
+        assert!(!plane.is_configured("cargo").await);
+        let id = TaskId([0x71; 16]);
+        plane.cite(Some(id));
+        let call = ConfiguredCall {
+            call_id: "c1".into(),
+            entry: "git".into(),
+            program: "git".into(),
+            form: maknae_agent::call::ConfiguredForm::Argv(vec![SecretText::from(Zeroizing::new(
+                "status".into(),
+            ))]),
+        };
+        let stop = AtomicBool::new(false);
+        assert_eq!(
+            plane.configured("conv", None, &stop, call).await,
+            ConfiguredOutcome::NotAvailable
+        );
+        plane.stop_launched(id).await;
+        assert_eq!(*stopped.lock().unwrap(), vec![id]);
+        let seen = plane.plane.link_for_test().finish().await;
+        assert_eq!(seen.requests.len(), 3);
+        assert!(matches!(
+            &seen.requests[2].verb,
+            Verb::ToolInvoke { call, conversation }
+                if call.entry == "git" && conversation.as_deref() == Some("conv")
+        ));
+        assert_eq!(seen.requests[2].task, Some(id));
     }
 }
