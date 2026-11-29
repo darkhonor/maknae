@@ -5,7 +5,8 @@
 # marker's owner), and a production build that selected it would be a
 # claim-vs-control gap. Since #609 the same holds for the test-only `test-support`
 # features of maknae-vault (test PKI, `PlaneIdentity` from parts) and maknae-crypto
-# (the `rcgen` re-export, ADR-0030), and since #629 of maknae-loop (`LoopPlane::with_dial`).
+# (the `rcgen` re-export, ADR-0030), since #629 of maknae-loop (`LoopPlane::with_dial`), and since
+# #771 of maknae-io (`LaunchCredentials::receive_for_test`, which leaves the process dumpable).
 #
 # Soundness precondition (documented, load-bearing): per-package `-e normal`
 # resolution is authoritative ONLY because build-invocation-lint.sh forbids
@@ -33,7 +34,7 @@ for bin in maknaed maknae maknae-agentd maknae-egress maknae-spifc; do
     echo "FAIL: $bin's normal resolution enables hermetic-test-seam (production must never select the weaker authz-load requirement)"
     fail=1
   fi
-  for crate in maknae-vault maknae-crypto maknae-loop maknae-audit-append; do
+  for crate in maknae-vault maknae-crypto maknae-loop maknae-audit-append maknae-io; do
     if printf '%s\n' "$out" | grep -E "(^|[^a-z-])$crate v[0-9]" | grep -q 'test-support'; then
       echo "FAIL: $bin's normal resolution enables $crate/test-support (a test-only feature)"
       fail=1

@@ -3,11 +3,14 @@
 //! answered with a signed launch or the one uniform refusal.
 mod common;
 use common::{Fixture, Records};
+use maknae_agent::call::{ConfiguredCall, ConfiguredForm};
+use maknae_agent::plane::ConfiguredOutcome;
 use maknae_audit_append::AuditRecord;
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_kernel::{TaskRefusal, TaskSigner};
 use maknae_loop::mutation::{prepare_checked, WriteCheck};
 use maknae_loop::plane::LoopPlane;
+use maknae_loop::stand_in::{Behaviour, StandIn};
 use maknae_proto::tool::wrap;
 use maknae_proto::{
     PageRequest, Payload, ProtoErrCode, Request, RespResult, Response, SecretText, SlotValue,
@@ -137,11 +140,11 @@ impl maknae_loop::send::Wire for Conn {
 }
 
 /// The loop's own client over the real kernel, its request frame checked to be on
-/// `ToolInvoke` exactly when `as_tool`; every frame passes through untouched.
+/// `ToolInvoke` exactly when `as_tool` holds `true`; every frame passes through untouched.
 struct RelayDial<'a> {
     fx: &'a Fixture,
     records: Arc<Records>,
-    as_tool: bool,
+    as_tool: Option<bool>,
     first: Arc<Mutex<Option<Response>>>,
     served: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
@@ -149,7 +152,7 @@ struct RelayDial<'a> {
 async fn relay(
     mut near: tokio::io::DuplexStream,
     mut kernel: tokio::io::DuplexStream,
-    as_tool: bool,
+    as_tool: Option<bool>,
     first: Arc<Mutex<Option<Response>>>,
 ) {
     let caps = maknae_proto::FrameCaps {
@@ -161,12 +164,14 @@ async fn relay(
         return;
     };
     let decoded = maknae_proto::decode_request(&request).unwrap();
-    assert_eq!(
-        matches!(decoded.verb, Verb::ToolInvoke { .. }),
-        as_tool,
-        "{:?}",
-        decoded.verb
-    );
+    if let Some(as_tool) = as_tool {
+        assert_eq!(
+            matches!(decoded.verb, Verb::ToolInvoke { .. }),
+            as_tool,
+            "{:?}",
+            decoded.verb
+        );
+    }
     assert_eq!(maknae_proto::class_of(&decoded.verb), class);
     maknae_proto::write_frame(&mut kernel, class, &request)
         .await
@@ -221,7 +226,7 @@ async fn mutate(tag: &str, op: Mutation, as_tool: bool) -> [Vec<String>; 4] {
         RelayDial {
             fx: &fx,
             records: Arc::clone(&records),
-            as_tool,
+            as_tool: Some(as_tool),
             first: Arc::clone(&first),
             served: Arc::clone(&served),
         },
@@ -1393,5 +1398,185 @@ async fn a_configured_call_over_the_sites_prompt_cap_is_closed_and_recorded() {
             .reason
             .starts_with("request over the prompt request cap"),
         "{recs:?}"
+    );
+}
+
+/// A stand-in helper whose own uid is the fixture's peer, rooted under the fixture.
+fn stand_in_for(fx: &Fixture, ca: &TestCa, behaviour: Behaviour) -> StandIn {
+    let run = fx.root.join("helper-run");
+    std::fs::create_dir(&run).unwrap();
+    std::fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    StandIn::new(
+        &run,
+        ca.trust(),
+        TRUST_DOMAIN,
+        fx.peer_uid,
+        BTreeMap::new(),
+        behaviour,
+        Arc::new(|| unix_now().as_millis() as u64),
+    )
+    .unwrap()
+}
+
+/// The person's own loop client over the real kernel, launching through `stand_in`.
+fn person_plane<'a>(
+    fx: &'a Fixture,
+    records: &Arc<Records>,
+    stand_in: &StandIn,
+) -> LoopPlane<NoKeys, RelayDial<'a>, maknae_loop::stand_in::StandInLauncher> {
+    LoopPlane::with_dial(
+        RelayDial {
+            fx,
+            records: Arc::clone(records),
+            as_tool: None,
+            first: Arc::default(),
+            served: Arc::default(),
+        },
+        maknae_config::transport_from_section(None).unwrap(),
+        None,
+        maknae_proto::MAX_TOOL_CALL_ARGS_BYTES,
+        NoKeys,
+    )
+    .with_launcher(stand_in.launcher())
+}
+
+fn argv_configured(entry: &str, argv: &[&str]) -> ConfiguredCall {
+    ConfiguredCall {
+        call_id: "c771".into(),
+        entry: entry.into(),
+        program: "cargo".into(),
+        form: ConfiguredForm::Argv(argv.iter().map(|a| SecretText::new(*a)).collect()),
+    }
+}
+
+fn shape_configured(
+    entry: &str,
+    program: &str,
+    shape: &str,
+    slots: &[(&str, &str)],
+) -> ConfiguredCall {
+    ConfiguredCall {
+        call_id: "c771".into(),
+        entry: entry.into(),
+        program: program.into(),
+        form: ConfiguredForm::Shape {
+            shape: shape.into(),
+            slots: slots
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), SecretText::new(*v)))
+                .collect(),
+            binding: None,
+        },
+    }
+}
+
+async fn run_configured(
+    plane: &mut LoopPlane<NoKeys, RelayDial<'_>, maknae_loop::stand_in::StandInLauncher>,
+    call: ConfiguredCall,
+) -> ConfiguredOutcome {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        maknae_agent::plane::Plane::configured(plane, common::CONV, None, &stop, call),
+    )
+    .await
+    .expect("the configured call answers")
+}
+
+fn tool_records(records: &Records) -> Vec<AuditRecord> {
+    request_records(records)
+        .into_iter()
+        .filter(|r| r.action == "tool.invoke")
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_granted_configured_call_is_launched_and_the_model_sees_its_exit_status() {
+    let (ca, signer) = ca_signer();
+    let fx = tools_fixture("ti771-person-launch", true).with_signer(signer);
+    let stand_in = stand_in_for(&fx, &ca, Behaviour::Exit(0));
+    let records = Records::new(0);
+    let mut plane = person_plane(&fx, &records, &stand_in);
+    let got = run_configured(
+        &mut plane,
+        argv_configured("sentinel-771-open", &["build", "x"]),
+    )
+    .await;
+    assert_eq!(got, ConfiguredOutcome::Exited(0));
+    let launches = stand_in.launches();
+    assert_eq!(launches.len(), 1, "{:?}", stand_in.refusals());
+    assert_eq!(
+        launches[0].params.get("subject.uid"),
+        Some(&WireAttr::Int(i64::from(nix::unistd::geteuid().as_raw())))
+    );
+    assert_eq!(
+        launches[0].params.get("argv"),
+        Some(&WireAttr::List(vec!["build".into(), "x".into()]))
+    );
+    assert!(stand_in.refusals().is_empty());
+    assert!(stand_in.running().is_empty());
+    let recs = tool_records(&records);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(
+        (
+            recs[0].outcome.result.as_str(),
+            recs[0].outcome.reason.as_str()
+        ),
+        ("permit", "authorized")
+    );
+    assert_eq!(
+        Some(WireAttr::Str(recs[0].object.clone().unwrap())),
+        launches[0].params.get("invocation.id").cloned()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_refused_calls_all_read_not_available_and_launch_nothing() {
+    let (ca, signer) = ca_signer();
+    let fx = tools_fixture("ti771-person-refused", true).with_signer(signer);
+    let stand_in = stand_in_for(&fx, &ca, Behaviour::Exit(0));
+    let records = Records::new(0);
+    let mut plane = person_plane(&fx, &records, &stand_in);
+    let wrong_kind = shape_configured(
+        "sentinel-771-open",
+        "cargo",
+        maknae_proto::tool::ARGV_SHAPE,
+        &[(maknae_proto::tool::ARGV_SLOT, "build")],
+    );
+    let calls = [
+        argv_configured("sentinel-771-open", &["test"]),
+        shape_configured("sentinel-771-issues", "gh", "sentinel-771-shape", &[]),
+        argv_configured("sentinel-771-open", &["build", "--release"]),
+        wrong_kind,
+        argv_configured("sentinel-771-nope", &["build"]),
+    ];
+    for call in calls {
+        let what = format!("{call:?}");
+        assert_eq!(
+            run_configured(&mut plane, call).await,
+            ConfiguredOutcome::NotAvailable,
+            "{what}"
+        );
+    }
+    assert!(stand_in.running().is_empty());
+    assert!(stand_in.launches().is_empty());
+    assert!(stand_in.refusals().is_empty());
+    let reasons: Vec<(String, String)> = tool_records(&records)
+        .iter()
+        .map(|r| (r.outcome.result.clone(), r.outcome.reason.clone()))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            ("deny", "role user: no capability entry for tool.invoke"),
+            ("deny", "tool: shape not enabled for sentinel-771-issues/gh"),
+            (
+                "deny",
+                "denied by policy entry Tool(sentinel-771-open cargo build --release*)"
+            ),
+            ("deny", "tool: malformed request: argv call: slots"),
+            ("deny", "tool: unknown or disabled entry"),
+        ]
+        .map(|(a, b)| (a.to_string(), b.to_string()))
     );
 }

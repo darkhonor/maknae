@@ -526,7 +526,7 @@ mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kerne
 # Contract: every key MUST appear in mutants_crates; every value MUST be a
 # list of strings; an absent table is legal. Validated in coverage-tiers.sh's
 # prologue (BOTH lanes).
-mutants_features = { maknae-config = ["hermetic-test-seam"], maknae-authz-basic = ["hermetic-test-seam"], maknae-state = ["hermetic-test-seam"], maknae-crypto = ["test-support"], maknae-audit-append = ["test-support"], maknae-deputy = ["test-support"] }
+mutants_features = { maknae-config = ["hermetic-test-seam"], maknae-authz-basic = ["hermetic-test-seam"], maknae-state = ["hermetic-test-seam"], maknae-crypto = ["test-support"], maknae-audit-append = ["test-support"], maknae-deputy = ["test-support"], maknae-io = ["test-support"] }
 
 [t2]
 floor_production_region = 90
@@ -940,6 +940,10 @@ why = "PlaneListener/PlaneConnector/AuthenticatedStream (Stage 2); async I/O"
 [[t3]]
 path = "crates/maknae-vault/src/test_pki.rs"
 why = "#609: a test CA and the plane identities it issues, compiled only under cfg(test) or the test-support feature; fixture code with no production regions"
+
+[[t3]]
+path = "crates/maknae-loop/src/stand_in.rs"
+why = "#771: the launch helper's test stand-in, compiled only under cfg(test) or test-support, as maknae-vault's test_pki.rs; fixture code with no production regions; #755 replaces it with the real helper"
 
 [[t3]]
 path = "crates/maknae-vault/src/transport_tests.rs"

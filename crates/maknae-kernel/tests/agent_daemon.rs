@@ -19,6 +19,7 @@ use maknae_kernel::{
 use maknae_loop::agent::{AgentPlane, PersonaFiles, PersonaRead, TaskTrust};
 use maknae_loop::keys::{AgentKeys, WrappedRead};
 use maknae_loop::plane::{Dial, LoopPlane};
+use maknae_loop::stand_in::{Behaviour, StandIn, StandInLauncher};
 use maknae_proto::{
     ContentBlock, Payload, PromptReply, ProposedToolCall, RespResult, SecretText, TaskClose,
     TaskId, TaskState, TaskSubmission, Turn, Verb,
@@ -305,6 +306,7 @@ struct World {
     conversations: Arc<dyn maknae_kernel::ConversationStore>,
     records: Arc<Records>,
     tap: Arc<Tap>,
+    stand_in: StandIn,
 }
 
 fn world(tag: &str, hobi_policy: &str) -> World {
@@ -333,6 +335,8 @@ fn world_over(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)]) -> World {
         &paths.bindings,
         &format!("schema_version: 1\nbindings:\n  user: [\"{user}\"]\n"),
     );
+    common::write_shipped_gh_grammar(&root);
+    common::write_0640(&root.join(maknae_config::TOOLS_FILE), common::TOOLS_771);
     let agents_dir = root.join(maknae_config::AGENTS_DIR);
     std::fs::create_dir_all(&agents_dir).unwrap();
     std::fs::set_permissions(&agents_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
@@ -412,6 +416,7 @@ fn world_over(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)]) -> World {
         );
         Box::new(move || admission(&blobs, &clock, &pdp, &ca, &unsigned))
     };
+    let stand_in = stand_in_under(&root, &ca, Behaviour::Exit(0));
     World {
         root,
         pdp,
@@ -433,8 +438,29 @@ fn world_over(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)]) -> World {
         conversations: common::conversations(),
         records: Records::new(0),
         tap: Arc::default(),
+        stand_in,
         ca,
     }
+}
+
+/// hobi's launch helper, whose own uid is hobi's.
+fn stand_in_under(root: &Path, ca: &TestCa, behaviour: Behaviour) -> StandIn {
+    let run = root.join("helper-run");
+    let _ = std::fs::create_dir(&run);
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    StandIn::new(
+        &run,
+        ca.trust(),
+        TRUST_DOMAIN,
+        HOBI_UID,
+        std::collections::BTreeMap::from([
+            (maknae_config::AgentId::parse("hobi").unwrap(), HOBI_UID),
+            (maknae_config::AgentId::parse("jin").unwrap(), JIN_UID),
+        ]),
+        behaviour,
+        Arc::new(|| maknae_io::now_since_epoch().unwrap().as_millis() as u64),
+    )
+    .unwrap()
 }
 
 /// A kernel's task admission over `blobs`: opening it is what a kernel boot does.
@@ -945,7 +971,7 @@ impl Clock for Ticks {
     }
 }
 
-type Plane = AgentPlane<AgentKeys<Vault>, Personas, KernelDial>;
+type Plane = AgentPlane<AgentKeys<Vault>, Personas, KernelDial, StandInLauncher>;
 
 struct Daemon {
     shutdown: ShutdownHandle,
@@ -1075,6 +1101,7 @@ fn plane_for(
         }),
         Box::new(move |e| seen.lock().unwrap().push(e)),
     )
+    .with_launcher(w.stand_in.launcher())
 }
 
 const BUDGET: Budget = Budget {
@@ -2308,4 +2335,216 @@ async fn a_contained_agent_ceases_work_on_its_refused_poll() {
     assert!(!reported(&w, &id));
     drop(release);
     end(d, p).await;
+}
+
+const TOOL_ROLES: &str = "roles:\n  user:\n    allow: [\"session.task\", \"session.prompt\", \"session.new\", \"session.close\", \"tool.catalog\", \"tool.invoke\"]\ndestinations:\n  user:\n    allow: [\"provider:openai\"]\n";
+const HOBI_TOOLS: &str = "schema_version: 1\npermissions:\n  allow: [\"Read(~/**)\", \"Write(~/**)\", \"Tool(sentinel-771-open cargo build *)\"]\n  deny: []\nactions:\n  allow: [\"session.prompt\", \"session.new\", \"session.close\", \"fs.mkdir\", \"fs.read\", \"fs.write\", \"tool.catalog\", \"tool.invoke\"]\n";
+
+/// hobi holds `tool.invoke` and is granted `cargo build *` on `sentinel-771-open`.
+fn tool_world(tag: &str, behaviour: Behaviour) -> World {
+    let mut w = world_over(
+        tag,
+        &format!("schema_version: 1\npermissions:\n  allow: []\n  deny: []\n{TOOL_ROLES}"),
+        &[("hobi", HOBI_UID, HOBI_TOOLS)],
+    );
+    w.stand_in = stand_in_under(&w.root, &w.ca, behaviour);
+    w
+}
+
+fn cargo_call(call: &str, argv: &[&str]) -> PromptReply {
+    tool(
+        "sentinel-771-open",
+        call,
+        serde_json::json!({ "program": "cargo", "argv": argv }).to_string(),
+    )
+}
+
+fn tool_invokes(w: &World) -> Vec<maknae_audit_append::AuditRecord> {
+    w.snapshot()
+        .into_iter()
+        .filter(|r| r.event == "request" && r.action == "tool.invoke")
+        .collect()
+}
+
+/// Waits until the stand-in holds `n` running launches, up to 20 s of wall time.
+async fn until_running(w: &World, n: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while w.stand_in.running().len() != n {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "running {:?}, wanted {n}; refusals {:?}",
+            w.stand_in.running(),
+            w.stand_in.refusals()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_granted_configured_call_is_launched_and_reported() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = tool_world("tool771-launch", Behaviour::Exit(0));
+    let id = w.submit("sentinel-771-launch-prompt").await;
+    let model = Model::script(vec![
+        cargo_call("c1", &["build", "x"]),
+        answer("sentinel-771-answer"),
+    ]);
+    let d = start(&w, &model);
+    d.until("the report", |d| d.ended(&id)).await;
+    let endings = d.endings();
+    d.stop().await;
+    assert_eq!(endings, vec![(Some(id), Ending::Answered)]);
+    let prompts = model.prompts();
+    assert_eq!(prompts.len(), 2);
+    let results = tool_results(&prompts[1]);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(
+        results[0].starts_with("exit status 0; the output is withheld"),
+        "{results:?}"
+    );
+    assert_eq!(
+        w.collected().await,
+        vec![(id, None, "sentinel-771-answer".to_string())]
+    );
+    let launches = w.stand_in.launches();
+    assert_eq!(launches.len(), 1, "{:?}", w.stand_in.refusals());
+    assert_eq!(
+        launches[0].params.get("task"),
+        Some(&maknae_proto::WireAttr::Str(id.to_string()))
+    );
+    assert_eq!(
+        launches[0].params.get("subject.uid"),
+        Some(&maknae_proto::WireAttr::Int(i64::from(HOBI_UID)))
+    );
+    let recs = tool_invokes(&w);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].outcome.result, "permit");
+    assert_eq!(recs[0].subject.task_id, Some(id.to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_ungranted_call_reads_unavailable_and_is_recorded() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = tool_world("tool771-ungranted", Behaviour::Exit(0));
+    let id = w.submit("sentinel-771-ungranted-prompt").await;
+    let model = Model::script(vec![
+        cargo_call("c1", &["test"]),
+        answer("sentinel-771-answer"),
+    ]);
+    let d = start(&w, &model);
+    d.until("the report", |d| d.ended(&id)).await;
+    d.stop().await;
+    let results = tool_results(&model.prompts()[1]);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(
+        results[0].starts_with("unavailable — do not retry"),
+        "{results:?}"
+    );
+    assert!(w.stand_in.launches().is_empty());
+    assert!(w.stand_in.refusals().is_empty());
+    let recs = tool_invokes(&w);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(
+        (
+            recs[0].outcome.result.as_str(),
+            recs[0].outcome.reason.as_str()
+        ),
+        ("deny", "role user: no capability entry for tool.invoke")
+    );
+}
+
+/// hobi's task, its launch running in the stand-in, with the poller's first poll made.
+async fn launched_and_polled(w: &World, prompt: &str) -> (TaskId, Arc<Model>, Daemon, Poller) {
+    let id = w.submit(prompt).await;
+    let model = Model::script(vec![
+        cargo_call("c1", &["build", "x"]),
+        answer("sentinel-771-answer"),
+        answer("sentinel-771-answer"),
+    ]);
+    let d = start(w, &model);
+    let p = start_poller(w, &model, &d);
+    until_running(w, 1).await;
+    p.until_polls(1).await;
+    (id, model, d, p)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_mid_launch_stops_the_launched_work() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = tool_world("tool771-stop", Behaviour::Run);
+    let (id, _model, d, p) = launched_and_polled(&w, "sentinel-771-stop-prompt").await;
+    assert_eq!(w.stand_in.running()[0].1, Some(id));
+    let stopped = w
+        .ask(Verb::TaskStop {
+            task: maknae_proto::TaskRef::from_id(&id),
+        })
+        .await;
+    assert!(
+        matches!(stopped, RespResult::Ok(Payload::TaskAcknowledged(_))),
+        "{stopped:?}"
+    );
+    p.step();
+    d.until("the stop ends the task", |d| !d.endings().is_empty())
+        .await;
+    assert_eq!(d.endings(), [(Some(id), Ending::Gone)]);
+    until_running(&w, 0).await;
+    assert!(w.stand_in.refusals().is_empty());
+    assert_eq!(w.stand_in.stop_calls(), 1);
+    end(d, p).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_launcher_stops_its_work() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = tool_world("tool771-dropped", Behaviour::Run);
+    let (_id, _model, d, p) = launched_and_polled(&w, "sentinel-771-dropped-prompt").await;
+    p.running.abort();
+    d.running.abort();
+    assert!(d.running.await.unwrap_err().is_cancelled());
+    until_running(&w, 0).await;
+    assert_eq!(w.stand_in.stop_calls(), 0);
+    assert!(w.stand_in.refusals().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_mid_launch_stops_the_work_and_ends_promptly() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = tool_world("tool771-shutdown", Behaviour::Run);
+    let (_id, _model, d, p) = launched_and_polled(&w, "sentinel-771-shutdown-prompt").await;
+    p.running.abort();
+    d.shutdown.shut_down();
+    tokio::time::timeout(Duration::from_secs(2), d.running)
+        .await
+        .expect("the daemon ends within 2 s")
+        .unwrap();
+    assert!(w.stand_in.running().is_empty());
+    assert_eq!(w.stand_in.stop_calls(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kernel_stop_order_stops_the_work_when_the_agent_passes_nothing_on() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = tool_world("tool771-order", Behaviour::Run);
+    let id = w.submit("sentinel-771-order-prompt").await;
+    let model = Model::script(vec![
+        cargo_call("c1", &["build", "x"]),
+        answer("sentinel-771-answer"),
+    ]);
+    let d = start(&w, &model);
+    until_running(&w, 1).await;
+    w.stand_in.order(&maknae_proto::Notice {
+        id: maknae_proto::NoticeId([7; 16]),
+        task: Some(id),
+        body: maknae_proto::HelperNotice::Stop(maknae_proto::StopScope::Task(id)),
+    });
+    assert!(w.stand_in.running().is_empty());
+    assert_eq!(w.stand_in.stop_calls(), 0);
+    assert_eq!(w.state(&id), TaskState::Working);
+    d.until("the report", |d| d.ended(&id)).await;
+    let results = tool_results(&model.prompts()[1]);
+    assert!(
+        results[0].starts_with("stopped before it exited; the output is withheld"),
+        "{results:?}"
+    );
+    d.stop().await;
 }

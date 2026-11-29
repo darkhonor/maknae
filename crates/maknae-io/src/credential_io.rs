@@ -71,13 +71,26 @@ impl LaunchCredentials {
     /// dumps are denied before the first byte is read. A failed receive leaves the stream
     /// mid-frame, so the caller closes it.
     pub fn receive(stream: &mut UnixStream) -> Result<Self, ReceiveError> {
+        Self::receive_with(stream, true)
+    }
+
+    /// A test-only receive: [`Self::receive`] without denying core dumps, so the test process
+    /// stays dumpable.
+    #[cfg(feature = "test-support")]
+    pub fn receive_for_test(stream: &mut UnixStream) -> Result<Self, ReceiveError> {
+        Self::receive_with(stream, false)
+    }
+
+    fn receive_with(stream: &mut UnixStream, deny_dumps: bool) -> Result<Self, ReceiveError> {
         if !blocking(stream) {
             return Err(ReceiveError::NotBlocking);
         }
         let Ok(Some(budget)) = stream.read_timeout() else {
             return Err(ReceiveError::NoTimeout);
         };
-        deny_core_dumps().map_err(ReceiveError::Io)?;
+        if deny_dumps {
+            deny_core_dumps().map_err(ReceiveError::Io)?;
+        }
         let at = deadline(budget).map_err(ReceiveError::Io)?;
         let mut len = [0u8; 4];
         read_by(stream, &mut len, at).map_err(ReceiveError::Io)?;
@@ -426,5 +439,47 @@ mod tests {
             Err(ReceiveError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::ConnectionReset),
             other => panic!("expected a reset, got {other:?}"),
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn receive_for_test_reads_what_send_wrote() {
+        let (mut a, mut b) = pair();
+        LaunchCredentials::new([2; 16]).send(&mut a).unwrap();
+        let got = LaunchCredentials::receive_for_test(&mut b).unwrap();
+        assert_eq!(got.invocation(), [2; 16]);
+        assert_eq!(got.slots().count(), 0);
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        for s in [&a, &b] {
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        }
+        let writer = std::thread::spawn(move || big().send(&mut a));
+        let got = LaunchCredentials::receive_for_test(&mut b).unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(got.invocation(), [4; 16]);
+        assert_eq!(got.slots().count(), crate::credential::MAX_CREDENTIALS);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn receive_for_test_refuses_a_stream_without_a_timeout() {
+        let (_a, mut b) = UnixStream::pair().unwrap();
+        assert!(matches!(
+            LaunchCredentials::receive_for_test(&mut b),
+            Err(ReceiveError::NoTimeout)
+        ));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn receive_for_test_refuses_an_oversized_frame() {
+        let (mut a, mut b) = pair();
+        a.write_all(&((MAX_FRAME + 1) as u32).to_be_bytes())
+            .unwrap();
+        assert!(matches!(
+            LaunchCredentials::receive_for_test(&mut b),
+            Err(ReceiveError::TooLong)
+        ));
     }
 }

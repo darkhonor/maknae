@@ -10,6 +10,8 @@ pub mod mutation;
 pub mod outcome;
 pub mod plane;
 pub mod send;
+#[cfg(any(test, feature = "test-support"))]
+pub mod stand_in;
 pub mod task;
 pub mod tasker;
 pub mod workdir;
