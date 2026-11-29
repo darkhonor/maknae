@@ -19,7 +19,7 @@ use maknae_kernel::{
 use maknae_loop::agent::{AgentPlane, PersonaFiles, PersonaRead, TaskTrust};
 use maknae_loop::keys::{AgentKeys, WrappedRead};
 use maknae_loop::plane::{Dial, LoopPlane};
-use maknae_loop::stand_in::{Behaviour, StandIn, StandInLauncher};
+use maknae_loop::stand_in::{Behaviour, StandIn, StandInLauncher, StopRequest};
 use maknae_proto::{
     ContentBlock, Payload, PromptReply, ProposedToolCall, RespResult, SecretText, TaskClose,
     TaskId, TaskState, TaskSubmission, Turn, Verb,
@@ -2491,7 +2491,7 @@ async fn a_stop_mid_launch_stops_the_launched_work() {
     assert_eq!(d.endings(), [(Some(id), Ending::Gone)]);
     until_running(&w, 0).await;
     assert!(w.stand_in.refusals().is_empty());
-    assert_eq!(w.stand_in.stop_calls(), 1);
+    assert_eq!(w.stand_in.stop_requests(), [StopRequest::Task(id)]);
     end(d, p).await;
 }
 
@@ -2523,7 +2523,7 @@ async fn a_contained_task_released_and_reclaimed_launches_on_a_fresh_obligation(
     .await;
     assert_eq!(d.endings(), [(Some(id), Ending::Held)]);
     until_running(&w, 0).await;
-    assert_eq!(w.stand_in.stop_calls(), 1);
+    assert_eq!(w.stand_in.stop_requests(), [StopRequest::Task(id)]);
     common::write_0640(&bindings, &bound);
     w.pdp.baseline().reload_from_file().unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -2578,7 +2578,7 @@ async fn a_shutdown_mid_launch_stops_the_work_and_ends_promptly() {
         .expect("the daemon ends within 2 s")
         .unwrap();
     assert!(w.stand_in.running().is_empty());
-    assert_eq!(w.stand_in.stop_calls(), 1);
+    assert_eq!(w.stand_in.stop_requests(), [StopRequest::All]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

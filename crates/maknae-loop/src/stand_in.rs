@@ -54,6 +54,13 @@ pub enum StandInRefusal {
     Inputs,
 }
 
+/// A `stop_task` or `stop_all` call that reached the stand-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopRequest {
+    Task(TaskId),
+    All,
+}
+
 #[derive(Debug)]
 pub enum StandInError {
     RuntimeDir(IoError),
@@ -133,7 +140,7 @@ struct State {
     next_launcher: u64,
     refusals: Vec<StandInRefusal>,
     launches: Vec<WireObligation>,
-    stop_calls: usize,
+    stop_requests: Vec<StopRequest>,
     unresolved: Vec<String>,
     task_cutoffs: BTreeMap<TaskId, u64>,
     registered_all: u64,
@@ -243,7 +250,7 @@ impl StandIn {
                 next_launcher: 0,
                 refusals: Vec::new(),
                 launches: Vec::new(),
-                stop_calls: 0,
+                stop_requests: Vec::new(),
                 unresolved: Vec::new(),
                 task_cutoffs: BTreeMap::new(),
                 registered_all: 0,
@@ -338,7 +345,12 @@ impl StandIn {
 
     /// `stop_task` and `stop_all` calls from any launcher; the dead-man is not one.
     pub fn stop_calls(&self) -> usize {
-        self.shared.lock().stop_calls
+        self.shared.lock().stop_requests.len()
+    }
+
+    /// Each `stop_task` and `stop_all` call from any launcher, in order.
+    pub fn stop_requests(&self) -> Vec<StopRequest> {
+        self.shared.lock().stop_requests.clone()
     }
 
     /// Agent names an order named that `new`'s map does not hold.
@@ -557,13 +569,13 @@ impl Shared {
 
     fn stop_task(&self, task: TaskId) {
         let mut st = self.lock();
-        st.stop_calls += 1;
+        st.stop_requests.push(StopRequest::Task(task));
         self.stop_task_in(&mut st, task);
     }
 
     fn stop_all(&self, launcher: u64) {
         let mut st = self.lock();
-        st.stop_calls += 1;
+        st.stop_requests.push(StopRequest::All);
         let l = st.launchers.entry(launcher).or_default();
         l.cutoff_all = l.registered;
         st.stop_where(|r| r.launcher == launcher);
@@ -1390,7 +1402,7 @@ mod tests {
         l.stop_task(task(0xa)).await;
         assert_eq!(exit_of(a).await, LaunchExit::Stopped);
         assert_eq!(s.running(), [(InvocationId([2; 16]), Some(task(0xb)))]);
-        assert_eq!(s.stop_calls(), 1);
+        assert_eq!(s.stop_requests(), [StopRequest::Task(task(0xa))]);
         let mut another = s.launcher();
         let later = launch(&mut another, r.signed(3, Some(task(0xa))))
             .await
@@ -1638,7 +1650,7 @@ mod tests {
         assert_eq!(exit_of(a).await, LaunchExit::Stopped);
         assert_eq!(exit_of(b).await, LaunchExit::Stopped);
         assert_eq!(s.running(), [(InvocationId([3; 16]), Some(task(1)))]);
-        assert_eq!(s.stop_calls(), 1);
+        assert_eq!(s.stop_requests(), [StopRequest::All]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
