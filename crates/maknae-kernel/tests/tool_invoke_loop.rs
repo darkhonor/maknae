@@ -835,6 +835,8 @@ async fn a_granted_configured_call_answers_a_signed_launch_and_is_recorded() {
     assert_eq!(recs[0].subject.role.as_deref(), Some("user"));
     assert!(recs[0].rule.is_some(), "{recs:?}");
     assert_eq!(recs[0].mount_rule, None);
+    assert_eq!(recs[0].entry.as_deref(), Some("sentinel-771-open"));
+    assert_eq!(recs[0].program.as_deref(), Some("cargo"));
     assert_eq!(recs[0].conversation.as_deref(), Some(common::CONV));
     assert_eq!(
         ob.params.get("conversation"),
@@ -1064,6 +1066,10 @@ async fn a_configured_call_with_an_unacceptable_conversation_is_refused_uniforml
             "tool: malformed request: conversation id"
         )
     );
+    assert_eq!(
+        (recs[0].entry.as_deref(), recs[0].program.as_deref()),
+        (None, None)
+    );
 }
 
 #[tokio::test]
@@ -1266,11 +1272,25 @@ async fn every_configured_refusal_answers_the_same_bytes() {
         ),
     ];
     for (verb, reason) in cases {
+        let named = match &verb {
+            Verb::ToolInvoke { call, .. } => (Some(call.entry.clone()), call.program.clone()),
+            other => panic!("{other:?}"),
+        };
+        let parsed = !matches!(
+            reason,
+            "tool: malformed request: slot kind" | "tool: malformed request: no program"
+        );
         let (bytes, recs) = raw_answer(&fx, verb).await;
         assert_eq!(bytes, unknown, "{reason}");
         assert_eq!(one_reason(&recs), ("tool.invoke", "deny", reason));
         assert_eq!(recs[0].object, None, "{reason}");
         assert_eq!(recs[0].outcome.posture, "unauthorized", "{reason}");
+        let want = if parsed { named } else { (None, None) };
+        assert_eq!(
+            (recs[0].entry.clone(), recs[0].program.clone()),
+            want,
+            "{reason}"
+        );
     }
     let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["test"])).await;
     assert_eq!(bytes, unknown);

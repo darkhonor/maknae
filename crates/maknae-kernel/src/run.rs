@@ -744,6 +744,8 @@ pub(crate) fn make_record(
         graph: None,
         rule: None,
         mount_rule: None,
+        entry: None,
+        program: None,
         policy_sha256: None,
         outcome: Outcome {
             result: result.to_string(),

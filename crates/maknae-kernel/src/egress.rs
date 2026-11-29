@@ -1314,6 +1314,8 @@ mod tests {
             graph: None,
             rule: None,
             mount_rule: None,
+            entry: None,
+            program: None,
             policy_sha256: None,
         }
     }

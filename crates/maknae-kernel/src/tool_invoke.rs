@@ -158,6 +158,7 @@ pub(crate) async fn refuse_tool_invoke<S, E>(
     stream: &mut S,
     trail: &Trail<'_, E>,
     conversation: Option<&str>,
+    named: Option<&Named>,
     cited: &Citation,
     reason: &str,
     posture: Posture,
@@ -171,7 +172,30 @@ pub(crate) async fn refuse_tool_invoke<S, E>(
         cited.rule.as_ref(),
     );
     rec.conversation = conversation.map(str::to_owned);
+    if let Some(named) = named {
+        named.stamp(&mut rec);
+    }
     trail.unauthorized(stream, &rec).await;
+}
+
+/// The entry and program a parsed call names, for its record.
+pub(crate) struct Named {
+    entry: String,
+    program: String,
+}
+
+impl Named {
+    fn of(req: &ToolCallRequest) -> Self {
+        Self {
+            entry: req.entry.clone(),
+            program: req.program.clone(),
+        }
+    }
+
+    fn stamp(&self, rec: &mut maknae_audit_append::AuditRecord) {
+        rec.entry = Some(self.entry.clone());
+        rec.program = Some(self.program.clone());
+    }
 }
 
 enum Outcome {
@@ -275,8 +299,8 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
     {
         let reason = "tool: malformed request: conversation id";
         let posture = Posture::Unauthorized;
-        return refuse_tool_invoke(stream, trail, None, &Citation::default(), reason, posture)
-            .await;
+        let cited = Citation::default();
+        return refuse_tool_invoke(stream, trail, None, None, &cited, reason, posture).await;
     }
     let cited_conversation = conversation.clone();
     let recorded = cited_conversation.as_deref();
@@ -285,9 +309,12 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         Err(why) => {
             let reason = format!("tool: malformed request: {why}");
             let (cited, posture) = (Citation::default(), Posture::Unauthorized);
-            return refuse_tool_invoke(stream, trail, recorded, &cited, &reason, posture).await;
+            return refuse_tool_invoke(stream, trail, recorded, None, &cited, &reason, posture)
+                .await;
         }
     };
+    let named = Named::of(&req);
+    let names = Some(&named);
     let uid = trail.uid;
     let Deciding {
         authorizer,
@@ -301,14 +328,15 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
     } = deciding;
     if stamped.is_some() && cited.is_none() {
         let (cited, posture) = (Citation::default(), Posture::Unauthorized);
-        return refuse_tool_invoke(stream, trail, recorded, &cited, NO_TASK, posture).await;
+        return refuse_tool_invoke(stream, trail, recorded, names, &cited, NO_TASK, posture).await;
     }
     let home = match home {
         Ok(home) => home,
         Err(cause) => {
             let (reason, posture) = (cause.reason(), Posture::of_home(cause));
             let cited = Citation::default();
-            return refuse_tool_invoke(stream, trail, recorded, &cited, &reason, posture).await;
+            return refuse_tool_invoke(stream, trail, recorded, names, &cited, &reason, posture)
+                .await;
         }
     };
     let decided = crate::mutation::blocking(uid, timeout, move || {
@@ -367,7 +395,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
             cited,
             posture,
         } => {
-            refuse_tool_invoke(stream, trail, recorded, &cited, &audit, posture).await;
+            refuse_tool_invoke(stream, trail, recorded, names, &cited, &audit, posture).await;
         }
         Outcome::Sealed {
             sealed,
@@ -391,6 +419,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
             );
             rec.mount_rule = mount.and_then(|m| m.rule.as_ref().map(rule_audit));
             rec.conversation = cited_conversation;
+            named.stamp(&mut rec);
             trail
                 .deliver_launch(
                     stream,

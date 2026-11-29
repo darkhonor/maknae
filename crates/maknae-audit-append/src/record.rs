@@ -499,6 +499,12 @@ pub struct AuditRecord {
     pub rule: Option<RuleAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_rule: Option<RuleAudit>,
+    /// A `tool.invoke` record's configured entry and program, absent when the call could not
+    /// be parsed and on every other record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
     /// The digest of the policy in force: on the boot `authz` record and each
     /// `graph.reload` outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -613,6 +619,8 @@ mod tests {
             graph: None,
             rule: None,
             mount_rule: None,
+            entry: None,
+            program: None,
             policy_sha256: None,
             outcome: Outcome {
                 result: "permit".into(),
@@ -1281,6 +1289,8 @@ mod tests {
                 graph: None,
                 rule: None,
                 mount_rule: None,
+                entry: None,
+                program: None,
                 policy_sha256: None,
                 outcome: Outcome {
                     result: "deny".into(),
