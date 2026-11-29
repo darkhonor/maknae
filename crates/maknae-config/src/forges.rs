@@ -102,18 +102,42 @@ fn required_str<'a>(m: &'a [(String, Value)], at: &str, key: &str) -> Result<&'a
 }
 
 pub fn forges_from_section(v: Option<&Value>) -> Result<ForgeSet, ConfigError> {
+    forge_list(v, Some(MAX_FORGES))
+}
+
+pub fn personal_forges_from_section(v: Option<&Value>) -> Result<ForgeSet, ConfigError> {
+    forge_list(v, None)
+}
+
+pub fn personal_forge(
+    name: &str,
+    kind: &str,
+    host: &str,
+    provider: &str,
+) -> Result<AuthorizedForge, ConfigError> {
+    let field = |k: &str, v: &str| (k.to_string(), Value::Str(v.to_string()));
+    let entry = Value::Map(vec![
+        field("name", name),
+        field("kind", kind),
+        field("host", host),
+        field("provider", provider),
+    ]);
+    forge_entry("forge", &entry)
+}
+
+fn forge_list(v: Option<&Value>, cap: Option<usize>) -> Result<ForgeSet, ConfigError> {
     let Some(section) = v else {
         return Ok(ForgeSet::empty());
     };
     let Value::Seq(items) = section else {
         return Err(err("forges must be a sequence of forge entries"));
     };
-    if items.len() > MAX_FORGES {
-        return Err(err(format!("forges may list at most {MAX_FORGES} entries")));
+    if let Some(max) = cap.filter(|max| items.len() > *max) {
+        return Err(err(format!("forges may list at most {max} entries")));
     }
     let mut set: Vec<AuthorizedForge> = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
-        let forge = forge_entry(i, item)?;
+        let forge = forge_entry(&format!("forges[{i}]"), item)?;
         if set.iter().any(|f| f.name == forge.name) {
             return Err(err(format!(
                 "forges[{i}].name '{}' is listed more than once",
@@ -125,23 +149,22 @@ pub fn forges_from_section(v: Option<&Value>) -> Result<ForgeSet, ConfigError> {
     Ok(ForgeSet(set))
 }
 
-fn forge_entry(i: usize, item: &Value) -> Result<AuthorizedForge, ConfigError> {
-    let at = format!("forges[{i}]");
+fn forge_entry(at: &str, item: &Value) -> Result<AuthorizedForge, ConfigError> {
     let Value::Map(m) = item else {
         return Err(err(format!("{at} must be a map")));
     };
     crate::reject_unknown_keys(FORGES_SECTION, m, &FORGE_KEYS)?;
-    let name = required_str(m, &at, "name")?;
+    let name = required_str(m, at, "name")?;
     if !name_is_acceptable(name) {
         return Err(err(format!(
             "{at}.name must be 1 to {MAX_FORGE_NAME_BYTES} bytes of lowercase ASCII letters, digits and '-'"
         )));
     }
-    let kind = match required_str(m, &at, "kind")? {
+    let kind = match required_str(m, at, "kind")? {
         "git" => ForgeKind::Git,
         _ => return Err(err(format!("{at}.kind must be git"))),
     };
-    let host = required_str(m, &at, "host")?;
+    let host = required_str(m, at, "host")?;
     let host = host.to_ascii_lowercase();
     if !maknae_proto::server_is_acceptable(&host) {
         return Err(err(format!(
@@ -149,7 +172,7 @@ fn forge_entry(i: usize, item: &Value) -> Result<AuthorizedForge, ConfigError> {
             maknae_proto::SERVER_MAX_BYTES
         )));
     }
-    let provider = ForgeProvider::parse(required_str(m, &at, "provider")?).ok_or_else(|| {
+    let provider = ForgeProvider::parse(required_str(m, at, "provider")?).ok_or_else(|| {
         err(format!(
             "{at}.provider must be github, gitlab, gitea or forgejo"
         ))
@@ -455,6 +478,78 @@ mod tests {
                 host_port_is_acceptable(h),
                 "{h:?}"
             );
+        }
+    }
+
+    fn personal(yaml: &str) -> Result<ForgeSet, ConfigError> {
+        let v = load_str(yaml).expect("test yaml parses");
+        personal_forges_from_section(Some(&v))
+    }
+
+    fn many(n: usize) -> String {
+        (0..n)
+            .map(|i| entry(&format!("f{i}"), "git", &format!("h{i}.example"), "gitea"))
+            .collect()
+    }
+
+    #[test]
+    fn a_personal_list_has_no_entry_cap() {
+        let yaml = many(MAX_FORGES + 1);
+        assert_eq!(personal(&yaml).unwrap().len(), MAX_FORGES + 1);
+        assert!(refusal(&yaml).contains("at most 32"));
+        assert_eq!(
+            personal_forges_from_section(None).unwrap(),
+            ForgeSet::empty()
+        );
+    }
+
+    #[test]
+    fn a_personal_entry_is_validated_as_a_site_entry() {
+        let bad = [
+            (entry("Bad", "git", "a.example", "github"), "forges[0].name"),
+            (entry("g", "svn", "a.example", "github"), "forges[0].kind"),
+            (entry("g", "git", "https://a", "github"), "forges[0].host"),
+            (
+                entry("g", "git", "a.example", "bitbucket"),
+                "forges[0].provider",
+            ),
+        ];
+        for (yaml, field) in bad {
+            match personal(&yaml) {
+                Err(ConfigError::InvalidForge(m)) => assert!(m.contains(field), "{m}"),
+                other => panic!("expected InvalidForge, got {other:?}"),
+            }
+        }
+        let dup = format!(
+            "{}{}",
+            entry("g", "git", "a.example", "github"),
+            entry("g", "git", "b.example", "gitea")
+        );
+        assert!(
+            matches!(personal(&dup), Err(ConfigError::InvalidForge(m)) if m.contains("more than once"))
+        );
+    }
+
+    #[test]
+    fn personal_forge_checks_one_entry() {
+        let f = personal_forge("lab", "git", "Forge.Lab:3000", "forgejo").unwrap();
+        assert_eq!(f.name, "lab");
+        assert_eq!(f.kind, ForgeKind::Git);
+        assert_eq!(f.host, "forge.lab:3000");
+        assert_eq!(f.provider, ForgeProvider::Forgejo);
+        let bad = [
+            personal_forge("lab", "git", "x", "bitbucket"),
+            personal_forge("Lab", "git", "x", "gitea"),
+            personal_forge("lab", "hg", "x", "gitea"),
+            personal_forge("lab", "git", "a/b", "gitea"),
+        ];
+        for (r, field) in bad.into_iter().zip(["provider", "name", "kind", "host"]) {
+            match r {
+                Err(ConfigError::InvalidForge(m)) => {
+                    assert!(m.contains(&format!("forge.{field}")), "{m}")
+                }
+                other => panic!("expected InvalidForge, got {other:?}"),
+            }
         }
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
-    user_providers_from_document, ConfigError, SensitiveList, UserProviders, SENSITIVE_FILE,
-    USER_PROVIDERS_FILE,
+    personal_forges_from_section, user_providers_from_document, ConfigError, ForgeSet,
+    SensitiveList, UserProviders, PERSONAL_FORGES_FILE, SENSITIVE_FILE, USER_PROVIDERS_FILE,
 };
 use std::path::Path;
 
@@ -28,6 +28,34 @@ pub fn load_user_sensitive(cli_dir: &Path) -> Result<SensitiveList, ConfigError>
             Err(ConfigError::NotFound { .. }) => Ok(SensitiveList::empty()),
             Err(e) => Err(e),
         }
+    }
+}
+
+pub fn load_personal_forges(cli_dir: &Path) -> Result<ForgeSet, ConfigError> {
+    #[cfg(not(unix))]
+    {
+        let _ = cli_dir;
+        Err(ConfigError::PermissionsUnsupported)
+    }
+    #[cfg(unix)]
+    {
+        let body = match crate::loader::read_secure(&cli_dir.join(PERSONAL_FORGES_FILE)) {
+            Ok(body) => body,
+            Err(ConfigError::NotFound { .. }) => return Ok(ForgeSet::empty()),
+            Err(e) => return Err(e),
+        };
+        let doc = crate::load_str(&body)?;
+        let crate::Value::Map(m) = &doc else {
+            return Err(ConfigError::InvalidForge(
+                "forges.yaml must be a map with a 'forges' key".into(),
+            ));
+        };
+        crate::reject_unknown_keys(PERSONAL_FORGES_FILE, m, &[crate::FORGES_SECTION])?;
+        personal_forges_from_section(
+            m.iter()
+                .find(|(k, _)| k == crate::FORGES_SECTION)
+                .map(|(_, v)| v),
+        )
     }
 }
 
@@ -169,6 +197,75 @@ mod tests {
         assert!(matches!(
             load_user_providers(&d.0),
             Err(ConfigError::UserProviders(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    impl Dir {
+        fn write_forges(&self, body: &str, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            let f = self.0.join(crate::PERSONAL_FORGES_FILE);
+            std::fs::write(&f, body).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    const FORGES: &str =
+        "forges:\n  - name: lab\n    kind: git\n    host: Forge.Lab:3000\n    provider: forgejo\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn load_personal_forges_absent_is_empty() {
+        let d = Dir::new("forges-absent");
+        assert_eq!(
+            load_personal_forges(&d.0).unwrap(),
+            crate::ForgeSet::empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_personal_forges_reads_the_entries() {
+        let d = Dir::new("forges-present");
+        d.write_forges(FORGES, 0o600);
+        let set = load_personal_forges(&d.0).unwrap();
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.get("lab").unwrap().host, "forge.lab:3000");
+        d.write_forges("{}\n", 0o600);
+        assert!(load_personal_forges(&d.0).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_personal_forges_refuses_a_file_other_users_can_read() {
+        let d = Dir::new("forges-other-readable");
+        d.write_forges(FORGES, 0o604);
+        assert!(matches!(
+            load_personal_forges(&d.0),
+            Err(ConfigError::InsecurePermissions { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_personal_forges_refuses_an_unknown_top_level_key() {
+        let d = Dir::new("forges-unknown-key");
+        d.write_forges(&format!("{FORGES}extra: 1\n"), 0o600);
+        assert!(matches!(
+            load_personal_forges(&d.0),
+            Err(ConfigError::UnknownKey { key, .. }) if key == "extra"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_personal_forges_refuses_a_malformed_entry() {
+        let d = Dir::new("forges-malformed");
+        d.write_forges("forges:\n  - name: lab\n", 0o600);
+        assert!(matches!(
+            load_personal_forges(&d.0),
+            Err(ConfigError::InvalidForge(_))
         ));
     }
 }
