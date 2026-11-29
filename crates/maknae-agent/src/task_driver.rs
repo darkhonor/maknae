@@ -192,7 +192,8 @@ pub trait TaskPlane: Plane {
     ) -> impl Future<Output = Result<TaskReportPage, TaskerFail>> + Send;
     /// Best effort: stops a working sub-task, or drops a queued one.
     fn end_sub(&mut self, task: &TaskRef, queued: bool) -> impl Future<Output = ()> + Send;
-    /// Stops what the plane launched for `task`, which the driver no longer works.
+    /// Stops every launch for `task` on the plane's helper, whichever launcher started it, and
+    /// `task` never launches again (`Launcher::stop_task`).
     fn stop_launched(&mut self, task: TaskId) -> impl Future<Output = ()> + Send;
 }
 
