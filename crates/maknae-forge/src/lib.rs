@@ -122,6 +122,29 @@ pub fn without_git(segment: &str) -> &str {
     segment.strip_suffix(".git").unwrap_or(segment)
 }
 
+/// `owner/repo[.git][/<change_word>/<n>...]`; the base is `owner/repo` without `.git`.
+pub(crate) fn two_segment_link<'p>(path: &'p str, change_word: &str) -> LinkPath<'p> {
+    let mut segments = path.split('/');
+    let (Some(owner), Some(repo)) = (segments.next(), segments.next()) else {
+        return LinkPath::NoRepository;
+    };
+    let change = match (segments.next(), segments.next()) {
+        (Some(word), Some(n)) if word == change_word => change_number(n),
+        _ => None,
+    };
+    LinkPath::Repository {
+        base: &path[..owner.len() + 1 + without_git(repo).len()],
+        change,
+    }
+}
+
+pub(crate) fn two_segment_repository(base: &str, reserved: fn(&str) -> bool) -> bool {
+    maknae_proto::repository_path_is_acceptable(base) && {
+        let mut segments = base.split('/');
+        segments.next().is_some_and(|owner| !reserved(owner)) && segments.count() == 1
+    }
+}
+
 /// A change number: positive, decimal digits only.
 pub fn change_number(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -134,7 +157,7 @@ pub fn change_number(s: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
-    const KINDS: [CredentialKind; 6] = [
+    pub(crate) const KINDS: [CredentialKind; 6] = [
         CredentialKind::GithubAppInstallation,
         CredentialKind::GithubMachineUser,
         CredentialKind::GitlabProjectToken,

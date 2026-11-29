@@ -1,7 +1,4 @@
-use crate::{
-    change_number, without_git, AgentSide, Forge, ForgeCredentialKind, ForgeReach, LinkPath,
-    Minting, Sigil,
-};
+use crate::{AgentSide, Forge, ForgeCredentialKind, ForgeReach, LinkPath, Minting, Sigil};
 
 pub(crate) struct Gitea;
 
@@ -9,28 +6,11 @@ pub(crate) static GITEA: Gitea = Gitea;
 
 impl Forge for Gitea {
     fn link_path<'p>(&self, path: &'p str) -> LinkPath<'p> {
-        let mut segments = path.split('/');
-        let (Some(owner), Some(repo)) = (segments.next(), segments.next()) else {
-            return LinkPath::NoRepository;
-        };
-        let change = match (segments.next(), segments.next()) {
-            (Some("pulls"), Some(n)) => change_number(n),
-            _ => None,
-        };
-        LinkPath::Repository {
-            base: &path[..owner.len() + 1 + without_git(repo).len()],
-            change,
-        }
+        crate::two_segment_link(path, "pulls")
     }
 
     fn names_a_repository(&self, base: &str) -> bool {
-        maknae_proto::repository_path_is_acceptable(base) && {
-            let mut segments = base.split('/');
-            segments
-                .next()
-                .is_some_and(|owner| !reserved_first_segment(owner))
-                && segments.count() == 1
-        }
+        crate::two_segment_repository(base, reserved_first_segment)
     }
 
     fn shorthand(&self, sigil: Sigil) -> Option<bool> {
@@ -115,7 +95,7 @@ pub fn reserved_first_segment(segment: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{forge, ForgeProvider, GithubKind, GitlabKind};
+    use crate::{forge, CredentialForge, ForgeProvider};
 
     #[test]
     fn a_gitea_pull_link_binds_the_change() {
@@ -139,6 +119,21 @@ mod tests {
         assert_eq!(f.link_path("alice/infra/pull/12"), none);
         assert_eq!(f.link_path("alice/infra/issues/12"), none);
         assert_eq!(f.link_path("alice"), LinkPath::NoRepository);
+        assert_eq!(f.link_path("alice/infra/pulls/"), none);
+        assert_eq!(f.link_path("alice/infra/pulls/abc"), none);
+        assert_eq!(f.link_path("alice/infra/"), none);
+        let three = LinkPath::Repository {
+            base: "alice/infra",
+            change: Some(3),
+        };
+        assert_eq!(f.link_path("alice/infra.git/pulls/3"), three);
+        assert_eq!(
+            f.link_path("alice/infra/pulls/12/files"),
+            LinkPath::Repository {
+                base: "alice/infra",
+                change: Some(12)
+            }
+        );
     }
 
     #[test]
@@ -168,9 +163,12 @@ mod tests {
             assert!(!f.names_a_repository(&format!("{seg}/x")), "{seg}");
             assert!(reserved_first_segment(&seg), "{seg}");
         }
-        let bound = f.link_path("explore/repos");
-        if let LinkPath::Repository { base, .. } = bound {
-            assert!(!f.names_a_repository(base));
+        match f.link_path("explore/repos") {
+            LinkPath::Repository { base, .. } => assert!(!f.names_a_repository(base)),
+            LinkPath::NoRepository | LinkPath::AmbiguousRoute => {}
+        }
+        for s in GITEA_RESERVED_SUFFIXES {
+            assert!(reserved_first_segment(s), "{s}");
         }
         assert!(f.names_a_repository("alice/infra"));
         assert!(!f.names_a_repository("alice/infra/x"));
@@ -191,17 +189,11 @@ mod tests {
 
     #[test]
     fn gitea_observes_no_reach_and_mints_nothing() {
-        let kinds = [
-            ForgeCredentialKind::Github(GithubKind::AppInstallation),
-            ForgeCredentialKind::Github(GithubKind::MachineUser),
-            ForgeCredentialKind::Gitlab(GitlabKind::ProjectToken),
-            ForgeCredentialKind::Gitlab(GitlabKind::BotToken),
-        ];
         for p in [ForgeProvider::Gitea, ForgeProvider::Forgejo] {
             let f = forge(p);
             assert!(f.reach().is_none());
             assert!(!crate::observes_reach(p));
-            for k in kinds {
+            for k in crate::tests::KINDS.iter().filter_map(|k| k.forge()) {
                 assert_eq!(f.agent_side(k), AgentSide::NotThisForge, "{k:?}");
                 assert_eq!(f.minting(k), Minting::NotThisForge, "{k:?}");
             }
