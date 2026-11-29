@@ -202,11 +202,11 @@ impl DestinationGrants {
 /// [`crate::USER_GRANTABLE`] may be granted to `user`; `admin.baseline.accept` changes state.
 // One line: the drift gate's extractor reads only the matched line.
 #[rustfmt::skip]
-pub(crate) const GRANTABLE_ACTIONS: [&str; 17] = ["admin.status", "admin.config.show", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.contain", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "board.post", "board.read", "board.manage"];
+pub(crate) const GRANTABLE_ACTIONS: [&str; 18] = ["admin.status", "admin.config.show", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.contain", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "tool.invoke", "board.post", "board.read", "board.manage"];
 
 /// The terms a `subjects:` action list or a family wildcard can name.
 #[rustfmt::skip]
-pub(crate) const ACTION_VOCABULARY: [&str; 21] = ["admin.status", "admin.config.show", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.contain", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "board.post", "board.read", "board.manage", "fs.read", "fs.write", "fs.delete", "fs.mkdir"];
+pub(crate) const ACTION_VOCABULARY: [&str; 22] = ["admin.status", "admin.config.show", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.contain", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "tool.invoke", "board.post", "board.read", "board.manage", "fs.read", "fs.write", "fs.delete", "fs.mkdir"];
 
 /// Decided as `fs.read` wherever an action is limited, and never named by a list (#161 M15).
 pub(crate) const DECIDED_AS_READ: [&str; 2] = ["fs.stat", "fs.list"];
@@ -281,7 +281,7 @@ const fn str_eq(a: &str, b: &str) -> bool {
 /// demands the fourth assertion, which is the failure mode an unrolled check
 /// would otherwise have had.
 const _: () = {
-    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q] = GRANTABLE_ACTIONS;
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r] = GRANTABLE_ACTIONS;
     const WHY: &str = "admin.whoami is unconditional for admins and must not be grantable";
     assert!(!str_eq(a, "admin.whoami"), "{}", WHY);
     assert!(!str_eq(b, "admin.whoami"), "{}", WHY);
@@ -300,6 +300,7 @@ const _: () = {
     assert!(!str_eq(o, "admin.whoami"), "{}", WHY);
     assert!(!str_eq(p, "admin.whoami"), "{}", WHY);
     assert!(!str_eq(q, "admin.whoami"), "{}", WHY);
+    assert!(!str_eq(r, "admin.whoami"), "{}", WHY);
 };
 
 /// One expanded grant: the term and the entry it was written as.
@@ -989,6 +990,17 @@ pub(crate) fn decide_loaded_cited(
                 Err(refused) => refused,
             }
         }
+        Role::Guest if req.action.0 == "tool.invoke" => match tool_ceiling(lp, req, uid) {
+            Ok(call) => tool_denies(lp, &call, role.key(), uid).unwrap_or_else(|| {
+                (
+                    Verdict::NotApplicable {
+                        note: Some(no_rule_note(role.key(), "tool.invoke")),
+                    },
+                    None,
+                )
+            }),
+            Err(refused) => refused,
+        },
         Role::Guest | Role::User => match class {
             Some(Class::Liveness) => (permit_with_audit(), None),
             // Case-2 testimony: ROLE-REACH OUTRANKS BUILD-STATE (#181 D4).
@@ -1855,16 +1867,29 @@ fn tool_ceiling(
     })
 }
 
-/// `tool.invoke` past the ceiling: the role's grant, then the `Tool(...)` entries.
+/// `tool.invoke` past the ceiling: a role-level deny, then the `Tool(...)` entries, whose
+/// deny is decided even for a role that holds no `tool.invoke` grant.
 fn decide_tool(
     lp: &LoadedPolicy,
     call: &maknae_config::ToolCall,
     role_key: &'static str,
     uid: u32,
 ) -> Decision {
-    if let Err(decision) = granted(lp, role_key, "tool.invoke") {
-        return decision;
+    match granted(lp, role_key, "tool.invoke") {
+        Ok(_) => tool_entries(lp, call, role_key, uid),
+        Err(absent @ (Verdict::NotApplicable { .. }, _)) => {
+            tool_denies(lp, call, role_key, uid).unwrap_or(absent)
+        }
+        Err(denied) => denied,
     }
+}
+
+fn tool_entries(
+    lp: &LoadedPolicy,
+    call: &maknae_config::ToolCall,
+    role_key: &'static str,
+    uid: u32,
+) -> Decision {
     let entry = lp.subjects.get(uid);
     decide_grants(
         lp,
@@ -1882,6 +1907,20 @@ fn decide_tool(
         |set, role| lp.policy.evaluate_tool_floored(set, role, call, lp.fold),
         format!("role {role_key}: no capability entry for tool.invoke"),
     )
+}
+
+/// The `Deny` or `Indeterminate` the `Tool(...)` entries yield; `None` for anything else.
+fn tool_denies(
+    lp: &LoadedPolicy,
+    call: &maknae_config::ToolCall,
+    role_key: &'static str,
+    uid: u32,
+) -> Option<Decision> {
+    let decided = tool_entries(lp, call, role_key, uid);
+    match decided.0 {
+        Verdict::Deny { .. } | Verdict::Indeterminate => Some(decided),
+        Verdict::Permit { .. } | Verdict::NotApplicable { .. } => None,
+    }
 }
 
 #[cfg(test)]
@@ -3003,7 +3042,7 @@ mod tests {
         );
         assert!(terms("terminal.*").is_empty());
         assert!(terms("mcp.*").is_empty());
-        assert_eq!(terms("tool.*"), ["tool.catalog"]);
+        assert_eq!(terms("tool.*"), ["tool.catalog", "tool.invoke"]);
         assert_eq!(terms("fs.write"), ["fs.write"]);
         assert_eq!(terms("admin.status"), ["admin.status"]);
     }
@@ -3124,11 +3163,12 @@ mod tests {
     fn every_grantable_term_has_an_arm_that_consults_grants() {
         let mut lp = lp_with_grants(
             &format!(
-                "roles:\n  admin:\n    allow: [{}]\ndestinations:\n  admin:\n    allow: [\"provider:openai\"]\n",
+                "roles:\n  admin:\n    allow: [{}]\n    permissions:\n      allow: [\"Tool(sentinel-674-build cargo build *)\"]\ndestinations:\n  admin:\n    allow: [\"provider:openai\"]\n",
                 GRANTABLE_ACTIONS.map(|t| format!("\"{t}\"")).join(", ")
             ),
             GRANT_UIDS,
         );
+        lp.tools = std::sync::Arc::new(maknae_config::ToolsCatalog::parse(TOOLS_674).unwrap());
         lp.agents.0.insert(HOBI_UID, "hobi".into());
         lp.taskers.0.insert("hobi".into(), None);
         for t in GRANTABLE_ACTIONS {
@@ -3731,10 +3771,15 @@ mod tests {
         // `decide_prompt`'s NoMatch note is byte-identical to the class arm's on
         // purpose (`no_rule_note`), which is why this loop covers all four.
         for block in ["", "roles: {}\n", "roles:\n  admin: {}\n"] {
-            let lp = lp_with_grants(block, GRANT_UIDS);
+            let mut lp = lp_with_grants(block, GRANT_UIDS);
+            lp.tools = std::sync::Arc::new(maknae_config::ToolsCatalog::parse(TOOLS_674).unwrap());
             for t in GRANTABLE_ACTIONS {
+                let req = match t {
+                    "tool.invoke" => build(1001, &["build"]),
+                    _ => request(Some(1001), t, None),
+                };
                 assert_eq!(
-                    decide_loaded(&lp, &principal(), &request(Some(1001), t, None)),
+                    decide_loaded(&lp, &principal(), &req),
                     Verdict::NotApplicable {
                         note: Some(format!("role admin: no rule for {t}"))
                     },
@@ -4760,6 +4805,7 @@ mod tests {
             ),
             "session.close" | "session.delete" => conv(uid, term, "active", uid.into()),
             "session.task" => task_req(uid, Some(AttrValue::Str("hobi".into()))),
+            "tool.invoke" => build(uid, &["build"]),
             _ => request(Some(uid.into()), term, None),
         }
     }
@@ -6430,19 +6476,26 @@ mod tests {
     const TOOL_SITE_ALLOW: &str = "permissions:\n  allow: [\"Tool(sentinel-674-build cargo build *)\", \"Tool(sentinel-674-build cargo test *)\", \"Tool(sentinel-674-bound git status)\", \"Tool(sentinel-674-vault vault read *)\", \"Tool(sentinel-674-off cargo build *)\", \"Tool(sentinel-674-app gh pr view *)\"]\n";
 
     fn tool_grants(allow: &[&str], deny: &[&str]) -> ActionGrants {
-        let invoke = |roles: &[&str], role: &str| -> Vec<Grant> {
-            roles
-                .iter()
-                .filter(|r| **r == role)
-                .map(|_| ("tool.invoke", "tool.invoke".to_string()))
-                .collect()
+        let invoke = |roles: &[&str], role: &str| {
+            if roles.contains(&role) {
+                "\"tool.invoke\""
+            } else {
+                ""
+            }
         };
-        ActionGrants::from_validated(
-            ["admin", "user", "guest"]
-                .into_iter()
-                .map(|role| (role.to_string(), (invoke(allow, role), invoke(deny, role))))
-                .collect(),
-        )
+        let roles: String = ["admin", "user"]
+            .into_iter()
+            .map(|role| {
+                format!(
+                    "  {role}:\n    allow: [{}]\n    deny: [{}]\n",
+                    invoke(allow, role),
+                    invoke(deny, role)
+                )
+            })
+            .collect();
+        let policy =
+            maknae_config::parse_authz(&format!("schema_version: 1\nroles:\n{roles}")).unwrap();
+        crate::validate_grants(&policy.action_grants).unwrap()
     }
 
     fn lp_tool(body: &str, allow: &[&str], deny: &[&str]) -> LoadedPolicy {
@@ -6528,12 +6581,179 @@ mod tests {
     }
 
     #[test]
-    fn tool_class_resolves_and_tool_family_is_empty() {
+    fn tool_class_resolves_and_tool_family_is_both_terms() {
         assert_eq!(class_of("tool.invoke"), Some(Class::Tool));
         assert_eq!(class_of("tool"), Some(Class::Tool));
         assert_eq!(class_of("toolbox.invoke"), None);
-        assert!(!ACTION_VOCABULARY.contains(&"tool.invoke"));
-        assert!(!GRANTABLE_ACTIONS.contains(&"tool.invoke"));
+        assert!(ACTION_VOCABULARY.contains(&"tool.invoke"));
+        assert!(GRANTABLE_ACTIONS.contains(&"tool.invoke"));
+        let family: Vec<_> = expanded("tool.*")
+            .unwrap()
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(family, ["tool.catalog", "tool.invoke"]);
+    }
+
+    const TOOLS_771: &str = "schema_version: 1\ntools:\n  sentinel-771-build:\n    executes_workspace: false\n    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n    output_to_model: redacted\n    commands:\n      cargo:\n        subcommands: [\"build *\", \"test *\"]\n  sentinel-771-open:\n    executes_workspace: false\n    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n    output_to_model: redacted\n    commands:\n      cargo: { open: true }\n";
+    const DENY_771_BUILD: &str = "Tool(sentinel-771-build cargo build *)";
+
+    fn lp_771(body: &str, allow: &[&str]) -> LoadedPolicy {
+        let mut lp = lp_tool(body, allow, &[]);
+        lp.tools = std::sync::Arc::new(maknae_config::ToolsCatalog::parse(TOOLS_771).unwrap());
+        lp
+    }
+
+    fn denying_771_build() -> String {
+        format!("permissions:\n  allow: [\"Tool(sentinel-771-build cargo test *)\"]\n  deny: [\"{DENY_771_BUILD}\"]\n")
+    }
+
+    fn build_771(uid: u32, argv: &[&str]) -> SecRequest {
+        tool_req(uid, "sentinel-771-build", "cargo", argv)
+    }
+
+    fn open_771(uid: u32, argv: &[&str]) -> SecRequest {
+        with_mode(
+            tool_req(uid, "sentinel-771-open", "cargo", argv),
+            maknae_security::TOOL_MODE_OPEN,
+        )
+    }
+
+    #[test]
+    fn a_tool_deny_beats_a_peer_operands_permit_for_a_role_without_tool_invoke() {
+        let lp = lp_771(&denying_771_build(), &[]);
+        let basic = tool_decided(&lp, &build_771(TOOL_USER, &["build", "--release"]));
+        assert_eq!(
+            basic.verdict,
+            deny(&format!("denied by policy entry {DENY_771_BUILD}"))
+        );
+        assert_eq!(basic.cited, site_cite(Effect::Deny, DENY_771_BUILD));
+        assert!(matches!(
+            maknae_security::finalize(maknae_security::combine(vec![
+                Verdict::Permit {
+                    obligations: vec![]
+                },
+                basic.verdict,
+            ])),
+            maknae_security::Decision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn a_role_without_tool_invoke_and_no_matching_deny_is_still_not_applicable() {
+        let lp = lp_771(&denying_771_build(), &[]);
+        let d = tool_decided(&lp, &build_771(TOOL_USER, &["test", "--release"]));
+        assert_eq!(
+            (d.verdict, d.cited),
+            (
+                Verdict::NotApplicable {
+                    note: Some(no_rule_note("user", "tool.invoke"))
+                },
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn a_guest_tool_deny_is_a_deny_and_a_guest_otherwise_is_not_applicable() {
+        let lp = lp_771(&denying_771_build(), &["user"]);
+        let denied = tool_decided(&lp, &build_771(TOOL_GUEST, &["build"]));
+        assert_eq!(
+            (denied.verdict, denied.cited, denied.role),
+            (
+                deny(&format!("denied by policy entry {DENY_771_BUILD}")),
+                site_cite(Effect::Deny, DENY_771_BUILD),
+                Some("guest")
+            )
+        );
+        let allowed = tool_decided(&lp, &build_771(TOOL_GUEST, &["test"]));
+        assert_eq!(
+            (allowed.verdict, allowed.cited),
+            (
+                Verdict::NotApplicable {
+                    note: Some(no_rule_note("guest", "tool.invoke"))
+                },
+                None
+            )
+        );
+        assert_eq!(
+            tool_decided(&lp, &build_771(TOOL_USER, &["test"])).verdict,
+            permit_with_audit()
+        );
+    }
+
+    #[test]
+    fn an_agent_open_call_needs_its_own_agent_grant() {
+        let site = AGENT_SITE.replace(
+            "  allow: [\"Read(~/**)\"]\n",
+            "  allow: [\"Read(~/**)\", \"Tool(sentinel-771-open cargo *)\"]\n",
+        );
+        assert_ne!(site, AGENT_SITE);
+        let ask = |agent_policy: &str| {
+            let mut lp = lp_agent("user", Some(agent_policy));
+            lp.policy = maknae_config::parse_authz(&site).unwrap();
+            lp.action_grants = tool_grants(&["user"], &[]);
+            lp.tools = std::sync::Arc::new(maknae_config::ToolsCatalog::parse(TOOLS_771).unwrap());
+            tool_decided(
+                &lp,
+                &on_channel(
+                    open_771(HOBI_UID, &["build", "--release"]),
+                    Some(maknae_security::CHANNEL_AGENT),
+                    Some("hobi"),
+                ),
+            )
+        };
+        let without = ask("schema_version: 1\npermissions:\n  allow: [\"Read(~/**)\"]\n");
+        assert_eq!(
+            (without.verdict, without.cited),
+            (no_tool_entry("user"), None)
+        );
+        let with = ask(
+            "schema_version: 1\npermissions:\n  allow: [\"Read(~/**)\", \"Tool(sentinel-771-open cargo *)\"]\n",
+        );
+        assert_eq!(with.verdict, permit_with_audit());
+        assert_eq!(
+            with.cited,
+            Some(Cited::AgentPath {
+                agent: "hobi".into(),
+                effect: Effect::Allow,
+                source: "Tool(sentinel-771-open cargo *)".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_persons_open_call_is_decided_by_subject_or_role_grants() {
+        const GRANT: &str = "Tool(sentinel-771-open cargo *)";
+        let call = || open_771(TOOL_USER, &["build", "--release"]);
+        let role = lp_771(
+            &format!("permissions:\n  allow: []\nroles:\n  user:\n    permissions:\n      allow: [\"{GRANT}\"]\n"),
+            &["user"],
+        );
+        let d = tool_decided(&role, &call());
+        assert_eq!(
+            (d.verdict, d.cited),
+            (permit_with_audit(), role_cite(Effect::Allow, GRANT))
+        );
+        let subject = lp_771(
+            &format!("permissions:\n  allow: []\nsubjects:\n  tuser:\n    permissions:\n      allow: [\"{GRANT}\"]\n"),
+            &["user"],
+        );
+        let d = tool_decided(&subject, &call());
+        assert_eq!(
+            (d.verdict, d.cited),
+            (
+                permit_with_audit(),
+                Some(Cited::SubjectPath {
+                    subject: "tuser".into(),
+                    effect: Effect::Allow,
+                    source: GRANT.into(),
+                })
+            )
+        );
+        let neither = lp_771("permissions:\n  allow: []\n", &["user"]);
+        let d = tool_decided(&neither, &call());
+        assert_eq!((d.verdict, d.cited), (no_tool_entry("user"), None));
     }
 
     #[test]
@@ -6571,7 +6791,14 @@ mod tests {
 
     #[test]
     fn guest_is_never_decided_by_the_tool_arm() {
-        let lp = lp_tool(TOOL_SITE_ALLOW, &["guest"], &[]);
+        let mut lp = lp_tool(TOOL_SITE_ALLOW, &[], &[]);
+        lp.action_grants = ActionGrants::from_validated(
+            [(
+                "guest".to_string(),
+                (vec![("tool.invoke", "tool.invoke".to_string())], Vec::new()),
+            )]
+            .into(),
+        );
         assert_eq!(
             tool_decided(&lp, &build(TOOL_GUEST, &["build"])).verdict,
             Verdict::NotApplicable {
@@ -6636,7 +6863,7 @@ mod tests {
     #[test]
     fn no_ceiling_reason_echoes_the_requested_entry_or_program() {
         const EVIL: &str = "sentinel-674-evil\n";
-        let lp = lp_tool(TOOL_SITE_ALLOW, &["admin", "user", "guest"], &[]);
+        let lp = lp_tool(TOOL_SITE_ALLOW, &["admin", "user"], &[]);
         let requests = [
             (EVIL, "cargo", &["build"][..]),
             (EVIL, EVIL, &["build"][..]),
@@ -7468,7 +7695,7 @@ mod tests {
 
     #[test]
     fn containment_is_decided_before_the_ceiling() {
-        let lp = lp_tool(TOOL_SITE_ALLOW, &["admin", "user", "guest"], &[]);
+        let lp = lp_tool(TOOL_SITE_ALLOW, &["admin", "user"], &[]);
         for (entry, argv) in [
             ("sentinel-674-missing", &["build"][..]),
             ("sentinel-674-build", &["build", "--config=x"][..]),
@@ -7488,7 +7715,7 @@ mod tests {
 
     #[test]
     fn the_ceiling_binds_a_guest_and_a_roleless_subject_abstains() {
-        let lp = lp_tool(TOOL_SITE_ALLOW, &["guest"], &[]);
+        let lp = lp_tool(TOOL_SITE_ALLOW, &[], &[]);
         for e in ["sentinel-674-missing", "sentinel-674-off"] {
             let d = tool_decided(&lp, &tool_req(TOOL_GUEST, e, "cargo", &["build"]));
             assert_eq!(

@@ -188,18 +188,6 @@ impl Snapshot {
         &self.loaded.sensitive
     }
 
-    #[cfg(all(unix, feature = "hermetic-test-seam"))]
-    pub(crate) fn granting_action(mut self, role: &str, term: &'static str) -> Self {
-        let (allow, _) = self
-            .loaded
-            .action_grants
-            .0
-            .entry(role.to_string())
-            .or_default();
-        allow.push((term, term.to_string()));
-        self
-    }
-
     /// `uid`'s tool catalog over this snapshot, built on first use and kept for its life.
     /// The cache is not keyed by `forges`: they are restart-only (ADR-0039).
     pub(crate) fn catalog_for(
@@ -896,21 +884,21 @@ mod tests {
         assert_eq!(g.nodes().iter().filter(|n| n.kind == TERM).count(), 66);
         assert_eq!(g.nodes().iter().filter(|n| n.kind == CLASS).count(), 9);
         let rules: Vec<_> = g.nodes().iter().filter(|n| n.kind == RULE).collect();
-        assert_eq!(rules.len(), 45);
+        assert_eq!(rules.len(), 47);
         let admin = g.lookup(ROLE, "admin").unwrap();
         assert_eq!(g.out_edges(admin.id, DENIES).count(), 18);
-        assert_eq!(g.out_edges(admin.id, PERMITS).count(), 17);
+        assert_eq!(g.out_edges(admin.id, PERMITS).count(), 18);
         let grants = g
             .lookup(SECTION, "/etc/maknae/authz.yaml#roles.admin")
             .unwrap();
-        assert_eq!(g.in_edges(grants.id, DECLARED_BY).count(), 15);
+        assert_eq!(g.in_edges(grants.id, DECLARED_BY).count(), 16);
         let user = g.lookup(ROLE, "user").unwrap();
         assert_eq!(g.out_edges(user.id, DENIES).count(), 18);
-        assert_eq!(g.out_edges(user.id, PERMITS).count(), 12);
+        assert_eq!(g.out_edges(user.id, PERMITS).count(), 13);
         let user_grants = g
             .lookup(SECTION, "/etc/maknae/authz.yaml#roles.user")
             .unwrap();
-        assert_eq!(g.in_edges(user_grants.id, DECLARED_BY).count(), 10);
+        assert_eq!(g.in_edges(user_grants.id, DECLARED_BY).count(), 11);
         let sec = g
             .lookup(SECTION, "/etc/maknae/authz.yaml#permissions")
             .unwrap();
@@ -941,7 +929,7 @@ mod tests {
         }
         assert_eq!(
             g.edges().len() - snap.persisted().edges().len(),
-            66 + 1 + 20 * 3 + 2 + 25 * 3
+            66 + 1 + 20 * 3 + 2 + 27 * 3
         );
 
         let deny0 = g.lookup(RULE, "rule:permissions:deny:0").unwrap();
@@ -1004,10 +992,6 @@ mod tests {
         );
         let snap = snap(&s);
         assert_eq!(snap.loaded().fold, maknae_config::native_fold());
-        assert_eq!(
-            crate::tests::granting_tool_invoke(snap.loaded()).fold,
-            snap.loaded().fold
-        );
         #[cfg(target_os = "macos")]
         assert_eq!(snap.loaded().fold, maknae_config::Fold::Case);
     }
@@ -1015,14 +999,13 @@ mod tests {
     #[test]
     fn tool_citation_resolves_through_a_compiled_snapshot() {
         let s = source_with(
-            "schema_version: 1\npermissions:\n  allow: [\"Tool(sentinel-674-build cargo build *)\"]\n",
+            "schema_version: 1\npermissions:\n  allow: [\"Tool(sentinel-674-build cargo build *)\"]\nroles:\n  user:\n    allow: [\"tool.invoke\"]\n",
             Some(BINDINGS),
         )
         .with_tools(maknae_config::ToolsCatalog::parse(TOOLS_674).unwrap());
         let snap = snap(&s);
-        let lp = crate::tests::granting_tool_invoke(snap.loaded());
         let d = crate::decide::decide_loaded_cited(
-            &lp,
+            snap.loaded(),
             &principal(),
             &crate::tests::tool_request(
                 1001,
@@ -1048,14 +1031,13 @@ mod tests {
     #[test]
     fn a_subject_tool_citation_resolves_through_a_compiled_snapshot() {
         let s = source_with(
-            "schema_version: 1\npermissions:\n  allow: []\nsubjects:\n  ursula:\n    permissions:\n      allow: [\"Tool(sentinel-674-build cargo build *)\"]\n",
+            "schema_version: 1\npermissions:\n  allow: []\nroles:\n  user:\n    allow: [\"tool.invoke\"]\nsubjects:\n  ursula:\n    permissions:\n      allow: [\"Tool(sentinel-674-build cargo build *)\"]\n",
             Some(BINDINGS),
         )
         .with_tools(maknae_config::ToolsCatalog::parse(TOOLS_674).unwrap());
         let snap = snap(&s);
-        let lp = crate::tests::granting_tool_invoke(snap.loaded());
         let d = crate::decide::decide_loaded_cited(
-            &lp,
+            snap.loaded(),
             &principal(),
             &crate::tests::tool_request(1001, "sentinel-674-build", "cargo", &["build"]),
         );
@@ -1077,15 +1059,48 @@ mod tests {
         assert_eq!(c.section, "/etc/maknae/authz.yaml#subjects");
     }
 
+    fn shape_request(
+        uid: u32,
+        entry: &str,
+        shape: &str,
+        argv: &[&str],
+        base: &str,
+        change: u64,
+    ) -> maknae_security::Request {
+        let mut r = crate::tests::tool_request(uid, entry, "gh", argv);
+        let res = &mut r.resource.0;
+        res.insert(
+            maknae_security::RESOURCE_TOOL_MODE,
+            maknae_security::AttrValue::Str(maknae_security::TOOL_MODE_SHAPE.into()),
+        );
+        res.insert(
+            maknae_security::RESOURCE_TOOL_SHAPE,
+            maknae_security::AttrValue::Str(shape.into()),
+        );
+        res.insert(
+            maknae_security::RESOURCE_BINDING_KINDS,
+            maknae_security::AttrValue::Set(["git".to_string()].into()),
+        );
+        for (k, v) in maknae_security::encode_git_bound(&[maknae_security::GitBoundValues {
+            server: "github.com".into(),
+            base: base.into(),
+            head: None,
+            change: Some(change),
+        }]) {
+            res.insert(&k, v);
+        }
+        r
+    }
+
     #[test]
-    fn shipped_policy_never_permits_tool_invoke() {
-        let catalog = maknae_config::ToolsCatalog::parse_with(
-            include_str!("../../../packaging/common/tools-homelab.yaml"),
-            &maknae_config::shipped_grammars(),
-        )
-        .unwrap();
-        let s = source_with(SHIPPED, Some(BINDINGS)).with_tools(catalog);
-        let snap = snap(&s);
+    fn the_shipped_policy_permits_tool_invoke_only_with_an_entry_and_a_grant() {
+        let homelab = || {
+            maknae_config::ToolsCatalog::parse_with(
+                include_str!("../../../packaging/common/tools-homelab.yaml"),
+                &maknae_config::shipped_grammars(),
+            )
+            .unwrap()
+        };
         let calls: &[(&str, &str, &[&str])] = &[
             ("github-read", "gh", &["pr", "view", "1"]),
             ("github-read", "git", &["fetch", "origin"]),
@@ -1098,18 +1113,86 @@ mod tests {
             ("rust-build", "cargo", &["build"]),
             ("rust-build", "cargo", &["test", "--workspace"]),
         ];
-        for uid in [1000, 1001, 1002, 666, 501] {
+        let uids = [1000, 1001, 1002, 666, 501];
+        let decide = |snap: &Snapshot, r: &maknae_security::Request| {
+            crate::decide::decide_loaded_cited(snap.loaded(), &principal(), r).verdict
+        };
+        let bare = snap(&source_with(SHIPPED, Some(BINDINGS)));
+        let refusal = |uid: u32| match uid {
+            666 => maknae_security::Verdict::Deny {
+                reason: "subject contained: role=adversary".into(),
+            },
+            501 => maknae_security::Verdict::NotApplicable {
+                note: Some("subject resolves to no role".into()),
+            },
+            _ => maknae_security::Verdict::Deny {
+                reason: "tool: no tools configured".into(),
+            },
+        };
+        for uid in uids {
             for (entry, program, argv) in calls {
-                let d = crate::decide::decide_loaded_cited(
-                    snap.loaded(),
-                    &principal(),
+                assert_eq!(
+                    decide(
+                        &bare,
+                        &crate::tests::tool_request(uid, entry, program, argv),
+                    ),
+                    refusal(uid),
+                    "{uid} {entry} {program} {argv:?}"
+                );
+            }
+        }
+        let pr_view = |snap: &Snapshot, uid: u32| {
+            decide(
+                snap,
+                &shape_request(
+                    uid,
+                    "github-read",
+                    "pr.view",
+                    &["pr", "view", "7", "-R", "o/r"],
+                    "o/r",
+                    7,
+                ),
+            )
+        };
+        let ungranted = snap(&source_with(SHIPPED, Some(BINDINGS)).with_tools(homelab()));
+        for uid in uids {
+            for (entry, program, argv) in calls {
+                let v = decide(
+                    &ungranted,
                     &crate::tests::tool_request(uid, entry, program, argv),
                 );
                 assert!(
-                    !matches!(d.verdict, maknae_security::Verdict::Permit { .. }),
-                    "{uid} {entry} {program} {argv:?}: {d:?}"
+                    !matches!(v, maknae_security::Verdict::Permit { .. }),
+                    "{uid} {entry} {program} {argv:?}: {v:?}"
                 );
             }
+            let v = pr_view(&ungranted, uid);
+            assert!(
+                !matches!(v, maknae_security::Verdict::Permit { .. }),
+                "{uid}: {v:?}"
+            );
+        }
+        const ANCHOR: &str = "      - \"tool.invoke\"\n\n# A role may also hold";
+        assert_eq!(SHIPPED.matches(ANCHOR).count(), 1);
+        let granting = SHIPPED.replace(
+            ANCHOR,
+            "      - \"tool.invoke\"\n    permissions:\n      allow: [\"Tool(github-read gh:pr.view)\"]\n\n# A role may also hold",
+        );
+        let granted = snap(&source_with(&granting, Some(BINDINGS)).with_tools(homelab()));
+        assert!(
+            matches!(
+                pr_view(&granted, 1001),
+                maknae_security::Verdict::Permit { .. }
+            ),
+            "{:?}",
+            pr_view(&granted, 1001)
+        );
+        for uid in [1002, 666] {
+            let v = pr_view(&granted, uid);
+            assert!(
+                !matches!(v, maknae_security::Verdict::Permit { .. }),
+                "{uid}: {v:?}"
+            );
         }
     }
 
@@ -1681,7 +1764,7 @@ mod tests {
             shown.starts_with("Snapshot { revision: 5, nodes: "),
             "{shown}"
         );
-        assert!(shown.ends_with(", rules: 45 }"), "{shown}");
+        assert!(shown.ends_with(", rules: 47 }"), "{shown}");
     }
 
     #[test]

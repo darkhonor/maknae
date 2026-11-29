@@ -608,12 +608,12 @@ pub(crate) const LAUNCH_SITE_POLICY: &str = concat!(
     "  deny: [\"Read(/**/.env)\"]\n",
     "roles:\n",
     "  admin:\n",
-    "    allow: [\"session.new\"]\n",
+    "    allow: [\"session.new\", \"tool.invoke\"]\n",
     "    permissions:\n",
     "      allow: [\"Tool(github-post gh:pr.comment)\", \"Tool(rust-scratch cargo test *)\"]\n",
     "      deny: [\"Tool(github-post gh:pr.review.comment)\", \"Tool(rust-scratch cargo build --offline*)\"]\n",
     "  user:\n",
-    "    allow: [\"session.new\"]\n",
+    "    allow: [\"session.new\", \"tool.invoke\"]\n",
     "    permissions:\n",
     "      allow: [\"Tool(github-post gh:pr.comment)\"]\n",
 );
@@ -643,14 +643,13 @@ pub(crate) const OPEN_CREDENTIAL_DROPIN: &str = concat!(
 );
 
 /// The shipped `gh` grammar and HomeLab `tools.yaml` under [`LAUNCH_SITE_POLICY`], agents hobi
-/// and jin, and the role `tool.invoke` test-injected for admin and user (grantable with #479).
+/// and jin, with `tool.invoke` granted to admin and user.
 pub(crate) fn homelab_launch_composition(
     tag: &str,
 ) -> (
     DirGuard,
     crate::composition::Composition<HermeticAuthorizer>,
 ) {
-    use maknae_authz_basic::Baseline;
     let (g, basic) = fixture(tag, LAUNCH_SITE_POLICY, None);
     write_sensitive(
         &g.0,
@@ -670,11 +669,7 @@ pub(crate) fn homelab_launch_composition(
         write_agent(&g.0, id, &format!("{id}-svc"), uid, "user");
         write_agent_policy(&g.0, id, policy);
     }
-    basic.install(
-        basic
-            .compile_granting_tool_invoke(&["admin", "user"])
-            .unwrap(),
-    );
+    basic.reload_from_file().unwrap();
     (
         g,
         crate::composition::Composition::with_us_baseline_ceiling(basic),

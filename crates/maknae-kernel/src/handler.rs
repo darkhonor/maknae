@@ -89,6 +89,8 @@ pub enum Dispatch {
     /// extension that wants to expose it does so through its own channel.
     /// (Corrected 2026-09-02, #181, twice — same day, second time by ruling.)
     NoBehaviour,
+    /// A configured entry's `ToolInvoke`; a kernel entry is unwrapped before dispatch.
+    ToolInvokeRequested,
     Pong,
     WhoamiRequested,
     /// Requires the dedicated descriptor/preparation and durable intent path.
@@ -135,6 +137,11 @@ pub fn is_filesystem_verb(verb: &Verb) -> bool {
 /// Resolve a verb to its dispatch. `Ping → Pong`, `Whoami → WhoamiRequested`.
 pub fn dispatch_verb(verb: &Verb) -> Dispatch {
     match verb {
+        Verb::ToolInvoke { call, .. }
+            if maknae_proto::KernelTool::from_entry(&call.entry).is_none() =>
+        {
+            Dispatch::ToolInvokeRequested
+        }
         Verb::Ping => Dispatch::Pong,
         Verb::Whoami => Dispatch::WhoamiRequested,
         Verb::Read { .. }
@@ -2089,6 +2096,7 @@ mod tests {
                 "session.delete",
                 "session.task",
                 "tool.catalog",
+                "tool.invoke",
                 "board.post",
                 "board.read",
                 "board.manage"

@@ -1979,6 +1979,40 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             close_bounded(&mut stream).await;
             return;
         }
+        Dispatch::ToolInvokeRequested => {
+            let appended = emit_request_outcome(
+                &emit,
+                &host,
+                &socket,
+                peer_uid,
+                peer_uri.as_deref(),
+                peer_user.as_deref(),
+                None,
+                None,
+                session_id,
+                seq.next(),
+                "tool.invoke",
+                None,
+                None,
+                "deny",
+                "tool.invoke: entry not available",
+                "unauthorized",
+                &au3_1,
+            )
+            .await;
+            if may_respond(appended) {
+                write_error_bounded(
+                    &mut stream,
+                    &cfg,
+                    class,
+                    ProtoErrCode::Unauthorized,
+                    "not authorized",
+                )
+                .await;
+            }
+            close_bounded(&mut stream).await;
+            return;
+        }
         Dispatch::NoBehaviour => {
             // Decided and PERMITTED above; the term simply has no behaviour.
             // Same audit-then-respond gate as every sibling path — the record
@@ -2481,6 +2515,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                     }
                 }
                 Dispatch::NoBehaviour
+                | Dispatch::ToolInvokeRequested
                 | Dispatch::ToolCatalogRequested
                 | Dispatch::BoardRequested
                 | Dispatch::MutationRequested

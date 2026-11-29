@@ -489,7 +489,7 @@ mod tests {
     fn policy(deny: &[&str]) -> String {
         let deny: Vec<String> = deny.iter().map(|d| format!("\"{d}\"")).collect();
         format!(
-            "schema_version: 1\npermissions:\n  allow: [\"Read(/**)\", \"Write(/**)\", \"Tool(gh gh:*)\", \"Tool(build cargo build *)\", \"Tool(lint cargo build *)\", \"Tool(pos cargo build *)\"]\n  deny: [{}]\n",
+            "schema_version: 1\npermissions:\n  allow: [\"Read(/**)\", \"Write(/**)\", \"Tool(gh gh:*)\", \"Tool(build cargo build *)\", \"Tool(lint cargo build *)\", \"Tool(pos cargo build *)\"]\n  deny: [{}]\nroles:\n  admin:\n    allow: [\"tool.invoke\"]\n  user:\n    allow: [\"tool.invoke\"]\n",
             deny.join(", ")
         )
     }
@@ -506,7 +506,6 @@ mod tests {
     const NO_SENSITIVE: &str = "schema_version: 1\nsensitive: []\n";
 
     fn pdp(deny: &[&str], sensitive: &str) -> (DirGuard, Composition<HermeticAuthorizer>) {
-        use maknae_authz_basic::Baseline;
         use std::os::unix::fs::PermissionsExt;
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let tag = format!("tool-call-{}", NEXT.fetch_add(1, Ordering::Relaxed));
@@ -530,11 +529,7 @@ mod tests {
             "schema_version: 1\npermissions:\n  allow: [\"Read(~/**)\", \"Write(~/**)\", \"Tool(gh gh:*)\", \"Tool(build cargo build *)\", \"Tool(lint cargo build *)\"]\n",
         );
         basic.set_hosts(crate::test_fixtures::HOBI_HOSTS);
-        basic.install(
-            basic
-                .compile_granting_tool_invoke(&["admin", "user"])
-                .unwrap(),
-        );
+        basic.reload_from_file().unwrap();
         (g, Composition::with_us_baseline_ceiling(basic))
     }
 
@@ -1015,10 +1010,7 @@ mod tests {
                 "[issue, list, --repo, \"{git.base}\"",
             ),
         );
-        let next = c
-            .baseline()
-            .compile_granting_tool_invoke(&["admin", "user"])
-            .unwrap();
+        let next = c.baseline().compile_from_file().unwrap();
         let task = cited_task(vec![git("o/r", None)]);
         let call = || shape("issue.list", &[("state", "all")], None);
         let spy = Spy::on(&c);
