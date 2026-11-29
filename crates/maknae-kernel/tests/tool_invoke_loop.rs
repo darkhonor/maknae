@@ -1116,7 +1116,8 @@ async fn a_configured_call_under_an_authorizer_that_pins_no_policy_is_refused_un
 type Pdp = maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>;
 
 /// The real PDP, whose pinned snapshot is handed over only after the decide bound.
-struct StallsThePin(Arc<Pdp>);
+/// The third field holds the wall-clock millisecond at which the pin was asked for.
+struct StallsThePin(Arc<Pdp>, Duration, Arc<std::sync::atomic::AtomicI64>);
 
 const PIN_STALL: Duration = Duration::from_millis(2500);
 
@@ -1166,7 +1167,11 @@ impl maknae_kernel::CatalogNow for StallsThePin {
         self.0.forge_credentials(agent_uid)
     }
     fn with_pinned_tools(&self, f: &mut dyn FnMut(Option<&maknae_kernel::PinnedTools<'_>>)) {
-        std::thread::sleep(PIN_STALL);
+        self.2.store(
+            unix_now().as_millis() as i64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        std::thread::sleep(self.1);
         self.0.with_pinned_tools(f)
     }
 }
@@ -1178,7 +1183,7 @@ async fn a_configured_decision_past_its_bound_is_refused_uniformly() {
     let (unknown, _) = raw_answer(&fx, argv_call("sentinel-771-nope", &["build"])).await;
     let records = Records::new(0);
     let (client, task, raw) = fx.start_with_authorizer(
-        Arc::new(StallsThePin(fx.authorizer())),
+        Arc::new(StallsThePin(fx.authorizer(), PIN_STALL, Arc::default())),
         argv_call("sentinel-771-open", &["build"]),
         None,
         Arc::clone(&records),
@@ -1198,6 +1203,39 @@ async fn a_configured_decision_past_its_bound_is_refused_uniformly() {
         )
     );
     assert_eq!(recs[0].outcome.posture, "unavailable");
+}
+
+/// The clock advances while the decision runs; `issued` is the reading taken before it.
+#[tokio::test]
+async fn a_launch_is_issued_at_the_decision_time_not_the_seal_time() {
+    let stall = Duration::from_millis(400);
+    let (_ca, signer) = ca_signer();
+    let fx = tools_fixture("ti771-issued", true).with_signer(signer);
+    let records = Records::new(0);
+    let pinned_at: Arc<std::sync::atomic::AtomicI64> = Arc::default();
+    let (client, task, raw) = fx.start_with_authorizer(
+        Arc::new(StallsThePin(fx.authorizer(), stall, Arc::clone(&pinned_at))),
+        in_conversation(argv_call("sentinel-771-open", &["build", "--x"])),
+        None,
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        None,
+        maknae_kernel::unavailable_egress(),
+    );
+    let bytes = Fixture::exchange_raw(client, task, &raw).await;
+    let ob = permitted_launch(&decoded(&bytes).await, &request_records(&records));
+    let (Some(WireAttr::Int(issued)), Some(WireAttr::Int(deadline))) =
+        (ob.params.get("issued"), ob.params.get("deadline"))
+    else {
+        panic!("{ob:?}");
+    };
+    let pinned_at = pinned_at.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(pinned_at > 0);
+    assert!(
+        *issued <= pinned_at,
+        "issued {issued} is after the decision began at {pinned_at}, which stalled {stall:?}"
+    );
+    assert_eq!(*deadline, issued + 60_000);
 }
 
 #[tokio::test]

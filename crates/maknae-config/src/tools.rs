@@ -485,10 +485,12 @@ impl ToolsCatalog {
         for (file, doc) in &sources {
             for (name, body) in &doc.tools {
                 let parsed = match tool_files.get(name.as_str()).map(Vec::as_slice) {
-                    _ if maknae_proto::KernelTool::from_entry(name).is_some() => Err(in_file(
-                        file,
-                        format!("{name} is the name of a kernel tool"),
-                    )),
+                    Some([_]) | None if maknae_proto::KernelTool::from_entry(name).is_some() => {
+                        Err(in_file(
+                            file,
+                            format!("{name} is the name of a kernel tool"),
+                        ))
+                    }
                     Some([_]) | None => {
                         parse_entry(name, body, &classes, grammars).map_err(|r| in_file(file, r))
                     }
@@ -2353,6 +2355,31 @@ mod tests {
             );
             assert!(c.entry("good").is_some(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_kernel_named_entry_defined_twice_is_reported_once() {
+        let body = GOOD.replacen("  good:", "  read_file:", 1);
+        let main = doc("  {}\n", &body);
+        let dropin = format!("schema_version: 1\ntools:\n{body}");
+        let c = ToolsCatalog::from_texts(
+            Some(&main),
+            &[("x.yaml", &dropin)],
+            &crate::grammar::shipped_grammars(),
+        )
+        .unwrap();
+        let reported: Vec<_> = c
+            .disabled()
+            .iter()
+            .filter(|d| d.entry == "read_file")
+            .collect();
+        assert_eq!(reported.len(), 1, "{:?}", c.disabled());
+        assert!(
+            reported[0]
+                .reason
+                .starts_with("defined in more than one file"),
+            "{reported:?}"
+        );
     }
 
     #[test]

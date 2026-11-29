@@ -235,8 +235,11 @@ fn now_ms() -> Option<u64> {
     u64::try_from(since.as_millis()).ok()
 }
 
+/// `decided_at` is the clock read before the decision, so `issued` and the deadline count from
+/// the decision time, not the seal's.
 fn sealed_or_refused(
     decision: Option<ToolCallDecision>,
+    decided_at: Option<u64>,
     conversation: Option<&str>,
     workspace: Option<DirectoryIdentity>,
     signer: &dyn TaskSigner,
@@ -250,7 +253,7 @@ fn sealed_or_refused(
             mount_cited,
             audited: _,
         }) => {
-            let sealed = now_ms()
+            let sealed = decided_at
                 .ok_or(SealRefusal::Clock)
                 .and_then(|now| seal(obligations, conversation, workspace, now, signer));
             match sealed {
@@ -341,6 +344,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         }
     };
     let decided = crate::mutation::blocking(uid, timeout, move || {
+        let decided_at = now_ms();
         let workspace = match &delegated {
             None => Err(NO_DESCRIPTOR.to_owned()),
             Some(fd) => crate::mutation::verify_cwd_identity(std::os::fd::AsFd::as_fd(fd))
@@ -386,7 +390,13 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
             ));
         });
         let identity = workspace.ok().map(|(_, identity)| identity);
-        sealed_or_refused(decision, conversation.as_deref(), identity, &*signer)
+        sealed_or_refused(
+            decision,
+            decided_at,
+            conversation.as_deref(),
+            identity,
+            &*signer,
+        )
     })
     .await
     .unwrap_or_else(|_| unevaluated());
@@ -993,7 +1003,7 @@ mod tests {
             audit,
             cited,
             posture,
-        } = sealed_or_refused(None, None, None, &Defaulted)
+        } = sealed_or_refused(None, Some(0), None, None, &Defaulted)
         else {
             panic!("sealed");
         };
