@@ -12,8 +12,9 @@ rust-version.workspace = true
 workspace = true
 
 [features]
-# LoopPlane::with_dial, for a test Dial in place of the TLS connector; never in a production graph.
-test-support = []
+# LoopPlane::with_dial, for a test Dial in place of the TLS connector, and the launch helper's
+# stand-in; never in a production graph.
+test-support = ["maknae-io/test-support"]
 
 [dependencies]
 # The loop's decision code; this crate is its hands.
@@ -31,13 +32,15 @@ maknae-vault = { path = "../maknae-vault" }
 maknae-seal = { path = "../maknae-seal" }
 # Conversation IDs draw from the one random source the project uses.
 maknae-crypto = { path = "../maknae-crypto" }
-# Framing timeouts, frame I/O, and the attempt worker's spawn_blocking.
-tokio = { workspace = true, features = ["rt", "time", "io-util", "macros"] }
+# Framing timeouts, frame I/O, the attempt worker's spawn_blocking, and a launch's exit channel.
+tokio = { workspace = true, features = ["rt", "time", "io-util", "macros", "sync"] }
 # A delivered task is the kernel's CBOR `SignedTask`, decoded here before its signature is checked.
 ciborium = { workspace = true }
 zeroize = "1"
 
 [dev-dependencies]
+# The stand-in reads the credential frame through receive_for_test.
+maknae-io = { path = "../maknae-io", features = ["test-support"] }
 # A real agent PlaneClient for the construction tests needs CA pins on disk.
 maknae-crypto = { path = "../maknae-crypto", features = ["test-support"] }
 # The test CA that signs the tasks agent.rs verifies.

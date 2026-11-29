@@ -23,6 +23,7 @@ mod graph_key_io;
 mod http;
 mod keychain;
 mod keychain_policy;
+pub mod launch_sig;
 mod operator;
 mod password_line;
 mod peer_auth;

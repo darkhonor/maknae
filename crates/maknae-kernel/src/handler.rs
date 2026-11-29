@@ -89,6 +89,8 @@ pub enum Dispatch {
     /// extension that wants to expose it does so through its own channel.
     /// (Corrected 2026-09-02, #181, twice — same day, second time by ruling.)
     NoBehaviour,
+    /// A configured entry's `ToolInvoke`; a kernel entry is unwrapped before dispatch.
+    ToolInvokeRequested,
     Pong,
     WhoamiRequested,
     /// Requires the dedicated descriptor/preparation and durable intent path.
@@ -135,6 +137,11 @@ pub fn is_filesystem_verb(verb: &Verb) -> bool {
 /// Resolve a verb to its dispatch. `Ping → Pong`, `Whoami → WhoamiRequested`.
 pub fn dispatch_verb(verb: &Verb) -> Dispatch {
     match verb {
+        Verb::ToolInvoke { call, .. }
+            if maknae_proto::KernelTool::from_entry(&call.entry).is_none() =>
+        {
+            Dispatch::ToolInvokeRequested
+        }
         Verb::Ping => Dispatch::Pong,
         Verb::Whoami => Dispatch::WhoamiRequested,
         Verb::Read { .. }
@@ -621,10 +628,6 @@ impl TaskStamp {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub fn stamp_task_bindings(
     resource: &mut maknae_security::Attributes,
     cited: &crate::task::CitedTask,
@@ -925,10 +928,6 @@ pub fn discharge_plan(
 }
 
 /// The obligations a tool call forwards to its front end, each at most once.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Forwarded {
     ToolLaunch,
@@ -945,24 +944,16 @@ impl Forwarded {
         }
     }
 
-    fn of(id: &str) -> Option<Self> {
+    pub(crate) fn of(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|f| f.as_str() == id)
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub(crate) struct ToolCallDischarge {
     pub(crate) forward: Vec<maknae_security::Obligation>,
     pub(crate) audited: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub(crate) fn discharge_for_tool_call(
     obligations: &[maknae_security::Obligation],
 ) -> Result<ToolCallDischarge, UnhonorableObligation> {
@@ -1705,6 +1696,31 @@ mod tests {
     }
 
     #[test]
+    fn only_a_configured_entry_dispatches_as_a_configured_tool_call() {
+        let invoke = |entry: &str| Verb::ToolInvoke {
+            call: maknae_proto::ToolCall {
+                entry: entry.into(),
+                program: None,
+                shape: maknae_proto::tool::DEFAULT_SHAPE.into(),
+                slots: Default::default(),
+            },
+            conversation: None,
+        };
+        for tool in maknae_proto::KernelTool::ALL {
+            let entry = tool.signature().entry;
+            assert_eq!(
+                dispatch_verb(&invoke(entry)),
+                Dispatch::NoBehaviour,
+                "{entry}"
+            );
+        }
+        assert_eq!(
+            dispatch_verb(&invoke("sentinel-771-configured")),
+            Dispatch::ToolInvokeRequested
+        );
+    }
+
+    #[test]
     fn ping_dispatches_pong() {
         assert_eq!(dispatch_verb(&Verb::Ping), Dispatch::Pong);
     }
@@ -2089,6 +2105,7 @@ mod tests {
                 "session.delete",
                 "session.task",
                 "tool.catalog",
+                "tool.invoke",
                 "board.post",
                 "board.read",
                 "board.manage"
@@ -3061,6 +3078,7 @@ mod tests {
             Verb::ToolInvoke {
                 call: maknae_proto::ToolCall {
                     entry: "sentinel-770-configured".into(),
+                    program: None,
                     shape: maknae_proto::tool::DEFAULT_SHAPE.into(),
                     slots: Default::default(),
                 },

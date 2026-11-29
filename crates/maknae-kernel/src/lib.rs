@@ -47,6 +47,7 @@ mod task;
 pub mod task_store;
 mod task_verbs;
 mod tool_call;
+mod tool_invoke;
 mod tool_launch;
 mod uid_gate;
 pub mod vocabulary;
@@ -71,7 +72,7 @@ pub use boot_gate::{
     AuthzBootRefusal, EgressBoundsRefusal,
 };
 pub use ceiling_authz::CeilingAuthorizer;
-pub use composition::{CatalogNow, Composition};
+pub use composition::{CatalogNow, Composition, PinnedTools};
 pub use conversation::chain::ChainHead;
 #[cfg(any(test, feature = "hermetic-test-seam"))]
 pub use conversation::dir_store::DirStore;

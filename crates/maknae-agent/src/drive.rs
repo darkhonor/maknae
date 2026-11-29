@@ -4,7 +4,7 @@
 //! nothing here fails closed against a hostile loop, and nothing here claims
 //! to. The kernel decides every verb this asks for.
 use crate::budget::{Gate, Meter, Notice};
-use crate::call::{parse, CallError, ToolRequest};
+use crate::call::{parse, parse_configured, CallError, ToolRequest};
 use crate::plane::{
     same_content, DeleteOutcome, ListOutcome, MkdirOutcome, Plane, PlaneError, ReadBasis,
     ReadOutcome, StatOutcome, WriteOutcome,
@@ -13,6 +13,7 @@ use crate::render::{render, ToolOutcome};
 use crate::transcript::Transcript;
 use maknae_proto::{ContentBlock, PromptReply, ProposedToolCall, SecretText};
 use std::future::Future;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
 
@@ -147,6 +148,7 @@ pub async fn drive<P: Plane>(
     budget: &Budget,
     meter: &mut Meter,
     notify: &mut impl FnMut(&Notice),
+    cwd: Option<&Path>,
 ) -> Outcome {
     drive_session(
         plane,
@@ -161,6 +163,7 @@ pub async fn drive<P: Plane>(
             }
         },
         None,
+        cwd,
         &mut NoHook,
     )
     .await
@@ -168,7 +171,8 @@ pub async fn drive<P: Plane>(
 
 /// `stop` is read before each plane call that has not started: at the top of a
 /// step, before the prompt, and before each tool call. A granted read, write or
-/// exchange is never cut short; a skipped call is answered as not run.
+/// exchange is never cut short, but a launch a configured call waits on is ended
+/// by the plane; a skipped call is answered as not run.
 #[allow(clippy::too_many_arguments)]
 pub async fn drive_session<P: Plane>(
     plane: &mut P,
@@ -179,6 +183,7 @@ pub async fn drive_session<P: Plane>(
     stop: &AtomicBool,
     emit: &mut impl FnMut(LoopEvent),
     home: Option<&str>,
+    cwd: Option<&Path>,
     hook: &mut impl StepHook<P>,
 ) -> Outcome {
     let mut steps_used = 0u32;
@@ -311,57 +316,41 @@ pub async fn drive_session<P: Plane>(
                         continue;
                     }
                     let outcome = match parse(call, home) {
-                        Err(CallError::UnknownTool(n)) => {
-                            ToolOutcome::BadCall(format!("unknown tool {n}"))
+                        Err(CallError::UnknownTool(name)) => {
+                            let conversation = transcript.conversation();
+                            configured_call(plane, conversation, cwd, stop, call, name, emit).await
                         }
-                        Err(CallError::BadArguments(m)) => ToolOutcome::BadCall(m),
-                        Err(CallError::ArgumentsOverBound(n)) => ToolOutcome::BadCall(format!(
-                            "arguments were {n} bytes, over the {max}-byte limit; nothing was run. A single call cannot carry more than {max} bytes; retrying the same content will be refused again.",
-                            max = maknae_proto::MAX_TOOL_CALL_ARGS_BYTES
-                        )),
-                        Err(CallError::EmptyPath) => ToolOutcome::BadCall("empty path".into()),
-                        Err(CallError::RelativePath) => ToolOutcome::BadCall(
-                            "path must be absolute, or start with ~/ for your home".into(),
-                        ),
-                        Err(CallError::HomeUnavailable) => ToolOutcome::BadCall(
-                            "home-relative paths are unavailable in this session; use an absolute path"
-                                .into(),
-                        ),
-                        // Every cause, by name: the segment rules, AND the
-                        // length and NUL rules the call parser mirrors from the
-                        // kernel's write gate, which land on this same
-                        // variant. Naming only the segments told a model
-                        // that had sent a 5000-byte path to fix its
-                        // segments (codex round 1, R44). Built at runtime
-                        // so the bound IS the constant's value and cannot
-                        // drift from it.
-                        Err(CallError::MalformedPath) => ToolOutcome::BadCall(format!(
-                            "path must be canonical: no empty, \".\" or \"..\" segments and no trailing \"/\"; at most {} bytes and no NUL byte",
-                            maknae_proto::MAX_MUTATION_PATH_BYTES
-                        )),
+                        Err(e) => call_error(e),
                         Ok(ToolRequest::Read { path, page, .. }) => {
                             let read = plane.read(transcript.conversation(), &path, page).await;
                             for d in plane.take_diagnostics() {
                                 emit(LoopEvent::Diagnostic(d));
                             }
                             match read {
-                            ReadOutcome::Content(mut p) => {
-                                p.changed = seen
-                                    .insert(path.clone(), p.version)
-                                    .is_some_and(|prev| !same_content(&prev, &p.version));
-                                ToolOutcome::ReadContent(p)
-                            }
-                            ReadOutcome::Refused => ToolOutcome::ReadRefused,
-                            ReadOutcome::Unavailable => ToolOutcome::ReadUnavailable,
-                            ReadOutcome::Protected(by) => {
-                                emit(LoopEvent::Protected { path: path.clone(), by });
-                                ToolOutcome::Protected
-                            }
+                                ReadOutcome::Content(mut p) => {
+                                    p.changed = seen
+                                        .insert(path.clone(), p.version)
+                                        .is_some_and(|prev| !same_content(&prev, &p.version));
+                                    ToolOutcome::ReadContent(p)
+                                }
+                                ReadOutcome::Refused => ToolOutcome::ReadRefused,
+                                ReadOutcome::Unavailable => ToolOutcome::ReadUnavailable,
+                                ReadOutcome::Protected(by) => {
+                                    emit(LoopEvent::Protected {
+                                        path: path.clone(),
+                                        by,
+                                    });
+                                    ToolOutcome::Protected
+                                }
                             }
                         }
                         Ok(ToolRequest::Write { path, content, .. }) => {
-                            let basis = seen.get(&path).map_or(ReadBasis::Unread, |v| ReadBasis::Read(*v));
-                            let written = plane.write(transcript.conversation(), &path, &content, basis).await;
+                            let basis = seen
+                                .get(&path)
+                                .map_or(ReadBasis::Unread, |v| ReadBasis::Read(*v));
+                            let written = plane
+                                .write(transcript.conversation(), &path, &content, basis)
+                                .await;
                             for d in plane.take_diagnostics() {
                                 emit(LoopEvent::Diagnostic(d));
                             }
@@ -385,7 +374,10 @@ pub async fn drive_session<P: Plane>(
                                 WriteOutcome::Unknown => ToolOutcome::WriteUnknown,
                                 WriteOutcome::NotSent => ToolOutcome::WriteNotSent,
                                 WriteOutcome::Protected(by) => {
-                                    emit(LoopEvent::Protected { path: path.clone(), by });
+                                    emit(LoopEvent::Protected {
+                                        path: path.clone(),
+                                        by,
+                                    });
                                     ToolOutcome::Protected
                                 }
                             }
@@ -435,7 +427,9 @@ pub async fn drive_session<P: Plane>(
                                 }
                             }
                         }
-                        Ok(ToolRequest::Delete { path, recursive, .. }) => {
+                        Ok(ToolRequest::Delete {
+                            path, recursive, ..
+                        }) => {
                             let deleted = plane
                                 .delete(transcript.conversation(), &path, recursive)
                                 .await;
@@ -460,7 +454,11 @@ pub async fn drive_session<P: Plane>(
                         }
                         Ok(ToolRequest::TaskAgent { agent, prompt, .. }) => {
                             let got = plane
-                                .task_agent(transcript.conversation(), &agent, SecretText::from(prompt))
+                                .task_agent(
+                                    transcript.conversation(),
+                                    &agent,
+                                    SecretText::from(prompt),
+                                )
                                 .await;
                             for d in plane.take_diagnostics() {
                                 emit(LoopEvent::Diagnostic(d));
@@ -480,6 +478,52 @@ pub async fn drive_session<P: Plane>(
             }
         }
     }
+}
+
+fn call_error(e: CallError) -> ToolOutcome {
+    match e {
+        CallError::UnknownTool(n) => ToolOutcome::BadCall(format!("unknown tool {n}")),
+        CallError::BadArguments(m) => ToolOutcome::BadCall(m),
+        CallError::ArgumentsOverBound(n) => ToolOutcome::BadCall(format!(
+            "arguments were {n} bytes, over the {max}-byte limit; nothing was run. A single call cannot carry more than {max} bytes; retrying the same content will be refused again.",
+            max = maknae_proto::MAX_TOOL_CALL_ARGS_BYTES
+        )),
+        CallError::EmptyPath => ToolOutcome::BadCall("empty path".into()),
+        CallError::RelativePath => ToolOutcome::BadCall(
+            "path must be absolute, or start with ~/ for your home".into(),
+        ),
+        CallError::HomeUnavailable => ToolOutcome::BadCall(
+            "home-relative paths are unavailable in this session; use an absolute path"
+                .into(),
+        ),
+        CallError::MalformedPath => ToolOutcome::BadCall(format!(
+            "path must be canonical: no empty, \".\" or \"..\" segments and no trailing \"/\"; at most {} bytes and no NUL byte",
+            maknae_proto::MAX_MUTATION_PATH_BYTES
+        )),
+    }
+}
+
+/// A tool name that is no kernel tool: forwarded when the held catalog names it.
+async fn configured_call<P: Plane>(
+    plane: &mut P,
+    conversation: &str,
+    cwd: Option<&Path>,
+    stop: &AtomicBool,
+    call: &ProposedToolCall,
+    name: String,
+    emit: &mut impl FnMut(LoopEvent),
+) -> ToolOutcome {
+    let outcome = match plane.is_configured(&name).await {
+        false => call_error(CallError::UnknownTool(name)),
+        true => match parse_configured(call) {
+            Ok(c) => ToolOutcome::Configured(plane.configured(conversation, cwd, stop, c).await),
+            Err(e) => call_error(e),
+        },
+    };
+    for d in plane.take_diagnostics() {
+        emit(LoopEvent::Diagnostic(d));
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -540,7 +584,7 @@ mod tests {
     }
     async fn drive_unmetered<P: Plane>(p: &mut P, t: &mut Transcript, b: &Budget) -> Outcome {
         let mut m = Meter::new(ContextBudget::new(maknae_proto::MAX_CONTEXT_TOKENS, None).unwrap());
-        drive(p, t, b, &mut m, &mut |_: &Notice| {}).await
+        drive(p, t, b, &mut m, &mut |_: &Notice| {}, None).await
     }
     fn budget() -> Budget {
         Budget {
@@ -630,8 +674,36 @@ mod tests {
         mkdir_outcomes: VecDeque<MkdirOutcome>,
         deletes: Vec<(String, String, bool)>,
         delete_outcomes: VecDeque<DeleteOutcome>,
+        catalog: Vec<&'static str>,
+        asked: Vec<String>,
+        configured: Vec<String>,
+        configured_outcome: ConfiguredOutcome,
+        stops: Option<crate::session::LoopHandle>,
+        sessions_flag: Vec<bool>,
     }
     impl Plane for Scripted {
+        async fn is_configured(&mut self, entry: &str) -> bool {
+            self.asked.push(entry.into());
+            self.catalog.contains(&entry)
+        }
+        async fn configured(
+            &mut self,
+            conversation: &str,
+            cwd: Option<&Path>,
+            stop: &AtomicBool,
+            call: crate::call::ConfiguredCall,
+        ) -> ConfiguredOutcome {
+            let cwd = cwd.map_or("-".into(), |c| c.display().to_string());
+            self.configured.push(format!(
+                "{conversation} {} {} {cwd}",
+                call.entry, call.program
+            ));
+            if let Some(handle) = &self.stops {
+                self.sessions_flag.push(std::ptr::eq(stop, handle.flag()));
+                handle.stop();
+            }
+            self.configured_outcome
+        }
         async fn open(
             &mut self,
             _: &std::path::Path,
@@ -723,6 +795,12 @@ mod tests {
             mkdir_outcomes: VecDeque::new(),
             deletes: vec![],
             delete_outcomes: VecDeque::new(),
+            catalog: vec![],
+            asked: vec![],
+            configured: vec![],
+            configured_outcome: ConfiguredOutcome::NotAvailable,
+            stops: None,
+            sessions_flag: vec![],
         }
     }
 
@@ -1130,6 +1208,7 @@ mod tests {
             &AtomicBool::new(false),
             &mut |e| events.push(e),
             None,
+            None,
             &mut NoHook,
         )
         .await;
@@ -1178,6 +1257,7 @@ mod tests {
             &mut Meter::new(ContextBudget::new(MAX_CONTEXT_FOR_TESTS, None).unwrap()),
             &AtomicBool::new(false),
             &mut |e| events.push(e),
+            None,
             None,
             &mut NoHook,
         )
@@ -1310,6 +1390,7 @@ mod tests {
             &mut Meter::new(ContextBudget::new(MAX_CONTEXT_FOR_TESTS, None).unwrap()),
             &AtomicBool::new(false),
             &mut |e| events.push(e),
+            None,
             None,
             &mut NoHook,
         )
@@ -1957,9 +2038,14 @@ mod tests {
         let mut p = scripted(vec![answer()]);
         let mut m = Meter::new(ContextBudget::new(4_100, None).unwrap());
         let mut t = Transcript::new("c", &"q".repeat(100));
-        let out = drive(&mut p, &mut t, &budget(), &mut m, &mut |n: &Notice| {
-            notices.push(*n)
-        })
+        let out = drive(
+            &mut p,
+            &mut t,
+            &budget(),
+            &mut m,
+            &mut |n: &Notice| notices.push(*n),
+            None,
+        )
         .await;
         assert_eq!(
             (out.answer.as_ref().map(|a| a.expose()), p.prompts),
@@ -1969,9 +2055,14 @@ mod tests {
         let mut p = scripted(vec![answer()]);
         let mut m = Meter::new(ContextBudget::new(4_100, None).unwrap());
         let mut t = Transcript::new("c", &"q".repeat(5_000));
-        let out = drive(&mut p, &mut t, &budget(), &mut m, &mut |n: &Notice| {
-            notices.push(*n)
-        })
+        let out = drive(
+            &mut p,
+            &mut t,
+            &budget(),
+            &mut m,
+            &mut |n: &Notice| notices.push(*n),
+            None,
+        )
         .await;
         assert_eq!(out.stopped, Some(StopReason::ContextBudget));
         assert_eq!((p.prompts, out.steps_used), (0, 0));
@@ -1984,9 +2075,14 @@ mod tests {
         let mut p = scripted(vec![answer()]);
         let mut m = Meter::new(ContextBudget::new(3_832, None).unwrap());
         let mut t = Transcript::new("c", &"q".repeat(2_700));
-        let out = drive(&mut p, &mut t, &budget(), &mut m, &mut |n: &Notice| {
-            notices.push(*n)
-        })
+        let out = drive(
+            &mut p,
+            &mut t,
+            &budget(),
+            &mut m,
+            &mut |n: &Notice| notices.push(*n),
+            None,
+        )
         .await;
         assert_eq!(out.answer.as_ref().map(|a| a.expose()), Some("done"));
         assert_eq!(
@@ -2016,7 +2112,15 @@ mod tests {
         ]);
         let mut m = Meter::new(ContextBudget::new(3_448, None).unwrap());
         let mut t = Transcript::new("c", "q");
-        let out = drive(&mut p, &mut t, &budget(), &mut m, &mut |_: &Notice| {}).await;
+        let out = drive(
+            &mut p,
+            &mut t,
+            &budget(),
+            &mut m,
+            &mut |_: &Notice| {},
+            None,
+        )
+        .await;
         assert_eq!(out.stopped, Some(StopReason::ContextBudget));
         assert_eq!(p.prompts, 1);
     }
@@ -2099,6 +2203,7 @@ mod tests {
             stop,
             &mut |e| events.push(e),
             None,
+            None,
             &mut NoHook,
         )
         .await;
@@ -2120,6 +2225,7 @@ mod tests {
             &AtomicBool::new(false),
             &mut |_| {},
             home,
+            None,
             &mut NoHook,
         )
         .await;
@@ -2155,6 +2261,7 @@ mod tests {
             &AtomicBool::new(false),
             &mut |_| {},
             Some("/home/u"),
+            None,
             &mut NoHook,
         )
         .await;
@@ -2177,6 +2284,18 @@ mod tests {
         stop: &'a AtomicBool,
     }
     impl Plane for StopOnWrite<'_> {
+        async fn is_configured(&mut self, _: &str) -> bool {
+            false
+        }
+        async fn configured(
+            &mut self,
+            _: &str,
+            _: Option<&std::path::Path>,
+            _: &std::sync::atomic::AtomicBool,
+            _: crate::call::ConfiguredCall,
+        ) -> crate::plane::ConfiguredOutcome {
+            crate::plane::ConfiguredOutcome::NotAvailable
+        }
         async fn open(
             &mut self,
             _: &std::path::Path,
@@ -2238,6 +2357,18 @@ mod tests {
         stop: &'a AtomicBool,
     }
     impl Plane for StopOnFirstPrompt<'_> {
+        async fn is_configured(&mut self, _: &str) -> bool {
+            false
+        }
+        async fn configured(
+            &mut self,
+            _: &str,
+            _: Option<&std::path::Path>,
+            _: &std::sync::atomic::AtomicBool,
+            _: crate::call::ConfiguredCall,
+        ) -> crate::plane::ConfiguredOutcome {
+            crate::plane::ConfiguredOutcome::NotAvailable
+        }
         async fn open(
             &mut self,
             _: &std::path::Path,
@@ -2303,6 +2434,7 @@ mod tests {
             &AtomicBool::new(true),
             &mut |e| events.push(e),
             None,
+            None,
             &mut NoHook,
         )
         .await;
@@ -2328,6 +2460,7 @@ mod tests {
                 }
                 events.push(e)
             },
+            None,
             None,
             &mut NoHook,
         )
@@ -2402,6 +2535,18 @@ mod tests {
         queued: Vec<String>,
     }
     impl Plane for Diagnosing {
+        async fn is_configured(&mut self, _: &str) -> bool {
+            false
+        }
+        async fn configured(
+            &mut self,
+            _: &str,
+            _: Option<&std::path::Path>,
+            _: &std::sync::atomic::AtomicBool,
+            _: crate::call::ConfiguredCall,
+        ) -> crate::plane::ConfiguredOutcome {
+            crate::plane::ConfiguredOutcome::NotAvailable
+        }
         async fn open(
             &mut self,
             _: &std::path::Path,
@@ -2479,6 +2624,7 @@ mod tests {
             &stop,
             &mut |e| events.push(e),
             None,
+            None,
             &mut NoHook,
         )
         .await;
@@ -2509,6 +2655,7 @@ mod tests {
             &stop,
             &mut |e| events.push(e),
             None,
+            None,
             &mut NoHook,
         )
         .await;
@@ -2536,6 +2683,7 @@ mod tests {
             &stop,
             &mut |e| events.push(e),
             None,
+            None,
             &mut NoHook,
         )
         .await;
@@ -2557,6 +2705,7 @@ mod tests {
             &mut Meter::new(ContextBudget::new(3_832, None).unwrap()),
             &AtomicBool::new(false),
             &mut |e| events.push(e),
+            None,
             None,
             &mut NoHook,
         )
@@ -2601,6 +2750,7 @@ mod tests {
             &mut unmetered(),
             &AtomicBool::new(false),
             &mut |_| {},
+            None,
             None,
             hook,
         )
@@ -2692,5 +2842,109 @@ mod tests {
             }
         );
         assert_eq!(p.seen[1].len(), 4);
+    }
+
+    async fn drive_in(p: &mut Scripted, t: &mut Transcript, cwd: Option<&Path>) -> Outcome {
+        drive_session(
+            p,
+            t,
+            &mut Seen::new(),
+            &budget(),
+            &mut unmetered(),
+            &AtomicBool::new(false),
+            &mut |_| {},
+            None,
+            cwd,
+            &mut NoHook,
+        )
+        .await
+    }
+
+    const GH_CALL: &str = r#"{"program":"gh","shape":"issue.view","slots":{"number":"7"}}"#;
+
+    #[tokio::test]
+    async fn an_unknown_tool_not_in_the_catalog_is_todays_bad_call() {
+        let mut p = scripted(vec![one("c1", "sentinel-771-nope", GH_CALL), done()]);
+        p.catalog = vec!["gh"];
+        let mut t = Transcript::new("conv", "q");
+        drive_in(&mut p, &mut t, Some(Path::new("/w"))).await;
+        assert_eq!(
+            tool_text(&t.turns()[2]),
+            "tool error: unknown tool sentinel-771-nope\n\nsteps remaining: 3"
+        );
+        assert_eq!(p.asked, vec!["sentinel-771-nope".to_string()]);
+        assert!(p.configured.is_empty(), "{:?}", p.configured);
+    }
+
+    #[tokio::test]
+    async fn a_catalog_entry_is_forwarded_and_its_exit_status_rendered() {
+        let mut p = scripted(vec![
+            one("c1", "gh", GH_CALL),
+            one("c2", "gh", r#"{"program":"gh"}"#),
+            done(),
+        ]);
+        p.catalog = vec!["gh"];
+        p.configured_outcome = ConfiguredOutcome::Exited(3);
+        let mut t = Transcript::new("conv", "q");
+        let out = drive_in(&mut p, &mut t, Some(Path::new("/w"))).await;
+        assert_eq!(out.stopped, None);
+        assert_eq!(
+            tool_text(&t.turns()[2]),
+            "exit status 3; the output is withheld\n\nsteps remaining: 3"
+        );
+        assert_eq!(p.configured, vec!["conv gh gh /w".to_string()]);
+        assert!(
+            tool_text(&t.turns()[4]).starts_with("tool error: give either argv"),
+            "{}",
+            tool_text(&t.turns()[4])
+        );
+        let mut p = scripted(vec![one("c1", "gh", GH_CALL), done()]);
+        p.catalog = vec!["gh"];
+        drive_in(&mut p, &mut Transcript::new("conv", "q"), None).await;
+        assert_eq!(p.configured, vec!["conv gh gh -".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_failed_launch_reads_unavailable() {
+        for (got, said) in [
+            (ConfiguredOutcome::NotAvailable, crate::render::UNAVAILABLE),
+            (
+                ConfiguredOutcome::Stopped,
+                "stopped before it exited; the output is withheld",
+            ),
+        ] {
+            let mut p = scripted(vec![one("c1", "gh", GH_CALL), done()]);
+            p.catalog = vec!["gh"];
+            p.configured_outcome = got;
+            let mut t = Transcript::new("conv", "q");
+            drive_in(&mut p, &mut t, None).await;
+            assert_eq!(
+                tool_text(&t.turns()[2]),
+                format!("{said}\n\nsteps remaining: 3"),
+                "{got:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_configured_call_is_given_the_sessions_stop_flag() {
+        let mut session = crate::session::Session::new(
+            "conv",
+            "q",
+            budget(),
+            ContextBudget::new(maknae_proto::MAX_CONTEXT_TOKENS, None).unwrap(),
+            None,
+        );
+        let mut p = scripted(vec![
+            calls_reply(vec![call("c1", "gh", GH_CALL), call("c2", "gh", GH_CALL)]),
+            done(),
+        ]);
+        p.catalog = vec!["gh"];
+        p.configured_outcome = ConfiguredOutcome::Stopped;
+        p.stops = Some(session.handle());
+        let out = session.run(&mut p, &mut |_| {}).await;
+        assert_eq!(p.sessions_flag, vec![true]);
+        assert_eq!(out.stopped, Some(StopReason::Stopped));
+        assert_eq!((p.prompts, p.configured.len()), (1, 1));
     }
 }

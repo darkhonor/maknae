@@ -25,6 +25,7 @@ pub(crate) struct Decider<P> {
     pub(crate) authorizer: Arc<P>,
     pub(crate) verb: Verb,
     pub(crate) uid: u32,
+    pub(crate) mutating: crate::uid_gate::UidGate,
     pub(crate) home: PathBuf,
     pub(crate) facts: Option<ConversationFacts>,
     pub(crate) personal: Option<AttrValue>,
@@ -330,7 +331,7 @@ pub(crate) async fn run<S, E, P>(
             .await;
             return;
         };
-        let Some(claim) = crate::mutation::mutating().try_claim(decider.uid) else {
+        let Some(claim) = decider.mutating.try_claim(decider.uid) else {
             incomplete(
                 cfg,
                 emit,

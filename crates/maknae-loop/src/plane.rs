@@ -1,11 +1,14 @@
 //! The real Plane: one authenticated client, one connection per verb. Needs a
 //! live daemon, Vault and certificates, so it is T3; every decision it feeds
 //! is T1 in `maknae_agent::wire`.
+use crate::catalog::{CatalogFetchError, CatalogHolder};
 use crate::keys::{AgentKeys, KeySupply};
+use crate::launch::{LaunchInputs, Launcher, NoHelper};
 use crate::send::{send_stamped, send_via, write_request, Carry, SendFailure, Sent, Wire};
+use maknae_agent::call::{ConfiguredCall, ConfiguredForm};
 use maknae_agent::plane::{
-    DeleteOutcome, ListOutcome, MkdirOutcome, Plane, PlaneError, ReadBasis, ReadOutcome,
-    StatOutcome, WriteOutcome,
+    ConfiguredOutcome, DeleteOutcome, ListOutcome, MkdirOutcome, Plane, PlaneError, ReadBasis,
+    ReadOutcome, StatOutcome, WriteOutcome,
 };
 use maknae_agent::wire::{
     check_for, close_outcome, list_outcome, open_outcome, prompt_outcome, read_outcome,
@@ -13,12 +16,16 @@ use maknae_agent::wire::{
 };
 use maknae_config::AgentId;
 use maknae_config::TransportConfig;
+use maknae_proto::{CatalogDigest, SlotValue, ToolCall};
 use maknae_proto::{ConversationId, ConversationView, ProviderChoice, TaskId, Turn, Verb};
 use maknae_vault::{
     AuthenticatedStream, PlaneClient, PlaneConnector, PlaneSubject, TrustBundle, VaultError,
 };
+use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// A wrapped key whose frame was refused as too large before it was sent, so it is unconsumed.
@@ -132,6 +139,24 @@ impl<D: Dial> Link<D> {
             .await
     }
 
+    /// One configured tool call, with the cited task and `workspace` delegated.
+    pub(crate) async fn configured(
+        &self,
+        call: maknae_proto::ToolCall,
+        conversation: Option<String>,
+        workspace: Option<std::os::fd::OwnedFd>,
+    ) -> Result<crate::send::ConfiguredReply, SendFailure> {
+        crate::send::send_configured(
+            self.dial.dial(),
+            self.cited(),
+            call,
+            conversation,
+            workspace,
+            &self.transport,
+        )
+        .await
+    }
+
     pub(crate) async fn send_stamped(&self, verb: Verb) -> Result<Sent, String> {
         self.send_located(verb).await.map_err(|f| f.why)
     }
@@ -210,7 +235,7 @@ impl<D: Dial> Link<D> {
 }
 
 /// Each loop owns its client: one loop's token lifecycle must not reach another's.
-pub struct LoopPlane<K: KeySupply, D: Dial = PlaneDial> {
+pub struct LoopPlane<K: KeySupply, D: Dial = PlaneDial, L: Launcher = NoHelper> {
     link: Arc<Link<D>>,
     output_tokens: Option<u64>,
     write_max: usize,
@@ -218,6 +243,10 @@ pub struct LoopPlane<K: KeySupply, D: Dial = PlaneDial> {
     spare: Option<Spare>,
     diagnostics: Vec<String>,
     board_unseen: Option<maknae_proto::BoardUnseen>,
+    launcher: L,
+    catalog: CatalogHolder,
+    catalog_answered: bool,
+    stamp: Option<CatalogDigest>,
 }
 
 impl<K: KeySupply> LoopPlane<K, PlaneDial> {
@@ -257,7 +286,9 @@ impl<K: KeySupply> LoopPlane<K, PlaneDial> {
         };
         Self::dialled(dial, transport, output_tokens, write_max, keys)
     }
+}
 
+impl<K: KeySupply, L: Launcher> LoopPlane<K, PlaneDial, L> {
     pub fn into_client(self) -> Arc<PlaneClient> {
         Arc::clone(&self.link.dial.client)
     }
@@ -335,7 +366,94 @@ impl<K: KeySupply, D: Dial> LoopPlane<K, D> {
             spare: None,
             diagnostics: vec![],
             board_unseen: None,
+            launcher: NoHelper,
+            catalog: CatalogHolder::default(),
+            catalog_answered: false,
+            stamp: None,
         }
+    }
+}
+
+impl<K: KeySupply, D: Dial, L: Launcher> LoopPlane<K, D, L> {
+    pub fn with_launcher<L2: Launcher>(self, launcher: L2) -> LoopPlane<K, D, L2> {
+        LoopPlane {
+            link: self.link,
+            output_tokens: self.output_tokens,
+            write_max: self.write_max,
+            keys: self.keys,
+            spare: self.spare,
+            diagnostics: self.diagnostics,
+            board_unseen: self.board_unseen,
+            launcher,
+            catalog: self.catalog,
+            catalog_answered: self.catalog_answered,
+            stamp: self.stamp,
+        }
+    }
+
+    /// Stops every launch for `task` on this plane's helper, whichever launcher started it; no
+    /// obligation for `task` issued at or before the stop launches again.
+    pub async fn stop_launched(&mut self, task: TaskId) {
+        self.launcher.stop_task(task).await;
+    }
+
+    /// Fetched on the first ask, and again when a reply's stamp names another catalog.
+    async fn refresh_catalog(&mut self) {
+        if !self.catalog.should_fetch(self.stamp) && self.catalog_answered {
+            return;
+        }
+        match self.tasks().tool_catalog().await {
+            Ok(view) => {
+                let _rejected = self.catalog.accept(view);
+                self.catalog_answered = true;
+            }
+            Err(CatalogFetchError::NoReply(_)) => self.catalog.fetch_failed(),
+            Err(CatalogFetchError::Refused(_)) => {
+                self.catalog.refused();
+                self.catalog_answered = true;
+            }
+        }
+    }
+
+    /// A configured call: the kernel's decision, then the signed launch, raced against `stop`.
+    pub(crate) async fn launch_configured(
+        &mut self,
+        conversation: &str,
+        cwd: Option<&Path>,
+        stop: &AtomicBool,
+        call: ConfiguredCall,
+        inputs: LaunchInputs,
+    ) -> ConfiguredOutcome {
+        let (for_kernel, for_helper) = match cwd.map(delegated_pair) {
+            Some(Ok((fd, dup))) => (Some(fd), Some(dup)),
+            Some(Err(e)) => {
+                self.diagnostics
+                    .push(format!("the working directory was not delegated: {e}"));
+                (None, None)
+            }
+            None => (None, None),
+        };
+        let reply = self
+            .link
+            .configured(wire_call(call), Some(conversation.to_string()), for_kernel)
+            .await;
+        let signed = match reply {
+            Ok(crate::send::ConfiguredReply::Permitted(signed)) => signed,
+            Ok(crate::send::ConfiguredReply::Refused) => return ConfiguredOutcome::NotAvailable,
+            Err(failure) => {
+                self.diagnostics.push(failure.why);
+                return ConfiguredOutcome::NotAvailable;
+            }
+        };
+        crate::launch::run_permitted(
+            &mut self.launcher,
+            signed,
+            inputs,
+            for_helper,
+            stop,
+            &mut self.diagnostics,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -498,7 +616,65 @@ impl<K: KeySupply, D: Dial> LoopPlane<K, D> {
     }
 }
 
-impl<K: KeySupply, D: Dial> Plane for LoopPlane<K, D> {
+fn delegated_pair(cwd: &Path) -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let fd = maknae_io::open_directory_for_delegation(cwd)?;
+    let dup = fd.try_clone()?;
+    Ok((fd, dup))
+}
+
+fn wire_call(call: ConfiguredCall) -> ToolCall {
+    let (shape, slots) = match call.form {
+        ConfiguredForm::Shape {
+            shape,
+            slots,
+            binding,
+        } => {
+            let mut wire: BTreeMap<String, SlotValue> = slots
+                .into_iter()
+                .map(|(name, value)| (name, SlotValue::Text(value)))
+                .collect();
+            if let Some(binding) = binding {
+                wire.insert(
+                    maknae_proto::tool::BINDING_SLOT.into(),
+                    SlotValue::Integer(binding),
+                );
+            }
+            (shape, wire)
+        }
+        ConfiguredForm::Argv(tokens) => (
+            maknae_proto::tool::ARGV_SHAPE.into(),
+            BTreeMap::from([(
+                maknae_proto::tool::ARGV_SLOT.into(),
+                SlotValue::Args(tokens.into()),
+            )]),
+        ),
+    };
+    ToolCall {
+        entry: call.entry,
+        program: Some(call.program),
+        shape,
+        slots,
+    }
+}
+
+impl<K: KeySupply, D: Dial, L: Launcher> Plane for LoopPlane<K, D, L> {
+    async fn is_configured(&mut self, entry: &str) -> bool {
+        self.refresh_catalog().await;
+        self.catalog
+            .current()
+            .is_some_and(|g| maknae_graph::catalog::entries(&g).contains(&entry))
+    }
+    async fn configured(
+        &mut self,
+        conversation: &str,
+        cwd: Option<&Path>,
+        stop: &AtomicBool,
+        call: ConfiguredCall,
+    ) -> ConfiguredOutcome {
+        let inputs = crate::launch::launch_inputs(self.catalog.current().as_deref(), &call);
+        self.launch_configured(conversation, cwd, stop, call, inputs)
+            .await
+    }
     async fn open(
         &mut self,
         cwd: &std::path::Path,
@@ -520,6 +696,7 @@ impl<K: KeySupply, D: Dial> Plane for LoopPlane<K, D> {
             .await;
         self.board_unseen = match &sent {
             Ok(sent) if matches!(sent.outcome, crate::outcome::SentOutcome::Payload(_)) => {
+                self.stamp = sent.catalog_digest;
                 sent.board_unseen
             }
             _ => None,
@@ -1476,7 +1653,7 @@ mod tests {
         let src = include_str!("plane.rs");
         let body = &src[src
             .find(concat!(
-                "impl<K: KeySupply, D: Dial> Plane ",
+                "impl<K: KeySupply, D: Dial, L: Launcher> Plane ",
                 "for LoopPlane"
             ))
             .unwrap()..];
@@ -1631,5 +1808,463 @@ mod tests {
             .collect();
         assert_eq!(verbs, ["open", "prompt", "prompt", "close"]);
         assert_eq!(seen.frames_per_connection.len(), 4);
+    }
+
+    mod configured {
+        use super::*;
+        use crate::launch::{LaunchError, LaunchExit, Launched, LAUNCH_STOP_POLL};
+        use maknae_graph::catalog::{
+            CatalogAccess, CatalogEntry, CatalogInput, CatalogOutput, CatalogShape, CatalogSlot,
+            CatalogSlotAt,
+        };
+        use maknae_proto::{
+            Bytes, Payload, RespResult, Response, SecretText, TaskSignature, ToolCatalogReply,
+            WireAttr, WireObligation,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use zeroize::Zeroizing;
+
+        const INVOCATION: &str = "0123456789abcdef0123456789abcdef";
+
+        fn secret(s: &str) -> SecretText {
+            SecretText::from(Zeroizing::new(s.into()))
+        }
+
+        fn slot(name: &str, at: CatalogSlotAt) -> CatalogSlot {
+            CatalogSlot {
+                name: name.into(),
+                at,
+                members: vec![],
+                description: "d".into(),
+            }
+        }
+
+        fn catalog(entry: &str) -> ToolCatalogReply {
+            let bytes = maknae_graph::catalog::encode(&CatalogInput {
+                entries: vec![CatalogEntry {
+                    name: entry.into(),
+                    description: None,
+                    executes_workspace: false,
+                    output: CatalogOutput::Redacted,
+                    binds: vec![],
+                    programs: vec![("gh".into(), vec!["issue create *".into()])],
+                    open: vec![],
+                    shapes: vec![(
+                        "gh".into(),
+                        vec![CatalogShape {
+                            name: "issue.create".into(),
+                            description: "d".into(),
+                            access: CatalogAccess::Write,
+                            slots: vec![
+                                slot("title", CatalogSlotAt::Token),
+                                slot("label", CatalogSlotAt::Option),
+                                slot("body", CatalogSlotAt::Stdin),
+                                slot("notes", CatalogSlotAt::File),
+                            ],
+                        }],
+                    )],
+                }],
+                forges: vec![],
+            })
+            .unwrap();
+            ToolCatalogReply {
+                digest: maknae_proto::CatalogDigest(maknae_crypto::sha256(&bytes)),
+                graph: Bytes::new(Zeroizing::new(bytes)),
+            }
+        }
+
+        fn shaped(entry: &str) -> ConfiguredCall {
+            ConfiguredCall {
+                call_id: "c1".into(),
+                entry: entry.into(),
+                program: "gh".into(),
+                form: ConfiguredForm::Shape {
+                    shape: "issue.create".into(),
+                    slots: BTreeMap::from([
+                        ("title".to_string(), secret("t")),
+                        ("label".to_string(), secret("l")),
+                        ("body".to_string(), secret("sentinel-771-body")),
+                        ("notes".to_string(), secret("sentinel-771-notes")),
+                    ]),
+                    binding: Some(2),
+                },
+            }
+        }
+
+        fn argv() -> ConfiguredCall {
+            ConfiguredCall {
+                call_id: "c1".into(),
+                entry: "rust-scratch".into(),
+                program: "cargo".into(),
+                form: ConfiguredForm::Argv(vec![secret("build")]),
+            }
+        }
+
+        fn permitted(invocation: &str) -> fake::Scripted {
+            let mut r = Response::new(
+                maknae_proto::PROTOCOL_VERSION,
+                RespResult::Ok(Payload::ToolPermitted),
+                None,
+            );
+            r.obligations = Some(vec![WireObligation {
+                id: "tool.launch".into(),
+                params: BTreeMap::from([(
+                    "invocation.id".to_string(),
+                    WireAttr::Str(invocation.into()),
+                )]),
+                signature: Some(TaskSignature {
+                    alg: "a".into(),
+                    leaf: Bytes::new(Zeroizing::new(vec![1])),
+                    chain: vec![],
+                    sig: Bytes::new(Zeroizing::new(vec![2])),
+                }),
+            }]);
+            fake::Scripted::Response(Box::new(r))
+        }
+
+        fn answered(
+            result: RespResult,
+            stamp: Option<maknae_proto::CatalogDigest>,
+        ) -> fake::Scripted {
+            fake::Scripted::Answer(Box::new((result, stamp)))
+        }
+
+        /// `exit: None` never answers, as a launch that runs until it is stopped.
+        #[derive(Default)]
+        struct Recording {
+            exit: Option<Result<LaunchExit, ()>>,
+            exit_after: Option<(std::time::Duration, LaunchExit)>,
+            held: Vec<tokio::sync::oneshot::Sender<LaunchExit>>,
+            log: Arc<Mutex<Vec<String>>>,
+            stop_alls: Arc<AtomicUsize>,
+        }
+
+        impl Launcher for Recording {
+            async fn launch(
+                &mut self,
+                signed: WireObligation,
+                credentials: maknae_io::credential::LaunchCredentials,
+                inputs: LaunchInputs,
+                workspace: Option<OwnedFd>,
+            ) -> Result<crate::launch::Launched, LaunchError> {
+                let id = maknae_proto::InvocationId(credentials.invocation());
+                self.log.lock().unwrap().push(format!(
+                    "launch {} {} {inputs:?} {}",
+                    signed.id,
+                    id.to_hex(),
+                    workspace.is_some()
+                ));
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                if let Some((after, exit)) = self.exit_after {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(after).await;
+                        let _ = tx.send(exit);
+                    });
+                    return Ok(Launched::new(id, rx));
+                }
+                match self.exit {
+                    Some(Ok(exit)) => tx.send(exit).unwrap(),
+                    Some(Err(())) => drop(tx),
+                    None => self.held.push(tx),
+                }
+                Ok(Launched::new(id, rx))
+            }
+            async fn stop_task(&mut self, task: TaskId) {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("stop task {}", task.0[0]));
+            }
+            async fn stop_all(&mut self) {
+                self.stop_alls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn plane_with<L: Launcher>(
+            answers: Vec<fake::Scripted>,
+            launcher: L,
+        ) -> LoopPlane<Keys, fake::FakeKernel, L> {
+            LoopPlane::with_dial(
+                fake::FakeKernel::scripted(answers),
+                TransportConfig::default(),
+                None,
+                4096,
+                Keys,
+            )
+            .with_launcher(launcher)
+        }
+
+        fn tool_invokes(seen: &fake::Seen) -> Vec<&ToolCall> {
+            seen.requests
+                .iter()
+                .filter_map(|r| match &r.verb {
+                    Verb::ToolInvoke { call, .. } => Some(call),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn a_configured_call_with_no_helper_reads_not_available_after_a_permit() {
+            let mut plane = plane_with(vec![permitted(INVOCATION)], NoHelper);
+            let stop = AtomicBool::new(false);
+            let got = plane.configured("conv", None, &stop, argv()).await;
+            assert_eq!(got, ConfiguredOutcome::NotAvailable);
+            let seen = plane.link_for_test().finish().await;
+            assert_eq!(seen.requests.len(), 1);
+            let calls = tool_invokes(&seen);
+            assert_eq!(calls.len(), 1, "{:?}", seen.requests);
+            assert_eq!(calls[0].entry, "rust-scratch");
+            assert_eq!(calls[0].program.as_deref(), Some("cargo"));
+            assert_eq!(calls[0].shape, maknae_proto::tool::ARGV_SHAPE);
+            assert!(matches!(
+                calls[0].slots.get(maknae_proto::tool::ARGV_SLOT),
+                Some(SlotValue::Args(t)) if t.len() == 1 && t[0].expose() == "build"
+            ));
+        }
+
+        #[tokio::test]
+        async fn a_permitted_call_hands_the_signed_launch_to_the_launcher_and_maps_its_exit() {
+            for (exit, want) in [
+                (Ok(LaunchExit::Code(3)), ConfiguredOutcome::Exited(3)),
+                (Ok(LaunchExit::Stopped), ConfiguredOutcome::Stopped),
+                (Err(()), ConfiguredOutcome::NotAvailable),
+            ] {
+                let launcher = Recording {
+                    exit: Some(exit),
+                    ..Recording::default()
+                };
+                let log = Arc::clone(&launcher.log);
+                let mut plane = plane_with(vec![permitted(INVOCATION)], launcher);
+                let stop = AtomicBool::new(false);
+                let got = plane.configured("conv", None, &stop, argv()).await;
+                assert_eq!(got, want, "{exit:?}");
+                assert_eq!(
+                    *log.lock().unwrap(),
+                    vec![format!(
+                        "launch tool.launch {INVOCATION} LaunchInputs {{ stdin: None, files: [] }} false"
+                    )]
+                );
+            }
+            let mut plane = plane_with(vec![permitted("not-hex")], Recording::default());
+            let stop = AtomicBool::new(false);
+            assert_eq!(
+                plane.configured("conv", None, &stop, argv()).await,
+                ConfiguredOutcome::NotAvailable
+            );
+            assert_eq!(
+                plane.take_diagnostics(),
+                vec!["the permitted launch carries no valid invocation id".to_string()]
+            );
+            for answer in [
+                permitted("not-hex"),
+                answered(fake::refused(), None),
+                fake::Scripted::HangUp,
+            ] {
+                let launcher = Recording::default();
+                let log = Arc::clone(&launcher.log);
+                let mut plane = plane_with(vec![answer], launcher);
+                let stop = AtomicBool::new(false);
+                let got = plane.configured("conv", None, &stop, argv()).await;
+                assert_eq!(got, ConfiguredOutcome::NotAvailable);
+                assert!(log.lock().unwrap().is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_shape_call_carries_its_slots_its_binding_and_its_body_inputs() {
+            let launcher = Recording {
+                exit: Some(Ok(LaunchExit::Code(0))),
+                ..Recording::default()
+            };
+            let log = Arc::clone(&launcher.log);
+            let mut plane = plane_with(
+                vec![
+                    answered(RespResult::Ok(Payload::ToolCatalog(catalog("gh"))), None),
+                    permitted(INVOCATION),
+                ],
+                launcher,
+            );
+            assert!(plane.is_configured("gh").await);
+            let stop = AtomicBool::new(false);
+            let got = plane.configured("conv", None, &stop, shaped("gh")).await;
+            assert_eq!(got, ConfiguredOutcome::Exited(0));
+            let line = log.lock().unwrap()[0].clone();
+            assert!(
+                line.ends_with(r#"LaunchInputs { stdin: Some("<17 bytes>"), files: ["/run/maknae/slots/notes: <18 bytes>"] } false"#),
+                "{line}"
+            );
+            let seen = plane.link_for_test().finish().await;
+            let call = tool_invokes(&seen)[0].clone();
+            assert_eq!(call.shape, "issue.create");
+            let names: Vec<&str> = call.slots.keys().map(String::as_str).collect();
+            assert_eq!(names, vec![":binding", "body", "label", "notes", "title"]);
+            assert_eq!(
+                call.slots[maknae_proto::tool::BINDING_SLOT],
+                SlotValue::Integer(2)
+            );
+            assert!(matches!(&call.slots["title"], SlotValue::Text(t) if t.expose() == "t"));
+        }
+
+        #[test]
+        fn launch_inputs_come_only_from_a_shape_the_catalog_places() {
+            let graph = crate::catalog::verify(&catalog("gh")).unwrap();
+            let inputs = crate::launch::launch_inputs(Some(&graph), &shaped("gh"));
+            assert_eq!(
+                inputs.stdin.as_deref().map(Vec::as_slice),
+                Some(&b"sentinel-771-body"[..])
+            );
+            assert_eq!(inputs.files.len(), 1);
+            assert_eq!(inputs.files[0].0, maknae_config::slot_file_path("notes"));
+            assert_eq!(&inputs.files[0].1[..], b"sentinel-771-notes");
+            let none = |i: LaunchInputs| i.stdin.is_none() && i.files.is_empty();
+            assert!(none(crate::launch::launch_inputs(None, &shaped("gh"))));
+            assert!(none(crate::launch::launch_inputs(Some(&graph), &argv())));
+            assert!(none(crate::launch::launch_inputs(
+                Some(&graph),
+                &shaped("other")
+            )));
+            let mut unknown = shaped("gh");
+            if let ConfiguredForm::Shape { shape, .. } = &mut unknown.form {
+                *shape = "issue.view".into();
+            }
+            assert!(none(crate::launch::launch_inputs(Some(&graph), &unknown)));
+        }
+
+        #[tokio::test]
+        async fn is_configured_fetches_the_catalog_once_and_refetches_on_a_new_digest() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conversation = ConversationId::parse(&"a".repeat(32)).unwrap();
+            let opened = RespResult::Ok(Payload::ConversationOpened(ConversationView {
+                conversation: conversation.clone(),
+                cwd: dir.path().to_str().unwrap().into(),
+                opened_at: 0,
+                last_active: 0,
+                turns: 0,
+                bytes: 0,
+                chain_head: String::new(),
+            }));
+            let first = catalog("gh");
+            let held = first.digest;
+            let next = catalog("cargo-tools");
+            let moved = next.digest;
+            let mut plane = plane_with(
+                vec![
+                    answered(RespResult::Ok(Payload::ToolCatalog(first)), None),
+                    answered(opened.clone(), Some(held)),
+                    answered(opened, Some(moved)),
+                    answered(RespResult::Ok(Payload::ToolCatalog(next)), None),
+                ],
+                NoHelper,
+            );
+            assert!(plane.is_configured("gh").await);
+            assert!(plane.is_configured("gh").await);
+            assert!(!plane.is_configured("nope").await);
+            assert_eq!(plane.open(dir.path(), &[]).await, Ok(conversation.clone()));
+            assert!(plane.is_configured("gh").await);
+            assert_eq!(plane.open(dir.path(), &[]).await, Ok(conversation));
+            assert!(!plane.is_configured("gh").await);
+            assert!(plane.is_configured("cargo-tools").await);
+            let seen = plane.link_for_test().finish().await;
+            let fetches = seen
+                .requests
+                .iter()
+                .filter(|r| matches!(r.verb, Verb::ToolCatalog {}))
+                .count();
+            assert_eq!(fetches, 2);
+            assert_eq!(seen.requests.len(), 4);
+        }
+
+        #[tokio::test]
+        async fn a_catalog_fetch_that_got_no_reply_is_tried_again_and_a_refused_one_is_not() {
+            let mut plane = plane_with(
+                vec![fake::Scripted::HangUp, answered(fake::refused(), None)],
+                NoHelper,
+            );
+            assert!(!plane.is_configured("gh").await);
+            assert!(!plane.is_configured("gh").await);
+            assert!(!plane.is_configured("gh").await);
+            let seen = plane.link_for_test().finish().await;
+            assert_eq!(seen.requests.len(), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_stop_during_a_launch_ends_the_call_within_the_poll_bound() {
+            let launcher = Recording::default();
+            let stop_alls = Arc::clone(&launcher.stop_alls);
+            let mut plane = plane_with(vec![permitted(INVOCATION)], launcher);
+            let stop = Arc::new(AtomicBool::new(false));
+            let setter = Arc::clone(&stop);
+            let started = tokio::time::Instant::now();
+            let set = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                setter.store(true, Ordering::Release);
+            });
+            let got = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                plane.configured("conv", None, &stop, argv()),
+            )
+            .await
+            .expect("the stop did not end the launch");
+            set.await.unwrap();
+            assert_eq!(got, ConfiguredOutcome::Stopped);
+            assert_eq!(stop_alls.load(Ordering::SeqCst), 1);
+            assert!(
+                started.elapsed() <= 2 * LAUNCH_STOP_POLL,
+                "{:?}",
+                started.elapsed()
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_launch_left_running_ends_with_its_own_exit_and_no_stop() {
+            let launcher = Recording {
+                exit_after: Some((3 * LAUNCH_STOP_POLL, LaunchExit::Code(5))),
+                ..Recording::default()
+            };
+            let stop_alls = Arc::clone(&launcher.stop_alls);
+            let mut plane = plane_with(vec![permitted(INVOCATION)], launcher);
+            let stop = AtomicBool::new(false);
+            let started = tokio::time::Instant::now();
+            let got = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                plane.configured("conv", None, &stop, argv()),
+            )
+            .await
+            .expect("the launch's exit was never reported");
+            assert_eq!(got, ConfiguredOutcome::Exited(5));
+            assert_eq!(stop_alls.load(Ordering::SeqCst), 0);
+            assert!(
+                started.elapsed() >= 3 * LAUNCH_STOP_POLL,
+                "{:?}",
+                started.elapsed()
+            );
+        }
+
+        #[tokio::test]
+        async fn a_stop_set_during_the_decision_launches_nothing() {
+            let launcher = Recording {
+                exit: Some(Ok(LaunchExit::Code(0))),
+                ..Recording::default()
+            };
+            let log = Arc::clone(&launcher.log);
+            let mut plane = plane_with(vec![permitted(INVOCATION)], launcher);
+            let stop = AtomicBool::new(true);
+            let got = plane.configured("conv", None, &stop, argv()).await;
+            assert_eq!(got, ConfiguredOutcome::Stopped);
+            assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+            let seen = plane.link_for_test().finish().await;
+            assert_eq!(tool_invokes(&seen).len(), 1);
+        }
+
+        #[tokio::test]
+        async fn stop_launched_reaches_the_launcher_with_the_task() {
+            let launcher = Recording::default();
+            let log = Arc::clone(&launcher.log);
+            let mut plane = plane_with(vec![], launcher);
+            plane.stop_launched(TaskId([9; 16])).await;
+            assert_eq!(*log.lock().unwrap(), vec!["stop task 9".to_string()]);
+        }
     }
 }

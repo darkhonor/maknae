@@ -485,6 +485,12 @@ impl ToolsCatalog {
         for (file, doc) in &sources {
             for (name, body) in &doc.tools {
                 let parsed = match tool_files.get(name.as_str()).map(Vec::as_slice) {
+                    Some([_]) | None if maknae_proto::KernelTool::from_entry(name).is_some() => {
+                        Err(in_file(
+                            file,
+                            format!("{name} is the name of a kernel tool"),
+                        ))
+                    }
                     Some([_]) | None => {
                         parse_entry(name, body, &classes, grammars).map_err(|r| in_file(file, r))
                     }
@@ -863,6 +869,20 @@ const SIZE_UNITS: &[&str] = &[
     "B", "K", "M", "G", "T", "KB", "MB", "GB", "TB", "Ki", "Mi", "Gi", "Ti", "KiB", "MiB", "GiB",
     "TiB",
 ];
+
+pub fn duration_ms(text: &str) -> Option<u64> {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let (n, unit) = text.split_at(digits);
+    let per = match unit {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    n.parse::<u64>().ok()?.checked_mul(per)
+}
 
 fn duration(v: &Value, what: &str) -> Result<String, String> {
     quantity(v, what, DURATION_UNITS)
@@ -1505,11 +1525,44 @@ fn resolve_shapes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::first_denied;
 
     const HOMELAB: &str = include_str!("../../../packaging/common/tools-homelab.yaml");
     const SENTINEL: &str = "sentinel-674-bad-entry";
     const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    #[test]
+    fn duration_ms_parses_each_unit_and_refuses_the_rest() {
+        for (text, ms) in [
+            ("250ms", 250),
+            ("5s", 5_000),
+            ("10m", 600_000),
+            ("2h", 7_200_000),
+            ("1d", 86_400_000),
+        ] {
+            assert_eq!(duration_ms(text), Some(ms), "{text}");
+        }
+        for text in [
+            "",
+            "m",
+            "5",
+            "5x",
+            "-1s",
+            "1.5m",
+            "99999999999999999999d",
+            "213503982335d",
+        ] {
+            assert_eq!(duration_ms(text), None, "{text}");
+        }
+        assert_eq!(
+            duration_ms("213503982334d"),
+            Some(213_503_982_334 * 86_400_000)
+        );
+        for unit in DURATION_UNITS {
+            assert!(duration_ms(&format!("1{unit}")).is_some(), "{unit}");
+        }
+    }
 
     fn catalog(text: &str) -> ToolsCatalog {
         ToolsCatalog::parse_with(text, &crate::grammar::shipped_grammars()).unwrap()
@@ -2287,6 +2340,46 @@ mod tests {
         assert!(c.entry(SENTINEL).is_none());
         assert!(c.entry("off").is_none());
         assert!(c.entry("good").is_some());
+    }
+
+    #[test]
+    fn an_entry_named_like_a_kernel_tool_is_disabled_at_load() {
+        for tool in maknae_proto::KernelTool::ALL {
+            let name = tool.signature().entry;
+            let body = GOOD.replacen("  good:", &format!("  {name}:"), 1);
+            let c = catalog(&doc("  {}\n", &body));
+            assert!(c.entry(name).is_none(), "{name}");
+            assert_eq!(
+                reason(&c, name),
+                format!("{name} is the name of a kernel tool")
+            );
+            assert!(c.entry("good").is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_kernel_named_entry_defined_twice_is_reported_once() {
+        let body = GOOD.replacen("  good:", "  read_file:", 1);
+        let main = doc("  {}\n", &body);
+        let dropin = format!("schema_version: 1\ntools:\n{body}");
+        let c = ToolsCatalog::from_texts(
+            Some(&main),
+            &[("x.yaml", &dropin)],
+            &crate::grammar::shipped_grammars(),
+        )
+        .unwrap();
+        let reported: Vec<_> = c
+            .disabled()
+            .iter()
+            .filter(|d| d.entry == "read_file")
+            .collect();
+        assert_eq!(reported.len(), 1, "{:?}", c.disabled());
+        assert!(
+            reported[0]
+                .reason
+                .starts_with("defined in more than one file"),
+            "{reported:?}"
+        );
     }
 
     #[test]

@@ -14,6 +14,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# LaunchCredentials::receive_for_test, which leaves the test process dumpable; never in a production graph.
+test-support = []
+
 # The whole crate is cfg(unix); this mirrors maknae-audit-append's placement.
 [target.'cfg(unix)'.dependencies]
 # fs   — openat/openat2/renameat/fstat/fstatat/fcntl. Without it none of the fd-relative

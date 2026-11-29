@@ -261,6 +261,9 @@ pub struct Fixture {
     pub requester_home: Option<PathBuf>,
     pub conversations: Arc<dyn maknae_kernel::ConversationStore>,
     pub take_turns: bool,
+    pub signer: Option<Arc<dyn maknae_kernel::TaskSigner>>,
+    /// One daemon's admission, shared by every connection the fixture serves.
+    daemon: maknae_kernel::AgentAdmission,
 }
 
 pub fn conversations() -> Arc<dyn maknae_kernel::ConversationStore> {
@@ -310,6 +313,63 @@ pub fn euid_name() -> String {
         .name
 }
 
+pub const TOOLS_771: &str = concat!(
+    "schema_version: 1\n",
+    "credential_classes:\n",
+    "  github-issues-read:\n",
+    "    kind: github-app-installation\n",
+    "    source: minted-per-task\n",
+    "    narrowing: provider\n",
+    "    lifetime: { expires: 1h, revoke_on: task-outcome }\n",
+    "    minting: trust-plane\n",
+    "    delivery: [env:GH_TOKEN]\n",
+    "    app: maknae-github-issues-read\n",
+    "tools:\n",
+    "  sentinel-771-issues:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: { via: maknae-proxy, sites: [github.com, api.github.com] }\n",
+    "    workspace: none\n",
+    "    credential: github-issues-read\n",
+    "    output_to_model: redacted\n",
+    "    lifetime: { max: 5m }\n",
+    "    binds: { git: { resolver: git } }\n",
+    "    commands:\n",
+    "      gh: { grammar: gh, shapes: [issue.list, issue.status, issue.view], timeout: 2m }\n",
+    "  sentinel-771-open:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: none\n",
+    "    workspace: none\n",
+    "    output_to_model: redacted\n",
+    "    commands:\n",
+    "      cargo: { open: true, timeout: 1m }\n",
+    "  sentinel-771-git:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: none\n",
+    "    workspace: none\n",
+    "    output_to_model: redacted\n",
+    "    commands:\n",
+    "      git: { subcommands: [\"fetch *\"], timeout: 1m }\n",
+    "  sentinel-771-forever:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: none\n",
+    "    workspace: none\n",
+    "    output_to_model: redacted\n",
+    "    commands:\n",
+    "      cargo: { open: true }\n",
+    "  sentinel-771-rw:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: none\n",
+    "    workspace: rw\n",
+    "    output_to_model: redacted\n",
+    "    commands:\n",
+    "      cargo: { open: true, timeout: 1m }\n",
+);
+
 pub const EMPTY_SENSITIVE: &str = "schema_version: 1\nsensitive: []\n";
 
 pub fn write_0640(path: &std::path::Path, body: &str) {
@@ -330,6 +390,59 @@ pub fn write_shipped_gh_grammar(config_dir: &std::path::Path) {
 }
 
 pub struct DirGuard(pub PathBuf);
+
+const MOUNTABLE_NEEDS: &str = "mount tests need a writable home outside SYSTEM_PATHS";
+
+/// `<home>/.cache/maknae-tests`, owner-only: the mount refuses every temp directory as a
+/// system one. Entries left by a test process that is gone are swept.
+pub fn mountable_base() -> PathBuf {
+    let home = maknae_io::session_home()
+        .unwrap_or_else(|| panic!("{MOUNTABLE_NEEDS}: the test euid has no home"));
+    let base = home.join(".cache").join("maknae-tests");
+    let usable = |r: std::io::Result<()>| {
+        if let Err(e) = r {
+            panic!("{MOUNTABLE_NEEDS}: {}: {e}", base.display())
+        }
+    };
+    usable(std::fs::create_dir_all(&base));
+    usable(std::fs::set_permissions(
+        &base,
+        std::fs::Permissions::from_mode(0o700),
+    ));
+    let meta = std::fs::symlink_metadata(&base)
+        .unwrap_or_else(|e| panic!("{MOUNTABLE_NEEDS}: {}: {e}", base.display()));
+    let me = nix::unistd::geteuid().as_raw();
+    assert!(
+        meta.is_dir() && std::os::unix::fs::MetadataExt::uid(&meta) == me,
+        "{MOUNTABLE_NEEDS}: {} is not a directory the test euid owns",
+        base.display()
+    );
+    sweep_departed(&base);
+    base
+}
+
+fn sweep_departed(base: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.rsplit('_').next())
+            .and_then(|p| p.parse::<i32>().ok());
+        if pid.is_some_and(|pid| pid > 0 && !alive(pid)) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    !matches!(
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+        Err(nix::errno::Errno::ESRCH)
+    )
+}
 
 impl std::ops::Deref for DirGuard {
     type Target = std::path::Path;
@@ -390,7 +503,18 @@ impl Fixture {
     /// The asymmetry is deliberate: it keeps `with_policy`'s generated YAML
     /// byte-identical to what it produced before, for every existing caller.
     pub fn with_rules(tag: &str, allows: &[&str], denies: &[&str], policy_tail: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("mutation_{tag}_{}", std::process::id()));
+        Self::with_rules_in(&std::env::temp_dir(), tag, allows, denies, policy_tail)
+    }
+    /// [`Self::with_rules`], rooted under `base`.
+    pub fn with_rules_in(
+        base: &std::path::Path,
+        tag: &str,
+        allows: &[&str],
+        denies: &[&str],
+        policy_tail: &str,
+    ) -> Self {
+        let root = base.join(format!("mutation_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = root.canonicalize().unwrap();
@@ -432,9 +556,20 @@ impl Fixture {
             requester_home: Some(root.clone()),
             conversations: seeded(nix::unistd::geteuid().as_raw(), root.to_str().unwrap()),
             take_turns: true,
+            signer: None,
+            daemon: maknae_kernel::AgentAdmission::none(),
             root,
             principal,
         }
+    }
+    pub fn with_tools(self, tools_yaml: &str) -> Self {
+        write_shipped_gh_grammar(&self.root);
+        write_0640(&self.root.join(maknae_config::TOOLS_FILE), tools_yaml);
+        self
+    }
+    pub fn with_signer(mut self, signer: Arc<dyn maknae_kernel::TaskSigner>) -> Self {
+        self.signer = Some(signer);
+        self
     }
     pub fn with_requester_home(mut self, home: Option<PathBuf>) -> Self {
         self.requester_home = home;
@@ -771,6 +906,13 @@ impl Fixture {
             self.take_turns,
         )
     }
+    fn admission(&self) -> maknae_kernel::AgentAdmission {
+        let mut admission = self.daemon.clone();
+        if let Some(signer) = &self.signer {
+            admission.signer = Arc::clone(signer);
+        }
+        admission
+    }
     #[allow(clippy::too_many_arguments)]
     fn serve<P>(
         &self,
@@ -813,7 +955,7 @@ impl Fixture {
             no_baseline(),
             attempt_caps,
             Arc::clone(&self.conversations),
-            maknae_kernel::AgentAdmission::none(),
+            self.admission(),
         );
         let task = tokio::spawn(async move {
             let _turn = match turn {
@@ -946,20 +1088,30 @@ impl Fixture {
 
     /// Every byte the daemon wrote before it closed.
     pub async fn exchange_raw(
+        client: tokio::io::DuplexStream,
+        task: tokio::task::JoinHandle<()>,
+        body: &[u8],
+    ) -> Vec<u8> {
+        Self::exchange_raw_within(client, task, body, Duration::from_secs(3)).await
+    }
+
+    /// [`Self::exchange_raw`], with `bound` on the close and on the handler's finish.
+    pub async fn exchange_raw_within(
         mut client: tokio::io::DuplexStream,
         task: tokio::task::JoinHandle<()>,
         body: &[u8],
+        bound: Duration,
     ) -> Vec<u8> {
         use tokio::io::AsyncReadExt;
         write_frame(&mut client, body).await.unwrap();
         let mut received = Vec::new();
-        tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut received))
+        tokio::time::timeout(bound, client.read_to_end(&mut received))
             .await
-            .expect("the daemon must close the connection within 3s")
+            .unwrap_or_else(|_| panic!("the daemon must close the connection within {bound:?}"))
             .expect("reading until close must not error");
-        tokio::time::timeout(Duration::from_secs(3), task)
+        tokio::time::timeout(bound, task)
             .await
-            .expect("the handler must finish within 3s")
+            .unwrap_or_else(|_| panic!("the handler must finish within {bound:?}"))
             .unwrap();
         received
     }

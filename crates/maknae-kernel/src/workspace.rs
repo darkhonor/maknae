@@ -31,10 +31,6 @@ const SYSTEM_PATHS: [&str; 12] = [
 
 pub(crate) use maknae_security::workspace_mask::{ID as MASK, PATTERNS};
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MountMode {
     ReadOnly,
@@ -48,18 +44,11 @@ pub(crate) struct Citation {
     pub(crate) rule: Option<RuleCitation>,
 }
 
-/// `audit` reaches the trail only; `wire` is what the client is answered.
+/// `audit` reaches the trail only; every refusal is answered the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MountDecision {
-    Refused {
-        audit: String,
-        wire: String,
-        cited: Citation,
-    },
-    Permitted {
-        masks: Vec<String>,
-        cited: Citation,
-    },
+    Refused { audit: String, cited: Citation },
+    Permitted { masks: Vec<String>, cited: Citation },
 }
 
 /// Decides a batch and returns the host `sensitive.yaml` list of the snapshot it decided on.
@@ -67,27 +56,15 @@ pub(crate) trait DecidesPinned {
     fn decide_all_pinned(&self, reqs: &[Request]) -> (Vec<Decided>, Arc<SensitiveList>);
 
     /// Runs `f` against one policy snapshot: every lookup and decision it makes sees that snapshot.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the tool-invocation verb, #479")
-    )]
     fn with_pinned<R>(&self, f: impl FnOnce(&dyn PinnedPolicy) -> R) -> R;
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub(crate) trait PinnedPolicy {
     fn tools(&self) -> &ToolsCatalog;
     fn decide(&self, req: &Request) -> Decided;
     fn mount(&self, subject: &SubjectFacts<'_>, root: &str, mode: MountMode) -> MountDecision;
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub(crate) struct SubjectFacts<'a> {
     pub(crate) lane: Lane,
     pub(crate) uid: u32,
@@ -98,10 +75,6 @@ pub(crate) struct SubjectFacts<'a> {
 }
 
 impl SubjectFacts<'_> {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the tool-invocation verb, #479")
-    )]
     pub(crate) fn mount<P: DecidesPinned>(
         &self,
         authorizer: &P,
@@ -122,31 +95,20 @@ impl SubjectFacts<'_> {
     }
 }
 
-const NOT_AUTHORIZED: &str = "not authorized";
 const UNEVALUATED: &str = "workspace: the decision could not be evaluated";
 
 fn structural_refusal(reason: impl Into<String>) -> MountDecision {
-    let reason = reason.into();
-    MountDecision::Refused {
-        wire: reason.clone(),
-        audit: reason,
-        cited: Citation::default(),
-    }
+    denied(reason, Citation::default())
 }
 
 fn denied(reason: impl Into<String>, cited: Citation) -> MountDecision {
     MountDecision::Refused {
         audit: reason.into(),
-        wire: NOT_AUTHORIZED.into(),
         cited,
     }
 }
 
 /// `home` is the subject's canonical home (`maknae_io::canonical_home` or `session_home`).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_mount<P: DecidesPinned>(
     authorizer: &P,
@@ -475,17 +437,12 @@ mod tests {
     fn refused(reason: &str) -> MountDecision {
         MountDecision::Refused {
             audit: reason.into(),
-            wire: reason.into(),
             cited: Citation::default(),
         }
     }
 
     fn denied(reason: &str) -> MountDecision {
-        MountDecision::Refused {
-            audit: reason.into(),
-            wire: NOT_AUTHORIZED.into(),
-            cited: Citation::default(),
-        }
+        refused(reason)
     }
 
     fn permitted(masks: &[&str]) -> MountDecision {
@@ -497,9 +454,8 @@ mod tests {
 
     fn uncited(d: MountDecision) -> MountDecision {
         match d {
-            MountDecision::Refused { audit, wire, .. } => MountDecision::Refused {
+            MountDecision::Refused { audit, .. } => MountDecision::Refused {
                 audit,
-                wire,
                 cited: Citation::default(),
             },
             MountDecision::Permitted { masks, .. } => MountDecision::Permitted {
@@ -952,15 +908,13 @@ mod tests {
             )
         };
         let secrets = "/home/alice/projects/x/.secrets";
-        let MountDecision::Refused { audit, wire, cited } = decide(secrets, MountMode::ReadOnly)
-        else {
+        let MountDecision::Refused { audit, cited } = decide(secrets, MountMode::ReadOnly) else {
             panic!("a denied root refuses");
         };
         assert_eq!(
             audit,
             "denied by policy entry Read(~/projects/x/.secrets/**)"
         );
-        assert_eq!(wire, NOT_AUTHORIZED);
         assert!(cited.rule.is_some());
         assert_eq!(cited, cited_by(&c, secrets, "fs.read"));
 
@@ -1377,7 +1331,6 @@ mod tests {
                 ),
                 MountDecision::Refused {
                     audit: UNEVALUATED.into(),
-                    wire: NOT_AUTHORIZED.into(),
                     cited: Citation::default(),
                 }
             );

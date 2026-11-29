@@ -535,9 +535,12 @@ mod tests {
 
     #[test]
     fn a_right_stage_grant_is_seen_and_its_denies_apply() {
-        let authz = site(&[], &["Tool(rust-build cargo test *)"]);
+        let authz = format!(
+            "{}roles:\n  user:\n    allow: [\"tool.invoke\"]\n",
+            site(&[], &["Tool(rust-build cargo test *)"])
+        );
         let s = snap_with(&authz, HOMELAB, load(vec![hobi()], &[]));
-        let mut lp = crate::tests::granting_tool_invoke(s.loaded());
+        let mut lp = crate::tests::copied(s.loaded());
         let entry = lp.subjects.0.get_mut(&HOBI).unwrap();
         let mut right = entry.right.clone().unwrap();
         for args in ["build *", "test *"] {

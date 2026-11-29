@@ -288,10 +288,6 @@ impl<B: Baseline> crate::workspace::DecidesPinned for Composition<B> {
 }
 
 /// The operands, host list and tools catalog of one live snapshot, captured once.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub(crate) struct PinnedView<'a> {
     ops: &'a [&'a dyn Authorizer; 4],
     host: &'a Arc<maknae_config::SensitiveList>,
@@ -347,7 +343,15 @@ pub trait CatalogNow {
 
     /// An agent's forge credentials on the installed snapshot; empty for anything else.
     fn forge_credentials(&self, agent_uid: u32) -> Vec<maknae_proto::CredentialRef>;
+
+    /// Runs `f` on one pinned policy snapshot, or on `None` when there is none to pin.
+    fn with_pinned_tools(&self, f: &mut dyn FnMut(Option<&PinnedTools<'_>>)) {
+        f(None)
+    }
 }
+
+/// One pinned snapshot a configured tool call is decided on (#771).
+pub struct PinnedTools<'a>(pub(crate) &'a dyn crate::workspace::PinnedPolicy);
 
 impl<B: Baseline> CatalogNow for B {
     fn catalog_now(
@@ -384,6 +388,10 @@ impl<B: Baseline> CatalogNow for Composition<B> {
 
     fn forge_credentials(&self, agent_uid: u32) -> Vec<maknae_proto::CredentialRef> {
         CatalogNow::forge_credentials(&self.baseline, agent_uid)
+    }
+
+    fn with_pinned_tools(&self, f: &mut dyn FnMut(Option<&PinnedTools<'_>>)) {
+        crate::workspace::DecidesPinned::with_pinned(self, |pinned| f(Some(&PinnedTools(pinned))))
     }
 }
 
@@ -1393,7 +1401,7 @@ mod tests {
             ("unbound", 4242, Stamp::Client, false),
         ];
         let mut out = String::from(
-            "# tool.invoke through the Composition, against tools-homelab.yaml: the tools.yaml ceiling decides first for every subject with a role, a subject with no role abstains, and the role step has no rule for tool.invoke, so every row finalizes to Deny.\n",
+            "# tool.invoke through the Composition, against tools-homelab.yaml: the tools.yaml ceiling decides first for every subject with a role, a subject with no role abstains, a Tool(...) deny is decided before the role step, and the role step has no rule for tool.invoke, so every row finalizes to Deny.\n",
         );
         for (who, uid, stamp, tasked) in &subjects {
             let tasked = if *tasked { " tasked" } else { "" };
@@ -1489,10 +1497,12 @@ mod tests {
             binding: None,
             call: CallInput::Shape {
                 shape: name.into(),
-                slots: slots
-                    .iter()
-                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                    .collect(),
+                slots: crate::tool_invoke::Wiped(
+                    slots
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
+                ),
             },
         };
         let open = |entry: &str, program: &str, argv: &[&str]| ToolCallRequest {
@@ -1500,7 +1510,7 @@ mod tests {
             program: program.into(),
             binding: None,
             call: CallInput::Open {
-                argv: argv.iter().map(|a| (*a).to_owned()).collect(),
+                argv: maknae_io::Zeroizing::new(argv.iter().map(|a| (*a).to_owned()).collect()),
             },
         };
         let shape_to = |entry: &str, program: &str, name: &str| {
@@ -1633,7 +1643,7 @@ mod tests {
                 SRV,
             ),
             (
-                "positional command, open call",
+                "positional command, argv call",
                 &principal,
                 None,
                 open("rust-build", "cargo", &["build"]),
@@ -1687,7 +1697,7 @@ mod tests {
             ),
         ];
         let mut out = String::from(
-            "# tool.launch: decide_tool_call through the Composition, with the shipped gh grammar and tools-homelab.yaml, a site policy granting Tool(...) per site, role and agent, and role tool.invoke injected (grantable with #479). The stamp's task is the cited task: a person cites none. A Permit shows the permitting and mount rules, whether audit was honoured, the mask, the launch's digest and its call fields.\n",
+            "# tool.launch: decide_tool_call through the Composition, with the shipped gh grammar and tools-homelab.yaml, a site policy granting Tool(...) per site, role and agent, and tool.invoke granted to admin and user by its roles:. The stamp's task is the cited task: a person cites none. A Permit shows the permitting and mount rules, whether audit was honoured, the mask, the launch's digest and its call fields.\n",
         );
         let rule_of = |cited: &crate::workspace::Citation| {
             cited.rule.as_ref().map(|c| {
@@ -1698,8 +1708,8 @@ mod tests {
         for (case, who, cited, req, root) in rows {
             let task_id = cited.map(|c| c.signed.task.task_id.to_string());
             let call = match &req.call {
-                CallInput::Shape { shape, slots } => format!("shape {shape} {slots:?}"),
-                CallInput::Open { argv } => format!("open {argv:?}"),
+                CallInput::Shape { shape, slots } => format!("shape {shape} {:?}", **slots),
+                CallInput::Open { argv } => format!("open {:?}", **argv),
             };
             let head = format!(
                 "{} [{case}] {} {} {call} root={root}",
@@ -1713,13 +1723,12 @@ mod tests {
                 personal: None,
                 stamp: &who.stamp,
             };
-            let outcome = match decide_tool_call(&c, &subject, cited, req, root) {
-                ToolCallDecision::Refused { audit, wire, cited } => {
-                    format!(
-                        "Refused {audit:?} wire={wire:?} {:?} {:?}",
-                        cited.role,
-                        rule_of(&cited)
-                    )
+            let decided = crate::workspace::DecidesPinned::with_pinned(&c, |pinned| {
+                decide_tool_call(pinned, &subject, cited, &req, Ok(root))
+            });
+            let outcome = match decided {
+                ToolCallDecision::Refused { audit, cited } => {
+                    format!("Refused {audit:?} {:?} {:?}", cited.role, rule_of(&cited))
                 }
                 ToolCallDecision::Permitted {
                     obligations,
@@ -1750,6 +1759,7 @@ mod tests {
                                 key::FORGE_HEAD,
                                 key::GRAMMAR_SHA256,
                                 key::SHAPE_SHA256,
+                                key::EXECUTES_WORKSPACE,
                             ]
                         };
                         let params: Vec<String> = fields

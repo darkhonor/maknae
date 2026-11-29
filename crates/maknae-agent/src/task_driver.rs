@@ -192,6 +192,9 @@ pub trait TaskPlane: Plane {
     ) -> impl Future<Output = Result<TaskReportPage, TaskerFail>> + Send;
     /// Best effort: stops a working sub-task, or drops a queued one.
     fn end_sub(&mut self, task: &TaskRef, queued: bool) -> impl Future<Output = ()> + Send;
+    /// Stops every launch for `task` on the plane's helper, whichever launcher started it; no
+    /// obligation for `task` issued at or before the stop launches again (`Launcher::stop_task`).
+    fn stop_launched(&mut self, task: TaskId) -> impl Future<Output = ()> + Send;
 }
 
 #[derive(Debug, Clone)]
@@ -421,6 +424,20 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> Plane for Tool<'_, P, C> {
         recursive: bool,
     ) -> crate::plane::DeleteOutcome {
         self.plane.delete(conversation, path, recursive).await
+    }
+    async fn is_configured(&mut self, entry: &str) -> bool {
+        self.plane.is_configured(entry).await
+    }
+    async fn configured(
+        &mut self,
+        conversation: &str,
+        _cwd: Option<&Path>,
+        stop: &AtomicBool,
+        call: crate::call::ConfiguredCall,
+    ) -> crate::plane::ConfiguredOutcome {
+        self.plane
+            .configured(conversation, Some(Path::new(self.cwd)), stop, call)
+            .await
     }
     fn take_diagnostics(&mut self) -> Vec<String> {
         self.plane.take_diagnostics()
@@ -1005,6 +1022,7 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
             let outcome = match ended {
                 Ended::Ran(outcome) => outcome,
                 Ended::Interrupted(halt) => {
+                    self.plane.stop_launched(held.id).await;
                     let ending = match halt {
                         Halt::Stop => Ending::Gone,
                         Halt::Refused => Ending::Held,
@@ -1233,6 +1251,7 @@ mod tests {
         forges: Option<Vec<Forge>>,
         halt_at: Option<(HaltAt, Halt)>,
         stop_for: Option<TaskId>,
+        configured_tools: Vec<&'static str>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1295,6 +1314,23 @@ mod tests {
     }
 
     impl Plane for Fake {
+        async fn is_configured(&mut self, entry: &str) -> bool {
+            self.configured_tools.contains(&entry)
+        }
+        async fn configured(
+            &mut self,
+            _: &str,
+            cwd: Option<&Path>,
+            _: &AtomicBool,
+            call: crate::call::ConfiguredCall,
+        ) -> crate::plane::ConfiguredOutcome {
+            let cwd = cwd.map_or("-".into(), |c| c.display().to_string());
+            self.log(format!("configured {} {cwd}", call.entry));
+            if self.halts_at(HaltAt::Call("configured")) {
+                std::future::pending::<()>().await;
+            }
+            crate::plane::ConfiguredOutcome::Exited(0)
+        }
         async fn open(&mut self, cwd: &Path, s: &[String]) -> Result<ConversationId, PlaneError> {
             assert!(s.is_empty());
             self.log(format!("open {}", cwd.display()));
@@ -1478,6 +1514,9 @@ mod tests {
             Err(TaskerFail::Refused)
         }
         async fn end_sub(&mut self, _: &TaskRef, _: bool) {}
+        async fn stop_launched(&mut self, task: TaskId) {
+            self.log(format!("stop launched {}", tag(&task)));
+        }
         async fn store_report(&mut self, _: &str, p: &str, _: &[u8]) -> WriteOutcome {
             self.log(format!("write {p}"));
             WriteOutcome::Unavailable
@@ -3709,7 +3748,7 @@ mod tests {
     }
 
     fn stopped_then_idle() -> Vec<String> {
-        let mut v = strs(&["uncite", &format!("close {CONV}")]);
+        let mut v = strs(&["stop launched t1", "uncite", &format!("close {CONV}")]);
         v.extend(tail());
         v
     }
@@ -3782,7 +3821,7 @@ mod tests {
         let (log, events, after, taken) = halted(f).await;
         assert!(taken);
         assert_eq!(events, vec![ended(1, Ending::Held)]);
-        let mut expected = strs(&["uncite"]);
+        let mut expected = strs(&["stop launched t1", "uncite"]);
         expected.extend(tail());
         assert_eq!(after, expected, "{log:?}");
         assert!(!log.iter().any(|l| l.starts_with("close")));
@@ -3832,8 +3871,13 @@ mod tests {
             vec![ended(1, Ending::Gone), ended(2, Ending::Answered)]
         );
         assert_eq!(
-            after[..3],
-            strs(&["uncite", &format!("close {CONV}"), "claim"])
+            after[..4],
+            strs(&[
+                "stop launched t1",
+                "uncite",
+                &format!("close {CONV}"),
+                "claim"
+            ])
         );
         let cites: Vec<_> = after.iter().filter(|l| l.starts_with("cite")).collect();
         assert_eq!(cites, vec!["cite t2"], "{log:?}");
@@ -3851,5 +3895,56 @@ mod tests {
         assert!(!taken);
         assert_eq!(after[0], "beat 0", "{log:?}");
         assert_eq!(events, vec![ended(1, Ending::Answered)]);
+    }
+
+    const TOOL_771: &str = "sentinel-771-tool";
+    const CARGO_BUILD: &str = r#"{"program":"cargo","argv":["build"]}"#;
+
+    #[tokio::test]
+    async fn a_configured_call_inside_work_reaches_the_plane_with_the_held_cwd() {
+        let mut f = fake();
+        f.claims = VecDeque::from([delivered(1, PART)]);
+        f.configured_tools = vec![TOOL_771];
+        f.replies = VecDeque::from([
+            call(TOOL_771, "c1", CARGO_BUILD),
+            call("sentinel-771-nope", "c2", CARGO_BUILD),
+            answer("a1"),
+        ]);
+        let (log, events, w) = run_with(f, PersonaMode::Own).await;
+        assert!(
+            log.contains(&format!("configured {TOOL_771} {}", part())),
+            "{log:?}"
+        );
+        assert_eq!(events, vec![ended(1, Ending::Answered)]);
+        let sent = w.lock().unwrap().sent.clone();
+        assert_eq!(
+            tool_text(sent[1].last().unwrap()),
+            "exit status 0; the output is withheld\n\nsteps remaining: 7"
+        );
+        assert_eq!(
+            tool_text(sent[2].last().unwrap()),
+            "tool error: unknown tool sentinel-771-nope\n\nsteps remaining: 6"
+        );
+        let launched = log.iter().filter(|l| l.starts_with("configured")).count();
+        assert_eq!(launched, 1, "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stop_calls_stop_launched_for_the_halted_task() {
+        for (halt, ending) in [(Halt::Stop, Ending::Gone), (Halt::Refused, Ending::Held)] {
+            let mut f = halting(HaltAt::Call("configured"), halt);
+            f.configured_tools = vec![TOOL_771];
+            f.replies = VecDeque::from([call(TOOL_771, "c1", CARGO_BUILD)]);
+            let (log, events, after, taken) = halted(f).await;
+            assert!(taken, "{halt:?}");
+            assert_eq!(
+                log[log.len() - after.len() - 1],
+                format!("configured {TOOL_771} {}", part()),
+                "{halt:?}"
+            );
+            assert_eq!(after[..2], strs(&["stop launched t1", "uncite"]), "{log:?}");
+            assert_eq!(events, vec![ended(1, ending)], "{halt:?}");
+            assert!(reports(&log).is_empty(), "{halt:?}");
+        }
     }
 }

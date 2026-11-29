@@ -7,6 +7,7 @@ mod egress_frame;
 mod error;
 mod frame;
 mod host;
+pub mod launch;
 mod mutation;
 mod reach;
 mod sealed;
@@ -21,6 +22,7 @@ pub use egress_frame::*;
 pub use error::*;
 pub use frame::*;
 pub use host::{host_port, server_is_acceptable, SERVER_MAX_BYTES};
+pub use launch::InvocationId;
 pub use mutation::*;
 pub use reach::*;
 pub use sealed::{
@@ -28,7 +30,7 @@ pub use sealed::{
     FORGE_TOKENS_MAX, SEALED_KEY_MAX_BYTES, SEALED_KEY_MIN_BYTES,
 };
 pub use task::*;
-pub use tool::{KernelTool, SlotValue, ToolCall};
+pub use tool::{Argv, KernelTool, SlotValue, ToolCall};
 pub use wire::*;
 
 #[cfg(test)]

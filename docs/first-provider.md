@@ -119,7 +119,7 @@ sudo chmod 0640 /etc/maknae/config.d/10-provider.yaml
 
 ### 4. Allow the prompt
 
-Nothing may reach a model until policy says so. The packaged `authz.yaml` already has a `roles:` key granting `admin` its five administrative terms, and both `admin` and `user` the five conversation terms, `session.task`, `tool.catalog`, `board.post`, `board.read` and `board.manage`, and a second `roles:` key refuses the whole file, so edit it in place (`sudoedit /etc/maknae/authz.yaml`): add a `destinations:` key. The end of the file then reads:
+Nothing may reach a model until policy says so. The packaged `authz.yaml` already has a `roles:` key granting `admin` its five administrative terms, and both `admin` and `user` the five conversation terms, `session.task`, `tool.catalog`, `board.post`, `board.read`, `board.manage` and `tool.invoke`, and a second `roles:` key refuses the whole file, so edit it in place (`sudoedit /etc/maknae/authz.yaml`): add a `destinations:` key. The end of the file then reads:
 
 ```yaml
 roles:
@@ -140,6 +140,7 @@ roles:
       - "board.post"
       - "board.read"
       - "board.manage"
+      - "tool.invoke"
   user:
     allow:
       - "session.prompt"
@@ -152,6 +153,7 @@ roles:
       - "board.post"
       - "board.read"
       - "board.manage"
+      - "tool.invoke"
 destinations:
   admin:
     allow: ["provider:openai"]
@@ -241,6 +243,7 @@ Enroll writes `~/.maknae` only for the account that ran it. Each further local u
          - "board.post"
          - "board.read"
          - "board.manage"
+         - "tool.invoke"
      user:
        allow:
          - "session.prompt"
@@ -253,6 +256,7 @@ Enroll writes `~/.maknae` only for the account that ran it. Each further local u
          - "board.post"
          - "board.read"
          - "board.manage"
+         - "tool.invoke"
    destinations:
      admin:
        allow: ["provider:openai"]

@@ -265,6 +265,12 @@ fn parse_shape(name: &str, node: &Value) -> Result<Shape, String> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     check_slot_use(&argv, &slots)?;
+    let worst = worst_case_call_bytes(&argv, &slots);
+    if worst > SHAPE_CALL_MAX {
+        return Err(format!(
+            "its worst-case call is {worst} bytes, over the {SHAPE_CALL_MAX} a shape may take"
+        ));
+    }
     Ok(Shape {
         description,
         class,
@@ -475,8 +481,28 @@ const SLOT_FILE_DIR: &str = "/run/maknae/slots";
 const TOKEN_MAX: usize = 256;
 const OPTION_MAX: usize = 4096;
 const BODY_MAX: usize = 65_536;
-const OPEN_TOKENS_MAX: usize = 64;
+/// The most a shape's call may carry: the slot bytes its grammar admits plus its argv literals.
+/// `maknae-proto` fits a call of this size in its prompt-class frame.
+pub const SHAPE_CALL_MAX: usize = 524_288;
+pub const OPEN_TOKENS_MAX: usize = 64;
 const OPEN_TOKEN_MAX: usize = 4096;
+
+fn worst_case_call_bytes(argv: &[ArgvToken], slots: &BTreeMap<String, Slot>) -> usize {
+    let literals = argv.iter().fold(0usize, |sum, token| {
+        sum.saturating_add(match token {
+            ArgvToken::Literal(s) => s.len(),
+            ArgvToken::OptionSlot { prefix, .. } => prefix.len(),
+            ArgvToken::Bound { .. } | ArgvToken::Slot(_) => 0,
+        })
+    });
+    slots.values().fold(literals, |sum, slot| {
+        sum.saturating_add(match slot.at {
+            SlotAt::Token => TOKEN_MAX,
+            SlotAt::Option => OPTION_MAX,
+            SlotAt::Stdin | SlotAt::File => BODY_MAX,
+        })
+    })
+}
 
 /// A slot name or bound key the grammar defines; only this module builds one, so a refusal
 /// never carries request input.
@@ -519,17 +545,41 @@ pub enum CallRefusal {
     OpenTooMany,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SlotFile {
     pub path: String,
     pub content: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl std::fmt::Debug for SlotFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotFile")
+            .field("path", &self.path)
+            .field("content", &format_args!("<{} bytes>", self.content.len()))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Rendered {
     pub argv: Vec<String>,
     pub stdin: Option<Vec<u8>>,
     pub files: Vec<SlotFile>,
+}
+
+impl std::fmt::Debug for Rendered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let argv = format!("<{} tokens>", self.argv.len());
+        let stdin = self
+            .stdin
+            .as_ref()
+            .map_or_else(|| "None".to_owned(), |b| format!("<{} bytes>", b.len()));
+        f.debug_struct("Rendered")
+            .field("argv", &format_args!("{argv}"))
+            .field("stdin", &format_args!("{stdin}"))
+            .field("files", &self.files)
+            .finish()
+    }
 }
 
 fn check_value(name: &str, slot: &Slot, value: &str) -> Result<(), CallRefusal> {
@@ -589,7 +639,8 @@ fn bound_value<'a>(kind: &str, field: &str, bound: &'a Bound) -> Result<&'a str,
     Ok(value)
 }
 
-fn slot_file_path(slot: &str) -> String {
+/// Where a file slot's content is placed, which the kernel signs as its `files.path`.
+pub fn slot_file_path(slot: &str) -> String {
     format!("{SLOT_FILE_DIR}/{slot}")
 }
 
@@ -901,6 +952,34 @@ fn load_required(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_rendered_calls_debug_prints_its_shape_and_never_a_slot_value() {
+        let r = Rendered {
+            argv: vec!["sentinel-771-argv".into(), "x".into(), "y".into()],
+            stdin: Some(b"sentinel-771-stdin".to_vec()),
+            files: vec![SlotFile {
+                path: "body.md".into(),
+                content: b"sentinel-771-file".to_vec(),
+            }],
+        };
+        let shown = format!("{r:?}");
+        assert_eq!(
+            shown,
+            "Rendered { argv: <3 tokens>, stdin: <18 bytes>, files: \
+             [SlotFile { path: \"body.md\", content: <17 bytes> }] }"
+        );
+        assert!(!shown.contains("sentinel-771"), "{shown}");
+        let none = Rendered {
+            argv: Vec::new(),
+            stdin: None,
+            files: Vec::new(),
+        };
+        assert_eq!(
+            format!("{none:?}"),
+            "Rendered { argv: <0 tokens>, stdin: None, files: [] }"
+        );
+    }
+
     const PR_COMMENT_AND_ISSUE_LIST: &str =
         include_str!("testdata/grammar_pr_comment_and_issue_list.yaml");
 
@@ -946,6 +1025,36 @@ mod tests {
 
     fn body(rest: &str) -> String {
         format!("{HEAD}{rest}")
+    }
+
+    fn file_slots(n: usize, literal: &str) -> String {
+        let names: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
+        let argv: Vec<String> = names
+            .iter()
+            .map(|f| format!("\"{{{f}}}\""))
+            .chain((!literal.is_empty()).then(|| literal.to_string()))
+            .collect();
+        let slots: String = names
+            .iter()
+            .map(|f| format!("      {f}: {{ at: file, description: d }}\n"))
+            .collect();
+        body(&format!(
+            "    argv: [{}]\n    slots:\n{slots}",
+            argv.join(", ")
+        ))
+    }
+
+    #[test]
+    fn a_shape_at_exactly_the_call_bound_loads_and_one_byte_over_is_disabled() {
+        assert_eq!(SHAPE_CALL_MAX, 8 * BODY_MAX);
+        let at = parse(&with_shape("big.ok", &file_slots(8, "")));
+        assert!(at.shapes.contains_key("big.ok"), "{:?}", at.disabled);
+        assert_disabled(
+            "big.over",
+            &file_slots(8, "x"),
+            "worst-case call is 524289 bytes",
+        );
+        assert_disabled("big.nine", &file_slots(9, ""), "worst-case call");
     }
 
     #[test]

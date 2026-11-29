@@ -84,6 +84,62 @@ impl NoticeBody for AgentNotice {
     }
 }
 
+/// An agent's name under `maknae_config::AgentId::parse`'s rule, which this crate cannot name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct AgentName(String);
+
+impl AgentName {
+    pub fn parse(s: &str) -> Option<Self> {
+        let bytes = s.as_bytes();
+        let edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+        let inner = |b: u8| edge(b) || b == b'.' || b == b'-';
+        let ok = (1..=32).contains(&bytes.len())
+            && edge(bytes[0])
+            && edge(bytes[bytes.len() - 1])
+            && bytes.iter().all(|&b| inner(b))
+            && !["data", "list"].contains(&s);
+        ok.then(|| Self(s.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentName {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        AgentName::parse(&raw).ok_or_else(|| de::Error::custom("not an agent name"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StopScope {
+    Task(TaskId),
+    Agent(AgentName),
+    User(u32),
+    Site,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HelperNotice {
+    Stop(StopScope),
+    Release(StopScope),
+}
+
+impl sealed::Sealed for HelperNotice {}
+
+impl NoticeBody for HelperNotice {
+    const NOTICE_MAX_BYTES: usize = 160;
+    fn kind(&self) -> &'static str {
+        match self {
+            HelperNotice::Stop(_) => "stop",
+            HelperNotice::Release(_) => "release",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ControlVerb {
@@ -435,5 +491,90 @@ mod tests {
     #[test]
     fn the_stop_kind_is_stop() {
         assert_eq!(AgentNotice::Stop.kind(), "stop");
+    }
+
+    fn all_scopes() -> [StopScope; 4] {
+        [
+            StopScope::Task(TaskId([0xff; 16])),
+            StopScope::Agent(AgentName::parse(&"a".repeat(32)).unwrap()),
+            StopScope::User(u32::MAX),
+            StopScope::Site,
+        ]
+    }
+
+    fn all_orders() -> Vec<(HelperNotice, &'static str)> {
+        all_scopes()
+            .into_iter()
+            .flat_map(|scope| {
+                [
+                    (HelperNotice::Stop(scope.clone()), "stop"),
+                    (HelperNotice::Release(scope), "release"),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_helper_order_round_trips_for_every_scope() {
+        for (order, kind) in all_orders() {
+            let response = ControlResponse::<HelperNotice> {
+                protocol_version: PROTOCOL_VERSION,
+                result: Ok(vec![Notice {
+                    id: NoticeId([1; 16]),
+                    task: None,
+                    body: order.clone(),
+                }]),
+            };
+            let b = encode_control_response(&response).unwrap();
+            assert_eq!(
+                decode_control_response::<HelperNotice>(&b).unwrap(),
+                response
+            );
+            assert_eq!(order.kind(), kind);
+        }
+    }
+
+    #[test]
+    fn a_helper_order_fits_its_notice_cap() {
+        for (order, _) in all_orders() {
+            let mut b = Vec::new();
+            ciborium::into_writer(
+                &Notice {
+                    id: NoticeId([0xff; 16]),
+                    task: Some(TaskId([0xff; 16])),
+                    body: order,
+                },
+                &mut b,
+            )
+            .unwrap();
+            assert!(b.len() <= HelperNotice::NOTICE_MAX_BYTES, "{}", b.len());
+        }
+        assert_eq!(HelperNotice::NOTICE_MAX_BYTES, 160);
+    }
+
+    #[test]
+    fn an_agent_name_the_agent_rule_refuses_does_not_decode() {
+        let decode = |name: &str| {
+            let mut b = Vec::new();
+            ciborium::into_writer(&ciborium::Value::Text(name.into()), &mut b).unwrap();
+            ciborium::from_reader::<AgentName, _>(b.as_slice())
+        };
+        assert_eq!(decode("hobi").unwrap().as_str(), "hobi");
+        assert_eq!(decode("a.b-c_d").unwrap().as_str(), "a.b-c_d");
+        assert_eq!(AgentName::parse("suga").unwrap().as_str(), "suga");
+        for refused in [
+            "",
+            &"a".repeat(33),
+            "-a",
+            "a-",
+            ".a",
+            "A",
+            "a b",
+            "data",
+            "list",
+        ] {
+            assert!(decode(refused).is_err(), "{refused:?}");
+            assert_eq!(AgentName::parse(refused), None, "{refused:?}");
+        }
     }
 }

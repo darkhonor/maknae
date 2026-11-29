@@ -145,6 +145,44 @@ pub fn verify_unconfined_directory(fd: BorrowedFd<'_>) -> Result<PathBuf, IoErro
     Ok(directory_path(fd)?.0)
 }
 
+/// The `st_dev` and `st_ino` of a directory descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectoryIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl DirectoryIdentity {
+    // The stat field types differ on macOS, where these casts are not no-ops.
+    #[allow(clippy::unnecessary_cast)]
+    fn of(st: &nix::sys::stat::FileStat) -> Self {
+        Self {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+        }
+    }
+}
+
+/// [`verify_unconfined_directory`], with the identity of the same `fstat`.
+pub fn verify_unconfined_directory_identity(
+    fd: BorrowedFd<'_>,
+) -> Result<(PathBuf, DirectoryIdentity), IoError> {
+    let (path, st) = directory_path(fd)?;
+    Ok((path, DirectoryIdentity::of(&st)))
+}
+
+pub fn directory_identity(fd: BorrowedFd<'_>) -> Result<DirectoryIdentity, IoError> {
+    let errno = match syscall::fstat(&fd) {
+        Ok(st) if st.st_mode & nix::libc::S_IFMT == nix::libc::S_IFDIR => {
+            return Ok(DirectoryIdentity::of(&st))
+        }
+        Ok(_) => nix::errno::Errno::ENOTDIR,
+        Err(e) => e,
+    };
+    let named = crate::delegated::delegated_path(fd).unwrap_or_default();
+    Err(io_error(errno, &named))
+}
+
 fn same_path(actual: &Path, expected: &Path) -> Result<(), IoError> {
     if actual != expected {
         return Err(IoError::MutationPathChanged {
@@ -773,6 +811,31 @@ mod tests {
             },
         );
     }
+    #[test]
+    fn a_held_file_named_by_an_invalid_path_is_refused_before_any_effect() {
+        let d = tempfile::tempdir().unwrap();
+        let p = root(&d).join("held-sentinel");
+        std::fs::write(&p, b"untouched").unwrap();
+        let fd = held(&p);
+        for bad in [Path::new("held-sentinel"), Path::new("/held\0sentinel")] {
+            let e = replace_held_file(fd.as_fd(), bad, b"bad", WriteBase::Any).unwrap_err();
+            assert_eq!((e.state, e.before_write), (EffectState::NoEffect, true));
+            assert!(
+                matches!(e.source, IoError::InvalidMutationPath { .. }),
+                "{e:?}"
+            );
+            let e = read_held_file(fd.as_fd(), bad, 64).unwrap_err();
+            assert_eq!(e.state, EffectState::NoEffect);
+            assert!(
+                matches!(e.source, IoError::InvalidMutationPath { .. }),
+                "{e:?}"
+            );
+            assert!(!held_file_is_readable(fd.as_fd(), bad));
+        }
+        assert_eq!(std::fs::read(&p).unwrap(), b"untouched");
+        assert!(held_file_is_readable(fd.as_fd(), &p));
+    }
+
     #[test]
     fn held_replacement_refuses_directories_links_and_moved_objects_without_effect() {
         let d = tempfile::tempdir().unwrap();
@@ -1688,6 +1751,64 @@ mod tests {
                 Err(IoError::NonUtf8Component { path: odd })
             );
         }
+    }
+
+    #[test]
+    fn directory_identity_is_the_fstat_of_the_descriptor_and_refuses_a_file() {
+        let d = tempfile::tempdir().unwrap();
+        let dir: OwnedFd = File::open(d.path()).unwrap().into();
+        let st = syscall::fstat(&dir).unwrap();
+        assert_eq!(
+            directory_identity(dir.as_fd()),
+            Ok(DirectoryIdentity {
+                dev: st.st_dev as u64,
+                ino: st.st_ino as u64,
+            })
+        );
+        let other = root(&d).join("other");
+        std::fs::create_dir(&other).unwrap();
+        let other: OwnedFd = File::open(&other).unwrap().into();
+        assert_ne!(
+            directory_identity(other.as_fd()),
+            directory_identity(dir.as_fd())
+        );
+        let file = root(&d).join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let f: OwnedFd = File::open(&file).unwrap().into();
+        assert!(matches!(
+            directory_identity(f.as_fd()),
+            Err(IoError::Io {
+                kind: crate::IoKind::NotADirectory,
+                ..
+            })
+        ));
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let refused = directory_identity(socket.as_fd());
+        assert!(
+            matches!(
+                refused,
+                Err(IoError::Io {
+                    kind: crate::IoKind::NotADirectory,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn verify_unconfined_directory_identity_matches_directory_identity_and_refuses_a_file() {
+        let d = tempfile::tempdir().unwrap();
+        let real = root(&d).join("work");
+        std::fs::create_dir(&real).unwrap();
+        let fd: OwnedFd = File::open(&real).unwrap().into();
+        let (path, identity) = verify_unconfined_directory_identity(fd.as_fd()).unwrap();
+        assert_eq!(path, crate::resolve_dir(&real).unwrap());
+        assert_eq!(Ok(identity), directory_identity(fd.as_fd()));
+        let file = real.join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let f: OwnedFd = File::open(&file).unwrap().into();
+        assert!(verify_unconfined_directory_identity(f.as_fd()).is_err());
     }
 
     #[test]

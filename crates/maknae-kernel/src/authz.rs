@@ -462,17 +462,30 @@ impl HomeResolver {
     }
 }
 
-static HOME_RESOLVER: std::sync::OnceLock<HomeResolver> = std::sync::OnceLock::new();
+/// The daemon's one requester-home resolver, shared by every connection it serves.
+#[derive(Clone)]
+pub struct Homes(std::sync::Arc<HomeResolver>);
 
-pub(crate) fn home_resolver() -> &'static HomeResolver {
-    HOME_RESOLVER.get_or_init(|| HomeResolver::new(MAX_HOME_RESOLVERS))
+impl Homes {
+    #[cfg(test)]
+    pub(crate) fn resolver(&self) -> &HomeResolver {
+        &self.0
+    }
+}
+
+impl Default for Homes {
+    fn default() -> Self {
+        Homes(std::sync::Arc::new(HomeResolver::new(MAX_HOME_RESOLVERS)))
+    }
 }
 
 pub(crate) async fn admitted_home(
+    homes: &Homes,
     uid: u32,
     dir: Option<std::path::PathBuf>,
 ) -> Result<std::path::PathBuf, HomeUnavailable> {
-    home_resolver()
+    homes
+        .0
         .resolve(
             uid,
             dir,
@@ -797,7 +810,7 @@ mod tests {
     #[tokio::test]
     async fn the_production_step_resolves_a_plain_directory_to_its_kernel_form() {
         let d = TempDir::new("plain");
-        let got = admitted_home(4_350_001, Some(d.0.clone())).await;
+        let got = admitted_home(&Homes::default(), 4_350_001, Some(d.0.clone())).await;
         assert_eq!(got, Ok(std::fs::canonicalize(&d.0).unwrap()));
     }
 
@@ -808,14 +821,14 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         let link = d.0.join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let got = admitted_home(4_350_002, Some(link)).await;
+        let got = admitted_home(&Homes::default(), 4_350_002, Some(link)).await;
         assert_eq!(got, Ok(std::fs::canonicalize(&target).unwrap()));
     }
 
     #[tokio::test]
     async fn the_production_step_refuses_a_missing_directory() {
         let d = TempDir::new("missing");
-        let got = admitted_home(4_350_003, Some(d.0.join("absent"))).await;
+        let got = admitted_home(&Homes::default(), 4_350_003, Some(d.0.join("absent"))).await;
         assert_eq!(got, Err(HomeUnavailable::Unresolvable));
     }
 

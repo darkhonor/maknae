@@ -728,6 +728,7 @@ fn payload_kind(p: &Payload) -> &'static str {
         Payload::BoardCleared(_) => "board cleared",
         Payload::BoardListing(_) => "board listing",
         Payload::BoardSeen => "board seen",
+        Payload::ToolPermitted => "tool permitted",
     }
 }
 
@@ -1773,7 +1774,8 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
         | (v, p @ Payload::BoardSettings(_))
         | (v, p @ Payload::BoardCleared(_))
         | (v, p @ Payload::BoardListing(_))
-        | (v, p @ Payload::BoardSeen) => Err(format!(
+        | (v, p @ Payload::BoardSeen)
+        | (v, p @ Payload::ToolPermitted) => Err(format!(
             "protocol error: daemon returned a {} payload for a {} request",
             payload_kind(&p),
             v.kind()
@@ -3889,6 +3891,7 @@ mod tests {
                 "board listing",
             ),
             (Payload::BoardSeen, "board seen"),
+            (Payload::ToolPermitted, "tool permitted"),
         ] {
             assert_eq!(
                 print_payload_for_verb(Verb::Ping, payload).unwrap_err(),

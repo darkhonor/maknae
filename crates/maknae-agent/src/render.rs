@@ -13,7 +13,7 @@
 //! `UNAVAILABLE` and `CHANGE_UNKNOWN` with `make_directory`'s; `DELETED`,
 //! `UNAVAILABLE` and `CHANGE_UNKNOWN` with `delete_path`'s. Duplicated here by
 //! contract, never by linkage. `tool error:` is renderer-only.
-use crate::plane::{ReadPage, StatView, TaskAgentOutcome};
+use crate::plane::{ConfiguredOutcome, ReadPage, StatView, TaskAgentOutcome};
 use crate::screen::fixed::{FixedText, Full};
 use zeroize::Zeroizing;
 
@@ -44,6 +44,7 @@ pub enum ToolOutcome {
     NotRun,
     BadCall(String),
     TaskAgent(TaskAgentOutcome),
+    Configured(ConfiguredOutcome),
 }
 
 /// Redacting, by hand — the crate convention (`call.rs`'s `ToolRequest`,
@@ -86,6 +87,7 @@ impl std::fmt::Debug for ToolOutcome {
             ToolOutcome::NotRun => f.write_str("NotRun"),
             ToolOutcome::BadCall(why) => f.debug_tuple("BadCall").field(why).finish(),
             ToolOutcome::TaskAgent(got) => f.debug_tuple("TaskAgent").field(got).finish(),
+            ToolOutcome::Configured(got) => f.debug_tuple("Configured").field(got).finish(),
         }
     }
 }
@@ -118,6 +120,8 @@ pub const SUB_OUTCOME_UNKNOWN: &str =
 pub const ON_HOLD: &str = "on hold — its agent or tasker was contained";
 pub const WAIT_ENDED: &str =
     "the wait ended; the other agent's task may still run until it is closed; do not retry it";
+/// A configured tool's result is its exit status alone until its output is screened (#767).
+pub const STOPPED_BEFORE_EXIT: &str = "stopped before it exited; the output is withheld";
 pub const REPORT_HEAD_BYTES: usize = 4096;
 pub const CUT_MARKER: &str = "[cut here — read the rest with read_file]";
 pub const NOT_STORED: &str = "the rest of the report could not be stored and is not shown";
@@ -433,6 +437,15 @@ pub fn render(outcome: &ToolOutcome, steps_remaining: u32) -> Zeroizing<String> 
         ToolOutcome::NotRun => Zeroizing::new(NOT_RUN.to_string()),
         ToolOutcome::BadCall(why) => Zeroizing::new(format!("tool error: {why}")),
         ToolOutcome::TaskAgent(got) => task_agent_text(got),
+        ToolOutcome::Configured(ConfiguredOutcome::NotAvailable) => {
+            Zeroizing::new(UNAVAILABLE.to_string())
+        }
+        ToolOutcome::Configured(ConfiguredOutcome::Exited(code)) => {
+            Zeroizing::new(format!("exit status {code}; the output is withheld"))
+        }
+        ToolOutcome::Configured(ConfiguredOutcome::Stopped) => {
+            Zeroizing::new(STOPPED_BEFORE_EXIT.to_string())
+        }
     };
     // The live step count rides HERE, in per-turn content — never in the
     // compiled prompt, which ships verbatim (#264). Appended IN PLACE into the
@@ -460,6 +473,30 @@ pub fn render(outcome: &ToolOutcome, steps_remaining: u32) -> Zeroizing<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_configured_outcomes_text_never_carries_output() {
+        use crate::plane::ConfiguredOutcome as C;
+        for (got, said) in [
+            (C::NotAvailable, "unavailable — do not retry"),
+            (C::Exited(3), "exit status 3; the output is withheld"),
+            (C::Exited(-9), "exit status -9; the output is withheld"),
+            (
+                C::Stopped,
+                "stopped before it exited; the output is withheld",
+            ),
+        ] {
+            assert_eq!(
+                *render(&ToolOutcome::Configured(got), 4),
+                format!("{said}\n\nsteps remaining: 4"),
+                "{got:?}"
+            );
+        }
+        assert_eq!(
+            format!("{:?}", ToolOutcome::Configured(C::Exited(3))),
+            "Configured(Exited(3))"
+        );
+    }
     #[test]
     fn task_agents_fixed_outcomes_are_the_strings_its_description_names() {
         use crate::plane::TaskAgentOutcome as T;

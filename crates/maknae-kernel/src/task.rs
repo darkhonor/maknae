@@ -352,6 +352,12 @@ pub trait TaskSigner: Send + Sync {
         addendum: maknae_proto::TaskAddendum,
     ) -> Result<maknae_proto::SignedAddendum, TaskRefusal>;
     fn current_leaf(&self) -> Option<[u8; 32]>;
+    fn sign_launch(
+        &self,
+        _ob: maknae_proto::WireObligation,
+    ) -> Result<maknae_proto::WireObligation, TaskRefusal> {
+        Err(TaskRefusal::Unsigned)
+    }
 }
 
 /// Signs with the kernel's current `plane/kernel` leaf.
@@ -371,6 +377,14 @@ impl TaskSigner for PlaneSigner {
     }
     fn current_leaf(&self) -> Option<[u8; 32]> {
         leaf_of(self.0.current_identity().as_ref())
+    }
+    fn sign_launch(
+        &self,
+        ob: maknae_proto::WireObligation,
+    ) -> Result<maknae_proto::WireObligation, TaskRefusal> {
+        let identity = self.0.current_identity();
+        let identity = identity.as_ref().ok_or(TaskRefusal::Unsigned)?;
+        maknae_vault::launch_sig::sign_launch(identity, ob).map_err(|_| TaskRefusal::Unsigned)
     }
 }
 
@@ -397,6 +411,13 @@ impl TaskSigner for UnverifiedSigner {
     }
     fn current_leaf(&self) -> Option<[u8; 32]> {
         None
+    }
+    fn sign_launch(
+        &self,
+        mut ob: maknae_proto::WireObligation,
+    ) -> Result<maknae_proto::WireObligation, TaskRefusal> {
+        ob.signature = Some(unverified());
+        Ok(ob)
     }
 }
 
@@ -550,6 +571,17 @@ impl Held {
         self.live(id).filter(|r| {
             r.agent == *agent
                 && r.agent_uid == uid
+                && !self.closing.contains_key(id)
+                && !self.holding.contains_key(id)
+                && !self.parent_ended(r)
+        })
+    }
+
+    /// The task, while it is `Working` with no close or hold owed and its parent, if any,
+    /// not ended.
+    fn working_unclosed(&self, id: &TaskId) -> Option<&TaskRecord> {
+        self.live(id).filter(|r| {
+            r.state == TaskState::Working
                 && !self.closing.contains_key(id)
                 && !self.holding.contains_key(id)
                 && !self.parent_ended(r)
@@ -1980,7 +2012,9 @@ impl TaskStore {
         let working = held
             .tasks
             .iter()
-            .find(|(id, r)| r.state == TaskState::Working && held.held_by(id, agent, uid).is_some())
+            .find(|(id, _)| {
+                held.working_unclosed(id).is_some() && held.held_by(id, agent, uid).is_some()
+            })
             .map(|(id, r)| {
                 let addendum = r
                     .addendum
@@ -2267,19 +2301,26 @@ impl TaskStore {
     ) -> Result<CitedTask, TaskRefusal> {
         let held = self.held();
         let signed = owned(&held, id, agent, uid)?;
-        match held.live(id).map(|r| (r.state, r)) {
-            Some((TaskState::Working, rec)) => Ok(CitedTask {
-                signed,
-                root: rec.root.clone(),
-                start: run_of(&held, id),
-                addendum: rec.addendum.clone(),
-            }),
-            Some((
-                TaskState::Queued | TaskState::Reported | TaskState::Closed | TaskState::Held,
-                _,
-            ))
-            | None => Err(TaskRefusal::NotWorking),
-        }
+        let rec = held.working_unclosed(id).ok_or(TaskRefusal::NotWorking)?;
+        Ok(CitedTask {
+            signed,
+            root: rec.root.clone(),
+            start: run_of(&held, id),
+            addendum: rec.addendum.clone(),
+        })
+    }
+
+    /// `read`, taken under the lock a stop takes, while `cited` is still `Working` in the run
+    /// it was cited in; `None` once it is not.
+    pub(crate) fn while_working<T>(
+        &self,
+        cited: &CitedTask,
+        read: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let held = self.held();
+        let id = &cited.signed.task.task_id;
+        let working = held.working_unclosed(id).is_some();
+        (working && run_of(&held, id) == cited.start).then(read)
     }
 
     /// The task's state when `by` reaches it; any other task, foreign or unknown, reads
@@ -2925,12 +2966,7 @@ fn run_of(held: &Held, id: &TaskId) -> u64 {
 }
 
 fn working_parent<'h>(held: &'h Held, parent: &TaskId) -> Result<&'h TaskRecord, TaskRefusal> {
-    held.live(parent)
-        .filter(|p| {
-            p.state == TaskState::Working
-                && !held.holding.contains_key(parent)
-                && !held.closing.contains_key(parent)
-        })
+    held.working_unclosed(parent)
         .ok_or(TaskRefusal::ParentNotHeld)
 }
 
@@ -6839,6 +6875,63 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_is_taken_only_while_the_cited_run_is_working() {
+        let hobi = id("hobi");
+        let claimed = |store: &TaskStore| {
+            assert!(matches!(
+                claim_head(store, &hobi, HOBI, signer()),
+                Ok(Claimed::Delivered { .. })
+            ));
+        };
+        let (_blobs, store) = mem();
+        let task = held_by(&store, Tasker::Uid(BOB));
+        claimed(&store);
+        let cited = store.working(&task, &hobi, HOBI).unwrap();
+        assert_eq!(store.while_working(&cited, || 7), Some(7));
+        hold(&store, &[BOB]);
+        assert_eq!(store.while_working(&cited, || 7), None, "held");
+        store.release(&task, &containing(&[])).unwrap();
+        claimed(&store);
+        let again = store.working(&task, &hobi, HOBI).unwrap();
+        assert_ne!(again.start, cited.start);
+        assert_eq!(store.while_working(&cited, || 7), None, "an earlier run");
+        assert_eq!(store.while_working(&again, || 7), Some(7));
+        type Mark = fn(&mut Held, TaskId, bool);
+        let marks: [(&str, Mark); 3] = [
+            ("closing", |h, t, on| {
+                if on {
+                    h.closing.insert(t, TaskClose::AgentLost);
+                } else {
+                    h.closing.remove(&t);
+                }
+            }),
+            ("due a hold", |h, t, on| {
+                if on {
+                    h.holding.insert(t, Contained::Tasker);
+                } else {
+                    h.holding.remove(&t);
+                }
+            }),
+            ("its parent ended", |h, t, on| {
+                h.tasks.get_mut(&t).unwrap().parent = on.then_some(TaskId([0x55; 16]));
+            }),
+        ];
+        for (case, mark) in marks {
+            mark(&mut store.held(), task, true);
+            assert_eq!(store.while_working(&again, || 7), None, "{case}");
+            assert_eq!(
+                store.working(&task, &hobi, HOBI).map(|_| ()),
+                Err(TaskRefusal::Unknown),
+                "{case}"
+            );
+            mark(&mut store.held(), task, false);
+            assert_eq!(store.while_working(&again, || 7), Some(7), "{case}");
+        }
+        store.stop(&task, &Tasker::Uid(BOB)).unwrap();
+        assert_eq!(store.while_working(&again, || 7), None, "stopped");
+    }
+
+    #[test]
     fn a_start_stays_fresh_until_a_request_cites_it_and_a_restart_errs_fresh() {
         let fresh = |store: &TaskStore| match claim_head(store, &id("hobi"), HOBI, signer()) {
             Ok(Claimed::Delivered { fresh, .. }) => fresh,
@@ -10330,9 +10423,26 @@ mod tests {
         );
         let plane = PlaneSigner(Arc::clone(&client));
         assert_eq!(plane.current_leaf(), None, "no leaf before the first mint");
+        let unminted = maknae_proto::WireObligation {
+            id: "tool.launch".into(),
+            params: Default::default(),
+            signature: None,
+        };
+        assert!(matches!(
+            plane.sign_launch(unminted),
+            Err(TaskRefusal::Unsigned)
+        ));
         let minted = client.mint().await.unwrap();
         let want = maknae_vault::task_sig::identity_fingerprint(&minted).unwrap();
         assert_eq!(plane.current_leaf(), Some(want));
+        let launch = maknae_proto::WireObligation {
+            id: "tool.launch".into(),
+            params: Default::default(),
+            signature: None,
+        };
+        let signed = plane.sign_launch(launch).unwrap();
+        let leaf = &signed.signature.expect("signed").leaf;
+        assert_eq!(maknae_vault::task_sig::leaf_fingerprint(&leaf.0), want);
     }
 
     #[test]

@@ -812,7 +812,7 @@ pub enum Verb {
         new: bool,
     },
     /// A tool call by entry (#770). A kernel entry is unwrapped to today's verb and decided
-    /// as it; any other entry is refused before the PDP until #771.
+    /// as it; any other entry is a configured call (#771).
     ToolInvoke {
         call: crate::ToolCall,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -893,6 +893,8 @@ pub enum Payload {
     BoardListing(crate::BoardListing),
     /// The caller's own seen mark was set.
     BoardSeen,
+    /// A configured tool call was permitted; its signed launch is the response's one obligation.
+    ToolPermitted,
 }
 
 pub const TOOL_CATALOG_ENVELOPE: usize = 1024;
@@ -1482,7 +1484,7 @@ pub fn carries_board_unseen(verb: &Verb) -> bool {
 pub fn class_of(verb: &Verb) -> FrameClass {
     match verb {
         Verb::ToolInvoke { .. } => crate::tool::kernel_tool_of(verb)
-            .map_or(FrameClass::Attempt, |tool| tool.signature().class),
+            .map_or(FrameClass::Prompt, |tool| tool.signature().class),
         Verb::SessionPrompt { .. }
         | Verb::TaskSubmit { .. }
         | Verb::TaskAdd { .. }
@@ -1582,6 +1584,8 @@ pub enum WireAttr {
 pub struct WireObligation {
     pub id: String,
     pub params: std::collections::BTreeMap<String, WireAttr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<crate::TaskSignature>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4363,6 +4367,16 @@ mod tests {
         fn class_of_pins_every_verb() {
             let all = every_verb();
             assert_eq!(all.len(), 71);
+            let configured = Verb::ToolInvoke {
+                call: crate::ToolCall {
+                    entry: "sentinel-771-tool".into(),
+                    program: Some("gh".into()),
+                    shape: crate::tool::ARGV_SHAPE.into(),
+                    slots: std::collections::BTreeMap::new(),
+                },
+                conversation: None,
+            };
+            assert_eq!(class_of(&configured), FrameClass::Prompt);
             for (verb, class) in all {
                 assert_eq!(class_of(&verb), class, "{verb:?}");
             }
@@ -5062,10 +5076,12 @@ mod tests {
             WireObligation {
                 id: "tool.launch".into(),
                 params,
+                signature: None,
             },
             WireObligation {
                 id: "workspace.mask".into(),
                 params: std::collections::BTreeMap::new(),
+                signature: None,
             },
         ]
     }
@@ -5217,5 +5233,63 @@ mod tests {
         assert!(!shown.contains("SENTINEL-GRAPH"), "{shown}");
         assert!(shown.contains("<14 bytes>"), "{shown}");
         assert!(shown.contains(&"ab".repeat(32)), "{shown}");
+    }
+
+    fn signed_launch(sig_byte: u8) -> WireObligation {
+        WireObligation {
+            signature: Some(crate::TaskSignature {
+                alg: "sentinel-771-alg".into(),
+                leaf: crate::Bytes::new(zeroize::Zeroizing::new(vec![sig_byte; 8])),
+                chain: vec![crate::Bytes::new(zeroize::Zeroizing::new(vec![2; 4]))],
+                sig: crate::Bytes::new(zeroize::Zeroizing::new(vec![sig_byte; 64])),
+            }),
+            ..launch_obligations().remove(0)
+        }
+    }
+
+    #[test]
+    fn a_response_with_a_signed_obligation_round_trips() {
+        let response = Response {
+            obligations: Some(vec![signed_launch(7)]),
+            ..Response::new(
+                PROTOCOL_VERSION,
+                RespResult::Ok(Payload::ToolPermitted),
+                None,
+            )
+        };
+        let bytes = encode_response(&response).unwrap();
+        assert_eq!(decode_response(&bytes).unwrap(), response);
+        let unsigned = encode_response_value(&launch_obligations().remove(0));
+        assert!(!unsigned
+            .windows(b"signature".len())
+            .any(|w| w == b"signature"));
+    }
+
+    #[test]
+    fn a_pre_change_obligation_type_decodes_a_signed_one() {
+        #[derive(Debug, Deserialize)]
+        struct PreChangeObligation {
+            id: String,
+            params: std::collections::BTreeMap<String, WireAttr>,
+        }
+        let signed = signed_launch(7);
+        let bytes = encode_response_value(&signed);
+        assert!(bytes.windows(b"signature".len()).any(|w| w == b"signature"));
+        let old: PreChangeObligation = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(old.id, signed.id);
+        assert_eq!(old.params, signed.params);
+    }
+
+    #[test]
+    fn tool_permitted_is_its_own_payload() {
+        let response = Response::new(
+            PROTOCOL_VERSION,
+            RespResult::Ok(Payload::ToolPermitted),
+            None,
+        );
+        let bytes = encode_response(&response).unwrap();
+        assert_eq!(decode_response(&bytes).unwrap(), response);
+        assert_ne!(Payload::ToolPermitted, Payload::BoardSeen);
+        assert_ne!(Payload::ToolPermitted, Payload::TaskIdle);
     }
 }

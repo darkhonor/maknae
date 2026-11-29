@@ -225,8 +225,14 @@ impl std::io::Write for EncodedLen {
 
 /// The CBOR length of `bindings` as a list, counted without buffering it.
 pub fn bindings_encoded_len<T: Serialize>(bindings: &[T]) -> usize {
+    encoded_len(&bindings)
+}
+
+/// The CBOR length of `value`, counted without buffering it; `usize::MAX` when it cannot be
+/// encoded.
+pub(crate) fn encoded_len<T: Serialize + ?Sized>(value: &T) -> usize {
     let mut len = EncodedLen(0);
-    match ciborium::into_writer(bindings, &mut len) {
+    match ciborium::into_writer(value, &mut len) {
         Ok(()) => len.0,
         Err(_) => usize::MAX,
     }
@@ -527,7 +533,7 @@ pub fn task_signing_bytes(
     signing_bytes(TASK_SIGNING_CONTEXT, task, max_bytes)
 }
 
-fn signing_bytes<T: Serialize>(
+pub(crate) fn signing_bytes<T: Serialize>(
     context: &[u8],
     value: &T,
     max_bytes: usize,

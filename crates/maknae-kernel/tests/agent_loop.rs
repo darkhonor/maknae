@@ -161,6 +161,18 @@ impl FixturePlane {
     }
 }
 impl Plane for FixturePlane {
+    async fn is_configured(&mut self, _: &str) -> bool {
+        false
+    }
+    async fn configured(
+        &mut self,
+        _: &str,
+        _: Option<&std::path::Path>,
+        _: &std::sync::atomic::AtomicBool,
+        _: maknae_agent::call::ConfiguredCall,
+    ) -> maknae_agent::plane::ConfiguredOutcome {
+        maknae_agent::plane::ConfiguredOutcome::NotAvailable
+    }
     async fn open(
         &mut self,
         cwd: &std::path::Path,
@@ -695,6 +707,7 @@ async fn read_then_write_then_answer_leaves_the_sequence_the_issue_names_in_the_
         },
         &mut unmetered(),
         &mut |_: &Notice| {},
+        None,
     )
     .await;
 
@@ -836,6 +849,7 @@ async fn a_denied_read_reaches_the_model_as_unavailable_and_is_a_deny_in_the_tra
         },
         &mut unmetered(),
         &mut |_: &Notice| {},
+        None,
     )
     .await;
     // The WHOLE string, literal: `starts_with` would stay green if a refusal
@@ -924,6 +938,7 @@ async fn a_protected_read_renders_the_same_bytes_whether_or_not_the_file_exists(
         },
         &mut unmetered(),
         &mut |_: &Notice| {},
+        None,
     )
     .await;
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1031,6 +1046,7 @@ async fn refused_for_every_cause(tag: &str) -> Refusals {
         },
         &mut unmetered(),
         &mut |_: &Notice| {},
+        None,
     )
     .await;
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1142,6 +1158,7 @@ async fn drive_one_step_in(
         },
         &mut unmetered(),
         &mut |_: &Notice| {},
+        None,
     )
     .await;
     assert_eq!(egress.remaining(), 0);
@@ -1864,6 +1881,7 @@ async fn a_write_without_read_is_refused_alike_whether_or_not_the_file_exists() 
         },
         &mut unmetered(),
         &mut |_: &Notice| {},
+        None,
     )
     .await;
     let rendered: Vec<String> = transcript.turns()[2..4].iter().map(tool_text).collect();
@@ -1937,6 +1955,7 @@ async fn an_over_bound_write_is_a_tool_error_its_sibling_read_runs_and_the_trail
         },
         &mut unmetered(),
         &mut |_: &Notice| {},
+        None,
     )
     .await;
 
@@ -2039,6 +2058,7 @@ async fn a_write_outside_the_allow_is_unavailable_to_the_model_and_a_deny_in_the
         },
         &mut unmetered(),
         &mut |_: &Notice| {},
+        None,
     )
     .await;
     assert_eq!(
@@ -2089,6 +2109,7 @@ async fn the_step_budget_trips_and_no_further_prompt_reaches_the_kernel() {
         },
         &mut unmetered(),
         &mut |_: &Notice| {},
+        None,
     )
     .await;
     assert!(matches!(out.stopped, Some(StopReason::StepBudget)));

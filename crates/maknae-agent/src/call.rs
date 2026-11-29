@@ -480,6 +480,213 @@ pub fn parse(call: &ProposedToolCall, home: Option<&str>) -> Result<ToolRequest,
     }
 }
 
+/// A configured tool call: the entry is the model's tool name, until #764 names it otherwise.
+pub struct ConfiguredCall {
+    pub call_id: String,
+    pub entry: String,
+    pub program: String,
+    pub form: ConfiguredForm,
+}
+
+pub enum ConfiguredForm {
+    Shape {
+        shape: String,
+        slots: std::collections::BTreeMap<String, maknae_proto::SecretText>,
+        binding: Option<u64>,
+    },
+    Argv(Vec<maknae_proto::SecretText>),
+}
+
+impl std::fmt::Debug for ConfiguredCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfiguredCall")
+            .field("call_id", &self.call_id)
+            .field("entry", &self.entry)
+            .field("program", &self.program)
+            .field("form", &self.form)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ConfiguredForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfiguredForm::Shape {
+                shape,
+                slots,
+                binding,
+            } => f
+                .debug_struct("Shape")
+                .field("shape", shape)
+                .field("slots", &slots.keys().collect::<Vec<_>>())
+                .field("binding", binding)
+                .finish(),
+            ConfiguredForm::Argv(tokens) => f
+                .debug_tuple("Argv")
+                .field(&format_args!("<{} tokens>", tokens.len()))
+                .finish(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
+enum ConfiguredField {
+    Program,
+    Shape,
+    Slots,
+    Argv,
+    Binding,
+}
+
+fn secret(mut s: ZeroizingString) -> maknae_proto::SecretText {
+    maknae_proto::SecretText::from(Zeroizing::new(std::mem::take(&mut *s.0)))
+}
+
+fn plain(mut s: ZeroizingString) -> String {
+    std::mem::take(&mut *s.0)
+}
+
+struct Slots(std::collections::BTreeMap<String, maknae_proto::SecretText>);
+
+impl<'de> Deserialize<'de> for Slots {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Slots;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object of slot names to strings")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Slots, A::Error> {
+                let mut slots = std::collections::BTreeMap::new();
+                while let Some(name) = map.next_key::<ZeroizingString>()? {
+                    let value = secret(map.next_value::<ZeroizingString>()?);
+                    if slots.insert(plain(name), value).is_some() {
+                        return Err(de::Error::custom("duplicate slot"));
+                    }
+                }
+                Ok(Slots(slots))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+struct Argv(Vec<maknae_proto::SecretText>);
+
+impl<'de> Deserialize<'de> for Argv {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Argv;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    f,
+                    "a list of at most {} strings",
+                    maknae_proto::tool::TOOL_ARGS_MAX
+                )
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Argv, A::Error> {
+                let mut tokens = Vec::new();
+                while let Some(token) = seq.next_element::<ZeroizingString>()? {
+                    if tokens.len() == maknae_proto::tool::TOOL_ARGS_MAX {
+                        return Err(de::Error::invalid_length(tokens.len() + 1, &self));
+                    }
+                    tokens.push(secret(token));
+                }
+                Ok(Argv(tokens))
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+
+struct ConfiguredArgs {
+    program: String,
+    form: ConfiguredForm,
+}
+
+impl<'de> Deserialize<'de> for ConfiguredArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ConfiguredArgs;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ConfiguredArgs, A::Error> {
+                let (mut program, mut shape, mut slots, mut argv, mut binding) =
+                    (None, None, None, None, None);
+                fn once<T, E: de::Error>(
+                    held: &mut Option<T>,
+                    name: &'static str,
+                    value: T,
+                ) -> Result<(), E> {
+                    match held.replace(value) {
+                        Some(_) => Err(E::duplicate_field(name)),
+                        None => Ok(()),
+                    }
+                }
+                while let Some(field) = map.next_key::<ConfiguredField>()? {
+                    match field {
+                        ConfiguredField::Program => {
+                            once(&mut program, "program", plain(map.next_value()?))?
+                        }
+                        ConfiguredField::Shape => {
+                            once(&mut shape, "shape", plain(map.next_value()?))?
+                        }
+                        ConfiguredField::Slots => {
+                            once(&mut slots, "slots", map.next_value::<Slots>()?.0)?
+                        }
+                        ConfiguredField::Argv => {
+                            once(&mut argv, "argv", map.next_value::<Argv>()?.0)?
+                        }
+                        ConfiguredField::Binding => {
+                            once(&mut binding, "binding", map.next_value::<u64>()?)?
+                        }
+                    }
+                }
+                let program = program.ok_or_else(|| de::Error::missing_field("program"))?;
+                let form = match (shape, slots, argv, binding) {
+                    (Some(shape), Some(slots), None, binding) => ConfiguredForm::Shape {
+                        shape,
+                        slots,
+                        binding,
+                    },
+                    (None, None, Some(argv), None) => ConfiguredForm::Argv(argv),
+                    _ => {
+                        return Err(de::Error::custom(
+                            "give either argv, or shape with slots and an optional binding",
+                        ))
+                    }
+                };
+                Ok(ConfiguredArgs { program, form })
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// The model's call of a configured tool: `{"program", "argv"}`, or
+/// `{"program", "shape", "slots", "binding"?}`. Never a decision: the kernel decides it.
+pub fn parse_configured(call: &ProposedToolCall) -> Result<ConfiguredCall, CallError> {
+    if let Some(maknae_proto::CallRefusal::ArgumentsOverBound { bytes }) = call.refused {
+        return Err(CallError::ArgumentsOverBound(bytes));
+    }
+    let args: &str = call.arguments.expose();
+    require_object(args)?;
+    let mut de = serde_json::Deserializer::from_str(args);
+    let parsed = ConfiguredArgs::deserialize(&mut de)
+        .and_then(|parsed| de.end().map(|()| parsed))
+        .map_err(|e| CallError::BadArguments(e.to_string()))?;
+    Ok(ConfiguredCall {
+        call_id: call.call_id.clone(),
+        entry: call.name.clone(),
+        program: parsed.program,
+        form: parsed.form,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,5 +1434,187 @@ mod tests {
         );
         let e = deserialize_args(&BOUND_KIND, "[1]").unwrap_err();
         assert!(e.to_string().contains("expected a JSON object"), "{e}");
+    }
+
+    #[test]
+    fn parse_configured_reads_a_shape_call_and_an_argv_call() {
+        let shaped = parse_configured(&call(
+            "gh",
+            r#"{"program":"gh","shape":"issue.view","slots":{"number":"7","repo":"o/r"},"binding":2}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            (&shaped.call_id[..], &shaped.entry[..], &shaped.program[..]),
+            ("c1", "gh", "gh")
+        );
+        match shaped.form {
+            ConfiguredForm::Shape {
+                shape,
+                slots,
+                binding,
+            } => {
+                assert_eq!(shape, "issue.view");
+                let slots: Vec<(&str, &str)> =
+                    slots.iter().map(|(k, v)| (&k[..], v.expose())).collect();
+                assert_eq!(slots, vec![("number", "7"), ("repo", "o/r")]);
+                assert_eq!(binding, Some(2));
+            }
+            other => panic!("{other:?}"),
+        }
+        let unbound =
+            parse_configured(&call("gh", r#"{"program":"gh","shape":"s","slots":{}}"#)).unwrap();
+        assert!(matches!(
+            unbound.form,
+            ConfiguredForm::Shape { binding: None, ref slots, .. } if slots.is_empty()
+        ));
+        let argv = parse_configured(&call(
+            "rust-scratch",
+            r#"{"program":"cargo","argv":["build","--release"]}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            (&argv.entry[..], &argv.program[..]),
+            ("rust-scratch", "cargo")
+        );
+        match argv.form {
+            ConfiguredForm::Argv(tokens) => assert_eq!(
+                tokens.iter().map(|t| t.expose()).collect::<Vec<_>>(),
+                vec!["build", "--release"]
+            ),
+            other => panic!("{other:?}"),
+        }
+        let at_bound = serde_json::json!({
+            "program": "cargo",
+            "argv": vec!["x"; maknae_proto::tool::TOOL_ARGS_MAX],
+        })
+        .to_string();
+        assert!(matches!(
+            parse_configured(&call("e", &at_bound)).unwrap().form,
+            ConfiguredForm::Argv(t) if t.len() == maknae_proto::tool::TOOL_ARGS_MAX
+        ));
+    }
+
+    #[test]
+    fn parse_configured_refuses_each_malformed_object() {
+        let either = "give either argv, or shape with slots and an optional binding";
+        let over = serde_json::json!({
+            "program": "cargo",
+            "argv": vec!["x"; maknae_proto::tool::TOOL_ARGS_MAX + 1],
+        })
+        .to_string();
+        let rows: Vec<(&str, String)> = vec![
+            ("{}", "missing field `program` at line 1 column 2".into()),
+            (
+                r#"{"argv":["a"]}"#,
+                "missing field `program` at line 1 column 14".into(),
+            ),
+            (
+                r#"{"program":"gh","shape":"s","slots":{},"argv":["a"]}"#,
+                format!("{either} at line 1 column 52"),
+            ),
+            (
+                r#"{"program":"gh","extra":1}"#,
+                "unknown field `extra`, expected one of `program`, `shape`, `slots`, `argv`, `binding` at line 1 column 23".into(),
+            ),
+            (
+                r#"{"program":"gh","program":"git","argv":[]}"#,
+                "duplicate field `program` at line 1 column 31".into(),
+            ),
+            (
+                &over,
+                "invalid length 65, expected a list of at most 64 strings at line 1 column 269".into(),
+            ),
+            (
+                r#"{"program":"cargo","argv":["a"],"binding":1}"#,
+                format!("{either} at line 1 column 44"),
+            ),
+            (
+                r#"{"program":"gh","shape":"s","slots":{},"binding":-1}"#,
+                "invalid value: integer `-1`, expected u64 at line 1 column 51".into(),
+            ),
+            (
+                r#"{"program":"cargo","argv":["a"]} x"#,
+                "trailing characters at line 1 column 34".into(),
+            ),
+            (
+                r#"{"program":"gh","shape":"s"}"#,
+                format!("{either} at line 1 column 28"),
+            ),
+            (
+                r#"{"program":"gh","slots":{}}"#,
+                format!("{either} at line 1 column 27"),
+            ),
+            (
+                r#"{"program":"gh","shape":"s","slots":{"a":"1","a":"2"}}"#,
+                "duplicate slot at line 1 column 53".into(),
+            ),
+            (
+                r#"{"program":"gh","shape":"s","slots":{"a":1}}"#,
+                "invalid type: integer `1`, expected a JSON string at line 1 column 42".into(),
+            ),
+            (
+                r#"{"program":7,"argv":[]}"#,
+                "invalid type: integer `7`, expected a JSON string at line 1 column 12".into(),
+            ),
+            (
+                r#"{"program":"gh","argv":"build"}"#,
+                "invalid type: string \"build\", expected a list of at most 64 strings at line 1 column 30".into(),
+            ),
+            (
+                r#"{"program":"gh","shape":"s","slots":[]}"#,
+                "invalid type: sequence, expected an object of slot names to strings at line 1 column 36".into(),
+            ),
+        ];
+        for (args, want) in rows {
+            assert_eq!(
+                parse_configured(&call("gh", args)).err(),
+                Some(CallError::BadArguments(want)),
+                "{args}"
+            );
+        }
+        assert_eq!(
+            parse_configured(&call("gh", r#"["gh"]"#)).err(),
+            Some(CallError::BadArguments(
+                "tool arguments must be a JSON object".into()
+            ))
+        );
+        let e = ConfiguredArgs::deserialize(&mut serde_json::Deserializer::from_str("[1]"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            e.to_string(),
+            "invalid type: sequence, expected a JSON object at line 1 column 0"
+        );
+        let refused = ProposedToolCall {
+            refused: Some(maknae_proto::CallRefusal::ArgumentsOverBound { bytes: 70_000 }),
+            ..call("gh", r#"{"program":"gh","argv":[]}"#)
+        };
+        assert_eq!(
+            parse_configured(&refused).err(),
+            Some(CallError::ArgumentsOverBound(70_000))
+        );
+    }
+
+    #[test]
+    fn a_configured_calls_debug_never_prints_a_value() {
+        let argv = parse_configured(&call(
+            "e",
+            r#"{"program":"cargo","argv":["sentinel-771-argv"]}"#,
+        ))
+        .unwrap();
+        let d = format!("{argv:?}");
+        assert!(!d.contains("sentinel-771-argv"), "{d}");
+        assert!(d.contains("<1 tokens>"), "{d}");
+        let shaped = parse_configured(&call(
+            "e",
+            r#"{"program":"gh","shape":"s","slots":{"title":"sentinel-771-slot"},"binding":3}"#,
+        ))
+        .unwrap();
+        let d = format!("{shaped:?}");
+        assert!(!d.contains("sentinel-771-slot"), "{d}");
+        assert_eq!(
+            d,
+            r#"ConfiguredCall { call_id: "c1", entry: "e", program: "gh", form: Shape { shape: "s", slots: ["title"], binding: Some(3) } }"#
+        );
     }
 }

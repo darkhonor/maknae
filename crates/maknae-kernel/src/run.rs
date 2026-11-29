@@ -743,6 +743,9 @@ pub(crate) fn make_record(
         conversation: None,
         graph: None,
         rule: None,
+        mount_rule: None,
+        entry: None,
+        program: None,
         policy_sha256: None,
         outcome: Outcome {
             result: result.to_string(),
@@ -1368,44 +1371,49 @@ pub async fn handle_with_attempt_caps<S, E, P>(
         return;
     }
 
-    // Only a configured entry is still a `ToolInvoke` here; a kernel entry was unwrapped at decode.
-    if let Verb::ToolInvoke { .. } = request.verb {
-        let appended = emit_request_outcome(
-            &emit,
-            &host,
-            &socket,
-            peer_uid,
-            peer_uri.as_deref(),
-            peer_user.as_deref(),
-            None,
-            None,
-            session_id,
-            seq.next(),
-            "tool.invoke",
-            None,
-            None,
-            "deny",
-            "tool.invoke: entry not available",
-            "unauthorized",
-            &au3_1,
-        )
-        .await;
-        if may_respond(appended) {
-            write_error_bounded(
-                &mut stream,
-                &cfg,
-                class,
-                ProtoErrCode::Unauthorized,
-                "not authorized",
-            )
-            .await;
-        }
-        close_bounded(&mut stream).await;
-        return;
-    }
-
     if let Some(t) = &task {
         agents.tasks.acted(&t.id, t.start);
+    }
+
+    if dispatch_verb(&request.verb) == Dispatch::ToolInvokeRequested {
+        if let Verb::ToolInvoke { call, conversation } = request.verb {
+            let trail = Trail {
+                emit: &emit,
+                cfg: &cfg,
+                class,
+                host: &host,
+                socket: &socket,
+                uid: peer_uid,
+                peer_uri: peer_uri.as_deref(),
+                peer_user: peer_user.as_deref(),
+                session_id,
+                seq,
+                au3_1: &au3_1,
+                unseen: std::sync::Mutex::new(None),
+            };
+            let deciding = crate::tool_invoke::Deciding {
+                authorizer: Arc::clone(&authorizer),
+                conversations: Arc::clone(&conversations),
+                signer: Arc::clone(&agents.signer),
+                lane,
+                home: crate::authz::admitted_home(&agents.homes, peer_uid, peer_dir).await,
+                cited,
+                tasks: Arc::clone(&agents.tasks),
+                stamped: session.agent().map(|agent| (agent.clone(), task.clone())),
+                timeout: authz_decide_timeout,
+            };
+            crate::tool_invoke::serve_tool_invoke(
+                &mut stream,
+                &trail,
+                call,
+                conversation,
+                delegated.take(),
+                deciding,
+            )
+            .await;
+            close_bounded(&mut stream).await;
+            return;
+        }
     }
 
     if matches!(
@@ -1574,7 +1582,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             &delegated,
             Arc::clone(&authorizer),
             Arc::clone(&emit),
-            crate::authz::admitted_home(peer_uid, peer_dir).await,
+            crate::authz::admitted_home(&agents.homes, peer_uid, peer_dir).await,
             &cfg,
             seq,
             record,
@@ -1585,6 +1593,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             &stamp,
             authorizer.sensitive_now(),
             arrived,
+            &agents.mutations,
         )
         .await;
         close_bounded(&mut stream).await;
@@ -1815,7 +1824,8 @@ pub async fn handle_with_attempt_caps<S, E, P>(
         | Dispatch::ConversationListRequested
         | Dispatch::ConversationDeleteRequested
         | Dispatch::TaskRequested
-        | Dispatch::BoardRequested => {
+        | Dispatch::BoardRequested
+        | Dispatch::ToolInvokeRequested => {
             let appended = emit_request_outcome(
                 &emit,
                 &host,
@@ -2481,6 +2491,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                     }
                 }
                 Dispatch::NoBehaviour
+                | Dispatch::ToolInvokeRequested
                 | Dispatch::ToolCatalogRequested
                 | Dispatch::BoardRequested
                 | Dispatch::MutationRequested
@@ -3237,22 +3248,22 @@ pub(crate) fn collect_intent_reason(upto: u64) -> String {
     format!("acknowledge through {upto}; intent recorded")
 }
 
-struct Trail<'a, E> {
-    emit: &'a Arc<E>,
-    cfg: &'a TransportConfig,
-    class: FrameClass,
-    host: &'a str,
-    socket: &'a str,
-    uid: u32,
-    peer_uri: Option<&'a str>,
-    peer_user: Option<&'a str>,
-    session_id: u64,
-    seq: &'a Seq,
-    au3_1: &'a serde_json::Value,
-    unseen: std::sync::Mutex<Option<Pending<'a>>>,
+pub(crate) struct Trail<'a, E> {
+    pub(crate) emit: &'a Arc<E>,
+    pub(crate) cfg: &'a TransportConfig,
+    pub(crate) class: FrameClass,
+    pub(crate) host: &'a str,
+    pub(crate) socket: &'a str,
+    pub(crate) uid: u32,
+    pub(crate) peer_uri: Option<&'a str>,
+    pub(crate) peer_user: Option<&'a str>,
+    pub(crate) session_id: u64,
+    pub(crate) seq: &'a Seq,
+    pub(crate) au3_1: &'a serde_json::Value,
+    pub(crate) unseen: std::sync::Mutex<Option<Pending<'a>>>,
 }
 
-type Pending<'a> = std::pin::Pin<
+pub(crate) type Pending<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Option<maknae_proto::BoardUnseen>> + Send + 'a>,
 >;
 
@@ -3288,7 +3299,13 @@ fn unseen_count<'a, P: Authorizer + Send + Sync + 'static>(
 }
 
 impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
-    fn record(&self, action: &str, result: &str, reason: &str, posture: &str) -> AuditRecord {
+    pub(crate) fn record(
+        &self,
+        action: &str,
+        result: &str,
+        reason: &str,
+        posture: &str,
+    ) -> AuditRecord {
         request_outcome_record(
             self.host,
             self.socket,
@@ -3334,7 +3351,7 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
         }
     }
 
-    async fn unauthorized<S>(&self, stream: &mut S, rec: &AuditRecord)
+    pub(crate) async fn unauthorized<S>(&self, stream: &mut S, rec: &AuditRecord)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -3381,8 +3398,36 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.respond(stream, outcome, payload, role, rule, action, None)
+        self.respond(stream, outcome, payload, role, rule, action, None, None)
             .await
+    }
+
+    /// [`Self::deliver`] carrying a permitted tool call's signed launch.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn deliver_launch<S>(
+        &self,
+        stream: &mut S,
+        outcome: &AuditRecord,
+        payload: Payload,
+        role: Option<&'static str>,
+        rule: Option<&RuleCitation>,
+        action: &str,
+        obligations: Vec<maknae_proto::WireObligation>,
+    ) -> bool
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.respond(
+            stream,
+            outcome,
+            payload,
+            role,
+            rule,
+            action,
+            None,
+            Some(obligations),
+        )
+        .await
     }
 
     /// [`Self::deliver`] with the subject's catalog digest on the reply.
@@ -3400,8 +3445,17 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.respond(stream, outcome, payload, role, rule, action, catalog_digest)
-            .await
+        self.respond(
+            stream,
+            outcome,
+            payload,
+            role,
+            rule,
+            action,
+            catalog_digest,
+            None,
+        )
+        .await
     }
 
     /// Whether the outcome record was appended and the reply written within its bound.
@@ -3415,6 +3469,7 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
         rule: Option<&RuleCitation>,
         action: &str,
         catalog_digest: Option<CatalogDigest>,
+        obligations: Option<Vec<maknae_proto::WireObligation>>,
     ) -> bool
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -3423,6 +3478,7 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
             return false;
         }
         let mut response = Response::new(PROTOCOL_VERSION, RespResult::Ok(payload), catalog_digest);
+        response.obligations = obligations;
         let pending = self.unseen.lock().ok().and_then(|mut p| p.take());
         if let Some(count) = pending {
             response.board_unseen = count.await;
@@ -4557,9 +4613,10 @@ async fn serve_task_verb<S, E, P>(
     };
 
     if let TaskVerb::Submit { task, tokens } = asked {
-        let home = crate::authz::admitted_home(trail.uid, tasks.peer_dir.clone())
-            .await
-            .ok();
+        let home =
+            crate::authz::admitted_home(&tasks.agents.homes, trail.uid, tasks.peer_dir.clone())
+                .await
+                .ok();
         let by = match &tasks.channel_agent {
             None => crate::task::Submitter::User {
                 uid: trail.uid,
@@ -6261,6 +6318,8 @@ pub struct AgentAdmission {
     /// Admits the unseen count's decisions; the daemon's one, never the request path's.
     pub count_breaker: Arc<tokio::sync::Mutex<BlockingBreaker>>,
     pub control: crate::control::ControlBreakers,
+    pub homes: crate::authz::Homes,
+    pub mutations: crate::mutation::Mutations,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -6279,6 +6338,8 @@ impl AgentAdmission {
             switches: Arc::new(crate::board_verbs::FixedSwitches::default()),
             count_breaker: Arc::default(),
             control: Default::default(),
+            homes: Default::default(),
+            mutations: Default::default(),
         }
     }
 }
@@ -8201,6 +8262,8 @@ where
             switches: Arc::clone(&self.switches),
             count_breaker: Arc::clone(&self.count_breaker),
             control: Default::default(),
+            homes: Default::default(),
+            mutations: Default::default(),
         }
     }
 
@@ -14804,6 +14867,7 @@ fn unwrap_tool_invoke(verb: &mut Verb) -> Result<(), maknae_proto::tool::Signatu
     }
     let taken = maknae_proto::ToolCall {
         entry: call.entry.clone(),
+        program: call.program.take(),
         shape: std::mem::take(&mut call.shape),
         slots: std::mem::take(&mut call.slots),
     };
@@ -14826,6 +14890,7 @@ mod tests {
         let sent = Verb::ToolInvoke {
             call: maknae_proto::ToolCall {
                 entry: "sentinel-770-configured".into(),
+                program: Some("sentinel-771-prog".into()),
                 shape: "sentinel-770-shape".into(),
                 slots: [(
                     "sentinel-770-slot".to_owned(),
@@ -14841,6 +14906,31 @@ mod tests {
         let mut verb = sent.clone();
         assert_eq!(unwrap_tool_invoke(&mut verb), Ok(()));
         assert_eq!(verb, sent);
+    }
+
+    #[test]
+    fn the_wire_and_the_grammar_agree_on_the_call_bound() {
+        assert_eq!(
+            maknae_proto::tool::SHAPE_CALL_MAX,
+            maknae_config::SHAPE_CALL_MAX
+        );
+    }
+
+    #[test]
+    fn a_kernel_entry_carrying_a_program_is_refused_at_the_unwrap() {
+        let mut verb = Verb::ToolInvoke {
+            call: maknae_proto::ToolCall {
+                entry: "read_file".into(),
+                program: Some("sentinel-771-prog".into()),
+                shape: maknae_proto::tool::DEFAULT_SHAPE.into(),
+                slots: Default::default(),
+            },
+            conversation: None,
+        };
+        assert_eq!(
+            unwrap_tool_invoke(&mut verb),
+            Err(maknae_proto::tool::SignatureError::ProgramNotTaken)
+        );
     }
 
     #[test]
@@ -20206,16 +20296,6 @@ mod home_resolution_tests {
         }
     }
 
-    async fn serve(
-        verb: Verb,
-        uid: u32,
-        user: &str,
-        home: &Path,
-        authorizer: Arc<crate::Composition<maknae_authz_basic::HermeticAuthorizer>>,
-    ) -> (RespResult, Vec<AuditRecord>) {
-        serve_admitted_as(verb, uid, user, user, home, authorizer).await
-    }
-
     /// `admitted` is the name the connection was admitted under; the request's own
     /// lookup answers `user` and `home`.
     async fn serve_admitted_as(
@@ -20225,6 +20305,19 @@ mod home_resolution_tests {
         user: &str,
         home: &Path,
         authorizer: Arc<crate::Composition<maknae_authz_basic::HermeticAuthorizer>>,
+    ) -> (RespResult, Vec<AuditRecord>) {
+        let agents = crate::run::AgentAdmission::none();
+        serve_in(verb, uid, admitted, user, home, authorizer, agents).await
+    }
+
+    async fn serve_in(
+        verb: Verb,
+        uid: u32,
+        admitted: &str,
+        user: &str,
+        home: &Path,
+        authorizer: Arc<crate::Composition<maknae_authz_basic::HermeticAuthorizer>>,
+        agents: crate::run::AgentAdmission,
     ) -> (RespResult, Vec<AuditRecord>) {
         let (mut client, server) = tokio::io::duplex(256 * 1024);
         let body = maknae_proto::encode_request(&maknae_proto::Request {
@@ -20257,7 +20350,7 @@ mod home_resolution_tests {
             maknae_io::DelegatedFds::new(1),
             baseline_stub::no_baseline(),
             Arc::new(crate::conversation::mem_store::MemStore::default()),
-            crate::run::AgentAdmission::none(),
+            agents,
         )
         .await;
         let caps = maknae_proto::FrameCaps {
@@ -20434,13 +20527,24 @@ mod home_resolution_tests {
         std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o640)).unwrap();
         crate::test_fixtures::write_empty_sensitive(&dir.0);
         let authorizer = authorizer_in(&dir.0, uid);
-        let held = crate::authz::home_resolver()
+        let agents = crate::run::AgentAdmission::none();
+        let resolver = agents.homes.resolver();
+        let held = resolver
             .claim(uid)
             .expect("the fixture uid's home slot is free");
 
         for verb in [Verb::Ping, Verb::Whoami] {
-            let before = crate::authz::home_resolver().entered(uid);
-            let (result, _) = serve(verb.clone(), uid, user, &dir.0, authorizer.clone()).await;
+            let before = resolver.entered(uid);
+            let (result, _) = serve_in(
+                verb.clone(),
+                uid,
+                user,
+                user,
+                &dir.0,
+                authorizer.clone(),
+                agents.clone(),
+            )
+            .await;
             assert!(
                 matches!(
                     result,
@@ -20450,21 +20554,22 @@ mod home_resolution_tests {
                 "{verb:?}: {result:?}"
             );
             assert_eq!(
-                crate::authz::home_resolver().entered(uid),
+                resolver.entered(uid),
                 before,
                 "{verb:?} never resolves the home"
             );
         }
 
-        let before = crate::authz::home_resolver().entered(uid);
+        let before = resolver.entered(uid);
         let read = Verb::Read {
             path: dir.0.join("x").to_str().unwrap().into(),
             conversation: None,
             page: None,
         };
-        let (result, records) = serve(read, uid, user, &dir.0, authorizer).await;
+        let (result, records) =
+            serve_in(read, uid, user, user, &dir.0, authorizer, agents.clone()).await;
         assert!(matches!(result, RespResult::Err(_)), "{result:?}");
-        assert_eq!(crate::authz::home_resolver().entered(uid), before + 1);
+        assert_eq!(resolver.entered(uid), before + 1);
         assert_eq!(
             records.last().expect("a request record").outcome.reason,
             crate::authz::HomeUnavailable::RequesterAtCapacity.reason()

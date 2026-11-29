@@ -435,6 +435,94 @@ fn before_grant(mutating: bool, why: String) -> Result<SentOutcome, String> {
     }
 }
 
+/// The client-side TLS handshake, bounded by `handshake_timeout_ms`.
+async fn connected<S>(
+    connect: impl std::future::Future<Output = Result<S, maknae_vault::VaultError>>,
+    transport: &maknae_config::TransportConfig,
+) -> Result<S, String> {
+    let bound = std::time::Duration::from_millis(transport.handshake_timeout_ms);
+    match tokio::time::timeout(bound, connect).await {
+        Err(_elapsed) => Err(format!(
+            "TLS handshake to the daemon timed out after {}ms",
+            transport.handshake_timeout_ms
+        )),
+        Ok(r) => r.map_err(|e| e.to_string()),
+    }
+}
+
+/// What the kernel answered a configured tool call.
+#[derive(Debug)]
+pub enum ConfiguredReply {
+    Permitted(maknae_proto::WireObligation),
+    Refused,
+}
+
+fn configured_reply(response: maknae_proto::Response) -> Result<ConfiguredReply, String> {
+    match (response.result, response.obligations) {
+        (RespResult::Ok(Payload::ToolPermitted), obligations) => {
+            match <[maknae_proto::WireObligation; 1]>::try_from(obligations.unwrap_or_default()) {
+                Ok([ob]) if ob.signature.is_some() => Ok(ConfiguredReply::Permitted(ob)),
+                _ => Err(
+                    "protocol error: a permitted tool call carries one signed obligation".into(),
+                ),
+            }
+        }
+        (RespResult::Ok(payload), _) => Err(format!(
+            "protocol error: unexpected reply to a tool call: {payload:?}"
+        )),
+        (RespResult::Err(_), _) => Ok(ConfiguredReply::Refused),
+    }
+}
+
+/// One configured tool call, `workspace` delegated with the request: the signed launch the
+/// kernel permitted, or its refusal, whatever its reason.
+pub(crate) async fn send_configured<S: Wire>(
+    connect: impl std::future::Future<Output = Result<S, maknae_vault::VaultError>>,
+    task: Option<maknae_proto::TaskId>,
+    call: maknae_proto::ToolCall,
+    conversation: Option<String>,
+    workspace: Option<std::os::fd::OwnedFd>,
+    transport: &maknae_config::TransportConfig,
+) -> Result<ConfiguredReply, SendFailure> {
+    let failure = |after_write, answered| {
+        move |why| SendFailure {
+            after_write,
+            answered,
+            why,
+        }
+    };
+    let mut stream = connected(connect, transport)
+        .await
+        .map_err(failure(false, false))?;
+    if let Some(fd) = workspace {
+        if !stream.arm(fd) {
+            return Err(failure(false, false)(
+                "the workspace descriptor could not be delegated".into(),
+            ));
+        }
+    }
+    let verb = maknae_proto::Verb::ToolInvoke { call, conversation };
+    let class = class_of(&verb);
+    let cap = request_caps(&verb, transport).cap(class);
+    let wait = reply_wait(&verb, transport);
+    let caps = reply_caps(&verb, transport);
+    let request = Request {
+        task,
+        protocol_version: PROTOCOL_VERSION,
+        verb,
+    };
+    let body = encode_request_zeroizing(&request, cap)
+        .map_err(|e| failure(false, false)(e.to_string()))?;
+    let _written = send_request_frame(&mut stream, class, &body, transport)
+        .await
+        .map_err(failure(true, false))?;
+    let reply = await_reply(&mut stream, class, wait, &caps)
+        .await
+        .map_err(failure(true, false))?;
+    let response = decode_response(&reply).map_err(|e| failure(true, true)(e.to_string()))?;
+    configured_reply(response).map_err(failure(true, true))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn exchange<S: Wire>(
     connect: impl std::future::Future<Output = Result<S, maknae_vault::VaultError>>,
@@ -454,23 +542,7 @@ async fn exchange<S: Wire>(
         board_unseen: None,
     };
     let unsent = Failed::Unsent;
-    // Bound the client-side TLS handshake by the configured `handshake_timeout_ms`: a
-    // process that accepts the Unix socket but never completes TLS must not hang the CLI
-    // forever (it still fails non-zero).
-    let connect = tokio::time::timeout(
-        std::time::Duration::from_millis(transport.handshake_timeout_ms),
-        connect,
-    )
-    .await;
-    let mut stream = match connect {
-        Err(_elapsed) => {
-            return Err(unsent(format!(
-                "TLS handshake to the daemon timed out after {}ms",
-                transport.handshake_timeout_ms
-            )))
-        }
-        Ok(r) => r.map_err(|e| unsent(e.to_string()))?,
-    };
+    let mut stream = connected(connect, transport).await.map_err(unsent)?;
 
     // ADR-0009: for a term that names an object, WE open it — as the subject, for
     // location only — and delegate the descriptor. The OS answers at our own re-open
@@ -829,6 +901,163 @@ mod tests {
                 Ok(SentOutcome::Payload(Payload::TaskAccepted(got))) if got == view
             ),
             "the reply was not read at the ceiling cap"
+        );
+    }
+
+    struct Armed {
+        stream: tokio::io::DuplexStream,
+        armed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl tokio::io::AsyncRead for Armed {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Armed {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
+
+    impl Wire for Armed {
+        fn arm(&self, _fd: std::os::fd::OwnedFd) -> bool {
+            self.armed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+    }
+
+    fn launch(signed: bool) -> maknae_proto::WireObligation {
+        maknae_proto::WireObligation {
+            id: "tool.launch".into(),
+            params: [(
+                "entry".to_owned(),
+                maknae_proto::WireAttr::Str("sentinel-771-entry".into()),
+            )]
+            .into(),
+            signature: signed.then(|| maknae_proto::TaskSignature {
+                alg: "test".into(),
+                leaf: maknae_proto::Bytes::new(vec![1].into()),
+                chain: Vec::new(),
+                sig: maknae_proto::Bytes::new(vec![2].into()),
+            }),
+        }
+    }
+
+    fn permitted(
+        obligations: Option<Vec<maknae_proto::WireObligation>>,
+    ) -> crate::plane::fake::Scripted {
+        let mut response = maknae_proto::Response::new(
+            PROTOCOL_VERSION,
+            RespResult::Ok(Payload::ToolPermitted),
+            None,
+        );
+        response.obligations = obligations;
+        crate::plane::fake::Scripted::Response(Box::new(response))
+    }
+
+    #[tokio::test]
+    async fn a_configured_call_arms_its_workspace_and_maps_the_reply() {
+        use crate::plane::fake::{refused, FakeKernel, Scripted};
+        use crate::plane::Dial;
+        let kernel = FakeKernel::scripted(vec![
+            permitted(Some(vec![launch(true)])),
+            Scripted::Answer(Box::new((refused(), None))),
+            permitted(Some(vec![])),
+            permitted(Some(vec![launch(true), launch(true)])),
+            permitted(Some(vec![launch(false)])),
+            permitted(None),
+            Scripted::Answer(Box::new((RespResult::Ok(Payload::Pong), None))),
+        ]);
+        let armed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport = maknae_config::TransportConfig::default();
+        let call = || maknae_proto::ToolCall {
+            entry: "sentinel-771-entry".into(),
+            program: Some("cargo".into()),
+            shape: maknae_proto::tool::ARGV_SHAPE.into(),
+            slots: Default::default(),
+        };
+        let send = |workspace| {
+            let dialed = kernel.dial();
+            let armed = Arc::clone(&armed);
+            send_configured(
+                async move { dialed.await.map(|stream| Armed { stream, armed }) },
+                None,
+                call(),
+                Some("c".repeat(32)),
+                workspace,
+                &transport,
+            )
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let fd = std::fs::File::open(dir.path()).unwrap().into();
+        let got = send(Some(fd)).await;
+        assert!(
+            matches!(&got, Ok(ConfiguredReply::Permitted(ob)) if *ob == launch(true)),
+            "{got:?}"
+        );
+        assert_eq!(armed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let got = send(None).await;
+        assert!(matches!(got, Ok(ConfiguredReply::Refused)), "{got:?}");
+        for malformed in ["zero", "two", "unsigned", "none", "pong"] {
+            let got = send(None).await;
+            assert!(
+                matches!(
+                    &got,
+                    Err(SendFailure {
+                        after_write: true,
+                        answered: true,
+                        why,
+                    }) if why.starts_with("protocol error: ")
+                ),
+                "{malformed}: {got:?}"
+            );
+        }
+        assert_eq!(armed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let fd = std::fs::File::open(dir.path()).unwrap().into();
+        let unarmed =
+            send_configured(kernel.dial(), None, call(), None, Some(fd), &transport).await;
+        assert!(
+            matches!(
+                &unarmed,
+                Err(SendFailure {
+                    after_write: false,
+                    answered: false,
+                    ..
+                })
+            ),
+            "{unarmed:?}"
+        );
+        let seen = kernel.finish().await;
+        assert_eq!(seen.classes, vec![maknae_proto::FrameClass::Prompt; 7]);
+        assert!(
+            seen.requests.iter().all(|r| matches!(
+                &r.verb,
+                maknae_proto::Verb::ToolInvoke { call: c, conversation: Some(_) } if *c == call()
+            )),
+            "{:?}",
+            seen.requests
         );
     }
 

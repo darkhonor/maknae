@@ -38,7 +38,7 @@ use snapshot::Snapshot;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
-pub(crate) const USER_GRANTABLE: [&str; 10] = [
+pub(crate) const USER_GRANTABLE: [&str; 11] = [
     "session.prompt",
     "session.new",
     "session.close",
@@ -46,6 +46,7 @@ pub(crate) const USER_GRANTABLE: [&str; 10] = [
     "session.delete",
     "session.task",
     "tool.catalog",
+    "tool.invoke",
     "board.post",
     "board.read",
     "board.manage",
@@ -2118,19 +2119,6 @@ impl HermeticAuthorizer {
         *self.hosts.write().unwrap_or_else(PoisonError::into_inner) = hosts;
     }
 
-    /// [`Self::compile_from_file`] with `tool.invoke` in `roles`' action grants, as the
-    /// decision core's tests inject it; it becomes grantable with its Verb in #479.
-    pub fn compile_granting_tool_invoke(
-        &self,
-        roles: &[&str],
-    ) -> Result<Arc<Snapshot>, AuthzBasicError> {
-        let compiled = Arc::try_unwrap(self.compile_from_file()?)
-            .map_err(|_| AuthzBasicError::Load("the compiled snapshot is shared".into()))?;
-        Ok(Arc::new(roles.iter().fold(compiled, |snap, role| {
-            snap.granting_action(role, "tool.invoke")
-        })))
-    }
-
     /// [`Self::compile_from_file`] then install; an `Err` leaves the old snapshot.
     pub fn reload_from_file(&self) -> Result<(), AuthzBasicError> {
         let next = self.compile_from_file()?;
@@ -2328,6 +2316,7 @@ mod tests {
                 "session.delete",
                 "session.task",
                 "tool.catalog",
+                "tool.invoke",
                 "board.post",
                 "board.read",
                 "board.manage"
@@ -3328,18 +3317,11 @@ mod tests {
         }
     }
 
-    pub(crate) fn granting_tool_invoke(l: &decide::LoadedPolicy) -> decide::LoadedPolicy {
-        let invoke = || vec![("tool.invoke", "tool.invoke".to_string())];
+    pub(crate) fn copied(l: &decide::LoadedPolicy) -> decide::LoadedPolicy {
         decide::LoadedPolicy {
             policy: l.policy.clone(),
             roles: l.roles.clone(),
-            action_grants: crate::decide::ActionGrants::from_validated(
-                [
-                    ("admin".to_string(), (invoke(), Vec::new())),
-                    ("user".to_string(), (invoke(), Vec::new())),
-                ]
-                .into(),
-            ),
+            action_grants: l.action_grants.clone(),
             destinations: l.destinations.clone(),
             subjects: l.subjects.clone(),
             agents: l.agents.clone(),
@@ -3738,9 +3720,17 @@ mod tests {
             "board.post",
             "board.read",
             "board.manage",
+            "tool.invoke",
         ]);
         assert_eq!(allowed("admin"), admin_terms);
-        assert_eq!(allowed("user"), USER_GRANTABLE);
+        let mut user = allowed("user");
+        assert_eq!(user.pop().as_deref(), Some("tool.invoke"));
+        let at = USER_GRANTABLE
+            .iter()
+            .position(|t| *t == "tool.invoke")
+            .unwrap();
+        user.insert(at, "tool.invoke".into());
+        assert_eq!(user, USER_GRANTABLE);
         assert!(policy.action_grants.values().all(|g| g.deny.is_empty()));
         assert!(policy.destinations.is_empty());
         assert!(validate_grants(&policy.action_grants).is_ok());
@@ -6543,31 +6533,6 @@ mod tests {
             assert_eq!(auth.snapshot().agent_uid("hobi"), Some(2001));
         }
 
-        #[test]
-        fn compile_granting_tool_invoke_grants_only_the_named_roles() {
-            let fx = Fixture::new("grant_tool_invoke");
-            write(&fx.policy(), EMPTY);
-            let auth = HermeticAuthorizer::new(fx.paths(), principal(), fixture_req(), test_digest)
-                .unwrap();
-            let action = |snap: &Snapshot, role: &str| {
-                snap.loaded()
-                    .action_grants
-                    .evaluate3_action(role, "tool.invoke")
-            };
-            let granted = auth.compile_granting_tool_invoke(&["user"]).unwrap();
-            assert_eq!(
-                action(&granted, "user"),
-                maknae_config::Match3::AllowMatch {
-                    source: "tool.invoke".into()
-                }
-            );
-            for role in ["admin", "guest"] {
-                assert_eq!(action(&granted, role), maknae_config::Match3::NoMatch);
-            }
-            let plain = auth.compile_from_file().unwrap();
-            assert_eq!(action(&plain, "user"), maknae_config::Match3::NoMatch);
-        }
-
         const EMPTY_SENSITIVE: &str = "schema_version: 1\nsensitive: []\n";
 
         fn fixture_req() -> maknae_config::TargetRequired {
@@ -8342,9 +8307,8 @@ mod tests {
             )
             .with_tools(tools(TOOLS_674_BUILD));
             let snap = compiled(&src);
-            let lp = super::granting_tool_invoke(snap.loaded());
             let d = decide::decide_loaded_cited(
-                &lp,
+                snap.loaded(),
                 &principal(),
                 &agent_channel(
                     super::tool_request(HOBI, "sentinel-674-build", "cargo", &["build"]),

@@ -8,11 +8,19 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 
 pub const DEFAULT_SHAPE: &str = "default";
+pub const ARGV_SHAPE: &str = ":argv";
+pub const ARGV_SLOT: &str = "argv";
+pub const BINDING_SLOT: &str = ":binding";
+pub const TOOL_ARGS_MAX: usize = 64;
+/// `maknae_config::SHAPE_CALL_MAX`, which a maknae-kernel test pins equal.
+pub const SHAPE_CALL_MAX: usize = 524_288;
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolCall {
     pub entry: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
     pub shape: String,
     #[serde(deserialize_with = "unique_slots")]
     pub slots: BTreeMap<String, SlotValue>,
@@ -27,6 +35,84 @@ pub enum SlotValue {
     Mode(WriteMode),
     Components(Vec<String>),
     Bindings(#[serde(deserialize_with = "crate::task::bounded_requests")] Vec<BindingRequest>),
+    Args(Argv),
+}
+
+/// An open call's argv. Decoding keeps at most [`TOOL_ARGS_MAX`] tokens: a longer list is marked
+/// overflowed and its further tokens are skipped unread, for the kernel to refuse.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Argv {
+    tokens: Vec<SecretText>,
+    overflowed: bool,
+}
+
+impl Argv {
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    pub fn into_tokens(self) -> Vec<SecretText> {
+        self.tokens
+    }
+}
+
+impl From<Vec<SecretText>> for Argv {
+    fn from(tokens: Vec<SecretText>) -> Self {
+        Self {
+            tokens,
+            overflowed: false,
+        }
+    }
+}
+
+impl FromIterator<SecretText> for Argv {
+    fn from_iter<I: IntoIterator<Item = SecretText>>(iter: I) -> Self {
+        Vec::from_iter(iter).into()
+    }
+}
+
+impl std::ops::Deref for Argv {
+    type Target = [SecretText];
+
+    fn deref(&self) -> &[SecretText] {
+        &self.tokens
+    }
+}
+
+impl Serialize for Argv {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.tokens.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Argv {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        bounded_args(d)
+    }
+}
+
+fn bounded_args<'de, D: Deserializer<'de>>(d: D) -> Result<Argv, D::Error> {
+    struct AtMost;
+    impl<'de> de::Visitor<'de> for AtMost {
+        type Value = Argv;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "a list of argv tokens")
+        }
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut argv = Argv::default();
+            while argv.tokens.len() < TOOL_ARGS_MAX {
+                match seq.next_element()? {
+                    Some(token) => argv.tokens.push(token),
+                    None => return Ok(argv),
+                }
+            }
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {
+                argv.overflowed = true;
+            }
+            Ok(argv)
+        }
+    }
+    d.deserialize_seq(AtMost)
 }
 
 fn unique_slots<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, SlotValue>, D::Error> {
@@ -471,6 +557,7 @@ pub fn wrap(verb: Verb) -> Result<Verb, Verb> {
     Ok(Verb::ToolInvoke {
         call: ToolCall {
             entry: tool.signature().entry.into(),
+            program: None,
             shape: DEFAULT_SHAPE.into(),
             slots: slots
                 .into_iter()
@@ -496,6 +583,7 @@ pub enum SignatureError {
     WrongType,
     OutOfRange,
     ConversationNotTaken,
+    ProgramNotTaken,
 }
 
 impl SignatureError {
@@ -507,6 +595,7 @@ impl SignatureError {
             SignatureError::WrongType => "tool signature: wrong type",
             SignatureError::OutOfRange => "tool signature: out of range",
             SignatureError::ConversationNotTaken => "tool signature: conversation not taken",
+            SignatureError::ProgramNotTaken => "tool signature: program not taken",
         }
     }
 }
@@ -532,6 +621,9 @@ fn checked(
     call: ToolCall,
     has_conversation: bool,
 ) -> Result<Vec<Option<SlotValue>>, SignatureError> {
+    if call.program.is_some() {
+        return Err(SignatureError::ProgramNotTaken);
+    }
     if call.shape != sig.shape {
         return Err(SignatureError::UnknownShape);
     }
@@ -573,7 +665,8 @@ fn in_range(kind: SlotKind, value: &SlotValue) -> Result<(), SignatureError> {
             | SlotValue::Bool(_)
             | SlotValue::Mode(_)
             | SlotValue::Components(_)
-            | SlotValue::Bindings(_) => Ok(()),
+            | SlotValue::Bindings(_)
+            | SlotValue::Args(_) => Ok(()),
         },
         SlotKind::Path
         | SlotKind::Text
@@ -802,11 +895,24 @@ mod tests {
     fn call(entry: &str, slots: Vec<(&str, SlotValue)>) -> ToolCall {
         ToolCall {
             entry: entry.into(),
+            program: None,
             shape: DEFAULT_SHAPE.into(),
             slots: slots
                 .into_iter()
                 .map(|(name, value)| (name.to_string(), value))
                 .collect(),
+        }
+    }
+
+    fn argv_call(program: &str, tokens: Vec<String>) -> ToolCall {
+        ToolCall {
+            entry: "sentinel-771-tool".into(),
+            program: Some(program.into()),
+            shape: ARGV_SHAPE.into(),
+            slots: BTreeMap::from([(
+                ARGV_SLOT.to_owned(),
+                SlotValue::Args(tokens.iter().map(SecretText::new).collect()),
+            )]),
         }
     }
 
@@ -1148,7 +1254,7 @@ mod tests {
             call: call("sentinel-770-configured", vec![]),
             conversation: None,
         };
-        assert_eq!(class_of(&configured), FrameClass::Attempt);
+        assert_eq!(class_of(&configured), FrameClass::Prompt);
         assert!(!takes_task_request_cap(&configured));
         assert!(!carries_board_unseen(&configured));
     }
@@ -1240,7 +1346,8 @@ mod tests {
                 MissingSlot,
                 WrongType,
                 OutOfRange,
-                ConversationNotTaken
+                ConversationNotTaken,
+                ProgramNotTaken
             ]
             .map(SignatureError::category),
             [
@@ -1250,6 +1357,7 @@ mod tests {
                 "tool signature: wrong type",
                 "tool signature: out of range",
                 "tool signature: conversation not taken",
+                "tool signature: program not taken",
             ]
         );
     }
@@ -1265,6 +1373,241 @@ mod tests {
             err.to_string()
                 .contains("a map of slot names to slot values"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn a_kernel_entry_carrying_a_program_is_malformed() {
+        let mut with_program = call("read_file", vec![("path", text("/r"))]);
+        with_program.program = Some("sentinel-771-prog".into());
+        assert_eq!(
+            unwrap_call(with_program, None),
+            Unwrapped::Malformed(SignatureError::ProgramNotTaken)
+        );
+    }
+
+    #[test]
+    fn a_configured_call_round_trips_with_its_program_and_args() {
+        let sent = argv_call("gh", vec!["pr".into(), "view".into()]);
+        let request = Request {
+            protocol_version: PROTOCOL_VERSION,
+            verb: Verb::ToolInvoke {
+                call: sent.clone(),
+                conversation: None,
+            },
+            task: None,
+        };
+        let Verb::ToolInvoke { call: back, .. } =
+            decode_request(&encode_request(&request).unwrap())
+                .unwrap()
+                .verb
+        else {
+            panic!("not a ToolInvoke");
+        };
+        assert_eq!(back, sent);
+        assert_eq!(back.program.as_deref(), Some("gh"));
+        assert_eq!(unwrap_call(back, None), Unwrapped::NotKernel);
+    }
+
+    #[test]
+    fn a_pre_change_tool_call_decodes_with_no_program() {
+        #[derive(Serialize)]
+        struct PreChange {
+            entry: String,
+            shape: String,
+            slots: BTreeMap<String, SlotValue>,
+        }
+        let mut bytes = Vec::new();
+        ciborium::into_writer(
+            &PreChange {
+                entry: "read_file".into(),
+                shape: DEFAULT_SHAPE.into(),
+                slots: BTreeMap::from([("path".to_owned(), text("/r"))]),
+            },
+            &mut bytes,
+        )
+        .unwrap();
+        let decoded: ToolCall = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.program, None);
+        let mut again = Vec::new();
+        ciborium::into_writer(&decoded, &mut again).unwrap();
+        assert_eq!(again, bytes);
+    }
+
+    #[test]
+    fn argv_over_the_bound_decodes_marked_and_keeps_only_the_bound() {
+        let decoded = |n: usize| {
+            let request = Request {
+                protocol_version: PROTOCOL_VERSION,
+                verb: Verb::ToolInvoke {
+                    call: argv_call("gh", (0..n).map(|i| format!("t{i}")).collect()),
+                    conversation: None,
+                },
+                task: None,
+            };
+            let Verb::ToolInvoke { mut call, .. } =
+                decode_request(&encode_request(&request).unwrap())
+                    .unwrap()
+                    .verb
+            else {
+                unreachable!()
+            };
+            let Some(SlotValue::Args(argv)) = call.slots.remove(ARGV_SLOT) else {
+                unreachable!()
+            };
+            argv
+        };
+        for n in [0, TOOL_ARGS_MAX - 1, TOOL_ARGS_MAX] {
+            let argv = decoded(n);
+            assert!(!argv.overflowed(), "{n}");
+            assert_eq!(argv.len(), n);
+        }
+        for n in [TOOL_ARGS_MAX + 1, 4 * TOOL_ARGS_MAX] {
+            let argv = decoded(n);
+            assert!(argv.overflowed(), "{n}");
+            assert_eq!(argv.len(), TOOL_ARGS_MAX, "never collects past the bound");
+            assert_eq!(
+                argv[TOOL_ARGS_MAX - 1].expose(),
+                format!("t{}", TOOL_ARGS_MAX - 1)
+            );
+        }
+    }
+
+    #[test]
+    fn a_decoded_argv_yields_its_tokens_in_order() {
+        let call = argv_call(
+            "cargo",
+            vec!["build".into(), "--release".into(), "-q".into()],
+        );
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&call, &mut bytes).unwrap();
+        let mut decoded: ToolCall = ciborium::from_reader(bytes.as_slice()).unwrap();
+        let Some(SlotValue::Args(argv)) = decoded.slots.remove(ARGV_SLOT) else {
+            unreachable!()
+        };
+        let tokens: Vec<String> = argv
+            .into_tokens()
+            .iter()
+            .map(|t| t.expose().to_owned())
+            .collect();
+        assert_eq!(tokens, ["build", "--release", "-q"]);
+    }
+
+    #[test]
+    fn a_wrong_type_names_what_an_args_slot_expects() {
+        use serde::de::value::{Error, U64Deserializer};
+        let e = bounded_args(U64Deserializer::<Error>::new(5)).unwrap_err();
+        assert!(e.to_string().contains("a list of argv tokens"), "{e}");
+    }
+
+    #[test]
+    fn args_on_a_kernel_entry_is_a_wrong_type() {
+        let args = || SlotValue::Args(vec![SecretText::new("/r")].into());
+        let read = |path: SlotValue, offset: SlotValue| {
+            call(
+                "read_file",
+                vec![
+                    ("path", path),
+                    ("offset", offset),
+                    ("limit", SlotValue::Integer(1)),
+                    ("column", SlotValue::Integer(0)),
+                ],
+            )
+        };
+        for bad in [
+            read(args(), SlotValue::Integer(1)),
+            read(text("/r"), args()),
+        ] {
+            assert_eq!(
+                unwrap_call(bad, None),
+                Unwrapped::Malformed(SignatureError::WrongType)
+            );
+        }
+    }
+
+    #[test]
+    fn an_args_slots_debug_never_prints_a_token() {
+        let shown = format!("{:?}", argv_call("gh", vec!["sentinel-771-secret".into()]));
+        assert!(shown.contains("Args"), "{shown}");
+        assert!(!shown.contains("sentinel-771-secret"), "{shown}");
+    }
+
+    /// A program name and a shape name as long as the longest shipped ones, with margin.
+    const NAME_LEN: usize = 64;
+    const BODY_MAX: usize = 65_536;
+
+    #[test]
+    fn a_configured_call_at_the_grammar_maxima_fits_its_frame_class() {
+        let wide_slots = ToolCall {
+            entry: "e".repeat(NAME_LEN),
+            program: Some("p".repeat(NAME_LEN)),
+            shape: "s".repeat(NAME_LEN),
+            slots: (0..SHAPE_CALL_MAX / BODY_MAX)
+                .map(|i| {
+                    (
+                        format!("slot-{i:02}"),
+                        SlotValue::Text(SecretText::new("x".repeat(BODY_MAX))),
+                    )
+                })
+                .collect(),
+        };
+        let wide_argv = argv_call(
+            &"p".repeat(NAME_LEN),
+            (0..TOOL_ARGS_MAX).map(|_| "x".repeat(4096)).collect(),
+        );
+        let cap = crate::prompt_request_cap(1 << 20);
+        for call in [wide_slots, wide_argv] {
+            let verb = Verb::ToolInvoke {
+                call,
+                conversation: Some("c".repeat(crate::MAX_CONVERSATION_ID_BYTES)),
+            };
+            assert_eq!(class_of(&verb), FrameClass::Prompt);
+            let bytes = encode_request(&Request {
+                protocol_version: PROTOCOL_VERSION,
+                verb,
+                task: Some(crate::TaskId([0xff; 16])),
+            })
+            .unwrap();
+            assert!(bytes.len() <= cap, "{}", bytes.len());
+        }
+    }
+
+    #[test]
+    fn the_signed_launch_of_a_worst_case_call_fits_its_reply() {
+        use crate::{Payload, RespResult, Response, WireAttr, WireObligation};
+        let argv: Vec<String> = (0..TOOL_ARGS_MAX)
+            .map(|_| "x".repeat(SHAPE_CALL_MAX / TOOL_ARGS_MAX))
+            .collect();
+        let held = |n: usize| crate::Bytes::new(zeroize::Zeroizing::new(vec![0xff; n]));
+        let ob = WireObligation {
+            id: "tool.launch".into(),
+            params: BTreeMap::from([
+                ("argv".to_owned(), WireAttr::List(argv)),
+                ("program".to_owned(), WireAttr::Str("p".repeat(NAME_LEN))),
+                ("shape".to_owned(), WireAttr::Str("s".repeat(NAME_LEN))),
+                ("invocation.id".to_owned(), WireAttr::Str("f".repeat(32))),
+                ("deadline".to_owned(), WireAttr::Int(i64::MAX)),
+            ]),
+            signature: Some(crate::TaskSignature {
+                alg: "a".repeat(32),
+                leaf: held(8 * 1024),
+                chain: vec![held(8 * 1024), held(8 * 1024)],
+                sig: held(4 * 1024),
+            }),
+        };
+        let reply = Response {
+            obligations: Some(vec![ob]),
+            ..Response::new(
+                PROTOCOL_VERSION,
+                RespResult::Ok(Payload::ToolPermitted),
+                None,
+            )
+        };
+        let bytes = crate::encode_response(&reply).unwrap();
+        assert!(
+            bytes.len() <= crate::prompt_request_cap(1 << 20),
+            "{}",
+            bytes.len()
         );
     }
 }
