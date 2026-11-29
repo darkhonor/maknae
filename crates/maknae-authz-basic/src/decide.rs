@@ -1909,14 +1909,16 @@ fn tool_entries(
     )
 }
 
-/// The `Deny` or `Indeterminate` the `Tool(...)` entries yield; `None` for anything else.
 fn tool_denies(
     lp: &LoadedPolicy,
     call: &maknae_config::ToolCall,
     role_key: &'static str,
     uid: u32,
 ) -> Option<Decision> {
-    let decided = tool_entries(lp, call, role_key, uid);
+    refusal_of(tool_entries(lp, call, role_key, uid))
+}
+
+fn refusal_of(decided: Decision) -> Option<Decision> {
     match decided.0 {
         Verdict::Deny { .. } | Verdict::Indeterminate => Some(decided),
         Verdict::Permit { .. } | Verdict::NotApplicable { .. } => None,
@@ -6637,6 +6639,29 @@ mod tests {
             ])),
             maknae_security::Decision::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn an_indeterminate_tool_evaluation_is_kept_for_a_role_without_tool_invoke() {
+        let cite = site_cite(Effect::Deny, DENY_771_BUILD);
+        assert_eq!(
+            refusal_of((Verdict::Indeterminate, None)),
+            Some((Verdict::Indeterminate, None))
+        );
+        assert_eq!(
+            refusal_of((deny("sentinel-771-deny"), cite.clone())),
+            Some((deny("sentinel-771-deny"), cite.clone()))
+        );
+        assert_eq!(refusal_of((permit_with_audit(), cite)), None);
+        assert_eq!(
+            refusal_of((
+                Verdict::NotApplicable {
+                    note: Some("sentinel-771-absent".into())
+                },
+                None
+            )),
+            None
+        );
     }
 
     #[test]

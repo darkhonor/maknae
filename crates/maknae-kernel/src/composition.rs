@@ -1393,7 +1393,7 @@ mod tests {
             ("unbound", 4242, Stamp::Client, false),
         ];
         let mut out = String::from(
-            "# tool.invoke through the Composition, against tools-homelab.yaml: the tools.yaml ceiling decides first for every subject with a role, a subject with no role abstains, and the role step has no rule for tool.invoke, so every row finalizes to Deny.\n",
+            "# tool.invoke through the Composition, against tools-homelab.yaml: the tools.yaml ceiling decides first for every subject with a role, a subject with no role abstains, a Tool(...) deny is decided before the role step, and the role step has no rule for tool.invoke, so every row finalizes to Deny.\n",
         );
         for (who, uid, stamp, tasked) in &subjects {
             let tasked = if *tasked { " tasked" } else { "" };
@@ -1687,7 +1687,7 @@ mod tests {
             ),
         ];
         let mut out = String::from(
-            "# tool.launch: decide_tool_call through the Composition, with the shipped gh grammar and tools-homelab.yaml, a site policy granting Tool(...) per site, role and agent, and role tool.invoke injected (grantable with #479). The stamp's task is the cited task: a person cites none. A Permit shows the permitting and mount rules, whether audit was honoured, the mask, the launch's digest and its call fields.\n",
+            "# tool.launch: decide_tool_call through the Composition, with the shipped gh grammar and tools-homelab.yaml, a site policy granting Tool(...) per site, role and agent, and tool.invoke granted to admin and user by its roles:. The stamp's task is the cited task: a person cites none. A Permit shows the permitting and mount rules, whether audit was honoured, the mask, the launch's digest and its call fields.\n",
         );
         let rule_of = |cited: &crate::workspace::Citation| {
             cited.rule.as_ref().map(|c| {

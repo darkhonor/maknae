@@ -1370,37 +1370,21 @@ pub async fn handle_with_attempt_caps<S, E, P>(
 
     // Only a configured entry is still a `ToolInvoke` here; a kernel entry was unwrapped at decode.
     if let Verb::ToolInvoke { .. } = request.verb {
-        let appended = emit_request_outcome(
+        refuse_tool_invoke(
+            &mut stream,
+            &cfg,
+            class,
             &emit,
             &host,
             &socket,
             peer_uid,
             peer_uri.as_deref(),
             peer_user.as_deref(),
-            None,
-            None,
             session_id,
-            seq.next(),
-            "tool.invoke",
-            None,
-            None,
-            "deny",
-            "tool.invoke: entry not available",
-            "unauthorized",
+            seq,
             &au3_1,
         )
         .await;
-        if may_respond(appended) {
-            write_error_bounded(
-                &mut stream,
-                &cfg,
-                class,
-                ProtoErrCode::Unauthorized,
-                "not authorized",
-            )
-            .await;
-        }
-        close_bounded(&mut stream).await;
         return;
     }
 
@@ -1980,37 +1964,21 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             return;
         }
         Dispatch::ToolInvokeRequested => {
-            let appended = emit_request_outcome(
+            refuse_tool_invoke(
+                &mut stream,
+                &cfg,
+                class,
                 &emit,
                 &host,
                 &socket,
                 peer_uid,
                 peer_uri.as_deref(),
                 peer_user.as_deref(),
-                None,
-                None,
                 session_id,
-                seq.next(),
-                "tool.invoke",
-                None,
-                None,
-                "deny",
-                "tool.invoke: entry not available",
-                "unauthorized",
+                seq,
                 &au3_1,
             )
             .await;
-            if may_respond(appended) {
-                write_error_bounded(
-                    &mut stream,
-                    &cfg,
-                    class,
-                    ProtoErrCode::Unauthorized,
-                    "not authorized",
-                )
-                .await;
-            }
-            close_bounded(&mut stream).await;
             return;
         }
         Dispatch::NoBehaviour => {
@@ -5812,6 +5780,58 @@ async fn refuse_oversize_bounded<S, E: AuditEmit + Send + Sync>(
         )
         .await;
     }
+}
+
+/// A configured `ToolInvoke`'s uniform refusal: the deny record, then `Unauthorized`
+/// gated on its append, then the close.
+#[allow(clippy::too_many_arguments)]
+async fn refuse_tool_invoke<S, E: AuditEmit + Send + Sync>(
+    stream: &mut S,
+    cfg: &TransportConfig,
+    class: FrameClass,
+    emit: &Arc<E>,
+    host: &str,
+    socket: &str,
+    peer_uid: u32,
+    peer_uri: Option<&str>,
+    peer_user: Option<&str>,
+    session_id: u64,
+    seq: &Seq,
+    au3_1: &serde_json::Value,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let appended = emit_request_outcome(
+        emit,
+        host,
+        socket,
+        peer_uid,
+        peer_uri,
+        peer_user,
+        None,
+        None,
+        session_id,
+        seq.next(),
+        "tool.invoke",
+        None,
+        None,
+        "deny",
+        "tool.invoke: entry not available",
+        "unauthorized",
+        au3_1,
+    )
+    .await;
+    if may_respond(appended) {
+        write_error_bounded(
+            stream,
+            cfg,
+            class,
+            ProtoErrCode::Unauthorized,
+            "not authorized",
+        )
+        .await;
+    }
+    close_bounded(stream).await;
 }
 
 /// The encode-failure corrective: practically unreachable (ciborium into a

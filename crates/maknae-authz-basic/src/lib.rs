@@ -3725,7 +3725,11 @@ mod tests {
         assert_eq!(allowed("admin"), admin_terms);
         let mut user = allowed("user");
         assert_eq!(user.pop().as_deref(), Some("tool.invoke"));
-        user.insert(7, "tool.invoke".into());
+        let at = USER_GRANTABLE
+            .iter()
+            .position(|t| *t == "tool.invoke")
+            .unwrap();
+        user.insert(at, "tool.invoke".into());
         assert_eq!(user, USER_GRANTABLE);
         assert!(policy.action_grants.values().all(|g| g.deny.is_empty()));
         assert!(policy.destinations.is_empty());
