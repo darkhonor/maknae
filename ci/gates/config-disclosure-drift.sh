@@ -446,6 +446,7 @@ PAYLOAD_DISPOSITIONS=(
   "BoardCleared|struct:BoardCleared"   # #698: what the caller's own clear removed, on its board.manage Permit
   "BoardListing|bytes"   # #714: the caller's own board's posts, each released only on its own board.read Permit, with their sequences and holds
   "BoardSeen|unit"   # #715: the caller's own seen mark was set; carries nothing
+  "ToolPermitted|unit"   # #771: a tool.invoke Permit; the signed launch obligation rides Response.obligations
 )
 payload_variants="$(awk '
   /^pub enum Payload \{/ { inenum=1; next }

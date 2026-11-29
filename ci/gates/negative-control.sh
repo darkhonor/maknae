@@ -1152,6 +1152,7 @@ pub enum Payload {
     BoardCleared(crate::BoardCleared),
     BoardListing(crate::BoardListing),
     BoardSeen,
+    ToolPermitted,
 }
 
 pub struct SecretText(zeroize::Zeroizing<String>);
