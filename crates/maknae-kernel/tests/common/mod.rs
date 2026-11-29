@@ -262,6 +262,8 @@ pub struct Fixture {
     pub conversations: Arc<dyn maknae_kernel::ConversationStore>,
     pub take_turns: bool,
     pub signer: Option<Arc<dyn maknae_kernel::TaskSigner>>,
+    /// One daemon's admission, shared by every connection the fixture serves.
+    daemon: maknae_kernel::AgentAdmission,
 }
 
 pub fn conversations() -> Arc<dyn maknae_kernel::ConversationStore> {
@@ -555,6 +557,7 @@ impl Fixture {
             conversations: seeded(nix::unistd::geteuid().as_raw(), root.to_str().unwrap()),
             take_turns: true,
             signer: None,
+            daemon: maknae_kernel::AgentAdmission::none(),
             root,
             principal,
         }
@@ -904,7 +907,7 @@ impl Fixture {
         )
     }
     fn admission(&self) -> maknae_kernel::AgentAdmission {
-        let mut admission = maknae_kernel::AgentAdmission::none();
+        let mut admission = self.daemon.clone();
         if let Some(signer) = &self.signer {
             admission.signer = Arc::clone(signer);
         }
