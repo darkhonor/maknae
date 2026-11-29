@@ -14804,6 +14804,7 @@ fn unwrap_tool_invoke(verb: &mut Verb) -> Result<(), maknae_proto::tool::Signatu
     }
     let taken = maknae_proto::ToolCall {
         entry: call.entry.clone(),
+        program: call.program.take(),
         shape: std::mem::take(&mut call.shape),
         slots: std::mem::take(&mut call.slots),
     };
@@ -14826,6 +14827,7 @@ mod tests {
         let sent = Verb::ToolInvoke {
             call: maknae_proto::ToolCall {
                 entry: "sentinel-770-configured".into(),
+                program: Some("sentinel-771-prog".into()),
                 shape: "sentinel-770-shape".into(),
                 slots: [(
                     "sentinel-770-slot".to_owned(),
@@ -14841,6 +14843,23 @@ mod tests {
         let mut verb = sent.clone();
         assert_eq!(unwrap_tool_invoke(&mut verb), Ok(()));
         assert_eq!(verb, sent);
+    }
+
+    #[test]
+    fn a_kernel_entry_carrying_a_program_is_refused_at_the_unwrap() {
+        let mut verb = Verb::ToolInvoke {
+            call: maknae_proto::ToolCall {
+                entry: "read_file".into(),
+                program: Some("sentinel-771-prog".into()),
+                shape: maknae_proto::tool::DEFAULT_SHAPE.into(),
+                slots: Default::default(),
+            },
+            conversation: None,
+        };
+        assert_eq!(
+            unwrap_tool_invoke(&mut verb),
+            Err(maknae_proto::tool::SignatureError::ProgramNotTaken)
+        );
     }
 
     #[test]

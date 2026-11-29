@@ -527,7 +527,7 @@ pub fn task_signing_bytes(
     signing_bytes(TASK_SIGNING_CONTEXT, task, max_bytes)
 }
 
-fn signing_bytes<T: Serialize>(
+pub(crate) fn signing_bytes<T: Serialize>(
     context: &[u8],
     value: &T,
     max_bytes: usize,

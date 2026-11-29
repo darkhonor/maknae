@@ -7,6 +7,7 @@ mod egress_frame;
 mod error;
 mod frame;
 mod host;
+pub mod launch;
 mod mutation;
 mod reach;
 mod sealed;
@@ -21,6 +22,7 @@ pub use egress_frame::*;
 pub use error::*;
 pub use frame::*;
 pub use host::{host_port, server_is_acceptable, SERVER_MAX_BYTES};
+pub use launch::InvocationId;
 pub use mutation::*;
 pub use reach::*;
 pub use sealed::{

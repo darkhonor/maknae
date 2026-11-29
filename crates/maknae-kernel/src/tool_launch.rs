@@ -271,6 +271,7 @@ pub(crate) fn wire_obligation(ob: &Obligation) -> WireObligation {
             .iter()
             .map(|(k, v)| (k.to_string(), wire_attr(v)))
             .collect(),
+        signature: None,
     }
 }
 

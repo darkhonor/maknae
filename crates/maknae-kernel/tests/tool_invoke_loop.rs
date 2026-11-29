@@ -459,6 +459,7 @@ async fn each_kernel_tool_on_tool_invoke_is_answered_and_recorded_as_its_own_ver
 fn call(entry: &str, slots: Vec<(&str, SlotValue)>) -> ToolCall {
     ToolCall {
         entry: entry.into(),
+        program: None,
         shape: maknae_proto::tool::DEFAULT_SHAPE.into(),
         slots: slots
             .into_iter()

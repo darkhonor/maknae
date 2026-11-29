@@ -2151,6 +2151,7 @@ fn configured_tool() -> Verb {
     Verb::ToolInvoke {
         call: maknae_proto::ToolCall {
             entry: "sentinel-770-configured".into(),
+            program: None,
             shape: maknae_proto::tool::DEFAULT_SHAPE.into(),
             slots: Default::default(),
         },
