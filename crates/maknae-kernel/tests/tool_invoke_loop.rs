@@ -1667,3 +1667,253 @@ async fn a_persons_refused_calls_all_read_not_available_and_launch_nothing() {
         .map(|(a, b)| (a.to_string(), b.to_string()))
     );
 }
+
+const FORGE_768: &str = "sentinel-768.forge";
+const BASE_768: &str = "alice/sentinel-768";
+const TOOLS_768: &str = concat!(
+    "  sentinel-768-pos:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: none\n",
+    "    workspace: none\n",
+    "    output_to_model: redacted\n",
+    "    binds: { git: { resolver: git } }\n",
+    "    commands:\n",
+    "      git: { subcommands: [\"fetch *\"], timeout: 1m }\n",
+    "  sentinel-768-change:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: none\n",
+    "    workspace: none\n",
+    "    output_to_model: redacted\n",
+    "    binds: { git: { resolver: git } }\n",
+    "    commands:\n",
+    "      gh: { grammar: gh, shapes: [pr.view], timeout: 2m }\n",
+);
+
+fn bound_fixture(tag: &str) -> Fixture {
+    let grants = format!(
+        "{GRANTS_771}, \"Tool(sentinel-768-change gh:pr.view)\", \"Tool(sentinel-768-pos git fetch *)\""
+    );
+    Fixture::with_rules(
+        tag,
+        &["Read", "Write"],
+        &[SITE_DENY_771],
+        &format!(
+            "roles:\n  user:\n    allow: [\"tool.catalog\", \"tool.invoke\", \"session.new\"]\n    permissions:\n      allow: [{grants}]\n"
+        ),
+    )
+    .with_tools(&format!("{}{TOOLS_768}", common::TOOLS_771))
+}
+
+fn pair_768(server: &str, base: &str) -> maknae_proto::BindingRequest {
+    maknae_proto::BindingRequest::Git(maknae_proto::GitRef {
+        server: server.into(),
+        base: base.into(),
+        change: None,
+    })
+}
+
+async fn open_bound(fx: &Fixture, wanted: &[(&str, &str)]) -> String {
+    let cwd = fx.root.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let fd = maknae_io::open_directory_for_delegation(&cwd).unwrap();
+    let site = maknae_config::forges_from_section(Some(
+        &maknae_config::load_str(&format!(
+            "- {{ name: sentinel-768-site, kind: git, host: {FORGE_768}, provider: github }}\n"
+        ))
+        .unwrap(),
+    ))
+    .unwrap();
+    let live = Arc::new(maknae_kernel::LiveConfig::with_forges_for_test(
+        Default::default(),
+        None,
+        site,
+    ));
+    let records = Records::new(0);
+    let (client, task, body) = fx.start_with_live(
+        fx.authorizer(),
+        live,
+        Verb::SessionNew {
+            cwd: cwd.to_str().unwrap().into(),
+            sensitive: Vec::new(),
+            bindings: wanted.iter().map(|(s, b)| pair_768(s, b)).collect(),
+            forges: Vec::new(),
+        },
+        Some(fd),
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        maknae_kernel::unavailable_egress(),
+        maknae_kernel::AttemptCaps::default(),
+    );
+    match Fixture::exchange(client, task, &body).await.unwrap().result {
+        RespResult::Ok(Payload::ConversationOpened(v)) => v.conversation.as_str().to_owned(),
+        other => panic!(
+            "session.new refused: {other:?} {:?}",
+            request_records(&records)
+        ),
+    }
+}
+
+fn citing(verb: Verb, conversation: &str) -> Verb {
+    let Verb::ToolInvoke { call, .. } = verb else {
+        unreachable!("a ToolInvoke")
+    };
+    Verb::ToolInvoke {
+        call,
+        conversation: Some(conversation.into()),
+    }
+}
+
+fn selecting(mut verb: Verb, index: u64) -> Verb {
+    let Verb::ToolInvoke { call, .. } = &mut verb else {
+        unreachable!("a ToolInvoke")
+    };
+    call.slots.insert(
+        maknae_proto::tool::BINDING_SLOT.into(),
+        SlotValue::Integer(index),
+    );
+    verb
+}
+
+fn view_change() -> Verb {
+    configured("sentinel-768-change", Some("gh"), "pr.view", vec![])
+}
+
+fn pos_fetch() -> Verb {
+    configured(
+        "sentinel-768-pos",
+        Some("git"),
+        maknae_proto::tool::ARGV_SHAPE,
+        vec![(
+            maknae_proto::tool::ARGV_SLOT,
+            SlotValue::Args(vec![SecretText::new("fetch"), SecretText::new("origin")].into()),
+        )],
+    )
+}
+
+const UNRESOLVED_BASE: (&str, &str, &str) = (
+    "tool.invoke",
+    "deny",
+    "tool: malformed request: bound git.base: unresolved",
+);
+
+#[tokio::test]
+async fn a_persons_grant_on_a_bound_shape_is_decided_on_its_conversation() {
+    let (_ca, signer) = ca_signer();
+    let fx = bound_fixture("ti768-bound").with_signer(signer);
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let (bytes, recs) = raw_answer(&fx, citing(view_issue("7"), &conv)).await;
+    let ob = permitted_launch(&decoded(&bytes).await, &recs);
+    assert_eq!(
+        ob.params.get("argv"),
+        Some(&WireAttr::List(
+            ["issue", "view", "7", "-R", BASE_768]
+                .map(String::from)
+                .into()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn a_shape_without_a_cited_conversation_is_refused_at_render() {
+    let fx = bound_fixture("ti768-uncited");
+    let _conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let (bytes, recs) = raw_answer(&fx, view_issue("7")).await;
+    assert_eq!(one_reason(&recs), UNRESOLVED_BASE);
+    let (uniform, _) = raw_answer(&fx, argv_call("sentinel-771-nope", &["build"])).await;
+    assert_eq!(bytes, uniform);
+}
+
+#[tokio::test]
+async fn another_persons_conversation_contributes_no_binding() {
+    let fx = bound_fixture("ti768-other");
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let mut other = bound_fixture("ti768-other-b");
+    other.conversations = Arc::clone(&fx.conversations);
+    other.peer_uid += 1;
+    let (_, recs) = raw_answer(&other, citing(view_issue("7"), &conv)).await;
+    assert_eq!(one_reason(&recs), UNRESOLVED_BASE);
+}
+
+#[tokio::test]
+async fn a_change_shape_does_not_render_for_a_person() {
+    let fx = bound_fixture("ti768-change");
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let (_, recs) = raw_answer(&fx, citing(view_change(), &conv)).await;
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool: malformed request: bound git.change: unresolved"
+        )
+    );
+}
+
+#[tokio::test]
+async fn two_remotes_need_a_selection() {
+    let (_ca, signer) = ca_signer();
+    let fx = bound_fixture("ti768-two").with_signer(signer);
+    let conv = open_bound(&fx, &[(FORGE_768, "alice/one"), (FORGE_768, "alice/two")]).await;
+    let (_, recs) = raw_answer(&fx, citing(view_issue("7"), &conv)).await;
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool: malformed request: the task has 2 bindings; the call must select one"
+        )
+    );
+    let (bytes, recs) = raw_answer(&fx, selecting(citing(view_issue("7"), &conv), 1)).await;
+    let ob = permitted_launch(&decoded(&bytes).await, &recs);
+    assert_eq!(
+        ob.params.get("argv"),
+        Some(&WireAttr::List(
+            ["issue", "view", "7", "-R", "alice/two"]
+                .map(String::from)
+                .into()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn a_positional_call_uses_the_conversations_binding() {
+    let (_ca, signer) = ca_signer();
+    let fx = bound_fixture("ti768-pos").with_signer(signer);
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let (bytes, recs) = raw_answer(&fx, citing(pos_fetch(), &conv)).await;
+    permitted_launch(&decoded(&bytes).await, &recs);
+    let (_, recs) = raw_answer(&fx, pos_fetch()).await;
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool: missing binding git for sentinel-768-pos"
+        )
+    );
+    let (_, recs) = raw_answer(&fx, in_conversation(pos_fetch())).await;
+    assert_eq!(
+        recs[0].outcome.reason,
+        "tool: missing binding git for sentinel-768-pos"
+    );
+}
+
+#[tokio::test]
+async fn the_snapshot_decides_the_call() {
+    let (_ca, signer) = ca_signer();
+    let fx = bound_fixture("ti768-snapshot").with_signer(signer);
+    let x = open_bound(&fx, &[(FORGE_768, "alice/x")]).await;
+    let _y = open_bound(&fx, &[(FORGE_768, "alice/y")]).await;
+    let (bytes, recs) = raw_answer(&fx, citing(view_issue("7"), &x)).await;
+    let ob = permitted_launch(&decoded(&bytes).await, &recs);
+    assert_eq!(
+        ob.params.get("argv"),
+        Some(&WireAttr::List(
+            ["issue", "view", "7", "-R", "alice/x"]
+                .map(String::from)
+                .into()
+        ))
+    );
+}

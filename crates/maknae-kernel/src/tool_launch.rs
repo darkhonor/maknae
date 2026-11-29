@@ -1096,7 +1096,7 @@ mod tests {
             decide_tool_call(
                 pinned,
                 &subject,
-                Some(&task),
+                crate::tool_call::Work::Task(&task),
                 &req,
                 Ok("/var/lib/maknae-agents/hobi/tasks/users/1000"),
             )

@@ -117,15 +117,27 @@ pub fn kernel_reach_permits() -> &'static tokio::sync::Semaphore {
     PERMITS.get_or_init(|| tokio::sync::Semaphore::new(maknae_config::REACH_CONCURRENCY_MAX))
 }
 
-/// A task's bindings and their reach, index-aligned: the task's own, then its addendum's.
-/// `reach` is empty when the task's own bindings were sealed without it.
-pub(crate) struct TaskBound<'a> {
+/// A piece of work's bindings and their reach, index-aligned: a task's own, then its
+/// addendum's. A task's `reach` is empty when its own bindings were sealed without it; a
+/// conversation has none (`None`).
+pub(crate) struct WorkBound<'a> {
     pub bindings: Vec<&'a Binding>,
-    pub reach: Vec<&'a BindingReach>,
+    pub reach: Option<Vec<&'a BindingReach>>,
 }
 
-impl<'a> TaskBound<'a> {
-    pub fn of(task: &'a TaskObject, addendum: Option<&'a SignedAddendum>) -> Self {
+impl<'a> WorkBound<'a> {
+    pub fn of_conversation(rec: &'a crate::ConversationRecord) -> Self {
+        Self {
+            bindings: rec.bindings.iter().collect(),
+            reach: None,
+        }
+    }
+
+    pub fn task_reach(&self) -> &[&'a BindingReach] {
+        self.reach.as_deref().unwrap_or_default()
+    }
+
+    pub fn of_task(task: &'a TaskObject, addendum: Option<&'a SignedAddendum>) -> Self {
         let added = addendum.map(|a| &a.addendum);
         let bindings = task
             .bindings
@@ -140,7 +152,10 @@ impl<'a> TaskBound<'a> {
                 .collect(),
             false => Vec::new(),
         };
-        Self { bindings, reach }
+        Self {
+            bindings,
+            reach: Some(reach),
+        }
     }
 }
 
@@ -155,7 +170,7 @@ pub(crate) struct ReachCtx<'a> {
 /// Who the tasker side is.
 pub(crate) enum Asker<'a> {
     Person { username: Option<&'a str> },
-    Parent(TaskBound<'a>),
+    Parent(WorkBound<'a>),
     Agent { agent: &'a AgentId, uid: u32 },
 }
 
@@ -502,7 +517,7 @@ pub(crate) async fn observe<E: AuditEmit>(
             heads_fit(bindings)?;
         }
         Asker::Parent(bound) => {
-            if bound.reach.is_empty() {
+            if bound.task_reach().is_empty() {
                 return Err(unreached("parent task has no reach"));
             }
             for (i, b) in bindings.iter().enumerate() {
@@ -512,7 +527,7 @@ pub(crate) async fn observe<E: AuditEmit>(
                     .position(|p| *p == b)
                     .ok_or_else(|| unreached("a binding is not the parent task's"))?;
                 let reach = bound
-                    .reach
+                    .task_reach()
                     .get(at)
                     .ok_or_else(|| unreached("parent task has no reach"))?;
                 slots[i].tasker = maknae_proto::effective_reach(reach);
@@ -1297,9 +1312,9 @@ mod tests {
             let mut b = [git(GH, "o/elsewhere", None)];
             let s = run(
                 World::new(each(|| seen(None, &[], false))),
-                Asker::Parent(TaskBound {
+                Asker::Parent(WorkBound {
                     bindings: vec![&mine],
-                    reach: vec![&r],
+                    reach: Some(vec![&r]),
                 }),
                 ForgeTokens::default(),
                 &mut b,
@@ -1310,9 +1325,9 @@ mod tests {
             let mut b = [other.clone()];
             let s = run(
                 World::new(each(|| seen(None, &[], false))),
-                Asker::Parent(TaskBound {
+                Asker::Parent(WorkBound {
                     bindings: vec![&mine, &other],
-                    reach: vec![&r],
+                    reach: Some(vec![&r]),
                 }),
                 ForgeTokens::default(),
                 &mut b,

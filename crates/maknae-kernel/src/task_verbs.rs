@@ -398,6 +398,7 @@ pub(crate) fn view(rec: &TaskRecord, hot: &Hot, now: i64) -> TaskView {
         bindings: bound.bindings.into_iter().cloned().collect(),
         reach: bound
             .reach
+            .unwrap_or_default()
             .into_iter()
             .map(maknae_proto::ReachSummary::of)
             .collect(),

@@ -137,8 +137,8 @@ pub struct TaskRecord {
 }
 
 impl TaskRecord {
-    pub(crate) fn bound(&self) -> crate::reach::TaskBound<'_> {
-        crate::reach::TaskBound::of(&self.signed.task, self.addendum.as_deref())
+    pub(crate) fn bound(&self) -> crate::reach::WorkBound<'_> {
+        crate::reach::WorkBound::of_task(&self.signed.task, self.addendum.as_deref())
     }
 }
 

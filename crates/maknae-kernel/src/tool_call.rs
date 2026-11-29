@@ -22,7 +22,7 @@ use crate::handler::{
     discharge_for_tool_call, discharge_plan, lane_context, stamp_conversation, stamp_subject,
     stamp_task_bindings, Stamp, TaskStamp, UnhonorableObligation,
 };
-use crate::reach::TaskBound;
+use crate::reach::WorkBound;
 use crate::task::CitedTask;
 use crate::tool_invoke::SlotText;
 use crate::tool_launch::{
@@ -31,6 +31,7 @@ use crate::tool_launch::{
 use crate::workspace::{
     Citation, MountDecision, MountMode, PinnedPolicy, SubjectFacts, MASK, PATTERNS,
 };
+use crate::ConversationRecord;
 
 const ACTION_TOOL_INVOKE: &str = "tool.invoke";
 
@@ -110,30 +111,61 @@ fn assemble_launch(
     })
 }
 
-/// The stamp's task must be the cited task; a person cites none on this path.
-fn task_agrees(stamp: &Stamp<'_>, cited: Option<&CitedTask>) -> bool {
-    match (stamp, cited) {
-        (Stamp::Client, None) | (Stamp::Agent { task: None, .. }, None) => true,
+/// The work a call is decided on: nothing, an agent's cited task, or a person's own
+/// conversation.
+#[derive(Clone, Copy)]
+pub(crate) enum Work<'a> {
+    Uncited,
+    Task(&'a CitedTask),
+    Conversation(&'a ConversationRecord),
+}
+
+impl<'a> Work<'a> {
+    fn bound(self) -> WorkBound<'a> {
+        match self {
+            Work::Uncited => WorkBound {
+                bindings: Vec::new(),
+                reach: None,
+            },
+            Work::Task(cited) => cited.bound(),
+            Work::Conversation(rec) => WorkBound::of_conversation(rec),
+        }
+    }
+
+    fn task(self) -> Option<&'a CitedTask> {
+        match self {
+            Work::Task(cited) => Some(cited),
+            Work::Uncited | Work::Conversation(_) => None,
+        }
+    }
+}
+
+/// The stamp's task must be the cited task; a conversation is a person's alone.
+fn task_agrees(stamp: &Stamp<'_>, work: Work<'_>) -> bool {
+    match (stamp, work) {
+        (Stamp::Client, Work::Uncited | Work::Conversation(_))
+        | (Stamp::Agent { task: None, .. }, Work::Uncited) => true,
         (
             Stamp::Agent {
                 task: Some(task), ..
             },
-            Some(cited),
+            Work::Task(cited),
         ) => **task == TaskStamp::of(cited),
-        (Stamp::Client, Some(_))
-        | (Stamp::Agent { task: None, .. }, Some(_))
-        | (Stamp::Agent { task: Some(_), .. }, None) => false,
+        (Stamp::Client, Work::Task(_))
+        | (Stamp::Agent { task: None, .. }, Work::Task(_))
+        | (Stamp::Agent { task: Some(_), .. }, Work::Uncited)
+        | (Stamp::Agent { .. }, Work::Conversation(_)) => false,
     }
 }
 
 struct Selected<'a> {
     index: i64,
     git: &'a GitBinding,
-    reach: Option<&'a BindingReach>,
+    reach: Option<Option<&'a BindingReach>>,
 }
 
 fn select<'a>(
-    bound: &TaskBound<'a>,
+    bound: &WorkBound<'a>,
     index: Option<usize>,
 ) -> Result<Option<Selected<'a>>, ToolCallDecision> {
     let count = bound.bindings.len();
@@ -152,7 +184,7 @@ fn select<'a>(
     Ok(Some(Selected {
         index: i64::try_from(index).map_err(|_| malformed("binding index"))?,
         git,
-        reach: bound.reach.get(index).copied(),
+        reach: bound.reach.as_ref().map(|r| r.get(index).copied()),
     }))
 }
 
@@ -181,7 +213,9 @@ fn stamp_selected(
             resource.insert(key, list);
         }
         resource.insert(RESOURCE_TOOL_BINDING, AttrValue::Int(s.index));
-        stamp_reach(resource, s.reach);
+        if let Some(reach) = s.reach {
+            stamp_reach(resource, reach);
+        }
         let decoded = decode_git_bound(resource).map_err(|_| malformed("binding values"))?;
         for (key, value) in decoded.iter().flatten() {
             bound.insert(key, value);
@@ -221,29 +255,21 @@ fn stamp_shape(resource: &mut Attributes, name: &str, shape: &Shape, rendered: &
     resource.insert(RESOURCE_TOOL_FORGE_HEAD, ops(shape.forge.head));
 }
 
-/// Open and positional calls carry every binding, and reach only when the task has exactly one.
-fn stamp_argv(
-    resource: &mut Attributes,
-    mode: &str,
-    argv: &[String],
-    cited: Option<&CitedTask>,
-    bound: &TaskBound<'_>,
-) {
+/// Open and positional calls carry every binding, and reach only when a task has exactly one.
+fn stamp_argv(resource: &mut Attributes, mode: &str, argv: &[String], bound: &WorkBound<'_>) {
     resource.insert(RESOURCE_TOOL_MODE, AttrValue::Str(mode.into()));
     resource.insert(RESOURCE_TOOL_ARGV, AttrValue::List(argv.to_vec()));
     resource.insert(RESOURCE_BINDING_KINDS, AttrValue::Set(BTreeSet::new()));
-    if let Some(cited) = cited {
-        stamp_task_bindings(resource, cited);
-    }
-    if let [_] = bound.bindings.as_slice() {
-        stamp_reach(resource, bound.reach.first().copied());
+    stamp_task_bindings(resource, bound);
+    if let ([_], Some(reach)) = (bound.bindings.as_slice(), &bound.reach) {
+        stamp_reach(resource, reach.first().copied());
     }
 }
 
 /// Renders or checks the call against the pinned catalog and stamps its resource facts.
 fn resolve<'a>(
     tools: &'a ToolsCatalog,
-    cited: Option<&CitedTask>,
+    work: Work<'_>,
     req: &'a ToolCallRequest,
     resource: &mut Attributes,
 ) -> Result<Launch<'a>, ToolCallDecision> {
@@ -255,13 +281,7 @@ fn resolve<'a>(
         .commands
         .get(program)
         .ok_or_else(|| denied("tool: program not in the entry", Citation::default()))?;
-    let bound = match cited {
-        Some(cited) => cited.bound(),
-        None => TaskBound {
-            bindings: Vec::new(),
-            reach: Vec::new(),
-        },
-    };
+    let bound = work.bound();
     let wrong = |call: &str| {
         denied(
             format!("tool: {name}/{program} does not take {call}"),
@@ -301,7 +321,7 @@ fn resolve<'a>(
                 return Err(malformed("an open call selects no binding"));
             }
             check_open_argv(argv).map_err(|r| call_refusal(&r))?;
-            stamp_argv(resource, TOOL_MODE_OPEN, argv, cited, &bound);
+            stamp_argv(resource, TOOL_MODE_OPEN, argv, &bound);
             LaunchCall::Open { argv }
         }
         (CommandForm::Positional(_), CallInput::Open { argv }) => {
@@ -309,7 +329,7 @@ fn resolve<'a>(
                 return Err(malformed("a positional call selects no binding"));
             }
             check_open_argv(argv).map_err(|r| call_refusal(&r))?;
-            stamp_argv(resource, TOOL_MODE_POSITIONAL, argv, cited, &bound);
+            stamp_argv(resource, TOOL_MODE_POSITIONAL, argv, &bound);
             LaunchCall::Positional { argv }
         }
         (CommandForm::Grammar { .. }, CallInput::Open { .. }) => return Err(wrong("an open call")),
@@ -328,7 +348,7 @@ fn resolve<'a>(
 fn decide_pinned(
     pinned: &dyn PinnedPolicy,
     subject: &SubjectFacts<'_>,
-    cited: Option<&CitedTask>,
+    work: Work<'_>,
     req: &ToolCallRequest,
     workspace: Result<&str, &str>,
 ) -> Result<ToolCallDecision, ToolCallDecision> {
@@ -337,7 +357,7 @@ fn decide_pinned(
     resource.insert(RESOURCE_TOOL_ENTRY, AttrValue::Str(req.entry.clone()));
     resource.insert(RESOURCE_TOOL_PROGRAM, AttrValue::Str(req.program.clone()));
     resource.insert(RESOURCE_TOOL_LABELS, AttrValue::Set(BTreeSet::new()));
-    let launch = resolve(pinned.tools(), cited, req, &mut resource)?;
+    let launch = resolve(pinned.tools(), work, req, &mut resource)?;
     let request = Request {
         subject: stamp_subject(subject.uid, subject.home, subject.stamp),
         resource: Resource(resource),
@@ -395,7 +415,7 @@ fn decide_pinned(
     };
     let per_call = PerCall {
         workspace_root: workspace_root.to_owned(),
-        task: cited.map(|c| c.signed.task.task_id.to_string()),
+        task: work.task().map(|c| c.signed.task.task_id.to_string()),
         subject_uid: subject.uid,
     };
     let launch = assemble_launch(&launch, &per_call, &cited_rule)?;
@@ -416,19 +436,19 @@ fn decide_pinned(
 
 /// Lookup, rendering, the `tool.invoke` decision, the mount and `tool.launch`, all on
 /// `pinned`; a slot or argv refusal never reaches the PDP. `subject.stamp`'s task must be
-/// `cited`, or the call is refused as malformed. `workspace` is the mount root, or the
+/// `work`, or the call is refused as malformed. `workspace` is the mount root, or the
 /// audit reason a mounting entry is refused with; an entry that mounts nothing ignores it.
 pub(crate) fn decide_tool_call(
     pinned: &dyn PinnedPolicy,
     subject: &SubjectFacts<'_>,
-    cited: Option<&CitedTask>,
+    work: Work<'_>,
     req: &ToolCallRequest,
     workspace: Result<&str, &str>,
 ) -> ToolCallDecision {
-    if !task_agrees(subject.stamp, cited) {
+    if !task_agrees(subject.stamp, work) {
         return malformed("the cited task is not the subject's task");
     }
-    match decide_pinned(pinned, subject, cited, req, workspace) {
+    match decide_pinned(pinned, subject, work, req, workspace) {
         Ok(decision) | Err(decision) => decision,
     }
 }
@@ -539,7 +559,7 @@ mod tests {
     fn decide_as<P: DecidesPinned>(
         a: &P,
         stamp: &Stamp<'_>,
-        cited: Option<&CitedTask>,
+        work: Work<'_>,
         req: ToolCallRequest,
         root: &str,
     ) -> ToolCallDecision {
@@ -555,7 +575,7 @@ mod tests {
             personal: None,
             stamp,
         };
-        a.with_pinned(|pinned| decide_tool_call(pinned, &subject, cited, &req, Ok(root)))
+        a.with_pinned(|pinned| decide_tool_call(pinned, &subject, work, &req, Ok(root)))
     }
 
     /// The operator with no task, or agent hobi stamped with the cited task.
@@ -574,7 +594,13 @@ mod tests {
             },
             None => Stamp::Client,
         };
-        decide_as(a, &stamp, cited, req, root)
+        decide_as(
+            a,
+            &stamp,
+            cited.map_or(Work::Uncited, Work::Task),
+            req,
+            root,
+        )
     }
 
     fn shape(name: &str, slots: &[(&str, &str)], binding: Option<usize>) -> ToolCallRequest {
@@ -669,6 +695,14 @@ mod tests {
 
     fn malformed(why: &str) -> ToolCallDecision {
         denied(&format!("tool: malformed request: {why}"))
+    }
+
+    fn conversation(bindings: Vec<Binding>) -> ConversationRecord {
+        let id = maknae_proto::ConversationId::parse(&"c1".repeat(16)).unwrap();
+        ConversationRecord {
+            bindings,
+            ..crate::conversation::record::opened(id, operator(), ROOT.into(), 1, "UNCLASSIFIED")
+        }
     }
 
     fn uncited(d: ToolCallDecision) -> ToolCallDecision {
@@ -1398,28 +1432,43 @@ mod tests {
         let own_stamp = TaskStamp::of(&task);
         let call = || shape("issue.list", &[("state", "open")], None);
         let refused = malformed("the cited task is not the subject's task");
+        let rec = conversation(vec![git("o/r", None)]);
         for (stamp, cited) in [
-            (Stamp::Client, Some(&task)),
+            (Stamp::Client, Work::Task(&task)),
             (
                 Stamp::Agent {
                     agent: &hobi,
                     task: None,
                 },
-                Some(&task),
+                Work::Task(&task),
             ),
             (
                 Stamp::Agent {
                     agent: &hobi,
                     task: Some(&other_stamp),
                 },
-                Some(&task),
+                Work::Task(&task),
             ),
             (
                 Stamp::Agent {
                     agent: &hobi,
                     task: Some(&own_stamp),
                 },
-                None,
+                Work::Uncited,
+            ),
+            (
+                Stamp::Agent {
+                    agent: &hobi,
+                    task: None,
+                },
+                Work::Conversation(&rec),
+            ),
+            (
+                Stamp::Agent {
+                    agent: &hobi,
+                    task: Some(&own_stamp),
+                },
+                Work::Conversation(&rec),
             ),
         ] {
             assert_eq!(decide_as(&spy, &stamp, cited, call(), AGENT_ROOT), refused);
@@ -1431,7 +1480,7 @@ mod tests {
             task: Some(&own_stamp),
         };
         assert!(matches!(
-            decide_as(&spy, &agrees, Some(&task), call(), AGENT_ROOT),
+            decide_as(&spy, &agrees, Work::Task(&task), call(), AGENT_ROOT),
             ToolCallDecision::Permitted { .. }
         ));
     }
@@ -1554,5 +1603,61 @@ mod tests {
             uncited(decide(&c, None, call(&["fetch", "origin"]), ROOT)),
             denied("tool: missing binding git for github-read")
         );
+    }
+
+    #[test]
+    fn a_conversation_binding_stamps_no_reach() {
+        let (_g, c) = pdp(&[], NO_SENSITIVE);
+        let one = conversation(vec![git("o/a", None)]);
+        let two = conversation(vec![git("o/a", None), git("o/b", None)]);
+        let spy = Spy::on(&c);
+        let client = Stamp::Client;
+        for (rec, req) in [
+            (&one, shape("issue.list", &[("state", "open")], None)),
+            (&one, shape("issue.list", &[("state", "open")], Some(0))),
+            (&one, open("lint", &["build", "-q"])),
+            (&two, shape("issue.list", &[("state", "open")], Some(1))),
+            (&two, open("lint", &["build", "-q"])),
+        ] {
+            obligations(decide_as(&spy, &client, Work::Conversation(rec), req, ROOT));
+        }
+        let decided = spy.decided();
+        assert_eq!(decided.len(), 5);
+        for req in &decided {
+            let r = &req.resource.0;
+            assert_eq!(r.get("reach.git.base"), None);
+            assert_eq!(r.get("reach.git.head"), None);
+            assert!(r.get("binding.kinds").is_some());
+        }
+        assert_eq!(
+            decided[1].resource.0.get("bound.git.base"),
+            Some(&list(&["o/a"]))
+        );
+        assert_eq!(
+            decided[3].resource.0.get("bound.git.base"),
+            Some(&list(&["o/b"]))
+        );
+        assert_eq!(
+            decided[4].resource.0.get("bound.git.base"),
+            Some(&list(&["o/a", "o/b"]))
+        );
+    }
+
+    #[test]
+    fn a_person_still_cannot_cite_an_agents_task() {
+        let (_g, c) = pdp(&[], NO_SENSITIVE);
+        let task = cited_task(vec![git("o/r", None)]);
+        let spy = Spy::on(&c);
+        assert_eq!(
+            decide_as(
+                &spy,
+                &Stamp::Client,
+                Work::Task(&task),
+                shape("issue.list", &[("state", "open")], None),
+                ROOT
+            ),
+            malformed("the cited task is not the subject's task")
+        );
+        assert!(spy.decided().is_empty());
     }
 }

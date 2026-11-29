@@ -2418,10 +2418,10 @@ impl TaskStore {
         };
         bindings.extend(added);
         so_far.extend(reach);
-        let own = crate::reach::TaskBound::of(&prior.signed.task, None);
+        let own = crate::reach::WorkBound::of_task(&prior.signed.task, None);
         let all: Vec<&Binding> = own.bindings.iter().copied().chain(&bindings).collect();
         let all_reach: Vec<&maknae_proto::BindingReach> =
-            own.reach.iter().copied().chain(&so_far).collect();
+            own.task_reach().iter().copied().chain(&so_far).collect();
         within_bounds(&all, &all_reach)?;
         let seq = u32::try_from(prior.follow_ups.len() + 1).map_err(|_| TaskRefusal::FollowUps)?;
         let addendum = maknae_proto::TaskAddendum::new(*id, seq, bindings, so_far)
@@ -2933,8 +2933,8 @@ pub struct CitedTask {
 }
 
 impl CitedTask {
-    pub(crate) fn bound(&self) -> crate::reach::TaskBound<'_> {
-        crate::reach::TaskBound::of(&self.signed.task, self.addendum.as_deref())
+    pub(crate) fn bound(&self) -> crate::reach::WorkBound<'_> {
+        crate::reach::WorkBound::of_task(&self.signed.task, self.addendum.as_deref())
     }
 }
 
@@ -3595,7 +3595,7 @@ async fn decide<P: Authorizer + Send + Sync + 'static>(
 /// parent binding equal on (server, base, change), `head` included.
 pub(crate) fn seal_bindings(
     tasker: &Tasker,
-    parent: Option<&crate::reach::TaskBound<'_>>,
+    parent: Option<&crate::reach::WorkBound<'_>>,
     asked: &[maknae_proto::BindingRequest],
     forges: &maknae_config::ForgeSet,
 ) -> Result<Vec<Binding>, TaskRefusal> {
@@ -3658,10 +3658,10 @@ pub(crate) fn seal_bindings(
 /// An addendum adds to a task sealed with reach, within the count, and never a binding the
 /// task already holds.
 pub(crate) fn addable(
-    bound: &crate::reach::TaskBound<'_>,
+    bound: &crate::reach::WorkBound<'_>,
     added: &[Binding],
 ) -> Result<(), TaskRefusal> {
-    if bound.reach.len() != bound.bindings.len() {
+    if bound.task_reach().len() != bound.bindings.len() {
         return Err(TaskRefusal::Unreached(
             "the task was sealed without reach and takes no addendum".into(),
         ));
@@ -9666,7 +9666,7 @@ mod tests {
             agent: "hobi".into(),
             uid: HOBI,
         };
-        let parent = crate::reach::TaskBound::of(&parent, None);
+        let parent = crate::reach::WorkBound::of_task(&parent, None);
         let got = seal_bindings(&tasker, Some(&parent), &asked, &forges);
         assert!(matches!(got, Err(TaskRefusal::Unbound(_))), "{got:?}");
         assert_eq!(
@@ -11779,7 +11779,7 @@ mod tests {
                 bindings: vec![sealed(HOST, BASE, None, Some(7))],
                 ..TaskObject::for_test("hobi", 1000)
             };
-            let bound = crate::reach::TaskBound::of(&own, None);
+            let bound = crate::reach::WorkBound::of_task(&own, None);
             assert_eq!(
                 addable(&bound, &[sealed(HOST, BETA, None, None)]),
                 Err(TaskRefusal::Unreached(
@@ -11833,7 +11833,7 @@ mod tests {
                 .working(&id, &AgentId::parse("hobi").unwrap(), HOBI)
                 .unwrap();
             let mut resource = maknae_security::Attributes::default();
-            crate::handler::stamp_task_bindings(&mut resource, &cited);
+            crate::handler::stamp_task_bindings(&mut resource, &cited.bound());
             let bound = maknae_security::decode_git_bound(&resource).unwrap();
             assert_eq!(bound.len(), 2);
             assert!(bound[1].iter().any(|(_, v)| v == BETA), "{bound:?}");
