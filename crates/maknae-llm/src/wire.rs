@@ -1106,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rendered_menu_is_todays_tool_file_byte_for_byte() {
+    fn the_rendered_menu_serializes_identically_to_the_golden() {
         let golden: Vec<ToolDef> =
             serde_json::from_str(include_str!("../testdata/baseline-tools.golden.json")).unwrap();
         assert_eq!(

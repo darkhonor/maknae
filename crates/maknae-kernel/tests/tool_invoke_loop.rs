@@ -604,13 +604,29 @@ async fn a_malformed_tool_invoke_is_closed_unanswered_and_recorded_as_malformed(
 
 #[tokio::test]
 async fn a_configured_tool_entry_is_refused_before_the_pdp_and_recorded_as_not_available() {
-    let fx = Fixture::with_policy_bound_to("ti-configured", "Read", "admin", "");
+    a_configured_entry_is_refused("ti-configured", call("sentinel-770-configured", vec![])).await;
+}
+
+#[tokio::test]
+async fn a_configured_tool_entry_with_slots_is_refused_and_recorded_the_same_way() {
+    a_configured_entry_is_refused(
+        "ti-configured-slots",
+        call(
+            "sentinel-770-configured",
+            vec![("sentinel-770-slot", text("sentinel-770-slot-value"))],
+        ),
+    )
+    .await;
+}
+
+async fn a_configured_entry_is_refused(name: &str, configured: ToolCall) {
+    let fx = Fixture::with_policy_bound_to(name, "Read", "admin", "");
     common::write_0640(
         &fx.paths().authz,
         "schema_version: 1\npermissions:\n  allow:\n    - \"Read(/**)\"\n    - \"Write(/**)\"\n  deny: []\n",
     );
     let records = Records::new(0);
-    let verb = invoke(call("sentinel-770-configured", vec![]), None);
+    let verb = invoke(configured, None);
     let (client, task, raw) = fx.start(verb, None, Arc::clone(&records));
     let answer = Fixture::exchange(client, task, &raw).await;
     assert!(

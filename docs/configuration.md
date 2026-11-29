@@ -471,7 +471,7 @@ color: "#ffd700"
 
 ### 2.8 `tools.yaml` (#674)
 
-`<config-dir>/tools.yaml` is the catalog of the tools a subject may be granted, and the ceiling every tool call is held to (ADR-0036 decision 7). Each entry names an image, its isolation, network and volumes, the programs it runs with how each may be called (a grammar's shapes, open mode, or allowed subcommands) and their argument denials, and the credential class it holds. No verb carries a tool call yet (#479), so no tool runs: the catalog and the `Tool(...)` grants load, are checked and decide the action `tool.invoke` today.
+`<config-dir>/tools.yaml` is the catalog of the tools a subject may be granted, and the ceiling every tool call is held to (ADR-0036 decision 7). Each entry names an image, its isolation, network and volumes, the programs it runs with how each may be called (a grammar's shapes, open mode, or allowed subcommands) and their argument denials, and the credential class it holds. A configured entry's call is recorded as `tool.invoke` and refused before the PDP until #771, so no tool runs: the catalog and the `Tool(...)` grants load and are checked, and no request reaches their `tool.invoke` decision yet.
 
 - **Ownership and mode.** `/etc/maknae/tools.yaml`, `root:_maknae 0640`, held to `authz.yaml`'s rule: owned by root, not group- or other-writable, and no world access. `maknaed` runs as `_maknae` and must be able to read it. A missing file is an empty catalog, and every `tool.invoke` is refused.
 - **The HomeLab baseline.** The packages install an inactive baseline that `maknaed` never reads: `/usr/share/maknae/tools-homelab.yaml` on Linux, `/usr/local/share/maknae/tools-homelab.yaml` on macOS. Replace its placeholder image digests and its example `app:` names, install it with `sudo install -o root -g _maknae -m 0640 tools-homelab.yaml /etc/maknae/tools.yaml`, and reload. Its header lists the `Tool(...)` grants each entry needs.
@@ -534,7 +534,7 @@ color: "#ffd700"
           - "Tool(github-read gh:pr.checks)"
   ```
 
-  An agent takes tool grants only from its own `/etc/maknae/agents/<id>/policy.yaml` and inherits nothing from a role. Path grants (`Read(...)`, `Write(...)`) stay role-blind, in the site's `permissions:`. The `tool.invoke` term itself is still not grantable in `roles:` (#479), so no tool runs yet; the grants load and are decided.
+  An agent takes tool grants only from its own `/etc/maknae/agents/<id>/policy.yaml` and inherits nothing from a role. Path grants (`Read(...)`, `Write(...)`) stay role-blind, in the site's `permissions:`. The `tool.invoke` term itself is still not grantable in `roles:` (#479), and a configured entry is refused before the PDP until #771, so no tool runs yet; the grants load and are checked.
 - **A launch recipe.** A shape or open call that is permitted carries a `tool.launch` obligation: the entry, program, mode, rendered argv, the compiled launch shape and the digest of the shape and, for a shape call, of the grammar, and per-call workspace, task and uid. Its `shape.sha256` covers the compiled launch shape (the image reference and, when set, its `verify` requirements included) and the argv template but not a slot's constraints, which `grammar.sha256` covers. No proxy identity is in it until #566, and `workspace.root` is absent when the entry's workspace is `none`. The front end that launches it is #479.
 - **Request facts.** The facts a `tool.invoke` request carries, which any authorization engine may decide on, are the contract in [tool-request-facts.md](tool-request-facts.md).
 

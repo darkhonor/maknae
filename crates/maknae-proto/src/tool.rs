@@ -586,8 +586,6 @@ fn in_range(kind: SlotKind, value: &SlotValue) -> Result<(), SignatureError> {
     }
 }
 
-const U32_MAX: u64 = u32::MAX as u64;
-
 /// A non-secret slot's text, moved out of its zeroizing owner.
 fn plain(text: SecretText) -> String {
     std::mem::take(&mut *text.into_inner())
@@ -608,14 +606,15 @@ impl KernelTool {
                 (
                     Some(Text(path)),
                     Some(Integer(offset_line)),
-                    Some(Integer(limit @ 0..=U32_MAX)),
+                    Some(Integer(limit)),
                     Some(Integer(column)),
                 ) => Verb::Read {
                     path: plain(path),
                     conversation,
                     page: Some(PageRequest {
                         offset_line,
-                        limit_lines: u32::try_from(limit).unwrap_or(u32::MAX),
+                        limit_lines: u32::try_from(limit)
+                            .map_err(|_| SignatureError::OutOfRange)?,
                         column,
                     }),
                 },

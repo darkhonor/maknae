@@ -294,10 +294,10 @@ Design approved by the maintainer (2026-11-29). Four statements.
 
 1. **The verb is `ToolInvoke`.** It carries an `entry`, a `shape`, typed `slots`, and an optional `conversation`. It is an additive verb; `PROTOCOL_VERSION` is unchanged.
 2. **A kernel entry is decided as its own action.** The kernel's own tools (`read_file`, `write_file`, `list_directory`, `stat_path`, `make_directory`, `delete_path` and `task_agent`) are unwrapped to today's verb right after decode, so each is decided, answered and recorded as `fs.*` or `session.task`, exactly as that verb is. A kernel entry whose call does not match its signature is refused as a malformed request: recorded, and closed unanswered.
-3. **A configured entry is decided as `tool.invoke`, and is refused until [#771](https://github.com/darkhonor/maknae/issues/771).** The refusal comes before the PDP, after the task citation and the operand pre-gates, and renews no task lease. `tool.invoke` stays non-grantable in `roles:`.
+3. **A configured entry is recorded as `tool.invoke` and refused before the PDP until [#771](https://github.com/darkhonor/maknae/issues/771).** The refusal comes after the task citation and the operand pre-gates, and renews no task lease. `tool.invoke` stays non-grantable in `roles:`.
 4. **The model's menu changes with [#764](https://github.com/darkhonor/maknae/issues/764).** The model still sees today's kernel tools, rendered from the kernel's tool table. The one new model-facing tool decision 21 names arrives with #764.
 
-**This replaces:** in decision 21, "The action it is decided as is `tool.invoke`". Only a configured entry is decided as `tool.invoke`; a kernel entry is decided as its own action (statement 2). The verb's name is settled (statement 1); making `tool.invoke` grantable stays open.
+**This replaces:** in decision 21, "The action it is decided as is `tool.invoke`". A kernel entry is decided as its own action (statement 2); a configured entry is recorded as `tool.invoke` and refused before the PDP until #771 (statement 3), so no call is decided as `tool.invoke` yet. The verb's name is settled (statement 1); making `tool.invoke` grantable stays open.
 
 ## Consequences
 
