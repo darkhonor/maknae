@@ -812,6 +812,31 @@ mod tests {
         );
     }
     #[test]
+    fn a_held_file_named_by_an_invalid_path_is_refused_before_any_effect() {
+        let d = tempfile::tempdir().unwrap();
+        let p = root(&d).join("held-sentinel");
+        std::fs::write(&p, b"untouched").unwrap();
+        let fd = held(&p);
+        for bad in [Path::new("held-sentinel"), Path::new("/held\0sentinel")] {
+            let e = replace_held_file(fd.as_fd(), bad, b"bad", WriteBase::Any).unwrap_err();
+            assert_eq!((e.state, e.before_write), (EffectState::NoEffect, true));
+            assert!(
+                matches!(e.source, IoError::InvalidMutationPath { .. }),
+                "{e:?}"
+            );
+            let e = read_held_file(fd.as_fd(), bad, 64).unwrap_err();
+            assert_eq!(e.state, EffectState::NoEffect);
+            assert!(
+                matches!(e.source, IoError::InvalidMutationPath { .. }),
+                "{e:?}"
+            );
+            assert!(!held_file_is_readable(fd.as_fd(), bad));
+        }
+        assert_eq!(std::fs::read(&p).unwrap(), b"untouched");
+        assert!(held_file_is_readable(fd.as_fd(), &p));
+    }
+
+    #[test]
     fn held_replacement_refuses_directories_links_and_moved_objects_without_effect() {
         let d = tempfile::tempdir().unwrap();
         let dir = root(&d);
