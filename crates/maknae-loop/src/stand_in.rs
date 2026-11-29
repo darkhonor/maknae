@@ -712,9 +712,8 @@ fn read_frame(stream: &mut UnixStream) -> Option<WireObligation> {
     if len > LAUNCH_FRAME_MAX {
         return None;
     }
-    let mut frame = Vec::with_capacity(4 + len);
-    frame.extend_from_slice(&prefix);
-    frame.resize(4 + len, 0);
+    let mut frame = maknae_io::Zeroizing::new(vec![0; 4 + len]);
+    frame[..4].copy_from_slice(&prefix);
     stream.read_exact(&mut frame[4..]).ok()?;
     decode_launch_frame(&frame).ok()
 }

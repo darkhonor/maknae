@@ -72,16 +72,24 @@ pub fn launch_signing_bytes(
     )
 }
 
-/// A big-endian `u32` length, then the obligation's CBOR.
-pub fn encode_launch_frame(ob: &WireObligation) -> Result<Vec<u8>, ProtoCodecError> {
-    let body = crate::wire::enc(ob)?;
-    let len = u32::try_from(body.len())
+/// A big-endian `u32` length, then the obligation's CBOR, in one buffer of exactly that size.
+pub fn encode_launch_frame(
+    ob: &WireObligation,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, ProtoCodecError> {
+    let over = || ProtoCodecError::Encode("launch frame over its cap".into());
+    let len = crate::task::encoded_len(ob);
+    let prefix = u32::try_from(len)
         .ok()
-        .filter(|_| body.len() <= LAUNCH_FRAME_MAX)
-        .ok_or_else(|| ProtoCodecError::Encode("launch frame over its cap".into()))?;
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.extend_from_slice(&body);
+        .filter(|_| len <= LAUNCH_FRAME_MAX)
+        .ok_or_else(over)?;
+    let mut frame = zeroize::Zeroizing::new(vec![0; 4 + len]);
+    let (head, body) = frame.split_at_mut(4);
+    head.copy_from_slice(&prefix.to_be_bytes());
+    let mut writer = std::io::Cursor::new(body);
+    ciborium::into_writer(ob, &mut writer).map_err(|e| ProtoCodecError::Encode(e.to_string()))?;
+    if writer.position() as usize != len {
+        return Err(ProtoCodecError::Encode("launch frame changed size".into()));
+    }
     Ok(frame)
 }
 
@@ -208,6 +216,15 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_frame_is_encoded_once_at_its_exact_size_and_zeroizing() {
+        let sent = signed(obligation(), 3);
+        let frame: zeroize::Zeroizing<Vec<u8>> = encode_launch_frame(&sent).unwrap();
+        assert_eq!(frame.capacity(), frame.len(), "allocated once, never grown");
+        assert_eq!(frame.len(), 4 + crate::wire::enc(&sent).unwrap().len());
+        assert_eq!(decode_launch_frame(&frame).unwrap(), sent);
+    }
+
+    #[test]
     fn the_longest_launch_span_is_a_day() {
         assert_eq!(MAX_OBLIGATION_SPAN.as_millis(), 86_400_000);
     }
@@ -271,7 +288,7 @@ mod tests {
         let at = frame_of_body_len(LAUNCH_FRAME_MAX);
         assert!(decode_launch_frame(&at).is_ok());
         assert_eq!(
-            encode_launch_frame(&decode_launch_frame(&at).unwrap()).unwrap(),
+            *encode_launch_frame(&decode_launch_frame(&at).unwrap()).unwrap(),
             at
         );
         let over = frame_of_body_len(LAUNCH_FRAME_MAX + 1);
