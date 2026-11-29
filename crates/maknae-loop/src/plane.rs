@@ -3,7 +3,7 @@
 //! is T1 in `maknae_agent::wire`.
 use crate::catalog::{CatalogFetchError, CatalogHolder};
 use crate::keys::{AgentKeys, KeySupply};
-use crate::launch::{LaunchError, LaunchExit, LaunchInputs, Launcher, NoHelper, LAUNCH_STOP_POLL};
+use crate::launch::{LaunchInputs, Launcher, NoHelper};
 use crate::send::{send_stamped, send_via, write_request, Carry, SendFailure, Sent, Wire};
 use maknae_agent::call::{ConfiguredCall, ConfiguredForm};
 use maknae_agent::plane::{
@@ -16,7 +16,6 @@ use maknae_agent::wire::{
 };
 use maknae_config::AgentId;
 use maknae_config::TransportConfig;
-use maknae_graph::graph::Graph;
 use maknae_proto::{CatalogDigest, SlotValue, ToolCall};
 use maknae_proto::{ConversationId, ConversationView, ProviderChoice, TaskId, Turn, Verb};
 use maknae_vault::{
@@ -26,7 +25,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// A wrapped key whose frame was refused as too large before it was sent, so it is unconsumed.
@@ -446,41 +445,15 @@ impl<K: KeySupply, D: Dial, L: Launcher> LoopPlane<K, D, L> {
                 return ConfiguredOutcome::NotAvailable;
             }
         };
-        let Some(id) = invocation_of(&signed) else {
-            self.diagnostics
-                .push("the permitted launch carries no valid invocation id".into());
-            return ConfiguredOutcome::NotAvailable;
-        };
-        if stop.load(Ordering::Acquire) {
-            return ConfiguredOutcome::Stopped;
-        }
-        let credentials = maknae_io::credential::LaunchCredentials::new(id.0);
-        let launched = match self
-            .launcher
-            .launch(signed, credentials, inputs, for_helper)
-            .await
-        {
-            Ok(launched) => launched,
-            Err(LaunchError::NoHelper | LaunchError::Refused | LaunchError::Lost) => {
-                return ConfiguredOutcome::NotAvailable
-            }
-        };
-        let ended = tokio::select! {
-            biased;
-            got = launched.exit() => Some(got),
-            () = stop_requested(stop) => None,
-        };
-        match ended {
-            None => {
-                self.launcher.stop_all().await;
-                ConfiguredOutcome::Stopped
-            }
-            Some(Ok(LaunchExit::Code(code))) => ConfiguredOutcome::Exited(code),
-            Some(Ok(LaunchExit::Stopped)) => ConfiguredOutcome::Stopped,
-            Some(Err(LaunchError::NoHelper | LaunchError::Refused | LaunchError::Lost)) => {
-                ConfiguredOutcome::NotAvailable
-            }
-        }
+        crate::launch::run_permitted(
+            &mut self.launcher,
+            signed,
+            inputs,
+            for_helper,
+            stop,
+            &mut self.diagnostics,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -643,27 +616,10 @@ impl<K: KeySupply, D: Dial, L: Launcher> LoopPlane<K, D, L> {
     }
 }
 
-/// Returns once `stop` is set, looking every [`LAUNCH_STOP_POLL`].
-async fn stop_requested(stop: &AtomicBool) {
-    while !stop.load(Ordering::Acquire) {
-        tokio::time::sleep(LAUNCH_STOP_POLL).await;
-    }
-}
-
 fn delegated_pair(cwd: &Path) -> std::io::Result<(OwnedFd, OwnedFd)> {
     let fd = maknae_io::open_directory_for_delegation(cwd)?;
     let dup = fd.try_clone()?;
     Ok((fd, dup))
-}
-
-fn invocation_of(signed: &maknae_proto::WireObligation) -> Option<maknae_proto::InvocationId> {
-    match signed.params.get("invocation.id")? {
-        maknae_proto::WireAttr::Str(hex) => maknae_proto::InvocationId::parse_hex(hex),
-        maknae_proto::WireAttr::Int(_)
-        | maknae_proto::WireAttr::Bool(_)
-        | maknae_proto::WireAttr::Set(_)
-        | maknae_proto::WireAttr::List(_) => None,
-    }
 }
 
 fn wire_call(call: ConfiguredCall) -> ToolCall {
@@ -701,35 +657,6 @@ fn wire_call(call: ConfiguredCall) -> ToolCall {
     }
 }
 
-/// The call's stdin and file slot contents, by the catalog's placement of each slot.
-pub(crate) fn launch_inputs(catalog: Option<&Graph>, call: &ConfiguredCall) -> LaunchInputs {
-    let mut inputs = LaunchInputs::default();
-    let (Some(g), ConfiguredForm::Shape { shape, slots, .. }) = (catalog, &call.form) else {
-        return inputs;
-    };
-    let Some(shape) = maknae_graph::catalog::shapes(g, &call.entry, &call.program)
-        .into_iter()
-        .find(|s| s.name == *shape)
-    else {
-        return inputs;
-    };
-    for slot in shape.slots {
-        let Some(value) = slots.get(&slot.name) else {
-            continue;
-        };
-        let bytes = || zeroize::Zeroizing::new(value.expose().as_bytes().to_vec());
-        match slot.at {
-            maknae_graph::catalog::CatalogSlotAt::Stdin => inputs.stdin = Some(bytes()),
-            maknae_graph::catalog::CatalogSlotAt::File => inputs
-                .files
-                .push((maknae_config::slot_file_path(&slot.name), bytes())),
-            maknae_graph::catalog::CatalogSlotAt::Token
-            | maknae_graph::catalog::CatalogSlotAt::Option => {}
-        }
-    }
-    inputs
-}
-
 impl<K: KeySupply, D: Dial, L: Launcher> Plane for LoopPlane<K, D, L> {
     async fn is_configured(&mut self, entry: &str) -> bool {
         self.refresh_catalog().await;
@@ -744,7 +671,7 @@ impl<K: KeySupply, D: Dial, L: Launcher> Plane for LoopPlane<K, D, L> {
         stop: &AtomicBool,
         call: ConfiguredCall,
     ) -> ConfiguredOutcome {
-        let inputs = launch_inputs(self.catalog.current().as_deref(), &call);
+        let inputs = crate::launch::launch_inputs(self.catalog.current().as_deref(), &call);
         self.launch_configured(conversation, cwd, stop, call, inputs)
             .await
     }
@@ -1885,7 +1812,7 @@ mod tests {
 
     mod configured {
         use super::*;
-        use crate::launch::Launched;
+        use crate::launch::{LaunchError, LaunchExit, Launched, LAUNCH_STOP_POLL};
         use maknae_graph::catalog::{
             CatalogAccess, CatalogEntry, CatalogInput, CatalogOutput, CatalogShape, CatalogSlot,
             CatalogSlotAt,
@@ -1895,6 +1822,7 @@ mod tests {
             WireAttr, WireObligation,
         };
         use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
         use zeroize::Zeroizing;
 
         const INVOCATION: &str = "0123456789abcdef0123456789abcdef";
@@ -2182,7 +2110,7 @@ mod tests {
         #[test]
         fn launch_inputs_come_only_from_a_shape_the_catalog_places() {
             let graph = crate::catalog::verify(&catalog("gh")).unwrap();
-            let inputs = launch_inputs(Some(&graph), &shaped("gh"));
+            let inputs = crate::launch::launch_inputs(Some(&graph), &shaped("gh"));
             assert_eq!(
                 inputs.stdin.as_deref().map(Vec::as_slice),
                 Some(&b"sentinel-771-body"[..])
@@ -2191,14 +2119,17 @@ mod tests {
             assert_eq!(inputs.files[0].0, maknae_config::slot_file_path("notes"));
             assert_eq!(&inputs.files[0].1[..], b"sentinel-771-notes");
             let none = |i: LaunchInputs| i.stdin.is_none() && i.files.is_empty();
-            assert!(none(launch_inputs(None, &shaped("gh"))));
-            assert!(none(launch_inputs(Some(&graph), &argv())));
-            assert!(none(launch_inputs(Some(&graph), &shaped("other"))));
+            assert!(none(crate::launch::launch_inputs(None, &shaped("gh"))));
+            assert!(none(crate::launch::launch_inputs(Some(&graph), &argv())));
+            assert!(none(crate::launch::launch_inputs(
+                Some(&graph),
+                &shaped("other")
+            )));
             let mut unknown = shaped("gh");
             if let ConfiguredForm::Shape { shape, .. } = &mut unknown.form {
                 *shape = "issue.view".into();
             }
-            assert!(none(launch_inputs(Some(&graph), &unknown)));
+            assert!(none(crate::launch::launch_inputs(Some(&graph), &unknown)));
         }
 
         #[tokio::test]

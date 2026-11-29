@@ -201,7 +201,7 @@ impl<K: KeySupply, R: PersonaRead, D: Dial, L: Launcher> Plane for AgentPlane<K,
         stop: &AtomicBool,
         call: ConfiguredCall,
     ) -> ConfiguredOutcome {
-        let inputs = crate::plane::launch_inputs(self.catalog.current().as_deref(), &call);
+        let inputs = crate::launch::launch_inputs(self.catalog.current().as_deref(), &call);
         self.plane
             .launch_configured(conversation, cwd, stop, call, inputs)
             .await
