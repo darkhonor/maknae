@@ -126,6 +126,31 @@ pub(crate) fn configured_request(call: ToolCall) -> Result<ToolCallRequest, &'st
     })
 }
 
+/// The record's posture: `Unavailable` when the kernel could not decide or seal the call
+/// (ADR-0019), `Unauthorized` for every other refusal. The wire answer is the same for both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Posture {
+    Unauthorized,
+    Unavailable,
+}
+
+impl Posture {
+    fn as_str(self) -> &'static str {
+        match self {
+            Posture::Unauthorized => "unauthorized",
+            Posture::Unavailable => "unavailable",
+        }
+    }
+
+    fn of_home(cause: crate::authz::HomeUnavailable) -> Self {
+        use crate::authz::HomeUnavailable as H;
+        match cause {
+            H::Unresolvable => Posture::Unauthorized,
+            H::TimedOut | H::RequesterAtCapacity | H::AtCapacity => Posture::Unavailable,
+        }
+    }
+}
+
 /// A configured call's uniform refusal: the deny record with its precise reason, then
 /// `Unauthorized` once the record is durable.
 pub(crate) async fn refuse_tool_invoke<S, E>(
@@ -134,12 +159,13 @@ pub(crate) async fn refuse_tool_invoke<S, E>(
     conversation: Option<&str>,
     cited: &Citation,
     reason: &str,
+    posture: Posture,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     E: AuditEmit + Send + Sync,
 {
     let mut rec = decision_record(
-        trail.record(ACTION, "deny", reason, "unauthorized"),
+        trail.record(ACTION, "deny", reason, posture.as_str()),
         cited.role,
         cited.rule.as_ref(),
     );
@@ -151,6 +177,7 @@ enum Outcome {
     Refused {
         audit: String,
         cited: Citation,
+        posture: Posture,
     },
     Sealed {
         sealed: Sealed,
@@ -163,6 +190,15 @@ fn refused(audit: impl Into<String>, cited: Citation) -> Outcome {
     Outcome::Refused {
         audit: audit.into(),
         cited,
+        posture: Posture::Unauthorized,
+    }
+}
+
+fn unevaluated() -> Outcome {
+    Outcome::Refused {
+        audit: UNEVALUATED.into(),
+        cited: Citation::default(),
+        posture: Posture::Unavailable,
     }
 }
 
@@ -180,7 +216,7 @@ fn sealed_or_refused(
     signer: &dyn TaskSigner,
 ) -> Outcome {
     match decision {
-        None => refused(UNEVALUATED, Citation::default()),
+        None => unevaluated(),
         Some(ToolCallDecision::Refused { audit, cited }) => refused(audit, cited),
         Some(ToolCallDecision::Permitted {
             obligations,
@@ -197,7 +233,11 @@ fn sealed_or_refused(
                     cited,
                     mount: mount_cited,
                 },
-                Err(refusal) => refused(refusal.audit(), cited),
+                Err(refusal) => Outcome::Refused {
+                    audit: refusal.audit().into(),
+                    cited,
+                    posture: refusal.posture(),
+                },
             }
         }
     }
@@ -233,7 +273,9 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         .is_some_and(|c| !maknae_proto::conversation_id_is_acceptable(c))
     {
         let reason = "tool: malformed request: conversation id";
-        return refuse_tool_invoke(stream, trail, None, &Citation::default(), reason).await;
+        let posture = Posture::Unauthorized;
+        return refuse_tool_invoke(stream, trail, None, &Citation::default(), reason, posture)
+            .await;
     }
     let cited_conversation = conversation.clone();
     let recorded = cited_conversation.as_deref();
@@ -241,8 +283,8 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         Ok(req) => req,
         Err(why) => {
             let reason = format!("tool: malformed request: {why}");
-            return refuse_tool_invoke(stream, trail, recorded, &Citation::default(), &reason)
-                .await;
+            let (cited, posture) = (Citation::default(), Posture::Unauthorized);
+            return refuse_tool_invoke(stream, trail, recorded, &cited, &reason, posture).await;
         }
     };
     let uid = trail.uid;
@@ -259,9 +301,9 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
     let home = match home {
         Ok(home) => home,
         Err(cause) => {
-            let reason = cause.reason();
-            return refuse_tool_invoke(stream, trail, recorded, &Citation::default(), &reason)
-                .await;
+            let (reason, posture) = (cause.reason(), Posture::of_home(cause));
+            let cited = Citation::default();
+            return refuse_tool_invoke(stream, trail, recorded, &cited, &reason, posture).await;
         }
     };
     let decided = crate::mutation::blocking(uid, timeout, move || {
@@ -313,10 +355,14 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         sealed_or_refused(decision, conversation.as_deref(), identity, &*signer)
     })
     .await
-    .unwrap_or_else(|_| refused(UNEVALUATED, Citation::default()));
+    .unwrap_or_else(|_| unevaluated());
     match decided {
-        Outcome::Refused { audit, cited } => {
-            refuse_tool_invoke(stream, trail, recorded, &cited, &audit).await;
+        Outcome::Refused {
+            audit,
+            cited,
+            posture,
+        } => {
+            refuse_tool_invoke(stream, trail, recorded, &cited, &audit, posture).await;
         }
         Outcome::Sealed {
             sealed,
@@ -372,6 +418,18 @@ pub(crate) enum SealRefusal {
 }
 
 impl SealRefusal {
+    fn posture(self) -> Posture {
+        match self {
+            SealRefusal::Clock | SealRefusal::Random | SealRefusal::Unsigned => {
+                Posture::Unavailable
+            }
+            SealRefusal::Malformed
+            | SealRefusal::NoDeadline
+            | SealRefusal::OverSpan
+            | SealRefusal::NoWorkspace => Posture::Unauthorized,
+        }
+    }
+
     pub(crate) fn audit(self) -> &'static str {
         match self {
             SealRefusal::Malformed => "tool.invoke: the obligations could not be sealed",
@@ -896,11 +954,16 @@ mod tests {
 
     #[test]
     fn an_undecided_call_is_refused_as_unevaluated() {
-        let Outcome::Refused { audit, cited } = sealed_or_refused(None, None, None, &Defaulted)
+        let Outcome::Refused {
+            audit,
+            cited,
+            posture,
+        } = sealed_or_refused(None, None, None, &Defaulted)
         else {
             panic!("sealed");
         };
         assert_eq!((audit.as_str(), cited), (UNEVALUATED, Citation::default()));
+        assert_eq!(posture, Posture::Unavailable);
     }
 
     #[test]
@@ -928,5 +991,36 @@ mod tests {
         ] {
             assert_eq!(refusal.audit(), text);
         }
+    }
+
+    #[test]
+    fn a_refusal_the_kernel_could_not_decide_or_seal_is_unavailable() {
+        for (refusal, posture) in [
+            (SealRefusal::Malformed, Posture::Unauthorized),
+            (SealRefusal::NoDeadline, Posture::Unauthorized),
+            (SealRefusal::OverSpan, Posture::Unauthorized),
+            (SealRefusal::NoWorkspace, Posture::Unauthorized),
+            (SealRefusal::Clock, Posture::Unavailable),
+            (SealRefusal::Random, Posture::Unavailable),
+            (SealRefusal::Unsigned, Posture::Unavailable),
+        ] {
+            assert_eq!(refusal.posture(), posture, "{refusal:?}");
+        }
+        use crate::authz::HomeUnavailable as H;
+        for (cause, posture) in [
+            (H::Unresolvable, Posture::Unauthorized),
+            (H::TimedOut, Posture::Unavailable),
+            (H::RequesterAtCapacity, Posture::Unavailable),
+            (H::AtCapacity, Posture::Unavailable),
+        ] {
+            assert_eq!(Posture::of_home(cause), posture, "{cause:?}");
+        }
+        assert_eq!(
+            [
+                Posture::Unauthorized.as_str(),
+                Posture::Unavailable.as_str()
+            ],
+            ["unauthorized", "unavailable"]
+        );
     }
 }

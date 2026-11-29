@@ -1081,6 +1081,7 @@ async fn a_configured_call_with_no_home_is_refused_with_the_homes_cause() {
             "requester home unavailable: unresolvable"
         )
     );
+    assert_eq!(recs[0].outcome.posture, "unauthorized");
 }
 
 /// The policy decides nothing: it pins no snapshot to decide a configured call on.
@@ -1181,14 +1182,16 @@ async fn a_configured_decision_past_its_bound_is_refused_uniformly() {
     );
     let bytes = Fixture::exchange_raw(client, task, &raw).await;
     assert_eq!(bytes, unknown);
+    let recs = request_records(&records);
     assert_eq!(
-        one_reason(&request_records(&records)),
+        one_reason(&recs),
         (
             "tool.invoke",
             "deny",
             "tool: the decision could not be evaluated"
         )
     );
+    assert_eq!(recs[0].outcome.posture, "unavailable");
 }
 
 #[tokio::test]
@@ -1290,6 +1293,7 @@ async fn every_configured_refusal_answers_the_same_bytes() {
             "tool.invoke: the obligation could not be signed"
         )
     );
+    assert_eq!(recs[0].outcome.posture, "unavailable");
 }
 
 #[tokio::test]

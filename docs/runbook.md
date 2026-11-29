@@ -450,7 +450,7 @@ choice). Connection, boot, reload and shutdown records carry no decision and no
 policy, and its record cites the rule for the last directory decided: on a permit,
 the requested directory; on a deny, the one refused.
 
-**A `tool.invoke` record (#771).** A permit names its `Tool(...)` grant in `rule` and the rule that permitted the workspace mount in `mount_rule`, which no other record carries. Its `object` is the invocation id (32 lowercase hex), the id the signed launch carries and the launch helper's metrics will carry (#772). Every `tool.invoke` record carries the call's `conversation` when it names one. A refusal's `reason` is the precise cause (for example `tool.invoke: no deadline`); the caller is answered `not authorized` whatever it is.
+**A `tool.invoke` record (#771).** A permit names its `Tool(...)` grant in `rule` and the rule that permitted the workspace mount in `mount_rule`, which no other record carries. Its `object` is the invocation id (32 lowercase hex), the id the signed launch carries and the launch helper's metrics will carry (#772). Every `tool.invoke` record carries the call's `conversation` when it names one. A refusal's `reason` is the precise cause (for example `tool.invoke: no deadline`); the caller is answered `not authorized` whatever it is. Its `posture` is `unavailable` when the kernel could not decide or seal the call (a decision past its bound, a busy worker pool or home lookup, or a clock, random or signing failure), and `unauthorized` otherwise.
 
 **macOS: a `DEGRADED` mirror line means "read the JSONL" (#275/#273).** The
 unified log delivers one line and drops anything past 1015 bytes. With identity
