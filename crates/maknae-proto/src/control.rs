@@ -125,6 +125,7 @@ pub enum StopScope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HelperNotice {
     Stop(StopScope),
+    Release(StopScope),
 }
 
 impl sealed::Sealed for HelperNotice {}
@@ -134,6 +135,7 @@ impl NoticeBody for HelperNotice {
     fn kind(&self) -> &'static str {
         match self {
             HelperNotice::Stop(_) => "stop",
+            HelperNotice::Release(_) => "release",
         }
     }
 }
@@ -500,15 +502,27 @@ mod tests {
         ]
     }
 
+    fn all_orders() -> Vec<(HelperNotice, &'static str)> {
+        all_scopes()
+            .into_iter()
+            .flat_map(|scope| {
+                [
+                    (HelperNotice::Stop(scope.clone()), "stop"),
+                    (HelperNotice::Release(scope), "release"),
+                ]
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_helper_stop_round_trips_for_every_scope() {
-        for scope in all_scopes() {
+    fn a_helper_order_round_trips_for_every_scope() {
+        for (order, kind) in all_orders() {
             let response = ControlResponse::<HelperNotice> {
                 protocol_version: PROTOCOL_VERSION,
                 result: Ok(vec![Notice {
                     id: NoticeId([1; 16]),
                     task: None,
-                    body: HelperNotice::Stop(scope.clone()),
+                    body: order.clone(),
                 }]),
             };
             let b = encode_control_response(&response).unwrap();
@@ -516,19 +530,19 @@ mod tests {
                 decode_control_response::<HelperNotice>(&b).unwrap(),
                 response
             );
-            assert_eq!(HelperNotice::Stop(scope).kind(), "stop");
+            assert_eq!(order.kind(), kind);
         }
     }
 
     #[test]
-    fn a_helper_stop_fits_its_notice_cap() {
-        for scope in all_scopes() {
+    fn a_helper_order_fits_its_notice_cap() {
+        for (order, _) in all_orders() {
             let mut b = Vec::new();
             ciborium::into_writer(
                 &Notice {
                     id: NoticeId([0xff; 16]),
                     task: Some(TaskId([0xff; 16])),
-                    body: HelperNotice::Stop(scope),
+                    body: order,
                 },
                 &mut b,
             )

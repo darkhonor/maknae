@@ -1,7 +1,7 @@
 //! The launch helper's test stand-in (#771): the contract #755's helper must meet. It verifies
 //! the kernel's signature, refuses a replayed or expired launch, checks the uid, the credential
 //! frame and the workspace descriptor, and stops by task, by launcher, by the dead-man rule, by
-//! the kernel's control-plane order and at each launch's deadline.
+//! the kernel's control-plane order (held until its release) and at each launch's deadline.
 use crate::launch::{LaunchError, LaunchExit, LaunchInputs, Launched, Launcher};
 use maknae_config::AgentId;
 use maknae_io::credential::LaunchCredentials;
@@ -61,7 +61,6 @@ enum SeenFile {
 struct Running {
     launcher: u64,
     task: Option<TaskId>,
-    uid: i64,
     deadline: u64,
     exit: oneshot::Sender<LaunchExit>,
 }
@@ -76,7 +75,16 @@ struct LauncherState {
 struct Registration {
     launcher: u64,
     seq: u64,
+    helper_seq: u64,
     task: Option<TaskId>,
+}
+
+/// A non-task stop that covers this helper's uid, held until its `Release`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Held {
+    Agent(AgentId),
+    User(u32),
+    Site,
 }
 
 struct State {
@@ -89,6 +97,10 @@ struct State {
     stop_calls: usize,
     unresolved: Vec<String>,
     stopped_tasks: std::collections::BTreeSet<TaskId>,
+    held: std::collections::BTreeSet<Held>,
+    registered_all: u64,
+    cutoff_helper: u64,
+    unheld_releases: Vec<StopScope>,
     exits: Vec<(InvocationId, LaunchExit)>,
     dead_men: usize,
 }
@@ -109,9 +121,12 @@ impl State {
         }
     }
 
-    /// A stopped task is never launched for again; a launcher's stop cuts what it registered before.
+    /// A stopped task is never launched for again, nor anything while a scope stop is held; a
+    /// launcher's stop, and a scope stop even once released, cut what was registered before it.
     fn cut(&self, reg: &Registration) -> bool {
         reg.task.is_some_and(|t| self.stopped_tasks.contains(&t))
+            || !self.held.is_empty()
+            || reg.helper_seq <= self.cutoff_helper
             || self
                 .launchers
                 .get(&reg.launcher)
@@ -203,6 +218,10 @@ impl StandIn {
                 stop_calls: 0,
                 unresolved: Vec::new(),
                 stopped_tasks: Default::default(),
+                held: Default::default(),
+                registered_all: 0,
+                cutoff_helper: 0,
+                unheld_releases: Vec::new(),
                 exits: Vec::new(),
                 dead_men: 0,
             }),
@@ -237,24 +256,28 @@ impl StandIn {
         }
     }
 
-    /// The kernel's control-plane order.
+    /// The kernel's control-plane order. A non-task stop holds until its `Release`; a task stop
+    /// has none.
     pub fn order(&self, notice: &Notice<HelperNotice>) {
         let mut st = self.shared.lock();
         match &notice.body {
-            HelperNotice::Stop(scope) => match scope {
-                StopScope::Task(t) => st.stop_task(*t),
-                StopScope::Agent(name) => {
-                    match AgentId::parse(name.as_str())
-                        .ok()
-                        .and_then(|a| self.shared.agents.get(&a).copied())
-                    {
-                        Some(uid) => st.stop_where(|r| r.uid == i64::from(uid)),
-                        None => st.unresolved.push(name.as_str().to_owned()),
-                    }
+            HelperNotice::Stop(StopScope::Task(t)) => st.stop_task(*t),
+            HelperNotice::Stop(scope) => {
+                if let Some(held) = self.shared.covering(&mut st, scope) {
+                    st.held.insert(held);
+                    st.cutoff_helper = st.registered_all;
+                    st.stop_where(|_| true);
                 }
-                StopScope::User(uid) => st.stop_where(|r| r.uid == i64::from(*uid)),
-                StopScope::Site => st.stop_where(|_| true),
-            },
+            }
+            HelperNotice::Release(scope) => {
+                let lifted = self
+                    .shared
+                    .covering(&mut st, scope)
+                    .is_some_and(|held| st.held.remove(&held));
+                if !lifted {
+                    st.unheld_releases.push(scope.clone());
+                }
+            }
         }
     }
 
@@ -295,6 +318,11 @@ impl StandIn {
     pub fn unresolved_agents(&self) -> Vec<String> {
         self.shared.lock().unresolved.clone()
     }
+
+    /// `Release` orders that lifted nothing.
+    pub fn unheld_releases(&self) -> Vec<StopScope> {
+        self.shared.lock().unheld_releases.clone()
+    }
 }
 
 impl Shared {
@@ -307,17 +335,40 @@ impl Shared {
         self.lock().stop_where(|r| r.deadline <= now);
     }
 
+    /// The held stop a non-task scope names when it covers this helper's uid; every launch here
+    /// runs as that uid, so such a scope covers all of them.
+    fn covering(&self, st: &mut State, scope: &StopScope) -> Option<Held> {
+        match scope {
+            StopScope::Task(_) => None,
+            StopScope::Agent(name) => {
+                let agent = AgentId::parse(name.as_str())
+                    .ok()
+                    .filter(|a| self.agents.contains_key(a));
+                let Some(agent) = agent else {
+                    st.unresolved.push(name.as_str().to_owned());
+                    return None;
+                };
+                (self.agents.get(&agent) == Some(&self.uid)).then_some(Held::Agent(agent))
+            }
+            StopScope::User(uid) => (*uid == self.uid).then_some(Held::User(*uid)),
+            StopScope::Site => Some(Held::Site),
+        }
+    }
+
     fn register(&self, launcher: u64, signed: &WireObligation) -> Registration {
         let task = match signed.params.get("task") {
             Some(WireAttr::Str(t)) => t.parse().ok(),
             _ => None,
         };
         let mut st = self.lock();
+        st.registered_all += 1;
+        let helper_seq = st.registered_all;
         let l = st.launchers.entry(launcher).or_default();
         l.registered += 1;
         Registration {
             launcher,
             seq: l.registered,
+            helper_seq,
             task,
         }
     }
@@ -388,7 +439,6 @@ impl Shared {
                     Running {
                         launcher: reg.launcher,
                         task: reg.task,
-                        uid,
                         deadline,
                         exit: tx,
                     },
@@ -1391,6 +1441,137 @@ mod tests {
                 "{scope:?}"
             );
         }
+    }
+
+    fn covering_scopes(r: &Rig) -> [StopScope; 3] {
+        [
+            StopScope::Agent(maknae_proto::AgentName::parse("hobi").unwrap()),
+            StopScope::User(r.euid),
+            StopScope::Site,
+        ]
+    }
+
+    fn release(scope: StopScope) -> Notice<HelperNotice> {
+        Notice {
+            id: maknae_proto::NoticeId([8; 16]),
+            task: None,
+            body: HelperNotice::Release(scope),
+        }
+    }
+
+    /// A launch held at the hook while `scope` is stopped and then released still never runs.
+    async fn a_scope_stop_in_flight_cuts_the_launch(scope: StopScope) {
+        let r = rig();
+        let s = r.stand_in(Behaviour::Run);
+        let mut l = s.launcher();
+        let release_hook = held_at_the_hook(&s, &mut l, r.signed(1, Some(task(1)))).await;
+        s.order(&notice(scope.clone()));
+        s.order(&release(scope.clone()));
+        assert!(s.unheld_releases().is_empty(), "{scope:?}");
+        release_hook.send(()).unwrap();
+        assert_eq!(
+            until_exit(&s, InvocationId([1; 16])).await,
+            LaunchExit::Stopped,
+            "{scope:?}"
+        );
+        nothing_ran(&s);
+        let later = launch(&mut l, r.signed(2, Some(task(1)))).await.unwrap();
+        assert_eq!(
+            s.running(),
+            [(later.invocation, Some(task(1)))],
+            "{scope:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_stop_in_flight_cuts_the_launch() {
+        let r = rig();
+        a_scope_stop_in_flight_cuts_the_launch(covering_scopes(&r)[0].clone()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_user_stop_in_flight_cuts_the_launch() {
+        let r = rig();
+        a_scope_stop_in_flight_cuts_the_launch(covering_scopes(&r)[1].clone()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_site_stop_in_flight_cuts_the_launch() {
+        let r = rig();
+        a_scope_stop_in_flight_cuts_the_launch(covering_scopes(&r)[2].clone()).await;
+    }
+
+    #[tokio::test]
+    async fn a_scope_stop_holds_until_its_release() {
+        let r = rig();
+        for (n, scope) in covering_scopes(&r).into_iter().enumerate() {
+            let s = r.stand_in(Behaviour::Run);
+            let mut l = s.launcher();
+            let base = n as u8 * 3;
+            let before = r.signed(base + 1, Some(task(1)));
+            s.order(&notice(scope.clone()));
+            let got = launch(&mut l, before).await.unwrap();
+            assert_eq!(exit_of(got).await, LaunchExit::Stopped, "{scope:?}");
+            let fresh = launch(&mut l, r.signed(base + 2, Some(task(2))))
+                .await
+                .unwrap();
+            assert_eq!(exit_of(fresh).await, LaunchExit::Stopped, "{scope:?}");
+            nothing_ran(&s);
+            s.order(&release(scope.clone()));
+            assert!(s.unheld_releases().is_empty(), "{scope:?}");
+            let after = launch(&mut l, r.signed(base + 3, Some(task(1))))
+                .await
+                .unwrap();
+            assert_eq!(
+                s.running(),
+                [(after.invocation, Some(task(1)))],
+                "{scope:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_release_lifts_only_its_own_scope() {
+        let r = rig();
+        let s = r.stand_in(Behaviour::Run);
+        let mut l = s.launcher();
+        s.order(&notice(StopScope::Site));
+        s.order(&notice(StopScope::User(r.euid)));
+        s.order(&release(StopScope::Site));
+        let got = launch(&mut l, r.signed(1, None)).await.unwrap();
+        assert_eq!(exit_of(got).await, LaunchExit::Stopped);
+        nothing_ran(&s);
+        s.order(&release(StopScope::User(r.euid)));
+        let _after = launch(&mut l, r.signed(2, None)).await.unwrap();
+        assert_eq!(s.running().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_release_of_a_scope_not_stopped_is_recorded_and_changes_nothing() {
+        let r = rig();
+        let s = r.stand_in(Behaviour::Run);
+        let mut l = s.launcher();
+        s.order(&notice(StopScope::Task(task(1))));
+        let unheld = [
+            StopScope::Site,
+            StopScope::User(r.euid),
+            StopScope::User(r.euid + 1),
+            StopScope::Agent(maknae_proto::AgentName::parse("hobi").unwrap()),
+            StopScope::Agent(maknae_proto::AgentName::parse("jin").unwrap()),
+            StopScope::Task(task(1)),
+        ];
+        for scope in unheld.clone() {
+            s.order(&release(scope));
+        }
+        assert_eq!(s.unheld_releases(), unheld);
+        let stopped = launch(&mut l, r.signed(1, Some(task(1)))).await.unwrap();
+        assert_eq!(
+            exit_of(stopped).await,
+            LaunchExit::Stopped,
+            "a task stop has no release"
+        );
+        let other = launch(&mut l, r.signed(2, Some(task(2)))).await.unwrap();
+        assert_eq!(s.running(), [(other.invocation, Some(task(2)))]);
     }
 
     #[test]
