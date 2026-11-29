@@ -103,6 +103,13 @@ crates/maknae-vault/src/stream.rs|let _ = std::fs::remove_file(&self.path);
 crates/maknae-kernel/src/handler.rs|owner: None,
 crates/maknae-kernel/src/handler.rs|mode_mask: None,
 
+# #771: the launch helper's test stand-in (cfg(test) or test-support only) checks its
+# runtime dir and seen-id file by mode alone. maknae-loop has no euid source outside its
+# dev-dependencies, and the runtime dir is the test's own; #755's real helper owns the
+# runtime-dir label and owner checks.
+crates/maknae-loop/src/stand_in.rs|owner: None,
+crates/maknae-loop/src/stand_in.rs|owner: None,
+
 # The fs.stat target requirement (delegated.rs::verify_stat_delegated, #161): location
 # only, for the same reason as delegated_plan above; nlink is required unless a directory.
 crates/maknae-io/src/delegated.rs|owner: None,

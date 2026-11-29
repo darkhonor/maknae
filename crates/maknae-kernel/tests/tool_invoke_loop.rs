@@ -140,7 +140,8 @@ impl maknae_loop::send::Wire for Conn {
 }
 
 /// The loop's own client over the real kernel, its request frame checked to be on
-/// `ToolInvoke` exactly when `as_tool` holds `true`; every frame passes through untouched.
+/// `ToolInvoke` exactly when `as_tool` holds `true`, and on `ToolInvoke` or `ToolCatalog`
+/// when it is `None`; every frame passes through untouched.
 struct RelayDial<'a> {
     fx: &'a Fixture,
     records: Arc<Records>,
@@ -164,13 +165,21 @@ async fn relay(
         return;
     };
     let decoded = maknae_proto::decode_request(&request).unwrap();
-    if let Some(as_tool) = as_tool {
-        assert_eq!(
+    match as_tool {
+        Some(as_tool) => assert_eq!(
             matches!(decoded.verb, Verb::ToolInvoke { .. }),
             as_tool,
             "{:?}",
             decoded.verb
-        );
+        ),
+        None => assert!(
+            matches!(
+                decoded.verb,
+                Verb::ToolInvoke { .. } | Verb::ToolCatalog { .. }
+            ),
+            "{:?}",
+            decoded.verb
+        ),
     }
     assert_eq!(maknae_proto::class_of(&decoded.verb), class);
     maknae_proto::write_frame(&mut kernel, class, &request)

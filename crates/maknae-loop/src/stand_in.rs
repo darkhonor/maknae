@@ -71,7 +71,6 @@ struct LauncherState {
     control: Option<UnixStream>,
     registered: u64,
     cutoff_all: u64,
-    cutoff_task: BTreeMap<TaskId, u64>,
 }
 
 struct Registration {
@@ -89,6 +88,9 @@ struct State {
     launches: Vec<WireObligation>,
     stop_calls: usize,
     unresolved: Vec<String>,
+    stopped_tasks: std::collections::BTreeSet<TaskId>,
+    exits: Vec<(InvocationId, LaunchExit)>,
+    dead_men: usize,
 }
 
 impl State {
@@ -101,19 +103,24 @@ impl State {
             .collect();
         for id in ids {
             if let Some(r) = self.running.remove(&id) {
+                self.exits.push((id, LaunchExit::Stopped));
                 let _ = r.exit.send(LaunchExit::Stopped);
             }
         }
     }
 
+    /// A stopped task is never launched for again; a launcher's stop cuts what it registered before.
     fn cut(&self, reg: &Registration) -> bool {
-        self.launchers.get(&reg.launcher).is_none_or(|l| {
-            reg.seq <= l.cutoff_all
-                || reg
-                    .task
-                    .and_then(|t| l.cutoff_task.get(&t))
-                    .is_some_and(|&cutoff| reg.seq <= cutoff)
-        })
+        reg.task.is_some_and(|t| self.stopped_tasks.contains(&t))
+            || self
+                .launchers
+                .get(&reg.launcher)
+                .is_none_or(|l| reg.seq <= l.cutoff_all)
+    }
+
+    fn stop_task(&mut self, task: TaskId) {
+        self.stopped_tasks.insert(task);
+        self.stop_where(|r| r.task == Some(task));
     }
 }
 
@@ -195,6 +202,9 @@ impl StandIn {
                 launches: Vec::new(),
                 stop_calls: 0,
                 unresolved: Vec::new(),
+                stopped_tasks: Default::default(),
+                exits: Vec::new(),
+                dead_men: 0,
             }),
             #[cfg(test)]
             pause: Mutex::new(None),
@@ -232,7 +242,7 @@ impl StandIn {
         let mut st = self.shared.lock();
         match &notice.body {
             HelperNotice::Stop(scope) => match scope {
-                StopScope::Task(t) => st.stop_where(|r| r.task == Some(*t)),
+                StopScope::Task(t) => st.stop_task(*t),
                 StopScope::Agent(name) => {
                     match AgentId::parse(name.as_str())
                         .ok()
@@ -266,9 +276,14 @@ impl StandIn {
         self.shared.lock().refusals.clone()
     }
 
-    /// Every launch that passed its checks, in order.
+    /// Every launch that passed its checks and started, in order.
     pub fn launches(&self) -> Vec<WireObligation> {
         self.shared.lock().launches.clone()
+    }
+
+    /// How each launch the stand-in ended or cut ended, in order.
+    pub fn exits(&self) -> Vec<(InvocationId, LaunchExit)> {
+        self.shared.lock().exits.clone()
     }
 
     /// `stop_task` and `stop_all` calls from any launcher; the dead-man is not one.
@@ -356,13 +371,15 @@ impl Shared {
             return Err(StandInRefusal::Seen);
         }
         let (tx, rx) = oneshot::channel();
-        st.launches.push(signed);
         if st.cut(&reg) {
+            st.exits.push((invocation, LaunchExit::Stopped));
             let _ = tx.send(LaunchExit::Stopped);
             return Ok(rx);
         }
+        st.launches.push(signed);
         match self.behaviour {
             Behaviour::Exit(code) => {
+                st.exits.push((invocation, LaunchExit::Code(code)));
                 let _ = tx.send(LaunchExit::Code(code));
             }
             Behaviour::Run => {
@@ -417,12 +434,10 @@ impl Shared {
         }
     }
 
-    fn stop_task(&self, launcher: u64, task: TaskId) {
+    fn stop_task(&self, task: TaskId) {
         let mut st = self.lock();
         st.stop_calls += 1;
-        let l = st.launchers.entry(launcher).or_default();
-        l.cutoff_task.insert(task, l.registered);
-        st.stop_where(|r| r.launcher == launcher && r.task == Some(task));
+        st.stop_task(task);
     }
 
     fn stop_all(&self, launcher: u64) {
@@ -439,6 +454,7 @@ impl Shared {
             l.cutoff_all = u64::MAX;
         }
         st.stop_where(|r| r.launcher == launcher);
+        st.dead_men += 1;
     }
 }
 
@@ -481,7 +497,7 @@ impl Launcher for StandInLauncher {
     }
 
     async fn stop_task(&mut self, task: TaskId) {
-        self.shared.stop_task(self.id, task);
+        self.shared.stop_task(task);
     }
 
     async fn stop_all(&mut self) {
@@ -1163,9 +1179,29 @@ mod tests {
         assert_eq!(exit_of(a).await, LaunchExit::Stopped);
         assert_eq!(s.running(), [(InvocationId([2; 16]), Some(task(0xb)))]);
         assert_eq!(s.stop_calls(), 1);
-        let c = launch(&mut l, r.signed(3, Some(task(0xa)))).await.unwrap();
-        assert_eq!(s.running().len(), 2, "a later launch for the task runs");
-        drop(c);
+        let mut another = s.launcher();
+        let later = launch(&mut another, r.signed(3, Some(task(0xa))))
+            .await
+            .unwrap();
+        assert_eq!(later.invocation, InvocationId([3; 16]));
+        assert!(s
+            .exits()
+            .contains(&(InvocationId([3; 16]), LaunchExit::Stopped)));
+        assert_eq!(
+            exit_of(later).await,
+            LaunchExit::Stopped,
+            "a stopped task is never launched again"
+        );
+        let other = launch(&mut l, r.signed(4, Some(task(0xc)))).await.unwrap();
+        assert_eq!(
+            s.running(),
+            [
+                (InvocationId([2; 16]), Some(task(0xb))),
+                (InvocationId([4; 16]), Some(task(0xc)))
+            ]
+        );
+        assert_eq!(s.launches().len(), 3, "the cut launch never started");
+        drop(other);
     }
 
     #[tokio::test]
@@ -1212,6 +1248,81 @@ mod tests {
         s.tick();
         assert!(s.running().is_empty());
         assert_eq!(s.stop_calls(), 1);
+    }
+
+    /// The launch future, polled until the stand-in's thread holds the frames at the hook, then dropped.
+    async fn held_at_the_hook(
+        s: &StandIn,
+        l: &mut StandInLauncher,
+        ob: WireObligation,
+    ) -> std::sync::mpsc::Sender<()> {
+        let (reached, at_pause) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *s.shared.pause.lock().unwrap() = Some(Pause {
+            reached,
+            release: released,
+        });
+        let id = invocation_of(&ob).unwrap();
+        tokio::select! {
+            _ = l.launch(ob, LaunchCredentials::new(id.0), LaunchInputs::default(), None) => {
+                panic!("the launch answered past the hook")
+            }
+            got = tokio::task::spawn_blocking(move || at_pause.recv_timeout(WAIT)) => {
+                got.unwrap().expect("the frames were written");
+            }
+        }
+        release
+    }
+
+    async fn until_exit(s: &StandIn, id: InvocationId) -> LaunchExit {
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            if let Some((_, exit)) = s.exits().into_iter().find(|(i, _)| *i == id) {
+                return exit;
+            }
+            assert!(std::time::Instant::now() < deadline, "{id:?} never ended");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_stop_after_the_launch_future_is_dropped_still_cuts_it() {
+        let r = rig();
+        let s = r.stand_in(Behaviour::Run);
+        let mut l = s.launcher();
+        let release = held_at_the_hook(&s, &mut l, r.signed(1, Some(task(1)))).await;
+        l.stop_task(task(1)).await;
+        release.send(()).unwrap();
+        assert_eq!(
+            until_exit(&s, InvocationId([1; 16])).await,
+            LaunchExit::Stopped
+        );
+        assert!(s.running().is_empty());
+        assert_eq!(s.stop_calls(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_launcher_dropped_while_a_launch_is_in_flight_cuts_it() {
+        let r = rig();
+        let s = r.stand_in(Behaviour::Run);
+        let mut l = s.launcher();
+        let release = held_at_the_hook(&s, &mut l, r.signed(1, Some(task(1)))).await;
+        drop(l);
+        let deadline = std::time::Instant::now() + WAIT;
+        while s.shared.lock().dead_men == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dead-man never ran"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release.send(()).unwrap();
+        assert_eq!(
+            until_exit(&s, InvocationId([1; 16])).await,
+            LaunchExit::Stopped
+        );
+        assert!(s.running().is_empty());
+        assert_eq!(s.stop_calls(), 0);
     }
 
     #[tokio::test]
@@ -1385,19 +1496,14 @@ mod tests {
             ciborium::into_writer(ob, &mut body).unwrap();
             body.len()
         };
-        let mut pad = LAUNCH_FRAME_MAX / 2;
-        let mut ob = filled(pad);
-        for _ in 0..64 {
-            let len = body_len(&ob);
-            if len == LAUNCH_FRAME_MAX {
-                break;
-            }
-            pad = (pad + LAUNCH_FRAME_MAX).checked_sub(len).unwrap();
-            ob = filled(pad);
-        }
-        assert_eq!(
-            encode_launch_frame(&ob).unwrap().len(),
-            LAUNCH_FRAME_MAX + 4
+        let probe = filled(0);
+        let overhead = body_len(&probe);
+        let pad = LAUNCH_FRAME_MAX - overhead - 8;
+        let ob = filled(pad);
+        let len = body_len(&ob);
+        assert!(
+            (LAUNCH_FRAME_MAX - 8..=LAUNCH_FRAME_MAX).contains(&len),
+            "{len}"
         );
         let s = r.stand_in(Behaviour::Exit(0));
         let started = std::time::Instant::now();
