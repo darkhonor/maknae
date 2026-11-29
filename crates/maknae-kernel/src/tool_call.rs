@@ -275,8 +275,14 @@ fn stamp_argv(resource: &mut Attributes, mode: &str, argv: &[String], bound: &Wo
     }
 }
 
-/// Renders or checks the call against the pinned catalog and stamps its resource facts;
-/// the server is the selected binding's.
+fn only_server<'a>(bound: &WorkBound<'a>) -> Option<&'a str> {
+    match bound.bindings.as_slice() {
+        [Binding::Git(git)] => Some(git.server.as_str()),
+        _ => None,
+    }
+}
+
+/// Renders or checks the call against the pinned catalog and stamps its resource facts.
 fn resolve<'a>(
     tools: &'a ToolsCatalog,
     work: Work<'a>,
@@ -292,14 +298,13 @@ fn resolve<'a>(
         .get(program)
         .ok_or_else(|| denied("tool: program not in the entry", Citation::default()))?;
     let bound = work.bound();
-    let mut server = None;
     let wrong = |call: &str| {
         denied(
             format!("tool: {name}/{program} does not take {call}"),
             Citation::default(),
         )
     };
-    let call = match (&command.form, &req.call) {
+    let (call, server) = match (&command.form, &req.call) {
         (
             CommandForm::Grammar {
                 shapes,
@@ -315,18 +320,21 @@ fn resolve<'a>(
                 )
             })?;
             let selected = select(&bound, req.binding)?;
-            server = selected.as_ref().map(|s| s.git.server.as_str());
+            let server = selected.as_ref().map(|s| s.git.server.as_str());
             let values = stamp_selected(resource, selected.as_ref())?;
             let rendered = template
                 .render(&slots.0, &values)
                 .map_err(|r| call_refusal(&r))?;
             stamp_shape(resource, shape, template, &rendered);
-            LaunchCall::Shape {
-                name: shape,
-                shape: template,
-                grammar_canonical,
-                rendered,
-            }
+            (
+                LaunchCall::Shape {
+                    name: shape,
+                    shape: template,
+                    grammar_canonical,
+                    rendered,
+                },
+                server,
+            )
         }
         (CommandForm::Open, CallInput::Open { argv }) => {
             if req.binding.is_some() {
@@ -334,7 +342,7 @@ fn resolve<'a>(
             }
             check_open_argv(argv).map_err(|r| call_refusal(&r))?;
             stamp_argv(resource, TOOL_MODE_OPEN, argv, &bound);
-            LaunchCall::Open { argv }
+            (LaunchCall::Open { argv }, only_server(&bound))
         }
         (CommandForm::Positional(_), CallInput::Open { argv }) => {
             if req.binding.is_some() {
@@ -342,7 +350,7 @@ fn resolve<'a>(
             }
             check_open_argv(argv).map_err(|r| call_refusal(&r))?;
             stamp_argv(resource, TOOL_MODE_POSITIONAL, argv, &bound);
-            LaunchCall::Positional { argv }
+            (LaunchCall::Positional { argv }, only_server(&bound))
         }
         (CommandForm::Grammar { .. }, CallInput::Open { .. }) => return Err(wrong("an open call")),
         (CommandForm::Open | CommandForm::Positional(_), CallInput::Shape { .. }) => {
@@ -463,7 +471,6 @@ fn decide_pinned(
 /// `pinned`; a slot or argv refusal never reaches the PDP. `subject.stamp`'s task must be
 /// `work`, or the call is refused as malformed. `workspace` is the mount root, or the
 /// audit reason a mounting entry is refused with; an entry that mounts nothing ignores it.
-/// `site` is the live site forge list a person's binding is matched against.
 pub(crate) fn decide_tool_call(
     pinned: &dyn PinnedPolicy,
     subject: &SubjectFacts<'_>,
@@ -1506,6 +1513,39 @@ mod tests {
         assert!(matches!(on(&github()), ToolCallDecision::Permitted { .. }));
         assert_eq!(
             uncited(on(&ForgeSet::empty())),
+            denied("tool: github.com is no longer the host of one forge")
+        );
+    }
+
+    #[test]
+    fn two_personal_forges_on_one_host_are_ambiguous_once_the_site_drops_it() {
+        let (_g, c) = pdp(&[], NO_SENSITIVE);
+        let personal = |name: &str| maknae_proto::PersonalForge {
+            name: name.into(),
+            kind: "git".into(),
+            host: "github.com".into(),
+            provider: "github".into(),
+        };
+        let forges = vec![personal("sentinel-768-a"), personal("sentinel-768-b")];
+        let asked = [maknae_proto::BindingRequest::Git(maknae_proto::GitRef {
+            server: "github.com".into(),
+            base: "o/r".into(),
+            change: None,
+        })];
+        assert!(crate::conversation::scope::validate(&asked, &forges, &github()).is_ok());
+        let rec = ConversationRecord {
+            forges,
+            ..conversation(vec![git("o/r", None)])
+        };
+        assert_eq!(
+            uncited(decide_on(
+                &c,
+                &Stamp::Client,
+                Work::Conversation(&rec),
+                forge_list("open"),
+                ROOT,
+                &ForgeSet::empty(),
+            )),
             denied("tool: github.com is no longer the host of one forge")
         );
     }

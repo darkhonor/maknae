@@ -1840,7 +1840,6 @@ fn selecting(mut verb: Verb, index: u64) -> Verb {
     verb
 }
 
-/// Every byte and the request records for one request, decided over the site forges.
 async fn answer_768(fx: &Fixture, verb: Verb) -> (Vec<u8>, Vec<AuditRecord>) {
     let records = Records::new(0);
     let (client, task, raw) = fx.start_with_live(
@@ -2023,7 +2022,6 @@ fn set_of(items: &[&str]) -> WireAttr {
     WireAttr::Set(items.iter().map(|s| s.to_string()).collect())
 }
 
-/// The request was refused with `reason`, answered the one uniform refusal, and no permit.
 async fn refused_768(fx: &Fixture, verb: Verb, reason: &str) {
     let (bytes, recs) = answer_768(fx, verb).await;
     assert_eq!(one_reason(&recs), ("tool.invoke", "deny", reason));
@@ -2206,4 +2204,58 @@ async fn a_vault_class_is_unchanged_for_a_person() {
     ] {
         assert_eq!(ob.params.get(key), None, "{key}");
     }
+}
+
+#[tokio::test]
+async fn a_persons_positional_call_with_one_binding_names_its_own_credential() {
+    let (_ca, signer) = ca_signer();
+    let fx = bound_fixture("ti768-pos-one").with_signer(signer);
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let (bytes, recs) = answer_768(
+        &fx,
+        citing(
+            positional("sentinel-768-nobind", "gh", &["api", "x"]),
+            &conv,
+        ),
+    )
+    .await;
+    let ob = permitted_launch(&decoded(&bytes).await, &recs);
+    let got = |k: &str| ob.params.get(k).cloned();
+    assert_eq!(
+        got(maknae_proto::launch::CREDENTIAL_SOURCE),
+        Some(WireAttr::Str(maknae_proto::launch::OWN_FORGE.into()))
+    );
+    assert_eq!(
+        got(maknae_proto::launch::CREDENTIAL_SERVER),
+        Some(WireAttr::Str(FORGE_768.into()))
+    );
+    assert_eq!(
+        got(maknae_proto::launch::CREDENTIAL_DELIVERY),
+        Some(set_of(&["env:GH_TOKEN", "git-credential-file"]))
+    );
+}
+
+#[tokio::test]
+async fn a_persons_positional_call_with_two_bindings_is_refused_for_a_forge_class() {
+    let fx = bound_fixture("ti768-pos-two");
+    let conv = open_bound(&fx, &[(FORGE_768, "alice/one"), (FORGE_768, "alice/two")]).await;
+    refused_768(
+        &fx,
+        citing(
+            positional("sentinel-768-nobind", "gh", &["api", "x"]),
+            &conv,
+        ),
+        "tool: sentinel-768-nobind needs a binding for its credential",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_non_credential_positional_call_with_two_bindings_is_unchanged() {
+    let (_ca, signer) = ca_signer();
+    let fx = bound_fixture("ti768-pos-plain").with_signer(signer);
+    let conv = open_bound(&fx, &[(FORGE_768, "alice/one"), (FORGE_768, "alice/two")]).await;
+    let (bytes, recs) = answer_768(&fx, citing(pos_fetch(), &conv)).await;
+    let ob = permitted_launch(&decoded(&bytes).await, &recs);
+    assert_eq!(ob.params.get(maknae_proto::launch::CREDENTIAL_SOURCE), None);
 }
