@@ -2508,28 +2508,35 @@ async fn an_agents_mount_outside_its_partition_is_refused() {
             &Records::new(0),
         )
         .await;
-    let foreign = w.root.join(format!(
-        "tasks/users/{}",
-        nix::unistd::geteuid().as_raw() + 1
-    ));
-    std::fs::create_dir_all(&foreign).unwrap();
-    let records = Records::new(0);
-    let bytes = w
-        .agent_raw_delegating(
-            "hobi",
-            cargo_argv("sentinel-771-rw", &["build"]),
-            Some(id),
-            &records,
-            Some(&foreign),
-        )
-        .await;
+    let euid = nix::unistd::geteuid().as_raw();
+    let mount = |dir: std::path::PathBuf| {
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = &w;
+        async move {
+            let records = Records::new(0);
+            let bytes = w
+                .agent_raw_delegating(
+                    "hobi",
+                    cargo_argv("sentinel-771-rw", &["build"]),
+                    Some(id),
+                    &records,
+                    Some(&dir),
+                )
+                .await;
+            let recs = tool_records(&records);
+            assert_eq!(recs.len(), 1, "{recs:?}");
+            (bytes, recs[0].outcome.reason.clone())
+        }
+    };
+    let (bytes, reason) = mount(w.root.join(format!("tasks/users/{}", euid + 1))).await;
     assert_eq!(bytes, unknown);
-    let recs = tool_records(&records);
-    assert_eq!(recs.len(), 1, "{recs:?}");
-    assert!(
-        recs[0].outcome.reason.starts_with("partition: "),
-        "{recs:?}"
+    assert_eq!(
+        reason,
+        "partition: the mount lies outside the task's partition"
     );
+    let (_, reason) = mount(w.root.join(format!("tasks/users/{euid}"))).await;
+    // The world's signer signs no launch: the call passed every operand and the mount.
+    assert_eq!(reason, "tool.invoke: the obligation could not be signed");
 }
 
 #[tokio::test]

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maknae_config::AgentId;
+use maknae_io::DirectoryIdentity;
 use maknae_proto::tool::{ARGV_SHAPE, ARGV_SLOT, BINDING_SLOT};
 use maknae_proto::{InvocationId, Payload, SlotValue, ToolCall, WireObligation};
 use maknae_security::{tool_launch as key, workspace_mask, AttrValue, Lane, Obligation};
@@ -174,7 +175,7 @@ fn now_ms() -> Option<u64> {
 fn sealed_or_refused(
     decision: Option<ToolCallDecision>,
     conversation: Option<&str>,
-    workspace: Option<DirIdentity>,
+    workspace: Option<DirectoryIdentity>,
     signer: &dyn TaskSigner,
 ) -> Outcome {
     match decision {
@@ -381,12 +382,6 @@ impl SealRefusal {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DirIdentity {
-    pub(crate) dev: u64,
-    pub(crate) ino: u64,
-}
-
 pub(crate) fn deadline_ms(
     entry_lifetime: Option<&str>,
     command_timeout: Option<&str>,
@@ -413,7 +408,7 @@ fn int(n: u64) -> Option<AttrValue> {
 pub(crate) fn seal(
     obligations: Vec<Obligation>,
     conversation: Option<&str>,
-    workspace: Option<DirIdentity>,
+    workspace: Option<DirectoryIdentity>,
     now_ms: u64,
     signer: &dyn TaskSigner,
 ) -> Result<Sealed, SealRefusal> {
@@ -535,7 +530,7 @@ mod tests {
         }
     }
 
-    const ID7: Option<DirIdentity> = Some(DirIdentity { dev: 7, ino: 11 });
+    const ID7: Option<DirectoryIdentity> = Some(DirectoryIdentity { dev: 7, ino: 11 });
 
     #[test]
     fn the_deadline_is_the_earlier_of_lifetime_and_timeout() {
@@ -668,11 +663,11 @@ mod tests {
     fn seal_refuses_an_identity_that_does_not_fit_an_int() {
         let signer = Recording::default();
         for dir in [
-            DirIdentity {
+            DirectoryIdentity {
                 dev: u64::MAX,
                 ino: 1,
             },
-            DirIdentity {
+            DirectoryIdentity {
                 dev: 1,
                 ino: u64::MAX,
             },

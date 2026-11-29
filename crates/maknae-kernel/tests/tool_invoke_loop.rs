@@ -922,11 +922,37 @@ fn swap_fixture(tag: &str) -> (Fixture, std::path::PathBuf, OwnedFd) {
 async fn a_root_renamed_after_the_open_is_decided_on_the_opened_inode() {
     let (fx, proj, fd) = swap_fixture("ti771-renamed");
     std::fs::create_dir(&proj).unwrap();
+    let mine = fd.try_clone().unwrap();
     let (bytes, recs) = delegating(&fx, in_conversation(rw_build()), Some(fd)).await;
     let ob = permitted_launch(&decoded(&bytes).await, &recs);
     assert_eq!(
         param_str(&ob, "workspace.root"),
         fx.root.join("moved").to_str().unwrap()
+    );
+    assert_signed_identity(&ob, &mine, &proj);
+}
+
+/// The signed `workspace.dev`/`workspace.ino` are `held`'s, not those of what `swapped` now names.
+fn assert_signed_identity(ob: &WireObligation, held: &OwnedFd, swapped: &Path) {
+    let signed = (
+        ob.params.get("workspace.dev"),
+        ob.params.get("workspace.ino"),
+    );
+    let int = |id: maknae_io::DirectoryIdentity| {
+        (
+            Some(WireAttr::Int(i64::try_from(id.dev).unwrap())),
+            Some(WireAttr::Int(i64::try_from(id.ino).unwrap())),
+        )
+    };
+    let signed = (signed.0.cloned(), signed.1.cloned());
+    assert_eq!(
+        signed,
+        int(maknae_io::directory_identity(held.as_fd()).unwrap())
+    );
+    let now: OwnedFd = std::fs::File::open(swapped).unwrap().into();
+    assert_ne!(
+        signed,
+        int(maknae_io::directory_identity(now.as_fd()).unwrap())
     );
 }
 
@@ -934,11 +960,13 @@ async fn a_root_renamed_after_the_open_is_decided_on_the_opened_inode() {
 async fn a_root_swapped_for_a_symlink_after_the_open_is_decided_on_the_opened_inode() {
     let (fx, proj, fd) = swap_fixture("ti771-symlinked");
     std::os::unix::fs::symlink("/etc", &proj).unwrap();
+    let mine = fd.try_clone().unwrap();
     let (bytes, recs) = delegating(&fx, in_conversation(rw_build()), Some(fd)).await;
     let ob = permitted_launch(&decoded(&bytes).await, &recs);
     let root = param_str(&ob, "workspace.root");
     assert_eq!(root, fx.root.join("moved").to_str().unwrap());
     assert!(!root.contains("/etc"), "{root}");
+    assert_signed_identity(&ob, &mine, &proj);
 }
 
 #[tokio::test]

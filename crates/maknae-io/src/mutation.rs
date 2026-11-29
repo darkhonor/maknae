@@ -179,7 +179,8 @@ pub fn directory_identity(fd: BorrowedFd<'_>) -> Result<DirectoryIdentity, IoErr
         Ok(_) => nix::errno::Errno::ENOTDIR,
         Err(e) => e,
     };
-    Err(io_error(errno, &crate::delegated::delegated_path(fd)?))
+    let named = crate::delegated::delegated_path(fd).unwrap_or_default();
+    Err(io_error(errno, &named))
 }
 
 fn same_path(actual: &Path, expected: &Path) -> Result<(), IoError> {
@@ -1756,6 +1757,18 @@ mod tests {
                 ..
             })
         ));
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let refused = directory_identity(socket.as_fd());
+        assert!(
+            matches!(
+                refused,
+                Err(IoError::Io {
+                    kind: crate::IoKind::NotADirectory,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
     }
 
     #[test]

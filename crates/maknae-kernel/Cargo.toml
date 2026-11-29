@@ -68,3 +68,5 @@ maknae-agent = { path = "../maknae-agent" }
 # (tests/task_loop.rs, tests/agent_daemon.rs). DEV-ONLY, as maknae-agent above.
 maknae-loop = { path = "../maknae-loop", features = ["test-support"] }
 maknae-seal = { path = "../maknae-seal" }
+# signal: the mount fixtures sweep entries whose test process is gone (`kill(pid, 0)`).
+nix = { version = "0.32", default-features = false, features = ["user", "poll", "socket", "signal"] }

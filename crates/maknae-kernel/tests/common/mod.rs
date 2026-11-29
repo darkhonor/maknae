@@ -389,9 +389,57 @@ pub fn write_shipped_gh_grammar(config_dir: &std::path::Path) {
 
 pub struct DirGuard(pub PathBuf);
 
-/// A base a workspace mount can name: the mount refuses every temp directory as a system one.
+const MOUNTABLE_NEEDS: &str = "mount tests need a writable home outside SYSTEM_PATHS";
+
+/// `<home>/.cache/maknae-tests`, owner-only: the mount refuses every temp directory as a
+/// system one. Entries left by a test process that is gone are swept.
 pub fn mountable_base() -> PathBuf {
-    maknae_io::session_home().expect("the test euid has a home")
+    let home = maknae_io::session_home()
+        .unwrap_or_else(|| panic!("{MOUNTABLE_NEEDS}: the test euid has no home"));
+    let base = home.join(".cache").join("maknae-tests");
+    let usable = |r: std::io::Result<()>| {
+        if let Err(e) = r {
+            panic!("{MOUNTABLE_NEEDS}: {}: {e}", base.display())
+        }
+    };
+    usable(std::fs::create_dir_all(&base));
+    usable(std::fs::set_permissions(
+        &base,
+        std::fs::Permissions::from_mode(0o700),
+    ));
+    let meta = std::fs::symlink_metadata(&base)
+        .unwrap_or_else(|e| panic!("{MOUNTABLE_NEEDS}: {}: {e}", base.display()));
+    let me = nix::unistd::geteuid().as_raw();
+    assert!(
+        meta.is_dir() && std::os::unix::fs::MetadataExt::uid(&meta) == me,
+        "{MOUNTABLE_NEEDS}: {} is not a directory the test euid owns",
+        base.display()
+    );
+    sweep_departed(&base);
+    base
+}
+
+fn sweep_departed(base: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.rsplit('_').next())
+            .and_then(|p| p.parse::<i32>().ok());
+        if pid.is_some_and(|pid| pid > 0 && !alive(pid)) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    !matches!(
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+        Err(nix::errno::Errno::ESRCH)
+    )
 }
 
 impl std::ops::Deref for DirGuard {
@@ -464,6 +512,7 @@ impl Fixture {
         policy_tail: &str,
     ) -> Self {
         let root = base.join(format!("mutation_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = root.canonicalize().unwrap();
