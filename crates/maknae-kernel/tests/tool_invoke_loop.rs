@@ -784,7 +784,11 @@ async fn a_granted_configured_call_answers_a_signed_launch_and_is_recorded() {
     let (ca, signer) = ca_signer();
     let fx = tools_fixture("ti771-granted", true).with_signer(signer);
     let before = unix_now().as_millis();
-    let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["build", "--x"])).await;
+    let (bytes, recs) = raw_answer(
+        &fx,
+        in_conversation(argv_call("sentinel-771-open", &["build", "--x"])),
+    )
+    .await;
     let after = unix_now().as_millis();
     let ob = permitted_launch(&decoded(&bytes).await, &recs);
     let Some(WireAttr::Int(deadline)) = ob.params.get("deadline") else {
@@ -811,6 +815,31 @@ async fn a_granted_configured_call_answers_a_signed_launch_and_is_recorded() {
     assert_eq!(recs[0].subject.role.as_deref(), Some("user"));
     assert!(recs[0].rule.is_some(), "{recs:?}");
     assert_eq!(recs[0].mount_rule, None);
+    assert_eq!(recs[0].conversation.as_deref(), Some(common::CONV));
+    assert_eq!(
+        ob.params.get("conversation"),
+        Some(&WireAttr::Str(common::CONV.into()))
+    );
+    let (_, recs) = raw_answer(
+        &fx,
+        in_conversation(argv_call("sentinel-771-nope", &["build"])),
+    )
+    .await;
+    assert_eq!(
+        one_reason(&recs),
+        ("tool.invoke", "deny", "tool: unknown or disabled entry")
+    );
+    assert_eq!(recs[0].conversation.as_deref(), Some(common::CONV));
+}
+
+fn in_conversation(verb: Verb) -> Verb {
+    let Verb::ToolInvoke { call, .. } = verb else {
+        unreachable!("a ToolInvoke")
+    };
+    Verb::ToolInvoke {
+        call,
+        conversation: Some(common::CONV.into()),
+    }
 }
 
 #[tokio::test]
@@ -863,6 +892,23 @@ async fn a_configured_call_with_an_unacceptable_conversation_is_refused_uniforml
     );
 }
 
+#[tokio::test]
+async fn a_configured_call_with_no_home_is_refused_with_the_homes_cause() {
+    let fx = tools_fixture("ti771-nohome", true);
+    let (unknown, _) = raw_answer(&fx, argv_call("sentinel-771-nope", &["build"])).await;
+    let fx = fx.with_requester_home(None);
+    let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["build"])).await;
+    assert_eq!(bytes, unknown);
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "requester home unavailable: unresolvable"
+        )
+    );
+}
+
 /// The policy decides nothing: it pins no snapshot to decide a configured call on.
 #[tokio::test]
 async fn a_configured_call_under_an_authorizer_that_pins_no_policy_is_refused_uniformly() {
@@ -883,6 +929,91 @@ async fn a_configured_call_under_an_authorizer_that_pins_no_policy_is_refused_un
     assert_eq!(
         one_reason(&request_records(&records)),
         ("tool.invoke", "deny", "tool: the authorizer pins no policy")
+    );
+}
+
+type Pdp = maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>;
+
+/// The real PDP, whose pinned snapshot is handed over only after the decide bound.
+struct StallsThePin(Arc<Pdp>);
+
+const PIN_STALL: Duration = Duration::from_millis(2500);
+
+impl maknae_security::Authorizer for StallsThePin {
+    fn decide(&self, req: &maknae_security::Request) -> maknae_security::Verdict {
+        self.0.decide(req)
+    }
+    fn decide_reporting_role(
+        &self,
+        req: &maknae_security::Request,
+    ) -> (maknae_security::Verdict, Option<&'static str>) {
+        self.0.decide_reporting_role(req)
+    }
+    fn decide_cited(&self, req: &maknae_security::Request) -> maknae_security::Decided {
+        self.0.decide_cited(req)
+    }
+    fn decide_cited_all(&self, reqs: &[maknae_security::Request]) -> Vec<maknae_security::Decided> {
+        self.0.decide_cited_all(reqs)
+    }
+}
+
+impl maknae_kernel::SensitiveNow for StallsThePin {
+    fn sensitive_now(&self) -> Arc<maknae_config::SensitiveList> {
+        self.0.sensitive_now()
+    }
+}
+
+impl maknae_kernel::CatalogNow for StallsThePin {
+    fn catalog_now(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Result<
+        Arc<maknae_authz_basic::catalog::SubjectCatalog>,
+        maknae_authz_basic::catalog::CatalogError,
+    > {
+        self.0.catalog_now(uid, forges)
+    }
+    fn catalog_stamp(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Option<maknae_proto::CatalogDigest> {
+        self.0.catalog_stamp(uid, forges)
+    }
+    fn forge_credentials(&self, agent_uid: u32) -> Vec<maknae_proto::CredentialRef> {
+        self.0.forge_credentials(agent_uid)
+    }
+    fn with_pinned_tools(&self, f: &mut dyn FnMut(Option<&maknae_kernel::PinnedTools<'_>>)) {
+        std::thread::sleep(PIN_STALL);
+        self.0.with_pinned_tools(f)
+    }
+}
+
+/// A configured call whose decision outlives the decide bound is refused uniformly.
+#[tokio::test]
+async fn a_configured_decision_past_its_bound_is_refused_uniformly() {
+    let fx = tools_fixture("ti771-stall", true);
+    let (unknown, _) = raw_answer(&fx, argv_call("sentinel-771-nope", &["build"])).await;
+    let records = Records::new(0);
+    let (client, task, raw) = fx.start_with_authorizer(
+        Arc::new(StallsThePin(fx.authorizer())),
+        argv_call("sentinel-771-open", &["build"]),
+        None,
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        None,
+        maknae_kernel::unavailable_egress(),
+    );
+    let bytes = Fixture::exchange_raw(client, task, &raw).await;
+    assert_eq!(bytes, unknown);
+    assert_eq!(
+        one_reason(&request_records(&records)),
+        (
+            "tool.invoke",
+            "deny",
+            "tool: the decision could not be evaluated"
+        )
     );
 }
 
@@ -966,9 +1097,14 @@ async fn every_configured_refusal_answers_the_same_bytes() {
     }
     let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["test"])).await;
     assert_eq!(bytes, unknown);
-    let (action, result, reason) = one_reason(&recs);
-    assert_eq!((action, result), ("tool.invoke", "deny"));
-    assert!(!reason.is_empty() && reason != "authorized", "{reason}");
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "role user: no capability entry for tool.invoke"
+        )
+    );
     let unsigned = tools_fixture("ti771-same-unsigned", true).with_signer(Arc::new(NoLaunchSigner));
     let (bytes, recs) = raw_answer(&unsigned, argv_call("sentinel-771-open", &["build"])).await;
     assert_eq!(bytes, unknown);
@@ -988,7 +1124,14 @@ async fn an_ungranted_open_call_is_refused_and_a_granted_one_permitted() {
     let (unknown, _) = raw_answer(&fx, argv_call("sentinel-771-nope", &["build"])).await;
     let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["test"])).await;
     assert_eq!(bytes, unknown);
-    assert_eq!(one_reason(&recs).1, "deny");
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "role user: no capability entry for tool.invoke"
+        )
+    );
     let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["build", "--x"])).await;
     permitted_launch(&decoded(&bytes).await, &recs);
 }
@@ -1002,9 +1145,10 @@ async fn a_role_without_tool_invoke_is_refused_with_the_tools_configured() {
     let fx = tools_fixture("ti771-role", false);
     let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["build"])).await;
     assert_eq!(bytes, unknown);
-    let (action, result, reason) = one_reason(&recs);
-    assert_eq!((action, result), ("tool.invoke", "deny"));
-    assert!(!reason.is_empty() && reason != "authorized", "{reason}");
+    assert_eq!(
+        one_reason(&recs),
+        ("tool.invoke", "deny", "role user: no rule for tool.invoke")
+    );
 }
 
 fn maxima_call() -> Verb {

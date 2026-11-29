@@ -2336,7 +2336,7 @@ async fn a_cited_configured_tool_entry_is_refused_with_the_task_stamp() {
     );
 }
 
-const HOBI_TOOLS_771: &str = "schema_version: 1\npermissions:\n  allow: [\"Tool(sentinel-771-open cargo build *)\", \"Tool(sentinel-771-rw cargo build *)\", \"Tool(sentinel-771-forever cargo build *)\"]\n";
+const HOBI_TOOLS_771: &str = "schema_version: 1\npermissions:\n  allow: [\"Tool(sentinel-771-issues gh:issue.view)\", \"Tool(sentinel-771-open cargo build *)\", \"Tool(sentinel-771-rw cargo build *)\", \"Tool(sentinel-771-forever cargo build *)\"]\n";
 const TOOL_ROLES_771: &str = "roles:\n  user:\n    allow: [\"session.task\", \"tool.invoke\"]\n";
 
 /// hobi granted the 771 open entries under a site deny of `cargo build --release`.
@@ -2463,10 +2463,12 @@ async fn every_configured_refusal_on_the_agent_channel_answers_the_same_bytes() 
     assert_eq!(bytes, unknown);
     let recs = tool_records(&records);
     assert_eq!(recs.len(), 1, "{recs:?}");
-    assert_eq!(recs[0].outcome.result, "deny");
-    assert!(
-        !recs[0].outcome.reason.is_empty() && recs[0].outcome.reason != "authorized",
-        "{recs:?}"
+    assert_eq!(
+        (
+            recs[0].outcome.result.as_str(),
+            recs[0].outcome.reason.as_str()
+        ),
+        ("deny", "role user: no capability entry for tool.invoke")
     );
 }
 
@@ -2602,6 +2604,204 @@ async fn a_cited_configured_call_carries_the_task_into_its_obligation() {
             Some(id.to_string()),
             Some(format!("uid:{}", w.me)),
         )
+    );
+}
+
+const HOST_771: &str = "git.sentinel-771.example";
+
+/// hobi's claimed task under `tool_world`, bound to `repos` on one forge, signed by `ca`.
+async fn bound_tool_task(
+    tag: &str,
+    repos: &[&str],
+) -> (World, maknae_vault::test_pki::TestCa, TaskId) {
+    use maknae_crypto::plane_key::PlaneKey;
+    let mut w = tool_world(tag);
+    let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+    w.agents.signer = Arc::new(CaSigner(ca.kernel(PlaneKey::MlDsa87, None)));
+    w.forges = maknae_config::forges_from_section(Some(
+        &maknae_config::load_str(&format!(
+            "- {{ name: sentinel-771-forge, kind: git, host: {HOST_771}, provider: gitlab }}\n"
+        ))
+        .unwrap(),
+    ))
+    .unwrap();
+    let Verb::TaskSubmit { mut task, .. } = submit("hobi", "sentinel-771-ask") else {
+        unreachable!()
+    };
+    task.bindings = repos
+        .iter()
+        .map(|repo| {
+            maknae_proto::BindingRequest::Git(maknae_proto::GitRef {
+                server: HOST_771.into(),
+                base: (*repo).into(),
+                change: Some(5),
+            })
+        })
+        .collect();
+    let records = Records::new(0);
+    let view = match w
+        .ask_with(
+            Verb::TaskSubmit {
+                task,
+                forge_tokens: maknae_proto::ForgeTokens::default(),
+            },
+            &records,
+        )
+        .await
+    {
+        RespResult::Ok(Payload::TaskAccepted(v)) => v,
+        other => panic!("{other:?}: {:?}", reasons(&records)),
+    };
+    let id = view.task.to_id();
+    assert_eq!(w.claimed("hobi").await, id);
+    (w, ca, id)
+}
+
+fn view_issue(slots: Vec<(&str, maknae_proto::SlotValue)>) -> Verb {
+    configured_call("sentinel-771-issues", "gh", "issue.view", slots)
+}
+
+fn number(n: &str) -> (&'static str, maknae_proto::SlotValue) {
+    ("number", maknae_proto::SlotValue::Text(secret(n)))
+}
+
+#[tokio::test]
+async fn a_bound_shape_call_answers_a_signed_launch_of_its_rendered_argv() {
+    const REPO: &str = "sentinel-771/alpha";
+    let (w, ca, id) = bound_tool_task("tool771-shape", &[REPO]).await;
+    for (case, slots) in [
+        (
+            "selected",
+            vec![
+                number("7"),
+                (
+                    maknae_proto::tool::BINDING_SLOT,
+                    maknae_proto::SlotValue::Integer(0),
+                ),
+            ],
+        ),
+        ("the only binding", vec![number("7")]),
+    ] {
+        let records = Records::new(0);
+        let raw = w
+            .agent_raw("hobi", view_issue(slots), Some(id), &records)
+            .await;
+        let mut cursor = &raw[..];
+        let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+        let answer = maknae_proto::decode_response(&frame).unwrap();
+        assert!(
+            matches!(answer.result, RespResult::Ok(Payload::ToolPermitted)),
+            "{case}: {answer:?} {:?}",
+            tool_records(&records)
+        );
+        let [ob] = answer.obligations.expect("obligations").try_into().unwrap();
+        assert_eq!(
+            ob.params.get("argv"),
+            Some(&maknae_proto::WireAttr::List(
+                ["issue", "view", "7", "-R", REPO]
+                    .map(String::from)
+                    .to_vec()
+            )),
+            "{case}"
+        );
+        assert_eq!(
+            ob.params.get("shape"),
+            Some(&maknae_proto::WireAttr::Str("issue.view".into()))
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(
+            maknae_vault::launch_sig::verify_launch(
+                &ca.trust(),
+                maknae_vault::test_pki::TRUST_DOMAIN,
+                &ob,
+                now
+            ),
+            Ok(()),
+            "{case}"
+        );
+        let Some(maknae_proto::WireAttr::Str(invocation)) = ob.params.get("invocation.id") else {
+            panic!("{ob:?}");
+        };
+        let recs = tool_records(&records);
+        assert_eq!(recs.len(), 1, "{case}: {recs:?}");
+        assert_eq!(
+            (
+                recs[0].outcome.result.as_str(),
+                recs[0].outcome.reason.as_str(),
+                recs[0].object.as_deref(),
+                recs[0].subject.task_id.clone(),
+                recs[0].rule.as_ref().map(|r| r.key.as_str()),
+            ),
+            (
+                "permit",
+                "authorized",
+                Some(invocation.as_str()),
+                Some(id.to_string()),
+                Some("rule:agents.hobi.permissions:allow:0"),
+            ),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_shape_call_on_two_bindings_must_select_one() {
+    let (w, _ca, id) =
+        bound_tool_task("tool771-two", &["sentinel-771/alpha", "sentinel-771/beta"]).await;
+    let unknown = w
+        .agent_raw(
+            "hobi",
+            cargo_argv("sentinel-771-nope", &["build"]),
+            Some(id),
+            &Records::new(0),
+        )
+        .await;
+    let records = Records::new(0);
+    let bytes = w
+        .agent_raw("hobi", view_issue(vec![number("7")]), Some(id), &records)
+        .await;
+    assert_eq!(bytes, unknown);
+    let recs = tool_records(&records);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(
+        (
+            recs[0].outcome.result.as_str(),
+            recs[0].outcome.reason.as_str()
+        ),
+        (
+            "deny",
+            "tool: malformed request: the task has 2 bindings; the call must select one"
+        )
+    );
+    let records = Records::new(0);
+    let selected = vec![
+        number("7"),
+        (
+            maknae_proto::tool::BINDING_SLOT,
+            maknae_proto::SlotValue::Integer(1),
+        ),
+    ];
+    let raw = w
+        .agent_raw("hobi", view_issue(selected), Some(id), &records)
+        .await;
+    let mut cursor = &raw[..];
+    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let answer = maknae_proto::decode_response(&frame).unwrap();
+    let shown = format!("{answer:?} {:?}", tool_records(&records));
+    let [ob] = answer
+        .obligations
+        .unwrap_or_else(|| panic!("{shown}"))
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        ob.params.get("argv"),
+        Some(&maknae_proto::WireAttr::List(
+            ["issue", "view", "7", "-R", "sentinel-771/beta"]
+                .map(String::from)
+                .to_vec()
+        ))
     );
 }
 

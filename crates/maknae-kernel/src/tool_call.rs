@@ -1533,15 +1533,15 @@ mod tests {
             l.str("task"),
             Some(task.signed.task.task_id.to_string().as_str())
         );
-        let ToolCallDecision::Refused { audit, .. } = decide(
-            &c,
-            Some(&task),
-            call(&["fetch", "--upload-pack=x"]),
-            AGENT_ROOT,
-        ) else {
-            panic!("deny_args permitted");
-        };
-        assert!(!audit.is_empty(), "{audit}");
+        assert_eq!(
+            uncited(decide(
+                &c,
+                Some(&task),
+                call(&["fetch", "--upload-pack=x"]),
+                AGENT_ROOT,
+            )),
+            denied("tool: denied argument 1 for github-read/git")
+        );
         assert_eq!(
             uncited(decide(&c, None, call(&["fetch", "origin"]), ROOT)),
             denied("tool: missing binding git for github-read")

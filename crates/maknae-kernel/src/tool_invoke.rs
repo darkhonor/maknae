@@ -129,17 +129,19 @@ pub(crate) fn configured_request(call: ToolCall) -> Result<ToolCallRequest, &'st
 pub(crate) async fn refuse_tool_invoke<S, E>(
     stream: &mut S,
     trail: &Trail<'_, E>,
+    conversation: Option<&str>,
     cited: &Citation,
     reason: &str,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     E: AuditEmit + Send + Sync,
 {
-    let rec = decision_record(
+    let mut rec = decision_record(
         trail.record(ACTION, "deny", reason, "unauthorized"),
         cited.role,
         cited.rule.as_ref(),
     );
+    rec.conversation = conversation.map(str::to_owned);
     trail.unauthorized(stream, &rec).await;
 }
 
@@ -204,7 +206,7 @@ pub(crate) struct Deciding<P> {
     pub(crate) conversations: Arc<dyn ConversationStore>,
     pub(crate) signer: Arc<dyn TaskSigner>,
     pub(crate) lane: Lane,
-    pub(crate) home: Option<PathBuf>,
+    pub(crate) home: Result<PathBuf, crate::authz::HomeUnavailable>,
     pub(crate) cited: Option<CitedTask>,
     pub(crate) stamped: Option<(AgentId, Option<TaskStamp>)>,
     pub(crate) timeout: Duration,
@@ -228,13 +230,16 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         .is_some_and(|c| !maknae_proto::conversation_id_is_acceptable(c))
     {
         let reason = "tool: malformed request: conversation id";
-        return refuse_tool_invoke(stream, trail, &Citation::default(), reason).await;
+        return refuse_tool_invoke(stream, trail, None, &Citation::default(), reason).await;
     }
+    let cited_conversation = conversation.clone();
+    let recorded = cited_conversation.as_deref();
     let req = match configured_request(call) {
         Ok(req) => req,
         Err(why) => {
             let reason = format!("tool: malformed request: {why}");
-            return refuse_tool_invoke(stream, trail, &Citation::default(), &reason).await;
+            return refuse_tool_invoke(stream, trail, recorded, &Citation::default(), &reason)
+                .await;
         }
     };
     let uid = trail.uid;
@@ -248,6 +253,14 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         stamped,
         timeout,
     } = deciding;
+    let home = match home {
+        Ok(home) => home,
+        Err(cause) => {
+            let reason = cause.reason();
+            return refuse_tool_invoke(stream, trail, recorded, &Citation::default(), &reason)
+                .await;
+        }
+    };
     let decided = crate::mutation::blocking(uid, timeout, move || {
         let gathered =
             crate::conversation::facts::gather(&*conversations, uid, conversation.as_deref(), None);
@@ -265,7 +278,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         let subject = SubjectFacts {
             lane,
             uid,
-            home: home.as_deref(),
+            home: Some(&home),
             conversation: gathered.as_ref().map(|(facts, _)| facts),
             personal: personal.as_ref(),
             stamp: &stamp,
@@ -298,7 +311,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
     .unwrap_or_else(|_| refused(UNEVALUATED, Citation::default()));
     match decided {
         Outcome::Refused { audit, cited } => {
-            refuse_tool_invoke(stream, trail, &cited, &audit).await;
+            refuse_tool_invoke(stream, trail, recorded, &cited, &audit).await;
         }
         Outcome::Sealed {
             sealed,
@@ -321,6 +334,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
                 trail.au3_1,
             );
             rec.mount_rule = mount.and_then(|m| m.rule.as_ref().map(rule_audit));
+            rec.conversation = cited_conversation;
             trail
                 .deliver_launch(
                     stream,

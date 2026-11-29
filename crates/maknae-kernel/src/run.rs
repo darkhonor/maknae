@@ -1396,7 +1396,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             conversations: Arc::clone(&conversations),
             signer: Arc::clone(&agents.signer),
             lane,
-            home: crate::authz::admitted_home(peer_uid, peer_dir).await.ok(),
+            home: crate::authz::admitted_home(peer_uid, peer_dir).await,
             cited,
             stamped: session.agent().map(|agent| (agent.clone(), task.clone())),
             timeout: authz_decide_timeout,
