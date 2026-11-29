@@ -1520,6 +1520,12 @@ fn resolve_shapes(
 mod tests {
     use super::*;
 
+    use crate::first_denied;
+
+    const HOMELAB: &str = include_str!("../../../packaging/common/tools-homelab.yaml");
+    const SENTINEL: &str = "sentinel-674-bad-entry";
+    const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
     #[test]
     fn duration_ms_parses_each_unit_and_refuses_the_rest() {
         for (text, ms) in [
@@ -1551,11 +1557,6 @@ mod tests {
             assert!(duration_ms(&format!("1{unit}")).is_some(), "{unit}");
         }
     }
-    use crate::first_denied;
-
-    const HOMELAB: &str = include_str!("../../../packaging/common/tools-homelab.yaml");
-    const SENTINEL: &str = "sentinel-674-bad-entry";
-    const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
     fn catalog(text: &str) -> ToolsCatalog {
         ToolsCatalog::parse_with(text, &crate::grammar::shipped_grammars()).unwrap()

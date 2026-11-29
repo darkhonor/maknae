@@ -89,8 +89,7 @@ impl maknae_kernel::TaskSigner for CaSigner {
         &self,
         ob: maknae_proto::WireObligation,
     ) -> Result<maknae_proto::WireObligation, TaskRefusal> {
-        maknae_vault::launch_sig::sign_launch(&self.identity, ob)
-            .map_err(|e| TaskRefusal::Unavailable(e.to_string()))
+        maknae_vault::launch_sig::sign_launch(&self.identity, ob).map_err(|_| TaskRefusal::Unsigned)
     }
 }
 

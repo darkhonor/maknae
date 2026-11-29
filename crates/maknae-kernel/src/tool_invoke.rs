@@ -20,6 +20,7 @@ pub(crate) struct Sealed {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SealRefusal {
+    Malformed,
     NoDeadline,
     NoWorkspace,
     Clock,
@@ -30,6 +31,7 @@ pub(crate) enum SealRefusal {
 impl SealRefusal {
     pub(crate) fn audit(self) -> &'static str {
         match self {
+            SealRefusal::Malformed => "tool.invoke: the obligations could not be sealed",
             SealRefusal::NoDeadline => "tool.invoke: no deadline",
             SealRefusal::NoWorkspace => "tool.invoke: the workspace was not identified",
             SealRefusal::Clock => "tool.invoke: no clock",
@@ -80,13 +82,13 @@ pub(crate) fn seal(
         let slot = match Forwarded::of(&ob.id) {
             Some(Forwarded::ToolLaunch) => &mut launch,
             Some(Forwarded::WorkspaceMask) => &mut mask,
-            None => return Err(SealRefusal::NoDeadline),
+            None => return Err(SealRefusal::Malformed),
         };
         if slot.replace(ob).is_some() {
-            return Err(SealRefusal::NoDeadline);
+            return Err(SealRefusal::Malformed);
         }
     }
-    let mut launch: Obligation = launch.ok_or(SealRefusal::NoDeadline)?;
+    let mut launch: Obligation = launch.ok_or(SealRefusal::Malformed)?;
     let deadline = deadline_ms(
         launch.params.str(key::LIFETIME_MAX),
         launch.params.str(key::TIMEOUT),
@@ -101,7 +103,7 @@ pub(crate) fn seal(
         Some(mask) => mask
             .params
             .list(workspace_mask::PATTERNS)
-            .ok_or(SealRefusal::NoWorkspace)?
+            .ok_or(SealRefusal::Malformed)?
             .to_vec(),
         None => Vec::new(),
     };
@@ -241,12 +243,12 @@ mod tests {
             vec![timed(), foreign],
         ] {
             let got = seal(set, None, None, 0, &signer);
-            assert_eq!(got.err(), Some(SealRefusal::NoDeadline));
+            assert_eq!(got.err(), Some(SealRefusal::Malformed));
         }
         let mut patternless = mask(&[]);
         patternless.params = Attributes::new();
         let got = seal(vec![timed(), patternless], None, None, 0, &signer);
-        assert_eq!(got.err(), Some(SealRefusal::NoWorkspace));
+        assert_eq!(got.err(), Some(SealRefusal::Malformed));
         assert!(signer.0.lock().unwrap().is_empty());
     }
 
@@ -374,6 +376,10 @@ mod tests {
     #[test]
     fn each_refusal_audits_its_reason() {
         for (refusal, text) in [
+            (
+                SealRefusal::Malformed,
+                "tool.invoke: the obligations could not be sealed",
+            ),
             (SealRefusal::NoDeadline, "tool.invoke: no deadline"),
             (
                 SealRefusal::NoWorkspace,
