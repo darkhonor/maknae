@@ -192,6 +192,8 @@ struct Shared {
     state: Mutex<State>,
     #[cfg(test)]
     pause: Mutex<Option<Pause>>,
+    #[cfg(test)]
+    persisted: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[cfg(test)]
@@ -261,6 +263,8 @@ impl StandIn {
             }),
             #[cfg(test)]
             pause: Mutex::new(None),
+            #[cfg(test)]
+            persisted: Mutex::new(None),
         });
         let reaper = Arc::downgrade(&shared);
         std::thread::spawn(move || reap(reaper));
@@ -469,11 +473,23 @@ impl Shared {
             st.seen = FileState::Damaged;
             return Err(StandInRefusal::Seen);
         }
+        #[cfg(test)]
+        if let Some(then) = self
+            .persisted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            then();
+        }
         let (tx, rx) = oneshot::channel();
         if st.cut(&reg) || stopped(&stops, reg.task, issued) {
             st.exits.push((invocation, LaunchExit::Stopped));
             let _ = tx.send(LaunchExit::Stopped);
             return Ok(rx);
+        }
+        if deadline <= (self.clock)() {
+            return Err(StandInRefusal::Expired);
         }
         st.launches.push(signed);
         match self.behaviour {
@@ -1063,6 +1079,23 @@ mod tests {
     fn nothing_ran(s: &StandIn) {
         assert!(s.running().is_empty(), "{:?}", s.running());
         assert!(s.launches().is_empty(), "{:?}", s.launches());
+    }
+
+    #[tokio::test]
+    async fn a_deadline_that_passes_during_acceptance_refuses_the_launch() {
+        let r = rig();
+        let s = r.stand_in(Behaviour::Run);
+        let mut l = s.launcher();
+        let ob = r.signed(1, None);
+        let now = Arc::clone(&r.now);
+        *s.shared.persisted.lock().unwrap() = Some(Box::new(move || {
+            now.fetch_add(MINUTE, Ordering::SeqCst);
+        }));
+        assert_eq!(launch(&mut l, ob).await.unwrap_err(), LaunchError::Refused);
+        assert_eq!(s.refusals(), [StandInRefusal::Expired]);
+        nothing_ran(&s);
+        assert!(s.exits().is_empty(), "{:?}", s.exits());
+        assert!(r.seen_ids().contains_key(&[1; 16]), "the id stays spent");
     }
 
     #[tokio::test]
