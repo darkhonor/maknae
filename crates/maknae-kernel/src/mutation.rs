@@ -547,7 +547,7 @@ fn authorize<P: Authorizer>(
     Ok((decided, label))
 }
 
-fn owned_personal(record: Option<&ConversationRecord>, uid: u32) -> Option<AttrValue> {
+pub(crate) fn owned_personal(record: Option<&ConversationRecord>, uid: u32) -> Option<AttrValue> {
     record
         .filter(|rec| rec.owner == uid)
         .map(|rec| AttrValue::Set(rec.sensitive.iter().cloned().collect()))

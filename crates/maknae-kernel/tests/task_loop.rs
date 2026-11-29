@@ -2157,7 +2157,7 @@ fn configured_tool() -> Verb {
     Verb::ToolInvoke {
         call: maknae_proto::ToolCall {
             entry: "sentinel-770-configured".into(),
-            program: None,
+            program: Some("sentinel-770-program".into()),
             shape: maknae_proto::tool::DEFAULT_SHAPE.into(),
             slots: Default::default(),
         },
@@ -2272,8 +2272,8 @@ async fn a_cited_tool_invoke_counts_and_renews_as_its_verb_does() {
     let hot = w.store().hot(&id).unwrap();
     assert_eq!(
         (hot.actions, hot.last_action, hot.lease_until),
-        (1, Some(T0 + 100), T0 + 100 + lease),
-        "a malformed call and a configured entry count and renew nothing"
+        (2, Some(T0 + 200), T0 + 200 + lease),
+        "a malformed call counts nothing; a configured call counts one and renews"
     );
 }
 
@@ -2306,7 +2306,7 @@ async fn a_cited_configured_tool_entry_is_refused_with_the_task_stamp() {
         ),
         (
             "tool.invoke",
-            "tool.invoke: entry not available",
+            "tool: unknown or disabled entry",
             Some("hobi"),
             Some(id.to_string()),
             Some(format!("uid:{}", w.me)),
@@ -2329,8 +2329,279 @@ async fn a_cited_configured_tool_entry_is_refused_with_the_task_stamp() {
         "{reasons:?}"
     );
     assert!(
-        !reasons.iter().any(|r| r.contains("entry not available")),
+        !reasons
+            .iter()
+            .any(|r| r.contains("unknown or disabled entry")),
         "{reasons:?}"
+    );
+}
+
+const HOBI_TOOLS_771: &str = "schema_version: 1\npermissions:\n  allow: [\"Tool(sentinel-771-open cargo build *)\", \"Tool(sentinel-771-rw cargo build *)\", \"Tool(sentinel-771-forever cargo build *)\"]\n";
+const TOOL_ROLES_771: &str = "roles:\n  user:\n    allow: [\"session.task\", \"tool.invoke\"]\n";
+
+/// hobi granted the 771 open entries under a site deny of `cargo build --release`.
+fn tool_world(tag: &str) -> World {
+    let w = world_in(tag, "user", TOOL_ROLES_771, HOBI_TOOLS_771, PLAIN);
+    common::write_0640(
+        &maknae_authz_basic::PolicyPaths::in_dir(&w.root).authz,
+        &format!(
+            "schema_version: 1\npermissions:\n  allow: []\n  deny: [\"Tool(sentinel-771-open cargo build --release*)\"]\n{TOOL_ROLES_771}"
+        ),
+    );
+    w.tools(common::TOOLS_771);
+    w
+}
+
+fn configured_call(
+    entry: &str,
+    program: &str,
+    shape: &str,
+    slots: Vec<(&str, maknae_proto::SlotValue)>,
+) -> Verb {
+    Verb::ToolInvoke {
+        call: maknae_proto::ToolCall {
+            entry: entry.into(),
+            program: Some(program.into()),
+            shape: shape.into(),
+            slots: slots
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect(),
+        },
+        conversation: None,
+    }
+}
+
+fn cargo_argv(entry: &str, argv: &[&str]) -> Verb {
+    configured_call(
+        entry,
+        "cargo",
+        maknae_proto::tool::ARGV_SHAPE,
+        vec![(
+            maknae_proto::tool::ARGV_SLOT,
+            maknae_proto::SlotValue::Args(argv.iter().map(|a| secret(a)).collect()),
+        )],
+    )
+}
+
+fn tool_records(records: &Records) -> Vec<maknae_audit_append::AuditRecord> {
+    records
+        .snapshot()
+        .into_iter()
+        .filter(|r| r.event == "request" && r.action == "tool.invoke")
+        .collect()
+}
+
+#[tokio::test]
+async fn every_configured_refusal_on_the_agent_channel_answers_the_same_bytes() {
+    let w = tool_world("tool771-same");
+    let id = w.submit("hobi", "a").await;
+    assert_eq!(w.claimed("hobi").await, id);
+    let records = Records::new(0);
+    let unknown = w
+        .agent_raw(
+            "hobi",
+            cargo_argv("sentinel-771-nope", &["build"]),
+            Some(id),
+            &records,
+        )
+        .await;
+    let recs = tool_records(&records);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].outcome.reason, "tool: unknown or disabled entry");
+    assert_eq!(recs[0].subject.task_id, Some(id.to_string()));
+    let mut cursor = &unknown[..];
+    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let answer = maknae_proto::decode_response(&frame).unwrap();
+    assert!(unauthorized(&answer.result), "{answer:?}");
+    let cases: Vec<(Verb, &str)> = vec![
+        (
+            configured_call("sentinel-771-issues", "gh", "sentinel-771-shape", vec![]),
+            "tool: shape not enabled for sentinel-771-issues/gh",
+        ),
+        (
+            configured_call(
+                "sentinel-771-issues",
+                "gh",
+                "issue.view",
+                vec![("number", maknae_proto::SlotValue::Bool(true))],
+            ),
+            "tool: malformed request: slot kind",
+        ),
+        (
+            cargo_argv("sentinel-771-open", &["build", "--release"]),
+            "denied by policy entry Tool(sentinel-771-open cargo build --release*)",
+        ),
+        (
+            cargo_argv("sentinel-771-forever", &["build"]),
+            "tool.invoke: no deadline",
+        ),
+    ];
+    for (verb, reason) in cases {
+        let records = Records::new(0);
+        let bytes = w.agent_raw("hobi", verb, Some(id), &records).await;
+        assert_eq!(bytes, unknown, "{reason}");
+        let recs = tool_records(&records);
+        assert_eq!(recs.len(), 1, "{reason}: {recs:?}");
+        assert_eq!(
+            (
+                recs[0].outcome.result.as_str(),
+                recs[0].outcome.reason.as_str()
+            ),
+            ("deny", reason)
+        );
+    }
+    let records = Records::new(0);
+    let bytes = w
+        .agent_raw(
+            "hobi",
+            cargo_argv("sentinel-771-open", &["test"]),
+            Some(id),
+            &records,
+        )
+        .await;
+    assert_eq!(bytes, unknown);
+    let recs = tool_records(&records);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].outcome.result, "deny");
+    assert!(
+        !recs[0].outcome.reason.is_empty() && recs[0].outcome.reason != "authorized",
+        "{recs:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "the workspace descriptor and the partition are decided in #771 Task 5"]
+async fn a_configured_mount_outside_the_tasks_partition_answers_the_same_bytes() {
+    let w = tool_world("tool771-partition");
+    let id = w.submit("hobi", "a").await;
+    assert_eq!(w.claimed("hobi").await, id);
+    let unknown = w
+        .agent_raw(
+            "hobi",
+            cargo_argv("sentinel-771-nope", &["build"]),
+            Some(id),
+            &Records::new(0),
+        )
+        .await;
+    let foreign = w.root.join("tasks/users/1001");
+    std::fs::create_dir_all(&foreign).unwrap();
+    let records = Records::new(0);
+    let bytes = w
+        .agent_raw_delegating(
+            "hobi",
+            cargo_argv("sentinel-771-rw", &["build"]),
+            Some(id),
+            &records,
+            Some(&foreign),
+        )
+        .await;
+    assert_eq!(bytes, unknown);
+    let recs = tool_records(&records);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert!(
+        recs[0].outcome.reason.starts_with("partition: "),
+        "{recs:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_forged_or_foreign_citation_on_a_configured_call_ends_the_session() {
+    let w = tool_world("tool771-citation");
+    let sugas = w.submit("suga", "theirs").await;
+    assert_eq!(w.claimed("suga").await, sugas);
+    for (cited, cause) in [
+        (sugas, "task-other-agent"),
+        (TaskId([0x77; 16]), "task-not-working"),
+    ] {
+        let records = Records::new(0);
+        let got = w
+            .agent_with(
+                "hobi",
+                cargo_argv("sentinel-771-open", &["build"]),
+                Some(cited),
+                &records,
+            )
+            .await;
+        assert!(got.as_ref().is_none_or(unauthorized), "{got:?}");
+        let recs = records.snapshot();
+        let reasons: Vec<_> = recs.iter().map(|r| r.outcome.reason.as_str()).collect();
+        assert!(reasons.iter().any(|r| r.contains(cause)), "{reasons:?}");
+        assert!(
+            recs.iter()
+                .filter(|r| r.event == "request")
+                .all(|r| r.outcome.result != "permit" && !r.outcome.reason.starts_with("tool")),
+            "{reasons:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cited_configured_call_carries_the_task_into_its_obligation() {
+    use maknae_crypto::plane_key::PlaneKey;
+    let mut w = tool_world("tool771-task");
+    let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+    w.agents.signer = Arc::new(CaSigner(ca.kernel(PlaneKey::MlDsa87, None)));
+    let id = w.submit("hobi", "a").await;
+    assert_eq!(w.claimed("hobi").await, id);
+    let records = Records::new(0);
+    let raw = w
+        .agent_raw(
+            "hobi",
+            cargo_argv("sentinel-771-open", &["build"]),
+            Some(id),
+            &records,
+        )
+        .await;
+    let mut cursor = &raw[..];
+    let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
+    let answer = maknae_proto::decode_response(&frame).unwrap();
+    assert!(
+        matches!(answer.result, RespResult::Ok(Payload::ToolPermitted)),
+        "{answer:?} {:?}",
+        reasons(&records)
+    );
+    let [ob] = answer.obligations.expect("obligations").try_into().unwrap();
+    assert_eq!(
+        ob.params.get("task"),
+        Some(&maknae_proto::WireAttr::Str(id.to_string()))
+    );
+    assert_eq!(
+        ob.params.get("subject.uid"),
+        Some(&maknae_proto::WireAttr::Int(i64::from(HOBI_UID)))
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(
+        maknae_vault::launch_sig::verify_launch(
+            &ca.trust(),
+            maknae_vault::test_pki::TRUST_DOMAIN,
+            &ob,
+            now
+        ),
+        Ok(())
+    );
+    let recs = tool_records(&records);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let Some(maknae_proto::WireAttr::Str(invocation)) = ob.params.get("invocation.id") else {
+        panic!("{ob:?}");
+    };
+    assert_eq!(
+        (
+            recs[0].outcome.result.as_str(),
+            recs[0].object.as_deref(),
+            recs[0].subject.agent.as_deref(),
+            recs[0].subject.task_id.clone(),
+            recs[0].subject.tasker.clone(),
+        ),
+        (
+            "permit",
+            Some(invocation.as_str()),
+            Some("hobi"),
+            Some(id.to_string()),
+            Some(format!("uid:{}", w.me)),
+        )
     );
 }
 

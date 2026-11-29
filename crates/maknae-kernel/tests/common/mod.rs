@@ -261,6 +261,7 @@ pub struct Fixture {
     pub requester_home: Option<PathBuf>,
     pub conversations: Arc<dyn maknae_kernel::ConversationStore>,
     pub take_turns: bool,
+    pub signer: Option<Arc<dyn maknae_kernel::TaskSigner>>,
 }
 
 pub fn conversations() -> Arc<dyn maknae_kernel::ConversationStore> {
@@ -309,6 +310,63 @@ pub fn euid_name() -> String {
         .expect("the test euid has a passwd entry")
         .name
 }
+
+pub const TOOLS_771: &str = concat!(
+    "schema_version: 1\n",
+    "credential_classes:\n",
+    "  github-issues-read:\n",
+    "    kind: github-app-installation\n",
+    "    source: minted-per-task\n",
+    "    narrowing: provider\n",
+    "    lifetime: { expires: 1h, revoke_on: task-outcome }\n",
+    "    minting: trust-plane\n",
+    "    delivery: [env:GH_TOKEN]\n",
+    "    app: maknae-github-issues-read\n",
+    "tools:\n",
+    "  sentinel-771-issues:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: { via: maknae-proxy, sites: [github.com, api.github.com] }\n",
+    "    workspace: none\n",
+    "    credential: github-issues-read\n",
+    "    output_to_model: redacted\n",
+    "    lifetime: { max: 5m }\n",
+    "    binds: { git: { resolver: git } }\n",
+    "    commands:\n",
+    "      gh: { grammar: gh, shapes: [issue.list, issue.status, issue.view], timeout: 2m }\n",
+    "  sentinel-771-open:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: none\n",
+    "    workspace: none\n",
+    "    output_to_model: redacted\n",
+    "    commands:\n",
+    "      cargo: { open: true, timeout: 1m }\n",
+    "  sentinel-771-git:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: none\n",
+    "    workspace: none\n",
+    "    output_to_model: redacted\n",
+    "    commands:\n",
+    "      git: { subcommands: [\"fetch *\"], timeout: 1m }\n",
+    "  sentinel-771-forever:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: none\n",
+    "    workspace: none\n",
+    "    output_to_model: redacted\n",
+    "    commands:\n",
+    "      cargo: { open: true }\n",
+    "  sentinel-771-rw:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: none\n",
+    "    workspace: rw\n",
+    "    output_to_model: redacted\n",
+    "    commands:\n",
+    "      cargo: { open: true, timeout: 1m }\n",
+);
 
 pub const EMPTY_SENSITIVE: &str = "schema_version: 1\nsensitive: []\n";
 
@@ -432,9 +490,19 @@ impl Fixture {
             requester_home: Some(root.clone()),
             conversations: seeded(nix::unistd::geteuid().as_raw(), root.to_str().unwrap()),
             take_turns: true,
+            signer: None,
             root,
             principal,
         }
+    }
+    pub fn with_tools(self, tools_yaml: &str) -> Self {
+        write_shipped_gh_grammar(&self.root);
+        write_0640(&self.root.join(maknae_config::TOOLS_FILE), tools_yaml);
+        self
+    }
+    pub fn with_signer(mut self, signer: Arc<dyn maknae_kernel::TaskSigner>) -> Self {
+        self.signer = Some(signer);
+        self
     }
     pub fn with_requester_home(mut self, home: Option<PathBuf>) -> Self {
         self.requester_home = home;
@@ -771,6 +839,13 @@ impl Fixture {
             self.take_turns,
         )
     }
+    fn admission(&self) -> maknae_kernel::AgentAdmission {
+        let mut admission = maknae_kernel::AgentAdmission::none();
+        if let Some(signer) = &self.signer {
+            admission.signer = Arc::clone(signer);
+        }
+        admission
+    }
     #[allow(clippy::too_many_arguments)]
     fn serve<P>(
         &self,
@@ -813,7 +888,7 @@ impl Fixture {
             no_baseline(),
             attempt_caps,
             Arc::clone(&self.conversations),
-            maknae_kernel::AgentAdmission::none(),
+            self.admission(),
         );
         let task = tokio::spawn(async move {
             let _turn = match turn {

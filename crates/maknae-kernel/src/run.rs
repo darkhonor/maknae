@@ -743,6 +743,7 @@ pub(crate) fn make_record(
         conversation: None,
         graph: None,
         rule: None,
+        mount_rule: None,
         policy_sha256: None,
         outcome: Outcome {
             result: result.to_string(),
@@ -1368,28 +1369,49 @@ pub async fn handle_with_attempt_caps<S, E, P>(
         return;
     }
 
-    // Only a configured entry is still a `ToolInvoke` here; a kernel entry was unwrapped at decode.
-    if let Verb::ToolInvoke { .. } = request.verb {
-        refuse_tool_invoke(
-            &mut stream,
-            &cfg,
-            class,
-            &emit,
-            &host,
-            &socket,
-            peer_uid,
-            peer_uri.as_deref(),
-            peer_user.as_deref(),
-            session_id,
-            seq,
-            &au3_1,
-        )
-        .await;
-        return;
-    }
-
     if let Some(t) = &task {
         agents.tasks.acted(&t.id, t.start);
+    }
+
+    if dispatch_verb(&request.verb) == Dispatch::ToolInvokeRequested {
+        let Verb::ToolInvoke { call, conversation } = request.verb else {
+            unreachable!("only a ToolInvoke dispatches as one")
+        };
+        let trail = Trail {
+            emit: &emit,
+            cfg: &cfg,
+            class,
+            host: &host,
+            socket: &socket,
+            uid: peer_uid,
+            peer_uri: peer_uri.as_deref(),
+            peer_user: peer_user.as_deref(),
+            session_id,
+            seq,
+            au3_1: &au3_1,
+            unseen: std::sync::Mutex::new(None),
+        };
+        let deciding = crate::tool_invoke::Deciding {
+            authorizer: Arc::clone(&authorizer),
+            conversations: Arc::clone(&conversations),
+            signer: Arc::clone(&agents.signer),
+            lane,
+            home: crate::authz::admitted_home(peer_uid, peer_dir).await.ok(),
+            cited,
+            stamped: session.agent().map(|agent| (agent.clone(), task.clone())),
+            timeout: authz_decide_timeout,
+        };
+        crate::tool_invoke::serve_tool_invoke(
+            &mut stream,
+            &trail,
+            call,
+            conversation,
+            delegated.take(),
+            deciding,
+        )
+        .await;
+        close_bounded(&mut stream).await;
+        return;
     }
 
     if matches!(
@@ -1799,7 +1821,8 @@ pub async fn handle_with_attempt_caps<S, E, P>(
         | Dispatch::ConversationListRequested
         | Dispatch::ConversationDeleteRequested
         | Dispatch::TaskRequested
-        | Dispatch::BoardRequested => {
+        | Dispatch::BoardRequested
+        | Dispatch::ToolInvokeRequested => {
             let appended = emit_request_outcome(
                 &emit,
                 &host,
@@ -1961,24 +1984,6 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 }
             }
             close_bounded(&mut stream).await;
-            return;
-        }
-        Dispatch::ToolInvokeRequested => {
-            refuse_tool_invoke(
-                &mut stream,
-                &cfg,
-                class,
-                &emit,
-                &host,
-                &socket,
-                peer_uid,
-                peer_uri.as_deref(),
-                peer_user.as_deref(),
-                session_id,
-                seq,
-                &au3_1,
-            )
-            .await;
             return;
         }
         Dispatch::NoBehaviour => {
@@ -3240,22 +3245,22 @@ pub(crate) fn collect_intent_reason(upto: u64) -> String {
     format!("acknowledge through {upto}; intent recorded")
 }
 
-struct Trail<'a, E> {
-    emit: &'a Arc<E>,
-    cfg: &'a TransportConfig,
-    class: FrameClass,
-    host: &'a str,
-    socket: &'a str,
-    uid: u32,
-    peer_uri: Option<&'a str>,
-    peer_user: Option<&'a str>,
-    session_id: u64,
-    seq: &'a Seq,
-    au3_1: &'a serde_json::Value,
-    unseen: std::sync::Mutex<Option<Pending<'a>>>,
+pub(crate) struct Trail<'a, E> {
+    pub(crate) emit: &'a Arc<E>,
+    pub(crate) cfg: &'a TransportConfig,
+    pub(crate) class: FrameClass,
+    pub(crate) host: &'a str,
+    pub(crate) socket: &'a str,
+    pub(crate) uid: u32,
+    pub(crate) peer_uri: Option<&'a str>,
+    pub(crate) peer_user: Option<&'a str>,
+    pub(crate) session_id: u64,
+    pub(crate) seq: &'a Seq,
+    pub(crate) au3_1: &'a serde_json::Value,
+    pub(crate) unseen: std::sync::Mutex<Option<Pending<'a>>>,
 }
 
-type Pending<'a> = std::pin::Pin<
+pub(crate) type Pending<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Option<maknae_proto::BoardUnseen>> + Send + 'a>,
 >;
 
@@ -3291,7 +3296,13 @@ fn unseen_count<'a, P: Authorizer + Send + Sync + 'static>(
 }
 
 impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
-    fn record(&self, action: &str, result: &str, reason: &str, posture: &str) -> AuditRecord {
+    pub(crate) fn record(
+        &self,
+        action: &str,
+        result: &str,
+        reason: &str,
+        posture: &str,
+    ) -> AuditRecord {
         request_outcome_record(
             self.host,
             self.socket,
@@ -3337,7 +3348,7 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
         }
     }
 
-    async fn unauthorized<S>(&self, stream: &mut S, rec: &AuditRecord)
+    pub(crate) async fn unauthorized<S>(&self, stream: &mut S, rec: &AuditRecord)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -3384,8 +3395,36 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.respond(stream, outcome, payload, role, rule, action, None)
+        self.respond(stream, outcome, payload, role, rule, action, None, None)
             .await
+    }
+
+    /// [`Self::deliver`] carrying a permitted tool call's signed launch.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn deliver_launch<S>(
+        &self,
+        stream: &mut S,
+        outcome: &AuditRecord,
+        payload: Payload,
+        role: Option<&'static str>,
+        rule: Option<&RuleCitation>,
+        action: &str,
+        obligations: Vec<maknae_proto::WireObligation>,
+    ) -> bool
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.respond(
+            stream,
+            outcome,
+            payload,
+            role,
+            rule,
+            action,
+            None,
+            Some(obligations),
+        )
+        .await
     }
 
     /// [`Self::deliver`] with the subject's catalog digest on the reply.
@@ -3403,8 +3442,17 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.respond(stream, outcome, payload, role, rule, action, catalog_digest)
-            .await
+        self.respond(
+            stream,
+            outcome,
+            payload,
+            role,
+            rule,
+            action,
+            catalog_digest,
+            None,
+        )
+        .await
     }
 
     /// Whether the outcome record was appended and the reply written within its bound.
@@ -3418,6 +3466,7 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
         rule: Option<&RuleCitation>,
         action: &str,
         catalog_digest: Option<CatalogDigest>,
+        obligations: Option<Vec<maknae_proto::WireObligation>>,
     ) -> bool
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -3426,6 +3475,7 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
             return false;
         }
         let mut response = Response::new(PROTOCOL_VERSION, RespResult::Ok(payload), catalog_digest);
+        response.obligations = obligations;
         let pending = self.unseen.lock().ok().and_then(|mut p| p.take());
         if let Some(count) = pending {
             response.board_unseen = count.await;
@@ -5780,58 +5830,6 @@ async fn refuse_oversize_bounded<S, E: AuditEmit + Send + Sync>(
         )
         .await;
     }
-}
-
-/// A configured `ToolInvoke`'s uniform refusal: the deny record, then `Unauthorized`
-/// gated on its append, then the close.
-#[allow(clippy::too_many_arguments)]
-async fn refuse_tool_invoke<S, E: AuditEmit + Send + Sync>(
-    stream: &mut S,
-    cfg: &TransportConfig,
-    class: FrameClass,
-    emit: &Arc<E>,
-    host: &str,
-    socket: &str,
-    peer_uid: u32,
-    peer_uri: Option<&str>,
-    peer_user: Option<&str>,
-    session_id: u64,
-    seq: &Seq,
-    au3_1: &serde_json::Value,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let appended = emit_request_outcome(
-        emit,
-        host,
-        socket,
-        peer_uid,
-        peer_uri,
-        peer_user,
-        None,
-        None,
-        session_id,
-        seq.next(),
-        "tool.invoke",
-        None,
-        None,
-        "deny",
-        "tool.invoke: entry not available",
-        "unauthorized",
-        au3_1,
-    )
-    .await;
-    if may_respond(appended) {
-        write_error_bounded(
-            stream,
-            cfg,
-            class,
-            ProtoErrCode::Unauthorized,
-            "not authorized",
-        )
-        .await;
-    }
-    close_bounded(stream).await;
 }
 
 /// The encode-failure corrective: practically unreachable (ciborium into a

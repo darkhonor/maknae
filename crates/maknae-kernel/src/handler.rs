@@ -628,10 +628,6 @@ impl TaskStamp {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub fn stamp_task_bindings(
     resource: &mut maknae_security::Attributes,
     cited: &crate::task::CitedTask,
@@ -932,10 +928,6 @@ pub fn discharge_plan(
 }
 
 /// The obligations a tool call forwards to its front end, each at most once.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Forwarded {
     ToolLaunch,
@@ -957,19 +949,11 @@ impl Forwarded {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub(crate) struct ToolCallDischarge {
     pub(crate) forward: Vec<maknae_security::Obligation>,
     pub(crate) audited: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub(crate) fn discharge_for_tool_call(
     obligations: &[maknae_security::Obligation],
 ) -> Result<ToolCallDischarge, UnhonorableObligation> {

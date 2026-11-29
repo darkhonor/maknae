@@ -1,7 +1,7 @@
 //! The tool-call decision (#674 PR 3a, spec §5.6): one pinned snapshot renders the call,
 //! decides `tool.invoke`, mounts the workspace and assembles `tool.launch`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use maknae_config::{
     check_open_argv, Bound, CallRefusal, CommandForm, ForgeKind, Rendered, Shape,
@@ -14,7 +14,8 @@ use maknae_security::{
     RESOURCE_REACH_GIT_BASE, RESOURCE_REACH_GIT_HEAD, RESOURCE_TOOL_ARGV, RESOURCE_TOOL_BINDING,
     RESOURCE_TOOL_CLASS, RESOURCE_TOOL_ENTRY, RESOURCE_TOOL_FILES_SHA256, RESOURCE_TOOL_FORGE_BASE,
     RESOURCE_TOOL_FORGE_HEAD, RESOURCE_TOOL_LABELS, RESOURCE_TOOL_MODE, RESOURCE_TOOL_PROGRAM,
-    RESOURCE_TOOL_SHAPE, RESOURCE_TOOL_STDIN_SHA256, TOOL_MODE_OPEN, TOOL_MODE_SHAPE,
+    RESOURCE_TOOL_SHAPE, RESOURCE_TOOL_STDIN_SHA256, TOOL_MODE_OPEN, TOOL_MODE_POSITIONAL,
+    TOOL_MODE_SHAPE,
 };
 
 use crate::handler::{
@@ -23,19 +24,16 @@ use crate::handler::{
 };
 use crate::reach::TaskBound;
 use crate::task::CitedTask;
+use crate::tool_invoke::SlotText;
 use crate::tool_launch::{
     launch_obligation, ops, sha256_hex, Launch, LaunchCall, NoImage, PerCall,
 };
 use crate::workspace::{
-    Citation, DecidesPinned, MountDecision, MountMode, PinnedPolicy, SubjectFacts, MASK, PATTERNS,
+    Citation, MountDecision, MountMode, PinnedPolicy, SubjectFacts, MASK, PATTERNS,
 };
 
 const ACTION_TOOL_INVOKE: &str = "tool.invoke";
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub(crate) struct ToolCallRequest {
     pub(crate) entry: String,
     pub(crate) program: String,
@@ -43,30 +41,21 @@ pub(crate) struct ToolCallRequest {
     pub(crate) call: CallInput,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub(crate) enum CallInput {
     Shape {
         shape: String,
-        slots: BTreeMap<String, String>,
+        slots: SlotText,
     },
     Open {
-        argv: Vec<String>,
+        argv: maknae_io::Zeroizing<Vec<String>>,
     },
 }
 
-/// `audit` reaches the trail only; `wire` is what the client is answered.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
+/// `audit` reaches the trail only; every refusal is answered the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ToolCallDecision {
     Refused {
         audit: String,
-        wire: String,
         cited: Citation,
     },
     /// `cited` is the rule that permitted `tool.invoke`, `mount_cited` the workspace mount's,
@@ -79,22 +68,18 @@ pub(crate) enum ToolCallDecision {
     },
 }
 
-const NOT_AUTHORIZED: &str = "not authorized";
-const UNEVALUATED: &str = "tool: the decision could not be evaluated";
+pub(crate) const UNEVALUATED: &str = "tool: the decision could not be evaluated";
 
 fn malformed(why: &str) -> ToolCallDecision {
-    let reason = format!("tool: malformed request: {why}");
-    ToolCallDecision::Refused {
-        wire: reason.clone(),
-        audit: reason,
-        cited: Citation::default(),
-    }
+    denied(
+        format!("tool: malformed request: {why}"),
+        Citation::default(),
+    )
 }
 
 fn denied(reason: impl Into<String>, cited: Citation) -> ToolCallDecision {
     ToolCallDecision::Refused {
         audit: reason.into(),
-        wire: NOT_AUTHORIZED.into(),
         cited,
     }
 }
@@ -236,14 +221,15 @@ fn stamp_shape(resource: &mut Attributes, name: &str, shape: &Shape, rendered: &
     resource.insert(RESOURCE_TOOL_FORGE_HEAD, ops(shape.forge.head));
 }
 
-/// Open calls carry every binding, and reach only when the task has exactly one.
-fn stamp_open(
+/// Open and positional calls carry every binding, and reach only when the task has exactly one.
+fn stamp_argv(
     resource: &mut Attributes,
+    mode: &str,
     argv: &[String],
     cited: Option<&CitedTask>,
     bound: &TaskBound<'_>,
 ) {
-    resource.insert(RESOURCE_TOOL_MODE, AttrValue::Str(TOOL_MODE_OPEN.into()));
+    resource.insert(RESOURCE_TOOL_MODE, AttrValue::Str(mode.into()));
     resource.insert(RESOURCE_TOOL_ARGV, AttrValue::List(argv.to_vec()));
     resource.insert(RESOURCE_BINDING_KINDS, AttrValue::Set(BTreeSet::new()));
     if let Some(cited) = cited {
@@ -300,7 +286,7 @@ fn resolve<'a>(
             let selected = select(&bound, req.binding)?;
             let values = stamp_selected(resource, selected.as_ref())?;
             let rendered = template
-                .render(slots, &values)
+                .render(&slots.0, &values)
                 .map_err(|r| call_refusal(&r))?;
             stamp_shape(resource, shape, template, &rendered);
             LaunchCall::Shape {
@@ -315,12 +301,18 @@ fn resolve<'a>(
                 return Err(malformed("an open call selects no binding"));
             }
             check_open_argv(argv).map_err(|r| call_refusal(&r))?;
-            stamp_open(resource, argv, cited, &bound);
+            stamp_argv(resource, TOOL_MODE_OPEN, argv, cited, &bound);
             LaunchCall::Open { argv }
         }
-        (CommandForm::Grammar { .. } | CommandForm::Positional(_), CallInput::Open { .. }) => {
-            return Err(wrong("an open call"))
+        (CommandForm::Positional(_), CallInput::Open { argv }) => {
+            if req.binding.is_some() {
+                return Err(malformed("a positional call selects no binding"));
+            }
+            check_open_argv(argv).map_err(|r| call_refusal(&r))?;
+            stamp_argv(resource, TOOL_MODE_POSITIONAL, argv, cited, &bound);
+            LaunchCall::Positional { argv }
         }
+        (CommandForm::Grammar { .. }, CallInput::Open { .. }) => return Err(wrong("an open call")),
         (CommandForm::Open | CommandForm::Positional(_), CallInput::Shape { .. }) => {
             return Err(wrong("a shape call"))
         }
@@ -379,8 +371,8 @@ fn decide_pinned(
     };
     let (mask, mount_cited) = match mode.map(|mode| pinned.mount(subject, workspace_root, mode)) {
         None => (None, None),
-        Some(MountDecision::Refused { audit, wire, cited }) => {
-            return Err(ToolCallDecision::Refused { audit, wire, cited })
+        Some(MountDecision::Refused { audit, cited }) => {
+            return Err(ToolCallDecision::Refused { audit, cited })
         }
         Some(MountDecision::Permitted { masks, cited }) => {
             let mut params = Attributes::new();
@@ -415,28 +407,22 @@ fn decide_pinned(
     })
 }
 
-/// Lookup, rendering, the `tool.invoke` decision, the mount and `tool.launch`, all on one
-/// pinned snapshot; a slot or argv refusal never reaches the PDP. `subject.stamp`'s task
-/// must be `cited`, or the call is refused as malformed.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
-pub(crate) fn decide_tool_call<P: DecidesPinned>(
-    authorizer: &P,
+/// Lookup, rendering, the `tool.invoke` decision, the mount and `tool.launch`, all on
+/// `pinned`; a slot or argv refusal never reaches the PDP. `subject.stamp`'s task must be
+/// `cited`, or the call is refused as malformed.
+pub(crate) fn decide_tool_call(
+    pinned: &dyn PinnedPolicy,
     subject: &SubjectFacts<'_>,
     cited: Option<&CitedTask>,
-    req: ToolCallRequest,
+    req: &ToolCallRequest,
     workspace_root: &str,
 ) -> ToolCallDecision {
     if !task_agrees(subject.stamp, cited) {
         return malformed("the cited task is not the subject's task");
     }
-    authorizer.with_pinned(|pinned| {
-        match decide_pinned(pinned, subject, cited, &req, workspace_root) {
-            Ok(decision) | Err(decision) => decision,
-        }
-    })
+    match decide_pinned(pinned, subject, cited, req, workspace_root) {
+        Ok(decision) | Err(decision) => decision,
+    }
 }
 
 #[cfg(test)]
@@ -448,7 +434,7 @@ mod tests {
         cited_task, fixture, link_grammar, write_0640, write_grammar, write_sensitive,
         write_tools_dropin, DirGuard, VENDOR_DIR,
     };
-    use crate::workspace::{MountDecision, MountMode, PinnedPolicy};
+    use crate::workspace::{DecidesPinned, MountDecision, MountMode, PinnedPolicy};
     use maknae_authz_basic::snapshot::Snapshot;
     use maknae_authz_basic::HermeticAuthorizer;
     use maknae_proto::{
@@ -482,6 +468,11 @@ mod tests {
             entry("build", "    workspace: rw\n", "cargo: { open: true }"),
             entry("lint", "", "cargo: { open: true }"),
             entry("pos", "", "cargo: { subcommands: [\"build *\"] }"),
+            entry(
+                "sentinel-771-git",
+                "",
+                "git: { subcommands: [\"fetch *\"], timeout: 1m }",
+            ),
         ]
         .concat()
     }
@@ -489,7 +480,7 @@ mod tests {
     fn policy(deny: &[&str]) -> String {
         let deny: Vec<String> = deny.iter().map(|d| format!("\"{d}\"")).collect();
         format!(
-            "schema_version: 1\npermissions:\n  allow: [\"Read(/**)\", \"Write(/**)\", \"Tool(gh gh:*)\", \"Tool(build cargo build *)\", \"Tool(lint cargo build *)\", \"Tool(pos cargo build *)\"]\n  deny: [{}]\nroles:\n  admin:\n    allow: [\"tool.invoke\"]\n  user:\n    allow: [\"tool.invoke\"]\n",
+            "schema_version: 1\npermissions:\n  allow: [\"Read(/**)\", \"Write(/**)\", \"Tool(gh gh:*)\", \"Tool(build cargo build *)\", \"Tool(lint cargo build *)\", \"Tool(pos cargo build *)\", \"Tool(sentinel-771-git git fetch *)\"]\n  deny: [{}]\nroles:\n  admin:\n    allow: [\"tool.invoke\"]\n  user:\n    allow: [\"tool.invoke\"]\n",
             deny.join(", ")
         )
     }
@@ -526,7 +517,7 @@ mod tests {
         crate::test_fixtures::write_agent_policy(
             &g.0,
             "hobi",
-            "schema_version: 1\npermissions:\n  allow: [\"Read(~/**)\", \"Write(~/**)\", \"Tool(gh gh:*)\", \"Tool(build cargo build *)\", \"Tool(lint cargo build *)\"]\n",
+            "schema_version: 1\npermissions:\n  allow: [\"Read(~/**)\", \"Write(~/**)\", \"Tool(gh gh:*)\", \"Tool(build cargo build *)\", \"Tool(lint cargo build *)\", \"Tool(sentinel-771-git git fetch *)\"]\n",
         );
         basic.set_hosts(crate::test_fixtures::HOBI_HOSTS);
         basic.reload_from_file().unwrap();
@@ -556,7 +547,7 @@ mod tests {
             personal: None,
             stamp,
         };
-        decide_tool_call(a, &subject, cited, req, root)
+        a.with_pinned(|pinned| decide_tool_call(pinned, &subject, cited, &req, root))
     }
 
     /// The operator with no task, or agent hobi stamped with the cited task.
@@ -585,10 +576,12 @@ mod tests {
             binding,
             call: CallInput::Shape {
                 shape: name.into(),
-                slots: slots
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
+                slots: SlotText(
+                    slots
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                ),
             },
         }
     }
@@ -599,7 +592,7 @@ mod tests {
             program: "cargo".into(),
             binding: None,
             call: CallInput::Open {
-                argv: argv.iter().map(|a| a.to_string()).collect(),
+                argv: maknae_io::Zeroizing::new(argv.iter().map(|a| a.to_string()).collect()),
             },
         }
     }
@@ -667,19 +660,13 @@ mod tests {
     }
 
     fn malformed(why: &str) -> ToolCallDecision {
-        let reason = format!("tool: malformed request: {why}");
-        ToolCallDecision::Refused {
-            audit: reason.clone(),
-            wire: reason,
-            cited: Citation::default(),
-        }
+        denied(&format!("tool: malformed request: {why}"))
     }
 
     fn uncited(d: ToolCallDecision) -> ToolCallDecision {
         match d {
-            ToolCallDecision::Refused { audit, wire, .. } => ToolCallDecision::Refused {
+            ToolCallDecision::Refused { audit, .. } => ToolCallDecision::Refused {
                 audit,
-                wire,
                 cited: Citation::default(),
             },
             permitted @ ToolCallDecision::Permitted { .. } => permitted,
@@ -689,7 +676,6 @@ mod tests {
     fn denied(audit: &str) -> ToolCallDecision {
         ToolCallDecision::Refused {
             audit: audit.into(),
-            wire: "not authorized".into(),
             cited: Citation::default(),
         }
     }
@@ -990,11 +976,7 @@ mod tests {
         let home = "workspace: the home or a folder above it";
         assert_eq!(
             decide(&c, None, open("build", &["build"]), HOME),
-            ToolCallDecision::Refused {
-                audit: home.into(),
-                wire: home.into(),
-                cited: Citation::default(),
-            }
+            denied(home)
         );
     }
 
@@ -1286,20 +1268,13 @@ mod tests {
                 },
                 "tool: pos/cargo does not take a shape call",
             ),
-            (
-                open("pos", &["build"]),
-                "tool: pos/cargo does not take an open call",
-            ),
         ];
         for (req, why) in cases {
             let got = decide(&spy, None, req, ROOT);
-            let ToolCallDecision::Refused { audit, wire, .. } = &got else {
+            let ToolCallDecision::Refused { audit, .. } = &got else {
                 panic!("{got:?}");
             };
-            assert!(
-                !audit.contains("sentinel-674") && !wire.contains("sentinel-674"),
-                "{got:?}"
-            );
+            assert!(!audit.contains("sentinel-674"), "{got:?}");
             assert_eq!(got, denied(why));
         }
         assert!(spy.decided().is_empty());
@@ -1312,7 +1287,7 @@ mod tests {
         let spy = Spy::on(&c);
         let got = uncited(decide(&spy, None, open("build", &["test"]), ROOT));
         assert!(
-            matches!(&got, ToolCallDecision::Refused { wire, .. } if wire == "not authorized"),
+            matches!(&got, ToolCallDecision::Refused { audit, .. } if !audit.is_empty()),
             "{got:?}"
         );
         assert_eq!(spy.decided().len(), 1);
@@ -1352,7 +1327,6 @@ mod tests {
                 ),
                 ToolCallDecision::Refused {
                     audit: format!("tool: an obligation the call cannot honor: {id}"),
-                    wire: "not authorized".into(),
                     cited: Citation {
                         role: Some("sentinel-674-role"),
                         rule: None
@@ -1364,7 +1338,6 @@ mod tests {
             decide(&fixed(Verdict::Indeterminate), None, launchable(), ROOT),
             ToolCallDecision::Refused {
                 audit: "tool: the decision could not be evaluated".into(),
-                wire: "not authorized".into(),
                 cited: Citation {
                     role: Some("sentinel-674-role"),
                     rule: None
@@ -1398,7 +1371,6 @@ mod tests {
             assemble_launch(&launch(&imageless), &per_call, &cited),
             Err(ToolCallDecision::Refused {
                 audit: "tool: the call cannot be launched: the entry has no image".into(),
-                wire: "not authorized".into(),
                 cited: cited.clone(),
             })
         );
@@ -1486,5 +1458,93 @@ mod tests {
             panic!("refused");
         };
         assert_eq!(mount_cited, None);
+    }
+
+    fn positional(entry: &str, program: &str, argv: &[&str]) -> ToolCallRequest {
+        ToolCallRequest {
+            program: program.into(),
+            ..open(entry, argv)
+        }
+    }
+
+    #[test]
+    fn a_positional_call_is_decided_and_launched_as_positional() {
+        let (_g, c) = pdp(&[], NO_SENSITIVE);
+        let spy = Spy::on(&c);
+        let call = |argv: &[&str]| positional("sentinel-771-git", "git", argv);
+        let obs = obligations(decide(&spy, None, call(&["fetch", "origin"]), ROOT));
+        assert_eq!(ids(&obs), ["tool.launch"]);
+        let l = launch(&obs);
+        assert_eq!(l.str("mode"), Some("positional"));
+        assert_eq!(l.str("program"), Some("git"));
+        assert_eq!(l.get("argv"), Some(&list(&["fetch", "origin"])));
+        let [req] = spy.decided().try_into().unwrap();
+        assert_eq!(req.resource.0.str("tool.mode"), Some("positional"));
+        assert_eq!(
+            uncited(decide(&c, None, call(&["push"]), ROOT)),
+            denied("tool: arguments outside entry sentinel-771-git's subcommands")
+        );
+        let mut selecting = call(&["fetch", "origin"]);
+        selecting.binding = Some(0);
+        let task = cited_task(vec![git("o/a", None)]);
+        let spy = Spy::on(&c);
+        assert_eq!(
+            decide(&spy, Some(&task), selecting, AGENT_ROOT),
+            malformed("a positional call selects no binding")
+        );
+        assert!(spy.decided().is_empty());
+        assert_eq!(
+            decide(
+                &c,
+                None,
+                positional("sentinel-771-git", "git", &["fetch", "sentinel-771\0x"]),
+                ROOT
+            ),
+            malformed("argv token 1: nul")
+        );
+    }
+
+    #[test]
+    fn a_git_bound_positional_call_on_a_cited_task_is_permitted_end_to_end() {
+        let (_g, c) = crate::test_fixtures::homelab_launch_composition("tool-call-git-bound");
+        let task = with_reach(
+            cited_task(vec![git("o/r", Some(7))]),
+            vec![observed(&[ForgeOp::Read], &[])],
+        );
+        let call = |argv: &[&str]| positional("github-read", "git", argv);
+        let spy = Spy::on(&c);
+        let obs = obligations(decide(
+            &spy,
+            Some(&task),
+            call(&["fetch", "origin"]),
+            AGENT_ROOT,
+        ));
+        let [req] = spy.decided().try_into().unwrap();
+        let r = &req.resource.0;
+        assert_eq!(r.get("binding.kinds"), Some(&set(&["git"])));
+        assert_eq!(r.get("bound.git.server"), Some(&list(&["github.com"])));
+        assert_eq!(r.get("bound.git.base"), Some(&list(&["o/r"])));
+        assert_eq!(r.get("bound.git.change"), Some(&list(&["7"])));
+        assert_eq!(r.get("reach.git.base"), Some(&set(&["read"])));
+        assert_eq!(r.get("reach.git.head"), Some(&set(&[])));
+        let l = launch(&obs);
+        assert_eq!(l.str("mode"), Some("positional"));
+        assert_eq!(
+            l.str("task"),
+            Some(task.signed.task.task_id.to_string().as_str())
+        );
+        let ToolCallDecision::Refused { audit, .. } = decide(
+            &c,
+            Some(&task),
+            call(&["fetch", "--upload-pack=x"]),
+            AGENT_ROOT,
+        ) else {
+            panic!("deny_args permitted");
+        };
+        assert!(!audit.is_empty(), "{audit}");
+        assert_eq!(
+            uncited(decide(&c, None, call(&["fetch", "origin"]), ROOT)),
+            denied("tool: missing binding git for github-read")
+        );
     }
 }

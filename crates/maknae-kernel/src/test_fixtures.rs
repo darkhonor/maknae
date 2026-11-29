@@ -621,7 +621,7 @@ pub(crate) const LAUNCH_SITE_POLICY: &str = concat!(
 pub(crate) const LAUNCH_HOBI_POLICY: &str = concat!(
     "schema_version: 1\n",
     "permissions:\n",
-    "  allow: [\"Read(~/**)\", \"Write(~/**)\", \"Tool(github-post gh:pr.comment)\", \"Tool(github-issues-write gh:issue.edit.title)\", \"Tool(rust-scratch cargo *)\"]\n",
+    "  allow: [\"Read(~/**)\", \"Write(~/**)\", \"Tool(github-post gh:pr.comment)\", \"Tool(github-issues-write gh:issue.edit.title)\", \"Tool(rust-scratch cargo *)\", \"Tool(github-read git fetch *)\"]\n",
 );
 
 pub(crate) const LAUNCH_JIN_POLICY: &str = concat!(

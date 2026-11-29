@@ -1,17 +1,333 @@
-//! The configured tool call (#771): sealing a permitted launch into one signed obligation.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the configured tool.invoke dispatch, #771"
-    )
-)]
+//! The configured tool call (#771): the kernel decides it, then seals a permitted launch into
+//! one signed obligation, or answers the one uniform refusal.
 
-use crate::handler::Forwarded;
-use crate::task::TaskSigner;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use maknae_config::{AgentId, ToolWorkspaceAccess};
+use maknae_proto::tool::{ARGV_SHAPE, ARGV_SLOT, BINDING_SLOT};
+use maknae_proto::{InvocationId, Payload, SlotValue, ToolCall, WireObligation};
+use maknae_security::{tool_launch as key, workspace_mask, AttrValue, Lane, Obligation};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::composition::CatalogNow;
+use crate::conversation::store::ConversationStore;
+use crate::handler::{Forwarded, Stamp, TaskStamp};
+use crate::run::{decision_record, request_outcome_record, rule_audit, Trail};
+use crate::task::{CitedTask, TaskSigner};
+use crate::tool_call::{
+    decide_tool_call, CallInput, ToolCallDecision, ToolCallRequest, UNEVALUATED,
+};
 use crate::tool_launch::wire_obligation;
-use maknae_proto::{InvocationId, WireObligation};
-use maknae_security::{tool_launch as key, workspace_mask, AttrValue, Obligation};
+use crate::workspace::{Citation, SubjectFacts};
+use maknae_audit_append::AuditEmit;
+
+const ACTION: &str = "tool.invoke";
+const NO_PIN: &str = "tool: the authorizer pins no policy";
+const UNDECIDED_WORKSPACE: &str = "workspace: descriptor not decided";
+
+/// Slot text the kernel renders from; every value is wiped when it is dropped.
+pub(crate) struct SlotText(pub(crate) BTreeMap<String, String>);
+
+impl SlotText {
+    fn zeroize_values(&mut self) {
+        for value in self.0.values_mut() {
+            drop(maknae_io::Zeroizing::new(std::mem::take(value)));
+        }
+    }
+}
+
+impl Drop for SlotText {
+    fn drop(&mut self) {
+        self.zeroize_values();
+    }
+}
+
+impl std::ops::Deref for SlotText {
+    type Target = BTreeMap<String, String>;
+
+    fn deref(&self) -> &BTreeMap<String, String> {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SlotText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SlotText(<{} redacted>)", self.0.len())
+    }
+}
+
+fn take_text(text: maknae_proto::SecretText) -> String {
+    std::mem::take(&mut *text.into_inner())
+}
+
+/// The kernel's request for a configured call, or the audit fragment it is refused with.
+pub(crate) fn configured_request(call: ToolCall) -> Result<ToolCallRequest, &'static str> {
+    let ToolCall {
+        entry,
+        program,
+        shape,
+        mut slots,
+    } = call;
+    let program = program.ok_or("no program")?;
+    if shape == ARGV_SHAPE {
+        let tokens = match (slots.remove(ARGV_SLOT), slots.is_empty()) {
+            (Some(SlotValue::Args(tokens)), true) => tokens,
+            _ => return Err("argv call: slots"),
+        };
+        let mut argv = maknae_io::Zeroizing::new(Vec::with_capacity(tokens.len()));
+        argv.extend(tokens.into_iter().map(take_text));
+        return Ok(ToolCallRequest {
+            entry,
+            program,
+            binding: None,
+            call: CallInput::Open { argv },
+        });
+    }
+    let mut binding = None;
+    let mut text = SlotText(BTreeMap::new());
+    for (name, value) in slots {
+        match (name.as_str(), value) {
+            (BINDING_SLOT, SlotValue::Integer(n)) => {
+                binding = Some(usize::try_from(n).map_err(|_| "binding")?);
+            }
+            (BINDING_SLOT, _) => return Err("binding"),
+            (_, SlotValue::Text(value)) => {
+                text.0.insert(name, take_text(value));
+            }
+            (
+                _,
+                SlotValue::Secret(_)
+                | SlotValue::Integer(_)
+                | SlotValue::Bool(_)
+                | SlotValue::Mode(_)
+                | SlotValue::Components(_)
+                | SlotValue::Bindings(_)
+                | SlotValue::Args(_),
+            ) => return Err("slot kind"),
+        }
+    }
+    Ok(ToolCallRequest {
+        entry,
+        program,
+        binding,
+        call: CallInput::Shape { shape, slots: text },
+    })
+}
+
+/// A configured call's uniform refusal: the deny record with its precise reason, then
+/// `Unauthorized` once the record is durable.
+pub(crate) async fn refuse_tool_invoke<S, E>(
+    stream: &mut S,
+    trail: &Trail<'_, E>,
+    cited: &Citation,
+    reason: &str,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: AuditEmit + Send + Sync,
+{
+    let rec = decision_record(
+        trail.record(ACTION, "deny", reason, "unauthorized"),
+        cited.role,
+        cited.rule.as_ref(),
+    );
+    trail.unauthorized(stream, &rec).await;
+}
+
+enum Outcome {
+    Refused {
+        audit: String,
+        cited: Citation,
+    },
+    Sealed {
+        sealed: Sealed,
+        cited: Citation,
+        mount: Option<Box<Citation>>,
+    },
+}
+
+fn refused(audit: impl Into<String>, cited: Citation) -> Outcome {
+    Outcome::Refused {
+        audit: audit.into(),
+        cited,
+    }
+}
+
+fn now_ms() -> Option<u64> {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(since.as_millis()).ok()
+}
+
+fn sealed_or_refused(
+    decision: Option<ToolCallDecision>,
+    conversation: Option<&str>,
+    signer: &dyn TaskSigner,
+) -> Outcome {
+    match decision {
+        None => refused(UNEVALUATED, Citation::default()),
+        Some(ToolCallDecision::Refused { audit, cited }) => refused(audit, cited),
+        Some(ToolCallDecision::Permitted {
+            obligations,
+            cited,
+            mount_cited,
+            audited: _,
+        }) => {
+            let sealed = now_ms()
+                .ok_or(SealRefusal::Clock)
+                .and_then(|now| seal(obligations, conversation, None, now, signer));
+            match sealed {
+                Ok(sealed) => Outcome::Sealed {
+                    sealed,
+                    cited,
+                    mount: mount_cited,
+                },
+                Err(refusal) => refused(refusal.audit(), cited),
+            }
+        }
+    }
+}
+
+/// The facts a configured call is decided on, owned so the decision can leave the runtime.
+pub(crate) struct Deciding<P> {
+    pub(crate) authorizer: Arc<P>,
+    pub(crate) conversations: Arc<dyn ConversationStore>,
+    pub(crate) signer: Arc<dyn TaskSigner>,
+    pub(crate) lane: Lane,
+    pub(crate) home: Option<PathBuf>,
+    pub(crate) cited: Option<CitedTask>,
+    pub(crate) stamped: Option<(AgentId, Option<TaskStamp>)>,
+    pub(crate) timeout: Duration,
+}
+
+/// The descriptor a configured call delegates is held, undecided, until #771 Task 5.
+pub(crate) async fn serve_tool_invoke<S, E, P>(
+    stream: &mut S,
+    trail: &Trail<'_, E>,
+    call: ToolCall,
+    conversation: Option<String>,
+    _delegated: Option<std::os::fd::OwnedFd>,
+    deciding: Deciding<P>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: AuditEmit + Send + Sync,
+    P: CatalogNow + Send + Sync + 'static,
+{
+    if conversation
+        .as_deref()
+        .is_some_and(|c| !maknae_proto::conversation_id_is_acceptable(c))
+    {
+        let reason = "tool: malformed request: conversation id";
+        return refuse_tool_invoke(stream, trail, &Citation::default(), reason).await;
+    }
+    let req = match configured_request(call) {
+        Ok(req) => req,
+        Err(why) => {
+            let reason = format!("tool: malformed request: {why}");
+            return refuse_tool_invoke(stream, trail, &Citation::default(), &reason).await;
+        }
+    };
+    let uid = trail.uid;
+    let Deciding {
+        authorizer,
+        conversations,
+        signer,
+        lane,
+        home,
+        cited,
+        stamped,
+        timeout,
+    } = deciding;
+    let decided = crate::mutation::blocking(uid, timeout, move || {
+        let gathered =
+            crate::conversation::facts::gather(&*conversations, uid, conversation.as_deref(), None);
+        let personal = crate::mutation::owned_personal(
+            gathered.as_ref().and_then(|(_, rec)| rec.as_ref()),
+            uid,
+        );
+        let stamp = match &stamped {
+            None => Stamp::Client,
+            Some((agent, task)) => Stamp::Agent {
+                agent,
+                task: task.as_ref(),
+            },
+        };
+        let subject = SubjectFacts {
+            lane,
+            uid,
+            home: home.as_deref(),
+            conversation: gathered.as_ref().map(|(facts, _)| facts),
+            personal: personal.as_ref(),
+            stamp: &stamp,
+        };
+        let mut decision = None;
+        authorizer.with_pinned_tools(&mut |pinned| {
+            let Some(pinned) = pinned else {
+                decision = Some(ToolCallDecision::Refused {
+                    audit: NO_PIN.into(),
+                    cited: Citation::default(),
+                });
+                return;
+            };
+            let mounts = pinned.0.tools().entry(&req.entry).map(|e| e.workspace);
+            decision = Some(match mounts {
+                Some(ToolWorkspaceAccess::Rw | ToolWorkspaceAccess::Ro) => {
+                    ToolCallDecision::Refused {
+                        audit: UNDECIDED_WORKSPACE.into(),
+                        cited: Citation::default(),
+                    }
+                }
+                Some(ToolWorkspaceAccess::None) | None => {
+                    decide_tool_call(pinned.0, &subject, cited.as_ref(), &req, "")
+                }
+            });
+        });
+        sealed_or_refused(decision, conversation.as_deref(), &*signer)
+    })
+    .await
+    .unwrap_or_else(|_| refused(UNEVALUATED, Citation::default()));
+    match decided {
+        Outcome::Refused { audit, cited } => {
+            refuse_tool_invoke(stream, trail, &cited, &audit).await;
+        }
+        Outcome::Sealed {
+            sealed,
+            cited,
+            mount,
+        } => {
+            let invocation = sealed.invocation.to_hex();
+            let mut rec = request_outcome_record(
+                trail.host,
+                trail.socket,
+                uid,
+                trail.peer_uri,
+                trail.peer_user,
+                cited.role,
+                cited.rule.as_ref(),
+                trail.session_id,
+                trail.seq.next(),
+                (ACTION, Some(&invocation), None),
+                ("permit", "authorized", "authorized"),
+                trail.au3_1,
+            );
+            rec.mount_rule = mount.and_then(|m| m.rule.as_ref().map(rule_audit));
+            trail
+                .deliver_launch(
+                    stream,
+                    &rec,
+                    Payload::ToolPermitted,
+                    cited.role,
+                    cited.rule.as_ref(),
+                    ACTION,
+                    vec![sealed.obligation],
+                )
+                .await;
+        }
+    }
+}
 
 pub(crate) struct Sealed {
     pub(crate) obligation: WireObligation,
@@ -371,6 +687,154 @@ mod tests {
             &Defaulted,
         );
         assert_eq!(got.err(), Some(SealRefusal::Unsigned));
+    }
+
+    fn wire_call(program: Option<&str>, shape: &str, slots: Vec<(&str, SlotValue)>) -> ToolCall {
+        ToolCall {
+            entry: "sentinel-771-entry".into(),
+            program: program.map(str::to_owned),
+            shape: shape.into(),
+            slots: slots
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect(),
+        }
+    }
+
+    fn secret(text: &str) -> maknae_proto::SecretText {
+        maknae_proto::SecretText::new(text)
+    }
+
+    fn shape_of(req: &ToolCallRequest) -> (&str, &BTreeMap<String, String>) {
+        match &req.call {
+            CallInput::Shape { shape, slots } => (shape, slots),
+            CallInput::Open { .. } => panic!("an argv call"),
+        }
+    }
+
+    #[test]
+    fn configured_request_maps_each_form() {
+        let bound = configured_request(wire_call(
+            Some("gh"),
+            "issue.view",
+            vec![
+                ("number", SlotValue::Text(secret("7"))),
+                (BINDING_SLOT, SlotValue::Integer(1)),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(
+            (bound.entry.as_str(), bound.program.as_str(), bound.binding),
+            ("sentinel-771-entry", "gh", Some(1))
+        );
+        let (shape, slots) = shape_of(&bound);
+        assert_eq!(shape, "issue.view");
+        assert_eq!(
+            slots,
+            &BTreeMap::from([("number".to_string(), "7".to_string())])
+        );
+        let unbound = configured_request(wire_call(
+            Some("gh"),
+            "issue.list",
+            vec![("state", SlotValue::Text(secret("open")))],
+        ))
+        .unwrap();
+        assert_eq!(unbound.binding, None);
+        assert_eq!(shape_of(&unbound).0, "issue.list");
+        let argv = configured_request(wire_call(
+            Some("cargo"),
+            ARGV_SHAPE,
+            vec![(
+                ARGV_SLOT,
+                SlotValue::Args(vec![secret("build"), secret("--release")]),
+            )],
+        ))
+        .unwrap();
+        assert_eq!((argv.program.as_str(), argv.binding), ("cargo", None));
+        let CallInput::Open { argv } = &argv.call else {
+            panic!("a shape call");
+        };
+        assert_eq!(**argv, ["build", "--release"]);
+    }
+
+    #[test]
+    fn configured_request_refuses_each_fault() {
+        let text = || SlotValue::Text(secret("x"));
+        let args = || SlotValue::Args(vec![secret("build")]);
+        for (call, fragment) in [
+            (wire_call(None, "issue.view", vec![]), "no program"),
+            (
+                wire_call(Some("gh"), "issue.view", vec![("number", args())]),
+                "slot kind",
+            ),
+            (
+                wire_call(Some("cargo"), ARGV_SHAPE, vec![(ARGV_SLOT, text())]),
+                "argv call: slots",
+            ),
+            (
+                wire_call(
+                    Some("cargo"),
+                    ARGV_SHAPE,
+                    vec![(ARGV_SLOT, args()), ("extra", text())],
+                ),
+                "argv call: slots",
+            ),
+            (
+                wire_call(Some("cargo"), ARGV_SHAPE, vec![]),
+                "argv call: slots",
+            ),
+            (
+                wire_call(
+                    Some("gh"),
+                    "issue.view",
+                    vec![("number", SlotValue::Bool(true))],
+                ),
+                "slot kind",
+            ),
+            (
+                wire_call(
+                    Some("gh"),
+                    "issue.view",
+                    vec![("number", SlotValue::Secret(secret("7")))],
+                ),
+                "slot kind",
+            ),
+            (
+                wire_call(Some("gh"), "issue.view", vec![(BINDING_SLOT, text())]),
+                "binding",
+            ),
+        ] {
+            assert_eq!(configured_request(call).err(), Some(fragment));
+        }
+    }
+
+    #[test]
+    fn slot_text_zeroizes_on_drop_and_never_prints() {
+        let mut slots = SlotText(BTreeMap::from([
+            ("body".to_string(), "sentinel-771-slot".to_string()),
+            ("title".to_string(), "sentinel-771-title".to_string()),
+        ]));
+        let shown = format!("{slots:?}");
+        assert!(!shown.contains("sentinel-771"), "{shown}");
+        slots.zeroize_values();
+        assert_eq!(slots.len(), 2);
+        assert!(slots.values().all(String::is_empty), "{:?}", slots.0);
+    }
+
+    #[test]
+    fn the_wire_argv_bound_is_the_grammar_bound() {
+        assert_eq!(
+            maknae_proto::tool::TOOL_ARGS_MAX,
+            maknae_config::OPEN_TOKENS_MAX
+        );
+    }
+
+    #[test]
+    fn an_undecided_call_is_refused_as_unevaluated() {
+        let Outcome::Refused { audit, cited } = sealed_or_refused(None, None, &Defaulted) else {
+            panic!("sealed");
+        };
+        assert_eq!((audit.as_str(), cited), (UNEVALUATED, Citation::default()));
     }
 
     #[test]

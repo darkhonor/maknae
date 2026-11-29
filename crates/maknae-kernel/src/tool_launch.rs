@@ -7,15 +7,12 @@ use maknae_config::{
 };
 use maknae_proto::{ForgeOp, ForgeOps, WireAttr, WireObligation};
 use maknae_security::{
-    tool_launch as key, AttrValue, Attributes, Obligation, TOOL_MODE_OPEN, TOOL_MODE_SHAPE,
+    tool_launch as key, AttrValue, Attributes, Obligation, TOOL_MODE_OPEN, TOOL_MODE_POSITIONAL,
+    TOOL_MODE_SHAPE,
 };
 
 /// A call resolved against one snapshot: the command and shape are the ones it was
 /// rendered from.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub(crate) struct Launch<'a> {
     pub(crate) entry: &'a ToolEntry,
     pub(crate) program: &'a str,
@@ -23,10 +20,6 @@ pub(crate) struct Launch<'a> {
     pub(crate) call: LaunchCall<'a>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 #[derive(Clone)]
 pub(crate) enum LaunchCall<'a> {
     Shape {
@@ -38,12 +31,11 @@ pub(crate) enum LaunchCall<'a> {
     Open {
         argv: &'a [String],
     },
+    Positional {
+        argv: &'a [String],
+    },
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub(crate) struct PerCall {
     pub(crate) workspace_root: String,
     pub(crate) task: Option<String>,
@@ -86,6 +78,7 @@ fn fixed(launch: &Launch) -> Result<Attributes, NoImage> {
             p.insert(key::SHAPE, text(*name));
         }
         LaunchCall::Open { .. } => p.insert(key::MODE, text(TOOL_MODE_OPEN)),
+        LaunchCall::Positional { .. } => p.insert(key::MODE, text(TOOL_MODE_POSITIONAL)),
     }
     let image = entry.image.as_ref().ok_or(NoImage)?;
     p.insert(key::IMAGE_REF, text(&image.reference));
@@ -181,15 +174,11 @@ fn digest(fixed: &Attributes, call: &LaunchCall) -> String {
             "argv.template".to_string(),
             Value::Seq(shape.argv.iter().map(template_value).collect()),
         )),
-        LaunchCall::Open { .. } => {}
+        LaunchCall::Open { .. } | LaunchCall::Positional { .. } => {}
     }
     sha256_hex(canonical_json(&Value::Map(doc)).as_bytes())
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub(crate) fn launch_obligation(
     launch: &Launch,
     per_call: &PerCall,
@@ -230,7 +219,7 @@ pub(crate) fn launch_obligation(
             p.insert(key::FORGE_BASE, ops(shape.forge.base));
             p.insert(key::FORGE_HEAD, ops(shape.forge.head));
         }
-        LaunchCall::Open { argv } => {
+        LaunchCall::Open { argv } | LaunchCall::Positional { argv } => {
             p.insert(key::ARGV, AttrValue::List(argv.to_vec()));
             p.insert(key::FORGE_BASE, ops(ForgeOps::EMPTY));
             p.insert(key::FORGE_HEAD, ops(ForgeOps::EMPTY));
@@ -255,18 +244,11 @@ pub(crate) fn launch_obligation(
     })
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
+#[cfg(test)]
 pub(crate) fn shape_sha256(launch: &Launch) -> Result<String, NoImage> {
     Ok(digest(&fixed(launch)?, &launch.call))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tool-invocation verb, #479")
-)]
 pub(crate) fn wire_obligation(ob: &Obligation) -> WireObligation {
     WireObligation {
         id: ob.id.clone(),
@@ -509,6 +491,32 @@ mod tests {
             expected.insert(k, v);
         }
         assert_eq!(p, &expected, "{:?}", keys(p));
+    }
+
+    #[test]
+    fn a_positional_launch_is_an_open_launch_in_positional_mode() {
+        let c = catalog();
+        let scratch = c.entry("scratch").unwrap();
+        let argv = ["fetch".to_string(), "origin".to_string()];
+        let open = open_call(scratch, "cargo", &argv);
+        let positional = launch_of(scratch, "cargo", LaunchCall::Positional { argv: &argv });
+        let pc = per_call("/w", Some("t-9"), 1001);
+        let open_ob = launch_obligation(&open, &pc).unwrap().params;
+        let ob = launch_obligation(&positional, &pc).unwrap().params;
+        assert_eq!(ob.str("mode"), Some("positional"));
+        assert_eq!(ob.get("argv"), Some(&s(&["fetch", "origin"])));
+        assert_eq!(ob.get("forge.base"), Some(&set(&[])));
+        assert_eq!(ob.get("forge.head"), Some(&set(&[])));
+        assert_eq!(ob.get("grammar.sha256"), None);
+        assert_eq!(keys(&ob), keys(&open_ob));
+        let digest = shape_sha256(&positional).unwrap();
+        assert_eq!(ob.str("shape.sha256"), Some(digest.as_str()));
+        assert_ne!(Some(digest.as_str()), open_ob.str("shape.sha256"));
+        for (k, v) in open_ob.iter() {
+            if !matches!(k, "mode" | "shape.sha256") {
+                assert_eq!(ob.get(k), Some(v), "{k}");
+            }
+        }
     }
 
     fn c_grammar_canonical(c: &ToolsCatalog) -> String {
@@ -1085,13 +1093,16 @@ mod tests {
                 task: Some(&stamp),
             },
         };
-        match decide_tool_call(
-            &c,
-            &subject,
-            Some(&task),
-            req,
-            "/var/lib/maknae-agents/hobi/tasks/users/1000",
-        ) {
+        let decided = crate::workspace::DecidesPinned::with_pinned(&c, |pinned| {
+            decide_tool_call(
+                pinned,
+                &subject,
+                Some(&task),
+                &req,
+                "/var/lib/maknae-agents/hobi/tasks/users/1000",
+            )
+        });
+        match decided {
             ToolCallDecision::Permitted { obligations, .. } => obligations,
             ToolCallDecision::Refused { audit, .. } => panic!("refused: {audit}"),
         }
@@ -1159,7 +1170,7 @@ mod tests {
             binding: None,
             call: CallInput::Shape {
                 shape: "pr.comment".into(),
-                slots: slots(&[("body", "LGTM")]),
+                slots: crate::tool_invoke::SlotText(slots(&[("body", "LGTM")])),
             },
         });
         assert_eq!(
@@ -1200,7 +1211,7 @@ mod tests {
             program: "cargo".into(),
             binding: None,
             call: CallInput::Open {
-                argv: vec!["build".into(), "--release".into()],
+                argv: maknae_io::Zeroizing::new(vec!["build".into(), "--release".into()]),
             },
         });
         assert_parity(&scratch, &STAGED);

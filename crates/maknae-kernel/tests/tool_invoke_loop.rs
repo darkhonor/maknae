@@ -1,15 +1,19 @@
 //! #770: a `ToolInvoke` naming a kernel tool is answered and recorded as that tool's own
-//! verb; a malformed one is closed unanswered; a configured entry is refused before the PDP.
+//! verb; a malformed one is closed unanswered. #771: a configured entry is decided, and
+//! answered with a signed launch or the one uniform refusal.
 mod common;
 use common::{Fixture, Records};
 use maknae_audit_append::AuditRecord;
+use maknae_crypto::plane_key::PlaneKey;
+use maknae_kernel::{TaskRefusal, TaskSigner};
 use maknae_loop::mutation::{prepare_checked, WriteCheck};
 use maknae_loop::plane::LoopPlane;
 use maknae_proto::tool::wrap;
 use maknae_proto::{
-    PageRequest, ProtoErrCode, Request, RespResult, Response, SecretText, SlotValue, ToolCall,
-    Verb, WriteMode, PROTOCOL_VERSION,
+    PageRequest, Payload, ProtoErrCode, Request, RespResult, Response, SecretText, SlotValue,
+    ToolCall, Verb, WireAttr, WireObligation, WriteMode, PROTOCOL_VERSION,
 };
+use maknae_vault::test_pki::{TestCa, TRUST_DOMAIN};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -603,46 +607,481 @@ async fn a_malformed_tool_invoke_is_closed_unanswered_and_recorded_as_malformed(
     }
 }
 
-#[tokio::test]
-async fn a_configured_tool_entry_is_refused_before_the_pdp_and_recorded_as_not_available() {
-    a_configured_entry_is_refused("ti-configured", call("sentinel-770-configured", vec![])).await;
+/// Signs launches with a kernel leaf of `ca`, as the plane signer does.
+struct CaSigner(maknae_vault::PlaneIdentity);
+
+impl TaskSigner for CaSigner {
+    fn sign(
+        &self,
+        _task: maknae_proto::TaskObject,
+    ) -> Result<maknae_proto::SignedTask, TaskRefusal> {
+        Err(TaskRefusal::Unsigned)
+    }
+    fn sign_addendum(
+        &self,
+        _addendum: maknae_proto::TaskAddendum,
+    ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
+        Err(TaskRefusal::Unsigned)
+    }
+    fn current_leaf(&self) -> Option<[u8; 32]> {
+        None
+    }
+    fn sign_launch(&self, ob: WireObligation) -> Result<WireObligation, TaskRefusal> {
+        maknae_vault::launch_sig::sign_launch(&self.0, ob).map_err(|_| TaskRefusal::Unsigned)
+    }
 }
 
-#[tokio::test]
-async fn a_configured_tool_entry_with_slots_is_refused_and_recorded_the_same_way() {
-    a_configured_entry_is_refused(
-        "ti-configured-slots",
-        call(
-            "sentinel-770-configured",
-            vec![("sentinel-770-slot", text("sentinel-770-slot-value"))],
+/// Takes `TaskSigner::sign_launch`'s default.
+struct NoLaunchSigner;
+
+impl TaskSigner for NoLaunchSigner {
+    fn sign(
+        &self,
+        _task: maknae_proto::TaskObject,
+    ) -> Result<maknae_proto::SignedTask, TaskRefusal> {
+        Err(TaskRefusal::Unsigned)
+    }
+    fn sign_addendum(
+        &self,
+        _addendum: maknae_proto::TaskAddendum,
+    ) -> Result<maknae_proto::SignedAddendum, TaskRefusal> {
+        Err(TaskRefusal::Unsigned)
+    }
+    fn current_leaf(&self) -> Option<[u8; 32]> {
+        None
+    }
+}
+
+fn ca_signer() -> (TestCa, Arc<dyn TaskSigner>) {
+    let ca = TestCa::new(PlaneKey::MlDsa87);
+    let signer = Arc::new(CaSigner(ca.kernel(PlaneKey::MlDsa87, None)));
+    (ca, signer)
+}
+
+const GRANTS_771: &str = "\"Tool(sentinel-771-issues gh:issue.view)\", \"Tool(sentinel-771-open cargo build *)\", \"Tool(sentinel-771-forever cargo build *)\"";
+const SITE_DENY_771: &str = "Tool(sentinel-771-open cargo build --release*)";
+
+/// The user role holds `tool.catalog` and `tool.invoke` when `invoke`, and the 771 grants.
+fn tools_fixture(tag: &str, invoke: bool) -> Fixture {
+    let actions = match invoke {
+        true => "\"tool.catalog\", \"tool.invoke\"",
+        false => "\"tool.catalog\"",
+    };
+    Fixture::with_rules(
+        tag,
+        &["Read", "Write"],
+        &[SITE_DENY_771],
+        &format!(
+            "roles:\n  user:\n    allow: [{actions}]\n    permissions:\n      allow: [{GRANTS_771}]\n"
         ),
     )
-    .await;
+    .with_tools(common::TOOLS_771)
 }
 
-async fn a_configured_entry_is_refused(name: &str, configured: ToolCall) {
-    let fx = Fixture::with_policy_bound_to(name, "Read", "admin", "");
-    common::write_0640(
-        &fx.paths().authz,
-        "schema_version: 1\npermissions:\n  allow:\n    - \"Read(/**)\"\n    - \"Write(/**)\"\n  deny: []\n",
-    );
+fn configured(
+    entry: &str,
+    program: Option<&str>,
+    shape: &str,
+    slots: Vec<(&str, SlotValue)>,
+) -> Verb {
+    invoke(
+        ToolCall {
+            entry: entry.into(),
+            program: program.map(str::to_owned),
+            shape: shape.into(),
+            slots: slots
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect(),
+        },
+        None,
+    )
+}
+
+fn argv_call(entry: &str, argv: &[&str]) -> Verb {
+    configured(
+        entry,
+        Some("cargo"),
+        maknae_proto::tool::ARGV_SHAPE,
+        vec![(
+            maknae_proto::tool::ARGV_SLOT,
+            SlotValue::Args(argv.iter().map(|a| SecretText::new(*a)).collect()),
+        )],
+    )
+}
+
+fn view_issue(number: &str) -> Verb {
+    configured(
+        "sentinel-771-issues",
+        Some("gh"),
+        "issue.view",
+        vec![("number", text(number))],
+    )
+}
+
+/// Every byte the daemon wrote, and the request records, for one request.
+async fn raw_answer(fx: &Fixture, verb: Verb) -> (Vec<u8>, Vec<AuditRecord>) {
     let records = Records::new(0);
-    let verb = invoke(configured, None);
     let (client, task, raw) = fx.start(verb, None, Arc::clone(&records));
-    let answer = Fixture::exchange(client, task, &raw).await;
+    let bytes = Fixture::exchange_raw(client, task, &raw).await;
+    (bytes, request_records(&records))
+}
+
+async fn decoded(bytes: &[u8]) -> Response {
+    let mut cursor = bytes;
+    let frame = common::read_frame(&mut cursor, 1 << 22)
+        .await
+        .expect("one frame");
+    maknae_proto::decode_response(&frame).unwrap()
+}
+
+fn one_reason(recs: &[AuditRecord]) -> (&str, &str, &str) {
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    (
+        recs[0].action.as_str(),
+        recs[0].outcome.result.as_str(),
+        recs[0].outcome.reason.as_str(),
+    )
+}
+
+fn unix_now() -> Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+}
+
+/// The launch a permitted reply carries, after checking the reply and its one record.
+fn permitted_launch(answer: &Response, recs: &[AuditRecord]) -> WireObligation {
     assert!(
-        matches!(&answer, Some(Response { result: RespResult::Err(e), .. })
-            if e.code == ProtoErrCode::Unauthorized && e.message == "not authorized"),
-        "{answer:?}"
+        matches!(answer.result, RespResult::Ok(Payload::ToolPermitted)),
+        "{answer:?} {recs:?}"
     );
-    let recs = request_records(&records);
+    let [ob] = answer
+        .obligations
+        .clone()
+        .expect("obligations")
+        .try_into()
+        .unwrap();
+    assert_eq!(ob.id, "tool.launch");
+    let Some(WireAttr::Str(id)) = ob.params.get("invocation.id") else {
+        panic!("no invocation id: {ob:?}");
+    };
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!(
         (
             recs[0].action.as_str(),
             recs[0].outcome.result.as_str(),
-            recs[0].outcome.reason.as_str()
+            recs[0].outcome.reason.as_str(),
+            recs[0].object.as_deref(),
         ),
-        ("tool.invoke", "deny", "tool.invoke: entry not available")
+        ("tool.invoke", "permit", "authorized", Some(id.as_str()))
+    );
+    ob
+}
+
+#[tokio::test]
+async fn a_granted_configured_call_answers_a_signed_launch_and_is_recorded() {
+    let (ca, signer) = ca_signer();
+    let fx = tools_fixture("ti771-granted", true).with_signer(signer);
+    let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["build", "--x"])).await;
+    let ob = permitted_launch(&decoded(&bytes).await, &recs);
+    assert_eq!(
+        ob.params.get("argv"),
+        Some(&WireAttr::List(vec!["build".into(), "--x".into()]))
+    );
+    assert_eq!(
+        ob.params.get("entry"),
+        Some(&WireAttr::Str("sentinel-771-open".into()))
+    );
+    assert_eq!(
+        maknae_vault::launch_sig::verify_launch(&ca.trust(), TRUST_DOMAIN, &ob, unix_now()),
+        Ok(())
+    );
+    assert_eq!(recs[0].subject.role.as_deref(), Some("user"));
+    assert!(recs[0].rule.is_some(), "{recs:?}");
+    assert_eq!(recs[0].mount_rule, None);
+}
+
+#[tokio::test]
+#[ignore = "the workspace descriptor is decided in #771 Task 5"]
+async fn the_permit_record_carries_the_mount_citation() {
+    let fx = Fixture::with_rules(
+        "ti771-mount",
+        &["Read", "Write"],
+        &[],
+        "roles:\n  user:\n    allow: [\"tool.invoke\"]\n    permissions:\n      allow: [\"Tool(sentinel-771-rw cargo build *)\"]\n",
+    )
+    .with_tools(common::TOOLS_771);
+    let work = fx.root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fd = maknae_io::open_directory_for_delegation(&work).unwrap();
+    let records = Records::new(0);
+    let (client, task, raw) = fx.start(
+        argv_call("sentinel-771-rw", &["build"]),
+        Some(fd),
+        Arc::clone(&records),
+    );
+    let bytes = Fixture::exchange_raw(client, task, &raw).await;
+    let recs = request_records(&records);
+    permitted_launch(&decoded(&bytes).await, &recs);
+    let rule = recs[0].rule.as_ref().expect("the Tool grant");
+    let mount = recs[0].mount_rule.as_ref().expect("the mount's rule");
+    assert_ne!(rule.key, mount.key);
+}
+
+#[tokio::test]
+async fn a_configured_call_with_an_unacceptable_conversation_is_refused_uniformly() {
+    let fx = tools_fixture("ti771-conv", true);
+    let (unknown, _) = raw_answer(&fx, argv_call("sentinel-771-nope", &["build"])).await;
+    let Verb::ToolInvoke { call, .. } = argv_call("sentinel-771-open", &["build"]) else {
+        unreachable!()
+    };
+    let verb = Verb::ToolInvoke {
+        call,
+        conversation: Some("c".repeat(4097)),
+    };
+    let (bytes, recs) = raw_answer(&fx, verb).await;
+    assert_eq!(bytes, unknown);
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool: malformed request: conversation id"
+        )
+    );
+}
+
+/// The policy decides nothing: it pins no snapshot to decide a configured call on.
+#[tokio::test]
+async fn a_configured_call_under_an_authorizer_that_pins_no_policy_is_refused_uniformly() {
+    let fx = tools_fixture("ti771-unpinned", true);
+    let (unknown, _) = raw_answer(&fx, argv_call("sentinel-771-nope", &["build"])).await;
+    let records = Records::new(0);
+    let (client, task, raw) = fx.start_with_authorizer(
+        Arc::new(common::AlwaysPermit),
+        argv_call("sentinel-771-open", &["build"]),
+        None,
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        None,
+        maknae_kernel::unavailable_egress(),
+    );
+    let bytes = Fixture::exchange_raw(client, task, &raw).await;
+    assert_eq!(bytes, unknown);
+    assert_eq!(
+        one_reason(&request_records(&records)),
+        ("tool.invoke", "deny", "tool: the authorizer pins no policy")
+    );
+}
+
+#[tokio::test]
+async fn every_configured_refusal_answers_the_same_bytes() {
+    let fx = tools_fixture("ti771-same", true);
+    let (unknown, recs) = raw_answer(&fx, argv_call("sentinel-771-nope", &["build"])).await;
+    assert_eq!(
+        one_reason(&recs),
+        ("tool.invoke", "deny", "tool: unknown or disabled entry")
+    );
+    let answer = decoded(&unknown).await;
+    assert!(
+        matches!(&answer.result, RespResult::Err(e)
+            if e.code == ProtoErrCode::Unauthorized && e.message == "not authorized"),
+        "{answer:?}"
+    );
+    assert_eq!(answer.obligations, None);
+    let no_program = configured(
+        "sentinel-771-issues",
+        None,
+        "issue.view",
+        vec![("number", text("7"))],
+    );
+    let cases: Vec<(Verb, &str)> = vec![
+        (
+            configured(
+                "sentinel-771-issues",
+                Some("sentinel-771-prog"),
+                "issue.view",
+                vec![("number", text("7"))],
+            ),
+            "tool: program not in the entry",
+        ),
+        (
+            configured(
+                "sentinel-771-issues",
+                Some("gh"),
+                "sentinel-771-shape",
+                vec![],
+            ),
+            "tool: shape not enabled for sentinel-771-issues/gh",
+        ),
+        (
+            configured("sentinel-771-issues", Some("gh"), "issue.view", vec![]),
+            "tool: malformed request: slot number: missing",
+        ),
+        (
+            configured(
+                "sentinel-771-issues",
+                Some("gh"),
+                "issue.view",
+                vec![("number", SlotValue::Bool(true))],
+            ),
+            "tool: malformed request: slot kind",
+        ),
+        (no_program, "tool: malformed request: no program"),
+        (
+            view_issue("7"),
+            "tool: malformed request: bound git.base: unresolved",
+        ),
+        (
+            argv_call("sentinel-771-open", &["build", "--release"]),
+            "denied by policy entry Tool(sentinel-771-open cargo build --release*)",
+        ),
+        (
+            argv_call("sentinel-771-forever", &["build"]),
+            "tool.invoke: no deadline",
+        ),
+        (
+            argv_call("sentinel-771-rw", &["build"]),
+            "workspace: descriptor not decided",
+        ),
+    ];
+    for (verb, reason) in cases {
+        let (bytes, recs) = raw_answer(&fx, verb).await;
+        assert_eq!(bytes, unknown, "{reason}");
+        assert_eq!(one_reason(&recs), ("tool.invoke", "deny", reason));
+        assert_eq!(recs[0].object, None, "{reason}");
+        assert_eq!(recs[0].outcome.posture, "unauthorized", "{reason}");
+    }
+    let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["test"])).await;
+    assert_eq!(bytes, unknown);
+    let (action, result, reason) = one_reason(&recs);
+    assert_eq!((action, result), ("tool.invoke", "deny"));
+    assert!(!reason.is_empty() && reason != "authorized", "{reason}");
+    let unsigned = tools_fixture("ti771-same-unsigned", true).with_signer(Arc::new(NoLaunchSigner));
+    let (bytes, recs) = raw_answer(&unsigned, argv_call("sentinel-771-open", &["build"])).await;
+    assert_eq!(bytes, unknown);
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool.invoke: the obligation could not be signed"
+        )
+    );
+}
+
+#[tokio::test]
+async fn an_ungranted_open_call_is_refused_and_a_granted_one_permitted() {
+    let fx = tools_fixture("ti771-open", true);
+    let (unknown, _) = raw_answer(&fx, argv_call("sentinel-771-nope", &["build"])).await;
+    let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["test"])).await;
+    assert_eq!(bytes, unknown);
+    assert_eq!(one_reason(&recs).1, "deny");
+    let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["build", "--x"])).await;
+    permitted_launch(&decoded(&bytes).await, &recs);
+}
+
+#[tokio::test]
+async fn a_role_without_tool_invoke_is_refused_with_the_tools_configured() {
+    let granted = tools_fixture("ti771-role-granted", true);
+    let (unknown, _) = raw_answer(&granted, argv_call("sentinel-771-nope", &["build"])).await;
+    let (bytes, recs) = raw_answer(&granted, argv_call("sentinel-771-open", &["build"])).await;
+    permitted_launch(&decoded(&bytes).await, &recs);
+    let fx = tools_fixture("ti771-role", false);
+    let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["build"])).await;
+    assert_eq!(bytes, unknown);
+    let (action, result, reason) = one_reason(&recs);
+    assert_eq!((action, result), ("tool.invoke", "deny"));
+    assert!(!reason.is_empty() && reason != "authorized", "{reason}");
+}
+
+fn maxima_call() -> Verb {
+    let long = "x".repeat(4096);
+    let mut argv = vec!["build"];
+    argv.extend(std::iter::repeat_n(
+        long.as_str(),
+        maknae_proto::tool::TOOL_ARGS_MAX - 1,
+    ));
+    argv_call("sentinel-771-open", &argv)
+}
+
+#[tokio::test]
+async fn a_configured_call_at_the_grammar_maxima_is_decided() {
+    let fx = tools_fixture("ti771-maxima", true);
+    let mut cfg = maknae_config::transport_from_section(None).unwrap();
+    cfg.prompt_max_bytes = 1 << 20;
+    let records = Records::new(0);
+    let (client, task, raw) = fx.start_with_config(maxima_call(), None, Arc::clone(&records), cfg);
+    let bytes = Fixture::exchange_raw(client, task, &raw).await;
+    let mut cursor = &bytes[..];
+    let frame = common::read_frame(&mut cursor, maknae_proto::prompt_response_cap(1 << 20))
+        .await
+        .expect("a reply within the client's cap");
+    let answer = maknae_proto::decode_response(&frame).unwrap();
+    let ob = permitted_launch(&answer, &request_records(&records));
+    let Some(WireAttr::List(argv)) = ob.params.get("argv") else {
+        panic!("{ob:?}");
+    };
+    assert_eq!(argv.len(), maknae_proto::tool::TOOL_ARGS_MAX);
+}
+
+/// An open call whose request lies past the site's prompt cap and within its frame cap.
+fn over_cap_call(prompt_max: usize) -> Verb {
+    let (cap, frame) = (
+        maknae_proto::prompt_request_cap(prompt_max),
+        maknae_proto::task_request_cap(prompt_max),
+    );
+    let long = "x".repeat(4096);
+    let mut argv = vec!["build".to_string()];
+    while body(argv_call(
+        "sentinel-771-open",
+        &argv.iter().map(String::as_str).collect::<Vec<_>>(),
+    ))
+    .len()
+        <= cap
+    {
+        argv.push(long.clone());
+    }
+    let verb = argv_call(
+        "sentinel-771-open",
+        &argv.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let len = body(verb.clone()).len();
+    assert!(cap < len && len <= frame, "{cap} < {len} <= {frame}");
+    verb
+}
+
+#[tokio::test]
+async fn a_configured_call_over_the_sites_prompt_cap_is_closed_and_recorded() {
+    let fx = tools_fixture("ti771-overcap", true);
+    let mut cfg = maknae_config::transport_from_section(None).unwrap();
+    cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
+    let records = Records::new(0);
+    let call = over_cap_call(cfg.prompt_max_bytes);
+    let (mut client, task, raw) = fx.start_with_config(call, None, Arc::clone(&records), cfg);
+    let _ = common::write_frame(&mut client, &raw).await;
+    let mut bytes = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut bytes),
+    )
+    .await
+    .expect("the daemon closes within 3s")
+    .expect("reading until close");
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    assert!(bytes.is_empty(), "no reply frame");
+    let recs = request_records(&records);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].outcome.result, "deny");
+    assert!(
+        recs[0]
+            .outcome
+            .reason
+            .starts_with("request over the prompt request cap"),
+        "{recs:?}"
     );
 }
