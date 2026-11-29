@@ -79,6 +79,8 @@ mod tests {
             fence: 0,
             provenance: Provenance::new("UNCLASSIFIED"),
             sensitive: Vec::new(),
+            bindings: Vec::new(),
+            forges: Vec::new(),
         }
     }
 

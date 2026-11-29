@@ -1,6 +1,6 @@
 use super::chain::ChainHead;
 use super::store::StoreError;
-use maknae_proto::ConversationId;
+use maknae_proto::{Binding, ConversationId, PersonalForge};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +36,10 @@ pub struct ConversationRecord {
     pub provenance: Provenance,
     #[serde(default)]
     pub sensitive: Vec<String>,
+    #[serde(default)]
+    pub bindings: Vec<Binding>,
+    #[serde(default)]
+    pub forges: Vec<PersonalForge>,
 }
 
 pub fn mint_id() -> Result<ConversationId, StoreError> {
@@ -67,6 +71,8 @@ pub fn opened(
         fence: 0,
         provenance: Provenance::new(lowest_level),
         sensitive: Vec::new(),
+        bindings: Vec::new(),
+        forges: Vec::new(),
     }
 }
 
@@ -94,6 +100,13 @@ pub fn view(rec: &ConversationRecord) -> maknae_proto::ConversationView {
         bytes: rec.bytes,
         chain_head: rec.chain.to_hex(),
         bindings: Vec::new(),
+    }
+}
+
+pub fn view_opened(rec: &ConversationRecord) -> maknae_proto::ConversationView {
+    maknae_proto::ConversationView {
+        bindings: rec.bindings.clone(),
+        ..view(rec)
     }
 }
 
@@ -159,6 +172,84 @@ mod tests {
         assert_eq!(decode(&legacy, &id).unwrap(), rec);
     }
 
+    fn git(server: &str, base: &str) -> Binding {
+        Binding::Git(maknae_proto::GitBinding {
+            server: server.into(),
+            base: base.into(),
+            head: None,
+            change: None,
+        })
+    }
+
+    #[test]
+    fn a_record_without_scope_decodes() {
+        const TODAYS: &str = "ad62696478206363636363636363636363636363636363636363636363636363636363636363656f776e65720563637764622f77696f70656e65645f6174036b6c6173745f616374697665036466756c6cf465636861696e784034613861313732353430373634653661383061623337353131313964653631623131626234313936613234393266343364646165306663663064616539366134657475726e7300656279746573006a6c6173745f7265706c79982009090909090909090909090909090909090909090909090909090909090909096566656e6365046a70726f76656e616e6365a26a686967685f77617465726c554e434c415353494649454467736f757263657381637372636973656e73697469766581622f73";
+        let bytes: Vec<u8> = (0..TODAYS.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&TODAYS[i..i + 2], 16).unwrap())
+            .collect();
+        let id = ConversationId::parse(&"c".repeat(32)).unwrap();
+        let rec = decode(&bytes, &id).unwrap();
+        assert_eq!(rec.sensitive, vec!["/s".to_owned()]);
+        assert_eq!(rec.fence, 4);
+        assert!(rec.bindings.is_empty());
+        assert!(rec.forges.is_empty());
+    }
+
+    #[test]
+    fn a_records_scope_round_trips() {
+        let mut rec = sample();
+        rec.bindings = vec![git("sentinel-768.forge", "o/r")];
+        rec.forges = vec![PersonalForge {
+            name: "sentinel-768-p".into(),
+            kind: "git".into(),
+            host: "sentinel-768.forge".into(),
+            provider: "gitea".into(),
+        }];
+        assert_eq!(decode(&encode(&rec).unwrap(), &rec.id).unwrap(), rec);
+    }
+
+    #[test]
+    fn only_the_opened_view_carries_bindings() {
+        let mut rec = sample();
+        rec.bindings = vec![git("sentinel-768.forge", "o/r")];
+        assert!(view(&rec).bindings.is_empty());
+        assert_eq!(view_opened(&rec).bindings, rec.bindings);
+        assert_eq!(
+            maknae_proto::ConversationView {
+                bindings: Vec::new(),
+                ..view_opened(&rec)
+            },
+            view(&rec)
+        );
+    }
+
+    #[test]
+    fn an_opened_reply_always_fits() {
+        use maknae_proto::{ATTEMPT_REQUEST_MAX, ATTEMPT_RESPONSE_MAX};
+        const { assert!(ATTEMPT_RESPONSE_MAX >= ATTEMPT_REQUEST_MAX + 4096) };
+        let mut rec = sample();
+        let mut n = 0;
+        while encode_len(&rec.bindings) < ATTEMPT_REQUEST_MAX {
+            rec.bindings
+                .push(git("sentinel-768.forge", &format!("o/r{n}")));
+            n += 1;
+        }
+        let mut reply = Vec::new();
+        ciborium::into_writer(
+            &maknae_proto::Payload::ConversationOpened(view_opened(&rec)),
+            &mut reply,
+        )
+        .unwrap();
+        assert!(reply.len() <= ATTEMPT_RESPONSE_MAX, "{}", reply.len());
+    }
+
+    fn encode_len(bindings: &[Binding]) -> usize {
+        let mut out = Vec::new();
+        ciborium::into_writer(&bindings, &mut out).unwrap();
+        out.len()
+    }
+
     #[test]
     fn a_minted_id_is_acceptable_and_fresh() {
         let a = mint_id().unwrap();
@@ -186,6 +277,8 @@ mod tests {
                 fence: 0,
                 provenance: Provenance::new("UNCLASSIFIED"),
                 sensitive: Vec::new(),
+                bindings: Vec::new(),
+                forges: Vec::new(),
             }
         );
     }

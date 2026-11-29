@@ -288,6 +288,8 @@ pub fn open_record(id: &str, owner: u32, cwd: &str) -> maknae_kernel::Conversati
         fence: 0,
         provenance: maknae_kernel::Provenance::new("UNCLASSIFIED"),
         sensitive: Vec::new(),
+        bindings: Vec::new(),
+        forges: Vec::new(),
     }
 }
 
