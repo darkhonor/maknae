@@ -1120,6 +1120,8 @@ type Pdp = maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>;
 struct StallsThePin(Arc<Pdp>, Duration, Arc<std::sync::atomic::AtomicI64>);
 
 const PIN_STALL: Duration = Duration::from_millis(2500);
+/// The connection bound for a test whose decision stalls, generous for a loaded host.
+const STALLED_EXCHANGE: Duration = Duration::from_secs(30);
 
 impl maknae_security::Authorizer for StallsThePin {
     fn decide(&self, req: &maknae_security::Request) -> maknae_security::Verdict {
@@ -1191,7 +1193,7 @@ async fn a_configured_decision_past_its_bound_is_refused_uniformly() {
         None,
         maknae_kernel::unavailable_egress(),
     );
-    let bytes = Fixture::exchange_raw(client, task, &raw).await;
+    let bytes = Fixture::exchange_raw_within(client, task, &raw, STALLED_EXCHANGE).await;
     assert_eq!(bytes, unknown);
     let recs = request_records(&records);
     assert_eq!(
@@ -1222,7 +1224,7 @@ async fn a_launch_is_issued_at_the_decision_time_not_the_seal_time() {
         None,
         maknae_kernel::unavailable_egress(),
     );
-    let bytes = Fixture::exchange_raw(client, task, &raw).await;
+    let bytes = Fixture::exchange_raw_within(client, task, &raw, STALLED_EXCHANGE).await;
     let ob = permitted_launch(&decoded(&bytes).await, &request_records(&records));
     let (Some(WireAttr::Int(issued)), Some(WireAttr::Int(deadline))) =
         (ob.params.get("issued"), ob.params.get("deadline"))

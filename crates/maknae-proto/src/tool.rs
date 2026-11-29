@@ -1474,6 +1474,26 @@ mod tests {
     }
 
     #[test]
+    fn a_decoded_argv_yields_its_tokens_in_order() {
+        let call = argv_call(
+            "cargo",
+            vec!["build".into(), "--release".into(), "-q".into()],
+        );
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&call, &mut bytes).unwrap();
+        let mut decoded: ToolCall = ciborium::from_reader(bytes.as_slice()).unwrap();
+        let Some(SlotValue::Args(argv)) = decoded.slots.remove(ARGV_SLOT) else {
+            unreachable!()
+        };
+        let tokens: Vec<String> = argv
+            .into_tokens()
+            .iter()
+            .map(|t| t.expose().to_owned())
+            .collect();
+        assert_eq!(tokens, ["build", "--release", "-q"]);
+    }
+
+    #[test]
     fn a_wrong_type_names_what_an_args_slot_expects() {
         use serde::de::value::{Error, U64Deserializer};
         let e = bounded_args(U64Deserializer::<Error>::new(5)).unwrap_err();

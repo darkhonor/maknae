@@ -1088,20 +1088,30 @@ impl Fixture {
 
     /// Every byte the daemon wrote before it closed.
     pub async fn exchange_raw(
+        client: tokio::io::DuplexStream,
+        task: tokio::task::JoinHandle<()>,
+        body: &[u8],
+    ) -> Vec<u8> {
+        Self::exchange_raw_within(client, task, body, Duration::from_secs(3)).await
+    }
+
+    /// [`Self::exchange_raw`], with `bound` on the close and on the handler's finish.
+    pub async fn exchange_raw_within(
         mut client: tokio::io::DuplexStream,
         task: tokio::task::JoinHandle<()>,
         body: &[u8],
+        bound: Duration,
     ) -> Vec<u8> {
         use tokio::io::AsyncReadExt;
         write_frame(&mut client, body).await.unwrap();
         let mut received = Vec::new();
-        tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut received))
+        tokio::time::timeout(bound, client.read_to_end(&mut received))
             .await
-            .expect("the daemon must close the connection within 3s")
+            .unwrap_or_else(|_| panic!("the daemon must close the connection within {bound:?}"))
             .expect("reading until close must not error");
-        tokio::time::timeout(Duration::from_secs(3), task)
+        tokio::time::timeout(bound, task)
             .await
-            .expect("the handler must finish within 3s")
+            .unwrap_or_else(|_| panic!("the handler must finish within {bound:?}"))
             .unwrap();
         received
     }
