@@ -545,8 +545,9 @@ mod tests {
             ciborium::into_writer(&ciborium::Value::Text(name.into()), &mut b).unwrap();
             ciborium::from_reader::<AgentName, _>(b.as_slice())
         };
-        assert!(decode("hobi").is_ok());
-        assert!(decode("a.b-c_d").is_ok());
+        assert_eq!(decode("hobi").unwrap().as_str(), "hobi");
+        assert_eq!(decode("a.b-c_d").unwrap().as_str(), "a.b-c_d");
+        assert_eq!(AgentName::parse("suga").unwrap().as_str(), "suga");
         for refused in [
             "",
             &"a".repeat(33),

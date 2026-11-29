@@ -1396,6 +1396,14 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_type_names_what_an_args_slot_expects() {
+        use serde::de::value::{Error, U64Deserializer};
+        let e = bounded_args(U64Deserializer::<Error>::new(5)).unwrap_err();
+        let want = format!("a list of at most {TOOL_ARGS_MAX} argv tokens");
+        assert!(e.to_string().contains(&want), "{e}");
+    }
+
+    #[test]
     fn args_on_a_kernel_entry_is_a_wrong_type() {
         let args = || SlotValue::Args(vec![SecretText::new("/r")]);
         let read = |path: SlotValue, offset: SlotValue| {

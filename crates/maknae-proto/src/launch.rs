@@ -25,7 +25,7 @@ impl InvocationId {
         };
         let mut id = [0u8; 16];
         for (out, pair) in id.iter_mut().zip(bytes.as_chunks::<2>().0) {
-            *out = nibble(pair[0])? << 4 | nibble(pair[1])?;
+            *out = (nibble(pair[0])? << 4) + nibble(pair[1])?;
         }
         Some(Self(id))
     }
@@ -220,6 +220,55 @@ mod tests {
             InvocationId::parse_hex(&format!("{}+", "a".repeat(31))),
             None
         );
+    }
+
+    #[test]
+    fn parse_hex_reads_every_digit_and_letter_in_both_nibble_positions() {
+        let text = "0123456789abcdeffedcba9876543210";
+        let want = InvocationId([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ]);
+        assert_eq!(InvocationId::parse_hex(text), Some(want));
+        assert_eq!(want.to_hex(), text);
+        for b in 0..=255u8 {
+            let id = InvocationId([b; 16]);
+            assert_eq!(InvocationId::parse_hex(&id.to_hex()), Some(id), "{b:#04x}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_type_names_what_an_invocation_id_expects() {
+        use serde::de::value::{Error, StrDeserializer};
+        let e = InvocationId::deserialize(StrDeserializer::<Error>::new("x")).unwrap_err();
+        assert!(e.to_string().contains("a 16-byte byte string"), "{e}");
+    }
+
+    fn frame_of_body_len(len: usize) -> Vec<u8> {
+        let body_of = |n: usize| {
+            let mut ob = obligation();
+            ob.params.insert("pad".into(), WireAttr::Str("x".repeat(n)));
+            crate::wire::enc(&ob).unwrap()
+        };
+        let probe = 1 << 17;
+        let body = body_of(probe + len - body_of(probe).len());
+        assert_eq!(body.len(), len);
+        let mut frame = (len as u32).to_be_bytes().to_vec();
+        frame.extend(body);
+        frame
+    }
+
+    #[test]
+    fn a_launch_frame_at_its_cap_decodes_and_one_byte_over_does_not() {
+        let at = frame_of_body_len(LAUNCH_FRAME_MAX);
+        assert!(decode_launch_frame(&at).is_ok());
+        assert_eq!(
+            encode_launch_frame(&decode_launch_frame(&at).unwrap()).unwrap(),
+            at
+        );
+        let over = frame_of_body_len(LAUNCH_FRAME_MAX + 1);
+        let e = decode_launch_frame(&over).unwrap_err();
+        assert!(e.to_string().contains("launch frame over its cap"), "{e}");
     }
 
     #[test]

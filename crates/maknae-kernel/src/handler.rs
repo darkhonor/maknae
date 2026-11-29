@@ -1712,6 +1712,31 @@ mod tests {
     }
 
     #[test]
+    fn only_a_configured_entry_dispatches_as_a_configured_tool_call() {
+        let invoke = |entry: &str| Verb::ToolInvoke {
+            call: maknae_proto::ToolCall {
+                entry: entry.into(),
+                program: None,
+                shape: maknae_proto::tool::DEFAULT_SHAPE.into(),
+                slots: Default::default(),
+            },
+            conversation: None,
+        };
+        for tool in maknae_proto::KernelTool::ALL {
+            let entry = tool.signature().entry;
+            assert_eq!(
+                dispatch_verb(&invoke(entry)),
+                Dispatch::NoBehaviour,
+                "{entry}"
+            );
+        }
+        assert_eq!(
+            dispatch_verb(&invoke("sentinel-771-configured")),
+            Dispatch::ToolInvokeRequested
+        );
+    }
+
+    #[test]
     fn ping_dispatches_pong() {
         assert_eq!(dispatch_verb(&Verb::Ping), Dispatch::Pong);
     }
