@@ -9,6 +9,7 @@ use crate::sensitive_authz::{sensitive_match, sensitive_subtree_match, Sensitive
 use crate::{
     blocking_guard::AUDIT_APPEND_TIMEOUT,
     handler::{build_authz_request, delegated_plan, discharge_plan, lexical_pregate, Stamp},
+    tool_invoke::DirIdentity,
     uid_gate::{Busy, UidGate},
     MutationExchange,
 };
@@ -118,12 +119,35 @@ where
     }
 }
 
-pub(crate) fn verify_cwd(fd: BorrowedFd<'_>) -> Result<String, String> {
-    let path = maknae_io::verify_unconfined_directory(fd)
-        .map_err(|e| format!("cwd evidence refused: {e}"))?;
+fn cwd_refused(e: maknae_io::IoError) -> String {
+    format!("cwd evidence refused: {e}")
+}
+
+fn cwd_text(path: &Path) -> Result<String, String> {
     let path = path.to_str().ok_or("non-UTF-8 cwd")?.to_owned();
     checked(&path)?;
     Ok(path)
+}
+
+pub(crate) fn verify_cwd(fd: BorrowedFd<'_>) -> Result<String, String> {
+    cwd_text(&maknae_io::verify_unconfined_directory(fd).map_err(cwd_refused)?)
+}
+
+fn cwd_identity(id: maknae_io::DirectoryIdentity) -> Result<DirIdentity, String> {
+    let fits = |n: u64| i64::try_from(n).map_err(|_| "cwd identity out of range".to_owned());
+    fits(id.dev)?;
+    fits(id.ino)?;
+    Ok(DirIdentity {
+        dev: id.dev,
+        ino: id.ino,
+    })
+}
+
+/// [`verify_cwd`], with the identity of the inode it reports.
+pub(crate) fn verify_cwd_identity(fd: BorrowedFd<'_>) -> Result<(String, DirIdentity), String> {
+    let (path, id) = maknae_io::verify_unconfined_directory_identity(fd).map_err(cwd_refused)?;
+    let path = cwd_text(&path)?;
+    Ok((path, cwd_identity(id)?))
 }
 
 enum Evidence {
@@ -1381,6 +1405,51 @@ pub(crate) async fn incomplete<E: AuditEmit>(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn verify_cwd_identity_is_verify_cwd_and_the_descriptors_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let fd: OwnedFd = std::fs::File::open(d.path()).unwrap().into();
+        let (path, identity) = verify_cwd_identity(fd.as_fd()).unwrap();
+        assert_eq!(Ok(path), verify_cwd(fd.as_fd()));
+        let io = maknae_io::directory_identity(fd.as_fd()).unwrap();
+        assert_eq!(
+            identity,
+            crate::tool_invoke::DirIdentity {
+                dev: io.dev,
+                ino: io.ino
+            }
+        );
+        let file = d.path().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let f: OwnedFd = std::fs::File::open(&file).unwrap().into();
+        assert_eq!(
+            verify_cwd_identity(f.as_fd()).map(|_| ()),
+            verify_cwd(f.as_fd()).map(|_| ())
+        );
+    }
+
+    #[test]
+    fn a_cwd_identity_that_does_not_fit_an_int_is_refused() {
+        let fits = maknae_io::DirectoryIdentity {
+            dev: i64::MAX as u64,
+            ino: i64::MAX as u64,
+        };
+        assert_eq!(
+            cwd_identity(fits),
+            Ok(crate::tool_invoke::DirIdentity {
+                dev: fits.dev,
+                ino: fits.ino
+            })
+        );
+        let over = i64::MAX as u64 + 1;
+        for (dev, ino) in [(over, 1), (1, over)] {
+            assert_eq!(
+                cwd_identity(maknae_io::DirectoryIdentity { dev, ino }),
+                Err("cwd identity out of range".to_owned())
+            );
+        }
+    }
 
     #[test]
     fn a_released_store_slot_is_pruned() {

@@ -1098,7 +1098,7 @@ mod tests {
                 &subject,
                 Some(&task),
                 &req,
-                "/var/lib/maknae-agents/hobi/tasks/users/1000",
+                Ok("/var/lib/maknae-agents/hobi/tasks/users/1000"),
             )
         });
         match decided {

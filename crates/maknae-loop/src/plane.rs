@@ -132,6 +132,28 @@ impl<D: Dial> Link<D> {
             .await
     }
 
+    /// One configured tool call, with the cited task and `workspace` delegated.
+    #[expect(
+        dead_code,
+        reason = "the configured plane call (#771 Task 6) is its caller"
+    )]
+    pub(crate) async fn configured(
+        &self,
+        call: maknae_proto::ToolCall,
+        conversation: Option<String>,
+        workspace: Option<std::os::fd::OwnedFd>,
+    ) -> Result<crate::send::ConfiguredReply, SendFailure> {
+        crate::send::send_configured(
+            self.dial.dial(),
+            self.cited(),
+            call,
+            conversation,
+            workspace,
+            &self.transport,
+        )
+        .await
+    }
+
     pub(crate) async fn send_stamped(&self, verb: Verb) -> Result<Sent, String> {
         self.send_located(verb).await.map_err(|f| f.why)
     }

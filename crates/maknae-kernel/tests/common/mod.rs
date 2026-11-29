@@ -389,6 +389,11 @@ pub fn write_shipped_gh_grammar(config_dir: &std::path::Path) {
 
 pub struct DirGuard(pub PathBuf);
 
+/// A base a workspace mount can name: the mount refuses every temp directory as a system one.
+pub fn mountable_base() -> PathBuf {
+    maknae_io::session_home().expect("the test euid has a home")
+}
+
 impl std::ops::Deref for DirGuard {
     type Target = std::path::Path;
     fn deref(&self) -> &std::path::Path {
@@ -448,7 +453,17 @@ impl Fixture {
     /// The asymmetry is deliberate: it keeps `with_policy`'s generated YAML
     /// byte-identical to what it produced before, for every existing caller.
     pub fn with_rules(tag: &str, allows: &[&str], denies: &[&str], policy_tail: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("mutation_{tag}_{}", std::process::id()));
+        Self::with_rules_in(&std::env::temp_dir(), tag, allows, denies, policy_tail)
+    }
+    /// [`Self::with_rules`], rooted under `base`.
+    pub fn with_rules_in(
+        base: &std::path::Path,
+        tag: &str,
+        allows: &[&str],
+        denies: &[&str],
+        policy_tail: &str,
+    ) -> Self {
+        let root = base.join(format!("mutation_{tag}_{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = root.canonicalize().unwrap();

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use maknae_config::{AgentId, ToolWorkspaceAccess};
+use maknae_config::AgentId;
 use maknae_proto::tool::{ARGV_SHAPE, ARGV_SLOT, BINDING_SLOT};
 use maknae_proto::{InvocationId, Payload, SlotValue, ToolCall, WireObligation};
 use maknae_security::{tool_launch as key, workspace_mask, AttrValue, Lane, Obligation};
@@ -26,7 +26,7 @@ use maknae_audit_append::AuditEmit;
 
 const ACTION: &str = "tool.invoke";
 const NO_PIN: &str = "tool: the authorizer pins no policy";
-const UNDECIDED_WORKSPACE: &str = "workspace: descriptor not decided";
+const NO_DESCRIPTOR: &str = "workspace: descriptor missing";
 
 pub(crate) trait Wipe {
     fn wipe(&mut self);
@@ -174,6 +174,7 @@ fn now_ms() -> Option<u64> {
 fn sealed_or_refused(
     decision: Option<ToolCallDecision>,
     conversation: Option<&str>,
+    workspace: Option<DirIdentity>,
     signer: &dyn TaskSigner,
 ) -> Outcome {
     match decision {
@@ -187,7 +188,7 @@ fn sealed_or_refused(
         }) => {
             let sealed = now_ms()
                 .ok_or(SealRefusal::Clock)
-                .and_then(|now| seal(obligations, conversation, None, now, signer));
+                .and_then(|now| seal(obligations, conversation, workspace, now, signer));
             match sealed {
                 Ok(sealed) => Outcome::Sealed {
                     sealed,
@@ -212,13 +213,13 @@ pub(crate) struct Deciding<P> {
     pub(crate) timeout: Duration,
 }
 
-/// The descriptor a configured call delegates is held, undecided, until #771 Task 5.
+/// A mounting entry is decided on the directory `delegated` holds, never on a path name.
 pub(crate) async fn serve_tool_invoke<S, E, P>(
     stream: &mut S,
     trail: &Trail<'_, E>,
     call: ToolCall,
     conversation: Option<String>,
-    _delegated: Option<std::os::fd::OwnedFd>,
+    delegated: Option<std::os::fd::OwnedFd>,
     deciding: Deciding<P>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -262,6 +263,11 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         }
     };
     let decided = crate::mutation::blocking(uid, timeout, move || {
+        let workspace = match &delegated {
+            None => Err(NO_DESCRIPTOR.to_owned()),
+            Some(fd) => crate::mutation::verify_cwd_identity(std::os::fd::AsFd::as_fd(fd))
+                .map_err(|why| format!("workspace: {why}")),
+        };
         let gathered =
             crate::conversation::facts::gather(&*conversations, uid, conversation.as_deref(), None);
         let personal = crate::mutation::owned_personal(
@@ -292,20 +298,17 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
                 });
                 return;
             };
-            let mounts = pinned.0.tools().entry(&req.entry).map(|e| e.workspace);
-            decision = Some(match mounts {
-                Some(ToolWorkspaceAccess::Rw | ToolWorkspaceAccess::Ro) => {
-                    ToolCallDecision::Refused {
-                        audit: UNDECIDED_WORKSPACE.into(),
-                        cited: Citation::default(),
-                    }
-                }
-                Some(ToolWorkspaceAccess::None) | None => {
-                    decide_tool_call(pinned.0, &subject, cited.as_ref(), &req, "")
-                }
-            });
+            let root = workspace.as_ref().map(|(root, _)| root.as_str());
+            decision = Some(decide_tool_call(
+                pinned.0,
+                &subject,
+                cited.as_ref(),
+                &req,
+                root.map_err(String::as_str),
+            ));
         });
-        sealed_or_refused(decision, conversation.as_deref(), &*signer)
+        let identity = workspace.ok().map(|(_, identity)| identity);
+        sealed_or_refused(decision, conversation.as_deref(), identity, &*signer)
     })
     .await
     .unwrap_or_else(|_| refused(UNEVALUATED, Citation::default()));
@@ -867,7 +870,8 @@ mod tests {
 
     #[test]
     fn an_undecided_call_is_refused_as_unevaluated() {
-        let Outcome::Refused { audit, cited } = sealed_or_refused(None, None, &Defaulted) else {
+        let Outcome::Refused { audit, cited } = sealed_or_refused(None, None, None, &Defaulted)
+        else {
             panic!("sealed");
         };
         assert_eq!((audit.as_str(), cited), (UNEVALUATED, Citation::default()));

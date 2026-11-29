@@ -15,6 +15,7 @@ use maknae_proto::{
 };
 use maknae_vault::test_pki::{TestCa, TRUST_DOMAIN};
 use std::collections::BTreeMap;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -842,27 +843,153 @@ fn in_conversation(verb: Verb) -> Verb {
     }
 }
 
-#[tokio::test]
-#[ignore = "the workspace descriptor is decided in #771 Task 5"]
-async fn the_permit_record_carries_the_mount_citation() {
-    let fx = Fixture::with_rules(
-        "ti771-mount",
+/// The user role holds `tool.invoke`, granted `sentinel-771-rw` (a `workspace: rw` entry).
+fn rw_fixture(tag: &str) -> Fixture {
+    Fixture::with_rules_in(
+        &common::mountable_base(),
+        tag,
         &["Read", "Write"],
         &[],
         "roles:\n  user:\n    allow: [\"tool.invoke\"]\n    permissions:\n      allow: [\"Tool(sentinel-771-rw cargo build *)\"]\n",
     )
-    .with_tools(common::TOOLS_771);
+    .with_tools(common::TOOLS_771)
+}
+
+fn held(dir: &Path) -> OwnedFd {
+    maknae_io::open_directory_for_delegation(dir).unwrap()
+}
+
+/// [`raw_answer`], with `workspace` delegated beside the request.
+async fn delegating(
+    fx: &Fixture,
+    verb: Verb,
+    workspace: Option<OwnedFd>,
+) -> (Vec<u8>, Vec<AuditRecord>) {
+    let records = Records::new(0);
+    let (client, task, raw) = fx.start(verb, workspace, Arc::clone(&records));
+    let bytes = Fixture::exchange_raw(client, task, &raw).await;
+    (bytes, request_records(&records))
+}
+
+fn rw_build() -> Verb {
+    argv_call("sentinel-771-rw", &["build"])
+}
+
+fn param_str<'a>(ob: &'a WireObligation, key: &str) -> &'a str {
+    match ob.params.get(key) {
+        Some(WireAttr::Str(s)) => s,
+        other => panic!("{key}: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_mount_is_decided_on_the_held_descriptor() {
+    let fx = rw_fixture("ti771-held");
+    let proj = fx.root.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let fd = held(&proj);
+    let mine = fd.try_clone().unwrap();
+    let (bytes, recs) = delegating(&fx, rw_build(), Some(fd)).await;
+    let ob = permitted_launch(&decoded(&bytes).await, &recs);
+    let reported = maknae_io::verify_unconfined_directory(mine.as_fd()).unwrap();
+    assert_eq!(reported, proj);
+    assert_eq!(param_str(&ob, "workspace.root"), proj.to_str().unwrap());
+    let id = maknae_io::directory_identity(mine.as_fd()).unwrap();
+    assert_eq!(
+        (
+            ob.params.get("workspace.dev"),
+            ob.params.get("workspace.ino")
+        ),
+        (
+            Some(&WireAttr::Int(i64::try_from(id.dev).unwrap())),
+            Some(&WireAttr::Int(i64::try_from(id.ino).unwrap()))
+        )
+    );
+}
+
+/// Run in a conversation whose recorded cwd is `<root>/proj`, the name the swap reuses.
+fn swap_fixture(tag: &str) -> (Fixture, std::path::PathBuf, OwnedFd) {
+    let mut fx = rw_fixture(tag);
+    let proj = fx.root.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    fx.conversations = common::seeded(fx.peer_uid, proj.to_str().unwrap());
+    let fd = held(&proj);
+    std::fs::rename(&proj, fx.root.join("moved")).unwrap();
+    (fx, proj, fd)
+}
+
+#[tokio::test]
+async fn a_root_renamed_after_the_open_is_decided_on_the_opened_inode() {
+    let (fx, proj, fd) = swap_fixture("ti771-renamed");
+    std::fs::create_dir(&proj).unwrap();
+    let (bytes, recs) = delegating(&fx, in_conversation(rw_build()), Some(fd)).await;
+    let ob = permitted_launch(&decoded(&bytes).await, &recs);
+    assert_eq!(
+        param_str(&ob, "workspace.root"),
+        fx.root.join("moved").to_str().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_root_swapped_for_a_symlink_after_the_open_is_decided_on_the_opened_inode() {
+    let (fx, proj, fd) = swap_fixture("ti771-symlinked");
+    std::os::unix::fs::symlink("/etc", &proj).unwrap();
+    let (bytes, recs) = delegating(&fx, in_conversation(rw_build()), Some(fd)).await;
+    let ob = permitted_launch(&decoded(&bytes).await, &recs);
+    let root = param_str(&ob, "workspace.root");
+    assert_eq!(root, fx.root.join("moved").to_str().unwrap());
+    assert!(!root.contains("/etc"), "{root}");
+}
+
+#[tokio::test]
+async fn a_configured_call_with_no_descriptor_is_refused() {
+    let fx = rw_fixture("ti771-nofd");
+    let (unknown, _) = raw_answer(&fx, argv_call("sentinel-771-nope", &["build"])).await;
+    let (bytes, recs) = delegating(&fx, rw_build(), None).await;
+    assert_eq!(bytes, unknown);
+    assert_eq!(
+        one_reason(&recs),
+        ("tool.invoke", "deny", "workspace: descriptor missing")
+    );
+    let file = fx.root.join("sentinel-771-file");
+    std::fs::write(&file, b"x").unwrap();
+    let (bytes, recs) = delegating(
+        &fx,
+        rw_build(),
+        Some(std::fs::File::open(&file).unwrap().into()),
+    )
+    .await;
+    assert_eq!(bytes, unknown);
+    let (_, result, reason) = one_reason(&recs);
+    assert_eq!(result, "deny");
+    assert!(
+        reason.starts_with("workspace: cwd evidence refused: "),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn a_mount_on_a_structural_root_is_refused_uniformly() {
+    let fx = rw_fixture("ti771-home");
+    let (unknown, _) = raw_answer(&fx, argv_call("sentinel-771-nope", &["build"])).await;
+    let (bytes, recs) = delegating(&fx, rw_build(), Some(held(&fx.root))).await;
+    assert_eq!(bytes, unknown);
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "workspace: the home or a folder above it"
+        )
+    );
+}
+
+#[tokio::test]
+async fn the_permit_record_carries_the_mount_citation() {
+    let fx = rw_fixture("ti771-mount");
     let work = fx.root.join("work");
     std::fs::create_dir_all(&work).unwrap();
-    let fd = maknae_io::open_directory_for_delegation(&work).unwrap();
-    let records = Records::new(0);
-    let (client, task, raw) = fx.start(
-        argv_call("sentinel-771-rw", &["build"]),
-        Some(fd),
-        Arc::clone(&records),
-    );
-    let bytes = Fixture::exchange_raw(client, task, &raw).await;
-    let recs = request_records(&records);
+    let (bytes, recs) = delegating(&fx, rw_build(), Some(held(&work))).await;
     permitted_launch(&decoded(&bytes).await, &recs);
     let rule = recs[0].rule.as_ref().expect("the Tool grant");
     let mount = recs[0].mount_rule.as_ref().expect("the mount's rule");
@@ -1085,7 +1212,7 @@ async fn every_configured_refusal_answers_the_same_bytes() {
         ),
         (
             argv_call("sentinel-771-rw", &["build"]),
-            "workspace: descriptor not decided",
+            "role user: no capability entry for tool.invoke",
         ),
     ];
     for (verb, reason) in cases {

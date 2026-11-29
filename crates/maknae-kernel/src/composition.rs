@@ -1724,7 +1724,7 @@ mod tests {
                 stamp: &who.stamp,
             };
             let decided = crate::workspace::DecidesPinned::with_pinned(&c, |pinned| {
-                decide_tool_call(pinned, &subject, cited, &req, root)
+                decide_tool_call(pinned, &subject, cited, &req, Ok(root))
             });
             let outcome = match decided {
                 ToolCallDecision::Refused { audit, cited } => {

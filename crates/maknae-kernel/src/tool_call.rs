@@ -330,7 +330,7 @@ fn decide_pinned(
     subject: &SubjectFacts<'_>,
     cited: Option<&CitedTask>,
     req: &ToolCallRequest,
-    workspace_root: &str,
+    workspace: Result<&str, &str>,
 ) -> Result<ToolCallDecision, ToolCallDecision> {
     let mut resource = Attributes::new();
     stamp_conversation(&mut resource, subject.conversation);
@@ -369,7 +369,14 @@ fn decide_pinned(
         ToolWorkspaceAccess::Ro => Some(MountMode::ReadOnly),
         ToolWorkspaceAccess::None => None,
     };
-    let (mask, mount_cited) = match mode.map(|mode| pinned.mount(subject, workspace_root, mode)) {
+    let (workspace_root, mounted) = match mode {
+        None => ("", None),
+        Some(mode) => {
+            let root = workspace.map_err(|why| denied(why, cited_rule.clone()))?;
+            (root, Some(pinned.mount(subject, root, mode)))
+        }
+    };
+    let (mask, mount_cited) = match mounted {
         None => (None, None),
         Some(MountDecision::Refused { audit, cited }) => {
             return Err(ToolCallDecision::Refused { audit, cited })
@@ -409,18 +416,19 @@ fn decide_pinned(
 
 /// Lookup, rendering, the `tool.invoke` decision, the mount and `tool.launch`, all on
 /// `pinned`; a slot or argv refusal never reaches the PDP. `subject.stamp`'s task must be
-/// `cited`, or the call is refused as malformed.
+/// `cited`, or the call is refused as malformed. `workspace` is the mount root, or the
+/// audit reason a mounting entry is refused with; an entry that mounts nothing ignores it.
 pub(crate) fn decide_tool_call(
     pinned: &dyn PinnedPolicy,
     subject: &SubjectFacts<'_>,
     cited: Option<&CitedTask>,
     req: &ToolCallRequest,
-    workspace_root: &str,
+    workspace: Result<&str, &str>,
 ) -> ToolCallDecision {
     if !task_agrees(subject.stamp, cited) {
         return malformed("the cited task is not the subject's task");
     }
-    match decide_pinned(pinned, subject, cited, req, workspace_root) {
+    match decide_pinned(pinned, subject, cited, req, workspace) {
         Ok(decision) | Err(decision) => decision,
     }
 }
@@ -547,7 +555,7 @@ mod tests {
             personal: None,
             stamp,
         };
-        a.with_pinned(|pinned| decide_tool_call(pinned, &subject, cited, &req, root))
+        a.with_pinned(|pinned| decide_tool_call(pinned, &subject, cited, &req, Ok(root)))
     }
 
     /// The operator with no task, or agent hobi stamped with the cited task.

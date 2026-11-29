@@ -157,7 +157,17 @@ fn uid_of(agent: &str) -> u32 {
 }
 
 fn world_of(tag: &str, role: &str, roles: &str, agents: &[(&str, u32, &str)]) -> World {
-    let dir = std::env::temp_dir().join(format!("task628_{tag}_{}", std::process::id()));
+    world_under(&std::env::temp_dir(), tag, role, roles, agents)
+}
+
+fn world_under(
+    base: &std::path::Path,
+    tag: &str,
+    role: &str,
+    roles: &str,
+    agents: &[(&str, u32, &str)],
+) -> World {
+    let dir = base.join(format!("task628_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2341,7 +2351,20 @@ const TOOL_ROLES_771: &str = "roles:\n  user:\n    allow: [\"session.task\", \"t
 
 /// hobi granted the 771 open entries under a site deny of `cargo build --release`.
 fn tool_world(tag: &str) -> World {
-    let w = world_in(tag, "user", TOOL_ROLES_771, HOBI_TOOLS_771, PLAIN);
+    tool_world_under(&std::env::temp_dir(), tag)
+}
+
+fn tool_world_under(base: &std::path::Path, tag: &str) -> World {
+    let w = world_under(
+        base,
+        tag,
+        "user",
+        TOOL_ROLES_771,
+        &[
+            ("hobi", HOBI_UID, HOBI_TOOLS_771),
+            ("suga", SUGA_UID, PLAIN),
+        ],
+    );
     common::write_0640(
         &maknae_authz_basic::PolicyPaths::in_dir(&w.root).authz,
         &format!(
@@ -2473,9 +2496,8 @@ async fn every_configured_refusal_on_the_agent_channel_answers_the_same_bytes() 
 }
 
 #[tokio::test]
-#[ignore = "the workspace descriptor and the partition are decided in #771 Task 5"]
-async fn a_configured_mount_outside_the_tasks_partition_answers_the_same_bytes() {
-    let w = tool_world("tool771-partition");
+async fn an_agents_mount_outside_its_partition_is_refused() {
+    let w = tool_world_under(&common::mountable_base(), "tool771-partition");
     let id = w.submit("hobi", "a").await;
     assert_eq!(w.claimed("hobi").await, id);
     let unknown = w
@@ -2486,7 +2508,10 @@ async fn a_configured_mount_outside_the_tasks_partition_answers_the_same_bytes()
             &Records::new(0),
         )
         .await;
-    let foreign = w.root.join("tasks/users/1001");
+    let foreign = w.root.join(format!(
+        "tasks/users/{}",
+        nix::unistd::geteuid().as_raw() + 1
+    ));
     std::fs::create_dir_all(&foreign).unwrap();
     let records = Records::new(0);
     let bytes = w
