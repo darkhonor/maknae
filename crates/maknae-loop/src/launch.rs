@@ -76,7 +76,8 @@ impl Launched {
 
 /// Dropping the launcher closes its connection, and the helper then stops everything it started.
 ///
-/// A launch is registered with the helper before its first await. `stop_task(t)` is helper-wide:
+/// A launch is registered with the helper before its first await, so dropping its future at any
+/// await leaves a launch `stop_all` reaches. `stop_task(t)` is helper-wide:
 /// it stops `t`'s launches from every launcher, and refuses every obligation for `t` whose signed
 /// `issued` is at or before the stop, across a helper restart. `stop_all` stops what this
 /// launcher registered at or before it.
@@ -115,8 +116,9 @@ impl Launcher for NoHelper {
     async fn stop_all(&mut self) {}
 }
 
-/// A permitted call's launch: nothing launches once `stop` is set, and while the launch runs its
-/// exit races `stop`, looked at every [`LAUNCH_STOP_POLL`]; when the stop wins, `stop_all` runs.
+/// A permitted call's launch: nothing launches once `stop` is set, and from the launch's start
+/// its acknowledgement, then its exit, races `stop`, looked at every [`LAUNCH_STOP_POLL`]. When
+/// the stop wins, or the helper fails after the launch may have registered, `stop_all` runs.
 pub(crate) async fn run_permitted<L: Launcher>(
     launcher: &mut L,
     signed: WireObligation,
@@ -133,13 +135,21 @@ pub(crate) async fn run_permitted<L: Launcher>(
         return ConfiguredOutcome::Stopped;
     }
     let credentials = LaunchCredentials::new(id.0);
-    let launched = match launcher
-        .launch(signed, credentials, inputs, workspace)
-        .await
-    {
-        Ok(launched) => launched,
-        Err(LaunchError::NoHelper | LaunchError::Refused | LaunchError::Lost) => {
-            return ConfiguredOutcome::NotAvailable
+    let acknowledged = tokio::select! {
+        biased;
+        got = launcher.launch(signed, credentials, inputs, workspace) => Some(got),
+        () = stop_requested(stop) => None,
+    };
+    let launched = match acknowledged {
+        Some(Ok(launched)) => launched,
+        Some(Err(LaunchError::NoHelper)) => return ConfiguredOutcome::NotAvailable,
+        Some(Err(LaunchError::Refused | LaunchError::Lost)) => {
+            launcher.stop_all().await;
+            return ConfiguredOutcome::NotAvailable;
+        }
+        None => {
+            launcher.stop_all().await;
+            return ConfiguredOutcome::Stopped;
         }
     };
     let ended = tokio::select! {
@@ -154,7 +164,9 @@ pub(crate) async fn run_permitted<L: Launcher>(
         }
         Some(Ok(LaunchExit::Code(code))) => ConfiguredOutcome::Exited(code),
         Some(Ok(LaunchExit::Stopped)) => ConfiguredOutcome::Stopped,
-        Some(Err(LaunchError::NoHelper | LaunchError::Refused | LaunchError::Lost)) => {
+        Some(Err(LaunchError::NoHelper)) => ConfiguredOutcome::NotAvailable,
+        Some(Err(LaunchError::Refused | LaunchError::Lost)) => {
+            launcher.stop_all().await;
             ConfiguredOutcome::NotAvailable
         }
     }
@@ -261,11 +273,13 @@ mod tests {
         }
     }
 
-    /// `exit: None` never answers, as a launch that runs until it is stopped.
+    /// `exit: None` never answers, as a launch that runs until it is stopped. `acknowledged`
+    /// holds a registered launch's answer back for that long.
     #[derive(Default)]
     struct Fake {
         exit: Option<Result<LaunchExit, LaunchError>>,
-        refuse: bool,
+        refuse: Option<LaunchError>,
+        acknowledged: Option<Duration>,
         after: Option<(Duration, LaunchExit)>,
         held: Vec<oneshot::Sender<LaunchExit>>,
         launched: Vec<InvocationId>,
@@ -282,8 +296,11 @@ mod tests {
         ) -> Result<Launched, LaunchError> {
             let id = InvocationId(credentials.invocation());
             self.launched.push(id);
-            if self.refuse {
-                return Err(LaunchError::Refused);
+            if let Some(after) = self.acknowledged {
+                tokio::time::sleep(after).await;
+            }
+            if let Some(refused) = self.refuse {
+                return Err(refused);
             }
             let (tx, rx) = oneshot::channel();
             if let Some((after, exit)) = self.after {
@@ -331,6 +348,7 @@ mod tests {
             (Ok(LaunchExit::Stopped), ConfiguredOutcome::Stopped),
             (Err(LaunchError::Lost), ConfiguredOutcome::NotAvailable),
         ] {
+            let stops = usize::from(exit.is_err());
             let mut fake = Fake {
                 exit: Some(exit),
                 ..Fake::default()
@@ -341,19 +359,33 @@ mod tests {
             assert!(diagnostics.is_empty());
             assert_eq!(fake.launched.len(), 1);
             assert_eq!(fake.launched[0].to_hex(), INVOCATION);
-            assert_eq!(fake.stop_alls, 0);
+            assert_eq!(
+                fake.stop_alls, stops,
+                "a lost launch may still run: {exit:?}"
+            );
         }
     }
 
     #[tokio::test]
     async fn a_refused_launch_or_a_bad_invocation_id_is_not_available() {
-        let mut fake = Fake {
-            refuse: true,
-            ..Fake::default()
-        };
         let stop = AtomicBool::new(false);
-        let (got, _) = run(&mut fake, permitted(INVOCATION), &stop).await;
-        assert_eq!(got, ConfiguredOutcome::NotAvailable);
+        for (refused, stops) in [
+            (LaunchError::Refused, 1),
+            (LaunchError::Lost, 1),
+            (LaunchError::NoHelper, 0),
+        ] {
+            let mut fake = Fake {
+                refuse: Some(refused),
+                ..Fake::default()
+            };
+            let (got, _) = run(&mut fake, permitted(INVOCATION), &stop).await;
+            assert_eq!(got, ConfiguredOutcome::NotAvailable, "{refused:?}");
+            assert_eq!(fake.launched.len(), 1);
+            assert_eq!(
+                fake.stop_alls, stops,
+                "an error after the registration stops it: {refused:?}"
+            );
+        }
         let mut fake = Fake::default();
         let mut wrong = permitted(INVOCATION);
         wrong
@@ -407,6 +439,61 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_while_the_launch_is_unacknowledged_reaches_stop_all() {
+        let mut fake = Fake {
+            acknowledged: Some(Duration::from_secs(60)),
+            exit: Some(Ok(LaunchExit::Code(0))),
+            ..Fake::default()
+        };
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = std::sync::Arc::clone(&stop);
+        let started = tokio::time::Instant::now();
+        let set = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            setter.store(true, Ordering::Release);
+        });
+        let (got, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&mut fake, permitted(INVOCATION), &stop),
+        )
+        .await
+        .expect("the stop did not end the unacknowledged launch");
+        set.await.unwrap();
+        assert_eq!(got, ConfiguredOutcome::Stopped);
+        assert_eq!(fake.launched.len(), 1, "the launch was registered");
+        assert_eq!(fake.stop_alls, 1);
+        assert!(
+            started.elapsed() <= 2 * LAUNCH_STOP_POLL,
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_acknowledgement_ready_with_the_stop_is_taken_first() {
+        let mut fake = Fake {
+            acknowledged: Some(LAUNCH_STOP_POLL),
+            exit: Some(Ok(LaunchExit::Code(9))),
+            ..Fake::default()
+        };
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = std::sync::Arc::clone(&stop);
+        let set = tokio::spawn(async move {
+            tokio::time::sleep(LAUNCH_STOP_POLL / 2).await;
+            setter.store(true, Ordering::Release);
+        });
+        let (got, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&mut fake, permitted(INVOCATION), &stop),
+        )
+        .await
+        .expect("the launch was never answered");
+        set.await.unwrap();
+        assert_eq!(got, ConfiguredOutcome::Exited(9));
+        assert_eq!(fake.stop_alls, 0);
     }
 
     #[tokio::test(start_paused = true)]
