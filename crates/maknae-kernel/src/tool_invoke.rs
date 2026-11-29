@@ -28,36 +28,43 @@ const ACTION: &str = "tool.invoke";
 const NO_PIN: &str = "tool: the authorizer pins no policy";
 const UNDECIDED_WORKSPACE: &str = "workspace: descriptor not decided";
 
-/// Slot text the kernel renders from; every value is wiped when it is dropped.
-pub(crate) struct SlotText(pub(crate) BTreeMap<String, String>);
+pub(crate) trait Wipe {
+    fn wipe(&mut self);
+}
 
-impl SlotText {
-    fn zeroize_values(&mut self) {
-        for value in self.0.values_mut() {
+impl Wipe for BTreeMap<String, String> {
+    fn wipe(&mut self) {
+        for value in self.values_mut() {
             drop(maknae_io::Zeroizing::new(std::mem::take(value)));
         }
     }
 }
 
-impl Drop for SlotText {
+/// Holds secret-class values, wiped when it is dropped and never printed.
+pub(crate) struct Wiped<T: Wipe>(pub(crate) T);
+
+impl<T: Wipe> Drop for Wiped<T> {
     fn drop(&mut self) {
-        self.zeroize_values();
+        self.0.wipe();
     }
 }
 
-impl std::ops::Deref for SlotText {
-    type Target = BTreeMap<String, String>;
+impl<T: Wipe> std::ops::Deref for Wiped<T> {
+    type Target = T;
 
-    fn deref(&self) -> &BTreeMap<String, String> {
+    fn deref(&self) -> &T {
         &self.0
     }
 }
 
-impl std::fmt::Debug for SlotText {
+impl<T: Wipe> std::fmt::Debug for Wiped<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SlotText(<{} redacted>)", self.0.len())
+        f.write_str("Wiped(<redacted>)")
     }
 }
+
+/// Slot text the kernel renders from.
+pub(crate) type SlotText = Wiped<BTreeMap<String, String>>;
 
 fn take_text(text: maknae_proto::SecretText) -> String {
     std::mem::take(&mut *text.into_inner())
@@ -87,7 +94,7 @@ pub(crate) fn configured_request(call: ToolCall) -> Result<ToolCallRequest, &'st
         });
     }
     let mut binding = None;
-    let mut text = SlotText(BTreeMap::new());
+    let mut text = Wiped(BTreeMap::new());
     for (name, value) in slots {
         match (name.as_str(), value) {
             (BINDING_SLOT, SlotValue::Integer(n)) => {
@@ -808,17 +815,32 @@ mod tests {
         }
     }
 
+    struct Flag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Wipe for Flag {
+        fn wipe(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn slot_text_zeroizes_on_drop_and_never_prints() {
-        let mut slots = SlotText(BTreeMap::from([
+        let slots: SlotText = Wiped(BTreeMap::from([
             ("body".to_string(), "sentinel-771-slot".to_string()),
             ("title".to_string(), "sentinel-771-title".to_string()),
         ]));
-        let shown = format!("{slots:?}");
-        assert!(!shown.contains("sentinel-771"), "{shown}");
-        slots.zeroize_values();
-        assert_eq!(slots.len(), 2);
-        assert!(slots.values().all(String::is_empty), "{:?}", slots.0);
+        assert_eq!(format!("{slots:?}"), "Wiped(<redacted>)");
+        assert_eq!(
+            slots.get("body").map(String::as_str),
+            Some("sentinel-771-slot")
+        );
+        let mut values = BTreeMap::clone(&slots);
+        values.wipe();
+        assert_eq!(values.len(), 2);
+        assert!(values.values().all(String::is_empty), "{values:?}");
+        let wiped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drop(Wiped(Flag(Arc::clone(&wiped))));
+        assert!(wiped.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

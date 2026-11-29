@@ -1170,7 +1170,7 @@ mod tests {
             binding: None,
             call: CallInput::Shape {
                 shape: "pr.comment".into(),
-                slots: crate::tool_invoke::SlotText(slots(&[("body", "LGTM")])),
+                slots: crate::tool_invoke::Wiped(slots(&[("body", "LGTM")])),
             },
         });
         assert_eq!(

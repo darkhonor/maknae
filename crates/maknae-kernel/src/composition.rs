@@ -1497,7 +1497,7 @@ mod tests {
             binding: None,
             call: CallInput::Shape {
                 shape: name.into(),
-                slots: crate::tool_invoke::SlotText(
+                slots: crate::tool_invoke::Wiped(
                     slots
                         .iter()
                         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))

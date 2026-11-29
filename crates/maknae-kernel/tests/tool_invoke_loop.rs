@@ -783,8 +783,19 @@ fn permitted_launch(answer: &Response, recs: &[AuditRecord]) -> WireObligation {
 async fn a_granted_configured_call_answers_a_signed_launch_and_is_recorded() {
     let (ca, signer) = ca_signer();
     let fx = tools_fixture("ti771-granted", true).with_signer(signer);
+    let before = unix_now().as_millis();
     let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["build", "--x"])).await;
+    let after = unix_now().as_millis();
     let ob = permitted_launch(&decoded(&bytes).await, &recs);
+    let Some(WireAttr::Int(deadline)) = ob.params.get("deadline") else {
+        panic!("no deadline: {ob:?}");
+    };
+    let deadline = i128::from(*deadline);
+    let minute = 60_000;
+    assert!(
+        (before as i128 + minute..=after as i128 + minute).contains(&deadline),
+        "{before} {deadline} {after}"
+    );
     assert_eq!(
         ob.params.get("argv"),
         Some(&WireAttr::List(vec!["build".into(), "--x".into()]))
