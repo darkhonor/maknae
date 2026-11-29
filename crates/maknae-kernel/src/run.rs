@@ -1374,44 +1374,43 @@ pub async fn handle_with_attempt_caps<S, E, P>(
     }
 
     if dispatch_verb(&request.verb) == Dispatch::ToolInvokeRequested {
-        let Verb::ToolInvoke { call, conversation } = request.verb else {
-            unreachable!("only a ToolInvoke dispatches as one")
-        };
-        let trail = Trail {
-            emit: &emit,
-            cfg: &cfg,
-            class,
-            host: &host,
-            socket: &socket,
-            uid: peer_uid,
-            peer_uri: peer_uri.as_deref(),
-            peer_user: peer_user.as_deref(),
-            session_id,
-            seq,
-            au3_1: &au3_1,
-            unseen: std::sync::Mutex::new(None),
-        };
-        let deciding = crate::tool_invoke::Deciding {
-            authorizer: Arc::clone(&authorizer),
-            conversations: Arc::clone(&conversations),
-            signer: Arc::clone(&agents.signer),
-            lane,
-            home: crate::authz::admitted_home(&agents.homes, peer_uid, peer_dir).await,
-            cited,
-            stamped: session.agent().map(|agent| (agent.clone(), task.clone())),
-            timeout: authz_decide_timeout,
-        };
-        crate::tool_invoke::serve_tool_invoke(
-            &mut stream,
-            &trail,
-            call,
-            conversation,
-            delegated.take(),
-            deciding,
-        )
-        .await;
-        close_bounded(&mut stream).await;
-        return;
+        if let Verb::ToolInvoke { call, conversation } = request.verb {
+            let trail = Trail {
+                emit: &emit,
+                cfg: &cfg,
+                class,
+                host: &host,
+                socket: &socket,
+                uid: peer_uid,
+                peer_uri: peer_uri.as_deref(),
+                peer_user: peer_user.as_deref(),
+                session_id,
+                seq,
+                au3_1: &au3_1,
+                unseen: std::sync::Mutex::new(None),
+            };
+            let deciding = crate::tool_invoke::Deciding {
+                authorizer: Arc::clone(&authorizer),
+                conversations: Arc::clone(&conversations),
+                signer: Arc::clone(&agents.signer),
+                lane,
+                home: crate::authz::admitted_home(&agents.homes, peer_uid, peer_dir).await,
+                cited,
+                stamped: session.agent().map(|agent| (agent.clone(), task.clone())),
+                timeout: authz_decide_timeout,
+            };
+            crate::tool_invoke::serve_tool_invoke(
+                &mut stream,
+                &trail,
+                call,
+                conversation,
+                delegated.take(),
+                deciding,
+            )
+            .await;
+            close_bounded(&mut stream).await;
+            return;
+        }
     }
 
     if matches!(
