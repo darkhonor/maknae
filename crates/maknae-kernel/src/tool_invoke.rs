@@ -287,6 +287,7 @@ pub(crate) struct Deciding<P> {
     pub(crate) tasks: Arc<TaskStore>,
     pub(crate) stamped: Option<(AgentId, Option<TaskStamp>)>,
     pub(crate) timeout: Duration,
+    pub(crate) forges: Arc<maknae_config::ForgeSet>,
 }
 
 /// A mounting entry is decided on the directory `delegated` holds, never on a path name.
@@ -335,6 +336,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         tasks,
         stamped,
         timeout,
+        forges,
     } = deciding;
     if stamped.is_some() && cited.is_none() {
         let (cited, posture) = (Citation::default(), Posture::Unauthorized);
@@ -408,6 +410,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
                 work,
                 &req,
                 root.map_err(String::as_str),
+                &forges,
             ));
         });
         let identity = workspace.ok().map(|(_, identity)| identity);

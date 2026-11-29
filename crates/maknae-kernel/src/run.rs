@@ -1401,6 +1401,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 tasks: Arc::clone(&agents.tasks),
                 stamped: session.agent().map(|agent| (agent.clone(), task.clone())),
                 timeout: authz_decide_timeout,
+                forges: Arc::clone(live.forges()),
             };
             crate::tool_invoke::serve_tool_invoke(
                 &mut stream,

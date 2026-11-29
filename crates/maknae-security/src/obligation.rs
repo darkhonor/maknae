@@ -54,6 +54,10 @@ pub mod tool_launch {
     pub const NETWORK_VIA: &str = "network.via";
     pub const NETWORK_SITES: &str = "network.sites";
     pub const CREDENTIAL: &str = "credential";
+    pub const CREDENTIAL_SOURCE: &str = "credential.source";
+    pub const CREDENTIAL_SERVER: &str = "credential.server";
+    pub const CREDENTIAL_DELIVERY: &str = "credential.delivery";
+    pub const OWN_FORGE: &str = "own-forge";
     pub const WORKSPACE_MODE: &str = "workspace.mode";
     pub const WORKSPACE_ROOT: &str = "workspace.root";
     pub const RESOURCES_CPUS: &str = "resources.cpus";

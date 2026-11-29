@@ -1719,6 +1719,13 @@ mod tests {
                 HOBI_ROOT,
             ),
         ];
+        let site = maknae_config::forges_from_section(Some(
+            &maknae_config::load_str(
+                "- { name: github, kind: git, host: github.com, provider: github }\n",
+            )
+            .unwrap(),
+        ))
+        .unwrap();
         let mut out = String::from(
             "# tool.launch: decide_tool_call through the Composition, with the shipped gh grammar and tools-homelab.yaml, a site policy granting Tool(...) per site, role and agent, and tool.invoke granted to admin and user by its roles:. The stamp's task is the cited task: a person cites a conversation, never a task. A Permit shows the permitting and mount rules, whether audit was honoured, the mask, the launch's digest and its call fields.\n",
         );
@@ -1750,7 +1757,7 @@ mod tests {
                 stamp: &who.stamp,
             };
             let decided = crate::workspace::DecidesPinned::with_pinned(&c, |pinned| {
-                decide_tool_call(pinned, &subject, work, &req, Ok(root))
+                decide_tool_call(pinned, &subject, work, &req, Ok(root), &site)
             });
             let outcome = match decided {
                 ToolCallDecision::Refused { audit, cited } => {
@@ -1778,6 +1785,9 @@ mod tests {
                                 key::ARGV,
                                 key::STDIN_SHA256,
                                 key::CREDENTIAL,
+                                key::CREDENTIAL_SOURCE,
+                                key::CREDENTIAL_SERVER,
+                                key::CREDENTIAL_DELIVERY,
                                 key::WORKSPACE_MODE,
                                 key::WORKSPACE_ROOT,
                                 key::TASK,

@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use maknae_config::{
-    check_open_argv, Bound, CallRefusal, CommandForm, ForgeKind, Rendered, Shape,
+    check_open_argv, Bound, CallRefusal, CommandForm, ForgeKind, ForgeSet, Rendered, Shape,
     ToolWorkspaceAccess, ToolsCatalog,
 };
 use maknae_proto::{effective_reach, Binding, BindingReach, GitBinding, SideReach};
@@ -26,7 +26,7 @@ use crate::reach::WorkBound;
 use crate::task::CitedTask;
 use crate::tool_invoke::SlotText;
 use crate::tool_launch::{
-    launch_obligation, ops, sha256_hex, Launch, LaunchCall, NoImage, PerCall,
+    launch_obligation, ops, sha256_hex, Launch, LaunchCall, PerCall, Unlaunchable,
 };
 use crate::workspace::{
     Citation, MountDecision, MountMode, PinnedPolicy, SubjectFacts, MASK, PATTERNS,
@@ -103,11 +103,12 @@ fn assemble_launch(
     per_call: &PerCall,
     cited: &Citation,
 ) -> Result<Obligation, ToolCallDecision> {
-    launch_obligation(launch, per_call).map_err(|NoImage| {
-        denied(
+    launch_obligation(launch, per_call).map_err(|why| match why {
+        Unlaunchable::NoImage => denied(
             "tool: the call cannot be launched: the entry has no image",
             cited.clone(),
-        )
+        ),
+        Unlaunchable::Refused(audit) => denied(audit, cited.clone()),
     })
 }
 
@@ -274,13 +275,14 @@ fn stamp_argv(resource: &mut Attributes, mode: &str, argv: &[String], bound: &Wo
     }
 }
 
-/// Renders or checks the call against the pinned catalog and stamps its resource facts.
+/// Renders or checks the call against the pinned catalog and stamps its resource facts;
+/// the server is the selected binding's.
 fn resolve<'a>(
     tools: &'a ToolsCatalog,
-    work: Work<'_>,
+    work: Work<'a>,
     req: &'a ToolCallRequest,
     resource: &mut Attributes,
-) -> Result<Launch<'a>, ToolCallDecision> {
+) -> Result<(Launch<'a>, Option<&'a str>), ToolCallDecision> {
     let (name, program) = (&req.entry, &req.program);
     let entry = tools
         .entry(name)
@@ -290,6 +292,7 @@ fn resolve<'a>(
         .get(program)
         .ok_or_else(|| denied("tool: program not in the entry", Citation::default()))?;
     let bound = work.bound();
+    let mut server = None;
     let wrong = |call: &str| {
         denied(
             format!("tool: {name}/{program} does not take {call}"),
@@ -312,6 +315,7 @@ fn resolve<'a>(
                 )
             })?;
             let selected = select(&bound, req.binding)?;
+            server = selected.as_ref().map(|s| s.git.server.as_str());
             let values = stamp_selected(resource, selected.as_ref())?;
             let rendered = template
                 .render(&slots.0, &values)
@@ -345,12 +349,15 @@ fn resolve<'a>(
             return Err(wrong("a shape call"))
         }
     };
-    Ok(Launch {
-        entry,
-        program,
-        command,
-        call,
-    })
+    Ok((
+        Launch {
+            entry,
+            program,
+            command,
+            call,
+        },
+        server,
+    ))
 }
 
 fn decide_pinned(
@@ -359,13 +366,14 @@ fn decide_pinned(
     work: Work<'_>,
     req: &ToolCallRequest,
     workspace: Result<&str, &str>,
+    site: &ForgeSet,
 ) -> Result<ToolCallDecision, ToolCallDecision> {
     let mut resource = Attributes::new();
     stamp_conversation(&mut resource, subject.conversation);
     resource.insert(RESOURCE_TOOL_ENTRY, AttrValue::Str(req.entry.clone()));
     resource.insert(RESOURCE_TOOL_PROGRAM, AttrValue::Str(req.program.clone()));
     resource.insert(RESOURCE_TOOL_LABELS, AttrValue::Set(BTreeSet::new()));
-    let launch = resolve(pinned.tools(), work, req, &mut resource)?;
+    let (launch, server) = resolve(pinned.tools(), work, req, &mut resource)?;
     let request = Request {
         subject: stamp_subject(subject.uid, subject.home, subject.stamp),
         resource: Resource(resource),
@@ -425,6 +433,15 @@ fn decide_pinned(
         workspace_root: workspace_root.to_owned(),
         task: work.task().map(|c| c.signed.task.task_id.to_string()),
         subject_uid: subject.uid,
+        stamp: subject.stamp,
+        work,
+        server,
+        site,
+        class: launch
+            .entry
+            .credential
+            .as_deref()
+            .and_then(|name| pinned.tools().class(name)),
     };
     let launch = assemble_launch(&launch, &per_call, &cited_rule)?;
     let all: Vec<Obligation> = permit.into_iter().chain(mask).chain([launch]).collect();
@@ -446,17 +463,19 @@ fn decide_pinned(
 /// `pinned`; a slot or argv refusal never reaches the PDP. `subject.stamp`'s task must be
 /// `work`, or the call is refused as malformed. `workspace` is the mount root, or the
 /// audit reason a mounting entry is refused with; an entry that mounts nothing ignores it.
+/// `site` is the live site forge list a person's binding is matched against.
 pub(crate) fn decide_tool_call(
     pinned: &dyn PinnedPolicy,
     subject: &SubjectFacts<'_>,
     work: Work<'_>,
     req: &ToolCallRequest,
     workspace: Result<&str, &str>,
+    site: &ForgeSet,
 ) -> ToolCallDecision {
     if !task_agrees(subject.stamp, work) {
         return malformed("the cited task is not the subject's task");
     }
-    match decide_pinned(pinned, subject, work, req, workspace) {
+    match decide_pinned(pinned, subject, work, req, workspace, site) {
         Ok(decision) | Err(decision) => decision,
     }
 }
@@ -495,7 +514,12 @@ mod tests {
             format!("  {name}:\n    executes_workspace: false\n    image: {{ ref: \"{IMAGE}\" }}\n    output_to_model: redacted\n{extra}    commands:\n      {command}\n")
         };
         [
-            "schema_version: 1\ntools:\n".to_string(),
+            "schema_version: 1\ncredential_classes:\n  forge-read:\n    kind: github-app-installation\n    source: minted-per-task\n    narrowing: provider\n    minting: trust-plane\n    app: sentinel-768-app\n    delivery: [env:GH_TOKEN]\ntools:\n".to_string(),
+            entry(
+                "forge-gh",
+                "    network: { via: maknae-proxy, sites: [github.com] }\n    credential: forge-read\n    binds: { git: { resolver: git } }\n",
+                "gh: { grammar: gh, shapes: [issue.list] }",
+            ),
             entry(
                 "gh",
                 "    workspace: ro\n    binds: { git: { resolver: git } }\n",
@@ -516,7 +540,7 @@ mod tests {
     fn policy(deny: &[&str]) -> String {
         let deny: Vec<String> = deny.iter().map(|d| format!("\"{d}\"")).collect();
         format!(
-            "schema_version: 1\npermissions:\n  allow: [\"Read(/**)\", \"Write(/**)\", \"Tool(gh gh:*)\", \"Tool(build cargo build *)\", \"Tool(lint cargo build *)\", \"Tool(pos cargo build *)\", \"Tool(sentinel-771-git git fetch *)\"]\n  deny: [{}]\nroles:\n  admin:\n    allow: [\"tool.invoke\"]\n  user:\n    allow: [\"tool.invoke\"]\n",
+            "schema_version: 1\npermissions:\n  allow: [\"Read(/**)\", \"Write(/**)\", \"Tool(gh gh:*)\", \"Tool(build cargo build *)\", \"Tool(lint cargo build *)\", \"Tool(pos cargo build *)\", \"Tool(sentinel-771-git git fetch *)\", \"Tool(forge-gh gh:*)\"]\n  deny: [{}]\nroles:\n  admin:\n    allow: [\"tool.invoke\"]\n  user:\n    allow: [\"tool.invoke\"]\n",
             deny.join(", ")
         )
     }
@@ -553,7 +577,7 @@ mod tests {
         crate::test_fixtures::write_agent_policy(
             &g.0,
             "hobi",
-            "schema_version: 1\npermissions:\n  allow: [\"Read(~/**)\", \"Write(~/**)\", \"Tool(gh gh:*)\", \"Tool(build cargo build *)\", \"Tool(lint cargo build *)\", \"Tool(sentinel-771-git git fetch *)\"]\n",
+            "schema_version: 1\npermissions:\n  allow: [\"Read(~/**)\", \"Write(~/**)\", \"Tool(gh gh:*)\", \"Tool(build cargo build *)\", \"Tool(lint cargo build *)\", \"Tool(sentinel-771-git git fetch *)\", \"Tool(forge-gh gh:*)\"]\n",
         );
         basic.set_hosts(crate::test_fixtures::HOBI_HOSTS);
         basic.reload_from_file().unwrap();
@@ -571,6 +595,17 @@ mod tests {
         req: ToolCallRequest,
         root: &str,
     ) -> ToolCallDecision {
+        decide_on(a, stamp, work, req, root, &ForgeSet::empty())
+    }
+
+    fn decide_on<P: DecidesPinned>(
+        a: &P,
+        stamp: &Stamp<'_>,
+        work: Work<'_>,
+        req: ToolCallRequest,
+        root: &str,
+        site: &ForgeSet,
+    ) -> ToolCallDecision {
         let (uid, home) = match stamp {
             Stamp::Client => (operator(), HOME),
             Stamp::Agent { .. } => (AGENT_UID, AGENT_HOME),
@@ -583,7 +618,7 @@ mod tests {
             personal: None,
             stamp,
         };
-        a.with_pinned(|pinned| decide_tool_call(pinned, &subject, work, &req, Ok(root)))
+        a.with_pinned(|pinned| decide_tool_call(pinned, &subject, work, &req, Ok(root), site))
     }
 
     /// The operator with no task, or agent hobi stamped with the cited task.
@@ -1396,15 +1431,100 @@ mod tests {
         );
     }
 
+    fn forge_list(state: &str) -> ToolCallRequest {
+        ToolCallRequest {
+            entry: "forge-gh".into(),
+            ..shape("issue.list", &[("state", state)], None)
+        }
+    }
+
+    fn github() -> ForgeSet {
+        maknae_config::forges_from_section(Some(
+            &maknae_config::load_str(
+                "- { name: sentinel-768-github, kind: git, host: github.com, provider: github }\n",
+            )
+            .unwrap(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_agents_permit_names_only_the_class() {
+        let (_g, c) = pdp(&[], NO_SENSITIVE);
+        let task = with_reach(
+            cited_task(vec![git("o/r", None)]),
+            vec![observed(&[ForgeOp::Read], &[])],
+        );
+        let agent = obligations(decide(&c, Some(&task), forge_list("open"), AGENT_ROOT));
+        let agent = launch(&agent);
+        assert_eq!(agent.str("credential"), Some("forge-read"));
+        for key in [
+            maknae_proto::launch::CREDENTIAL_SOURCE,
+            maknae_proto::launch::CREDENTIAL_SERVER,
+            maknae_proto::launch::CREDENTIAL_DELIVERY,
+        ] {
+            assert_eq!(agent.get(key), None, "{key}");
+        }
+        let rec = conversation(vec![git("o/r", None)]);
+        let person = obligations(decide_on(
+            &c,
+            &Stamp::Client,
+            Work::Conversation(&rec),
+            forge_list("open"),
+            ROOT,
+            &github(),
+        ));
+        let person = launch(&person);
+        assert_eq!(person.str("credential"), Some("forge-read"));
+        assert_eq!(person.str("credential.source"), Some("own-forge"));
+        assert_eq!(person.str("credential.server"), Some("github.com"));
+        assert_eq!(
+            person.get("credential.delivery"),
+            Some(&set(&["env:GH_TOKEN"]))
+        );
+        assert_eq!(
+            person.str("shape.sha256"),
+            agent.str("shape.sha256"),
+            "the digest never covers the per-call credential keys"
+        );
+    }
+
+    #[test]
+    fn a_persons_forge_class_is_decided_on_the_live_site_forges() {
+        let (_g, c) = pdp(&[], NO_SENSITIVE);
+        let rec = conversation(vec![git("o/r", None)]);
+        let on = |site: &ForgeSet| {
+            decide_on(
+                &c,
+                &Stamp::Client,
+                Work::Conversation(&rec),
+                forge_list("open"),
+                ROOT,
+                site,
+            )
+        };
+        assert!(matches!(on(&github()), ToolCallDecision::Permitted { .. }));
+        assert_eq!(
+            uncited(on(&ForgeSet::empty())),
+            denied("tool: github.com is no longer the host of one forge")
+        );
+    }
+
     #[test]
     fn launch_refusal_refuses_the_call() {
         let catalog = catalog();
         let mut imageless = catalog.entry("lint").unwrap().clone();
         imageless.image = None;
+        let site = ForgeSet::empty();
         let per_call = PerCall {
             workspace_root: ROOT.into(),
             task: None,
             subject_uid: operator(),
+            stamp: &Stamp::Client,
+            work: Work::Uncited,
+            server: None,
+            site: &site,
+            class: None,
         };
         let cited = Citation {
             role: Some("sentinel-674-role"),

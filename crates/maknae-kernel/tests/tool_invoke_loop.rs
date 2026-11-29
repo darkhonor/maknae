@@ -1689,11 +1689,61 @@ const TOOLS_768: &str = concat!(
     "    binds: { git: { resolver: git } }\n",
     "    commands:\n",
     "      gh: { grammar: gh, shapes: [pr.view], timeout: 2m }\n",
+    "  sentinel-768-gh:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: { via: maknae-proxy, sites: [api.github.com, sentinel-768.forge] }\n",
+    "    workspace: none\n",
+    "    credential: github-read\n",
+    "    output_to_model: redacted\n",
+    "    binds: { git: { resolver: git } }\n",
+    "    commands:\n",
+    "      gh: { grammar: gh, shapes: [issue.view], timeout: 2m }\n",
+    "  sentinel-768-silent:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: { via: maknae-proxy, sites: [sentinel-768.forge] }\n",
+    "    workspace: none\n",
+    "    credential: github-silent\n",
+    "    output_to_model: redacted\n",
+    "    binds: { git: { resolver: git } }\n",
+    "    commands:\n",
+    "      gh: { grammar: gh, shapes: [issue.view], timeout: 2m }\n",
+    "  sentinel-768-nobind:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: { via: maknae-proxy, sites: [sentinel-768.forge] }\n",
+    "    workspace: none\n",
+    "    credential: github-read\n",
+    "    output_to_model: redacted\n",
+    "    commands:\n",
+    "      gh: { subcommands: [\"api *\"], timeout: 1m }\n",
+    "  sentinel-768-vault:\n",
+    "    executes_workspace: false\n",
+    "    image: { ref: \"registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000\" }\n",
+    "    network: none\n",
+    "    workspace: none\n",
+    "    credential: vault-read\n",
+    "    output_to_model: redacted\n",
+    "    commands:\n",
+    "      vault: { subcommands: [\"read *\"], timeout: 1m }\n",
 );
+const CLASSES_768: &str = concat!(
+    "  github-read:\n",
+    "    kind: github-machine-user\n",
+    "    delivery: [env:GH_TOKEN, git-credential-file]\n",
+    "  github-silent:\n",
+    "    kind: github-machine-user\n",
+    "  vault-read:\n",
+    "    kind: vault-child-token\n",
+    "    delivery: [env:VAULT_TOKEN]\n",
+);
+const OTHER_768: &str = "sentinel-768-other.forge";
+const GITEA_768: &str = "sentinel-768-gitea.forge";
 
 fn bound_fixture(tag: &str) -> Fixture {
     let grants = format!(
-        "{GRANTS_771}, \"Tool(sentinel-768-change gh:pr.view)\", \"Tool(sentinel-768-pos git fetch *)\""
+        "{GRANTS_771}, \"Tool(sentinel-768-change gh:pr.view)\", \"Tool(sentinel-768-pos git fetch *)\", \"Tool(sentinel-768-gh gh:issue.view)\", \"Tool(sentinel-768-silent gh:issue.view)\", \"Tool(sentinel-768-nobind gh api *)\", \"Tool(sentinel-768-vault vault read *)\""
     );
     Fixture::with_rules(
         tag,
@@ -1703,7 +1753,10 @@ fn bound_fixture(tag: &str) -> Fixture {
             "roles:\n  user:\n    allow: [\"tool.catalog\", \"tool.invoke\", \"session.new\"]\n    permissions:\n      allow: [{grants}]\n"
         ),
     )
-    .with_tools(&format!("{}{TOOLS_768}", common::TOOLS_771))
+    .with_tools(&format!(
+        "{}{TOOLS_768}",
+        common::TOOLS_771.replacen("tools:\n", &format!("{CLASSES_768}tools:\n"), 1)
+    ))
 }
 
 fn pair_768(server: &str, base: &str) -> maknae_proto::BindingRequest {
@@ -1714,31 +1767,42 @@ fn pair_768(server: &str, base: &str) -> maknae_proto::BindingRequest {
     })
 }
 
-async fn open_bound(fx: &Fixture, wanted: &[(&str, &str)]) -> String {
-    let cwd = fx.root.join("work");
-    std::fs::create_dir_all(&cwd).unwrap();
-    let fd = maknae_io::open_directory_for_delegation(&cwd).unwrap();
+fn live_768() -> Arc<maknae_kernel::LiveConfig> {
     let site = maknae_config::forges_from_section(Some(
         &maknae_config::load_str(&format!(
-            "- {{ name: sentinel-768-site, kind: git, host: {FORGE_768}, provider: github }}\n"
+            "- {{ name: sentinel-768-site, kind: git, host: {FORGE_768}, provider: github }}\n- {{ name: sentinel-768-other, kind: git, host: {OTHER_768}, provider: github }}\n"
         ))
         .unwrap(),
     ))
     .unwrap();
-    let live = Arc::new(maknae_kernel::LiveConfig::with_forges_for_test(
+    Arc::new(maknae_kernel::LiveConfig::with_forges_for_test(
         Default::default(),
         None,
         site,
-    ));
+    ))
+}
+
+async fn open_bound(fx: &Fixture, wanted: &[(&str, &str)]) -> String {
+    open_scoped(fx, wanted, Vec::new()).await
+}
+
+async fn open_scoped(
+    fx: &Fixture,
+    wanted: &[(&str, &str)],
+    forges: Vec<maknae_proto::PersonalForge>,
+) -> String {
+    let cwd = fx.root.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let fd = maknae_io::open_directory_for_delegation(&cwd).unwrap();
     let records = Records::new(0);
     let (client, task, body) = fx.start_with_live(
         fx.authorizer(),
-        live,
+        live_768(),
         Verb::SessionNew {
             cwd: cwd.to_str().unwrap().into(),
             sensitive: Vec::new(),
             bindings: wanted.iter().map(|(s, b)| pair_768(s, b)).collect(),
-            forges: Vec::new(),
+            forges,
         },
         Some(fd),
         Arc::clone(&records),
@@ -1776,6 +1840,39 @@ fn selecting(mut verb: Verb, index: u64) -> Verb {
     verb
 }
 
+/// Every byte and the request records for one request, decided over the site forges.
+async fn answer_768(fx: &Fixture, verb: Verb) -> (Vec<u8>, Vec<AuditRecord>) {
+    let records = Records::new(0);
+    let (client, task, raw) = fx.start_with_live(
+        fx.authorizer(),
+        live_768(),
+        verb,
+        None,
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        maknae_kernel::unavailable_egress(),
+        maknae_kernel::AttemptCaps::default(),
+    );
+    let bytes = Fixture::exchange_raw(client, task, &raw).await;
+    (bytes, request_records(&records))
+}
+
+fn view_768(entry: &str) -> Verb {
+    configured(entry, Some("gh"), "issue.view", vec![("number", text("7"))])
+}
+
+fn positional(entry: &str, program: &str, argv: &[&str]) -> Verb {
+    configured(
+        entry,
+        Some(program),
+        maknae_proto::tool::ARGV_SHAPE,
+        vec![(
+            maknae_proto::tool::ARGV_SLOT,
+            SlotValue::Args(argv.iter().map(|a| SecretText::new(*a)).collect()),
+        )],
+    )
+}
+
 fn view_change() -> Verb {
     configured("sentinel-768-change", Some("gh"), "pr.view", vec![])
 }
@@ -1803,7 +1900,7 @@ async fn a_persons_grant_on_a_bound_shape_is_decided_on_its_conversation() {
     let (_ca, signer) = ca_signer();
     let fx = bound_fixture("ti768-bound").with_signer(signer);
     let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
-    let (bytes, recs) = raw_answer(&fx, citing(view_issue("7"), &conv)).await;
+    let (bytes, recs) = answer_768(&fx, citing(view_768("sentinel-768-gh"), &conv)).await;
     let ob = permitted_launch(&decoded(&bytes).await, &recs);
     assert_eq!(
         ob.params.get("argv"),
@@ -1856,7 +1953,7 @@ async fn two_remotes_need_a_selection() {
     let (_ca, signer) = ca_signer();
     let fx = bound_fixture("ti768-two").with_signer(signer);
     let conv = open_bound(&fx, &[(FORGE_768, "alice/one"), (FORGE_768, "alice/two")]).await;
-    let (_, recs) = raw_answer(&fx, citing(view_issue("7"), &conv)).await;
+    let (_, recs) = answer_768(&fx, citing(view_768("sentinel-768-gh"), &conv)).await;
     assert_eq!(
         one_reason(&recs),
         (
@@ -1865,7 +1962,11 @@ async fn two_remotes_need_a_selection() {
             "tool: malformed request: the work has 2 bindings; the call must select one"
         )
     );
-    let (bytes, recs) = raw_answer(&fx, selecting(citing(view_issue("7"), &conv), 1)).await;
+    let (bytes, recs) = answer_768(
+        &fx,
+        selecting(citing(view_768("sentinel-768-gh"), &conv), 1),
+    )
+    .await;
     let ob = permitted_launch(&decoded(&bytes).await, &recs);
     assert_eq!(
         ob.params.get("argv"),
@@ -1906,7 +2007,7 @@ async fn the_snapshot_decides_the_call() {
     let fx = bound_fixture("ti768-snapshot").with_signer(signer);
     let x = open_bound(&fx, &[(FORGE_768, "alice/x")]).await;
     let _y = open_bound(&fx, &[(FORGE_768, "alice/y")]).await;
-    let (bytes, recs) = raw_answer(&fx, citing(view_issue("7"), &x)).await;
+    let (bytes, recs) = answer_768(&fx, citing(view_768("sentinel-768-gh"), &x)).await;
     let ob = permitted_launch(&decoded(&bytes).await, &recs);
     assert_eq!(
         ob.params.get("argv"),
@@ -1916,4 +2017,193 @@ async fn the_snapshot_decides_the_call() {
                 .into()
         ))
     );
+}
+
+fn set_of(items: &[&str]) -> WireAttr {
+    WireAttr::Set(items.iter().map(|s| s.to_string()).collect())
+}
+
+/// The request was refused with `reason`, answered the one uniform refusal, and no permit.
+async fn refused_768(fx: &Fixture, verb: Verb, reason: &str) {
+    let (bytes, recs) = answer_768(fx, verb).await;
+    assert_eq!(one_reason(&recs), ("tool.invoke", "deny", reason));
+    let answer = decoded(&bytes).await;
+    assert_eq!(answer.obligations, None, "{answer:?}");
+    let (uniform, _) = raw_answer(fx, argv_call("sentinel-771-nope", &["build"])).await;
+    assert_eq!(bytes, uniform, "{reason}");
+}
+
+#[tokio::test]
+async fn a_persons_bound_gh_permit_names_its_own_forge_credential() {
+    let (ca, signer) = ca_signer();
+    let fx = bound_fixture("ti768-own").with_signer(signer);
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let (bytes, recs) = answer_768(&fx, citing(view_768("sentinel-768-gh"), &conv)).await;
+    let ob = permitted_launch(&decoded(&bytes).await, &recs);
+    let got = |k: &str| ob.params.get(k).cloned();
+    assert_eq!(got("credential"), Some(WireAttr::Str("github-read".into())));
+    assert_eq!(
+        got(maknae_proto::launch::CREDENTIAL_SOURCE),
+        Some(WireAttr::Str(maknae_proto::launch::OWN_FORGE.into()))
+    );
+    assert_eq!(
+        got(maknae_proto::launch::CREDENTIAL_SERVER),
+        Some(WireAttr::Str(FORGE_768.into()))
+    );
+    assert_eq!(
+        got(maknae_proto::launch::CREDENTIAL_DELIVERY),
+        Some(set_of(&["env:GH_TOKEN", "git-credential-file"]))
+    );
+    assert_eq!(
+        maknae_vault::launch_sig::verify_launch(&ca.trust(), TRUST_DOMAIN, &ob, unix_now()),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn a_gitea_binding_never_gets_a_github_class_credential() {
+    let fx = bound_fixture("ti768-gitea");
+    let gitea = maknae_proto::PersonalForge {
+        name: "sentinel-768-gitea".into(),
+        kind: "git".into(),
+        host: GITEA_768.into(),
+        provider: "gitea".into(),
+    };
+    let conv = open_scoped(
+        &fx,
+        &[(FORGE_768, BASE_768), (GITEA_768, "alice/upstream")],
+        vec![gitea],
+    )
+    .await;
+    refused_768(
+        &fx,
+        selecting(citing(view_768("sentinel-768-gh"), &conv), 1),
+        "tool: sentinel-768-gh's credential is for github, not gitea",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_server_outside_the_entrys_sites_is_refused() {
+    let fx = bound_fixture("ti768-sites");
+    let conv = open_bound(&fx, &[(OTHER_768, BASE_768)]).await;
+    refused_768(
+        &fx,
+        citing(view_768("sentinel-768-gh"), &conv),
+        "tool: sentinel-768-other.forge is not a site of sentinel-768-gh",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_forge_removed_since_open_is_refused() {
+    let fx = bound_fixture("ti768-removed");
+    let gone = "sentinel-768-gone.forge";
+    let id = maknae_proto::ConversationId::parse(common::CONV).unwrap();
+    let fence = fx.conversations.get(&id).unwrap().fence;
+    let bindings = vec![maknae_proto::Binding::Git(maknae_proto::GitBinding {
+        server: gone.into(),
+        base: BASE_768.into(),
+        head: None,
+        change: None,
+    })];
+    let forges = vec![
+        maknae_proto::PersonalForge {
+            name: "sentinel-768-gone".into(),
+            kind: "git".into(),
+            host: gone.into(),
+            provider: "sentinel-768-retired".into(),
+        },
+        maknae_proto::PersonalForge {
+            name: "sentinel-768-moved".into(),
+            kind: "git".into(),
+            host: "sentinel-768-moved.forge".into(),
+            provider: "github".into(),
+        },
+    ];
+    fx.conversations
+        .update(&id, fence, &mut |rec| {
+            assert_eq!(rec.owner, fx.peer_uid);
+            rec.bindings = bindings.clone();
+            rec.forges = forges.clone();
+        })
+        .unwrap();
+    refused_768(
+        &fx,
+        in_conversation(view_768("sentinel-768-gh")),
+        "tool: sentinel-768-gone.forge is no longer the host of one forge",
+    )
+    .await;
+    let site = bound_fixture("ti768-removed-site");
+    let conv = open_bound(&site, &[(FORGE_768, BASE_768)]).await;
+    let (_, recs) = raw_answer(&site, citing(view_768("sentinel-768-gh"), &conv)).await;
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool: sentinel-768.forge is no longer the host of one forge"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_forge_class_is_refused_for_a_person_citing_no_conversation() {
+    let fx = bound_fixture("ti768-nobind");
+    refused_768(
+        &fx,
+        positional("sentinel-768-nobind", "gh", &["api", "x"]),
+        "tool: sentinel-768-nobind needs a binding for its credential",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_forge_class_is_refused_for_a_person_whose_conversation_has_no_binding() {
+    let fx = bound_fixture("ti768-nobind-conv");
+    let conv = open_bound(&fx, &[]).await;
+    refused_768(
+        &fx,
+        citing(
+            positional("sentinel-768-nobind", "gh", &["api", "x"]),
+            &conv,
+        ),
+        "tool: sentinel-768-nobind needs a binding for its credential",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_forge_class_that_delivers_nothing_is_refused_for_a_person() {
+    let fx = bound_fixture("ti768-silent");
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    refused_768(
+        &fx,
+        citing(view_768("sentinel-768-silent"), &conv),
+        "tool: credential class github-silent delivers nothing",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_vault_class_is_unchanged_for_a_person() {
+    let (_ca, signer) = ca_signer();
+    let fx = bound_fixture("ti768-vault").with_signer(signer);
+    let (bytes, recs) = answer_768(
+        &fx,
+        positional("sentinel-768-vault", "vault", &["read", "x"]),
+    )
+    .await;
+    let ob = permitted_launch(&decoded(&bytes).await, &recs);
+    assert_eq!(
+        ob.params.get("credential"),
+        Some(&WireAttr::Str("vault-read".into()))
+    );
+    for key in [
+        maknae_proto::launch::CREDENTIAL_SOURCE,
+        maknae_proto::launch::CREDENTIAL_SERVER,
+        maknae_proto::launch::CREDENTIAL_DELIVERY,
+    ] {
+        assert_eq!(ob.params.get(key), None, "{key}");
+    }
 }
