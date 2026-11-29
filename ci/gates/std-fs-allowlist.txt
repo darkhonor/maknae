@@ -104,9 +104,9 @@ crates/maknae-kernel/src/handler.rs|owner: None,
 crates/maknae-kernel/src/handler.rs|mode_mask: None,
 
 # #771: the launch helper's test stand-in (cfg(test) or test-support only) checks its
-# runtime dir and seen-id file by mode alone. maknae-loop has no euid source outside its
-# dev-dependencies, and the runtime dir is the test's own; #755's real helper owns the
-# runtime-dir label and owner checks.
+# runtime dir and seen-id file by mode only; owner checks are #755's. The agent-channel
+# test's helper uid (agent_daemon.rs HOBI_UID) is a fake account uid that cannot own a
+# test directory without root, so Some(uid) would refuse every such stand-in.
 crates/maknae-loop/src/stand_in.rs|owner: None,
 crates/maknae-loop/src/stand_in.rs|owner: None,
 
