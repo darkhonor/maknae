@@ -485,6 +485,10 @@ impl ToolsCatalog {
         for (file, doc) in &sources {
             for (name, body) in &doc.tools {
                 let parsed = match tool_files.get(name.as_str()).map(Vec::as_slice) {
+                    _ if maknae_proto::KernelTool::from_entry(name).is_some() => Err(in_file(
+                        file,
+                        format!("{name} is the name of a kernel tool"),
+                    )),
                     Some([_]) | None => {
                         parse_entry(name, body, &classes, grammars).map_err(|r| in_file(file, r))
                     }
@@ -2334,6 +2338,21 @@ mod tests {
         assert!(c.entry(SENTINEL).is_none());
         assert!(c.entry("off").is_none());
         assert!(c.entry("good").is_some());
+    }
+
+    #[test]
+    fn an_entry_named_like_a_kernel_tool_is_disabled_at_load() {
+        for tool in maknae_proto::KernelTool::ALL {
+            let name = tool.signature().entry;
+            let body = GOOD.replacen("  good:", &format!("  {name}:"), 1);
+            let c = catalog(&doc("  {}\n", &body));
+            assert!(c.entry(name).is_none(), "{name}");
+            assert_eq!(
+                reason(&c, name),
+                format!("{name} is the name of a kernel tool")
+            );
+            assert!(c.entry("good").is_some(), "{name}");
+        }
     }
 
     #[test]
