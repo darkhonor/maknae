@@ -18,7 +18,7 @@ use crate::composition::CatalogNow;
 use crate::conversation::store::ConversationStore;
 use crate::handler::{Forwarded, Stamp, TaskStamp};
 use crate::run::{decision_record, request_outcome_record, rule_audit, Trail};
-use crate::task::{CitedTask, TaskSigner};
+use crate::task::{CitedTask, TaskSigner, TaskStore};
 use crate::tool_call::{
     decide_tool_call, CallInput, ToolCallDecision, ToolCallRequest, UNEVALUATED,
 };
@@ -30,6 +30,7 @@ const ACTION: &str = "tool.invoke";
 const NO_PIN: &str = "tool: the authorizer pins no policy";
 const NO_DESCRIPTOR: &str = "workspace: descriptor missing";
 const NO_TASK: &str = "tool: the agent's request cites no task";
+const NOT_WORKING: &str = "tool.invoke: the cited task is no longer working";
 
 pub(crate) trait Wipe {
     fn wipe(&mut self);
@@ -280,6 +281,7 @@ pub(crate) struct Deciding<P> {
     pub(crate) lane: Lane,
     pub(crate) home: Result<PathBuf, crate::authz::HomeUnavailable>,
     pub(crate) cited: Option<CitedTask>,
+    pub(crate) tasks: Arc<TaskStore>,
     pub(crate) stamped: Option<(AgentId, Option<TaskStamp>)>,
     pub(crate) timeout: Duration,
 }
@@ -327,6 +329,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         lane,
         home,
         cited,
+        tasks,
         stamped,
         timeout,
     } = deciding;
@@ -344,7 +347,13 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         }
     };
     let decided = crate::mutation::blocking(uid, timeout, move || {
-        let decided_at = now_ms();
+        let decided_at = match &cited {
+            None => now_ms(),
+            Some(task) => match tasks.while_working(task, now_ms) {
+                Some(now) => now,
+                None => return refused(NOT_WORKING, Citation::default()),
+            },
+        };
         let workspace = match &delegated {
             None => Err(NO_DESCRIPTOR.to_owned()),
             Some(fd) => crate::mutation::verify_cwd_identity(std::os::fd::AsFd::as_fd(fd))

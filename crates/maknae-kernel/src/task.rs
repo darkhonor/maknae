@@ -2303,6 +2303,19 @@ impl TaskStore {
         }
     }
 
+    /// `read`, taken under the lock a stop takes, while `cited` is still `Working` in the run
+    /// it was cited in; `None` once it is not.
+    pub(crate) fn while_working<T>(
+        &self,
+        cited: &CitedTask,
+        read: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let held = self.held();
+        let id = &cited.signed.task.task_id;
+        let working = held.live(id).is_some_and(|r| r.state == TaskState::Working);
+        (working && run_of(&held, id) == cited.start).then(read)
+    }
+
     /// The task's state when `by` reaches it; any other task, foreign or unknown, reads
     /// as `None`.
     pub fn state_for<'a>(&self, id: &TaskId, by: impl Into<Reach<'a>>) -> Option<TaskState> {
@@ -6857,6 +6870,32 @@ mod tests {
         assert!(fresh(&store), "a citation of the earlier start");
         store.acted(&task, store.working(&task, &hobi, HOBI).unwrap().start);
         assert!(!fresh(&store));
+    }
+
+    #[test]
+    fn a_reading_is_taken_only_while_the_cited_run_is_working() {
+        let hobi = id("hobi");
+        let claimed = |store: &TaskStore| {
+            assert!(matches!(
+                claim_head(store, &hobi, HOBI, signer()),
+                Ok(Claimed::Delivered { .. })
+            ));
+        };
+        let (_blobs, store) = mem();
+        let task = held_by(&store, Tasker::Uid(BOB));
+        claimed(&store);
+        let cited = store.working(&task, &hobi, HOBI).unwrap();
+        assert_eq!(store.while_working(&cited, || 7), Some(7));
+        hold(&store, &[BOB]);
+        assert_eq!(store.while_working(&cited, || 7), None, "held");
+        store.release(&task, &containing(&[])).unwrap();
+        claimed(&store);
+        let again = store.working(&task, &hobi, HOBI).unwrap();
+        assert_ne!(again.start, cited.start);
+        assert_eq!(store.while_working(&cited, || 7), None, "an earlier run");
+        assert_eq!(store.while_working(&again, || 7), Some(7));
+        store.stop(&task, &Tasker::Uid(BOB)).unwrap();
+        assert_eq!(store.while_working(&again, || 7), None, "stopped");
     }
 
     #[test]

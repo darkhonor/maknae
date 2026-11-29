@@ -2703,6 +2703,148 @@ async fn a_cited_configured_call_carries_the_task_into_its_obligation() {
     );
 }
 
+/// The real composition, whose first pin waits for `release`, after saying so on `entered`.
+struct HoldsTheFirstPin {
+    inner: Arc<maknae_kernel::Composition<maknae_authz_basic::HermeticAuthorizer>>,
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl maknae_security::Authorizer for HoldsTheFirstPin {
+    fn decide(&self, req: &maknae_security::Request) -> maknae_security::Verdict {
+        self.inner.decide(req)
+    }
+    fn decide_reporting_role(
+        &self,
+        req: &maknae_security::Request,
+    ) -> (maknae_security::Verdict, Option<&'static str>) {
+        self.inner.decide_reporting_role(req)
+    }
+    fn decide_cited(&self, req: &maknae_security::Request) -> maknae_security::Decided {
+        self.inner.decide_cited(req)
+    }
+    fn decide_cited_all(&self, reqs: &[maknae_security::Request]) -> Vec<maknae_security::Decided> {
+        self.inner.decide_cited_all(reqs)
+    }
+    fn subjects(&self) -> Option<Vec<maknae_security::SubjectBinding>> {
+        self.inner.subjects()
+    }
+}
+
+impl maknae_kernel::SensitiveNow for HoldsTheFirstPin {
+    fn sensitive_now(&self) -> Arc<maknae_config::SensitiveList> {
+        self.inner.sensitive_now()
+    }
+}
+
+impl maknae_kernel::CatalogNow for HoldsTheFirstPin {
+    fn catalog_now(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Result<
+        Arc<maknae_authz_basic::catalog::SubjectCatalog>,
+        maknae_authz_basic::catalog::CatalogError,
+    > {
+        self.inner.catalog_now(uid, forges)
+    }
+    fn catalog_stamp(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Option<maknae_proto::CatalogDigest> {
+        self.inner.catalog_stamp(uid, forges)
+    }
+    fn forge_credentials(&self, agent_uid: u32) -> Vec<maknae_proto::CredentialRef> {
+        self.inner.forge_credentials(agent_uid)
+    }
+    fn with_pinned_tools(&self, f: &mut dyn FnMut(Option<&maknae_kernel::PinnedTools<'_>>)) {
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+        self.inner.with_pinned_tools(f)
+    }
+}
+
+/// A second call cites the task while the first holds hobi's decision slot; the task stops
+/// before the second is decided, so only the first, decided before the stop, is sealed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_stopped_while_its_call_waits_to_be_decided_is_issued_nothing() {
+    use maknae_crypto::plane_key::PlaneKey;
+    let mut w = tool_world("tool771-stopped-waiting");
+    let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+    w.agents.signer = Arc::new(CaSigner(ca.kernel(PlaneKey::MlDsa87, None)));
+    let id = w.submit("hobi", "a").await;
+    assert_eq!(w.claimed("hobi").await, id);
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let pdp = Arc::new(HoldsTheFirstPin {
+        inner: Arc::clone(&w.pdp),
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        release: std::sync::Mutex::new(release_rx),
+    });
+    let w = Arc::new(w);
+    let call = |records: Arc<Records>| {
+        let (w, pdp) = (Arc::clone(&w), Arc::clone(&pdp));
+        tokio::spawn(async move {
+            w.agent_as(
+                &pdp,
+                "hobi",
+                cargo_argv("sentinel-771-open", &["build"]),
+                Some(id),
+                &records,
+            )
+            .await
+        })
+    };
+    let acted = w.store().hot(&id).unwrap().actions;
+    let (first_records, second_records) = (Records::new(0), Records::new(0));
+    let first = call(Arc::clone(&first_records));
+    tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("the first call reaches its decision");
+    let second = call(Arc::clone(&second_records));
+    let waited = tokio::time::timeout(Duration::from_secs(5), async {
+        while w.store().hot(&id).unwrap().actions < acted + 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "the second call cites the working task");
+    w.store().stop(&id, &Tasker::Uid(w.me)).unwrap();
+    release.send(()).unwrap();
+    let first = first.await.unwrap();
+    assert!(
+        matches!(first, Some(RespResult::Ok(Payload::ToolPermitted))),
+        "{first:?} {:?}",
+        reasons(&first_records)
+    );
+    let second = second.await.unwrap();
+    assert!(second.as_ref().is_some_and(unauthorized), "{second:?}");
+    let recs = tool_records(&second_records);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(
+        (
+            recs[0].outcome.result.as_str(),
+            recs[0].outcome.reason.as_str(),
+            recs[0].outcome.posture.as_str(),
+            recs[0].subject.task_id.clone(),
+        ),
+        (
+            "deny",
+            "tool.invoke: the cited task is no longer working",
+            "unauthorized",
+            Some(id.to_string()),
+        )
+    );
+}
+
 const HOST_771: &str = "git.sentinel-771.example";
 
 /// hobi's claimed task under `tool_world`, bound to `repos` on one forge, signed by `ca`.
