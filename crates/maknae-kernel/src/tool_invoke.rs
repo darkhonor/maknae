@@ -73,7 +73,8 @@ fn take_text(text: maknae_proto::SecretText) -> String {
     std::mem::take(&mut *text.into_inner())
 }
 
-/// The kernel's request for a configured call, or the audit fragment it is refused with.
+/// The kernel's request for a configured call, or the audit fragment it is refused with. A
+/// grammar slot is `SlotValue::Text` only: no grammar marks a secret slot, so `Secret` is refused.
 pub(crate) fn configured_request(call: ToolCall) -> Result<ToolCallRequest, &'static str> {
     let ToolCall {
         entry,
