@@ -1,4 +1,4 @@
-use maknae_agent::hints::{choose, Forge, RemoteUrl, Remotes};
+use maknae_agent::hints::{choose, hostname, Forge, RemoteUrl, Remotes};
 use maknae_agent::plane::OpenScope;
 use maknae_agent::tasking::text::unbound_line;
 use maknae_config::ForgeSet;
@@ -38,7 +38,7 @@ pub(crate) fn build(
     for f in personal.iter() {
         if site
             .as_deref()
-            .is_some_and(|s| s.iter().any(|s| s.host == f.host))
+            .is_some_and(|s| s.iter().any(|s| hostname(&s.host) == hostname(&f.host)))
         {
             continue;
         }
@@ -188,6 +188,19 @@ mod tests {
         let p = personal(&[("mine", "github.com", "github")]);
         let b = built(remotes(&["https://github.com/o/r"]), Some(github()), &p).unwrap();
         assert_eq!(b.scope.bindings, [git("github.com", "o/r")]);
+        assert!(b.scope.forges.is_empty());
+        assert!(b.notes.is_empty(), "{:?}", b.notes);
+    }
+
+    #[test]
+    fn a_personal_forge_on_a_site_hostname_with_another_port_is_dropped() {
+        let site = vec![Forge {
+            host: "ghe.example:8443".into(),
+            provider: ForgeProvider::Github,
+        }];
+        let p = personal(&[("mine", "ghe.example", "github")]);
+        let b = built(remotes(&["https://ghe.example/o/r"]), Some(site), &p).unwrap();
+        assert_eq!(b.scope.bindings, [git("ghe.example:8443", "o/r")]);
         assert!(b.scope.forges.is_empty());
         assert!(b.notes.is_empty(), "{:?}", b.notes);
     }

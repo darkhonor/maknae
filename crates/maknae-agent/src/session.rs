@@ -384,6 +384,7 @@ mod tests {
         close_error: Option<PlaneError>,
         close_hangs: bool,
         catalog: Vec<&'static str>,
+        kept: Vec<maknae_proto::Binding>,
     }
     const KERNEL_ID: &str = "00112233445566778899aabbccddeeff";
     fn view(id: &ConversationId) -> ConversationView {
@@ -425,7 +426,7 @@ mod tests {
             }
             Ok(crate::plane::Opened {
                 id: ConversationId::parse(KERNEL_ID).unwrap(),
-                bindings: Vec::new(),
+                bindings: self.kept.clone(),
             })
         }
         async fn close(&mut self, id: &ConversationId) -> Result<ConversationView, PlaneError> {
@@ -819,6 +820,22 @@ mod tests {
         let s = Session::new("c", "q", budget(), unmetered(), None);
         let b = s.budget();
         assert_eq!((b.max_steps, b.max_tool_calls_per_step), (8, 2));
+    }
+
+    #[tokio::test]
+    async fn the_session_keeps_the_bindings_the_kernel_returned() {
+        let kept = maknae_proto::Binding::Git(maknae_proto::GitBinding {
+            server: "sentinel-768-kept.forge".into(),
+            base: "alice/kept-768".into(),
+            head: None,
+            change: None,
+        });
+        let mut p = fake(vec![]);
+        p.kept = vec![kept.clone()];
+        let s = opened(&mut p).await.unwrap();
+        assert_eq!(s.bindings(), [kept]);
+        let mut none = fake(vec![]);
+        assert!(opened(&mut none).await.unwrap().bindings().is_empty());
     }
 
     async fn opened(p: &mut Fake) -> Result<Session, PlaneError> {

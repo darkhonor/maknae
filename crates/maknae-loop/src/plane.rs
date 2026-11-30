@@ -718,6 +718,7 @@ impl<K: KeySupply, D: Dial, L: Launcher> Plane for LoopPlane<K, D, L> {
             _ => None,
         };
         let opened = open_outcome(sent.map(|sent| WireOutcome::from(sent.outcome)));
+        self.bound_kinds = Vec::new();
         if let Ok(opened) = &opened {
             self.bound_kinds = opened
                 .bindings
@@ -2285,6 +2286,29 @@ mod tests {
         async fn a_git_bound_entry_is_dispatched_with_one() {
             let mut plane = plane_opened("gh", &["git"], vec![kept_git()]).await;
             assert!(plane.is_configured("gh").await);
+        }
+
+        #[tokio::test]
+        async fn a_failed_open_forgets_the_previous_conversations_bindings() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conversation = ConversationId::parse(&"a".repeat(32)).unwrap();
+            let cat = catalog_binding("gh", &["git"], vec![]);
+            let held = cat.digest;
+            let mut plane = plane_with(
+                vec![
+                    answered(
+                        opened_with(&conversation, dir.path(), vec![kept_git()]),
+                        Some(held),
+                    ),
+                    answered(RespResult::Ok(Payload::ToolCatalog(cat)), None),
+                    answered(fake::refused(), None),
+                ],
+                NoHelper,
+            );
+            assert!(plane.open(dir.path(), &OpenScope::default()).await.is_ok());
+            assert!(plane.is_configured("gh").await);
+            assert!(plane.open(dir.path(), &OpenScope::default()).await.is_err());
+            assert!(!plane.is_configured("gh").await);
         }
 
         #[tokio::test]

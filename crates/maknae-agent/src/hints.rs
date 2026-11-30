@@ -313,7 +313,7 @@ impl HintSource for Remotes {
     }
 }
 
-fn hostname(host: &str) -> &str {
+pub fn hostname(host: &str) -> &str {
     match host.find(']') {
         Some(end) if host.starts_with('[') => &host[..=end],
         _ => host.split(':').next().unwrap_or(host),
