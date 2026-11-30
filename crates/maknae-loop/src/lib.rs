@@ -8,6 +8,7 @@ pub mod keys;
 pub mod launch;
 pub mod mutation;
 pub mod outcome;
+pub mod own_credentials;
 pub mod plane;
 pub mod send;
 #[cfg(any(test, feature = "test-support"))]

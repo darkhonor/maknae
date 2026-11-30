@@ -95,6 +95,17 @@ impl maknae_loop::keys::KeySupply for NoKeys {
     }
 }
 
+impl maknae_loop::own_credentials::OwnCredentials for NoKeys {
+    async fn forge_token(
+        &mut self,
+        server: &str,
+    ) -> Result<maknae_io::MaknaeSecret, maknae_loop::own_credentials::OwnCredentialError> {
+        maknae_loop::own_credentials::NoOwnCredentials
+            .forge_token(server)
+            .await
+    }
+}
+
 struct Conn {
     stream: tokio::io::DuplexStream,
     delegated: maknae_io::DelegatedFds,

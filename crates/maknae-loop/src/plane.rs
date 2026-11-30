@@ -4,6 +4,7 @@
 use crate::catalog::{CatalogFetchError, CatalogHolder};
 use crate::keys::{AgentKeys, KeySupply};
 use crate::launch::{LaunchInputs, Launcher, NoHelper};
+use crate::own_credentials::OwnCredentials;
 use crate::send::{send_stamped, send_via, write_request, Carry, SendFailure, Sent, Wire};
 use maknae_agent::call::{ConfiguredCall, ConfiguredForm};
 use maknae_agent::plane::{
@@ -235,7 +236,7 @@ impl<D: Dial> Link<D> {
 }
 
 /// Each loop owns its client: one loop's token lifecycle must not reach another's.
-pub struct LoopPlane<K: KeySupply, D: Dial = PlaneDial, L: Launcher = NoHelper> {
+pub struct LoopPlane<K: KeySupply + OwnCredentials, D: Dial = PlaneDial, L: Launcher = NoHelper> {
     link: Arc<Link<D>>,
     output_tokens: Option<u64>,
     write_max: usize,
@@ -250,7 +251,7 @@ pub struct LoopPlane<K: KeySupply, D: Dial = PlaneDial, L: Launcher = NoHelper> 
     bound_kinds: Vec<&'static str>,
 }
 
-impl<K: KeySupply> LoopPlane<K, PlaneDial> {
+impl<K: KeySupply + OwnCredentials> LoopPlane<K, PlaneDial> {
     pub fn new(
         transport: TransportConfig,
         client: PlaneClient,
@@ -289,7 +290,7 @@ impl<K: KeySupply> LoopPlane<K, PlaneDial> {
     }
 }
 
-impl<K: KeySupply, L: Launcher> LoopPlane<K, PlaneDial, L> {
+impl<K: KeySupply + OwnCredentials, L: Launcher> LoopPlane<K, PlaneDial, L> {
     pub fn into_client(self) -> Arc<PlaneClient> {
         Arc::clone(&self.link.dial.client)
     }
@@ -336,7 +337,7 @@ impl LoopPlane<AgentKeys, PlaneDial> {
     }
 }
 
-impl<K: KeySupply, D: Dial> LoopPlane<K, D> {
+impl<K: KeySupply + OwnCredentials, D: Dial> LoopPlane<K, D> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_dial(
         dial: D,
@@ -376,7 +377,7 @@ impl<K: KeySupply, D: Dial> LoopPlane<K, D> {
     }
 }
 
-impl<K: KeySupply, D: Dial, L: Launcher> LoopPlane<K, D, L> {
+impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
     pub fn with_launcher<L2: Launcher>(self, launcher: L2) -> LoopPlane<K, D, L2> {
         LoopPlane {
             link: self.link,
@@ -456,6 +457,7 @@ impl<K: KeySupply, D: Dial, L: Launcher> LoopPlane<K, D, L> {
         };
         crate::launch::run_permitted(
             &mut self.launcher,
+            &mut self.keys,
             signed,
             inputs,
             for_helper,
@@ -666,7 +668,7 @@ fn wire_call(call: ConfiguredCall) -> ToolCall {
     }
 }
 
-impl<K: KeySupply, D: Dial, L: Launcher> Plane for LoopPlane<K, D, L> {
+impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> Plane for LoopPlane<K, D, L> {
     async fn is_configured(&mut self, entry: &str) -> bool {
         self.refresh_catalog().await;
         let Some(g) = self.catalog.current() else {
@@ -1033,10 +1035,32 @@ mod tests {
         }
     }
 
+    impl crate::own_credentials::OwnCredentials for FakeKeys {
+        async fn forge_token(
+            &mut self,
+            server: &str,
+        ) -> Result<maknae_io::MaknaeSecret, crate::own_credentials::OwnCredentialError> {
+            crate::own_credentials::NoOwnCredentials
+                .forge_token(server)
+                .await
+        }
+    }
+
     struct Keys;
     impl KeySupply for Keys {
         async fn choice(&mut self, _c: &str, _now: u64) -> Result<ProviderChoice, String> {
             Ok(a_choice())
+        }
+    }
+
+    impl crate::own_credentials::OwnCredentials for Keys {
+        async fn forge_token(
+            &mut self,
+            server: &str,
+        ) -> Result<maknae_io::MaknaeSecret, crate::own_credentials::OwnCredentialError> {
+            crate::own_credentials::NoOwnCredentials
+                .forge_token(server)
+                .await
         }
     }
 
@@ -1685,7 +1709,7 @@ mod tests {
         let src = include_str!("plane.rs");
         let body = &src[src
             .find(concat!(
-                "impl<K: KeySupply, D: Dial, L: Launcher> Plane ",
+                "impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> Plane ",
                 "for LoopPlane"
             ))
             .unwrap()..];

@@ -269,6 +269,17 @@ impl<R: WrappedRead> KeySupply for AgentKeys<R> {
     }
 }
 
+impl<R: WrappedRead> crate::own_credentials::OwnCredentials for AgentKeys<R> {
+    async fn forge_token(
+        &mut self,
+        server: &str,
+    ) -> Result<maknae_io::MaknaeSecret, crate::own_credentials::OwnCredentialError> {
+        crate::own_credentials::NoOwnCredentials
+            .forge_token(server)
+            .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

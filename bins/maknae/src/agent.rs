@@ -10,10 +10,11 @@ use maknae_io::MaknaeSecret;
 use maknae_loop::keys::{
     sealed_choice, sealed_forge_token, ChoiceFault, ForgeTokenTarget, KeySupply, KeyTarget,
 };
+use maknae_loop::own_credentials::{OwnCredentialError, OwnCredentials};
 use maknae_loop::plane::LoopPlane;
 use maknae_proto::{ForgeTokens, ProviderChoice};
 use maknae_seal::SealPublicKey;
-use maknae_vault::{VaultApi, VaultError, WrappedSecret};
+use maknae_vault::{VaultApi, VaultError, WrapExpectation, WrappedSecret};
 use std::future::Future;
 use std::io::Write;
 use std::path::Path;
@@ -370,6 +371,72 @@ impl KeySupply for UserLoginKeys {
             api.read_wrapped(token, kv_mount, &path, maknae_vault::USER_KEY_WRAP_TTL)
                 .await
         })
+        .await
+    }
+}
+
+pub struct OwnForgePlace<'a> {
+    pub kv_mount: &'a str,
+    pub user_prefix: &'a str,
+    pub username: &'a str,
+}
+
+pub async fn own_forge_token<R, RF, U, UF>(
+    place: &OwnForgePlace<'_>,
+    server: &str,
+    read: R,
+    unwrap: U,
+) -> Result<MaknaeSecret, OwnCredentialError>
+where
+    R: FnOnce(String) -> RF,
+    RF: Future<Output = Result<WrappedSecret, VaultError>>,
+    U: FnOnce(MaknaeSecret, WrapExpectation) -> UF,
+    UF: Future<Output = Result<MaknaeSecret, VaultError>>,
+{
+    let unavailable = || OwnCredentialError::Unavailable {
+        server: server.to_owned(),
+    };
+    let sub = maknae_vault::forge_token_subpath(server).ok_or_else(unavailable)?;
+    let path = maknae_config::user_key_path(place.user_prefix, place.username, sub.as_str())
+        .map_err(|_| unavailable())?;
+    let expect = WrapExpectation::new(
+        place.kv_mount,
+        &path,
+        maknae_vault::FORGE_TOKEN_FIELD,
+        maknae_vault::USER_KEY_WRAP_TTL,
+    )
+    .map_err(|_| unavailable())?;
+    let no_login = || OwnCredentialError::NoLogin {
+        server: server.to_owned(),
+        path: format!("{}/{path}", place.kv_mount),
+    };
+    let wrapped = read(path.clone()).await.map_err(|e| match e {
+        VaultError::VaultStatus { status: 404, .. } => no_login(),
+        _ => unavailable(),
+    })?;
+    unwrap(wrapped.token, expect).await.map_err(|e| match e {
+        VaultError::KvField { .. } => no_login(),
+        _ => unavailable(),
+    })
+}
+
+impl OwnCredentials for UserLoginKeys {
+    async fn forge_token(&mut self, server: &str) -> Result<MaknaeSecret, OwnCredentialError> {
+        let place = OwnForgePlace {
+            kv_mount: &self.kv_mount,
+            user_prefix: &self.user_prefix,
+            username: &self.username,
+        };
+        let (api, token, kv_mount) = (&self.api, &self.token, self.kv_mount.as_str());
+        own_forge_token(
+            &place,
+            server,
+            |path| async move {
+                api.read_wrapped(token, kv_mount, &path, maknae_vault::USER_KEY_WRAP_TTL)
+                    .await
+            },
+            |wrapping, expect| async move { api.unwrap_kv_field(wrapping, &expect).await },
+        )
         .await
     }
 }
@@ -998,6 +1065,161 @@ mod tests {
             forge_tokens(&key, &[], 100, never).await,
             Ok(ForgeTokens::default())
         );
+    }
+
+    const FORGE_768: &str = "sentinel-768.forge";
+
+    fn own_place() -> OwnForgePlace<'static> {
+        OwnForgePlace {
+            kv_mount: "maknae-kv",
+            user_prefix: "maknae/users",
+            username: "alice",
+        }
+    }
+
+    fn vault_status(status: u16) -> VaultError {
+        VaultError::VaultStatus {
+            op: "read",
+            status,
+            hint: "",
+        }
+    }
+
+    fn secret(s: &str) -> MaknaeSecret {
+        MaknaeSecret::new(zeroize::Zeroizing::new(s.into())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_persons_own_forge_token_is_their_wrapped_read_unwrapped() {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let got = own_forge_token(
+            &own_place(),
+            FORGE_768,
+            |path| {
+                asked.lock().unwrap().push(path);
+                async { Ok(wrapped("hvs.wrap-sentinel-768")) }
+            },
+            |wrapping: MaknaeSecret, expect: WrapExpectation| {
+                assert_eq!(wrapping.expose(), "hvs.wrap-sentinel-768");
+                assert_eq!(
+                    expect.creation_path(),
+                    "maknae-kv/data/maknae/users/alice/forges/sentinel-768.forge"
+                );
+                assert_eq!(expect.field(), maknae_vault::FORGE_TOKEN_FIELD);
+                assert_eq!(expect.max_ttl(), maknae_vault::USER_KEY_WRAP_TTL);
+                async { Ok(secret("sentinel-768-token")) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.expose(), "sentinel-768-token");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["maknae/users/alice/forges/sentinel-768.forge"]
+        );
+    }
+
+    fn no_unwrap(
+        _: MaknaeSecret,
+        _: WrapExpectation,
+    ) -> std::future::Ready<Result<MaknaeSecret, VaultError>> {
+        panic!("a failed read was unwrapped")
+    }
+
+    #[tokio::test]
+    async fn a_missing_forge_login_names_the_path_to_store_it_at() {
+        let no_login = OwnCredentialError::NoLogin {
+            server: FORGE_768.into(),
+            path: "maknae-kv/maknae/users/alice/forges/sentinel-768.forge".into(),
+        };
+        let read_404 = |_| async { Err(vault_status(404)) };
+        assert_eq!(
+            own_forge_token(&own_place(), FORGE_768, read_404, no_unwrap)
+                .await
+                .unwrap_err(),
+            no_login
+        );
+        let absent = |_, _| async {
+            Err(VaultError::KvField {
+                field: "token".into(),
+                why: "absent",
+            })
+        };
+        let read_ok = |_| async { Ok(wrapped("hvs.wrap-sentinel-768")) };
+        assert_eq!(
+            own_forge_token(&own_place(), FORGE_768, read_ok, absent)
+                .await
+                .unwrap_err(),
+            no_login
+        );
+    }
+
+    #[tokio::test]
+    async fn any_other_failure_is_unavailable() {
+        let unavailable = |server: &str| OwnCredentialError::Unavailable {
+            server: server.into(),
+        };
+        let never = |_: String| async { panic!("an unusable server was read") };
+        for server in ["[::1]", "[2001:db8::1]:8443", "bad server"] {
+            assert_eq!(
+                own_forge_token(&own_place(), server, never, no_unwrap)
+                    .await
+                    .unwrap_err(),
+                unavailable(server)
+            );
+        }
+        for status in [403, 500] {
+            let read = |_| async move { Err(vault_status(status)) };
+            assert_eq!(
+                own_forge_token(&own_place(), FORGE_768, read, no_unwrap)
+                    .await
+                    .unwrap_err(),
+                unavailable(FORGE_768),
+                "{status}"
+            );
+        }
+        let read_ok = |_| async { Ok(wrapped("hvs.wrap-sentinel-768")) };
+        let refused = |_, _| async { Err(vault_status(403)) };
+        assert_eq!(
+            own_forge_token(&own_place(), FORGE_768, read_ok, refused)
+                .await
+                .unwrap_err(),
+            unavailable(FORGE_768)
+        );
+        let bad_prefix = OwnForgePlace {
+            user_prefix: "../x",
+            ..own_place()
+        };
+        assert_eq!(
+            own_forge_token(&bad_prefix, FORGE_768, never, no_unwrap)
+                .await
+                .unwrap_err(),
+            unavailable(FORGE_768)
+        );
+    }
+
+    #[test]
+    fn each_own_forge_refusal_prints_exactly_one_line() {
+        for (e, line) in [
+            (
+                OwnCredentialError::NoLogin {
+                    server: FORGE_768.into(),
+                    path: "maknae-kv/maknae/users/alice/forges/sentinel-768.forge".into(),
+                },
+                "maknae: no forge login for sentinel-768.forge; store your token at \
+                 maknae-kv/maknae/users/alice/forges/sentinel-768.forge (field token)\n",
+            ),
+            (
+                OwnCredentialError::Unavailable {
+                    server: "[::1]".into(),
+                },
+                "maknae: the forge login for [::1] could not be read\n",
+            ),
+        ] {
+            let mut err = Vec::new();
+            print_event(&LoopEvent::Diagnostic(e.to_string()), &mut err).unwrap();
+            assert_eq!(String::from_utf8(err).unwrap(), line);
+        }
     }
 
     const FULL_PATH: &str = "maknae-kv/data/maknae/users/alice/openai/personal";
