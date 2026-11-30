@@ -20,7 +20,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | anstyle-parse | 1.0.0 | MIT OR Apache-2.0 |
 | anstyle-query | 1.1.5 | MIT OR Apache-2.0 |
 | anyhow | 1.0.104 | MIT OR Apache-2.0 |
-| arc-swap | 1.9.3 | MIT OR Apache-2.0 |
+| arc-swap | 1.9.5 | MIT OR Apache-2.0 |
 | arraydeque | 0.5.1 | MIT OR Apache-2.0 |
 | asn1-rs | 0.7.2 | MIT OR Apache-2.0 |
 | asn1-rs-derive | 0.6.0 | MIT OR Apache-2.0 |
@@ -28,14 +28,14 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | async-trait | 0.1.92 | MIT OR Apache-2.0 |
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT |
-| aws-lc-fips-sys | 0.14.2 | ISC OR Apache-2.0 OR OpenSSL |
+| aws-lc-fips-sys | 0.14.4 | ISC OR Apache-2.0 OR OpenSSL |
 | aws-lc-rs | 1.19.0 | ISC OR Apache-2.0 |
 | aws-lc-sys | 0.47.0 | ISC OR Apache-2.0 OR MIT OR BSD-3-Clause OR MIT-0 |
 | base64 | 0.22.1 | MIT OR Apache-2.0 |
 | base64 | 0.23.1 | MIT OR Apache-2.0 |
-| bindgen | 0.72.1 | BSD-3-Clause |
+| bindgen | 0.73.0 | BSD-3-Clause |
 | bitflags | 2.13.1 | MIT OR Apache-2.0 |
-| bytes | 1.12.1 | MIT |
+| bytes | 1.12.2 | MIT |
 | cc | 1.4.2 | MIT OR Apache-2.0 |
 | cexpr | 0.6.0 | Apache-2.0 OR MIT |
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 |
@@ -44,16 +44,16 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | ciborium-io | 0.2.2 | Apache-2.0 |
 | ciborium-ll | 0.2.2 | Apache-2.0 |
 | clang-sys | 1.9.1 | Apache-2.0 |
-| clap | 4.6.7 | MIT OR Apache-2.0 |
+| clap | 4.6.9 | MIT OR Apache-2.0 |
 | clap_builder | 4.6.7 | MIT OR Apache-2.0 |
-| clap_derive | 4.6.7 | MIT OR Apache-2.0 |
+| clap_derive | 4.6.9 | MIT OR Apache-2.0 |
 | clap_lex | 1.1.0 | MIT OR Apache-2.0 |
 | cmake | 0.1.58 | MIT OR Apache-2.0 |
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 |
 | core-foundation | 0.10.1 | MIT OR Apache-2.0 |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 |
-| crypto-profile | 0.10.0 | MIT OR Apache-2.0 |
-| crypto-profile-awslc4 | 0.10.0 | MIT OR Apache-2.0 |
+| crypto-profile | 0.10.2 | MIT OR Apache-2.0 |
+| crypto-profile-awslc4 | 0.10.2 | MIT OR Apache-2.0 |
 | darling | 0.20.11 | MIT |
 | darling_core | 0.20.11 | MIT |
 | darling_macro | 0.20.11 | MIT |
@@ -65,13 +65,12 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | derive_builder_macro | 0.20.2 | MIT OR Apache-2.0 |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 |
 | dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
-| either | 1.17.0 | MIT OR Apache-2.0 |
 | encoding_rs | 0.8.35 | Apache-2.0 OR MIT OR BSD-3-Clause |
 | errno | 0.3.14 | MIT OR Apache-2.0 |
 | find-msvc-tools | 0.1.10 | MIT OR Apache-2.0 |
 | fnv | 1.0.7 | Apache-2.0 OR MIT |
 | foldhash | 0.2.0 | Zlib |
-| form_urlencoded | 1.2.2 | MIT OR Apache-2.0 |
+| form_urlencoded | 1.2.3 | MIT OR Apache-2.0 |
 | fs_extra | 1.3.0 | MIT |
 | futures-channel | 0.3.33 | MIT OR Apache-2.0 |
 | futures-core | 0.3.33 | MIT OR Apache-2.0 |
@@ -89,6 +88,8 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | hyper | 1.11.0 | MIT |
 | hyper-rustls | 0.27.9 | Apache-2.0 OR ISC OR MIT |
 | hyper-util | 0.1.20 | MIT |
+| icu_casemap | 2.4.0 | Unicode-3.0 |
+| icu_casemap_data | 2.4.0 | Unicode-3.0 |
 | icu_collections | 2.4.0 | Unicode-3.0 |
 | icu_locale_core | 2.4.0 | Unicode-3.0 |
 | icu_normalizer | 2.4.0 | Unicode-3.0 |
@@ -101,7 +102,6 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | idna_adapter | 1.2.2 | Apache-2.0 OR MIT |
 | ipnet | 2.12.1 | MIT OR Apache-2.0 |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 |
-| itertools | 0.13.0 | MIT OR Apache-2.0 |
 | itoa | 1.0.18 | MIT OR Apache-2.0 |
 | jobserver | 0.1.35 | MIT OR Apache-2.0 |
 | lazy_static | 1.5.0 | MIT OR Apache-2.0 |
@@ -113,6 +113,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | log | 0.4.33 | MIT OR Apache-2.0 |
 | maknae | 0.0.0 | Apache-2.0 |
 | maknae-agent | 0.0.0 | Apache-2.0 |
+| maknae-agentd | 0.0.0 | Apache-2.0 |
 | maknae-audit | 0.0.0 | Apache-2.0 |
 | maknae-audit-append | 0.0.0 | Apache-2.0 |
 | maknae-authz-basic | 0.0.0 | Apache-2.0 |
@@ -121,6 +122,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | maknae-crypto | 0.0.0 | Apache-2.0 |
 | maknae-deputy | 0.0.0 | Apache-2.0 |
 | maknae-egress | 0.0.0 | Apache-2.0 |
+| maknae-forge | 0.0.0 | Apache-2.0 |
 | maknae-graph | 0.0.0 | Apache-2.0 |
 | maknae-io | 0.0.0 | Apache-2.0 |
 | maknae-kernel | 0.0.0 | Apache-2.0 |
@@ -145,7 +147,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | memoffset | 0.9.1 | MIT |
 | minimal-lexical | 0.2.1 | MIT OR Apache-2.0 |
 | mio | 1.2.2 | MIT |
-| nix | 0.31.3 | MIT |
+| nix | 0.32.0 | MIT |
 | nom | 7.1.3 | MIT |
 | num-bigint | 0.4.8 | MIT OR Apache-2.0 |
 | num-conv | 0.2.2 | MIT OR Apache-2.0 |
@@ -160,15 +162,15 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | pkg-config | 0.3.33 | MIT OR Apache-2.0 |
 | potential_utf | 0.1.5 | Unicode-3.0 |
 | powerfmt | 0.2.0 | MIT OR Apache-2.0 |
-| prettyplease | 0.2.37 | MIT OR Apache-2.0 |
+| prettyplease | 0.3.0 | MIT OR Apache-2.0 |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
 | rcgen | 0.14.10 | MIT OR Apache-2.0 |
-| regex | 1.13.1 | MIT OR Apache-2.0 |
-| regex-automata | 0.4.18 | MIT OR Apache-2.0 |
-| regex-syntax | 0.8.11 | MIT OR Apache-2.0 |
+| regex | 1.13.2 | MIT OR Apache-2.0 |
+| regex-automata | 0.4.19 | MIT OR Apache-2.0 |
+| regex-syntax | 0.8.12 | MIT OR Apache-2.0 |
 | reqwest | 0.13.5 | MIT OR Apache-2.0 |
-| rpassword | 7.5.4 | Apache-2.0 |
+| rpassword | 7.5.5 | Apache-2.0 |
 | rtoolbox | 0.0.5 | Apache-2.0 |
 | rustc-hash | 2.1.3 | Apache-2.0 OR MIT |
 | rusticata-macros | 4.1.0 | MIT OR Apache-2.0 |
@@ -179,7 +181,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | rustls-native-certs | 0.8.4 | Apache-2.0 OR ISC OR MIT |
 | rustls-pki-types | 1.15.1 | MIT OR Apache-2.0 |
 | rustls-platform-verifier | 0.7.0 | MIT OR Apache-2.0 |
-| rustls-webpki | 0.103.16 | ISC |
+| rustls-webpki | 0.103.17 | ISC |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 |
 | ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 |
 | security-framework | 3.7.0 | MIT OR Apache-2.0 |
@@ -189,7 +191,6 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 |
 | serde_json | 1.0.154 | MIT OR Apache-2.0 |
 | serde_urlencoded | 0.7.1 | MIT OR Apache-2.0 |
-| shlex | 1.3.0 | MIT OR Apache-2.0 |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 |
 | slab | 0.4.12 | MIT |
@@ -200,7 +201,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | subtle | 2.6.1 | BSD-3-Clause |
 | syn | 1.0.109 | MIT OR Apache-2.0 |
 | syn | 2.0.119 | MIT OR Apache-2.0 |
-| syn | 3.0.3 | MIT OR Apache-2.0 |
+| syn | 3.0.10 | MIT OR Apache-2.0 |
 | sync_wrapper | 1.0.2 | Apache-2.0 |
 | synstructure | 0.12.6 | MIT |
 | synstructure | 0.13.2 | MIT |
@@ -225,17 +226,18 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | tracing-core | 0.1.36 | MIT |
 | try-lock | 0.2.5 | MIT |
 | unicode-ident | 1.0.24 | MIT OR Apache-2.0 OR Unicode-3.0 |
+| unicode-width | 0.2.3 | MIT OR Apache-2.0 |
 | unicode-xid | 0.2.6 | MIT OR Apache-2.0 |
 | untrusted | 0.7.1 | ISC |
 | untrusted | 0.9.0 | ISC |
-| url | 2.5.8 | MIT OR Apache-2.0 |
+| url | 2.5.9 | MIT OR Apache-2.0 |
 | utf8_iter | 1.0.4 | Apache-2.0 OR MIT |
 | utf8parse | 0.2.2 | Apache-2.0 OR MIT |
 | vaultrs | 0.8.0 | MIT |
 | want | 0.3.1 | MIT |
 | writeable | 0.6.4 | Unicode-3.0 |
 | x509-parser | 0.18.1 | MIT OR Apache-2.0 |
-| yaml-rust2 | 0.13.0 | MIT OR Apache-2.0 |
+| yaml-rust2 | 0.13.2 | MIT OR Apache-2.0 |
 | yasna | 0.6.0 | MIT OR Apache-2.0 |
 | yoke | 0.8.4 | Unicode-3.0 |
 | yoke-derive | 0.8.4 | Unicode-3.0 |
@@ -243,7 +245,7 @@ Generated from `cargo deny list -f json -l crate` over the locked dependency gra
 | zerocopy-derive | 0.8.56 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | zerofrom | 0.1.8 | Unicode-3.0 |
 | zerofrom-derive | 0.1.7 | Unicode-3.0 |
-| zeroize | 1.9.1 | Apache-2.0 OR MIT |
+| zeroize | 1.9.2 | Apache-2.0 OR MIT |
 | zerotrie | 0.2.5 | Unicode-3.0 |
 | zerovec | 0.11.9 | Unicode-3.0 |
 | zerovec-derive | 0.11.7 | Unicode-3.0 |
