@@ -138,7 +138,12 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
     if stop.load(Ordering::Acquire) {
         return ConfiguredOutcome::Stopped;
     }
-    let credentials = match own_credentials(own, &signed, id).await {
+    let placed = tokio::select! {
+        biased;
+        () = stop_requested(stop) => return ConfiguredOutcome::Stopped,
+        got = own_credentials(own, &signed, id) => got,
+    };
+    let credentials = match placed {
         Ok(credentials) => credentials,
         Err(why) => {
             diagnostics.push(why);
@@ -210,12 +215,15 @@ async fn own_credentials<O: OwnCredentials>(
         Some(WireAttr::Set(delivery)) if !delivery.is_empty() => delivery,
         _ => return Err(unplaceable("names no delivery")),
     };
-    let slots = delivery
-        .iter()
-        .map(|d| {
-            delivery_slot(d).ok_or_else(|| unplaceable(&format!("delivery `{d}` is not placeable")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut slots = Vec::with_capacity(delivery.len());
+    for d in delivery {
+        let slot = delivery_slot(d)
+            .ok_or_else(|| unplaceable(&format!("delivery `{d}` is not placeable")))?;
+        if slots.contains(&slot) {
+            return Err(unplaceable(&format!("delivery `{d}` repeats a slot")));
+        }
+        slots.push(slot);
+    }
     let token = own.forge_token(server).await.map_err(|e| e.to_string())?;
     for slot in slots {
         slot_copy(&token)
@@ -234,10 +242,13 @@ fn delivery_slot(delivery: &str) -> Option<CredentialSlot> {
 }
 
 fn slot_copy(token: &MaknaeSecret) -> Result<DeliveredCredential, SecretError> {
-    let bytes = token.expose().as_bytes();
+    Ok(MaknaeSecretBytes::new(exact_copy(token.expose().as_bytes()))?.into_delivered())
+}
+
+fn exact_copy(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut copy = Zeroizing::new(Vec::with_capacity(bytes.len()));
     copy.extend_from_slice(bytes);
-    Ok(MaknaeSecretBytes::new(copy)?.into_delivered())
+    copy
 }
 
 fn invocation_of(signed: &WireObligation) -> Option<InvocationId> {
@@ -606,11 +617,11 @@ mod tests {
         );
     }
 
-    /// One login per server it knows; a second ask in one launch is a defect.
     struct OwnFake {
         logins: &'static [(&'static str, &'static str)],
         asked: Vec<String>,
         stop: Option<std::sync::Arc<AtomicBool>>,
+        hangs: bool,
     }
 
     impl OwnFake {
@@ -619,6 +630,7 @@ mod tests {
                 logins,
                 asked: Vec::new(),
                 stop: None,
+                hangs: false,
             }
         }
     }
@@ -633,6 +645,9 @@ mod tests {
             self.asked.push(server.to_owned());
             if let Some(stop) = &self.stop {
                 stop.store(true, Ordering::Release);
+            }
+            if self.hangs {
+                std::future::pending::<()>().await;
             }
             match self.logins.iter().find(|(s, _)| *s == server) {
                 Some((_, token)) => {
@@ -805,30 +820,109 @@ mod tests {
             maknae_proto::launch::CREDENTIAL_SERVER.into(),
             WireAttr::Int(7),
         );
-        for (signed, asked) in [
-            (own_forge(FORGE_A, &["netrc"]), 0),
-            (own_forge(FORGE_A, &["env:GH_TOKEN", "file:token"]), 0),
-            (own_forge(FORGE_A, &["env:LD_PRELOAD"]), 0),
-            (own_forge(FORGE_A, &["env:"]), 0),
-            (own_forge(FORGE_A, &[]), 0),
-            (no_server, 0),
-            (no_delivery, 0),
-            (listed, 0),
-            (other_source, 0),
-            (int_server, 0),
-            (own_forge(FORGE_A, &["env:GH_TOKEN", "env:GH_TOKEN"]), 1),
+        let not_placeable = |d: &str| format!("delivery `{d}` is not placeable");
+        let no_delivery_text = "names no delivery".to_string();
+        for (signed, why) in [
+            (own_forge(FORGE_A, &["netrc"]), not_placeable("netrc")),
+            (
+                own_forge(FORGE_A, &["env:GH_TOKEN", "file:token"]),
+                not_placeable("file:token"),
+            ),
+            (
+                own_forge(FORGE_A, &["env:LD_PRELOAD"]),
+                not_placeable("env:LD_PRELOAD"),
+            ),
+            (own_forge(FORGE_A, &["env:"]), not_placeable("env:")),
+            (own_forge(FORGE_A, &[]), no_delivery_text.clone()),
+            (no_server, "names no server".into()),
+            (no_delivery, no_delivery_text.clone()),
+            (listed, no_delivery_text),
+            (
+                other_source,
+                "source is not one this front end places".into(),
+            ),
+            (int_server, "names no server".into()),
         ] {
             let mut fake = exits();
-            let mut own = OwnFake::knowing(LOGINS);
+            let mut own = Untouched;
             let shown = format!("{:?}", signed.params);
             let (got, diagnostics) = run_own(&mut fake, &mut own, signed, &stop).await;
             assert_eq!(got, ConfiguredOutcome::NotAvailable, "{shown}");
             assert!(fake.launched.is_empty(), "{shown}");
-            assert_eq!(own.asked.len(), asked, "{shown}");
-            assert_eq!(diagnostics.len(), 1, "{shown}");
-            assert!(diagnostics[0].starts_with("maknae: "), "{diagnostics:?}");
+            assert_eq!(
+                diagnostics,
+                [format!("maknae: the permitted launch's credential {why}")],
+                "{shown}"
+            );
             assert!(!diagnostics[0].contains(TOKEN_768), "{diagnostics:?}");
         }
+    }
+
+    struct Untouched;
+
+    impl OwnCredentials for Untouched {
+        async fn forge_token(&mut self, server: &str) -> Result<MaknaeSecret, OwnCredentialError> {
+            panic!("an unplaceable permit read the login for {server}")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_slot_is_refused_before_any_read() {
+        let stop = AtomicBool::new(false);
+        let mut fake = exits();
+        let mut signed = own_forge(FORGE_A, &[]);
+        signed.params.insert(
+            maknae_proto::launch::CREDENTIAL_DELIVERY.into(),
+            WireAttr::Set(vec!["env:GH_TOKEN".into(), "env:GH_TOKEN".into()]),
+        );
+        let (got, diagnostics) = run_own(&mut fake, &mut Untouched, signed, &stop).await;
+        assert_eq!(got, ConfiguredOutcome::NotAvailable);
+        assert!(fake.launched.is_empty());
+        assert_eq!(
+            diagnostics,
+            ["maknae: the permitted launch's credential delivery `env:GH_TOKEN` repeats a slot"]
+        );
+    }
+
+    #[test]
+    fn each_slot_copy_is_exactly_the_token() {
+        for token in [&b"abcde"[..], TOKEN_768.as_bytes()] {
+            let copy = exact_copy(token);
+            assert_eq!(copy.as_slice(), token);
+            assert_eq!(copy.capacity(), token.len());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_a_hung_token_read_ends_within_the_poll_bound() {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = std::sync::Arc::clone(&stop);
+        let mut fake = exits();
+        let mut own = OwnFake {
+            hangs: true,
+            ..OwnFake::knowing(LOGINS)
+        };
+        let started = tokio::time::Instant::now();
+        let set = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            setter.store(true, Ordering::Release);
+        });
+        let signed = own_forge(FORGE_A, &["env:GH_TOKEN"]);
+        let (got, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_own(&mut fake, &mut own, signed, &stop),
+        )
+        .await
+        .expect("the stop did not end the hung read");
+        set.await.unwrap();
+        assert_eq!(got, ConfiguredOutcome::Stopped);
+        assert_eq!(own.asked, [FORGE_A]);
+        assert!(fake.launched.is_empty());
+        assert!(
+            started.elapsed() <= 2 * LAUNCH_STOP_POLL,
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     struct NeverRead;

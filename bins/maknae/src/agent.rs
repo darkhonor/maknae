@@ -412,6 +412,9 @@ where
     };
     let wrapped = read(path.clone()).await.map_err(|e| match e {
         VaultError::VaultStatus { status: 404, .. } => no_login(),
+        VaultError::VaultStatus { status: 403, .. } => OwnCredentialError::LoginRejected {
+            server: server.to_owned(),
+        },
         _ => unavailable(),
     })?;
     unwrap(wrapped.token, expect).await.map_err(|e| match e {
@@ -1155,7 +1158,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn any_other_failure_is_unavailable() {
+    async fn a_refused_login_has_a_remedy_and_any_other_failure_is_unavailable() {
         let unavailable = |server: &str| OwnCredentialError::Unavailable {
             server: server.into(),
         };
@@ -1168,7 +1171,16 @@ mod tests {
                 unavailable(server)
             );
         }
-        for status in [403, 500] {
+        let read_403 = |_| async { Err(vault_status(403)) };
+        assert_eq!(
+            own_forge_token(&own_place(), FORGE_768, read_403, no_unwrap)
+                .await
+                .unwrap_err(),
+            OwnCredentialError::LoginRejected {
+                server: FORGE_768.into()
+            }
+        );
+        for status in [401, 500] {
             let read = |_| async move { Err(vault_status(status)) };
             assert_eq!(
                 own_forge_token(&own_place(), FORGE_768, read, no_unwrap)
@@ -1214,6 +1226,13 @@ mod tests {
                     server: "[::1]".into(),
                 },
                 "maknae: the forge login for [::1] could not be read\n",
+            ),
+            (
+                OwnCredentialError::LoginRejected {
+                    server: FORGE_768.into(),
+                },
+                "maknae: your Vault login was refused reading the forge login for \
+                 sentinel-768.forge; run `maknae login`\n",
             ),
         ] {
             let mut err = Vec::new();

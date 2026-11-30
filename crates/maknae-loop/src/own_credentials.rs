@@ -1,5 +1,3 @@
-//! A person's own forge login, which their front end places in a launch the kernel's permit
-//! names `own-forge` (#768; ADR-0037 decision 6). The kernel never sees the value (ADR-0028).
 use maknae_io::MaknaeSecret;
 use std::fmt;
 use std::future::Future;
@@ -14,6 +12,7 @@ pub trait OwnCredentials: Send {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnCredentialError {
     NoLogin { server: String, path: String },
+    LoginRejected { server: String },
     Unavailable { server: String },
 }
 
@@ -25,6 +24,11 @@ impl fmt::Display for OwnCredentialError {
                 "maknae: no forge login for {server}; store your token at {path} (field {})",
                 maknae_vault::FORGE_TOKEN_FIELD
             ),
+            Self::LoginRejected { server } => write!(
+                f,
+                "maknae: your Vault login was refused reading the forge login for {server}; \
+                 run `maknae login`"
+            ),
             Self::Unavailable { server } => {
                 write!(f, "maknae: the forge login for {server} could not be read")
             }
@@ -32,7 +36,6 @@ impl fmt::Display for OwnCredentialError {
     }
 }
 
-/// The Agent Daemon holds no person's login: every own-forge launch is refused.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoOwnCredentials;
 
@@ -58,6 +61,14 @@ mod tests {
             no_login.to_string(),
             "maknae: no forge login for sentinel-768.forge; store your token at \
              maknae-kv/maknae/users/alice/forges/sentinel-768.forge (field token)"
+        );
+        let rejected = OwnCredentialError::LoginRejected {
+            server: "sentinel-768.forge".into(),
+        };
+        assert_eq!(
+            rejected.to_string(),
+            "maknae: your Vault login was refused reading the forge login for \
+             sentinel-768.forge; run `maknae login`"
         );
         let unavailable = OwnCredentialError::Unavailable {
             server: "sentinel-768.forge".into(),
