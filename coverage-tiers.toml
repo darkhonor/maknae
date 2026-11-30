@@ -119,6 +119,8 @@ files = [
   "crates/maknae-kernel/src/conversation/facts.rs",
   "crates/maknae-kernel/src/conversation/mem_store.rs",
   "crates/maknae-kernel/src/conversation/record.rs",
+  # #768: the whole-refusal validator of a conversation's scope; match_forge decides whether a person's token is named, and a wrong arm names a token for a server the binding does not reach.
+  "crates/maknae-kernel/src/conversation/scope.rs",
   "crates/maknae-kernel/src/conversation/store.rs",
   "crates/maknae-kernel/src/conversation/turn.rs",
   # The CBOR byte-string content codec (#77): a wrong major type halves the
@@ -473,6 +475,8 @@ files = [
   "crates/maknae-forge/src/lib.rs",
   "crates/maknae-forge/src/github.rs",
   "crates/maknae-forge/src/gitlab.rs",
+  # #768: Gitea's forge seam. A wrong arm reads another forge's host as Gitea or a reserved page as a repository, and binds a conversation to a checkout no credential reaches.
+  "crates/maknae-forge/src/gitea.rs",
   # #168: GitHub's reach observers. A wrong arm reports a repository, a head or an operation the credential does not reach, or reads a suspended or foreign installation as live.
   "crates/maknae-forge/src/github/tasker.rs",
   "crates/maknae-forge/src/github/agent.rs",
@@ -1006,6 +1010,10 @@ why = "clap arg parsing + the CLI's connect/mint/request/response I/O orchestrat
 [[t3]]
 path = "bins/maknae/src/tools.rs"
 why = "#674: maknae tools, on the bins/maknae/src/cli.rs precedent: it checks the reply's digest, decodes the catalog through maknae-graph::catalog (T2) and prints it terminal-safe; it decides nothing, since the catalog is a hint no decision reads (ADR-0039). The digest refusal, the print order and the command's parsing are tested here."
+
+[[t3]]
+path = "bins/maknae/src/conversation_scope.rs"
+why = "#768: builds the scope a person's conversation opens with from the checkout's remotes, the site forges and the person's own forge file: the personal duplicate of a site host is dropped before matching, notes name an unreadable checkout, and echo prints the bindings the kernel kept. It decides nothing the kernel does not re-decide: the kernel's validator is T1 in maknae-kernel::conversation::scope and the candidate choice is T1 in maknae-agent::hints. Its cases are unit-tested here over fixed inputs."
 
 [[t3]]
 path = "bins/maknae/src/stderr.rs"
