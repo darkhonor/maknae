@@ -414,7 +414,7 @@ read -rsp "Maknae user token: " VT && echo && read -rsp "Forge token: " TOK && e
 The `read -s`, `printf`, `vault write … -`, `-wrap-ttl=60s` and `unset` points above apply here too.
 
 - **A token, not your password.** Use a fine-grained personal access token whose repository access covers every repository you will task an agent on, with **Metadata** and **Pull requests: Read-only**, and nothing else ([runbook: Which token](runbook.md#store-your-forge-login)).
-- **Only GitHub forges are read today.** A GitLab forge has no reach check, so it takes no forge token yet.
+- **Only GitHub forges are read at task submission.** A GitLab, Gitea or Forgejo forge has no reach check, so a task bound to one reads no forge token. Your own tool calls read the same path for any forge kind a tool's credential class names ([runbook: Bind a conversation to its checkout](runbook.md#bind-a-conversation-to-its-checkout)), so store a Gitea or Forgejo token here with the raw write above; `maknae forge login` refuses those hosts.
 - **Or use the CLI.** After `maknae login`, `maknae forge login <host>` does the same write from a hidden prompt, and refuses a host this site does not configure or a token with a stray byte before storing it.
 - **Skip this** if you will not task an agent on a GitHub forge.
 

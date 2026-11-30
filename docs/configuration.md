@@ -185,13 +185,14 @@ The user side, `~/.maknae` (or `$MAKNAE_CONFIG_DIR`):
 ├── maknae.yaml                 # written by `maknae enroll`: core.deployment_id, the user `vault` block (§6.1.2), and on macOS transport.socket_path
 ├── providers.yaml              # written by the user: the providers they use (§6.1.1)
 ├── sensitive.yaml              # optional, written by the user: paths of their own to protect (§2.5)
+├── forges.yaml                 # optional, written by the user: git servers of their own to bind (§6.6.1)
 ├── maknae-vault-token.cred     # Linux, systemd 256 or later: the `maknae login` token, a `systemd-creds --user` file
 └── maknae-vault-token          # Linux, older systemd: the same token in a 0600 file
 ```
 
 On macOS `maknae login` keeps the token in the default keychain instead (service `maknae-cli`, account `maknae-vault-token`), and neither token file exists (`crates/maknae-vault/src/token_record.rs`, `keychain_policy.rs`).
 
-**Sections versus standalone documents.** `maknae.yaml` and `config.d/*.yaml` contribute **registered sections** and are merged section-by-section by this loader. `authz.yaml`, `bindings.yaml`, `sensitive.yaml`, `tools.yaml`, `banner.yaml` and `egress-bounds.yaml` are **standalone documents with their own readers**: each is opened by path (`<config-dir>/authz.yaml`, `<config-dir>/bindings.yaml`, `<config-dir>/sensitive.yaml`, `<config-dir>/tools.yaml`, `<config-dir>/banner.yaml`, `<config-dir>/egress-bounds.yaml`), never merged, never shadowed, and putting any of them inside `config.d/` does not work. `providers.yaml` and the personal `sensitive.yaml` are likewise standalone documents, read by the CLI from its own directory.
+**Sections versus standalone documents.** `maknae.yaml` and `config.d/*.yaml` contribute **registered sections** and are merged section-by-section by this loader. `authz.yaml`, `bindings.yaml`, `sensitive.yaml`, `tools.yaml`, `banner.yaml` and `egress-bounds.yaml` are **standalone documents with their own readers**: each is opened by path (`<config-dir>/authz.yaml`, `<config-dir>/bindings.yaml`, `<config-dir>/sensitive.yaml`, `<config-dir>/tools.yaml`, `<config-dir>/banner.yaml`, `<config-dir>/egress-bounds.yaml`), never merged, never shadowed, and putting any of them inside `config.d/` does not work. `providers.yaml`, the personal `sensitive.yaml` and the personal `forges.yaml` are likewise standalone documents, read by the CLI from its own directory.
 
 - **`maknae.yaml`** — the **base** file. Required: it is the deployment's anchor, the
   one file that must exist even if empty. A missing base is an error. An empty base is
@@ -221,7 +222,7 @@ path involved is checked: **no world/other permission bits at all** (`mode & 0o0
 | Path | Recommended modes | Rejected |
 |---|---|---|
 | `maknae.yaml`, `config.d/*.yaml` | `640`, `600`, root-owned | not owned by root, or group- or other-writable (e.g. `660`), or any world/other bit (e.g. `644`) |
-| `~/.maknae/providers.yaml`, `~/.maknae/sensitive.yaml` | `600`, `640`, the user's own | anything with a world/other bit — **`egress-bounds.yaml` is a root artifact that is `0644` by design (§6.1.3)** |
+| `~/.maknae/providers.yaml`, `~/.maknae/sensitive.yaml`, `~/.maknae/forges.yaml` | `600`, `640`, the user's own | anything with a world/other bit — **`egress-bounds.yaml` is a root artifact that is `0644` by design (§6.1.3)** |
 | `<config-dir>` | `750`, owned by root (`root:_maknae 0750` as packaged) | not owned by root, or group- or other-writable (e.g. `770`, `775`) |
 | `config.d/` | `750`, `700`, owned by root | not owned by root, or group- or other-writable (e.g. `770`, `775`) |
 
@@ -1365,7 +1366,7 @@ The value is a list of at most **32** entries, and each `name` may appear once (
 | `name` | 1 to 64 bytes of lowercase ASCII letters, digits and `-`. |
 | `kind` | `git`, the only binding kind today. |
 | `host` | a host name, an IPv4 literal or a bracketed IPv6 literal, with an optional `:port` in 1–65535 and no leading zero. It follows the same host rules as a provider `endpoint` (§6.1): refused are a scheme (`https://github.com`), a path, userinfo, whitespace, an empty host (`:22`), `a..b`, a leading or trailing `-` or `.`, and a port of `0`, `08` or `65536`. It is stored lowercased, and at most 255 bytes, so every forge can be a task binding's server. |
-| `provider` | `github` or `gitlab`. It tells the client which link forms to recognize. |
+| `provider` | `github`, `gitlab`, `gitea` or `forgejo`. It tells the client which link forms to recognize. |
 
 A malformed entry refuses start with `InvalidForge`, which reads `invalid forge config: <reason>` and names the entry by index, for example `invalid forge config: forges[0].host must be a host name or IP address with an optional port in 1 to 65535, at most 255 bytes, and no scheme, path or userinfo`.
 
@@ -1374,13 +1375,30 @@ A malformed entry refuses start with `InvalidForge`, which reads `invalid forge 
 - **Who may write the section.** The same as `providers` (§6.1): the file that contributes it, and the config directory and `config.d/`, must be root-owned and not group- or world-writable.
 - **Disclosure.** `admin.config.show` shows `forges[].name`, `forges[].kind`, `forges[].host` and `forges[].provider` in the clear (`ci/gates/config-disclosure-manifest.txt`). None of them is a credential.
 
-**What the list does.** It is the only list of servers a task binding may name, and it names hosts only, never a repository or a path.
+**What the list does.** With the person's own `forges.yaml` (§6.6.1), it is the only list of servers a binding may name, and it names hosts only, never a repository or a path. A task binding is checked against this list alone; a person's conversation binding is checked against this list first and then the conversation's own personal forges.
 
 - **Clients learn it from the catalog.** Every catalog `tool.catalog` permits carries every forge (§2.8), so a tasker's client can recognize a link to one. `maknae agent <name>` fetches the catalog once when the session opens; a subject refused `tool.catalog` gets no forge list, and its tasks are submitted with no bindings ([runbook](runbook.md#task-an-agent)).
 - **Intake checks every binding against it.** A submitted binding whose server is not the `host` of a `kind: git` entry is refused, and the task with it: the trail reads `task not bound: server <server> is not the host of a git forge`. A sub-task's binding must also be one of its parent's, and its server must still be a forge's host.
-- **The `provider` decides the link forms.** For `github`: `https://<host>/<owner>/<repo>/pull/<n>` binds that pull request, and any other link into a repository binds the repository; `owner/repo#<n>` binds the pull request when this list names exactly one forge, counting entries with the same `host` and `provider` as one. For `gitlab`: `https://<host>/<group>/…/<project>/-/merge_requests/<n>` binds the merge request, any other link binds the project before `/-/`, and, again with exactly one forge, `group/project!<n>` binds the merge request and `group/project#<n>` (an issue) the project. A first path segment that is the forge's own page (`settings`, `orgs` and the like on GitHub; GitLab's reserved names) never binds.
+- **The `provider` decides the link forms.** For `github`: `https://<host>/<owner>/<repo>/pull/<n>` binds that pull request, and any other link into a repository binds the repository; `owner/repo#<n>` binds the pull request when this list names exactly one forge, counting entries with the same `host` and `provider` as one. For `gitlab`: `https://<host>/<group>/…/<project>/-/merge_requests/<n>` binds the merge request, any other link binds the project before `/-/`, and, again with exactly one forge, `group/project!<n>` binds the merge request and `group/project#<n>` (an issue) the project. For `gitea` and `forgejo`, which share one recognizer: `https://<host>/<owner>/<repo>/pulls/<n>` binds that pull request, any other link into a repository binds the repository, and `owner/repo#<n>` binds the repository only, because issues and pull requests share one number space (`!<n>` is not a form). A first path segment that is the forge's own page (`settings`, `orgs` and the like on GitHub; GitLab's reserved names; Gitea's and Forgejo's reserved user names) never binds.
 - **Remotes match on the hostname.** A working-directory remote such as `git@github.com:o/r.git` matches the forge whose `host` has that hostname, whatever its port, and the binding's server is the forge's `host` as written here. Two forges on one hostname (two ports, or two names) leave such a remote unbound.
-- **A `github` forge observes reach.** Each task bound to it is checked at submission against GitHub, as the tasker and as the agent, and the result is sealed into the task as its `reach` (ADR-0037 decision 7). Nothing enforces `reach` yet: it is shown, listed and recorded, and the tool calls and tokens that will be bounded by it come later (#479). For the check the host needs: an `apis` entry for the forge's `host` in `minting.yaml` (§6.1.4), without which every task bound to the forge is refused; `egress-bounds.yaml` for its `user_prefix` (§6.1.3); and, from each tasker, a forge login stored with `maknae forge login <host>` ([runbook](runbook.md#store-your-forge-login)). The agent side needs a `github_apps` entry on that `host` granted to the agent; without one the task is accepted with an empty reach. Any answer from GitHub but success refuses the task, including a 404 for a repository that does not exist, that the tasker's token does not cover, or that a working-directory remote still names after it moved: a stale remote refuses every task from that checkout. A `gitlab` forge has no reach check: its bindings seal an empty reach, and it takes no forge login.
+- **A `github` forge observes reach.** Each task bound to it is checked at submission against GitHub, as the tasker and as the agent, and the result is sealed into the task as its `reach` (ADR-0037 decision 7). Nothing enforces `reach` yet: it is shown, listed and recorded, and the tool calls and tokens that will be bounded by it come later (#479). For the check the host needs: an `apis` entry for the forge's `host` in `minting.yaml` (§6.1.4), without which every task bound to the forge is refused; `egress-bounds.yaml` for its `user_prefix` (§6.1.3); and, from each tasker, a forge login stored with `maknae forge login <host>` ([runbook](runbook.md#store-your-forge-login)). The agent side needs a `github_apps` entry on that `host` granted to the agent; without one the task is accepted with an empty reach. Any answer from GitHub but success refuses the task, including a 404 for a repository that does not exist, that the tasker's token does not cover, or that a working-directory remote still names after it moved: a stale remote refuses every task from that checkout. A `gitlab`, `gitea` or `forgejo` forge has no reach check: its bindings seal an empty reach, and `maknae forge login` takes no login for it.
+
+#### 6.6.1 The personal `forges.yaml`
+
+A person adds git servers of their own, such as a homelab Forgejo, in `~/.maknae/forges.yaml` (`$MAKNAE_CONFIG_DIR/forges.yaml` when that is set). It uses the site schema (§6.6) under a top-level `forges:` key:
+
+```yaml
+# ~/.maknae/forges.yaml
+forges:
+  - { name: homelab, kind: git, host: forge.lab.local:3000, provider: forgejo }
+```
+
+- **Custody.** The file is read with the same rules as the personal `sensitive.yaml` (§2.2): the user's own, mode `600` or `640`. An absent file is no entries. A malformed file, an entry that breaks the site grammar or a top-level key other than `forges` stops the CLI before the conversation opens, naming the file.
+- **No count cap.** The cap of 32 belongs to `maknae.yaml`. The list is bounded only by the `session.new` frame: a conversation whose remotes, `sensitive.yaml` and `forges.yaml` do not fit in one request (65536 bytes) is refused at the CLI, naming the files.
+- **A snapshot.** The CLI reads the file when it opens a conversation and sends the entries with `session.new`, with the bindings it made from the checkout's remotes (the runbook's [Bind a conversation to its checkout](runbook.md#bind-a-conversation-to-its-checkout)). The kernel checks each entry with the site parser, refuses the whole `session.new` if one fails or if two entries share a `name`, and stores them on the conversation. An edit takes effect in the next conversation, not the open one.
+- **The site entry wins.** A personal entry whose hostname a site forge already has, with any port, is dropped at the CLI, and the site's entry is the one matched.
+- **Recognition only.** A personal forge lets that person's conversation bind a remote on that host. It grants no network reach: container network sites stay the site's (`tools.yaml`), so a tool entry still needs the host in its `network.sites`.
+- **The agent channel refuses it.** A `session.new` from an agent that carries a personal forge, or a binding, is refused: an agent's bindings come from its task.
 
 ---
 
@@ -1597,7 +1615,7 @@ As §2.2 states for every section, `maknae.yaml`, every `config.d/` member **and
 | The file carrying `providers` | `640`, `600`, `440` — root-owned | **`660`** (group-writable), any world bit, any non-root owner |
 | `<config-dir>`, `config.d/` | `750`, `700` — root-owned | **`770`** (group-writable), any world bit, any non-root owner |
 | `egress-bounds.yaml` | `644` — root-owned | any group or other write bit, any non-root owner |
-| `~/.maknae/providers.yaml` | `600`, `640` — the user's own | any world bit |
+| `~/.maknae/providers.yaml`, `~/.maknae/forges.yaml` | `600`, `640` — the user's own | any world bit |
 
 The failure names the path that failed (`SourceNotRootOwned`, §2.2). The packaged `/etc/maknae` (`root:_maknae 0640` under `0750`) satisfies this as shipped. **A dev-shape `~/.maknae/maknae.yaml` owned by the operator does not, by design** — the subject the loop runs as must not be able to authorize a destination for its own content. `config.d/` itself is checked as well as the file, because a subject who can write the directory could otherwise hide a root-authored override and hand the win to the base file.
 

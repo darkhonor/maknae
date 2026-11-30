@@ -18,18 +18,20 @@ Every fact is stamped by the kernel from its own rendering of the call and from 
 | `tool.files.sha256` | `List` | shape mode, when the shape has `file` slots | lowercase hex of `maknae_crypto::sha256` over each file slot's content, in slot-name order | no |
 | `tool.forge.base` | `Set` of forge operations | shape mode | the shape's declared `forge.base` operations | no |
 | `tool.forge.head` | `Set` of forge operations | shape mode | the shape's declared `forge.head` operations | no |
-| `tool.binding` | `Int` | shape mode, when the task has a git binding | the index of the selected binding in the task's bindings | no |
-| `binding.kinds` | `Set` | stamped by the kernel on every call, empty with no task or no binding; an engine treats an absent fact as the empty set | the kinds of the task's bindings | yes |
-| `bound.git.server`, `bound.git.base`, `bound.git.head`, `bound.git.change` | `List` each, index-aligned | the task has a git binding | the bindings' sealed values; `""` marks an absent `head` or `change` | yes |
-| `reach.git.base` | `Set` of forge operations | exactly one binding is selected (see below) | that binding's sealed effective reach on the base repository | no |
-| `reach.git.head` | `Set` of forge operations | exactly one binding is selected (see below) | that binding's sealed effective reach on the head repository | no |
+| `tool.binding` | `Int` | shape mode, when the work has a git binding | the index of the selected binding in the work's bindings | no |
+| `binding.kinds` | `Set` | stamped by the kernel on every call, empty with no cited work or no binding; an engine treats an absent fact as the empty set | the kinds of the work's bindings | yes |
+| `bound.git.server`, `bound.git.base`, `bound.git.head`, `bound.git.change` | `List` each, index-aligned | the work has a git binding | the bindings' values, sealed for a task and snapshotted for a conversation; `""` marks an absent `head` or `change` | yes |
+| `reach.git.base` | `Set` of forge operations | exactly one binding is selected (see below), and the work is a task | that binding's sealed effective reach on the base repository | no |
+| `reach.git.head` | `Set` of forge operations | exactly one binding is selected (see below), and the work is a task | that binding's sealed effective reach on the head repository | no |
 | `tool.labels` | `Set` | always | empty; reserved for a labeling engine | no |
 
 Forge operations are spelled as on the wire: `read`, `review`, `issue-write`, `push-head`, `merge`.
 
-A shape call is rendered against exactly one binding: the task's only git binding, or the one the call selects by index. For a shape call, `binding.kinds`, `bound.git.*` and `reach.git.*` describe that binding alone. Open and positional calls carry every binding of the task in `binding.kinds` and `bound.git.*`.
+A shape call is rendered against exactly one binding: the work's only git binding, or the one the call selects by index. For a shape call, `binding.kinds`, `bound.git.*` and `reach.git.*` describe that binding alone. Open and positional calls carry every binding of the work in `binding.kinds` and `bound.git.*`.
 
 `reach.git.base` and `reach.git.head` are single sets, so they describe one binding only. They are present exactly when one binding is selected: on a shape call, or on an open or positional call whose task has exactly one git binding. Otherwise they are absent. They are never a union over several bindings.
+
+The work is a task (an agent's, with sealed bindings and reach) or a person's own conversation (its snapshot of the bindings, repository-only, with no reach). A conversation's call carries no `reach.git.*`.
 
 The launch obligation's `files.path` and `files.sha256` lists use the same slot-name order and the same hash spelling as `tool.files.sha256`.
 

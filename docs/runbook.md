@@ -1775,7 +1775,7 @@ The Egress Daemon can mint short-lived GitHub App installation tokens for an age
 
 ## Store your forge login
 
-A task bound to a GitHub forge is checked against GitHub as you, at submission: what you may do on each bound repository, intersected with what the agent may do, is sealed into the task as its reach ([Task an agent](#task-an-agent)). Your client needs a token for that check, and it reads it from your own Vault subtree, never from `gh`. Store it once per forge, after `maknae login`. First-time setup stores it with your provider key: [first-provider U2](first-provider.md#u2-store-your-credentials-in-vault). Or:
+Your own forge token is read from your own Vault subtree, never from `gh`, in two places. A task bound to a GitHub forge is checked against GitHub as you, at submission: what you may do on each bound repository, intersected with what the agent may do, is sealed into the task as its reach ([Task an agent](#task-an-agent)). And a tool call of your own conversation that names a forge-kind credential class (a `gh` entry, say) runs with your token for the bound server, not the agent identity the class names ([Bind a conversation to its checkout](#bind-a-conversation-to-its-checkout)). Store it once per forge, after `maknae login`. First-time setup stores it with your provider key: [first-provider U2](first-provider.md#u2-store-your-credentials-in-vault). Or:
 
 ```bash
 maknae forge login github.com
@@ -1790,7 +1790,7 @@ maknae forge login github.com
 | Line | Meaning |
 |---|---|
 | `<server> is not a forge this host configures; its forges are: a, b` (or `…: it configures no forges`) | spell the host as `maknae tools` lists it |
-| `<server> is a gitlab forge, which maknae does not check reach on, so it takes no forge login` | only GitHub forges are checked |
+| `<server> is a gitlab forge, which maknae does not check reach on, so it takes no forge login` (likewise for `gitea` and `forgejo`) | only GitHub forges are checked, so the command stores no login for the others; store one for your own tool calls at the raw Vault path below |
 | `<server> has no forge login path: maknae stores none for an IPv6 literal or an over-long host` | the host cannot be a Vault path segment |
 | `Vault refused to store your forge login for <server> (HTTP 403): it is outside your Vault policy, or your login was revoked: run `maknae login`` (or `erase`) | your Vault token cannot write there |
 | `Vault could not store your forge login for <server>: <why>` (or `erase`) | any other Vault failure |
@@ -1799,7 +1799,37 @@ maknae forge login github.com
 | `the token is longer than 1024 bytes` | the entry is refused, never grown |
 | `a forge token holds only A-Z, a-z, 0-9, '.', '_' and '-'` | a stray byte, such as an arrow key or a pasted escape sequence |
 
+**A Gitea or Forgejo login.** `maknae forge login` refuses these. Store the token at the same path with the first-time setup's raw Vault write ([first-provider: Your forge token](first-provider.md#your-forge-token)): `<kv_mount>/data/<user_prefix>/<you>/forges/<host>`, field `token`, with a `:` in the host written `_`.
+
 An expired Vault login prints `your Vault login expired: run `maknae login``. Ctrl-C at the prompt exits `1`. Logout resolves the server against the forges the host configures now, so a token stored for a forge since removed from `forges:` cannot be erased with it; delete `forges/<host>` under your subtree with your own `vault kv metadata delete` instead.
+
+
+## Bind a conversation to its checkout
+
+A `maknae` conversation opened in a git checkout is scoped to that checkout's remotes, and a tool call of yours can then use the bound repository. Nothing here is a setting: the CLI does it when it opens the conversation, and the kernel decides every call.
+
+**What is bound.** The CLI reads the checkout's remotes (`remote.<name>.url` in `.git/config`, with the ownership and link rules a tasker's checkout read follows) and binds each one whose hostname is the host of a `git` forge, from the site's `forges:` (`maknae tools` lists them) or from your own `~/.maknae/forges.yaml` ([configuration §6.6.1](configuration.md#661-the-personal-forgesyaml)). It sends them with `session.new`. A binding is the server and the repository only: it names no pull request. At open it prints, on stderr, from the kernel's reply, one line per kept binding and one per remote it left out:
+
+```
+bound: github.com/o/r
+not bound: evil.example: unknown server
+```
+
+`not bound` reasons are `unknown server` and `ambiguous forge` (a hostname that two forges share). `no forge list` is printed once when the site's forge list could not be fetched; only your personal forges are then offered. A checkout that cannot be read (not yours, unreadable or malformed) is said once and binds nothing. The model is offered only the tool entries whose binding kinds the conversation carries.
+
+**Refusals at open.** The kernel validates every binding and every personal forge and refuses the whole `session.new` on one failure, naming the entry: for example `session.new: binding 0: server <host> is not the host of a git forge`, `session.new: personal forge name '<name>' is listed more than once`, or `session.new: binding 0: <base> is not a repository on <provider>`. An agent's `session.new` that carries a binding or a personal forge is refused: an agent's bindings come from its task.
+
+**A snapshot.** The bindings and your personal forges are read once, when the conversation opens. A later edit to `.git/config` or `forges.yaml` applies to the next conversation. They are never read back: the kernel releases the bindings only in the reply to `session.new`.
+
+**What a call can use.** A tool call that cites your conversation is decided on its bindings: `gh issue view {number} -R {git.base}` renders against the bound repository, and a positional call with exactly one binding uses it as its credential server. Only shapes that need no pull request render: a shape whose template uses `{git.change}` (every shipped `gh pr.*` shape) is refused as `tool: malformed request: bound git.change: unresolved`, and so is any bound shape from a conversation that has no binding. Your grants decide which shapes run, as for any call.
+
+**Your own token.** When the entry's credential class is a forge kind, the call runs with your forge login for the bound server, in place of the class's agent identity ([Store your forge login](#store-your-forge-login)). The kernel permits it only when the server matches exactly one forge, that forge's provider is the class's provider, the server is in the entry's `network.sites`, and the class names a delivery. The CLI reads `<kv_mount>/<user_prefix>/<you>/forges/<server>` (a `:` in the server written `_`) with your own Vault login, and places the token for the launch; the kernel never sees it. A call with no binding selected for such a class is refused.
+
+| Line, on stderr | Meaning |
+|---|---|
+| `maknae: no forge login for <server>; store your token at <path> (field token)` | store it as above; the model is told the tool is not available |
+| `maknae: your Vault login was refused reading the forge login for <server>; run `maknae login`` | your Vault token is expired, revoked or outside policy |
+| `maknae: the forge login for <server> could not be read` | any other Vault failure |
 
 ## Task an agent
 
