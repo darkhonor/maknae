@@ -62,6 +62,9 @@ updates:
       # crypto-profile-awslc4's build refuses any FIPS module but the one it
       # pins; the module moves with a crypto-profile release (ADR-0031).
       - dependency-name: "aws-lc-fips-sys"
+      # maknae-crypto pins bindgen exactly against 0.73.1/0.73.2's unmatched
+      # syn/prettyplease ranges; the pin moves only by hand.
+      - dependency-name: "bindgen"
 
   # ---------------------------------------------------------------------------
   # GitHub Actions
