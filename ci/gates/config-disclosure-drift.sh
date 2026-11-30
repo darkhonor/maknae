@@ -91,9 +91,11 @@ SURFACE=(
   # The fifth wire disclosure struct, after StatusView, RoleBindingView, WhoamiView and BaselineView;
   # a field added to it reaches every holder of either verb.
   "crates/maknae-proto/src/wire.rs|ContainmentView|containment|3|wire"
-  "crates/maknae-proto/src/conversation.rs|ConversationView|conversation|7|wire"
+  "crates/maknae-proto/src/conversation.rs|ConversationView|conversation|8|wire"
+  "crates/maknae-proto/src/task.rs|GitBinding|conversation.bindings|4|wire"
   "crates/maknae-proto/src/conversation.rs|ConversationPage|conversation_list|2|wire"
-  "crates/maknae-proto/src/conversation.rs|ConversationView|conversation_list.entries|7|wire"
+  "crates/maknae-proto/src/conversation.rs|ConversationView|conversation_list.entries|8|wire"
+  "crates/maknae-proto/src/task.rs|GitBinding|conversation_list.entries.bindings|4|wire"
   # fs.stat and fs.list (#161): ADR-0034 releases size, mtime and kind, and a page of bare names.
   "crates/maknae-proto/src/wire.rs|StatView|stat|3|wire"
   "crates/maknae-proto/src/mutation.rs|ListGrant|list|2|wire"

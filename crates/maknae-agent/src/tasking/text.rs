@@ -451,7 +451,7 @@ fn unbound_reason(reason: Reason) -> String {
     }
 }
 
-fn unbound_line(u: &Unbound) -> String {
+pub fn unbound_line(u: &Unbound) -> String {
     let subject = match &u.subject {
         Subject::Host(s) => safe(s),
         Subject::Written(w) => safe(w.as_str()),

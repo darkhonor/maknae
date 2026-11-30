@@ -3,6 +3,7 @@
 use crate::catalog::{CatalogFetchError, CatalogHolder};
 use crate::keys::KeySupply;
 use crate::launch::{Launcher, NoHelper};
+use crate::own_credentials::OwnCredentials;
 use crate::plane::{Dial, LoopPlane, PlaneDial};
 use crate::tasker::TaskerError;
 use maknae_agent::call::ConfiguredCall;
@@ -149,7 +150,12 @@ fn text(mut bytes: Zeroizing<Vec<u8>>) -> Result<SecretText, String> {
         })
 }
 
-pub struct AgentPlane<K: KeySupply, R: PersonaRead, D: Dial = PlaneDial, L: Launcher = NoHelper> {
+pub struct AgentPlane<
+    K: KeySupply + OwnCredentials,
+    R: PersonaRead,
+    D: Dial = PlaneDial,
+    L: Launcher = NoHelper,
+> {
     plane: LoopPlane<K, D, L>,
     trust: TaskTrust,
     personas: R,
@@ -157,7 +163,7 @@ pub struct AgentPlane<K: KeySupply, R: PersonaRead, D: Dial = PlaneDial, L: Laun
     catalog: CatalogHolder,
 }
 
-impl<K: KeySupply, R: PersonaRead, D: Dial, L: Launcher> AgentPlane<K, R, D, L> {
+impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial, L: Launcher> AgentPlane<K, R, D, L> {
     pub fn new(
         plane: LoopPlane<K, D, L>,
         trust: TaskTrust,
@@ -188,7 +194,9 @@ impl<K: KeySupply, R: PersonaRead, D: Dial, L: Launcher> AgentPlane<K, R, D, L> 
     }
 }
 
-impl<K: KeySupply, R: PersonaRead, D: Dial, L: Launcher> Plane for AgentPlane<K, R, D, L> {
+impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial, L: Launcher> Plane
+    for AgentPlane<K, R, D, L>
+{
     async fn is_configured(&mut self, entry: &str) -> bool {
         self.catalog
             .current()
@@ -209,9 +217,9 @@ impl<K: KeySupply, R: PersonaRead, D: Dial, L: Launcher> Plane for AgentPlane<K,
     async fn open(
         &mut self,
         cwd: &Path,
-        sensitive: &[String],
-    ) -> Result<ConversationId, PlaneError> {
-        self.plane.open(cwd, sensitive).await
+        scope: &maknae_agent::plane::OpenScope,
+    ) -> Result<maknae_agent::plane::Opened, PlaneError> {
+        self.plane.open(cwd, scope).await
     }
     async fn close(
         &mut self,
@@ -260,7 +268,9 @@ impl<K: KeySupply, R: PersonaRead, D: Dial, L: Launcher> Plane for AgentPlane<K,
     }
 }
 
-impl<K: KeySupply, R: PersonaRead, D: Dial, L: Launcher> TaskPlane for AgentPlane<K, R, D, L> {
+impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial, L: Launcher> TaskPlane
+    for AgentPlane<K, R, D, L>
+{
     async fn stop_launched(&mut self, task: TaskId) {
         self.plane.stop_launched(task).await;
     }
@@ -443,6 +453,17 @@ mod tests {
         }
     }
 
+    impl crate::own_credentials::OwnCredentials for Keys {
+        async fn forge_token(
+            &mut self,
+            server: &str,
+        ) -> Result<maknae_io::MaknaeSecret, crate::own_credentials::OwnCredentialError> {
+            crate::own_credentials::NoOwnCredentials
+                .forge_token(server)
+                .await
+        }
+    }
+
     struct PartitionPersona(PathBuf);
     impl PersonaRead for PartitionPersona {
         fn etc(&mut self) -> Result<Option<SecretText>, String> {
@@ -504,7 +525,7 @@ mod tests {
         let _ = plane
             .store_report("c", &format!("{d}/report-770.md"), b"r")
             .await;
-        let _ = plane.open(&dir, &[]).await;
+        let _ = plane.open(&dir, &Default::default()).await;
         let _ = plane.prompt("c", &turn).await;
         let _ = plane
             .read("c", &format!("{d}/absent"), maknae_proto::WHOLE_FILE)

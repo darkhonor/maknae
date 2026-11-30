@@ -37,6 +37,15 @@ impl From<ConversationId> for String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalForge {
+    pub name: String,
+    pub kind: String,
+    pub host: String,
+    pub provider: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationView {
     pub conversation: ConversationId,
     pub cwd: String,
@@ -45,6 +54,8 @@ pub struct ConversationView {
     pub turns: u64,
     pub bytes: u64,
     pub chain_head: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<crate::Binding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

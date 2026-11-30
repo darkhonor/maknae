@@ -1,10 +1,12 @@
 //! The forge seam (ADR-0038 decision 2, as amended): what is specific to one
 //! forge, behind one narrow interface. No I/O and no token enter this crate.
 
+mod gitea;
 mod github;
 mod gitlab;
 mod observe;
 
+pub use gitea::reserved_first_segment as gitea_reserved_first_segment;
 pub use github::reserved_first_segment as github_reserved_first_segment;
 pub use gitlab::{
     reserved_first_segment as gitlab_reserved_first_segment, route_segment as gitlab_route_segment,
@@ -108,6 +110,7 @@ pub fn forge(p: ForgeProvider) -> &'static dyn Forge {
     match p {
         ForgeProvider::Github => &github::GITHUB,
         ForgeProvider::Gitlab => &gitlab::GITLAB,
+        ForgeProvider::Gitea | ForgeProvider::Forgejo => &gitea::GITEA,
     }
 }
 
@@ -117,6 +120,29 @@ pub fn observes_reach(p: ForgeProvider) -> bool {
 
 pub fn without_git(segment: &str) -> &str {
     segment.strip_suffix(".git").unwrap_or(segment)
+}
+
+/// `owner/repo[.git][/<change_word>/<n>...]`; the base is `owner/repo` without `.git`.
+pub(crate) fn two_segment_link<'p>(path: &'p str, change_word: &str) -> LinkPath<'p> {
+    let mut segments = path.split('/');
+    let (Some(owner), Some(repo)) = (segments.next(), segments.next()) else {
+        return LinkPath::NoRepository;
+    };
+    let change = match (segments.next(), segments.next()) {
+        (Some(word), Some(n)) if word == change_word => change_number(n),
+        _ => None,
+    };
+    LinkPath::Repository {
+        base: &path[..owner.len() + 1 + without_git(repo).len()],
+        change,
+    }
+}
+
+pub(crate) fn two_segment_repository(base: &str, reserved: fn(&str) -> bool) -> bool {
+    maknae_proto::repository_path_is_acceptable(base) && {
+        let mut segments = base.split('/');
+        segments.next().is_some_and(|owner| !reserved(owner)) && segments.count() == 1
+    }
 }
 
 /// A change number: positive, decimal digits only.
@@ -131,7 +157,7 @@ pub fn change_number(s: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
-    const KINDS: [CredentialKind; 6] = [
+    pub(crate) const KINDS: [CredentialKind; 6] = [
         CredentialKind::GithubAppInstallation,
         CredentialKind::GithubMachineUser,
         CredentialKind::GitlabProjectToken,
@@ -140,7 +166,12 @@ mod tests {
         CredentialKind::VaultDynamicSecret,
     ];
 
-    const PROVIDERS: [ForgeProvider; 2] = [ForgeProvider::Github, ForgeProvider::Gitlab];
+    const PROVIDERS: [ForgeProvider; 4] = [
+        ForgeProvider::Github,
+        ForgeProvider::Gitlab,
+        ForgeProvider::Gitea,
+        ForgeProvider::Forgejo,
+    ];
 
     #[test]
     fn the_kind_and_provider_lists_are_complete() {
@@ -156,11 +187,14 @@ mod tests {
         }
         for p in PROVIDERS {
             match p {
-                ForgeProvider::Github | ForgeProvider::Gitlab => {}
+                ForgeProvider::Github
+                | ForgeProvider::Gitlab
+                | ForgeProvider::Gitea
+                | ForgeProvider::Forgejo => {}
             }
         }
         assert_eq!(KINDS.len(), 6);
-        assert_eq!(PROVIDERS.len(), 2);
+        assert_eq!(PROVIDERS.len(), 4);
     }
 
     #[test]

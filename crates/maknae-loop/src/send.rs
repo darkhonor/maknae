@@ -1200,6 +1200,8 @@ mod tests {
         let session = maknae_proto::Verb::SessionNew {
             cwd: "/p".into(),
             sensitive: vec![],
+            bindings: Vec::new(),
+            forges: Vec::new(),
         };
         assert_eq!(
             reply_wait(&session, &transport),

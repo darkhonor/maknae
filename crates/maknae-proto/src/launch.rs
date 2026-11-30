@@ -8,6 +8,11 @@ pub const LAUNCH_FRAME_MAX: usize = 1 << 20;
 /// stop record this long after the stop, so every obligation it must refuse expires first.
 pub const MAX_OBLIGATION_SPAN: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
+pub const CREDENTIAL_SOURCE: &str = "credential.source";
+pub const CREDENTIAL_SERVER: &str = "credential.server";
+pub const CREDENTIAL_DELIVERY: &str = "credential.delivery";
+pub const OWN_FORGE: &str = "own-forge";
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct InvocationId(pub [u8; 16]);
 

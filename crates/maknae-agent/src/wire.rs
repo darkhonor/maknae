@@ -221,9 +221,12 @@ pub fn prompt_outcome(
     }
 }
 
-pub fn open_outcome(sent: Result<WireOutcome, String>) -> Result<ConversationId, PlaneError> {
+pub fn open_outcome(sent: Result<WireOutcome, String>) -> Result<crate::plane::Opened, PlaneError> {
     match sent {
-        Ok(WireOutcome::Payload(Payload::ConversationOpened(v))) => Ok(v.conversation),
+        Ok(WireOutcome::Payload(Payload::ConversationOpened(v))) => Ok(crate::plane::Opened {
+            id: v.conversation,
+            bindings: v.bindings,
+        }),
         other => Err(conversation_failure("session.new", other)),
     }
 }
@@ -727,6 +730,7 @@ mod tests {
             turns: 0,
             bytes: 0,
             chain_head: "h".into(),
+            bindings: Vec::new(),
         }
     }
 
@@ -747,7 +751,10 @@ mod tests {
             open_outcome(Ok(WireOutcome::Payload(Payload::ConversationOpened(view(
                 A
             ))))),
-            Ok(ConversationId::parse(A).unwrap())
+            Ok(crate::plane::Opened {
+                id: ConversationId::parse(A).unwrap(),
+                bindings: Vec::new()
+            })
         );
         assert_eq!(
             open_outcome(refused(maknae_proto::ProtoErrCode::Unauthorized)),

@@ -1352,6 +1352,7 @@ pub struct ConversationView {
     pub turns: u64,
     pub bytes: u64,
     pub chain_head: String,
+    pub bindings: Vec<crate::Binding>,
 }
 
 pub struct ConversationPage {
@@ -1617,6 +1618,10 @@ always	conversation.last_active	ships by construction
 always	conversation.turns	ships by construction
 always	conversation.bytes	ships by construction
 always	conversation.chain_head	ships by construction
+always	conversation.bindings.server	ships by construction
+always	conversation.bindings.base	ships by construction
+always	conversation.bindings.head	ships by construction
+always	conversation.bindings.change	ships by construction
 always	conversation_list.entries.conversation	ships by construction
 always	conversation_list.entries.cwd	ships by construction
 always	conversation_list.entries.opened_at	ships by construction
@@ -1624,6 +1629,10 @@ always	conversation_list.entries.last_active	ships by construction
 always	conversation_list.entries.turns	ships by construction
 always	conversation_list.entries.bytes	ships by construction
 always	conversation_list.entries.chain_head	ships by construction
+always	conversation_list.entries.bindings.server	ships by construction
+always	conversation_list.entries.bindings.base	ships by construction
+always	conversation_list.entries.bindings.head	ships by construction
+always	conversation_list.entries.bindings.change	ships by construction
 always	conversation_list.next	ships by construction
 always	stat.size	ships by construction
 always	stat.mtime_secs	ships by construction
@@ -1800,7 +1809,7 @@ cat > "$fx/crates/maknae-config/src/document.rs" <<'FIX'
 const DISCLOSABLE: &[&str] = &["transport", "providers[].name", "providers[].endpoint", "providers[].models", "providers[].models[]", "providers[].reasoning_effort", "providers[].output_tokens_field", "forges[].name", "forges[].kind", "forges[].host", "forges[].provider", "vault.addr", "vault.approle_mount", "vault.pki_int_mount", "vault.deployment_id", "vault.user_auth", "vault.user_auth.type", "vault.user_auth.mount", "vault.kv_mount", "vault.user_prefix", "vault.plane_key", "audit.jsonl_path", "principal", "egress.socket_path", "egress.deadline_ms", "egress.reach_deadline_ms", "deployment.mode", "deployment.account_source", "board.enabled"];
 const SUPPRESSED: &[&str] = &["vault.insecure_plaintext_secret_path", "core.handling", "audit.au3_1"];
 FIX
-expect_accept "config-disclosure-drift/rustfmt-collapsed-array-still-read" ": 175 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+expect_accept "config-disclosure-drift/rustfmt-collapsed-array-still-read" ": 183 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # REJECT: a section registered in boot.rs with no SURFACE entry. THE THIRD
 # fail-open, and the one that closes the PROPERTY rather than an instance: the
@@ -2392,7 +2401,7 @@ fi
 # go check a sed flag. This probe pins the corrected order.
 fx="$(cfg_fixture "$CFG_OK" '' '' '' 'std::sync::Arc<String>')"
 expect_accept "config-disclosure-drift/qualified-wrapper-is-a-leaf" \
-  ": 175 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+  ": 183 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # ACCEPT: the config-surface `Vec` exemption holds for the QUALIFIED spelling
 # too. Under the old post-loop `s/.*:://`, `Vec<crate::Principal>` reduced to
@@ -2401,7 +2410,7 @@ expect_accept "config-disclosure-drift/qualified-wrapper-is-a-leaf" \
 # the unqualified `config-vec-of-struct-is-a-leaf` probe below cannot see.
 fx="$(cfg_fixture "$CFG_OK" '' '' '' 'Vec<crate::Principal>')"
 expect_accept "config-disclosure-drift/qualified-config-vec-is-still-a-leaf" \
-  ": 175 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+  ": 183 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # ACCEPT: the mirror image. `Vec<WorkspaceStruct>` on a CONFIG surface is a
 # LEAF -- only a sequence whose element paths are declared is walked;
@@ -2410,12 +2419,12 @@ expect_accept "config-disclosure-drift/qualified-config-vec-is-still-a-leaf" \
 # did not, and every config row was silently held to the wire rule.
 fx="$(cfg_fixture "$CFG_OK" '' '' '' 'Vec<Principal>')"
 expect_accept "config-disclosure-drift/config-vec-of-struct-is-a-leaf" \
-  ": 175 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+  ": 183 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # ACCEPT: the clean fixture passes and reports both counts. Without this every
 # rejection above would stay green against a gate that refuses everything.
 fx="$(cfg_fixture "$CFG_OK")"
-expect_accept "config-disclosure-drift/clean-fixture-passes" ": 175 paths decided, 200 struct fields covered" "$fx/ci/gates/config-disclosure-drift.sh"
+expect_accept "config-disclosure-drift/clean-fixture-passes" ": 183 paths decided, 210 struct fields covered" "$fx/ci/gates/config-disclosure-drift.sh"
 
 fx="$(cfg_fixture "$CFG_OK")"
 python3 - "$fx" <<'PYFIX'
@@ -2447,7 +2456,7 @@ fx="$(cfg_fixture "$CFG_OK")"
 python3 - "$fx" <<'PYFIX'
 import pathlib, sys
 g = pathlib.Path(sys.argv[1]) / "ci/gates/config-disclosure-drift.sh"
-old = '  "crates/maknae-proto/src/conversation.rs|ConversationView|conversation_list.entries|7|wire"\n'
+old = '  "crates/maknae-proto/src/conversation.rs|ConversationView|conversation_list.entries|8|wire"\n'
 assert g.read_text().count(old) == 1
 g.write_text(g.read_text().replace(old, ""))
 PYFIX
@@ -2531,7 +2540,7 @@ expect_reported_count "p1-manifest/packages-match-the-workspace" "ok (" "$exp_p1
 # control; asserting it here means any future silent shrink is a red build.
 
 expect_accept "config-disclosure-drift/real-repo-counts-pinned" \
-  ": 187 paths decided, 200 struct fields covered" "$here/config-disclosure-drift.sh"
+  ": 195 paths decided, 210 struct fields covered" "$here/config-disclosure-drift.sh"
 
 
 # #158: a grant's own disclosure inventory must reject new data and type changes.

@@ -3010,7 +3010,7 @@ async fn a_shape_call_on_two_bindings_must_select_one() {
         ),
         (
             "deny",
-            "tool: malformed request: the task has 2 bindings; the call must select one"
+            "tool: malformed request: the work has 2 bindings; the call must select one"
         )
     );
     let records = Records::new(0);
@@ -4610,6 +4610,35 @@ impl World {
                 None,
                 records,
                 None,
+                wiring,
+            )
+            .await;
+        first(&raw).await
+    }
+
+    async fn new_as_hobi(
+        &self,
+        bindings: Vec<maknae_proto::BindingRequest>,
+        forges: Vec<maknae_proto::PersonalForge>,
+        records: &Arc<Records>,
+    ) -> Option<RespResult> {
+        let _shared = STORE.read().await;
+        let (session, gate) = self.agent_session("hobi");
+        let wiring = prompt_wiring(HOBI_UID, Some(AGENT_PREFIX), &Arc::new(KeyPaths::default()));
+        let cwd = std::path::PathBuf::from(&*self.root);
+        let raw = self
+            .serve_wired(
+                session,
+                gate,
+                Verb::SessionNew {
+                    cwd: cwd.to_str().unwrap().into(),
+                    sensitive: Vec::new(),
+                    bindings,
+                    forges,
+                },
+                None,
+                records,
+                Some(&cwd),
                 wiring,
             )
             .await;
@@ -11649,4 +11678,62 @@ mod control_plane {
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
     }
+}
+
+fn bound_to(server: &str) -> maknae_proto::BindingRequest {
+    maknae_proto::BindingRequest::Git(maknae_proto::GitRef {
+        server: server.into(),
+        base: "sentinel-768/alpha".into(),
+        change: None,
+    })
+}
+
+async fn agent_scope_is_refused(
+    w: &World,
+    bindings: Vec<maknae_proto::BindingRequest>,
+    forges: Vec<maknae_proto::PersonalForge>,
+) {
+    let records = Records::new(0);
+    let got = w.new_as_hobi(bindings, forges, &records).await;
+    assert!(got.as_ref().is_some_and(unauthorized), "{got:?}");
+    let denied: Vec<_> = records
+        .snapshot()
+        .into_iter()
+        .filter(|r| r.action == "session.new" && r.outcome.result == "deny")
+        .collect();
+    assert_eq!(denied.len(), 1, "{:?}", records.snapshot());
+    assert_eq!(
+        denied[0].outcome.reason,
+        "session.new: an agent's bindings come from its task"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_session_new_with_a_binding_is_refused() {
+    let w = prompting("agentbind");
+    agent_scope_is_refused(&w, vec![bound_to("git.sentinel-768.example")], vec![]).await;
+}
+
+#[tokio::test]
+async fn an_agent_session_new_with_a_personal_forge_alone_is_refused() {
+    let w = prompting("agentforge");
+    let forge = maknae_proto::PersonalForge {
+        name: "sentinel-768-p".into(),
+        kind: "git".into(),
+        host: "git.sentinel-768.example".into(),
+        provider: "gitea".into(),
+    };
+    agent_scope_is_refused(&w, vec![], vec![forge]).await;
+}
+
+#[tokio::test]
+async fn an_agent_session_new_with_no_scope_opens_as_before() {
+    let w = prompting("agentplain");
+    let records = Records::new(0);
+    let got = w.new_as_hobi(vec![], vec![], &records).await;
+    assert!(
+        matches!(&got, Some(RespResult::Ok(Payload::ConversationOpened(v))) if v.bindings.is_empty()),
+        "{got:?}: {:?}",
+        records.snapshot()
+    );
 }

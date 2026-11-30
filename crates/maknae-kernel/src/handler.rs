@@ -628,14 +628,14 @@ impl TaskStamp {
     }
 }
 
-pub fn stamp_task_bindings(
+pub(crate) fn stamp_work_bindings(
     resource: &mut maknae_security::Attributes,
-    cited: &crate::task::CitedTask,
+    bound: &crate::reach::WorkBound<'_>,
 ) {
     use maknae_security::{AttrValue, GitBoundValues};
     let mut kinds = std::collections::BTreeSet::new();
     let mut git = Vec::new();
-    for binding in cited.bound().bindings {
+    for binding in bound.bindings.iter().copied() {
         match binding {
             maknae_proto::Binding::Git(b) => {
                 kinds.insert(maknae_config::ForgeKind::Git.as_str().to_owned());
@@ -1614,7 +1614,7 @@ mod tests {
             ),
         ]);
         let mut got = Attributes::new();
-        stamp_task_bindings(&mut got, &cited);
+        stamp_work_bindings(&mut got, &cited.bound());
         let mut want = Attributes::new();
         want.insert("binding.kinds", AttrValue::Set(["git".to_owned()].into()));
         want.insert(
@@ -1641,7 +1641,7 @@ mod tests {
         let unbound = crate::test_fixtures::cited_task(Vec::new());
         let mut got = Attributes::new();
         got.insert("binding.kinds", AttrValue::Set(["git".to_owned()].into()));
-        stamp_task_bindings(&mut got, &unbound);
+        stamp_work_bindings(&mut got, &unbound.bound());
         assert_eq!(got, empty);
 
         let call = maknae_config::ToolCall {
@@ -2367,6 +2367,8 @@ mod tests {
             dispatch_verb(&Verb::SessionNew {
                 cwd: "/home/sentinel-170".into(),
                 sensitive: vec![],
+                bindings: Vec::new(),
+                forges: Vec::new(),
             }),
             Dispatch::ConversationNewRequested
         );
@@ -2389,6 +2391,8 @@ mod tests {
         assert!(!is_filesystem_verb(&Verb::SessionNew {
             cwd: "/home/sentinel-170".into(),
             sensitive: vec![],
+            bindings: Vec::new(),
+            forges: Vec::new(),
         }));
     }
 
@@ -2504,6 +2508,8 @@ mod tests {
         let new = Verb::SessionNew {
             cwd: "/home/sentinel-170/as-sent".into(),
             sensitive: vec![],
+            bindings: Vec::new(),
+            forges: Vec::new(),
         };
         let r = build_authz_request(
             &new,
@@ -2926,6 +2932,8 @@ mod tests {
             Verb::SessionNew {
                 cwd: "/w".into(),
                 sensitive: vec![],
+                bindings: Vec::new(),
+                forges: Vec::new(),
             },
             Verb::SessionResume,
             Verb::SessionClose {

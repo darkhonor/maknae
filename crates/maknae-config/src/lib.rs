@@ -141,8 +141,8 @@ pub use egress_mint::{
 };
 pub use error::ConfigError;
 pub use forges::{
-    forges_from_section, AuthorizedForge, ForgeKind, ForgeProvider, ForgeSet, FORGES_SECTION,
-    FORGE_KEYS, MAX_FORGES, MAX_FORGE_NAME_BYTES,
+    forges_from_section, personal_forge, personal_forges_from_section, AuthorizedForge, ForgeKind,
+    ForgeProvider, ForgeSet, FORGES_SECTION, FORGE_KEYS, MAX_FORGES, MAX_FORGE_NAME_BYTES,
 };
 #[cfg(feature = "hermetic-test-seam")]
 pub use grammar::shipped_grammars;
@@ -199,7 +199,9 @@ pub use transport::{
 pub use user_providers::{
     user_providers_from_document, UserProviderEntry, UserProviders, USER_PROVIDERS_FILE,
 };
-pub use user_providers_io::{load_user_providers, load_user_sensitive};
+pub use user_providers_io::{load_personal_forges, load_user_providers, load_user_sensitive};
+
+pub const PERSONAL_FORGES_FILE: &str = "forges.yaml";
 pub use value::{canonical_json, Value};
 
 use builder::Builder;

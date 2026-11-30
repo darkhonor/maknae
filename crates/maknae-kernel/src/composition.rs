@@ -1440,7 +1440,9 @@ mod tests {
 
     fn tool_launch_decisions() -> String {
         use crate::handler::{Stamp, TaskStamp};
-        use crate::tool_call::{decide_tool_call, CallInput, ToolCallDecision, ToolCallRequest};
+        use crate::tool_call::{
+            decide_tool_call, CallInput, ToolCallDecision, ToolCallRequest, Work,
+        };
         use crate::workspace::SubjectFacts;
         use maknae_proto::{Binding, GitBinding};
         let (_g, c) = crate::test_fixtures::homelab_launch_composition("tool-launch-golden");
@@ -1523,143 +1525,150 @@ mod tests {
         const SRV: &str = "/srv/work/x";
         const HOBI_ROOT: &str = "/var/lib/maknae-agents/hobi/tasks/users/1000";
         let body = [("body", "LGTM")];
-        let rows: Vec<(
-            &str,
-            &Who,
-            Option<&crate::task::CitedTask>,
-            ToolCallRequest,
-            &str,
-        )> = vec![
+        let bound_conversation = {
+            let id = maknae_proto::ConversationId::parse(&"c1".repeat(16)).unwrap();
+            crate::ConversationRecord {
+                bindings: git(None),
+                ..crate::conversation::record::opened(
+                    id,
+                    nix::unistd::geteuid().as_raw(),
+                    "/srv/work/x".into(),
+                    1,
+                    "UNCLASSIFIED",
+                )
+            }
+        };
+        let rows: Vec<(&str, &Who, Work<'_>, ToolCallRequest, &str)> = vec![
             (
                 "role grant",
                 &principal,
-                None,
+                Work::Uncited,
                 open("rust-scratch", "cargo", &["test", "--all"]),
                 SRV,
             ),
             (
                 "not granted",
                 &principal,
-                None,
+                Work::Uncited,
                 open("rust-scratch", "cargo", &["doc"]),
                 SRV,
             ),
             (
                 "own policy grant",
                 &hobi_who,
-                Some(&hobi_task),
+                Work::Task(&hobi_task),
                 shape("github-post", "pr.comment", &body),
                 HOBI_ROOT,
             ),
             (
                 "not granted",
                 &hobi_who,
-                Some(&hobi_task),
+                Work::Task(&hobi_task),
                 shape("github-post", "pr.review.approve", &body),
                 HOBI_ROOT,
             ),
             (
                 "role deny over site allow",
                 &principal,
-                None,
+                Work::Uncited,
                 open("rust-scratch", "cargo", &["build", "--offline"]),
                 SRV,
             ),
             (
                 "no role grant for an agent",
                 &agent_jin,
-                Some(&jin_task),
+                Work::Task(&jin_task),
                 shape("github-post", "pr.comment", &body),
                 "/var/lib/maknae-agents/jin/tasks/users/1000",
             ),
             (
                 "shape not enabled in the ceiling",
                 &principal,
-                None,
+                Work::Uncited,
                 shape("github-read", "pr.comment", &body),
                 SRV,
             ),
             (
                 "shape not in the grammar",
                 &principal,
-                None,
+                Work::Uncited,
                 shape("github-issues-write", "issue.transfer", &[]),
                 SRV,
             ),
             (
                 "position invariant",
                 &hobi_who,
-                Some(&hobi_task),
+                Work::Task(&hobi_task),
                 shape("github-issues-read", "issue.view", &[("number", "-1")]),
                 HOBI_ROOT,
             ),
             (
                 "enum",
                 &hobi_who,
-                Some(&hobi_task),
+                Work::Task(&hobi_task),
                 shape("github-issues-read", "issue.list", &[("state", "merged")]),
                 HOBI_ROOT,
             ),
             (
                 "pattern",
                 &hobi_who,
-                Some(&hobi_task),
+                Work::Task(&hobi_task),
                 shape("github-issues-read", "issue.view", &[("number", "1e3")]),
                 HOBI_ROOT,
             ),
             (
                 "missing bound value",
                 &changeless_who,
-                Some(&changeless),
+                Work::Task(&changeless),
                 shape("github-post", "pr.comment", &body),
                 HOBI_ROOT,
             ),
             (
                 "open call",
                 &principal,
-                None,
+                Work::Uncited,
                 open("rust-scratch", "cargo", &["build", "--release"]),
                 SRV,
             ),
             (
                 "open with a credential",
                 &principal,
-                None,
+                Work::Uncited,
                 open("open-credential", "cargo", &["build"]),
                 SRV,
             ),
             (
                 "shape call to an open command",
                 &principal,
-                None,
+                Work::Uncited,
                 shape_to("rust-scratch", "cargo", "pr.comment"),
                 SRV,
             ),
             (
                 "open call to a grammar command",
                 &principal,
-                None,
+                Work::Uncited,
                 open("github-post", "gh", &["pr", "comment", "42"]),
                 SRV,
             ),
             (
                 "positional command, argv call",
                 &principal,
-                None,
+                Work::Uncited,
                 open("rust-build", "cargo", &["build"]),
                 SRV,
             ),
             (
                 "positional command, shape call",
                 &principal,
-                None,
+                Work::Uncited,
                 shape_to("rust-build", "cargo", "build"),
                 SRV,
             ),
             (
                 "option slot with a leading dash",
                 &hobi_who,
-                Some(&hobi_task),
+                Work::Task(&hobi_task),
                 shape(
                     "github-issues-write",
                     "issue.edit.title",
@@ -1670,34 +1679,55 @@ mod tests {
             (
                 "open call in the task",
                 &hobi_who,
-                Some(&hobi_task),
+                Work::Task(&hobi_task),
                 open("rust-scratch", "cargo", &["build"]),
                 HOBI_ROOT,
             ),
             (
                 "mount outside the partition",
                 &hobi_who,
-                Some(&hobi_task),
+                Work::Task(&hobi_task),
                 open("rust-scratch", "cargo", &["build"]),
                 "/var/lib/maknae-agents/hobi/tasks/users/1001",
             ),
             (
+                "a person's conversation binding",
+                &principal,
+                Work::Conversation(&bound_conversation),
+                shape("github-issues-read", "issue.view", &[("number", "7")]),
+                SRV,
+            ),
+            (
+                "a person's call with no conversation binding",
+                &principal,
+                Work::Uncited,
+                shape("github-issues-read", "issue.view", &[("number", "7")]),
+                SRV,
+            ),
+            (
                 "a person citing a task",
                 &principal,
-                Some(&hobi_task),
+                Work::Task(&hobi_task),
                 shape("github-post", "pr.comment", &body),
                 SRV,
             ),
             (
                 "a stamp whose task is not the cited task",
                 &hobi_who,
-                Some(&jin_task),
+                Work::Task(&jin_task),
                 shape("github-post", "pr.comment", &body),
                 HOBI_ROOT,
             ),
         ];
+        let site = maknae_config::forges_from_section(Some(
+            &maknae_config::load_str(
+                "- { name: github, kind: git, host: github.com, provider: github }\n",
+            )
+            .unwrap(),
+        ))
+        .unwrap();
         let mut out = String::from(
-            "# tool.launch: decide_tool_call through the Composition, with the shipped gh grammar and tools-homelab.yaml, a site policy granting Tool(...) per site, role and agent, and tool.invoke granted to admin and user by its roles:. The stamp's task is the cited task: a person cites none. A Permit shows the permitting and mount rules, whether audit was honoured, the mask, the launch's digest and its call fields.\n",
+            "# tool.launch: decide_tool_call through the Composition, with the shipped gh grammar and tools-homelab.yaml, a site policy granting Tool(...) per site, role and agent, and tool.invoke granted to admin and user by its roles:. The stamp's task is the cited task: a person cites a conversation, never a task. A Permit shows the permitting and mount rules, whether audit was honoured, the mask, the launch's digest and its call fields.\n",
         );
         let rule_of = |cited: &crate::workspace::Citation| {
             cited.rule.as_ref().map(|c| {
@@ -1705,8 +1735,11 @@ mod tests {
                 format!("{} in #{section}", c.key)
             })
         };
-        for (case, who, cited, req, root) in rows {
-            let task_id = cited.map(|c| c.signed.task.task_id.to_string());
+        for (case, who, work, req, root) in rows {
+            let task_id = match work {
+                Work::Task(c) => Some(c.signed.task.task_id.to_string()),
+                Work::Uncited | Work::Conversation(_) => None,
+            };
             let call = match &req.call {
                 CallInput::Shape { shape, slots } => format!("shape {shape} {:?}", **slots),
                 CallInput::Open { argv } => format!("open {:?}", **argv),
@@ -1724,7 +1757,7 @@ mod tests {
                 stamp: &who.stamp,
             };
             let decided = crate::workspace::DecidesPinned::with_pinned(&c, |pinned| {
-                decide_tool_call(pinned, &subject, cited, &req, Ok(root))
+                decide_tool_call(pinned, &subject, work, &req, Ok(root), &site)
             });
             let outcome = match decided {
                 ToolCallDecision::Refused { audit, cited } => {
@@ -1752,6 +1785,9 @@ mod tests {
                                 key::ARGV,
                                 key::STDIN_SHA256,
                                 key::CREDENTIAL,
+                                key::CREDENTIAL_SOURCE,
+                                key::CREDENTIAL_SERVER,
+                                key::CREDENTIAL_DELIVERY,
                                 key::WORKSPACE_MODE,
                                 key::WORKSPACE_ROOT,
                                 key::TASK,

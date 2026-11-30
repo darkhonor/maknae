@@ -141,6 +141,17 @@ mod tests {
         }
     }
 
+    impl crate::own_credentials::OwnCredentials for Keys {
+        async fn forge_token(
+            &mut self,
+            server: &str,
+        ) -> Result<maknae_io::MaknaeSecret, crate::own_credentials::OwnCredentialError> {
+            crate::own_credentials::NoOwnCredentials
+                .forge_token(server)
+                .await
+        }
+    }
+
     fn plane_with(
         transport: maknae_config::TransportConfig,
         answers: Vec<RespResult>,

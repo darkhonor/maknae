@@ -10,10 +10,11 @@ use maknae_io::MaknaeSecret;
 use maknae_loop::keys::{
     sealed_choice, sealed_forge_token, ChoiceFault, ForgeTokenTarget, KeySupply, KeyTarget,
 };
+use maknae_loop::own_credentials::{OwnCredentialError, OwnCredentials};
 use maknae_loop::plane::LoopPlane;
 use maknae_proto::{ForgeTokens, ProviderChoice};
 use maknae_seal::SealPublicKey;
-use maknae_vault::{VaultApi, VaultError, WrappedSecret};
+use maknae_vault::{VaultApi, VaultError, WrapExpectation, WrappedSecret};
 use std::future::Future;
 use std::io::Write;
 use std::path::Path;
@@ -374,6 +375,75 @@ impl KeySupply for UserLoginKeys {
     }
 }
 
+pub struct OwnForgePlace<'a> {
+    pub kv_mount: &'a str,
+    pub user_prefix: &'a str,
+    pub username: &'a str,
+}
+
+pub async fn own_forge_token<R, RF, U, UF>(
+    place: &OwnForgePlace<'_>,
+    server: &str,
+    read: R,
+    unwrap: U,
+) -> Result<MaknaeSecret, OwnCredentialError>
+where
+    R: FnOnce(String) -> RF,
+    RF: Future<Output = Result<WrappedSecret, VaultError>>,
+    U: FnOnce(MaknaeSecret, WrapExpectation) -> UF,
+    UF: Future<Output = Result<MaknaeSecret, VaultError>>,
+{
+    let unavailable = || OwnCredentialError::Unavailable {
+        server: server.to_owned(),
+    };
+    let sub = maknae_vault::forge_token_subpath(server).ok_or_else(unavailable)?;
+    let path = maknae_config::user_key_path(place.user_prefix, place.username, sub.as_str())
+        .map_err(|_| unavailable())?;
+    let expect = WrapExpectation::new(
+        place.kv_mount,
+        &path,
+        maknae_vault::FORGE_TOKEN_FIELD,
+        maknae_vault::USER_KEY_WRAP_TTL,
+    )
+    .map_err(|_| unavailable())?;
+    let no_login = || OwnCredentialError::NoLogin {
+        server: server.to_owned(),
+        path: format!("{}/{path}", place.kv_mount),
+    };
+    let wrapped = read(path.clone()).await.map_err(|e| match e {
+        VaultError::VaultStatus { status: 404, .. } => no_login(),
+        VaultError::VaultStatus { status: 403, .. } => OwnCredentialError::LoginRejected {
+            server: server.to_owned(),
+        },
+        _ => unavailable(),
+    })?;
+    unwrap(wrapped.token, expect).await.map_err(|e| match e {
+        VaultError::KvField { .. } => no_login(),
+        _ => unavailable(),
+    })
+}
+
+impl OwnCredentials for UserLoginKeys {
+    async fn forge_token(&mut self, server: &str) -> Result<MaknaeSecret, OwnCredentialError> {
+        let place = OwnForgePlace {
+            kv_mount: &self.kv_mount,
+            user_prefix: &self.user_prefix,
+            username: &self.username,
+        };
+        let (api, token, kv_mount) = (&self.api, &self.token, self.kv_mount.as_str());
+        own_forge_token(
+            &place,
+            server,
+            |path| async move {
+                api.read_wrapped(token, kv_mount, &path, maknae_vault::USER_KEY_WRAP_TTL)
+                    .await
+            },
+            |wrapping, expect| async move { api.unwrap_kv_field(wrapping, &expect).await },
+        )
+        .await
+    }
+}
+
 pub fn reply_unusable_line(d: maknae_proto::ReplyDefect) -> &'static str {
     use maknae_proto::ReplyDefect as D;
     match d {
@@ -519,13 +589,8 @@ pub fn shown(file: &Path, home: Option<&str>) -> String {
 }
 
 /// The personal `sensitive.yaml` entries `session.new` carries: refused, naming the
-/// file, when the file is malformed, an entry is longer than a path, or the list does
-/// not fit one request frame.
-pub fn personal_sensitive(
-    dir: &Path,
-    home: Option<&str>,
-    cwd: &Path,
-) -> Result<Vec<String>, String> {
+/// file, when the file is malformed or an entry is longer than a path.
+pub fn personal_sensitive(dir: &Path, home: Option<&str>) -> Result<Vec<String>, String> {
     let file = shown(&dir.join(maknae_config::SENSITIVE_FILE), home);
     let list = maknae_config::load_user_sensitive(dir).map_err(|e| match e {
         maknae_config::ConfigError::InvalidSensitive(why) => format!("{file}: {why}"),
@@ -537,22 +602,6 @@ pub fn personal_sensitive(
         return Err(format!(
             "{file}: entry '{}…' is longer than {limit} bytes",
             long.chars().take(32).collect::<String>()
-        ));
-    }
-    let size = maknae_proto::encode_request(&maknae_proto::Request {
-        protocol_version: maknae_proto::PROTOCOL_VERSION,
-        task: None,
-        verb: maknae_proto::Verb::SessionNew {
-            cwd: cwd.to_string_lossy().into_owned(),
-            sensitive: entries.clone(),
-        },
-    })
-    .map_err(|e| format!("{file}: {e}"))?
-    .len();
-    let max = maknae_proto::ATTEMPT_REQUEST_MAX;
-    if size > max {
-        return Err(format!(
-            "{file} is too large to send ({size} bytes; the limit is {max})"
         ));
     }
     Ok(entries)
@@ -685,7 +734,16 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
         std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?;
     // One snapshot per session: `~` cannot change meaning for this process (#596).
     let home = snapshot_home(HOME_SNAPSHOT_TIMEOUT, maknae_io::session_home).await;
-    let sensitive = personal_sensitive(&dir, home.as_deref(), &cwd)?;
+    let sensitive = personal_sensitive(&dir, home.as_deref())?;
+    let personal = maknae_config::load_personal_forges(&dir).map_err(|e| {
+        format!(
+            "{}: {e}",
+            shown(
+                &dir.join(maknae_config::PERSONAL_FORGES_FILE),
+                home.as_deref()
+            )
+        )
+    })?;
     let (client, trust) = crate::cli::minted_plane(&document, &dir, &session.token).await?;
     let keys = UserLoginKeys {
         api: session.api,
@@ -709,7 +767,30 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
         max_steps: agent.max_steps,
         max_tool_calls_per_step: agent.max_tool_calls_per_step,
     };
-    let opened = Session::open(&mut plane, &cwd, &sensitive, &prompt, budget, context, home).await;
+    let site = plane.site_forges().await;
+    let remotes = maknae_loop::workdir::remotes(&cwd, nix::unistd::geteuid().as_raw());
+    let built = match crate::conversation_scope::build(sensitive, remotes, site, &personal, &cwd) {
+        Ok(built) => built,
+        Err(why) => {
+            if let Err(e) = plane.into_client().shutdown().await {
+                crate::stderr::line(&mut std::io::stderr(), format_args!("maknae-vault: {e}"));
+            }
+            return Err(why);
+        }
+    };
+    for note in &built.notes {
+        crate::stderr::line(&mut std::io::stderr(), format_args!("{note}"));
+    }
+    let opened = Session::open(
+        &mut plane,
+        &cwd,
+        &built.scope,
+        &prompt,
+        budget,
+        context,
+        home,
+    )
+    .await;
     print_diagnostics(&mut plane);
     let mut session = match opened {
         Ok(session) => session,
@@ -720,6 +801,9 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
             return Err(open_failure(&e, &cwd));
         }
     };
+    for line in crate::conversation_scope::echo(session.bindings()) {
+        crate::stderr::line(&mut std::io::stderr(), format_args!("{line}"));
+    }
     let mut signals = Signals::register();
     let deadline = armed_deadline(|code| std::process::exit(i32::from(code)), CLOSE_WITHIN);
     let result = converse_to(
@@ -805,7 +889,7 @@ mod tests {
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         fn personal(&self) -> Result<Vec<String>, String> {
-            super::personal_sensitive(&self.dir(), self.home(), std::path::Path::new("/w"))
+            super::personal_sensitive(&self.dir(), self.home())
         }
     }
 
@@ -864,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn a_personal_file_too_large_for_one_frame_stops_with_a_named_message() {
+    fn a_personal_file_is_checked_per_entry_and_its_frame_is_checked_with_the_scope() {
         let h = Home::new();
         let entries: Vec<String> = (0..17)
             .map(|n| format!("\"/s{n:02}/{}\"", "a".repeat(4000)))
@@ -873,30 +957,7 @@ mod tests {
             "schema_version: 1\nsensitive: [{}]\n",
             entries.join(", ")
         ));
-        let why = h.personal().unwrap_err();
-        let size = maknae_proto::encode_request(&maknae_proto::Request {
-            protocol_version: maknae_proto::PROTOCOL_VERSION,
-            task: None,
-            verb: maknae_proto::Verb::SessionNew {
-                cwd: "/w".into(),
-                sensitive: (0..17)
-                    .map(|n| format!("/s{n:02}/{}", "a".repeat(4000)))
-                    .collect(),
-            },
-        })
-        .unwrap()
-        .len();
-        assert_eq!(
-            why,
-            format!(
-                "~/.maknae/sensitive.yaml is too large to send ({size} bytes; the limit is 65536)"
-            )
-        );
-        h.write(&format!(
-            "schema_version: 1\nsensitive: [{}]\n",
-            entries[..16].join(", ")
-        ));
-        assert_eq!(h.personal().map(|e| e.len()), Ok(16));
+        assert_eq!(h.personal().map(|e| e.len()), Ok(17));
     }
 
     #[test]
@@ -1007,6 +1068,177 @@ mod tests {
             forge_tokens(&key, &[], 100, never).await,
             Ok(ForgeTokens::default())
         );
+    }
+
+    const FORGE_768: &str = "sentinel-768.forge";
+
+    fn own_place() -> OwnForgePlace<'static> {
+        OwnForgePlace {
+            kv_mount: "maknae-kv",
+            user_prefix: "maknae/users",
+            username: "alice",
+        }
+    }
+
+    fn vault_status(status: u16) -> VaultError {
+        VaultError::VaultStatus {
+            op: "read",
+            status,
+            hint: "",
+        }
+    }
+
+    fn secret(s: &str) -> MaknaeSecret {
+        MaknaeSecret::new(zeroize::Zeroizing::new(s.into())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_persons_own_forge_token_is_their_wrapped_read_unwrapped() {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let got = own_forge_token(
+            &own_place(),
+            FORGE_768,
+            |path| {
+                asked.lock().unwrap().push(path);
+                async { Ok(wrapped("hvs.wrap-sentinel-768")) }
+            },
+            |wrapping: MaknaeSecret, expect: WrapExpectation| {
+                assert_eq!(wrapping.expose(), "hvs.wrap-sentinel-768");
+                assert_eq!(
+                    expect.creation_path(),
+                    "maknae-kv/data/maknae/users/alice/forges/sentinel-768.forge"
+                );
+                assert_eq!(expect.field(), maknae_vault::FORGE_TOKEN_FIELD);
+                assert_eq!(expect.max_ttl(), maknae_vault::USER_KEY_WRAP_TTL);
+                async { Ok(secret("sentinel-768-token")) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.expose(), "sentinel-768-token");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["maknae/users/alice/forges/sentinel-768.forge"]
+        );
+    }
+
+    fn no_unwrap(
+        _: MaknaeSecret,
+        _: WrapExpectation,
+    ) -> std::future::Ready<Result<MaknaeSecret, VaultError>> {
+        panic!("a failed read was unwrapped")
+    }
+
+    #[tokio::test]
+    async fn a_missing_forge_login_names_the_path_to_store_it_at() {
+        let no_login = OwnCredentialError::NoLogin {
+            server: FORGE_768.into(),
+            path: "maknae-kv/maknae/users/alice/forges/sentinel-768.forge".into(),
+        };
+        let read_404 = |_| async { Err(vault_status(404)) };
+        assert_eq!(
+            own_forge_token(&own_place(), FORGE_768, read_404, no_unwrap)
+                .await
+                .unwrap_err(),
+            no_login
+        );
+        let absent = |_, _| async {
+            Err(VaultError::KvField {
+                field: "token".into(),
+                why: "absent",
+            })
+        };
+        let read_ok = |_| async { Ok(wrapped("hvs.wrap-sentinel-768")) };
+        assert_eq!(
+            own_forge_token(&own_place(), FORGE_768, read_ok, absent)
+                .await
+                .unwrap_err(),
+            no_login
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_has_a_remedy_and_any_other_failure_is_unavailable() {
+        let unavailable = |server: &str| OwnCredentialError::Unavailable {
+            server: server.into(),
+        };
+        let never = |_: String| async { panic!("an unusable server was read") };
+        for server in ["[::1]", "[2001:db8::1]:8443", "bad server"] {
+            assert_eq!(
+                own_forge_token(&own_place(), server, never, no_unwrap)
+                    .await
+                    .unwrap_err(),
+                unavailable(server)
+            );
+        }
+        let read_403 = |_| async { Err(vault_status(403)) };
+        assert_eq!(
+            own_forge_token(&own_place(), FORGE_768, read_403, no_unwrap)
+                .await
+                .unwrap_err(),
+            OwnCredentialError::LoginRejected {
+                server: FORGE_768.into()
+            }
+        );
+        for status in [401, 500] {
+            let read = |_| async move { Err(vault_status(status)) };
+            assert_eq!(
+                own_forge_token(&own_place(), FORGE_768, read, no_unwrap)
+                    .await
+                    .unwrap_err(),
+                unavailable(FORGE_768),
+                "{status}"
+            );
+        }
+        let read_ok = |_| async { Ok(wrapped("hvs.wrap-sentinel-768")) };
+        let refused = |_, _| async { Err(vault_status(403)) };
+        assert_eq!(
+            own_forge_token(&own_place(), FORGE_768, read_ok, refused)
+                .await
+                .unwrap_err(),
+            unavailable(FORGE_768)
+        );
+        let bad_prefix = OwnForgePlace {
+            user_prefix: "../x",
+            ..own_place()
+        };
+        assert_eq!(
+            own_forge_token(&bad_prefix, FORGE_768, never, no_unwrap)
+                .await
+                .unwrap_err(),
+            unavailable(FORGE_768)
+        );
+    }
+
+    #[test]
+    fn each_own_forge_refusal_prints_exactly_one_line() {
+        for (e, line) in [
+            (
+                OwnCredentialError::NoLogin {
+                    server: FORGE_768.into(),
+                    path: "maknae-kv/maknae/users/alice/forges/sentinel-768.forge".into(),
+                },
+                "maknae: no forge login for sentinel-768.forge; store your token at \
+                 maknae-kv/maknae/users/alice/forges/sentinel-768.forge (field token)\n",
+            ),
+            (
+                OwnCredentialError::Unavailable {
+                    server: "[::1]".into(),
+                },
+                "maknae: the forge login for [::1] could not be read\n",
+            ),
+            (
+                OwnCredentialError::LoginRejected {
+                    server: FORGE_768.into(),
+                },
+                "maknae: your Vault login was refused reading the forge login for \
+                 sentinel-768.forge; run `maknae login`\n",
+            ),
+        ] {
+            let mut err = Vec::new();
+            print_event(&LoopEvent::Diagnostic(e.to_string()), &mut err).unwrap();
+            assert_eq!(String::from_utf8(err).unwrap(), line);
+        }
     }
 
     const FULL_PATH: &str = "maknae-kv/data/maknae/users/alice/openai/personal";
@@ -1518,9 +1750,12 @@ mod tests {
             async fn open(
                 &mut self,
                 _: &std::path::Path,
-                _: &[String],
-            ) -> Result<maknae_proto::ConversationId, PlaneError> {
-                Ok(maknae_proto::ConversationId::parse(KERNEL_ID).unwrap())
+                _: &maknae_agent::plane::OpenScope,
+            ) -> Result<maknae_agent::plane::Opened, PlaneError> {
+                Ok(maknae_agent::plane::Opened {
+                    id: maknae_proto::ConversationId::parse(KERNEL_ID).unwrap(),
+                    bindings: Vec::new(),
+                })
             }
             async fn close(
                 &mut self,
@@ -1893,7 +2128,7 @@ mod tests {
                 Session::open(
                     p,
                     std::path::Path::new("/w"),
-                    &[],
+                    &maknae_agent::plane::OpenScope::default(),
                     "q",
                     budget(),
                     unmetered(),
@@ -1945,6 +2180,7 @@ mod tests {
             turns: 0,
             bytes: 0,
             chain_head: "h".into(),
+            bindings: Vec::new(),
         };
         assert_eq!(close_line(&Closed::Closed(view), id), None);
         assert_eq!(close_line(&Closed::NotOpened, id), None);
@@ -2038,9 +2274,12 @@ mod tests {
         async fn open(
             &mut self,
             _: &std::path::Path,
-            _: &[String],
-        ) -> Result<maknae_proto::ConversationId, PlaneError> {
-            Ok(maknae_proto::ConversationId::parse(&"b".repeat(32)).unwrap())
+            _: &maknae_agent::plane::OpenScope,
+        ) -> Result<maknae_agent::plane::Opened, PlaneError> {
+            Ok(maknae_agent::plane::Opened {
+                id: maknae_proto::ConversationId::parse(&"b".repeat(32)).unwrap(),
+                bindings: Vec::new(),
+            })
         }
         async fn close(
             &mut self,
@@ -2116,10 +2355,17 @@ mod tests {
             max_tool_calls_per_step: 1,
         };
         let context = ContextBudget::new(maknae_proto::MAX_CONTEXT_TOKENS, None).unwrap();
-        let mut session =
-            Session::open(&mut plane, Path::new("/w"), &[], "q", budget, context, None)
-                .await
-                .unwrap();
+        let mut session = Session::open(
+            &mut plane,
+            Path::new("/w"),
+            &Default::default(),
+            "q",
+            budget,
+            context,
+            None,
+        )
+        .await
+        .unwrap();
         let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<u8>();
         let mut signals = Signals::register();
         let conversing = async move {

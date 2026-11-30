@@ -1,9 +1,12 @@
 //! The launch-helper interface (#771): the front end hands the kernel's signed launch to a
 //! helper and waits on its exit. The helper verifies the signature; #755 builds it.
+use crate::own_credentials::OwnCredentials;
 use maknae_agent::call::{ConfiguredCall, ConfiguredForm};
 use maknae_agent::plane::ConfiguredOutcome;
 use maknae_graph::graph::Graph;
-use maknae_io::credential::LaunchCredentials;
+use maknae_io::credential::{CredentialSlot, DeliveredCredential, LaunchCredentials};
+use maknae_io::{MaknaeSecret, MaknaeSecretBytes, SecretError};
+use maknae_proto::launch as key;
 use maknae_proto::{InvocationId, TaskId, WireAttr, WireObligation};
 use std::future::Future;
 use std::os::fd::OwnedFd;
@@ -119,8 +122,9 @@ impl Launcher for NoHelper {
 /// A permitted call's launch: nothing launches once `stop` is set, and from the launch's start
 /// its acknowledgement, then its exit, races `stop`, looked at every [`LAUNCH_STOP_POLL`]. When
 /// the stop wins, or the helper fails after the launch may have registered, `stop_all` runs.
-pub(crate) async fn run_permitted<L: Launcher>(
+pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
     launcher: &mut L,
+    own: &mut O,
     signed: WireObligation,
     inputs: LaunchInputs,
     workspace: Option<OwnedFd>,
@@ -134,7 +138,21 @@ pub(crate) async fn run_permitted<L: Launcher>(
     if stop.load(Ordering::Acquire) {
         return ConfiguredOutcome::Stopped;
     }
-    let credentials = LaunchCredentials::new(id.0);
+    let placed = tokio::select! {
+        biased;
+        () = stop_requested(stop) => return ConfiguredOutcome::Stopped,
+        got = own_credentials(own, &signed, id) => got,
+    };
+    let credentials = match placed {
+        Ok(credentials) => credentials,
+        Err(why) => {
+            diagnostics.push(why);
+            return ConfiguredOutcome::NotAvailable;
+        }
+    };
+    if stop.load(Ordering::Acquire) {
+        return ConfiguredOutcome::Stopped;
+    }
     let acknowledged = tokio::select! {
         biased;
         got = launcher.launch(signed, credentials, inputs, workspace) => Some(got),
@@ -178,6 +196,61 @@ async fn stop_requested(stop: &AtomicBool) {
     }
 }
 
+async fn own_credentials<O: OwnCredentials>(
+    own: &mut O,
+    signed: &WireObligation,
+    id: InvocationId,
+) -> Result<LaunchCredentials, String> {
+    let mut credentials = LaunchCredentials::new(id.0);
+    let unplaceable = |why: &str| format!("maknae: the permitted launch's credential {why}");
+    match signed.params.get(key::CREDENTIAL_SOURCE) {
+        None => return Ok(credentials),
+        Some(WireAttr::Str(source)) if source == key::OWN_FORGE => {}
+        Some(_) => return Err(unplaceable("source is not one this front end places")),
+    }
+    let Some(WireAttr::Str(server)) = signed.params.get(key::CREDENTIAL_SERVER) else {
+        return Err(unplaceable("names no server"));
+    };
+    let delivery = match signed.params.get(key::CREDENTIAL_DELIVERY) {
+        Some(WireAttr::Set(delivery)) if !delivery.is_empty() => delivery,
+        _ => return Err(unplaceable("names no delivery")),
+    };
+    let mut slots = Vec::with_capacity(delivery.len());
+    for d in delivery {
+        let slot = delivery_slot(d)
+            .ok_or_else(|| unplaceable(&format!("delivery `{d}` is not placeable")))?;
+        if slots.contains(&slot) {
+            return Err(unplaceable(&format!("delivery `{d}` repeats a slot")));
+        }
+        slots.push(slot);
+    }
+    let token = own.forge_token(server).await.map_err(|e| e.to_string())?;
+    for slot in slots {
+        slot_copy(&token)
+            .map_err(|e| unplaceable(&format!("could not be copied: {e}")))?
+            .deliver_to(&mut credentials, slot)
+            .map_err(|e| unplaceable(&format!("could not be placed: {:?}", e.kind())))?;
+    }
+    Ok(credentials)
+}
+
+fn delivery_slot(delivery: &str) -> Option<CredentialSlot> {
+    match delivery.strip_prefix("env:") {
+        Some(name) => CredentialSlot::env_var(name).ok(),
+        None => (delivery == "git-credential-file").then_some(CredentialSlot::GitCredentialHelper),
+    }
+}
+
+fn slot_copy(token: &MaknaeSecret) -> Result<DeliveredCredential, SecretError> {
+    Ok(MaknaeSecretBytes::new(exact_copy(token.expose().as_bytes()))?.into_delivered())
+}
+
+fn exact_copy(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut copy = Zeroizing::new(Vec::with_capacity(bytes.len()));
+    copy.extend_from_slice(bytes);
+    copy
+}
+
 fn invocation_of(signed: &WireObligation) -> Option<InvocationId> {
     match signed.params.get("invocation.id")? {
         WireAttr::Str(hex) => InvocationId::parse_hex(hex),
@@ -217,6 +290,8 @@ pub(crate) fn launch_inputs(catalog: Option<&Graph>, call: &ConfiguredCall) -> L
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::own_credentials::{NoOwnCredentials, OwnCredentialError};
+    use maknae_io::filter::Source;
     use std::collections::BTreeMap;
 
     fn signed() -> WireObligation {
@@ -283,7 +358,28 @@ mod tests {
         after: Option<(Duration, LaunchExit)>,
         held: Vec<oneshot::Sender<LaunchExit>>,
         launched: Vec<InvocationId>,
+        placed: Vec<Placed>,
         stop_alls: usize,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Placed {
+        slots: Vec<CredentialSlot>,
+        masked: Vec<Source>,
+        skipped: usize,
+    }
+
+    const TOKEN_768: &str = "sentinel-768-token";
+
+    fn placed(credentials: &LaunchCredentials) -> Placed {
+        let filter = credentials.value_filter().unwrap();
+        let mut out = format!("out {TOKEN_768} out").into_bytes();
+        let masked = filter.mask_in_place(&mut out);
+        Placed {
+            slots: credentials.slots().cloned().collect(),
+            masked,
+            skipped: filter.skipped(),
+        }
     }
 
     impl Launcher for Fake {
@@ -296,6 +392,7 @@ mod tests {
         ) -> Result<Launched, LaunchError> {
             let id = InvocationId(credentials.invocation());
             self.launched.push(id);
+            self.placed.push(placed(&credentials));
             if let Some(after) = self.acknowledged {
                 tokio::time::sleep(after).await;
             }
@@ -331,6 +428,7 @@ mod tests {
         let mut diagnostics = Vec::new();
         let got = run_permitted(
             fake,
+            &mut NoOwnCredentials,
             signed,
             LaunchInputs::default(),
             None,
@@ -517,6 +615,398 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    struct OwnFake {
+        logins: &'static [(&'static str, &'static str)],
+        asked: Vec<String>,
+        stop: Option<std::sync::Arc<AtomicBool>>,
+        hangs: bool,
+    }
+
+    impl OwnFake {
+        fn knowing(logins: &'static [(&'static str, &'static str)]) -> Self {
+            Self {
+                logins,
+                asked: Vec::new(),
+                stop: None,
+                hangs: false,
+            }
+        }
+    }
+
+    impl OwnCredentials for OwnFake {
+        async fn forge_token(&mut self, server: &str) -> Result<MaknaeSecret, OwnCredentialError> {
+            assert!(
+                self.asked.is_empty(),
+                "asked twice: {:?} then {server}",
+                self.asked
+            );
+            self.asked.push(server.to_owned());
+            if let Some(stop) = &self.stop {
+                stop.store(true, Ordering::Release);
+            }
+            if self.hangs {
+                std::future::pending::<()>().await;
+            }
+            match self.logins.iter().find(|(s, _)| *s == server) {
+                Some((_, token)) => {
+                    Ok(MaknaeSecret::new(Zeroizing::new((*token).to_owned())).unwrap())
+                }
+                None => Err(OwnCredentialError::NoLogin {
+                    server: server.to_owned(),
+                    path: format!("maknae-kv/maknae/users/alice/forges/{server}"),
+                }),
+            }
+        }
+    }
+
+    const FORGE_A: &str = "a.sentinel-768.forge";
+    const FORGE_B: &str = "b.sentinel-768.forge";
+    const LOGINS: &[(&str, &str)] = &[(FORGE_A, TOKEN_768)];
+
+    fn own_forge(server: &str, delivery: &[&str]) -> WireObligation {
+        let mut signed = permitted(INVOCATION);
+        for (k, v) in [
+            ("credential", WireAttr::Str("github-read".into())),
+            (
+                maknae_proto::launch::CREDENTIAL_SOURCE,
+                WireAttr::Str(maknae_proto::launch::OWN_FORGE.into()),
+            ),
+            (
+                maknae_proto::launch::CREDENTIAL_SERVER,
+                WireAttr::Str(server.into()),
+            ),
+            (
+                maknae_proto::launch::CREDENTIAL_DELIVERY,
+                WireAttr::Set(delivery.iter().map(|d| d.to_string()).collect()),
+            ),
+        ] {
+            signed.params.insert(k.into(), v);
+        }
+        signed
+    }
+
+    async fn run_own<O: OwnCredentials>(
+        fake: &mut Fake,
+        own: &mut O,
+        signed: WireObligation,
+        stop: &AtomicBool,
+    ) -> (ConfiguredOutcome, Vec<String>) {
+        let mut diagnostics = Vec::new();
+        let got = run_permitted(
+            fake,
+            own,
+            signed,
+            LaunchInputs::default(),
+            None,
+            stop,
+            &mut diagnostics,
+        )
+        .await;
+        (got, diagnostics)
+    }
+
+    fn exits() -> Fake {
+        Fake {
+            exit: Some(Ok(LaunchExit::Code(0))),
+            ..Fake::default()
+        }
+    }
+
+    fn gh_token() -> CredentialSlot {
+        CredentialSlot::env_var("GH_TOKEN").unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_own_forge_permit_places_the_token_in_each_delivery_slot() {
+        let stop = AtomicBool::new(false);
+        let mut fake = exits();
+        let mut own = OwnFake::knowing(LOGINS);
+        let signed = own_forge(FORGE_A, &["env:GH_TOKEN", "git-credential-file"]);
+        let (got, diagnostics) = run_own(&mut fake, &mut own, signed, &stop).await;
+        assert_eq!(got, ConfiguredOutcome::Exited(0));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(own.asked, [FORGE_A]);
+        assert_eq!(
+            fake.placed,
+            [Placed {
+                slots: vec![gh_token(), CredentialSlot::GitCredentialHelper],
+                masked: vec![Source::Slot(gh_token())],
+                skipped: 1,
+            }]
+        );
+
+        let mut fake = exits();
+        let mut own = OwnFake::knowing(LOGINS);
+        let signed = own_forge(FORGE_A, &["env:GH_TOKEN", "env:GITHUB_TOKEN"]);
+        let (got, _) = run_own(&mut fake, &mut own, signed, &stop).await;
+        assert_eq!(got, ConfiguredOutcome::Exited(0));
+        let github = CredentialSlot::env_var("GITHUB_TOKEN").unwrap();
+        assert_eq!(fake.placed[0].slots, [gh_token(), github.clone()]);
+        assert_eq!(fake.placed[0].skipped, 0, "each slot holds its own copy");
+        assert_eq!(
+            fake.placed[0].masked,
+            [Source::Slot(gh_token()), Source::Slot(github)]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_login_launches_nothing_and_is_not_available() {
+        let stop = AtomicBool::new(false);
+        let mut fake = exits();
+        let mut own = OwnFake::knowing(&[]);
+        let signed = own_forge(FORGE_B, &["env:GH_TOKEN"]);
+        let (got, diagnostics) = run_own(&mut fake, &mut own, signed, &stop).await;
+        assert_eq!(got, ConfiguredOutcome::NotAvailable);
+        assert!(fake.launched.is_empty());
+        assert_eq!(fake.stop_alls, 0);
+        assert_eq!(
+            diagnostics,
+            [format!(
+                "maknae: no forge login for {FORGE_B}; store your token at \
+                 maknae-kv/maknae/users/alice/forges/{FORGE_B} (field token)"
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn one_server_with_a_login_one_without() {
+        let stop = AtomicBool::new(false);
+        let mut fake = exits();
+        for (server, want) in [
+            (FORGE_A, ConfiguredOutcome::Exited(0)),
+            (FORGE_B, ConfiguredOutcome::NotAvailable),
+        ] {
+            let mut own = OwnFake::knowing(LOGINS);
+            let signed = own_forge(server, &["env:GH_TOKEN"]);
+            let (got, diagnostics) = run_own(&mut fake, &mut own, signed, &stop).await;
+            assert_eq!(got, want, "{server}");
+            assert_eq!(own.asked, [server]);
+            assert_eq!(diagnostics.len(), usize::from(server == FORGE_B));
+        }
+        assert_eq!(
+            fake.launched.len(),
+            1,
+            "only the server with a login launched"
+        );
+        assert_eq!(fake.placed[0].slots, [gh_token()]);
+        assert_eq!(fake.placed[0].masked, [Source::Slot(gh_token())]);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_delivery_launches_nothing() {
+        let stop = AtomicBool::new(false);
+        let mut no_server = own_forge(FORGE_A, &["env:GH_TOKEN"]);
+        no_server
+            .params
+            .remove(maknae_proto::launch::CREDENTIAL_SERVER);
+        let mut no_delivery = own_forge(FORGE_A, &["env:GH_TOKEN"]);
+        no_delivery
+            .params
+            .remove(maknae_proto::launch::CREDENTIAL_DELIVERY);
+        let mut listed = own_forge(FORGE_A, &[]);
+        listed.params.insert(
+            maknae_proto::launch::CREDENTIAL_DELIVERY.into(),
+            WireAttr::List(vec!["env:GH_TOKEN".into()]),
+        );
+        let mut other_source = own_forge(FORGE_A, &["env:GH_TOKEN"]);
+        other_source.params.insert(
+            maknae_proto::launch::CREDENTIAL_SOURCE.into(),
+            WireAttr::Str("sentinel-768-source".into()),
+        );
+        let mut int_server = own_forge(FORGE_A, &["env:GH_TOKEN"]);
+        int_server.params.insert(
+            maknae_proto::launch::CREDENTIAL_SERVER.into(),
+            WireAttr::Int(7),
+        );
+        let not_placeable = |d: &str| format!("delivery `{d}` is not placeable");
+        let no_delivery_text = "names no delivery".to_string();
+        for (signed, why) in [
+            (own_forge(FORGE_A, &["netrc"]), not_placeable("netrc")),
+            (
+                own_forge(FORGE_A, &["env:GH_TOKEN", "file:token"]),
+                not_placeable("file:token"),
+            ),
+            (
+                own_forge(FORGE_A, &["env:LD_PRELOAD"]),
+                not_placeable("env:LD_PRELOAD"),
+            ),
+            (own_forge(FORGE_A, &["env:"]), not_placeable("env:")),
+            (own_forge(FORGE_A, &[]), no_delivery_text.clone()),
+            (no_server, "names no server".into()),
+            (no_delivery, no_delivery_text.clone()),
+            (listed, no_delivery_text),
+            (
+                other_source,
+                "source is not one this front end places".into(),
+            ),
+            (int_server, "names no server".into()),
+        ] {
+            let mut fake = exits();
+            let mut own = Untouched;
+            let shown = format!("{:?}", signed.params);
+            let (got, diagnostics) = run_own(&mut fake, &mut own, signed, &stop).await;
+            assert_eq!(got, ConfiguredOutcome::NotAvailable, "{shown}");
+            assert!(fake.launched.is_empty(), "{shown}");
+            assert_eq!(
+                diagnostics,
+                [format!("maknae: the permitted launch's credential {why}")],
+                "{shown}"
+            );
+            assert!(!diagnostics[0].contains(TOKEN_768), "{diagnostics:?}");
+        }
+    }
+
+    struct Untouched;
+
+    impl OwnCredentials for Untouched {
+        async fn forge_token(&mut self, server: &str) -> Result<MaknaeSecret, OwnCredentialError> {
+            panic!("an unplaceable permit read the login for {server}")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_slot_is_refused_before_any_read() {
+        let stop = AtomicBool::new(false);
+        let mut fake = exits();
+        let mut signed = own_forge(FORGE_A, &[]);
+        signed.params.insert(
+            maknae_proto::launch::CREDENTIAL_DELIVERY.into(),
+            WireAttr::Set(vec!["env:GH_TOKEN".into(), "env:GH_TOKEN".into()]),
+        );
+        let (got, diagnostics) = run_own(&mut fake, &mut Untouched, signed, &stop).await;
+        assert_eq!(got, ConfiguredOutcome::NotAvailable);
+        assert!(fake.launched.is_empty());
+        assert_eq!(
+            diagnostics,
+            ["maknae: the permitted launch's credential delivery `env:GH_TOKEN` repeats a slot"]
+        );
+    }
+
+    #[test]
+    fn each_slot_copy_is_exactly_the_token() {
+        for token in [&b"abcde"[..], TOKEN_768.as_bytes()] {
+            let copy = exact_copy(token);
+            assert_eq!(copy.as_slice(), token);
+            assert_eq!(copy.capacity(), token.len());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_a_hung_token_read_ends_within_the_poll_bound() {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = std::sync::Arc::clone(&stop);
+        let mut fake = exits();
+        let mut own = OwnFake {
+            hangs: true,
+            ..OwnFake::knowing(LOGINS)
+        };
+        let started = tokio::time::Instant::now();
+        let set = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            setter.store(true, Ordering::Release);
+        });
+        let signed = own_forge(FORGE_A, &["env:GH_TOKEN"]);
+        let (got, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_own(&mut fake, &mut own, signed, &stop),
+        )
+        .await
+        .expect("the stop did not end the hung read");
+        set.await.unwrap();
+        assert_eq!(got, ConfiguredOutcome::Stopped);
+        assert_eq!(own.asked, [FORGE_A]);
+        assert!(fake.launched.is_empty());
+        assert!(
+            started.elapsed() <= 2 * LAUNCH_STOP_POLL,
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    struct NeverRead;
+
+    impl crate::keys::WrappedRead for NeverRead {
+        async fn read_wrapped(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<maknae_vault::WrappedSecret, maknae_vault::VaultError> {
+            panic!("the Agent Daemon read a person's forge login")
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_daemon_never_places_an_own_credential() {
+        maknae_crypto::init().unwrap();
+        let recipient = maknae_seal::SealPrivateKey::generate().unwrap();
+        let mut keys = crate::keys::AgentKeys::new(
+            std::sync::Arc::new(NeverRead),
+            maknae_config::AgentProvider {
+                provider: "openai".into(),
+                model: "gpt-5.6-luna".into(),
+                key_subpath: "openai/main".into(),
+                key_field: "api_key".into(),
+                context_tokens: 128_000,
+                output_tokens: None,
+            },
+            "maknae-kv".into(),
+            "maknae/agents".into(),
+            maknae_config::AgentId::parse("hobi").unwrap(),
+            recipient.public_key().clone(),
+        );
+        let stop = AtomicBool::new(false);
+        let mut fake = exits();
+        let signed = own_forge(FORGE_A, &["env:GH_TOKEN"]);
+        let (got, diagnostics) = run_own(&mut fake, &mut keys, signed, &stop).await;
+        assert_eq!(got, ConfiguredOutcome::NotAvailable);
+        assert!(fake.launched.is_empty());
+        assert_eq!(
+            diagnostics,
+            [format!(
+                "maknae: the forge login for {FORGE_A} could not be read"
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_class_only_permit_places_nothing() {
+        let stop = AtomicBool::new(false);
+        let mut fake = exits();
+        let mut own = OwnFake::knowing(LOGINS);
+        let mut signed = own_forge(FORGE_A, &["env:GH_TOKEN"]);
+        signed
+            .params
+            .remove(maknae_proto::launch::CREDENTIAL_SOURCE);
+        let (got, diagnostics) = run_own(&mut fake, &mut own, signed, &stop).await;
+        assert_eq!(got, ConfiguredOutcome::Exited(0));
+        assert!(diagnostics.is_empty());
+        assert!(own.asked.is_empty());
+        assert_eq!(
+            fake.placed,
+            [Placed {
+                slots: vec![],
+                masked: vec![],
+                skipped: 0,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_the_token_read_launches_nothing() {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let mut fake = exits();
+        let mut own = OwnFake {
+            stop: Some(std::sync::Arc::clone(&stop)),
+            ..OwnFake::knowing(LOGINS)
+        };
+        let signed = own_forge(FORGE_A, &["env:GH_TOKEN"]);
+        let (got, _) = run_own(&mut fake, &mut own, signed, &stop).await;
+        assert_eq!(got, ConfiguredOutcome::Stopped);
+        assert_eq!(own.asked, [FORGE_A]);
+        assert!(fake.launched.is_empty());
+        assert_eq!(fake.stop_alls, 0);
     }
 
     #[test]

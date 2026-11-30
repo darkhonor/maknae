@@ -1401,6 +1401,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 tasks: Arc::clone(&agents.tasks),
                 stamped: session.agent().map(|agent| (agent.clone(), task.clone())),
                 timeout: authz_decide_timeout,
+                forges: Arc::clone(live.forges()),
             };
             crate::tool_invoke::serve_tool_invoke(
                 &mut stream,
@@ -3695,8 +3696,18 @@ async fn serve_conversation_verb<S, E, P>(
         Verb::SessionNew {
             cwd: requested,
             sensitive,
+            bindings: asked_bindings,
+            forges: asked_forges,
         } => {
             let refuse_cwd = |why: &str| decided("deny", why, "unauthorized");
+            if matches!(stamp, Stamp::Agent { .. })
+                && !(asked_bindings.is_empty() && asked_forges.is_empty())
+            {
+                trail
+                    .unauthorized(stream, &refuse_cwd(crate::conversation::scope::AGENT_SCOPE))
+                    .await;
+                return;
+            }
             if let Err(why) = crate::mutation::checked(requested) {
                 trail
                     .unauthorized(
@@ -3710,6 +3721,17 @@ async fn serve_conversation_verb<S, E, P>(
                 trail.unauthorized(stream, &refuse_cwd(&why)).await;
                 return;
             }
+            let scope = match crate::conversation::scope::validate(
+                asked_bindings,
+                asked_forges,
+                live.forges(),
+            ) {
+                Ok(scope) => scope,
+                Err(why) => {
+                    trail.unauthorized(stream, &refuse_cwd(&why)).await;
+                    return;
+                }
+            };
             let Some(fd) = delegated.take() else {
                 trail
                     .unauthorized(stream, &refuse_cwd("cwd descriptor missing"))
@@ -3762,6 +3784,8 @@ async fn serve_conversation_verb<S, E, P>(
             };
             let rec = record::ConversationRecord {
                 sensitive: sensitive.clone(),
+                bindings: scope.bindings,
+                forges: scope.forges,
                 ..record::opened(id.clone(), uid, cwd.clone(), now, &lowest)
             };
             let mut intent = at(decided("permit", "intent recorded", "authorized"), &cwd);
@@ -3780,7 +3804,7 @@ async fn serve_conversation_verb<S, E, P>(
                 Ok(scan) => {
                     trail.unreadable(action, &scan.unreadable).await;
                     let outcome = trail.outcome(&intent, "conversation opened", "authorized");
-                    let payload = Payload::ConversationOpened(record::view(&rec));
+                    let payload = Payload::ConversationOpened(record::view_opened(&rec));
                     let stamp = authorizer.catalog_stamp(uid, live.forges());
                     trail
                         .deliver_stamped(

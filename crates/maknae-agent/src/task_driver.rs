@@ -369,9 +369,9 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> Plane for Tool<'_, P, C> {
     async fn open(
         &mut self,
         cwd: &Path,
-        sensitive: &[String],
-    ) -> Result<maknae_proto::ConversationId, PlaneError> {
-        self.plane.open(cwd, sensitive).await
+        scope: &crate::plane::OpenScope,
+    ) -> Result<crate::plane::Opened, PlaneError> {
+        self.plane.open(cwd, scope).await
     }
     async fn close(
         &mut self,
@@ -899,7 +899,7 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> TaskDriver<P, C> {
         let opened = Session::open(
             &mut self.plane,
             Path::new(&cwd),
-            &[],
+            &crate::plane::OpenScope::default(),
             &first,
             self.config.budget,
             self.config.context,
@@ -1331,12 +1331,19 @@ mod tests {
             }
             crate::plane::ConfiguredOutcome::Exited(0)
         }
-        async fn open(&mut self, cwd: &Path, s: &[String]) -> Result<ConversationId, PlaneError> {
-            assert!(s.is_empty());
+        async fn open(
+            &mut self,
+            cwd: &Path,
+            s: &crate::plane::OpenScope,
+        ) -> Result<crate::plane::Opened, PlaneError> {
+            assert!(s.sensitive.is_empty());
             self.log(format!("open {}", cwd.display()));
             match self.open_error.take() {
                 Some(e) => Err(e),
-                None => Ok(ConversationId::parse(CONV).unwrap()),
+                None => Ok(crate::plane::Opened {
+                    id: ConversationId::parse(CONV).unwrap(),
+                    bindings: Vec::new(),
+                }),
             }
         }
         async fn close(&mut self, c: &ConversationId) -> Result<ConversationView, PlaneError> {
@@ -1351,6 +1358,7 @@ mod tests {
                     turns: 0,
                     bytes: 0,
                     chain_head: String::new(),
+                    bindings: Vec::new(),
                 }),
             }
         }
@@ -2235,7 +2243,11 @@ mod tests {
             cwd: HOME,
             bindings: &mut Bound::of(vec![]),
         };
-        let id = tool.open(Path::new(HOME), &[]).await.unwrap();
+        let id = tool
+            .open(Path::new(HOME), &Default::default())
+            .await
+            .unwrap()
+            .id;
         assert!(tool.close(&id).await.is_ok());
         assert_eq!(
             w.lock().unwrap().log,

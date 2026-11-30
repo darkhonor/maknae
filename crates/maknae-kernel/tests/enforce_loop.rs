@@ -1938,6 +1938,8 @@ async fn an_unentitled_caller_gets_unauthorized_never_notimplemented() {
         maknae_proto::Verb::SessionNew {
             cwd: "/work".into(),
             sensitive: vec![],
+            bindings: Vec::new(),
+            forges: Vec::new(),
         },
         maknae_proto::Verb::SessionList { cursor: None },
         maknae_proto::Verb::SessionClose {

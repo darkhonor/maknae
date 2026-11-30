@@ -21,9 +21,15 @@ pub fn trust_plane_kind(kind: CredentialKind) -> Option<TrustPlaneKind> {
     let kind = kind.forge()?;
     match (kind.provider(), forge(kind.provider()).minting(kind)) {
         (ForgeProvider::Github, Minting::TrustPlane) => Some(TrustPlaneKind::GithubApp),
-        (ForgeProvider::Gitlab, Minting::TrustPlane)
+        (
+            ForgeProvider::Gitlab | ForgeProvider::Gitea | ForgeProvider::Forgejo,
+            Minting::TrustPlane,
+        )
         | (
-            ForgeProvider::Github | ForgeProvider::Gitlab,
+            ForgeProvider::Github
+            | ForgeProvider::Gitlab
+            | ForgeProvider::Gitea
+            | ForgeProvider::Forgejo,
             Minting::FrontEnd | Minting::NotThisForge,
         ) => None,
     }

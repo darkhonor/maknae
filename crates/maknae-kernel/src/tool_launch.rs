@@ -1,10 +1,15 @@
 //! The `tool.launch` obligation (#674 PR 3a, spec §5.7): the recipe a front end launches a permitted tool call from.
 
+use crate::conversation::scope::{match_forge, Matched};
+use crate::handler::Stamp;
 use crate::run::lower_hex;
+use crate::tool_call::Work;
 use maknae_config::{
-    canonical_json, ArgvToken, Rendered, Shape, ToolCommand, ToolEntry, ToolNetwork,
-    ToolVolumeScope, ToolWorkspaceAccess, Value,
+    canonical_json, personal_forge, ArgvToken, AuthorizedForge, CredentialClass, ForgeSet,
+    Rendered, Shape, ToolCommand, ToolEntry, ToolNetwork, ToolVolumeScope, ToolWorkspaceAccess,
+    Value,
 };
+use maknae_forge::CredentialForge;
 use maknae_proto::{ForgeOp, ForgeOps, WireAttr, WireObligation};
 use maknae_security::{
     tool_launch as key, AttrValue, Attributes, Obligation, TOOL_MODE_OPEN, TOOL_MODE_POSITIONAL,
@@ -36,14 +41,25 @@ pub(crate) enum LaunchCall<'a> {
     },
 }
 
-pub(crate) struct PerCall {
+pub(crate) struct PerCall<'a> {
     pub(crate) workspace_root: String,
     pub(crate) task: Option<String>,
     pub(crate) subject_uid: u32,
+    pub(crate) stamp: &'a Stamp<'a>,
+    pub(crate) work: Work<'a>,
+    pub(crate) server: Option<&'a str>,
+    pub(crate) site: &'a ForgeSet,
+    pub(crate) class: Option<&'a CredentialClass>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NoImage;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Unlaunchable {
+    NoImage,
+    Refused(String),
+}
 
 fn text(v: impl Into<String>) -> AttrValue {
     AttrValue::Str(v.into())
@@ -179,11 +195,72 @@ fn digest(fixed: &Attributes, call: &LaunchCall) -> String {
     sha256_hex(canonical_json(&Value::Map(doc)).as_bytes())
 }
 
+fn own_credential(
+    entry: &ToolEntry,
+    class: Option<&CredentialClass>,
+    stamp: &Stamp<'_>,
+    work: Work<'_>,
+    server: Option<&str>,
+    site: &ForgeSet,
+) -> Result<Vec<(&'static str, AttrValue)>, String> {
+    let name = &entry.name;
+    let class = match (stamp, &entry.credential, class) {
+        (Stamp::Agent { .. }, _, _) | (Stamp::Client, None, _) => return Ok(Vec::new()),
+        (Stamp::Client, Some(named), None) => {
+            return Err(format!("tool: credential class {named} is not defined"))
+        }
+        (Stamp::Client, Some(_), Some(class)) => class,
+    };
+    let Some(kind) = class.kind.forge() else {
+        return Ok(Vec::new());
+    };
+    let (Work::Conversation(rec), Some(server)) = (work, server) else {
+        return Err(format!("tool: {name} needs a binding for its credential"));
+    };
+    let personal: Vec<AuthorizedForge> = rec
+        .forges
+        .iter()
+        .filter_map(|f| personal_forge(&f.name, &f.kind, &f.host, &f.provider).ok())
+        .collect();
+    let Matched::One(forge) = match_forge(server, site, &personal) else {
+        return Err(format!("tool: {server} is no longer the host of one forge"));
+    };
+    let wanted = kind.provider();
+    if forge.provider != wanted {
+        return Err(format!(
+            "tool: {name}'s credential is for {}, not {}",
+            wanted.as_str(),
+            forge.provider.as_str()
+        ));
+    }
+    let sites: &[String] = match &entry.network {
+        ToolNetwork::Proxy { sites } => sites,
+        ToolNetwork::None => &[],
+    };
+    if !sites.iter().any(|s| s == server) {
+        return Err(format!("tool: {server} is not a site of {name}"));
+    }
+    if class.delivery.is_empty() {
+        return Err(format!(
+            "tool: credential class {} delivers nothing",
+            class.name
+        ));
+    }
+    Ok(vec![
+        (key::CREDENTIAL_SOURCE, text(key::OWN_FORGE)),
+        (key::CREDENTIAL_SERVER, text(server)),
+        (
+            key::CREDENTIAL_DELIVERY,
+            AttrValue::Set(class.delivery.iter().cloned().collect()),
+        ),
+    ])
+}
+
 pub(crate) fn launch_obligation(
     launch: &Launch,
     per_call: &PerCall,
-) -> Result<Obligation, NoImage> {
-    let mut p = fixed(launch)?;
+) -> Result<Obligation, Unlaunchable> {
+    let mut p = fixed(launch).map_err(|NoImage| Unlaunchable::NoImage)?;
     p.insert(key::SHAPE_SHA256, text(digest(&p, &launch.call)));
     match &launch.call {
         LaunchCall::Shape {
@@ -238,6 +315,18 @@ pub(crate) fn launch_obligation(
         key::SUBJECT_UID,
         AttrValue::Int(i64::from(per_call.subject_uid)),
     );
+    let own = own_credential(
+        launch.entry,
+        per_call.class,
+        per_call.stamp,
+        per_call.work,
+        per_call.server,
+        per_call.site,
+    )
+    .map_err(Unlaunchable::Refused)?;
+    for (k, v) in own {
+        p.insert(k, v);
+    }
     Ok(Obligation {
         id: key::ID.to_string(),
         params: p,
@@ -369,11 +458,24 @@ mod tests {
         shape_call(c, "pr.comment", &[("body", body)], change)
     }
 
-    fn per_call(root: &str, task: Option<&str>, uid: u32) -> PerCall {
+    static NO_FORGES: std::sync::LazyLock<ForgeSet> = std::sync::LazyLock::new(ForgeSet::empty);
+    static HOBI: std::sync::LazyLock<maknae_config::AgentId> =
+        std::sync::LazyLock::new(|| maknae_config::AgentId::parse("hobi").unwrap());
+    static AGENT: std::sync::LazyLock<Stamp<'static>> = std::sync::LazyLock::new(|| Stamp::Agent {
+        agent: &HOBI,
+        task: None,
+    });
+
+    fn per_call(root: &str, task: Option<&str>, uid: u32) -> PerCall<'static> {
         PerCall {
             workspace_root: root.to_string(),
             task: task.map(str::to_string),
             subject_uid: uid,
+            stamp: &AGENT,
+            work: Work::Uncited,
+            server: None,
+            site: &NO_FORGES,
+            class: None,
         }
     }
 
@@ -529,6 +631,43 @@ mod tests {
     }
 
     #[test]
+    fn each_credential_key_is_its_launch_twin() {
+        assert_eq!(
+            [
+                key::CREDENTIAL_SOURCE,
+                key::CREDENTIAL_SERVER,
+                key::CREDENTIAL_DELIVERY,
+                key::OWN_FORGE,
+            ],
+            [
+                maknae_proto::launch::CREDENTIAL_SOURCE,
+                maknae_proto::launch::CREDENTIAL_SERVER,
+                maknae_proto::launch::CREDENTIAL_DELIVERY,
+                maknae_proto::launch::OWN_FORGE,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_persons_entry_naming_no_catalog_class_is_refused() {
+        let c = catalog();
+        let mut entry = c.entry("scratch").unwrap().clone();
+        entry.credential = Some("sentinel-768-gone".into());
+        let open = open_call(&entry, "cargo", &[]);
+        let person = PerCall {
+            stamp: &Stamp::Client,
+            ..per_call("/w", None, 1)
+        };
+        assert_eq!(
+            launch_obligation(&open, &person).map(|o| o.id),
+            Err(Unlaunchable::Refused(
+                "tool: credential class sentinel-768-gone is not defined".into()
+            ))
+        );
+        assert!(launch_obligation(&open, &per_call("/w", None, 1)).is_ok());
+    }
+
+    #[test]
     fn an_entry_without_an_image_has_no_obligation() {
         let c = catalog();
         let mut imageless = c.entry("scratch").unwrap().clone();
@@ -536,7 +675,7 @@ mod tests {
         let open = open_call(&imageless, "cargo", &[]);
         assert_eq!(
             launch_obligation(&open, &per_call("/w", None, 1)).map(|o| o.id),
-            Err(NoImage)
+            Err(Unlaunchable::NoImage)
         );
         assert_eq!(shape_sha256(&open), Err(NoImage));
     }
@@ -877,7 +1016,7 @@ mod tests {
         "files.sha256",
     ];
 
-    const NOT_RENDERED: [&str; 20] = [
+    const NOT_RENDERED: [&str; 23] = [
         "entry",
         "executes_workspace",
         "image.verify.signature",
@@ -890,6 +1029,9 @@ mod tests {
         "forge.head",
         "network.sites",
         "credential",
+        "credential.source",
+        "credential.server",
+        "credential.delivery",
         "lifetime.max",
         "timeout",
         "output",
@@ -1096,9 +1238,10 @@ mod tests {
             decide_tool_call(
                 pinned,
                 &subject,
-                Some(&task),
+                crate::tool_call::Work::Task(&task),
                 &req,
                 Ok("/var/lib/maknae-agents/hobi/tasks/users/1000"),
+                &ForgeSet::empty(),
             )
         });
         match decided {

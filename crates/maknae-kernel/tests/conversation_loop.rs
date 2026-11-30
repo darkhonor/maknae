@@ -16,6 +16,31 @@ const FOREIGN_UID: u32 = 4_170_999;
 const FOREIGN_ID: &str = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0";
 const MAX_BYTES: u64 = 256 << 20;
 const OWNER_MAX: usize = 32;
+const SITE_HOST: &str = "git.sentinel-768.example";
+
+fn want(server: &str, base: &str) -> maknae_proto::BindingRequest {
+    maknae_proto::BindingRequest::Git(maknae_proto::GitRef {
+        server: server.into(),
+        base: base.into(),
+        change: None,
+    })
+}
+
+fn kept(server: &str, base: &str) -> maknae_proto::Binding {
+    maknae_proto::Binding::Git(maknae_proto::GitBinding {
+        server: server.into(),
+        base: base.into(),
+        head: None,
+        change: None,
+    })
+}
+
+fn opened_view(resp: &Response) -> maknae_proto::ConversationView {
+    match &resp.result {
+        RespResult::Ok(Payload::ConversationOpened(v)) => v.clone(),
+        other => panic!("session.new refused: {other:?}"),
+    }
+}
 
 fn text(s: &str) -> ContentBlock {
     ContentBlock::Text {
@@ -213,12 +238,51 @@ impl Rig {
             Verb::SessionNew {
                 cwd: cwd.to_str().unwrap().into(),
                 sensitive,
+                bindings: Vec::new(),
+                forges: Vec::new(),
             },
             fd,
             records,
             maknae_kernel::unavailable_egress(),
         )
         .await
+    }
+    async fn open_scoped(
+        &self,
+        bindings: Vec<maknae_proto::BindingRequest>,
+        forges: Vec<maknae_proto::PersonalForge>,
+        records: &Arc<Records>,
+    ) -> Response {
+        let cwd = self.cwd();
+        let fd = maknae_io::open_directory_for_delegation(&cwd).unwrap();
+        let site = maknae_config::forges_from_section(Some(
+            &maknae_config::load_str(&format!(
+                "- {{ name: sentinel-768-site, kind: git, host: {SITE_HOST}, provider: github }}\n"
+            ))
+            .unwrap(),
+        ))
+        .unwrap();
+        let live = Arc::new(maknae_kernel::LiveConfig::with_forges_for_test(
+            Default::default(),
+            None,
+            site,
+        ));
+        let (client, task, body) = self.fx.start_with_live(
+            self.fx.authorizer(),
+            live,
+            Verb::SessionNew {
+                cwd: cwd.to_str().unwrap().into(),
+                sensitive: Vec::new(),
+                bindings,
+                forges,
+            },
+            Some(fd),
+            Arc::clone(records),
+            maknae_config::transport_from_section(None).unwrap(),
+            maknae_kernel::unavailable_egress(),
+            maknae_kernel::AttemptCaps::default(),
+        );
+        Fixture::exchange(client, task, &body).await.unwrap()
     }
     async fn open(&self) -> String {
         self.open_listing(vec![]).await
@@ -1221,6 +1285,8 @@ async fn a_non_local_lane_session_new_is_denied() {
         Verb::SessionNew {
             cwd: cwd.to_str().unwrap().into(),
             sensitive: vec![],
+            bindings: Vec::new(),
+            forges: Vec::new(),
         },
         Some(maknae_io::open_directory_for_delegation(&cwd).unwrap()),
         Arc::clone(&records),
@@ -1632,6 +1698,8 @@ async fn the_largest_personal_list_one_frame_carries_is_stored_and_read_back() {
             verb: Verb::SessionNew {
                 cwd: cwd.to_str().unwrap().into(),
                 sensitive: entries.to_vec(),
+                bindings: Vec::new(),
+                forges: Vec::new(),
             },
         })
         .unwrap()
@@ -1871,5 +1939,143 @@ async fn other_replies_are_unstamped_and_byte_identical() {
         &maknae_proto::decode_response(&first).unwrap(),
         &first,
         "fs.read",
+    );
+}
+
+#[tokio::test]
+async fn a_conversation_keeps_its_bindings() {
+    let rig = Rig::new("scope-keep", Kind::Mem);
+    let personal = maknae_proto::PersonalForge {
+        name: "sentinel-768-p".into(),
+        kind: "git".into(),
+        host: "GIT.PERSONAL-768.EXAMPLE".into(),
+        provider: "gitea".into(),
+    };
+    let resp = rig
+        .open_scoped(
+            vec![
+                want(SITE_HOST, "sentinel-768/alpha"),
+                want("git.personal-768.example", "sentinel-768/beta"),
+            ],
+            vec![personal],
+            &Records::new(0),
+        )
+        .await;
+    let view = opened_view(&resp);
+    let expected = vec![
+        kept(SITE_HOST, "sentinel-768/alpha"),
+        kept("git.personal-768.example", "sentinel-768/beta"),
+    ];
+    assert_eq!(view.bindings, expected);
+    let held = rig.held();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].bindings, expected);
+    assert_eq!(
+        held[0].forges,
+        vec![maknae_proto::PersonalForge {
+            name: "sentinel-768-p".into(),
+            kind: "git".into(),
+            host: "git.personal-768.example".into(),
+            provider: "gitea".into(),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_listed_conversation_carries_no_bindings() {
+    let rig = Rig::new("scope-list", Kind::Mem);
+    let opened = opened_view(
+        &rig.open_scoped(
+            vec![want(SITE_HOST, "sentinel-768/alpha")],
+            vec![],
+            &Records::new(0),
+        )
+        .await,
+    );
+    assert_eq!(opened.bindings.len(), 1);
+    let listed = rig
+        .control(Verb::SessionList { cursor: None }, &Records::new(0))
+        .await
+        .unwrap();
+    let RespResult::Ok(Payload::ConversationList(page)) = listed.result else {
+        panic!("{listed:?}")
+    };
+    assert_eq!(page.entries.len(), 1);
+    assert!(page.entries[0].bindings.is_empty());
+    let closed = rig
+        .control(
+            Verb::SessionClose {
+                conversation: opened.conversation.clone(),
+            },
+            &Records::new(0),
+        )
+        .await
+        .unwrap();
+    let RespResult::Ok(Payload::ConversationClosed(v)) = closed.result else {
+        panic!("{closed:?}")
+    };
+    assert!(v.bindings.is_empty());
+}
+
+#[tokio::test]
+async fn a_bad_binding_refuses_the_whole_conversation() {
+    let rig = Rig::new("scope-bad", Kind::Mem);
+    let records = Records::new(0);
+    let resp = rig
+        .open_scoped(
+            vec![
+                want(SITE_HOST, "sentinel-768/alpha"),
+                want("git.unknown-768.example", "sentinel-768/beta"),
+            ],
+            vec![],
+            &records,
+        )
+        .await;
+    refused_with(&resp, ProtoErrCode::Unauthorized);
+    let rec = last_of(&records, "session.new");
+    assert_eq!(rec.outcome.result, "deny");
+    assert_eq!(
+        rec.outcome.reason,
+        "session.new: binding 1: server git.unknown-768.example is not the host of a git forge"
+    );
+    assert!(rig.held().is_empty());
+    let listed = rig
+        .control(Verb::SessionList { cursor: None }, &Records::new(0))
+        .await
+        .unwrap();
+    let RespResult::Ok(Payload::ConversationList(page)) = listed.result else {
+        panic!("{listed:?}")
+    };
+    assert!(page.entries.is_empty());
+}
+
+#[tokio::test]
+async fn a_second_open_leaves_the_first_conversations_scope() {
+    let rig = Rig::new("scope-snapshot", Kind::Mem);
+    let first = opened_view(
+        &rig.open_scoped(
+            vec![want(SITE_HOST, "sentinel-768/alpha")],
+            vec![],
+            &Records::new(0),
+        )
+        .await,
+    );
+    let second = opened_view(
+        &rig.open_scoped(
+            vec![want(SITE_HOST, "sentinel-768/beta")],
+            vec![],
+            &Records::new(0),
+        )
+        .await,
+    );
+    let held = rig.held();
+    let of = |id: &ConversationId| held.iter().find(|r| r.id == *id).unwrap().bindings.clone();
+    assert_eq!(
+        of(&first.conversation),
+        vec![kept(SITE_HOST, "sentinel-768/alpha")]
+    );
+    assert_eq!(
+        of(&second.conversation),
+        vec![kept(SITE_HOST, "sentinel-768/beta")]
     );
 }

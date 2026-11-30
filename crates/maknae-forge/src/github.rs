@@ -2,8 +2,8 @@ mod agent;
 mod tasker;
 
 use crate::{
-    change_number, without_git, AgentSide, Forge, ForgeCredentialKind, ForgeReach, GithubKind,
-    GitlabKind, HttpReply, LinkPath, Minting, Observer, Sigil,
+    AgentSide, Forge, ForgeCredentialKind, ForgeReach, GithubKind, GitlabKind, HttpReply, LinkPath,
+    Minting, Observer, Sigil,
 };
 use maknae_proto::{ReachRefusal, RepoAsk};
 use serde_json::Value;
@@ -45,28 +45,11 @@ pub(crate) fn answer(last: Option<HttpReply>) -> Result<Value, ReachRefusal> {
 
 impl Forge for Github {
     fn link_path<'p>(&self, path: &'p str) -> LinkPath<'p> {
-        let mut segments = path.split('/');
-        let (Some(owner), Some(repo)) = (segments.next(), segments.next()) else {
-            return LinkPath::NoRepository;
-        };
-        let change = match (segments.next(), segments.next()) {
-            (Some("pull"), Some(n)) => change_number(n),
-            _ => None,
-        };
-        LinkPath::Repository {
-            base: &path[..owner.len() + 1 + without_git(repo).len()],
-            change,
-        }
+        crate::two_segment_link(path, "pull")
     }
 
     fn names_a_repository(&self, base: &str) -> bool {
-        maknae_proto::repository_path_is_acceptable(base) && {
-            let mut segments = base.split('/');
-            segments
-                .next()
-                .is_some_and(|owner| !reserved_first_segment(owner))
-                && segments.count() == 1
-        }
+        crate::two_segment_repository(base, reserved_first_segment)
     }
 
     fn shorthand(&self, sigil: Sigil) -> Option<bool> {

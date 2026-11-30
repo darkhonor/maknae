@@ -3404,6 +3404,8 @@ mod tests {
             proto::Verb::SessionNew {
                 cwd: cwd.clone(),
                 sensitive: vec![],
+                bindings: Vec::new(),
+                forges: Vec::new(),
             },
             None,
             WriteCheck::Unchecked,
@@ -3420,7 +3422,9 @@ mod tests {
             prepared.request(),
             &proto::Verb::SessionNew {
                 cwd: cwd.clone(),
-                sensitive: vec![]
+                sensitive: vec![],
+                bindings: Vec::new(),
+                forges: Vec::new(),
             }
         );
 
@@ -3430,6 +3434,8 @@ mod tests {
             proto::Verb::SessionNew {
                 cwd: file,
                 sensitive: vec![],
+                bindings: Vec::new(),
+                forges: Vec::new(),
             },
             None,
             WriteCheck::Unchecked,

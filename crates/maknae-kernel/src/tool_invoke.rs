@@ -20,7 +20,7 @@ use crate::handler::{Forwarded, Stamp, TaskStamp};
 use crate::run::{decision_record, request_outcome_record, rule_audit, Trail};
 use crate::task::{CitedTask, TaskSigner, TaskStore};
 use crate::tool_call::{
-    decide_tool_call, CallInput, ToolCallDecision, ToolCallRequest, UNEVALUATED,
+    decide_tool_call, CallInput, ToolCallDecision, ToolCallRequest, Work, UNEVALUATED,
 };
 use crate::tool_launch::wire_obligation;
 use crate::workspace::{Citation, SubjectFacts};
@@ -287,6 +287,7 @@ pub(crate) struct Deciding<P> {
     pub(crate) tasks: Arc<TaskStore>,
     pub(crate) stamped: Option<(AgentId, Option<TaskStamp>)>,
     pub(crate) timeout: Duration,
+    pub(crate) forges: Arc<maknae_config::ForgeSet>,
 }
 
 /// A mounting entry is decided on the directory `delegated` holds, never on a path name.
@@ -335,6 +336,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         tasks,
         stamped,
         timeout,
+        forges,
     } = deciding;
     if stamped.is_some() && cited.is_none() {
         let (cited, posture) = (Citation::default(), Posture::Unauthorized);
@@ -393,12 +395,22 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
                 return;
             };
             let root = workspace.as_ref().map(|(root, _)| root.as_str());
+            let own = gathered
+                .as_ref()
+                .and_then(|(_, rec)| rec.as_ref())
+                .filter(|rec| rec.owner == uid);
+            let work = match (&cited, own, &stamp) {
+                (Some(task), _, _) => Work::Task(task),
+                (None, Some(rec), Stamp::Client) => Work::Conversation(rec),
+                (None, _, _) => Work::Uncited,
+            };
             decision = Some(decide_tool_call(
                 pinned.0,
                 &subject,
-                cited.as_ref(),
+                work,
                 &req,
                 root.map_err(String::as_str),
+                &forges,
             ));
         });
         let identity = workspace.ok().map(|(_, identity)| identity);

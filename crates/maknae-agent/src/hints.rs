@@ -313,7 +313,7 @@ impl HintSource for Remotes {
     }
 }
 
-fn hostname(host: &str) -> &str {
+pub fn hostname(host: &str) -> &str {
     match host.find(']') {
         Some(end) if host.starts_with('[') => &host[..=end],
         _ => host.split(':').next().unwrap_or(host),
@@ -733,15 +733,30 @@ pub fn token_servers<'a>(bindings: &'a [BindingRequest], forges: &[Forge]) -> Ve
     servers
 }
 
+/// What a submission may carry; a conversation carries no such bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChooseBound {
+    pub count: usize,
+    pub bytes: usize,
+}
+
+impl ChooseBound {
+    pub const TASK: Self = Self {
+        count: maknae_proto::TASK_BINDINGS_MAX,
+        bytes: maknae_proto::TASK_BINDING_REQUESTS_MAX_BYTES,
+    };
+}
+
 /// The bindings to submit: `sources`' candidates in order, without duplicates or a
 /// repository a change on it already names, only what `parent` holds when there is
-/// one, cut to what a submission may carry. Everything not bound is in `unbound`,
+/// one, cut to `bound` when there is one. Everything not bound is in `unbound`,
 /// the first [`NOTES_MAX`] listed and the rest counted in one last note.
 pub fn choose(
     sources: &[&dyn HintSource],
     prompt: &str,
     forges: Option<&[Forge]>,
     parent: Option<&[Binding]>,
+    bound: Option<ChooseBound>,
 ) -> Chosen {
     let hints: Vec<Hint> = sources
         .iter()
@@ -824,10 +839,13 @@ pub fn choose(
     let mut bindings = Vec::new();
     let mut cut = false;
     for g in refs {
-        if !cut && bindings.len() < maknae_proto::TASK_BINDINGS_MAX {
+        let Some(bound) = bound else {
+            bindings.push(BindingRequest::Git(g));
+            continue;
+        };
+        if !cut && bindings.len() < bound.count {
             bindings.push(BindingRequest::Git(g.clone()));
-            cut = maknae_proto::bindings_encoded_len(&bindings)
-                > maknae_proto::TASK_BINDING_REQUESTS_MAX_BYTES;
+            cut = maknae_proto::bindings_encoded_len(&bindings) > bound.bytes;
             if !cut {
                 continue;
             }
@@ -857,6 +875,8 @@ mod tests {
         TASK_BINDING_REQUESTS_MAX_BYTES, TASK_SCHEMA, TASK_VERSION,
     };
     use zeroize::Zeroizing;
+
+    const TASK: Option<ChooseBound> = Some(ChooseBound::TASK);
 
     fn gh() -> Forge {
         Forge {
@@ -930,7 +950,7 @@ mod tests {
     }
 
     fn links(prompt: &str, forges: &[Forge]) -> Chosen {
-        choose(&[&Links], prompt, Some(forges), None)
+        choose(&[&Links], prompt, Some(forges), None, TASK)
     }
 
     /// `f`'s result; aborts the test binary if `f` has not returned within five
@@ -952,7 +972,7 @@ mod tests {
 
     fn remotes(config: &str, forges: &[Forge]) -> Chosen {
         let found = parse(config.as_bytes()).expect("well-formed");
-        choose(&[&Remotes(found)], "", Some(forges), None)
+        choose(&[&Remotes(found)], "", Some(forges), None, TASK)
     }
 
     #[test]
@@ -1116,7 +1136,13 @@ mod tests {
         assert_eq!(c.unbound, [written("o/r", Reason::AmbiguousShorthand)]);
         let c = links("o/r#5", &[]);
         assert_eq!(c.unbound, [written("o/r#5", Reason::NoForgeList)]);
-        let c = choose(&[&Links], "o/r#5 and https://github.com/a/b", None, None);
+        let c = choose(
+            &[&Links],
+            "o/r#5 and https://github.com/a/b",
+            None,
+            None,
+            TASK,
+        );
         assert!(c.bindings.is_empty());
         assert_eq!(
             c.unbound,
@@ -1358,7 +1384,7 @@ mod tests {
             })
             .collect();
         assert_eq!(held, ["src/main.rs", "and/or", "TCP/IP"]);
-        let c = choose(&[&Links], prompt, Some(&[gh()]), None);
+        let c = choose(&[&Links], prompt, Some(&[gh()]), None, TASK);
         assert_eq!(c, Chosen::default());
     }
 
@@ -1378,6 +1404,7 @@ mod tests {
              https://github.com/a/a/pull/1 https://github.com/b/b",
             Some(&[gh()]),
             None,
+            TASK,
         );
         assert_eq!(
             bound(&c),
@@ -1408,6 +1435,25 @@ mod tests {
                 reason: Reason::OverTheBound,
             }]
         );
+    }
+
+    #[test]
+    fn a_task_choice_keeps_its_bound() {
+        let prompt: String = (1..=9)
+            .map(|n| format!("https://github.com/o/r/pull/{n} "))
+            .collect();
+        let c = choose(&[&Links], &prompt, Some(&[gh()]), None, TASK);
+        assert_eq!(c.bindings.len(), 8);
+    }
+
+    #[test]
+    fn a_conversation_choice_has_no_bound() {
+        let prompt: String = (1..=9)
+            .map(|n| format!("https://github.com/o/r/pull/{n} "))
+            .collect();
+        let c = choose(&[&Links], &prompt, Some(&[gh()]), None, None);
+        assert_eq!(c.bindings.len(), 9);
+        assert!(c.unbound.is_empty());
     }
 
     fn long_forge() -> Forge {
@@ -1553,6 +1599,7 @@ mod tests {
              https://github.com/o/s/pull/3 https://github.com/o/s `o/t`",
             Some(&[gh()]),
             Some(&held),
+            TASK,
         );
         assert_eq!(
             bound(&c),
@@ -1573,13 +1620,14 @@ mod tests {
                 not_held(git("github.com", "o/t", None)),
             ]
         );
-        let c = choose(&[&Links], "`o/s`", Some(&[gh()]), Some(&held));
+        let c = choose(&[&Links], "`o/s`", Some(&[gh()]), Some(&held), TASK);
         assert_eq!(bound(&c), [git("github.com", "o/s", None)]);
         let c = choose(
             &[&Links],
             "https://github.com/o/r",
             Some(&[gh()]),
             Some(&[]),
+            TASK,
         );
         assert!(c.bindings.is_empty());
     }
@@ -1594,7 +1642,13 @@ mod tests {
         assert!(c.bindings.is_empty() && c.unbound.is_empty(), "{c:?}");
         let wd =
             Remotes(parse(b"[remote \"origin\"]\nurl = git@gitlab.lab.local:g/p.git\n").unwrap());
-        let c = choose(&[&Links, &wd], "fix g/p and o/r", Some(&[gh(), gl()]), None);
+        let c = choose(
+            &[&Links, &wd],
+            "fix g/p and o/r",
+            Some(&[gh(), gl()]),
+            None,
+            TASK,
+        );
         assert_eq!(bound(&c), [git("gitlab.lab.local:8443", "g/p", None)]);
         assert!(c.unbound.is_empty());
     }
@@ -1664,7 +1718,7 @@ mod tests {
         let long = format!("https://{}.example/o/r", "h".repeat(260));
         for prompt in [format!("https://x:{TOKEN}/@github.com/o/n"), long] {
             for forges in [Some(&[gh()][..]), None] {
-                let c = choose(&[&Links], &prompt, forges, None);
+                let c = choose(&[&Links], &prompt, forges, None, TASK);
                 assert_eq!(c, Chosen::default(), "{prompt}");
             }
             let c = links(&prompt.replacen("https", "http", 1), &[gh()]);
@@ -1770,7 +1824,7 @@ mod tests {
             .chain([shorthand(NOTES_MAX + 1), shorthand(0), "`o/x`".into()])
             .collect();
         let prompt = words.join(" ");
-        let c = choose(&[&Links], &prompt, None, None);
+        let c = choose(&[&Links], &prompt, None, None, TASK);
         let listed: Vec<Unbound> = (0..NOTES_MAX)
             .map(|i| written(&shorthand(i), Reason::NoForgeList))
             .collect();
@@ -1799,7 +1853,7 @@ mod tests {
         assert!(c.bindings.is_empty());
         assert_eq!(c.unbound, [host("bitbucket.org", Reason::UnknownServer)]);
         let found = parse(b"[remote \"bb\"]\nurl = git@bitbucket.org:o/r.git\n").unwrap();
-        let c = choose(&[&Remotes(found)], "", None, None);
+        let c = choose(&[&Remotes(found)], "", None, None, TASK);
         assert_eq!(c.unbound, [host("bitbucket.org", Reason::NoForgeList)]);
     }
 
@@ -1813,7 +1867,7 @@ mod tests {
         let found = parse(config.as_bytes()).unwrap();
         assert!(found.len() >= 4, "{found:?}");
         for forges in [Some(&[gh()][..]), None] {
-            let c = choose(&[&Remotes(found.clone())], "", forges, None);
+            let c = choose(&[&Remotes(found.clone())], "", forges, None, TASK);
             assert_eq!(c, Chosen::default(), "{forges:?}");
         }
         let gitlab = Forge {

@@ -176,15 +176,20 @@ impl Plane for FixturePlane {
     async fn open(
         &mut self,
         cwd: &std::path::Path,
-        sensitive: &[String],
-    ) -> Result<maknae_proto::ConversationId, PlaneError> {
+        scope: &maknae_agent::plane::OpenScope,
+    ) -> Result<maknae_agent::plane::Opened, PlaneError> {
         let fd = maknae_io::open_directory_for_delegation(cwd).ok();
         let verb = Verb::SessionNew {
             cwd: cwd.to_str().unwrap().into(),
-            sensitive: sensitive.to_vec(),
+            sensitive: scope.sensitive.clone(),
+            bindings: scope.bindings.clone(),
+            forges: scope.forges.clone(),
         };
         match self.verb(verb, fd).await.result {
-            RespResult::Ok(Payload::ConversationOpened(v)) => Ok(v.conversation),
+            RespResult::Ok(Payload::ConversationOpened(v)) => Ok(maknae_agent::plane::Opened {
+                id: v.conversation,
+                bindings: v.bindings,
+            }),
             RespResult::Err(e) if e.code == maknae_proto::ProtoErrCode::Unauthorized => {
                 Err(PlaneError::Refused)
             }
@@ -546,6 +551,17 @@ struct NoKeys;
 impl maknae_loop::keys::KeySupply for NoKeys {
     async fn choice(&mut self, _: &str, _: u64) -> Result<maknae_proto::ProviderChoice, String> {
         Err("no provider key in a file request".into())
+    }
+}
+
+impl maknae_loop::own_credentials::OwnCredentials for NoKeys {
+    async fn forge_token(
+        &mut self,
+        server: &str,
+    ) -> Result<maknae_io::MaknaeSecret, maknae_loop::own_credentials::OwnCredentialError> {
+        maknae_loop::own_credentials::NoOwnCredentials
+            .forge_token(server)
+            .await
     }
 }
 
@@ -1142,9 +1158,16 @@ async fn drive_one_step_in(
         let cwd = plane.fx.root.join("work");
         std::fs::create_dir_all(&cwd).unwrap();
         plane
-            .open(&cwd, personal)
+            .open(
+                &cwd,
+                &maknae_agent::plane::OpenScope {
+                    sensitive: personal.to_vec(),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("the kernel opens the conversation")
+            .id
             .as_str()
             .to_owned()
     };
@@ -2164,7 +2187,7 @@ async fn a_session_opens_converses_and_closes_one_kernel_conversation() {
     let mut session = maknae_agent::session::Session::open(
         &mut plane,
         &cwd,
-        &[],
+        &maknae_agent::plane::OpenScope::default(),
         "hi",
         Budget {
             max_steps: 2,

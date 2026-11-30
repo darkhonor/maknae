@@ -6,7 +6,7 @@ use crate::screen::plain::{Line, Lines};
 use crate::screen::run::{Caller, Driver, Ending, Exit, Pace, Step};
 use crate::screen::term::{both_terminals, Session, TermError};
 use crate::stderr::errln;
-use maknae_agent::hints::{choose, token_servers, Forge, Links, RemoteUrl, Remotes};
+use maknae_agent::hints::{choose, token_servers, ChooseBound, Forge, Links, RemoteUrl, Remotes};
 use maknae_agent::plane::{leaf_step, LeafStep};
 use maknae_agent::screen::blocks::{Conversation, EntryId, EntryKind};
 use maknae_agent::screen::{Commands, HeaderLine, MenuItem};
@@ -196,7 +196,7 @@ pub(crate) struct Workdir {
     note: Option<&'static str>,
 }
 
-const CHECKOUT_UNREADABLE: &str = "this directory's git checkout could not be read (not owned by you, unreadable or malformed): its repository is not bound";
+pub(crate) const CHECKOUT_UNREADABLE: &str = "this directory's git checkout could not be read (not owned by you, unreadable or malformed): its repository is not bound";
 
 impl Workdir {
     fn of(read: Result<Option<Vec<RemoteUrl>>, Unreadable>) -> Workdir {
@@ -254,6 +254,7 @@ impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
                     text.expose(),
                     self.hints.forges.as_deref(),
                     None,
+                    Some(ChooseBound::TASK),
                 );
                 let tokens = self.tokens(&chosen.bindings, now).await?;
                 t.submit(a, text, chosen.bindings, tokens)
@@ -261,8 +262,13 @@ impl<T: Tasker, L: Leaf, S: TokenSupply> Kernel<T, L, S> {
                     .map(|view| Answer::Submitted(view, chosen.unbound))
             }
             Op::Add { task, text, bound } => {
-                let mut chosen =
-                    choose(&[&Links], text.expose(), self.hints.forges.as_deref(), None);
+                let mut chosen = choose(
+                    &[&Links],
+                    text.expose(),
+                    self.hints.forges.as_deref(),
+                    None,
+                    Some(ChooseBound::TASK),
+                );
                 chosen
                     .bindings
                     .retain(|BindingRequest::Git(g)| !bound.iter().any(|b| same(b, g)));

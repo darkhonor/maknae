@@ -288,6 +288,8 @@ pub fn open_record(id: &str, owner: u32, cwd: &str) -> maknae_kernel::Conversati
         fence: 0,
         provenance: maknae_kernel::Provenance::new("UNCLASSIFIED"),
         sensitive: Vec::new(),
+        bindings: Vec::new(),
+        forges: Vec::new(),
     }
 }
 
@@ -975,6 +977,8 @@ impl Fixture {
             Verb::SessionNew {
                 cwd: cwd.to_str().unwrap().into(),
                 sensitive: vec![],
+                bindings: Vec::new(),
+                forges: Vec::new(),
             },
             Some(fd),
             Arc::clone(&records),
