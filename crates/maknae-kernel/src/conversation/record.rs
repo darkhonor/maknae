@@ -244,6 +244,51 @@ mod tests {
         assert!(reply.len() <= ATTEMPT_RESPONSE_MAX, "{}", reply.len());
     }
 
+    #[test]
+    fn a_record_filling_a_session_new_fits_the_store() {
+        use maknae_proto::ATTEMPT_REQUEST_MAX;
+        let third = (ATTEMPT_REQUEST_MAX - 3 * 256) / 3;
+        let mut rec = sample();
+        rec.bindings.clear();
+        rec.forges.clear();
+        rec.sensitive.clear();
+        let mut n = 0;
+        while cbor_len(&rec.bindings) < third {
+            rec.bindings
+                .push(git("sentinel-768.forge", &format!("o/r{n}")));
+            n += 1;
+        }
+        let mut n = 0;
+        while cbor_len(&rec.forges) < third {
+            rec.forges.push(PersonalForge {
+                name: format!("sentinel-768-{n}"),
+                kind: "git".into(),
+                host: format!("h{n}.sentinel-768.forge"),
+                provider: "gitea".into(),
+            });
+            n += 1;
+        }
+        let mut n = 0;
+        while cbor_len(&rec.sensitive) < third {
+            rec.sensitive.push(format!("/sentinel-768/{n}"));
+            n += 1;
+        }
+        let scope = cbor_len(&rec.bindings) + cbor_len(&rec.forges) + cbor_len(&rec.sensitive);
+        assert!(scope <= ATTEMPT_REQUEST_MAX, "{scope}");
+        assert!(scope > ATTEMPT_REQUEST_MAX - 6 * 256, "{scope}");
+        let stored = encode(&rec).unwrap().len();
+        assert!(
+            (stored as u64) <= crate::conversation::dir_store::RECORD_MAX_BYTES,
+            "{stored}"
+        );
+    }
+
+    fn cbor_len<T: serde::Serialize>(v: &T) -> usize {
+        let mut out = Vec::new();
+        ciborium::into_writer(v, &mut out).unwrap();
+        out.len()
+    }
+
     fn encode_len(bindings: &[Binding]) -> usize {
         let mut out = Vec::new();
         ciborium::into_writer(&bindings, &mut out).unwrap();
