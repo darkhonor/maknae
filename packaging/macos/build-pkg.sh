@@ -192,11 +192,12 @@ install -d "$D/usr/local/bin" "$D/Library/LaunchDaemons" \
            "$D/usr/local/share/maknae/tools.d" "$D$FIPS_LIBDIR"
 install -m 0755 "$BIN/maknaed" "$D/usr/local/bin/maknaed"
 install -m 0755 "$BIN/maknae-egress" "$D/usr/local/bin/maknae-egress"
+install -m 0755 "$BIN/maknae-proxy" "$D/usr/local/bin/maknae-proxy"
 install -m 0755 "$BIN/maknae-agentd" "$D/usr/local/bin/maknae-agentd"
 install -m 0755 "$STAGE/$FIPS_BASE" "$D$FIPS_LIBDIR/$FIPS_BASE"
 # Apple ships plists in binary1. Convert the INSTALLED copy; the repo keeps XML so
 # the unit stays reviewable in a diff.
-for job in io.maknae.maknaed io.maknae.maknae-egress io.maknae.policy-sync; do
+for job in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-proxy io.maknae.policy-sync; do
     install -m 0644 "$HERE/$job.plist" "$D/Library/LaunchDaemons/$job.plist"
     plutil -convert binary1 "$D/Library/LaunchDaemons/$job.plist"
 done
@@ -204,6 +205,12 @@ install -m 0644 "$REPO/packaging/common/authz.yaml"  "$D/usr/local/share/maknae/
 install -m 0644 "$REPO/packaging/common/bindings.yaml" "$D/usr/local/share/maknae/defaults/bindings.yaml"
 install -m 0644 "$REPO/packaging/common/maknae.yaml" "$D/usr/local/share/maknae/defaults/maknae.yaml"
 install -m 0644 "$REPO/packaging/common/sensitive.yaml" "$D/usr/local/share/maknae/defaults/sensitive.yaml"
+install -m 0644 "$REPO/packaging/common/proxy.yaml" "$D/usr/local/share/maknae/defaults/proxy.yaml"
+# The compiled default is /usr/local/var/run/maknae/proxy.sock, whose directory is group `maknae`:
+# maknaed could not chgrp the socket to _maknae-proxy there, and the proxy could not traverse to it.
+cat >> "$D/usr/local/share/maknae/defaults/proxy.yaml" <<'MACOS_PROXY_SOCKET'
+kernel_socket: /usr/local/var/run/maknae-proxy/proxy.sock
+MACOS_PROXY_SOCKET
 install -m 0644 "$REPO/packaging/common/tools-homelab.yaml" "$D/usr/local/share/maknae/tools-homelab.yaml"
 install -m 0644 "$REPO/packaging/common/grammars/gh.yaml" "$D/usr/local/share/maknae/grammars/gh.yaml"
 install -m 0644 "$REPO/packaging/common/tools.d/gh.yaml" "$D/usr/local/share/maknae/tools.d/gh.yaml"
@@ -223,6 +230,11 @@ transport:
   # packaging/macos/scripts/preinstall.
   socket_path: /usr/local/var/run/maknae/maknaed.sock
 MACOS_TRANSPORT
+cat >> "$D/usr/local/share/maknae/defaults/maknae.yaml" <<'MACOS_PROXY'
+
+proxy:
+  socket_path: /usr/local/var/run/maknae-proxy/proxy.sock
+MACOS_PROXY
 sed -i '' 's/^  mode: linux-host$/  mode: macos-host/' "$D/usr/local/share/maknae/defaults/maknae.yaml"
 [ "$(grep -c '^deployment:' "$D/usr/local/share/maknae/defaults/maknae.yaml")" -eq 1 ] \
     && [ "$(grep -c '^  mode: ' "$D/usr/local/share/maknae/defaults/maknae.yaml")" -eq 1 ] \

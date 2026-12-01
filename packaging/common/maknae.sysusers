@@ -1,5 +1,5 @@
 # systemd-sysusers(8) config for Maknae.
-# FOUR identities by construction (Jackrabbit §4.6 / §9.1; #240a added the third, #609 the fourth):
+# FIVE identities by construction (Jackrabbit §4.6 / §9.1; #240a added the third, #609 the fourth, #566 the fifth):
 #   _maknae        : the daemon service account (primary group _maknae)
 #   maknae         : the OPERATOR group — members may connect to the 0660 UDS
 #   _maknae-egress : the egress deputy — the ONLY process with a route out. A
@@ -8,7 +8,8 @@
 #                    Vault policy can be scoped to the provider-key prefix
 #                    alone (ADR-0023 decision 3).
 #   maknae-agents  : enrolled agent accounts — members may connect to the agent UDS
-# All four must exist. NO on-disk cross-membership (spec §5.3): _maknae's membership
+#   _maknae-proxy  : the forward proxy — the only peer maknaed admits on the proxy UDS
+# All five must exist. NO on-disk cross-membership (spec §5.3): _maknae's membership
 # in `maknae` exists ONLY at unit scope via the unit's SupplementaryGroups=maknae.
 #
 # Type Name     ID   GECOS                       Home          Shell
@@ -16,3 +17,4 @@ g      maknae   990
 u      _maknae  992  "Maknae trust-plane daemon" /nonexistent /usr/sbin/nologin
 u      _maknae-egress 991 "Maknae egress deputy"   /nonexistent /usr/sbin/nologin
 g      maknae-agents -
+u      _maknae-proxy 989 "Maknae forward proxy"    /nonexistent /usr/sbin/nologin

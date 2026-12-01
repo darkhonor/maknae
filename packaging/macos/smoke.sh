@@ -385,9 +385,11 @@ phase1() {
                 "./Library" "./Library/LaunchDaemons" \
                 "./Library/LaunchDaemons/${LABEL}.plist" \
                 "./Library/LaunchDaemons/io.maknae.maknae-egress.plist" \
+                "./Library/LaunchDaemons/io.maknae.maknae-proxy.plist" \
                 "./Library/LaunchDaemons/io.maknae.policy-sync.plist" \
                 "./usr" "./usr/local" "./usr/local/bin" "./usr/local/bin/maknaed" \
                 "./usr/local/bin/maknae-egress" \
+                "./usr/local/bin/maknae-proxy" \
                 "./usr/local/bin/maknae-agentd" \
                 "./usr/local/lib" "./usr/local/lib/maknae" \
                 "./usr/local/lib/maknae/FIPSDYLIB" \
@@ -397,6 +399,7 @@ phase1() {
                 "./usr/local/share/maknae/defaults/bindings.yaml" \
                 "./usr/local/share/maknae/defaults/maknae.yaml" \
                 "./usr/local/share/maknae/defaults/sensitive.yaml" \
+                "./usr/local/share/maknae/defaults/proxy.yaml" \
                 "./usr/local/share/maknae/tools-homelab.yaml" \
                 "./usr/local/share/maknae/grammars" \
                 "./usr/local/share/maknae/grammars/gh.yaml" \
@@ -485,7 +488,7 @@ REFUSE
 
     local R="/usr/local/var/db/maknae/install-receipt.plist"
     [ -f "$R" ] && ok "receipt written" || fail "receipt MISSING"
-    for pair in "_maknae:MaknaeUID" "_maknae-egress:MaknaeEgressUID"; do
+    for pair in "_maknae:MaknaeUID" "_maknae-egress:MaknaeEgressUID" "_maknae-proxy:MaknaeProxyUID"; do
         local n="${pair%%:*}" k="${pair#*:}" have want
         have="$(dscl . -read "/Users/$n" UniqueID 2>/dev/null | awk '{print $2}')"
         want="$(plutil -extract "$k" raw -o - "$R" 2>/dev/null)"
@@ -593,6 +596,8 @@ REFUSE
         || fail "/var/log/maknae carries an ACE after a reader-free install"
     check_mode "drwxr-x--- _maknae maknae"  /usr/local/var/run/maknae
     check_mode "drwxr-x--- _maknae-egress _maknae" /usr/local/var/run/maknae-egress
+    check_mode "drwxr-x--- _maknae _maknae-proxy" /usr/local/var/run/maknae-proxy
+    check_mode "drwxr-x--- _maknae-proxy _maknae-proxy" /usr/local/var/log/maknae-proxy
     check_mode "drwxr-x--- _maknae maknae-agents" /usr/local/var/run/maknae-agent
     check_mode "drwxr-x--- _maknae _maknae"  /usr/local/var/log/maknae
     check_mode "drwxr-x--- _maknae-egress _maknae-egress" /usr/local/var/log/maknae-egress
@@ -779,7 +784,8 @@ PROBE
         esac
     fi
     local gone
-    for gone in /usr/local/bin/maknae-egress /usr/local/bin/maknae-agentd /Library/LaunchDaemons/io.maknae.maknae-egress.plist \
+    for gone in /usr/local/bin/maknae-egress /usr/local/bin/maknae-proxy /usr/local/bin/maknae-agentd /Library/LaunchDaemons/io.maknae.maknae-egress.plist /Library/LaunchDaemons/io.maknae.maknae-proxy.plist \
+                /usr/local/var/run/maknae-proxy /usr/local/var/log/maknae-proxy \
                 /Library/LaunchDaemons/io.maknae.policy-sync.plist /Library/Logs/maknae-policy-sync.log \
                 /usr/local/var/run/maknae-egress /usr/local/var/log/maknae-egress \
                 /usr/local/var/run/maknae /usr/local/var/log/maknae /usr/local/var/run/maknae-agent \

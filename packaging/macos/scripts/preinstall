@@ -33,6 +33,7 @@ user_exists()  { dscl . -read "/Users/$1"  >/dev/null 2>&1; }
 CREATED_MAKNAE_U=false; CREATED_MAKNAE_G=false
 CREATED_EGRESS_U=false; CREATED_EGRESS_G=false
 CREATED_AGENTS_G=false
+CREATED_PROXY_U=false;  CREATED_PROXY_G=false
 CREATED_GROUP=false;    CREATED_USER=false
 
 # FIRST INSTALL or UPGRADE? macOS gives pkg scripts no equivalent of the deb's
@@ -49,6 +50,10 @@ EGRESS_WAS_LOADED=false
 launchctl print "system/io.maknae.maknae-egress" >/dev/null 2>&1 && EGRESS_WAS_LOADED=true
 EGRESS_PLIST_EXISTED=false
 [ -e /Library/LaunchDaemons/io.maknae.maknae-egress.plist ] && EGRESS_PLIST_EXISTED=true
+PROXY_WAS_LOADED=false
+launchctl print "system/io.maknae.maknae-proxy" >/dev/null 2>&1 && PROXY_WAS_LOADED=true
+PROXY_PLIST_EXISTED=false
+[ -e /Library/LaunchDaemons/io.maknae.maknae-proxy.plist ] && PROXY_PLIST_EXISTED=true
 SYNC_PLIST_EXISTED=false
 [ -e /Library/LaunchDaemons/io.maknae.policy-sync.plist ] && SYNC_PLIST_EXISTED=true
 
@@ -140,6 +145,7 @@ for d in /usr/local /usr/local/var /usr/local/var/db /usr/local/var/run /usr/loc
          /etc/maknae /etc/maknae/private /etc/maknae/grammars /etc/maknae/tools.d /var/log/maknae /usr/local/var/log/maknae \
          /usr/local/lib/maknae /usr/local/var/run/maknae "$RECEIPT_DIR" /usr/local/var/db/maknae/state /usr/local/var/db/maknae/state/conversations /usr/local/var/db/maknae/state/tasks /usr/local/var/db/maknae/state/board \
          /usr/local/var/run/maknae-egress /usr/local/var/log/maknae-egress \
+         /usr/local/var/run/maknae-proxy /usr/local/var/log/maknae-proxy \
          /usr/local/var/run/maknae-agent /usr/local/var/log/maknae-agent; do
     [ ! -L "$d" ] || { echo "maknae: $d is a symlink — refusing to install through it" >&2; exit 1; }
 done
@@ -158,8 +164,10 @@ run_capture ensure_group maknae "Maknae operator group";        OPERATOR_GID="$(
 run_capture ensure_group _maknae "Maknae trust-plane daemon";   MAKNAE_GID="$(cat "$ID_TMP")";  CREATED_MAKNAE_G=$CREATED_GROUP
 run_capture ensure_group _maknae-egress "Maknae egress daemon"; EGRESS_GID="$(cat "$ID_TMP")";  CREATED_EGRESS_G=$CREATED_GROUP
 run_capture ensure_group maknae-agents "Maknae enrolled agents"; AGENTS_GID="$(cat "$ID_TMP")";  CREATED_AGENTS_G=$CREATED_GROUP
+run_capture ensure_group _maknae-proxy "Maknae forward proxy"; PROXY_GID="$(cat "$ID_TMP")";  CREATED_PROXY_G=$CREATED_GROUP
 run_capture ensure_service_user _maknae "Maknae trust-plane daemon" "$MAKNAE_GID";   MAKNAE_UID="$(cat "$ID_TMP")"; CREATED_MAKNAE_U=$CREATED_USER
 run_capture ensure_service_user _maknae-egress "Maknae egress daemon" "$EGRESS_GID"; EGRESS_UID="$(cat "$ID_TMP")"; CREATED_EGRESS_U=$CREATED_USER
+run_capture ensure_service_user _maknae-proxy "Maknae forward proxy" "$PROXY_GID"; PROXY_UID="$(cat "$ID_TMP")"; CREATED_PROXY_U=$CREATED_USER
 
 # RECOVERY, not just detection. alloc_id re-reads the directory immediately after the
 # previous create; if opendirectoryd has not settled, two accounts can be handed the
@@ -173,6 +181,14 @@ if [ "$MAKNAE_UID" = "$EGRESS_UID" ] && [ "$CREATED_EGRESS_U" = true ]; then
     EGRESS_UID="$(cat "$ID_TMP")"; CREATED_EGRESS_U=$CREATED_USER
 fi
 [ "$MAKNAE_UID" != "$EGRESS_UID" ] || { echo "maknae: _maknae and _maknae-egress still share uid $MAKNAE_UID" >&2; exit 1; }
+
+if { [ "$PROXY_UID" = "$MAKNAE_UID" ] || [ "$PROXY_UID" = "$EGRESS_UID" ]; } && [ "$CREATED_PROXY_U" = true ]; then
+    echo "maknae: uid collision at $PROXY_UID; recreating _maknae-proxy" >&2
+    dscl . -delete /Users/_maknae-proxy || :
+    run_capture ensure_service_user _maknae-proxy "Maknae forward proxy" "$PROXY_GID"
+    PROXY_UID="$(cat "$ID_TMP")"; CREATED_PROXY_U=$CREATED_USER
+fi
+[ "$PROXY_UID" != "$MAKNAE_UID" ] && [ "$PROXY_UID" != "$EGRESS_UID" ] || { echo "maknae: _maknae-proxy still shares uid $PROXY_UID with another service account" >&2; exit 1; }
 
 if [ "$MAKNAE_GID" = "$EGRESS_GID" ] && [ "$CREATED_EGRESS_G" = true ]; then
     dscl . -delete /Groups/_maknae-egress || :
@@ -198,6 +214,10 @@ check_distinct MAKNAE_GID   "$MAKNAE_GID"   EGRESS_GID "$EGRESS_GID"
 check_distinct AGENTS_GID   "$AGENTS_GID"   OPERATOR_GID "$OPERATOR_GID"
 check_distinct AGENTS_GID   "$AGENTS_GID"   MAKNAE_GID "$MAKNAE_GID"
 check_distinct AGENTS_GID   "$AGENTS_GID"   EGRESS_GID "$EGRESS_GID"
+check_distinct PROXY_GID    "$PROXY_GID"    OPERATOR_GID "$OPERATOR_GID"
+check_distinct PROXY_GID    "$PROXY_GID"    MAKNAE_GID "$MAKNAE_GID"
+check_distinct PROXY_GID    "$PROXY_GID"    EGRESS_GID "$EGRESS_GID"
+check_distinct PROXY_GID    "$PROXY_GID"    AGENTS_GID "$AGENTS_GID"
 
 mkdir -p "${ANCESTORS[@]}"
 refuse_unsafe_ancestors
@@ -233,11 +253,17 @@ rt_want="$MAKNAE_UID $OPERATOR_GID 750"
 
 install -d -m 0750 -o "$EGRESS_UID" -g "$MAKNAE_GID" /usr/local/var/run/maknae-egress
 install -d -m 0750 -o "$EGRESS_UID" -g "$EGRESS_GID" /usr/local/var/log/maknae-egress
+# The D1 row for the proxy socket: born group `_maknae-proxy`, so maknaed's chgrp is a no-op and
+# the proxy, which is in neither `maknae` nor `_maknae`, can traverse to it.
+install -d -m 0750 -o "$MAKNAE_UID" -g "$PROXY_GID" /usr/local/var/run/maknae-proxy
+install -d -m 0750 -o "$PROXY_UID"  -g "$PROXY_GID" /usr/local/var/log/maknae-proxy
 # Root-held: enroll creates each agent's directory and stderr file under it.
 install -d -m 0755 -o 0             -g 0               /usr/local/var/log/maknae-agent
 # The D1 row for the agent socket: born group `maknae-agents`, so the chown is a no-op.
 install -d -m 0750 -o "$MAKNAE_UID" -g "$AGENTS_GID" /usr/local/var/run/maknae-agent
 for pair in "/usr/local/var/run/maknae-egress:$EGRESS_UID $MAKNAE_GID 750" \
+            "/usr/local/var/run/maknae-proxy:$MAKNAE_UID $PROXY_GID 750" \
+            "/usr/local/var/log/maknae-proxy:$PROXY_UID $PROXY_GID 750" \
             "/usr/local/var/run/maknae-agent:$MAKNAE_UID $AGENTS_GID 750" \
             "/usr/local/var/log/maknae:$MAKNAE_UID $MAKNAE_GID 750" \
             "/usr/local/var/log/maknae-egress:$EGRESS_UID $EGRESS_GID 750" \
@@ -247,7 +273,8 @@ for pair in "/usr/local/var/run/maknae-egress:$EGRESS_UID $MAKNAE_GID 750" \
 done
 
 for pair in "/usr/local/var/log/maknae/maknaed.err:$MAKNAE_UID" \
-            "/usr/local/var/log/maknae-egress/maknae-egress.err:$EGRESS_UID"; do
+            "/usr/local/var/log/maknae-egress/maknae-egress.err:$EGRESS_UID" \
+            "/usr/local/var/log/maknae-proxy/maknae-proxy.err:$PROXY_UID"; do
     f="${pair%%:*}"; u="${pair#*:}"
     if [ -L "$f" ] || { [ -e "$f" ] && [ "$(stat -f %u "$f")" != "$u" ]; }; then
         rm -f "$f"
@@ -255,7 +282,7 @@ for pair in "/usr/local/var/log/maknae/maknaed.err:$MAKNAE_UID" \
 done
 
 # Hand the install kind to postinstall (pkg scripts share no environment).
-printf '%s\n%s\n%s\n%s\n%s\n' "$INSTALL_KIND" "$WAS_LOADED" "$EGRESS_WAS_LOADED" "$EGRESS_PLIST_EXISTED" "$SYNC_PLIST_EXISTED" \
+printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$INSTALL_KIND" "$WAS_LOADED" "$EGRESS_WAS_LOADED" "$EGRESS_PLIST_EXISTED" "$SYNC_PLIST_EXISTED" "$PROXY_WAS_LOADED" "$PROXY_PLIST_EXISTED" \
     > "$RECEIPT_DIR/.install-kind"
 
 # PRESERVE PROVENANCE ACROSS UPGRADES, BUT ONLY FOR THE SAME RECORD.
@@ -292,6 +319,8 @@ CREATED_MAKNAE_U="$(sticky "$CREATED_MAKNAE_U" MaknaeUIDCreatedByUs       Maknae
 CREATED_MAKNAE_G="$(sticky "$CREATED_MAKNAE_G" MaknaeGIDCreatedByUs       MaknaeGID       "$MAKNAE_GID")"
 CREATED_EGRESS_U="$(sticky "$CREATED_EGRESS_U" MaknaeEgressUIDCreatedByUs MaknaeEgressUID "$EGRESS_UID")"
 CREATED_EGRESS_G="$(sticky "$CREATED_EGRESS_G" MaknaeEgressGIDCreatedByUs MaknaeEgressGID "$EGRESS_GID")"
+CREATED_PROXY_U="$(sticky "$CREATED_PROXY_U" MaknaeProxyUIDCreatedByUs  MaknaeProxyUID  "$PROXY_UID")"
+CREATED_PROXY_G="$(sticky "$CREATED_PROXY_G" MaknaeProxyGIDCreatedByUs  MaknaeProxyGID  "$PROXY_GID")"
 CREATED_AGENTS_G="$(sticky "$CREATED_AGENTS_G" MaknaeAgentsGIDCreatedByUs MaknaeAgentsGID "$AGENTS_GID")"
 
 cat > "$RECEIPT" <<RECEIPT_EOF
@@ -303,6 +332,8 @@ cat > "$RECEIPT" <<RECEIPT_EOF
   <key>MaknaeGID</key>                  <integer>${MAKNAE_GID}</integer>
   <key>MaknaeEgressUID</key>            <integer>${EGRESS_UID}</integer>
   <key>MaknaeEgressGID</key>            <integer>${EGRESS_GID}</integer>
+  <key>MaknaeProxyUID</key>             <integer>${PROXY_UID}</integer>
+  <key>MaknaeProxyGID</key>             <integer>${PROXY_GID}</integer>
   <key>MaknaeOperatorGID</key>          <integer>${OPERATOR_GID}</integer>
   <key>MaknaeAgentsGID</key>            <integer>${AGENTS_GID}</integer>
   <key>MaknaeUIDCreatedByUs</key>       <${CREATED_MAKNAE_U}/>
@@ -310,6 +341,8 @@ cat > "$RECEIPT" <<RECEIPT_EOF
   <key>MaknaeEgressUIDCreatedByUs</key> <${CREATED_EGRESS_U}/>
   <key>MaknaeEgressGIDCreatedByUs</key> <${CREATED_EGRESS_G}/>
   <key>MaknaeAgentsGIDCreatedByUs</key> <${CREATED_AGENTS_G}/>
+  <key>MaknaeProxyUIDCreatedByUs</key>  <${CREATED_PROXY_U}/>
+  <key>MaknaeProxyGIDCreatedByUs</key>  <${CREATED_PROXY_G}/>
 </dict>
 </plist>
 RECEIPT_EOF

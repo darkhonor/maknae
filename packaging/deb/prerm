@@ -26,9 +26,12 @@ case "$1" in
         systemctl disable maknaed.service 2>/dev/null || :
         systemctl stop maknae-egress.service maknae-egress.socket 2>/dev/null || :
         systemctl disable maknae-egress.service maknae-egress.socket 2>/dev/null || :
+        systemctl stop maknae-proxy.service 2>/dev/null || :
+        systemctl disable maknae-proxy.service 2>/dev/null || :
         if command -v apparmor_parser >/dev/null 2>&1; then
             apparmor_parser -R /etc/apparmor.d/usr.bin.maknaed 2>/dev/null || :
             apparmor_parser -R /etc/apparmor.d/usr.bin.maknae-egress 2>/dev/null || :
+            apparmor_parser -R /etc/apparmor.d/usr.bin.maknae-proxy 2>/dev/null || :
             apparmor_parser -R /etc/apparmor.d/usr.bin.maknae-agentd 2>/dev/null || :
         fi
         ;;

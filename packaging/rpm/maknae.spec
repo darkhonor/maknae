@@ -36,6 +36,9 @@ Source19:       maknae-agent@.service
 Source20:       tools-homelab.yaml
 Source21:       grammar-gh.yaml
 Source22:       tools.d-gh.yaml
+Source23:       maknae-proxy
+Source24:       maknae-proxy.service
+Source25:       proxy.yaml
 
 ExclusiveArch:  x86_64
 
@@ -90,11 +93,13 @@ install -D -m 0755 %{SOURCE0} %{buildroot}%{_bindir}/maknaed
 install -D -m 0755 %{SOURCE1} %{buildroot}%{_bindir}/maknae
 install -D -m 0755 %{SOURCE10} %{buildroot}%{_bindir}/maknae-egress
 install -D -m 0755 %{SOURCE18} %{buildroot}%{_bindir}/maknae-agentd
+install -D -m 0755 %{SOURCE23} %{buildroot}%{_bindir}/maknae-proxy
 
 # systemd unit
 install -D -m 0644 %{SOURCE2} %{buildroot}%{_unitdir}/maknaed.service
 install -D -m 0644 %{SOURCE11} %{buildroot}%{_unitdir}/maknae-egress.service
 install -D -m 0644 %{SOURCE12} %{buildroot}%{_unitdir}/maknae-egress.socket
+install -D -m 0644 %{SOURCE24} %{buildroot}%{_unitdir}/maknae-proxy.service
 install -D -m 0644 %{SOURCE14} %{buildroot}%{_unitdir}/maknae-policy-sync.path
 install -D -m 0644 %{SOURCE15} %{buildroot}%{_unitdir}/maknae-policy-sync.service
 install -D -m 0644 %{SOURCE19} %{buildroot}%{_unitdir}/maknae-agent@.service
@@ -116,6 +121,7 @@ install -D -m 0644 %{SOURCE6} %{buildroot}%{_sysconfdir}/fapolicyd/trust.d/makna
 install -D -m 0640 %{SOURCE8} %{buildroot}%{_sysconfdir}/maknae/authz.yaml
 install -D -m 0640 %{SOURCE9} %{buildroot}%{_sysconfdir}/maknae/maknae.yaml
 install -D -m 0640 %{SOURCE17} %{buildroot}%{_sysconfdir}/maknae/sensitive.yaml
+install -D -m 0640 %{SOURCE25} %{buildroot}%{_sysconfdir}/maknae/proxy.yaml
 install -D -m 0644 %{SOURCE13} %{buildroot}%{_datadir}/maknae/bindings.yaml
 install -D -m 0644 %{SOURCE20} %{buildroot}%{_datadir}/maknae/tools-homelab.yaml
 install -D -m 0644 %{SOURCE21} %{buildroot}%{_datadir}/maknae/grammars/gh.yaml
@@ -133,13 +139,13 @@ install -d -m 0755 %{buildroot}%{_localstatedir}/lib/maknae-agents
 # erase keeps the trail and an upgrade never replaces the append-only inode.
 
 %pre
-# Create the _maknae and _maknae-egress accounts and the maknae and maknae-agents groups
+# Create the _maknae, _maknae-egress and _maknae-proxy accounts and the maknae and maknae-agents groups
 # BEFORE payload unpack so rpm -V never sees owner drift.
 %sysusers_create_compat %{SOURCE3}
 %selinux_relabel_pre -s %{selinuxtype}
 
 %post
-%systemd_post maknaed.service maknae-egress.service maknae-egress.socket
+%systemd_post maknaed.service maknae-egress.service maknae-egress.socket maknae-proxy.service
 # Root-held until the audit lifecycle below hands it back to _maknae.
 d=%{_localstatedir}/log/maknae
 if [ ! -d "$d" ] || [ -h "$d" ] || ! chown 0:0 "$d" || ! setfacl -P -b "$d" || ! chmod 0700 "$d" \
@@ -161,7 +167,7 @@ if [ ! -e "$B" ] && [ ! -h "$B" ] && [ ! -e %{_localstatedir}/lib/maknae/kernel.
         exit 1
     fi
 fi
-restorecon -Rv %{_bindir}/maknaed %{_bindir}/maknae-egress %{_bindir}/maknae-agentd %{_sysconfdir}/maknae %{_datadir}/maknae/grammars %{_sysconfdir}/pki/maknae %{_localstatedir}/log/maknae %{_localstatedir}/lib/maknae %{_localstatedir}/lib/maknae-agents 2>/dev/null || :
+restorecon -Rv %{_bindir}/maknaed %{_bindir}/maknae-egress %{_bindir}/maknae-proxy %{_bindir}/maknae-agentd %{_sysconfdir}/maknae %{_datadir}/maknae/grammars %{_sysconfdir}/pki/maknae %{_localstatedir}/log/maknae %{_localstatedir}/lib/maknae %{_localstatedir}/lib/maknae-agents 2>/dev/null || :
 # #240b (D3): the egress deputy is in neither root nor _maknae, and the config
 # loader refuses any world bit on /etc/maknae, so it reaches the dir by a user
 # ACL granting `rx` — `r` because maknae-io opens the directory
@@ -169,6 +175,10 @@ restorecon -Rv %{_bindir}/maknaed %{_bindir}/maknae-egress %{_bindir}/maknae-age
 # Requires: acl. Re-asserted on every %post and by `maknae enroll`.
 setfacl -P -n -m u:_maknae-egress:rx %{_sysconfdir}/maknae 2>/dev/null || \
     echo "maknae: setfacl failed — grant _maknae-egress rx on %{_sysconfdir}/maknae or the egress deputy cannot start" >&2
+# #566: proxy.yaml is read by the proxy alone, which is in neither root nor _maknae; it
+# reaches /etc/maknae by the same user ACL as the deputy.
+setfacl -P -n -m u:_maknae-proxy:rx %{_sysconfdir}/maknae 2>/dev/null || \
+    echo "maknae: setfacl failed — grant _maknae-proxy rx on %{_sysconfdir}/maknae or the proxy cannot start" >&2
 # #240: /run/maknae-egress is the socket unit's, 0751; a directory left by the
 # earlier service-unit shape (0750) is untraversable by _maknae until re-created.
 [ -d /run/maknae-egress ] && chmod 0751 /run/maknae-egress 2>/dev/null || :
@@ -243,14 +253,14 @@ if [ $1 -eq 0 ]; then
     done
     systemctl daemon-reload || echo "maknae: systemctl daemon-reload failed; run it by hand" >&2
 fi
-%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-policy-sync.path maknae-policy-sync.service
+%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-proxy.service maknae-policy-sync.path maknae-policy-sync.service
 
 %postun
 # /run/maknae-egress is the socket unit's RuntimeDirectory= (#240); an existing
 # directory keeps the old (0750) mode until re-created, so the mode is asserted
 # in %post too. One transaction: systemd orders the socket before its service
 # from maknae-egress.service's Requires=/After=, not from this argv.
-%systemd_postun_with_restart maknaed.service maknae-egress.socket maknae-egress.service
+%systemd_postun_with_restart maknaed.service maknae-egress.socket maknae-egress.service maknae-proxy.service
 %systemd_postun maknae-policy-sync.path maknae-policy-sync.service
 if [ $1 -ge 1 ]; then
     units="$(systemctl list-units --plain --no-legend --state=active,activating,reloading 'maknae-agent@*.service')" \
@@ -261,14 +271,14 @@ if [ $1 -ge 1 ]; then
 fi
 if [ $1 -eq 0 ]; then
     fapolicyd-cli --update 2>/dev/null || :
-    # A local maknae_vault_port_t label references the module's type and blocks its removal (#584).
-    for l in $(semanage port -l -C | awk '$1=="maknae_vault_port_t" { for (i = 3; i <= NF; i++) { sub(",", "", $i); print $2 "/" $i } }'); do
+    # A local maknae_vault_port_t or maknae_proxy_port_t label references the module's type and blocks its removal (#584).
+    for l in $(semanage port -l -C | awk '$1=="maknae_vault_port_t" || $1=="maknae_proxy_port_t" { for (i = 3; i <= NF; i++) { sub(",", "", $i); print $2 "/" $i } }'); do
         semanage port -d -p "${l%%/*}" "${l#*/}" || echo "maknae: cannot delete the port label $l: the SELinux module stays loaded until it is gone" >&2
     done
 fi
 %selinux_modules_uninstall -s %{selinuxtype} maknae
 if [ $1 -eq 0 ] && selinuxenabled && semodule -l | grep -qx maknae; then
-    echo "maknae: the maknae SELinux module was not removed: delete each maknae_vault_port_t label (semanage port -l -C) and run semodule -X 200 -r maknae" >&2
+    echo "maknae: the maknae SELinux module was not removed: delete each maknae_vault_port_t and maknae_proxy_port_t label (semanage port -l -C) and run semodule -X 200 -r maknae" >&2
 fi
 
 %posttrans
@@ -279,9 +289,11 @@ fi
 %{_bindir}/maknae
 %{_bindir}/maknae-egress
 %{_bindir}/maknae-agentd
+%{_bindir}/maknae-proxy
 %{_unitdir}/maknaed.service
 %{_unitdir}/maknae-egress.service
 %{_unitdir}/maknae-egress.socket
+%{_unitdir}/maknae-proxy.service
 %{_unitdir}/maknae-policy-sync.path
 %{_unitdir}/maknae-policy-sync.service
 %{_unitdir}/maknae-agent@.service
@@ -301,6 +313,7 @@ fi
 %config(noreplace) %attr(0640,root,_maknae) %{_sysconfdir}/maknae/authz.yaml
 %config(noreplace) %attr(0640,root,_maknae) %{_sysconfdir}/maknae/maknae.yaml
 %config(noreplace) %attr(0640,root,_maknae) %{_sysconfdir}/maknae/sensitive.yaml
+%config(noreplace) %attr(0640,root,_maknae-proxy) %{_sysconfdir}/maknae/proxy.yaml
 %dir %attr(0750,root,_maknae) %{_sysconfdir}/maknae/private
 %dir %attr(0750,root,_maknae) %{_sysconfdir}/maknae/grammars
 %dir %attr(0750,root,_maknae) %{_sysconfdir}/maknae/tools.d

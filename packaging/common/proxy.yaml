@@ -1,0 +1,27 @@
+# Every value below is a starting point and has not been measured.
+listen:
+  - "127.0.0.1:3129"
+  - "[::1]:3129"
+bounds:
+  head_read_ms: 10000          # not measured
+  head_max_bytes: 65536        # not measured; the engine refuses below 8192
+  head_max_count: 100          # not measured; the engine refuses above 6400
+  decide_ms: 5000              # not measured
+  challenges: 1                # not measured; 0 is allowed
+  resolve_ms: 5000             # not measured
+  connect_ms: 10000            # not measured
+  chain_ms: 15000              # not measured
+  upstream_head_ms: 30000      # not measured
+  idle_ms: 300000              # not measured
+  stall_ms: 60000              # not measured
+  lifetime_ms: 3600000         # not measured
+  drain_ms: 10000              # not measured
+  copy_buffer: 16384           # not measured
+  linger_ms: 1000              # not measured
+  lingering: 64                # not measured
+capacity:
+  peer_total: 1024             # not measured
+  per_peer_ip: 256             # not measured
+  total: 4096                  # not measured; LimitNOFILE in maknae-proxy.service holds about four descriptors per tunnel
+  per_subject: 256             # not measured
+proc_net_max_bytes: 4194304    # not measured

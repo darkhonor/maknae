@@ -17,8 +17,9 @@ User=_maknae
 # it can chgrp its own UDS to `maknae` WITHOUT CAP_CHOWN (the daemon drops all
 # caps). This is the SOLE membership mechanism (no on-disk membership, §5.3).
 # Superseded by systemd socket activation, #92.
-# #609: `maknae-agents` likewise lets it chgrp the agent UDS.
-SupplementaryGroups=maknae maknae-agents
+# #609: `maknae-agents` likewise lets it chgrp the agent UDS. #566: `_maknae-proxy`
+# likewise for the proxy UDS (`_maknae:_maknae-proxy 0660`).
+SupplementaryGroups=maknae maknae-agents _maknae-proxy
 ExecStart=/usr/bin/maknaed
 ExecReload=/usr/bin/kill -HUP $MAINPID
 # #240: a permitted session.prompt holds its handler for up to egress.deadline_ms

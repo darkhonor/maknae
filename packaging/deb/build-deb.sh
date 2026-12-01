@@ -67,8 +67,10 @@ cat > "$PKG_ROOT/DEBIAN/conffiles" <<'CONF'
 /etc/maknae/bindings.yaml
 /etc/maknae/maknae.yaml
 /etc/maknae/sensitive.yaml
+/etc/maknae/proxy.yaml
 /etc/apparmor.d/usr.bin.maknaed
 /etc/apparmor.d/usr.bin.maknae-egress
+/etc/apparmor.d/usr.bin.maknae-proxy
 /etc/apparmor.d/usr.bin.maknae-agentd
 /etc/apparmor.d/tunables/maknae-agents
 CONF
@@ -93,6 +95,8 @@ install -D -m 0644 "$COMMON/maknae-egress.service" \
     "$PKG_ROOT/usr/lib/systemd/system/maknae-egress.service"
 install -D -m 0644 "$COMMON/maknae-egress.socket" \
     "$PKG_ROOT/usr/lib/systemd/system/maknae-egress.socket"
+install -D -m 0644 "$COMMON/maknae-proxy.service" \
+    "$PKG_ROOT/usr/lib/systemd/system/maknae-proxy.service"
 install -D -m 0644 "$COMMON/maknae-policy-sync.path" \
     "$PKG_ROOT/usr/lib/systemd/system/maknae-policy-sync.path"
 install -D -m 0644 "$COMMON/maknae-policy-sync.service" \
@@ -111,6 +115,8 @@ install -D -m 0644 "$HERE/apparmor/usr.bin.maknaed" \
     "$PKG_ROOT/etc/apparmor.d/usr.bin.maknaed"
 install -D -m 0644 "$HERE/apparmor/usr.bin.maknae-egress" \
     "$PKG_ROOT/etc/apparmor.d/usr.bin.maknae-egress"
+install -D -m 0644 "$HERE/apparmor/usr.bin.maknae-proxy" \
+    "$PKG_ROOT/etc/apparmor.d/usr.bin.maknae-proxy"
 install -D -m 0644 "$HERE/apparmor/usr.bin.maknae-agentd" \
     "$PKG_ROOT/etc/apparmor.d/usr.bin.maknae-agentd"
 install -D -m 0644 "$HERE/apparmor/tunables.maknae-agents" \
@@ -128,6 +134,7 @@ install -D -m 0640 "$COMMON/authz.yaml"  "$PKG_ROOT/etc/maknae/authz.yaml"
 install -D -m 0640 "$COMMON/bindings.yaml" "$PKG_ROOT/etc/maknae/bindings.yaml"
 install -D -m 0640 "$COMMON/maknae.yaml" "$PKG_ROOT/etc/maknae/maknae.yaml"
 install -D -m 0640 "$COMMON/sensitive.yaml" "$PKG_ROOT/etc/maknae/sensitive.yaml"
+install -D -m 0640 "$COMMON/proxy.yaml" "$PKG_ROOT/etc/maknae/proxy.yaml"
 install -D -m 0644 "$COMMON/tools-homelab.yaml" "$PKG_ROOT/usr/share/maknae/tools-homelab.yaml"
 install -D -m 0644 "$COMMON/grammars/gh.yaml" "$PKG_ROOT/usr/share/maknae/grammars/gh.yaml"
 install -D -m 0644 "$COMMON/tools.d/gh.yaml" "$PKG_ROOT/usr/share/maknae/tools.d/gh.yaml"

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.maknae.maknae-proxy</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/maknae-proxy</string>
+    <string>--config</string>
+    <string>/etc/maknae/proxy.yaml</string>
+  </array>
+  <key>UserName</key>
+  <string>_maknae-proxy</string>
+  <key>GroupName</key>
+  <string>_maknae-proxy</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardErrorPath</key>
+  <string>/usr/local/var/log/maknae-proxy/maknae-proxy.err</string>
+  <key>WorkingDirectory</key>
+  <string>/</string>
+  <key>ProcessType</key>
+  <string>Standard</string>
+</dict>
+</plist>

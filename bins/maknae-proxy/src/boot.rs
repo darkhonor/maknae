@@ -744,6 +744,15 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_proxy_yaml_parses_and_builds_an_engine_config() {
+        let text = include_str!("../../../packaging/common/proxy.yaml");
+        let file = maknae_config::proxy_file_from_document(&maknae_config::load_str(text).unwrap())
+            .unwrap();
+        assert_eq!(file.listen.len(), 2);
+        engine_config(&file.bounds).unwrap();
+    }
+
+    #[test]
     fn every_bound_maps_to_its_engine_field() {
         let b = bounds(&ProxyBounds {
             head_read_ms: 1,
