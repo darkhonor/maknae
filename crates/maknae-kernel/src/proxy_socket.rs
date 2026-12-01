@@ -243,11 +243,16 @@ impl<P: Authorizer + Send + Sync + 'static> ProxyChannel<P> {
     /// Records nothing: an unresolved identity names no invocation, and any local uid can send
     /// one. The count is journaled at each power of two.
     fn challenge(&self) -> Answered {
-        let n = self.challenged.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_power_of_two() {
-            eprintln!("maknaed: proxy: {n} unresolved identities challenged");
+        if let Some(line) = self.count_challenge() {
+            eprintln!("{line}");
         }
         Answered::bare(ProxyReply::Challenge)
+    }
+
+    fn count_challenge(&self) -> Option<String> {
+        let n = self.challenged.fetch_add(1, Ordering::Relaxed) + 1;
+        n.is_power_of_two()
+            .then(|| format!("maknaed: proxy: {n} unresolved identities challenged"))
     }
 
     pub(crate) async fn answer(&self, frame: ProxyFrame, now: SystemTime) -> Answered {
@@ -1296,6 +1301,19 @@ mod tests {
     }
 
     #[test]
+    fn the_challenge_count_is_journaled_at_each_power_of_two() {
+        let (_, channel) = stub(&["audit"], Duration::from_secs(5));
+        let lines: Vec<Option<String>> = (0..5).map(|_| channel.count_challenge()).collect();
+        let line = |n: u64| {
+            Some(format!(
+                "maknaed: proxy: {n} unresolved identities challenged"
+            ))
+        };
+        assert_eq!(lines, [line(1), line(2), None, line(4), None]);
+        assert_eq!(channel.challenged(), 5);
+    }
+
+    #[test]
     fn a_poisoned_ticket_table_is_recovered() {
         let (_, channel) = stub(&["audit"], Duration::from_secs(5));
         let poisoner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1329,6 +1347,13 @@ mod tests {
         };
         assert_eq!(status, 403);
         assert_eq!(
+            reply_of(&exchange(&path, &vec![0u8; PROXY_FRAME_MAX]).await),
+            ProxyReply::Refuse {
+                status: 400,
+                reason: "malformed frame".into()
+            }
+        );
+        assert_eq!(
             reply_of(&exchange(&path, b"\xff\xff").await),
             ProxyReply::Refuse {
                 status: 400,
@@ -1336,9 +1361,11 @@ mod tests {
             }
         );
         let mut c = tokio::net::UnixStream::connect(&path).await.unwrap();
-        c.write_all(&u32::try_from(PROXY_FRAME_MAX + 1).unwrap().to_be_bytes())
+        let over = PROXY_FRAME_MAX + 1;
+        c.write_all(&u32::try_from(over).unwrap().to_be_bytes())
             .await
             .unwrap();
+        c.write_all(&vec![0u8; over]).await.unwrap();
         let mut out = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut out)).await;
         assert!(out.is_empty());
