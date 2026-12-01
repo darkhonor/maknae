@@ -1255,9 +1255,29 @@ mod tests {
         assert!(matches!(a.reply, ProxyReply::Admit { .. }), "{a:?}");
     }
 
+    struct Slow;
+
+    impl Authorizer for Slow {
+        fn decide_cited_all(&self, reqs: &[Request]) -> Vec<maknae_security::Decided> {
+            maknae_security::decide_each_cited(self, reqs)
+        }
+
+        fn decide(&self, _: &Request) -> Verdict {
+            std::thread::sleep(Duration::from_secs(2));
+            Verdict::Permit {
+                obligations: vec![obligation("audit")],
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn a_decision_that_cannot_start_in_time_is_unavailable() {
-        let (identities, channel) = stub(&["audit"], Duration::ZERO);
+    async fn a_decision_that_does_not_finish_in_time_is_unavailable() {
+        let identities = Arc::new(ProxyIdentities::default());
+        let channel = ProxyChannel::new(
+            Arc::new(Slow),
+            Arc::clone(&identities),
+            Duration::from_millis(50),
+        );
         let identity = identities.mint(grant(), now()).unwrap();
         let a = channel
             .answer(connect(&identity, "example.com", 443), now())
