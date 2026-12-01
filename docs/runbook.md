@@ -1160,11 +1160,11 @@ A failure to start prints `maknae-proxy: refusing to start: …` to the journal 
 
 ### 2. Label the listen port (SELinux)
 
-The RPM's `%post` labels `tcp/3129`, the shipped listen port, `maknae_proxy_port_t`. Check it, and label any other port you put in `listen`:
+The RPM's `%post` labels `tcp/9797`, the shipped listen port, `maknae_proxy_port_t`. Check it, and label any other port you put in `listen`:
 
 ```bash
 sudo semanage port -l | grep maknae_proxy_port_t
-sudo /usr/libexec/maknae/maknae-selinux-ports.sh add 3129 proxy
+sudo /usr/libexec/maknae/maknae-selinux-ports.sh add 9797 proxy
 ```
 
 The script refuses a port another policy already labels (exit 3) and never reassigns it. Without the label the proxy cannot bind and the journal shows an `AVC` for `maknae_proxy_t` (`sudo grep -h 'type=AVC' /var/log/audit/audit.log* | grep maknae_proxy_t`). On Debian and Ubuntu the AppArmor profile `maknae-proxy` is loaded by the package.
@@ -1178,8 +1178,8 @@ A tunnel holds about four descriptors, and the default soft limit of 1,024 fails
 Every connection needs an invocation's identity as the password of `Proxy-Authorization: Basic`, user name `maknae`. With none, the answer is `407`:
 
 ```bash
-curl -sS -o /dev/null -w '%{http_connect}\n' -x http://127.0.0.1:3129 https://example.com/   # 407
-curl -sSv -o /dev/null -x http://127.0.0.1:3129 https://example.com/ 2>&1 | grep -i proxy-authenticate   # Basic realm="maknae"
+curl -sS -o /dev/null -w '%{http_connect}\n' -x http://127.0.0.1:9797 https://example.com/   # 407
+curl -sSv -o /dev/null -x http://127.0.0.1:9797 https://example.com/ 2>&1 | grep -i proxy-authenticate   # Basic realm="maknae"
 ```
 
 ### 5. What the answers mean
@@ -1206,7 +1206,7 @@ A close that arrives after its ticket expired is recorded once as `expired, not 
 
 ```bash
 sudo systemctl disable --now maknae-proxy.service
-sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove 3129 proxy
+sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove 9797 proxy
 ```
 
 ---

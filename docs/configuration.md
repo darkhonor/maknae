@@ -611,8 +611,8 @@ The kernel keeps one message board for each person who gives an agent a task, in
 
 ```yaml
 listen:
-  - "127.0.0.1:3129"
-  - "[::1]:3129"
+  - "127.0.0.1:9797"
+  - "[::1]:9797"
 kernel_socket: /run/maknae/proxy.sock
 bounds:
   head_read_ms: 10000
