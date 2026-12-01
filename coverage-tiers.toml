@@ -291,6 +291,9 @@ files = [
   # points the deputy at the wrong App, Vault mount or API host. In [t1].files
   # ONLY (own 95% floor; NOT ratchet_cohort).
   "crates/maknae-config/src/egress_mint.rs",
+  # #566: `proxy.yaml`, the proxy daemon's bounds and loopback listen address; a
+  # mis-parse widens the listener or sets a bound the engine never sees.
+  "crates/maknae-config/src/proxy_file.rs",
   # #240a: the deputy's decision — bounds containment and shape admission, and
   # the absence of any path by which it could chain to another call.
   "crates/maknae-deputy/src/handle.rs",

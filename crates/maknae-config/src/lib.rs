@@ -58,6 +58,7 @@ mod posture_marker;
 mod principal;
 mod providers;
 mod proxy_cfg;
+mod proxy_file;
 mod scalar;
 mod sensitive;
 pub mod state;
@@ -174,6 +175,9 @@ pub use providers::{
     PROVIDERS_SECTION,
 };
 pub use proxy_cfg::{proxy_from_section, ProxyConfig, MACOS_PROXY_SOCKET_PATH, PROXY_SECTION};
+pub use proxy_file::{
+    load_proxy_file, proxy_file_from_document, ProxyBounds, ProxyCapacity, ProxyFile, PROXY_FILE,
+};
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use sensitive::load_host_sensitive_with_requirement;
 pub use sensitive::{
