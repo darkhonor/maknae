@@ -9,8 +9,6 @@ Type=exec
 User=_maknae-proxy
 ExecStart=/usr/bin/maknae-proxy
 LimitNOFILE=65536
-# The proxy decides nothing from its environment: a proxy variable or a resolver override would
-# move a leg the kernel has already decided on.
 UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy HOSTALIASES RES_OPTIONS LOCALDOMAIN
 ProtectHome=yes
 ProtectSystem=strict

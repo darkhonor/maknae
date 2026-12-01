@@ -816,7 +816,6 @@ expect_reject_because "verb-vocabulary-drift/grantable-with-no-disposition" \
 # grantable term that has an action behind it -- and the subset rule added for
 # #162 means a fixture claiming the other two is not clean. It caught this
 # fixture the moment it was written, which is the control working.
-# Seven = 2 actions + kernel.contain + Read + 1 grantable + 1 action-vocab + 1 channel-action.
 # Rationales carry the #181 clause vocabulary: the clause check runs LAST in
 # the gate, so a CLEAN fixture must satisfy it (the five reject fixtures above
 # keep short rationales because the inventory/subset checks fire first).

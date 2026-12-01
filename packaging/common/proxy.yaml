@@ -21,7 +21,7 @@ bounds:
   lingering: 64                # not measured
 capacity:
   peer_total: 1024             # not measured
-  per_peer_ip: 256             # not measured
-  total: 4096                  # not measured; LimitNOFILE in maknae-proxy.service holds about four descriptors per tunnel
-  per_subject: 256             # not measured
+  per_peer_ip: 1024            # not measured
+  total: 4096                  # not measured
+  per_subject: 64              # not measured
 proc_net_max_bytes: 4194304    # not measured

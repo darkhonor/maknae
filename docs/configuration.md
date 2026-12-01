@@ -554,7 +554,7 @@ Every refusal on this path answers the caller the same way, `not authorized`, wh
 | `10.1.2.3`, `10.1.2.3:8443` | that IPv4 address, on 443 and 80, or on the named port |
 | `[2001:db8::1]`, `[2001:db8::1]:8443` | that IPv6 address, bracketed, on 443 and 80, or on the named port |
 
-A port is 1 to 65535, written in decimal digits. Host names are compared without regard to case. A literal `*` or any pattern (`*.github.com`, `github.*`) is refused: there is no wildcard site. A `host` with no port means 443 and 80 (80 is new with `maknae-proxy`: a plain `http://` request to the site is forwarded, `ADR-0036` amendment 2026-12-01); name the port when only one is wanted. A site that is an address literal reaches exactly that address; a site that names a host reaches public addresses and, because an administrator named it, private, shared (`100.64.0.0/10`) and unique-local addresses, but never loopback, link-local, unspecified or multicast ones. `maknae-proxy` is the only path: a tool reaches a site only through the proxy and only on a connection `maknaed` decided against the entry's sites (§2.10).
+A port is 1 to 65535, written in decimal digits. Host names are compared without regard to case. A literal `*` or any pattern (`*.github.com`, `github.*`) is refused: there is no wildcard site. A `host` with no port means 443 and 80 (80 is new with `maknae-proxy`: a plain `http://` request to the site is forwarded, `ADR-0036` amendment 2026-12-01); name the port when only one is wanted. A site that is an address literal reaches exactly that address; a site that names a host reaches public addresses and, because an administrator named it, private, shared (`100.64.0.0/10`) and unique-local addresses, but never loopback, link-local, unspecified or multicast ones. `maknae-proxy` is the only path: a tool reaches a site only through the proxy and only on a connection `maknaed` decided against the entry's sites (§2.10). Each connection is decided on the entry installed when it opens: removing a site, or disabling or removing the entry, refuses the invocation's next connection to it, though a tunnel already open runs until the invocation's deadline.
 
 **The tool catalog (`tool.catalog`).** A subject fetches its own catalog with the action `tool.catalog`: each enabled entry its `Tool(...)` grants reach, with the entry's own `subcommands` that some effective allow overlaps and no deny covers, and every forge (§6.6), whether or not one of its entries binds `git`. It never carries an entry's image, isolation, network, volumes, resources, `deny_args` or credential class. The packaged `authz.yaml` grants `tool.catalog` to `admin` and `user`, and every agent holds it through its tasks right (§6.4). It is grantable in `roles:`, and a `subjects:` entry's `actions:` limit refuses it like any other limited term. A contained subject is refused `tool.catalog` and its catalog is empty, and an agent's catalog leaves out every entry whose credential class has no reach check. The catalog is a menu, not a permission: the PDP decides every tool call, whatever the catalog lists.
 
@@ -633,9 +633,9 @@ bounds:
   lingering: 64
 capacity:
   peer_total: 1024
-  per_peer_ip: 256
+  per_peer_ip: 1024
   total: 4096
-  per_subject: 256
+  per_subject: 64
 proc_net_max_bytes: 4194304
 ```
 
@@ -659,10 +659,10 @@ proc_net_max_bytes: 4194304
 | `bounds.copy_buffer` | bytes | yes | The relay's copy buffer. |
 | `bounds.linger_ms` | milliseconds | yes | Time a refused connection may linger before it closes. |
 | `bounds.lingering` | count | yes | Most refused connections lingering at once. |
-| `capacity.peer_total` | count | yes | Connections admitted at once, all peers. |
-| `capacity.per_peer_ip` | count | yes | Connections admitted at once from one client address. |
-| `capacity.total` | count | yes | Tunnels held at once. Set `LimitNOFILE` above about four times this (see the runbook). |
-| `capacity.per_subject` | count | yes | Tunnels held at once under one subject. |
+| `capacity.peer_total` | count | yes | Connections admitted at once, all peers, counted from accept, before the identity is read, until the connection closes. A connection holds up to about four descriptors, so set `LimitNOFILE` above about four times this (see the runbook). |
+| `capacity.per_peer_ip` | count | yes | Connections admitted at once from one client address, before the identity is read. The proxy listens on loopback, where every local process shares one address, so this is a host-wide limit rather than a per-client one; it ships equal to `peer_total`. Any local user can hold these slots (ADR-0036 amendment 2026-12-01, statement 11). |
+| `capacity.total` | count | yes | Tunnels held at once, after `maknaed` admits them. Each tunnel also holds a connection slot, so at most `peer_total` are ever held. |
+| `capacity.per_subject` | count | yes | Tunnels held at once under one subject, so one subject cannot hold all of `total`. |
 | `proc_net_max_bytes` | bytes | yes | The most the proxy reads of `/proc/net/tcp` or `/proc/net/tcp6` to find a client's owner. A table larger than this refuses the connection `503`. |
 
 **Zero.** Every count, size and duration must be a positive integer; zero refuses the load (`'bounds.decide_ms' must not be zero`) except `bounds.challenges`. Negative and non-integer values refuse it, and so does a duration over the engine's 100-year limit. The `*_ms` values must be at most that, and the engine also checks the limits in the table (`head_max_bytes`, `head_max_count`); a refusal names the `proxy.yaml` key. There is no upstream and no attribution-header key: chaining is not built.

@@ -1,18 +1,3 @@
-//! Peer-identity decisions over captured UDS credentials (#240a D3-A).
-//!
-//! **Why this is a separate file from `peercred.rs`.** `peercred.rs` is the
-//! `getsockopt` syscall wrapper and is whole-file **mutation-excluded**
-//! (`.cargo/mutants.toml`, `# nix getsockopt peer-creds — syscall I/O (T3)`).
-//! A T1 tier there would generate zero mutants, so "0 missed" would be
-//! vacuous — on the control that decides whether an arbitrary local process
-//! can reach the egress deputy and spend the operator's provider key. The
-//! syscall stays excluded; the DECISION lives here, pure and mutation-visible.
-//! This is the split the crate already uses: `secret_io` / `secret_source`,
-//! `syslog_io` / `syslog_fmt`, `journal_io` / `journal`.
-//!
-//! The comparison lives inside the crate that owns the control rather than
-//! being re-derived by each caller — the `maknae-io` lesson, one layer out.
-
 use crate::peercred::{capture, PeerCreds};
 use std::os::fd::AsFd;
 
