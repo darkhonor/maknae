@@ -185,6 +185,17 @@ A Maknae process that holds a credential can now find that credential's value in
 
 **Sites.** `maknae_llm::redact` (`crates/maknae-llm/src/wire.rs`) and enroll's `redact` and `scrub_secret` (`bins/maknae/src/enroll/agent.rs`) are deleted. The provider wire's error body is masked by `mask_body`; enroll's sealing errors, in `agent.rs` and `egress_minting.rs`, are redacted by `redact_error` with `secret_filter`. Nothing in production calls `screen` yet: #479 wires it to tool output, and #168 PR C supplies the revocation behind `LeakHook`.
 
+## Amendment 2026-12-01 — the proxy identity (#566 part 2)
+
+The per-invocation proxy identity ([ADR-0036](ADR-0036-the-tool-model.md), amendment 2026-12-01) is secret-class: 64 lowercase hex characters, held in `maknae_proto::ProxyIdentityHex` (a zeroizing, redacted string). Two paths carry it through code that does not zeroize, and they are added to decision 2's list:
+
+| where | what stays unwiped |
+|---|---|
+| the proxy frame codec (`crates/maknae-proto/src/proxy_frame.rs`, `ProxyFrame::Decide` on the `maknae-proxy` to `maknaed` socket) | the identity's transient copies inside ciborium and serde: the encode and decode scratch is a zeroizing 4 KiB buffer and the encoded frame is `Zeroizing<Vec>`, but the string passes through the serializer and the deserializer's visitor before it reaches the zeroizing field, and `maknae-proxy` reads it from the client's `Proxy-Authorization` header in the engine's request-head buffer, which is not Maknae-owned |
+| `Response` CBOR encode and decode of `Payload::ToolPermittedProxy` (`crates/maknae-proto/src/wire.rs`, the ordinary `maknaed` to front end reply on both subject channels) | the identity in `encode_response`'s plain `Vec<u8>` (the ordinary reply path, not `encode_response_zeroizing`) and in the decoder's growth copies and error buffer, under the same rows as decision 2's ciborium row for `decode_response` |
+
+Both copies live in the processes that already hold the identity (`maknae-proxy`, `maknaed`, the front end) and only for as long as those processes run, so the exposure is the memory readers decision 3 bounds. The identity is not sealed on either channel (ADR-0036 amendment 2026-12-01, statement 3), so TLS-level and seal-level hygiene is not part of this path. `maknaed` stores only its SHA-256; `maknae-proxy` keeps a keyed digest in memory and never the identity itself beyond the request.
+
 ## Security control mapping (informative; per ADR-0001)
 
 | Property | Control | Status |

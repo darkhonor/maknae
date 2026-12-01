@@ -1141,6 +1141,76 @@ With enroll's defaults and the subpath `openai`, the path is `maknae-kv/metadata
 
 ---
 
+## Chapter 5 — The forward proxy (`maknae-proxy`, #566)
+
+`maknae-proxy` is the one path for web access from tool invocations: a tool whose `tools.yaml` entry sets `network: { via: maknae-proxy, sites: [...] }` reaches exactly those sites, each connection decided by `maknaed`, recorded, and bounded. It listens on loopback only. Until the launch helper and its relay exist (#755), no tool reaches it in production; this chapter installs it and checks that it is up and refusing what it should. Its configuration is `proxy.yaml` (configuration reference §2.10) and the `proxy` section of `maknae.yaml` (§6.8).
+
+### 1. Install and start
+
+The package installs `maknae-proxy`, the account `_maknae-proxy`, `/etc/maknae/proxy.yaml` (`0640 root:_maknae-proxy`) and the unit. The unit is not started by the install. `maknaed` must be running first: the proxy refuses every connection `503` while it cannot reach `/run/maknae/proxy.sock`.
+
+```bash
+id _maknae-proxy
+sudo systemctl enable --now maknae-proxy.service
+systemctl is-active maknaed maknae-proxy
+journalctl -u maknae-proxy -n 20
+```
+
+A failure to start prints `maknae-proxy: refusing to start: …` to the journal and names the `proxy.yaml` key at fault. Edit `proxy.yaml`, then `sudo systemctl restart maknae-proxy`; it is read at start only. On macOS the job is `io.maknae.maknae-proxy` (`sudo launchctl kickstart -k system/io.maknae.maknae-proxy`), and its socket is `/usr/local/var/run/maknae-proxy/proxy.sock`.
+
+### 2. Label the listen port (SELinux)
+
+The RPM's `%post` labels `tcp/3129`, the shipped listen port, `maknae_proxy_port_t`. Check it, and label any other port you put in `listen`:
+
+```bash
+sudo semanage port -l | grep maknae_proxy_port_t
+sudo /usr/libexec/maknae/maknae-selinux-ports.sh add 3129 proxy
+```
+
+The script refuses a port another policy already labels (exit 3) and never reassigns it. Without the label the proxy cannot bind and the journal shows an `AVC` for `maknae_proxy_t` (`sudo grep -h 'type=AVC' /var/log/audit/audit.log* | grep maknae_proxy_t`). On Debian and Ubuntu the AppArmor profile `maknae-proxy` is loaded by the package.
+
+### 3. Descriptor limit
+
+A tunnel holds about four descriptors, and the default soft limit of 1,024 fails the 256th tunnel with `502`. The unit sets `LimitNOFILE=65536`. If you raise `capacity.total` in `proxy.yaml`, keep `LimitNOFILE` above four times it (`sudo systemctl edit maknae-proxy`).
+
+### 4. Check that it refuses
+
+Every connection needs an invocation's identity as the password of `Proxy-Authorization: Basic`, user name `maknae`. With none, the answer is `407`:
+
+```bash
+curl -sS -o /dev/null -w '%{http_connect}\n' -x http://127.0.0.1:3129 https://example.com/   # 407
+curl -sSv -o /dev/null -x http://127.0.0.1:3129 https://example.com/ 2>&1 | grep -i proxy-authenticate   # Basic realm="maknae"
+```
+
+### 5. What the answers mean
+
+| Status | Meaning | Where to look |
+|---|---|---|
+| `407 Proxy Authentication Required`, `Proxy-Authenticate: Basic realm="maknae"` | No credential, an identity `maknaed` does not know, or one that has expired (an invocation's deadline passed, or `maknaed` restarted: grants live in memory). | Nothing is recorded per attempt. `maknaed` counts unresolved identities and journals the count at each power of two (`maknaed: proxy: N unresolved identities challenged`). |
+| `403 Forbidden`, with a reason in the body | `maknaed` decided and refused: stage `peer` (the connecting uid is not the invocation's, or could not be read on Linux), `grant`, or `site` (the host and port are not one of the entry's `sites`, or the role lacks `tool.invoke`), or the address screen refused the resolved address (`refused: screen`; a literal-address site reaches only that address, a named host never loopback or link-local). | The trail: `proxy.connection.refused` with the `connection.stage` and `connection.reason`. |
+| `503 Service Unavailable` | The proxy could not get a decision: `maknaed` is down, the proxy socket is absent or the account is wrong, the answer took longer than `bounds.decide_ms`, the connecting process could not be identified (`/proc/net/tcp` unreadable or over `proc_net_max_bytes`), or `maknaed` could not record the connection (audit write failed). | `journalctl -u maknae-proxy` (`maknae-proxy: maknaed unavailable: …`), then `journalctl -u maknaed`. |
+| `400` from `maknaed` | A malformed frame or a `Closed` for a ticket `maknaed` does not hold. | The trail: `proxy.connection.refused`, stage `frame`. |
+| `502` | The upstream connect failed, or the proxy ran out of descriptors (step 3). | `journalctl -u maknae-proxy`. |
+
+### 6. Where decisions are recorded
+
+`maknaed` writes the trail; the proxy writes none. Each decided connection is a `proxy.connection.refused` or `proxy.connection.admitted` record, and each admitted one a `proxy.connection.closed` record with the reason, the bytes each way and the duration. The `connection` block never carries the identity or any content.
+
+```bash
+sudo jq -c 'select(.action | startswith("proxy.connection")) | {ts, action, c: .connection}' /var/log/maknae/audit.jsonl | tail
+```
+
+A close that arrives after its ticket expired is recorded once as `expired, not reported` with no byte counts, and a ticket the proxy's engine never reported is closed as `abandoned`.
+
+### Teardown
+
+```bash
+sudo systemctl disable --now maknae-proxy.service
+sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove 3129 proxy
+```
+
+---
+
 ## Reload the policy
 
 `maknaed` decides every request from a snapshot of `/etc/maknae/authz.yaml`, `/etc/maknae/bindings.yaml`, `/etc/maknae/sensitive.yaml`, `/etc/maknae/tools.yaml` and `/etc/maknae/agents/` compiled when it starts. An edit to any of them changes nothing until you reload the daemon or restart it:
