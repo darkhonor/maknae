@@ -6,7 +6,7 @@ bounds:
   head_read_ms: 10000          # not measured
   head_max_bytes: 65536        # not measured; the engine refuses below 8192
   head_max_count: 100          # not measured; the engine refuses above 6400
-  decide_ms: 5000              # not measured
+  decide_ms: 12000             # not measured; must exceed maknaed's 10 s decide-and-record bound
   challenges: 1                # not measured; 0 is allowed
   resolve_ms: 5000             # not measured
   connect_ms: 10000            # not measured

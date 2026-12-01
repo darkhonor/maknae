@@ -554,7 +554,7 @@ Every refusal on this path answers the caller the same way, `not authorized`, wh
 | `10.1.2.3`, `10.1.2.3:8443` | that IPv4 address, on 443 and 80, or on the named port |
 | `[2001:db8::1]`, `[2001:db8::1]:8443` | that IPv6 address, bracketed, on 443 and 80, or on the named port |
 
-A port is 1 to 65535, written in decimal digits. Host names are compared without regard to case. A literal `*` or any pattern (`*.github.com`, `github.*`) is refused: there is no wildcard site. A `host` with no port means 443 and 80 (80 is new with `maknae-proxy`: a plain `http://` request to the site is forwarded, `ADR-0036` amendment 2026-12-01); name the port when only one is wanted. A site that is an address literal reaches exactly that address; a site that names a host reaches public addresses and, because an administrator named it, private, shared (`100.64.0.0/10`) and unique-local addresses, but never loopback, link-local, unspecified or multicast ones. `maknae-proxy` is the only path: a tool reaches a site only through the proxy and only on a connection `maknaed` decided against the entry's sites (§2.10). Each connection is decided on the entry installed when it opens: removing a site, or disabling or removing the entry, refuses the invocation's next connection to it, though a tunnel already open runs until the invocation's deadline.
+A port is 1 to 65535, written in decimal digits. Host names are compared without regard to case. A literal `*` or any pattern (`*.github.com`, `github.*`) is refused: there is no wildcard site. A `host` with no port means 443 and 80 (80 is new with `maknae-proxy`: a plain `http://` request to the site is forwarded, `ADR-0036` amendment 2026-12-01); name the port when only one is wanted. A site that is an address literal reaches exactly that address; a site that names a host reaches public addresses and, because an administrator named it, private, shared (`100.64.0.0/10`) and unique-local addresses, but never loopback, link-local, unspecified or multicast ones. `maknae-proxy` is the only path: a tool reaches a site only through the proxy and only on a connection `maknaed` decided against the entry's sites (§2.10). Each connection is decided on the entry installed when it opens: removing a site, or disabling or removing the entry, refuses the invocation's next connection to it, though a tunnel already open runs until the invocation's deadline. Sites are compared as written, not by the ports they allow, so narrowing a site's ports (`example.com` to `example.com:443`) withdraws the site entirely from every invocation granted the old form: its next connection to that host is refused on every port, and a new call is granted the new form.
 
 **The tool catalog (`tool.catalog`).** A subject fetches its own catalog with the action `tool.catalog`: each enabled entry its `Tool(...)` grants reach, with the entry's own `subcommands` that some effective allow overlaps and no deny covers, and every forge (§6.6), whether or not one of its entries binds `git`. It never carries an entry's image, isolation, network, volumes, resources, `deny_args` or credential class. The packaged `authz.yaml` grants `tool.catalog` to `admin` and `user`, and every agent holds it through its tasks right (§6.4). It is grantable in `roles:`, and a `subjects:` entry's `actions:` limit refuses it like any other limited term. A contained subject is refused `tool.catalog` and its catalog is empty, and an agent's catalog leaves out every entry whose credential class has no reach check. The catalog is a menu, not a permission: the PDP decides every tool call, whatever the catalog lists.
 
@@ -618,7 +618,7 @@ bounds:
   head_read_ms: 10000
   head_max_bytes: 65536
   head_max_count: 100
-  decide_ms: 5000
+  decide_ms: 12000
   challenges: 1
   resolve_ms: 5000
   connect_ms: 10000
@@ -646,7 +646,7 @@ proc_net_max_bytes: 4194304
 | `bounds.head_read_ms` | milliseconds | yes | Time to read a request head. |
 | `bounds.head_max_bytes` | bytes | yes | Largest request or response head. The engine refuses a value below 8192. |
 | `bounds.head_max_count` | count | yes | Header-count limit. The engine refuses a value above 6400. |
-| `bounds.decide_ms` | milliseconds | yes | Time `maknaed` has to answer a decision. A slower answer, or none, refuses the connection `503`. |
+| `bounds.decide_ms` | milliseconds | yes | Time `maknaed` has to answer a decision. A slower answer, or none, refuses the connection `503`. **Set it above 10000**, `maknaed`'s own bound on one answer (5 seconds to decide and 5 to record the connection); at or below it, `maknaed` can record as `admitted` a connection the proxy has already refused `503` (ADR-0036 amendment 2026-12-01, statement 11). The shipped value is 12000. |
 | `bounds.challenges` | count | yes | `407` challenges allowed per connection. **Zero is allowed** and means no retry: a client that sends no credential with its first request is refused and not re-challenged. Git's `anyauth` needs at least 1. |
 | `bounds.resolve_ms` | milliseconds | yes | Time for name resolution. |
 | `bounds.connect_ms` | milliseconds | yes | Time for the whole connect stage. |
