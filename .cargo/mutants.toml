@@ -172,6 +172,7 @@ exclude_globs = [
   "crates/maknae-vault/src/seal_key_io.rs",
   "crates/maknae-vault/src/graph_key_io.rs",
   "crates/maknae-seal/src/lib.rs",
+  "bins/maknae-proxy/src/main.rs",      # #566: thin main (T3): arg parse, proxy.yaml load, bind, signal drain; the assembly it calls is boot.rs (T1, NOT excluded)
   # Stage-3a "it responds" cohort (Task 9): T3 I/O files of the newly-mutated
   # crates (maknae-proto, maknae-audit-append) + the kernel's I/O-only files —
   # only the T1 decision logic (wire/frame/transport/audit_cfg/record/session/

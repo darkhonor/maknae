@@ -221,6 +221,16 @@ mod tests {
         assert!(t.release("2"));
         assert_eq!((t.held(), t.groups()), (0, 0));
         drop(r2);
+        let r4 = t.admit("4".into(), ScreenRule::Named, a, later(60_000));
+        let r5 = t.admit("5".into(), ScreenRule::Named, a, later(60_000));
+        assert!(t.release("4"));
+        t.revoke_identity(a);
+        assert_eq!(
+            fired(r5, Duration::from_secs(1)).await,
+            Some(RevokeReason::Revoked)
+        );
+        drop(r4);
+        assert!(t.release("5"));
         let r3 = t.admit("3".into(), ScreenRule::Named, a, later(60_000));
         assert_eq!(fired(r3, Duration::from_millis(400)).await, None);
     }
