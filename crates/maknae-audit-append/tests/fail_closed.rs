@@ -39,6 +39,7 @@ fn sample_record() -> AuditRecord {
         mutation: None,
         egress: None,
         board: None,
+        connection: None,
         notices: Vec::new(),
         conversation: None,
         graph: None,

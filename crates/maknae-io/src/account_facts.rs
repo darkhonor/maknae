@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 pub const MAKNAE_GROUP: &str = "maknae";
 pub const MAKNAE_AGENTS_GROUP: &str = "maknae-agents";
-pub const MAKNAE_DAEMON_ACCOUNTS: [&str; 2] = ["_maknae", "_maknae-egress"];
+pub const MAKNAE_DAEMON_ACCOUNTS: [&str; 3] = ["_maknae", "_maknae-egress", "_maknae-proxy"];
 
 /// `named_groups` is the account's membership among the groups Maknae names (`maknae`,
 /// `maknae-agents`, the daemon accounts' primary groups) plus its primary gid. It is

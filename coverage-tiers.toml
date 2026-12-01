@@ -265,6 +265,8 @@ files = [
   # peercred.rs because that one is whole-file mutation-excluded (syscall I/O),
   # which would make a T1 tier there vacuous — zero mutants, zero missed.
   "crates/maknae-io/src/peer_identity.rs",
+  # #566: the socket-table row match that binds a proxy identity to the connecting uid.
+  "crates/maknae-io/src/tcp_owner.rs",
   # #240b: the provider request/response MAPPING, T1 by #240's own declaration.
   # Everything it parses is bytes from a third party outside the enforcement
   # boundary; a shape we do not recognise must be a refusal the loop sees, never

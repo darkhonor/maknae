@@ -36,8 +36,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use maknae_audit_append::{
-    AuditEmit, AuditRecord, EgressAudit, EgressStatus, GraphAudit, Integrity, Outcome, Seq,
-    SessionIds, Source, Subject, Where,
+    AuditEmit, AuditRecord, ConnectionAudit, ConnectionStatus, EgressAudit, EgressStatus,
+    GraphAudit, Integrity, Outcome, Seq, SessionIds, Source, Subject, Where,
 };
 use maknae_config::TransportConfig;
 use maknae_graph::baseline::BaselineLayer;
@@ -739,6 +739,7 @@ pub(crate) fn make_record(
         mutation: None,
         egress: None,
         board: None,
+        connection: None,
         notices: Vec::new(),
         conversation: None,
         graph: None,
@@ -3065,6 +3066,59 @@ pub(crate) fn prompt_refusal_record(
     rec.subject.user = admitted_user(f.peer_user);
     let mut rec = decision_record(rec, f.role, f.rule);
     rec.conversation = Some(f.conversation.to_owned());
+    rec
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "#566 the proxy ticket handlers build it")
+)]
+pub(crate) struct ConnectionRecordFacts<'a> {
+    pub(crate) host: &'a str,
+    pub(crate) socket: &'a str,
+    pub(crate) peer_uid: u32,
+    pub(crate) peer_user: Option<&'a str>,
+    pub(crate) session_id: u64,
+    pub(crate) seq: u64,
+    pub(crate) au3_1: &'a serde_json::Value,
+}
+
+/// One `proxy.connection.<status>` record; a refusal is a `deny`, the rest are `allow`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "#566 the proxy ticket handlers call it")
+)]
+pub(crate) fn connection_record(
+    f: &ConnectionRecordFacts<'_>,
+    status: ConnectionStatus,
+    audit: ConnectionAudit,
+    posture: &str,
+) -> AuditRecord {
+    let object = format!("{}:{}", audit.host, audit.port);
+    let result = match status {
+        ConnectionStatus::Refused => "deny",
+        ConnectionStatus::Admitted | ConnectionStatus::Closed => "allow",
+    };
+    let reason = audit
+        .reason
+        .clone()
+        .unwrap_or_else(|| status.as_str().to_owned());
+    let action = format!("proxy.connection.{}", status.as_str());
+    let mut rec = request_outcome_record(
+        f.host,
+        f.socket,
+        f.peer_uid,
+        None,
+        f.peer_user,
+        None,
+        None,
+        f.session_id,
+        f.seq,
+        (&action, Some(&object), None),
+        (result, &reason, posture),
+        f.au3_1,
+    );
+    rec.connection = Some(audit);
     rec
 }
 
@@ -14908,6 +14962,70 @@ fn unwrap_tool_invoke(verb: &mut Verb) -> Result<(), maknae_proto::tool::Signatu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn connection_facts(au: &serde_json::Value) -> ConnectionRecordFacts<'_> {
+        ConnectionRecordFacts {
+            host: "h",
+            socket: "s",
+            peer_uid: 995,
+            peer_user: Some("_maknae-proxy"),
+            session_id: 7,
+            seq: 9,
+            au3_1: au,
+        }
+    }
+
+    fn connection_audit(reason: Option<&str>) -> ConnectionAudit {
+        ConnectionAudit {
+            invocation: Some("inv-1".into()),
+            host: "example.com".into(),
+            port: 443,
+            stage: Some("peer".into()),
+            reason: reason.map(str::to_owned),
+            bytes_up: 10,
+            bytes_down: 20,
+            duration_ms: 30,
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_is_a_deny_naming_its_stage_and_reason() {
+        let au = serde_json::json!({});
+        let rec = connection_record(
+            &connection_facts(&au),
+            ConnectionStatus::Refused,
+            connection_audit(Some("uid mismatch")),
+            "enforcing",
+        );
+        assert_eq!(rec.action, "proxy.connection.refused");
+        assert_eq!(rec.object.as_deref(), Some("example.com:443"));
+        assert_eq!(rec.outcome.result, "deny");
+        assert_eq!(rec.outcome.reason, "uid mismatch");
+        assert_eq!(rec.outcome.posture, "enforcing");
+        assert_eq!(rec.source.uid, 995);
+        let c = rec.connection.unwrap();
+        assert_eq!(c.stage.as_deref(), Some("peer"));
+        assert_eq!((c.bytes_up, c.bytes_down, c.duration_ms), (10, 20, 30));
+    }
+
+    #[test]
+    fn an_admitted_or_closed_connection_is_an_allow_whose_reason_defaults_to_its_status() {
+        let au = serde_json::json!({});
+        for (status, name) in [
+            (ConnectionStatus::Admitted, "admitted"),
+            (ConnectionStatus::Closed, "closed"),
+        ] {
+            let rec = connection_record(
+                &connection_facts(&au),
+                status,
+                connection_audit(None),
+                "enforcing",
+            );
+            assert_eq!(rec.action, format!("proxy.connection.{name}"));
+            assert_eq!(rec.outcome.result, "allow");
+            assert_eq!(rec.outcome.reason, name);
+        }
+    }
 
     #[test]
     fn a_configured_tool_call_keeps_its_shape_and_slots_through_the_unwrap() {

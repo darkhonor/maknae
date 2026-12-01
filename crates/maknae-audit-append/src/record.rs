@@ -284,6 +284,41 @@ pub struct RefusedToolCall {
     pub arguments_bytes: u64,
 }
 
+/// What the proxy decided about one connection (#566). The action name carries the status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectionStatus {
+    Refused,
+    Admitted,
+    Closed,
+}
+
+impl ConnectionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Admitted => "admitted",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// The connection block of a `proxy.connection.*` record. It never carries the connection's
+/// identity token, in any form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionAudit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<String>,
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+    pub duration_ms: u64,
+}
+
 impl EgressAudit {
     pub fn is_intent(&self) -> bool {
         self.status == EgressStatus::IntentOnly
@@ -486,6 +521,8 @@ pub struct AuditRecord {
     pub egress: Option<EgressAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<ConnectionAudit>,
     /// The notices a control poll returned: id, kind and task only, never a body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<NoticeAudit>,
@@ -614,6 +651,7 @@ mod tests {
             mutation: None,
             egress: None,
             board: None,
+            connection: None,
             notices: Vec::new(),
             conversation: None,
             graph: None,
@@ -920,6 +958,48 @@ mod tests {
         let a = canonical_json(&sample()).unwrap();
         let b = canonical_json(&sample()).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn connection_audit_has_no_identity_and_omits_absent_fields() {
+        let c = ConnectionAudit {
+            invocation: None,
+            host: "example.com".into(),
+            port: 443,
+            stage: None,
+            reason: None,
+            bytes_up: 1,
+            bytes_down: 2,
+            duration_ms: 3,
+        };
+        let s = serde_json::to_string(&c).unwrap();
+        assert_eq!(
+            s,
+            r#"{"host":"example.com","port":443,"bytes_up":1,"bytes_down":2,"duration_ms":3}"#
+        );
+        assert!(!s.contains("identity"));
+        let mut full = c.clone();
+        full.invocation = Some("inv-1".into());
+        full.stage = Some("peer".into());
+        full.reason = Some("uid mismatch".into());
+        let back: ConnectionAudit =
+            serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
+        assert_eq!(back, full);
+        let mut rec = sample();
+        assert!(!serde_json::to_string(&rec)
+            .unwrap()
+            .contains("\"connection\":"));
+        rec.connection = Some(c);
+        let back: AuditRecord =
+            serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+        assert_eq!(back.connection.unwrap().port, 443);
+    }
+
+    #[test]
+    fn connection_status_names_are_the_trail_action_suffixes() {
+        assert_eq!(ConnectionStatus::Refused.as_str(), "refused");
+        assert_eq!(ConnectionStatus::Admitted.as_str(), "admitted");
+        assert_eq!(ConnectionStatus::Closed.as_str(), "closed");
     }
 
     #[test]
@@ -1284,6 +1364,7 @@ mod tests {
                 mutation: None,
                 egress: None,
                 board: None,
+                connection: None,
                 notices: Vec::new(),
                 conversation: None,
                 graph: None,
