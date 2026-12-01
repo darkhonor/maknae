@@ -1,17 +1,20 @@
 //! `proxy.yaml` into a running engine: bounds and capacity mapped field for field, and the
 //! seams that ask `maknaed`.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use maknae_config::{ProxyBounds, ProxyCapacity, ProxyFile, PROXY_FILE};
 use microkosmos_proxy_engine::{
     Bounds, ConfigError, CountingCapacity, CountingCaps, Engine, EngineConfig, Seams,
-    SystemResolver,
+    SystemResolver, TcpAcceptor,
 };
+use tokio::net::TcpListener;
 use tokio::runtime::Handle;
+use tokio::task::JoinSet;
 
-use crate::audit::{Journal, ProxyAudit, Reporter};
+use crate::audit::{Journal, Outcome, ProxyAudit, Reporter, UNREPORTED};
 use crate::hop::ProxyHop;
 use crate::kernel::Kernel;
 use crate::policy::{KernelPolicy, PeerLookup};
@@ -95,8 +98,9 @@ pub(crate) fn caps(c: &ProxyCapacity) -> CountingCaps {
 
 pub(crate) struct Proxy {
     pub(crate) engine: Engine,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) tickets: Arc<Tickets>,
+    reporter: Arc<Reporter>,
+    drain: Duration,
 }
 
 /// The engine over `file`; called on the runtime that will serve it.
@@ -112,13 +116,27 @@ pub(crate) fn proxy(
         expected_uid: kernel_uid,
         bound: config.bounds().decide,
     });
-    let tickets = Arc::new(Tickets::default());
+    let drain = config.bounds().drain;
+    let tickets = Arc::new(Tickets::new(drain));
     let reporter = Arc::new(Reporter {
         kernel: Arc::clone(&kernel),
         tickets: Arc::clone(&tickets),
         journal,
         runtime: Handle::current(),
+        in_flight: Arc::default(),
     });
+    let weak = Arc::downgrade(&reporter);
+    tickets.on_abandon(Box::new(move |ticket| {
+        if let Some(reporter) = weak.upgrade() {
+            let outcome = Outcome {
+                reason: UNREPORTED.into(),
+                bytes_up: 0,
+                bytes_down: 0,
+                duration: Duration::ZERO,
+            };
+            reporter.closed(ticket, outcome);
+        }
+    }));
     let seams = Seams {
         policy: Arc::new(KernelPolicy {
             kernel,
@@ -132,11 +150,45 @@ pub(crate) fn proxy(
         screen: Arc::new(TicketScreen {
             tickets: Arc::clone(&tickets),
         }),
-        audit: Arc::new(ProxyAudit { reporter }),
+        audit: Arc::new(ProxyAudit {
+            reporter: Arc::clone(&reporter),
+        }),
         hop: Arc::new(ProxyHop),
     };
     let engine = Engine::new(config, seams).map_err(|e| e.to_string())?;
-    Ok(Proxy { engine, tickets })
+    Ok(Proxy {
+        engine,
+        tickets,
+        reporter,
+        drain,
+    })
+}
+
+/// Serves every listener until `stop`, then drains: the engine's relays, every ticket still
+/// held reported abandoned, and the reports in flight, each within `drain`.
+pub(crate) async fn serve_until(
+    proxy: &Proxy,
+    listeners: Vec<TcpListener>,
+    stop: impl Future<Output = ()>,
+) -> Result<(), String> {
+    let mut serving = JoinSet::new();
+    for listener in listeners {
+        let engine = proxy.engine.clone();
+        serving.spawn(async move { engine.serve(TcpAcceptor::new(listener, None)).await });
+    }
+    tokio::select! {
+        () = stop => {}
+        Some(ended) = serving.join_next() => {
+            return Err(format!("a listener stopped: {ended:?}"));
+        }
+    }
+    proxy.engine.shutdown();
+    while serving.join_next().await.is_some() {}
+    proxy.tickets.abandon_all();
+    if !proxy.reporter.in_flight.settled(proxy.drain).await {
+        (proxy.reporter.journal)("maknae-proxy: outcomes still unreported at shutdown".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -195,6 +247,22 @@ mod tests {
             },
             proc_net_max_bytes: 1 << 20,
         }
+    }
+
+    /// An address whose connect neither completes nor fails: unrouted documentation space,
+    /// probed first so a network that answers it fails the test loudly.
+    async fn stalled() -> SocketAddr {
+        for candidate in ["192.0.2.1:9", "198.51.100.1:9", "10.255.255.1:9"] {
+            let addr: SocketAddr = candidate.parse().unwrap();
+            let probe = TcpStream::connect(addr);
+            if tokio::time::timeout(Duration::from_millis(500), probe)
+                .await
+                .is_err()
+            {
+                return addr;
+            }
+        }
+        panic!("no candidate address stalls a connect on this network");
     }
 
     fn now_ms() -> u64 {
@@ -410,7 +478,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_absent_kernel_socket_is_a_503_within_decide() {
+    async fn an_absent_kernel_socket_is_a_503_naming_maknaed_unavailable() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let p = run_with(
             file(dir.path().join("absent.sock"), 2_000),
@@ -551,6 +619,112 @@ mod tests {
             }
         );
         eventually("the ticket is forgotten", || p.tickets.held() == 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ticket_whose_connect_never_ends_is_abandoned_once_after_expiry() {
+        let target = stalled().await;
+        let fake = admitting(ScreenRule::Literal(target.ip()), 300);
+        let mut f = file(fake.path(), 2_000);
+        f.bounds.connect_ms = 2_500;
+        f.bounds.drain_ms = 300;
+        let p = run_with(f, Arc::new(|_, _, _| Ok(PEER_UID))).await;
+        let mut s = TcpStream::connect(p.addr).await.unwrap();
+        s.write_all(connect(target, &basic(SENTINEL)).as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(s);
+        eventually("the ticket is abandoned", || p.tickets.held() == 0).await;
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        assert_eq!(
+            closes(&fake),
+            vec![ProxyFrame::Closed {
+                ticket: "ticket-1".into(),
+                reason: "abandoned".into(),
+                bytes_up: 0,
+                bytes_down: 0,
+                duration_ms: 0,
+            }]
+        );
+        assert_eq!(p.tickets.held(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_delivers_the_closes_of_open_tunnels_before_it_returns() {
+        let fake = start(
+            Duration::from_millis(200),
+            Arc::new(|f| match f {
+                ProxyFrame::Decide { .. } => Some(ProxyReply::Admit {
+                    ticket: "ticket-1".into(),
+                    capacity_key: "subject-566".into(),
+                    expires_at_unix_ms: now_ms() + 60_000,
+                    screen: ScreenRule::Literal("127.0.0.1".parse().unwrap()),
+                }),
+                ProxyFrame::Closed { .. } => Some(ProxyReply::Recorded),
+            }),
+        );
+        let (journal, _lines) = capture::journal();
+        let mut f = file(fake.path(), 2_000);
+        f.bounds.drain_ms = 1_000;
+        let p = proxy(&f, me(), Arc::new(|_, _, _| Ok(PEER_UID)), journal).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let tickets = Arc::clone(&p.tickets);
+        let served = tokio::spawn(async move {
+            serve_until(&p, vec![listener], async {
+                let _ = stopped.await;
+            })
+            .await
+        });
+        let (mut s, h) = ask(addr, connect(echo().await, &basic(SENTINEL))).await;
+        assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+        s.write_all(b"x").await.unwrap();
+        let mut one = [0u8; 1];
+        s.read_exact(&mut one).await.unwrap();
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reported = closes(&fake);
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(
+            matches!(&reported[0], ProxyFrame::Closed { ticket, .. } if ticket == "ticket-1"),
+            "{reported:?}"
+        );
+        assert_eq!(tickets.held(), 0);
+        drop(s);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_journals_outcomes_still_unreported_after_the_drain() {
+        let fake = start(
+            Duration::from_secs(5),
+            Arc::new(|_| Some(ProxyReply::Recorded)),
+        );
+        let (journal, lines) = capture::journal();
+        let mut f = file(fake.path(), 2_000);
+        f.bounds.drain_ms = 100;
+        let p = proxy(&f, me(), Arc::new(|_, _, _| Ok(PEER_UID)), journal).unwrap();
+        let _ = p
+            .tickets
+            .admit("held".into(), ScreenRule::Named, 7, Duration::from_secs(60));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            serve_until(&p, vec![listener], async {}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec!["maknae-proxy: outcomes still unreported at shutdown".to_owned()]
+        );
+        assert_eq!(p.tickets.held(), 0);
     }
 
     #[test]

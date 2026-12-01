@@ -15,10 +15,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use maknae_config::ProxyFile;
-use microkosmos_proxy_engine::TcpAcceptor;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::task::JoinSet;
 
 use crate::audit::Journal;
 use crate::policy::PeerLookup;
@@ -73,23 +71,19 @@ async fn serve(
     let proxy = boot::proxy(&file, kernel_uid, lookup, journal)?;
     let mut terminate = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
-    let mut serving = JoinSet::new();
+    let mut listeners = Vec::with_capacity(file.listen.len());
     for addr in &file.listen {
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
-        let engine = proxy.engine.clone();
-        serving.spawn(async move { engine.serve(TcpAcceptor::new(listener, None)).await });
+        listeners.push(listener);
     }
     eprintln!("maknae-proxy: listening on {:?}", file.listen);
-    tokio::select! {
-        _ = terminate.recv() => {}
-        _ = interrupt.recv() => {}
-        Some(ended) = serving.join_next() => {
-            return Err(format!("a listener stopped: {ended:?}"));
+    let stop = async {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
         }
-    }
-    proxy.engine.shutdown();
-    while serving.join_next().await.is_some() {}
-    Ok(())
+    };
+    boot::serve_until(&proxy, listeners, stop).await
 }

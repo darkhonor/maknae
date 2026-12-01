@@ -121,7 +121,10 @@ pub(crate) fn settle(
             challenge()
         }
         Ok(ProxyReply::Refuse { status, reason }) => Decision::Refuse {
-            status: StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+            status: StatusCode::from_u16(status)
+                .ok()
+                .filter(|s| s.is_client_error() || s.is_server_error())
+                .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
             reason,
         },
         Ok(ProxyReply::Recorded) => unavailable("answered out of turn"),
@@ -378,10 +381,23 @@ mod tests {
                 "the connecting uid is not the grant's (mismatch)".into()
             ))
         );
-        assert_eq!(
-            refusal(&settle(Ok(refuse(7)), 1, &t, &j)).map(|r| r.0),
-            Some(StatusCode::SERVICE_UNAVAILABLE)
-        );
+        for (sent, kept) in [
+            (7, StatusCode::SERVICE_UNAVAILABLE),
+            (200, StatusCode::SERVICE_UNAVAILABLE),
+            (302, StatusCode::SERVICE_UNAVAILABLE),
+            (399, StatusCode::SERVICE_UNAVAILABLE),
+            (600, StatusCode::SERVICE_UNAVAILABLE),
+            (400, StatusCode::BAD_REQUEST),
+            (499, StatusCode::from_u16(499).unwrap()),
+            (500, StatusCode::INTERNAL_SERVER_ERROR),
+            (599, StatusCode::from_u16(599).unwrap()),
+        ] {
+            assert_eq!(
+                refusal(&settle(Ok(refuse(sent)), 1, &t, &j)).map(|r| r.0),
+                Some(kept),
+                "{sent}"
+            );
+        }
         assert!(lines.lock().unwrap().is_empty());
         let unavailable = Some((StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE.to_owned()));
         assert_eq!(
@@ -424,6 +440,7 @@ mod tests {
             tickets: Arc::clone(&tickets),
             journal,
             runtime: tokio::runtime::Handle::current(),
+            in_flight: Arc::default(),
         });
         let policy = KernelPolicy {
             kernel,

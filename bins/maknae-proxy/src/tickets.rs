@@ -1,10 +1,11 @@
 //! Admitted tickets: each one's screen rule and revoker, grouped by a keyed digest of the
-//! identity that was admitted, with one timer per group that revokes every ticket in it.
+//! identity that was admitted, with one timer per group that revokes every ticket in it and
+//! abandons, after a grace, any the engine never reported.
 
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use maknae_proto::{ProxyIdentityHex, ScreenRule};
@@ -19,6 +20,7 @@ struct Entry {
 
 struct Group {
     tickets: Vec<String>,
+    generation: u64,
     timer: AbortHandle,
 }
 
@@ -26,7 +28,11 @@ struct Group {
 struct State {
     tickets: HashMap<String, Entry>,
     groups: HashMap<u64, Group>,
+    generations: u64,
 }
+
+/// Reports a ticket the engine never reported, and releases it.
+pub(crate) type Abandon = Box<dyn Fn(&str) + Send + Sync>;
 
 /// The state is changed entry by entry under one lock hold, so a holder that panicked leaves
 /// it valid and the lock is recovered.
@@ -34,9 +40,23 @@ struct State {
 pub(crate) struct Tickets {
     keys: RandomState,
     state: Mutex<State>,
+    grace: Duration,
+    abandon: OnceLock<Abandon>,
 }
 
 impl Tickets {
+    /// A ticket still held `grace` after its identity's tunnels were revoked is abandoned.
+    pub(crate) fn new(grace: Duration) -> Self {
+        Self {
+            grace,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn on_abandon(&self, abandon: Abandon) {
+        let _ = self.abandon.set(abandon);
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -55,11 +75,19 @@ impl Tickets {
     ) -> Revocation {
         let (revoker, revocation) = revocation();
         let mut state = self.state();
-        let group = state.groups.entry(digest).or_insert_with(|| Group {
-            tickets: Vec::new(),
-            timer: self.timer(digest, expires_in),
-        });
-        group.tickets.push(ticket.clone());
+        if !state.groups.contains_key(&digest) {
+            state.generations += 1;
+            let generation = state.generations;
+            let group = Group {
+                tickets: Vec::new(),
+                generation,
+                timer: self.timer(digest, generation, expires_in),
+            };
+            state.groups.insert(digest, group);
+        }
+        if let Some(group) = state.groups.get_mut(&digest) {
+            group.tickets.push(ticket.clone());
+        }
         state.tickets.insert(
             ticket,
             Entry {
@@ -71,12 +99,12 @@ impl Tickets {
         revocation
     }
 
-    fn timer(self: &Arc<Self>, digest: u64, wait: Duration) -> AbortHandle {
+    fn timer(self: &Arc<Self>, digest: u64, generation: u64, wait: Duration) -> AbortHandle {
         let tickets = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             if let Some(tickets) = tickets.upgrade() {
-                tickets.revoke_identity(digest);
+                tickets.end_group(digest, Some(generation));
             }
         })
         .abort_handle()
@@ -86,17 +114,59 @@ impl Tickets {
         self.state().tickets.get(ticket).map(|e| e.screen)
     }
 
-    /// Revokes every ticket the identity holds; each stays held until its outcome is reported.
-    pub(crate) fn revoke_identity(&self, digest: u64) {
-        let mut state = self.state();
-        let Some(group) = state.groups.remove(&digest) else {
-            return;
-        };
-        group.timer.abort();
-        for ticket in &group.tickets {
-            if let Some(entry) = state.tickets.get(ticket) {
-                entry.revoker.revoke(RevokeReason::Revoked);
+    /// Revokes every ticket the identity holds; one still held after the grace is abandoned.
+    pub(crate) fn revoke_identity(self: &Arc<Self>, digest: u64) {
+        self.end_group(digest, None);
+    }
+
+    fn end_group(self: &Arc<Self>, digest: u64, generation: Option<u64>) {
+        let ended = {
+            let mut state = self.state();
+            match state.groups.get(&digest) {
+                Some(g) if generation.is_none_or(|n| n == g.generation) => {}
+                _ => return,
             }
+            let Some(group) = state.groups.remove(&digest) else {
+                return;
+            };
+            group.timer.abort();
+            for ticket in &group.tickets {
+                if let Some(entry) = state.tickets.get(ticket) {
+                    entry.revoker.revoke(RevokeReason::Revoked);
+                }
+            }
+            group.tickets
+        };
+        let tickets = Arc::downgrade(self);
+        let grace = self.grace;
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            if let Some(tickets) = tickets.upgrade() {
+                for ticket in ended {
+                    tickets.abandon(&ticket);
+                }
+            }
+        });
+    }
+
+    /// Abandons `ticket` if it is still held; the abandon sink releases it.
+    fn abandon(&self, ticket: &str) {
+        if self.screen_of(ticket).is_none() {
+            return;
+        }
+        match self.abandon.get() {
+            Some(abandon) => abandon(ticket),
+            None => {
+                self.release(ticket);
+            }
+        }
+    }
+
+    /// Abandons every ticket still held, at shutdown.
+    pub(crate) fn abandon_all(&self) {
+        let held: Vec<String> = self.state().tickets.keys().cloned().collect();
+        for ticket in held {
+            self.abandon(&ticket);
         }
     }
 
@@ -153,6 +223,19 @@ mod tests {
         Duration::from_millis(ms)
     }
 
+    fn table(grace_ms: u64) -> Arc<Tickets> {
+        Arc::new(Tickets::new(Duration::from_millis(grace_ms)))
+    }
+
+    fn recording(t: &Tickets) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = Arc::clone(&seen);
+        t.on_abandon(Box::new(move |ticket| {
+            into.lock().unwrap().push(ticket.to_owned())
+        }));
+        seen
+    }
+
     async fn fired(mut r: Revocation, within: Duration) -> Option<RevokeReason> {
         tokio::time::timeout(within, r.fired()).await.ok()
     }
@@ -166,7 +249,7 @@ mod tests {
 
     #[tokio::test]
     async fn expiry_revokes_every_ticket_of_the_identity_and_no_other() {
-        let t = Arc::new(Tickets::default());
+        let t = table(60_000);
         let (a, b) = (t.digest(&identity('a')), t.digest(&identity('b')));
         let r1 = t.admit("1".into(), ScreenRule::Named, a, later(150));
         let r2 = t.admit("2".into(), ScreenRule::Named, a, later(150));
@@ -182,7 +265,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_identity_revoked_now_revokes_its_tickets_and_drops_its_timer() {
-        let t = Arc::new(Tickets::default());
+        let t = table(60_000);
         let a = t.digest(&identity('a'));
         let r = t.admit("1".into(), ScreenRule::Named, a, later(60_000));
         t.revoke_identity(a);
@@ -197,7 +280,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_past_expiry_revokes_at_once() {
-        let t = Arc::new(Tickets::default());
+        let t = table(60_000);
         let a = t.digest(&identity('a'));
         let r = t.admit("1".into(), ScreenRule::Named, a, Duration::ZERO);
         assert_eq!(
@@ -208,7 +291,7 @@ mod tests {
 
     #[tokio::test]
     async fn release_forgets_the_ticket_and_the_last_one_drops_the_group_without_revoking() {
-        let t = Arc::new(Tickets::default());
+        let t = table(60_000);
         let a = t.digest(&identity('a'));
         let lit = ScreenRule::Literal("192.0.2.7".parse().unwrap());
         let _r1 = t.admit("1".into(), lit, a, later(150));
@@ -237,7 +320,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_timer_does_not_keep_the_table_alive() {
-        let t = Arc::new(Tickets::default());
+        let t = table(60_000);
         let a = t.digest(&identity('a'));
         let r = t.admit("1".into(), ScreenRule::Named, a, later(100));
         let weak = Arc::downgrade(&t);
@@ -247,5 +330,79 @@ mod tests {
             fired(r, Duration::from_secs(1)).await,
             Some(RevokeReason::Revoked)
         );
+    }
+
+    #[tokio::test]
+    async fn a_ticket_the_engine_never_reports_is_abandoned_once_after_the_grace() {
+        let t = table(150);
+        let seen = recording(&t);
+        let a = t.digest(&identity('a'));
+        let _r = t.admit("1".into(), ScreenRule::Named, a, later(50));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(seen.lock().unwrap().is_empty());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(*seen.lock().unwrap(), vec!["1".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn without_a_sink_an_abandoned_ticket_is_released() {
+        let t = table(50);
+        let a = t.digest(&identity('a'));
+        let _r = t.admit("1".into(), ScreenRule::Named, a, later(50));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!((t.held(), t.groups()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_ticket_reported_within_the_grace_is_not_abandoned() {
+        let t = table(300);
+        let seen = recording(&t);
+        let a = t.digest(&identity('a'));
+        let r = t.admit("1".into(), ScreenRule::Named, a, later(50));
+        assert_eq!(
+            fired(r, Duration::from_secs(1)).await,
+            Some(RevokeReason::Revoked)
+        );
+        assert!(t.release("1"));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_challenge_abandons_what_the_engine_never_reports() {
+        let t = table(50);
+        let seen = recording(&t);
+        let a = t.digest(&identity('a'));
+        let _r = t.admit("1".into(), ScreenRule::Named, a, later(60_000));
+        t.revoke_identity(a);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(*seen.lock().unwrap(), vec!["1".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn abandon_all_abandons_every_held_ticket() {
+        let t = table(60_000);
+        let seen = recording(&t);
+        let (a, b) = (t.digest(&identity('a')), t.digest(&identity('b')));
+        let _r1 = t.admit("1".into(), ScreenRule::Named, a, later(60_000));
+        let _r2 = t.admit("2".into(), ScreenRule::Named, b, later(60_000));
+        t.abandon_all();
+        let mut got = seen.lock().unwrap().clone();
+        got.sort();
+        assert_eq!(got, vec!["1".to_owned(), "2".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn a_stale_timer_cannot_end_a_newer_group_of_the_same_identity() {
+        let t = table(60_000);
+        let a = t.digest(&identity('a'));
+        let _r1 = t.admit("1".into(), ScreenRule::Named, a, later(60_000));
+        assert!(t.release("1"));
+        let r2 = t.admit("2".into(), ScreenRule::Named, a, later(60_000));
+        t.end_group(a, Some(1));
+        assert_eq!(fired(r2, Duration::from_millis(200)).await, None);
+        assert_eq!(t.groups(), 1);
+        t.end_group(a, Some(2));
+        assert_eq!(t.groups(), 0);
     }
 }

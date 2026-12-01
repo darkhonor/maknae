@@ -1,23 +1,70 @@
 //! The engine's audit seam: an admitted ticket's one outcome goes to `maknaed` as a `Closed`
 //! frame; a refusal before admission, which `maknaed` never saw, goes to the journal.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use maknae_proto::{ProxyFrame, ProxyReply};
 use microkosmos_proxy_engine::{Audit, CloseReason, Direction, Event, EventKind, Stage};
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 
 use crate::kernel::Kernel;
 use crate::tickets::Tickets;
 
 pub(crate) type Journal = Arc<dyn Fn(String) + Send + Sync>;
 
+/// The reason a ticket the engine never reported is closed with.
+pub(crate) const UNREPORTED: &str = "abandoned";
+
+/// Reports still being sent, so a shutdown can wait for them.
+#[derive(Default)]
+pub(crate) struct InFlight {
+    count: AtomicUsize,
+    idle: Notify,
+}
+
+struct Flight(Arc<InFlight>);
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+impl InFlight {
+    fn start(self: &Arc<Self>) -> Flight {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        Flight(Arc::clone(self))
+    }
+
+    /// True once no report is in flight; false if `bound` passed first.
+    pub(crate) async fn settled(&self, bound: Duration) -> bool {
+        tokio::time::timeout(bound, async {
+            loop {
+                let idle = self.idle.notified();
+                tokio::pin!(idle);
+                idle.as_mut().enable();
+                if self.count.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                idle.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
 pub(crate) struct Reporter {
     pub(crate) kernel: Arc<Kernel>,
     pub(crate) tickets: Arc<Tickets>,
     pub(crate) journal: Journal,
     pub(crate) runtime: Handle,
+    pub(crate) in_flight: Arc<InFlight>,
 }
 
 pub(crate) struct Outcome {
@@ -42,7 +89,9 @@ impl Reporter {
         };
         let kernel = Arc::clone(&self.kernel);
         let journal = Arc::clone(&self.journal);
+        let flight = self.in_flight.start();
         self.runtime.spawn(async move {
+            let _flight = flight;
             let why = match kernel.exchange(&frame).await {
                 Ok(ProxyReply::Recorded) => return,
                 Ok(ProxyReply::Refuse { status, reason }) => format!("refused {status}: {reason}"),
@@ -197,6 +246,7 @@ mod tests {
             tickets: Arc::clone(&tickets),
             journal,
             runtime: Handle::current(),
+            in_flight: Arc::default(),
         });
         Rig {
             fake,
@@ -403,5 +453,23 @@ mod tests {
     fn a_duration_past_u64_milliseconds_saturates() {
         assert_eq!(duration_ms(Duration::MAX), u64::MAX);
         assert_eq!(duration_ms(Duration::from_millis(5)), 5);
+    }
+
+    #[tokio::test]
+    async fn settled_waits_for_every_report_in_flight_within_its_bound() {
+        let in_flight = Arc::new(InFlight::default());
+        assert!(in_flight.settled(Duration::from_millis(10)).await);
+        let a = in_flight.start();
+        let b = in_flight.start();
+        assert!(!in_flight.settled(Duration::from_millis(50)).await);
+        drop(a);
+        assert!(!in_flight.settled(Duration::from_millis(50)).await);
+        let waiter = {
+            let in_flight = Arc::clone(&in_flight);
+            tokio::spawn(async move { in_flight.settled(Duration::from_secs(5)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(b);
+        assert!(waiter.await.unwrap());
     }
 }

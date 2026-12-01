@@ -175,8 +175,8 @@ p2_fixture() { # [<member>:<crate>]... — each <member> takes a normal dependen
   local fixture members m edge dir kind
   fixture="$(mktemp -d -p "$NC_TMP")"
   members=''
-  for m in "${PRIVILEGED_CRATES[@]}" maknae-loop maknae-agent maknaed maknae maknae-agentd maknae-egress maknae-spifc; do
-    case "$m" in maknaed|maknae|maknae-agentd|maknae-egress|maknae-spifc) dir="bins/$m"; kind=bin ;; *) dir="crates/$m"; kind=lib ;; esac
+  for m in "${PRIVILEGED_CRATES[@]}" maknae-loop maknae-agent maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc; do
+    case "$m" in maknaed|maknae|maknae-agentd|maknae-egress|maknae-proxy|maknae-spifc) dir="bins/$m"; kind=bin ;; *) dir="crates/$m"; kind=lib ;; esac
     mkdir -p "$fixture/$dir/src"
     {
       printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2021"\n[dependencies]\n' "$m"
@@ -222,6 +222,9 @@ expect_reject_because "p2/daemon-links-loop" \
 expect_reject_because "p2/egress-links-loop" \
   "untrusted loop crate 'maknae-loop' is reachable from 'maknae-egress' (P2-loop)" \
   "$here/p2-invert-tree.sh" "$(p2_fixture maknae-egress:maknae-loop)"
+expect_reject_because "p2/loop-reachable-from-proxy" \
+  "untrusted loop crate 'maknae-loop' is reachable from 'maknae-proxy' (P2-loop)" \
+  "$here/p2-invert-tree.sh" "$(p2_fixture maknae-proxy:maknae-loop)"
 expect_reject_because "p2/spifc-links-agent" \
   "untrusted loop crate 'maknae-agent' is reachable from 'maknae-spifc' (P2-loop)" \
   "$here/p2-invert-tree.sh" "$(p2_fixture maknae-spifc:maknae-agent)"
@@ -651,7 +654,7 @@ frp_fixture() {
   cat > "$root/Cargo.toml" <<'EOF_G'
 [workspace]
 resolver = "3"
-members = ["crates/maknae-config", "crates/maknae-vault", "crates/maknae-crypto", "crates/maknae-loop", "crates/maknae-audit-append", "bins/maknaed", "bins/maknae", "bins/maknae-agentd", "bins/maknae-egress", "bins/maknae-spifc"]
+members = ["crates/maknae-config", "crates/maknae-vault", "crates/maknae-crypto", "crates/maknae-loop", "crates/maknae-audit-append", "bins/maknaed", "bins/maknae", "bins/maknae-agentd", "bins/maknae-egress", "bins/maknae-proxy", "bins/maknae-spifc"]
 EOF_G
   for crate in maknae-config maknae-vault maknae-crypto maknae-loop maknae-audit-append; do
     mkdir -p "$root/crates/$crate/src"
@@ -666,7 +669,7 @@ hermetic-test-seam = []
 test-support = []
 EOF_G
   done
-  for bin in maknaed maknae maknae-agentd maknae-egress maknae-spifc; do
+  for bin in maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc; do
     mkdir -p "$root/bins/$bin/src"
     echo 'fn main() {}' > "$root/bins/$bin/src/main.rs"
     {
@@ -694,6 +697,8 @@ expect_reject_because "feature-resolution-pin/agentd-enables-audit-append-test-s
   "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-agentd maknae-audit-append test-support)"
 expect_reject_because "feature-resolution-pin/agentd-enables-vault-test-support" "maknae-agentd's normal resolution enables maknae-vault/test-support" \
   "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-agentd maknae-vault test-support)"
+expect_reject_because "feature-resolution-pin/proxy-enables-config-seam" "maknae-proxy's normal resolution enables hermetic-test-seam" \
+  "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-proxy maknae-config hermetic-test-seam)"
 expect_accept "feature-resolution-pin/clean" "feature-resolution-pin: ok" \
   "$here/feature-resolution-pin.sh" "$(frp_fixture "" "" "")"
 
