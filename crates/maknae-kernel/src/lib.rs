@@ -37,6 +37,7 @@ mod partition_authz;
 mod posture;
 mod provider_choice;
 mod proxy_identity;
+mod proxy_socket;
 mod reach;
 pub mod reload;
 mod run;

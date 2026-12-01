@@ -45,6 +45,8 @@ SURFACE=(
   "crates/maknae-config/src/transport.rs|TransportConfig|transport|6|config"
   # The `egress` section (#240): the deputy's socket, the provider deadline and the reach deadline (#168).
   "crates/maknae-config/src/egress_cfg.rs|EgressConfig|egress|3|config"
+  # The `proxy` section (#566): the socket maknae-proxy asks.
+  "crates/maknae-config/src/proxy_cfg.rs|ProxyConfig|proxy|1|config"
   "crates/maknae-config/src/audit_cfg.rs|AuditConfig|audit|4|config"
   "crates/maknae-config/src/principal.rs|Principal|principal|2|config"
   "crates/maknae-config/src/deployment.rs|Deployment|deployment|2|config"
@@ -449,6 +451,7 @@ PAYLOAD_DISPOSITIONS=(
   "BoardListing|bytes"   # #714: the caller's own board's posts, each released only on its own board.read Permit, with their sequences and holds
   "BoardSeen|unit"   # #715: the caller's own seen mark was set; carries nothing
   "ToolPermitted|unit"   # #771: a tool.invoke Permit; the signed launch obligation rides Response.obligations
+  "ToolPermittedProxy|bytes"   # #566: the invocation's own proxy identity, released only on the tool.invoke Permit that minted it
 )
 payload_variants="$(awk '
   /^pub enum Payload \{/ { inenum=1; next }

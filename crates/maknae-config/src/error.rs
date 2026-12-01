@@ -114,6 +114,8 @@ pub enum ConfigError {
     InvalidDeployment(String),
     /// The `board` section is not a map, or `board.enabled` is not a boolean.
     InvalidBoard(String),
+    /// The `proxy` section is not a map, or `proxy.socket_path` is not an absolute path.
+    InvalidProxy(String),
     /// `~/.maknae/providers.yaml` was refused, or names no entry that can be selected.
     UserProviders(String),
     /// A persisted baseline section is not the canonical JSON this crate writes (#490).
@@ -226,6 +228,7 @@ impl std::fmt::Display for ConfigError {
             ConfigError::InvalidBoard(reason) => {
                 write!(f, "invalid board config: {reason}")
             }
+            ConfigError::InvalidProxy(reason) => write!(f, "invalid proxy config: {reason}"),
             ConfigError::UserProviders(reason) => {
                 write!(f, "providers.yaml: {reason}")
             }

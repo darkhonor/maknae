@@ -134,6 +134,7 @@ pub fn config_view_of(v: &Validated) -> ConfigView {
             vault_user_auth_mount: vc.as_ref().map(|c| c.user_auth.mount.clone()),
             vault_plane_key: vc.as_ref().map(|c| c.plane_key.as_str().to_string()),
             egress: &v.egress,
+            proxy: &v.proxy,
         },
     )
 }

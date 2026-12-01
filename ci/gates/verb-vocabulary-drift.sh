@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Exact-inventory gate over the action vocabulary (#67, spec R7).
 #
-# Five closed vocabularies must each match the manifest exactly, BOTH
+# Six closed vocabularies must each match the manifest exactly, BOTH
 # directions: a term with no manifest entry fails, and a manifest entry with no
 # term fails. The gate asserts a DECISION WAS RECORDED for every term — it never
 # asserts a grant exists; "not-granted" is a valid and usually correct entry.
@@ -54,6 +54,16 @@ if [ ! -s "$tmp/vocab" ]; then
   exit 1
 fi
 cat "$tmp/vocab" >> "$tmp/code"
+
+# 6. channel actions — the CHANNEL_ACTIONS constant (#566): decided on a channel of their own,
+# never for a Verb. One line, and zero rows fails, as for the vocabulary.
+awk '/^pub const CHANNEL_ACTIONS/{ while (match($0, /"[a-z0-9_.]+"/)) { print "channel-action\t" substr($0,RSTART+1,RLENGTH-2); $0=substr($0,RSTART+RLENGTH) } }' \
+  "$HANDLER" | sort -u > "$tmp/channel"
+if [ ! -s "$tmp/channel" ]; then
+  echo "FAIL: no CHANNEL_ACTIONS terms read from $HANDLER (want one line: pub const CHANNEL_ACTIONS ...)"
+  exit 1
+fi
+cat "$tmp/channel" >> "$tmp/code"
 
 sort -u "$tmp/code" -o "$tmp/code"
 grep -v '^#' "$MANIFEST" | grep -v '^[[:space:]]*$' | cut -f1,2 | sort -u > "$tmp/manifest"
@@ -123,6 +133,7 @@ bad_clause=$(awk -F'	' '
     clause["grantable|grantable-shipped-granted"] = "operator MAY grant per-role via `roles:`; the shipped authz.yaml grants it to admin"
     clause["grantable|grantable-shipped-granted-admin-and-user"] = "operator MAY grant per-role via roles:; the shipped authz.yaml grants it to admin and user"
     clause["action-vocab|subject-limitable"]      = "a `subjects:` actions list may limit it; it never grants"
+    clause["channel-action|tool-invoke-grant"]    = "decided on its own channel, never for a Verb; permitted only on the role'\''s `tool.invoke` grant"
   }
   /^#/ || !NF { next }
   {

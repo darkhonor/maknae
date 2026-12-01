@@ -433,6 +433,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         let who = Grantee {
             subject: grantee,
             uid,
+            lane,
             stamp: match &stamped {
                 None => GrantStamp::Client,
                 Some((agent, task)) => GrantStamp::Agent {
@@ -510,6 +511,7 @@ pub(crate) struct ProxyReach {
 pub(crate) struct Grantee {
     subject: String,
     uid: u32,
+    lane: Lane,
     stamp: GrantStamp,
 }
 
@@ -543,6 +545,7 @@ fn minted(
         subject: who.subject,
         role: cited.role.unwrap_or_default().to_owned(),
         stamp: who.stamp,
+        lane: who.lane,
         run_as_uid: who.uid,
         sites: reach.sites,
         expires_at: std::time::UNIX_EPOCH + Duration::from_millis(reach.deadline_ms),
@@ -1212,6 +1215,7 @@ mod tests {
         Grantee {
             subject: "alice".into(),
             uid: 501,
+            lane: Lane::Remote,
             stamp: GrantStamp::Client,
         }
     }
@@ -1317,6 +1321,7 @@ mod tests {
             ("alice", "user", 501)
         );
         assert_eq!(grant.stamp, GrantStamp::Client);
+        assert_eq!(grant.lane, Lane::Remote);
         assert_eq!(
             grant.expires_at,
             std::time::UNIX_EPOCH + Duration::from_millis(301_000)

@@ -351,6 +351,8 @@ const DISCLOSABLE: &[&str] = &[
     "egress.socket_path",
     "egress.deadline_ms",
     "egress.reach_deadline_ms",
+    // The `proxy` section (#566): where the daemon binds the socket the proxy asks.
+    "proxy.socket_path",
     "transport.socket_path",
     "transport.agent_socket_path",
     "transport.max_connections",
@@ -751,6 +753,7 @@ pub struct ResolvedSettings<'a> {
     /// The `egress` section as resolved (#240): both keys default, so both are
     /// always present here.
     pub egress: &'a crate::EgressConfig,
+    pub proxy: &'a crate::ProxyConfig,
 }
 
 /// The complete `admin.config.show` view: the file walk, plus every resolved
@@ -834,6 +837,14 @@ pub fn effective_view(
                 Some(r.egress.reach_deadline_ms.to_string()),
             ),
         ],
+    );
+    Document::merge_resolved(
+        &mut v,
+        "proxy",
+        &[(
+            "socket_path",
+            Some(r.proxy.socket_path.display().to_string()),
+        )],
     );
     v
 }
@@ -1174,6 +1185,7 @@ mod tests {
                 vault_user_auth_mount: None,
                 vault_plane_key: None,
                 egress: &crate::EgressConfig::default(),
+                proxy: &crate::ProxyConfig::default(),
             },
         );
         assert_eq!(
@@ -1198,6 +1210,7 @@ mod tests {
                 vault_user_auth_mount: None,
                 vault_plane_key: None,
                 egress: &crate::EgressConfig::default(),
+                proxy: &crate::ProxyConfig::default(),
             },
         );
         assert_eq!(v2["audit"]["siem"], MASK);
@@ -1227,6 +1240,7 @@ mod tests {
                 vault_user_auth_mount: Some("maknae-userpass".into()),
                 vault_plane_key: Some("ml-dsa-87".into()),
                 egress: &crate::EgressConfig::default(),
+                proxy: &crate::ProxyConfig::default(),
             },
         );
         assert_eq!(v["transport"]["prompt_max_bytes"], "1048576");
@@ -1240,6 +1254,13 @@ mod tests {
         // merge passed every other test and the disclosure gate.
         assert_eq!(v["egress"]["socket_path"], "/run/maknae-egress/egress.sock");
         assert_eq!(v["egress"]["deadline_ms"], "280000");
+        assert_eq!(
+            v["proxy"]["socket_path"],
+            crate::ProxyConfig::default()
+                .socket_path
+                .display()
+                .to_string()
+        );
     }
 
     #[test]
@@ -1285,6 +1306,7 @@ mod tests {
                 vault_user_auth_mount: None,
                 vault_plane_key: None,
                 egress: &egress,
+                proxy: &crate::ProxyConfig::default(),
             },
         );
         assert_eq!(v["egress"]["reach_deadline_ms"], "45000");
@@ -1311,6 +1333,7 @@ mod tests {
                 vault_user_auth_mount: None,
                 vault_plane_key: None,
                 egress: &crate::EgressConfig::default(),
+                proxy: &crate::ProxyConfig::default(),
             },
         );
         assert_eq!(
@@ -1576,6 +1599,7 @@ mod tests {
             (crate::TRANSPORT_SECTION, &crate::transport::TRANSPORT_KEYS),
             (crate::PRINCIPAL_SECTION, &crate::principal::PRINCIPAL_KEYS),
             (crate::EGRESS_SECTION, &crate::egress_cfg::EGRESS_KEYS),
+            (crate::PROXY_SECTION, &crate::proxy_cfg::PROXY_KEYS),
             (crate::PROVIDERS_SECTION, &crate::providers::PROVIDER_KEYS),
             (crate::FORGES_SECTION, &crate::forges::FORGE_KEYS),
             (
@@ -1699,6 +1723,11 @@ mod tests {
                 include_str!("egress_cfg.rs"),
                 "EgressConfig",
                 &crate::egress_cfg::EGRESS_KEYS,
+            ),
+            (
+                include_str!("proxy_cfg.rs"),
+                "ProxyConfig",
+                &crate::proxy_cfg::PROXY_KEYS,
             ),
             (
                 include_str!("providers.rs"),

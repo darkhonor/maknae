@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use maknae_config::{AgentId, Site};
 use maknae_io::Zeroizing;
 use maknae_proto::{InvocationId, ProxyIdentityHex};
+use maknae_security::Lane;
 
 use crate::handler::TaskStamp;
 
@@ -29,6 +30,7 @@ pub struct ProxyGrant {
     pub subject: String,
     pub role: String,
     pub stamp: GrantStamp,
+    pub lane: Lane,
     pub run_as_uid: u32,
     pub sites: Vec<Site>,
     pub expires_at: SystemTime,
@@ -132,6 +134,7 @@ mod tests {
             subject: format!("subject-{tag}"),
             role: "dev".into(),
             stamp: GrantStamp::Client,
+            lane: Lane::Local,
             run_as_uid: 501,
             sites: vec![Site::parse("github.com").unwrap()],
             expires_at: at(expires),

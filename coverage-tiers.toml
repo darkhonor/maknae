@@ -71,6 +71,9 @@ files = [
   "crates/maknae-kernel/src/tool_invoke.rs",
   # #566: the per-invocation proxy identity; a wrong arm resolves a stranger's bearer to a grant.
   "crates/maknae-kernel/src/proxy_identity.rs",
+  # #566: the proxy channel's net.connect decision and ticket table; a wrong arm admits a
+  # connection the grant never allowed.
+  "crates/maknae-kernel/src/proxy_socket.rs",
   # #161: fs.list's per-entry decisions, bounds and order; a wrong arm releases a
   # withheld name.
   "crates/maknae-kernel/src/listing.rs",
@@ -341,6 +344,8 @@ files = [
   "crates/maknae-config/src/forges.rs",
   # #698: the `board` site switch; a wrong arm turns the message board on for the site.
   "crates/maknae-config/src/board.rs",
+  # #566: the `proxy` section; a wrong arm binds the proxy socket where the operator did not say.
+  "crates/maknae-config/src/proxy_cfg.rs",
   # PR-J1 Task 6: the authz policy schema v1 (spec §7; RBAC-decided per ADR-0020) — the
   # Claude-Code/Codex-style permission grammar (Read patterns) a future
   # per-request PDP evaluates, plus the secure fail-closed load (symlink

@@ -189,6 +189,17 @@ pub const ENTRY_LABEL_PREFIX: &str = "entry.";
 pub const RESOURCE_BOARD: &str = "board";
 pub const POST_LABEL_PREFIX: &str = "post.";
 
+/// A `net.connect` request's resource bag, stamped by the kernel from the proxy grant and the
+/// proxy's frame: `host:port` (an IPv6 host bracketed), the grant's sites in canonical form,
+/// the method, and how the connecting uid compared with the grant's.
+pub const RESOURCE_NET_TARGET: &str = "net.target";
+pub const RESOURCE_NET_SITES: &str = "net.sites";
+pub const RESOURCE_NET_METHOD: &str = "net.method";
+pub const RESOURCE_NET_PEER: &str = "net.peer";
+pub const NET_PEER_MATCH: &str = "match";
+pub const NET_PEER_MISMATCH: &str = "mismatch";
+pub const NET_PEER_UNKNOWN: &str = "unknown";
+
 /// Which boundary a request arrived on.
 ///
 /// **Derived from the accepting listener and from nothing else.** Never from a request

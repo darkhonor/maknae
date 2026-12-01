@@ -1,0 +1,1339 @@
+//! The proxy channel (#566): `maknae-proxy` asks whether one connection may open and says when
+//! an admitted one closed. One length-prefixed frame and one reply per connection, answered only
+//! to the `_maknae-proxy` uid.
+
+use std::collections::HashMap;
+use std::net::Ipv6Addr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use maknae_audit_append::{AuditEmit, ConnectionAudit, ConnectionStatus, SessionIds};
+use maknae_config::{Site, SiteHost};
+use maknae_proto::{
+    decode_proxy_frame, encode_proxy_reply, InvocationId, ProxyFrame, ProxyIdentityHex,
+    ProxyMethod, ProxyReply, ScreenRule, PROXY_FRAME_MAX,
+};
+use maknae_security::{
+    combine, finalize, guarded_decide_cited, Action, AttrValue, Attributes, Authorizer, Context,
+    Decision, Request, Resource,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::handler::{Stamp, CHANNEL_ACTIONS};
+use crate::proxy_identity::{GrantStamp, ProxyGrant, ProxyIdentities};
+
+pub(crate) const PROXY_USER: &str = "_maknae-proxy";
+const ACTION: &str = CHANNEL_ACTIONS[0];
+const FORBIDDEN: u16 = 403;
+const UNAVAILABLE: u16 = 503;
+const MALFORMED: u16 = 400;
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
+
+/// `host:port`, an IPv6 address host bracketed.
+pub(crate) fn host_port(host: &str, port: u16) -> String {
+    match host.parse::<Ipv6Addr>() {
+        Ok(_) => format!("[{host}]:{port}"),
+        Err(_) => format!("{host}:{port}"),
+    }
+}
+
+fn peer_of(peer_uid: Option<u32>, run_as: u32) -> &'static str {
+    match peer_uid {
+        Some(uid) if uid == run_as => maknae_security::NET_PEER_MATCH,
+        Some(_) => maknae_security::NET_PEER_MISMATCH,
+        None => maknae_security::NET_PEER_UNKNOWN,
+    }
+}
+
+fn peer_admitted(peer: &str) -> bool {
+    peer == maknae_security::NET_PEER_MATCH
+        || (peer == maknae_security::NET_PEER_UNKNOWN && !cfg!(target_os = "linux"))
+}
+
+fn method_name(method: ProxyMethod) -> &'static str {
+    match method {
+        ProxyMethod::Connect => "connect",
+        ProxyMethod::Forward => "forward",
+    }
+}
+
+/// The `net.connect` request: the subject, stamp and lane of the invocation that holds the
+/// grant, never anything the proxy says of itself.
+pub(crate) fn connect_request(
+    grant: &ProxyGrant,
+    target: &str,
+    method: ProxyMethod,
+    peer: &str,
+) -> Request {
+    let stamp = match &grant.stamp {
+        GrantStamp::Client => Stamp::Client,
+        GrantStamp::Agent { agent, task } => Stamp::Agent {
+            agent,
+            task: task.as_ref(),
+        },
+    };
+    let mut resource = Attributes::new();
+    resource.insert(
+        maknae_security::RESOURCE_NET_TARGET,
+        AttrValue::Str(target.to_owned()),
+    );
+    resource.insert(
+        maknae_security::RESOURCE_NET_SITES,
+        AttrValue::Set(grant.sites.iter().map(Site::canonical).collect()),
+    );
+    resource.insert(
+        maknae_security::RESOURCE_NET_METHOD,
+        AttrValue::Str(method_name(method).into()),
+    );
+    resource.insert(
+        maknae_security::RESOURCE_NET_PEER,
+        AttrValue::Str(peer.to_owned()),
+    );
+    Request {
+        subject: crate::handler::stamp_subject(grant.run_as_uid, None, &stamp),
+        resource: Resource(resource),
+        action: Action(ACTION.into()),
+        context: Context(crate::handler::lane_context(grant.lane)),
+    }
+}
+
+/// The first of the grant's sites that allows the target: a literal address is screened to
+/// itself, a name by the engine's public-address screen.
+pub(crate) fn screen_for(sites: &[Site], host: &str, port: u16) -> Option<ScreenRule> {
+    let site = sites.iter().find(|s| s.allows(host, port))?;
+    Some(match site.host {
+        SiteHost::Addr(addr) => ScreenRule::Literal(addr),
+        SiteHost::Name(_) => ScreenRule::Named,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    Peer,
+    Grant,
+    Site,
+    Unavailable,
+}
+
+impl Stage {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Stage::Peer => "peer",
+            Stage::Grant => "grant",
+            Stage::Site => "site",
+            Stage::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ticket {
+    invocation: InvocationId,
+    host: String,
+    port: u16,
+}
+
+/// One trail record a frame produced, appended before its reply is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Recorded {
+    pub(crate) status: ConnectionStatus,
+    pub(crate) audit: ConnectionAudit,
+    pub(crate) posture: &'static str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Answered {
+    pub(crate) reply: ProxyReply,
+    pub(crate) record: Option<Recorded>,
+    admitted: Option<(String, Ticket)>,
+}
+
+impl Answered {
+    fn bare(reply: ProxyReply) -> Self {
+        Self {
+            reply,
+            record: None,
+            admitted: None,
+        }
+    }
+}
+
+fn refused(grant: &ProxyGrant, host: &str, port: u16, stage: Stage, reason: String) -> Answered {
+    let status = match stage {
+        Stage::Unavailable => UNAVAILABLE,
+        Stage::Peer | Stage::Grant | Stage::Site => FORBIDDEN,
+    };
+    Answered {
+        reply: ProxyReply::Refuse {
+            status,
+            reason: reason.clone(),
+        },
+        record: Some(Recorded {
+            status: ConnectionStatus::Refused,
+            audit: ConnectionAudit {
+                invocation: Some(grant.invocation.to_hex()),
+                host: host.to_owned(),
+                port,
+                stage: Some(stage.as_str().into()),
+                reason: Some(reason),
+                bytes_up: 0,
+                bytes_down: 0,
+                duration_ms: 0,
+            },
+            posture: match stage {
+                Stage::Unavailable => "unavailable",
+                Stage::Peer | Stage::Grant | Stage::Site => "unauthorized",
+            },
+        }),
+        admitted: None,
+    }
+}
+
+fn unix_ms(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn new_ticket() -> Option<String> {
+    let mut raw = [0u8; 16];
+    maknae_crypto::random::fill(&mut raw).ok()?;
+    Some(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The tickets are replaced entry by entry under one lock hold, so a holder that panicked
+/// leaves the table valid and the lock is recovered.
+pub(crate) struct ProxyChannel<P> {
+    authorizer: Arc<P>,
+    identities: Arc<ProxyIdentities>,
+    tickets: Mutex<HashMap<String, Ticket>>,
+    challenged: AtomicU64,
+    decide_timeout: Duration,
+}
+
+impl<P: Authorizer + Send + Sync + 'static> ProxyChannel<P> {
+    pub(crate) fn new(
+        authorizer: Arc<P>,
+        identities: Arc<ProxyIdentities>,
+        decide_timeout: Duration,
+    ) -> Self {
+        Self {
+            authorizer,
+            identities,
+            tickets: Mutex::default(),
+            challenged: AtomicU64::new(0),
+            decide_timeout,
+        }
+    }
+
+    fn tickets(&self) -> std::sync::MutexGuard<'_, HashMap<String, Ticket>> {
+        self.tickets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn challenged(&self) -> u64 {
+        self.challenged.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tickets_held(&self) -> usize {
+        self.tickets().len()
+    }
+
+    /// Records nothing: an unresolved identity names no invocation, and any local uid can send
+    /// one. The count is journaled at each power of two.
+    fn challenge(&self) -> Answered {
+        let n = self.challenged.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            eprintln!("maknaed: proxy: {n} unresolved identities challenged");
+        }
+        Answered::bare(ProxyReply::Challenge)
+    }
+
+    pub(crate) async fn answer(&self, frame: ProxyFrame, now: SystemTime) -> Answered {
+        match frame {
+            ProxyFrame::Decide {
+                identity,
+                host,
+                port,
+                peer_uid,
+                method,
+            } => {
+                self.decide(identity, &host, port, peer_uid, method, now)
+                    .await
+            }
+            ProxyFrame::Closed {
+                ticket,
+                reason,
+                bytes_up,
+                bytes_down,
+                duration_ms,
+            } => match self.tickets().remove(&ticket) {
+                None => Answered::bare(ProxyReply::Refuse {
+                    status: MALFORMED,
+                    reason: "no such ticket".into(),
+                }),
+                Some(t) => Answered {
+                    reply: ProxyReply::Recorded,
+                    record: Some(Recorded {
+                        status: ConnectionStatus::Closed,
+                        audit: ConnectionAudit {
+                            invocation: Some(t.invocation.to_hex()),
+                            host: t.host,
+                            port: t.port,
+                            stage: None,
+                            reason: Some(reason),
+                            bytes_up,
+                            bytes_down,
+                            duration_ms,
+                        },
+                        posture: "authorized",
+                    }),
+                    admitted: None,
+                },
+            },
+        }
+    }
+
+    async fn decide(
+        &self,
+        identity: ProxyIdentityHex,
+        host: &str,
+        port: u16,
+        peer_uid: Option<u32>,
+        method: ProxyMethod,
+        now: SystemTime,
+    ) -> Answered {
+        let Some(grant) = self.identities.resolve(&identity, now) else {
+            return self.challenge();
+        };
+        drop(identity);
+        let peer = peer_of(peer_uid, grant.run_as_uid);
+        if !peer_admitted(peer) {
+            let why = format!("the connecting uid is not the grant's ({peer})");
+            return refused(&grant, host, port, Stage::Peer, why);
+        }
+        if grant.role.is_empty() {
+            let why = "the grant names no role".to_owned();
+            return refused(&grant, host, port, Stage::Grant, why);
+        }
+        let req = connect_request(&grant, &host_port(host, port), method, peer);
+        let authorizer = Arc::clone(&self.authorizer);
+        let decided = crate::mutation::blocking(grant.run_as_uid, self.decide_timeout, move || {
+            finalize(combine(vec![
+                guarded_decide_cited(&*authorizer, &req).verdict,
+            ]))
+        })
+        .await;
+        let reason = match decided {
+            Err(_) => {
+                let why = "the decision could not be made".to_owned();
+                return refused(&grant, host, port, Stage::Unavailable, why);
+            }
+            Ok(Decision::Deny { reason }) => reason,
+            Ok(Decision::Permit { obligations }) => {
+                match crate::handler::discharge_plan(&obligations) {
+                    Ok(()) => return self.admit(&grant, host, port),
+                    Err(u) => format!("unhonorable obligation: {}", u.0),
+                }
+            }
+        };
+        refused(&grant, host, port, Stage::Site, reason)
+    }
+
+    fn admit(&self, grant: &ProxyGrant, host: &str, port: u16) -> Answered {
+        let Some(screen) = screen_for(&grant.sites, host, port) else {
+            let why = format!("{} is not one of the grant's sites", host_port(host, port));
+            return refused(grant, host, port, Stage::Site, why);
+        };
+        let Some(ticket) = new_ticket() else {
+            let why = "no ticket could be drawn".to_owned();
+            return refused(grant, host, port, Stage::Unavailable, why);
+        };
+        Answered {
+            reply: ProxyReply::Admit {
+                ticket: ticket.clone(),
+                capacity_key: grant.subject.clone(),
+                expires_at_unix_ms: unix_ms(grant.expires_at),
+                screen,
+            },
+            record: Some(Recorded {
+                status: ConnectionStatus::Admitted,
+                audit: ConnectionAudit {
+                    invocation: Some(grant.invocation.to_hex()),
+                    host: host.to_owned(),
+                    port,
+                    stage: None,
+                    reason: None,
+                    bytes_up: 0,
+                    bytes_down: 0,
+                    duration_ms: 0,
+                },
+                posture: "authorized",
+            }),
+            admitted: Some((
+                ticket,
+                Ticket {
+                    invocation: grant.invocation,
+                    host: host.to_owned(),
+                    port,
+                },
+            )),
+        }
+    }
+
+    /// Appends the record, then holds an admitted ticket; a record that is not durable turns
+    /// the reply into a refusal and holds nothing.
+    pub(crate) async fn settle<E: AuditEmit + Send + Sync>(
+        &self,
+        answered: Answered,
+        trail: &ProxyTrail<E>,
+    ) -> ProxyReply {
+        let Answered {
+            reply,
+            record,
+            admitted,
+        } = answered;
+        if let Some(recorded) = record {
+            if let Err(e) = trail.record(recorded).await {
+                eprintln!("maknaed: AUDIT WRITE FAILED on a proxy connection record: {e}");
+                return ProxyReply::Refuse {
+                    status: UNAVAILABLE,
+                    reason: "the connection could not be recorded".into(),
+                };
+            }
+        }
+        if let Some((ticket, held)) = admitted {
+            self.tickets().insert(ticket, held);
+        }
+        reply
+    }
+}
+
+/// Where a proxy connection's records go, and what they say of the socket.
+pub(crate) struct ProxyTrail<E> {
+    pub(crate) emit: Arc<E>,
+    pub(crate) host: String,
+    pub(crate) socket: String,
+    pub(crate) proxy_uid: u32,
+    pub(crate) au3_1: serde_json::Value,
+    pub(crate) session_ids: Arc<SessionIds>,
+    pub(crate) append_bound: Duration,
+}
+
+impl<E: AuditEmit + Send + Sync> ProxyTrail<E> {
+    async fn record(&self, recorded: Recorded) -> Result<(), maknae_audit_append::AuditError> {
+        let seq = maknae_audit_append::Seq::new();
+        let facts = crate::run::ConnectionRecordFacts {
+            host: &self.host,
+            socket: &self.socket,
+            peer_uid: self.proxy_uid,
+            peer_user: Some(PROXY_USER),
+            session_id: self.session_ids.next_session(),
+            seq: seq.next(),
+            au3_1: &self.au3_1,
+        };
+        let rec = crate::run::connection_record(
+            &facts,
+            recorded.status,
+            recorded.audit,
+            recorded.posture,
+        );
+        self.emit.emit_within(&rec, self.append_bound).await
+    }
+}
+
+async fn read_frame<S: AsyncReadExt + Unpin>(
+    stream: &mut S,
+) -> Option<maknae_io::Zeroizing<Vec<u8>>> {
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len).await.ok()?;
+    let n = usize::try_from(u32::from_be_bytes(len)).ok()?;
+    if n > PROXY_FRAME_MAX {
+        return None;
+    }
+    let mut body = maknae_io::Zeroizing::new(vec![0u8; n]);
+    stream.read_exact(&mut body).await.ok()?;
+    Some(body)
+}
+
+async fn write_reply<S: AsyncWriteExt + Unpin>(stream: &mut S, reply: &ProxyReply) -> Option<()> {
+    let body = encode_proxy_reply(reply).ok()?;
+    let len = u32::try_from(body.len()).ok()?.to_be_bytes();
+    stream.write_all(&len).await.ok()?;
+    stream.write_all(&body).await.ok()?;
+    stream.flush().await.ok()
+}
+
+/// One connection: closed unread unless its peer is the proxy's uid, then one frame and one
+/// reply, each within `io_bound`.
+pub(crate) async fn serve_connection<P, E>(
+    mut stream: tokio::net::UnixStream,
+    channel: &ProxyChannel<P>,
+    trail: &ProxyTrail<E>,
+    io_bound: Duration,
+) where
+    P: Authorizer + Send + Sync + 'static,
+    E: AuditEmit + Send + Sync,
+{
+    if !matches!(
+        maknae_io::peer_identity::peer_uid_is(&stream, trail.proxy_uid),
+        Ok(true)
+    ) {
+        return;
+    }
+    let Ok(Some(body)) = tokio::time::timeout(io_bound, read_frame(&mut stream)).await else {
+        return;
+    };
+    let reply = match decode_proxy_frame(&body) {
+        Ok(frame) => {
+            drop(body);
+            let answered = channel.answer(frame, SystemTime::now()).await;
+            channel.settle(answered, trail).await
+        }
+        Err(_) => ProxyReply::Refuse {
+            status: MALFORMED,
+            reason: "malformed frame".into(),
+        },
+    };
+    let _ = tokio::time::timeout(io_bound, write_reply(&mut stream, &reply)).await;
+}
+
+/// Serves `listener` until the task is aborted, at most `capacity` connections at once.
+pub(crate) async fn serve_proxy<P, E>(
+    listener: tokio::net::UnixListener,
+    channel: Arc<ProxyChannel<P>>,
+    trail: Arc<ProxyTrail<E>>,
+    io_bound: Duration,
+    capacity: usize,
+) where
+    P: Authorizer + Send + Sync + 'static,
+    E: AuditEmit + Send + Sync + 'static,
+{
+    let permits = Arc::new(tokio::sync::Semaphore::new(capacity));
+    loop {
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            return;
+        };
+        let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(ACCEPT_BACKOFF).await;
+            continue;
+        };
+        let (channel, trail) = (Arc::clone(&channel), Arc::clone(&trail));
+        tokio::spawn(async move {
+            serve_connection(stream, &channel, &trail, io_bound).await;
+            drop(permit);
+        });
+    }
+}
+
+/// The listener's account, or why the socket is not bound.
+pub(crate) fn proxy_account(
+    lookup: impl FnOnce(&str) -> Result<Option<maknae_config::ReaderAccount>, String>,
+) -> Result<maknae_config::ReaderAccount, String> {
+    match lookup(PROXY_USER) {
+        Ok(Some(account)) => Ok(account),
+        Ok(None) => Err(format!(
+            "the proxy's account '{PROXY_USER}' does not exist on this host"
+        )),
+        Err(e) => Err(format!("the proxy's account could not be resolved: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures::{shipped_composition_with, DirGuard};
+    use maknae_audit_append::AuditRecord;
+    use maknae_authz_basic::HermeticAuthorizer;
+    use maknae_security::Verdict;
+    use std::time::UNIX_EPOCH;
+
+    type Pdp = crate::composition::Composition<HermeticAuthorizer>;
+
+    const SUBJECT: &str = "sentinel-566-proxy-subject";
+    const USER_BINDINGS: &str = "schema_version: 1\nbindings:\n  user: [\"nobody\"]\n";
+
+    fn nobody() -> u32 {
+        nix::unistd::User::from_name("nobody")
+            .unwrap()
+            .expect("the nobody account exists on every supported host")
+            .uid
+            .as_raw()
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn now() -> SystemTime {
+        at(1_000)
+    }
+
+    fn grant() -> ProxyGrant {
+        ProxyGrant {
+            invocation: InvocationId([0x56; 16]),
+            subject: SUBJECT.into(),
+            role: "user".into(),
+            stamp: GrantStamp::Client,
+            lane: maknae_security::Lane::Local,
+            run_as_uid: nobody(),
+            sites: ["example.com", "[2001:db8::1]", "192.0.2.7:8443"]
+                .iter()
+                .map(|s| Site::parse(s).unwrap())
+                .collect(),
+            expires_at: at(2_000),
+        }
+    }
+
+    struct Fixture {
+        _guard: DirGuard,
+        pdp: Arc<Pdp>,
+        identities: Arc<ProxyIdentities>,
+        channel: ProxyChannel<Pdp>,
+    }
+
+    fn fixture(bindings: &str) -> Fixture {
+        let (guard, pdp) = shipped_composition_with("", Some(bindings));
+        let pdp = Arc::new(pdp);
+        let identities = Arc::new(ProxyIdentities::default());
+        let channel = ProxyChannel::new(
+            Arc::clone(&pdp),
+            Arc::clone(&identities),
+            Duration::from_secs(5),
+        );
+        Fixture {
+            _guard: guard,
+            pdp,
+            identities,
+            channel,
+        }
+    }
+
+    fn decide(
+        identity: &ProxyIdentityHex,
+        host: &str,
+        port: u16,
+        peer_uid: Option<u32>,
+        method: ProxyMethod,
+    ) -> ProxyFrame {
+        ProxyFrame::Decide {
+            identity: identity.clone(),
+            host: host.into(),
+            port,
+            peer_uid,
+            method,
+        }
+    }
+
+    fn connect(identity: &ProxyIdentityHex, host: &str, port: u16) -> ProxyFrame {
+        decide(identity, host, port, Some(nobody()), ProxyMethod::Connect)
+    }
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<AuditRecord>>);
+
+    impl AuditEmit for Recorder {
+        fn emit(
+            &self,
+            rec: &AuditRecord,
+        ) -> impl std::future::Future<Output = Result<(), maknae_audit_append::AuditError>> + Send
+        {
+            self.0.lock().unwrap().push(rec.clone());
+            async { Ok(()) }
+        }
+    }
+
+    struct Refuses;
+
+    impl AuditEmit for Refuses {
+        async fn emit(&self, _: &AuditRecord) -> Result<(), maknae_audit_append::AuditError> {
+            Err(maknae_audit_append::AuditError::WritePrimary("full".into()))
+        }
+    }
+
+    fn trail<E>(emit: E, proxy_uid: u32) -> ProxyTrail<E> {
+        ProxyTrail {
+            emit: Arc::new(emit),
+            host: "host-566".into(),
+            socket: "/run/maknae/proxy.sock".into(),
+            proxy_uid,
+            au3_1: serde_json::json!({}),
+            session_ids: Arc::new(SessionIds::new()),
+            append_bound: Duration::from_secs(5),
+        }
+    }
+
+    fn refusal(a: &Answered) -> (u16, &str, &str) {
+        let ProxyReply::Refuse { status, reason } = &a.reply else {
+            panic!("not a refusal: {a:?}");
+        };
+        let audit = &a.record.as_ref().expect("a refusal is recorded").audit;
+        assert_eq!(audit.reason.as_deref(), Some(reason.as_str()));
+        (*status, audit.stage.as_deref().unwrap(), reason)
+    }
+
+    #[test]
+    fn an_ipv6_host_is_bracketed_and_a_name_or_v4_is_not() {
+        assert_eq!(host_port("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert_eq!(host_port("example.com", 80), "example.com:80");
+        assert_eq!(host_port("192.0.2.7", 8443), "192.0.2.7:8443");
+    }
+
+    #[test]
+    fn the_screen_follows_the_first_site_that_allows_the_target() {
+        let sites = grant().sites;
+        assert_eq!(
+            screen_for(&sites, "example.com", 443),
+            Some(ScreenRule::Named)
+        );
+        assert_eq!(
+            screen_for(&sites, "2001:db8::1", 443),
+            Some(ScreenRule::Literal("2001:db8::1".parse().unwrap()))
+        );
+        assert_eq!(
+            screen_for(&sites, "192.0.2.7", 8443),
+            Some(ScreenRule::Literal("192.0.2.7".parse().unwrap()))
+        );
+        assert_eq!(screen_for(&sites, "example.com", 8080), None);
+    }
+
+    #[test]
+    fn the_request_carries_the_grants_subject_and_the_stamped_bag() {
+        let mut g = grant();
+        g.lane = maknae_security::Lane::Remote;
+        let r = connect_request(&g, "[2001:db8::1]:443", ProxyMethod::Forward, "match");
+        assert_eq!(r.action.0, "net.connect");
+        assert_eq!(
+            r.subject.0.get("uid"),
+            Some(&AttrValue::Int(i64::from(nobody())))
+        );
+        assert_eq!(
+            r.subject.0.str(maknae_security::SUBJECT_CHANNEL),
+            Some(maknae_security::CHANNEL_CLIENT)
+        );
+        let bag = &r.resource.0;
+        assert_eq!(
+            bag.str(maknae_security::RESOURCE_NET_TARGET),
+            Some("[2001:db8::1]:443")
+        );
+        assert_eq!(
+            bag.str(maknae_security::RESOURCE_NET_METHOD),
+            Some("forward")
+        );
+        assert_eq!(bag.str(maknae_security::RESOURCE_NET_PEER), Some("match"));
+        let sites: Vec<&str> = bag
+            .set_of(maknae_security::RESOURCE_NET_SITES)
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(sites, ["192.0.2.7:8443", "[2001:db8::1]", "example.com"]);
+        assert_eq!(
+            r.context.0.str(maknae_security::CONTEXT_DAC_LANE),
+            Some("remote")
+        );
+        assert_eq!(
+            connect_request(&grant(), "a:1", ProxyMethod::Connect, "unknown")
+                .resource
+                .0
+                .str(maknae_security::RESOURCE_NET_METHOD),
+            Some("connect")
+        );
+    }
+
+    #[test]
+    fn an_agents_grant_is_asked_on_the_agent_channel() {
+        let agent = maknae_config::AgentId::parse("hobi").unwrap();
+        let mut g = grant();
+        g.stamp = GrantStamp::Agent { agent, task: None };
+        let r = connect_request(&g, "example.com:443", ProxyMethod::Connect, "match");
+        assert_eq!(
+            r.subject.0.str(maknae_security::SUBJECT_CHANNEL),
+            Some(maknae_security::CHANNEL_AGENT)
+        );
+        assert_eq!(
+            r.subject.0.str(maknae_security::SUBJECT_AGENT),
+            Some("hobi")
+        );
+    }
+
+    #[test]
+    fn the_peer_is_compared_with_the_grants_uid() {
+        assert_eq!(peer_of(Some(7), 7), "match");
+        assert_eq!(peer_of(Some(8), 7), "mismatch");
+        assert_eq!(peer_of(None, 7), "unknown");
+        assert!(peer_admitted("match"));
+        assert!(!peer_admitted("mismatch"));
+        assert_eq!(peer_admitted("unknown"), !cfg!(target_os = "linux"));
+        assert!(!peer_admitted("matched"));
+    }
+
+    #[test]
+    fn the_mandatory_operands_abstain_on_net_connect() {
+        let f = fixture(USER_BINDINGS);
+        let agent = maknae_config::AgentId::parse("hobi").unwrap();
+        let task = crate::handler::TaskStamp {
+            id: maknae_proto::TaskId([1; 16]),
+            tasker: "users/1001".into(),
+            root: "users/1001".into(),
+            start: 0,
+        };
+        let mut g = grant();
+        g.run_as_uid = 2001;
+        g.stamp = GrantStamp::Agent {
+            agent,
+            task: Some(task),
+        };
+        for r in [
+            connect_request(&grant(), "example.com:443", ProxyMethod::Connect, "match"),
+            connect_request(&g, "example.com:443", ProxyMethod::Connect, "match"),
+        ] {
+            let sensitive = f.pdp.sensitive_now();
+            let operands: [&dyn Authorizer; 3] = [
+                f.pdp.ceiling(),
+                &crate::sensitive_authz::SensitiveAuthorizer::new(&sensitive),
+                &crate::partition_authz::PartitionOperand,
+            ];
+            for op in operands {
+                assert!(
+                    matches!(op.decide(&r), Verdict::NotApplicable { .. }),
+                    "{:?}",
+                    op.decide(&r)
+                );
+            }
+            assert!(matches!(
+                finalize(combine(vec![guarded_decide_cited(&*f.pdp, &r).verdict])),
+                Decision::Permit { .. }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_expired_identity_is_challenged_counted_and_never_recorded() {
+        let f = fixture(USER_BINDINGS);
+        let live = f.identities.mint(grant(), now()).unwrap();
+        let stranger = ProxyIdentities::default().mint(grant(), now()).unwrap();
+        let rec = trail(Recorder::default(), 0);
+        for (identity, when) in [(&stranger, now()), (&live, at(2_000)), (&live, at(3_000))] {
+            let answered = f
+                .channel
+                .answer(connect(identity, "example.com", 443), when)
+                .await;
+            assert_eq!(answered.reply, ProxyReply::Challenge);
+            assert_eq!(answered.record, None);
+            assert_eq!(
+                f.channel.settle(answered, &rec).await,
+                ProxyReply::Challenge
+            );
+        }
+        assert_eq!(f.channel.challenged(), 3);
+        assert!(rec.emit.0.lock().unwrap().is_empty());
+        assert_eq!(f.channel.tickets_held(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_store_challenges_every_identity_it_did_not_mint() {
+        let before = fixture(USER_BINDINGS);
+        let identity = before.identities.mint(grant(), now()).unwrap();
+        let after = fixture(USER_BINDINGS);
+        assert_eq!(
+            after
+                .channel
+                .answer(connect(&identity, "example.com", 443), now())
+                .await
+                .reply,
+            ProxyReply::Challenge
+        );
+        assert_eq!(after.channel.challenged(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_connecting_uid_that_is_not_the_grants_is_refused_at_the_peer() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let other = decide(
+            &identity,
+            "example.com",
+            443,
+            Some(nobody() + 1),
+            ProxyMethod::Connect,
+        );
+        let a = f.channel.answer(other, now()).await;
+        assert_eq!(
+            refusal(&a),
+            (
+                403,
+                "peer",
+                "the connecting uid is not the grant's (mismatch)"
+            )
+        );
+        let none = decide(&identity, "example.com", 443, None, ProxyMethod::Connect);
+        let a = f.channel.answer(none, now()).await;
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                refusal(&a),
+                (
+                    403,
+                    "peer",
+                    "the connecting uid is not the grant's (unknown)"
+                )
+            );
+        } else {
+            assert!(matches!(a.reply, ProxyReply::Admit { .. }), "{a:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_target_no_site_allows_is_refused_at_the_site() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        for (host, port) in [
+            ("evil.example", 443),
+            ("example.com", 8080),
+            ("192.0.2.7", 443),
+        ] {
+            let a = f
+                .channel
+                .answer(connect(&identity, host, port), now())
+                .await;
+            let target = host_port(host, port);
+            assert_eq!(
+                refusal(&a),
+                (
+                    403,
+                    "site",
+                    format!("net.connect: {target} is not one of the grant's sites").as_str()
+                ),
+                "{target}"
+            );
+            assert_eq!(a.record.unwrap().posture, "unauthorized");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_admitted_connection_carries_its_ticket_key_expiry_and_screen() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        for (host, port, method, screen) in [
+            ("example.com", 443, ProxyMethod::Connect, ScreenRule::Named),
+            ("example.com", 80, ProxyMethod::Forward, ScreenRule::Named),
+            (
+                "2001:db8::1",
+                443,
+                ProxyMethod::Connect,
+                ScreenRule::Literal("2001:db8::1".parse().unwrap()),
+            ),
+        ] {
+            let a = f
+                .channel
+                .answer(decide(&identity, host, port, Some(nobody()), method), now())
+                .await;
+            let ProxyReply::Admit {
+                ticket,
+                capacity_key,
+                expires_at_unix_ms,
+                screen: got,
+            } = &a.reply
+            else {
+                panic!("not admitted: {a:?}");
+            };
+            assert_eq!(ticket.len(), 32);
+            assert_eq!(capacity_key, SUBJECT);
+            assert_eq!(*expires_at_unix_ms, 2_000_000);
+            assert_eq!(*got, screen);
+            let recorded = a.record.clone().unwrap();
+            assert_eq!(recorded.status, ConnectionStatus::Admitted);
+            assert_eq!(recorded.posture, "authorized");
+            assert_eq!(recorded.audit.invocation, Some(grant().invocation.to_hex()));
+            assert_eq!(
+                (recorded.audit.host.as_str(), recorded.audit.port),
+                (host, port)
+            );
+            assert_eq!(a.admitted.as_ref().unwrap().0, *ticket);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agents_grant_is_admitted_on_its_own_channel() {
+        let f = fixture(USER_BINDINGS);
+        let mut g = grant();
+        g.run_as_uid = 2001;
+        g.stamp = GrantStamp::Agent {
+            agent: maknae_config::AgentId::parse("hobi").unwrap(),
+            task: None,
+        };
+        let identity = f.identities.mint(g, now()).unwrap();
+        let a = f
+            .channel
+            .answer(
+                decide(
+                    &identity,
+                    "example.com",
+                    443,
+                    Some(2001),
+                    ProxyMethod::Connect,
+                ),
+                now(),
+            )
+            .await;
+        assert!(matches!(a.reply, ProxyReply::Admit { .. }), "{a:?}");
+    }
+
+    #[tokio::test]
+    async fn a_grant_with_no_role_never_permits() {
+        let f = fixture(USER_BINDINGS);
+        let mut g = grant();
+        g.role = String::new();
+        let identity = f.identities.mint(g, now()).unwrap();
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        assert_eq!(refusal(&a), (403, "grant", "the grant names no role"));
+    }
+
+    #[tokio::test]
+    async fn the_policy_now_installed_decides_not_the_one_the_grant_was_minted_under() {
+        use maknae_authz_basic::Baseline;
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let admitted = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        assert!(matches!(admitted.reply, ProxyReply::Admit { .. }));
+        let shipped = include_str!("../../../packaging/common/authz.yaml");
+        let line = "      - \"tool.invoke\"\n";
+        let at = shipped.rfind(line).unwrap();
+        let withdrawn = format!("{}{}", &shipped[..at], &shipped[at + line.len()..]);
+        assert_eq!(withdrawn.matches(line).count(), 1);
+        for (tag, policy, bindings, reason) in [
+            (
+                "proxy-566-contained",
+                shipped.to_owned(),
+                "schema_version: 1\nbindings:\n  adversary: [\"nobody\"]\n",
+                "subject contained: role=adversary",
+            ),
+            (
+                "proxy-566-withdrawn",
+                withdrawn,
+                USER_BINDINGS,
+                "role user: no rule for tool.invoke",
+            ),
+        ] {
+            let (_g, other) = crate::test_fixtures::fixture(tag, &policy, Some(bindings));
+            other.install(other.compile_from_file().unwrap());
+            f.pdp.baseline().install(other.snapshot());
+            let a = f
+                .channel
+                .answer(connect(&identity, "example.com", 443), now())
+                .await;
+            assert_eq!(refusal(&a), (403, "site", reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_records_the_outcome_once_and_forgets_the_ticket() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let rec = trail(Recorder::default(), 4242);
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        let ProxyReply::Admit { ticket, .. } = f.channel.settle(a, &rec).await else {
+            panic!("not admitted");
+        };
+        assert_eq!(f.channel.tickets_held(), 1);
+        let closed = || ProxyFrame::Closed {
+            ticket: ticket.clone(),
+            reason: "client-eof".into(),
+            bytes_up: 11,
+            bytes_down: 22,
+            duration_ms: 33,
+        };
+        let a = f.channel.answer(closed(), now()).await;
+        assert_eq!(f.channel.tickets_held(), 0);
+        assert_eq!(f.channel.settle(a, &rec).await, ProxyReply::Recorded);
+        let again = f.channel.answer(closed(), now()).await;
+        assert_eq!(again.record, None);
+        assert_eq!(
+            again.reply,
+            ProxyReply::Refuse {
+                status: 400,
+                reason: "no such ticket".into()
+            }
+        );
+        let records = rec.emit.0.lock().unwrap().clone();
+        let actions: Vec<&str> = records.iter().map(|r| r.action.as_str()).collect();
+        assert_eq!(
+            actions,
+            ["proxy.connection.admitted", "proxy.connection.closed"]
+        );
+        let closed = records[1].connection.clone().unwrap();
+        assert_eq!(
+            (closed.bytes_up, closed.bytes_down, closed.duration_ms),
+            (11, 22, 33)
+        );
+        assert_eq!(closed.reason.as_deref(), Some("client-eof"));
+        assert_eq!(closed.invocation, Some(grant().invocation.to_hex()));
+        assert_eq!(records[1].object.as_deref(), Some("example.com:443"));
+        for r in &records {
+            assert_eq!(r.source.uid, 4242);
+            let shown = serde_json::to_string(r).unwrap();
+            assert!(!shown.contains(identity.as_str()), "{shown}");
+            assert!(!shown.contains(&ticket), "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_record_carries_the_identity() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let rec = trail(Recorder::default(), 0);
+        for frame in [
+            connect(&identity, "example.com", 443),
+            connect(&identity, "evil.example", 443),
+            decide(&identity, "example.com", 443, Some(1), ProxyMethod::Forward),
+        ] {
+            let a = f.channel.answer(frame, now()).await;
+            f.channel.settle(a, &rec).await;
+        }
+        let records = rec.emit.0.lock().unwrap();
+        assert_eq!(records.len(), 3);
+        for r in records.iter() {
+            let shown = format!("{} {r:?}", serde_json::to_string(r).unwrap());
+            assert!(!shown.contains(identity.as_str()), "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_that_is_not_durable_refuses_and_holds_no_ticket() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        assert!(matches!(a.reply, ProxyReply::Admit { .. }));
+        assert_eq!(
+            f.channel.settle(a, &trail(Refuses, 0)).await,
+            ProxyReply::Refuse {
+                status: 503,
+                reason: "the connection could not be recorded".into()
+            }
+        );
+        assert_eq!(f.channel.tickets_held(), 0);
+    }
+
+    #[test]
+    fn the_proxy_account_names_why_the_socket_is_not_bound() {
+        let account = maknae_config::ReaderAccount {
+            name: PROXY_USER.into(),
+            uid: 977,
+            gid: 977,
+            groups: Vec::new(),
+        };
+        let found = proxy_account(|name| {
+            assert_eq!(name, "_maknae-proxy");
+            Ok(Some(account.clone()))
+        });
+        assert_eq!(found, Ok(account));
+        assert_eq!(
+            proxy_account(|_| Ok(None)),
+            Err("the proxy's account '_maknae-proxy' does not exist on this host".into())
+        );
+        assert_eq!(
+            proxy_account(|_| Err("nss down".into())),
+            Err("the proxy's account could not be resolved: nss down".into())
+        );
+    }
+
+    fn socket_pair() -> (
+        tempfile::TempDir,
+        tokio::net::UnixListener,
+        std::path::PathBuf,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        (dir, listener, path)
+    }
+
+    async fn exchange(path: &std::path::Path, frame: &[u8]) -> Vec<u8> {
+        let mut c = tokio::net::UnixStream::connect(path).await.unwrap();
+        let _ = c
+            .write_all(&u32::try_from(frame.len()).unwrap().to_be_bytes())
+            .await;
+        let _ = c.write_all(frame).await;
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut out)).await;
+        out
+    }
+
+    fn reply_of(bytes: &[u8]) -> ProxyReply {
+        let n = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        assert_eq!(bytes.len(), 4 + n);
+        maknae_proto::decode_proxy_reply(&bytes[4..]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_is_not_the_proxy_is_closed_before_its_frame_is_read() {
+        let f = fixture(USER_BINDINGS);
+        let me = nix::unistd::geteuid().as_raw();
+        let (_dir, listener, path) = socket_pair();
+        let stranger = f.identities.mint(grant(), now()).unwrap();
+        let frame = maknae_proto::encode_proxy(&connect(&stranger, "example.com", 443)).unwrap();
+        let rec = trail(Recorder::default(), me.wrapping_add(1));
+        let serve = async {
+            let (s, _) = listener.accept().await.unwrap();
+            serve_connection(s, &f.channel, &rec, Duration::from_secs(5)).await;
+        };
+        let (out, ()) = tokio::join!(exchange(&path, &frame), serve);
+        assert!(out.is_empty(), "{out:?}");
+        assert!(rec.emit.0.lock().unwrap().is_empty());
+        assert_eq!(f.channel.tickets_held(), 0);
+        assert_eq!(f.channel.challenged(), 0);
+    }
+
+    struct Permits(Vec<maknae_security::Obligation>);
+
+    impl Authorizer for Permits {
+        fn decide_cited_all(&self, reqs: &[Request]) -> Vec<maknae_security::Decided> {
+            maknae_security::decide_each_cited(self, reqs)
+        }
+
+        fn decide(&self, _: &Request) -> Verdict {
+            Verdict::Permit {
+                obligations: self.0.clone(),
+            }
+        }
+    }
+
+    fn obligation(id: &str) -> maknae_security::Obligation {
+        maknae_security::Obligation {
+            id: id.into(),
+            params: Attributes::new(),
+        }
+    }
+
+    fn stub(
+        obligations: &[&str],
+        timeout: Duration,
+    ) -> (Arc<ProxyIdentities>, ProxyChannel<Permits>) {
+        let identities = Arc::new(ProxyIdentities::default());
+        let pdp = Arc::new(Permits(obligations.iter().map(|o| obligation(o)).collect()));
+        let channel = ProxyChannel::new(pdp, Arc::clone(&identities), timeout);
+        (identities, channel)
+    }
+
+    #[tokio::test]
+    async fn a_permit_the_kernel_cannot_honour_or_place_is_refused() {
+        let (identities, channel) = stub(&["audit", "launch"], Duration::from_secs(5));
+        let identity = identities.mint(grant(), now()).unwrap();
+        let a = channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        assert_eq!(refusal(&a), (403, "site", "unhonorable obligation: launch"));
+        let (identities, channel) = stub(&["audit"], Duration::from_secs(5));
+        let identity = identities.mint(grant(), now()).unwrap();
+        let a = channel
+            .answer(connect(&identity, "evil.example", 443), now())
+            .await;
+        assert_eq!(
+            refusal(&a),
+            (
+                403,
+                "site",
+                "evil.example:443 is not one of the grant's sites"
+            )
+        );
+        let a = channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        assert!(matches!(a.reply, ProxyReply::Admit { .. }), "{a:?}");
+    }
+
+    #[tokio::test]
+    async fn a_decision_that_cannot_start_in_time_is_unavailable() {
+        let (identities, channel) = stub(&["audit"], Duration::ZERO);
+        let identity = identities.mint(grant(), now()).unwrap();
+        let a = channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        assert_eq!(
+            refusal(&a),
+            (503, "unavailable", "the decision could not be made")
+        );
+        assert_eq!(a.record.unwrap().posture, "unavailable");
+    }
+
+    #[test]
+    fn an_expiry_is_in_unix_milliseconds_and_a_pre_epoch_one_is_zero() {
+        assert_eq!(unix_ms(at(2)), 2_000);
+        assert_eq!(unix_ms(UNIX_EPOCH - Duration::from_secs(1)), 0);
+    }
+
+    #[test]
+    fn a_poisoned_ticket_table_is_recovered() {
+        let (_, channel) = stub(&["audit"], Duration::from_secs(5));
+        let poisoner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = channel.tickets.lock().unwrap();
+            panic!("poison");
+        }));
+        assert!(poisoner.is_err());
+        assert_eq!(channel.tickets_held(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_proxy_uid_is_answered_one_framed_reply() {
+        let f = fixture(USER_BINDINGS);
+        let me = nix::unistd::geteuid().as_raw();
+        let (_dir, listener, path) = socket_pair();
+        let mut live = grant();
+        live.expires_at = SystemTime::now() + Duration::from_secs(3_600);
+        let identity = f.identities.mint(live, SystemTime::now()).unwrap();
+        let channel = Arc::new(f.channel);
+        let rec = Arc::new(trail(Recorder::default(), me));
+        let served = tokio::spawn(serve_proxy(
+            listener,
+            Arc::clone(&channel),
+            Arc::clone(&rec),
+            Duration::from_secs(5),
+            2,
+        ));
+        let frame = maknae_proto::encode_proxy(&connect(&identity, "evil.example", 443)).unwrap();
+        let ProxyReply::Refuse { status, .. } = reply_of(&exchange(&path, &frame).await) else {
+            panic!("not refused");
+        };
+        assert_eq!(status, 403);
+        assert_eq!(
+            reply_of(&exchange(&path, b"\xff\xff").await),
+            ProxyReply::Refuse {
+                status: 400,
+                reason: "malformed frame".into()
+            }
+        );
+        let mut c = tokio::net::UnixStream::connect(&path).await.unwrap();
+        c.write_all(&u32::try_from(PROXY_FRAME_MAX + 1).unwrap().to_be_bytes())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut out)).await;
+        assert!(out.is_empty());
+        drop(tokio::net::UnixStream::connect(&path).await.unwrap());
+        let frame = maknae_proto::encode_proxy(&connect(&identity, "example.com", 80)).unwrap();
+        assert!(matches!(
+            reply_of(&exchange(&path, &frame).await),
+            ProxyReply::Admit { .. }
+        ));
+        served.abort();
+        let records = rec.emit.0.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].action, "proxy.connection.refused");
+        assert_eq!(records[1].action, "proxy.connection.admitted");
+        assert_eq!(records[0].source.uid, me);
+        assert_eq!(records[0].subject.user.as_deref(), Some(PROXY_USER));
+    }
+}

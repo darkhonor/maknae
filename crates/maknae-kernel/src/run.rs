@@ -3070,10 +3070,6 @@ pub(crate) fn prompt_refusal_record(
     rec
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "#566 the proxy ticket handlers build it")
-)]
 pub(crate) struct ConnectionRecordFacts<'a> {
     pub(crate) host: &'a str,
     pub(crate) socket: &'a str,
@@ -3085,17 +3081,13 @@ pub(crate) struct ConnectionRecordFacts<'a> {
 }
 
 /// One `proxy.connection.<status>` record; a refusal is a `deny`, the rest are `allow`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "#566 the proxy ticket handlers call it")
-)]
 pub(crate) fn connection_record(
     f: &ConnectionRecordFacts<'_>,
     status: ConnectionStatus,
     audit: ConnectionAudit,
     posture: &str,
 ) -> AuditRecord {
-    let object = format!("{}:{}", audit.host, audit.port);
+    let object = crate::proxy_socket::host_port(&audit.host, audit.port);
     let result = match status {
         ConnectionStatus::Refused => "deny",
         ConnectionStatus::Admitted | ConnectionStatus::Closed => "allow",
@@ -11826,6 +11818,7 @@ async fn boot_after_sink(
         boot,
         transport,
         egress: egress_cfg,
+        proxy: proxy_cfg,
         audit,
         principal,
         deployment,
@@ -12230,6 +12223,7 @@ async fn boot_after_sink(
         deployment,
         conversations,
         &trust_domain,
+        proxy_cfg,
     )
     .await;
 
@@ -12281,6 +12275,7 @@ async fn serve_after_mint<B>(
     deployment: maknae_config::Deployment,
     conversations: Arc<dyn ConversationStore>,
     trust_domain: &str,
+    proxy_cfg: maknae_config::ProxyConfig,
 ) -> Result<ServeOutcome, String>
 where
     B: maknae_authz_basic::Baseline,
@@ -12386,6 +12381,15 @@ where
         Arc::new(crate::task::PlaneSigner(Arc::clone(client))),
         reach,
     );
+    let proxy = serve_proxy_socket(
+        &proxy_cfg,
+        &authorizer,
+        &agents.proxies,
+        sink,
+        &wctx,
+        &session_ids,
+        &transport,
+    );
     let sweep_stop = Arc::new(tokio::sync::Notify::new());
     let mut sweeper = tokio::spawn(sweep_tasks(
         agents.clone(),
@@ -12462,6 +12466,9 @@ where
         }),
     )
     .await;
+    if let Some(proxy) = proxy {
+        proxy.abort();
+    }
     let stop_seq = Seq::new();
     let stop_ctx = BootCtx {
         event: "task",
@@ -12478,6 +12485,58 @@ where
     );
     let drained = *drain.borrow();
     Ok(crate::handler::after_drain(outcome, drained))
+}
+
+/// The proxy socket's serve task, or `None` with the reason journaled when it is not bound.
+fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
+    cfg: &maknae_config::ProxyConfig,
+    authorizer: &Arc<crate::composition::Composition<B>>,
+    identities: &Arc<crate::proxy_identity::ProxyIdentities>,
+    sink: &Arc<maknae_audit_append::AuditSink>,
+    wctx: &WhereCtx,
+    session_ids: &Arc<SessionIds>,
+    transport: &maknae_config::TransportConfig,
+) -> Option<tokio::task::JoinHandle<()>> {
+    use maknae_config::ReaderLookup;
+    let path = cfg.socket_path.display();
+    let account = match crate::proxy_socket::proxy_account(|name| {
+        maknae_vault::NssAccounts::HOST.account(name)
+    }) {
+        Ok(account) => account,
+        Err(why) => {
+            journal(format!("maknaed: {path} is not bound: {why}"));
+            return None;
+        }
+    };
+    let gid = nix::unistd::Gid::from_raw(account.gid);
+    let listener = match maknae_vault::bind_group_gated_uds(&cfg.socket_path, Some(gid)) {
+        Ok(listener) => listener,
+        Err(e) => {
+            journal(format!("maknaed: {path} is not bound: {e}"));
+            return None;
+        }
+    };
+    let channel = Arc::new(crate::proxy_socket::ProxyChannel::new(
+        Arc::clone(authorizer),
+        Arc::clone(identities),
+        crate::handler::AUTHZ_DECIDE_TIMEOUT,
+    ));
+    let trail = Arc::new(crate::proxy_socket::ProxyTrail {
+        emit: Arc::clone(sink),
+        host: wctx.host.clone(),
+        socket: path.to_string(),
+        proxy_uid: account.uid,
+        au3_1: wctx.au3_1.clone(),
+        session_ids: Arc::clone(session_ids),
+        append_bound: AUDIT_APPEND_TIMEOUT,
+    });
+    Some(tokio::spawn(crate::proxy_socket::serve_proxy(
+        listener,
+        channel,
+        trail,
+        Duration::from_millis(transport.read_timeout_ms),
+        transport.max_connections as usize,
+    )))
 }
 
 /// The control listener's facts gate and admission: the data plane's, under `breakers`.
@@ -15010,6 +15069,21 @@ mod tests {
         let c = rec.connection.unwrap();
         assert_eq!(c.stage.as_deref(), Some("peer"));
         assert_eq!((c.bytes_up, c.bytes_down, c.duration_ms), (10, 20, 30));
+    }
+
+    #[test]
+    fn an_ipv6_address_host_is_bracketed_in_the_object() {
+        let au = serde_json::json!({});
+        let mut audit = connection_audit(None);
+        audit.host = "2001:db8::1".into();
+        let rec = connection_record(
+            &connection_facts(&au),
+            ConnectionStatus::Admitted,
+            audit,
+            "authorized",
+        );
+        assert_eq!(rec.object.as_deref(), Some("[2001:db8::1]:443"));
+        assert_eq!(rec.connection.unwrap().host, "2001:db8::1");
     }
 
     #[test]
