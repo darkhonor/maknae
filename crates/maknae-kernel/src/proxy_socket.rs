@@ -114,6 +114,7 @@ pub(crate) enum Stage {
     Grant,
     Site,
     Unavailable,
+    Frame,
 }
 
 impl Stage {
@@ -123,6 +124,7 @@ impl Stage {
             Stage::Grant => "grant",
             Stage::Site => "site",
             Stage::Unavailable => "unavailable",
+            Stage::Frame => "frame",
         }
     }
 }
@@ -132,6 +134,34 @@ pub(crate) struct Ticket {
     invocation: InvocationId,
     host: String,
     port: u16,
+    expires_at: SystemTime,
+}
+
+impl Ticket {
+    fn closed(&self, reason: String, bytes: (u64, u64, u64)) -> Recorded {
+        let (bytes_up, bytes_down, duration_ms) = bytes;
+        Recorded {
+            status: ConnectionStatus::Closed,
+            audit: ConnectionAudit {
+                invocation: Some(self.invocation.to_hex()),
+                host: self.host.clone(),
+                port: self.port,
+                stage: None,
+                reason: Some(reason),
+                bytes_up,
+                bytes_down,
+                duration_ms,
+            },
+            posture: "authorized",
+        }
+    }
+}
+
+const EXPIRED_UNREPORTED: &str = "expired, not reported";
+
+/// The journal line for a proxy socket that is not bound.
+pub(crate) fn not_bound(path: &std::path::Path, why: &str) -> String {
+    format!("maknaed: {} is not bound: {why}", path.display())
 }
 
 /// One trail record a frame produced, appended before its reply is sent.
@@ -147,6 +177,8 @@ pub(crate) struct Answered {
     pub(crate) reply: ProxyReply,
     pub(crate) record: Option<Recorded>,
     admitted: Option<(String, Ticket)>,
+    taken: Option<(String, Ticket)>,
+    swept: Vec<(String, Ticket)>,
 }
 
 impl Answered {
@@ -155,13 +187,40 @@ impl Answered {
             reply,
             record: None,
             admitted: None,
+            taken: None,
+            swept: Vec::new(),
         }
+    }
+}
+
+/// A frame refused before it names a grant: recorded with no host and no invocation.
+fn frame_refusal(reason: &str) -> Answered {
+    Answered {
+        record: Some(Recorded {
+            status: ConnectionStatus::Refused,
+            audit: ConnectionAudit {
+                invocation: None,
+                host: String::new(),
+                port: 0,
+                stage: Some(Stage::Frame.as_str().into()),
+                reason: Some(reason.to_owned()),
+                bytes_up: 0,
+                bytes_down: 0,
+                duration_ms: 0,
+            },
+            posture: "unauthorized",
+        }),
+        ..Answered::bare(ProxyReply::Refuse {
+            status: MALFORMED,
+            reason: reason.to_owned(),
+        })
     }
 }
 
 fn refused(grant: &ProxyGrant, host: &str, port: u16, stage: Stage, reason: String) -> Answered {
     let status = match stage {
         Stage::Unavailable => UNAVAILABLE,
+        Stage::Frame => MALFORMED,
         Stage::Peer | Stage::Grant | Stage::Site => FORBIDDEN,
     };
     Answered {
@@ -183,10 +242,12 @@ fn refused(grant: &ProxyGrant, host: &str, port: u16, stage: Stage, reason: Stri
             },
             posture: match stage {
                 Stage::Unavailable => "unavailable",
-                Stage::Peer | Stage::Grant | Stage::Site => "unauthorized",
+                Stage::Peer | Stage::Grant | Stage::Site | Stage::Frame => "unauthorized",
             },
         }),
         admitted: None,
+        taken: None,
+        swept: Vec::new(),
     }
 }
 
@@ -264,8 +325,11 @@ impl<P: Authorizer + Send + Sync + 'static> ProxyChannel<P> {
                 peer_uid,
                 method,
             } => {
-                self.decide(identity, &host, port, peer_uid, method, now)
-                    .await
+                let swept = self.sweep(now);
+                let answered = self
+                    .decide(identity, &host, port, peer_uid, method, now)
+                    .await;
+                Answered { swept, ..answered }
             }
             ProxyFrame::Closed {
                 ticket,
@@ -273,31 +337,21 @@ impl<P: Authorizer + Send + Sync + 'static> ProxyChannel<P> {
                 bytes_up,
                 bytes_down,
                 duration_ms,
-            } => match self.tickets().remove(&ticket) {
-                None => Answered::bare(ProxyReply::Refuse {
-                    status: MALFORMED,
-                    reason: "no such ticket".into(),
-                }),
-                Some(t) => Answered {
-                    reply: ProxyReply::Recorded,
-                    record: Some(Recorded {
-                        status: ConnectionStatus::Closed,
-                        audit: ConnectionAudit {
-                            invocation: Some(t.invocation.to_hex()),
-                            host: t.host,
-                            port: t.port,
-                            stage: None,
-                            reason: Some(reason),
-                            bytes_up,
-                            bytes_down,
-                            duration_ms,
-                        },
-                        posture: "authorized",
-                    }),
-                    admitted: None,
+            } => match self.tickets().remove_entry(&ticket) {
+                None => frame_refusal("no such ticket"),
+                Some((key, held)) => Answered {
+                    record: Some(held.closed(reason, (bytes_up, bytes_down, duration_ms))),
+                    taken: Some((key, held)),
+                    ..Answered::bare(ProxyReply::Recorded)
                 },
             },
         }
+    }
+
+    fn sweep(&self, now: SystemTime) -> Vec<(String, Ticket)> {
+        self.tickets()
+            .extract_if(|_, t| t.expires_at <= now)
+            .collect()
     }
 
     async fn decide(
@@ -382,8 +436,11 @@ impl<P: Authorizer + Send + Sync + 'static> ProxyChannel<P> {
                     invocation: grant.invocation,
                     host: host.to_owned(),
                     port,
+                    expires_at: grant.expires_at,
                 },
             )),
+            taken: None,
+            swept: Vec::new(),
         }
     }
 
@@ -398,10 +455,22 @@ impl<P: Authorizer + Send + Sync + 'static> ProxyChannel<P> {
             reply,
             record,
             admitted,
+            taken,
+            swept,
         } = answered;
+        for (key, held) in swept {
+            let recorded = held.closed(EXPIRED_UNREPORTED.into(), (0, 0, 0));
+            if let Err(e) = trail.record(recorded).await {
+                eprintln!("maknaed: AUDIT WRITE FAILED on a proxy connection record: {e}");
+                self.tickets().insert(key, held);
+            }
+        }
         if let Some(recorded) = record {
             if let Err(e) = trail.record(recorded).await {
                 eprintln!("maknaed: AUDIT WRITE FAILED on a proxy connection record: {e}");
+                if let Some((key, held)) = taken {
+                    self.tickets().insert(key, held);
+                }
                 return ProxyReply::Refuse {
                     status: UNAVAILABLE,
                     reason: "the connection could not be recorded".into(),
@@ -490,17 +559,14 @@ pub(crate) async fn serve_connection<P, E>(
     let Ok(Some(body)) = tokio::time::timeout(io_bound, read_frame(&mut stream)).await else {
         return;
     };
-    let reply = match decode_proxy_frame(&body) {
+    let answered = match decode_proxy_frame(&body) {
         Ok(frame) => {
             drop(body);
-            let answered = channel.answer(frame, SystemTime::now()).await;
-            channel.settle(answered, trail).await
+            channel.answer(frame, SystemTime::now()).await
         }
-        Err(_) => ProxyReply::Refuse {
-            status: MALFORMED,
-            reason: "malformed frame".into(),
-        },
+        Err(_) => frame_refusal("malformed frame"),
     };
+    let reply = channel.settle(answered, trail).await;
     let _ = tokio::time::timeout(io_bound, write_reply(&mut stream, &reply)).await;
 }
 
@@ -1038,6 +1104,163 @@ mod tests {
         }
     }
 
+    async fn admitted_ticket(
+        f: &Fixture,
+        identity: &ProxyIdentityHex,
+        rec: &ProxyTrail<Recorder>,
+    ) -> String {
+        let a = f
+            .channel
+            .answer(connect(identity, "example.com", 443), now())
+            .await;
+        let ProxyReply::Admit { ticket, .. } = f.channel.settle(a, rec).await else {
+            panic!("not admitted");
+        };
+        ticket
+    }
+
+    #[tokio::test]
+    async fn a_ticket_past_its_expiry_is_recorded_once_on_the_next_decide_and_forgotten() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let mut later = grant();
+        later.invocation = InvocationId([0x57; 16]);
+        later.expires_at = at(5_000);
+        let long = f.identities.mint(later, now()).unwrap();
+        let rec = trail(Recorder::default(), 0);
+        admitted_ticket(&f, &identity, &rec).await;
+        admitted_ticket(&f, &long, &rec).await;
+        assert_eq!(f.channel.tickets_held(), 2);
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), at(1_999))
+            .await;
+        f.channel.settle(a, &rec).await;
+        assert_eq!(f.channel.tickets_held(), 3);
+        for when in [at(2_000), at(2_001)] {
+            let a = f
+                .channel
+                .answer(connect(&identity, "example.com", 443), when)
+                .await;
+            assert_eq!(f.channel.settle(a, &rec).await, ProxyReply::Challenge);
+        }
+        assert_eq!(f.channel.tickets_held(), 1);
+        let records = rec.emit.0.lock().unwrap().clone();
+        let expired: Vec<&AuditRecord> = records
+            .iter()
+            .filter(|r| r.action == "proxy.connection.closed")
+            .collect();
+        assert_eq!(expired.len(), 2);
+        for r in expired {
+            let c = r.connection.clone().unwrap();
+            assert_eq!(c.reason.as_deref(), Some("expired, not reported"));
+            assert_eq!(c.invocation, Some(grant().invocation.to_hex()));
+            assert_eq!(r.outcome.result, "allow");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_ticket_whose_record_is_not_durable_is_kept_for_the_next_sweep() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let rec = trail(Recorder::default(), 0);
+        admitted_ticket(&f, &identity, &rec).await;
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), at(2_000))
+            .await;
+        f.channel.settle(a, &trail(Refuses, 0)).await;
+        assert_eq!(f.channel.tickets_held(), 1);
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), at(2_000))
+            .await;
+        f.channel.settle(a, &rec).await;
+        assert_eq!(f.channel.tickets_held(), 0);
+        let closed = rec
+            .emit
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.action == "proxy.connection.closed")
+            .count();
+        assert_eq!(closed, 1);
+    }
+
+    #[tokio::test]
+    async fn a_closed_whose_record_failed_is_recorded_once_on_its_retry() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let rec = trail(Recorder::default(), 0);
+        let ticket = admitted_ticket(&f, &identity, &rec).await;
+        let closed = || ProxyFrame::Closed {
+            ticket: ticket.clone(),
+            reason: "client-eof".into(),
+            bytes_up: 1,
+            bytes_down: 2,
+            duration_ms: 3,
+        };
+        let a = f.channel.answer(closed(), now()).await;
+        assert_eq!(
+            f.channel.settle(a, &trail(Refuses, 0)).await,
+            ProxyReply::Refuse {
+                status: 503,
+                reason: "the connection could not be recorded".into()
+            }
+        );
+        assert_eq!(f.channel.tickets_held(), 1);
+        let a = f.channel.answer(closed(), now()).await;
+        assert_eq!(f.channel.settle(a, &rec).await, ProxyReply::Recorded);
+        assert_eq!(f.channel.tickets_held(), 0);
+        let actions: Vec<String> = rec
+            .emit
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.action.clone())
+            .collect();
+        assert_eq!(
+            actions,
+            ["proxy.connection.admitted", "proxy.connection.closed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_ticket_is_refused_and_recorded_at_the_frame() {
+        let f = fixture(USER_BINDINGS);
+        let rec = trail(Recorder::default(), 0);
+        let a = f
+            .channel
+            .answer(
+                ProxyFrame::Closed {
+                    ticket: "no-such".into(),
+                    reason: "client-eof".into(),
+                    bytes_up: 0,
+                    bytes_down: 0,
+                    duration_ms: 0,
+                },
+                now(),
+            )
+            .await;
+        assert_eq!(
+            f.channel.settle(a, &rec).await,
+            ProxyReply::Refuse {
+                status: 400,
+                reason: "no such ticket".into()
+            }
+        );
+        let records = rec.emit.0.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].action, "proxy.connection.refused");
+        assert_eq!(records[0].object, None);
+        let c = records[0].connection.clone().unwrap();
+        assert_eq!(c.stage.as_deref(), Some("frame"));
+        assert_eq!(c.reason.as_deref(), Some("no such ticket"));
+        assert_eq!(c.invocation, None);
+    }
+
     #[tokio::test]
     async fn closed_records_the_outcome_once_and_forgets_the_ticket() {
         let f = fixture(USER_BINDINGS);
@@ -1062,7 +1285,10 @@ mod tests {
         assert_eq!(f.channel.tickets_held(), 0);
         assert_eq!(f.channel.settle(a, &rec).await, ProxyReply::Recorded);
         let again = f.channel.answer(closed(), now()).await;
-        assert_eq!(again.record, None);
+        assert_eq!(
+            again.record.as_ref().unwrap().audit.stage.as_deref(),
+            Some("frame")
+        );
         assert_eq!(
             again.reply,
             ProxyReply::Refuse {
@@ -1130,6 +1356,17 @@ mod tests {
             }
         );
         assert_eq!(f.channel.tickets_held(), 0);
+    }
+
+    #[test]
+    fn the_not_bound_line_names_the_path_and_the_reason() {
+        assert_eq!(
+            not_bound(
+                std::path::Path::new("/run/maknae/proxy.sock"),
+                "deployment.mode is container"
+            ),
+            "maknaed: /run/maknae/proxy.sock is not bound: deployment.mode is container"
+        );
     }
 
     #[test]
@@ -1377,9 +1614,28 @@ mod tests {
         ));
         served.abort();
         let records = rec.emit.0.lock().unwrap();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].action, "proxy.connection.refused");
-        assert_eq!(records[1].action, "proxy.connection.admitted");
+        let shown: Vec<(&str, Option<&str>)> = records
+            .iter()
+            .map(|r| {
+                (
+                    r.action.as_str(),
+                    r.connection.as_ref().and_then(|c| c.stage.as_deref()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("proxy.connection.refused", Some("site")),
+                ("proxy.connection.refused", Some("frame")),
+                ("proxy.connection.refused", Some("frame")),
+                ("proxy.connection.admitted", None),
+            ]
+        );
+        assert_eq!(
+            records[1].connection.as_ref().unwrap().reason.as_deref(),
+            Some("malformed frame")
+        );
         assert_eq!(records[0].source.uid, me);
         assert_eq!(records[0].subject.user.as_deref(), Some(PROXY_USER));
     }

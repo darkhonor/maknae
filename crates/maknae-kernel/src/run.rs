@@ -3087,7 +3087,8 @@ pub(crate) fn connection_record(
     audit: ConnectionAudit,
     posture: &str,
 ) -> AuditRecord {
-    let object = crate::proxy_socket::host_port(&audit.host, audit.port);
+    let object =
+        (!audit.host.is_empty()).then(|| crate::proxy_socket::host_port(&audit.host, audit.port));
     let result = match status {
         ConnectionStatus::Refused => "deny",
         ConnectionStatus::Admitted | ConnectionStatus::Closed => "allow",
@@ -3107,7 +3108,7 @@ pub(crate) fn connection_record(
         None,
         f.session_id,
         f.seq,
-        (&action, Some(&object), None),
+        (&action, object.as_deref(), None),
         (result, &reason, posture),
         f.au3_1,
     );
@@ -12285,6 +12286,10 @@ where
             "maknaed: deployment.mode is {}; no client listener is bound",
             deployment.mode.as_str()
         );
+        journal(crate::proxy_socket::not_bound(
+            &proxy_cfg.socket_path,
+            &format!("deployment.mode is {}", deployment.mode.as_str()),
+        ));
         let signalled = install_shutdown_signal()?;
         return Ok(tokio::select! {
             _ = signalled => ServeOutcome::GracefulShutdown,
@@ -12504,7 +12509,7 @@ fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
     }) {
         Ok(account) => account,
         Err(why) => {
-            journal(format!("maknaed: {path} is not bound: {why}"));
+            journal(crate::proxy_socket::not_bound(&cfg.socket_path, &why));
             return None;
         }
     };
@@ -12512,7 +12517,10 @@ fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
     let listener = match maknae_vault::bind_group_gated_uds(&cfg.socket_path, Some(gid)) {
         Ok(listener) => listener,
         Err(e) => {
-            journal(format!("maknaed: {path} is not bound: {e}"));
+            journal(crate::proxy_socket::not_bound(
+                &cfg.socket_path,
+                &e.to_string(),
+            ));
             return None;
         }
     };
@@ -15069,6 +15077,21 @@ mod tests {
         let c = rec.connection.unwrap();
         assert_eq!(c.stage.as_deref(), Some("peer"));
         assert_eq!((c.bytes_up, c.bytes_down, c.duration_ms), (10, 20, 30));
+    }
+
+    #[test]
+    fn a_connection_with_no_host_names_no_object() {
+        let au = serde_json::json!({});
+        let mut audit = connection_audit(Some("no such ticket"));
+        audit.host = String::new();
+        audit.port = 0;
+        let rec = connection_record(
+            &connection_facts(&au),
+            ConnectionStatus::Refused,
+            audit,
+            "unauthorized",
+        );
+        assert_eq!(rec.object, None);
     }
 
     #[test]
