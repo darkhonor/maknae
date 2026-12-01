@@ -2,13 +2,13 @@
 //! an admitted one closed. One length-prefixed frame and one reply per connection, answered only
 //! to the `_maknae-proxy` uid.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::Ipv6Addr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use maknae_audit_append::{AuditEmit, ConnectionAudit, ConnectionStatus, SessionIds};
+use maknae_audit_append::{AuditEmit, AuditError, ConnectionAudit, ConnectionStatus, SessionIds};
 use maknae_config::{Site, SiteHost, ToolNetwork, ToolsCatalog};
 use maknae_proto::{
     decode_proxy_frame, encode_proxy_reply, InvocationId, ProxyFrame, ProxyIdentityHex,
@@ -244,6 +244,12 @@ fn unrecorded_line(unrecorded: usize) -> Option<String> {
 }
 pub(crate) const STOPPED: &str = "maknaed stopped";
 
+fn set_aside_line(ticket: &str, n: u64) -> String {
+    format!(
+        "maknaed: AUDIT WRITE UNCONFIRMED on the proxy connection record of ticket {ticket}: set aside, not recorded again ({n} set aside)"
+    )
+}
+
 /// The journal line for a proxy socket that is not bound.
 pub(crate) fn not_bound(path: &std::path::Path, why: &str) -> String {
     format!("maknaed: {} is not bound: {why}", path.display())
@@ -332,7 +338,7 @@ fn refused(
                 host: capped(host.to_owned()),
                 port,
                 stage: Some(stage.as_str().into()),
-                reason: Some(reason),
+                reason: Some(capped(reason)),
                 bytes_up: 0,
                 bytes_down: 0,
                 duration_ms: 0,
@@ -369,6 +375,8 @@ pub(crate) struct ProxyChannel<P> {
     identities: Arc<ProxyIdentities>,
     tickets: Mutex<HashMap<String, Ticket>>,
     stopped: AtomicBool,
+    dropped_at_stop: AtomicUsize,
+    set_aside: AtomicU64,
     challenged: AtomicU64,
     decide_timeout: Duration,
     deciding: tokio::sync::Mutex<BlockingBreaker>,
@@ -385,6 +393,8 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             identities,
             tickets: Mutex::default(),
             stopped: AtomicBool::new(false),
+            dropped_at_stop: AtomicUsize::new(0),
+            set_aside: AtomicU64::new(0),
             challenged: AtomicU64::new(0),
             decide_timeout,
             deciding: tokio::sync::Mutex::default(),
@@ -398,6 +408,11 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
     #[cfg(test)]
     pub(crate) fn challenged(&self) -> u64 {
         self.challenged.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_aside(&self) -> u64 {
+        self.set_aside.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -457,7 +472,8 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
     }
 
     /// Records every held ticket's outcome as not observed, within one append bound, and returns
-    /// the number it could not record. A ticket admitted after this is closed as it is settled.
+    /// the number it could not record, with those dropped since it began. A ticket admitted after
+    /// this is closed as it is settled.
     pub(crate) async fn stop<E: AuditEmit + Send + Sync>(&self, trail: &ProxyTrail<E>) -> usize {
         let held: Vec<(String, Ticket)> = {
             let mut tickets = self.tickets();
@@ -478,7 +494,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             }
         })
         .await;
-        let unrecorded = held.len() - recorded;
+        let unrecorded = held.len() - recorded + self.dropped_at_stop.load(Ordering::Relaxed);
         if let Some(line) = unrecorded_line(unrecorded) {
             eprintln!("{line}");
         }
@@ -598,6 +614,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
     fn hold_again(&self, key: String, held: Ticket) -> Option<String> {
         let mut tickets = self.tickets();
         if self.stopped.load(Ordering::Relaxed) {
+            self.dropped_at_stop.fetch_add(1, Ordering::Relaxed);
             return unrecorded_line(1);
         }
         tickets.insert(key, held);
@@ -610,35 +627,45 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
         }
     }
 
-    /// Records each swept ticket within one append bound; one not recorded is held again.
-    async fn record_swept<E: AuditEmit + Send + Sync>(
-        &self,
-        swept: Vec<(String, Ticket)>,
-        trail: &ProxyTrail<E>,
-    ) {
-        let mut left = VecDeque::from(swept);
-        let mut failed = Vec::new();
-        let _ = tokio::time::timeout(trail.append_bound, async {
-            while let Some((key, held)) = left.front() {
-                let recorded = held.closed(key, EXPIRED_UNREPORTED.into(), (0, 0, 0));
-                let appended = trail.record(recorded).await;
-                let Some(done) = left.pop_front() else {
-                    break;
-                };
-                if let Err(e) = appended {
-                    eprintln!("maknaed: AUDIT WRITE FAILED on a proxy connection record: {e}");
-                    failed.push(done);
-                }
-            }
-        })
-        .await;
-        for (key, held) in failed.into_iter().chain(left) {
+    /// Journals a record that may still land, and counts it; its ticket is not held again.
+    fn set_aside_unconfirmed(&self, ticket: &str) {
+        let n = self.set_aside.fetch_add(1, Ordering::Relaxed) + 1;
+        eprintln!("{}", set_aside_line(ticket, n));
+    }
+
+    fn not_recorded(&self, key: String, held: Ticket, e: &AuditError) {
+        if matches!(e, AuditError::Unconfirmed(_)) {
+            self.set_aside_unconfirmed(&key);
+        } else {
+            eprintln!("maknaed: AUDIT WRITE FAILED on a proxy connection record: {e}");
             self.hold_again_or_journal(key, held);
         }
     }
 
+    /// Records each swept ticket within one append bound; one not attempted, or refused by the
+    /// sink, is held again.
+    pub(crate) async fn record_swept<E: AuditEmit + Send + Sync>(
+        &self,
+        swept: Vec<(String, Ticket)>,
+        trail: &ProxyTrail<E>,
+    ) {
+        let deadline = std::time::Instant::now() + trail.append_bound;
+        for (key, held) in swept {
+            let bound = deadline.saturating_duration_since(std::time::Instant::now());
+            if bound.is_zero() {
+                self.hold_again_or_journal(key, held);
+                continue;
+            }
+            let recorded = held.closed(&key, EXPIRED_UNREPORTED.into(), (0, 0, 0));
+            if let Err(e) = trail.record_within(recorded, bound).await {
+                self.not_recorded(key, held, &e);
+            }
+        }
+    }
+
     /// Appends the record, then holds an admitted ticket; a record that is not durable turns
-    /// the reply into a refusal and holds nothing.
+    /// the reply into a refusal and holds nothing. The swept tickets are left to
+    /// [`Self::record_swept`].
     pub(crate) async fn settle<E: AuditEmit + Send + Sync>(
         &self,
         answered: Answered,
@@ -649,14 +676,15 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             record,
             admitted,
             taken,
-            swept,
+            ..
         } = answered;
-        self.record_swept(swept, trail).await;
         if let Some(recorded) = record {
             if let Err(e) = trail.record(recorded).await {
-                eprintln!("maknaed: AUDIT WRITE FAILED on a proxy connection record: {e}");
-                if let Some((key, held)) = taken {
-                    self.hold_again_or_journal(key, held);
+                match taken {
+                    Some((key, held)) => self.not_recorded(key, held, &e),
+                    None => {
+                        eprintln!("maknaed: AUDIT WRITE FAILED on a proxy connection record: {e}");
+                    }
                 }
                 return ProxyReply::Refuse {
                     status: UNAVAILABLE,
@@ -674,6 +702,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             }
             let recorded = held.closed(&ticket, STOPPED.into(), (0, 0, 0));
             if let Err(e) = trail.record(recorded).await {
+                self.dropped_at_stop.fetch_add(1, Ordering::Relaxed);
                 eprintln!("maknaed: AUDIT WRITE FAILED on a proxy connection record: {e}");
             }
             return ProxyReply::Refuse {
@@ -697,7 +726,11 @@ pub(crate) struct ProxyTrail<E> {
 }
 
 impl<E: AuditEmit + Send + Sync> ProxyTrail<E> {
-    async fn record(&self, recorded: Recorded) -> Result<(), maknae_audit_append::AuditError> {
+    async fn record(&self, recorded: Recorded) -> Result<(), AuditError> {
+        self.record_within(recorded, self.append_bound).await
+    }
+
+    async fn record_within(&self, recorded: Recorded, bound: Duration) -> Result<(), AuditError> {
         let seq = maknae_audit_append::Seq::new();
         let facts = crate::run::ConnectionRecordFacts {
             host: &self.host,
@@ -709,7 +742,7 @@ impl<E: AuditEmit + Send + Sync> ProxyTrail<E> {
             au3_1: &self.au3_1,
         };
         let rec = crate::run::connection_record(&facts, &recorded);
-        self.emit.emit_within(&rec, self.append_bound).await
+        self.emit.emit_within(&rec, bound).await
     }
 }
 
@@ -736,7 +769,7 @@ async fn write_reply<S: AsyncWriteExt + Unpin>(stream: &mut S, reply: &ProxyRepl
 }
 
 /// One connection: closed unread unless its peer is the proxy's uid, then one frame and one
-/// reply, each within `io_bound`.
+/// reply, each within `io_bound`; the tickets its decide swept are recorded after the reply.
 pub(crate) async fn serve_connection<P, E>(
     mut stream: tokio::net::UnixStream,
     channel: &ProxyChannel<P>,
@@ -755,15 +788,18 @@ pub(crate) async fn serve_connection<P, E>(
     let Ok(Some(body)) = tokio::time::timeout(io_bound, read_frame(&mut stream)).await else {
         return;
     };
-    let answered = match decode_proxy_frame(&body) {
+    let mut answered = match decode_proxy_frame(&body) {
         Ok(frame) => {
             drop(body);
             channel.answer(frame, SystemTime::now()).await
         }
         Err(_) => frame_refusal("malformed frame", None),
     };
+    let swept = std::mem::take(&mut answered.swept);
     let reply = channel.settle(answered, trail).await;
     let _ = tokio::time::timeout(io_bound, write_reply(&mut stream, &reply)).await;
+    drop(stream);
+    channel.record_swept(swept, trail).await;
 }
 
 /// Serves `listener` until the task is aborted, at most `capacity` connections at once.
@@ -806,7 +842,7 @@ where
     P: DecidesPinned + Send + Sync + 'static,
     E: AuditEmit + Send + Sync,
 {
-    /// Records every held ticket closed, then stops serving.
+    /// Records every held ticket's outcome as not observed, then stops serving.
     pub(crate) async fn stop(self) {
         self.channel.stop(&self.trail).await;
         self.task.abort();
@@ -1521,14 +1557,14 @@ mod tests {
             .channel
             .answer(connect(&identity, "example.com", 443), at(1_999))
             .await;
-        f.channel.settle(a, &rec).await;
+        settled(&f.channel, a, &rec).await;
         assert_eq!(f.channel.tickets_held(), 3);
         for when in [at(2_000), at(2_001)] {
             let a = f
                 .channel
                 .answer(connect(&identity, "example.com", 443), when)
                 .await;
-            assert_eq!(f.channel.settle(a, &rec).await, ProxyReply::Challenge);
+            assert_eq!(settled(&f.channel, a, &rec).await, ProxyReply::Challenge);
         }
         assert_eq!(f.channel.tickets_held(), 1);
         let records = rec.emit.0.lock().unwrap().clone();
@@ -1556,13 +1592,13 @@ mod tests {
             .channel
             .answer(connect(&identity, "example.com", 443), at(2_000))
             .await;
-        f.channel.settle(a, &trail(Refuses, 0)).await;
+        settled(&f.channel, a, &trail(Refuses, 0)).await;
         assert_eq!(f.channel.tickets_held(), 1);
         let a = f
             .channel
             .answer(connect(&identity, "example.com", 443), at(2_000))
             .await;
-        f.channel.settle(a, &rec).await;
+        settled(&f.channel, a, &rec).await;
         assert_eq!(f.channel.tickets_held(), 0);
         let closed = rec
             .emit
@@ -1842,9 +1878,10 @@ mod tests {
         let mut stalled = trail(Stalls, 0);
         stalled.append_bound = Duration::from_millis(300);
         let started = std::time::Instant::now();
-        f.channel.settle(a, &stalled).await;
+        settled(&f.channel, a, &stalled).await;
         assert!(started.elapsed() < Duration::from_millis(750));
-        assert_eq!(f.channel.tickets_held(), 3);
+        assert_eq!(f.channel.tickets_held(), 2);
+        assert_eq!(f.channel.set_aside(), 1);
     }
 
     #[tokio::test]
@@ -1869,7 +1906,7 @@ mod tests {
         assert_eq!(swept.swept.len(), 1);
         assert_eq!(f.channel.stop(&rec).await, 0);
         f.channel.settle(taken, &trail(Refuses, 0)).await;
-        f.channel.settle(swept, &trail(Refuses, 0)).await;
+        settled(&f.channel, swept, &trail(Refuses, 0)).await;
         assert_eq!(f.channel.tickets_held(), 0);
     }
 
@@ -1968,7 +2005,19 @@ mod tests {
             .channel
             .answer(connect(&identity, &long, 443), now())
             .await;
-        assert_eq!(a.record.as_ref().unwrap().audit.host, "é".repeat(128));
+        let refused = &a.record.as_ref().unwrap().audit;
+        assert_eq!(refused.host, "é".repeat(128));
+        let why = refused.reason.as_deref().unwrap();
+        assert!(why.len() <= 256, "{why}");
+        assert!(why.starts_with("net.connect: é"), "{why}");
+        let (stub_identities, stubbed) = stub(&["audit"], Duration::from_secs(5));
+        let stub_identity = stub_identities.mint(grant(), now()).unwrap();
+        let a = stubbed
+            .answer(connect(&stub_identity, &long, 443), now())
+            .await;
+        let (_, stage, why) = refusal(&a);
+        assert_eq!(stage, "site");
+        assert_eq!(why, "é".repeat(128));
         for t in [long.clone(), ticket] {
             let a = f
                 .channel
@@ -2339,6 +2388,257 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[derive(Default, Clone)]
+    struct Shared(Arc<Mutex<Vec<AuditRecord>>>);
+
+    impl AuditEmit for Shared {
+        fn emit(
+            &self,
+            rec: &AuditRecord,
+        ) -> impl std::future::Future<Output = Result<(), maknae_audit_append::AuditError>> + Send
+        {
+            self.0.lock().unwrap().push(rec.clone());
+            async { Ok(()) }
+        }
+    }
+
+    impl Shared {
+        fn closed(&self) -> usize {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.action == "proxy.connection.closed")
+                .count()
+        }
+    }
+
+    struct LandsLate(Shared);
+
+    impl AuditEmit for LandsLate {
+        fn emit(
+            &self,
+            rec: &AuditRecord,
+        ) -> impl std::future::Future<Output = Result<(), maknae_audit_append::AuditError>> + Send
+        {
+            let (into, rec) = (self.0.clone(), rec.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                into.0.lock().unwrap().push(rec);
+            });
+            std::future::pending()
+        }
+    }
+
+    fn late(shared: &Shared) -> ProxyTrail<LandsLate> {
+        let mut t = trail(LandsLate(shared.clone()), 0);
+        t.append_bound = Duration::from_millis(100);
+        t
+    }
+
+    async fn settled<E: AuditEmit + Send + Sync>(
+        channel: &ProxyChannel<Pdp>,
+        mut a: Answered,
+        trail: &ProxyTrail<E>,
+    ) -> ProxyReply {
+        let swept = std::mem::take(&mut a.swept);
+        let reply = channel.settle(a, trail).await;
+        channel.record_swept(swept, trail).await;
+        reply
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_close_is_set_aside_and_its_late_record_is_the_only_one() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let shared = Shared::default();
+        let rec = trail(shared.clone(), 0);
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        let ProxyReply::Admit { ticket, .. } = settled(&f.channel, a, &rec).await else {
+            panic!("not admitted");
+        };
+        let closed = ProxyFrame::Closed {
+            ticket,
+            reason: "done".into(),
+            bytes_up: 1,
+            bytes_down: 2,
+            duration_ms: 3,
+        };
+        let a = f.channel.answer(closed, now()).await;
+        assert_eq!(
+            settled(&f.channel, a, &late(&shared)).await,
+            ProxyReply::Refuse {
+                status: 503,
+                reason: "the connection could not be recorded".into()
+            }
+        );
+        assert_eq!(f.channel.tickets_held(), 0);
+        assert_eq!(f.channel.set_aside(), 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), at(2_000))
+            .await;
+        assert!(a.swept.is_empty());
+        settled(&f.channel, a, &rec).await;
+        assert_eq!(shared.closed(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_sweep_record_is_set_aside_and_its_late_record_is_the_only_one() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let shared = Shared::default();
+        let rec = trail(shared.clone(), 0);
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        settled(&f.channel, a, &rec).await;
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), at(2_000))
+            .await;
+        assert_eq!(a.swept.len(), 1);
+        settled(&f.channel, a, &late(&shared)).await;
+        assert_eq!(f.channel.tickets_held(), 0);
+        assert_eq!(f.channel.set_aside(), 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), at(2_000))
+            .await;
+        assert!(a.swept.is_empty());
+        assert_eq!(shared.closed(), 1);
+    }
+
+    #[test]
+    fn a_set_aside_record_is_journaled_with_its_ticket_and_the_count() {
+        assert_eq!(
+            set_aside_line("t-566", 3),
+            "maknaed: AUDIT WRITE UNCONFIRMED on the proxy connection record of ticket t-566: set aside, not recorded again (3 set aside)"
+        );
+    }
+
+    async fn first_reply(path: &std::path::Path, frame: &[u8]) -> ProxyReply {
+        let mut c = tokio::net::UnixStream::connect(path).await.unwrap();
+        c.write_all(&u32::try_from(frame.len()).unwrap().to_be_bytes())
+            .await
+            .unwrap();
+        c.write_all(frame).await.unwrap();
+        let mut len = [0u8; 4];
+        c.read_exact(&mut len).await.unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+        c.read_exact(&mut body).await.unwrap();
+        maknae_proto::decode_proxy_reply(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_decide_is_answered_before_the_tickets_it_swept_are_recorded() {
+        let f = fixture(USER_BINDINGS);
+        let me = nix::unistd::geteuid().as_raw();
+        let (_dir, listener, path) = socket_pair();
+        let mut short = grant();
+        short.expires_at = SystemTime::now() + Duration::from_millis(200);
+        let identity = f.identities.mint(short, SystemTime::now()).unwrap();
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), SystemTime::now())
+            .await;
+        f.channel.settle(a, &trail(Recorder::default(), 0)).await;
+        assert_eq!(f.channel.tickets_held(), 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut stalled = trail(Stalls, me);
+        stalled.append_bound = Duration::from_secs(2);
+        let frame = maknae_proto::encode_proxy(&connect(&identity, "example.com", 443)).unwrap();
+        let serve = async {
+            let (s, _) = listener.accept().await.unwrap();
+            serve_connection(s, &f.channel, &stalled, Duration::from_secs(5)).await;
+        };
+        let ask = async {
+            let started = std::time::Instant::now();
+            let reply = first_reply(&path, &frame).await;
+            (reply, started.elapsed())
+        };
+        let ((reply, elapsed), ()) = tokio::join!(ask, serve);
+        assert_eq!(reply, ProxyReply::Challenge);
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    struct Slowly;
+
+    impl AuditEmit for Slowly {
+        async fn emit(&self, _: &AuditRecord) -> Result<(), maknae_audit_append::AuditError> {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ticket_dropped_while_stopping_is_counted_in_what_stop_returns() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let rec = trail(Recorder::default(), 0);
+        admitted_ticket(&f, &identity, &rec).await;
+        let a = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        let (key, held) = a.admitted.unwrap();
+        let drop_one = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            f.channel.hold_again_or_journal(key, held);
+        };
+        let slowly = trail(Slowly, 0);
+        let (unrecorded, ()) = tokio::join!(f.channel.stop(&slowly), drop_one);
+        assert_eq!(unrecorded, 1);
+        assert_eq!(f.channel.tickets_held(), 0);
+    }
+
+    struct RefusesClosed(Recorder);
+
+    impl AuditEmit for RefusesClosed {
+        fn emit(
+            &self,
+            rec: &AuditRecord,
+        ) -> impl std::future::Future<Output = Result<(), maknae_audit_append::AuditError>> + Send
+        {
+            let closed = rec.action == "proxy.connection.closed";
+            let pushed = self.0.emit(rec);
+            async move {
+                pushed.await?;
+                match closed {
+                    true => Err(maknae_audit_append::AuditError::WritePrimary("full".into())),
+                    false => Ok(()),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_admit_settled_after_stop_whose_close_is_not_recorded_is_counted() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(grant(), now()).unwrap();
+        let late = f
+            .channel
+            .answer(connect(&identity, "example.com", 443), now())
+            .await;
+        let rec = trail(Recorder::default(), 0);
+        assert_eq!(f.channel.stop(&rec).await, 0);
+        let refusing = trail(RefusesClosed(Recorder::default()), 0);
+        assert_eq!(
+            f.channel.settle(late, &refusing).await,
+            ProxyReply::Refuse {
+                status: 503,
+                reason: STOPPED.into()
+            }
+        );
+        assert_eq!(f.channel.stop(&rec).await, 1);
     }
 
     #[tokio::test]
