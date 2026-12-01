@@ -52,8 +52,8 @@ impl std::fmt::Debug for ProxyIdentities {
     }
 }
 
-fn digest_of_hex(id: &ProxyIdentityHex) -> Option<[u8; 32]> {
-    let text = id.as_str().as_bytes();
+fn digest_of_hex(text: &str) -> Option<[u8; 32]> {
+    let text = text.as_bytes();
     let nibble = |b: u8| match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -97,7 +97,7 @@ impl ProxyIdentities {
     }
 
     pub fn resolve(&self, id: &ProxyIdentityHex, now: SystemTime) -> Option<ProxyGrant> {
-        let digest = digest_of_hex(id)?;
+        let digest = digest_of_hex(id.as_str())?;
         self.locked()
             .get(&digest)
             .filter(|g| g.expires_at > now)
@@ -158,6 +158,20 @@ mod tests {
         assert_eq!(a.as_str().len(), 64);
         assert_eq!(ids.resolve(&a, at(1)), Some(grant(1, 100)));
         assert_eq!(ids.resolve(&b, at(1)), Some(grant(2, 100)));
+    }
+
+    #[test]
+    fn the_hex_decoder_refuses_what_is_not_64_lowercase_hex() {
+        let good = "ab".repeat(32);
+        assert_eq!(
+            digest_of_hex(&good),
+            Some(maknae_crypto::sha256(&[0xab; 32]))
+        );
+        assert_eq!(digest_of_hex(&good[..62]), None);
+        assert_eq!(digest_of_hex(&format!("{good}00")), None);
+        assert_eq!(digest_of_hex(&"AB".repeat(32)), None);
+        assert_eq!(digest_of_hex(&format!("{}g", &good[..63])), None);
+        assert_eq!(digest_of_hex(&format!("g{}", &good[1..])), None);
     }
 
     #[test]
