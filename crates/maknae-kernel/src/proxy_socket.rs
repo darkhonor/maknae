@@ -35,13 +35,11 @@ const TRAIL_TEXT_MAX: usize = 256;
 
 /// `text` cut to at most [`TRAIL_TEXT_MAX`] bytes, on a character boundary.
 fn capped(mut text: String) -> String {
-    if text.len() > TRAIL_TEXT_MAX {
-        let mut end = TRAIL_TEXT_MAX;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
+    let end = (0..=TRAIL_TEXT_MAX.min(text.len()))
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    text.truncate(end);
     text
 }
 
