@@ -24,9 +24,10 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 
 [dev-dependencies]
 base64 = "=0.23.1"
-# tests/e2e_linux.rs only: it sends a real ToolInvoke to maknaed as the operator.
+# maknae-crypto, maknae-vault and serde_json: tests/e2e_linux.rs only, which sends a real
+# ToolInvoke to maknaed as the operator and reads the trail.
 maknae-crypto = { path = "../../crates/maknae-crypto" }
 maknae-vault = { path = "../../crates/maknae-vault" }
-serde_json = "1"
 nix = { version = "0.32", default-features = false, features = ["user"] }
+serde_json = "1"
 tempfile = "3"

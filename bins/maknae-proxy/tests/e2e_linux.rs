@@ -37,6 +37,7 @@ const OFF_SITE: &str = "example.org";
 const TRAIL: &str = "/var/log/maknae/audit.jsonl";
 const PROXY_YAML: &str = "/etc/maknae/proxy.yaml";
 const NOBODY: &str = "nobody";
+const CHILD_STDOUT_MAX: usize = 8192;
 
 #[test]
 #[ignore = "needs root on an enrolled Linux host with the packaged units; see the file header"]
@@ -60,7 +61,7 @@ fn run_as_root() {
     );
     let port = listen_port();
     let since = (
-        output("/usr/bin/date", &["+%m/%d/%Y"]).trim().to_owned(),
+        output("/usr/bin/date", &["+%x"]).trim().to_owned(),
         output("/usr/bin/date", &["+%H:%M:%S"]).trim().to_owned(),
     );
     let offset = std::fs::metadata(TRAIL).unwrap().len();
@@ -81,6 +82,16 @@ fn run_as_root() {
         .collect();
     assert_eq!(admitted.len(), 1, "{records:#?}");
     let invocation = admitted[0].invocation.clone().expect("an invocation");
+    let decided: Vec<_> = records
+        .iter()
+        .filter(|r| r.action == "tool.invoke")
+        .map(|r| (r.result.as_str(), r.object.as_deref()))
+        .collect();
+    assert_eq!(
+        decided,
+        [("permit", Some(invocation.as_str()))],
+        "{records:#?}"
+    );
     let closed: Vec<_> = records
         .iter()
         .filter(|r| r.action == "proxy.connection.closed")
@@ -100,16 +111,30 @@ fn run_as_root() {
     );
     let hex = identity.as_str();
     assert!(!trail.contains(hex), "the trail carries the identity");
-    assert!(!trail.contains(&hex.to_ascii_uppercase()));
+    let upper = maknae_io::Zeroizing::new(hex.to_ascii_uppercase());
+    assert!(!trail.contains(upper.as_str()));
 
+    no_maknae_avc(&since);
+}
+
+/// Fails unless `ausearch` ran cleanly: no match at all, or matches none of which names a
+/// maknae type. Any other exit or diagnostic (a bad `-ts`, an unreadable log) fails.
+fn no_maknae_avc(since: &(String, String)) {
     let avc = Command::new("/usr/sbin/ausearch")
         .args(["-m", "AVC,USER_AVC", "-ts", &since.0, &since.1])
         .env("LC_ALL", "C")
         .output()
         .unwrap();
-    let denials = String::from_utf8_lossy(&avc.stdout);
-    let ours: Vec<_> = denials.lines().filter(|l| l.contains("maknae")).collect();
-    assert!(ours.is_empty(), "AVC denials for maknae types: {ours:#?}");
+    let stderr = String::from_utf8_lossy(&avc.stderr);
+    match (avc.status.code(), stderr.trim()) {
+        (Some(1), "<no matches>") => {}
+        (Some(0), "") => {
+            let denials = String::from_utf8_lossy(&avc.stdout);
+            let ours: Vec<_> = denials.lines().filter(|l| l.contains("maknae")).collect();
+            assert!(ours.is_empty(), "AVC denials for maknae types: {ours:#?}");
+        }
+        (code, stderr) => panic!("ausearch did not run cleanly: exit {code:?}: {stderr}"),
+    }
 }
 
 /// The first `127.0.0.1:<port>` in the installed `listen` list.
@@ -123,7 +148,11 @@ fn listen_port() -> u16 {
 }
 
 fn output(program: &str, args: &[&str]) -> String {
-    let out = Command::new(program).args(args).output().unwrap();
+    let out = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -134,23 +163,45 @@ fn minted_identity(operator: &str) -> ProxyIdentityHex {
         .expect("the operator has a passwd entry")
         .dir;
     let exe = std::env::current_exe().unwrap();
-    let out = Command::new("/usr/sbin/runuser")
+    let mut child = Command::new("/usr/sbin/runuser")
         .args(["-u", operator, "--", "/usr/bin/env"])
         .arg(format!("{ROLE}=mint"))
         .arg(format!("HOME={}", home.display()))
         .arg(exe)
         .args([TEST, "--exact", "--ignored", "--nocapture"])
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .output()
+        .spawn()
         .unwrap();
-    let stdout = maknae_io::Zeroizing::new(out.stdout);
-    assert!(out.status.success(), "the operator's mint failed");
-    let text = std::str::from_utf8(&stdout).unwrap();
+    let mut stdout = maknae_io::Zeroizing::new(vec![0u8; CHILD_STDOUT_MAX]);
+    let mut pipe = child.stdout.take().unwrap();
+    let mut filled = 0;
+    loop {
+        let n = pipe.read(&mut stdout[filled..]).unwrap();
+        if n == 0 {
+            break;
+        }
+        filled += n;
+        assert!(
+            filled < CHILD_STDOUT_MAX,
+            "the child wrote more than expected"
+        );
+    }
+    assert!(
+        child.wait().unwrap().success(),
+        "the operator's mint failed"
+    );
+    let text = std::str::from_utf8(&stdout[..filled]).unwrap();
     let hex = text
         .lines()
         .find_map(|l| l.strip_prefix(MARK))
         .expect("the child printed an identity");
-    ProxyIdentityHex::new(maknae_io::Zeroizing::new(hex.to_owned())).unwrap()
+    let mut copy = maknae_io::Zeroizing::new(String::with_capacity(hex.len()));
+    copy.push_str(hex);
+    match ProxyIdentityHex::new(copy) {
+        Ok(identity) => identity,
+        Err(_) => panic!("the child's identity line is not 64 lowercase hex characters"),
+    }
 }
 
 /// `http_code http_connect` for one HTTPS GET through the proxy as `user`. The identity goes
@@ -173,9 +224,10 @@ fn curl(user: &str, port: u16, identity: &ProxyIdentityHex, host: &str) -> Strin
         .spawn()
         .unwrap();
     {
-        let mut config = maknae_io::Zeroizing::new(format!(
-            "proxy = \"http://127.0.0.1:{port}\"\nproxy-user = \"maknae:"
-        ));
+        let head = format!("proxy = \"http://127.0.0.1:{port}\"\nproxy-user = \"maknae:");
+        let len = head.len() + identity.as_str().len() + 2;
+        let mut config = maknae_io::Zeroizing::new(String::with_capacity(len));
+        config.push_str(&head);
         config.push_str(identity.as_str());
         config.push_str("\"\n");
         let mut stdin = child.stdin.take().unwrap();
@@ -186,29 +238,47 @@ fn curl(user: &str, port: u16, identity: &ProxyIdentityHex, host: &str) -> Strin
 }
 
 #[derive(Debug)]
-struct Connection {
+struct Record {
     action: String,
+    result: String,
+    object: Option<String>,
     host: String,
     stage: Option<String>,
     invocation: Option<String>,
     bytes_down: u64,
 }
 
-/// The trail written after `offset`, and its connection records, once a close is among them.
-fn trail_after(offset: u64, bound: Duration) -> (String, Vec<Connection>) {
+/// One `tool.invoke` permit, the admitted and closed records for `SITE`, and the two refusals.
+fn complete(records: &[Record]) -> bool {
+    let count = |action: &str| records.iter().filter(|r| r.action == action).count();
+    count("tool.invoke") == 1
+        && count("proxy.connection.admitted") == 1
+        && count("proxy.connection.closed") == 1
+        && count("proxy.connection.refused") == 2
+}
+
+/// The trail written after `offset` and its tool and connection records, once the expected set
+/// is present or `bound` has passed.
+fn trail_after(offset: u64, bound: Duration) -> (String, Vec<Record>) {
     let start = Instant::now();
     loop {
         let mut file = std::fs::File::open(TRAIL).unwrap();
         file.seek(SeekFrom::Start(offset)).unwrap();
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
-        let records: Vec<Connection> = text
+        let records: Vec<Record> = text
             .lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
             .filter_map(|v| {
                 let action = v["action"].as_str()?.to_owned();
-                let c = v.get("connection")?;
-                action.starts_with("proxy.connection.").then(|| Connection {
+                let wanted = action == "tool.invoke" || action.starts_with("proxy.connection.");
+                let c = &v["connection"];
+                wanted.then(|| Record {
+                    result: v["outcome"]["result"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    object: v["object"].as_str().map(str::to_owned),
                     action,
                     host: c["host"].as_str().unwrap_or_default().to_owned(),
                     stage: c["stage"].as_str().map(str::to_owned),
@@ -217,10 +287,7 @@ fn trail_after(offset: u64, bound: Duration) -> (String, Vec<Connection>) {
                 })
             })
             .collect();
-        let closed = records
-            .iter()
-            .any(|r| r.action == "proxy.connection.closed");
-        if closed || start.elapsed() > bound {
+        if complete(&records) || start.elapsed() > bound {
             return (text, records);
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -238,7 +305,9 @@ fn mint_as_operator() {
         .unwrap();
     let identity = runtime.block_on(mint());
     let mut stdout = std::io::stdout().lock();
-    let mut line = maknae_io::Zeroizing::new(String::from(MARK));
+    let len = MARK.len() + identity.as_str().len() + 1;
+    let mut line = maknae_io::Zeroizing::new(String::with_capacity(len));
+    line.push_str(MARK);
     line.push_str(identity.as_str());
     line.push('\n');
     stdout.write_all(line.as_bytes()).unwrap();
