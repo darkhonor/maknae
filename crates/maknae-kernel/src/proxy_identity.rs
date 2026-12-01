@@ -62,7 +62,7 @@ fn digest_of_hex(id: &ProxyIdentityHex) -> Option<[u8; 32]> {
         return None;
     }
     for (out, pair) in raw.iter_mut().zip(text.as_chunks::<2>().0) {
-        *out = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+        *out = (nibble(pair[0])? << 4) + nibble(pair[1])?;
     }
     Some(maknae_crypto::sha256(raw.as_slice()))
 }
@@ -215,6 +215,7 @@ mod tests {
         let ids = ProxyIdentities::default();
         let id = ids.mint(grant(1, 100), at(0)).unwrap();
         let resolved = ids.resolve(&id, at(1)).unwrap();
+        assert_eq!(format!("{ids:?}"), "ProxyIdentities(<redacted>)");
         for shown in [
             format!("{ids:?}"),
             format!("{resolved:?}"),
