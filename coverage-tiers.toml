@@ -243,6 +243,8 @@ files = [
   # #240's own declaration; its Debug redaction is what keeps prompt content
   # and the provider key path out of operator-visible error strings.
   "crates/maknae-proto/src/egress_frame.rs",
+  # #566: the proxy decision frames; the identity's construction and decode refusals and its redacting Debug are the control.
+  "crates/maknae-proto/src/proxy_frame.rs",
   "crates/maknae-proto/src/conversation.rs",
   "crates/maknae-proto/src/sealed.rs",
   # #609: the task object; its decode refusals and redacting Debug are the control.

@@ -9,6 +9,7 @@ mod frame;
 mod host;
 pub mod launch;
 mod mutation;
+mod proxy_frame;
 mod reach;
 mod sealed;
 mod task;
@@ -24,6 +25,7 @@ pub use frame::*;
 pub use host::{host_port, server_is_acceptable, SERVER_MAX_BYTES};
 pub use launch::InvocationId;
 pub use mutation::*;
+pub use proxy_frame::*;
 pub use reach::*;
 pub use sealed::{
     ForgeTokens, SealedCredentialBytes, SealedForgeToken, SealedKey, FORGE_NONCE_HEX_LEN,
