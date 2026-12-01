@@ -452,6 +452,7 @@ mod tests {
             journal,
             runtime: tokio::runtime::Handle::current(),
             in_flight: Arc::default(),
+            report_bound: Duration::from_secs(5),
         });
         let policy = KernelPolicy {
             kernel,

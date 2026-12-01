@@ -11,11 +11,14 @@ use std::time::Duration;
 use maknae_proto::{ProxyIdentityHex, ScreenRule};
 use microkosmos_proxy_engine::{revocation, Revocation, RevokeReason, Revoker};
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 
 struct Entry {
     screen: ScreenRule,
     digest: u64,
     revoker: Revoker,
+    expires_at: Option<Instant>,
+    revoked: bool,
     expired: bool,
 }
 
@@ -101,6 +104,8 @@ impl Tickets {
                 screen,
                 digest,
                 revoker,
+                expires_at: Instant::now().checked_add(expires_in),
+                revoked: false,
                 expired: false,
             },
         );
@@ -118,8 +123,18 @@ impl Tickets {
         .abort_handle()
     }
 
+    /// The ticket's screen rule; none once its identity is revoked or past its expiry.
     pub(crate) fn screen_of(&self, ticket: &str) -> Option<ScreenRule> {
-        self.state().tickets.get(ticket).map(|e| e.screen)
+        let now = Instant::now();
+        self.state()
+            .tickets
+            .get(ticket)
+            .filter(|e| !e.revoked && e.expires_at.is_none_or(|at| now < at))
+            .map(|e| e.screen)
+    }
+
+    fn holds(&self, ticket: &str) -> bool {
+        self.state().tickets.contains_key(ticket)
     }
 
     /// Revokes every ticket the identity holds; one still held after the grace is abandoned.
@@ -141,6 +156,7 @@ impl Tickets {
             for ticket in &group.tickets {
                 if let Some(entry) = state.tickets.get_mut(ticket) {
                     entry.expired = generation.is_some();
+                    entry.revoked = true;
                     entry.revoker.revoke(RevokeReason::Revoked);
                 }
             }
@@ -160,7 +176,7 @@ impl Tickets {
 
     /// Abandons `ticket` if it is still held; the abandon sink releases it.
     fn abandon(&self, ticket: &str) {
-        if self.screen_of(ticket).is_none() {
+        if !self.holds(ticket) {
             return;
         }
         match self.abandon.get() {
@@ -214,6 +230,8 @@ impl Tickets {
                 screen,
                 digest: 0,
                 revoker,
+                expires_at: None,
+                revoked: false,
                 expired: false,
             },
         );
@@ -308,7 +326,34 @@ mod tests {
         );
         assert_eq!(t.groups(), 0);
         t.revoke_identity(a);
-        assert_eq!(t.screen_of("1"), Some(ScreenRule::Named));
+        assert_eq!(t.held(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_ticket_past_its_expiry_has_no_screen_before_its_timer_runs() {
+        let t = table(60_000);
+        let a = t.digest(&identity('a'));
+        let _r = t.admit("1".into(), ScreenRule::Named, a, Duration::ZERO);
+        assert_eq!(t.screen_of("1"), None);
+        assert_eq!(t.held(), 1);
+        let _r = t.admit("2".into(), ScreenRule::Named, a, later(60_000));
+        assert_eq!(t.screen_of("2"), Some(ScreenRule::Named));
+        let _r = t.admit("3".into(), ScreenRule::Named, a, Duration::MAX);
+        assert_eq!(t.screen_of("3"), Some(ScreenRule::Named));
+    }
+
+    #[tokio::test]
+    async fn an_expired_or_revoked_ticket_has_no_screen_through_its_grace() {
+        let t = table(60_000);
+        let (a, b) = (t.digest(&identity('a')), t.digest(&identity('b')));
+        let r1 = t.admit("1".into(), ScreenRule::Named, a, later(50));
+        let _r2 = t.admit("2".into(), ScreenRule::Named, b, later(60_000));
+        assert!(fired(r1, Duration::from_secs(1)).await.is_some());
+        assert_eq!(t.screen_of("1"), None);
+        assert_eq!(t.screen_of("2"), Some(ScreenRule::Named));
+        t.revoke_identity(b);
+        assert_eq!(t.screen_of("2"), None);
+        assert_eq!(t.held(), 2);
     }
 
     #[tokio::test]

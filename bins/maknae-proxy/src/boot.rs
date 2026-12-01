@@ -134,6 +134,7 @@ fn proxy_resolving(
         journal,
         runtime: Handle::current(),
         in_flight: Arc::default(),
+        report_bound: drain,
     });
     let weak = Arc::downgrade(&reporter);
     tickets.on_abandon(Box::new(move |ticket| {
@@ -268,6 +269,21 @@ mod tests {
             _port: u16,
         ) -> BoxFuture<'a, std::io::Result<Vec<std::net::IpAddr>>> {
             Box::pin(std::future::pending())
+        }
+    }
+
+    struct SlowLoopback;
+
+    impl Resolver for SlowLoopback {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> BoxFuture<'a, std::io::Result<Vec<std::net::IpAddr>>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                Ok(vec!["127.0.0.1".parse().unwrap()])
+            })
         }
     }
 
@@ -663,6 +679,40 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_resolved_after_its_identitys_expiry_opens_no_upstream_connection() {
+        let fake = admitting(ScreenRule::Literal("127.0.0.1".parse().unwrap()), 100);
+        let mut f = file(fake.path(), 2_000);
+        f.bounds.resolve_ms = 2_000;
+        f.bounds.drain_ms = 3_000;
+        let (journal, _lines) = capture::journal();
+        let lookup: PeerLookup = Arc::new(|_, _, _| Ok(PEER_UID));
+        let p = proxy_resolving(&f, me(), lookup, journal, Arc::new(SlowLoopback)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let engine = p.engine.clone();
+        tokio::spawn(async move { engine.serve(TcpAcceptor::new(listener, None)).await });
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = origin.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((s, _)) = origin.accept().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(s);
+            }
+        });
+        let target = format!("slow.example:{port}");
+        let request = format!(
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{}\r\n",
+            basic(SENTINEL)
+        );
+        let (_s, h) = ask(addr, request).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!h.starts_with("HTTP/1.1 200"), "{h}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_shutdown_delivers_the_closes_of_open_tunnels_before_it_returns() {
         let fake = start(
             Duration::from_millis(200),
@@ -751,6 +801,7 @@ mod tests {
         assert_eq!(file.listen.len(), 2);
         assert_eq!(file.capacity.per_peer_ip, file.capacity.peer_total);
         assert_eq!(file.capacity.per_subject, 64);
+        assert!(file.bounds.decide_ms > 10_000, "{}", file.bounds.decide_ms);
         engine_config(&file.bounds).unwrap();
     }
 
