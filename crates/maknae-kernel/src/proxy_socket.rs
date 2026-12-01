@@ -187,6 +187,12 @@ impl Ticket {
 }
 
 const EXPIRED_UNREPORTED: &str = "expired, not reported";
+
+fn unrecorded_line(unrecorded: usize) -> Option<String> {
+    (unrecorded > 0).then(|| {
+        format!("maknaed: AUDIT WRITE FAILED: {unrecorded} proxy connections not recorded closed at stop")
+    })
+}
 pub(crate) const STOPPED: &str = "maknaed stopped";
 
 /// The journal line for a proxy socket that is not bound.
@@ -406,10 +412,8 @@ impl<P: Authorizer + Send + Sync + 'static> ProxyChannel<P> {
         })
         .await;
         let unrecorded = held.len() - recorded;
-        if unrecorded > 0 {
-            eprintln!(
-                "maknaed: AUDIT WRITE FAILED: {unrecorded} proxy connections not recorded closed at stop"
-            );
+        if let Some(line) = unrecorded_line(unrecorded) {
+            eprintln!("{line}");
         }
         unrecorded
     }
@@ -1473,7 +1477,7 @@ mod tests {
             .channel
             .answer(connect(&identity, "example.com", 443), now())
             .await;
-        f.channel.stop(&rec).await;
+        assert_eq!(f.channel.stop(&rec).await, 0);
         assert_eq!(f.channel.tickets_held(), 0);
         let ProxyReply::Admit { ticket: third, .. } = &late.reply else {
             panic!("not admitted: {late:?}");
@@ -1509,6 +1513,37 @@ mod tests {
             assert_eq!(c.reason.as_deref(), Some(STOPPED));
             let shown = serde_json::to_string(r).unwrap();
             assert!(!shown.contains(identity.as_str()), "{shown}");
+        }
+    }
+
+    #[test]
+    fn only_an_unrecorded_close_at_stop_is_journaled() {
+        assert_eq!(unrecorded_line(0), None);
+        assert_eq!(
+            unrecorded_line(1).as_deref(),
+            Some("maknaed: AUDIT WRITE FAILED: 1 proxy connections not recorded closed at stop")
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_the_stage_its_reason_reads_as() {
+        for (reason, stage) in [
+            (
+                "net.connect: a:1 is not one of the grant's sites",
+                Stage::Site,
+            ),
+            ("a:1 is not one of the grant's sites", Stage::Policy),
+            (
+                "net.connect: the connecting uid is not the grant's (mismatch)",
+                Stage::Policy,
+            ),
+            ("role user: no rule for tool.invoke", Stage::Grant),
+            ("denied by role grant tool.*", Stage::Grant),
+            ("subject resolves to no role", Stage::Grant),
+            ("subject resolves to no role at all", Stage::Policy),
+            ("indeterminate (fail-closed)", Stage::Policy),
+        ] {
+            assert_eq!(Stage::denied_at(reason), stage, "{reason}");
         }
     }
 
