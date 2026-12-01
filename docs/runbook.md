@@ -531,7 +531,11 @@ destinations:                # #172: per-role egress allowlist for session.promp
   replaces the site `allow` for that subject; the site `deny` always applies as a floor
   and the subject's own `deny` adds to it. Absent, the site set applies. An entry for an
   account that does not resolve is inert, as for `bindings.yaml`; a `models:` entry that
-  names an unlisted provider or model is inert too.
+  names an unlisted provider or model is inert too. An `actions:` list limits
+  `net.connect` too, the action decided for each connection a tool opens through
+  `maknae-proxy`: a subject or agent whose tools are routed through the proxy must list
+  `net.connect` (or `net.*`) beside `tool.invoke`, or each connection is refused at stage
+  `policy`.
 - **Deny beats allow, whatever the specificity.** Patterns expand at load, then a deny
   removes its terms from the allow list; there is no most-specific-wins rule. Two worked
   examples: `allow: [admin.*]` with `deny: [admin.contain]` is every admin action but
@@ -1187,14 +1191,14 @@ curl -sSv -o /dev/null -x http://127.0.0.1:9797 https://example.com/ 2>&1 | grep
 | Status | Meaning | Where to look |
 |---|---|---|
 | `407 Proxy Authentication Required`, `Proxy-Authenticate: Basic realm="maknae"` | No credential, an identity `maknaed` does not know, or one that has expired (an invocation's deadline passed, or `maknaed` restarted: grants live in memory). | Nothing is recorded per attempt. `maknaed` counts unresolved identities and journals the count at each power of two (`maknaed: proxy: N unresolved identities challenged`). |
-| `403 Forbidden`, with a reason in the body | `maknaed` decided and refused: stage `peer` (the connecting uid is not the invocation's), `grant`, or `site` (the host and port are not one of the entry's `sites`, or the role lacks `tool.invoke`), or the address screen refused the resolved address (`refused: screen`; a literal-address site reaches only that address, a named host never loopback or link-local). | The trail: `proxy.connection.refused` with the `connection.stage` and `connection.reason`. |
+| `403 Forbidden` | `maknaed` decided and refused: stage `peer` (the connecting uid is not the invocation's), `grant` (the role lacks `tool.invoke`, or the account has no role), `site` (the host and port are not one of the entry's `sites`) or `policy` (an `actions:` limit without `net.connect`, a contained account, or another refusal of the policy), or the address screen refused the resolved address (`refused: screen`; a literal-address site reaches only that address, a named host never loopback or link-local). For a refusal `maknaed` decided the client is told only `not permitted`. | The trail: `proxy.connection.refused` with the `connection.stage` and `connection.reason`. |
 | `503 Service Unavailable` | The proxy could not get a decision: `maknaed` is down, the proxy socket is absent or the account is wrong, the answer took longer than `bounds.decide_ms`, the connecting process could not be identified (`/proc/net/tcp` unreadable or over `proc_net_max_bytes`), or `maknaed` could not record the connection (audit write failed). | `journalctl -u maknae-proxy` (`maknae-proxy: maknaed unavailable: …`), then `journalctl -u maknaed`. |
 | `400` | The proxy itself refuses a request kind it does not handle (`unsupported request kind`); or `maknaed` refuses a malformed frame or a `Closed` for a ticket it does not hold. | The trail: `proxy.connection.refused`, stage `frame`. |
 | `502` | The upstream connect failed, or the proxy ran out of descriptors (step 3). | `journalctl -u maknae-proxy`. |
 
 ### 6. Where decisions are recorded
 
-`maknaed` writes the trail; the proxy writes none. Each decided connection is a `proxy.connection.refused` or `proxy.connection.admitted` record, and each admitted one a `proxy.connection.closed` record with the reason, the bytes each way and the duration. The `connection` block never carries the identity or any content.
+`maknaed` writes the trail; the proxy writes none. Each decided connection is a `proxy.connection.refused` or `proxy.connection.admitted` record, and each admitted one a `proxy.connection.closed` record with the reason, the bytes each way and the duration; the admit and its close carry the same `connection.ticket`. A ticket still held when `maknaed` stops is closed with the reason `maknaed stopped`. The `connection` block never carries the identity or any content.
 
 ```bash
 sudo jq -c 'select(.action | startswith("proxy.connection")) | {ts, action, c: .connection}' /var/log/maknae/audit.jsonl | tail

@@ -198,7 +198,7 @@ The SSH protocol (RFCs 4251–4254) is not implemented by Maknae: the connector 
 
 ### 6.5 Trail
 
-`maknaed` records each decided connection (ADR-0019): `proxy.connection.refused` or `proxy.connection.admitted` at decide time, with the invocation, the destination host and port and, for a refusal, the stage (`peer`, `grant`, `site`, `unavailable`, `frame`) and reason; and `proxy.connection.closed` when the proxy reports the close, with the reason and the bytes and duration. The connection block never carries the proxy identity, a credential or content, which the proxy cannot see. A ticket that expires before its close arrives is closed once with the reason `expired, not reported`, its bytes lost; a ticket the engine never reports is closed as `abandoned`.
+`maknaed` records each decided connection (ADR-0019): `proxy.connection.refused` or `proxy.connection.admitted` at decide time, with the invocation, the ticket (for an admit), the destination host and port and, for a refusal, the stage (`peer`, `grant`, `site`, `policy`, `unavailable`, `frame`) and reason; and `proxy.connection.closed` when the proxy reports the close, with the ticket, the reason and the bytes and duration. The proxy is told only `not permitted` or `unavailable`; the reason stays in the trail. The connection block never carries the proxy identity, a credential or content, which the proxy cannot see. A ticket that expires before its close arrives is closed once with the reason `expired, not reported`, its bytes lost; a ticket the engine never reports is closed as `abandoned`; and a ticket `maknaed` still holds when it stops is closed as `maknaed stopped`.
 
 ### 6.6 Attribution upstream
 
