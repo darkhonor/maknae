@@ -421,7 +421,7 @@ allow maknae_proxy_t self:unix_stream_socket { create connect read write getattr
 allow maknae_proxy_t self:tcp_socket { create connect bind listen accept setopt getopt read write getattr shutdown };
 allow maknae_proxy_t maknae_proxy_port_t:tcp_socket name_bind;
 corenet_tcp_connect_all_ports(maknae_proxy_t)
-corenet_tcp_bind_lo_node(maknae_proxy_t)
+corenet_tcp_bind_generic_node(maknae_proxy_t)
 corenet_tcp_sendrecv_generic_node(maknae_proxy_t)
 sysnet_dns_name_resolve(maknae_proxy_t)
 
