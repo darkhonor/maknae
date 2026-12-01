@@ -43,6 +43,7 @@ impl ProxyIdentityHex {
         }
     }
 
+    /// Callers must not copy this into a non-zeroizing buffer.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -145,7 +146,16 @@ fn decode_bounded<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Pro
             bytes.len()
         )));
     }
-    ciborium::from_reader(bytes).map_err(|e| ProtoCodecError::Decode(e.to_string()))
+    let mut scratch = Zeroizing::new(vec![0u8; PROXY_FRAME_MAX]);
+    let mut rest = bytes;
+    let item = ciborium::from_reader_with_buffer(&mut rest, scratch.as_mut_slice())
+        .map_err(|e| ProtoCodecError::Decode(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(ProtoCodecError::Decode(
+            "proxy frame has bytes after the item".into(),
+        ));
+    }
+    Ok(item)
 }
 
 pub fn encode_proxy(frame: &ProxyFrame) -> Result<Zeroizing<Vec<u8>>, ProtoCodecError> {
@@ -263,15 +273,41 @@ mod tests {
         assert!(decode_proxy_reply(&rb).is_err());
     }
 
+    fn reason_of_len(n: usize) -> ProxyReply {
+        ProxyReply::Refuse {
+            status: 400,
+            reason: "r".repeat(n),
+        }
+    }
+
     #[test]
-    fn a_frame_of_exactly_the_cap_is_accepted() {
-        let mut bytes = encode_proxy(&decide("example.com")).unwrap().to_vec();
-        assert!(bytes.len() < PROXY_FRAME_MAX);
-        bytes.resize(PROXY_FRAME_MAX, 0);
-        assert!(decode_proxy_frame(&bytes).is_ok());
-        let mut over = bytes;
-        over.push(0);
-        assert!(decode_proxy_frame(&over).is_err());
+    fn a_frame_of_exactly_the_cap_encodes_and_decodes() {
+        let base = encode_proxy_reply(&reason_of_len(0)).unwrap().len();
+        let n = PROXY_FRAME_MAX - base - 2;
+        let at_cap = encode_proxy_reply(&reason_of_len(n)).unwrap();
+        assert_eq!(at_cap.len(), PROXY_FRAME_MAX);
+        assert_eq!(decode_proxy_reply(&at_cap).unwrap(), reason_of_len(n));
+        assert!(encode_proxy_reply(&reason_of_len(n + 1)).is_err());
+    }
+
+    #[test]
+    fn trailing_bytes_after_the_item_are_refused() {
+        let mut f = encode_proxy(&decide("example.com")).unwrap().to_vec();
+        f.push(0);
+        assert!(decode_proxy_frame(&f).is_err());
+        let mut r = encode_proxy_reply(&ProxyReply::Challenge).unwrap().to_vec();
+        r.push(0);
+        assert!(decode_proxy_reply(&r).is_err());
+    }
+
+    #[test]
+    fn a_literal_screen_rule_round_trips_directly() {
+        for ip in ["192.0.2.7", "2001:db8::1"] {
+            let s = ScreenRule::Literal(ip.parse().unwrap());
+            let mut out = Vec::new();
+            ciborium::into_writer(&s, &mut out).unwrap();
+            assert_eq!(ciborium::from_reader::<ScreenRule, _>(&out[..]).unwrap(), s);
+        }
     }
 
     #[test]
