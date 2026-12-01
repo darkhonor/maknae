@@ -362,6 +362,30 @@ mod tests {
         assert!(capped.to_string().contains("1-byte"), "{capped}");
     }
 
+    /// A socket's owner is the fsuid of the thread that created it; glibc applies `setfsuid`
+    /// to the calling thread only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root: run with --ignored on a Linux host"]
+    fn a_connection_from_another_uid_is_attributed_to_the_client() {
+        use nix::unistd::{getuid, setfsuid, Uid};
+        assert!(getuid().is_root(), "run as root");
+        let nobody = 65534;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            setfsuid(Uid::from_raw(nobody));
+            std::net::TcpStream::connect(server).unwrap()
+        })
+        .join()
+        .unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let got = tcp_owner_uid(client.local_addr().unwrap(), server, 1 << 20).unwrap();
+        assert_eq!(got, nobody);
+        let server_side = tcp_owner_uid(server, accepted.peer_addr().unwrap(), 1 << 20);
+        assert_eq!(server_side.unwrap(), 0);
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn off_linux_the_lookup_is_unsupported() {
