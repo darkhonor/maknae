@@ -627,15 +627,16 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
         }
     }
 
-    /// Journals a record that may still land, and counts it; its ticket is not held again.
-    fn set_aside_unconfirmed(&self, ticket: &str) {
+    /// Counts a record that may still land and returns its journal line; its ticket is not
+    /// held again.
+    fn set_aside_unconfirmed(&self, ticket: &str) -> String {
         let n = self.set_aside.fetch_add(1, Ordering::Relaxed) + 1;
-        eprintln!("{}", set_aside_line(ticket, n));
+        set_aside_line(ticket, n)
     }
 
     fn not_recorded(&self, key: String, held: Ticket, e: &AuditError) {
         if matches!(e, AuditError::Unconfirmed(_)) {
-            self.set_aside_unconfirmed(&key);
+            eprintln!("{}", self.set_aside_unconfirmed(&key));
         } else {
             eprintln!("maknaed: AUDIT WRITE FAILED on a proxy connection record: {e}");
             self.hold_again_or_journal(key, held);
@@ -2523,6 +2524,10 @@ mod tests {
             set_aside_line("t-566", 3),
             "maknaed: AUDIT WRITE UNCONFIRMED on the proxy connection record of ticket t-566: set aside, not recorded again (3 set aside)"
         );
+        let (_, channel) = stub(&["audit"], Duration::from_secs(5));
+        assert_eq!(channel.set_aside_unconfirmed("a"), set_aside_line("a", 1));
+        assert_eq!(channel.set_aside_unconfirmed("b"), set_aside_line("b", 2));
+        assert_eq!(channel.set_aside(), 2);
     }
 
     async fn first_reply(path: &std::path::Path, frame: &[u8]) -> ProxyReply {

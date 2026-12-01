@@ -125,7 +125,10 @@ impl Tickets {
 
     /// The ticket's screen rule; none once its identity is revoked or past its expiry.
     pub(crate) fn screen_of(&self, ticket: &str) -> Option<ScreenRule> {
-        let now = Instant::now();
+        self.screen_at(ticket, Instant::now())
+    }
+
+    fn screen_at(&self, ticket: &str, now: Instant) -> Option<ScreenRule> {
         self.state()
             .tickets
             .get(ticket)
@@ -340,6 +343,10 @@ mod tests {
         assert_eq!(t.screen_of("2"), Some(ScreenRule::Named));
         let _r = t.admit("3".into(), ScreenRule::Named, a, Duration::MAX);
         assert_eq!(t.screen_of("3"), Some(ScreenRule::Named));
+        let at = t.state().tickets["2"].expires_at.unwrap();
+        assert_eq!(t.screen_at("2", at), None);
+        let just_before = at - Duration::from_nanos(1);
+        assert_eq!(t.screen_at("2", just_before), Some(ScreenRule::Named));
     }
 
     #[tokio::test]
