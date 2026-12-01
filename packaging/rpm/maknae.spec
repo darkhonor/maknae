@@ -182,6 +182,9 @@ setfacl -P -n -m u:_maknae-proxy:rx %{_sysconfdir}/maknae 2>/dev/null || \
 # #240: /run/maknae-egress is the socket unit's, 0751; a directory left by the
 # earlier service-unit shape (0750) is untraversable by _maknae until re-created.
 [ -d /run/maknae-egress ] && chmod 0751 /run/maknae-egress 2>/dev/null || :
+# #566: the proxy's listen port label. Exit 3 is a foreign label on the port: warn, never fail.
+rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 3129 proxy 2>/dev/null || rc=$?
+[ "$rc" -eq 0 ] || echo "maknae: tcp/3129 is not labeled maknae_proxy_port_t (exit $rc); label the proxy's listen port by hand" >&2
 # fapolicyd trust (never restart mid-transaction; the rpm plugin handles it)
 fapolicyd-cli --update 2>/dev/null || :
 # Audit file: created when absent, then append-only; a failure fails %post. Not

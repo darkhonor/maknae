@@ -206,11 +206,6 @@ install -m 0644 "$REPO/packaging/common/bindings.yaml" "$D/usr/local/share/makna
 install -m 0644 "$REPO/packaging/common/maknae.yaml" "$D/usr/local/share/maknae/defaults/maknae.yaml"
 install -m 0644 "$REPO/packaging/common/sensitive.yaml" "$D/usr/local/share/maknae/defaults/sensitive.yaml"
 install -m 0644 "$REPO/packaging/common/proxy.yaml" "$D/usr/local/share/maknae/defaults/proxy.yaml"
-# The compiled default is /usr/local/var/run/maknae/proxy.sock, whose directory is group `maknae`:
-# maknaed could not chgrp the socket to _maknae-proxy there, and the proxy could not traverse to it.
-cat >> "$D/usr/local/share/maknae/defaults/proxy.yaml" <<'MACOS_PROXY_SOCKET'
-kernel_socket: /usr/local/var/run/maknae-proxy/proxy.sock
-MACOS_PROXY_SOCKET
 install -m 0644 "$REPO/packaging/common/tools-homelab.yaml" "$D/usr/local/share/maknae/tools-homelab.yaml"
 install -m 0644 "$REPO/packaging/common/grammars/gh.yaml" "$D/usr/local/share/maknae/grammars/gh.yaml"
 install -m 0644 "$REPO/packaging/common/tools.d/gh.yaml" "$D/usr/local/share/maknae/tools.d/gh.yaml"
@@ -230,11 +225,6 @@ transport:
   # packaging/macos/scripts/preinstall.
   socket_path: /usr/local/var/run/maknae/maknaed.sock
 MACOS_TRANSPORT
-cat >> "$D/usr/local/share/maknae/defaults/maknae.yaml" <<'MACOS_PROXY'
-
-proxy:
-  socket_path: /usr/local/var/run/maknae-proxy/proxy.sock
-MACOS_PROXY
 sed -i '' 's/^  mode: linux-host$/  mode: macos-host/' "$D/usr/local/share/maknae/defaults/maknae.yaml"
 [ "$(grep -c '^deployment:' "$D/usr/local/share/maknae/defaults/maknae.yaml")" -eq 1 ] \
     && [ "$(grep -c '^  mode: ' "$D/usr/local/share/maknae/defaults/maknae.yaml")" -eq 1 ] \

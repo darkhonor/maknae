@@ -1,4 +1,4 @@
-policy_module(maknae, 1.0.5)
+policy_module(maknae, 1.0.6)
 
 ########################################
 # Type declarations
@@ -413,15 +413,15 @@ allow maknaed_t maknae_proxy_config_t:file getattr;
 
 allow maknae_proxy_t maknae_runtime_t:dir { search getattr };
 allow maknae_proxy_t maknae_runtime_t:sock_file write;
+allow maknae_proxy_t var_run_t:dir { search getattr };
 allow maknae_proxy_t var_run_t:sock_file write;
 allow maknae_proxy_t maknaed_t:unix_stream_socket connectto;
 allow maknae_proxy_t self:unix_stream_socket { create connect read write getattr getopt setopt shutdown };
-allow maknaed_t maknae_proxy_t:fd use;
 
 allow maknae_proxy_t self:tcp_socket { create connect bind listen accept setopt getopt read write getattr shutdown };
 allow maknae_proxy_t maknae_proxy_port_t:tcp_socket name_bind;
 corenet_tcp_connect_all_ports(maknae_proxy_t)
-corenet_tcp_bind_generic_node(maknae_proxy_t)
+corenet_tcp_bind_lo_node(maknae_proxy_t)
 corenet_tcp_sendrecv_generic_node(maknae_proxy_t)
 sysnet_dns_name_resolve(maknae_proxy_t)
 

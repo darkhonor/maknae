@@ -9,7 +9,7 @@ pub const PROXY_SECTION: &str = "proxy";
 pub(crate) const PROXY_KEYS: [&str; 1] = ["socket_path"];
 
 /// The macOS daemon's proxy socket path.
-pub const MACOS_PROXY_SOCKET_PATH: &str = "/usr/local/var/run/maknae/proxy.sock";
+pub const MACOS_PROXY_SOCKET_PATH: &str = "/usr/local/var/run/maknae-proxy/proxy.sock";
 const DEFAULT_SOCKET_PATH: &str = if cfg!(target_os = "macos") {
     MACOS_PROXY_SOCKET_PATH
 } else {
@@ -67,7 +67,7 @@ mod tests {
     #[test]
     fn an_absent_section_or_key_is_the_packaged_path() {
         let packaged = if cfg!(target_os = "macos") {
-            "/usr/local/var/run/maknae/proxy.sock"
+            "/usr/local/var/run/maknae-proxy/proxy.sock"
         } else {
             "/run/maknae/proxy.sock"
         };
