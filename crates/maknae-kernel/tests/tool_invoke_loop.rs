@@ -2093,7 +2093,7 @@ async fn a_gitea_binding_never_gets_a_github_class_credential() {
 }
 
 #[tokio::test]
-async fn a_server_outside_the_entrys_sites_is_refused() {
+async fn credential_server_still_must_be_a_site() {
     let fx = bound_fixture("ti768-sites");
     let conv = open_bound(&fx, &[(OTHER_768, BASE_768)]).await;
     refused_768(

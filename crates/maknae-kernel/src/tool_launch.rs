@@ -6,8 +6,8 @@ use crate::run::lower_hex;
 use crate::tool_call::Work;
 use maknae_config::{
     canonical_json, personal_forge, ArgvToken, AuthorizedForge, CredentialClass, ForgeSet,
-    Rendered, Shape, ToolCommand, ToolEntry, ToolNetwork, ToolVolumeScope, ToolWorkspaceAccess,
-    Value,
+    Rendered, Shape, Site, ToolCommand, ToolEntry, ToolNetwork, ToolVolumeScope,
+    ToolWorkspaceAccess, Value,
 };
 use maknae_forge::CredentialForge;
 use maknae_proto::{ForgeOp, ForgeOps, WireAttr, WireObligation};
@@ -113,7 +113,9 @@ fn fixed(launch: &Launch) -> Result<Attributes, NoImage> {
     );
     let (via, sites) = match &entry.network {
         ToolNetwork::None => ("none", Default::default()),
-        ToolNetwork::Proxy { sites } => ("maknae-proxy", sites.iter().cloned().collect()),
+        ToolNetwork::Proxy { sites } => {
+            ("maknae-proxy", sites.iter().map(Site::canonical).collect())
+        }
     };
     p.insert(key::NETWORK_VIA, text(via));
     p.insert(key::NETWORK_SITES, AttrValue::Set(sites));
@@ -233,11 +235,11 @@ fn own_credential(
             forge.provider.as_str()
         ));
     }
-    let sites: &[String] = match &entry.network {
+    let sites: &[Site] = match &entry.network {
         ToolNetwork::Proxy { sites } => sites,
         ToolNetwork::None => &[],
     };
-    if !sites.iter().any(|s| s == server) {
+    if !sites.iter().any(|s| s.allows(server, 443)) {
         return Err(format!("tool: {server} is not a site of {name}"));
     }
     if class.delivery.is_empty() {
@@ -788,7 +790,7 @@ mod tests {
         variant(&|e| e.network = maknae_config::ToolNetwork::None);
         variant(&|e| {
             e.network = maknae_config::ToolNetwork::Proxy {
-                sites: vec!["github.com".into()],
+                sites: vec![maknae_config::Site::parse("github.com").unwrap()],
             }
         });
         variant(&|e| e.credential = None);

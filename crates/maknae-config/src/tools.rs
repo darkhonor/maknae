@@ -5,6 +5,7 @@ use crate::grammar::{ArgvToken, ForgeNeed, GrammarSet, Shape};
 use crate::{ConfigError, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -155,7 +156,82 @@ impl ToolIsolation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolNetwork {
     None,
-    Proxy { sites: Vec<String> },
+    Proxy { sites: Vec<Site> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Site {
+    pub host: SiteHost,
+    pub port: Option<u16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SiteHost {
+    Name(String),
+    Addr(IpAddr),
+}
+
+impl Site {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let bad = || format!("network site `{text}` is not a host name");
+        let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+            let (inner, after) = rest.split_once(']').ok_or_else(bad)?;
+            let addr = inner.parse::<Ipv6Addr>().map_err(|_| bad())?;
+            let port = match after {
+                "" => None,
+                _ => Some(after.strip_prefix(':').ok_or_else(bad)?),
+            };
+            (SiteHost::Addr(IpAddr::V6(addr)), port)
+        } else {
+            let (name, port) = match text.split_once(':') {
+                Some((name, port)) => (name, Some(port)),
+                None => (text, None),
+            };
+            if !host_ok(name) {
+                return Err(bad());
+            }
+            let host = match name.parse::<Ipv4Addr>() {
+                Ok(addr) => SiteHost::Addr(IpAddr::V4(addr)),
+                Err(_) => SiteHost::Name(name.to_string()),
+            };
+            (host, port)
+        };
+        let port = port
+            .map(|p| match p.parse::<u16>() {
+                Ok(n) if n != 0 && p.bytes().all(|b| b.is_ascii_digit()) => Ok(n),
+                _ => Err(format!("network site `{text}` has an invalid port")),
+            })
+            .transpose()?;
+        Ok(Self { host, port })
+    }
+
+    pub fn allows(&self, host: &str, port: u16) -> bool {
+        let port_ok = match self.port {
+            None => matches!(port, 443 | 80),
+            Some(p) => p == port,
+        };
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let host_ok = match &self.host {
+            SiteHost::Name(name) => name.eq_ignore_ascii_case(host),
+            SiteHost::Addr(addr) => bare.parse::<IpAddr>().is_ok_and(|a| a == *addr),
+        };
+        port_ok && host_ok
+    }
+
+    pub fn canonical(&self) -> String {
+        let host = match &self.host {
+            SiteHost::Name(name) => name.clone(),
+            SiteHost::Addr(IpAddr::V6(addr)) => format!("[{addr}]"),
+            SiteHost::Addr(addr) => addr.to_string(),
+        };
+        match self.port {
+            None => host,
+            Some(port) => format!("{host}:{port}"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1175,18 +1251,6 @@ fn parse_entry(
             },
         },
     };
-    if executes_workspace && credential.is_some() {
-        if let ToolNetwork::Proxy { sites } = &network {
-            if sites.iter().any(|h| h.contains('*')) {
-                return Err("executes_workspace with a credential and network must name its sites explicitly, with no `*` (ADR-0036 decision 8)".to_string());
-            }
-        }
-    }
-    if let ToolNetwork::Proxy { sites } = &network {
-        if let Some(bad) = sites.iter().find(|h| !host_ok(h)) {
-            return Err(format!("network site `{bad}` is not a host name"));
-        }
-    }
     let output_to_model = choice(
         get(map, "output_to_model").ok_or("output_to_model is required")?,
         "output_to_model",
@@ -1290,9 +1354,11 @@ fn parse_network(v: &Value) -> Result<ToolNetwork, String> {
     if sites.is_empty() {
         return Err("network.sites must not be empty (use `network: none`)".to_string());
     }
-    Ok(ToolNetwork::Proxy {
-        sites: sites.into_iter().map(str::to_string).collect(),
-    })
+    let sites = sites
+        .into_iter()
+        .map(Site::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ToolNetwork::Proxy { sites })
 }
 
 fn parse_volumes(v: &Value) -> Result<BTreeMap<String, ToolVolume>, String> {
@@ -1878,7 +1944,7 @@ mod tests {
         let named = "{ via: maknae-proxy, sites: [github.com] }";
         let c = catalog(&doc(class, &entry(wild, "true")));
         assert!(c.entry(SENTINEL).is_none());
-        assert!(reason(&c, SENTINEL).contains("decision 8"));
+        assert!(reason(&c, SENTINEL).contains("not a host name"));
         let c = catalog(&doc(class, &entry(named, "true")));
         assert!(c.entry(SENTINEL).is_some(), "{:?}", c.disabled());
         let c = catalog(&doc(class, &entry(wild, "false")));
@@ -3500,5 +3566,148 @@ mod tests {
                 "{got:?}"
             );
         }
+    }
+
+    fn site(text: &str) -> Site {
+        Site::parse(text).unwrap_or_else(|e| panic!("{text}: {e}"))
+    }
+
+    #[test]
+    fn site_without_port_allows_443_and_80() {
+        let s = site("example.com");
+        assert!(s.allows("example.com", 443));
+        assert!(s.allows("example.com", 80));
+        assert!(s.allows("EXAMPLE.com", 443));
+        assert!(!s.allows("example.com", 8080));
+        assert!(!s.allows("example.org", 443));
+        assert!(!s.allows("sub.example.com", 443));
+        assert_eq!(s.canonical(), "example.com");
+    }
+
+    #[test]
+    fn site_with_port_allows_only_that_port() {
+        let s = site("example.com:8080");
+        assert!(s.allows("example.com", 8080));
+        assert!(!s.allows("example.com", 443));
+        assert!(!s.allows("example.com", 80));
+        assert_eq!(s.canonical(), "example.com:8080");
+        let v4 = site("10.0.0.1:22");
+        assert_eq!(v4.host, SiteHost::Addr("10.0.0.1".parse().unwrap()));
+        assert!(v4.allows("10.0.0.1", 22));
+        assert!(!v4.allows("10.0.0.2", 22));
+    }
+
+    #[test]
+    fn ipv6_literal_site_parses_bracketed() {
+        let s = site("[2001:db8::1]");
+        assert_eq!(s.host, SiteHost::Addr("2001:db8::1".parse().unwrap()));
+        assert_eq!(s.port, None);
+        assert!(s.allows("2001:db8::1", 443));
+        assert!(s.allows("[2001:db8::1]", 80));
+        assert!(s.allows("2001:DB8:0::1", 443));
+        assert!(!s.allows("2001:db8::2", 443));
+        assert!(!s.allows("example.com", 443));
+        assert_eq!(s.canonical(), "[2001:db8::1]");
+        let p = site("[2001:db8::1]:8443");
+        assert_eq!(p.port, Some(8443));
+        assert!(p.allows("2001:db8::1", 8443));
+        assert!(!p.allows("2001:db8::1", 443));
+        assert_eq!(p.canonical(), "[2001:db8::1]:8443");
+    }
+
+    #[test]
+    fn port_zero_is_refused() {
+        for bad in [
+            "example.com:0",
+            "[2001:db8::1]:0",
+            "example.com:65536",
+            "example.com:",
+            "example.com:+80",
+            "example.com:8 0",
+            "[2001:db8::1]:",
+            "[2001:db8::1]x",
+            "[2001:db8::1",
+            "[10.0.0.1]",
+            "[example.com]",
+            "example.com:80:80",
+        ] {
+            assert!(Site::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bracketless_ipv6_is_refused() {
+        for bad in ["2001:db8::1", "2001:db8::1:443", "::1", "::"] {
+            assert!(Site::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn star_is_still_refused() {
+        for bad in ["*", "**", "a*b", "*.*", "*.github.com", "*.example.com:443"] {
+            assert!(Site::parse(bad).is_err(), "{bad}");
+        }
+        let c = catalog(&doc(
+            "  c:\n    kind: github-machine-user\n",
+            &format!(
+                "  {SENTINEL}:\n    executes_workspace: false\n{ESS}    network: {{ via: maknae-proxy, sites: [\"*.github.com\"] }}\n"
+            ),
+        ));
+        assert!(reason(&c, SENTINEL).contains("not a host name"));
+    }
+
+    #[test]
+    fn existing_entries_still_parse() {
+        let home = catalog(HOMELAB);
+        assert!(home.disabled().is_empty(), "{:?}", home.disabled());
+        let mut proxied = 0;
+        for e in home.entries() {
+            if let ToolNetwork::Proxy { sites } = &e.network {
+                proxied += 1;
+                for s in sites {
+                    assert_eq!(s.port, None);
+                    assert!(matches!(s.host, SiteHost::Name(_)));
+                }
+            }
+        }
+        assert!(proxied > 0);
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/common/tools.d");
+        let mut files = 0;
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().is_some_and(|x| x == "yaml") {
+                files += 1;
+                let c = catalog(&std::fs::read_to_string(path).unwrap());
+                for d in c.disabled() {
+                    assert!(
+                        !d.reason.contains("site") && !d.reason.contains("port"),
+                        "{d:?}"
+                    );
+                }
+            }
+        }
+        assert!(files > 0);
+    }
+
+    #[test]
+    fn ported_sites_parse_in_a_tool_entry() {
+        let c = catalog(&doc(
+            "  c:\n    kind: github-machine-user\n",
+            &format!(
+                "  {SENTINEL}:\n    executes_workspace: false\n{ESS}    network: {{ via: maknae-proxy, sites: [\"example.com\", \"example.com:8080\", \"[2001:db8::1]:443\"] }}\n"
+            ),
+        ));
+        let e = c
+            .entry(SENTINEL)
+            .unwrap_or_else(|| panic!("{:?}", c.disabled()));
+        let ToolNetwork::Proxy { sites } = &e.network else {
+            panic!("proxy")
+        };
+        let got: Vec<String> = sites.iter().map(Site::canonical).collect();
+        assert_eq!(
+            got,
+            ["example.com", "example.com:8080", "[2001:db8::1]:443"]
+        );
     }
 }
