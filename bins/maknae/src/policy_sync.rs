@@ -1841,7 +1841,7 @@ mod tests {
             !post.contains("maknae-policy-sync"),
             "%post never touches the sync units"
         );
-        assert!(spec.contains("%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-policy-sync.path maknae-policy-sync.service"));
+        assert!(spec.contains("%systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-proxy.service maknae-policy-sync.path maknae-policy-sync.service"));
         for f in [
             "deb/postinst",
             "rpm/maknae.spec",
@@ -1896,7 +1896,7 @@ mod tests {
             }
             if l.starts_with("%systemd_post ") {
                 assert_eq!(
-                    l, "%systemd_post maknaed.service maknae-egress.service maknae-egress.socket",
+                    l, "%systemd_post maknaed.service maknae-egress.service maknae-egress.socket maknae-proxy.service",
                     "maknae.spec {section}"
                 );
             }
@@ -1943,7 +1943,7 @@ mod tests {
             "[ -e /Library/LaunchDaemons/io.maknae.policy-sync.plist ] && SYNC_PLIST_EXISTED=true"
         ));
         assert!(preinstall.contains(
-            "\"$EGRESS_PLIST_EXISTED\" \"$SYNC_PLIST_EXISTED\" \\\n    > \"$RECEIPT_DIR/.install-kind\""
+            "\"$EGRESS_PLIST_EXISTED\" \"$SYNC_PLIST_EXISTED\" \"$PROXY_WAS_LOADED\" \"$PROXY_PLIST_EXISTED\" \\\n    > \"$RECEIPT_DIR/.install-kind\""
         ));
         let smoke = read("macos/smoke.sh");
         assert!(smoke.contains(
