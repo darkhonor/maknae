@@ -57,7 +57,7 @@ pub(crate) fn identity_of(credential: Option<&ProxyCredential>) -> Option<ProxyI
 }
 
 /// The connecting uid: `None` only where the host has no socket table to read (residual R1).
-pub(crate) fn peer_uid(
+pub(crate) async fn peer_uid(
     lookup: &PeerLookup,
     peer: &PeerAddr,
     cap: usize,
@@ -65,10 +65,13 @@ pub(crate) fn peer_uid(
     let PeerAddr::Tcp { remote, local } = peer else {
         return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, UNIDENTIFIED));
     };
-    match lookup(*remote, *local, cap) {
-        Ok(uid) => Ok(Some(uid)),
-        Err(e) if e.kind() == io::ErrorKind::Unsupported && !cfg!(target_os = "linux") => Ok(None),
-        Err(_) => Err(refuse(StatusCode::SERVICE_UNAVAILABLE, UNIDENTIFIED)),
+    let (lookup, remote, local) = (Arc::clone(lookup), *remote, *local);
+    match tokio::task::spawn_blocking(move || lookup(remote, local, cap)).await {
+        Ok(Ok(uid)) => Ok(Some(uid)),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::Unsupported && !cfg!(target_os = "linux") => {
+            Ok(None)
+        }
+        Ok(Err(_)) | Err(_) => Err(refuse(StatusCode::SERVICE_UNAVAILABLE, UNIDENTIFIED)),
     }
 }
 
@@ -149,10 +152,11 @@ impl Policy for KernelPolicy {
             let Some(identity) = identity_of(req.credential.as_ref()) else {
                 return challenge();
             };
-            let peer_uid = match peer_uid(&self.lookup, req.peer.addr(), self.proc_net_max_bytes) {
-                Ok(uid) => uid,
-                Err(refused) => return refused,
-            };
+            let peer_uid =
+                match peer_uid(&self.lookup, req.peer.addr(), self.proc_net_max_bytes).await {
+                    Ok(uid) => uid,
+                    Err(refused) => return refused,
+                };
             let Some(method) = method_of(req.kind) else {
                 return refuse(StatusCode::BAD_REQUEST, "unsupported request kind");
             };
@@ -239,25 +243,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_peer_uid_is_looked_up_client_first_under_the_cap() {
+    #[tokio::test]
+    async fn the_peer_uid_is_looked_up_client_first_under_the_cap() {
         let (f, asked) = lookup(|| Ok(501));
-        assert_eq!(peer_uid(&f, &tcp(), 4096).ok(), Some(Some(501)));
+        assert_eq!(peer_uid(&f, &tcp(), 4096).await.ok(), Some(Some(501)));
         assert_eq!(
             *asked.lock().unwrap(),
             vec!["127.0.0.1:50000 127.0.0.1:3128 4096".to_owned()]
         );
     }
 
-    #[test]
-    fn a_failed_lookup_refuses_503() {
+    #[tokio::test]
+    async fn a_failed_lookup_refuses_503() {
         for kind in [
             io::ErrorKind::NotFound,
             io::ErrorKind::PermissionDenied,
             io::ErrorKind::InvalidData,
         ] {
             let f: PeerLookup = Arc::new(move |_, _, _| Err(kind.into()));
-            let d = peer_uid(&f, &tcp(), 1).unwrap_err();
+            let d = peer_uid(&f, &tcp(), 1).await.unwrap_err();
             assert_eq!(
                 refusal(&d),
                 Some((StatusCode::SERVICE_UNAVAILABLE, UNIDENTIFIED.into()))
@@ -265,10 +269,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn no_socket_table_is_a_bearer_off_linux_and_a_refusal_on_linux() {
+    #[tokio::test]
+    async fn a_lookup_that_does_not_return_refuses_503() {
+        let f: PeerLookup = Arc::new(|_, _, _| panic!("the socket table read failed"));
+        let d = peer_uid(&f, &tcp(), 1).await.unwrap_err();
+        assert_eq!(
+            refusal(&d),
+            Some((StatusCode::SERVICE_UNAVAILABLE, UNIDENTIFIED.into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn no_socket_table_is_a_bearer_off_linux_and_a_refusal_on_linux() {
         let (f, _) = lookup(|| Err(io::ErrorKind::Unsupported.into()));
-        let got = peer_uid(&f, &tcp(), 1).map_err(|d| refusal(&d));
+        let got = peer_uid(&f, &tcp(), 1).await.map_err(|d| refusal(&d));
         if cfg!(target_os = "linux") {
             assert_eq!(
                 got,

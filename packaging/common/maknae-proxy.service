@@ -8,8 +8,6 @@ Wants=network-online.target
 Type=exec
 User=_maknae-proxy
 ExecStart=/usr/bin/maknae-proxy
-# microkosmos-proxy-engine docs/benchmarks.md: its runs used `ulimit -n 65536`, and a tunnel holds
-# about four descriptors, so the default 1024 fails the 256th with 502.
 LimitNOFILE=65536
 # The proxy decides nothing from its environment: a proxy variable or a resolver override would
 # move a leg the kernel has already decided on.
