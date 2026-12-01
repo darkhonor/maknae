@@ -105,28 +105,48 @@ impl Reporter {
         self.runtime.spawn(async move {
             let _flight = flight;
             let why = match tokio::time::timeout(bound, deliver(&kernel, &frame)).await {
-                Ok(Ok(())) => return,
-                Ok(Err(why)) => why,
-                Err(_) => format!("not answered within {}ms", bound.as_millis()),
+                Ok(Ok(Delivered::Recorded)) => return,
+                Ok(Ok(Delivered::Taken)) => None,
+                Ok(Err(why)) => Some(why),
+                Err(_) => Some(format!("not answered within {}ms", bound.as_millis())),
             };
-            if let ProxyFrame::Closed { ticket, .. } = frame {
-                journal(format!(
-                    "maknae-proxy: the outcome of ticket {ticket} was not recorded: {why}"
-                ));
+            if let ProxyFrame::Closed {
+                ticket,
+                reason,
+                bytes_up,
+                bytes_down,
+                duration_ms,
+            } = frame
+            {
+                journal(match why {
+                    Some(why) => format!(
+                        "maknae-proxy: the outcome of ticket {ticket} was not recorded: {why}"
+                    ),
+                    None => format!(
+                        "maknae-proxy: the outcome of ticket {ticket} may not be recorded: a resend was answered {NO_SUCH_TICKET}; reason {reason}, {bytes_up} bytes up, {bytes_down} bytes down, {duration_ms} ms"
+                    ),
+                });
             }
         });
     }
 }
 
+enum Delivered {
+    Recorded,
+    /// A resend was refused `no such ticket`: an earlier send, a sweep or a stop took the
+    /// ticket, so this outcome may not be the one recorded.
+    Taken,
+}
+
 /// Sends `frame` until `maknaed` records it, sending again after a failure that may have left
-/// it unrecorded; a resend refused as `no such ticket` was taken by an earlier send.
-async fn deliver(kernel: &Kernel, frame: &ProxyFrame) -> Result<(), String> {
+/// it unrecorded.
+async fn deliver(kernel: &Kernel, frame: &ProxyFrame) -> Result<Delivered, String> {
     let mut attempt = 1;
     loop {
         let why = match kernel.exchange(frame).await {
-            Ok(ProxyReply::Recorded) => return Ok(()),
+            Ok(ProxyReply::Recorded) => return Ok(Delivered::Recorded),
             Ok(ProxyReply::Refuse { reason, .. }) if attempt > 1 && reason == NO_SUCH_TICKET => {
-                return Ok(())
+                return Ok(Delivered::Taken)
             }
             Ok(ProxyReply::Refuse {
                 status: 503,
@@ -515,7 +535,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_resend_answered_no_such_ticket_was_already_recorded() {
+    async fn a_resend_answered_no_such_ticket_journals_the_outcome_and_stops() {
         let fake = answering_in_turn(
             vec![
                 None,
@@ -528,7 +548,10 @@ mod tests {
         );
         let r = reported_after(fake, Duration::from_secs(5)).await;
         assert_eq!(r.fake.taken(), vec![reported(), reported()]);
-        assert!(r.lines.lock().unwrap().is_empty());
+        assert_eq!(
+            *r.lines.lock().unwrap(),
+            vec!["maknae-proxy: the outcome of ticket t4 may not be recorded: a resend was answered no such ticket; reason done, 5 bytes up, 6 bytes down, 7 ms".to_owned()]
+        );
     }
 
     #[tokio::test]
