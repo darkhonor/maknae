@@ -192,7 +192,8 @@ impl Site {
             }
             let host = match name.parse::<Ipv4Addr>() {
                 Ok(addr) => SiteHost::Addr(IpAddr::V4(addr)),
-                Err(_) => SiteHost::Name(name.to_string()),
+                Err(_) if name_labels_ok(name) => SiteHost::Name(name.to_ascii_lowercase()),
+                Err(_) => return Err(bad()),
             };
             (host, port)
         };
@@ -210,15 +211,22 @@ impl Site {
             None => matches!(port, 443 | 80),
             Some(p) => p == port,
         };
+        port_ok && self.host_is(host)
+    }
+
+    pub fn matches_host(&self, server: &str) -> bool {
+        self.host_is(server_host(server))
+    }
+
+    fn host_is(&self, host: &str) -> bool {
         let bare = host
             .strip_prefix('[')
             .and_then(|h| h.strip_suffix(']'))
             .unwrap_or(host);
-        let host_ok = match &self.host {
+        match &self.host {
             SiteHost::Name(name) => name.eq_ignore_ascii_case(host),
             SiteHost::Addr(addr) => bare.parse::<IpAddr>().is_ok_and(|a| a == *addr),
-        };
-        port_ok && host_ok
+        }
     }
 
     pub fn canonical(&self) -> String {
@@ -1172,6 +1180,24 @@ fn image_ref_ok(r: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn name_labels_ok(name: &str) -> bool {
+    name.split('.').all(|l| !l.is_empty())
+        && !name
+            .rsplit('.')
+            .next()
+            .is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn server_host(server: &str) -> &str {
+    if let Some(end) = server.find(']') {
+        return &server[..=end];
+    }
+    match server.split_once(':') {
+        Some((host, port)) if !port.contains(':') => host,
+        _ => server,
+    }
+}
+
 fn host_ok(h: &str) -> bool {
     !h.is_empty()
         && h.bytes()
@@ -1935,7 +1961,68 @@ mod tests {
     }
 
     #[test]
-    fn workspace_executing_credentialed_entry_must_name_sites() {
+    fn a_credentialed_workspace_executing_entry_can_never_hold_a_wildcard_site() {
+        let class = "  c:\n    kind: github-machine-user\n";
+        for site in ["*", "*.github.com", "github.*", "a*b"] {
+            for exec in ["true", "false"] {
+                let text = format!(
+                    "  {SENTINEL}:\n    executes_workspace: {exec}\n{ESS}    credential: c\n    network: {{ via: maknae-proxy, sites: [\"{site}\"] }}\n"
+                );
+                let c = catalog(&doc(class, &text));
+                assert!(c.entry(SENTINEL).is_none(), "{site} {exec}");
+                assert!(reason(&c, SENTINEL).contains("not a host name"), "{site}");
+            }
+        }
+    }
+
+    #[test]
+    fn matches_host_compares_the_host_and_ignores_a_port_on_either_side() {
+        let bare = site("gitea.local");
+        let ported = site("gitea.local:3000");
+        for server in ["gitea.local", "gitea.local:3000", "GITEA.local:3000"] {
+            assert!(bare.matches_host(server), "{server}");
+            assert!(ported.matches_host(server), "{server}");
+        }
+        assert!(!bare.matches_host("gitea.example"));
+        assert!(!ported.matches_host("other.local:3000"));
+        assert!(!bare.matches_host("sub.gitea.local"));
+        let v6 = site("[2001:db8::1]:8443");
+        for server in ["2001:db8::1", "[2001:db8::1]", "[2001:db8::1]:3000"] {
+            assert!(v6.matches_host(server), "{server}");
+        }
+        assert!(!v6.matches_host("[2001:db8::2]:8443"));
+        assert!(!bare.matches_host(""));
+    }
+
+    #[test]
+    fn host_names_are_lowercased_at_parse() {
+        let s = site("GitHub.com:8443");
+        assert_eq!(s.host, SiteHost::Name("github.com".to_string()));
+        assert_eq!(s.canonical(), "github.com:8443");
+    }
+
+    #[test]
+    fn numeric_final_label_and_empty_labels_are_refused() {
+        for bad in [
+            "127.1",
+            "010.0.0.1",
+            "1",
+            "example.123",
+            "256.1.1.1",
+            "example.com.",
+            "a..b",
+            ".example.com",
+            ".",
+        ] {
+            assert!(Site::parse(bad).is_err(), "{bad}");
+        }
+        assert!(Site::parse("example.com").is_ok());
+        assert!(Site::parse("10.0.0.1").is_ok());
+        assert!(Site::parse("1.example").is_ok());
+    }
+
+    #[test]
+    fn a_wildcard_site_disables_the_entry_whatever_it_executes() {
         let class = "  c:\n    kind: github-machine-user\n";
         let entry = |net: &str, exec: &str| {
             format!("  {SENTINEL}:\n    executes_workspace: {exec}\n{ESS}    credential: c\n    network: {net}\n")

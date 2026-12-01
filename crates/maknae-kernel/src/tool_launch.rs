@@ -197,6 +197,10 @@ fn digest(fixed: &Attributes, call: &LaunchCall) -> String {
     sha256_hex(canonical_json(&Value::Map(doc)).as_bytes())
 }
 
+fn server_in_sites(sites: &[Site], server: &str) -> bool {
+    sites.iter().any(|s| s.matches_host(server))
+}
+
 fn own_credential(
     entry: &ToolEntry,
     class: Option<&CredentialClass>,
@@ -239,7 +243,7 @@ fn own_credential(
         ToolNetwork::Proxy { sites } => sites,
         ToolNetwork::None => &[],
     };
-    if !sites.iter().any(|s| s.allows(server, 443)) {
+    if !server_in_sites(sites, server) {
         return Err(format!("tool: {server} is not a site of {name}"));
     }
     if class.delivery.is_empty() {
@@ -1452,5 +1456,35 @@ mod tests {
         let seq = Value::Seq(vec![Value::Str("a".into()), Value::Str("b".into())]);
         assert_eq!(json_value(&set(&["b", "a"])), seq);
         assert_eq!(json_value(&s(&["a", "b"])), seq);
+    }
+
+    #[test]
+    fn credential_server_is_matched_by_host_against_ported_or_bare_sites() {
+        let sites = |l: &[&str]| {
+            l.iter()
+                .map(|t| Site::parse(t).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert!(server_in_sites(
+            &sites(&["gitea.local:3000"]),
+            "gitea.local:3000"
+        ));
+        assert!(server_in_sites(
+            &sites(&["gitea.local"]),
+            "gitea.local:3000"
+        ));
+        assert!(server_in_sites(
+            &sites(&["forge.example:8443"]),
+            "forge.example"
+        ));
+        assert!(server_in_sites(
+            &sites(&["a.example", "forge.example"]),
+            "forge.example"
+        ));
+        assert!(!server_in_sites(
+            &sites(&["a.example:443"]),
+            "forge.example"
+        ));
+        assert!(!server_in_sites(&[], "forge.example"));
     }
 }
