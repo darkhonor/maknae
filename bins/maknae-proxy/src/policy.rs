@@ -386,14 +386,11 @@ mod tests {
         let (j, lines) = capture::journal();
         let refuse = |status| ProxyReply::Refuse {
             status,
-            reason: "the connecting uid is not the grant's (mismatch)".into(),
+            reason: "not permitted".into(),
         };
         assert_eq!(
             refusal(&settle(Ok(refuse(403)), 1, &t, &j)),
-            Some((
-                StatusCode::FORBIDDEN,
-                "the connecting uid is not the grant's (mismatch)".into()
-            ))
+            Some((StatusCode::FORBIDDEN, "not permitted".into()))
         );
         for (sent, kept) in [
             (7, StatusCode::SERVICE_UNAVAILABLE),

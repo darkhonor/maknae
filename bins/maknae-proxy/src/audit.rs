@@ -17,6 +17,8 @@ pub(crate) type Journal = Arc<dyn Fn(String) + Send + Sync>;
 
 /// The reason a ticket the engine never reported is closed with.
 pub(crate) const UNREPORTED: &str = "abandoned";
+/// The reason a tunnel closed by its identity's expiry is reported with.
+pub(crate) const EXPIRED: &str = "expired";
 
 /// Reports still being sent, so a shutdown can wait for them.
 #[derive(Default)]
@@ -77,12 +79,17 @@ pub(crate) struct Outcome {
 impl Reporter {
     /// Forgets a held ticket and reports its outcome; a ticket not held reports nothing.
     pub(crate) fn closed(&self, ticket: &str, outcome: Outcome) {
-        if !self.tickets.release(ticket) {
+        let Some(released) = self.tickets.release(ticket) else {
             return;
-        }
+        };
+        let reason = if released.expired && outcome.reason == close_reason(CloseReason::Revoked) {
+            EXPIRED.to_owned()
+        } else {
+            outcome.reason
+        };
         let frame = ProxyFrame::Closed {
             ticket: ticket.to_owned(),
-            reason: outcome.reason,
+            reason,
             bytes_up: outcome.bytes_up,
             bytes_down: outcome.bytes_down,
             duration_ms: duration_ms(outcome.duration),

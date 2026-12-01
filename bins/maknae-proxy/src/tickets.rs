@@ -16,6 +16,13 @@ struct Entry {
     screen: ScreenRule,
     digest: u64,
     revoker: Revoker,
+    expired: bool,
+}
+
+/// A ticket forgotten by [`Tickets::release`]: `expired` when its identity's expiry revoked it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Released {
+    pub(crate) expired: bool,
 }
 
 struct Group {
@@ -94,6 +101,7 @@ impl Tickets {
                 screen,
                 digest,
                 revoker,
+                expired: false,
             },
         );
         revocation
@@ -131,7 +139,8 @@ impl Tickets {
             };
             group.timer.abort();
             for ticket in &group.tickets {
-                if let Some(entry) = state.tickets.get(ticket) {
+                if let Some(entry) = state.tickets.get_mut(ticket) {
+                    entry.expired = generation.is_some();
                     entry.revoker.revoke(RevokeReason::Revoked);
                 }
             }
@@ -157,7 +166,7 @@ impl Tickets {
         match self.abandon.get() {
             Some(abandon) => abandon(ticket),
             None => {
-                self.release(ticket);
+                let _ = self.release(ticket);
             }
         }
     }
@@ -170,12 +179,10 @@ impl Tickets {
         }
     }
 
-    /// Forgets `ticket`; false if it was not held.
-    pub(crate) fn release(&self, ticket: &str) -> bool {
+    /// Forgets `ticket`; `None` if it was not held.
+    pub(crate) fn release(&self, ticket: &str) -> Option<Released> {
         let mut state = self.state();
-        let Some(entry) = state.tickets.remove(ticket) else {
-            return false;
-        };
+        let entry = state.tickets.remove(ticket)?;
         if let Some(group) = state.groups.get_mut(&entry.digest) {
             group.tickets.retain(|t| t != ticket);
             if group.tickets.is_empty() {
@@ -183,7 +190,9 @@ impl Tickets {
                 state.groups.remove(&entry.digest);
             }
         }
-        true
+        Some(Released {
+            expired: entry.expired,
+        })
     }
 
     #[cfg(test)]
@@ -205,6 +214,7 @@ impl Tickets {
                 screen,
                 digest: 0,
                 revoker,
+                expired: false,
             },
         );
     }
@@ -236,6 +246,12 @@ mod tests {
         seen
     }
 
+    impl Tickets {
+        fn release_held(&self, ticket: &str) -> bool {
+            self.release(ticket).is_some()
+        }
+    }
+
     async fn fired(mut r: Revocation, within: Duration) -> Option<RevokeReason> {
         tokio::time::timeout(within, r.fired()).await.ok()
     }
@@ -261,6 +277,23 @@ mod tests {
         assert_eq!(fired(r3, Duration::from_millis(200)).await, None);
         assert_eq!(t.groups(), 1);
         assert_eq!(t.held(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_released_ticket_says_whether_its_identitys_expiry_revoked_it() {
+        let t = table(60_000);
+        let (a, b) = (t.digest(&identity('a')), t.digest(&identity('b')));
+        let r1 = t.admit("1".into(), ScreenRule::Named, a, Duration::ZERO);
+        let r2 = t.admit("2".into(), ScreenRule::Named, b, later(60_000));
+        let _r3 = t.admit("3".into(), ScreenRule::Named, b, later(60_000));
+        assert!(fired(r1, Duration::from_secs(1)).await.is_some());
+        t.revoke_identity(b);
+        assert!(fired(r2, Duration::from_secs(1)).await.is_some());
+        assert_eq!(t.release("1"), Some(Released { expired: true }));
+        assert_eq!(t.release("2"), Some(Released { expired: false }));
+        let _r4 = t.admit("4".into(), ScreenRule::Named, a, later(60_000));
+        assert_eq!(t.release("4"), Some(Released { expired: false }));
+        assert_eq!(t.release("4"), None);
     }
 
     #[tokio::test]
@@ -297,23 +330,23 @@ mod tests {
         let _r1 = t.admit("1".into(), lit, a, later(150));
         let r2 = t.admit("2".into(), ScreenRule::Named, a, later(150));
         assert_eq!(t.screen_of("1"), Some(lit));
-        assert!(t.release("1"));
-        assert!(!t.release("1"));
+        assert!(t.release_held("1"));
+        assert!(!t.release_held("1"));
         assert_eq!(t.screen_of("1"), None);
         assert_eq!((t.held(), t.groups()), (1, 1));
-        assert!(t.release("2"));
+        assert!(t.release_held("2"));
         assert_eq!((t.held(), t.groups()), (0, 0));
         drop(r2);
         let r4 = t.admit("4".into(), ScreenRule::Named, a, later(60_000));
         let r5 = t.admit("5".into(), ScreenRule::Named, a, later(60_000));
-        assert!(t.release("4"));
+        assert!(t.release_held("4"));
         t.revoke_identity(a);
         assert_eq!(
             fired(r5, Duration::from_secs(1)).await,
             Some(RevokeReason::Revoked)
         );
         drop(r4);
-        assert!(t.release("5"));
+        assert!(t.release_held("5"));
         let r3 = t.admit("3".into(), ScreenRule::Named, a, later(60_000));
         assert_eq!(fired(r3, Duration::from_millis(400)).await, None);
     }
@@ -363,7 +396,7 @@ mod tests {
             fired(r, Duration::from_secs(1)).await,
             Some(RevokeReason::Revoked)
         );
-        assert!(t.release("1"));
+        assert!(t.release_held("1"));
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(seen.lock().unwrap().is_empty());
     }
@@ -397,7 +430,7 @@ mod tests {
         let t = table(60_000);
         let a = t.digest(&identity('a'));
         let _r1 = t.admit("1".into(), ScreenRule::Named, a, later(60_000));
-        assert!(t.release("1"));
+        assert!(t.release_held("1"));
         let r2 = t.admit("2".into(), ScreenRule::Named, a, later(60_000));
         t.end_group(a, Some(1));
         assert_eq!(fired(r2, Duration::from_millis(200)).await, None);

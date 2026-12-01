@@ -15,8 +15,7 @@ workspace = true
 maknae-config = { path = "../../crates/maknae-config" }
 maknae-io = { path = "../../crates/maknae-io" }
 maknae-proto = { path = "../../crates/maknae-proto" }
-# #566: the forward-proxy engine, pinned by rev so a push to its default branch cannot change
-# what ships; 96c361a5 is the reviewed tree whose PublicOnly class strings screen.rs pins.
+# Pinned by rev so a push to the engine's default branch cannot change what ships.
 microkosmos-proxy-engine = { git = "https://github.com/darkhonor/microkosmos-proxy-engine", rev = "96c361a5c76731c6491d9cfa25794a23eb8f1ca2" }
 # The engine's seams name http 1.x's StatusCode, HeaderValue and HeaderName.
 http = "1"

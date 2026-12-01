@@ -574,8 +574,8 @@ mod tests {
         assert_eq!(
             reasons,
             vec![
-                ("ticket-1".to_owned(), "revoked".to_owned()),
-                ("ticket-2".to_owned(), "revoked".to_owned()),
+                ("ticket-1".to_owned(), "expired".to_owned()),
+                ("ticket-2".to_owned(), "expired".to_owned()),
             ]
         );
         eventually("the tickets are forgotten", || p.tickets.held() == 0).await;
@@ -749,6 +749,8 @@ mod tests {
         let file = maknae_config::proxy_file_from_document(&maknae_config::load_str(text).unwrap())
             .unwrap();
         assert_eq!(file.listen.len(), 2);
+        assert_eq!(file.capacity.per_peer_ip, file.capacity.peer_total);
+        assert_eq!(file.capacity.per_subject, 64);
         engine_config(&file.bounds).unwrap();
     }
 
