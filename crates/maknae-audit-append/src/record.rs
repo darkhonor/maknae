@@ -290,6 +290,8 @@ pub enum ConnectionStatus {
     Refused,
     Admitted,
     Closed,
+    /// Admitted, and its outcome never reported to the kernel that admitted it.
+    Unobserved,
 }
 
 impl ConnectionStatus {
@@ -298,6 +300,7 @@ impl ConnectionStatus {
             Self::Refused => "refused",
             Self::Admitted => "admitted",
             Self::Closed => "closed",
+            Self::Unobserved => "unobserved",
         }
     }
 }
@@ -310,6 +313,9 @@ pub struct ConnectionAudit {
     pub invocation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<String>,
+    /// The run-as uid of the grant the connection was decided for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
     pub host: String,
     pub port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -967,6 +973,7 @@ mod tests {
         let c = ConnectionAudit {
             invocation: None,
             ticket: None,
+            uid: None,
             host: "example.com".into(),
             port: 443,
             stage: None,
@@ -986,9 +993,10 @@ mod tests {
         full.stage = Some("peer".into());
         full.reason = Some("uid mismatch".into());
         full.ticket = Some("t-1".into());
+        full.uid = Some(1001);
         assert!(serde_json::to_string(&full)
             .unwrap()
-            .starts_with(r#"{"invocation":"inv-1","ticket":"t-1","host""#));
+            .starts_with(r#"{"invocation":"inv-1","ticket":"t-1","uid":1001,"host""#));
         let back: ConnectionAudit =
             serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
         assert_eq!(back, full);
@@ -1007,6 +1015,7 @@ mod tests {
         assert_eq!(ConnectionStatus::Refused.as_str(), "refused");
         assert_eq!(ConnectionStatus::Admitted.as_str(), "admitted");
         assert_eq!(ConnectionStatus::Closed.as_str(), "closed");
+        assert_eq!(ConnectionStatus::Unobserved.as_str(), "unobserved");
     }
 
     #[test]

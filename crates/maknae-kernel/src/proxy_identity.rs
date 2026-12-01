@@ -27,6 +27,7 @@ pub enum GrantStamp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyGrant {
     pub invocation: InvocationId,
+    pub entry: String,
     pub subject: String,
     pub role: String,
     pub stamp: GrantStamp,
@@ -131,6 +132,7 @@ mod tests {
     fn grant(tag: u8, expires: u64) -> ProxyGrant {
         ProxyGrant {
             invocation: InvocationId([tag; 16]),
+            entry: "github-read".into(),
             subject: format!("subject-{tag}"),
             role: "dev".into(),
             stamp: GrantStamp::Client,

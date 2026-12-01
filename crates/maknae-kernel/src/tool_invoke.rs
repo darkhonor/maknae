@@ -499,11 +499,12 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
 pub(crate) struct Sealed {
     pub(crate) obligation: WireObligation,
     pub(crate) invocation: InvocationId,
-    pub(crate) reach: Option<ProxyReach>,
+    pub(crate) reach: Option<Box<ProxyReach>>,
 }
 
 /// What a signed proxy-network launch may reach, and until when.
 pub(crate) struct ProxyReach {
+    pub(crate) entry: String,
     pub(crate) sites: Vec<Site>,
     pub(crate) deadline_ms: u64,
 }
@@ -515,8 +516,8 @@ pub(crate) struct Grantee {
     stamp: GrantStamp,
 }
 
-/// A signed proxy launch gets an identity, minted only after its signature exists; failing to
-/// mint refuses the call.
+/// A signed proxy launch on the local lane gets an identity, minted only after its signature
+/// exists; failing to mint refuses the call. Off the local lane the permit carries none.
 fn minted(
     outcome: Outcome,
     proxies: &ProxyIdentities,
@@ -532,7 +533,8 @@ fn minted(
     else {
         return outcome;
     };
-    let Some(reach) = sealed.reach.take() else {
+    let reach = sealed.reach.take().filter(|_| who.lane == Lane::Local);
+    let Some(reach) = reach.map(|r| *r) else {
         return Outcome::Sealed {
             sealed,
             cited,
@@ -542,6 +544,7 @@ fn minted(
     };
     let grant = ProxyGrant {
         invocation: sealed.invocation,
+        entry: reach.entry,
         subject: who.subject,
         role: cited.role.unwrap_or_default().to_owned(),
         stamp: who.stamp,
@@ -572,6 +575,10 @@ fn proxy_reach(
     if params.str(key::NETWORK_VIA) != Some(VIA_PROXY) {
         return Ok(None);
     }
+    let entry = params
+        .str(key::ENTRY)
+        .ok_or(SealRefusal::Malformed)?
+        .to_owned();
     let sites = params
         .set_of(key::NETWORK_SITES)
         .filter(|set| !set.is_empty())
@@ -579,7 +586,11 @@ fn proxy_reach(
         .iter()
         .map(|text| Site::parse(text).map_err(|_| SealRefusal::Malformed))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Some(ProxyReach { sites, deadline_ms }))
+    Ok(Some(ProxyReach {
+        entry,
+        sites,
+        deadline_ms,
+    }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -709,7 +720,7 @@ pub(crate) fn seal(
     Ok(Sealed {
         obligation,
         invocation,
-        reach,
+        reach: reach.map(Box::new),
     })
 }
 
@@ -1215,7 +1226,7 @@ mod tests {
         Grantee {
             subject: "alice".into(),
             uid: 501,
-            lane: Lane::Remote,
+            lane: Lane::Local,
             stamp: GrantStamp::Client,
         }
     }
@@ -1284,11 +1295,23 @@ mod tests {
             p.insert(key::NETWORK_VIA, AttrValue::Str(VIA_PROXY.into()));
             p
         };
+        let mut unnamed = proxy_launch(&[]);
+        unnamed.params = {
+            let mut p = Attributes::new();
+            p.insert(key::TIMEOUT, AttrValue::Str("5m".into()));
+            p.insert(key::NETWORK_VIA, AttrValue::Str(VIA_PROXY.into()));
+            p.insert(
+                key::NETWORK_SITES,
+                AttrValue::Set(["github.com".to_string()].into()),
+            );
+            p
+        };
         for ob in [
             proxy_launch(&[]),
             proxy_launch(&["*"]),
             proxy_launch(&["github.com:0"]),
             unset,
+            unnamed,
         ] {
             let got = seal(vec![ob], None, None, 0, &signer);
             assert_eq!(got.err(), Some(SealRefusal::Malformed));
@@ -1321,13 +1344,31 @@ mod tests {
             ("alice", "user", 501)
         );
         assert_eq!(grant.stamp, GrantStamp::Client);
-        assert_eq!(grant.lane, Lane::Remote);
+        assert_eq!(grant.lane, Lane::Local);
+        assert_eq!(grant.entry, "sentinel-771-entry");
         assert_eq!(
             grant.expires_at,
             std::time::UNIX_EPOCH + Duration::from_millis(301_000)
         );
         assert_eq!(grant.sites.len(), 1);
         assert_eq!(proxies.len(), 1);
+    }
+
+    #[test]
+    fn a_remote_lane_permit_carries_no_identity() {
+        let proxies = ProxyIdentities::default();
+        let now = std::time::UNIX_EPOCH + Duration::from_millis(1_000);
+        let outcome = sealed_outcome(proxy_launch(&["github.com"]), &Recording::default());
+        let remote = Grantee {
+            lane: Lane::Remote,
+            ..who()
+        };
+        let Outcome::Sealed { sealed, proxy, .. } = minted(outcome, &proxies, remote, now) else {
+            panic!("a remote permit is still a permit");
+        };
+        assert!(proxy.is_none());
+        assert!(sealed.reach.is_none());
+        assert!(proxies.is_empty());
     }
 
     #[test]
