@@ -49,6 +49,14 @@ impl ProxyIdentityHex {
     }
 }
 
+impl Clone for ProxyIdentityHex {
+    fn clone(&self) -> Self {
+        let mut copy = Zeroizing::new(String::with_capacity(IDENTITY_HEX_LEN));
+        copy.push_str(self.as_str());
+        Self(copy)
+    }
+}
+
 impl PartialEq for ProxyIdentityHex {
     fn eq(&self, other: &Self) -> bool {
         self.as_str() == other.as_str()
@@ -192,6 +200,15 @@ mod tests {
             peer_uid: Some(501),
             method: ProxyMethod::Connect,
         }
+    }
+
+    #[test]
+    fn a_clone_is_equal_and_exactly_sized() {
+        let a = ident(SENTINEL);
+        let b = a.clone();
+        assert_eq!(a, b);
+        assert_eq!(b.as_str(), SENTINEL);
+        assert_eq!(b.0.capacity(), IDENTITY_HEX_LEN);
     }
 
     #[test]

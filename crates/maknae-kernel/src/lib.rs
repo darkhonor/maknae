@@ -36,6 +36,7 @@ mod notice;
 mod partition_authz;
 mod posture;
 mod provider_choice;
+mod proxy_identity;
 mod reach;
 pub mod reload;
 mod run;
@@ -112,6 +113,7 @@ pub use posture::{
 pub use provider_choice::{
     admit_choice, provider_authority, AdmittedChoice, ChoiceRefusal, KeyOwner, ProviderAuthority,
 };
+pub use proxy_identity::{GrantStamp, MintRefusal, ProxyGrant, ProxyIdentities};
 pub use reach::{kernel_reach_permits, ForgeTraits, ReachSettings};
 pub use run::{
     accept_loop, handle, handle_with_attempt_caps, run, AcceptAnswer, AdminOps, AgentAdmission,

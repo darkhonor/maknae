@@ -729,6 +729,7 @@ fn payload_kind(p: &Payload) -> &'static str {
         Payload::BoardListing(_) => "board listing",
         Payload::BoardSeen => "board seen",
         Payload::ToolPermitted => "tool permitted",
+        Payload::ToolPermittedProxy { .. } => "tool permitted",
     }
 }
 
@@ -1775,7 +1776,7 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
         | (v, p @ Payload::BoardCleared(_))
         | (v, p @ Payload::BoardListing(_))
         | (v, p @ Payload::BoardSeen)
-        | (v, p @ Payload::ToolPermitted) => Err(format!(
+        | (v, p @ (Payload::ToolPermitted | Payload::ToolPermittedProxy { .. })) => Err(format!(
             "protocol error: daemon returned a {} payload for a {} request",
             payload_kind(&p),
             v.kind()
@@ -3892,6 +3893,15 @@ mod tests {
             ),
             (Payload::BoardSeen, "board seen"),
             (Payload::ToolPermitted, "tool permitted"),
+            (
+                Payload::ToolPermittedProxy {
+                    identity: maknae_proto::ProxyIdentityHex::new(maknae_io::Zeroizing::new(
+                        "0".repeat(64),
+                    ))
+                    .unwrap(),
+                },
+                "tool permitted",
+            ),
         ] {
             assert_eq!(
                 print_payload_for_verb(Verb::Ping, payload).unwrap_err(),

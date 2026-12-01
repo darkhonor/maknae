@@ -12,6 +12,8 @@ pub const CREDENTIAL_SOURCE: &str = "credential.source";
 pub const CREDENTIAL_SERVER: &str = "credential.server";
 pub const CREDENTIAL_DELIVERY: &str = "credential.delivery";
 pub const OWN_FORGE: &str = "own-forge";
+pub const NETWORK_VIA: &str = "network.via";
+pub const VIA_PROXY: &str = "maknae-proxy";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct InvocationId(pub [u8; 16]);

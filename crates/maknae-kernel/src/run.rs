@@ -1403,6 +1403,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 stamped: session.agent().map(|agent| (agent.clone(), task.clone())),
                 timeout: authz_decide_timeout,
                 forges: Arc::clone(live.forges()),
+                proxies: Arc::clone(&agents.proxies),
             };
             crate::tool_invoke::serve_tool_invoke(
                 &mut stream,
@@ -6398,6 +6399,7 @@ pub struct AgentAdmission {
     pub control: crate::control::ControlBreakers,
     pub homes: crate::authz::Homes,
     pub mutations: crate::mutation::Mutations,
+    pub proxies: Arc<crate::proxy_identity::ProxyIdentities>,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -6418,6 +6420,7 @@ impl AgentAdmission {
             control: Default::default(),
             homes: Default::default(),
             mutations: Default::default(),
+            proxies: Default::default(),
         }
     }
 }
@@ -8342,6 +8345,7 @@ where
             control: Default::default(),
             homes: Default::default(),
             mutations: Default::default(),
+            proxies: Default::default(),
         }
     }
 

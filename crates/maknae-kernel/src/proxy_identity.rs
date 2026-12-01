@@ -1,0 +1,239 @@
+//! The per-invocation proxy identity (#566): minted when a proxy-network launch is signed,
+//! resolved by the proxy socket. Only `sha256(raw)` is kept.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
+
+use maknae_config::{AgentId, Site};
+use maknae_io::Zeroizing;
+use maknae_proto::{InvocationId, ProxyIdentityHex};
+
+use crate::handler::TaskStamp;
+
+const RAW_LEN: usize = 32;
+const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GrantStamp {
+    Client,
+    Agent {
+        agent: AgentId,
+        task: Option<TaskStamp>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyGrant {
+    pub invocation: InvocationId,
+    pub subject: String,
+    pub role: String,
+    pub stamp: GrantStamp,
+    pub run_as_uid: u32,
+    pub sites: Vec<Site>,
+    pub expires_at: SystemTime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MintRefusal;
+
+/// The map is replaced entry by entry under one lock hold, so a holder that panicked leaves
+/// it valid and the lock is recovered.
+#[derive(Default)]
+pub struct ProxyIdentities {
+    grants: Mutex<HashMap<[u8; 32], ProxyGrant>>,
+}
+
+impl std::fmt::Debug for ProxyIdentities {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProxyIdentities(<redacted>)")
+    }
+}
+
+fn digest_of_hex(id: &ProxyIdentityHex) -> Option<[u8; 32]> {
+    let text = id.as_str().as_bytes();
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let mut raw = Zeroizing::new([0u8; RAW_LEN]);
+    if text.len() != 2 * RAW_LEN {
+        return None;
+    }
+    for (out, pair) in raw.iter_mut().zip(text.as_chunks::<2>().0) {
+        *out = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(maknae_crypto::sha256(raw.as_slice()))
+}
+
+impl ProxyIdentities {
+    fn locked(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], ProxyGrant>> {
+        self.grants.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Drops every grant at or past `now` before it inserts, so the map holds only live
+    /// grants plus the one it adds.
+    pub fn mint(
+        &self,
+        grant: ProxyGrant,
+        now: SystemTime,
+    ) -> Result<ProxyIdentityHex, MintRefusal> {
+        let mut raw = Zeroizing::new([0u8; RAW_LEN]);
+        maknae_crypto::random::fill(raw.as_mut_slice()).map_err(|_| MintRefusal)?;
+        let mut hex = Zeroizing::new(String::with_capacity(2 * RAW_LEN));
+        for b in raw.iter() {
+            hex.push(char::from(LOWER_HEX[usize::from(b >> 4)]));
+            hex.push(char::from(LOWER_HEX[usize::from(b & 0x0f)]));
+        }
+        let digest = maknae_crypto::sha256(raw.as_slice());
+        let identity = ProxyIdentityHex::new(hex).map_err(|_| MintRefusal)?;
+        let mut grants = self.locked();
+        grants.retain(|_, g| g.expires_at > now);
+        grants.insert(digest, grant);
+        Ok(identity)
+    }
+
+    pub fn resolve(&self, id: &ProxyIdentityHex, now: SystemTime) -> Option<ProxyGrant> {
+        let digest = digest_of_hex(id)?;
+        self.locked()
+            .get(&digest)
+            .filter(|g| g.expires_at > now)
+            .cloned()
+    }
+
+    /// Grants held, expired ones included until the next mint sweeps them.
+    pub fn len(&self) -> usize {
+        self.locked().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.locked().is_empty()
+    }
+
+    #[cfg(test)]
+    fn digests(&self) -> Vec<[u8; 32]> {
+        self.locked().keys().copied().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn grant(tag: u8, expires: u64) -> ProxyGrant {
+        ProxyGrant {
+            invocation: InvocationId([tag; 16]),
+            subject: format!("subject-{tag}"),
+            role: "dev".into(),
+            stamp: GrantStamp::Client,
+            run_as_uid: 501,
+            sites: vec![Site::parse("github.com").unwrap()],
+            expires_at: at(expires),
+        }
+    }
+
+    fn raw_of(id: &ProxyIdentityHex) -> Vec<u8> {
+        id.as_str()
+            .as_bytes()
+            .chunks(2)
+            .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_minted_identity_resolves_to_its_grant() {
+        let ids = ProxyIdentities::default();
+        let a = ids.mint(grant(1, 100), at(0)).unwrap();
+        let b = ids.mint(grant(2, 100), at(0)).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.as_str().len(), 64);
+        assert_eq!(ids.resolve(&a, at(1)), Some(grant(1, 100)));
+        assert_eq!(ids.resolve(&b, at(1)), Some(grant(2, 100)));
+    }
+
+    #[test]
+    fn a_new_map_is_empty() {
+        let ids = ProxyIdentities::default();
+        assert!(ids.is_empty());
+        assert_eq!(ids.len(), 0);
+    }
+
+    #[test]
+    fn an_identity_never_minted_resolves_to_nothing() {
+        let ids = ProxyIdentities::default();
+        let _held = ids.mint(grant(1, 100), at(0)).unwrap();
+        let other = ProxyIdentities::default()
+            .mint(grant(1, 100), at(0))
+            .unwrap();
+        assert_eq!(ids.resolve(&other, at(1)), None);
+    }
+
+    #[test]
+    fn a_grant_is_live_strictly_before_its_expiry() {
+        let ids = ProxyIdentities::default();
+        let id = ids.mint(grant(1, 100), at(0)).unwrap();
+        assert!(ids.resolve(&id, at(99)).is_some());
+        assert_eq!(ids.resolve(&id, at(100)), None);
+        assert_eq!(ids.resolve(&id, at(101)), None);
+    }
+
+    #[test]
+    fn mint_sweeps_the_expired_and_keeps_the_live() {
+        let ids = ProxyIdentities::default();
+        let old = ids.mint(grant(1, 10), at(0)).unwrap();
+        let edge = ids.mint(grant(2, 20), at(0)).unwrap();
+        let live = ids.mint(grant(3, 100), at(0)).unwrap();
+        assert_eq!(ids.len(), 3);
+        let fresh = ids.mint(grant(4, 100), at(20)).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(!ids.is_empty());
+        assert_eq!(ids.resolve(&old, at(5)), None);
+        assert_eq!(ids.resolve(&edge, at(5)), None);
+        assert!(ids.resolve(&live, at(21)).is_some());
+        assert!(ids.resolve(&fresh, at(21)).is_some());
+    }
+
+    #[test]
+    fn the_map_holds_the_digest_of_the_raw_bytes_and_never_the_raw_or_the_hex() {
+        let ids = ProxyIdentities::default();
+        let id = ids.mint(grant(1, 100), at(0)).unwrap();
+        let raw = raw_of(&id);
+        assert_eq!(raw.len(), 32);
+        let keys = ids.digests();
+        assert_eq!(keys, vec![maknae_crypto::sha256(&raw)]);
+        assert_ne!(keys[0].as_slice(), raw.as_slice());
+    }
+
+    #[test]
+    fn nothing_printed_carries_the_identity() {
+        let ids = ProxyIdentities::default();
+        let id = ids.mint(grant(1, 100), at(0)).unwrap();
+        let resolved = ids.resolve(&id, at(1)).unwrap();
+        for shown in [
+            format!("{ids:?}"),
+            format!("{resolved:?}"),
+            format!("{id:?}"),
+        ] {
+            assert!(!shown.contains(id.as_str()), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_poisoned_map_still_mints_and_resolves() {
+        let ids = ProxyIdentities::default();
+        let held = ids.mint(grant(1, 100), at(0)).unwrap();
+        let poisoner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ids.grants.lock().unwrap();
+            panic!("poison");
+        }));
+        assert!(poisoner.is_err());
+        assert!(ids.resolve(&held, at(1)).is_some());
+        assert!(ids.mint(grant(2, 100), at(1)).is_ok());
+    }
+}

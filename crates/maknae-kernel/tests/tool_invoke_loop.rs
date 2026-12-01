@@ -778,10 +778,6 @@ fn unix_now() -> Duration {
 
 /// The launch a permitted reply carries, after checking the reply and its one record.
 fn permitted_launch(answer: &Response, recs: &[AuditRecord]) -> WireObligation {
-    assert!(
-        matches!(answer.result, RespResult::Ok(Payload::ToolPermitted)),
-        "{answer:?} {recs:?}"
-    );
     let [ob] = answer
         .obligations
         .clone()
@@ -789,6 +785,18 @@ fn permitted_launch(answer: &Response, recs: &[AuditRecord]) -> WireObligation {
         .try_into()
         .unwrap();
     assert_eq!(ob.id, "tool.launch");
+    let via = param_str(&ob, "network.via");
+    assert!(
+        matches!(
+            (&answer.result, via),
+            (RespResult::Ok(Payload::ToolPermitted), "none")
+                | (
+                    RespResult::Ok(Payload::ToolPermittedProxy { .. }),
+                    "maknae-proxy"
+                )
+        ),
+        "{via}: {answer:?} {recs:?}"
+    );
     let Some(WireAttr::Str(id)) = ob.params.get("invocation.id") else {
         panic!("no invocation id: {ob:?}");
     };
@@ -2269,4 +2277,68 @@ async fn a_non_credential_positional_call_with_two_bindings_is_unchanged() {
     let (bytes, recs) = answer_768(&fx, citing(pos_fetch(), &conv)).await;
     let ob = permitted_launch(&decoded(&bytes).await, &recs);
     assert_eq!(ob.params.get(maknae_proto::launch::CREDENTIAL_SOURCE), None);
+}
+
+fn proxy_identity(answer: &Response) -> Option<maknae_proto::ProxyIdentityHex> {
+    match &answer.result {
+        RespResult::Ok(Payload::ToolPermittedProxy { identity }) => Some(identity.clone()),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_entry_is_answered_with_an_identity_that_resolves_to_its_grant() {
+    let (_ca, signer) = ca_signer();
+    let fx = bound_fixture("ti566-proxy").with_signer(signer);
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let before = std::time::SystemTime::now();
+    let (bytes, recs) = answer_768(&fx, citing(view_768("sentinel-768-gh"), &conv)).await;
+    let answer = decoded(&bytes).await;
+    let ob = permitted_launch(&answer, &recs);
+    let identity = proxy_identity(&answer).expect("a proxy identity");
+    let grant = fx
+        .proxies()
+        .resolve(&identity, std::time::SystemTime::now())
+        .expect("the identity resolves");
+    assert_eq!(grant.invocation.to_hex(), param_str(&ob, "invocation.id"));
+    assert_eq!(grant.run_as_uid, fx.peer_uid);
+    assert_eq!(grant.role, "user");
+    assert_eq!(
+        Some(grant.subject.as_str()),
+        fx.peer_user
+            .as_deref()
+            .or(Some(format!("uid:{}", fx.peer_uid).as_str()))
+    );
+    assert_eq!(grant.stamp, maknae_kernel::GrantStamp::Client);
+    assert_eq!(
+        grant
+            .sites
+            .iter()
+            .map(|s| s.canonical())
+            .collect::<Vec<_>>(),
+        ["api.github.com", "sentinel-768.forge"]
+    );
+    let Some(WireAttr::Int(deadline)) = ob.params.get("deadline") else {
+        panic!("{ob:?}");
+    };
+    let expiry = grant
+        .expires_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(expiry.as_millis(), u128::try_from(*deadline).unwrap());
+    assert!(grant.expires_at > before);
+    assert!(fx.proxies().resolve(&identity, grant.expires_at).is_none());
+    let spread = format!("{ob:?} {recs:?}");
+    assert!(!spread.contains(identity.as_str()));
+}
+
+#[tokio::test]
+async fn a_none_network_entry_mints_nothing() {
+    let (_ca, signer) = ca_signer();
+    let fx = bound_fixture("ti566-none").with_signer(signer);
+    let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["build", "--x"])).await;
+    let answer = decoded(&bytes).await;
+    permitted_launch(&answer, &recs);
+    assert!(proxy_identity(&answer).is_none());
+    assert!(fx.proxies().is_empty());
 }
