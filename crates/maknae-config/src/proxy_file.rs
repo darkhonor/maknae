@@ -332,9 +332,25 @@ mod tests {
             .map(|l| format!("{l}\n"))
             .collect();
         assert_eq!(reason(parse(&text)), "'proc_net_max_bytes' is required");
-        for gone in ["bounds:", "capacity:"] {
-            let text = base.replace(&format!("\n{gone}\n"), "\nzz:\n");
-            assert!(parse(&text).is_err(), "{gone}");
+        for gone in ["bounds", "capacity"] {
+            let mut skipping = false;
+            let text: String = base
+                .lines()
+                .filter(|l| {
+                    if *l == format!("{gone}:") {
+                        skipping = true;
+                        return false;
+                    }
+                    if skipping && l.starts_with(' ') {
+                        return false;
+                    }
+                    skipping = false;
+                    true
+                })
+                .map(|l| format!("{l}\n"))
+                .collect();
+            assert!(!text.contains(&format!("{gone}:")), "{gone}");
+            assert_eq!(reason(parse(&text)), format!("'{gone}' is required"));
         }
         let no_listen: String = base.lines().skip(1).map(|l| format!("{l}\n")).collect();
         assert_eq!(reason(parse(&no_listen)), "'listen' is required");
@@ -388,42 +404,61 @@ mod tests {
         for ok in ["[\"127.0.0.1:8080\"]", "[\"[::1]:8080\"]"] {
             assert_eq!(parse(&yaml(ok, &BOUNDS, "")).unwrap().listen.len(), 1);
         }
-        for bad in [
-            "[\"0.0.0.0:8080\"]",
-            "[\"[::]:8080\"]",
-            "[\"10.0.0.1:8080\"]",
-            "[\"127.0.0.2:8080\"]",
-            "[\"[::ffff:127.0.0.1]:8080\"]",
-            "[\"localhost:8080\"]",
-            "[\"127.0.0.1\"]",
-            "[\"127.0.0.1:0\"]",
-            "[\"[::1]:0\"]",
-            "[\"127.0.0.1:1\", \"127.0.0.1:1\"]",
-            "[\"127.0.0.1:1\", \"10.0.0.1:1\"]",
-            "[]",
-            "\"127.0.0.1:8080\"",
-            "[8080]",
+        let not_loopback = "is not loopback; only 127.0.0.1 and ::1 are admitted";
+        for (bad, expected) in [
+            (
+                "[\"0.0.0.0:8080\"]",
+                format!("'listen' entry '0.0.0.0:8080' {not_loopback}"),
+            ),
+            (
+                "[\"[::]:8080\"]",
+                format!("'listen' entry '[::]:8080' {not_loopback}"),
+            ),
+            (
+                "[\"10.0.0.1:8080\"]",
+                format!("'listen' entry '10.0.0.1:8080' {not_loopback}"),
+            ),
+            (
+                "[\"127.0.0.2:8080\"]",
+                format!("'listen' entry '127.0.0.2:8080' {not_loopback}"),
+            ),
+            (
+                "[\"[::ffff:127.0.0.1]:8080\"]",
+                format!("'listen' entry '[::ffff:127.0.0.1]:8080' {not_loopback}"),
+            ),
+            (
+                "[\"localhost:8080\"]",
+                "'listen' entry 'localhost:8080' is not 'address:port'".into(),
+            ),
+            (
+                "[\"127.0.0.1\"]",
+                "'listen' entry '127.0.0.1' is not 'address:port'".into(),
+            ),
+            (
+                "[\"127.0.0.1:0\"]",
+                "'listen' entry '127.0.0.1:0' has port 0".into(),
+            ),
+            (
+                "[\"[::1]:0\"]",
+                "'listen' entry '[::1]:0' has port 0".into(),
+            ),
+            (
+                "[\"127.0.0.1:1\", \"127.0.0.1:1\"]",
+                "'listen' entry '127.0.0.1:1' is repeated".into(),
+            ),
+            (
+                "[\"127.0.0.1:1\", \"10.0.0.1:1\"]",
+                format!("'listen' entry '10.0.0.1:1' {not_loopback}"),
+            ),
+            ("[]", "'listen' must name at least one address".into()),
+            (
+                "\"127.0.0.1:8080\"",
+                "'listen' must be a list of 'address:port' strings".into(),
+            ),
+            ("[8080]", "'listen' entries must be strings".into()),
         ] {
-            assert!(parse(&yaml(bad, &BOUNDS, "")).is_err(), "{bad}");
+            assert_eq!(reason(parse(&yaml(bad, &BOUNDS, ""))), expected, "{bad}");
         }
-        let m = reason(parse(&yaml("[\"0.0.0.0:8080\"]", &BOUNDS, "")));
-        assert!(m.contains("not loopback"), "{m}");
-        let m = reason(parse(&yaml("[\"127.0.0.1:0\"]", &BOUNDS, "")));
-        assert!(m.contains("port 0"), "{m}");
-        let m = reason(parse(&yaml(
-            "[\"127.0.0.1:1\", \"127.0.0.1:1\"]",
-            &BOUNDS,
-            "",
-        )));
-        assert!(m.contains("repeated"), "{m}");
-        let m = reason(parse(&yaml("[]", &BOUNDS, "")));
-        assert!(m.contains("at least one"), "{m}");
-        let m = reason(parse(&yaml("\"127.0.0.1:8080\"", &BOUNDS, "")));
-        assert!(m.contains("must be a list"), "{m}");
-        let m = reason(parse(&yaml("[8080]", &BOUNDS, "")));
-        assert!(m.contains("must be strings"), "{m}");
-        let m = reason(parse(&yaml("[\"x\"]", &BOUNDS, "")));
-        assert!(m.contains("not 'address:port'"), "{m}");
     }
 
     #[test]
@@ -476,19 +511,23 @@ mod tests {
 
     #[test]
     fn the_file_is_loaded_through_the_root_owned_reader() {
+        use std::os::unix::fs::PermissionsExt;
         let p = std::env::temp_dir().join(format!("maknae_proxy_file_{}", std::process::id()));
         std::fs::write(&p, good()).unwrap();
-        let got = load_proxy_file(&p);
-        let _ = std::fs::remove_file(&p);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
         let root = {
             use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(std::env::temp_dir()).unwrap().uid() == 0
+            std::fs::metadata(&p).unwrap().uid() == 0
         };
         if root {
-            assert_eq!(got.unwrap(), parse(&good()).unwrap());
-        } else {
-            assert!(got.is_err());
+            assert_eq!(load_proxy_file(&p).unwrap(), parse(&good()).unwrap());
         }
-        assert!(load_proxy_file(&p).is_err());
+        crate::tests::test_owner::hand_to_nobody_when_root(&[&p]);
+        let refused = load_proxy_file(&p);
+        let _ = std::fs::remove_file(&p);
+        assert!(
+            matches!(&refused, Err(ConfigError::Io(m)) if m.contains("require 0")),
+            "{refused:?}"
+        );
     }
 }
