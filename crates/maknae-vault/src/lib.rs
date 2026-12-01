@@ -27,8 +27,6 @@ pub mod launch_sig;
 mod operator;
 mod password_line;
 mod peer_auth;
-mod peer_identity;
-mod peercred;
 mod plane;
 mod refusal;
 mod resolver;
@@ -82,13 +80,15 @@ pub use keychain_policy::{
     pointer_document, read_agent_gated, read_gated, KeychainDelete, KeychainItem, KeychainPlane,
     CLI_TOKEN_KEYCHAIN_ITEM, KEYCHAIN_ACCOUNT, SYSTEM_KEYCHAIN,
 };
+pub use maknae_io::peer_identity::{
+    creds_match_listener_uid, creds_match_uid, listener_uid_is, peer_uid_is,
+};
+pub use maknae_io::peercred::PeerCreds;
 #[cfg(unix)]
 pub use maknae_plane::SenderVerdict;
 pub use operator::{operator_token, EntityAlias, EntityFacts, OperatorClient};
 pub use password_line::{PasswordFeed, PasswordLine};
 pub use peer_auth::{ChannelPeer, PeerAuth, SanRule};
-pub use peer_identity::{creds_match_listener_uid, creds_match_uid, listener_uid_is, peer_uid_is};
-pub use peercred::PeerCreds;
 pub use plane::{agent_uri_san, Plane, PlaneSubject};
 pub use refusal::crypto_refusal_message;
 pub use seal_key_io::{read_egress_seal_key, read_egress_secret_id};

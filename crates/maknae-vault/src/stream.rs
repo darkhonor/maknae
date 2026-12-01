@@ -2,11 +2,11 @@
 //! transport REPORTS the authenticated channel peer + captured peer-creds; it does NOT
 //! decide uid policy or emit audit (Boundary A — those are the Stage-3 daemon's).
 use crate::peer_auth::{decide, PeerAuthRefusal};
-use crate::peercred::{self, PeerCreds};
 use crate::resolver::PlaneCertResolver;
 use crate::{
     socket, tls, ChannelPeer, PeerAuth, Plane, PlaneClient, SanRule, TrustBundle, VaultError,
 };
+use maknae_io::peercred::{self, PeerCreds};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -434,7 +434,8 @@ impl PlaneConnector {
         let cfg = tls::client_config(client, trust, accept.clone())?;
         let kernel = PeerAuth::PlaneLeaf { accept };
         let raw = socket::connect(path).await?;
-        let peer_creds = peercred::capture(&raw)?;
+        let peer_creds =
+            peercred::capture(&raw).map_err(|e| VaultError::PeerCred(e.to_string()))?;
         let name = maknae_crypto::rustls::pki_types::ServerName::try_from("maknae.invalid")
             .map_err(|e| VaultError::Handshake(format!("placeholder server name: {e}")))?;
         // Interposed BEFORE the connector, for the same reason the collector sits

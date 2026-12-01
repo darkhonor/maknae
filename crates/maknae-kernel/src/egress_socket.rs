@@ -634,7 +634,7 @@ mod tests {
             // A root-created listener is the init system's delegation and is
             // accepted by design (`listener_uid_is`); the refusal cannot be
             // shown from under root. The pure predicate is pinned in
-            // maknae-vault's peer_identity tests regardless of the runner.
+            // maknae-io's peer_identity tests regardless of the runner.
             eprintln!("skipped: running as root");
             return;
         }

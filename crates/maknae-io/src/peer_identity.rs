@@ -13,15 +13,15 @@
 //! The comparison lives inside the crate that owns the control rather than
 //! being re-derived by each caller — the `maknae-io` lesson, one layer out.
 
-use crate::{PeerCreds, VaultError};
+use crate::peercred::{capture, PeerCreds};
 use std::os::fd::AsFd;
 
 /// Is the connected peer running as `expected_uid`?
 ///
 /// Fail-closed in both directions: a capture error is a refusal, never an
 /// assumption, and the comparison is exact — there is no "close enough" uid.
-pub fn peer_uid_is<Fd: AsFd>(fd: &Fd, expected_uid: u32) -> Result<bool, VaultError> {
-    Ok(crate::peercred::capture(fd)?.uid == expected_uid)
+pub fn peer_uid_is<Fd: AsFd>(fd: &Fd, expected_uid: u32) -> std::io::Result<bool> {
+    Ok(capture(fd)?.uid == expected_uid)
 }
 
 /// The pure decision, separated from the syscall so it is mutation-visible.
@@ -44,11 +44,8 @@ pub fn creds_match_uid(creds: &PeerCreds, expected_uid: u32) -> bool {
 /// sends. Every other uid but the expected one is refused, and a capture
 /// error is a refusal. Use [`peer_uid_is`] on an ACCEPTED connection, where
 /// the credentials are the connecting process's own.
-pub fn listener_uid_is<Fd: AsFd>(fd: &Fd, expected_uid: u32) -> Result<bool, VaultError> {
-    Ok(creds_match_listener_uid(
-        &crate::peercred::capture(fd)?,
-        expected_uid,
-    ))
+pub fn listener_uid_is<Fd: AsFd>(fd: &Fd, expected_uid: u32) -> std::io::Result<bool> {
+    Ok(creds_match_listener_uid(&capture(fd)?, expected_uid))
 }
 
 /// The pure decision behind [`listener_uid_is`].

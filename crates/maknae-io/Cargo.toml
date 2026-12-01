@@ -25,8 +25,9 @@ test-support = []
 # uio  — pwrite for offset-independent replacement through the subject's own writable re-open.
 # dir  — nix::dir::Dir for fd-relative enumeration. Dir::openat BORROWS the dirfd;
 #        Dir::from_fd consumes and Drop-closes it, which would destroy the anchor pin.
+# socket — getsockopt for the peer credentials of a connected Unix socket (peercred.rs).
 # user — home.rs's session_home(): the passwd record for the effective uid (#596).
-nix = { version = "0.32", default-features = false, features = ["fs", "dir", "uio", "user", "poll"] }
+nix = { version = "0.32", default-features = false, features = ["fs", "dir", "uio", "user", "poll", "socket"] }
 # net — recvmsg with SCM_RIGHTS, for ADR-0009 subject-delegated descriptors. THE reason
 #       this is rustix and not another nix feature: `unsafe_code = "forbid"` is set
 #       workspace-wide and cannot be locally overridden, and nix's

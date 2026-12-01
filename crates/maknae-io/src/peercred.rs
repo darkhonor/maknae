@@ -4,7 +4,6 @@
 //! security-relevant field — the daemon polices it. This is a Layer-2 *connectivity*
 //! signal, never identity (the client channel's principal is this uid, attested by the kernel, and decided by the daemon's group check). **Supported platforms: Linux +
 //! macOS only** (the two first-class targets); on any other unix, `capture` fails closed.
-use crate::VaultError;
 use std::os::fd::AsFd;
 
 /// Kernel-reported credentials of the connected UDS peer.
@@ -19,10 +18,10 @@ pub struct PeerCreds {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn capture<Fd: AsFd>(fd: &Fd) -> Result<PeerCreds, VaultError> {
+pub fn capture<Fd: AsFd>(fd: &Fd) -> std::io::Result<PeerCreds> {
     use nix::sys::socket::getsockopt;
     use nix::sys::socket::sockopt::PeerCredentials;
-    let ucred = getsockopt(fd, PeerCredentials).map_err(|e| VaultError::PeerCred(e.to_string()))?;
+    let ucred = getsockopt(fd, PeerCredentials).map_err(std::io::Error::from)?;
     Ok(PeerCreds {
         uid: ucred.uid(),
         gid: Some(ucred.gid()),
@@ -31,11 +30,11 @@ pub(crate) fn capture<Fd: AsFd>(fd: &Fd) -> Result<PeerCreds, VaultError> {
 }
 
 #[cfg(target_vendor = "apple")]
-pub(crate) fn capture<Fd: AsFd>(fd: &Fd) -> Result<PeerCreds, VaultError> {
+pub fn capture<Fd: AsFd>(fd: &Fd) -> std::io::Result<PeerCreds> {
     use nix::sys::socket::getsockopt;
     use nix::sys::socket::sockopt::{LocalPeerCred, LocalPeerPid};
-    let xucred = getsockopt(fd, LocalPeerCred).map_err(|e| VaultError::PeerCred(e.to_string()))?;
-    let pid = getsockopt(fd, LocalPeerPid).map_err(|e| VaultError::PeerCred(e.to_string()))?;
+    let xucred = getsockopt(fd, LocalPeerCred).map_err(std::io::Error::from)?;
+    let pid = getsockopt(fd, LocalPeerPid).map_err(std::io::Error::from)?;
     Ok(PeerCreds {
         uid: xucred.uid(),
         gid: xucred.groups().first().copied(),
@@ -47,10 +46,8 @@ pub(crate) fn capture<Fd: AsFd>(fd: &Fd) -> Result<PeerCreds, VaultError> {
 // (a peer we cannot identify cannot be policed). Keeps the crate compiling on all unix
 // targets while making the unsupported case an explicit, localized refusal.
 #[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
-pub(crate) fn capture<Fd: AsFd>(_fd: &Fd) -> Result<PeerCreds, VaultError> {
-    Err(VaultError::PeerCred(
-        "peer-credential capture is only supported on Linux and macOS".into(),
-    ))
+pub fn capture<Fd: AsFd>(_fd: &Fd) -> std::io::Result<PeerCreds> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 #[cfg(test)]
