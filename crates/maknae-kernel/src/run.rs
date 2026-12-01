@@ -12472,7 +12472,7 @@ where
     )
     .await;
     if let Some(proxy) = proxy {
-        proxy.abort();
+        proxy.stop().await;
     }
     let stop_seq = Seq::new();
     let stop_ctx = BootCtx {
@@ -12501,7 +12501,12 @@ fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
     wctx: &WhereCtx,
     session_ids: &Arc<SessionIds>,
     transport: &maknae_config::TransportConfig,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> Option<
+    crate::proxy_socket::ProxyServing<
+        crate::composition::Composition<B>,
+        maknae_audit_append::AuditSink,
+    >,
+> {
     use maknae_config::ReaderLookup;
     let path = cfg.socket_path.display();
     let account = match crate::proxy_socket::proxy_account(|name| {
@@ -12538,13 +12543,18 @@ fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
         session_ids: Arc::clone(session_ids),
         append_bound: AUDIT_APPEND_TIMEOUT,
     });
-    Some(tokio::spawn(crate::proxy_socket::serve_proxy(
+    let task = tokio::spawn(crate::proxy_socket::serve_proxy(
         listener,
-        channel,
-        trail,
+        Arc::clone(&channel),
+        Arc::clone(&trail),
         Duration::from_millis(transport.read_timeout_ms),
         transport.max_connections as usize,
-    )))
+    ));
+    Some(crate::proxy_socket::ProxyServing {
+        task,
+        channel,
+        trail,
+    })
 }
 
 /// The control listener's facts gate and admission: the data plane's, under `breakers`.
@@ -15049,6 +15059,7 @@ mod tests {
     fn connection_audit(reason: Option<&str>) -> ConnectionAudit {
         ConnectionAudit {
             invocation: Some("inv-1".into()),
+            ticket: None,
             host: "example.com".into(),
             port: 443,
             stage: Some("peer".into()),

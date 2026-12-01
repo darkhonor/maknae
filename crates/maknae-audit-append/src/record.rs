@@ -308,6 +308,8 @@ impl ConnectionStatus {
 pub struct ConnectionAudit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
     pub host: String,
     pub port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -964,6 +966,7 @@ mod tests {
     fn connection_audit_has_no_identity_and_omits_absent_fields() {
         let c = ConnectionAudit {
             invocation: None,
+            ticket: None,
             host: "example.com".into(),
             port: 443,
             stage: None,
@@ -982,6 +985,10 @@ mod tests {
         full.invocation = Some("inv-1".into());
         full.stage = Some("peer".into());
         full.reason = Some("uid mismatch".into());
+        full.ticket = Some("t-1".into());
+        assert!(serde_json::to_string(&full)
+            .unwrap()
+            .starts_with(r#"{"invocation":"inv-1","ticket":"t-1","host""#));
         let back: ConnectionAudit =
             serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
         assert_eq!(back, full);
