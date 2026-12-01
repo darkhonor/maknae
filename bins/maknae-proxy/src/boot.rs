@@ -1,0 +1,679 @@
+//! `proxy.yaml` into a running engine: bounds and capacity mapped field for field, and the
+//! seams that ask `maknaed`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use maknae_config::{ProxyBounds, ProxyCapacity, ProxyFile, PROXY_FILE};
+use microkosmos_proxy_engine::{
+    Bounds, ConfigError, CountingCapacity, CountingCaps, Engine, EngineConfig, Seams,
+    SystemResolver,
+};
+use tokio::runtime::Handle;
+
+use crate::audit::{Journal, ProxyAudit, Reporter};
+use crate::hop::ProxyHop;
+use crate::kernel::Kernel;
+use crate::policy::{KernelPolicy, PeerLookup};
+use crate::screen::TicketScreen;
+use crate::tickets::Tickets;
+
+/// The account `maknaed` runs as; the proxy socket's listener must be it or root.
+pub(crate) const KERNEL_USER: &str = "_maknae";
+
+const DURATIONS: [&str; 11] = [
+    "head_read",
+    "decide",
+    "resolve",
+    "connect",
+    "chain",
+    "upstream_head",
+    "idle",
+    "stall",
+    "lifetime",
+    "drain",
+    "linger",
+];
+
+pub(crate) fn bounds(b: &ProxyBounds) -> Bounds {
+    let ms = Duration::from_millis;
+    Bounds {
+        head_read: ms(b.head_read_ms),
+        head_max_bytes: b.head_max_bytes,
+        head_max_count: b.head_max_count,
+        decide: ms(b.decide_ms),
+        challenges: b.challenges,
+        resolve: ms(b.resolve_ms),
+        connect: ms(b.connect_ms),
+        chain: ms(b.chain_ms),
+        upstream_head: ms(b.upstream_head_ms),
+        idle: ms(b.idle_ms),
+        stall: ms(b.stall_ms),
+        lifetime: ms(b.lifetime_ms),
+        drain: ms(b.drain_ms),
+        copy_buffer: b.copy_buffer,
+        linger: ms(b.linger_ms),
+        lingering: b.lingering,
+    }
+}
+
+/// The `proxy.yaml` key an engine bound came from.
+fn key_of(field: &str) -> String {
+    if DURATIONS.contains(&field) {
+        format!("bounds.{field}_ms")
+    } else {
+        format!("bounds.{field}")
+    }
+}
+
+fn refusal(e: &ConfigError) -> String {
+    let field = match e {
+        ConfigError::Zero { field }
+        | ConfigError::TooLarge { field }
+        | ConfigError::TooMany { field, .. } => Some(*field),
+        ConfigError::HeadMaxTooSmall { .. } => Some("head_max_bytes"),
+        _ => None,
+    };
+    match field {
+        Some(field) => format!("{PROXY_FILE}: '{}': {e}", key_of(field)),
+        None => format!("{PROXY_FILE}: {e}"),
+    }
+}
+
+pub(crate) fn engine_config(b: &ProxyBounds) -> Result<EngineConfig, String> {
+    EngineConfig::new(bounds(b), Vec::new(), Vec::new()).map_err(|e| refusal(&e))
+}
+
+pub(crate) fn caps(c: &ProxyCapacity) -> CountingCaps {
+    CountingCaps {
+        peer_total: c.peer_total as u64,
+        per_peer_ip: Some(c.per_peer_ip as u64),
+        total: c.total as u64,
+        per_key: c.per_subject as u64,
+    }
+}
+
+pub(crate) struct Proxy {
+    pub(crate) engine: Engine,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) tickets: Arc<Tickets>,
+}
+
+/// The engine over `file`; called on the runtime that will serve it.
+pub(crate) fn proxy(
+    file: &ProxyFile,
+    kernel_uid: u32,
+    lookup: PeerLookup,
+    journal: Journal,
+) -> Result<Proxy, String> {
+    let config = engine_config(&file.bounds)?;
+    let kernel = Arc::new(Kernel {
+        path: file.kernel_socket.clone(),
+        expected_uid: kernel_uid,
+        bound: config.bounds().decide,
+    });
+    let tickets = Arc::new(Tickets::default());
+    let reporter = Arc::new(Reporter {
+        kernel: Arc::clone(&kernel),
+        tickets: Arc::clone(&tickets),
+        journal,
+        runtime: Handle::current(),
+    });
+    let seams = Seams {
+        policy: Arc::new(KernelPolicy {
+            kernel,
+            tickets: Arc::clone(&tickets),
+            reporter: Arc::clone(&reporter),
+            lookup,
+            proc_net_max_bytes: file.proc_net_max_bytes,
+        }),
+        capacity: CountingCapacity::new(caps(&file.capacity)),
+        resolver: Arc::new(SystemResolver),
+        screen: Arc::new(TicketScreen {
+            tickets: Arc::clone(&tickets),
+        }),
+        audit: Arc::new(ProxyAudit { reporter }),
+        hop: Arc::new(ProxyHop),
+    };
+    let engine = Engine::new(config, seams).map_err(|e| e.to_string())?;
+    Ok(Proxy { engine, tickets })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Instant, SystemTime};
+
+    use base64::Engine as _;
+    use maknae_config::ProxyFile;
+    use maknae_io::Zeroizing;
+    use maknae_proto::{ProxyFrame, ProxyIdentityHex, ProxyMethod, ProxyReply, ScreenRule};
+    use microkosmos_proxy_engine::TcpAcceptor;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::policy::UNIDENTIFIED;
+    use crate::test_fakes as capture;
+    use crate::test_fakes::{me, start, FakeKernel};
+
+    const SENTINEL: &str = "5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe0566";
+    const PEER_UID: u32 = 4242;
+
+    fn test_bounds(decide_ms: u64) -> ProxyBounds {
+        ProxyBounds {
+            head_read_ms: 5_000,
+            head_max_bytes: 16_384,
+            head_max_count: 64,
+            decide_ms,
+            challenges: 2,
+            resolve_ms: 1_000,
+            connect_ms: 2_000,
+            chain_ms: 1_000,
+            upstream_head_ms: 2_000,
+            idle_ms: 10_000,
+            stall_ms: 10_000,
+            lifetime_ms: 60_000,
+            drain_ms: 500,
+            copy_buffer: 16_384,
+            linger_ms: 100,
+            lingering: 4,
+        }
+    }
+
+    fn file(kernel_socket: std::path::PathBuf, decide_ms: u64) -> ProxyFile {
+        ProxyFile {
+            listen: vec!["127.0.0.1:3128".parse().unwrap()],
+            kernel_socket,
+            bounds: test_bounds(decide_ms),
+            capacity: ProxyCapacity {
+                peer_total: 64,
+                per_peer_ip: 64,
+                total: 64,
+                per_subject: 64,
+            },
+            proc_net_max_bytes: 1 << 20,
+        }
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    fn admitting(screen: ScreenRule, expires_in_ms: u64) -> FakeKernel {
+        let n = Arc::new(Mutex::new(0u32));
+        start(
+            Duration::ZERO,
+            Arc::new(move |f| match f {
+                ProxyFrame::Decide { .. } => {
+                    let mut n = n.lock().unwrap();
+                    *n += 1;
+                    Some(ProxyReply::Admit {
+                        ticket: format!("ticket-{n}"),
+                        capacity_key: "subject-566".into(),
+                        expires_at_unix_ms: now_ms() + expires_in_ms,
+                        screen,
+                    })
+                }
+                ProxyFrame::Closed { .. } => Some(ProxyReply::Recorded),
+            }),
+        )
+    }
+
+    fn answering(reply: fn() -> ProxyReply) -> FakeKernel {
+        start(Duration::ZERO, Arc::new(move |_| Some(reply())))
+    }
+
+    struct Running {
+        addr: SocketAddr,
+        tickets: Arc<Tickets>,
+        lines: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn run_with(f: ProxyFile, lookup: PeerLookup) -> Running {
+        let (journal, lines) = capture::journal();
+        let p = proxy(&f, me(), lookup, journal).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let engine = p.engine.clone();
+        tokio::spawn(async move { engine.serve(TcpAcceptor::new(listener, None)).await });
+        Running {
+            addr,
+            tickets: p.tickets,
+            lines,
+        }
+    }
+
+    async fn run(fake: &FakeKernel) -> Running {
+        run_with(file(fake.path(), 2_000), Arc::new(|_, _, _| Ok(PEER_UID))).await
+    }
+
+    async fn echo() -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        addr
+    }
+
+    fn basic(identity: &str) -> String {
+        let b = base64::engine::general_purpose::STANDARD.encode(format!("maknae:{identity}"));
+        format!("Proxy-Authorization: Basic {b}\r\n")
+    }
+
+    async fn head(s: &mut TcpStream) -> String {
+        let mut out = Vec::new();
+        let mut b = [0u8; 1];
+        while !out.ends_with(b"\r\n\r\n") {
+            if s.read(&mut b).await.unwrap() == 0 {
+                break;
+            }
+            out.push(b[0]);
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    async fn ask(proxy: SocketAddr, request: String) -> (TcpStream, String) {
+        let mut s = TcpStream::connect(proxy).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let h = head(&mut s).await;
+        (s, h)
+    }
+
+    fn connect(target: SocketAddr, auth: &str) -> String {
+        format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth}\r\n")
+    }
+
+    async fn body(s: &mut TcpStream) -> String {
+        let mut out = String::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_string(&mut out)).await;
+        out
+    }
+
+    async fn eventually(what: &str, check: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !check() {
+            assert!(Instant::now() < until, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn identity() -> ProxyIdentityHex {
+        ProxyIdentityHex::new(Zeroizing::new(SENTINEL.into())).unwrap()
+    }
+
+    fn closes(fake: &FakeKernel) -> Vec<ProxyFrame> {
+        fake.taken()
+            .into_iter()
+            .filter(|f| matches!(f, ProxyFrame::Closed { .. }))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_identity_opens_a_tunnel_and_its_close_is_reported() {
+        let fake = admitting(ScreenRule::Literal("127.0.0.1".parse().unwrap()), 60_000);
+        let p = run(&fake).await;
+        let target = echo().await;
+        let (mut s, h) = ask(p.addr, connect(target, &basic(SENTINEL))).await;
+        assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+        s.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
+        assert_eq!(p.tickets.held(), 1);
+        assert_eq!(
+            fake.taken(),
+            vec![ProxyFrame::Decide {
+                identity: identity(),
+                host: "127.0.0.1".into(),
+                port: target.port(),
+                peer_uid: Some(PEER_UID),
+                method: ProxyMethod::Connect,
+            }]
+        );
+        drop(s);
+        eventually("the close is reported", || fake.frames().len() == 1).await;
+        let frames = fake.taken();
+        let ProxyFrame::Closed {
+            ticket,
+            bytes_up,
+            bytes_down,
+            ..
+        } = &frames[0]
+        else {
+            panic!("{frames:?}")
+        };
+        assert_eq!(
+            (ticket.as_str(), *bytes_up, *bytes_down),
+            ("ticket-1", 4, 4)
+        );
+        eventually("the ticket is forgotten", || p.tickets.held() == 0).await;
+        assert!(!p.lines.lock().unwrap().iter().any(|l| l.contains(SENTINEL)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_credential_is_challenged_without_asking_maknaed() {
+        let fake = admitting(ScreenRule::Named, 60_000);
+        let p = run(&fake).await;
+        let target = echo().await;
+        for auth in [
+            String::new(),
+            "Proxy-Authorization: Basic bm9ib2R5Om5vcGU=\r\n".to_owned(),
+        ] {
+            let (_s, h) = ask(p.addr, connect(target, &auth)).await;
+            assert!(h.starts_with("HTTP/1.1 407"), "{h}");
+            assert!(
+                h.to_ascii_lowercase()
+                    .contains("proxy-authenticate: basic realm=\"maknae\"\r\n"),
+                "{h}"
+            );
+        }
+        assert!(fake.frames().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kernel_challenge_is_a_407_with_the_realm() {
+        let fake = answering(|| ProxyReply::Challenge);
+        let p = run(&fake).await;
+        let (_s, h) = ask(p.addr, connect(echo().await, &basic(SENTINEL))).await;
+        assert!(h.starts_with("HTTP/1.1 407"), "{h}");
+        assert!(
+            h.to_ascii_lowercase()
+                .contains("proxy-authenticate: basic realm=\"maknae\"\r\n"),
+            "{h}"
+        );
+        assert_eq!(p.tickets.held(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kernel_refusal_keeps_its_status_and_reason() {
+        let fake = answering(|| ProxyReply::Refuse {
+            status: 403,
+            reason: "127.0.0.1:1 is not one of the grant's sites".into(),
+        });
+        let p = run(&fake).await;
+        let (mut s, h) = ask(p.addr, connect(echo().await, &basic(SENTINEL))).await;
+        assert!(h.starts_with("HTTP/1.1 403"), "{h}");
+        assert!(body(&mut s)
+            .await
+            .contains("is not one of the grant's sites"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_absent_kernel_socket_is_a_503_within_decide() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let p = run_with(
+            file(dir.path().join("absent.sock"), 2_000),
+            Arc::new(|_, _, _| Ok(PEER_UID)),
+        )
+        .await;
+        let started = Instant::now();
+        let (mut s, h) = ask(p.addr, connect(echo().await, &basic(SENTINEL))).await;
+        assert!(h.starts_with("HTTP/1.1 503"), "{h}");
+        assert_eq!(body(&mut s).await, "maknaed unavailable");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let lines = p.lines.lock().unwrap().clone();
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("maknae-proxy: maknaed unavailable: connect: ")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_kernel_is_a_503_within_decide() {
+        let fake = start(
+            Duration::from_secs(10),
+            Arc::new(|_| Some(ProxyReply::Challenge)),
+        );
+        let p = run_with(file(fake.path(), 300), Arc::new(|_, _, _| Ok(PEER_UID))).await;
+        let started = Instant::now();
+        let (_s, h) = ask(p.addr, connect(echo().await, &basic(SENTINEL))).await;
+        assert!(h.starts_with("HTTP/1.1 503"), "{h}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_peer_lookup_is_a_503_without_asking_maknaed() {
+        let fake = admitting(ScreenRule::Named, 60_000);
+        let p = run_with(
+            file(fake.path(), 2_000),
+            Arc::new(|_, _, _| Err(std::io::ErrorKind::NotFound.into())),
+        )
+        .await;
+        let (mut s, h) = ask(p.addr, connect(echo().await, &basic(SENTINEL))).await;
+        assert!(h.starts_with("HTTP/1.1 503"), "{h}");
+        assert_eq!(body(&mut s).await, UNIDENTIFIED);
+        assert!(fake.frames().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_screen_refusal_after_admit_reports_one_close_and_forgets_the_ticket() {
+        let fake = admitting(ScreenRule::Named, 60_000);
+        let p = run(&fake).await;
+        let (_s, h) = ask(p.addr, connect(echo().await, &basic(SENTINEL))).await;
+        assert!(h.starts_with("HTTP/1.1 403"), "{h}");
+        eventually("the refusal is reported", || fake.frames().len() == 2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            closes(&fake),
+            vec![ProxyFrame::Closed {
+                ticket: "ticket-1".into(),
+                reason: "refused: screen".into(),
+                bytes_up: 0,
+                bytes_down: 0,
+                duration_ms: 0,
+            }]
+        );
+        assert_eq!(p.tickets.held(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expiry_closes_every_tunnel_of_the_identity() {
+        let fake = admitting(ScreenRule::Literal("127.0.0.1".parse().unwrap()), 600);
+        let p = run(&fake).await;
+        let target = echo().await;
+        let (mut a, ha) = ask(p.addr, connect(target, &basic(SENTINEL))).await;
+        let (mut b, hb) = ask(p.addr, connect(target, &basic(SENTINEL))).await;
+        assert!(ha.starts_with("HTTP/1.1 200") && hb.starts_with("HTTP/1.1 200"));
+        let started = Instant::now();
+        assert_eq!(body(&mut a).await, "");
+        assert_eq!(body(&mut b).await, "");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        eventually("both closes are reported", || fake.frames().len() == 4).await;
+        let mut reasons: Vec<(String, String)> = closes(&fake)
+            .into_iter()
+            .map(|f| match f {
+                ProxyFrame::Closed { ticket, reason, .. } => (ticket, reason),
+                ProxyFrame::Decide { .. } => unreachable!(),
+            })
+            .collect();
+        reasons.sort();
+        assert_eq!(
+            reasons,
+            vec![
+                ("ticket-1".to_owned(), "revoked".to_owned()),
+                ("ticket-2".to_owned(), "revoked".to_owned()),
+            ]
+        );
+        eventually("the tickets are forgotten", || p.tickets.held() == 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_absolute_form_get_is_forwarded_with_via_and_without_the_credential() {
+        let fake = admitting(ScreenRule::Literal("127.0.0.1".parse().unwrap()), 60_000);
+        let p = run(&fake).await;
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = origin.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut s, _) = origin.accept().await.unwrap();
+            let h = head(&mut s).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            h
+        });
+        let request = format!(
+            "GET http://{at}/x HTTP/1.1\r\nHost: {at}\r\n{}Connection: close\r\n\r\n",
+            basic(SENTINEL)
+        );
+        let (mut s, h) = ask(p.addr, request).await;
+        assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+        assert_eq!(body(&mut s).await, "ok");
+        let origin_head = seen.await.unwrap().to_ascii_lowercase();
+        assert!(origin_head.starts_with("get /x http/1.1"), "{origin_head}");
+        assert!(
+            origin_head.contains("via: 1.1 maknae-proxy\r\n"),
+            "{origin_head}"
+        );
+        assert!(
+            !origin_head.contains("proxy-authorization"),
+            "{origin_head}"
+        );
+        let frames = fake.frames();
+        assert!(frames[0].contains("method: Forward"), "{frames:?}");
+        assert_eq!(
+            fake.taken()[0],
+            ProxyFrame::Decide {
+                identity: identity(),
+                host: "127.0.0.1".into(),
+                port: at.port(),
+                peer_uid: Some(PEER_UID),
+                method: ProxyMethod::Forward,
+            }
+        );
+        eventually("the ticket is forgotten", || p.tickets.held() == 0).await;
+    }
+
+    #[test]
+    fn every_bound_maps_to_its_engine_field() {
+        let b = bounds(&ProxyBounds {
+            head_read_ms: 1,
+            head_max_bytes: 2,
+            head_max_count: 3,
+            decide_ms: 4,
+            challenges: 5,
+            resolve_ms: 6,
+            connect_ms: 7,
+            chain_ms: 8,
+            upstream_head_ms: 9,
+            idle_ms: 10,
+            stall_ms: 11,
+            lifetime_ms: 12,
+            drain_ms: 13,
+            copy_buffer: 14,
+            linger_ms: 15,
+            lingering: 16,
+        });
+        let ms = Duration::from_millis;
+        assert_eq!(
+            format!("{b:?}"),
+            format!(
+                "{:?}",
+                Bounds {
+                    head_read: ms(1),
+                    head_max_bytes: 2,
+                    head_max_count: 3,
+                    decide: ms(4),
+                    challenges: 5,
+                    resolve: ms(6),
+                    connect: ms(7),
+                    chain: ms(8),
+                    upstream_head: ms(9),
+                    idle: ms(10),
+                    stall: ms(11),
+                    lifetime: ms(12),
+                    drain: ms(13),
+                    copy_buffer: 14,
+                    linger: ms(15),
+                    lingering: 16,
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn the_engines_limits_are_refused_by_their_proxy_yaml_key() {
+        let century_ms = 100 * 365 * 24 * 60 * 60 * 1000;
+        type Set = fn(&mut ProxyBounds);
+        let rows: [(Set, &str); 6] = [
+            (
+                |b| b.head_max_bytes = 8_191,
+                "'bounds.head_max_bytes': head_max_bytes 8191 is below the minimum 8192",
+            ),
+            (
+                |b| b.head_max_count = 6_401,
+                "'bounds.head_max_count': bound head_max_count 6401 is above the maximum 6400",
+            ),
+            (
+                |b| b.decide_ms = u64::MAX,
+                "'bounds.decide_ms': bound decide exceeds 100 years",
+            ),
+            (
+                |b| b.linger_ms = 100 * 365 * 24 * 60 * 60 * 1000 + 1,
+                "'bounds.linger_ms': bound linger exceeds 100 years",
+            ),
+            (
+                |b| b.head_read_ms = 0,
+                "'bounds.head_read_ms': bound head_read must not be zero",
+            ),
+            (
+                |b| b.lingering = 0,
+                "'bounds.lingering': bound lingering must not be zero",
+            ),
+        ];
+        for (set, why) in rows {
+            let mut b = test_bounds(1_000);
+            set(&mut b);
+            assert_eq!(
+                engine_config(&b).map(|_| ()),
+                Err(format!("proxy.yaml: {why}"))
+            );
+        }
+        let mut b = test_bounds(1_000);
+        b.head_max_bytes = 8_192;
+        b.head_max_count = 6_400;
+        b.lifetime_ms = century_ms;
+        assert!(engine_config(&b).is_ok());
+    }
+
+    #[test]
+    fn an_engine_error_with_no_field_names_the_file_only() {
+        let e = ConfigError::ReservedAttribution {
+            name: http::header::HOST,
+        };
+        assert_eq!(
+            refusal(&e),
+            "proxy.yaml: attribution header host is reserved"
+        );
+        assert_eq!(key_of("copy_buffer"), "bounds.copy_buffer");
+        assert_eq!(key_of("upstream_head"), "bounds.upstream_head_ms");
+    }
+
+    #[test]
+    fn capacity_counts_per_subject() {
+        let c = caps(&ProxyCapacity {
+            peer_total: 1,
+            per_peer_ip: 2,
+            total: 3,
+            per_subject: 4,
+        });
+        assert_eq!(
+            c,
+            CountingCaps {
+                peer_total: 1,
+                per_peer_ip: Some(2),
+                total: 3,
+                per_key: 4,
+            }
+        );
+    }
+}

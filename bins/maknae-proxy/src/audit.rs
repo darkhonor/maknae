@@ -1,0 +1,407 @@
+//! The engine's audit seam: an admitted ticket's one outcome goes to `maknaed` as a `Closed`
+//! frame; a refusal before admission, which `maknaed` never saw, goes to the journal.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use maknae_proto::{ProxyFrame, ProxyReply};
+use microkosmos_proxy_engine::{Audit, CloseReason, Direction, Event, EventKind, Stage};
+use tokio::runtime::Handle;
+
+use crate::kernel::Kernel;
+use crate::tickets::Tickets;
+
+pub(crate) type Journal = Arc<dyn Fn(String) + Send + Sync>;
+
+pub(crate) struct Reporter {
+    pub(crate) kernel: Arc<Kernel>,
+    pub(crate) tickets: Arc<Tickets>,
+    pub(crate) journal: Journal,
+    pub(crate) runtime: Handle,
+}
+
+pub(crate) struct Outcome {
+    pub(crate) reason: String,
+    pub(crate) bytes_up: u64,
+    pub(crate) bytes_down: u64,
+    pub(crate) duration: Duration,
+}
+
+impl Reporter {
+    /// Forgets a held ticket and reports its outcome; a ticket not held reports nothing.
+    pub(crate) fn closed(&self, ticket: &str, outcome: Outcome) {
+        if !self.tickets.release(ticket) {
+            return;
+        }
+        let frame = ProxyFrame::Closed {
+            ticket: ticket.to_owned(),
+            reason: outcome.reason,
+            bytes_up: outcome.bytes_up,
+            bytes_down: outcome.bytes_down,
+            duration_ms: duration_ms(outcome.duration),
+        };
+        let kernel = Arc::clone(&self.kernel);
+        let journal = Arc::clone(&self.journal);
+        self.runtime.spawn(async move {
+            let why = match kernel.exchange(&frame).await {
+                Ok(ProxyReply::Recorded) => return,
+                Ok(ProxyReply::Refuse { status, reason }) => format!("refused {status}: {reason}"),
+                Ok(_) => "answered out of turn".to_owned(),
+                Err(e) => e,
+            };
+            if let ProxyFrame::Closed { ticket, .. } = frame {
+                journal(format!(
+                    "maknae-proxy: the outcome of ticket {ticket} was not recorded: {why}"
+                ));
+            }
+        });
+    }
+}
+
+pub(crate) fn stage_name(stage: Stage) -> &'static str {
+    match stage {
+        Stage::PeerCapacity => "peer-capacity",
+        Stage::Head => "head",
+        Stage::Method => "method",
+        Stage::Policy => "policy",
+        Stage::Capacity => "capacity",
+        Stage::Screen => "screen",
+        Stage::Connect => "connect",
+        Stage::Chain => "chain",
+        _ => "unknown",
+    }
+}
+
+pub(crate) fn close_reason(reason: CloseReason) -> String {
+    match reason {
+        CloseReason::Done => "done".into(),
+        CloseReason::PeerClosed => "peer-closed".into(),
+        CloseReason::UpstreamClosed => "upstream-closed".into(),
+        CloseReason::Idle => "idle".into(),
+        CloseReason::Stall(Direction::Up) => "stall-up".into(),
+        CloseReason::Stall(Direction::Down) => "stall-down".into(),
+        CloseReason::Lifetime => "lifetime".into(),
+        CloseReason::Revoked => "revoked".into(),
+        CloseReason::Reclaimed => "reclaimed".into(),
+        CloseReason::Shutdown => "shutdown".into(),
+        CloseReason::Panicked => "panicked".into(),
+        CloseReason::Io(kind) => format!("io: {kind}"),
+        _ => "unknown".into(),
+    }
+}
+
+pub(crate) fn duration_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(crate) struct ProxyAudit {
+    pub(crate) reporter: Arc<Reporter>,
+}
+
+impl Audit for ProxyAudit {
+    fn record(&self, event: Event) {
+        let r = &self.reporter;
+        match (event.kind, event.ticket) {
+            (
+                EventKind::Closed {
+                    bytes_up,
+                    bytes_down,
+                    duration,
+                    reason,
+                },
+                Some(ticket),
+            ) => r.closed(
+                ticket.as_str(),
+                Outcome {
+                    reason: close_reason(reason),
+                    bytes_up,
+                    bytes_down,
+                    duration,
+                },
+            ),
+            (EventKind::Refused { stage, .. }, Some(ticket)) => r.closed(
+                ticket.as_str(),
+                Outcome {
+                    reason: format!("refused: {}", stage_name(stage)),
+                    bytes_up: 0,
+                    bytes_down: 0,
+                    duration: Duration::ZERO,
+                },
+            ),
+            (
+                EventKind::Refused {
+                    stage,
+                    status,
+                    reason,
+                },
+                None,
+            ) => {
+                let target = event
+                    .target
+                    .map_or_else(|| "-".to_owned(), |(h, p)| format!("{h}:{p}"));
+                let status = status.map_or_else(|| "-".to_owned(), |s| s.as_u16().to_string());
+                (r.journal)(format!(
+                    "maknae-proxy: refused {target} at {}: {status} {reason}",
+                    stage_name(stage)
+                ));
+            }
+            (EventKind::AcceptFailed { kind }, _) => {
+                (r.journal)(format!("maknae-proxy: accept failed: {kind}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::SystemTime;
+
+    use maknae_proto::ScreenRule;
+    use microkosmos_proxy_engine::{Peer, PeerAddr, RequestKind, RouteKind, Ticket};
+
+    use super::*;
+    use crate::test_fakes::{journal as capture_journal, me, start, FakeKernel};
+
+    struct Rig {
+        fake: FakeKernel,
+        tickets: Arc<Tickets>,
+        lines: Arc<Mutex<Vec<String>>>,
+        audit: ProxyAudit,
+    }
+
+    fn rig(reply: ProxyReply) -> Rig {
+        let reply = Arc::new(Mutex::new(Some(reply)));
+        let fake = start(
+            Duration::ZERO,
+            Arc::new(move |_| reply.lock().unwrap().take()),
+        );
+        rig_on(fake, fake_path_kernel)
+    }
+
+    fn fake_path_kernel(path: PathBuf) -> Kernel {
+        Kernel {
+            path,
+            expected_uid: me(),
+            bound: Duration::from_secs(5),
+        }
+    }
+
+    fn rig_on(fake: FakeKernel, kernel: fn(PathBuf) -> Kernel) -> Rig {
+        let tickets = Arc::new(Tickets::default());
+        let (journal, lines) = capture_journal();
+        let reporter = Arc::new(Reporter {
+            kernel: Arc::new(kernel(fake.path())),
+            tickets: Arc::clone(&tickets),
+            journal,
+            runtime: Handle::current(),
+        });
+        Rig {
+            fake,
+            tickets,
+            lines,
+            audit: ProxyAudit { reporter },
+        }
+    }
+
+    fn event(ticket: Option<&str>, kind: EventKind) -> Event {
+        Event::new(
+            SystemTime::now(),
+            ticket.map(Ticket::new),
+            Some(Peer::new(PeerAddr::Tcp {
+                local: "127.0.0.1:3128".parse().unwrap(),
+                remote: "127.0.0.1:50000".parse().unwrap(),
+            })),
+            Some(("example.com".into(), 443)),
+            kind,
+        )
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    fn hold(r: &Rig, ticket: &str) {
+        let d = 7;
+        let _ = r
+            .tickets
+            .admit(ticket.into(), ScreenRule::Named, d, Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn a_closed_relay_sends_one_closed_frame_and_forgets_the_ticket() {
+        let r = rig(ProxyReply::Recorded);
+        hold(&r, "t1");
+        let closed = EventKind::Closed {
+            bytes_up: 11,
+            bytes_down: 22,
+            duration: Duration::from_millis(1234),
+            reason: CloseReason::UpstreamClosed,
+        };
+        r.audit.record(event(Some("t1"), closed.clone()));
+        r.audit.record(event(Some("t1"), closed));
+        settle().await;
+        assert_eq!(
+            r.fake.taken(),
+            vec![ProxyFrame::Closed {
+                ticket: "t1".into(),
+                reason: "upstream-closed".into(),
+                bytes_up: 11,
+                bytes_down: 22,
+                duration_ms: 1234,
+            }]
+        );
+        assert_eq!(r.tickets.held(), 0);
+        assert!(r.lines.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_admit_sends_one_closed_frame_naming_its_stage() {
+        let r = rig(ProxyReply::Recorded);
+        hold(&r, "t2");
+        let refused = EventKind::Refused {
+            stage: Stage::Screen,
+            status: Some(http::StatusCode::FORBIDDEN),
+            reason: "address is loopback".into(),
+        };
+        r.audit.record(event(Some("t2"), refused));
+        settle().await;
+        assert_eq!(
+            r.fake.taken(),
+            vec![ProxyFrame::Closed {
+                ticket: "t2".into(),
+                reason: "refused: screen".into(),
+                bytes_up: 0,
+                bytes_down: 0,
+                duration_ms: 0,
+            }]
+        );
+        assert_eq!(r.tickets.held(), 0);
+        assert!(r.lines.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_before_admit_is_journaled_and_sends_nothing() {
+        let r = rig(ProxyReply::Recorded);
+        let refused = EventKind::Refused {
+            stage: Stage::Policy,
+            status: Some(http::StatusCode::SERVICE_UNAVAILABLE),
+            reason: "maknaed unavailable".into(),
+        };
+        r.audit.record(event(None, refused));
+        let unanswered = EventKind::Refused {
+            stage: Stage::Head,
+            status: None,
+            reason: "head timed out".into(),
+        };
+        let mut e = event(None, unanswered);
+        e.target = None;
+        r.audit.record(e);
+        r.audit.record(event(None, EventKind::Challenged));
+        let opened = EventKind::Opened {
+            kind: RequestKind::Tunnel,
+            route: RouteKind::Direct,
+        };
+        r.audit.record(event(Some("t"), opened));
+        r.audit.record(event(
+            None,
+            EventKind::AcceptFailed {
+                kind: std::io::ErrorKind::ConnectionReset,
+            },
+        ));
+        settle().await;
+        assert!(r.fake.frames().is_empty());
+        assert_eq!(
+            *r.lines.lock().unwrap(),
+            vec![
+                "maknae-proxy: refused example.com:443 at policy: 503 maknaed unavailable"
+                    .to_owned(),
+                "maknae-proxy: refused - at head: - head timed out".to_owned(),
+                "maknae-proxy: accept failed: connection reset".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_outcome_maknaed_does_not_record_is_journaled() {
+        for (reply, line) in [
+            (
+                Some(ProxyReply::Refuse {
+                    status: 400,
+                    reason: "no such ticket".into(),
+                }),
+                "maknae-proxy: the outcome of ticket t3 was not recorded: refused 400: no such ticket",
+            ),
+            (
+                Some(ProxyReply::Challenge),
+                "maknae-proxy: the outcome of ticket t3 was not recorded: answered out of turn",
+            ),
+            (
+                None,
+                "maknae-proxy: the outcome of ticket t3 was not recorded: read: early eof",
+            ),
+        ] {
+            let reply = Arc::new(Mutex::new(reply));
+            let fake = start(
+                Duration::ZERO,
+                Arc::new(move |_| reply.lock().unwrap().take()),
+            );
+            let r = rig_on(fake, fake_path_kernel);
+            hold(&r, "t3");
+            r.audit.record(event(
+                Some("t3"),
+                EventKind::Closed {
+                    bytes_up: 0,
+                    bytes_down: 0,
+                    duration: Duration::ZERO,
+                    reason: CloseReason::Done,
+                },
+            ));
+            settle().await;
+            assert_eq!(*r.lines.lock().unwrap(), vec![line.to_owned()]);
+        }
+    }
+
+    #[test]
+    fn every_stage_and_close_reason_has_its_name() {
+        for (stage, name) in [
+            (Stage::PeerCapacity, "peer-capacity"),
+            (Stage::Head, "head"),
+            (Stage::Method, "method"),
+            (Stage::Policy, "policy"),
+            (Stage::Capacity, "capacity"),
+            (Stage::Screen, "screen"),
+            (Stage::Connect, "connect"),
+            (Stage::Chain, "chain"),
+        ] {
+            assert_eq!(stage_name(stage), name);
+        }
+        for (reason, name) in [
+            (CloseReason::Done, "done"),
+            (CloseReason::PeerClosed, "peer-closed"),
+            (CloseReason::UpstreamClosed, "upstream-closed"),
+            (CloseReason::Idle, "idle"),
+            (CloseReason::Stall(Direction::Up), "stall-up"),
+            (CloseReason::Stall(Direction::Down), "stall-down"),
+            (CloseReason::Lifetime, "lifetime"),
+            (CloseReason::Revoked, "revoked"),
+            (CloseReason::Reclaimed, "reclaimed"),
+            (CloseReason::Shutdown, "shutdown"),
+            (CloseReason::Panicked, "panicked"),
+            (
+                CloseReason::Io(std::io::ErrorKind::BrokenPipe),
+                "io: broken pipe",
+            ),
+        ] {
+            assert_eq!(close_reason(reason), name);
+        }
+    }
+
+    #[test]
+    fn a_duration_past_u64_milliseconds_saturates() {
+        assert_eq!(duration_ms(Duration::MAX), u64::MAX);
+        assert_eq!(duration_ms(Duration::from_millis(5)), 5);
+    }
+}

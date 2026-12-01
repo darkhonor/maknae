@@ -529,6 +529,15 @@ files = [
   "crates/maknae-state/src/envelope.rs",
   "crates/maknae-state/src/store.rs",
   "crates/maknae-state/src/vocabulary.rs",
+  # #566: maknae-proxy, the enforcement point for maknaed's net.connect decisions; a wrong arm
+  # opens a connection maknaed refused, outlives its expiry, or loses its outcome record.
+  "bins/maknae-proxy/src/audit.rs",
+  "bins/maknae-proxy/src/boot.rs",
+  "bins/maknae-proxy/src/hop.rs",
+  "bins/maknae-proxy/src/kernel.rs",
+  "bins/maknae-proxy/src/policy.rs",
+  "bins/maknae-proxy/src/screen.rs",
+  "bins/maknae-proxy/src/tickets.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -537,7 +546,7 @@ files = [
 # critical crates whose fail-closed behavior must be provable to external
 # third parties. Zero missed mutants required.
 # It also carries the loop's decision code (maknae-agent), whose false-assurance surface is T1.
-mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge"]
+mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy"]
 # Crates whose mutation run needs a non-default feature so feature-gated seam
 # code is LIVE (mutants in cfg'd-out code are unkillable-MISSED — the
 # 2026-08-27 main-red class; #77 generalized the maknae-config special case).
@@ -727,6 +736,10 @@ path = "bins/maknae-agentd/src/plane_impl.rs"
 why = "#629: the production assembly over a live Vault and kernel: the AgentLogin, the AgentPlane, the mint retry, the leaf supervisor loop and run_minted, the one teardown every post-mint exit takes. login, driver_config, persona_mode, describe, next_backoff, task_trust and agent_id are table-tested; mint_until_held, keep_leaf and run_minted are tested over a fake Credential with paused time (the supervisor reaped before revoke, revoke after a failure, the revoke bound, the stop ending the backoff). connect and the PlaneClient Credential impl need Vault. Amended 2026-11-28 (#746): connect also builds the notice poller's ControlLink over control.sock beside the agent socket, and agent_transport refuses an agent socket named control.sock (the_control_socket_is_beside_the_agent_socket_and_never_is_it)"
 
 [[t3]]
+path = "bins/maknae-proxy/src/main.rs"
+why = "#566: thin main: arg parse + proxy.yaml load + the _maknae uid resolve + runtime + listener bind + signal-driven drain; every refusal is exit 1, and proxy.yaml must be root-owned, which no unit test can create. The assembly and the bounds and capacity mapping are T1 in boot.rs, exercised end to end against a fake maknaed there"
+
+[[t3]]
 path = "bins/maknaed/src/main.rs"
 why = "thin main: env scrub + arg resolve + boot + exit mapping; behavior exercised by tests/boot.rs, and the one load-bearing ORDERING #318 added (scrub before the kernel, while single-threaded) is pinned by a source-order test in its own test module — the deputy's treatment, since a behavioural test cannot reach a T3 main"
 
@@ -757,6 +770,10 @@ why = "type declarations (subject/resource/action/context/request) + derives; no
 [[t3]]
 path = "crates/maknae-kernel/src/test_fixtures.rs"
 why = "test-only fixtures shared by the kernel's module test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared under `#[cfg(test)]` in lib.rs, so it has no production regions"
+
+[[t3]]
+path = "bins/maknae-proxy/src/test_fakes.rs"
+why = "#566: the fake maknaed and the captured journal shared by maknae-proxy's module test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod fake`); declared under `#[cfg(test)]` in main.rs, so it has no production regions"
 
 [[t3]]
 path = "bins/maknae-egress/src/test_frames.rs"

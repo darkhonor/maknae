@@ -725,6 +725,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "httpdate"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+
+[[package]]
 name = "hyper"
 version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -737,6 +743,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -1332,6 +1339,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "maknae-proxy"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "http",
+ "maknae-config",
+ "maknae-io",
+ "maknae-proto",
+ "microkosmos-proxy-engine",
+ "nix",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "maknae-seal"
 version = "0.0.0"
 dependencies = [
@@ -1445,6 +1467,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "microkosmos-proxy-engine"
+version = "0.1.0"
+source = "git+https://github.com/darkhonor/microkosmos-proxy-engine?rev=96c361a5c76731c6491d9cfa25794a23eb8f1ca2#96c361a5c76731c6491d9cfa25794a23eb8f1ca2"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "http",
+ "http-body-util",
+ "httparse",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "socket2",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
