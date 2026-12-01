@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use maknae_config::{ProxyBounds, ProxyCapacity, ProxyFile, PROXY_FILE};
 use microkosmos_proxy_engine::{
-    Bounds, ConfigError, CountingCapacity, CountingCaps, Engine, EngineConfig, Seams,
+    Bounds, ConfigError, CountingCapacity, CountingCaps, Engine, EngineConfig, Resolver, Seams,
     SystemResolver, TcpAcceptor,
 };
 use tokio::net::TcpListener;
@@ -110,6 +110,16 @@ pub(crate) fn proxy(
     lookup: PeerLookup,
     journal: Journal,
 ) -> Result<Proxy, String> {
+    proxy_resolving(file, kernel_uid, lookup, journal, Arc::new(SystemResolver))
+}
+
+fn proxy_resolving(
+    file: &ProxyFile,
+    kernel_uid: u32,
+    lookup: PeerLookup,
+    journal: Journal,
+    resolver: Arc<dyn Resolver>,
+) -> Result<Proxy, String> {
     let config = engine_config(&file.bounds)?;
     let kernel = Arc::new(Kernel {
         path: file.kernel_socket.clone(),
@@ -146,7 +156,7 @@ pub(crate) fn proxy(
             proc_net_max_bytes: file.proc_net_max_bytes,
         }),
         capacity: CountingCapacity::new(caps(&file.capacity)),
-        resolver: Arc::new(SystemResolver),
+        resolver,
         screen: Arc::new(TicketScreen {
             tickets: Arc::clone(&tickets),
         }),
@@ -201,7 +211,7 @@ mod tests {
     use maknae_config::ProxyFile;
     use maknae_io::Zeroizing;
     use maknae_proto::{ProxyFrame, ProxyIdentityHex, ProxyMethod, ProxyReply, ScreenRule};
-    use microkosmos_proxy_engine::TcpAcceptor;
+    use microkosmos_proxy_engine::{BoxFuture, TcpAcceptor};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -249,20 +259,16 @@ mod tests {
         }
     }
 
-    /// An address whose connect neither completes nor fails: unrouted documentation space,
-    /// probed first so a network that answers it fails the test loudly.
-    async fn stalled() -> SocketAddr {
-        for candidate in ["192.0.2.1:9", "198.51.100.1:9", "10.255.255.1:9"] {
-            let addr: SocketAddr = candidate.parse().unwrap();
-            let probe = TcpStream::connect(addr);
-            if tokio::time::timeout(Duration::from_millis(500), probe)
-                .await
-                .is_err()
-            {
-                return addr;
-            }
+    struct NeverResolves;
+
+    impl Resolver for NeverResolves {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> BoxFuture<'a, std::io::Result<Vec<std::net::IpAddr>>> {
+            Box::pin(std::future::pending())
         }
-        panic!("no candidate address stalls a connect on this network");
     }
 
     fn now_ms() -> u64 {
@@ -622,21 +628,27 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_ticket_whose_connect_never_ends_is_abandoned_once_after_expiry() {
-        let target = stalled().await;
-        let fake = admitting(ScreenRule::Literal(target.ip()), 300);
+    async fn a_ticket_stalled_in_resolve_is_abandoned_once_after_expiry() {
+        let fake = admitting(ScreenRule::Named, 300);
         let mut f = file(fake.path(), 2_000);
-        f.bounds.connect_ms = 2_500;
+        f.bounds.resolve_ms = 1_500;
         f.bounds.drain_ms = 300;
-        let p = run_with(f, Arc::new(|_, _, _| Ok(PEER_UID))).await;
-        let mut s = TcpStream::connect(p.addr).await.unwrap();
-        s.write_all(connect(target, &basic(SENTINEL)).as_bytes())
+        let (journal, _lines) = capture::journal();
+        let lookup: PeerLookup = Arc::new(|_, _, _| Ok(PEER_UID));
+        let p = proxy_resolving(&f, me(), lookup, journal, Arc::new(NeverResolves)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let engine = p.engine.clone();
+        tokio::spawn(async move { engine.serve(TcpAcceptor::new(listener, None)).await });
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let request = "CONNECT stalled.example:443 HTTP/1.1\r\nHost: stalled.example:443\r\n";
+        s.write_all(format!("{request}{}\r\n", basic(SENTINEL)).as_bytes())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        eventually("the ticket is admitted", || p.tickets.held() == 1).await;
         drop(s);
         eventually("the ticket is abandoned", || p.tickets.held() == 0).await;
-        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        tokio::time::sleep(Duration::from_millis(2_000)).await;
         assert_eq!(
             closes(&fake),
             vec![ProxyFrame::Closed {
@@ -692,7 +704,11 @@ mod tests {
         let reported = closes(&fake);
         assert_eq!(reported.len(), 1, "{reported:?}");
         assert!(
-            matches!(&reported[0], ProxyFrame::Closed { ticket, .. } if ticket == "ticket-1"),
+            matches!(
+                &reported[0],
+                ProxyFrame::Closed { ticket, reason, bytes_up: 1, bytes_down: 1, .. }
+                    if ticket == "ticket-1" && reason != "abandoned"
+            ),
             "{reported:?}"
         );
         assert_eq!(tickets.held(), 0);
