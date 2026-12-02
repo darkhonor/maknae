@@ -88,20 +88,38 @@ fn audit_since() -> (String, String) {
     )
 }
 
+fn ausearch(kind: &str, since: &(String, String)) -> String {
+    let out = run(
+        "/usr/sbin/ausearch",
+        &["-i", "-m", kind, "-ts", &since.0, &since.1],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let records = out.status.success() && stdout.lines().any(|l| l.starts_with("type="));
+    assert!(
+        records || stderr.contains("<no matches>"),
+        "ausearch -m {kind} -ts {} {} did not search: {stderr}",
+        since.0,
+        since.1
+    );
+    stdout
+}
+
 fn assert_no_denials(since: &(String, String)) {
     for kind in ["AVC,USER_AVC", "FANOTIFY"] {
-        let out = run(
-            "/usr/sbin/ausearch",
-            &["-i", "-m", kind, "-ts", &since.0, &since.1],
-        );
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
+        for line in ausearch(kind, since).lines() {
             assert!(
                 !line.contains("nft") && !line.contains("iptables_t"),
                 "{kind} denial: {line}"
             );
         }
     }
+}
+
+fn assert_a_rejected_window_fails() {
+    let bad = ("13/45/2026".to_owned(), "25:61:61".to_owned());
+    let refused = std::panic::catch_unwind(|| ausearch("AVC", &bad));
+    assert!(refused.is_err(), "a rejected -ts passed as a search");
 }
 
 struct Account {
@@ -321,6 +339,8 @@ fn the_fence_admits_proxy_vault_and_dns_and_drops_the_rest() {
     let vault = bind(IpAddr::V4(VAULT_IP));
     let other = bind(host_address());
     let other_port = bind(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let vault_other_port = bind(IpAddr::V4(VAULT_IP));
+    let resolver_other_port = bind(IpAddr::V4(RESOLVER));
     let dns_tcp = TcpListener::bind(SocketAddr::new(IpAddr::V4(RESOLVER), 53)).unwrap();
     let dns_udp = UdpSocket::bind(SocketAddr::new(IpAddr::V4(RESOLVER), 53)).unwrap();
     let off_dns_udp = UdpSocket::bind(SocketAddr::new(IpAddr::V4(RESOLVER), 0)).unwrap();
@@ -369,6 +389,16 @@ fn the_fence_admits_proxy_vault_and_dns_and_drops_the_rest() {
         TIMED_OUT,
         "agent to another port"
     );
+    assert_eq!(
+        connect(agent, addr(&vault_other_port)),
+        TIMED_OUT,
+        "agent to the Vault address on another port"
+    );
+    assert_eq!(
+        connect(agent, addr(&resolver_other_port)),
+        TIMED_OUT,
+        "agent to the resolver over TCP on another port"
+    );
     assert!(
         !udp_reaches(agent, &off_dns_udp),
         "agent to UDP off port 53"
@@ -379,7 +409,7 @@ fn the_fence_admits_proxy_vault_and_dns_and_drops_the_rest() {
         "subordinate uid elsewhere"
     );
     let after = drops(account.uid);
-    assert!(after >= before + 4, "drop counter {before} -> {after}");
+    assert!(after >= before + 6, "drop counter {before} -> {after}");
 
     assert_eq!(connect(None, addr(&other)), 0, "root is not fenced");
     assert_eq!(
@@ -553,6 +583,7 @@ fn settled_firewalld_view(want: &[String]) -> Vec<String> {
 fn the_fence_survives_the_nftables_lifecycle() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     assert_root();
+    assert_a_rejected_window_fails();
     let since = audit_since();
     let firewalld = run(SYSTEMCTL, &["is-active", "--quiet", "firewalld"])
         .status
