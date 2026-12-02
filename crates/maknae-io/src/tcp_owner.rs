@@ -24,12 +24,29 @@ pub fn owner_from_table(table: &str, client: SocketAddr, server: SocketAddr) -> 
 /// The uid owning the client end of the connection `client` -> `server`, read from
 /// `/proc/net/tcp` then `/proc/net/tcp6`. Linux only; elsewhere `Unsupported`.
 pub fn tcp_owner_uid(client: SocketAddr, server: SocketAddr, max_bytes: usize) -> io::Result<u32> {
-    if !cfg!(target_os = "linux") {
+    lookup_on(
+        cfg!(target_os = "linux"),
+        read_table,
+        client,
+        server,
+        max_bytes,
+    )
+}
+
+fn read_table(path: &Path, cap: usize) -> Result<Zeroizing<Vec<u8>>, IoError> {
+    crate::read_kernel_attribute(path, TargetRequired::OS_DAC_REGULAR, cap)
+}
+
+fn lookup_on(
+    linux: bool,
+    read: impl Fn(&Path, usize) -> Result<Zeroizing<Vec<u8>>, IoError>,
+    client: SocketAddr,
+    server: SocketAddr,
+    max_bytes: usize,
+) -> io::Result<u32> {
+    if !linux {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    let read = |path: &Path, cap: usize| {
-        crate::read_kernel_attribute(path, TargetRequired::OS_DAC_REGULAR, cap)
-    };
     lookup_with(read, client, server, max_bytes)
 }
 
@@ -384,6 +401,27 @@ mod tests {
         assert_eq!(got, nobody);
         let server_side = tcp_owner_uid(server, accepted.peer_addr().unwrap(), 1 << 20);
         assert_eq!(server_side.unwrap(), 0);
+    }
+
+    #[test]
+    fn only_linux_reads_a_socket_table() {
+        let hits = std::cell::Cell::new(0);
+        let read = |_: &Path, _: usize| {
+            hits.set(hits.get() + 1);
+            Ok(Zeroizing::new(v4_table().into_bytes()))
+        };
+        let (c, s) = (sa("127.0.0.1:40000"), sa("127.0.0.1:3128"));
+        let off = lookup_on(false, read, c, s, 4096).unwrap_err();
+        assert_eq!(off.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(hits.get(), 0);
+        assert_eq!(lookup_on(true, read, c, s, 4096).unwrap(), 1001);
+        assert_eq!(hits.get(), 1);
+    }
+
+    #[test]
+    fn the_table_reader_refuses_a_file_that_is_not_there() {
+        let e = read_table(Path::new("/nonexistent/maknae/tcp"), 4096).unwrap_err();
+        assert!(matches!(e, IoError::Io { .. }), "{e:?}");
     }
 
     #[cfg(not(target_os = "linux"))]
