@@ -352,41 +352,41 @@ mod tests {
         );
     }
 
-    const REAL_SINGLE: &str = "table inet maknae_agent_990 {
-\tcomment \"maknae agent coder\"
-\tchain output {
-\t\ttype filter hook output priority 0; policy accept;
-\t\tmeta skuid { 990, 100000-165535 } jump agent
-\t}
+    const REAL_SINGLE: &str = "\
+        table inet maknae_agent_990 {\n\
+        \tcomment \"maknae agent coder\"\n\
+        \tchain output {\n\
+        \t\ttype filter hook output priority 0; policy accept;\n\
+        \t\tmeta skuid { 990, 100000-165535 } jump agent\n\
+        \t}\n\
+        \n\
+        \tchain agent {\n\
+        \t\tip daddr 127.0.0.1 tcp dport 9797 accept\n\
+        \t\tip6 daddr ::1 tcp dport 9797 accept\n\
+        \t\tip daddr 192.0.2.10 tcp dport 8200 accept\n\
+        \t\tip daddr 127.0.0.53 udp dport 53 accept\n\
+        \t\tip daddr 127.0.0.53 tcp dport 53 accept\n\
+        \t\tcounter packets 0 bytes 0 drop\n\
+        \t}\n\
+        }\n";
 
-\tchain agent {
-\t\tip daddr 127.0.0.1 tcp dport 9797 accept
-\t\tip6 daddr ::1 tcp dport 9797 accept
-\t\tip daddr 192.0.2.10 tcp dport 8200 accept
-\t\tip daddr 127.0.0.53 udp dport 53 accept
-\t\tip daddr 127.0.0.53 tcp dport 53 accept
-\t\tcounter packets 0 bytes 0 drop
-\t}
-}
-";
-
-    const REAL_MERGED: &str = "table inet maknae_agent_990 {
-\tcomment \"maknae agent coder\"
-\tchain output {
-\t\ttype filter hook output priority 0; policy accept;
-\t\tmeta skuid { 990, 100000-165600, 300000 } jump agent
-\t}
-
-\tchain agent {
-\t\tip daddr 127.0.0.1 tcp dport 9797 accept
-\t\tip6 daddr ::1 tcp dport 9797 accept
-\t\tip daddr 192.0.2.10 tcp dport 8200 accept
-\t\tip daddr 127.0.0.53 udp dport 53 accept
-\t\tip daddr 127.0.0.53 tcp dport 53 accept
-\t\tcounter packets 0 bytes 0 drop
-\t}
-}
-";
+    const REAL_MERGED: &str = "\
+        table inet maknae_agent_990 {\n\
+        \tcomment \"maknae agent coder\"\n\
+        \tchain output {\n\
+        \t\ttype filter hook output priority 0; policy accept;\n\
+        \t\tmeta skuid { 990, 100000-165600, 300000 } jump agent\n\
+        \t}\n\
+        \n\
+        \tchain agent {\n\
+        \t\tip daddr 127.0.0.1 tcp dport 9797 accept\n\
+        \t\tip6 daddr ::1 tcp dport 9797 accept\n\
+        \t\tip daddr 192.0.2.10 tcp dport 8200 accept\n\
+        \t\tip daddr 127.0.0.53 udp dport 53 accept\n\
+        \t\tip daddr 127.0.0.53 tcp dport 53 accept\n\
+        \t\tcounter packets 0 bytes 0 drop\n\
+        \t}\n\
+        }\n";
 
     #[test]
     fn a_counter_in_mid_line_is_rewritten() {

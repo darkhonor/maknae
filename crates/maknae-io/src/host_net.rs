@@ -383,6 +383,62 @@ mod tests {
     }
 
     #[test]
+    fn a_root_owned_table_is_parsed() {
+        assert_eq!(
+            subordinate_uids_at(
+                Path::new("/etc/hosts"),
+                "no-such-account-maknae-566",
+                u32::MAX
+            ),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn a_resolv_conf_in_a_missing_directory_gives_no_resolvers() {
+        let d = scratch();
+        assert_eq!(
+            resolvers_at(&d.path().join("absent/resolv.conf"), "root"),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn a_non_utf8_resolv_conf_name_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = scratch();
+        let path = d
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"resolv\xff.conf"));
+        assert!(matches!(
+            resolvers_at(&path, "root"),
+            Err(IoError::NonUtf8Component { .. })
+        ));
+    }
+
+    #[test]
+    fn an_oversized_target_owned_by_the_resolver_account_is_refused() {
+        let d = scratch();
+        let f = d.path().join("resolv.conf");
+        std::fs::write(&f, vec![b'#'; MAX_TABLE_BYTES as usize + 1]).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let owner = if nix::unistd::geteuid().is_root() {
+            make_owned_by_someone_else(&f);
+            crate::user_by_uid(65534)
+                .unwrap()
+                .expect("uid 65534 has an account")
+                .name
+        } else {
+            me()
+        };
+        let refused = resolvers_at(&f, &owner);
+        assert!(
+            refused.is_err() && !matches!(refused, Err(IoError::NotOwned { .. })),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
     fn the_public_readers_read_the_host_files() {
         assert_eq!(
             host_resolvers(),
