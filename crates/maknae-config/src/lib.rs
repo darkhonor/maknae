@@ -31,6 +31,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(unix)]
+mod agent_fence;
+#[cfg(unix)]
 mod agents;
 mod argpattern;
 mod audit_cfg;
@@ -72,6 +74,11 @@ mod value;
 pub use loader::load_config_root_owned_with_requirement;
 pub use loader::{load_config, load_config_root_owned};
 
+#[cfg(unix)]
+pub use agent_fence::{
+    expected_listing, normalize_listing, table_name, transaction, unit_drop_in,
+    user_manager_drop_in, FenceInputs,
+};
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use agents::load_agents_with_requirement;
 #[cfg(unix)]

@@ -351,6 +351,8 @@ files = [
   "crates/maknae-config/src/board.rs",
   # #566: the `proxy` section; a wrong arm binds the proxy socket where the operator did not say.
   "crates/maknae-config/src/proxy_cfg.rs",
+  # #566: the agent uid fence; a wrong rule leaves an agent account a route off the host or fences the wrong uids.
+  "crates/maknae-config/src/agent_fence.rs",
   # PR-J1 Task 6: the authz policy schema v1 (spec §7; RBAC-decided per ADR-0020) — the
   # Claude-Code/Codex-style permission grammar (Read patterns) a future
   # per-request PDP evaluates, plus the secure fail-closed load (symlink
