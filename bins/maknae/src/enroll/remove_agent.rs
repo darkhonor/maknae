@@ -251,6 +251,20 @@ struct RealRemoveOps {
     root: PathBuf,
     runner: Box<dyn agent_access::Run>,
     owner: Option<agent_access::Account>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    units: Box<dyn Fn() -> Result<maknae_io::Anchor, EnrollError>>,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn unit_dir() -> Result<maknae_io::Anchor, EnrollError> {
+    open_dir(agent_unit::UNIT_DIR, 0o022)
+}
+
+#[cfg(target_os = "macos")]
+fn unit_dir() -> Result<maknae_io::Anchor, EnrollError> {
+    Err(EnrollError::State(
+        "macOS has no systemd unit directory".into(),
+    ))
 }
 
 impl HasVault for RealRemoveOps {
@@ -263,9 +277,7 @@ impl RemoveOps for RealRemoveOps {
     #[cfg(not(target_os = "macos"))]
     fn stop_agent(&self, agent: &AgentId) -> Result<(), EnrollError> {
         agent_unit::stop(&*self.runner, agent, || {
-            let units = open_dir(agent_unit::UNIT_DIR, 0o022)?;
-            agent_unit::remove_drop_in(&units, agent)?;
-            agent_fence::remove_drop_ins(&units, agent)?;
+            agent_unit::remove_drop_in(&(self.units)()?, agent)?;
             agent_apparmor::withdraw(
                 &*self.runner,
                 agent_apparmor::open_tunables(Path::new(agent_apparmor::TUNABLES_DIR))?.as_ref(),
@@ -346,10 +358,9 @@ impl RemoveOps for RealRemoveOps {
 
     #[cfg(not(target_os = "macos"))]
     fn delete_fence(&self, agent: &AgentId, uid: Option<u32>) -> Result<(), EnrollError> {
-        match uid {
-            Some(uid) => agent_fence::delete_table(&*self.runner, agent, uid),
-            None => Ok(()),
-        }
+        agent_fence::remove(&*self.runner, agent, uid, || {
+            agent_fence::remove_drop_ins(&(self.units)()?, agent)
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -418,6 +429,7 @@ pub(crate) async fn run_remove_agent(
             name: r.account,
             uid: r.uid,
         }),
+        units: Box::new(unit_dir),
     };
     let out = remove_agent(&ops, &agent, state).await?;
     Ok(summary(locale, &agent, &out))
@@ -663,6 +675,7 @@ mod tests {
             root: agents_dir.to_path_buf(),
             runner: Box::new(host.clone()),
             owner,
+            units: no_units(),
         };
         (agents_dir, private_dir, ops, host)
     }
@@ -675,26 +688,38 @@ mod tests {
         }
     }
 
-    fn fence_ops(tag: &str, runner: Box<dyn agent_access::Run>) -> RealRemoveOps {
+    fn no_units() -> Box<dyn Fn() -> Result<maknae_io::Anchor, EnrollError>> {
+        Box::new(|| Err(EnrollError::State("no unit directory in this test".into())))
+    }
+
+    fn fence_ops(
+        tag: &str,
+        runner: Box<dyn agent_access::Run>,
+    ) -> (super::super::agent::tests::Scratch, RealRemoveOps) {
         use super::super::agent::tests::{scratch_anchor, unreachable_vault};
         let (_p, private) = scratch_anchor(&format!("{tag}-private"));
         let (_a, agents) = scratch_anchor(&format!("{tag}-agents"));
-        RealRemoveOps {
+        let (units_dir, _) = scratch_anchor(&format!("{tag}-units"));
+        let path = units_dir.to_path_buf();
+        let ops = RealRemoveOps {
             vault: unreachable_vault(tag, private),
             agents,
             root: PathBuf::from("/srv/cfg"),
             runner,
             owner: None,
-        }
-    }
-
-    #[test]
-    fn remove_with_no_record_owner_deletes_no_table() {
-        let host = Host::default();
-        fence_ops("fence-none", Box::new(host.clone()))
-            .delete_fence(&hobi(), None)
-            .unwrap();
-        assert!(host.calls().is_empty());
+            units: Box::new(move || {
+                maknae_io::open_anchor(
+                    &path,
+                    maknae_io::AnchorRequired {
+                        owner: None,
+                        mode_mask: None,
+                    },
+                    maknae_io::StrategyPref::Auto,
+                )
+                .map_err(|e| io_error(&path, e))
+            }),
+        };
+        (units_dir, ops)
     }
 
     #[test]
@@ -706,19 +731,55 @@ mod tests {
     }
 
     #[cfg(not(target_os = "macos"))]
+    fn fence_drop_ins(units: &Path) -> [PathBuf; 2] {
+        let rules = units.join("maknae-agent-fence@hobi.service.d");
+        let user = units.join("user@990.service.d");
+        for d in [&rules, &user] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(rules.join("rules.conf"), "").unwrap();
+        std::fs::write(user.join("maknae-fence-hobi.conf"), "").unwrap();
+        [rules, user]
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn remove_deletes_the_owners_table() {
+    fn remove_tears_the_fence_down_drop_ins_before_the_table() {
         let host = Host::default();
-        fence_ops("fence-owner", Box::new(host.clone()))
-            .delete_fence(&hobi(), Some(990))
-            .unwrap();
+        let (units, ops) = fence_ops("fence-owner", Box::new(host.clone()));
+        let dirs = fence_drop_ins(&units);
+        ops.delete_fence(&hobi(), Some(990)).unwrap();
         assert_eq!(
             host.calls(),
             [
+                "/usr/bin/systemctl disable | --now | maknae-agent-fence@hobi.service",
+                "/usr/bin/systemctl daemon-reload",
                 "/usr/sbin/nft list | table | inet | maknae_agent_990",
                 "/usr/sbin/nft delete | table | inet | maknae_agent_990",
             ]
         );
+        for d in dirs {
+            assert!(std::fs::symlink_metadata(&d).is_err(), "{d:?}");
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn remove_with_no_record_owner_removes_the_drop_ins_and_deletes_no_table() {
+        let host = Host::default();
+        let (units, ops) = fence_ops("fence-none", Box::new(host.clone()));
+        let dirs = fence_drop_ins(&units);
+        ops.delete_fence(&hobi(), None).unwrap();
+        assert_eq!(
+            host.calls(),
+            [
+                "/usr/bin/systemctl disable | --now | maknae-agent-fence@hobi.service",
+                "/usr/bin/systemctl daemon-reload",
+            ]
+        );
+        for d in dirs {
+            assert!(std::fs::symlink_metadata(&d).is_err(), "{d:?}");
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -730,12 +791,11 @@ mod tests {
             why: "Error: No such file or directory",
             ..Nft::serving(String::new())
         });
-        fence_ops("fence-gone", Box::new(nft.clone()))
-            .delete_fence(&hobi(), Some(990))
-            .unwrap();
+        let (_units, ops) = fence_ops("fence-gone", Box::new(nft.clone()));
+        ops.delete_fence(&hobi(), Some(990)).unwrap();
         assert_eq!(
-            *nft.log.borrow(),
-            ["/usr/sbin/nft list table inet maknae_agent_990"]
+            nft.log.borrow().last().map(String::as_str),
+            Some("/usr/sbin/nft list table inet maknae_agent_990")
         );
     }
 
@@ -746,22 +806,35 @@ mod tests {
             agent_access::tests::FakeHost::default()
                 .refusing("/usr/sbin/nft list | table | inet | maknae_agent_990"),
         );
-        let e = fence_ops("fence-eperm", Box::new(host.clone()))
-            .delete_fence(&hobi(), Some(990))
-            .unwrap_err();
+        let (_units, ops) = fence_ops("fence-eperm", Box::new(host.clone()));
+        let e = ops.delete_fence(&hobi(), Some(990)).unwrap_err();
         assert!(
-            matches!(&e, EnrollError::AgentFenceLeft { uid: 990, .. }),
+            matches!(&e, EnrollError::AgentFenceLeft { uid: Some(990), .. }),
             "{e:?}"
         );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_unit_directory_that_cannot_open_leaves_the_fence_named() {
+        let host = Host::default();
+        let (_units, mut ops) = fence_ops("fence-nounits", Box::new(host.clone()));
+        ops.units = no_units();
+        let e = ops.delete_fence(&hobi(), Some(990)).unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::AgentFenceLeft { uid: Some(990), detail, .. }
+                if detail.contains("no unit directory")),
+            "{e:?}"
+        );
+        assert!(!host.calls().iter().any(|c| c.contains("nft")));
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_remove_runs_no_nft() {
         let host = Host::default();
-        fence_ops("fence-macos", Box::new(host.clone()))
-            .delete_fence(&hobi(), Some(990))
-            .unwrap();
+        let (_units, ops) = fence_ops("fence-macos", Box::new(host.clone()));
+        ops.delete_fence(&hobi(), Some(990)).unwrap();
         assert!(host.calls().is_empty());
     }
 
@@ -1217,6 +1290,7 @@ mod tests {
             root: agents_dir.to_path_buf(),
             runner: Box::new(agent_access::tests::FakeHost::default()),
             owner: None,
+            units: no_units(),
         };
         (agents_dir, private_dir, ops)
     }

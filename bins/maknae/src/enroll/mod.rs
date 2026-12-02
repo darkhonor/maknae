@@ -260,7 +260,7 @@ pub enum EnrollError {
     },
     AgentFenceLeft {
         agent: String,
-        uid: u32,
+        uid: Option<u32>,
         detail: String,
     },
 }
@@ -515,10 +515,22 @@ impl std::fmt::Display for EnrollError {
                 f,
                 "agent {agent} was enrolled for account {account} with uid {recorded}, but {account} now has uid {current}; nothing was granted. Restore the account, or remove the agent and enroll it again"
             ),
-            EnrollError::AgentFenceLeft { agent, uid, detail } => write!(
-                f,
-                "agent {agent} was removed except for its network fence ({detail}); delete it by hand with `nft delete table inet maknae_agent_{uid}`"
-            ),
+            EnrollError::AgentFenceLeft { agent, uid, detail } => {
+                write!(
+                    f,
+                    "agent {agent} was removed except for its network fence ({detail}); remove it by hand: `systemctl disable --now maknae-agent-fence@{agent}.service`, delete /etc/systemd/system/maknae-agent-fence@{agent}.service.d/rules.conf and "
+                )?;
+                match uid {
+                    Some(uid) => write!(
+                        f,
+                        "/etc/systemd/system/user@{uid}.service.d/maknae-fence-{agent}.conf, run `systemctl daemon-reload`, then `nft delete table inet maknae_agent_{uid}`"
+                    ),
+                    None => write!(
+                        f,
+                        "any /etc/systemd/system/user@*.service.d/maknae-fence-{agent}.conf, then run `systemctl daemon-reload`"
+                    ),
+                }
+            }
             EnrollError::FenceInput { what, detail } => write!(
                 f,
                 "the agent's network fence cannot be rendered: {what}: {detail}; nothing was minted or changed in Vault"

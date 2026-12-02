@@ -80,8 +80,6 @@ pub(crate) fn systemctl(r: &dyn Run, args: &[&str]) -> Result<(), EnrollError> {
     }
 }
 
-/// `write` places the fence's and the instance's drop-ins. `restart`, not `start`:
-/// a re-enrollment must replace a running instance's login with the new SecretID.
 pub(crate) fn start(
     r: &dyn Run,
     agent: &AgentId,
@@ -163,19 +161,12 @@ pub(crate) fn selinux_home_check(
     )))
 }
 
-/// `remove` deletes the drop-ins, once the instance and its fence have stopped.
 pub(crate) fn stop(
     r: &dyn Run,
     agent: &AgentId,
     remove: impl FnOnce() -> Result<(), EnrollError>,
 ) -> Result<(), EnrollError> {
     systemctl(r, &["disable", "--now", &unit_name(agent)])?;
-    let fence = agent_fence::unit_name(agent);
-    match systemctl(r, &["disable", "--now", &fence]) {
-        Err(EnrollError::Command { detail, .. })
-            if detail.contains(&format!("Unit file {fence} does not exist")) => {}
-        other => other?,
-    }
     remove()?;
     systemctl(r, &["daemon-reload"])
 }
@@ -584,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_disables_the_instance_then_its_fence_before_removing_the_drop_ins() {
+    fn stop_disables_the_instance_before_removing_its_drop_in_and_leaves_the_fence() {
         let r = Recorder::default();
         stop(&r, &hobi(), || {
             r.log.borrow_mut().push("remove".into());
@@ -595,49 +586,10 @@ mod tests {
             *r.log.borrow(),
             [
                 "/usr/bin/systemctl disable --now maknae-agent@hobi.service",
-                "/usr/bin/systemctl disable --now maknae-agent-fence@hobi.service",
                 "remove",
                 "/usr/bin/systemctl daemon-reload",
             ]
         );
-    }
-
-    #[test]
-    fn stop_tolerates_only_a_fence_template_that_is_not_installed() {
-        let r = Nft {
-            refuse: Some("/usr/bin/systemctl disable --now maknae-agent-fence@"),
-            why:
-                "Failed to disable unit: Unit file maknae-agent-fence@hobi.service does not exist.",
-            ..Nft::serving(String::new())
-        };
-        stop(&r, &hobi(), || Ok(())).unwrap();
-        assert_eq!(
-            r.log.borrow().last().map(String::as_str),
-            Some("/usr/bin/systemctl daemon-reload")
-        );
-
-        for why in [
-            "Failed to disable unit: Access denied",
-            "Failed to disable unit: Unit file maknae-agent@hobi.service does not exist.",
-        ] {
-            let r = Nft {
-                refuse: Some("/usr/bin/systemctl disable --now maknae-agent-fence@"),
-                why,
-                ..Nft::serving(String::new())
-            };
-            let removed = std::cell::Cell::new(false);
-            let e = stop(&r, &hobi(), || {
-                removed.set(true);
-                Ok(())
-            })
-            .unwrap_err();
-            assert!(
-                matches!(&e, EnrollError::Command { program, .. }
-                    if program == "/usr/bin/systemctl disable --now maknae-agent-fence@hobi.service"),
-                "{why}: {e:?}"
-            );
-            assert!(!removed.get());
-        }
     }
 
     #[test]

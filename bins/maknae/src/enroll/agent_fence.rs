@@ -135,19 +135,28 @@ pub(crate) fn place(r: &dyn Run, f: &FenceInputs) -> Result<(), EnrollError> {
     Ok(())
 }
 
-fn remove_if_present(units: &maknae_io::Anchor, rel: &Path) -> Result<(), EnrollError> {
+fn remove_if_present(units: &maknae_io::Anchor, rel: &Path) -> Result<bool, EnrollError> {
     match units.remove(rel, None) {
-        Ok(_) => Ok(()),
-        Err(e) if is_not_found(&e) => Ok(()),
+        Ok(out) => Ok(out.value),
+        Err(e) if is_not_found(&e) => Ok(false),
         Err(e) => Err(io_error(&Path::new(UNIT_DIR).join(rel), e)),
     }
+}
+
+fn remove_if_empty(units: &maknae_io::Anchor, dir: &str) -> Result<(), EnrollError> {
+    units
+        .remove_empty_dir(std::ffi::OsStr::new(dir))
+        .map(|_| ())
+        .map_err(|e| io_error(&Path::new(UNIT_DIR).join(dir), e))
 }
 
 pub(crate) fn remove_drop_ins(
     units: &maknae_io::Anchor,
     agent: &AgentId,
 ) -> Result<(), EnrollError> {
-    remove_if_present(units, &Path::new(&drop_in_dir(agent)).join(RULES_FILE))?;
+    let rules = drop_in_dir(agent);
+    remove_if_present(units, &Path::new(&rules).join(RULES_FILE))?;
+    remove_if_empty(units, &rules)?;
     let entries = units
         .enumerate(Path::new(""), None)
         .map_err(|e| io_error(Path::new(UNIT_DIR), e))?
@@ -160,11 +169,37 @@ pub(crate) fn remove_drop_ins(
         if e.kind == maknae_io::Kind::Dir
             && name.starts_with("user@")
             && name.ends_with(".service.d")
+            && remove_if_present(units, &Path::new(name).join(&file))?
         {
-            remove_if_present(units, &Path::new(name).join(&file))?;
+            remove_if_empty(units, name)?;
         }
     }
     Ok(())
+}
+
+pub(crate) fn remove(
+    r: &dyn Run,
+    agent: &AgentId,
+    uid: Option<u32>,
+    drop_ins: impl FnOnce() -> Result<(), EnrollError>,
+) -> Result<(), EnrollError> {
+    let left = |e: EnrollError| EnrollError::AgentFenceLeft {
+        agent: agent.as_str().to_string(),
+        uid,
+        detail: e.to_string(),
+    };
+    let unit = unit_name(agent);
+    match systemctl(r, &["disable", "--now", &unit]) {
+        Err(EnrollError::Command { detail, .. })
+            if detail.contains(&format!("Unit file {unit} does not exist")) => {}
+        other => other.map_err(left)?,
+    }
+    drop_ins().map_err(left)?;
+    systemctl(r, &["daemon-reload"]).map_err(left)?;
+    match uid {
+        Some(uid) => delete_table(r, agent, uid),
+        None => Ok(()),
+    }
 }
 
 const NO_SUCH_TABLE: &str = "No such file or directory";
@@ -172,7 +207,7 @@ const NO_SUCH_TABLE: &str = "No such file or directory";
 pub(crate) fn delete_table(r: &dyn Run, agent: &AgentId, uid: u32) -> Result<(), EnrollError> {
     let left = |detail: String| EnrollError::AgentFenceLeft {
         agent: agent.as_str().to_string(),
-        uid,
+        uid: Some(uid),
         detail,
     };
     let table = table_name(uid);
@@ -496,7 +531,7 @@ pub(crate) mod tests {
     }
 
     fn left(e: &EnrollError, detail: &str) -> bool {
-        matches!(e, EnrollError::AgentFenceLeft { agent, uid: 990, detail: d }
+        matches!(e, EnrollError::AgentFenceLeft { agent, uid: Some(990), detail: d }
             if agent == "hobi" && d.contains(detail))
     }
 
@@ -557,16 +592,121 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fence_left_behind_says_the_rest_was_removed_and_names_the_command() {
+    fn a_fence_left_behind_says_the_rest_was_removed_and_names_every_step() {
         let e = EnrollError::AgentFenceLeft {
             agent: "hobi".into(),
-            uid: 990,
+            uid: Some(990),
             detail: "Error: Operation not permitted".into(),
         };
         assert_eq!(
             e.to_string(),
-            "agent hobi was removed except for its network fence (Error: Operation not permitted); delete it by hand with `nft delete table inet maknae_agent_990`"
+            "agent hobi was removed except for its network fence (Error: Operation not permitted); remove it by hand: `systemctl disable --now maknae-agent-fence@hobi.service`, delete /etc/systemd/system/maknae-agent-fence@hobi.service.d/rules.conf and /etc/systemd/system/user@990.service.d/maknae-fence-hobi.conf, run `systemctl daemon-reload`, then `nft delete table inet maknae_agent_990`"
         );
+        let e = EnrollError::AgentFenceLeft {
+            agent: "hobi".into(),
+            uid: None,
+            detail: "Access denied".into(),
+        };
+        assert_eq!(
+            e.to_string(),
+            "agent hobi was removed except for its network fence (Access denied); remove it by hand: `systemctl disable --now maknae-agent-fence@hobi.service`, delete /etc/systemd/system/maknae-agent-fence@hobi.service.d/rules.conf and any /etc/systemd/system/user@*.service.d/maknae-fence-hobi.conf, then run `systemctl daemon-reload`"
+        );
+    }
+
+    fn removed(r: &Nft, uid: Option<u32>) -> Result<(), EnrollError> {
+        remove(r, &hobi(), uid, || {
+            r.log.borrow_mut().push("drop-ins".into());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn remove_disables_the_fence_removes_its_drop_ins_then_deletes_the_table() {
+        let r = Nft::serving(String::new());
+        removed(&r, Some(990)).unwrap();
+        assert_eq!(
+            *r.log.borrow(),
+            [
+                "/usr/bin/systemctl disable --now maknae-agent-fence@hobi.service",
+                "drop-ins",
+                "/usr/bin/systemctl daemon-reload",
+                "/usr/sbin/nft list table inet maknae_agent_990",
+                "/usr/sbin/nft delete table inet maknae_agent_990",
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_without_a_uid_deletes_no_table() {
+        let r = Nft::serving(String::new());
+        removed(&r, None).unwrap();
+        assert_eq!(
+            *r.log.borrow(),
+            [
+                "/usr/bin/systemctl disable --now maknae-agent-fence@hobi.service",
+                "drop-ins",
+                "/usr/bin/systemctl daemon-reload",
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_tolerates_only_a_fence_template_that_is_not_installed() {
+        let r = Nft {
+            refuse: Some("/usr/bin/systemctl disable --now maknae-agent-fence@"),
+            why:
+                "Failed to disable unit: Unit file maknae-agent-fence@hobi.service does not exist.",
+            ..Nft::serving(String::new())
+        };
+        removed(&r, Some(990)).unwrap();
+        assert_eq!(
+            r.log.borrow().last().map(String::as_str),
+            Some("/usr/sbin/nft delete table inet maknae_agent_990")
+        );
+
+        for why in [
+            "Failed to disable unit: Access denied",
+            "Failed to disable unit: Unit file maknae-agent@hobi.service does not exist.",
+        ] {
+            let r = Nft {
+                refuse: Some("/usr/bin/systemctl disable --now maknae-agent-fence@"),
+                why,
+                ..Nft::serving(String::new())
+            };
+            let e = removed(&r, Some(990)).unwrap_err();
+            assert!(left(&e, why), "{why}: {e:?}");
+            assert_eq!(r.log.borrow().len(), 1, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_failure_anywhere_in_remove_leaves_the_fence_named_and_stops_there() {
+        let r = Nft::serving(String::new());
+        let e = remove(&r, &hobi(), Some(990), || {
+            Err(EnrollError::State("drop-ins refused".into()))
+        })
+        .unwrap_err();
+        assert!(left(&e, "drop-ins refused"), "{e:?}");
+        assert_eq!(r.log.borrow().len(), 1);
+
+        let r = Nft {
+            refuse: Some("/usr/bin/systemctl daemon-reload"),
+            ..Nft::serving(String::new())
+        };
+        let e = removed(&r, Some(990)).unwrap_err();
+        assert!(left(&e, "daemon-reload refused"), "{e:?}");
+        assert!(!r.log.borrow().iter().any(|l| l.contains("nft")));
+
+        let r = Nft {
+            refuse: Some("/usr/sbin/nft delete"),
+            ..Nft::serving(String::new())
+        };
+        let e = removed(&r, Some(990)).unwrap_err();
+        assert!(left(&e, "refused"), "{e:?}");
+        assert!(!matches!(
+            &e,
+            EnrollError::AgentFenceLeft { detail, .. } if detail.contains("network fence")
+        ));
     }
 
     #[test]
@@ -594,6 +734,7 @@ pub(crate) mod tests {
         remove_drop_ins(&units, &hobi()).unwrap();
         assert!(!rules.join(RULES_FILE).exists());
         assert!(rules.join("operator.conf").exists());
+        assert!(dir.join(user_drop_in_dir(990)).is_dir());
         assert!(!ours.exists());
         for uid in [990, 991] {
             assert!(dir
@@ -602,6 +743,35 @@ pub(crate) mod tests {
                 .exists());
         }
         assert!(elsewhere.join(user_drop_in_file(&hobi())).exists());
+        remove_drop_ins(&units, &hobi()).unwrap();
+    }
+
+    #[test]
+    fn remove_drop_ins_removes_the_directories_it_empties_and_no_other() {
+        let (dir, units) = super::super::agent::tests::scratch_anchor("fence-drop-in-dirs");
+        let rules = dir.join(drop_in_dir(&hobi()));
+        std::fs::create_dir(&rules).unwrap();
+        std::fs::write(rules.join(RULES_FILE), "").unwrap();
+        let ours = dir.join(user_drop_in_dir(990));
+        std::fs::create_dir(&ours).unwrap();
+        std::fs::write(ours.join(user_drop_in_file(&hobi())), "").unwrap();
+        let empty = dir.join(user_drop_in_dir(991));
+        std::fs::create_dir(&empty).unwrap();
+        let target = dir.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join(user_drop_in_file(&hobi())), "").unwrap();
+        let linked = dir.join(user_drop_in_dir(993));
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+
+        remove_drop_ins(&units, &hobi()).unwrap();
+        assert!(std::fs::symlink_metadata(&rules).is_err());
+        assert!(std::fs::symlink_metadata(&ours).is_err());
+        assert!(empty.is_dir());
+        assert!(std::fs::symlink_metadata(&linked)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(target.join(user_drop_in_file(&hobi())).exists());
         remove_drop_ins(&units, &hobi()).unwrap();
     }
 }

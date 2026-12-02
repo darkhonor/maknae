@@ -1012,6 +1012,26 @@ impl Anchor {
         })
     }
 
+    /// Removes the directory `name` in this directory itself only while it is empty;
+    /// a symlink, a file, a non-empty directory or no entry is left and answers `false`.
+    pub fn remove_empty_dir(&self, name: &std::ffi::OsStr) -> Result<bool, IoError> {
+        let name = self.one_component(name)?;
+        let full = self.path.join(name);
+        let leaf = name
+            .to_str()
+            .ok_or_else(|| IoError::NonUtf8Component { path: full.clone() })?;
+        match crate::syscall::remove_at(&self.fd, leaf, true) {
+            Ok(()) => Ok(true),
+            Err(
+                nix::errno::Errno::ENOENT
+                | nix::errno::Errno::ENOTEMPTY
+                | nix::errno::Errno::EEXIST
+                | nix::errno::Errno::ENOTDIR,
+            ) => Ok(false),
+            Err(e) => Err(crate::checks::map_errno_no_disambiguation(e, &full)),
+        }
+    }
+
     /// Moves the entry `from` to `to`, both in this directory itself, then syncs the
     /// directory. An existing `to` is refused (`AlreadyExists`) and both entries are kept.
     pub fn move_aside_durable(
@@ -3386,6 +3406,84 @@ mod tests {
             a.remove_settled(Path::new("../x"), None).unwrap_err(),
             IoError::EscapesAnchor { .. }
         ));
+    }
+
+    #[test]
+    fn remove_empty_dir_removes_only_an_empty_directory() {
+        let d = dir(0o750);
+        let a = anchor_at(d.path(), "cfg");
+        let os = std::ffi::OsStr::new;
+        std::fs::create_dir(a.path.join("empty")).unwrap();
+        assert!(a.remove_empty_dir(os("empty")).unwrap());
+        assert!(std::fs::symlink_metadata(a.path.join("empty")).is_err());
+        assert!(!a.remove_empty_dir(os("empty")).unwrap());
+
+        std::fs::create_dir(a.path.join("full")).unwrap();
+        std::fs::write(a.path.join("full").join("f"), b"x").unwrap();
+        assert!(!a.remove_empty_dir(os("full")).unwrap());
+        assert!(a.path.join("full").join("f").exists());
+
+        std::fs::write(a.path.join("file"), b"x").unwrap();
+        assert!(!a.remove_empty_dir(os("file")).unwrap());
+        assert!(a.path.join("file").is_file());
+    }
+
+    #[test]
+    fn remove_empty_dir_never_follows_or_removes_a_symlink() {
+        let d = dir(0o750);
+        let a = anchor_at(d.path(), "cfg");
+        let target = d.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, a.path.join("link")).unwrap();
+        assert!(!a.remove_empty_dir(std::ffi::OsStr::new("link")).unwrap());
+        assert!(std::fs::symlink_metadata(a.path.join("link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(target.is_dir());
+    }
+
+    #[test]
+    fn remove_empty_dir_names_a_failure_and_refuses_a_non_utf8_name() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = dir(0o750);
+        let a = anchor_at(d.path(), "cfg");
+        assert!(matches!(
+            a.remove_empty_dir(std::ffi::OsStr::from_bytes(b"\xff")),
+            Err(IoError::NonUtf8Component { .. })
+        ));
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        std::fs::create_dir(a.path.join("kept")).unwrap();
+        std::fs::set_permissions(&a.path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let e = a.remove_empty_dir(std::ffi::OsStr::new("kept"));
+        std::fs::set_permissions(&a.path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(
+            matches!(&e, Err(IoError::Io { path, .. }) if *path == a.path.join("kept")),
+            "{e:?}"
+        );
+        assert!(a.path.join("kept").is_dir());
+    }
+
+    #[test]
+    fn remove_empty_dir_refuses_a_name_beyond_the_anchor() {
+        let d = dir(0o750);
+        let a = anchor_at(d.path(), "cfg");
+        std::fs::create_dir(d.path().join("x")).unwrap();
+        std::fs::create_dir(a.path.join("sub")).unwrap();
+        std::fs::create_dir(a.path.join("sub").join("y")).unwrap();
+        for name in ["../x", "sub/y", "..", "."] {
+            assert!(
+                matches!(
+                    a.remove_empty_dir(std::ffi::OsStr::new(name)),
+                    Err(IoError::EscapesAnchor { .. })
+                ),
+                "{name}"
+            );
+        }
+        assert!(d.path().join("x").is_dir());
+        assert!(a.path.join("sub").join("y").is_dir());
     }
 
     const VENDOR: &str = "/usr/share/maknae/grammars";
