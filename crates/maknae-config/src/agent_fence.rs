@@ -33,8 +33,8 @@ fn merged_uids(f: &FenceInputs) -> Vec<RangeInclusive<u32>> {
     out
 }
 
-fn skuid_set(f: &FenceInputs) -> String {
-    merged_uids(f)
+fn skuid_match(f: &FenceInputs) -> String {
+    let elements: Vec<String> = merged_uids(f)
         .iter()
         .map(|r| {
             if r.start() == r.end() {
@@ -43,8 +43,11 @@ fn skuid_set(f: &FenceInputs) -> String {
                 format!("{}-{}", r.start(), r.end())
             }
         })
-        .collect::<Vec<_>>()
-        .join(", ")
+        .collect();
+    match elements.as_slice() {
+        [one] => one.clone(),
+        _ => format!("{{ {} }}", elements.join(", ")),
+    }
 }
 
 fn family(ip: &IpAddr) -> &'static str {
@@ -100,8 +103,8 @@ pub fn transaction(f: &FenceInputs) -> String {
         ),
         format!("add chain {t} agent"),
         format!(
-            "add rule {t} output meta skuid {{ {} }} jump agent",
-            skuid_set(f)
+            "add rule {t} output meta skuid {} jump agent",
+            skuid_match(f)
         ),
     ];
     parts.extend(
@@ -150,7 +153,7 @@ pub fn expected_listing(f: &FenceInputs) -> Vec<String> {
         format!("comment \"maknae agent {}\"", f.agent.as_str()),
         "chain output {".to_string(),
         "type filter hook output priority 0; policy accept;".to_string(),
-        format!("meta skuid {{ {} }} jump agent", skuid_set(f)),
+        format!("meta skuid {} jump agent", skuid_match(f)),
         "}".to_string(),
         "chain agent {".to_string(),
     ];
@@ -190,8 +193,7 @@ mod tests {
     #[test]
     fn the_output_chain_matches_by_jump_never_by_negation() {
         let t = transaction(&inputs());
-        assert!(t.contains("meta skuid {"));
-        assert!(t.contains("jump agent"));
+        assert!(t.contains("meta skuid { 990, 100000-165535 } jump agent"));
         assert!(!t.contains("!="));
         assert!(t.contains("type filter hook output priority filter; policy accept;"));
         assert_eq!(
@@ -275,11 +277,11 @@ mod tests {
         let mut f = inputs();
         f.subuids = one(900, 1000);
         let t = transaction(&f);
-        assert!(t.contains("meta skuid { 900-1000 } jump agent"), "{t}");
+        assert!(t.contains("meta skuid 900-1000 jump agent"), "{t}");
         f.subuids = one(0, u32::MAX);
         let t = transaction(&f);
         assert!(
-            t.contains(&format!("meta skuid {{ 0-{} }} jump agent", u32::MAX)),
+            t.contains(&format!("meta skuid 0-{} jump agent", u32::MAX)),
             "{t}"
         );
     }
@@ -288,7 +290,8 @@ mod tests {
     fn no_subordinate_ranges_gives_the_uid_alone() {
         let mut f = inputs();
         f.subuids = vec![];
-        assert!(transaction(&f).contains("meta skuid { 990 } jump agent"));
+        assert!(transaction(&f)
+            .contains("add rule inet maknae_agent_990 output meta skuid 990 jump agent;"));
     }
 
     #[test]
@@ -387,6 +390,68 @@ mod tests {
         \t\tcounter packets 0 bytes 0 drop\n\
         \t}\n\
         }\n";
+
+    const REAL_ONE_UID: &str = "\
+        table inet maknae_agent_990 {\n\
+        \tcomment \"maknae agent coder\"\n\
+        \tchain output {\n\
+        \t\ttype filter hook output priority 0; policy accept;\n\
+        \t\tmeta skuid 990 jump agent\n\
+        \t}\n\
+        \n\
+        \tchain agent {\n\
+        \t\tip daddr 127.0.0.1 tcp dport 9797 accept\n\
+        \t\tip6 daddr ::1 tcp dport 9797 accept\n\
+        \t\tip daddr 192.0.2.10 tcp dport 8200 accept\n\
+        \t\tip daddr 127.0.0.53 udp dport 53 accept\n\
+        \t\tip daddr 127.0.0.53 tcp dport 53 accept\n\
+        \t\tcounter packets 0 bytes 0 drop\n\
+        \t}\n\
+        }\n";
+
+    const REAL_ONE_RANGE: &str = "\
+        table inet maknae_agent_100000 {\n\
+        \tcomment \"maknae agent coder\"\n\
+        \tchain output {\n\
+        \t\ttype filter hook output priority 0; policy accept;\n\
+        \t\tmeta skuid 100000-165535 jump agent\n\
+        \t}\n\
+        \n\
+        \tchain agent {\n\
+        \t\tip daddr 127.0.0.1 tcp dport 9797 accept\n\
+        \t\tip6 daddr ::1 tcp dport 9797 accept\n\
+        \t\tip daddr 192.0.2.10 tcp dport 8200 accept\n\
+        \t\tip daddr 127.0.0.53 udp dport 53 accept\n\
+        \t\tip daddr 127.0.0.53 tcp dport 53 accept\n\
+        \t\tcounter packets 0 bytes 0 drop\n\
+        \t}\n\
+        }\n";
+
+    #[test]
+    fn expected_listing_matches_real_nft_output_for_the_uid_alone() {
+        let mut f = inputs();
+        f.subuids = vec![];
+        assert_eq!(expected_listing(&f), normalize_listing(REAL_ONE_UID));
+    }
+
+    #[test]
+    fn expected_listing_matches_real_nft_output_for_a_uid_inside_its_only_range() {
+        let mut f = inputs();
+        f.uid = 100000;
+        assert_eq!(expected_listing(&f), normalize_listing(REAL_ONE_RANGE));
+    }
+
+    #[test]
+    fn a_one_element_set_renders_bare_in_the_transaction() {
+        let mut f = inputs();
+        f.subuids = vec![];
+        assert!(transaction(&f).contains("output meta skuid 990 jump agent;"));
+        f.uid = 100000;
+        f.subuids = one(100000, 165535);
+        assert!(transaction(&f).contains("output meta skuid 100000-165535 jump agent;"));
+        f.subuids = one(100001, 165535);
+        assert!(transaction(&f).contains("output meta skuid 100000-165535 jump agent;"));
+    }
 
     #[test]
     fn a_counter_in_mid_line_is_rewritten() {

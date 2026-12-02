@@ -126,13 +126,13 @@ struct Account {
     name: String,
     uid: u32,
     gid: u32,
-    range: RangeInclusive<u32>,
+    range: Option<RangeInclusive<u32>>,
 }
 
 impl Account {
-    fn create(name: &str, range: RangeInclusive<u32>) -> Self {
+    fn create(name: &str, range: Option<RangeInclusive<u32>>) -> Self {
         let subuid = std::fs::read_to_string("/etc/subuid").unwrap_or_default();
-        for line in subuid.lines() {
+        for line in subuid.lines().filter(|_| range.is_some()) {
             let f: Vec<&str> = line.split(':').collect();
             let (Some(lo), Some(n)) = (
                 f.get(1).and_then(|s| s.parse::<u64>().ok()),
@@ -140,9 +140,10 @@ impl Account {
             ) else {
                 continue;
             };
+            let r = range.as_ref().unwrap();
             assert!(
-                lo + n <= u64::from(*range.start()) || lo > u64::from(*range.end()),
-                "{range:?} overlaps /etc/subuid line {line:?}"
+                lo + n <= u64::from(*r.start()) || lo > u64::from(*r.end()),
+                "{r:?} overlaps /etc/subuid line {line:?}"
             );
         }
         ok(
@@ -163,24 +164,24 @@ impl Account {
             gid: ok("/usr/bin/id", &["-g", name]).trim().parse().unwrap(),
             range,
         };
-        ok(
-            "/usr/sbin/usermod",
-            &["--add-subuids", &account.range_arg(), name],
-        );
+        if let Some(range) = account.range_arg() {
+            ok("/usr/sbin/usermod", &["--add-subuids", &range, name]);
+        }
         account
     }
 
-    fn range_arg(&self) -> String {
-        format!("{}-{}", self.range.start(), self.range.end())
+    fn range_arg(&self) -> Option<String> {
+        self.range
+            .as_ref()
+            .map(|r| format!("{}-{}", r.start(), r.end()))
     }
 }
 
 impl Drop for Account {
     fn drop(&mut self) {
-        quiet(
-            "/usr/sbin/usermod",
-            &["--del-subuids", &self.range_arg(), &self.name],
-        );
+        if let Some(range) = self.range_arg() {
+            quiet("/usr/sbin/usermod", &["--del-subuids", &range, &self.name]);
+        }
         quiet("/usr/sbin/userdel", &[&self.name]);
     }
 }
@@ -312,7 +313,7 @@ fn fence_inputs(
     let mut resolvers = maknae_io::host_resolvers().unwrap();
     resolvers.push(IpAddr::V4(RESOLVER));
     let subuids = maknae_io::subordinate_uids(&account.name, account.uid).unwrap();
-    assert_eq!(subuids, vec![account.range.clone()]);
+    assert_eq!(subuids, account.range.iter().cloned().collect::<Vec<_>>());
     FenceInputs {
         agent: AgentId::parse(id).unwrap(),
         uid: account.uid,
@@ -329,9 +330,10 @@ fn the_fence_admits_proxy_vault_and_dns_and_drops_the_rest() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     assert_root();
     let since = audit_since();
-    let account = Account::create("mkfence566a", 1_500_000_000..=1_500_065_535);
+    let account = Account::create("mkfence566a", Some(1_500_000_000..=1_500_065_535));
     let agent = Some((account.uid, account.gid));
-    let subordinate = Some((account.range.start() + 5, account.range.start() + 5));
+    let first = *account.range.as_ref().unwrap().start();
+    let subordinate = Some((first + 5, first + 5));
     let nobody = Some((65534, 65534));
 
     let proxy4 = bind(IpAddr::V4(Ipv4Addr::LOCALHOST));
@@ -591,7 +593,7 @@ fn the_fence_survives_the_nftables_lifecycle() {
     let nftables = run(SYSTEMCTL, &["is-active", "--quiet", "nftables"])
         .status
         .success();
-    let account = Account::create("mkfence566b", 1_500_100_000..=1_500_165_535);
+    let account = Account::create("mkfence566b", None);
     let agent_ids = Some((account.uid, account.gid));
     let proxy = bind(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let vault = bind(IpAddr::V4(VAULT_IP));
@@ -603,6 +605,10 @@ fn the_fence_survives_the_nftables_lifecycle() {
         vec![addr(&vault)],
     );
     let expected = Some(expected_listing(&inputs));
+    assert!(expected
+        .iter()
+        .flatten()
+        .any(|l| *l == format!("meta skuid {} jump agent", account.uid)));
     let reaches = || {
         assert_eq!(connect(agent_ids, addr(&proxy)), 0, "agent to the proxy");
         assert_eq!(connect(agent_ids, addr(&vault)), 0, "agent to Vault");
