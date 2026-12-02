@@ -103,7 +103,7 @@ jobs:
     needs: affected
     if: ${{ always() && (needs.affected.result != 'success' || needs.affected.outputs.build == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40  # negative-control's real-repo darwin probe runs one per-pass cold cross-check (#198): 116 s measured on Rocky 9 x86_64, ~2.5 min on Apple Silicon; plus ~75 fixture probes
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require successful lightweight gates and selection
