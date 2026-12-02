@@ -6634,6 +6634,8 @@ if command -v cargo >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
   cv_ws="$(mktemp -d -p "$NC_TMP")"
   ( cd "$cv_root" && git ls-files -z | tar --null -T - -cf - ) | tar -xmf - -C "$cv_ws"
   cv_target="$cv_root/target/negative-control"
+  # The suites build offline; under --part 4 no earlier part has filled cargo's cache.
+  ( cd "$cv_ws" && cargo fetch --locked --quiet ) || echo "conversation-suite: cargo fetch failed"
   cv_suite() { # <crate> <filter> — FAIL when the filtered suite goes red
     local out
     if out="$(cd "$cv_ws" && CARGO_TARGET_DIR="$cv_target" CARGO_BUILD_BUILD_DIR="$cv_target" cargo test --quiet --locked --offline -p "$1" --lib -- "$2" 2>&1)"; then
