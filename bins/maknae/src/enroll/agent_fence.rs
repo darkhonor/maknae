@@ -206,12 +206,31 @@ pub(crate) fn remove(
 
 const NO_SUCH_TABLE: &str = "No such file or directory";
 
+fn quiesce(r: &dyn Run, uid: u32) -> Result<(), String> {
+    systemctl(r, &["stop", &format!("user@{uid}.service")]).map_err(|e| e.to_string())?;
+    let args = vec!["-u".to_string(), uid.to_string()];
+    match r.run(Program::Pgrep, &args)? {
+        out if out.code == Some(1) => Ok(()),
+        out if out.ok => Err(format!(
+            "processes {} still run as uid {uid}",
+            out.stdout.split_whitespace().collect::<Vec<_>>().join(", ")
+        )),
+        out => Err(format!(
+            "{} {}: {}",
+            Program::Pgrep,
+            args.join(" "),
+            out.stderr.trim()
+        )),
+    }
+}
+
 pub(crate) fn delete_table(r: &dyn Run, agent: &AgentId, uid: u32) -> Result<(), EnrollError> {
     let left = |detail: String| EnrollError::AgentFenceLeft {
         agent: agent.as_str().to_string(),
         uid: Some(uid),
         detail,
     };
+    quiesce(r, uid).map_err(left)?;
     let table = table_name(uid);
     let list: Vec<String> = ["list", "table", "inet", &table].map(String::from).to_vec();
     let listed = r.run(Program::Nft, &list).map_err(left)?;
@@ -320,6 +339,7 @@ pub(crate) mod tests {
         pub(crate) listing: String,
         pub(crate) refuse: Option<&'static str>,
         pub(crate) why: &'static str,
+        pub(crate) pgrep: Result<(Option<i32>, &'static str), &'static str>,
     }
 
     impl Nft {
@@ -329,6 +349,7 @@ pub(crate) mod tests {
                 listing,
                 refuse: None,
                 why: "refused",
+                pgrep: Ok((Some(1), "")),
             }
         }
     }
@@ -343,6 +364,15 @@ pub(crate) mod tests {
         fn run(&self, program: Program, args: &[String]) -> Result<Ran, String> {
             let line = format!("{program} {}", args.join(" "));
             self.log.borrow_mut().push(line.clone());
+            if program == Program::Pgrep {
+                let (code, text) = self.pgrep.map_err(String::from)?;
+                return Ok(Ran {
+                    ok: code == Some(0),
+                    code,
+                    stdout: if code == Some(0) { text } else { "" }.into(),
+                    stderr: if code == Some(0) { "" } else { text }.into(),
+                });
+            }
             let ok = self.refuse.is_none_or(|r| !line.starts_with(r));
             Ok(Ran {
                 ok,
@@ -527,8 +557,11 @@ pub(crate) mod tests {
     struct Broken;
 
     impl Run for Broken {
-        fn run(&self, _program: Program, _args: &[String]) -> Result<Ran, String> {
-            Err("no such file".into())
+        fn run(&self, program: Program, args: &[String]) -> Result<Ran, String> {
+            match program {
+                Program::Nft => Err("no such file".into()),
+                _ => Nft::serving(String::new()).run(program, args),
+            }
         }
     }
 
@@ -550,6 +583,8 @@ pub(crate) mod tests {
         assert_eq!(
             *r.log.borrow(),
             [
+                "/usr/bin/systemctl stop user@990.service",
+                "/usr/bin/pgrep -u 990",
                 "/usr/sbin/nft list table inet maknae_agent_990",
                 "/usr/sbin/nft delete table inet maknae_agent_990",
             ]
@@ -565,8 +600,8 @@ pub(crate) mod tests {
         };
         delete_table(&r, &hobi(), 990).unwrap();
         assert_eq!(
-            *r.log.borrow(),
-            ["/usr/sbin/nft list table inet maknae_agent_990"]
+            r.log.borrow().last().map(String::as_str),
+            Some("/usr/sbin/nft list table inet maknae_agent_990")
         );
         for why in [
             "Error: Operation not permitted",
@@ -579,7 +614,59 @@ pub(crate) mod tests {
             };
             let e = delete_table(&r, &hobi(), 990).unwrap_err();
             assert!(left(&e, why), "{why}: {e:?}");
-            assert_eq!(r.log.borrow().len(), 1);
+            assert!(!r.log.borrow().iter().any(|l| l.contains("nft delete")));
+        }
+    }
+
+    fn kept(r: &Nft) -> bool {
+        !r.log.borrow().iter().any(|l| l.contains("/usr/sbin/nft"))
+    }
+
+    #[test]
+    fn a_user_manager_that_will_not_stop_keeps_the_table() {
+        let r = Nft {
+            refuse: Some("/usr/bin/systemctl stop user@990.service"),
+            ..Nft::serving(String::new())
+        };
+        let e = delete_table(&r, &hobi(), 990).unwrap_err();
+        assert!(left(&e, "user@990.service refused"), "{e:?}");
+        assert_eq!(
+            *r.log.borrow(),
+            ["/usr/bin/systemctl stop user@990.service"]
+        );
+    }
+
+    #[test]
+    fn a_process_still_running_as_the_uid_keeps_the_table_and_is_named() {
+        let r = Nft {
+            pgrep: Ok((Some(0), "4242\n4243\n")),
+            ..Nft::serving(String::new())
+        };
+        let e = delete_table(&r, &hobi(), 990).unwrap_err();
+        assert!(
+            left(&e, "processes 4242, 4243 still run as uid 990"),
+            "{e:?}"
+        );
+        assert!(kept(&r), "{:?}", r.log.borrow());
+    }
+
+    #[test]
+    fn a_pgrep_that_cannot_answer_keeps_the_table() {
+        for (pgrep, detail) in [
+            (
+                Ok((Some(2), "pgrep: invalid user name")),
+                "invalid user name",
+            ),
+            (Ok((None, "")), "/usr/bin/pgrep -u 990"),
+            (Err("no such file"), "no such file"),
+        ] {
+            let r = Nft {
+                pgrep,
+                ..Nft::serving(String::new())
+            };
+            let e = delete_table(&r, &hobi(), 990).unwrap_err();
+            assert!(left(&e, detail), "{detail}: {e:?}");
+            assert!(kept(&r), "{:?}", r.log.borrow());
         }
     }
 
@@ -602,7 +689,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             e.to_string(),
-            "agent hobi was removed except for its network fence (Error: Operation not permitted); remove it by hand: `systemctl disable --now maknae-agent-fence@hobi.service`, delete /etc/systemd/system/maknae-agent-fence@hobi.service.d/rules.conf and /etc/systemd/system/user@990.service.d/maknae-fence-hobi.conf, run `systemctl daemon-reload`, then `nft delete table inet maknae_agent_990`"
+            "agent hobi was removed except for its network fence (Error: Operation not permitted); remove it by hand: `systemctl disable --now maknae-agent-fence@hobi.service`, delete /etc/systemd/system/maknae-agent-fence@hobi.service.d/rules.conf and /etc/systemd/system/user@990.service.d/maknae-fence-hobi.conf, run `systemctl daemon-reload` and `systemctl stop user@990.service`, stop every process `pgrep -u 990` lists, then run `nft delete table inet maknae_agent_990`"
         );
         let e = EnrollError::AgentFenceLeft {
             agent: "hobi".into(),
@@ -643,6 +730,8 @@ pub(crate) mod tests {
                 "/usr/bin/systemctl disable --now maknae-agent-fence@hobi.service",
                 "drop-ins",
                 "/usr/bin/systemctl daemon-reload",
+                "/usr/bin/systemctl stop user@990.service",
+                "/usr/bin/pgrep -u 990",
                 "/usr/sbin/nft list table inet maknae_agent_990",
                 "/usr/sbin/nft delete table inet maknae_agent_990",
             ]
@@ -720,6 +809,19 @@ pub(crate) mod tests {
         };
         let e = removed(&r, Some(990)).unwrap_err();
         assert!(left(&e, "refused"), "{e:?}");
+        let r = Nft {
+            pgrep: Ok((Some(0), "4242\n")),
+            ..Nft::serving(String::new())
+        };
+        let e = removed(&r, Some(990)).unwrap_err();
+        assert!(left(&e, "processes 4242 still run"), "{e:?}");
+        assert!(kept(&r), "{:?}", r.log.borrow());
+
+        let r = Nft {
+            refuse: Some("/usr/sbin/nft delete"),
+            ..Nft::serving(String::new())
+        };
+        let e = removed(&r, Some(990)).unwrap_err();
         assert!(!matches!(
             &e,
             EnrollError::AgentFenceLeft { detail, .. } if detail.contains("network fence")

@@ -59,6 +59,7 @@ Requires:       selinux-policy-%{selinuxtype}
 # _maknae home ACL (#365) with setfacl/getfacl.
 Requires:       acl
 Requires:       nftables
+Requires:       procps-ng
 # #240b, #500: %post runs setfacl and timeout, so acl and coreutils must be installed BEFORE this package's
 # scriptlet, which a plain Requires does not order.
 Requires(post): acl coreutils

@@ -526,7 +526,7 @@ impl std::fmt::Display for EnrollError {
                 match uid {
                     Some(uid) => write!(
                         f,
-                        "/etc/systemd/system/user@{uid}.service.d/maknae-fence-{agent}.conf, run `systemctl daemon-reload`, then `nft delete table inet maknae_agent_{uid}`"
+                        "/etc/systemd/system/user@{uid}.service.d/maknae-fence-{agent}.conf, run `systemctl daemon-reload` and `systemctl stop user@{uid}.service`, stop every process `pgrep -u {uid}` lists, then run `nft delete table inet maknae_agent_{uid}`"
                     ),
                     None => write!(
                         f,

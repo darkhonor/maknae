@@ -1451,6 +1451,7 @@ mod tests {
                 "/bin/launchctl",
                 "/usr/bin/stat",
                 "/usr/sbin/nft",
+                "/usr/bin/pgrep",
             ]
         );
     }

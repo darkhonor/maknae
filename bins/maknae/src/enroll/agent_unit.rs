@@ -410,16 +410,24 @@ mod tests {
     }
 
     #[test]
-    fn the_package_enables_no_fence_instance_and_both_packages_need_nftables() {
+    fn the_package_enables_no_fence_instance_and_both_packages_need_nftables_and_pgrep() {
         assert!(PRESET
             .lines()
             .any(|l| l.trim() == "disable maknae-agent-fence@.service"));
-        assert!(SPEC.lines().any(|l| l.trim() == "Requires:       nftables"));
+        for need in ["nftables", "procps-ng"] {
+            assert!(
+                SPEC.lines()
+                    .any(|l| l.trim() == format!("Requires:       {need}")),
+                "{need}"
+            );
+        }
         let depends = CONTROL
             .lines()
             .find_map(|l| l.strip_prefix("Depends: "))
             .unwrap();
-        assert!(depends.split(", ").any(|d| d == "nftables"));
+        for need in ["nftables", "procps"] {
+            assert!(depends.split(", ").any(|d| d == need), "{need}");
+        }
     }
 
     #[test]

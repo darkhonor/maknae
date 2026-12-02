@@ -847,6 +847,8 @@ mod tests {
             [
                 "/usr/bin/systemctl disable | --now | maknae-agent-fence@hobi.service",
                 "/usr/bin/systemctl daemon-reload",
+                "/usr/bin/systemctl stop | user@990.service",
+                "/usr/bin/pgrep -u | 990",
                 "/usr/sbin/nft list | table | inet | maknae_agent_990",
                 "/usr/sbin/nft delete | table | inet | maknae_agent_990",
             ]
