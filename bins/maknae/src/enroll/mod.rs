@@ -263,6 +263,9 @@ pub enum EnrollError {
         uid: Option<u32>,
         detail: String,
     },
+    AgentFenceUidUnknown {
+        agent: String,
+    },
 }
 
 impl std::fmt::Display for EnrollError {
@@ -531,6 +534,10 @@ impl std::fmt::Display for EnrollError {
                     ),
                 }
             }
+            EnrollError::AgentFenceUidUnknown { agent } => write!(
+                f,
+                "agent {agent} was removed, but neither enrollment.yaml nor the state file recorded its account's uid, so its nftables table may remain: find the `inet maknae_agent_<uid>` table whose comment is \"maknae agent {agent}\" in `nft list ruleset` and delete it with `nft delete table inet maknae_agent_<uid>`"
+            ),
             EnrollError::FenceInput { what, detail } => write!(
                 f,
                 "the agent's network fence cannot be rendered: {what}: {detail}; nothing was minted or changed in Vault"

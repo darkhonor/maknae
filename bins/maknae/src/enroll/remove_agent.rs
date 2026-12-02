@@ -82,6 +82,20 @@ pub(crate) fn fence_owner(record_uid: Option<u32>, state_uid: Option<u32>) -> Op
     record_uid.or(state_uid)
 }
 
+pub(crate) async fn remove_with_record<O: RemoveOps>(
+    ops: &O,
+    agent: &AgentId,
+    mut state: AgentState,
+    record_uid: Option<u32>,
+) -> Result<RemoveOutcome, EnrollError> {
+    let uid = fence_owner(record_uid, state.uid);
+    if uid != state.uid {
+        state.uid = uid;
+        ops.write_state(agent, &state)?;
+    }
+    remove_agent(ops, agent, state).await
+}
+
 pub(crate) async fn remove_agent<O: RemoveOps>(
     ops: &O,
     agent: &AgentId,
@@ -412,7 +426,7 @@ pub(crate) async fn run_remove_agent(
     check_mount("the agent's AppRole mount", &mount)?;
     state.approle_mount = mount;
     state.role = agent.role_name();
-    state.uid = fence_owner(record.as_ref().map(|r| r.uid), state.uid);
+    let record_uid = record.as_ref().map(|r| r.uid);
 
     let token = super::intake_token_from(args.token_file.as_deref(), locale)?;
     let client = maknae_vault::OperatorClient::new(&host.vault_addr, Path::new(VAULT_CA), token)?;
@@ -431,7 +445,7 @@ pub(crate) async fn run_remove_agent(
         }),
         units: Box::new(unit_dir),
     };
-    let out = remove_agent(&ops, &agent, state).await?;
+    let out = remove_with_record(&ops, &agent, state, record_uid).await?;
     Ok(summary(locale, &agent, &out))
 }
 
@@ -615,6 +629,85 @@ mod tests {
         );
     }
 
+    fn uidless(live: &[&str]) -> AgentState {
+        AgentState {
+            uid: None,
+            ..state(live, &[], &[])
+        }
+    }
+
+    #[tokio::test]
+    async fn the_record_uid_is_kept_in_the_state_before_the_record_is_removed() {
+        for failing in ["find_role_id", "entity", "set_entity_disabled", "list"] {
+            let failed = Fake::failing(&[failing]).listing(&["a"]);
+            remove_with_record(&failed, &hobi(), uidless(&["a"]), Some(990))
+                .await
+                .unwrap_err();
+            let log = failed.log();
+            assert_eq!(
+                log.first().map(String::as_str),
+                Some("state"),
+                "{failing}: {log:?}"
+            );
+            assert!(
+                log.contains(&"remove_enrollment".to_string()),
+                "{failing}: {log:?}"
+            );
+            assert_eq!(failed.states()[0], state(&["a"], &[], &[]), "{failing}");
+            let kept = failed.states().last().cloned().unwrap();
+            assert_eq!(kept.uid, Some(990), "{failing}");
+
+            let rerun = Fake::default().listing(&["a"]);
+            remove_with_record(&rerun, &hobi(), kept, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                rerun.log().last().map(String::as_str),
+                Some("delete_fence hobi Some(990)"),
+                "{failing}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_state_that_already_holds_the_uid_is_not_rewritten() {
+        for record in [None, Some(990)] {
+            let fake = Fake::default().listing(&["a"]);
+            remove_with_record(&fake, &hobi(), state(&["a"], &[], &[]), record)
+                .await
+                .unwrap();
+            assert_eq!(
+                fake.log().first().map(String::as_str),
+                Some("stop_agent hobi")
+            );
+            assert_eq!(fake.states().len(), 1, "{record:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_uid_write_removes_nothing() {
+        let fake = Fake::failing(&["state#1"]);
+        remove_with_record(&fake, &hobi(), uidless(&["a"]), Some(990))
+            .await
+            .unwrap_err();
+        assert_eq!(fake.log(), strings(&["state"]));
+    }
+
+    #[tokio::test]
+    async fn the_record_uid_wins_over_the_state_uid() {
+        let fake = Fake::default().listing(&["a"]);
+        let mut other = state(&["a"], &[], &[]);
+        other.uid = Some(5);
+        remove_with_record(&fake, &hobi(), other, Some(990))
+            .await
+            .unwrap();
+        assert_eq!(fake.states()[0].uid, Some(990));
+        assert_eq!(
+            fake.log().last().map(String::as_str),
+            Some("delete_fence hobi Some(990)")
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_table_delete_fails_the_removal() {
         let fake = Fake::failing(&["delete_fence"]).listing(&["a"]);
@@ -765,11 +858,15 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn remove_with_no_record_owner_removes_the_drop_ins_and_deletes_no_table() {
+    fn remove_with_no_uid_anywhere_removes_the_drop_ins_and_names_the_table_left() {
         let host = Host::default();
         let (units, ops) = fence_ops("fence-none", Box::new(host.clone()));
         let dirs = fence_drop_ins(&units);
-        ops.delete_fence(&hobi(), None).unwrap();
+        let e = ops.delete_fence(&hobi(), None).unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::AgentFenceUidUnknown { agent } if agent == "hobi"),
+            "{e:?}"
+        );
         assert_eq!(
             host.calls(),
             [

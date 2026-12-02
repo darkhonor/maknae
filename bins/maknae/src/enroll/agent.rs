@@ -866,17 +866,7 @@ impl<T: HasVault> AgentVaultOps for T {
     }
 
     fn write_state(&self, agent: &AgentId, state: &AgentState) -> Result<(), EnrollError> {
-        self.vault()
-            .private
-            .publish_owned(
-                Path::new(&state_file(agent)),
-                None,
-                state.to_yaml().as_bytes(),
-                Mode(0o600),
-                FileOwner { uid: 0, gid: 0 },
-            )
-            .map(|_| ())
-            .map_err(|e| io_error(&state_path(agent), e))
+        write_state_file(&self.vault().private, agent, state)
     }
 
     async fn entity(&self, name: &str) -> Result<Option<maknae_vault::EntityFacts>, EnrollError> {
@@ -1281,6 +1271,20 @@ pub(crate) fn refresh_fence(
     Ok(agent_fence::Fence)
 }
 
+pub(crate) fn keep_fence_uid(
+    state: AgentState,
+    uid: u32,
+    write: impl FnOnce(&AgentState) -> Result<(), EnrollError>,
+) -> Result<(), EnrollError> {
+    if state.uid.is_some() || state == AgentState::default() {
+        return Ok(());
+    }
+    write(&AgentState {
+        uid: Some(uid),
+        ..state
+    })
+}
+
 pub(crate) fn readmitted(
     agent: &AgentId,
     recorded: &agent_access::Account,
@@ -1435,6 +1439,23 @@ fn records(agents: &maknae_io::Anchor) -> Result<Vec<AgentRecord>, EnrollError> 
         out.push(record);
     }
     Ok(out)
+}
+
+pub(crate) fn write_state_file(
+    private: &maknae_io::Anchor,
+    agent: &AgentId,
+    state: &AgentState,
+) -> Result<(), EnrollError> {
+    private
+        .publish_owned(
+            Path::new(&state_file(agent)),
+            None,
+            state.to_yaml().as_bytes(),
+            Mode(0o600),
+            FileOwner { uid: 0, gid: 0 },
+        )
+        .map(|_| ())
+        .map_err(|e| io_error(&state_path(agent), e))
 }
 
 pub(crate) fn read_state(
@@ -1770,6 +1791,10 @@ async fn run_refresh_access(
     let service =
         service.ok_or_else(|| EnrollError::State("the account was not admitted".into()))?;
     let fence = refresh_fence(&agent_fence::RealHostFacts, agent, &account, &host)?;
+    let private = open_dir(PRIVATE_DIR, 0o027)?;
+    keep_fence_uid(read_state(&private, agent)?, account.uid, |s| {
+        write_state_file(&private, agent, s)
+    })?;
     let resolver = artifact_write::RealOwnerResolver {
         operator_uid: 0,
         operator_gid: 0,
@@ -4128,6 +4153,58 @@ pub(crate) mod tests {
             uid: nix::unistd::geteuid().as_raw(),
             gid: nix::unistd::getegid().as_raw(),
         }
+    }
+
+    #[test]
+    fn refresh_access_writes_the_uid_into_a_state_without_one() {
+        let mut uidless = state(&["a"], &[], &[]);
+        uidless.uid = None;
+        let mut wrote = Vec::new();
+        keep_fence_uid(uidless.clone(), 990, |s| {
+            wrote.push(s.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            wrote,
+            [AgentState {
+                uid: Some(990),
+                ..uidless
+            }]
+        );
+    }
+
+    #[test]
+    fn refresh_access_never_rewrites_a_recorded_uid_or_creates_a_state() {
+        let mut other = state(&["a"], &[], &[]);
+        other.uid = Some(5);
+        for kept in [state(&["a"], &[], &[]), other, AgentState::default()] {
+            keep_fence_uid(kept.clone(), 990, |s| panic!("wrote {s:?} over {kept:?}")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_uid_write_fails_the_refresh() {
+        let mut uidless = state(&["a"], &[], &[]);
+        uidless.uid = None;
+        let e = keep_fence_uid(uidless, 990, |_| Err(EnrollError::State("refused".into())))
+            .unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::State(m) if m == "refused"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn refresh_access_keeps_the_uid_before_it_starts_the_agent() {
+        let src = include_str!("agent.rs");
+        let body = &src[src.find("async fn run_refresh_access(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let gather = body.find("refresh_fence(").unwrap();
+        let keep = body.find("keep_fence_uid(").unwrap();
+        let start = body.find("refresh_and_restart(").unwrap();
+        assert!(gather < keep && keep < start, "{gather} {keep} {start}");
+        assert_eq!(body.matches("keep_fence_uid(").count(), 1);
     }
 
     #[test]

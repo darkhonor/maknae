@@ -198,7 +198,9 @@ pub(crate) fn remove(
     systemctl(r, &["daemon-reload"]).map_err(left)?;
     match uid {
         Some(uid) => delete_table(r, agent, uid),
-        None => Ok(()),
+        None => Err(EnrollError::AgentFenceUidUnknown {
+            agent: agent.as_str().to_string(),
+        }),
     }
 }
 
@@ -613,6 +615,17 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn a_fence_with_no_recorded_uid_says_how_to_find_its_table() {
+        let e = EnrollError::AgentFenceUidUnknown {
+            agent: "hobi".into(),
+        };
+        assert_eq!(
+            e.to_string(),
+            "agent hobi was removed, but neither enrollment.yaml nor the state file recorded its account's uid, so its nftables table may remain: find the `inet maknae_agent_<uid>` table whose comment is \"maknae agent hobi\" in `nft list ruleset` and delete it with `nft delete table inet maknae_agent_<uid>`"
+        );
+    }
+
     fn removed(r: &Nft, uid: Option<u32>) -> Result<(), EnrollError> {
         remove(r, &hobi(), uid, || {
             r.log.borrow_mut().push("drop-ins".into());
@@ -637,9 +650,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn remove_without_a_uid_deletes_no_table() {
+    fn remove_without_a_uid_tears_the_rest_down_then_names_the_table_left() {
         let r = Nft::serving(String::new());
-        removed(&r, None).unwrap();
+        let e = removed(&r, None).unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::AgentFenceUidUnknown { agent } if agent == "hobi"),
+            "{e:?}"
+        );
         assert_eq!(
             *r.log.borrow(),
             [
