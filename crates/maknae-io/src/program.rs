@@ -21,10 +21,11 @@ pub enum Program {
     Systemctl,
     Launchctl,
     Stat,
+    Nft,
 }
 
 impl Program {
-    pub const ALL: [Program; 17] = [
+    pub const ALL: [Program; 18] = [
         Program::SystemdCreds,
         Program::Setfacl,
         Program::Getfacl,
@@ -42,6 +43,7 @@ impl Program {
         Program::Systemctl,
         Program::Launchctl,
         Program::Stat,
+        Program::Nft,
     ];
 
     pub fn path(self) -> &'static Path {
@@ -63,6 +65,7 @@ impl Program {
             Program::Systemctl => "/usr/bin/systemctl",
             Program::Launchctl => "/bin/launchctl",
             Program::Stat => "/usr/bin/stat",
+            Program::Nft => "/usr/sbin/nft",
         })
     }
 }
@@ -106,6 +109,7 @@ mod tests {
             Program::Systemctl => 14,
             Program::Launchctl => 15,
             Program::Stat => 16,
+            Program::Nft => 17,
         }
     }
 
@@ -119,7 +123,12 @@ mod tests {
             seen[position(p)] = true;
         }
         assert!(seen.iter().all(|s| *s));
-        assert_eq!(position(Program::Stat), Program::ALL.len() - 1);
+        assert_eq!(position(Program::Nft), Program::ALL.len() - 1);
+    }
+
+    #[test]
+    fn nft_is_pinned_at_usr_sbin() {
+        assert_eq!(Program::Nft.path(), Path::new("/usr/sbin/nft"));
     }
 
     #[test]
@@ -172,6 +181,7 @@ mod tests {
                 (Program::Systemctl, "/usr/bin/systemctl"),
                 (Program::Launchctl, "/bin/launchctl"),
                 (Program::Stat, "/usr/bin/stat"),
+                (Program::Nft, "/usr/sbin/nft"),
             ]
         );
     }

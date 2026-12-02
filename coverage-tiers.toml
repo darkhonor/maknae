@@ -145,6 +145,8 @@ files = [
   "crates/maknae-config/src/agents.rs",
   # #115: path presence; reading a refusal as absence misjudges the deployment-mode self-check.
   "crates/maknae-io/src/host_facts.rs",
+  # #566: the subordinate uid ranges and resolvers the agent uid fence admits; a wrong parse or owner check fences the wrong uids or admits a forged resolver.
+  "crates/maknae-io/src/host_net.rs",
   "crates/maknae-io/src/checks.rs",
   # ADR-0009 confinement: every line is a refusal path, and the failure mode is
   # exact — a wrong branch hands a subject an object outside its home,

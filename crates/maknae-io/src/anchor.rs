@@ -480,7 +480,7 @@ pub fn read_absolute(
     anchor.read(&name, None, target)
 }
 
-fn parent_anchor(path: &Path, pref: StrategyPref) -> Result<(Anchor, PathBuf), IoError> {
+pub(crate) fn parent_anchor(path: &Path, pref: StrategyPref) -> Result<(Anchor, PathBuf), IoError> {
     // `std::path::absolute` fails only on an empty path or an unreadable cwd; neither
     // carries a raw errno on every platform, so the fallback keeps the error typed.
     let path = &std::path::absolute(path).map_err(|e| IoError::Io {
@@ -683,6 +683,24 @@ impl Anchor {
             }
             Kind::Dir | Kind::Other => Err(IoError::NotRegularOrLink { path: full }),
         }
+    }
+
+    /// The target text of `name` when it is a symlink, `None` when it is anything else.
+    /// The link is read, never followed.
+    pub(crate) fn link_target(&self, name: &str) -> Result<Option<PathBuf>, IoError> {
+        check_member_name(name)?;
+        let full = self.path.join(name);
+        let st = syscall::fstatat_nofollow(&self.fd, name)
+            .map_err(|e| crate::checks::map_errno_no_disambiguation(e, &full))?;
+        if !matches!(
+            crate::dir::kind_of_mode(syscall::mode_bits(st.st_mode)),
+            Kind::Symlink
+        ) {
+            return Ok(None);
+        }
+        syscall::readlinkat_bounded(&self.fd, name)
+            .map(|l| Some(PathBuf::from(l)))
+            .map_err(|e| crate::checks::map_errno_no_disambiguation(e, &full))
     }
 
     /// What `name` is in this directory, decided from `fstatat` and `readlinkat` with no
