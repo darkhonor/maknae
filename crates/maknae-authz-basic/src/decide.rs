@@ -206,7 +206,7 @@ pub(crate) const GRANTABLE_ACTIONS: [&str; 18] = ["admin.status", "admin.config.
 
 /// The terms a `subjects:` action list or a family wildcard can name.
 #[rustfmt::skip]
-pub(crate) const ACTION_VOCABULARY: [&str; 22] = ["admin.status", "admin.config.show", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.contain", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "tool.invoke", "board.post", "board.read", "board.manage", "fs.read", "fs.write", "fs.delete", "fs.mkdir"];
+pub(crate) const ACTION_VOCABULARY: [&str; 23] = ["admin.status", "admin.config.show", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.contain", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "tool.invoke", "board.post", "board.read", "board.manage", "fs.read", "fs.write", "fs.delete", "fs.mkdir", "net.connect"];
 
 /// Decided as `fs.read` wherever an action is limited, and never named by a list (#161 M15).
 pub(crate) const DECIDED_AS_READ: [&str; 2] = ["fs.stat", "fs.list"];
@@ -361,6 +361,7 @@ pub(crate) enum Class {
     Kernel,
     Tool,
     Board,
+    Net,
 }
 
 /// Exact-segment class match (spec §5): `a == c` or `a.starts_with(c + ".")`,
@@ -390,6 +391,8 @@ pub(crate) fn class_of(action: &str) -> Option<Class> {
         Some(Class::Tool)
     } else if in_class(action, "board") {
         Some(Class::Board)
+    } else if in_class(action, "net") {
+        Some(Class::Net)
     } else {
         None
     }
@@ -990,6 +993,9 @@ pub(crate) fn decide_loaded_cited(
                 Err(refused) => refused,
             }
         }
+        Role::Admin | Role::User if req.action.0 == "net.connect" => {
+            decide_net(lp, req, role.key())
+        }
         Role::Guest if req.action.0 == "tool.invoke" => match tool_ceiling(lp, req, uid) {
             Ok(call) => tool_denies(lp, &call, role.key(), uid).unwrap_or_else(|| {
                 (
@@ -1090,6 +1096,7 @@ pub(crate) fn decide_loaded_cited(
             | Some(Class::Kernel)
             | Some(Class::Tool)
             | Some(Class::Board)
+            | Some(Class::Net)
             | None => (
                 Verdict::NotApplicable {
                     note: Some(format!(
@@ -1235,7 +1242,8 @@ fn agent_arm(agents: &AgentUids, uid: u32, role: Role, req: &SecRequest) -> Opti
             | Class::Mcp
             | Class::Kernel
             | Class::Tool
-            | Class::Board,
+            | Class::Board
+            | Class::Net,
         )
         | None => None,
     }
@@ -1266,7 +1274,8 @@ fn action_limit(
             | Class::Terminal
             | Class::Mcp
             | Class::Tool
-            | Class::Board,
+            | Class::Board
+            | Class::Net,
         ) => {}
     }
     let (name, section) = (&entry.name, entry.section());
@@ -1882,6 +1891,53 @@ fn decide_tool(
         }
         Err(denied) => denied,
     }
+}
+
+/// `net.connect` rides the role's `tool.invoke` grant; the kernel stamps the grant's sites and
+/// how the connecting uid compared with the grant's.
+fn decide_net(lp: &LoadedPolicy, req: &SecRequest, role_key: &'static str) -> Decision {
+    let source = match granted(lp, role_key, "tool.invoke") {
+        Ok(source) => source,
+        Err(decision) => return decision,
+    };
+    match net_refusal(&req.resource.0) {
+        Some(Ok(None)) => grant_permit(role_key, source),
+        Some(Ok(Some(reason))) => (Verdict::Deny { reason }, None),
+        Some(Err(())) | None => (Verdict::Indeterminate, None),
+    }
+}
+
+fn net_refusal(bag: &Attributes) -> Option<Result<Option<String>, ()>> {
+    use maknae_security::{NET_PEER_MATCH, NET_PEER_MISMATCH, NET_PEER_UNKNOWN};
+    let target = bag.str(maknae_security::RESOURCE_NET_TARGET)?;
+    let (host, port) = target.rsplit_once(':')?;
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port.parse().ok()?;
+    let sites = bag
+        .set_of(maknae_security::RESOURCE_NET_SITES)?
+        .iter()
+        .map(|text| maknae_config::Site::parse(text).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let peer = bag.str(maknae_security::RESOURCE_NET_PEER)?;
+    let peer_ok = match peer {
+        NET_PEER_MATCH => true,
+        NET_PEER_UNKNOWN => !cfg!(target_os = "linux"),
+        NET_PEER_MISMATCH => false,
+        _ => return Some(Err(())),
+    };
+    Some(Ok(if !peer_ok {
+        Some(format!(
+            "net.connect: the connecting uid is not the grant's ({peer})"
+        ))
+    } else if sites.iter().any(|s| s.allows(host, port)) {
+        None
+    } else {
+        Some(format!(
+            "net.connect: {target} is not one of the grant's sites"
+        ))
+    }))
 }
 
 fn tool_entries(
@@ -3075,14 +3131,20 @@ mod tests {
     }
 
     #[test]
-    fn the_vocabulary_is_the_grantable_terms_and_the_four_fs_terms() {
+    fn the_vocabulary_is_the_grantable_terms_the_four_fs_terms_and_net_connect() {
         assert_eq!(
             ACTION_VOCABULARY[..GRANTABLE_ACTIONS.len()],
             GRANTABLE_ACTIONS
         );
         assert_eq!(
             ACTION_VOCABULARY[GRANTABLE_ACTIONS.len()..],
-            ["fs.read", "fs.write", "fs.delete", "fs.mkdir"]
+            [
+                "fs.read",
+                "fs.write",
+                "fs.delete",
+                "fs.mkdir",
+                "net.connect"
+            ]
         );
     }
 
@@ -8516,5 +8578,314 @@ mod tests {
             decide_loaded_cited(&lp, &principal(), &poll()).verdict,
             permit_with_audit()
         );
+    }
+
+    mod net_connect {
+        use super::*;
+
+        const NET_SENTINEL: &str = "net-566-sentinel";
+        const NET_SENTINEL_UID: u32 = 1566;
+        const NET_SITE: &str = "schema_version: 1\npermissions:\n  allow: [\"Read(~/**)\"]\nroles:\n  admin:\n    allow: [\"tool.invoke\"]\n  user:\n    allow: [\"tool.invoke\"]\n";
+
+        fn lp_net(role: &str, roles_tail: &str, subjects_block: &str) -> LoadedPolicy {
+            let policy =
+                maknae_config::parse_authz(&format!("{NET_SITE}{roles_tail}{subjects_block}"))
+                    .unwrap();
+            let lookups: crate::Lookups =
+                [("operator", OPERATOR_UID), (NET_SENTINEL, NET_SENTINEL_UID)]
+                    .into_iter()
+                    .map(|(n, u)| (n.to_string(), Some(u)))
+                    .collect();
+            let mut bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            bindings.insert("admin".into(), vec!["operator".into()]);
+            bindings
+                .entry(role.into())
+                .or_default()
+                .push(NET_SENTINEL.into());
+            let uid_map: UidMap = crate::found(&lookups);
+            LoadedPolicy {
+                roles: Roles::File(resolve(&Some(bindings), &uid_map).unwrap()),
+                action_grants: crate::validate_grants(&policy.action_grants).unwrap(),
+                destinations: crate::validate_destinations(&policy.destinations).unwrap(),
+                subjects: crate::validate_subjects(&policy, &lookups).unwrap(),
+                agents: Default::default(),
+                taskers: Default::default(),
+                boards: Default::default(),
+                policy,
+                sensitive: Default::default(),
+                tools: Default::default(),
+                fold: maknae_config::Fold::None,
+            }
+        }
+
+        fn connect(uid: u32, target: &str, sites: &[&str], peer: &str) -> SecRequest {
+            let mut r = request(Some(i64::from(uid)), "net.connect", None);
+            let bag = &mut r.resource.0;
+            bag.insert(
+                maknae_security::RESOURCE_NET_TARGET,
+                AttrValue::Str(target.into()),
+            );
+            bag.insert(
+                maknae_security::RESOURCE_NET_SITES,
+                AttrValue::Set(sites.iter().map(|s| s.to_string()).collect()),
+            );
+            bag.insert(
+                maknae_security::RESOURCE_NET_METHOD,
+                AttrValue::Str("connect".into()),
+            );
+            bag.insert(
+                maknae_security::RESOURCE_NET_PEER,
+                AttrValue::Str(peer.into()),
+            );
+            r
+        }
+
+        fn decided(lp: &LoadedPolicy, r: &SecRequest) -> Decided {
+            decide_loaded_cited(lp, &principal(), r)
+        }
+
+        fn off_site(target: &str) -> Verdict {
+            deny(&format!(
+                "net.connect: {target} is not one of the grant's sites"
+            ))
+        }
+
+        #[test]
+        fn the_class_and_the_vocabulary_carry_net_connect() {
+            assert_eq!(class_of("net.connect"), Some(Class::Net));
+            assert_eq!(class_of("net"), Some(Class::Net));
+            assert_eq!(class_of("netx.connect"), None);
+            assert_eq!(
+                expanded("net.*").unwrap(),
+                vec![("net.connect", "net.*".to_string())]
+            );
+            assert_eq!(
+                expanded("net.connect").unwrap(),
+                vec![("net.connect", "net.connect".to_string())]
+            );
+            for p in ["net.connect", "net.*"] {
+                let policy = maknae_config::parse_authz(&format!(
+                    "schema_version: 1\nroles:\n  user:\n    allow: [\"{p}\"]\n"
+                ))
+                .unwrap();
+                assert_eq!(
+                    crate::validate_grants(&policy.action_grants),
+                    Err(crate::AuthzBasicError::UnknownActionTerm(p.into())),
+                    "{p}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_granted_role_reaches_its_sites_with_a_matching_peer() {
+            for (role, uid) in [("user", NET_SENTINEL_UID), ("admin", OPERATOR_UID)] {
+                let lp = lp_net(role, "", "");
+                for (target, sites) in [
+                    ("example.com:443", &["example.com"][..]),
+                    ("example.com:80", &["example.com"][..]),
+                    ("example.com:8080", &["other.net", "example.com:8080"][..]),
+                    ("[2001:db8::1]:443", &["[2001:db8::1]"][..]),
+                    ("192.0.2.7:443", &["192.0.2.7"][..]),
+                ] {
+                    let d = decided(&lp, &connect(uid, target, sites, "match"));
+                    assert_eq!(d.verdict, permit_with_audit(), "{role} {target}");
+                    assert_eq!(
+                        d.cited,
+                        grant_cite(Role::from_key(role).unwrap().key(), "tool.invoke")
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_target_no_site_allows_is_denied() {
+            let lp = lp_net("user", "", "");
+            for (target, sites) in [
+                ("example.com:8080", &["example.com"][..]),
+                ("evil.example:443", &["example.com"][..]),
+                ("example.com:443", &["example.com:8443"][..]),
+                ("[2001:db8::2]:443", &["[2001:db8::1]"][..]),
+                ("example.com:443", &[][..]),
+            ] {
+                assert_eq!(
+                    decided(&lp, &connect(NET_SENTINEL_UID, target, sites, "match")).verdict,
+                    off_site(target),
+                    "{target}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_peer_that_is_not_the_grants_is_denied() {
+            let lp = lp_net("user", "", "");
+            let r = |peer| connect(NET_SENTINEL_UID, "example.com:443", &["example.com"], peer);
+            assert_eq!(
+                decided(&lp, &r("mismatch")).verdict,
+                deny("net.connect: the connecting uid is not the grant's (mismatch)")
+            );
+            let unknown = decided(&lp, &r("unknown")).verdict;
+            if cfg!(target_os = "linux") {
+                assert_eq!(
+                    unknown,
+                    deny("net.connect: the connecting uid is not the grant's (unknown)")
+                );
+            } else {
+                assert_eq!(unknown, permit_with_audit());
+            }
+            assert_eq!(decided(&lp, &r("matched")).verdict, Verdict::Indeterminate);
+        }
+
+        #[test]
+        fn a_role_without_the_tool_grant_is_never_permitted() {
+            let r = |uid| connect(uid, "example.com:443", &["example.com"], "match");
+            let mut ungranted = lp_net("user", "", "");
+            ungranted.action_grants = ActionGrants::default();
+            assert_eq!(
+                decided(&ungranted, &r(NET_SENTINEL_UID)).verdict,
+                Verdict::NotApplicable {
+                    note: Some("role user: no rule for tool.invoke".into())
+                }
+            );
+            let mut denied = lp_net("user", "", "");
+            denied.action_grants = crate::validate_grants(
+                    &maknae_config::parse_authz(
+                        "schema_version: 1\nroles:\n  user:\n    allow: [\"tool.invoke\"]\n    deny: [\"tool.invoke\"]\n",
+                    )
+                    .unwrap()
+                    .action_grants,
+            )
+            .unwrap();
+            let d = decided(&denied, &r(NET_SENTINEL_UID));
+            assert_eq!(d.verdict, deny("denied by role grant tool.invoke"));
+            for (role, verdict) in [
+                (
+                    "guest",
+                    Verdict::NotApplicable {
+                        note: Some("role guest: no rule for net.connect".into()),
+                    },
+                ),
+                ("adversary", deny(CONTAINED)),
+            ] {
+                assert_eq!(
+                    decided(&lp_net(role, "", ""), &r(NET_SENTINEL_UID)).verdict,
+                    verdict,
+                    "{role}"
+                );
+            }
+            assert_eq!(
+                decided(&lp_net("user", "", ""), &r(4242)).verdict,
+                Verdict::NotApplicable {
+                    note: Some("subject resolves to no role".into())
+                }
+            );
+        }
+
+        #[test]
+        fn a_bag_the_kernel_did_not_stamp_whole_is_indeterminate() {
+            let lp = lp_net("user", "", "");
+            let good = connect(
+                NET_SENTINEL_UID,
+                "example.com:443",
+                &["example.com"],
+                "match",
+            );
+            assert_eq!(decided(&lp, &good).verdict, permit_with_audit());
+            let with = |key: &str, v: Option<AttrValue>| {
+                let mut r = good.clone();
+                match v {
+                    Some(v) => r.resource.0.insert(key, v),
+                    None => {
+                        let mut kept = Attributes::new();
+                        for (k, v) in r.resource.0.iter().filter(|(k, _)| *k != key) {
+                            kept.insert(k, v.clone());
+                        }
+                        r.resource.0 = kept;
+                    }
+                }
+                r
+            };
+            let s = |t: &str| Some(AttrValue::Str(t.into()));
+            for (key, v) in [
+                (maknae_security::RESOURCE_NET_TARGET, None),
+                (maknae_security::RESOURCE_NET_TARGET, s("example.com")),
+                (maknae_security::RESOURCE_NET_TARGET, s("example.com:+443")),
+                (maknae_security::RESOURCE_NET_TARGET, s("example.com:65536")),
+                (maknae_security::RESOURCE_NET_TARGET, s("example.com:")),
+                (
+                    maknae_security::RESOURCE_NET_TARGET,
+                    Some(AttrValue::Int(443)),
+                ),
+                (maknae_security::RESOURCE_NET_SITES, None),
+                (maknae_security::RESOURCE_NET_SITES, s("example.com")),
+                (
+                    maknae_security::RESOURCE_NET_SITES,
+                    Some(AttrValue::Set(["*".to_string()].into())),
+                ),
+                (maknae_security::RESOURCE_NET_PEER, None),
+                (
+                    maknae_security::RESOURCE_NET_PEER,
+                    Some(AttrValue::Bool(true)),
+                ),
+            ] {
+                assert_eq!(
+                    decided(&lp, &with(key, v.clone())).verdict,
+                    Verdict::Indeterminate,
+                    "{key} {v:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_subjects_actions_list_limits_net_connect() {
+            let r = connect(
+                NET_SENTINEL_UID,
+                "example.com:443",
+                &["example.com"],
+                "match",
+            );
+            let limited = lp_net(
+                "user",
+                "",
+                &format!(
+                    "subjects:\n  {NET_SENTINEL}:\n    actions:\n      allow: [\"tool.invoke\"]\n"
+                ),
+            );
+            assert_eq!(
+                decided(&limited, &r).verdict,
+                deny(&format!(
+                    "subject {NET_SENTINEL}: net.connect is not in subjects.{NET_SENTINEL}.actions allow"
+                ))
+            );
+            let listed = lp_net(
+                "user",
+                "",
+                &format!("subjects:\n  {NET_SENTINEL}:\n    actions:\n      allow: [\"tool.invoke\", \"net.*\"]\n"),
+            );
+            assert_eq!(decided(&listed, &r).verdict, permit_with_audit());
+        }
+
+        #[test]
+        fn an_enrolled_agent_on_its_channel_is_decided_like_its_role() {
+            let mut lp = lp_agent_over("user", None, true);
+            lp.action_grants = crate::validate_grants(
+                &maknae_config::parse_authz(
+                    "schema_version: 1\nroles:\n  user:\n    allow: [\"tool.invoke\"]\n",
+                )
+                .unwrap()
+                .action_grants,
+            )
+            .unwrap();
+            let on = on_channel(
+                connect(HOBI_UID, "example.com:443", &["example.com"], "match"),
+                Some(maknae_security::CHANNEL_AGENT),
+                Some("hobi"),
+            );
+            assert_eq!(decided(&lp, &on).verdict, permit_with_audit());
+            let off = connect(HOBI_UID, "example.com:443", &["example.com"], "match");
+            assert_eq!(
+                decided(&lp, &off).verdict,
+                deny("agent hobi: not on the agent channel")
+            );
+        }
     }
 }

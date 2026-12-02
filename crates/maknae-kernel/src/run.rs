@@ -36,8 +36,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use maknae_audit_append::{
-    AuditEmit, AuditRecord, EgressAudit, EgressStatus, GraphAudit, Integrity, Outcome, Seq,
-    SessionIds, Source, Subject, Where,
+    AuditEmit, AuditRecord, ConnectionStatus, EgressAudit, EgressStatus, GraphAudit, Integrity,
+    Outcome, Seq, SessionIds, Source, Subject, Where,
 };
 use maknae_config::TransportConfig;
 use maknae_graph::baseline::BaselineLayer;
@@ -739,6 +739,7 @@ pub(crate) fn make_record(
         mutation: None,
         egress: None,
         board: None,
+        connection: None,
         notices: Vec::new(),
         conversation: None,
         graph: None,
@@ -1402,6 +1403,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 stamped: session.agent().map(|agent| (agent.clone(), task.clone())),
                 timeout: authz_decide_timeout,
                 forges: Arc::clone(live.forges()),
+                proxies: Arc::clone(&agents.proxies),
             };
             crate::tool_invoke::serve_tool_invoke(
                 &mut stream,
@@ -3065,6 +3067,54 @@ pub(crate) fn prompt_refusal_record(
     rec.subject.user = admitted_user(f.peer_user);
     let mut rec = decision_record(rec, f.role, f.rule);
     rec.conversation = Some(f.conversation.to_owned());
+    rec
+}
+
+pub(crate) struct ConnectionRecordFacts<'a> {
+    pub(crate) host: &'a str,
+    pub(crate) socket: &'a str,
+    pub(crate) peer_uid: u32,
+    pub(crate) peer_user: Option<&'a str>,
+    pub(crate) session_id: u64,
+    pub(crate) seq: u64,
+    pub(crate) au3_1: &'a serde_json::Value,
+}
+
+/// One `proxy.connection.<status>` record; a refusal is a `deny`, the rest are `allow`. The
+/// subject is the socket's peer; the role and rule are the decision's for the grant.
+pub(crate) fn connection_record(
+    f: &ConnectionRecordFacts<'_>,
+    recorded: &crate::proxy_socket::Recorded,
+) -> AuditRecord {
+    let (status, audit, posture) = (recorded.status, recorded.audit.clone(), recorded.posture);
+    let object =
+        (!audit.host.is_empty()).then(|| crate::proxy_socket::host_port(&audit.host, audit.port));
+    let result = match status {
+        ConnectionStatus::Refused => "deny",
+        ConnectionStatus::Admitted | ConnectionStatus::Closed | ConnectionStatus::Unobserved => {
+            "allow"
+        }
+    };
+    let reason = audit
+        .reason
+        .clone()
+        .unwrap_or_else(|| status.as_str().to_owned());
+    let action = format!("proxy.connection.{}", status.as_str());
+    let mut rec = request_outcome_record(
+        f.host,
+        f.socket,
+        f.peer_uid,
+        None,
+        f.peer_user,
+        recorded.cited.role,
+        recorded.cited.rule.as_ref(),
+        f.session_id,
+        f.seq,
+        (&action, object.as_deref(), None),
+        (result, &reason, posture),
+        f.au3_1,
+    );
+    rec.connection = Some(audit);
     rec
 }
 
@@ -6344,6 +6394,7 @@ pub struct AgentAdmission {
     pub control: crate::control::ControlBreakers,
     pub homes: crate::authz::Homes,
     pub mutations: crate::mutation::Mutations,
+    pub proxies: Arc<crate::proxy_identity::ProxyIdentities>,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -6364,6 +6415,7 @@ impl AgentAdmission {
             control: Default::default(),
             homes: Default::default(),
             mutations: Default::default(),
+            proxies: Default::default(),
         }
     }
 }
@@ -8288,6 +8340,7 @@ where
             control: Default::default(),
             homes: Default::default(),
             mutations: Default::default(),
+            proxies: Default::default(),
         }
     }
 
@@ -11768,6 +11821,7 @@ async fn boot_after_sink(
         boot,
         transport,
         egress: egress_cfg,
+        proxy: proxy_cfg,
         audit,
         principal,
         deployment,
@@ -12172,6 +12226,7 @@ async fn boot_after_sink(
         deployment,
         conversations,
         &trust_domain,
+        proxy_cfg,
     )
     .await;
 
@@ -12223,6 +12278,7 @@ async fn serve_after_mint<B>(
     deployment: maknae_config::Deployment,
     conversations: Arc<dyn ConversationStore>,
     trust_domain: &str,
+    proxy_cfg: maknae_config::ProxyConfig,
 ) -> Result<ServeOutcome, String>
 where
     B: maknae_authz_basic::Baseline,
@@ -12232,6 +12288,10 @@ where
             "maknaed: deployment.mode is {}; no client listener is bound",
             deployment.mode.as_str()
         );
+        journal(crate::proxy_socket::not_bound(
+            &proxy_cfg.socket_path,
+            &format!("deployment.mode is {}", deployment.mode.as_str()),
+        ));
         let signalled = install_shutdown_signal()?;
         return Ok(tokio::select! {
             _ = signalled => ServeOutcome::GracefulShutdown,
@@ -12328,6 +12388,15 @@ where
         Arc::new(crate::task::PlaneSigner(Arc::clone(client))),
         reach,
     );
+    let proxy = serve_proxy_socket(
+        &proxy_cfg,
+        &authorizer,
+        &agents.proxies,
+        sink,
+        &wctx,
+        &session_ids,
+        &transport,
+    );
     let sweep_stop = Arc::new(tokio::sync::Notify::new());
     let mut sweeper = tokio::spawn(sweep_tasks(
         agents.clone(),
@@ -12404,6 +12473,9 @@ where
         }),
     )
     .await;
+    if let Some(proxy) = proxy {
+        proxy.stop().await;
+    }
     let stop_seq = Seq::new();
     let stop_ctx = BootCtx {
         event: "task",
@@ -12420,6 +12492,71 @@ where
     );
     let drained = *drain.borrow();
     Ok(crate::handler::after_drain(outcome, drained))
+}
+
+/// The proxy socket's serve task, or `None` with the reason journaled when it is not bound.
+fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
+    cfg: &maknae_config::ProxyConfig,
+    authorizer: &Arc<crate::composition::Composition<B>>,
+    identities: &Arc<crate::proxy_identity::ProxyIdentities>,
+    sink: &Arc<maknae_audit_append::AuditSink>,
+    wctx: &WhereCtx,
+    session_ids: &Arc<SessionIds>,
+    transport: &maknae_config::TransportConfig,
+) -> Option<
+    crate::proxy_socket::ProxyServing<
+        crate::composition::Composition<B>,
+        maknae_audit_append::AuditSink,
+    >,
+> {
+    use maknae_config::ReaderLookup;
+    let path = cfg.socket_path.display();
+    let account = match crate::proxy_socket::proxy_account(|name| {
+        maknae_vault::NssAccounts::HOST.account(name)
+    }) {
+        Ok(account) => account,
+        Err(why) => {
+            journal(crate::proxy_socket::not_bound(&cfg.socket_path, &why));
+            return None;
+        }
+    };
+    let gid = nix::unistd::Gid::from_raw(account.gid);
+    let listener = match maknae_vault::bind_group_gated_uds(&cfg.socket_path, Some(gid)) {
+        Ok(listener) => listener,
+        Err(e) => {
+            journal(crate::proxy_socket::not_bound(
+                &cfg.socket_path,
+                &e.to_string(),
+            ));
+            return None;
+        }
+    };
+    let channel = Arc::new(crate::proxy_socket::ProxyChannel::new(
+        Arc::clone(authorizer),
+        Arc::clone(identities),
+        crate::handler::AUTHZ_DECIDE_TIMEOUT,
+    ));
+    let trail = Arc::new(crate::proxy_socket::ProxyTrail {
+        emit: Arc::clone(sink),
+        host: wctx.host.clone(),
+        socket: path.to_string(),
+        proxy_uid: account.uid,
+        au3_1: wctx.au3_1.clone(),
+        session_ids: Arc::clone(session_ids),
+        append_bound: AUDIT_APPEND_TIMEOUT,
+    });
+    let task = tokio::spawn(crate::proxy_socket::serve_proxy(
+        listener,
+        Arc::clone(&channel),
+        Arc::clone(&trail),
+        Duration::from_millis(transport.read_timeout_ms),
+        transport.max_connections as usize,
+    ));
+    Some(crate::proxy_socket::ProxyServing {
+        task,
+        channel,
+        trail,
+    })
 }
 
 /// The control listener's facts gate and admission: the data plane's, under `breakers`.
@@ -14908,6 +15045,140 @@ fn unwrap_tool_invoke(verb: &mut Verb) -> Result<(), maknae_proto::tool::Signatu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maknae_audit_append::ConnectionAudit;
+
+    fn connection_facts(au: &serde_json::Value) -> ConnectionRecordFacts<'_> {
+        ConnectionRecordFacts {
+            host: "h",
+            socket: "s",
+            peer_uid: 995,
+            peer_user: Some("_maknae-proxy"),
+            session_id: 7,
+            seq: 9,
+            au3_1: au,
+        }
+    }
+
+    fn connection_audit(reason: Option<&str>) -> ConnectionAudit {
+        ConnectionAudit {
+            invocation: Some("inv-1".into()),
+            ticket: None,
+            uid: Some(1001),
+            host: "example.com".into(),
+            port: 443,
+            stage: Some("peer".into()),
+            reason: reason.map(str::to_owned),
+            bytes_up: 10,
+            bytes_down: 20,
+            duration_ms: 30,
+        }
+    }
+
+    fn recorded(
+        status: ConnectionStatus,
+        audit: ConnectionAudit,
+        posture: &'static str,
+    ) -> crate::proxy_socket::Recorded {
+        crate::proxy_socket::Recorded {
+            status,
+            audit,
+            posture,
+            cited: crate::proxy_socket::Cited::default(),
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_is_a_deny_naming_its_stage_and_reason() {
+        let au = serde_json::json!({});
+        let rec = connection_record(
+            &connection_facts(&au),
+            &recorded(
+                ConnectionStatus::Refused,
+                connection_audit(Some("uid mismatch")),
+                "enforcing",
+            ),
+        );
+        assert_eq!(rec.action, "proxy.connection.refused");
+        assert_eq!(rec.object.as_deref(), Some("example.com:443"));
+        assert_eq!(rec.outcome.result, "deny");
+        assert_eq!(rec.outcome.reason, "uid mismatch");
+        assert_eq!(rec.outcome.posture, "enforcing");
+        assert_eq!(rec.source.uid, 995);
+        assert_eq!(rec.subject.role, None);
+        assert!(rec.rule.is_none());
+        let c = rec.connection.unwrap();
+        assert_eq!(c.stage.as_deref(), Some("peer"));
+        assert_eq!(c.uid, Some(1001));
+        assert_eq!((c.bytes_up, c.bytes_down, c.duration_ms), (10, 20, 30));
+    }
+
+    #[test]
+    fn a_connection_record_carries_the_role_and_rule_its_decision_cited() {
+        let au = serde_json::json!({});
+        let mut r = recorded(
+            ConnectionStatus::Admitted,
+            connection_audit(None),
+            "authorized",
+        );
+        r.cited = crate::proxy_socket::Cited {
+            role: Some("sentinel-566-role"),
+            rule: Some(RuleCitation {
+                node: 7,
+                key: "sentinel-566-key".into(),
+                section: "roles".into(),
+            }),
+        };
+        let rec = connection_record(&connection_facts(&au), &r);
+        assert_eq!(rec.subject.role.as_deref(), Some("sentinel-566-role"));
+        assert_eq!(rec.subject.user.as_deref(), Some("_maknae-proxy"));
+        let shown = serde_json::to_string(&rec.rule).unwrap();
+        assert!(shown.contains("sentinel-566-key"), "{shown}");
+    }
+
+    #[test]
+    fn a_connection_with_no_host_names_no_object() {
+        let au = serde_json::json!({});
+        let mut audit = connection_audit(Some("no such ticket"));
+        audit.host = String::new();
+        audit.port = 0;
+        let rec = connection_record(
+            &connection_facts(&au),
+            &recorded(ConnectionStatus::Refused, audit, "unauthorized"),
+        );
+        assert_eq!(rec.object, None);
+    }
+
+    #[test]
+    fn an_ipv6_address_host_is_bracketed_in_the_object() {
+        let au = serde_json::json!({});
+        let mut audit = connection_audit(None);
+        audit.host = "2001:db8::1".into();
+        let rec = connection_record(
+            &connection_facts(&au),
+            &recorded(ConnectionStatus::Admitted, audit, "authorized"),
+        );
+        assert_eq!(rec.object.as_deref(), Some("[2001:db8::1]:443"));
+        assert_eq!(rec.connection.unwrap().host, "2001:db8::1");
+    }
+
+    #[test]
+    fn an_admitted_closed_or_unobserved_connection_is_an_allow_whose_reason_defaults_to_its_status()
+    {
+        let au = serde_json::json!({});
+        for (status, name) in [
+            (ConnectionStatus::Admitted, "admitted"),
+            (ConnectionStatus::Closed, "closed"),
+            (ConnectionStatus::Unobserved, "unobserved"),
+        ] {
+            let rec = connection_record(
+                &connection_facts(&au),
+                &recorded(status, connection_audit(None), "enforcing"),
+            );
+            assert_eq!(rec.action, format!("proxy.connection.{name}"));
+            assert_eq!(rec.outcome.result, "allow");
+            assert_eq!(rec.outcome.reason, name);
+        }
+    }
 
     #[test]
     fn a_configured_tool_call_keeps_its_shape_and_slots_through_the_unwrap() {

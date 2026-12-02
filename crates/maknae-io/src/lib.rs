@@ -62,6 +62,8 @@ mod host_facts;
 pub mod mutation;
 pub mod normalize;
 mod page;
+pub mod peer_identity;
+pub mod peercred;
 pub mod program;
 pub mod secret;
 pub use filter::{FilterError, LeakHook, Screened, Source, ValueFilter, ValueFilterBuilder};
@@ -71,6 +73,7 @@ pub use secret::{
 };
 mod strategy;
 mod syscall;
+pub mod tcp_owner;
 mod term;
 mod walk;
 mod write;

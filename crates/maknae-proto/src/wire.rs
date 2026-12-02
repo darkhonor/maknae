@@ -899,6 +899,11 @@ pub enum Payload {
     BoardSeen,
     /// A configured tool call was permitted; its signed launch is the response's one obligation.
     ToolPermitted,
+    /// [`Payload::ToolPermitted`] for a launch whose entry reaches the network through the
+    /// proxy; `identity` is the bearer the front end hands the tool, never part of the obligation.
+    ToolPermittedProxy {
+        identity: crate::ProxyIdentityHex,
+    },
 }
 
 pub const TOOL_CATALOG_ENVELOPE: usize = 1024;
@@ -5376,6 +5381,21 @@ mod tests {
         let old: PreChangeObligation = ciborium::from_reader(bytes.as_slice()).unwrap();
         assert_eq!(old.id, signed.id);
         assert_eq!(old.params, signed.params);
+    }
+
+    #[test]
+    fn tool_permitted_proxy_carries_the_identity_and_prints_none_of_it() {
+        let hex = "5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe0001";
+        let identity = crate::ProxyIdentityHex::new(zeroize::Zeroizing::new(hex.into())).unwrap();
+        let payload = Payload::ToolPermittedProxy { identity };
+        let response = Response {
+            obligations: Some(vec![signed_launch(7)]),
+            ..Response::new(PROTOCOL_VERSION, RespResult::Ok(payload.clone()), None)
+        };
+        let bytes = encode_response(&response).unwrap();
+        assert_eq!(decode_response(&bytes).unwrap(), response);
+        assert_ne!(payload, Payload::ToolPermitted);
+        assert!(!format!("{response:?}").contains("5e17e1d0"));
     }
 
     #[test]

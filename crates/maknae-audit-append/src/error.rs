@@ -17,6 +17,8 @@ pub enum AuditError {
     Serialize(String),
     /// A trail that must already exist does not.
     Missing(PathBuf),
+    /// The append was not confirmed within the bound; the write may still land.
+    Unconfirmed(std::time::Duration),
 }
 
 impl std::fmt::Display for AuditError {
@@ -39,6 +41,11 @@ impl std::fmt::Display for AuditError {
             AuditError::Missing(path) => {
                 write!(f, "the audit trail {} is missing", path.display())
             }
+            AuditError::Unconfirmed(bound) => write!(
+                f,
+                "primary audit sink write failed: audit append unconfirmed within {}ms; the record may still land (failing closed)",
+                bound.as_millis()
+            ),
         }
     }
 }
@@ -60,6 +67,7 @@ mod tests {
             AuditError::ReadPrimary("short read".into()),
             AuditError::Serialize("bad utf8".into()),
             AuditError::Missing(PathBuf::from("/var/log/maknae/audit.jsonl")),
+            AuditError::Unconfirmed(std::time::Duration::from_millis(5)),
         ];
         for e in cases {
             assert!(!format!("{e}").is_empty());

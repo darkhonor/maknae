@@ -60,9 +60,10 @@ load_agent_profile() {
 case "$1" in
     configure)
         # --- Users/groups (Jackrabbit §4.6 / §9.1) ------------------------------
-        # FOUR identities by construction: the `_maknae` daemon account
+        # FIVE identities by construction: the `_maknae` daemon account
         # (primary group `_maknae`), the separate `maknae` OPERATOR group, the
-        # `_maknae-egress` deputy, and the `maknae-agents` agent group. Prefer
+        # `_maknae-egress` deputy, the `_maknae-proxy` forward proxy, and the
+        # `maknae-agents` agent group. Prefer
         # systemd-sysusers (reads /usr/lib/sysusers.d/maknae.conf); fall back to
         # groupadd/useradd on hosts without it.
         #
@@ -96,6 +97,15 @@ case "$1" in
                     --comment "Maknae egress deputy" _maknae-egress
         fi
 
+        # #566: the forward proxy's account, its own group (sysusers `u` line).
+        if ! getent group _maknae-proxy >/dev/null 2>&1; then
+            groupadd --system _maknae-proxy
+        fi
+        if ! getent passwd _maknae-proxy >/dev/null 2>&1; then
+            useradd --system -g _maknae-proxy -d /nonexistent -s /usr/sbin/nologin \
+                    --comment "Maknae forward proxy" _maknae-proxy
+        fi
+
         # --- §4.6 directory ownership + modes (no %attr on deb) ------------------
         # The loader fail-closes on any world bit for config paths, so directory
         # modes are load-bearing. Set them explicitly, not via umask.
@@ -118,6 +128,13 @@ case "$1" in
         # intact.
         chown root:_maknae /etc/maknae/authz.yaml /etc/maknae/bindings.yaml /etc/maknae/maknae.yaml /etc/maknae/sensitive.yaml 2>/dev/null || :
         chmod 0640         /etc/maknae/authz.yaml /etc/maknae/bindings.yaml /etc/maknae/maknae.yaml /etc/maknae/sensitive.yaml 2>/dev/null || :
+
+        # #566: proxy.yaml is read by the proxy alone, which is in neither root nor
+        # _maknae; /etc/maknae reaches it by the same user ACL as the deputy's.
+        chown root:_maknae-proxy /etc/maknae/proxy.yaml 2>/dev/null || :
+        chmod 0640               /etc/maknae/proxy.yaml 2>/dev/null || :
+        setfacl -P -n -m u:_maknae-proxy:rx /etc/maknae 2>/dev/null || \
+            echo "maknae: setfacl failed — grant _maknae-proxy rx on /etc/maknae or the proxy cannot start" >&2
 
         # Root-held until the audit block below hands it to _maknae.
         install -d -m 0700 -o root    -g root    /var/log/maknae
@@ -173,6 +190,7 @@ case "$1" in
             # profiles load — which is exactly what a per-daemon literal here
             # invites. Add a line whenever a daemon is added.
             apparmor_parser -r /etc/apparmor.d/usr.bin.maknae-egress 2>/dev/null || :
+            apparmor_parser -r /etc/apparmor.d/usr.bin.maknae-proxy 2>/dev/null || :
             load_agent_profile || exit 1
         fi
 
@@ -196,6 +214,7 @@ case "$1" in
             [ -d /run/maknae-egress ] && chmod 0751 /run/maknae-egress 2>/dev/null || :
             systemctl try-restart maknae-egress.socket 2>/dev/null || :
             systemctl try-restart maknae-egress.service 2>/dev/null || :
+            systemctl try-restart maknae-proxy.service 2>/dev/null || :
             restart_agent_instances || exit 1
         fi
         ;;

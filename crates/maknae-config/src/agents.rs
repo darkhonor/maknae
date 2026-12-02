@@ -1126,6 +1126,17 @@ mod tests {
     }
 
     #[test]
+    fn the_proxy_account_is_refused_by_name_alone() {
+        let mut a = account();
+        a.named_groups = vec![];
+        a.name = "_maknae-proxy".into();
+        assert_eq!(
+            check(&a, &[]),
+            Err(AccountRefusal::MaknaeDaemonAccount("_maknae-proxy".into()))
+        );
+    }
+
+    #[test]
     fn each_refusal_in_order() {
         let in_use = vec![("suga".to_string(), 990), ("jin".to_string(), 0)];
         let mut worst = account();

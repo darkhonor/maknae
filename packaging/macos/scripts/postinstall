@@ -13,6 +13,7 @@ RECEIPT="/usr/local/var/db/maknae/install-receipt.plist"
 # preinstall's dscl -create would abort the whole install.
 MUID="$(plutil -extract MaknaeUID raw -o - "$RECEIPT" 2>/dev/null || echo 0)"
 MGID="$(plutil -extract MaknaeGID raw -o - "$RECEIPT" 2>/dev/null || echo 0)"
+PGID="$(plutil -extract MaknaeProxyGID raw -o - "$RECEIPT" 2>/dev/null || echo 0)"
 
 # --- config: FIRST-INSTALL-ONLY, the conffile equivalent ---------------------
 # macOS has no dpkg `conffiles` / rpm `%config(noreplace)`. A .pkg payload ALWAYS
@@ -90,6 +91,8 @@ WAS_LOADED="$(sed -n 2p "$KIND_FILE" 2>/dev/null || echo false)"
 EGRESS_WAS_LOADED="$(sed -n 3p "$KIND_FILE" 2>/dev/null || echo false)"
 EGRESS_PLIST_EXISTED="$(sed -n 4p "$KIND_FILE" 2>/dev/null || echo false)"
 SYNC_PLIST_EXISTED="$(sed -n 5p "$KIND_FILE" 2>/dev/null || echo false)"
+PROXY_WAS_LOADED="$(sed -n 6p "$KIND_FILE" 2>/dev/null || echo false)"
+PROXY_PLIST_EXISTED="$(sed -n 7p "$KIND_FILE" 2>/dev/null || echo false)"
 rm -f "$KIND_FILE"
 disabled_state() {
     case "$(launchctl print-disabled system 2>/dev/null)" in
@@ -97,7 +100,7 @@ disabled_state() {
         *) echo "not disabled" ;;
     esac
 }
-DISABLE_MAKNAED=false; DISABLE_EGRESS=false; DISABLE_SYNC=false
+DISABLE_MAKNAED=false; DISABLE_EGRESS=false; DISABLE_PROXY=false; DISABLE_SYNC=false
 if [ "$KIND" = "fresh" ]; then DISABLE_MAKNAED=true; fi
 # The deputy follows the same rule, and is also disabled on an upgrade from a
 # package that did not ship it: its plist is new in /Library/LaunchDaemons and
@@ -106,15 +109,21 @@ EGRESS_LABEL="io.maknae.maknae-egress"
 if [ "$KIND" = "fresh" ] || [ "$EGRESS_PLIST_EXISTED" != "true" ]; then
     DISABLE_EGRESS=true
 fi
+PROXY_LABEL="io.maknae.maknae-proxy"
+if [ "$KIND" = "fresh" ] || [ "$PROXY_PLIST_EXISTED" != "true" ]; then
+    DISABLE_PROXY=true
+fi
 SYNC_LABEL="io.maknae.policy-sync"
 if [ "$KIND" = "fresh" ] || [ "$SYNC_PLIST_EXISTED" != "true" ]; then
     DISABLE_SYNC=true
 fi
 [ "$DISABLE_MAKNAED" = false ] || launchctl disable "system/$LABEL" 2>/dev/null || :
 [ "$DISABLE_EGRESS" = false ] || launchctl disable "system/$EGRESS_LABEL" 2>/dev/null || :
+[ "$DISABLE_PROXY" = false ] || launchctl disable "system/$PROXY_LABEL" 2>/dev/null || :
 [ "$DISABLE_SYNC" = false ] || launchctl disable "system/$SYNC_LABEL" 2>/dev/null || :
 [ "$DISABLE_MAKNAED" = false ] || verify "launchctl disable $LABEL" disabled "$(disabled_state "$LABEL")"
 [ "$DISABLE_EGRESS" = false ] || verify "launchctl disable $EGRESS_LABEL" disabled "$(disabled_state "$EGRESS_LABEL")"
+[ "$DISABLE_PROXY" = false ] || verify "launchctl disable $PROXY_LABEL" disabled "$(disabled_state "$PROXY_LABEL")"
 [ "$DISABLE_SYNC" = false ] || verify "launchctl disable $SYNC_LABEL" disabled "$(disabled_state "$SYNC_LABEL")"
 
 install -d -m 0750 -o 0 -g "$MGID" "$ETC"
@@ -123,6 +132,18 @@ for f in authz.yaml maknae.yaml sensitive.yaml; do
         install -m 0640 -o 0 -g "$MGID" "$DEFAULTS/$f" "$ETC/$f"
     fi
 done
+# proxy.yaml is read by the proxy alone, which is in neither root nor _maknae: root:_maknae-proxy
+# 0640, reached through an ACE on /etc/maknae (list and search, never write).
+if [ ! -e "$ETC/proxy.yaml" ] && [ ! -h "$ETC/proxy.yaml" ]; then
+    install -m 0640 -o 0 -g "$PGID" "$DEFAULTS/proxy.yaml" "$ETC/proxy.yaml"
+fi
+chown "0:$PGID" "$ETC/proxy.yaml" 2>/dev/null || :
+chmod 0640      "$ETC/proxy.yaml" 2>/dev/null || :
+verify "$ETC/proxy.yaml ownership/mode" "0 $PGID 640" "$(stat -f '%u %g %Lp' "$ETC/proxy.yaml")"
+if ! ls -led "$ETC" | grep -Eqx ' *[0-9]+: user:_maknae-proxy allow list,search'; then
+    chmod -h +a "user:_maknae-proxy allow list,search" "$ETC" 2>/dev/null || \
+        echo "maknae: could not grant _maknae-proxy list,search on $ETC; the proxy cannot start" >&2
+fi
 # Fresh install only (no store yet): a bindings.yaml root removed stays removed;
 # maknaed keeps enforcing the bindings it holds and `maknae policy sync` restores the file.
 CONFIGS=("$ETC/authz.yaml" "$ETC/maknae.yaml" "$ETC/sensitive.yaml")
@@ -262,6 +283,13 @@ fi
 if [ "$DISABLE_EGRESS" = false ] && [ "$EGRESS_WAS_LOADED" = "true" ]; then
     launchctl kickstart -k "system/$EGRESS_LABEL" || {
         echo "maknae: could not restart $EGRESS_LABEL onto the new binary — the old process may still be running" >&2
+        exit 1
+    }
+fi
+
+if [ "$DISABLE_PROXY" = false ] && [ "$PROXY_WAS_LOADED" = "true" ]; then
+    launchctl kickstart -k "system/$PROXY_LABEL" || {
+        echo "maknae: could not restart $PROXY_LABEL onto the new binary — the old process may still be running" >&2
         exit 1
     }
 fi

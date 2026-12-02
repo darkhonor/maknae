@@ -301,7 +301,7 @@ impl AuditSink {
                 Ok(joined) => joined,
                 Err(_elapsed) => {
                     self.mirror_journald(rec, PrimaryOutcome::WriteUnconfirmed);
-                    return Err(unconfirmed(b));
+                    return Err(AuditError::Unconfirmed(b));
                 }
             },
         };
@@ -375,13 +375,6 @@ impl Drop for SlotRelease {
     }
 }
 
-fn unconfirmed(bound: Duration) -> AuditError {
-    AuditError::WritePrimary(format!(
-        "audit append unconfirmed within {}ms; the record may still land",
-        bound.as_millis()
-    ))
-}
-
 fn write_line(file: &Mutex<Primary>, line: &str, busy: &WriterBusy) -> Result<(), AuditError> {
     // A writer panic may leave a partial JSONL line. Appending after it would
     // acknowledge a record spliced into that line, not a durable valid record.
@@ -431,7 +424,7 @@ pub trait AuditEmit {
         async move {
             match tokio::time::timeout(bound, fut).await {
                 Ok(r) => r,
-                Err(_) => Err(unconfirmed(bound)),
+                Err(_) => Err(AuditError::Unconfirmed(bound)),
             }
         }
     }
@@ -509,6 +502,7 @@ mod tests {
             mutation: None,
             egress: None,
             board: None,
+            connection: None,
             notices: Vec::new(),
             conversation: None,
             graph: None,
@@ -961,7 +955,7 @@ mod tests {
             .append_within(&sample_record(), std::time::Duration::from_millis(50))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("unconfirmed"), "{err}");
+        assert!(matches!(err, AuditError::Unconfirmed(_)), "{err}");
         assert_eq!(
             sink.breaker.lock().unwrap().in_flight_len(),
             1,
@@ -1011,7 +1005,11 @@ mod tests {
                 .append_within(&sample_record(), std::time::Duration::from_millis(5))
                 .await
                 .expect_err("a wedged append times out");
-            assert!(err.to_string().contains("unconfirmed"), "{err}");
+            assert!(matches!(err, AuditError::Unconfirmed(_)), "{err}");
+            assert_eq!(
+                err.to_string(),
+                "primary audit sink write failed: audit append unconfirmed within 5ms; the record may still land (failing closed)"
+            );
         }
         assert_eq!(
             sink.breaker.lock().unwrap().in_flight_len(),
@@ -1063,7 +1061,7 @@ mod tests {
             .emit_within(&sample_record(), std::time::Duration::from_millis(20))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("unconfirmed"), "{err}");
+        assert!(matches!(err, AuditError::Unconfirmed(_)), "{err}");
     }
 
     #[cfg(target_os = "linux")] // journald socket round-trip: the macOS mirror ignores the injected path, so no datagram ever arrives and recv_text's expect() would panic after its 2s timeout
@@ -1758,7 +1756,7 @@ mod tests {
         let rec = scan_record("a", 1, 0);
         let first = sink.append_within(&rec, Duration::from_millis(100)).await;
         assert!(
-            matches!(&first, Err(AuditError::WritePrimary(m)) if m.contains("unconfirmed")),
+            matches!(&first, Err(AuditError::Unconfirmed(_))),
             "{first:?}"
         );
         let second = tokio::time::timeout(Duration::from_secs(1), sink.append(&rec))

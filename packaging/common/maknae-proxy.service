@@ -1,0 +1,39 @@
+[Unit]
+Description=maknae forward proxy (maknae-proxy)
+Documentation=https://github.com/darkhonor/maknae
+After=maknaed.service network-online.target nss-user-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=_maknae-proxy
+ExecStart=/usr/bin/maknae-proxy
+LimitNOFILE=65536
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy HOSTALIASES RES_OPTIONS LOCALDOMAIN
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

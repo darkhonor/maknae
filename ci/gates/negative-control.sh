@@ -110,6 +110,47 @@ expect_accept() { # <label> <expected-stdout-substring> <cmd...> — a gate must
   fi
 }
 
+expect_reject_without() { # <label> <expected-FAIL-substring> <forbidden-substring> <cmd...>
+  # `expect_reject_because` PLUS a string that must NOT appear. A success line
+  # printed before the work is the exact defect: the gate fails, and its stdout
+  # still says `ok`.
+  local label="$1" why="$2" forbid="$3"; shift 3; total=$((total+1))
+  local out rc
+  if out="$("$@" 2>&1)"; then rc=0; else rc=$?; fi
+  if [ "$rc" -ne 0 ] && grep -q "FAIL" <<<"$out" && grep -qF -- "$why" <<<"$out" \
+     && ! grep -qF -- "$forbid" <<<"$out"; then
+    echo "neg-ok: [$label] gate rejected for '$why' and never said '$forbid'"; pass=$((pass+1))
+  elif [ "$rc" -eq 0 ]; then
+    echo "NEG-FAIL: [$label] gate did NOT reject the fixture"
+  elif grep -qF -- "$forbid" <<<"$out"; then
+    echo "NEG-FAIL: [$label] gate rejected but its output ALSO carries '$forbid': $out"
+  else
+    echo "NEG-FAIL: [$label] gate exited $rc without the expected rejection (wanted '$why'): $out"
+  fi
+}
+
+repo_root="$(cd "$here/../.." && pwd)"
+
+NC_PARTS=4
+nc_only=""
+case "$#:${1:-}" in
+  0:) ;;
+  2:--part)
+    if ! [[ "$2" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+      echo "FAIL: negative-control: --part takes N/M, got '$2'"; exit 2
+    fi
+    if [ "${BASH_REMATCH[2]}" != "$NC_PARTS" ]; then
+      echo "FAIL: negative-control: the caller runs ${BASH_REMATCH[2]} parts; this script has $NC_PARTS"; exit 2
+    fi
+    if [ "${BASH_REMATCH[1]}" -gt "$NC_PARTS" ]; then
+      echo "FAIL: negative-control: part ${BASH_REMATCH[1]} does not exist; this script has $NC_PARTS"; exit 2
+    fi
+    nc_only="${BASH_REMATCH[1]}" ;;
+  *) echo "FAIL: negative-control: usage: negative-control.sh [--part N/$NC_PARTS]"; exit 2 ;;
+esac
+nc_part() { [ -z "$nc_only" ] || [ "$nc_only" = "$1" ]; }
+
+if nc_part 1; then
 # Fixture A — optional privileged dep → must trip p1-manifest-lint.sh
 tmpA="$(mktemp -d -p "$NC_TMP")"; mkdir -p "$tmpA/crates/shared/src" "$tmpA/crates/maknae-kernel/src" "$tmpA/bins"
 cat > "$tmpA/Cargo.toml" <<'EOF'
@@ -175,8 +216,8 @@ p2_fixture() { # [<member>:<crate>]... — each <member> takes a normal dependen
   local fixture members m edge dir kind
   fixture="$(mktemp -d -p "$NC_TMP")"
   members=''
-  for m in "${PRIVILEGED_CRATES[@]}" maknae-loop maknae-agent maknaed maknae maknae-agentd maknae-egress maknae-spifc; do
-    case "$m" in maknaed|maknae|maknae-agentd|maknae-egress|maknae-spifc) dir="bins/$m"; kind=bin ;; *) dir="crates/$m"; kind=lib ;; esac
+  for m in "${PRIVILEGED_CRATES[@]}" maknae-loop maknae-agent maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc; do
+    case "$m" in maknaed|maknae|maknae-agentd|maknae-egress|maknae-proxy|maknae-spifc) dir="bins/$m"; kind=bin ;; *) dir="crates/$m"; kind=lib ;; esac
     mkdir -p "$fixture/$dir/src"
     {
       printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2021"\n[dependencies]\n' "$m"
@@ -222,6 +263,9 @@ expect_reject_because "p2/daemon-links-loop" \
 expect_reject_because "p2/egress-links-loop" \
   "untrusted loop crate 'maknae-loop' is reachable from 'maknae-egress' (P2-loop)" \
   "$here/p2-invert-tree.sh" "$(p2_fixture maknae-egress:maknae-loop)"
+expect_reject_because "p2/loop-reachable-from-proxy" \
+  "untrusted loop crate 'maknae-loop' is reachable from 'maknae-proxy' (P2-loop)" \
+  "$here/p2-invert-tree.sh" "$(p2_fixture maknae-proxy:maknae-loop)"
 expect_reject_because "p2/spifc-links-agent" \
   "untrusted loop crate 'maknae-agent' is reachable from 'maknae-spifc' (P2-loop)" \
   "$here/p2-invert-tree.sh" "$(p2_fixture maknae-spifc:maknae-agent)"
@@ -651,7 +695,7 @@ frp_fixture() {
   cat > "$root/Cargo.toml" <<'EOF_G'
 [workspace]
 resolver = "3"
-members = ["crates/maknae-config", "crates/maknae-vault", "crates/maknae-crypto", "crates/maknae-loop", "crates/maknae-audit-append", "bins/maknaed", "bins/maknae", "bins/maknae-agentd", "bins/maknae-egress", "bins/maknae-spifc"]
+members = ["crates/maknae-config", "crates/maknae-vault", "crates/maknae-crypto", "crates/maknae-loop", "crates/maknae-audit-append", "bins/maknaed", "bins/maknae", "bins/maknae-agentd", "bins/maknae-egress", "bins/maknae-proxy", "bins/maknae-spifc"]
 EOF_G
   for crate in maknae-config maknae-vault maknae-crypto maknae-loop maknae-audit-append; do
     mkdir -p "$root/crates/$crate/src"
@@ -666,7 +710,7 @@ hermetic-test-seam = []
 test-support = []
 EOF_G
   done
-  for bin in maknaed maknae maknae-agentd maknae-egress maknae-spifc; do
+  for bin in maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc; do
     mkdir -p "$root/bins/$bin/src"
     echo 'fn main() {}' > "$root/bins/$bin/src/main.rs"
     {
@@ -694,6 +738,8 @@ expect_reject_because "feature-resolution-pin/agentd-enables-audit-append-test-s
   "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-agentd maknae-audit-append test-support)"
 expect_reject_because "feature-resolution-pin/agentd-enables-vault-test-support" "maknae-agentd's normal resolution enables maknae-vault/test-support" \
   "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-agentd maknae-vault test-support)"
+expect_reject_because "feature-resolution-pin/proxy-enables-config-seam" "maknae-proxy's normal resolution enables hermetic-test-seam" \
+  "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-proxy maknae-config hermetic-test-seam)"
 expect_accept "feature-resolution-pin/clean" "feature-resolution-pin: ok" \
   "$here/feature-resolution-pin.sh" "$(frp_fixture "" "" "")"
 
@@ -703,7 +749,10 @@ expect_accept "feature-resolution-pin/clean" "feature-resolution-pin: ok" \
 # has been OBSERVED failing, and that observation must be re-run on every PR.
 VOCAB_DEFAULT='pub(crate) const ACTION_VOCABULARY: [&str; 1] = ["admin.status"];'
 VOCAB_ROW='action-vocab	admin.status	subject-limitable	a `subjects:` actions list may limit it; it never grants'
-# Every fixture carries this vocabulary line and its row together (#608).
+CHANNEL_DEFAULT='pub const CHANNEL_ACTIONS: &[&str] = &["net.connect"];'
+CHANNEL_ROW="channel-action	net.connect	tool-invoke-grant	decided on its own channel, never for a Verb; permitted only on the role's \`tool.invoke\` grant"
+# Every fixture carries this vocabulary line and its row together (#608), and the channel
+# line and its row (#566).
 vocab_fixture() { # <manifest-body> — builds a minimal repo the gate can read
   local fixture
   fixture="$(mktemp -d -p "$NC_TMP")"
@@ -714,6 +763,7 @@ vocab_fixture() { # <manifest-body> — builds a minimal repo the gate can read
   # extra `verb_to_action` arm (default empty) for probes that carry a term.
   cat > "$fixture/crates/maknae-kernel/src/handler.rs" <<FIX
 pub const KERNEL_ACTIONS: [&str; 1] = ["kernel.contain"];
+${6-$CHANNEL_DEFAULT}
 pub fn verb_to_action(verb: &Verb) -> &'static str {
     match verb {
         Verb::Ping => "liveness.ping",
@@ -740,6 +790,7 @@ FIX
     printf '%s' "$1"
     case "$1" in '' | *$'\n') ;; *) printf '\n' ;; esac
     printf '%s\n' "$VOCAB_ROW"
+    printf '%s\n' "$CHANNEL_ROW"
   } > "$fixture/ci/gates/verb-manifest.txt"
   # $4 is the shipped authz.yaml (#490); the default grants nothing.
   mkdir -p "$fixture/packaging/common"
@@ -806,7 +857,6 @@ expect_reject_because "verb-vocabulary-drift/grantable-with-no-disposition" \
 # grantable term that has an action behind it -- and the subset rule added for
 # #162 means a fixture claiming the other two is not clean. It caught this
 # fixture the moment it was written, which is the control working.
-# Six = 2 actions + kernel.contain + Read + 1 grantable + 1 action-vocab.
 # Rationales carry the #181 clause vocabulary: the clause check runs LAST in
 # the gate, so a CLEAN fixture must satisfy it (the five reject fixtures above
 # keep short rationales because the inventory/subset checks fire first).
@@ -817,7 +867,7 @@ capability	Read	granted	the only grammar capability
 grantable	admin.status	grantable-not-granted	operator MAY grant per-role via `roles:`
 '
 fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];')"
-expect_accept "verb-vocabulary-drift/clean-fixture-passes" ": 6 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
+expect_accept "verb-vocabulary-drift/clean-fixture-passes" ": 7 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
 # #165 test 18: a kernel-action row with no constant behind it.
 fx="$(vocab_fixture "${CLEAN_VOCAB}kernel-action	kernel.retired	not-granted	no Verb variant
 " 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];')"
@@ -839,7 +889,7 @@ expect_reject_because "verb-vocabulary-drift/grantable-term-with-no-grantable-ro
 fx="$(vocab_fixture "${CLEAN_VOCAB}${PROMPT_ACTION_ROW}
 ${PROMPT_GRANTABLE_ROW}
 " "$PROMPT_CONST" "$PROMPT_ARM")"
-expect_accept "verb-vocabulary-drift/prompt-rows-consistent" ": 8 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
+expect_accept "verb-vocabulary-drift/prompt-rows-consistent" ": 9 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
 
 # REJECT (#181, durable): a row whose disposition and rationale DISAGREE — the
 # rationale lacks its (kind, disposition) clause. The one-time capture of the
@@ -904,10 +954,20 @@ expect_reject_because "verb-vocabulary-drift/vocabulary-term-with-no-row" \
   "+action-vocab	fs.read" "$fx/ci/gates/verb-vocabulary-drift.sh"
 fx="$(vocab_fixture "${CLEAN_VOCAB}${FS_VOCAB_ROW}
 " 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "$FS_VOCAB")"
-expect_accept "verb-vocabulary-drift/vocabulary-rows-consistent" ": 7 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
+expect_accept "verb-vocabulary-drift/vocabulary-rows-consistent" ": 8 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
 fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "")"
 expect_reject_because "verb-vocabulary-drift/no-vocabulary-line" \
   "no ACTION_VOCABULARY terms read" "$fx/ci/gates/verb-vocabulary-drift.sh"
+
+# #566: the channel actions are a sixth inventory. A second channel action with no row rejects;
+# the clean fixture (one channel action and its row) accepts above; no line at all rejects on
+# the floor.
+fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "$VOCAB_DEFAULT" 'pub const CHANNEL_ACTIONS: &[&str] = &["net.connect", "net.listen"];')"
+expect_reject_because "verb-vocabulary-drift/channel-action-with-no-row" \
+  "+channel-action	net.listen" "$fx/ci/gates/verb-vocabulary-drift.sh"
+fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "$VOCAB_DEFAULT" "")"
+expect_reject_because "verb-vocabulary-drift/no-channel-actions-line" \
+  "no CHANNEL_ACTIONS terms read" "$fx/ci/gates/verb-vocabulary-drift.sh"
 
 # The shipped grants (#490): the terms the shipped authz.yaml grants must be the
 # manifest's shipped-file dispositions exactly, and only under roles.admin.allow.
@@ -926,7 +986,7 @@ roles:
       - "admin.status"
 '
 fx="$(vocab_fixture "$SHIPPED_VOCAB" "$SHIPPED_CONST" "" "$SHIPPED_FILE")"
-expect_accept "verb-vocab/shipped-grants-match" ": 6 terms, manifest exact, 1 shipped grants" "$fx/ci/gates/verb-vocabulary-drift.sh"
+expect_accept "verb-vocab/shipped-grants-match" ": 7 terms, manifest exact, 1 shipped grants" "$fx/ci/gates/verb-vocabulary-drift.sh"
 
 fx="$(vocab_fixture "$SHIPPED_VOCAB" "$SHIPPED_CONST" "" "${SHIPPED_FILE}      - \"admin.config.show\"
 ")"
@@ -959,7 +1019,7 @@ USER_FILE="${SHIPPED_FILE}      - \"session.task\"
 "
 fx="$(vocab_fixture "$USER_VOCAB" "$USER_CONST" "$USER_ARM" "$USER_FILE")"
 expect_accept "verb-vocab/user-grant-with-the-admin-and-user-disposition" \
-  ": 8 terms, manifest exact, 2 shipped grants" "$fx/ci/gates/verb-vocabulary-drift.sh"
+  ": 9 terms, manifest exact, 2 shipped grants" "$fx/ci/gates/verb-vocabulary-drift.sh"
 
 fx="$(vocab_fixture "$USER_VOCAB" "$USER_CONST" "$USER_ARM" "${USER_FILE}      - \"admin.status\"
 ")"
@@ -1153,6 +1213,9 @@ pub enum Payload {
     BoardListing(crate::BoardListing),
     BoardSeen,
     ToolPermitted,
+    ToolPermittedProxy {
+        identity: crate::ProxyIdentityHex,
+    },
 }
 
 pub struct SecretText(zeroize::Zeroizing<String>);
@@ -1421,6 +1484,7 @@ const DISCLOSABLE: &[&str] = &[
     "deployment.mode",
     "deployment.account_source",
     "board.enabled",
+    "proxy.socket_path",
     ${3:-}
 ];
 const SUPPRESSED: &[&str] = &[
@@ -1495,6 +1559,11 @@ FIX
   cat > "$fixture/crates/maknae-config/src/board.rs" <<'FIX'
 pub struct BoardSite {
     pub enabled: bool,
+}
+FIX
+  cat > "$fixture/crates/maknae-config/src/proxy_cfg.rs" <<'FIX'
+pub struct ProxyConfig {
+    pub socket_path: PathBuf,
 }
 FIX
   cat > "$fixture/crates/maknae-config/src/deployment.rs" <<'FIX'
@@ -1580,6 +1649,7 @@ disclose	egress.reach_deadline_ms	the bound on one reach exchange
 disclose	deployment.mode	which kind of host the daemon runs on
 disclose	deployment.account_source	whether this host checks account state
 disclose	board.enabled	whether the agent message board is on for this site
+disclose	proxy.socket_path	the socket the daemon binds for the proxy
 omit	vault.insecure_plaintext_secret_path	presence is the finding
 omit	core.handling	presence says an above-baseline ceiling is configured
 always	status.version	ships by construction
@@ -1806,10 +1876,10 @@ expect_reject "config-disclosure-drift/struct-anchor-not-found" "$fx/ci/gates/co
 # the reader to delete manifest rows that were correct.
 fx="$(cfg_fixture "$CFG_OK")"
 cat > "$fx/crates/maknae-config/src/document.rs" <<'FIX'
-const DISCLOSABLE: &[&str] = &["transport", "providers[].name", "providers[].endpoint", "providers[].models", "providers[].models[]", "providers[].reasoning_effort", "providers[].output_tokens_field", "forges[].name", "forges[].kind", "forges[].host", "forges[].provider", "vault.addr", "vault.approle_mount", "vault.pki_int_mount", "vault.deployment_id", "vault.user_auth", "vault.user_auth.type", "vault.user_auth.mount", "vault.kv_mount", "vault.user_prefix", "vault.plane_key", "audit.jsonl_path", "principal", "egress.socket_path", "egress.deadline_ms", "egress.reach_deadline_ms", "deployment.mode", "deployment.account_source", "board.enabled"];
+const DISCLOSABLE: &[&str] = &["transport", "providers[].name", "providers[].endpoint", "providers[].models", "providers[].models[]", "providers[].reasoning_effort", "providers[].output_tokens_field", "forges[].name", "forges[].kind", "forges[].host", "forges[].provider", "vault.addr", "vault.approle_mount", "vault.pki_int_mount", "vault.deployment_id", "vault.user_auth", "vault.user_auth.type", "vault.user_auth.mount", "vault.kv_mount", "vault.user_prefix", "vault.plane_key", "audit.jsonl_path", "principal", "egress.socket_path", "egress.deadline_ms", "egress.reach_deadline_ms", "deployment.mode", "deployment.account_source", "board.enabled", "proxy.socket_path"];
 const SUPPRESSED: &[&str] = &["vault.insecure_plaintext_secret_path", "core.handling", "audit.au3_1"];
 FIX
-expect_accept "config-disclosure-drift/rustfmt-collapsed-array-still-read" ": 183 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+expect_accept "config-disclosure-drift/rustfmt-collapsed-array-still-read" ": 184 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # REJECT: a section registered in boot.rs with no SURFACE entry. THE THIRD
 # fail-open, and the one that closes the PROPERTY rather than an instance: the
@@ -2401,7 +2471,7 @@ fi
 # go check a sed flag. This probe pins the corrected order.
 fx="$(cfg_fixture "$CFG_OK" '' '' '' 'std::sync::Arc<String>')"
 expect_accept "config-disclosure-drift/qualified-wrapper-is-a-leaf" \
-  ": 183 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+  ": 184 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # ACCEPT: the config-surface `Vec` exemption holds for the QUALIFIED spelling
 # too. Under the old post-loop `s/.*:://`, `Vec<crate::Principal>` reduced to
@@ -2410,7 +2480,7 @@ expect_accept "config-disclosure-drift/qualified-wrapper-is-a-leaf" \
 # the unqualified `config-vec-of-struct-is-a-leaf` probe below cannot see.
 fx="$(cfg_fixture "$CFG_OK" '' '' '' 'Vec<crate::Principal>')"
 expect_accept "config-disclosure-drift/qualified-config-vec-is-still-a-leaf" \
-  ": 183 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+  ": 184 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # ACCEPT: the mirror image. `Vec<WorkspaceStruct>` on a CONFIG surface is a
 # LEAF -- only a sequence whose element paths are declared is walked;
@@ -2419,12 +2489,12 @@ expect_accept "config-disclosure-drift/qualified-config-vec-is-still-a-leaf" \
 # did not, and every config row was silently held to the wire rule.
 fx="$(cfg_fixture "$CFG_OK" '' '' '' 'Vec<Principal>')"
 expect_accept "config-disclosure-drift/config-vec-of-struct-is-a-leaf" \
-  ": 183 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+  ": 184 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # ACCEPT: the clean fixture passes and reports both counts. Without this every
 # rejection above would stay green against a gate that refuses everything.
 fx="$(cfg_fixture "$CFG_OK")"
-expect_accept "config-disclosure-drift/clean-fixture-passes" ": 183 paths decided, 210 struct fields covered" "$fx/ci/gates/config-disclosure-drift.sh"
+expect_accept "config-disclosure-drift/clean-fixture-passes" ": 184 paths decided, 211 struct fields covered" "$fx/ci/gates/config-disclosure-drift.sh"
 
 fx="$(cfg_fixture "$CFG_OK")"
 python3 - "$fx" <<'PYFIX'
@@ -2487,7 +2557,6 @@ expect_reject_because "config-disclosure-drift/one-line-struct-variant-is-not-un
 # unscanned, which is the defect this issue is about. Each expectation below is
 # computed here by a DIFFERENT mechanism than the gate uses, so the two can only
 # agree when the gate is walking the set it is supposed to walk.
-repo_root="$(cd "$here/../.." && pwd)"
 
 # The two `git ls-files` derivations need a real checkout. That is a legitimate
 # dependency -- tracked-vs-untracked is exactly what they cross-check, and this
@@ -2540,7 +2609,7 @@ expect_reported_count "p1-manifest/packages-match-the-workspace" "ok (" "$exp_p1
 # control; asserting it here means any future silent shrink is a red build.
 
 expect_accept "config-disclosure-drift/real-repo-counts-pinned" \
-  ": 195 paths decided, 210 struct fields covered" "$here/config-disclosure-drift.sh"
+  ": 196 paths decided, 211 struct fields covered" "$here/config-disclosure-drift.sh"
 
 
 # #158: a grant's own disclosure inventory must reject new data and type changes.
@@ -3487,25 +3556,6 @@ expect_reported_count "clippy-all/real-repo-package-count" \
 # COVERAGE. They did not. These do: a two-crate workspace small enough to lint
 # in about a second, with a real `clippy::len_zero` planted where each mutation
 # would stop looking.
-expect_reject_without() { # <label> <expected-FAIL-substring> <forbidden-substring> <cmd...>
-  # `expect_reject_because` PLUS a string that must NOT appear. A success line
-  # printed before the work is the exact defect: the gate fails, and its stdout
-  # still says `ok`.
-  local label="$1" why="$2" forbid="$3"; shift 3; total=$((total+1))
-  local out rc
-  if out="$("$@" 2>&1)"; then rc=0; else rc=$?; fi
-  if [ "$rc" -ne 0 ] && grep -q "FAIL" <<<"$out" && grep -qF -- "$why" <<<"$out" \
-     && ! grep -qF -- "$forbid" <<<"$out"; then
-    echo "neg-ok: [$label] gate rejected for '$why' and never said '$forbid'"; pass=$((pass+1))
-  elif [ "$rc" -eq 0 ]; then
-    echo "NEG-FAIL: [$label] gate did NOT reject the fixture"
-  elif grep -qF -- "$forbid" <<<"$out"; then
-    echo "NEG-FAIL: [$label] gate rejected but its output ALSO carries '$forbid': $out"
-  else
-    echo "NEG-FAIL: [$label] gate exited $rc without the expected rejection (wanted '$why'): $out"
-  fi
-}
-
 lint_fixture() { # <clean|test-sentinel|feature-sentinel|dep-profile|bootstrap> -> prints the fixture root
   # `root` depends on `leaf`. Under `-p root --all-targets`, leaf's LIB is
   # linted (path dep, RUSTC_WORKSPACE_WRAPPER) but leaf's TEST targets are not,
@@ -3858,6 +3908,8 @@ expect_reject_without "clippy-all/a-failing-lint-never-prints-the-ok-line" \
   "$here/clippy-all.sh" --root "$fx_test"
 
 
+fi
+if nc_part 2; then
 # ---- darwin-cross-check (#198): every member checked for macOS, one at a time,
 # ---- cargo deciding what is SDK-blocked -- and the check observed catching a
 # ---- darwin-only compile failure ---------------------------------------------
@@ -5139,6 +5191,8 @@ else
   # and is therefore also skipped here.
   skipped=$((skipped+darwin_block_probes+1)); echo "skip: [darwin-cross-check/<$((darwin_block_probes+1)) check probes>] aarch64-apple-darwin target not installed (rustup target add aarch64-apple-darwin)"
 fi
+fi
+if nc_part 3; then
 # ---- scratch-leak controls ---------------------------------------------------
 # #302: the gates leaked mktemp scratch — 17,667 trees (1.5 GiB) had accumulated
 # in /tmp since Aug 30 on the maintainer's host. That is not housekeeping: the
@@ -6572,12 +6626,16 @@ printf '#[allow(unsafe_code)]\nunsafe fn one() -> u8 {\n    1\n}\n\n#[allow(unsa
 expect_reject_because "unsafe-lint/an-in-source-allow-of-a-forbidden-lint-is-refused" \
   "incompatible with previous forbid" ul_clippy "$ul_allow"
 
+fi
+if nc_part 4; then
 # #170: each conversation decision, removed, turns its own tests red.
 if command -v cargo >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
   cv_root="$(cd "$here/../.." && pwd)"
   cv_ws="$(mktemp -d -p "$NC_TMP")"
   ( cd "$cv_root" && git ls-files -z | tar --null -T - -cf - ) | tar -xmf - -C "$cv_ws"
   cv_target="$cv_root/target/negative-control"
+  # The suites build offline; under --part 4 no earlier part has filled cargo's cache.
+  ( cd "$cv_ws" && cargo fetch --locked --quiet ) || echo "conversation-suite: cargo fetch failed"
   cv_suite() { # <crate> <filter> — FAIL when the filtered suite goes red
     local out
     if out="$(cd "$cv_ws" && CARGO_TARGET_DIR="$cv_target" CARGO_BUILD_BUILD_DIR="$cv_target" cargo test --quiet --locked --offline -p "$1" --lib -- "$2" 2>&1)"; then
@@ -6900,15 +6958,17 @@ fi
 expect_reject_because "panic-strategy/release-proof-under-abort" "died on SIGABRT" \
   bash -c 'ulimit -c 0; exec env CARGO_PROFILE_RELEASE_PANIC=abort CARGO_TARGET_DIR="$1" "$2" --root "$3" --release-proof' _ \
   "$NC_TMP/pf-target" "$here/panic-strategy.sh" "$here/../.."
+fi
 
 # The skip count is REPORTED, because `$total` is environment-dependent: probes
 # that need `cargo-auditable`, and the root-guarded ones, drop out silently and
 # a bare `N/N` then looks identical to a full run. CONTRIBUTING tells readers to
 # compare their local number against the full count; this is what makes that
 # comparison possible.
+nc_scope="${nc_only:+part $nc_only/$NC_PARTS: }"
 if [ "${skipped:-0}" -gt 0 ]; then
-  echo "negative-control: $pass/$total gates proven to fire (${skipped} skipped in this environment)"
+  echo "negative-control: $nc_scope$pass/$total gates proven to fire (${skipped} skipped in this environment)"
 else
-  echo "negative-control: $pass/$total gates proven to fire"
+  echo "negative-control: $nc_scope$pass/$total gates proven to fire"
 fi
 [ "$pass" = "$total" ]

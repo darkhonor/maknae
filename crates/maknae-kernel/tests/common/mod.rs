@@ -569,6 +569,9 @@ impl Fixture {
         write_0640(&self.root.join(maknae_config::TOOLS_FILE), tools_yaml);
         self
     }
+    pub fn proxies(&self) -> Arc<maknae_kernel::ProxyIdentities> {
+        Arc::clone(&self.daemon.proxies)
+    }
     pub fn with_signer(mut self, signer: Arc<dyn maknae_kernel::TaskSigner>) -> Self {
         self.signer = Some(signer);
         self

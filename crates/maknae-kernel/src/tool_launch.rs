@@ -6,10 +6,11 @@ use crate::run::lower_hex;
 use crate::tool_call::Work;
 use maknae_config::{
     canonical_json, personal_forge, ArgvToken, AuthorizedForge, CredentialClass, ForgeSet,
-    Rendered, Shape, ToolCommand, ToolEntry, ToolNetwork, ToolVolumeScope, ToolWorkspaceAccess,
-    Value,
+    Rendered, Shape, Site, ToolCommand, ToolEntry, ToolNetwork, ToolVolumeScope,
+    ToolWorkspaceAccess, Value,
 };
 use maknae_forge::CredentialForge;
+use maknae_proto::launch::VIA_PROXY;
 use maknae_proto::{ForgeOp, ForgeOps, WireAttr, WireObligation};
 use maknae_security::{
     tool_launch as key, AttrValue, Attributes, Obligation, TOOL_MODE_OPEN, TOOL_MODE_POSITIONAL,
@@ -113,7 +114,7 @@ fn fixed(launch: &Launch) -> Result<Attributes, NoImage> {
     );
     let (via, sites) = match &entry.network {
         ToolNetwork::None => ("none", Default::default()),
-        ToolNetwork::Proxy { sites } => ("maknae-proxy", sites.iter().cloned().collect()),
+        ToolNetwork::Proxy { sites } => (VIA_PROXY, sites.iter().map(Site::canonical).collect()),
     };
     p.insert(key::NETWORK_VIA, text(via));
     p.insert(key::NETWORK_SITES, AttrValue::Set(sites));
@@ -195,6 +196,10 @@ fn digest(fixed: &Attributes, call: &LaunchCall) -> String {
     sha256_hex(canonical_json(&Value::Map(doc)).as_bytes())
 }
 
+fn server_in_sites(sites: &[Site], server: &str) -> bool {
+    sites.iter().any(|s| s.matches_host(server))
+}
+
 fn own_credential(
     entry: &ToolEntry,
     class: Option<&CredentialClass>,
@@ -233,11 +238,11 @@ fn own_credential(
             forge.provider.as_str()
         ));
     }
-    let sites: &[String] = match &entry.network {
+    let sites: &[Site] = match &entry.network {
         ToolNetwork::Proxy { sites } => sites,
         ToolNetwork::None => &[],
     };
-    if !sites.iter().any(|s| s == server) {
+    if !server_in_sites(sites, server) {
         return Err(format!("tool: {server} is not a site of {name}"));
     }
     if class.delivery.is_empty() {
@@ -788,7 +793,7 @@ mod tests {
         variant(&|e| e.network = maknae_config::ToolNetwork::None);
         variant(&|e| {
             e.network = maknae_config::ToolNetwork::Proxy {
-                sites: vec!["github.com".into()],
+                sites: vec![maknae_config::Site::parse("github.com").unwrap()],
             }
         });
         variant(&|e| e.credential = None);
@@ -1450,5 +1455,35 @@ mod tests {
         let seq = Value::Seq(vec![Value::Str("a".into()), Value::Str("b".into())]);
         assert_eq!(json_value(&set(&["b", "a"])), seq);
         assert_eq!(json_value(&s(&["a", "b"])), seq);
+    }
+
+    #[test]
+    fn credential_server_is_matched_by_host_against_ported_or_bare_sites() {
+        let sites = |l: &[&str]| {
+            l.iter()
+                .map(|t| Site::parse(t).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert!(server_in_sites(
+            &sites(&["gitea.local:3000"]),
+            "gitea.local:3000"
+        ));
+        assert!(server_in_sites(
+            &sites(&["gitea.local"]),
+            "gitea.local:3000"
+        ));
+        assert!(server_in_sites(
+            &sites(&["forge.example:8443"]),
+            "forge.example"
+        ));
+        assert!(server_in_sites(
+            &sites(&["a.example", "forge.example"]),
+            "forge.example"
+        ));
+        assert!(!server_in_sites(
+            &sites(&["a.example:443"]),
+            "forge.example"
+        ));
+        assert!(!server_in_sites(&[], "forge.example"));
     }
 }

@@ -531,7 +531,11 @@ destinations:                # #172: per-role egress allowlist for session.promp
   replaces the site `allow` for that subject; the site `deny` always applies as a floor
   and the subject's own `deny` adds to it. Absent, the site set applies. An entry for an
   account that does not resolve is inert, as for `bindings.yaml`; a `models:` entry that
-  names an unlisted provider or model is inert too.
+  names an unlisted provider or model is inert too. An `actions:` list limits
+  `net.connect` too, the action decided for each connection a tool opens through
+  `maknae-proxy`: a subject or agent whose tools are routed through the proxy must list
+  `net.connect` (or `net.*`) beside `tool.invoke`, or each connection is refused at stage
+  `policy`.
 - **Deny beats allow, whatever the specificity.** Patterns expand at load, then a deny
   removes its terms from the allow list; there is no most-specific-wins rule. Two worked
   examples: `allow: [admin.*]` with `deny: [admin.contain]` is every admin action but
@@ -1138,6 +1142,78 @@ read -rsp "Maknae user token: " VT && echo && VAULT_TOKEN="$VT" vault delete <kv
 ```
 
 With enroll's defaults and the subpath `openai`, the path is `maknae-kv/metadata/maknae/users/<username>/openai`. Use `vault delete`, not `vault kv metadata delete`: `vault kv` first queries `sys/internal/ui/mounts`, which your user token (it has no `default` policy) may not be allowed.
+
+---
+
+## Chapter 5 — The forward proxy (`maknae-proxy`, #566)
+
+`maknae-proxy` is the one path for web access from tool invocations: a tool whose `tools.yaml` entry sets `network: { via: maknae-proxy, sites: [...] }` reaches exactly those sites, each connection decided by `maknaed`, recorded, and bounded. It listens on loopback only. Until the launch helper and its relay exist (#755), no tool reaches it in production; this chapter installs it and checks that it is up and refusing what it should. Its configuration is `proxy.yaml` (configuration reference §2.10) and the `proxy` section of `maknae.yaml` (§6.8).
+
+### 1. Install and start
+
+The package installs `maknae-proxy`, the account `_maknae-proxy`, `/etc/maknae/proxy.yaml` (`0640 root:_maknae-proxy`) and the unit. The unit is not started by the install. `maknaed` must be running first: the proxy refuses every connection `503` while it cannot reach `/run/maknae/proxy.sock`.
+
+```bash
+id _maknae-proxy
+sudo systemctl enable --now maknae-proxy.service
+systemctl is-active maknaed maknae-proxy
+journalctl -u maknae-proxy -n 20
+```
+
+A failure to start prints `maknae-proxy: refusing to start: …` to the journal and names the `proxy.yaml` key at fault. Edit `proxy.yaml`, then `sudo systemctl restart maknae-proxy`; it is read at start only. On macOS the job is `io.maknae.maknae-proxy` (`sudo launchctl kickstart -k system/io.maknae.maknae-proxy`), and its socket is `/usr/local/var/run/maknae-proxy/proxy.sock`.
+
+### 2. Label the listen port (SELinux)
+
+The RPM's `%post` labels `tcp/9797`, the shipped listen port, `maknae_proxy_port_t`. Check it, and label any other port you put in `listen`:
+
+```bash
+sudo semanage port -l | grep maknae_proxy_port_t
+sudo /usr/libexec/maknae/maknae-selinux-ports.sh add 9797 proxy
+```
+
+The script refuses a port another policy already labels (exit 3) and never reassigns it. Without the label the proxy cannot bind and the journal shows an `AVC` for `maknae_proxy_t` (`sudo grep -h 'type=AVC' /var/log/audit/audit.log* | grep maknae_proxy_t`). On Debian and Ubuntu the AppArmor profile `maknae-proxy` is loaded by the package.
+
+### 3. Descriptor limit
+
+A connection holds up to about four descriptors once it is a tunnel, and the default soft limit of 1,024 fails about the 256th tunnel with `502`. Every connection, tunnel or not, holds one of `capacity.peer_total`'s slots, so that value bounds the descriptors. The unit sets `LimitNOFILE=65536`. If you raise `capacity.peer_total` in `proxy.yaml`, keep `LimitNOFILE` above four times it (`sudo systemctl edit maknae-proxy`).
+
+The proxy counts a connection against `capacity.per_peer_ip` before it reads the identity. On loopback every local process shares one address, so that limit is host-wide: any local user can hold all of those slots and refuse the proxy to everyone else until `bounds.head_read_ms` releases each. The shipped value equals `capacity.peer_total`.
+
+### 4. Check that it refuses
+
+Every connection needs an invocation's identity as the password of `Proxy-Authorization: Basic`, user name `maknae`. With none, the answer is `407`:
+
+```bash
+curl -sS -o /dev/null -w '%{http_connect}\n' -x http://127.0.0.1:9797 https://example.com/   # 407
+curl -sSv -o /dev/null -x http://127.0.0.1:9797 https://example.com/ 2>&1 | grep -i proxy-authenticate   # Basic realm="maknae"
+```
+
+### 5. What the answers mean
+
+| Status | Meaning | Where to look |
+|---|---|---|
+| `407 Proxy Authentication Required`, `Proxy-Authenticate: Basic realm="maknae"` | No credential, an identity `maknaed` does not know, or one that has expired (an invocation's deadline passed, or `maknaed` restarted: grants live in memory). | Nothing is recorded per attempt. `maknaed` counts unresolved identities and journals the count at each power of two (`maknaed: proxy: N unresolved identities challenged`). |
+| `403 Forbidden` | `maknaed` decided and refused: stage `peer` (the connecting uid is not the invocation's), `grant` (the role lacks `tool.invoke`, or the account has no role), `site` (the host and port are not one of the invocation's sites that the entry installed now still names: a site or entry removed from `tools.yaml` since the call refuses here) or `policy` (an `actions:` limit without `net.connect`, a contained account, or another refusal of the policy), or the address screen refused the resolved address (`refused: screen`; a literal-address site reaches only that address, a named host never loopback or link-local). For a refusal `maknaed` decided the client is told only `not permitted`. | The trail: `proxy.connection.refused` with the `connection.stage` and `connection.reason`. |
+| `503 Service Unavailable` | The proxy could not get a decision: `maknaed` is down, the proxy socket is absent or the account is wrong, the answer took longer than `bounds.decide_ms`, the connecting process could not be identified (`/proc/net/tcp` unreadable or over `proc_net_max_bytes`), `maknaed` could not record the connection (audit write failed), or `maknaed`'s proxy decision circuit breaker is open. The breaker is one for the whole host: after three consecutive decisions that each take longer than 5 seconds it opens, and for 30 seconds every proxy decision, for every user, is refused `503` without being decided; `maknaed` journals `maknaed: proxy decision circuit breaker tripped …` when it opens. Any local user can grow `/proc/net/tcp` past `proc_net_max_bytes` (for example with sockets left in `TIME_WAIT`), which refuses every proxied connection on the host until the table shrinks; this is a named residual (ADR-0036 amendment 2026-12-01, statement 11). Check the table's size with `wc -c /proc/net/tcp /proc/net/tcp6`. | `journalctl -u maknae-proxy` (`maknae-proxy: maknaed unavailable: …`), then `journalctl -u maknaed` (`maknaed: proxy decision circuit breaker tripped …`). |
+| `400` | The proxy itself refuses a request kind it does not handle (`unsupported request kind`); or `maknaed` refuses a malformed frame or a `Closed` for a ticket it does not hold. | The trail: `proxy.connection.refused`, stage `frame`. |
+| `502` | The upstream connect failed, or the proxy ran out of descriptors (step 3). | `journalctl -u maknae-proxy`. |
+
+### 6. Where decisions are recorded
+
+`maknaed` writes the trail; the proxy writes none. Each decided connection is a `proxy.connection.refused` or `proxy.connection.admitted` record, and each admitted one a `proxy.connection.closed` record with the reason, the bytes each way and the duration; the admit and its close carry the same `connection.ticket`. `connection.uid` is the uid the invocation runs as, and `subject.role` and `rule` are the role and rule `maknaed` decided on; `source.uid` and `subject.user` are the proxy's account. A tunnel closed by its invocation's deadline is closed with the reason `expired`. A ticket still held when `maknaed` stops is recorded as `proxy.connection.unobserved` with the reason `outcome not observed: maknaed stopped`: the proxy keeps relaying it, and its close, reported to the restarted `maknaed`, is refused at stage `frame` with the same ticket. The `connection` block never carries the identity or any content.
+
+```bash
+sudo jq -c 'select(.action | startswith("proxy.connection")) | {ts, action, role: .subject.role, c: .connection}' /var/log/maknae/audit.jsonl | tail
+```
+
+A close that arrives after its ticket expired is recorded once as `expired, not reported` with no byte counts, and a ticket the proxy's engine never reported is closed as `abandoned`. The proxy sends a close at most three times, within `bounds.drain_ms`, while `maknaed` cannot be reached or answers `503`, and journals `maknae-proxy: the outcome of ticket <ticket> was not recorded: <cause>` when it gives up. A resend answered `no such ticket` stops the resends: an earlier send may have been recorded, or `maknaed` already closed the ticket as `expired, not reported` or at stop. The proxy then journals `maknae-proxy: the outcome of ticket <ticket> may not be recorded: a resend was answered no such ticket; reason <reason>, <n> bytes up, <n> bytes down, <n> ms`, which keeps the outcome it observed; compare it with the ticket's records in the trail. A record `maknaed` could not confirm within its 5-second bound may still land: its ticket is set aside, not recorded again, and `maknaed` journals `maknaed: AUDIT WRITE UNCONFIRMED on the proxy connection record of ticket <ticket>: set aside, not recorded again (<n> set aside)`; look for the ticket in the trail.
+
+### Teardown
+
+```bash
+sudo systemctl disable --now maknae-proxy.service
+sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove 9797 proxy
+```
 
 ---
 

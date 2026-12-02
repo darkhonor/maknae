@@ -10,7 +10,7 @@ use maknae_config::{
     BoardSite, Ceiling, ClassificationPolicy, ConfigError, Deployment, Document, ForgeSet,
     IngestPosture, ProviderSet, SectionSpec, Value, AUDIT_SECTION, BOARD_SECTION,
     DEPLOYMENT_SECTION, EGRESS_SECTION, FORGES_SECTION, PRINCIPAL_SECTION, PROVIDERS_SECTION,
-    TRANSPORT_SECTION,
+    PROXY_SECTION, TRANSPORT_SECTION,
 };
 use maknae_vault::VAULT_SECTION;
 use std::path::Path;
@@ -145,7 +145,7 @@ pub fn read_files_as_owner(config_dir: &Path) -> Result<Document, ConfigError> {
 /// The sections the daemon registers, as literal blocks: the disclosure drift
 /// gate reads each registration's `name:` operand from this file, so the list
 /// is never built by a loop (and this comment never spells the block's opener).
-fn boot_specs() -> [SectionSpec; 10] {
+fn boot_specs() -> [SectionSpec; 11] {
     [
         SectionSpec {
             name: LAKE_SECTION.to_string(),
@@ -185,6 +185,10 @@ fn boot_specs() -> [SectionSpec; 10] {
         },
         SectionSpec {
             name: BOARD_SECTION.to_string(),
+            required: false,
+        },
+        SectionSpec {
+            name: PROXY_SECTION.to_string(),
             required: false,
         },
     ]

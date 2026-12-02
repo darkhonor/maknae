@@ -270,6 +270,7 @@ fn world_under(
         control: Default::default(),
         homes: Default::default(),
         mutations: Default::default(),
+        proxies: Default::default(),
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -578,6 +579,7 @@ impl World {
                 control: Default::default(),
                 homes: Default::default(),
                 mutations: Default::default(),
+                proxies: Default::default(),
             },
             clock: self.clock.clone(),
             blobs: self.blobs.clone(),
@@ -2927,11 +2929,10 @@ async fn a_bound_shape_call_answers_a_signed_launch_of_its_rendered_argv() {
         let mut cursor = &raw[..];
         let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
         let answer = maknae_proto::decode_response(&frame).unwrap();
-        assert!(
-            matches!(answer.result, RespResult::Ok(Payload::ToolPermitted)),
-            "{case}: {answer:?} {:?}",
-            tool_records(&records)
-        );
+        let RespResult::Ok(Payload::ToolPermittedProxy { identity }) = &answer.result else {
+            panic!("{case}: {answer:?} {:?}", tool_records(&records));
+        };
+        let identity = identity.clone();
         let [ob] = answer.obligations.expect("obligations").try_into().unwrap();
         assert_eq!(
             ob.params.get("argv"),
@@ -2981,6 +2982,30 @@ async fn a_bound_shape_call_answers_a_signed_launch_of_its_rendered_argv() {
             ),
             "{case}"
         );
+        let grant = w
+            .agents
+            .proxies
+            .resolve(&identity, std::time::SystemTime::now())
+            .expect("the identity resolves");
+        assert_eq!(grant.invocation.to_hex(), *invocation, "{case}");
+        assert_eq!(grant.run_as_uid, uid_of("hobi"), "{case}");
+        assert_eq!(
+            grant
+                .sites
+                .iter()
+                .map(|s| s.canonical())
+                .collect::<Vec<_>>(),
+            ["api.github.com", "github.com"],
+            "{case}"
+        );
+        assert!(
+            matches!(&grant.stamp, maknae_kernel::GrantStamp::Agent { agent, task: Some(t) }
+                if agent.as_str() == "hobi" && t.id == id),
+            "{case}: {:?}",
+            grant.stamp
+        );
+        let spread = format!("{ob:?} {recs:?}");
+        assert!(!spread.contains(identity.as_str()), "{case}");
     }
 }
 

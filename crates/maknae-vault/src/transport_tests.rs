@@ -3,7 +3,7 @@
 //! In-process negative suite (Stage 2, CI) for both channel classes: mutual TLS for machine
 //! peers, server-authenticated TLS for the certless client. Unit-module so it can reach pub(crate)
 //! config/verifier constructors. Uses tokio duplex (no socket/peer-creds — those are unit
-//! tested in socket.rs/peercred.rs). rcgen mints a test CA + kernel/cli leaves. This is
+//! tested in socket.rs and maknae-io's peercred.rs). rcgen mints a test CA + kernel/cli leaves. This is
 //! ADR-0005's negative suite: happy path + each negative fails closed.
 use crate::{CaBundle, ChannelPeer, PeerAuth, Plane, SanRule, TrustBundle};
 use maknae_crypto::plane_key::PlaneKey;
@@ -447,7 +447,7 @@ async fn agent_class_refuses_a_plane_cli_leaf() {
 
 // ---- accept() rejection surfacing (Task 5): needs a REAL UnixStream socketpair, since the
 // in-process `tokio::io::duplex` used above cannot carry `SO_PEERCRED` — peer-creds are the
-// whole point of `AcceptRejection`. Unix-only, like `socket.rs`/`peercred.rs`/`stream.rs`.
+// whole point of `AcceptRejection`. Unix-only, like `socket.rs` and `stream.rs`.
 #[cfg(unix)]
 mod accept_reject {
     use super::*;
@@ -674,7 +674,7 @@ mod accept_reject {
             .await
             .expect("write before accept");
         let (accepted, _) = server.listener.accept().await.expect("accept");
-        let creds = crate::peercred::capture(&accepted).expect("peer creds");
+        let creds = maknae_io::peercred::capture(&accepted).expect("peer creds");
         let expected = maknae_plane::ExpectedSender {
             pid: i32::try_from(creds.pid.expect("pid")).expect("pid fits"),
             uid: creds.uid,

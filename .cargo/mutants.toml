@@ -161,7 +161,7 @@ exclude_globs = [
   "crates/maknae-vault/src/tls.rs",           # rustls config builders — provider/handshake I/O (T3)
   "crates/maknae-vault/src/resolver.rs",      # ArcSwapOption cert resolver — TLS hot path (T3)
   "crates/maknae-vault/src/socket.rs",        # UDS bind/accept/connect + fs hardening — I/O (T3)
-  "crates/maknae-vault/src/peercred.rs",      # nix getsockopt peer-creds — syscall I/O (T3)
+  "crates/maknae-io/src/peercred.rs",      # nix getsockopt peer-creds — syscall I/O (T3)
   "crates/maknae-vault/src/stream.rs",        # PlaneListener/Connector/AuthenticatedStream — I/O (T3)
   "crates/maknae-vault/src/transport_tests.rs", # #[cfg(test)] loopback suite — test-only, uniform T3 story
   "crates/maknae-vault/src/secret_io.rs",      # PR-J1 Task 4: reads an already-resolved secret source — file I/O; the fail-closed precedence decisions it consumes stay in secret_source.rs (T1), NOT excluded
@@ -172,6 +172,7 @@ exclude_globs = [
   "crates/maknae-vault/src/seal_key_io.rs",
   "crates/maknae-vault/src/graph_key_io.rs",
   "crates/maknae-seal/src/lib.rs",
+  "bins/maknae-proxy/src/main.rs",      # #566: thin main (T3): arg parse, proxy.yaml load, bind, signal drain; the assembly it calls is boot.rs (T1, NOT excluded)
   # Stage-3a "it responds" cohort (Task 9): T3 I/O files of the newly-mutated
   # crates (maknae-proto, maknae-audit-append) + the kernel's I/O-only files —
   # only the T1 decision logic (wire/frame/transport/audit_cfg/record/session/

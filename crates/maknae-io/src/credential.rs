@@ -88,6 +88,23 @@ impl fmt::Debug for DeliveredCredential {
     }
 }
 
+const PROXY_IDENTITY_LABEL: &str = "proxy-identity";
+const PROXY_BASIC_LABEL: &str = "proxy-basic";
+const PROXY_BASIC_USER: &[u8] = b"maknae:";
+
+fn proxy_basic(identity: &[u8]) -> Zeroizing<Vec<u8>> {
+    use base64::Engine;
+    let mut plain = Zeroizing::new(Vec::with_capacity(PROXY_BASIC_USER.len() + identity.len()));
+    plain.extend_from_slice(PROXY_BASIC_USER);
+    plain.extend_from_slice(identity);
+    let mut out = Zeroizing::new(vec![0u8; plain.len().div_ceil(3) * 4]);
+    let n = base64::engine::general_purpose::STANDARD
+        .encode_slice(plain.as_slice(), out.as_mut_slice())
+        .unwrap_or(0);
+    out.truncate(n);
+    out
+}
+
 pub const MAX_CREDENTIALS: usize = 16;
 const MAX_NAME: usize = 64;
 const FRAME_TAG: &[u8; 4] = b"MKLC";
@@ -267,6 +284,7 @@ impl CredentialSlot {
 pub struct LaunchCredentials {
     invocation: [u8; 16],
     entries: Vec<(CredentialSlot, DeliveredCredential)>,
+    proxy_identity: Option<DeliveredCredential>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,16 +358,29 @@ impl DeliveredCredential {
     }
 }
 
+impl DeliveredCredential {
+    /// The proxy bearer travels beside the helper frame, never in it, and a second one replaces
+    /// the first.
+    pub fn deliver_as_proxy_identity(self, into: &mut LaunchCredentials) {
+        into.proxy_identity = Some(self);
+    }
+}
+
 impl LaunchCredentials {
     pub fn new(invocation: [u8; 16]) -> Self {
         Self {
             invocation,
             entries: Vec::new(),
+            proxy_identity: None,
         }
     }
 
     pub fn invocation(&self) -> [u8; 16] {
         self.invocation
+    }
+
+    pub fn carries_proxy_identity(&self) -> bool {
+        self.proxy_identity.is_some()
     }
 
     pub fn slots(&self) -> impl Iterator<Item = &CredentialSlot> {
@@ -368,6 +399,15 @@ impl LaunchCredentials {
                 | CredentialSlot::Netrc
                 | CredentialSlot::File(_) => builder.skip(),
             };
+        }
+        let basic = self
+            .proxy_identity
+            .as_ref()
+            .map(|id| proxy_basic(id.expose()));
+        if let (Some(id), Some(basic)) = (&self.proxy_identity, &basic) {
+            builder = builder
+                .source(Source::Label(PROXY_IDENTITY_LABEL), id.expose())
+                .source(Source::Label(PROXY_BASIC_LABEL), basic);
         }
         builder.build()
     }
@@ -567,6 +607,74 @@ mod tests {
         let mut rec = Recorder::default();
         let s = lc.value_filter().unwrap().screen(out, &mut rec);
         (s, rec)
+    }
+
+    const IDENT: &[u8] = b"5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe0001";
+
+    fn with_identity(mut lc: LaunchCredentials) -> LaunchCredentials {
+        MaknaeSecretBytes::new(Zeroizing::new(IDENT.to_vec()))
+            .unwrap()
+            .into_delivered()
+            .deliver_as_proxy_identity(&mut lc);
+        lc
+    }
+
+    fn basic(identity: &[u8]) -> Vec<u8> {
+        use base64::Engine;
+        let plain = [b"maknae:".as_slice(), identity].concat();
+        base64::engine::general_purpose::STANDARD
+            .encode(plain)
+            .into_bytes()
+    }
+
+    #[test]
+    fn a_proxy_identity_is_not_a_slot_and_not_in_the_frame() {
+        let without = sample();
+        let with = with_identity(sample());
+        assert!(!without.carries_proxy_identity());
+        assert!(with.carries_proxy_identity());
+        assert_eq!(with.slots().count(), without.slots().count());
+        assert_eq!(*with.encode(), *without.encode());
+        let decoded = LaunchCredentials::decode(&with.encode()).unwrap();
+        assert!(decoded.proxy_identity.is_none());
+        assert!(!format!("{with:?}").contains("5e17e1d0"));
+    }
+
+    #[test]
+    fn a_second_proxy_identity_replaces_the_first() {
+        let lc = with_identity(with_identity(LaunchCredentials::new([1; 16])));
+        assert_eq!(lc.proxy_identity.unwrap().expose(), IDENT);
+    }
+
+    #[test]
+    fn output_with_the_proxy_identity_or_its_basic_form_is_withheld() {
+        let lc = with_identity(two_env());
+        let basic = basic(IDENT);
+        for text in [
+            output(&[b"id=", IDENT, b"\n"]),
+            output(&[b"Proxy-Authorization: Basic ", &basic, b"\r\n"]),
+            output(&[b"http://maknae:", IDENT, b"@127.0.0.1:3128"]),
+        ] {
+            let len = text.len();
+            let (s, rec) = screened(&lc, text);
+            assert!(
+                matches!(s, Screened::Withheld { len: l } if l == len),
+                "{s:?}"
+            );
+            assert_eq!(rec.calls, 1);
+        }
+        let (s, _) = screened(&lc, output(&[b"nothing to see"]));
+        assert!(matches!(s, Screened::Clean(_)), "{s:?}");
+    }
+
+    #[test]
+    fn the_basic_form_alone_is_reported_as_its_own_source() {
+        let lc = with_identity(LaunchCredentials::new([0; 16]));
+        let mut text = basic(IDENT);
+        text.splice(0..0, *b"Basic ");
+        let (s, rec) = screened(&lc, output(&[&text]));
+        assert!(matches!(s, Screened::Withheld { .. }), "{s:?}");
+        assert!(rec.seen.contains(&Source::Label("proxy-basic")));
     }
 
     #[test]

@@ -38,7 +38,7 @@ AGENT_LABELS="$(agent_labels /Library/LaunchDaemons)" || {
 }
 
 # Agents first: each revokes its login through a live kernel and Vault.
-for LABEL in $AGENT_LABELS io.maknae.policy-sync io.maknae.maknaed io.maknae.maknae-egress; do
+for LABEL in $AGENT_LABELS io.maknae.policy-sync io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-proxy; do
     rc="$(print_rc "$LABEL")"
     case "$rc" in
         113) continue ;;
@@ -63,25 +63,29 @@ done
 # Clear our own `launchctl disable` so the external disabled database is not left
 # holding an entry for a label we removed — it survives reboots and would silently
 # suppress a later reinstall.
-for LABEL in $AGENT_LABELS io.maknae.policy-sync io.maknae.maknaed io.maknae.maknae-egress; do
+for LABEL in $AGENT_LABELS io.maknae.policy-sync io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-proxy; do
     launchctl enable "system/${LABEL}" 2>/dev/null || :
     rm -f "/Library/LaunchDaemons/${LABEL}.plist"
 done
 
-rm -f /usr/local/bin/maknaed /usr/local/bin/maknae /usr/local/bin/maknae-egress /usr/local/bin/maknae-agentd
+rm -f /usr/local/bin/maknaed /usr/local/bin/maknae /usr/local/bin/maknae-egress /usr/local/bin/maknae-proxy /usr/local/bin/maknae-agentd
 rm -rf /usr/local/var/run/maknae /usr/local/var/log/maknae /usr/local/share/maknae
 rm -rf /usr/local/var/run/maknae-egress /usr/local/var/log/maknae-egress
+rm -rf /usr/local/var/run/maknae-proxy /usr/local/var/log/maknae-proxy
 rm -rf /usr/local/var/run/maknae-agent /usr/local/var/log/maknae-agent
 rm -f /Library/Logs/maknae-policy-sync.log
 rm -rf /usr/local/lib/maknae
 
-# Before the accounts go: the ACE names _maknae-egress and must still resolve.
+# Before the accounts go: the ACEs name _maknae-egress and _maknae-proxy and must still resolve.
 chmod -h -a "user:_maknae-egress allow list,search" /etc/maknae 2>/dev/null || :
+chmod -h -a "user:_maknae-proxy allow list,search" /etc/maknae 2>/dev/null || :
 ace_left=false
 if [ -e /etc/maknae ]; then
     if ! led="$(ls -led /etc/maknae)"; then
         ace_left=true
     elif grep -Eqx ' *[0-9]+: user:_maknae-egress allow list,search' <<<"$led"; then
+        ace_left=true
+    elif grep -Eqx ' *[0-9]+: user:_maknae-proxy allow list,search' <<<"$led"; then
         ace_left=true
     elif grep -Eq '^ *[0-9]+: user:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12} ' <<<"$led"; then
         ace_left=true
@@ -89,7 +93,7 @@ if [ -e /etc/maknae ]; then
 fi
 
 kc_left=""
-for s in io.maknae.maknaed io.maknae.maknae-egress; do
+for s in io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-proxy; do
     rc=0
     security delete-generic-password -a secret-id -s "$s" /Library/Keychains/System.keychain >/dev/null 2>&1 || rc=$?
     [ "$rc" -ne 44 ] || [ -f /Library/Keychains/System.keychain ] || rc="44, no System keychain file"
@@ -127,7 +131,8 @@ seal_left=false
 receipt_val() { plutil -extract "$1" raw -o - "$RECEIPT" 2>/dev/null; }
 if [ -f "$RECEIPT" ]; then
     for quad in "_maknae:MaknaeUID:MaknaeGID:Maknae" \
-                "_maknae-egress:MaknaeEgressUID:MaknaeEgressGID:MaknaeEgress"; do
+                "_maknae-egress:MaknaeEgressUID:MaknaeEgressGID:MaknaeEgress" \
+                "_maknae-proxy:MaknaeProxyUID:MaknaeProxyGID:MaknaeProxy"; do
         name="${quad%%:*}"; r="${quad#*:}"; ukey="${r%%:*}"; r="${r#*:}"
         gkey="${r%%:*}"; pfx="${r#*:}"
         # `plutil -extract <missing-key>` exits 1. Without these fallbacks a receipt

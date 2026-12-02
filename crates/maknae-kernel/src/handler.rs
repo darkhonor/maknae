@@ -503,6 +503,9 @@ use std::time::Duration;
 /// no recorded disposition (spec R7).
 pub const KERNEL_ACTIONS: [&str; 2] = ["kernel.contain", "kernel.session.terminate"];
 
+/// Actions decided on a channel of their own rather than for a `Verb`; the drift gate reads it.
+pub const CHANNEL_ACTIONS: &[&str] = &["net.connect"];
+
 pub fn verb_to_action(verb: &Verb) -> &'static str {
     match verb {
         Verb::Ping => "liveness.ping",
@@ -3351,6 +3354,18 @@ mod tests {
         }
         for k in KERNEL_ACTIONS {
             assert!(!pseudo.contains(&k), "{k} collides with a pseudo-action");
+        }
+    }
+
+    #[test]
+    fn a_channel_action_is_no_verbs_and_has_a_closed_class() {
+        assert_eq!(CHANNEL_ACTIONS, ["net.connect"]);
+        for a in CHANNEL_ACTIONS {
+            assert!(all_verbs().iter().all(|v| verb_to_action(v) != *a), "{a}");
+            assert!(!KERNEL_ACTIONS.contains(a), "{a}");
+            let head = a.split('.').next().unwrap();
+            assert!(maknae_authz_basic::CLASSES.contains(&head), "{a}");
+            assert!(!crate::ceiling_authz::is_control_plane(a), "{a}");
         }
     }
 

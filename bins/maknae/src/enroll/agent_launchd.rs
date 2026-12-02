@@ -817,7 +817,7 @@ launchctl() {{
         assert_ne!(rc, 0);
         assert!(UNINSTALL.contains("AGENT_LABELS=\"$(agent_labels /Library/LaunchDaemons)\" || {"));
         assert!(UNINSTALL.contains(
-            "for LABEL in $AGENT_LABELS io.maknae.policy-sync io.maknae.maknaed io.maknae.maknae-egress; do\n    rc=\"$(print_rc"
+            "for LABEL in $AGENT_LABELS io.maknae.policy-sync io.maknae.maknaed io.maknae.maknae-egress io.maknae.maknae-proxy; do\n    rc=\"$(print_rc"
         ));
     }
 

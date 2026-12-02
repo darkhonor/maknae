@@ -148,6 +148,7 @@ The host side, `<config-dir>` (`/etc/maknae` when packaged):
 ├── grammars/             # 0750 root:_maknae, created by the package: the enabled grammars, each a link to the vendor file or a local file (§2.8)
 ├── tools.d/              # 0750 root:_maknae, created by the package: tool drop-ins, read after tools.yaml (§2.8)
 ├── banner.yaml           # the operator's banner for the agent session — a SEPARATE document (§2.7)
+├── proxy.yaml            # maknae-proxy's own bounds and listen addresses — a SEPARATE document read by the proxy alone (§2.10); 0640 root:_maknae-proxy
 ├── egress-bounds.yaml    # required WHEN any provider is authorized, read when a GitHub forge is configured (§6.1.3); written by `maknae enroll`, 0644 root:root
 ├── egress/               # 0750 root:_maknae-egress, created by the package; files written by `maknae enroll`
 │   ├── vault-ca.crt      # 0640 root:_maknae-egress — the deputy's Vault TLS anchor
@@ -544,6 +545,17 @@ Every refusal on this path answers the caller the same way, `not authorized`, wh
 - **A launch recipe.** A shape, open or positional call that is permitted carries a `tool.launch` obligation, signed by the kernel: the entry, program, mode, rendered argv, the compiled launch shape and the digest of the shape and, for a shape call, of the grammar, and per call the workspace with its mask set and directory identity, the task or conversation, the uid, a single-use invocation id, the decision time (`issued`) and a deadline. The deadline is the earlier of the entry's `lifetime.max` and the command's `timeout`; an entry with neither cannot be launched, and its calls are refused, as are the calls of an entry whose deadline would be more than 24 hours after the decision. Its `shape.sha256` covers the compiled launch shape (the image reference and, when set, its `verify` requirements included) and the argv template but not a slot's constraints, which `grammar.sha256` covers. No proxy identity is in it until #566, and `workspace.root` is absent when the entry's workspace is `none`. The front end hands it to the launch helper, which verifies the signature, uses each invocation id once and stops the launch at its deadline (#755). A stop of a task, an agent, a user or the site refuses every launch it covers that was decided at or before the stop, across a helper restart; a stopped task's later calls, decided after the stop, launch normally, while a stop of an agent, a user or the site holds every launch it covers until it is released.
 - **Request facts.** The facts a `tool.invoke` request carries, which any authorization engine may decide on, are the contract in [tool-request-facts.md](tool-request-facts.md).
 
+**Network sites.** An entry's `network:` is `none` or `{ via: maknae-proxy, sites: [...] }`. A site is one of:
+
+| Written | Reaches |
+|---|---|
+| `github.com` | that host on ports 443 and 80 |
+| `gitea.local:3000` | that host on exactly port 3000 |
+| `10.1.2.3`, `10.1.2.3:8443` | that IPv4 address, on 443 and 80, or on the named port |
+| `[2001:db8::1]`, `[2001:db8::1]:8443` | that IPv6 address, bracketed, on 443 and 80, or on the named port |
+
+A port is 1 to 65535, written in decimal digits. Host names are compared without regard to case. A literal `*` or any pattern (`*.github.com`, `github.*`) is refused: there is no wildcard site. A `host` with no port means 443 and 80 (80 is new with `maknae-proxy`: a plain `http://` request to the site is forwarded, `ADR-0036` amendment 2026-12-01); name the port when only one is wanted. A site that is an address literal reaches exactly that address; a site that names a host reaches public addresses and, because an administrator named it, private, shared (`100.64.0.0/10`) and unique-local addresses, but never loopback, link-local, unspecified or multicast ones. `maknae-proxy` is the only path: a tool reaches a site only through the proxy and only on a connection `maknaed` decided against the entry's sites (§2.10). Each connection is decided on the entry installed when it opens: removing a site, or disabling or removing the entry, refuses the invocation's next connection to it, though a tunnel already open runs until the invocation's deadline. Sites are compared as written, not by the ports they allow, so narrowing a site's ports (`example.com` to `example.com:443`) withdraws the site entirely from every invocation granted the old form: its next connection to that host is refused on every port, and a new call is granted the new form.
+
 **The tool catalog (`tool.catalog`).** A subject fetches its own catalog with the action `tool.catalog`: each enabled entry its `Tool(...)` grants reach, with the entry's own `subcommands` that some effective allow overlaps and no deny covers, and every forge (§6.6), whether or not one of its entries binds `git`. It never carries an entry's image, isolation, network, volumes, resources, `deny_args` or credential class. The packaged `authz.yaml` grants `tool.catalog` to `admin` and `user`, and every agent holds it through its tasks right (§6.4). It is grantable in `roles:`, and a `subjects:` entry's `actions:` limit refuses it like any other limited term. A contained subject is refused `tool.catalog` and its catalog is empty, and an agent's catalog leaves out every entry whose credential class has no reach check. The catalog is a menu, not a permission: the PDP decides every tool call, whatever the catalog lists.
 
 - **From the CLI.** `maknae tools` prints each entry, then its programs with their subcommands, the granted shapes with their slots, and the open programs, then the forges under `forges:`. It refuses a reply whose bytes do not match the digest the kernel sent.
@@ -593,6 +605,68 @@ The kernel keeps one message board for each person who gives an agent a task, in
 
 ---
 
+### 2.10 `proxy.yaml` (#566)
+
+`<config-dir>/proxy.yaml` is read by `maknae-proxy` alone, at start (`/etc/maknae/proxy.yaml`; `maknae-proxy --config <path>` names another). `maknaed` does not read it. It is a standalone document: it must be a regular file owned by root and not writable by group or other (packaged `0640 root:_maknae-proxy`; the account reads `/etc/maknae` through an ACL entry). It is read once; restart the proxy to apply an edit. A key the parser does not read refuses the load, as does a missing required key, and the proxy refuses to start with `maknae-proxy: refusing to start: ...` naming the key. It sets no default for a bound: every value below is a site's choice, and the shipped file's values are starting points that **have not been measured**.
+
+```yaml
+listen:
+  - "127.0.0.1:9797"
+  - "[::1]:9797"
+kernel_socket: /run/maknae/proxy.sock
+bounds:
+  head_read_ms: 10000
+  head_max_bytes: 65536
+  head_max_count: 100
+  decide_ms: 12000
+  challenges: 1
+  resolve_ms: 5000
+  connect_ms: 10000
+  chain_ms: 15000
+  upstream_head_ms: 30000
+  idle_ms: 300000
+  stall_ms: 60000
+  lifetime_ms: 3600000
+  drain_ms: 10000
+  copy_buffer: 16384
+  linger_ms: 1000
+  lingering: 64
+capacity:
+  peer_total: 1024
+  per_peer_ip: 1024
+  total: 4096
+  per_subject: 64
+proc_net_max_bytes: 4194304
+```
+
+| Key | Type, unit | Required | Meaning |
+|---|---|---|---|
+| `listen` | list of `address:port` strings | yes, at least one | Where the proxy accepts. **Loopback only:** only `127.0.0.1` and `::1` are admitted, and anything else (a LAN address, `0.0.0.0`, `::`) refuses the load. Port 0 and a repeated entry refuse the load. IPv6 is bracketed. |
+| `kernel_socket` | absolute path | no | The socket `maknaed` answers on. Defaults to the platform path (`/run/maknae/proxy.sock`; `/usr/local/var/run/maknae-proxy/proxy.sock` on macOS). It must be the path `proxy.socket_path` gives `maknaed` (§6.8), and the socket's listener must be the account `_maknae` or root, which the proxy checks before it serves. |
+| `bounds.head_read_ms` | milliseconds | yes | Time to read a request head. |
+| `bounds.head_max_bytes` | bytes | yes | Largest request or response head. The engine refuses a value below 8192. |
+| `bounds.head_max_count` | count | yes | Header-count limit. The engine refuses a value above 6400. |
+| `bounds.decide_ms` | milliseconds | yes | Time `maknaed` has to answer a decision. A slower answer, or none, refuses the connection `503`. **Set it above 10000**, `maknaed`'s own bound on one answer (5 seconds to decide and 5 to record the connection); at or below it, `maknaed` can record as `admitted` a connection the proxy has already refused `503` (ADR-0036 amendment 2026-12-01, statement 11). The shipped value is 12000. |
+| `bounds.challenges` | count | yes | `407` challenges allowed per connection. **Zero is allowed** and means no retry: a client that sends no credential with its first request is refused and not re-challenged. Git's `anyauth` needs at least 1. |
+| `bounds.resolve_ms` | milliseconds | yes | Time for name resolution. |
+| `bounds.connect_ms` | milliseconds | yes | Time for the whole connect stage. |
+| `bounds.chain_ms` | milliseconds | yes | Time for a chained-proxy handshake. Required, though chaining is not built; it has no effect. |
+| `bounds.upstream_head_ms` | milliseconds | yes | Time to read an upstream response head. |
+| `bounds.idle_ms` | milliseconds | yes | Idle time after which a relay closes. |
+| `bounds.stall_ms` | milliseconds | yes | Time a single direction may make no progress. |
+| `bounds.lifetime_ms` | milliseconds | yes | Longest life of one relay. An identity's expiry closes its tunnels sooner. |
+| `bounds.drain_ms` | milliseconds | yes | Time for in-flight work at shutdown. |
+| `bounds.copy_buffer` | bytes | yes | The relay's copy buffer. |
+| `bounds.linger_ms` | milliseconds | yes | Time a refused connection may linger before it closes. |
+| `bounds.lingering` | count | yes | Most refused connections lingering at once. |
+| `capacity.peer_total` | count | yes | Connections admitted at once, all peers, counted from accept, before the identity is read, until the connection closes. A connection holds up to about four descriptors, so set `LimitNOFILE` above about four times this (see the runbook). |
+| `capacity.per_peer_ip` | count | yes | Connections admitted at once from one client address, before the identity is read. The proxy listens on loopback, where every local process shares one address, so this is a host-wide limit rather than a per-client one; it ships equal to `peer_total`. Any local user can hold these slots (ADR-0036 amendment 2026-12-01, statement 11). |
+| `capacity.total` | count | yes | Tunnels held at once, after `maknaed` admits them. Each tunnel also holds a connection slot, so at most `peer_total` are ever held. |
+| `capacity.per_subject` | count | yes | Tunnels held at once under one subject, so one subject cannot hold all of `total`. |
+| `proc_net_max_bytes` | bytes | yes | The most the proxy reads of `/proc/net/tcp` or `/proc/net/tcp6` to find a client's owner. A table larger than this refuses the connection `503`. |
+
+**Zero.** Every count, size and duration must be a positive integer; zero refuses the load (`'bounds.decide_ms' must not be zero`) except `bounds.challenges`. Negative and non-integer values refuse it, and so does a duration over the engine's 100-year limit. The `*_ms` values must be at most that, and the engine also checks the limits in the table (`head_max_bytes`, `head_max_count`); a refusal names the `proxy.yaml` key. There is no upstream and no attribution-header key: chaining is not built.
+
 ## 3. Sections and precedence
 
 > **Every section with a parser refuses a key it does not read** (#210), naming the token and the level: `unknown key 'jsonl_pth' in 'audit'`. An ignored key would silently substitute the default for what you wrote — `jsonl_pth` would quietly move the audit sink to `<config-dir>/audit.jsonl`, and `handlng` would hide the whole classification-ceiling block so the instance came up at the system's lowest level — and the direction is not always weaker: `max_connections` defaults to 64 against a ceiling of 4096, so a typo'd raise would land stricter. No single section of this reference lists every key, so the closed sets are listed here (§4 does not enumerate all of `core`; it omits `deployment_id`, which is on every enrolled host):
@@ -611,6 +685,7 @@ The kernel keeps one message board for each person who gives an agent a task, in
 > | `egress` | `socket_path`, `deadline_ms` (§6.2) |
 > | `deployment` | `mode`, `account_source` (§6.5) |
 > | `board` | `enabled` (§6.7) |
+> | `proxy` | `socket_path` (§6.8) |
 >
 > The CLI's own `maknae.yaml` registers `vault`, `transport` and `agent` only (`bins/maknae/src/cli.rs`), so any other section there — a `provider:` block included — refuses every CLI verb with `UnknownSection`. Standalone documents close their keys the same way: `egress-bounds.yaml` (§6.1.3), `providers.yaml` (§6.1.1) and `authz.yaml`.
 >
@@ -1303,6 +1378,7 @@ board: true
 - Without `permissions`, the agent holds no file access beyond its tasks right. `permissions.allow` replaces the site allow list for the agent and adds to the right.
 - A `permissions.deny` whose path is `~/tasks` or begins `~/tasks/`, and an `actions.deny` that covers `session.new`, `session.prompt`, `session.close`, `tool.catalog`, `board.post` or `board.read` (`session.*`, `tool.*` and `board.*` included), refuse the reload. Any other deny loads and is outranked inside `~/tasks`.
 - `actions` limits `fs.stat` and `fs.list` by its `fs.read` entry; naming either refuses the reload (§2.5).
+- `actions` also limits `net.connect`, the action `maknaed` decides for each connection a tool opens through `maknae-proxy`. An agent with an `actions:` key that calls entries routed `network: { via: maknae-proxy }` must list `net.connect` (or `net.*`) beside `tool.invoke`; otherwise each of those connections is refused at stage `policy`. The same holds for a `subjects:` entry's `actions:` in `authz.yaml`.
 - `admin.*` is always refused to an agent, except `admin.whoami`; no file can grant it.
 - `agent.control`, the notice poll on the control socket, comes with enrollment and is decided before the agent's `policy.yaml`: no file can grant it or deny it, and naming `agent.control` (or `agent.*`) in an `actions:` list or a role's `allow` refuses the reload. Containing the agent (binding its account under `adversary`) refuses its polls, which ends its working task.
 - `taskers` names who may task this agent with `session.task`: account names, `uid:<n>` entries and `agent:<id>` entries. Without the key, only people may task it; another agent may task it only when listed. `taskers: []` admits nobody. Each tasker also needs `session.task` from its own role; the shipped `authz.yaml` grants it to `admin` and `user`. How tasks are stored and bounded, and the partition each works in, are in §2.6.
@@ -1410,6 +1486,19 @@ board:
 ```
 
 `enabled` is the site switch for the agent message board (§2.9). It must be a boolean: `"true"`, `1`, `null` or a list refuses the load (`invalid board config: board.enabled: not a boolean`), as does a `board` that is not a map. The section absent, `board: {}` and `enabled: false` all leave the board off. It applies by baseline accept and restart (§3.2), never by `SIGHUP`. A key other than `enabled` is `UnknownKey`.
+
+### 6.8 The `proxy` section (#566)
+
+Where `maknaed` binds the socket `maknae-proxy` asks. One key, optional; a deployment on the packaged layout needs no `proxy` block.
+
+```yaml
+proxy:
+  socket_path: /run/maknae/proxy.sock   # the default on Linux
+```
+
+- **`socket_path`** is an absolute path. The default is `/run/maknae/proxy.sock` on Linux and `/usr/local/var/run/maknae-proxy/proxy.sock` on macOS. `maknaed` creates the socket `_maknae:_maknae-proxy 0660`, answers only the `_maknae-proxy` uid, and reads the peer uid before the first byte. A relative path, a non-string value, a non-map `proxy` and any other key under `proxy` refuse boot (`invalid proxy config: proxy.socket_path: not absolute`). Keep it equal to `proxy.yaml`'s `kernel_socket` (§2.10).
+- A mode with no client listener leaves the socket unbound, and `maknaed` says so in the journal (`maknaed: <path> is not bound: <why>`).
+- The proxy's own bounds are not here; they are `proxy.yaml` (§2.10).
 
 ---
 

@@ -1,4 +1,4 @@
-policy_module(maknae, 1.0.4)
+policy_module(maknae, 1.0.6)
 
 ########################################
 # Type declarations
@@ -390,3 +390,46 @@ neverallow maknae_agentd_t { maknae_private_t maknae_secret_t maknae_egress_etc_
 neverallow maknae_agentd_t { maknae_state_t maknae_audit_t }:{ dir file } *;
 neverallow maknae_agentd_t mail_spool_t:{ dir file } *;
 neverallow maknae_agentd_t { tty_device_t devpts_t user_tty_device_t user_devpts_t console_device_t ptmx_t }:chr_file { write append };
+
+########################################
+# #566: maknae-proxy
+########################################
+type maknae_proxy_t;
+type maknae_proxy_exec_t;
+init_daemon_domain(maknae_proxy_t, maknae_proxy_exec_t)
+allow init_t maknae_proxy_t:process2 { nnp_transition nosuid_transition };
+
+type maknae_proxy_config_t;
+files_config_file(maknae_proxy_config_t)
+
+# The ports the proxy listens on, labeled by maknae-selinux-ports.sh (proxy).
+type maknae_proxy_port_t;
+corenet_port(maknae_proxy_port_t)
+
+allow maknae_proxy_t maknae_proxy_exec_t:file { read execute execute_no_trans open getattr };
+allow maknae_proxy_t maknae_etc_t:dir { open read search getattr };
+allow maknae_proxy_t maknae_proxy_config_t:file { read open getattr };
+allow maknaed_t maknae_proxy_config_t:file getattr;
+
+allow maknae_proxy_t maknae_runtime_t:dir { search getattr };
+allow maknae_proxy_t maknae_runtime_t:sock_file write;
+allow maknae_proxy_t var_run_t:dir { search getattr };
+allow maknae_proxy_t var_run_t:sock_file write;
+allow maknae_proxy_t maknaed_t:unix_stream_socket connectto;
+allow maknae_proxy_t self:unix_stream_socket { create connect read write getattr getopt setopt shutdown };
+
+allow maknae_proxy_t self:tcp_socket { create connect bind listen accept setopt getopt read write getattr shutdown };
+allow maknae_proxy_t maknae_proxy_port_t:tcp_socket name_bind;
+corenet_tcp_connect_all_ports(maknae_proxy_t)
+corenet_tcp_bind_generic_node(maknae_proxy_t)
+corenet_tcp_sendrecv_generic_node(maknae_proxy_t)
+sysnet_dns_name_resolve(maknae_proxy_t)
+
+kernel_read_network_state(maknae_proxy_t)
+kernel_read_system_state(maknae_proxy_t)
+allow maknae_proxy_t self:process { signal sigchld };
+auth_use_nsswitch(maknae_proxy_t)
+miscfiles_read_localization(maknae_proxy_t)
+
+neverallow maknae_proxy_t { maknae_private_t maknae_secret_t maknae_egress_etc_t maknae_egress_bounds_t }:file { read open };
+neverallow maknae_proxy_t { maknae_state_t maknae_audit_t }:{ dir file } *;

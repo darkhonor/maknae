@@ -12,6 +12,7 @@ pub struct Validated {
     pub boot: crate::BootConfig,
     pub transport: maknae_config::TransportConfig,
     pub egress: maknae_config::EgressConfig,
+    pub proxy: maknae_config::ProxyConfig,
     pub audit: maknae_config::AuditConfig,
     pub principal: maknae_config::Principal,
     pub egress_bounds: Option<maknae_config::EgressBounds>,
@@ -124,6 +125,8 @@ pub fn validate(
             .map_err(document)?;
     let egress = maknae_config::egress_from_section(boot.section(maknae_config::EGRESS_SECTION))
         .map_err(document)?;
+    let proxy = maknae_config::proxy_from_section(boot.section(maknae_config::PROXY_SECTION))
+        .map_err(document)?;
     let audit = audit_of(boot.document(), config_dir)?;
     crate::boot_gate::audit_offload_boot_gate(&audit)
         .map_err(|e| Invalid::Offload(e.to_string()))?;
@@ -198,6 +201,7 @@ pub fn validate(
         boot,
         transport,
         egress,
+        proxy,
         audit,
         principal,
         egress_bounds,
@@ -1152,6 +1156,7 @@ mod tests {
         for parser in [
             "transport_from_section(",
             "egress_from_section(",
+            "proxy_from_section(",
             "audit_from_section(",
             "principal_from_section(",
             "ceiling_from_core(",

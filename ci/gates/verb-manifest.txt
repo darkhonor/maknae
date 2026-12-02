@@ -111,3 +111,5 @@ action-vocab	fs.read	subject-limitable	a `subjects:` actions list may limit it; 
 action-vocab	fs.write	subject-limitable	a `subjects:` actions list may limit it; it never grants (#608)
 action-vocab	fs.delete	subject-limitable	a `subjects:` actions list may limit it; it never grants (#608)
 action-vocab	fs.mkdir	subject-limitable	a `subjects:` actions list may limit it; it never grants (#608)
+action-vocab	net.connect	subject-limitable	a `subjects:` actions list may limit it; it never grants (#566); net.* names net.connect
+channel-action	net.connect	tool-invoke-grant	BUILT (#566): one maknae-proxy connection, asked on /run/maknae/proxy.sock by the _maknae-proxy uid alone; decided on its own channel, never for a Verb; permitted only on the role's `tool.invoke` grant, for a target one of the grant's sites allows and a connecting uid that is the grant's (unknown only off Linux)

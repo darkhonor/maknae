@@ -1,0 +1,43 @@
+# AppArmor profile for maknae-proxy (the maknae forward proxy, #566).
+# Install to: /etc/apparmor.d/usr.bin.maknae-proxy
+# Reload:     apparmor_parser -r /etc/apparmor.d/usr.bin.maknae-proxy
+#
+# The Debian analog of maknae_proxy_t in packaging/common/maknae.te. It holds no
+# credential and decides nothing: it reads its own configuration, asks maknaed
+# over the proxy socket, resolves names and opens the connections maknaed
+# admitted.
+
+#include <tunables/global>
+
+profile maknae-proxy /usr/bin/maknae-proxy {
+  #include <abstractions/base>
+  #include <abstractions/nameservice>
+
+  /usr/bin/maknae-proxy                  mr,
+
+  /etc/maknae/                           r,
+  /etc/maknae/proxy.yaml                 r,
+
+  @{run}/maknae/                         r,
+  @{run}/maknae/proxy.sock               rw,
+
+  @{PROC}/@{pid}/net/tcp                 r,
+  @{PROC}/@{pid}/net/tcp6                r,
+
+  network inet stream,
+  network inet6 stream,
+  network unix stream,
+  unix (create, connect, send, receive, getattr, setopt, getopt, shutdown) type=stream,
+
+  deny @{HOME}/** rwklx,
+  deny /home/** rwklx,
+  deny /var/log/maknae/** rwklx,
+  deny /var/lib/maknae/** rwklx,
+  deny /etc/maknae/private/** rwklx,
+  deny /etc/maknae/egress/** rwklx,
+  deny /etc/maknae/authz.yaml rwklx,
+  deny /etc/maknae/bindings.yaml rwklx,
+  deny /etc/maknae/maknae.yaml rwklx,
+  deny /etc/maknae/sensitive.yaml rwklx,
+  deny /etc/maknae/tools.yaml rwklx,
+}

@@ -57,6 +57,8 @@ mod policy;
 mod posture_marker;
 mod principal;
 mod providers;
+mod proxy_cfg;
+mod proxy_file;
 mod scalar;
 mod sensitive;
 pub mod state;
@@ -172,6 +174,10 @@ pub use providers::{
     MAX_MODEL_BYTES, MAX_PROVIDERS, MAX_PROVIDER_NAME_BYTES, MAX_REASONING_EFFORT_BYTES,
     PROVIDERS_SECTION,
 };
+pub use proxy_cfg::{proxy_from_section, ProxyConfig, MACOS_PROXY_SOCKET_PATH, PROXY_SECTION};
+pub use proxy_file::{
+    load_proxy_file, proxy_file_from_document, ProxyBounds, ProxyCapacity, ProxyFile, PROXY_FILE,
+};
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use sensitive::load_host_sensitive_with_requirement;
 pub use sensitive::{
@@ -182,10 +188,10 @@ pub use state::{MARKER_FILE, MIRROR_FILE, STATE_DIR, STORE_FILE};
 pub use tools::{
     defined_names, duration_ms, grammar_uses, tool_entry_name_ok, tool_program_name_ok,
     ClassLifetime, CommandForm, CredentialClass, CredentialKind, CredentialMinting,
-    CredentialNarrowing, CredentialRevokeOn, CredentialSource, Disabled, OutputToModel,
-    ToolCommand, ToolEntry, ToolImage, ToolIsolation, ToolNetwork, ToolResources, ToolVerify,
-    ToolVolume, ToolVolumeAccess, ToolVolumeScope, ToolWorkspaceAccess, ToolsCatalog, ToolsError,
-    TOOLS_DROPIN_DIR, TOOLS_FILE, VENDOR_TOOLS_DIR,
+    CredentialNarrowing, CredentialRevokeOn, CredentialSource, Disabled, OutputToModel, Site,
+    SiteHost, ToolCommand, ToolEntry, ToolImage, ToolIsolation, ToolNetwork, ToolResources,
+    ToolVerify, ToolVolume, ToolVolumeAccess, ToolVolumeScope, ToolWorkspaceAccess, ToolsCatalog,
+    ToolsError, TOOLS_DROPIN_DIR, TOOLS_FILE, VENDOR_TOOLS_DIR,
 };
 pub use transport::{
     content_write_bound, control_socket_path, transport_from_section, TransportConfig,
@@ -207,7 +213,7 @@ pub use value::{canonical_json, Value};
 use builder::Builder;
 
 /// The sections `maknaed` reads from `maknae.yaml` and `config.d`.
-pub const DAEMON_SECTIONS: [&str; 10] = [
+pub const DAEMON_SECTIONS: [&str; 11] = [
     "lake",
     "vault",
     "transport",
@@ -218,6 +224,7 @@ pub const DAEMON_SECTIONS: [&str; 10] = [
     "egress",
     "deployment",
     "board",
+    "proxy",
 ];
 
 /// Refuse a key the section's parser does not read (#210).
@@ -362,6 +369,7 @@ mod tests {
             EGRESS_SECTION,
             DEPLOYMENT_SECTION,
             BOARD_SECTION,
+            PROXY_SECTION,
         ] {
             assert!(DAEMON_SECTIONS.contains(&name), "{name}");
         }

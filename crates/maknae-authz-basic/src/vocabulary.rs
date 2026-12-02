@@ -22,8 +22,8 @@ pub const ACTION_TERMS: [&str; 64] = [
     "board.post", "board.read", "board.manage",
 ];
 pub const KERNEL_TERMS: [&str; 2] = ["kernel.contain", "kernel.session.terminate"];
-pub const CLASSES: [&str; 9] = [
-    "liveness", "admin", "session", "fs", "terminal", "mcp", "kernel", "tool", "board",
+pub const CLASSES: [&str; 10] = [
+    "liveness", "admin", "session", "fs", "terminal", "mcp", "kernel", "tool", "board", "net",
 ];
 const ATTR_CLASS: &str = "class";
 
@@ -38,6 +38,7 @@ pub fn class_name(term: &str) -> Option<&'static str> {
         Class::Kernel => "kernel",
         Class::Tool => "tool",
         Class::Board => "board",
+        Class::Net => "net",
     })
 }
 
@@ -125,6 +126,7 @@ mod tests {
                 Class::Kernel => "kernel",
                 Class::Tool => "tool",
                 Class::Board => "board",
+                Class::Net => "net",
             }
         }
         let variants = [
@@ -137,6 +139,7 @@ mod tests {
             Class::Kernel,
             Class::Tool,
             Class::Board,
+            Class::Net,
         ];
         assert_eq!(variants.map(name), CLASSES);
         for v in variants {
@@ -170,7 +173,7 @@ mod tests {
             set.iter()
                 .filter(|c| c.kind == maknae_graph::kernel::CLASS)
                 .count(),
-            9
+            10
         );
         let t = set.get(maknae_graph::kernel::TERM, "fs.read").unwrap();
         assert_eq!(

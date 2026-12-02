@@ -1,0 +1,32 @@
+[package]
+name = "maknae-proxy"
+publish.workspace = true
+description = "The Maknae loopback forward proxy: every connection decided by maknaed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+maknae-config = { path = "../../crates/maknae-config" }
+maknae-io = { path = "../../crates/maknae-io" }
+maknae-proto = { path = "../../crates/maknae-proto" }
+# Pinned by rev so a push to the engine's default branch cannot change what ships.
+microkosmos-proxy-engine = { git = "https://github.com/darkhonor/microkosmos-proxy-engine", rev = "96c361a5c76731c6491d9cfa25794a23eb8f1ca2" }
+# The engine's seams name http 1.x's StatusCode, HeaderValue and HeaderName.
+http = "1"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+
+[dev-dependencies]
+base64 = "=0.23.1"
+# maknae-crypto, maknae-vault and serde_json: tests/e2e_linux.rs only, which sends a real
+# ToolInvoke to maknaed as the operator and reads the trail.
+maknae-crypto = { path = "../../crates/maknae-crypto" }
+maknae-vault = { path = "../../crates/maknae-vault" }
+nix = { version = "0.32", default-features = false, features = ["user"] }
+serde_json = "1"
+tempfile = "3"
