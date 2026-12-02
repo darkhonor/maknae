@@ -110,6 +110,47 @@ expect_accept() { # <label> <expected-stdout-substring> <cmd...> — a gate must
   fi
 }
 
+expect_reject_without() { # <label> <expected-FAIL-substring> <forbidden-substring> <cmd...>
+  # `expect_reject_because` PLUS a string that must NOT appear. A success line
+  # printed before the work is the exact defect: the gate fails, and its stdout
+  # still says `ok`.
+  local label="$1" why="$2" forbid="$3"; shift 3; total=$((total+1))
+  local out rc
+  if out="$("$@" 2>&1)"; then rc=0; else rc=$?; fi
+  if [ "$rc" -ne 0 ] && grep -q "FAIL" <<<"$out" && grep -qF -- "$why" <<<"$out" \
+     && ! grep -qF -- "$forbid" <<<"$out"; then
+    echo "neg-ok: [$label] gate rejected for '$why' and never said '$forbid'"; pass=$((pass+1))
+  elif [ "$rc" -eq 0 ]; then
+    echo "NEG-FAIL: [$label] gate did NOT reject the fixture"
+  elif grep -qF -- "$forbid" <<<"$out"; then
+    echo "NEG-FAIL: [$label] gate rejected but its output ALSO carries '$forbid': $out"
+  else
+    echo "NEG-FAIL: [$label] gate exited $rc without the expected rejection (wanted '$why'): $out"
+  fi
+}
+
+repo_root="$(cd "$here/../.." && pwd)"
+
+NC_PARTS=4
+nc_only=""
+case "$#:${1:-}" in
+  0:) ;;
+  2:--part)
+    if ! [[ "$2" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+      echo "FAIL: negative-control: --part takes N/M, got '$2'"; exit 2
+    fi
+    if [ "${BASH_REMATCH[2]}" != "$NC_PARTS" ]; then
+      echo "FAIL: negative-control: the caller runs ${BASH_REMATCH[2]} parts; this script has $NC_PARTS"; exit 2
+    fi
+    if [ "${BASH_REMATCH[1]}" -gt "$NC_PARTS" ]; then
+      echo "FAIL: negative-control: part ${BASH_REMATCH[1]} does not exist; this script has $NC_PARTS"; exit 2
+    fi
+    nc_only="${BASH_REMATCH[1]}" ;;
+  *) echo "FAIL: negative-control: usage: negative-control.sh [--part N/$NC_PARTS]"; exit 2 ;;
+esac
+nc_part() { [ -z "$nc_only" ] || [ "$nc_only" = "$1" ]; }
+
+if nc_part 1; then
 # Fixture A — optional privileged dep → must trip p1-manifest-lint.sh
 tmpA="$(mktemp -d -p "$NC_TMP")"; mkdir -p "$tmpA/crates/shared/src" "$tmpA/crates/maknae-kernel/src" "$tmpA/bins"
 cat > "$tmpA/Cargo.toml" <<'EOF'
@@ -2516,7 +2557,6 @@ expect_reject_because "config-disclosure-drift/one-line-struct-variant-is-not-un
 # unscanned, which is the defect this issue is about. Each expectation below is
 # computed here by a DIFFERENT mechanism than the gate uses, so the two can only
 # agree when the gate is walking the set it is supposed to walk.
-repo_root="$(cd "$here/../.." && pwd)"
 
 # The two `git ls-files` derivations need a real checkout. That is a legitimate
 # dependency -- tracked-vs-untracked is exactly what they cross-check, and this
@@ -3516,25 +3556,6 @@ expect_reported_count "clippy-all/real-repo-package-count" \
 # COVERAGE. They did not. These do: a two-crate workspace small enough to lint
 # in about a second, with a real `clippy::len_zero` planted where each mutation
 # would stop looking.
-expect_reject_without() { # <label> <expected-FAIL-substring> <forbidden-substring> <cmd...>
-  # `expect_reject_because` PLUS a string that must NOT appear. A success line
-  # printed before the work is the exact defect: the gate fails, and its stdout
-  # still says `ok`.
-  local label="$1" why="$2" forbid="$3"; shift 3; total=$((total+1))
-  local out rc
-  if out="$("$@" 2>&1)"; then rc=0; else rc=$?; fi
-  if [ "$rc" -ne 0 ] && grep -q "FAIL" <<<"$out" && grep -qF -- "$why" <<<"$out" \
-     && ! grep -qF -- "$forbid" <<<"$out"; then
-    echo "neg-ok: [$label] gate rejected for '$why' and never said '$forbid'"; pass=$((pass+1))
-  elif [ "$rc" -eq 0 ]; then
-    echo "NEG-FAIL: [$label] gate did NOT reject the fixture"
-  elif grep -qF -- "$forbid" <<<"$out"; then
-    echo "NEG-FAIL: [$label] gate rejected but its output ALSO carries '$forbid': $out"
-  else
-    echo "NEG-FAIL: [$label] gate exited $rc without the expected rejection (wanted '$why'): $out"
-  fi
-}
-
 lint_fixture() { # <clean|test-sentinel|feature-sentinel|dep-profile|bootstrap> -> prints the fixture root
   # `root` depends on `leaf`. Under `-p root --all-targets`, leaf's LIB is
   # linted (path dep, RUSTC_WORKSPACE_WRAPPER) but leaf's TEST targets are not,
@@ -3887,6 +3908,8 @@ expect_reject_without "clippy-all/a-failing-lint-never-prints-the-ok-line" \
   "$here/clippy-all.sh" --root "$fx_test"
 
 
+fi
+if nc_part 2; then
 # ---- darwin-cross-check (#198): every member checked for macOS, one at a time,
 # ---- cargo deciding what is SDK-blocked -- and the check observed catching a
 # ---- darwin-only compile failure ---------------------------------------------
@@ -5168,6 +5191,8 @@ else
   # and is therefore also skipped here.
   skipped=$((skipped+darwin_block_probes+1)); echo "skip: [darwin-cross-check/<$((darwin_block_probes+1)) check probes>] aarch64-apple-darwin target not installed (rustup target add aarch64-apple-darwin)"
 fi
+fi
+if nc_part 3; then
 # ---- scratch-leak controls ---------------------------------------------------
 # #302: the gates leaked mktemp scratch — 17,667 trees (1.5 GiB) had accumulated
 # in /tmp since Aug 30 on the maintainer's host. That is not housekeeping: the
@@ -6601,6 +6626,8 @@ printf '#[allow(unsafe_code)]\nunsafe fn one() -> u8 {\n    1\n}\n\n#[allow(unsa
 expect_reject_because "unsafe-lint/an-in-source-allow-of-a-forbidden-lint-is-refused" \
   "incompatible with previous forbid" ul_clippy "$ul_allow"
 
+fi
+if nc_part 4; then
 # #170: each conversation decision, removed, turns its own tests red.
 if command -v cargo >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
   cv_root="$(cd "$here/../.." && pwd)"
@@ -6929,15 +6956,17 @@ fi
 expect_reject_because "panic-strategy/release-proof-under-abort" "died on SIGABRT" \
   bash -c 'ulimit -c 0; exec env CARGO_PROFILE_RELEASE_PANIC=abort CARGO_TARGET_DIR="$1" "$2" --root "$3" --release-proof' _ \
   "$NC_TMP/pf-target" "$here/panic-strategy.sh" "$here/../.."
+fi
 
 # The skip count is REPORTED, because `$total` is environment-dependent: probes
 # that need `cargo-auditable`, and the root-guarded ones, drop out silently and
 # a bare `N/N` then looks identical to a full run. CONTRIBUTING tells readers to
 # compare their local number against the full count; this is what makes that
 # comparison possible.
+nc_scope="${nc_only:+part $nc_only/$NC_PARTS: }"
 if [ "${skipped:-0}" -gt 0 ]; then
-  echo "negative-control: $pass/$total gates proven to fire (${skipped} skipped in this environment)"
+  echo "negative-control: $nc_scope$pass/$total gates proven to fire (${skipped} skipped in this environment)"
 else
-  echo "negative-control: $pass/$total gates proven to fire"
+  echo "negative-control: $nc_scope$pass/$total gates proven to fire"
 fi
 [ "$pass" = "$total" ]

@@ -119,7 +119,7 @@ ci/gates/p2-invert-tree.sh
 ci/gates/p2-artifact-witness.sh
 ci/gates/build-invocation-lint.sh
 ci/gates/isolation-contract-lint.sh
-ci/gates/negative-control.sh
+ci/gates/negative-control.sh                        # or one part: --part N/4; CI runs the four in parallel
 bash ci/gates/coverage-tiers.sh --root .            # risk-tiered coverage (ADR-0016)
 ```
 
