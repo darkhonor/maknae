@@ -70,7 +70,8 @@ line_in() { grep -nxF -- "$2" "$1" | head -1 | cut -d: -f1 || true; }
 plant() { # each enrolled instance's drop-in and link, and units that are not agents'
   rm -rf -- "${root:?}"; mkdir -p "$units/multi-user.target.wants" "$units/maknaed.service.d"
   mkdir "$units/maknae-agent@hobi.service.d" "$units/maknae-agent@jin.service.d"
-  : >"$units/maknae-agent@hobi.service.d/account.conf"; : >"$units/maknaed.service.d/local.conf"
+  echo 'User=1001' >"$units/maknae-agent@hobi.service.d/account.conf"; : >"$units/maknaed.service.d/local.conf"
+  echo 'User=1002' >"$units/maknae-agent@jin.service.d/account.conf"
   for u in maknae-agent@hobi maknae-agent@jin maknae-agent@suga maknaed; do
     ln -s "/usr/lib/systemd/system/$u.service" "$units/multi-user.target.wants/$u.service"
   done
@@ -93,13 +94,22 @@ fence_calls='systemctl stop maknae-agent-fence@hobi.service;systemctl disable ma
 disabled="systemctl disable maknae-agent@hobi.service;systemctl disable maknae-agent@jin.service;systemctl disable maknae-agent@suga.service;$fence_calls"
 no_user_dropin() { rm -f -- "$units/user@1001.service.d/maknae-fence-hobi.conf"; }
 unfenced() { rm -f -- "$units/maknae-agent-fence@hobi.service.d/rules.conf"; }
+printf '[Unit]\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\n' >"$scratch/held-hobi"
+held() { # hobi's user manager requires its fence, systemd reloaded before it stopped, and no other manager stopped
+  local r s
+  r="$(line_of "systemctl daemon-reload")"; s="$(line_of "systemctl stop user@1001.service")"
+  cmp -s "$scratch/held-hobi" "$units/user@1001.service.d/maknae-fence-hobi.conf" && [ -n "$r" ] && [ -n "$s" ] && [ "$r" -lt "$s" ] \
+    && [ "$(grep -c '^systemctl stop user@' "$scratch/calls")" -eq 1 ] \
+    && grep -qF "maknae: agent hobi's user manager, user@1001.service, is stopped and cannot start until maknae enroll agent hobi --refresh-access loads its fence" "$scratch/err"
+}
+not_held() { [ ! -s "$units/user@1001.service.d/maknae-fence-hobi.conf" ] && ! grep -q '^systemctl stop user@' "$scratch/calls"; }
 no_fence_left() { ! find "$units" -name 'maknae-agent-fence@*' -o -name 'maknae-fence-*' | grep -q .; }
 two='maknae-agent@hobi.service loaded active running x\nmaknae-agent@jin.service loaded active running x\n'
 hobi='maknae-agent@hobi.service loaded active running x\n'
 unloads_agentd() { grep -q '^apparmor_parser -R .*/etc/apparmor.d/usr.bin.maknae-agentd$' "$scratch/calls"; }
 
 table() { # $1=label $2=prerm $3=postinst $4=spec $5=postrm
-  local l="$1" prerm="$2" postinst="$3" spec="$4" postrm="$5" rc a m before
+  local l="$1" prerm="$2" postinst="$3" spec="$4" postrm="$5" rc a m h before how
   plant
   rc=0; SC_LIST="$hobi" run "$(cat "$prerm")" remove || rc=$?
   a="$(line_of "systemctl stop maknae-agent@hobi.service")"; m="$(line_of "systemctl stop maknaed.service")"
@@ -135,12 +145,14 @@ table() { # $1=label $2=prerm $3=postinst $4=spec $5=postrm
     && ok "$l: deb restart_agent_instances fails, naming the instance that did not restart" \
     || bad "$l: deb restart_agent_instances failure -> rc=$rc calls='$(calls)' err='$(err)'"
   a="$(line_in "$postinst" '            load_agent_profile || exit 1')"; m="$(line_in "$postinst" '            restart_agent_instances || exit 1')"
-  [ -n "$a" ] && [ -n "$m" ] && [ "$a" -lt "$m" ] \
+  h="$(line_in "$postinst" '            hold_unfenced_agents || exit 1')"
+  [ -n "$a" ] && [ -n "$m" ] && [ "$a" -lt "$m" ] && [ -n "$h" ] && [ "$h" -lt "$m" ] \
     && [ "$(grep -c 'load_agent_profile || exit 1$' "$postinst")" -eq 1 ] \
+    && [ "$(grep -c 'hold_unfenced_agents' "$postinst")" -eq 2 ] \
     && [ "$(grep -c 'restart_agent_instances || exit 1$' "$postinst")" -eq 1 ] \
     && awk '/if \[ -n "\$\{2:-\}" \]; then/ {on=1} on && /restart_agent_instances \|\| exit 1$/ {f=1} on && /^        fi$/ {exit} END {exit !f}' "$postinst" \
-    && ok "$l: deb postinst fails on the agent profile before any restart, and restarts only on upgrade" \
-    || bad "$l: deb postinst wiring -> load=$a restart=$m"
+    && ok "$l: deb postinst fails on the agent profile and holds unfenced user managers before any restart, and restarts only on upgrade" \
+    || bad "$l: deb postinst wiring -> load=$a hold=$h restart=$m"
   plant; rc=0; AA_FAIL=-r run "$(extract "$postinst" load_agent_profile); load_agent_profile" || rc=$?
   [ "$rc" -ne 0 ] && grep -q 'did not load, so no agent instance is restarted: AA-DIAG' "$scratch/err" \
     && ok "$l: deb load_agent_profile fails with the parser's diagnostic" \
@@ -215,30 +227,55 @@ table() { # $1=label $2=prerm $3=postinst $4=spec $5=postrm
     && [ "$(grep -c '^systemctl stop maknae-agent-fence@' "$scratch/calls")" -eq 2 ] \
     && ok "$l: rpm erase disables every stopped instance and removes its drop-in and link, and both kinds of fence drop-in and link" \
     || bad "$l: rpm %preun 0 disable -> rc=$rc calls='$(calls)' left='$(planted)'"
-  plant; unfenced; rc=0; run "$(section "$spec" posttrans)" || rc=$?
+  plant; unfenced; rc=0; SC_LIST="$two" run "$(section "$spec" posttrans)" || rc=$?
+  a="$(line_of "systemctl stop user@1001.service")"; m="$(line_of "systemctl try-restart maknae-agent@hobi.service")"
   [ "$rc" -eq 0 ] && grep -q 'maknae enroll agent hobi --refresh-access' "$scratch/err" && ! grep -q 'agent jin' "$scratch/err" \
-    && ok "$l: rpm %posttrans prints the refresh command for an instance without rules.conf" \
-    || bad "$l: rpm %posttrans unfenced -> rc=$rc err='$(err)'"
-  plant; unfenced; rc=0; run "$(extract "$postinst" report_unfenced_agents); report_unfenced_agents" || rc=$?
-  [ "$rc" -eq 0 ] && grep -q 'maknae enroll agent hobi --refresh-access' "$scratch/err" && ! grep -q 'agent jin' "$scratch/err" \
-    && ok "$l: deb report_unfenced_agents prints the refresh command for an instance without rules.conf" \
-    || bad "$l: deb report_unfenced_agents -> rc=$rc err='$(err)'"
+    && held && [ -n "$m" ] && [ "$a" -lt "$m" ] \
+    && ok "$l: rpm %posttrans holds and stops the user manager of an instance without rules.conf before any restart" \
+    || bad "$l: rpm %posttrans unfenced -> rc=$rc calls='$(calls)' err='$(err)'"
+  plant; unfenced; rc=0; run "$(extract "$postinst" hold_unfenced_agents); hold_unfenced_agents" || rc=$?
+  [ "$rc" -eq 0 ] && grep -q 'maknae enroll agent hobi --refresh-access' "$scratch/err" && ! grep -q 'agent jin' "$scratch/err" && held \
+    && ok "$l: deb hold_unfenced_agents holds and stops the user manager of an instance without rules.conf" \
+    || bad "$l: deb hold_unfenced_agents -> rc=$rc calls='$(calls)' err='$(err)'"
   plant; no_user_dropin; rc=0; run "$(section "$spec" posttrans)" || rc=$?
-  [ "$rc" -eq 0 ] && grep -q 'maknae enroll agent hobi --refresh-access' "$scratch/err" && ! grep -q 'agent jin' "$scratch/err" \
-    && ok "$l: rpm %posttrans prints the refresh command for an instance with rules.conf but no user@ drop-in" \
-    || bad "$l: rpm %posttrans no user@ drop-in -> rc=$rc err='$(err)'"
-  plant; no_user_dropin; rc=0; run "$(extract "$postinst" report_unfenced_agents); report_unfenced_agents" || rc=$?
-  [ "$rc" -eq 0 ] && grep -q 'maknae enroll agent hobi --refresh-access' "$scratch/err" && ! grep -q 'agent jin' "$scratch/err" \
-    && ok "$l: deb report_unfenced_agents prints the refresh command for an instance with rules.conf but no user@ drop-in" \
-    || bad "$l: deb report_unfenced_agents no user@ drop-in -> rc=$rc err='$(err)'"
+  [ "$rc" -eq 0 ] && grep -q 'maknae enroll agent hobi --refresh-access' "$scratch/err" && ! grep -q 'agent jin' "$scratch/err" && held \
+    && ok "$l: rpm %posttrans holds and stops the user manager of an instance with rules.conf but no user@ drop-in" \
+    || bad "$l: rpm %posttrans no user@ drop-in -> rc=$rc calls='$(calls)' err='$(err)'"
+  plant; no_user_dropin; rc=0; run "$(extract "$postinst" hold_unfenced_agents); hold_unfenced_agents" || rc=$?
+  [ "$rc" -eq 0 ] && grep -q 'maknae enroll agent hobi --refresh-access' "$scratch/err" && ! grep -q 'agent jin' "$scratch/err" && held \
+    && ok "$l: deb hold_unfenced_agents holds and stops the user manager of an instance with rules.conf but no user@ drop-in" \
+    || bad "$l: deb hold_unfenced_agents no user@ drop-in -> rc=$rc calls='$(calls)' err='$(err)'"
   plant; rc=0; run "$(section "$spec" posttrans)" || rc=$?
-  [ "$rc" -eq 0 ] && ! grep -q 'refresh-access' "$scratch/err" \
-    && ok "$l: rpm %posttrans prints no refresh command for an instance with both fence drop-ins" \
-    || bad "$l: rpm %posttrans fenced -> rc=$rc err='$(err)'"
-  plant; rc=0; run "$(extract "$postinst" report_unfenced_agents); report_unfenced_agents" || rc=$?
-  [ "$rc" -eq 0 ] && ! grep -q 'refresh-access' "$scratch/err" \
-    && ok "$l: deb report_unfenced_agents prints no refresh command for an instance with both fence drop-ins" \
-    || bad "$l: deb report_unfenced_agents fenced -> rc=$rc err='$(err)'"
+  [ "$rc" -eq 0 ] && ! grep -q 'refresh-access' "$scratch/err" && not_held \
+    && ok "$l: rpm %posttrans prints nothing and stops no user manager for an instance with both fence drop-ins" \
+    || bad "$l: rpm %posttrans fenced -> rc=$rc calls='$(calls)' err='$(err)'"
+  plant; rc=0; run "$(extract "$postinst" hold_unfenced_agents); hold_unfenced_agents" || rc=$?
+  [ "$rc" -eq 0 ] && ! grep -q 'refresh-access' "$scratch/err" && not_held && [ ! -s "$scratch/calls" ] \
+    && ok "$l: deb hold_unfenced_agents prints nothing and runs nothing for an instance with both fence drop-ins" \
+    || bad "$l: deb hold_unfenced_agents fenced -> rc=$rc calls='$(calls)' err='$(err)'"
+  for how in missing non-numeric; do
+    plant; unfenced
+    if [ "$how" = missing ]; then rm -f -- "$units/maknae-agent@hobi.service.d/account.conf"
+    else echo 'User=_maknae-agent-hobi' >"$units/maknae-agent@hobi.service.d/account.conf"; fi
+    rc=0; run "$(section "$spec" posttrans)" || rc=$?
+    [ "$rc" -eq 0 ] && grep -q 'maknae enroll agent hobi --refresh-access' "$scratch/err" && not_held \
+      && grep -q "maknae: warning: .*maknae-agent@hobi.service.d/account.conf has no numeric User=, so agent hobi's user manager is left as it is" "$scratch/err" \
+      && ok "$l: rpm %posttrans only warns for an unfenced instance with a $how User=" \
+      || bad "$l: rpm %posttrans $how User= -> rc=$rc calls='$(calls)' err='$(err)'"
+    rc=0; run "$(extract "$postinst" hold_unfenced_agents); hold_unfenced_agents" || rc=$?
+    [ "$rc" -eq 0 ] && grep -q 'maknae enroll agent hobi --refresh-access' "$scratch/err" && not_held \
+      && grep -q "maknae: warning: .*maknae-agent@hobi.service.d/account.conf has no numeric User=, so agent hobi's user manager is left as it is" "$scratch/err" \
+      && ok "$l: deb hold_unfenced_agents only warns for an unfenced instance with a $how User=" \
+      || bad "$l: deb hold_unfenced_agents $how User= -> rc=$rc calls='$(calls)' err='$(err)'"
+  done
+  plant; unfenced; rc=0; SC_FAIL='stop user@1001.service' run "$(section "$spec" posttrans)" || rc=$?
+  [ "$rc" -eq 0 ] && grep -qF "maknae: user@1001.service did not stop, so agent hobi's processes keep their network access: run systemctl stop user@1001.service" "$scratch/err" \
+    && ok "$l: rpm %posttrans names a user manager that did not stop" \
+    || bad "$l: rpm %posttrans failed user stop -> rc=$rc calls='$(calls)' err='$(err)'"
+  plant; unfenced; rc=0; SC_FAIL='stop user@1001.service' run "$(extract "$postinst" hold_unfenced_agents); hold_unfenced_agents" || rc=$?
+  [ "$rc" -ne 0 ] && grep -qF "maknae: user@1001.service did not stop, so agent hobi's processes keep their network access: run systemctl stop user@1001.service" "$scratch/err" \
+    && ok "$l: deb hold_unfenced_agents fails, naming a user manager that did not stop" \
+    || bad "$l: deb hold_unfenced_agents failed user stop -> rc=$rc calls='$(calls)' err='$(err)'"
   plant; unfenced; rc=0; SC_LIST="$two" SC_FAIL='try-restart maknae-agent@hobi.service' run "$(extract "$postinst" restart_agent_instances); restart_agent_instances" || rc=$?
   [ "$rc" -eq 0 ] && ! grep -q 'did not restart' "$scratch/err" \
     && ok "$l: deb restart of an instance its missing fence stops is not a package failure" \
@@ -361,8 +398,36 @@ stub "$postrm" "$scratch/postrm.keepuser" '        rm -f "$c"'
 mutant postrm-keepuser "$prerm" "$postinst" "$spec" "$scratch/postrm.keepuser" "deb disable_agent_instances"
 stub "$postrm" "$scratch/postrm.keepwants" '        rm -f "/etc/systemd/system/multi-user.target.wants/$u" "/etc/systemd/system/nftables.service.wants/$u"'
 mutant postrm-keepfencelinks "$prerm" "$postinst" "$spec" "$scratch/postrm.keepwants" "deb disable_agent_instances"
-stub "$postinst" "$scratch/postinst.noreport" '        [ -e "/etc/systemd/system/maknae-agent-fence@$id.service.d/rules.conf" ] && ( set -- /etc/systemd/system/user@*.service.d/maknae-fence-"$id".conf; [ -e "$1" ] ) || echo "maknae enroll agent $id --refresh-access" >&2'
-mutant postinst-noreport "$prerm" "$scratch/postinst.noreport" "$spec" "$postrm" "deb report_unfenced_agents"
+fenced_chk='        [ -e "/etc/systemd/system/maknae-agent-fence@$id.service.d/rules.conf" ] && ( set -- /etc/systemd/system/user@*.service.d/maknae-fence-"$id".conf; [ -e "$1" ] ) && continue'
+stub "$postinst" "$scratch/postinst.nofencedchk" "$fenced_chk"
+mutant postinst-nofencedchk "$prerm" "$scratch/postinst.nofencedchk" "$spec" "$postrm" "deb hold_unfenced_agents fenced"
+stub "$spec" "$scratch/spec.nofencedchk" "$fenced_chk"
+mutant spec-nofencedchk "$prerm" "$postinst" "$scratch/spec.nofencedchk" "$postrm" "rpm %posttrans fenced"
+# Each new behaviour of the hold, in both packages: the dependency, the reload, the stop, the numeric guard, a failed stop.
+replace() { # $1=source $2=out $3=text $4=its replacement: exactly one line changes
+  F="$3" T="$4" awk '{i = index($0, ENVIRON["F"]); if (i) {$0 = substr($0, 1, i-1) ENVIRON["T"] substr($0, i+length(ENVIRON["F"])); n++} print} END {exit n != 1}' "$1" >"$2" \
+    || { echo "FAIL: agent-instances: no single '$3' to replace in $1"; exit 1; }
+}
+replace "$postinst" "$scratch/postinst.wants" 'Requires=maknae-agent-fence@%s' 'Wants=maknae-agent-fence@%s'
+mutant postinst-wants "$prerm" "$scratch/postinst.wants" "$spec" "$postrm" "deb hold_unfenced_agents"
+replace "$spec" "$scratch/spec.wants" 'Requires=maknae-agent-fence@%%s' 'Wants=maknae-agent-fence@%%s'
+mutant spec-wants "$prerm" "$postinst" "$scratch/spec.wants" "$postrm" "rpm %posttrans unfenced"
+stub "$postinst" "$scratch/postinst.noholdreload" '    systemctl daemon-reload || { echo "maknae: systemctl daemon-reload failed, so a user manager stopped here can start unfenced: run it by hand" >&2; rc=1; }'
+mutant postinst-noholdreload "$prerm" "$scratch/postinst.noholdreload" "$spec" "$postrm" "deb hold_unfenced_agents"
+replace "$postinst" "$scratch/postinst.nouserstop" 'if systemctl stop "user@$uid.service"; then' 'if :; then'
+mutant postinst-nouserstop "$prerm" "$scratch/postinst.nouserstop" "$spec" "$postrm" "deb hold_unfenced_agents"
+replace "$spec" "$scratch/spec.nouserstop" 'if systemctl stop "user@$uid.service"; then' 'if :; then'
+mutant spec-nouserstop "$prerm" "$postinst" "$scratch/spec.nouserstop" "$postrm" "rpm %posttrans unfenced"
+replace "$postinst" "$scratch/postinst.guess" '"" | *[!0-9]*)' '"")'
+mutant postinst-guess "$prerm" "$scratch/postinst.guess" "$spec" "$postrm" "deb hold_unfenced_agents non-numeric User="
+replace "$spec" "$scratch/spec.guess" '"" | *[!0-9]*)' '"")'
+mutant spec-guess "$prerm" "$postinst" "$scratch/spec.guess" "$postrm" "rpm %posttrans non-numeric User="
+stub "$postinst" "$scratch/postinst.userstopswallow" '            rc=1' "            echo \"maknae: user@\$uid.service did not stop, so agent \$id's processes keep their network access: run systemctl stop user@\$uid.service\" >&2"
+mutant postinst-userstopswallow "$prerm" "$scratch/postinst.userstopswallow" "$spec" "$postrm" "deb hold_unfenced_agents failed user stop"
+replace "$spec" "$scratch/spec.userstopunwarned" "run systemctl stop user@\$uid.service" "run it by hand"
+mutant spec-userstopunwarned "$prerm" "$postinst" "$scratch/spec.userstopunwarned" "$postrm" "rpm %posttrans failed user stop"
+stub "$postinst" "$scratch/postinst.noholdcall" '            hold_unfenced_agents || exit 1'
+mutant postinst-noholdcall "$prerm" "$scratch/postinst.noholdcall" "$spec" "$postrm" "deb postinst wiring"
 awk '/^    remove\)$/ {on=1} on && /^        remove_fence_user_dropins$/ {on=0; next} {print}' "$postrm" >"$scratch/postrm.removekeeps"
 mutant postrm-removekeepsuser "$prerm" "$postinst" "$spec" "$scratch/postrm.removekeeps" "deb postrm remove"
 stub "$spec" "$scratch/spec.noreload" '    systemctl daemon-reload || echo "maknae: systemctl daemon-reload failed; run it by hand" >&2' '%posttrans'
@@ -372,7 +437,7 @@ nochk() { U="$user_chk" awk '{i = index($0, ENVIRON["U"]); if (i) {$0 = substr($
 nochk "$spec" "$scratch/spec.nouserchk"
 mutant spec-nouserchk "$prerm" "$postinst" "$scratch/spec.nouserchk" "$postrm" "rpm %posttrans no user@ drop-in"
 nochk "$postinst" "$scratch/postinst.nouserchk"
-mutant postinst-nouserchk "$prerm" "$scratch/postinst.nouserchk" "$spec" "$postrm" "deb report_unfenced_agents no user@ drop-in"
+mutant postinst-nouserchk "$prerm" "$scratch/postinst.nouserchk" "$spec" "$postrm" "deb hold_unfenced_agents no user@ drop-in"
 mutant spec-noreload "$prerm" "$postinst" "$scratch/spec.noreload" "$postrm" "rpm %posttrans"
 mutant spec-onupgrade "$prerm" "$postinst" "$scratch/spec.onupgrade" "$postrm" "rpm %preun 1 disable"
 

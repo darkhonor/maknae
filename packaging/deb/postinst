@@ -34,14 +34,35 @@ grant_reader_traverse() {
     for r in $readers; do setfacl -P -n -m "u:$r:x" "$d" || return 1; done
 }
 
-report_unfenced_agents() {
-    local d id
+hold_unfenced_agents() {
+    local d id uid e held="" rc=0
     for d in /etc/systemd/system/maknae-agent@*.service.d; do
         [ -d "$d" ] || continue
         id="${d##*/maknae-agent@}"
         id="${id%.service.d}"
-        [ -e "/etc/systemd/system/maknae-agent-fence@$id.service.d/rules.conf" ] && ( set -- /etc/systemd/system/user@*.service.d/maknae-fence-"$id".conf; [ -e "$1" ] ) || echo "maknae enroll agent $id --refresh-access" >&2
+        [ -e "/etc/systemd/system/maknae-agent-fence@$id.service.d/rules.conf" ] && ( set -- /etc/systemd/system/user@*.service.d/maknae-fence-"$id".conf; [ -e "$1" ] ) && continue
+        echo "maknae enroll agent $id --refresh-access" >&2
+        uid="$(sed -n 's/^User=//p' "$d/account.conf" 2>/dev/null)" || uid=""
+        case "$uid" in
+            "" | *[!0-9]*) echo "maknae: warning: $d/account.conf has no numeric User=, so agent $id's user manager is left as it is" >&2; continue ;;
+        esac
+        mkdir -p "/etc/systemd/system/user@$uid.service.d" && printf '[Unit]\nRequires=maknae-agent-fence@%s.service\nAfter=maknae-agent-fence@%s.service\n' "$id" "$id" >"/etc/systemd/system/user@$uid.service.d/maknae-fence-$id.conf" \
+            || { echo "maknae: cannot write the fence dependency of user@$uid.service, so agent $id's user manager can start unfenced" >&2; rc=1; continue; }
+        held="$held $uid:$id"
     done
+    [ -n "$held" ] || return "$rc"
+    systemctl daemon-reload || { echo "maknae: systemctl daemon-reload failed, so a user manager stopped here can start unfenced: run it by hand" >&2; rc=1; }
+    for e in $held; do
+        uid="${e%:*}"
+        id="${e#*:}"
+        if systemctl stop "user@$uid.service"; then
+            echo "maknae: agent $id's user manager, user@$uid.service, is stopped and cannot start until maknae enroll agent $id --refresh-access loads its fence" >&2
+        else
+            echo "maknae: user@$uid.service did not stop, so agent $id's processes keep their network access: run systemctl stop user@$uid.service" >&2
+            rc=1
+        fi
+    done
+    return "$rc"
 }
 
 restart_agent_instances() {
@@ -227,7 +248,7 @@ case "$1" in
             systemctl try-restart maknae-egress.socket 2>/dev/null || :
             systemctl try-restart maknae-egress.service 2>/dev/null || :
             systemctl try-restart maknae-proxy.service 2>/dev/null || :
-            report_unfenced_agents
+            hold_unfenced_agents || exit 1
             restart_agent_instances || exit 1
         fi
         ;;

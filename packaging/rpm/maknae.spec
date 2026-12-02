@@ -298,15 +298,33 @@ fi
 %selinux_relabel_post -s %{selinuxtype}
 set -- /etc/systemd/system/maknae-agent@*.service.d
 if [ -d "$1" ]; then
-    systemctl daemon-reload || echo "maknae: systemctl daemon-reload failed; run it by hand" >&2
-    units="$(systemctl list-units --plain --no-legend --state=active,activating,reloading 'maknae-agent@*.service')" \
-        || echo "maknae: cannot list the Agent Daemon instances; restart each running maknae-agent@ instance by hand" >&2
+    held=""
     for d in /etc/systemd/system/maknae-agent@*.service.d; do
         [ -d "$d" ] || continue
         id="${d##*/maknae-agent@}"
         id="${id%%.service.d}"
-        [ -e "/etc/systemd/system/maknae-agent-fence@$id.service.d/rules.conf" ] && ( set -- /etc/systemd/system/user@*.service.d/maknae-fence-"$id".conf; [ -e "$1" ] ) || echo "maknae enroll agent $id --refresh-access" >&2
+        [ -e "/etc/systemd/system/maknae-agent-fence@$id.service.d/rules.conf" ] && ( set -- /etc/systemd/system/user@*.service.d/maknae-fence-"$id".conf; [ -e "$1" ] ) && continue
+        echo "maknae enroll agent $id --refresh-access" >&2
+        uid="$(sed -n 's/^User=//p' "$d/account.conf" 2>/dev/null)" || uid=""
+        case "$uid" in
+            "" | *[!0-9]*) echo "maknae: warning: $d/account.conf has no numeric User=, so agent $id's user manager is left as it is" >&2; continue ;;
+        esac
+        mkdir -p "/etc/systemd/system/user@$uid.service.d" && printf '[Unit]\nRequires=maknae-agent-fence@%%s.service\nAfter=maknae-agent-fence@%%s.service\n' "$id" "$id" >"/etc/systemd/system/user@$uid.service.d/maknae-fence-$id.conf" \
+            || { echo "maknae: cannot write the fence dependency of user@$uid.service, so agent $id's user manager can start unfenced" >&2; continue; }
+        held="$held $uid:$id"
     done
+    systemctl daemon-reload || echo "maknae: systemctl daemon-reload failed; run it by hand" >&2
+    for e in $held; do
+        uid="${e%%:*}"
+        id="${e#*:}"
+        if systemctl stop "user@$uid.service"; then
+            echo "maknae: agent $id's user manager, user@$uid.service, is stopped and cannot start until maknae enroll agent $id --refresh-access loads its fence" >&2
+        else
+            echo "maknae: user@$uid.service did not stop, so agent $id's processes keep their network access: run systemctl stop user@$uid.service" >&2
+        fi
+    done
+    units="$(systemctl list-units --plain --no-legend --state=active,activating,reloading 'maknae-agent@*.service')" \
+        || echo "maknae: cannot list the Agent Daemon instances; restart each running maknae-agent@ instance by hand" >&2
     for u in $(printf '%%s\n' "$units" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-agent@/) {print $i; break}}'); do
         id="${u#maknae-agent@}"
         id="${id%%.service}"
