@@ -305,7 +305,7 @@ if [ -d "$1" ]; then
         [ -d "$d" ] || continue
         id="${d##*/maknae-agent@}"
         id="${id%%.service.d}"
-        [ -e "/etc/systemd/system/maknae-agent-fence@$id.service.d/rules.conf" ] || echo "maknae enroll agent $id --refresh-access" >&2
+        [ -e "/etc/systemd/system/maknae-agent-fence@$id.service.d/rules.conf" ] && ( set -- /etc/systemd/system/user@*.service.d/maknae-fence-"$id".conf; [ -e "$1" ] ) || echo "maknae enroll agent $id --refresh-access" >&2
     done
     for u in $(printf '%%s\n' "$units" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-agent@/) {print $i; break}}'); do
         id="${u#maknae-agent@}"
