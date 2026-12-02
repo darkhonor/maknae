@@ -1963,7 +1963,8 @@ mod tests {
             [
                 "disable maknae-policy-sync.path",
                 "disable maknae-policy-sync.service",
-                "disable maknae-agent@.service"
+                "disable maknae-agent@.service",
+                "disable maknae-agent-fence@.service",
             ]
         );
         let plist = read("macos/io.maknae.policy-sync.plist");

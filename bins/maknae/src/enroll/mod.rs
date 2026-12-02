@@ -20,6 +20,7 @@
 mod agent;
 mod agent_access;
 mod agent_apparmor;
+mod agent_fence;
 #[cfg(any(target_os = "macos", test))]
 mod agent_launchd;
 #[cfg(not(target_os = "macos"))]
@@ -251,6 +252,15 @@ pub enum EnrollError {
         grant: bool,
         path: PathBuf,
         entry: String,
+        detail: String,
+    },
+    FenceInput {
+        what: &'static str,
+        detail: String,
+    },
+    AgentFenceLeft {
+        agent: String,
+        uid: u32,
         detail: String,
     },
 }
@@ -504,6 +514,14 @@ impl std::fmt::Display for EnrollError {
             } => write!(
                 f,
                 "agent {agent} was enrolled for account {account} with uid {recorded}, but {account} now has uid {current}; nothing was granted. Restore the account, or remove the agent and enroll it again"
+            ),
+            EnrollError::AgentFenceLeft { agent, uid, detail } => write!(
+                f,
+                "agent {agent} was removed except for its network fence ({detail}); delete it by hand with `nft delete table inet maknae_agent_{uid}`"
+            ),
+            EnrollError::FenceInput { what, detail } => write!(
+                f,
+                "the agent's network fence cannot be rendered: {what}: {detail}; nothing was minted or changed in Vault"
             ),
             EnrollError::AgentPrefixMissing => write!(
                 f,

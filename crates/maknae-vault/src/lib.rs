@@ -59,6 +59,7 @@ mod verify;
 mod wrap;
 #[cfg(unix)]
 pub use accounts::{account_uid, NssAccounts};
+pub use api_request::{vault_host_port, VaultHost};
 pub use api_shape::{WrapMismatch, MAX_TOKEN_BYTES, MAX_VAULT_BODY_BYTES};
 pub use auth::{AppRoleAuth, AuthMethod, VaultToken};
 pub use ca::{load_ca_pin, CaBundle};
