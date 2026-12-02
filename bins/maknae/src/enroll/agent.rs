@@ -4131,6 +4131,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn refresh_access_gathers_the_fence_before_it_writes_anything() {
+        let src = include_str!("agent.rs");
+        let body = &src[src.find("async fn run_refresh_access(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let gather = body.find("refresh_fence(").unwrap();
+        for later in [
+            "write_starter_policy(",
+            "place_seal_key(",
+            "refresh_and_restart(",
+        ] {
+            assert!(gather < body.find(later).unwrap(), "{later}");
+        }
+        assert_eq!(body.matches("refresh_fence(").count(), 1);
+    }
+
+    #[test]
     fn write_starter_policy_writes_only_when_absent() {
         use std::os::unix::fs::PermissionsExt;
         let (d, agents) = scratch_anchor("starter-policy");
