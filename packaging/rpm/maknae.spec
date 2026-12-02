@@ -38,6 +38,7 @@ Source21:       grammar-gh.yaml
 Source22:       tools.d-gh.yaml
 Source23:       maknae-proxy
 Source24:       maknae-proxy.service
+Source26:       maknae-agent-fence@.service
 Source25:       proxy.yaml
 
 ExclusiveArch:  x86_64
@@ -57,6 +58,7 @@ Requires:       selinux-policy-%{selinuxtype}
 # enroll re-asserts the deputy's /etc/maknae ACL and removes the legacy
 # _maknae home ACL (#365) with setfacl/getfacl.
 Requires:       acl
+Requires:       nftables
 # #240b, #500: %post runs setfacl and timeout, so acl and coreutils must be installed BEFORE this package's
 # scriptlet, which a plain Requires does not order.
 Requires(post): acl coreutils
@@ -103,6 +105,7 @@ install -D -m 0644 %{SOURCE24} %{buildroot}%{_unitdir}/maknae-proxy.service
 install -D -m 0644 %{SOURCE14} %{buildroot}%{_unitdir}/maknae-policy-sync.path
 install -D -m 0644 %{SOURCE15} %{buildroot}%{_unitdir}/maknae-policy-sync.service
 install -D -m 0644 %{SOURCE19} %{buildroot}%{_unitdir}/maknae-agent@.service
+install -D -m 0644 %{SOURCE26} %{buildroot}%{_unitdir}/maknae-agent-fence@.service
 install -D -m 0644 %{SOURCE16} %{buildroot}%{_presetdir}/80-maknae.preset
 
 # sysusers.d
@@ -254,6 +257,20 @@ if [ $1 -eq 0 ]; then
         rm -f "/etc/systemd/system/multi-user.target.wants/$u" || exit 1
         rm -rf "/etc/systemd/system/$u.d" || exit 1
     done
+    for d in /etc/systemd/system/maknae-agent-fence@*.service.d /etc/systemd/system/multi-user.target.wants/maknae-agent-fence@*.service /etc/systemd/system/nftables.service.wants/maknae-agent-fence@*.service; do
+        [ -e "$d" ] || [ -h "$d" ] || continue
+        u="${d##*/}"
+        u="${u%%.d}"
+        systemctl stop "$u" 2>/dev/null || :
+        systemctl disable "$u" 2>/dev/null || :
+        rm -f "/etc/systemd/system/multi-user.target.wants/$u" "/etc/systemd/system/nftables.service.wants/$u" || exit 1
+        rm -rf "/etc/systemd/system/$u.d" || exit 1
+    done
+    for c in /etc/systemd/system/user@*.service.d/maknae-fence-*.conf; do
+        [ -e "$c" ] || [ -h "$c" ] || continue
+        rm -f "$c" || exit 1
+        rmdir "${c%%/*}" 2>/dev/null || :
+    done
     systemctl daemon-reload || echo "maknae: systemctl daemon-reload failed; run it by hand" >&2
 fi
 %systemd_preun maknaed.service maknae-egress.service maknae-egress.socket maknae-proxy.service maknae-policy-sync.path maknae-policy-sync.service
@@ -265,13 +282,6 @@ fi
 # from maknae-egress.service's Requires=/After=, not from this argv.
 %systemd_postun_with_restart maknaed.service maknae-egress.socket maknae-egress.service maknae-proxy.service
 %systemd_postun maknae-policy-sync.path maknae-policy-sync.service
-if [ $1 -ge 1 ]; then
-    units="$(systemctl list-units --plain --no-legend --state=active,activating,reloading 'maknae-agent@*.service')" \
-        || echo "maknae: cannot list the Agent Daemon instances; restart each running maknae-agent@ instance by hand" >&2
-    for u in $(printf '%%s\n' "$units" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-agent@/) {print $i; break}}'); do
-        systemctl try-restart "$u" || echo "maknae: $u did not restart onto the new binary: run systemctl restart $u" >&2
-    done
-fi
 if [ $1 -eq 0 ]; then
     fapolicyd-cli --update 2>/dev/null || :
     # A local maknae_vault_port_t or maknae_proxy_port_t label references the module's type and blocks its removal (#584).
@@ -286,6 +296,23 @@ fi
 
 %posttrans
 %selinux_relabel_post -s %{selinuxtype}
+set -- /etc/systemd/system/maknae-agent@*.service.d
+if [ -d "$1" ]; then
+    systemctl daemon-reload || echo "maknae: systemctl daemon-reload failed; run it by hand" >&2
+    units="$(systemctl list-units --plain --no-legend --state=active,activating,reloading 'maknae-agent@*.service')" \
+        || echo "maknae: cannot list the Agent Daemon instances; restart each running maknae-agent@ instance by hand" >&2
+    for d in /etc/systemd/system/maknae-agent@*.service.d; do
+        [ -d "$d" ] || continue
+        id="${d##*/maknae-agent@}"
+        id="${id%%.service.d}"
+        [ -e "/etc/systemd/system/maknae-agent-fence@$id.service.d/rules.conf" ] || echo "maknae enroll agent $id --refresh-access" >&2
+    done
+    for u in $(printf '%%s\n' "$units" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-agent@/) {print $i; break}}'); do
+        id="${u#maknae-agent@}"
+        id="${id%%.service}"
+        systemctl try-restart "$u" || [ ! -e "/etc/systemd/system/maknae-agent-fence@$id.service.d/rules.conf" ] || echo "maknae: $u did not restart onto the new binary: run systemctl restart $u" >&2
+    done
+fi
 
 %files
 %{_bindir}/maknaed
@@ -300,6 +327,7 @@ fi
 %{_unitdir}/maknae-policy-sync.path
 %{_unitdir}/maknae-policy-sync.service
 %{_unitdir}/maknae-agent@.service
+%{_unitdir}/maknae-agent-fence@.service
 %{_presetdir}/80-maknae.preset
 %{_sysusersdir}/maknae.conf
 %{_datadir}/selinux/packages/%{selinuxtype}/maknae.pp.bz2

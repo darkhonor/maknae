@@ -34,14 +34,26 @@ grant_reader_traverse() {
     for r in $readers; do setfacl -P -n -m "u:$r:x" "$d" || return 1; done
 }
 
+report_unfenced_agents() {
+    local d id
+    for d in /etc/systemd/system/maknae-agent@*.service.d; do
+        [ -d "$d" ] || continue
+        id="${d##*/maknae-agent@}"
+        id="${id%.service.d}"
+        [ -e "/etc/systemd/system/maknae-agent-fence@$id.service.d/rules.conf" ] || echo "maknae enroll agent $id --refresh-access" >&2
+    done
+}
+
 restart_agent_instances() {
-    local units u failed=""
+    local units u id failed=""
     units="$(systemctl list-units --plain --no-legend --state=active,activating,reloading 'maknae-agent@*.service')" || {
         echo "maknae: cannot list the Agent Daemon instances to restart them onto the new binary" >&2
         return 1
     }
     for u in $(printf '%s\n' "$units" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-agent@/) {print $i; break}}'); do
-        systemctl try-restart "$u" || failed="$failed $u"
+        id="${u#maknae-agent@}"
+        id="${id%.service}"
+        systemctl try-restart "$u" || [ ! -e "/etc/systemd/system/maknae-agent-fence@$id.service.d/rules.conf" ] || failed="$failed $u"
     done
     [ -z "$failed" ] && return 0
     echo "maknae: these Agent Daemon instances did not restart onto the new binary:$failed" >&2
@@ -215,6 +227,7 @@ case "$1" in
             systemctl try-restart maknae-egress.socket 2>/dev/null || :
             systemctl try-restart maknae-egress.service 2>/dev/null || :
             systemctl try-restart maknae-proxy.service 2>/dev/null || :
+            report_unfenced_agents
             restart_agent_instances || exit 1
         fi
         ;;

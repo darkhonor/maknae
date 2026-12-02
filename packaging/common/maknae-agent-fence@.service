@@ -1,0 +1,14 @@
+[Unit]
+Description=maknae network fence for agent %i
+After=nftables.service firewalld.service
+Before=maknae-agent@%i.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/false
+
+[Install]
+WantedBy=multi-user.target nftables.service

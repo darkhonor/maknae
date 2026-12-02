@@ -21,6 +21,24 @@ disable_agent_instances() {
         rm -f "/etc/systemd/system/multi-user.target.wants/$u"
         rm -rf "/etc/systemd/system/$u.d"
     done
+    for d in /etc/systemd/system/maknae-agent-fence@*.service.d /etc/systemd/system/multi-user.target.wants/maknae-agent-fence@*.service /etc/systemd/system/nftables.service.wants/maknae-agent-fence@*.service; do
+        [ -e "$d" ] || [ -h "$d" ] || continue
+        u="${d##*/}"
+        u="${u%.d}"
+        systemctl stop "$u" 2>/dev/null || :
+        systemctl disable "$u" 2>/dev/null || :
+        rm -f "/etc/systemd/system/multi-user.target.wants/$u" "/etc/systemd/system/nftables.service.wants/$u"
+        rm -rf "/etc/systemd/system/$u.d"
+    done
+}
+
+remove_fence_user_dropins() {
+    local c
+    for c in /etc/systemd/system/user@*.service.d/maknae-fence-*.conf; do
+        [ -e "$c" ] || [ -h "$c" ] || continue
+        rm -f "$c"
+        rmdir "${c%/*}" 2>/dev/null || :
+    done
 }
 
 case "$1" in
@@ -51,11 +69,13 @@ case "$1" in
         rm -rf /var/lib/maknae
         rm -rf /etc/apparmor.d/tunables/maknae-agents.d
         disable_agent_instances
+        remove_fence_user_dropins
 
         systemctl daemon-reload 2>/dev/null || :
         ;;
 
     remove)
+        remove_fence_user_dropins
         systemctl daemon-reload 2>/dev/null || :
         ;;
 esac

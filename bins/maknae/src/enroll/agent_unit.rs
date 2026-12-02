@@ -177,6 +177,8 @@ mod tests {
     use std::cell::RefCell;
 
     const UNIT: &str = include_str!("../../../../packaging/common/maknae-agent@.service");
+    const FENCE: &str = include_str!("../../../../packaging/common/maknae-agent-fence@.service");
+    const CONTROL: &str = include_str!("../../../../packaging/deb/control");
     const PRESET: &str = include_str!("../../../../packaging/common/80-maknae.preset");
 
     fn hobi() -> AgentId {
@@ -335,6 +337,88 @@ mod tests {
             Path::new(&path.replace("%i", "hobi")),
             super::super::agent::cred_path(&hobi())
         );
+    }
+
+    fn lines_of(text: &'static str, section: &str, key: &str) -> Vec<&'static str> {
+        let mut inside = false;
+        let mut out = Vec::new();
+        for l in text.lines().map(str::trim) {
+            if l.starts_with('[') {
+                inside = l == section;
+            } else if inside {
+                if let Some(v) = l.strip_prefix(key).and_then(|v| v.strip_prefix('=')) {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_fence_template_fails_without_its_drop_in() {
+        assert_eq!(
+            lines_of(FENCE, "[Service]", "ExecStart"),
+            ["/usr/bin/false"]
+        );
+        assert_eq!(lines_of(FENCE, "[Service]", "Type"), ["oneshot"]);
+        assert_eq!(lines_of(FENCE, "[Service]", "RemainAfterExit"), ["yes"]);
+        assert!(!FENCE.contains("%I"));
+    }
+
+    #[test]
+    fn the_fence_has_no_exec_stop() {
+        for key in ["ExecStop", "ExecStopPost"] {
+            assert!(lines_of(FENCE, "[Service]", key).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_fence_follows_nftables_stop_restart_and_reload() {
+        assert_eq!(
+            lines_of(FENCE, "[Unit]", "After"),
+            ["nftables.service firewalld.service"]
+        );
+        assert_eq!(
+            lines_of(FENCE, "[Unit]", "Before"),
+            ["maknae-agent@%i.service"]
+        );
+        assert_eq!(lines_of(FENCE, "[Unit]", "PartOf"), ["nftables.service"]);
+        assert_eq!(
+            lines_of(FENCE, "[Unit]", "ReloadPropagatedFrom"),
+            ["nftables.service"]
+        );
+        assert_eq!(
+            lines_of(FENCE, "[Install]", "WantedBy"),
+            ["multi-user.target nftables.service"]
+        );
+        assert!(!FENCE.contains("PartOf=nftables.service firewalld"));
+        assert_eq!(FENCE.matches("firewalld").count(), 1);
+    }
+
+    #[test]
+    fn the_agent_unit_requires_and_follows_its_fence() {
+        assert_eq!(
+            lines_of(UNIT, "[Unit]", "Requires"),
+            ["maknae-agent-fence@%i.service"]
+        );
+        let after = lines_of(UNIT, "[Unit]", "After");
+        assert_eq!(after.len(), 1);
+        assert!(after[0]
+            .split(' ')
+            .any(|u| u == "maknae-agent-fence@%i.service"));
+    }
+
+    #[test]
+    fn the_package_enables_no_fence_instance_and_both_packages_need_nftables() {
+        assert!(PRESET
+            .lines()
+            .any(|l| l.trim() == "disable maknae-agent-fence@.service"));
+        assert!(SPEC.lines().any(|l| l.trim() == "Requires:       nftables"));
+        let depends = CONTROL
+            .lines()
+            .find_map(|l| l.strip_prefix("Depends: "))
+            .unwrap();
+        assert!(depends.split(", ").any(|d| d == "nftables"));
     }
 
     #[test]
