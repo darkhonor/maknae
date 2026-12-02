@@ -773,8 +773,9 @@ mod tests {
         );
         let (journal, lines) = capture::journal();
         let mut f = file(fake.path(), 2_000);
-        f.bounds.drain_ms = 100;
-        let p = proxy(&f, me(), Arc::new(|_, _, _| Ok(PEER_UID)), journal).unwrap();
+        f.bounds.drain_ms = 2_000;
+        let mut p = proxy(&f, me(), Arc::new(|_, _, _| Ok(PEER_UID)), journal).unwrap();
+        p.drain = Duration::from_millis(100);
         let _ = p
             .tickets
             .admit("held".into(), ScreenRule::Named, 7, Duration::from_secs(60));

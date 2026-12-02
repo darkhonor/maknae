@@ -1585,3 +1585,13 @@ why = "a flock failure other than EWOULDBLOCK on a just-opened anchor fd is not 
 path = "crates/maknae-kernel/src/conversation/dir_store.rs"
 anchor = "let sealed = seal(plain, &self.key).map_err(|e| StoreError::Io(e.to_string()))?;"
 why = "seal fails only when the random source or the AEAD key setup fails, neither provokable from a unit test without a seam; a pure propagation with no decision"
+
+[[exception]]
+path = "bins/maknae-proxy/src/policy.rs"
+anchor = "return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, UNIDENTIFIED));"
+why = "#566: the else of `let PeerAddr::Tcp { .. } = peer`; the engine's PeerAddr is #[non_exhaustive] with Tcp its only variant, so no other peer can be built outside the engine. A future variant is refused 503, the same as a failed lookup, which a_failed_lookup_refuses_503 pins"
+
+[[exception]]
+path = "bins/maknae-proxy/src/policy.rs"
+anchor = "return refuse(StatusCode::BAD_REQUEST, \"unsupported request kind\");"
+why = "#566: method_of returns None only for a RequestKind beyond Tunnel and Forward; the engine's RequestKind is #[non_exhaustive] with only those two, so no such request can be built outside the engine. A future kind is refused 400 before any frame is sent; method_of's two real arms are pinned by a_tunnel_is_connect_and_a_forward_is_forward"
