@@ -4,8 +4,10 @@
 #![cfg_attr(target_os = "macos", allow(dead_code))]
 use super::agent::{io_error, is_not_found};
 use super::agent_access::Run;
+use super::agent_fence;
 use super::artifact_table;
 use super::EnrollError;
+use maknae_config::FenceInputs;
 use maknae_io::program::Program;
 use maknae_vault::agent_enroll::AgentId;
 use std::path::Path;
@@ -65,7 +67,7 @@ pub(crate) fn remove_drop_in(
     }
 }
 
-fn systemctl(r: &dyn Run, args: &[&str]) -> Result<(), EnrollError> {
+pub(crate) fn systemctl(r: &dyn Run, args: &[&str]) -> Result<(), EnrollError> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let program = format!("{} {}", Program::Systemctl, args.join(" "));
     match r.run(Program::Systemctl, &args) {
@@ -78,16 +80,16 @@ fn systemctl(r: &dyn Run, args: &[&str]) -> Result<(), EnrollError> {
     }
 }
 
-/// `write` places the drop-in. `restart`, not `start`: a re-enrollment must
-/// replace a running instance's login with the new SecretID.
 pub(crate) fn start(
     r: &dyn Run,
     agent: &AgentId,
+    fence: &FenceInputs,
     write: impl FnOnce() -> Result<(), EnrollError>,
 ) -> Result<(), EnrollError> {
     let unit = unit_name(agent);
     write()?;
     systemctl(r, &["daemon-reload"])?;
+    agent_fence::place(r, fence)?;
     systemctl(r, &["enable", &unit])?;
     systemctl(r, &["reset-failed", &unit])?;
     systemctl(r, &["restart", &unit])
@@ -159,7 +161,6 @@ pub(crate) fn selinux_home_check(
     )))
 }
 
-/// `remove` deletes the drop-in, once the instance has stopped.
 pub(crate) fn stop(
     r: &dyn Run,
     agent: &AgentId,
@@ -177,6 +178,8 @@ mod tests {
     use std::cell::RefCell;
 
     const UNIT: &str = include_str!("../../../../packaging/common/maknae-agent@.service");
+    const FENCE: &str = include_str!("../../../../packaging/common/maknae-agent-fence@.service");
+    const CONTROL: &str = include_str!("../../../../packaging/deb/control");
     const PRESET: &str = include_str!("../../../../packaging/common/80-maknae.preset");
 
     fn hobi() -> AgentId {
@@ -337,6 +340,96 @@ mod tests {
         );
     }
 
+    fn lines_of(text: &'static str, section: &str, key: &str) -> Vec<&'static str> {
+        let mut inside = false;
+        let mut out = Vec::new();
+        for l in text.lines().map(str::trim) {
+            if l.starts_with('[') {
+                inside = l == section;
+            } else if inside {
+                if let Some(v) = l.strip_prefix(key).and_then(|v| v.strip_prefix('=')) {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_fence_template_fails_without_its_drop_in() {
+        assert_eq!(
+            lines_of(FENCE, "[Service]", "ExecStart"),
+            ["/usr/bin/false"]
+        );
+        assert_eq!(lines_of(FENCE, "[Service]", "Type"), ["oneshot"]);
+        assert_eq!(lines_of(FENCE, "[Service]", "RemainAfterExit"), ["yes"]);
+        assert!(!FENCE.contains("%I"));
+    }
+
+    #[test]
+    fn the_fence_has_no_exec_stop() {
+        for key in ["ExecStop", "ExecStopPost"] {
+            assert!(lines_of(FENCE, "[Service]", key).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_fence_follows_nftables_stop_restart_and_reload() {
+        assert_eq!(
+            lines_of(FENCE, "[Unit]", "After"),
+            ["nftables.service firewalld.service"]
+        );
+        assert_eq!(
+            lines_of(FENCE, "[Unit]", "Before"),
+            ["maknae-agent@%i.service"]
+        );
+        assert_eq!(lines_of(FENCE, "[Unit]", "PartOf"), ["nftables.service"]);
+        assert_eq!(
+            lines_of(FENCE, "[Unit]", "ReloadPropagatedFrom"),
+            ["nftables.service"]
+        );
+        assert_eq!(
+            lines_of(FENCE, "[Install]", "WantedBy"),
+            ["multi-user.target nftables.service"]
+        );
+        assert!(!FENCE.contains("PartOf=nftables.service firewalld"));
+        assert_eq!(FENCE.matches("firewalld").count(), 1);
+    }
+
+    #[test]
+    fn the_agent_unit_requires_and_follows_its_fence() {
+        assert_eq!(
+            lines_of(UNIT, "[Unit]", "Requires"),
+            ["maknae-agent-fence@%i.service"]
+        );
+        let after = lines_of(UNIT, "[Unit]", "After");
+        assert_eq!(after.len(), 1);
+        assert!(after[0]
+            .split(' ')
+            .any(|u| u == "maknae-agent-fence@%i.service"));
+    }
+
+    #[test]
+    fn the_package_enables_no_fence_instance_and_both_packages_need_nftables_and_pgrep() {
+        assert!(PRESET
+            .lines()
+            .any(|l| l.trim() == "disable maknae-agent-fence@.service"));
+        for need in ["nftables", "procps-ng"] {
+            assert!(
+                SPEC.lines()
+                    .any(|l| l.trim() == format!("Requires:       {need}")),
+                "{need}"
+            );
+        }
+        let depends = CONTROL
+            .lines()
+            .find_map(|l| l.strip_prefix("Depends: "))
+            .unwrap();
+        for need in ["nftables", "procps"] {
+            assert!(depends.split(", ").any(|d| d == need), "{need}");
+        }
+    }
+
     #[test]
     fn the_package_enables_no_agent_instance() {
         let install: Vec<&str> = UNIT
@@ -376,10 +469,16 @@ mod tests {
         assert_eq!(drop_in_dir(&hobi()), "maknae-agent@hobi.service.d");
     }
 
+    use super::super::agent_fence::tests::{inputs, listing, Nft};
+
+    fn fenced() -> Nft {
+        Nft::serving(listing(&inputs()))
+    }
+
     #[test]
-    fn start_writes_the_drop_in_reloads_enables_and_restarts_the_instance() {
-        let r = Recorder::default();
-        start(&r, &hobi(), || {
+    fn enroll_loads_and_reads_back_the_fence_before_starting_the_agent() {
+        let r = fenced();
+        start(&r, &hobi(), &inputs(), || {
             r.log.borrow_mut().push("write".into());
             Ok(())
         })
@@ -389,6 +488,9 @@ mod tests {
             [
                 "write",
                 "/usr/bin/systemctl daemon-reload",
+                "/usr/bin/systemctl enable maknae-agent-fence@hobi.service",
+                "/usr/bin/systemctl reload-or-restart maknae-agent-fence@hobi.service",
+                "/usr/sbin/nft -nn list table inet maknae_agent_990",
                 "/usr/bin/systemctl enable maknae-agent@hobi.service",
                 "/usr/bin/systemctl reset-failed maknae-agent@hobi.service",
                 "/usr/bin/systemctl restart maknae-agent@hobi.service",
@@ -397,31 +499,91 @@ mod tests {
     }
 
     #[test]
+    fn enroll_reloads_the_fence_and_never_restarts_it() {
+        let r = fenced();
+        start(&r, &hobi(), &inputs(), || Ok(())).unwrap();
+        let fence: Vec<String> = r
+            .log
+            .borrow()
+            .iter()
+            .filter(|l| l.contains("maknae-agent-fence@"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            fence,
+            [
+                "/usr/bin/systemctl enable maknae-agent-fence@hobi.service",
+                "/usr/bin/systemctl reload-or-restart maknae-agent-fence@hobi.service",
+            ]
+        );
+    }
+
+    fn agent_started(r: &Nft) -> bool {
+        r.log
+            .borrow()
+            .iter()
+            .any(|l| l.contains("maknae-agent@hobi.service"))
+    }
+
+    #[test]
+    fn a_fence_that_fails_to_load_never_starts_the_agent() {
+        let r = Nft {
+            refuse: Some("/usr/bin/systemctl reload-or-restart"),
+            ..fenced()
+        };
+        let e = start(&r, &hobi(), &inputs(), || Ok(())).unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::Command { program, .. }
+                if program == "/usr/bin/systemctl reload-or-restart maknae-agent-fence@hobi.service"),
+            "{e:?}"
+        );
+        assert!(!agent_started(&r));
+        assert!(!r.log.borrow().iter().any(|l| l.contains("nft")));
+    }
+
+    #[test]
+    fn a_read_back_without_the_drop_rule_refuses() {
+        let r = Nft::serving(
+            listing(&inputs())
+                .lines()
+                .filter(|l| !l.contains("drop"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let e = start(&r, &hobi(), &inputs(), || Ok(())).unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::State(m) if m.contains("maknae_agent_990")),
+            "{e:?}"
+        );
+        assert!(!agent_started(&r));
+    }
+
+    #[test]
     fn a_failed_write_or_call_stops_the_start_there() {
-        let r = Recorder::default();
-        let e = start(&r, &hobi(), || {
+        let r = fenced();
+        let e = start(&r, &hobi(), &inputs(), || {
             Err(EnrollError::State("write failed".into()))
         })
         .unwrap_err();
         assert!(matches!(e, EnrollError::State(m) if m == "write failed"));
         assert!(r.log.borrow().is_empty());
 
-        let r = Recorder {
-            refuse: Some("enable"),
-            ..Recorder::default()
+        let r = Nft {
+            refuse: Some("/usr/bin/systemctl enable maknae-agent@"),
+            ..fenced()
         };
-        let e = start(&r, &hobi(), || Ok(())).unwrap_err();
+        let e = start(&r, &hobi(), &inputs(), || Ok(())).unwrap_err();
         assert!(
             matches!(&e, EnrollError::Command { program, detail }
                 if program == "/usr/bin/systemctl enable maknae-agent@hobi.service"
                     && detail.contains("refused")),
             "{e:?}"
         );
-        assert_eq!(r.log.borrow().len(), 2);
+        assert_eq!(r.log.borrow().len(), 5);
     }
 
     #[test]
-    fn stop_disables_the_instance_before_removing_its_drop_in() {
+    fn stop_disables_the_instance_before_removing_its_drop_in_and_leaves_the_fence() {
         let r = Recorder::default();
         stop(&r, &hobi(), || {
             r.log.borrow_mut().push("remove".into());

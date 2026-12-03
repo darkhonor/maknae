@@ -20,6 +20,7 @@ case "$1" in
         # Stop before unconfining. The audit trail and its append-only attribute
         # are kept until purge.
         stop_agent_instances || exit 1
+        systemctl list-units --plain --no-legend 'maknae-agent-fence@*.service' | awk '$1 ~ /^maknae-agent-fence@/ {print $1}' | xargs -r systemctl stop || :
         systemctl stop maknae-policy-sync.path maknae-policy-sync.service 2>/dev/null || :
         systemctl disable maknae-policy-sync.path maknae-policy-sync.service 2>/dev/null || :
         systemctl stop maknaed.service 2>/dev/null || :

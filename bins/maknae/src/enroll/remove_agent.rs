@@ -6,6 +6,8 @@ use super::agent::{
 use super::agent_access;
 #[cfg(not(target_os = "macos"))]
 use super::agent_apparmor;
+#[cfg(not(target_os = "macos"))]
+use super::agent_fence;
 #[cfg(target_os = "macos")]
 use super::agent_launchd;
 #[cfg(not(target_os = "macos"))]
@@ -38,6 +40,7 @@ pub(crate) trait RemoveOps: AgentVaultOps {
     fn remove_enrollment(&self, agent: &AgentId) -> Result<(), EnrollError>;
     async fn remove_sealed_secret(&self, agent: &AgentId) -> Result<(), EnrollError>;
     fn remove_state(&self, agent: &AgentId) -> Result<(), EnrollError>;
+    fn delete_fence(&self, agent: &AgentId, uid: Option<u32>) -> Result<(), EnrollError>;
     async fn leftovers(&self, agent: &AgentId) -> Result<Vec<String>, EnrollError>;
 }
 
@@ -75,11 +78,30 @@ pub(crate) struct RemoveOutcome {
     pub role_absent: bool,
 }
 
+pub(crate) fn fence_owner(record_uid: Option<u32>, state_uid: Option<u32>) -> Option<u32> {
+    record_uid.or(state_uid)
+}
+
+pub(crate) async fn remove_with_record<O: RemoveOps>(
+    ops: &O,
+    agent: &AgentId,
+    mut state: AgentState,
+    record_uid: Option<u32>,
+) -> Result<RemoveOutcome, EnrollError> {
+    let uid = fence_owner(record_uid, state.uid);
+    if uid != state.uid {
+        state.uid = uid;
+        ops.write_state(agent, &state)?;
+    }
+    remove_agent(ops, agent, state).await
+}
+
 pub(crate) async fn remove_agent<O: RemoveOps>(
     ops: &O,
     agent: &AgentId,
     state: AgentState,
 ) -> Result<RemoveOutcome, EnrollError> {
+    let fence_uid = state.uid;
     ops.stop_agent(agent)?;
     ops.revoke_access(agent)?;
     ops.remove_enrollment(agent)?;
@@ -110,6 +132,7 @@ pub(crate) async fn remove_agent<O: RemoveOps>(
         }
         ops.remove_sealed_secret(agent).await?;
         ops.remove_state(agent)?;
+        ops.delete_fence(agent, fence_uid)?;
         return Ok(RemoveOutcome {
             destroyed: 0,
             role_absent: true,
@@ -163,6 +186,7 @@ pub(crate) async fn remove_agent<O: RemoveOps>(
     }
     ops.remove_sealed_secret(agent).await?;
     ops.remove_state(agent)?;
+    ops.delete_fence(agent, fence_uid)?;
     Ok(RemoveOutcome {
         destroyed: all.len(),
         role_absent: false,
@@ -241,6 +265,20 @@ struct RealRemoveOps {
     root: PathBuf,
     runner: Box<dyn agent_access::Run>,
     owner: Option<agent_access::Account>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    units: Box<dyn Fn() -> Result<maknae_io::Anchor, EnrollError>>,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn unit_dir() -> Result<maknae_io::Anchor, EnrollError> {
+    open_dir(agent_unit::UNIT_DIR, 0o022)
+}
+
+#[cfg(target_os = "macos")]
+fn unit_dir() -> Result<maknae_io::Anchor, EnrollError> {
+    Err(EnrollError::State(
+        "macOS has no systemd unit directory".into(),
+    ))
 }
 
 impl HasVault for RealRemoveOps {
@@ -253,7 +291,7 @@ impl RemoveOps for RealRemoveOps {
     #[cfg(not(target_os = "macos"))]
     fn stop_agent(&self, agent: &AgentId) -> Result<(), EnrollError> {
         agent_unit::stop(&*self.runner, agent, || {
-            agent_unit::remove_drop_in(&open_dir(agent_unit::UNIT_DIR, 0o022)?, agent)?;
+            agent_unit::remove_drop_in(&(self.units)()?, agent)?;
             agent_apparmor::withdraw(
                 &*self.runner,
                 agent_apparmor::open_tunables(Path::new(agent_apparmor::TUNABLES_DIR))?.as_ref(),
@@ -332,6 +370,18 @@ impl RemoveOps for RealRemoveOps {
         Ok(out)
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn delete_fence(&self, agent: &AgentId, uid: Option<u32>) -> Result<(), EnrollError> {
+        agent_fence::remove(&*self.runner, agent, uid, || {
+            agent_fence::remove_drop_ins(&(self.units)()?, agent)
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn delete_fence(&self, _agent: &AgentId, _uid: Option<u32>) -> Result<(), EnrollError> {
+        Ok(())
+    }
+
     fn remove_state(&self, agent: &AgentId) -> Result<(), EnrollError> {
         let leaf = super::agent::state_file(agent);
         self.vault
@@ -376,6 +426,7 @@ pub(crate) async fn run_remove_agent(
     check_mount("the agent's AppRole mount", &mount)?;
     state.approle_mount = mount;
     state.role = agent.role_name();
+    let record_uid = record.as_ref().map(|r| r.uid);
 
     let token = super::intake_token_from(args.token_file.as_deref(), locale)?;
     let client = maknae_vault::OperatorClient::new(&host.vault_addr, Path::new(VAULT_CA), token)?;
@@ -392,8 +443,9 @@ pub(crate) async fn run_remove_agent(
             name: r.account,
             uid: r.uid,
         }),
+        units: Box::new(unit_dir),
     };
-    let out = remove_agent(&ops, &agent, state).await?;
+    let out = remove_with_record(&ops, &agent, state, record_uid).await?;
     Ok(summary(locale, &agent, &out))
 }
 
@@ -433,6 +485,13 @@ mod tests {
             self.check("remove_state")
         }
 
+        fn delete_fence(&self, agent: &AgentId, uid: Option<u32>) -> Result<(), EnrollError> {
+            self.log
+                .borrow_mut()
+                .push(format!("delete_fence {} {uid:?}", agent.as_str()));
+            self.check("delete_fence")
+        }
+
         async fn leftovers(&self, _agent: &AgentId) -> Result<Vec<String>, EnrollError> {
             Ok(self
                 .present
@@ -453,6 +512,7 @@ mod tests {
             live: strings(live),
             pending: strings(pending),
             retiring: strings(retiring),
+            uid: Some(990),
         }
     }
 
@@ -479,6 +539,7 @@ mod tests {
                 "destroy:l",
                 "remove_sealed_secret",
                 "remove_state",
+                "delete_fence hobi Some(990)",
             ])
         );
         assert_eq!(fake.states(), vec![state(&[], &[], &["a", "p", "r", "l"])]);
@@ -488,6 +549,174 @@ mod tests {
                 destroyed: 4,
                 role_absent: false
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_stops_the_fence_after_the_agent_and_deletes_the_table_last() {
+        let fake = Fake::default().listing(&["a"]);
+        remove_agent(&fake, &hobi(), state(&["a"], &[], &[]))
+            .await
+            .unwrap();
+        let log = fake.log();
+        assert_eq!(log.first().map(String::as_str), Some("stop_agent hobi"));
+        assert_eq!(
+            log.last().map(String::as_str),
+            Some("delete_fence hobi Some(990)")
+        );
+        assert_eq!(
+            log.iter().filter(|l| l.starts_with("delete_fence")).count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_with_the_role_already_absent_still_deletes_the_table() {
+        let fake = Fake::failing(&["role_missing"]).with_entity(None);
+        let out = remove_agent(&fake, &hobi(), state(&["a"], &[], &[]))
+            .await
+            .unwrap();
+        assert!(out.role_absent);
+        assert_eq!(
+            fake.log()[fake.log().len() - 2..],
+            strings(&["remove_state", "delete_fence hobi Some(990)"])[..]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_vault_step_in_remove_leaves_the_table() {
+        for failing in [
+            "find_role_id",
+            "entity",
+            "set_entity_disabled",
+            "list",
+            "destroy:a",
+            "remove_sealed_secret",
+            "remove_state",
+        ] {
+            let fake = Fake::failing(&[failing]).listing(&["a"]);
+            remove_agent(&fake, &hobi(), state(&["a"], &[], &[]))
+                .await
+                .unwrap_err();
+            assert!(
+                !fake.log().iter().any(|l| l.starts_with("delete_fence")),
+                "{failing}: {:?}",
+                fake.log()
+            );
+        }
+        let fake = Fake::failing(&["role_missing"]);
+        remove_agent(&fake, &hobi(), state(&["a"], &[], &[]))
+            .await
+            .unwrap_err();
+        assert!(!fake.log().iter().any(|l| l.starts_with("delete_fence")));
+    }
+
+    #[tokio::test]
+    async fn a_rerun_after_a_failed_vault_step_deletes_the_table_last() {
+        let failed = Fake::failing(&["destroy:a"]).listing(&["a"]);
+        remove_agent(&failed, &hobi(), state(&["a"], &[], &[]))
+            .await
+            .unwrap_err();
+        assert!(!failed.log().iter().any(|l| l.starts_with("delete_fence")));
+        let kept = failed.states().last().cloned().unwrap();
+        assert_eq!(kept.uid, Some(990));
+
+        let rerun = Fake::default().listing(&["a"]);
+        remove_agent(&rerun, &hobi(), kept).await.unwrap();
+        assert_eq!(
+            rerun.log().last().map(String::as_str),
+            Some("delete_fence hobi Some(990)")
+        );
+    }
+
+    fn uidless(live: &[&str]) -> AgentState {
+        AgentState {
+            uid: None,
+            ..state(live, &[], &[])
+        }
+    }
+
+    #[tokio::test]
+    async fn the_record_uid_is_kept_in_the_state_before_the_record_is_removed() {
+        for failing in ["find_role_id", "entity", "set_entity_disabled", "list"] {
+            let failed = Fake::failing(&[failing]).listing(&["a"]);
+            remove_with_record(&failed, &hobi(), uidless(&["a"]), Some(990))
+                .await
+                .unwrap_err();
+            let log = failed.log();
+            assert_eq!(
+                log.first().map(String::as_str),
+                Some("state"),
+                "{failing}: {log:?}"
+            );
+            assert!(
+                log.contains(&"remove_enrollment".to_string()),
+                "{failing}: {log:?}"
+            );
+            assert_eq!(failed.states()[0], state(&["a"], &[], &[]), "{failing}");
+            let kept = failed.states().last().cloned().unwrap();
+            assert_eq!(kept.uid, Some(990), "{failing}");
+
+            let rerun = Fake::default().listing(&["a"]);
+            remove_with_record(&rerun, &hobi(), kept, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                rerun.log().last().map(String::as_str),
+                Some("delete_fence hobi Some(990)"),
+                "{failing}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_state_that_already_holds_the_uid_is_not_rewritten() {
+        for record in [None, Some(990)] {
+            let fake = Fake::default().listing(&["a"]);
+            remove_with_record(&fake, &hobi(), state(&["a"], &[], &[]), record)
+                .await
+                .unwrap();
+            assert_eq!(
+                fake.log().first().map(String::as_str),
+                Some("stop_agent hobi")
+            );
+            assert_eq!(fake.states().len(), 1, "{record:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_uid_write_removes_nothing() {
+        let fake = Fake::failing(&["state#1"]);
+        remove_with_record(&fake, &hobi(), uidless(&["a"]), Some(990))
+            .await
+            .unwrap_err();
+        assert_eq!(fake.log(), strings(&["state"]));
+    }
+
+    #[tokio::test]
+    async fn the_record_uid_wins_over_the_state_uid() {
+        let fake = Fake::default().listing(&["a"]);
+        let mut other = state(&["a"], &[], &[]);
+        other.uid = Some(5);
+        remove_with_record(&fake, &hobi(), other, Some(990))
+            .await
+            .unwrap();
+        assert_eq!(fake.states()[0].uid, Some(990));
+        assert_eq!(
+            fake.log().last().map(String::as_str),
+            Some("delete_fence hobi Some(990)")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_table_delete_fails_the_removal() {
+        let fake = Fake::failing(&["delete_fence"]).listing(&["a"]);
+        let e = remove_agent(&fake, &hobi(), state(&["a"], &[], &[]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::State(m) if m == "delete_fence failed"),
+            "{e:?}"
         );
     }
 
@@ -539,6 +768,7 @@ mod tests {
             root: agents_dir.to_path_buf(),
             runner: Box::new(host.clone()),
             owner,
+            units: no_units(),
         };
         (agents_dir, private_dir, ops, host)
     }
@@ -549,6 +779,162 @@ mod tests {
             name: nix::unistd::User::from_uid(uid).unwrap().unwrap().name,
             uid: uid.as_raw(),
         }
+    }
+
+    fn no_units() -> Box<dyn Fn() -> Result<maknae_io::Anchor, EnrollError>> {
+        Box::new(|| Err(EnrollError::State("no unit directory in this test".into())))
+    }
+
+    fn fence_ops(
+        tag: &str,
+        runner: Box<dyn agent_access::Run>,
+    ) -> (super::super::agent::tests::Scratch, RealRemoveOps) {
+        use super::super::agent::tests::{scratch_anchor, unreachable_vault};
+        let (_p, private) = scratch_anchor(&format!("{tag}-private"));
+        let (_a, agents) = scratch_anchor(&format!("{tag}-agents"));
+        let (units_dir, _) = scratch_anchor(&format!("{tag}-units"));
+        let path = units_dir.to_path_buf();
+        let ops = RealRemoveOps {
+            vault: unreachable_vault(tag, private),
+            agents,
+            root: PathBuf::from("/srv/cfg"),
+            runner,
+            owner: None,
+            units: Box::new(move || {
+                maknae_io::open_anchor(
+                    &path,
+                    maknae_io::AnchorRequired {
+                        owner: None,
+                        mode_mask: None,
+                    },
+                    maknae_io::StrategyPref::Auto,
+                )
+                .map_err(|e| io_error(&path, e))
+            }),
+        };
+        (units_dir, ops)
+    }
+
+    #[test]
+    fn the_fence_uid_comes_from_the_record_else_the_state() {
+        assert_eq!(fence_owner(Some(990), Some(5)), Some(990));
+        assert_eq!(fence_owner(None, Some(990)), Some(990));
+        assert_eq!(fence_owner(Some(990), None), Some(990));
+        assert_eq!(fence_owner(None, None), None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn fence_drop_ins(units: &Path) -> [PathBuf; 2] {
+        let rules = units.join("maknae-agent-fence@hobi.service.d");
+        let user = units.join("user@990.service.d");
+        for d in [&rules, &user] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(rules.join("rules.conf"), "").unwrap();
+        std::fs::write(user.join("maknae-fence-hobi.conf"), "").unwrap();
+        [rules, user]
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn remove_tears_the_fence_down_drop_ins_before_the_table() {
+        let host = Host::default();
+        let (units, ops) = fence_ops("fence-owner", Box::new(host.clone()));
+        let dirs = fence_drop_ins(&units);
+        ops.delete_fence(&hobi(), Some(990)).unwrap();
+        assert_eq!(
+            host.calls(),
+            [
+                "/usr/bin/systemctl disable | --now | maknae-agent-fence@hobi.service",
+                "/usr/bin/systemctl daemon-reload",
+                "/usr/bin/systemctl stop | user@990.service",
+                "/usr/bin/pgrep -u | 990",
+                "/usr/sbin/nft list | table | inet | maknae_agent_990",
+                "/usr/sbin/nft delete | table | inet | maknae_agent_990",
+            ]
+        );
+        for d in dirs {
+            assert!(std::fs::symlink_metadata(&d).is_err(), "{d:?}");
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn remove_with_no_uid_anywhere_removes_the_drop_ins_and_names_the_table_left() {
+        let host = Host::default();
+        let (units, ops) = fence_ops("fence-none", Box::new(host.clone()));
+        let dirs = fence_drop_ins(&units);
+        let e = ops.delete_fence(&hobi(), None).unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::AgentFenceUidUnknown { agent } if agent == "hobi"),
+            "{e:?}"
+        );
+        assert_eq!(
+            host.calls(),
+            [
+                "/usr/bin/systemctl disable | --now | maknae-agent-fence@hobi.service",
+                "/usr/bin/systemctl daemon-reload",
+            ]
+        );
+        for d in dirs {
+            assert!(std::fs::symlink_metadata(&d).is_err(), "{d:?}");
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn remove_with_the_table_already_gone_succeeds() {
+        use super::super::agent_fence::tests::Nft;
+        let nft = std::rc::Rc::new(Nft {
+            refuse: Some("/usr/sbin/nft list"),
+            why: "Error: No such file or directory",
+            ..Nft::serving(String::new())
+        });
+        let (_units, ops) = fence_ops("fence-gone", Box::new(nft.clone()));
+        ops.delete_fence(&hobi(), Some(990)).unwrap();
+        assert_eq!(
+            nft.log.borrow().last().map(String::as_str),
+            Some("/usr/sbin/nft list table inet maknae_agent_990")
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_table_nft_cannot_list_is_named_not_skipped() {
+        let host = Host::new(
+            agent_access::tests::FakeHost::default()
+                .refusing("/usr/sbin/nft list | table | inet | maknae_agent_990"),
+        );
+        let (_units, ops) = fence_ops("fence-eperm", Box::new(host.clone()));
+        let e = ops.delete_fence(&hobi(), Some(990)).unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::AgentFenceLeft { uid: Some(990), .. }),
+            "{e:?}"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_unit_directory_that_cannot_open_leaves_the_fence_named() {
+        let host = Host::default();
+        let (_units, mut ops) = fence_ops("fence-nounits", Box::new(host.clone()));
+        ops.units = no_units();
+        let e = ops.delete_fence(&hobi(), Some(990)).unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::AgentFenceLeft { uid: Some(990), detail, .. }
+                if detail.contains("no unit directory")),
+            "{e:?}"
+        );
+        assert!(!host.calls().iter().any(|c| c.contains("nft")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_remove_runs_no_nft() {
+        let host = Host::default();
+        let (_units, ops) = fence_ops("fence-macos", Box::new(host.clone()));
+        ops.delete_fence(&hobi(), Some(990)).unwrap();
+        assert!(host.calls().is_empty());
     }
 
     #[test]
@@ -752,6 +1138,7 @@ mod tests {
                 "entity maknae-agent-hobi",
                 "remove_sealed_secret",
                 "remove_state",
+                "delete_fence hobi Some(990)",
             ])
         );
         assert_eq!(
@@ -1002,6 +1389,7 @@ mod tests {
             root: agents_dir.to_path_buf(),
             runner: Box::new(agent_access::tests::FakeHost::default()),
             owner: None,
+            units: no_units(),
         };
         (agents_dir, private_dir, ops)
     }

@@ -1,6 +1,7 @@
 use super::agent_access;
 #[cfg(not(target_os = "macos"))]
 use super::agent_apparmor;
+use super::agent_fence;
 #[cfg(target_os = "macos")]
 use super::agent_launchd;
 use super::agent_unit;
@@ -289,17 +290,22 @@ pub(crate) struct AgentState {
     pub live: Vec<String>,
     pub pending: Vec<String>,
     pub retiring: Vec<String>,
+    pub uid: Option<u32>,
 }
 
 impl AgentState {
     pub(crate) fn to_yaml(&self) -> String {
-        emit_yaml(yaml_map(vec![
+        let mut pairs = vec![
             ("approle_mount", Yaml::String(self.approle_mount.clone())),
             ("role", Yaml::String(self.role.clone())),
             ("live", yaml_list(&self.live)),
             ("pending", yaml_list(&self.pending)),
             ("retiring", yaml_list(&self.retiring)),
-        ]))
+        ];
+        if let Some(uid) = self.uid {
+            pairs.push(("uid", Yaml::Integer(i64::from(uid))));
+        }
+        emit_yaml(yaml_map(pairs))
     }
 
     pub(crate) fn parse(text: &str) -> Result<Self, EnrollError> {
@@ -311,6 +317,14 @@ impl AgentState {
             live: req_list(&doc, "live", WHAT)?,
             pending: req_list(&doc, "pending", WHAT)?,
             retiring: req_list(&doc, "retiring", WHAT)?,
+            uid: match field(&doc, "uid") {
+                None => None,
+                Some(Value::Int(n)) => Some(
+                    u32::try_from(*n)
+                        .map_err(|_| EnrollError::State(format!("{WHAT}: uid is not a uid")))?,
+                ),
+                Some(_) => return Err(EnrollError::State(format!("{WHAT}: uid is not a uid"))),
+            },
         })
     }
 }
@@ -468,10 +482,18 @@ pub(crate) trait AgentOps: AgentVaultOps {
         account: &agent_access::Account,
     ) -> Result<(), EnrollError>;
     async fn place_seal_key(&self, agent: &AgentId, rotate: bool) -> Result<(), EnrollError>;
+    fn gather_fence(
+        &self,
+        agent: &AgentId,
+        account: &str,
+        uid: u32,
+        vault_addr: &str,
+    ) -> Result<agent_fence::Fence, EnrollError>;
     fn start_agent(
         &self,
         agent: &AgentId,
         account: &agent_unit::ServiceAccount,
+        fence: &agent_fence::Fence,
     ) -> Result<(), EnrollError>;
 }
 
@@ -573,8 +595,10 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
     let base = AgentState {
         approle_mount: plan.mount.clone(),
         role: role.clone(),
+        uid: Some(plan.uid),
         ..prior_state
     };
+    let fence = ops.gather_fence(&plan.agent, &plan.account, plan.uid, &host.vault_addr)?;
     let slot = AgentSlot {
         ops,
         plan,
@@ -636,6 +660,7 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
             gid: plan.gid,
             home: plan.home.clone(),
         },
+        &fence,
     )?;
     Ok(AgentOutcome { record, retired })
 }
@@ -841,17 +866,7 @@ impl<T: HasVault> AgentVaultOps for T {
     }
 
     fn write_state(&self, agent: &AgentId, state: &AgentState) -> Result<(), EnrollError> {
-        self.vault()
-            .private
-            .publish_owned(
-                Path::new(&state_file(agent)),
-                None,
-                state.to_yaml().as_bytes(),
-                Mode(0o600),
-                FileOwner { uid: 0, gid: 0 },
-            )
-            .map(|_| ())
-            .map_err(|e| io_error(&state_path(agent), e))
+        write_state_file(&self.vault().private, agent, state)
     }
 
     async fn entity(&self, name: &str) -> Result<Option<maknae_vault::EntityFacts>, EnrollError> {
@@ -872,6 +887,8 @@ struct RealAgentOps {
     agents: maknae_io::Anchor,
     root: PathBuf,
     runner: Box<dyn agent_access::Run>,
+    #[cfg(not(target_os = "macos"))]
+    facts: Box<dyn agent_fence::HostFacts>,
     daemon_gid: u32,
     resolver: artifact_write::RealOwnerResolver,
     #[cfg(not(target_os = "macos"))]
@@ -1020,12 +1037,35 @@ impl AgentOps for RealAgentOps {
         .await
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn gather_fence(
+        &self,
+        agent: &AgentId,
+        account: &str,
+        uid: u32,
+        vault_addr: &str,
+    ) -> Result<agent_fence::Fence, EnrollError> {
+        agent_fence::gather(&*self.facts, agent, account, uid, vault_addr)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn gather_fence(
+        &self,
+        _agent: &AgentId,
+        _account: &str,
+        _uid: u32,
+        _vault_addr: &str,
+    ) -> Result<agent_fence::Fence, EnrollError> {
+        Ok(agent_fence::Fence)
+    }
+
     fn start_agent(
         &self,
         agent: &AgentId,
         account: &agent_unit::ServiceAccount,
+        fence: &agent_fence::Fence,
     ) -> Result<(), EnrollError> {
-        start_instance(&*self.runner, agent, account)
+        start_instance(&*self.runner, agent, account, fence)
     }
 }
 
@@ -1062,9 +1102,27 @@ fn start_instance(
     r: &dyn agent_access::Run,
     agent: &AgentId,
     account: &agent_unit::ServiceAccount,
+    fence: &agent_fence::Fence,
 ) -> Result<(), EnrollError> {
-    agent_unit::start(r, agent, || {
-        write_drop_in(agent, account)?;
+    agent_unit::start(r, agent, fence, || {
+        write_unit_drop_in(
+            Path::new(agent_unit::UNIT_DIR),
+            &agent_fence::drop_in_dir(agent),
+            agent_fence::RULES_FILE,
+            &maknae_config::unit_drop_in(fence),
+        )?;
+        write_unit_drop_in(
+            Path::new(agent_unit::UNIT_DIR),
+            &agent_fence::user_drop_in_dir(fence.uid),
+            &agent_fence::user_drop_in_file(agent),
+            &maknae_config::user_manager_drop_in(agent),
+        )?;
+        write_unit_drop_in(
+            Path::new(agent_unit::UNIT_DIR),
+            &agent_unit::drop_in_dir(agent),
+            agent_unit::DROP_IN_FILE,
+            &agent_unit::drop_in(agent, account),
+        )?;
         agent_apparmor::place(
             r,
             agent_apparmor::open_tunables(Path::new(agent_apparmor::TUNABLES_DIR))?.as_ref(),
@@ -1081,6 +1139,7 @@ fn start_instance(
     r: &dyn agent_access::Run,
     agent: &AgentId,
     account: &agent_unit::ServiceAccount,
+    _fence: &agent_fence::Fence,
 ) -> Result<(), EnrollError> {
     let root = FileOwner { uid: 0, gid: 0 };
     agent_launchd::start(r, agent, &mut std::thread::sleep, || {
@@ -1103,8 +1162,8 @@ fn start_instance(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn write_drop_in(agent: &AgentId, account: &agent_unit::ServiceAccount) -> Result<(), EnrollError> {
-    let dir = Path::new(agent_unit::UNIT_DIR).join(agent_unit::drop_in_dir(agent));
+fn write_unit_drop_in(units: &Path, dir: &str, file: &str, text: &str) -> Result<(), EnrollError> {
+    let dir = units.join(dir);
     artifact_write::ensure_dir(
         &Artifact {
             path: dir.clone(),
@@ -1114,17 +1173,16 @@ fn write_drop_in(agent: &AgentId, account: &agent_unit::ServiceAccount) -> Resul
         },
         &RootOnly,
     )?;
-    let text = dir.to_string_lossy().into_owned();
-    open_dir(&text, 0o022)?
+    open_dir(&dir.to_string_lossy(), 0o022)?
         .publish_owned(
-            Path::new(agent_unit::DROP_IN_FILE),
+            Path::new(file),
             None,
-            agent_unit::drop_in(agent, account).as_bytes(),
+            text.as_bytes(),
             Mode(0o644),
             FileOwner { uid: 0, gid: 0 },
         )
-        .map_err(|e| io_error(&dir.join(agent_unit::DROP_IN_FILE), e))?;
-    artifact_write::maybe_restorecon(&dir.join(agent_unit::DROP_IN_FILE));
+        .map_err(|e| io_error(&dir.join(file), e))?;
+    artifact_write::maybe_restorecon(&dir.join(file));
     Ok(())
 }
 
@@ -1191,6 +1249,40 @@ pub(crate) fn refresh_and_restart(
 ) -> Result<(), EnrollError> {
     refresh_access(r, platform, root, agents, agent, account)?;
     start()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn refresh_fence(
+    facts: &dyn agent_fence::HostFacts,
+    agent: &AgentId,
+    account: &agent_access::Account,
+    host: &HostEnrollment,
+) -> Result<agent_fence::Fence, EnrollError> {
+    agent_fence::gather(facts, agent, &account.name, account.uid, &host.vault_addr)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn refresh_fence(
+    _facts: &dyn agent_fence::HostFacts,
+    _agent: &AgentId,
+    _account: &agent_access::Account,
+    _host: &HostEnrollment,
+) -> Result<agent_fence::Fence, EnrollError> {
+    Ok(agent_fence::Fence)
+}
+
+pub(crate) fn keep_fence_uid(
+    state: AgentState,
+    uid: u32,
+    write: impl FnOnce(&AgentState) -> Result<(), EnrollError>,
+) -> Result<(), EnrollError> {
+    if state.uid.is_some() || state == AgentState::default() {
+        return Ok(());
+    }
+    write(&AgentState {
+        uid: Some(uid),
+        ..state
+    })
 }
 
 pub(crate) fn readmitted(
@@ -1347,6 +1439,23 @@ fn records(agents: &maknae_io::Anchor) -> Result<Vec<AgentRecord>, EnrollError> 
         out.push(record);
     }
     Ok(out)
+}
+
+pub(crate) fn write_state_file(
+    private: &maknae_io::Anchor,
+    agent: &AgentId,
+    state: &AgentState,
+) -> Result<(), EnrollError> {
+    private
+        .publish_owned(
+            Path::new(&state_file(agent)),
+            None,
+            state.to_yaml().as_bytes(),
+            Mode(0o600),
+            FileOwner { uid: 0, gid: 0 },
+        )
+        .map(|_| ())
+        .map_err(|e| io_error(&state_path(agent), e))
 }
 
 pub(crate) fn read_state(
@@ -1681,6 +1790,11 @@ async fn run_refresh_access(
     let account = readmitted(agent, &enrolled, admitted)?;
     let service =
         service.ok_or_else(|| EnrollError::State("the account was not admitted".into()))?;
+    let fence = refresh_fence(&agent_fence::RealHostFacts, agent, &account, &host)?;
+    let private = open_dir(PRIVATE_DIR, 0o027)?;
+    keep_fence_uid(read_state(&private, agent)?, account.uid, |s| {
+        write_state_file(&private, agent, s)
+    })?;
     let resolver = artifact_write::RealOwnerResolver {
         operator_uid: 0,
         operator_gid: 0,
@@ -1702,7 +1816,7 @@ async fn run_refresh_access(
         &agents,
         agent,
         &account,
-        || start_instance(&agent_access::Host, agent, &service),
+        || start_instance(&agent_access::Host, agent, &service, &fence),
     )?;
     Ok(msg(locale, MsgId::EnrollAgentAccessRefreshed)
         .replace("{agent}", agent.as_str())
@@ -1804,6 +1918,8 @@ pub(crate) async fn run_enroll_agent(
                 agents,
                 root: PathBuf::from(ETC_DIR),
                 runner: Box::new(agent_access::Host),
+                #[cfg(not(target_os = "macos"))]
+                facts: Box::new(agent_fence::RealHostFacts),
                 daemon_gid,
                 resolver,
                 #[cfg(not(target_os = "macos"))]
@@ -1890,6 +2006,8 @@ pub(crate) mod tests {
         pub(crate) scopes: RefCell<Vec<(String, String)>>,
         pub(crate) present: RefCell<Option<Vec<String>>>,
         pub(crate) clients: RefCell<Vec<maknae_config::AgentClientConfig>>,
+        pub(crate) facts: super::agent_fence::tests::FakeFacts,
+        pub(crate) fences: RefCell<Vec<maknae_config::FenceInputs>>,
     }
 
     impl Fake {
@@ -2083,10 +2201,27 @@ pub(crate) mod tests {
             self.check("seal_key")
         }
 
+        fn gather_fence(
+            &self,
+            agent: &AgentId,
+            account: &str,
+            uid: u32,
+            vault_addr: &str,
+        ) -> Result<agent_fence::Fence, EnrollError> {
+            self.log.borrow_mut().push("fence".into());
+            let f = agent_fence::gather(&self.facts, agent, account, uid, vault_addr)?;
+            self.fences.borrow_mut().push(f.clone());
+            #[cfg(not(target_os = "macos"))]
+            return Ok(f);
+            #[cfg(target_os = "macos")]
+            Ok(agent_fence::Fence)
+        }
+
         fn start_agent(
             &self,
             agent: &AgentId,
             account: &agent_unit::ServiceAccount,
+            _fence: &agent_fence::Fence,
         ) -> Result<(), EnrollError> {
             self.log.borrow_mut().push(format!(
                 "start {} {}:{} {}",
@@ -2218,6 +2353,7 @@ pub(crate) mod tests {
                 live: strings(live),
                 pending: strings(pending),
                 retiring: strings(retiring),
+                uid: None,
             },
         )
     }
@@ -2229,6 +2365,45 @@ pub(crate) mod tests {
             live: strings(live),
             pending: strings(pending),
             retiring: strings(retiring),
+            uid: Some(990),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_state_enroll_writes_names_the_account_uid() {
+        let fake = Fake::default();
+        first(&fake).await.unwrap();
+        let fake_rotated = Fake::default();
+        rotate(&fake_rotated, &["a"], &[], &[]).await.unwrap();
+        for f in [&fake, &fake_rotated] {
+            assert!(!f.states().is_empty());
+            for s in f.states() {
+                assert_eq!(s.uid, Some(990), "{s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_state_carries_the_owner_uid_when_it_has_one() {
+        let with = state(&["a"], &[], &[]);
+        assert!(
+            with.to_yaml().contains("\nuid: 990\n"),
+            "{}",
+            with.to_yaml()
+        );
+        assert_eq!(AgentState::parse(&with.to_yaml()).unwrap(), with);
+        let without = AgentState {
+            uid: None,
+            ..with.clone()
+        };
+        assert!(!without.to_yaml().contains("uid"));
+        assert_eq!(AgentState::parse(&without.to_yaml()).unwrap(), without);
+        for bad in ["uid: -1", "uid: x", "uid: 4294967296", "uid: []"] {
+            let text = format!("{}{bad}\n", without.to_yaml());
+            assert!(
+                matches!(AgentState::parse(&text), Err(EnrollError::State(_))),
+                "{bad}"
+            );
         }
     }
 
@@ -2255,6 +2430,7 @@ pub(crate) mod tests {
             strings(&[
                 "read_role_id",
                 "entity maknae-agent-hobi",
+                "fence",
                 "mint:maknae-agent-approle:agent-hobi:10.0.0.5/32",
                 "state",
                 "seal",
@@ -2268,6 +2444,13 @@ pub(crate) mod tests {
                 "seal_key hobi false",
                 "start hobi 990:991 /home/hobi-svc",
             ])
+        );
+        let fences = fake.fences.borrow();
+        assert_eq!(fences.len(), 1);
+        assert_eq!((fences[0].agent.as_str(), fences[0].uid), ("hobi", 990));
+        assert_eq!(
+            fences[0].vault,
+            vec!["192.0.2.10:8200".parse::<std::net::SocketAddr>().unwrap()]
         );
         assert_eq!(*fake.clients.borrow(), vec![client_config()]);
         assert_eq!(
@@ -2383,6 +2566,7 @@ pub(crate) mod tests {
             strings(&[
                 "read_role_id",
                 "entity maknae-agent-hobi",
+                "fence",
                 "mint:maknae-agent-approle:agent-hobi:10.0.0.5/32",
                 "state",
                 "seal",
@@ -2429,7 +2613,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(
-            fake.log()[10..],
+            fake.log()[11..],
             strings(&[
                 "destroy:acc-stale",
                 "destroy:gone",
@@ -2453,7 +2637,7 @@ pub(crate) mod tests {
             "{e:?}"
         );
         assert_eq!(
-            fake.log()[7..],
+            fake.log()[8..],
             strings(&[
                 "client",
                 "policy",
@@ -2483,6 +2667,7 @@ pub(crate) mod tests {
             strings(&[
                 "read_role_id",
                 "entity maknae-agent-hobi",
+                "fence",
                 "mint:maknae-agent-approle:agent-hobi:10.0.0.5/32",
                 "state",
                 "destroy:acc-new",
@@ -2526,6 +2711,7 @@ pub(crate) mod tests {
             strings(&[
                 "read_role_id",
                 "entity maknae-agent-hobi",
+                "fence",
                 "mint:maknae-agent-approle:agent-hobi:10.0.0.5/32",
                 "state",
                 "seal",
@@ -2659,6 +2845,50 @@ pub(crate) mod tests {
             Some("seal_key hobi false")
         );
         assert_eq!(fake.states().last(), Some(&state(&["acc-new"], &[], &[])));
+    }
+
+    fn nothing_minted_or_written(fake: &Fake) {
+        assert_eq!(
+            fake.log(),
+            strings(&["read_role_id", "entity maknae-agent-hobi", "fence"])
+        );
+        assert!(fake.states().is_empty());
+        assert!(fake.written.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unresolvable_vault_name_refuses_before_minting() {
+        let fake = Fake {
+            facts: agent_fence::tests::FakeFacts {
+                names: Vec::new(),
+                ..Default::default()
+            },
+            ..Fake::default()
+        };
+        let e = rotate(&fake, &["a"], &[], &[]).await.unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::FenceInput { what: "vault", .. }),
+            "{e:?}"
+        );
+        nothing_minted_or_written(&fake);
+    }
+
+    #[tokio::test]
+    async fn a_missing_proxy_file_refuses_before_minting() {
+        let fake = Fake {
+            facts: agent_fence::tests::FakeFacts {
+                proxy: Err("/etc/maknae/proxy.yaml: not found"),
+                ..Default::default()
+            },
+            ..Fake::default()
+        };
+        let e = first(&fake).await.unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::FenceInput { what: "proxy", detail }
+                if detail.contains("/etc/maknae/proxy.yaml")),
+            "{e:?}"
+        );
+        nothing_minted_or_written(&fake);
     }
 
     #[tokio::test]
@@ -2814,7 +3044,7 @@ pub(crate) mod tests {
         let fake = Fake::default().listing(&["stray", "acc-new"]);
         let out = first(&fake).await.unwrap();
         assert_eq!(
-            fake.log()[5..],
+            fake.log()[6..],
             strings(&[
                 "list",
                 "record",
@@ -3835,6 +4065,8 @@ pub(crate) mod tests {
             agents,
             root: d.to_path_buf(),
             runner: Box::new(host.clone()),
+            #[cfg(not(target_os = "macos"))]
+            facts: Box::new(agent_fence::tests::FakeFacts::default()),
             daemon_gid: nix::unistd::getegid().as_raw(),
             resolver: artifact_write::RealOwnerResolver {
                 operator_uid: nix::unistd::geteuid().as_raw(),
@@ -3885,6 +4117,26 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_unit_drop_in_is_written_with_its_text_root_owned_0644_or_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, _units) = scratch_anchor("unit-drop-in");
+        let text = maknae_config::user_manager_drop_in(&hobi_id());
+        let got = write_unit_drop_in(&d, "user@990.service.d", "maknae-fence-hobi.conf", &text);
+        let path = d.join("user@990.service.d/maknae-fence-hobi.conf");
+        if running_as_root() {
+            got.unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            let meta = std::fs::metadata(&path).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+            assert_eq!(std::os::unix::fs::MetadataExt::uid(&meta), 0);
+        } else {
+            assert!(got.is_err(), "{got:?}");
+            assert!(!path.exists());
+        }
+    }
+
     #[test]
     fn write_record_off_root_is_refused_and_writes_nothing() {
         if running_as_root() {
@@ -3901,6 +4153,74 @@ pub(crate) mod tests {
             uid: nix::unistd::geteuid().as_raw(),
             gid: nix::unistd::getegid().as_raw(),
         }
+    }
+
+    #[test]
+    fn refresh_access_writes_the_uid_into_a_state_without_one() {
+        let mut uidless = state(&["a"], &[], &[]);
+        uidless.uid = None;
+        let mut wrote = Vec::new();
+        keep_fence_uid(uidless.clone(), 990, |s| {
+            wrote.push(s.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            wrote,
+            [AgentState {
+                uid: Some(990),
+                ..uidless
+            }]
+        );
+    }
+
+    #[test]
+    fn refresh_access_never_rewrites_a_recorded_uid_or_creates_a_state() {
+        let mut other = state(&["a"], &[], &[]);
+        other.uid = Some(5);
+        for kept in [state(&["a"], &[], &[]), other, AgentState::default()] {
+            keep_fence_uid(kept.clone(), 990, |s| panic!("wrote {s:?} over {kept:?}")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_uid_write_fails_the_refresh() {
+        let mut uidless = state(&["a"], &[], &[]);
+        uidless.uid = None;
+        let e = keep_fence_uid(uidless, 990, |_| Err(EnrollError::State("refused".into())))
+            .unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::State(m) if m == "refused"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn refresh_access_keeps_the_uid_before_it_starts_the_agent() {
+        let src = include_str!("agent.rs");
+        let body = &src[src.find("async fn run_refresh_access(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let gather = body.find("refresh_fence(").unwrap();
+        let keep = body.find("keep_fence_uid(").unwrap();
+        let start = body.find("refresh_and_restart(").unwrap();
+        assert!(gather < keep && keep < start, "{gather} {keep} {start}");
+        assert_eq!(body.matches("keep_fence_uid(").count(), 1);
+    }
+
+    #[test]
+    fn refresh_access_gathers_the_fence_before_it_writes_anything() {
+        let src = include_str!("agent.rs");
+        let body = &src[src.find("async fn run_refresh_access(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let gather = body.find("refresh_fence(").unwrap();
+        for later in [
+            "write_starter_policy(",
+            "place_seal_key(",
+            "refresh_and_restart(",
+        ] {
+            assert!(gather < body.find(later).unwrap(), "{later}");
+        }
+        assert_eq!(body.matches("refresh_fence(").count(), 1);
     }
 
     #[test]
@@ -4117,6 +4437,70 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert!(!started.get());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn refresh_access_rerenders_the_fence() {
+        use agent_fence::tests::{listing, FakeFacts, Nft};
+        let r = record();
+        let (d, agents) = scratch_anchor("refresh-fence");
+        std::fs::create_dir(d.join("hobi")).unwrap();
+        let account = enrolled_account(&hobi_id(), Some(&r)).unwrap();
+        let enrolled = agent_fence::tests::inputs();
+        let facts = FakeFacts {
+            proxy: Ok(vec!["127.0.0.1:9898".parse().unwrap()]),
+            ..FakeFacts::default()
+        };
+        let fence = refresh_fence(&facts, &hobi_id(), &account, &host()).unwrap();
+        assert_eq!((fence.agent.as_str(), fence.uid), ("hobi", 990));
+        assert!(maknae_config::unit_drop_in(&fence)
+            .contains("ip daddr 127.0.0.1 tcp dport 9898 accept"));
+        let refresh = |nft: &Nft| {
+            refresh_and_restart(
+                &agent_access::tests::FakeHost::default(),
+                agent_access::Platform::Linux,
+                Path::new("/srv/cfg"),
+                &agents,
+                &hobi_id(),
+                &account,
+                || agent_unit::start(nft, &hobi_id(), &fence, || Ok(())),
+            )
+        };
+        let stale = Nft::serving(listing(&enrolled));
+        let e = refresh(&stale).unwrap_err();
+        assert!(
+            matches!(&e, EnrollError::State(m) if m.contains("maknae_agent_990")),
+            "{e:?}"
+        );
+        assert!(!stale
+            .log
+            .borrow()
+            .iter()
+            .any(|l| l.contains("maknae-agent@")));
+        let fresh = Nft::serving(listing(&fence));
+        refresh(&fresh).unwrap();
+        assert!(fresh.log.borrow().contains(
+            &"/usr/bin/systemctl reload-or-restart maknae-agent-fence@hobi.service".to_string()
+        ));
+        assert_eq!(
+            fresh.log.borrow().last().map(String::as_str),
+            Some("/usr/bin/systemctl restart maknae-agent@hobi.service")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_enroll_runs_no_nft() {
+        let ([_d, _p], ops, runner) = real_ops_with("macos-fence");
+        ops.gather_fence(&hobi_id(), "hobi-svc", 990, "not a vault address")
+            .unwrap();
+        let account = agent_access::Account {
+            name: "hobi-svc".into(),
+            uid: 990,
+        };
+        refresh_fence(&agent_fence::RealHostFacts, &hobi_id(), &account, &host()).unwrap();
+        assert!(runner.calls().is_empty());
     }
 
     #[test]

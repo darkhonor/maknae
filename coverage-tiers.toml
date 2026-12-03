@@ -145,6 +145,8 @@ files = [
   "crates/maknae-config/src/agents.rs",
   # #115: path presence; reading a refusal as absence misjudges the deployment-mode self-check.
   "crates/maknae-io/src/host_facts.rs",
+  # #566: the subordinate uid ranges and resolvers the agent uid fence admits; a wrong parse or owner check fences the wrong uids or admits a forged resolver.
+  "crates/maknae-io/src/host_net.rs",
   "crates/maknae-io/src/checks.rs",
   # ADR-0009 confinement: every line is a refusal path, and the failure mode is
   # exact — a wrong branch hands a subject an object outside its home,
@@ -349,6 +351,8 @@ files = [
   "crates/maknae-config/src/board.rs",
   # #566: the `proxy` section; a wrong arm binds the proxy socket where the operator did not say.
   "crates/maknae-config/src/proxy_cfg.rs",
+  # #566: the agent uid fence; a wrong rule leaves an agent account a route off the host or fences the wrong uids.
+  "crates/maknae-config/src/agent_fence.rs",
   # PR-J1 Task 6: the authz policy schema v1 (spec §7; RBAC-decided per ADR-0020) — the
   # Claude-Code/Codex-style permission grammar (Read patterns) a future
   # per-request PDP evaluates, plus the secure fail-closed load (symlink
@@ -1124,6 +1128,10 @@ why = "#629: the Agent Daemon's systemd instance; the unit text (each key that m
 [[t3]]
 path = "bins/maknae/src/enroll/agent_apparmor.rs"
 why = "#629: the enrolled agent's home named to the shared maknae-agentd AppArmor profile; the tunable text, the refusal of a home AppArmor would read as a pattern, the per-agent file written and removed against a real directory, the apparmor_parser argv after each, the failed reload that fails the step, the skip on a host without the tunables directory, and the shipped profile's reads, owner rules and denials carry unit tests against a recording runner; the runner that executes apparmor_parser is bin I/O"
+
+[[t3]]
+path = "bins/maknae/src/enroll/agent_fence.rs"
+why = "#566: the enrolled agent account's nftables fence; the inputs gathered before any SecretID is minted (proxy listen, Vault host and port with 443 by default and no lookup for an address literal, subordinate ranges, resolvers) and each refusal, the enable, reload-or-restart and nft -nn read-back compared line for line with the rendering, the table deleted only when it lists, and the drop-ins removed by agent id against a real directory carry unit tests against a fake host and a recording runner; the runner that executes systemctl and nft, and the host's own facts, are bin I/O"
 
 [[t3]]
 path = "bins/maknae/src/enroll/agent_launchd.rs"

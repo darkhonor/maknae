@@ -2,8 +2,9 @@
 Description=maknae Agent Daemon %i (maknae-agentd)
 Documentation=https://github.com/darkhonor/maknae
 # Stopped before maknaed at shutdown, so the drain below reaches a live kernel.
-After=network-online.target maknaed.service nss-user-lookup.target
+After=network-online.target maknaed.service nss-user-lookup.target maknae-agent-fence@%i.service
 Wants=network-online.target
+Requires=maknae-agent-fence@%i.service
 StartLimitIntervalSec=300
 StartLimitBurst=10
 

@@ -20,6 +20,7 @@
 mod agent;
 mod agent_access;
 mod agent_apparmor;
+mod agent_fence;
 #[cfg(any(target_os = "macos", test))]
 mod agent_launchd;
 #[cfg(not(target_os = "macos"))]
@@ -252,6 +253,18 @@ pub enum EnrollError {
         path: PathBuf,
         entry: String,
         detail: String,
+    },
+    FenceInput {
+        what: &'static str,
+        detail: String,
+    },
+    AgentFenceLeft {
+        agent: String,
+        uid: Option<u32>,
+        detail: String,
+    },
+    AgentFenceUidUnknown {
+        agent: String,
     },
 }
 
@@ -504,6 +517,30 @@ impl std::fmt::Display for EnrollError {
             } => write!(
                 f,
                 "agent {agent} was enrolled for account {account} with uid {recorded}, but {account} now has uid {current}; nothing was granted. Restore the account, or remove the agent and enroll it again"
+            ),
+            EnrollError::AgentFenceLeft { agent, uid, detail } => {
+                write!(
+                    f,
+                    "agent {agent} was removed except for its network fence ({detail}); remove it by hand: `systemctl disable --now maknae-agent-fence@{agent}.service`, delete /etc/systemd/system/maknae-agent-fence@{agent}.service.d/rules.conf and "
+                )?;
+                match uid {
+                    Some(uid) => write!(
+                        f,
+                        "/etc/systemd/system/user@{uid}.service.d/maknae-fence-{agent}.conf, run `systemctl daemon-reload` and `systemctl stop user@{uid}.service`, stop every process `pgrep -u {uid}` lists, then run `nft delete table inet maknae_agent_{uid}`"
+                    ),
+                    None => write!(
+                        f,
+                        "any /etc/systemd/system/user@*.service.d/maknae-fence-{agent}.conf, then run `systemctl daemon-reload`"
+                    ),
+                }
+            }
+            EnrollError::AgentFenceUidUnknown { agent } => write!(
+                f,
+                "agent {agent} was removed, but neither enrollment.yaml nor the state file recorded its account's uid, so its nftables table may remain: find the `inet maknae_agent_<uid>` table whose comment is \"maknae agent {agent}\" in `nft list ruleset` and delete it with `nft delete table inet maknae_agent_<uid>`"
+            ),
+            EnrollError::FenceInput { what, detail } => write!(
+                f,
+                "the agent's network fence cannot be rendered: {what}: {detail}; nothing was minted or changed in Vault"
             ),
             EnrollError::AgentPrefixMissing => write!(
                 f,

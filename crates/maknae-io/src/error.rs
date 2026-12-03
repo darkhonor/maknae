@@ -190,6 +190,11 @@ pub enum IoError {
         path: PathBuf,
         kind: IoKind,
     },
+    /// A line of a host table that names the caller's account cannot be used.
+    Unusable {
+        path: PathBuf,
+        line: usize,
+    },
 }
 
 impl std::fmt::Display for IoError {
@@ -299,6 +304,9 @@ impl std::fmt::Display for IoError {
                 "removed, but the directory sync failed ({kind:?}): {}",
                 path.display()
             ),
+            Self::Unusable { path, line } => {
+                write!(f, "unusable entry at line {line}: {}", path.display())
+            }
         }
     }
 }
@@ -364,6 +372,14 @@ mod tests {
             }
             .to_string(),
             "removed, but the directory sync failed (Other { raw: 5 }): /etc/maknae/cfg"
+        );
+        assert_eq!(
+            IoError::Unusable {
+                path: p.clone(),
+                line: 3,
+            }
+            .to_string(),
+            "unusable entry at line 3: /etc/maknae/cfg"
         );
         assert_eq!(
             IoError::SizeChanged {

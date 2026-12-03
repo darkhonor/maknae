@@ -488,6 +488,14 @@ pub(crate) mod tests {
                     stderr: "Operation not supported".into(),
                 });
             }
+            if program == Program::Pgrep {
+                return Ok(Ran {
+                    ok: false,
+                    code: Some(1),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
             let path = args.last().unwrap().clone();
             let deaf = self.deaf.borrow().contains(&path);
             let keep_mask = args.iter().any(|a| a == "-n");

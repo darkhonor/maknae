@@ -59,6 +59,7 @@ pub mod error;
 pub mod filter;
 mod home;
 mod host_facts;
+mod host_net;
 pub mod mutation;
 pub mod normalize;
 mod page;
@@ -103,6 +104,7 @@ pub use delegated::{
 pub use error::{IoError, IoKind};
 pub use home::{canonical_home, session_home, unit_safe_home, UnsafeHome};
 pub use host_facts::{now_since_epoch, now_unix, presence};
+pub use host_net::{host_resolvers, subordinate_uids};
 pub use mutation::{
     directory_identity, held_file_is_readable, read_held_file, read_held_page, replace_held_file,
     verify_mutation_directory, verify_unconfined_directory, verify_unconfined_directory_identity,

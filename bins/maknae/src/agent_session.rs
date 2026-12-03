@@ -1450,6 +1450,8 @@ mod tests {
                 "/usr/bin/systemctl",
                 "/bin/launchctl",
                 "/usr/bin/stat",
+                "/usr/sbin/nft",
+                "/usr/bin/pgrep",
             ]
         );
     }

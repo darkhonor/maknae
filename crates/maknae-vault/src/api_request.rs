@@ -14,6 +14,7 @@ use reqwest::header::{HeaderValue, CONTENT_TYPE};
 use reqwest::{Body, Client, Method, Request, RequestBuilder};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
+use std::net::IpAddr;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -28,17 +29,43 @@ const SIGN_BODY_OVERHEAD: usize = r#"{"input":"","signature_algorithm":"pkcs1v15
 const KV_WRITE_BODY_OVERHEAD: usize = r#"{"data":{"":""}}"#.len();
 const PKCS1V15: &str = "pkcs1v15";
 
+fn checked_addr(addr: &str) -> Result<url::Url, VaultError> {
+    let parsed = url::Url::parse(addr)
+        .map_err(|_| VaultError::InvalidAddr("the Vault address is not a URL".into()))?;
+    if let Some(part) = addr_refusal(&parsed, addr) {
+        return Err(VaultError::InvalidAddr(format!(
+            "the Vault address must not carry {part}"
+        )));
+    }
+    Ok(parsed)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VaultHost {
+    Ip(IpAddr),
+    Name(String),
+}
+
+pub fn vault_host_port(addr: &str) -> Result<(VaultHost, u16), VaultError> {
+    let parsed = checked_addr(addr)?;
+    let host = match parsed.host() {
+        Some(url::Host::Ipv4(a)) => VaultHost::Ip(IpAddr::V4(a)),
+        Some(url::Host::Ipv6(a)) => VaultHost::Ip(IpAddr::V6(a)),
+        Some(url::Host::Domain(d)) => VaultHost::Name(d.to_string()),
+        None => {
+            return Err(VaultError::InvalidAddr(
+                "the Vault address has no host".into(),
+            ))
+        }
+    };
+    Ok((host, parsed.port().unwrap_or(443)))
+}
+
 pub(crate) struct ApiBase(String);
 
 impl ApiBase {
     pub(crate) fn new(addr: &str) -> Result<Self, VaultError> {
-        let parsed = url::Url::parse(addr)
-            .map_err(|_| VaultError::InvalidAddr("the Vault address is not a URL".into()))?;
-        if let Some(part) = addr_refusal(&parsed, addr) {
-            return Err(VaultError::InvalidAddr(format!(
-                "the Vault address must not carry {part}"
-            )));
-        }
+        let parsed = checked_addr(addr)?;
         let host = parsed
             .host_str()
             .ok_or_else(|| VaultError::InvalidAddr("the Vault address has no host".into()))?;
@@ -428,6 +455,66 @@ mod tests {
             ),
         ] {
             assert_eq!(ApiBase::new(addr).unwrap().as_str(), base, "{addr}");
+        }
+    }
+
+    #[test]
+    fn the_vault_host_and_port_come_from_the_address() {
+        for (addr, host, port) in [
+            (
+                "https://vault.example:8200/",
+                VaultHost::Name("vault.example".into()),
+                8200,
+            ),
+            (
+                "https://vault.example",
+                VaultHost::Name("vault.example".into()),
+                443,
+            ),
+            (
+                "https://vault.example:443",
+                VaultHost::Name("vault.example".into()),
+                443,
+            ),
+            (
+                "https://192.0.2.10:8200",
+                VaultHost::Ip("192.0.2.10".parse().unwrap()),
+                8200,
+            ),
+            (
+                "https://[2001:db8::1]:8200",
+                VaultHost::Ip("2001:db8::1".parse().unwrap()),
+                8200,
+            ),
+            (
+                "https://[2001:db8::1]",
+                VaultHost::Ip("2001:db8::1".parse().unwrap()),
+                443,
+            ),
+            (
+                "https://bücher.example:1",
+                VaultHost::Name("xn--bcher-kva.example".into()),
+                1,
+            ),
+        ] {
+            assert_eq!(vault_host_port(addr).unwrap(), (host, port), "{addr}");
+        }
+    }
+
+    #[test]
+    fn the_vault_host_is_refused_where_the_base_address_is() {
+        for bad in [
+            "not a url",
+            "https://u:p@vault.example",
+            "http://vault.example:8200",
+            "https://vault.example/prefix",
+            "https://vault.example/?x=1",
+            "https://vault.example/#f",
+        ] {
+            assert!(
+                matches!(vault_host_port(bad), Err(VaultError::InvalidAddr(_))),
+                "{bad}"
+            );
         }
     }
 

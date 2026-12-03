@@ -259,9 +259,9 @@ evidence = "packaging/common/maknaed.service:59"
 # be SAID, or the reader assumes it was overlooked.
 
 [[negative]]
-claim = "No inbound network interface exists. Nothing in the tree binds a TCP or UDP port; the only bind is UnixListener::bind on the client plane. Every occurrence of :8200 is a Vault address to DIAL."
-consequence = "There is nothing to ingress-filter, which is why no firewalld, nftables or ufw profile ships. #117's gateway is the first inbound listener, and the first thing that will need one."
-evidence = "crates/maknae-kernel/src/run.rs:9847 — PlaneListener::bind on an AF_UNIX path"
+claim = "No inbound network interface exists. The only TCP listeners are maknae-proxy's, and proxy.yaml admits only loopback addresses for them; the daemons bind Unix sockets. Every occurrence of :8200 is a Vault address to DIAL."
+consequence = "There is nothing to ingress-filter, which is why no firewalld or ufw profile and no ingress nftables rule ships. The one nftables table Maknae installs is egress: on Linux, one per enrolled agent, which limits that account to maknae-proxy, its Vault server and its DNS resolvers (#566). #117's gateway is the first inbound listener, and the first thing that will need ingress filtering."
+evidence = "crates/maknae-kernel/src/run.rs:12318 — PlaneListener::bind on an AF_UNIX path · crates/maknae-config/src/proxy_file.rs:138 · crates/maknae-config/src/agent_fence.rs"
 
 [[negative]]
 claim = "Every network flow is EGRESS. The daemons' flows — I3 and I10 to Vault, and I8 from the Egress Daemon to the provider — are each constrained by something narrower than a firewall rule. I4, the CLI to Vault, is not: it is the user's own process."
@@ -271,4 +271,4 @@ evidence = "packaging/common/maknae-selinux-ports.sh · packaging/common/maknae.
 [[negative]]
 claim = "Reaching the client plane requires a local account in the gated group, not a route."
 consequence = "The socket is filesystem-mediated: group-gated at bind, then server-authenticated TLS over it. A network position buys nothing, so perimeter controls are not the boundary that matters here."
-evidence = "crates/maknae-kernel/src/run.rs:9847 · crates/maknae-config/src/transport.rs:15"
+evidence = "crates/maknae-kernel/src/run.rs:12318 · crates/maknae-config/src/transport.rs:15"
