@@ -1615,7 +1615,7 @@ def d8_interfaces(prov: str) -> str:
         n["x"] = PAD + n["col"] * CX
         n["y"] = TOP + n["row"] * CY
     W = PAD * 2 + 3 * CX + NW
-    graph_h = TOP + 3 * CY + NH + 34
+    graph_h = TOP + max(n["row"] for n in nodes) * CY + NH + 34
 
     style = {"actor": (PLAIN_FILL, PLAIN_LINE, INK),
              "untrusted": ("#FDEEE9", WARN, "#7A2415"),
