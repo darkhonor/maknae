@@ -1,9 +1,9 @@
-<svg width="960" height="2594" viewBox="0 0 960 2594" xmlns="http://www.w3.org/2000/svg" role="img">
+<svg width="960" height="2949" viewBox="0 0 960 2949" xmlns="http://www.w3.org/2000/svg" role="img">
   <title>Maknae system interfaces</title>
   <desc>DoDAF SV-1 systems interface description for Maknae.</desc>
-  <rect x="0" y="0" width="960" height="2594" fill="#FFFFFF"/>
+  <rect x="0" y="0" width="960" height="2949" fill="#FFFFFF"/>
 <text x="44" y="44" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#2C2C2A">System interfaces — DoDAF SV-1</text>
-<text x="44" y="66" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5F5E5A">Every interface carries a status. 11 peer interfaces exist and 4 host-platform controls act on the daemon. 2 are ratified by ADR-0006 and</text>
+<text x="44" y="66" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5F5E5A">Every interface carries a status. 14 peer interfaces exist and 4 host-platform controls enforce on Maknae's processes and accounts. 2 are ratified by ADR-0006 and</text>
 <text x="44" y="82" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5F5E5A">NOT implemented — that ADR carries its own banner saying so. 1 is a one-line marker crate with no interface at all.</text>
 <text x="44" y="98" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">Solid violet is a built peer interface; dashed grey is not built; dotted gold is a mandatory host control, which enforces rather than exchanges.</text>
 <defs><marker id="if" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 9 5 L 0 9" fill="none" stroke="#5F5E5A" stroke-width="1.3"/></marker></defs>
@@ -15,8 +15,6 @@
 <text x="712.0" y="212.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I3</text>
 <path d="M 452 263 C 596 263 596 171 740 171" fill="none" stroke="#534AB7" stroke-width="1.4" marker-end="url(#if)"/>
 <text x="596.0" y="212.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I4</text>
-<path d="M 452 171 C 596 171 596 171 740 171" fill="none" stroke="#534AB7" stroke-width="1.4" marker-end="url(#if)"/>
-<text x="596.0" y="166.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I10</text>
 <path d="M 684 263 C 712 263 712 263 740 263" fill="none" stroke="#534AB7" stroke-width="1.4" marker-end="url(#if)"/>
 <text x="712.0" y="258.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I5</text>
 <path d="M 220 447 C 248 447 248 447 276 447" fill="none" stroke="#5F5E5A" stroke-width="1" stroke-dasharray="6 4" marker-end="url(#if)"/>
@@ -25,24 +23,32 @@
 <text x="480.0" y="350.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I7</text>
 <path d="M 276 171 C 248 171 248 171 220 171" fill="none" stroke="#534AB7" stroke-width="1.4" marker-end="url(#if)"/>
 <text x="248.0" y="166.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I8</text>
+<path d="M 684 263 C 712 263 712 447 740 447" fill="none" stroke="#5F5E5A" stroke-width="1" stroke-dasharray="2 4" marker-end="url(#if)"/>
+<text x="712.0" y="350.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I9</text>
+<path d="M 452 171 C 596 171 596 171 740 171" fill="none" stroke="#534AB7" stroke-width="1.4" marker-end="url(#if)"/>
+<text x="596.0" y="166.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I10</text>
 <path d="M 508 263 C 480 263 480 182 452 182" fill="none" stroke="#534AB7" stroke-width="1.4" marker-end="url(#if)"/>
 <text x="480.0" y="217.75" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I11</text>
 <path d="M 220 631 C 248 631 248 631 276 631" fill="none" stroke="#534AB7" stroke-width="1.4" marker-end="url(#if)"/>
 <text x="248.0" y="626.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I12</text>
-<path d="M 452 631 C 480 631 480 263 508 263" fill="none" stroke="#534AB7" stroke-width="1.4" marker-end="url(#if)"/>
-<text x="480.0" y="442.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I13</text>
+<path d="M 452 617 L 490 617 L 490 279 L 508 279" fill="none" stroke="#534AB7" stroke-width="1.4" stroke-linejoin="round" marker-end="url(#if)"/>
+<text x="490" y="587.2" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I13</text>
 <path d="M 452 631 C 596 631 596 631 740 631" fill="none" stroke="#534AB7" stroke-width="1.4" marker-end="url(#if)"/>
 <text x="596.0" y="626.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I14</text>
-<path d="M 684 263 C 712 263 712 447 740 447" fill="none" stroke="#5F5E5A" stroke-width="1" stroke-dasharray="2 4" marker-end="url(#if)"/>
-<text x="712.0" y="350.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#5F5E5A" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I9</text>
+<path d="M 364 562 C 364 562 364 608 364 608" fill="none" stroke="#534AB7" stroke-width="1.4" marker-end="url(#if)"/>
+<text x="364.0" y="580.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I15</text>
+<path d="M 452 530 L 462 530 L 462 249 L 508 249" fill="none" stroke="#534AB7" stroke-width="1.4" stroke-linejoin="round" marker-end="url(#if)"/>
+<text x="462" y="499.79999999999995" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I16</text>
+<path d="M 452 550 L 692 550 L 692 157 L 740 157" fill="none" stroke="#534AB7" stroke-width="1.4" stroke-linejoin="round" marker-end="url(#if)"/>
+<text x="692" y="520.5" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#534AB7" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">I17</text>
 <path d="M 452 355 C 480 355 480 263 508 263" fill="none" stroke="#8A5B00" stroke-width="1.6" stroke-dasharray="1 3" marker-end="url(#if)"/>
 <text x="480.0" y="304.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#8A5B00" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">P1</text>
 <path d="M 596 378 C 596 378 596 240 596 240" fill="none" stroke="#8A5B00" stroke-width="1.6" stroke-dasharray="1 3" marker-end="url(#if)"/>
 <text x="596.0" y="304.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#8A5B00" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">P2</text>
 <path d="M 684 263 C 712 263 712 355 740 355" fill="none" stroke="#8A5B00" stroke-width="1.6" stroke-dasharray="1 3" marker-end="url(#if)"/>
 <text x="712.0" y="304.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#8A5B00" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">P3</text>
-<path d="M 132 562 C 132 562 132 608 132 608" fill="none" stroke="#8A5B00" stroke-width="1.6" stroke-dasharray="1 3" marker-end="url(#if)"/>
-<text x="132.0" y="580.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#8A5B00" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">P4</text>
+<path d="M 220 539 C 248 539 248 539 276 539" fill="none" stroke="#8A5B00" stroke-width="1.6" stroke-dasharray="1 3" marker-end="url(#if)"/>
+<text x="248.0" y="534.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#8A5B00" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">P4</text>
 <rect x="44" y="240" width="176" height="46" rx="6" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.75"/>
 <text x="56" y="260" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#2C2C2A">subject</text>
 <text x="56" y="274" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#5F5E5A">local uid</text>
@@ -85,9 +91,12 @@
 <rect x="44" y="516" width="176" height="46" rx="6" fill="#FFF6E6" stroke="#8A5B00" stroke-width="0.75"/>
 <text x="56" y="536" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#5A3D00">agent uid fence</text>
 <text x="56" y="550" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#8A5B00">nftables table per agent</text>
+<rect x="276" y="516" width="176" height="46" rx="6" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75"/>
+<text x="288" y="536" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#7A2415">maknae-agentd</text>
+<text x="288" y="550" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#B3452F">Agent Daemon · agent account</text>
 <rect x="44" y="608" width="176" height="46" rx="6" fill="#FDEEE9" stroke="#B3452F" stroke-width="0.75"/>
 <text x="56" y="628" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#7A2415">tool client</text>
-<text x="56" y="642" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#B3452F">agent or person uid</text>
+<text x="56" y="642" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#B3452F">person uid · not fenced</text>
 <rect x="276" y="608" width="176" height="46" rx="6" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
 <text x="288" y="628" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#26215C">maknae-proxy</text>
 <text x="288" y="642" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="400" fill="#534AB7">forward proxy · _maknae-proxy</text>
@@ -109,14 +118,14 @@
 <text x="78" y="812" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">AF_UNIX stream at /run/maknae/maknaed.sock, group-gated on bind; server-authenticated TLS 1.3 pinned, no client</text>
 <text x="78" y="824" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">certificate; SCM_RIGHTS carries the subject's descriptor</text>
 <text x="78" y="836" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: kernel-attested peer uid; the daemon's plane/kernel leaf authenticates the server only</text>
-<text x="78" y="848" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-config/src/transport.rs:15 · crates/maknae-vault/src/tls.rs:77 · crates/maknae-io/src/delegated.rs:182</text>
+<text x="78" y="848" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-config/src/transport.rs:25 · crates/maknae-vault/src/tls.rs:77 · crates/maknae-io/src/delegated.rs:444</text>
 <line x1="44" y1="860" x2="916" y2="860" stroke="#E8E6DF" stroke-width="1"/>
 <text x="44" y="876" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I3</text>
 <text x="78" y="876" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknaed  →  HashiCorp Vault</text>
 <text x="916" y="876" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
 <text x="78" y="890" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">HTTPS via vaultrs/reqwest; AppRole login, then pki sign; TLS 1.3 only (preferred profile), FIPS suite set asserted</text>
 <text x="78" y="902" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: AppRole role `maknaed` + per-plane SecretID</text>
-<text x="78" y="914" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-vault/src/client.rs:430 · crates/maknae-vault/src/plane.rs:17</text>
+<text x="78" y="914" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-vault/src/client.rs:645 · crates/maknae-vault/src/plane.rs:24</text>
 <line x1="44" y1="926" x2="916" y2="926" stroke="#E8E6DF" stroke-width="1"/>
 <text x="44" y="942" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I4</text>
 <text x="78" y="942" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae  →  HashiCorp Vault</text>
@@ -124,147 +133,181 @@
 <text x="78" y="956" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">HTTPS; the user's own userpass token (`maknae login`) mints the cli-plane leaf (until #116; the certless client</text>
 <text x="78" y="968" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">channel never requests it) and reads the user's key only response-wrapped</text>
 <text x="78" y="980" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: userpass user, entity `maknae-&lt;user&gt;`, group `maknae-users`</text>
-<text x="78" y="992" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">bins/maknae/src/cli.rs:568 · bins/maknae/src/login.rs:83 · deploy/vault-pki/main.tf:237</text>
+<text x="78" y="992" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">bins/maknae/src/cli.rs:891 · bins/maknae/src/login.rs:83 · deploy/vault-pki/main.tf:226</text>
 <line x1="44" y1="1004" x2="916" y2="1004" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="1020" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I10</text>
-<text x="78" y="1020" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae-egress  →  HashiCorp Vault</text>
+<text x="44" y="1020" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I5</text>
+<text x="78" y="1020" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknaed  →  audit sink</text>
 <text x="916" y="1020" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
-<text x="78" y="1034" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">HTTPS; wrapping lookup + unwrap of the user's wrapping token, after the seal is opened; no Vault identity</text>
-<text x="78" y="1046" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: none — the wrapping token is the only credential presented</text>
-<text x="78" y="1058" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">bins/maknae-egress/src/opener.rs · crates/maknae-vault/src/wrap.rs:378</text>
+<text x="78" y="1034" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">append-only write + fsync on a blocking worker; the reply is gated on the append</text>
+<text x="78" y="1046" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: n/a — daemon-owned artifact</text>
+<text x="78" y="1058" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-audit-append/src/sink.rs</text>
 <line x1="44" y1="1070" x2="916" y2="1070" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="1086" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I5</text>
-<text x="78" y="1086" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknaed  →  audit sink</text>
-<text x="916" y="1086" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
-<text x="78" y="1100" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">append-only write + fsync on a blocking worker; the reply is gated on the append</text>
-<text x="78" y="1112" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: n/a — daemon-owned artifact</text>
-<text x="78" y="1124" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-audit-append/src/sink.rs</text>
+<text x="44" y="1086" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I6</text>
+<text x="78" y="1086" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">remote subject  →  gateway</text>
+<text x="916" y="1086" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#B3452F">ratified · NOT built</text>
+<text x="78" y="1100" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">OIDC federation; AAL2/FAL2 (NIST SP 800-63B/63C)</text>
+<text x="78" y="1112" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: enrolled remote subject, the IdP token forwarded by the gateway and verified by the PDP</text>
+<text x="78" y="1124" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">design/adr/ADR-0006-client-authentication-model.md</text>
 <line x1="44" y1="1136" x2="916" y2="1136" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="1152" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I6</text>
-<text x="78" y="1152" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">remote subject  →  gateway</text>
+<text x="44" y="1152" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I7</text>
+<text x="78" y="1152" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">gateway  →  maknaed</text>
 <text x="916" y="1152" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#B3452F">ratified · NOT built</text>
-<text x="78" y="1166" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">OIDC federation; AAL2/FAL2 (NIST SP 800-63B/63C)</text>
-<text x="78" y="1178" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: enrolled remote subject, the IdP token forwarded by the gateway and verified by the PDP</text>
+<text x="78" y="1166" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">machine channel; the gateway FORWARDS the IdP token and the PDP verifies it (ADR-0006 decision 11)</text>
+<text x="78" y="1178" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: gateway's own scoped machine credential — never the daemon's plane/kernel identity</text>
 <text x="78" y="1190" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">design/adr/ADR-0006-client-authentication-model.md</text>
 <line x1="44" y1="1202" x2="916" y2="1202" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="1218" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I7</text>
-<text x="78" y="1218" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">gateway  →  maknaed</text>
-<text x="916" y="1218" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#B3452F">ratified · NOT built</text>
-<text x="78" y="1232" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">machine channel; the gateway FORWARDS the IdP token and the PDP verifies it (ADR-0006 decision 11)</text>
-<text x="78" y="1244" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: gateway's own scoped machine credential — never the daemon's plane/kernel identity</text>
-<text x="78" y="1256" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">design/adr/ADR-0006-client-authentication-model.md</text>
+<text x="44" y="1218" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I8</text>
+<text x="78" y="1218" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae-egress  →  LLM provider</text>
+<text x="916" y="1218" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
+<text x="78" y="1232" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">HTTPS, the user's key as bearer</text>
+<text x="78" y="1244" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: the user's own provider API key, unwrapped for this one call</text>
+<text x="78" y="1256" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-deputy/src/call.rs:256</text>
 <line x1="44" y1="1268" x2="916" y2="1268" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="1284" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I8</text>
-<text x="78" y="1284" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae-egress  →  LLM provider</text>
-<text x="916" y="1284" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
-<text x="78" y="1298" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">HTTPS, the user's key as bearer</text>
-<text x="78" y="1310" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: the user's own provider API key, unwrapped for this one call</text>
-<text x="78" y="1322" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-deputy/src/call.rs:258</text>
+<text x="44" y="1284" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I9</text>
+<text x="78" y="1284" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknaed  →  MCP server</text>
+<text x="916" y="1284" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#5F5E5A">stub — no interface</text>
+<text x="78" y="1298" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">none — maknae-mcp is a one-line CRATE_MARKER</text>
+<text x="78" y="1310" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: undecided</text>
+<text x="78" y="1322" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-mcp/src/lib.rs</text>
 <line x1="44" y1="1334" x2="916" y2="1334" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="1350" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I11</text>
-<text x="78" y="1350" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknaed  →  maknae-egress</text>
+<text x="44" y="1350" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I10</text>
+<text x="78" y="1350" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae-egress  →  HashiCorp Vault</text>
 <text x="916" y="1350" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
-<text x="78" y="1364" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">AF_UNIX stream at egress.socket_path (default /run/maknae-egress/egress.sock); one connection per decided request; the</text>
-<text x="78" y="1376" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">peer's uid is checked before the first write</text>
-<text x="78" y="1388" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: the Egress Daemon's uid, from the socket's peer credentials</text>
-<text x="78" y="1400" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-kernel/src/egress_socket.rs · crates/maknae-config/src/egress_cfg.rs:27</text>
-<line x1="44" y1="1412" x2="916" y2="1412" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="1428" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I12</text>
-<text x="78" y="1428" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">tool client  →  maknae-proxy</text>
-<text x="916" y="1428" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
-<text x="78" y="1442" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">TCP to the loopback listeners 127.0.0.1:9797 and [::1]:9797 (proxy.yaml `listen:`; a non-loopback address is refused</text>
-<text x="78" y="1454" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">at load); a plain http request is forwarded in absolute form and an https request is a CONNECT; the client sends</text>
-<text x="78" y="1466" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">`Proxy-Authorization: Basic` over `maknae:&lt;identity&gt;`, where the identity is 64 lowercase hex characters. On Linux the</text>
-<text x="78" y="1478" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">connecting uid is read from /proc/net/tcp and /proc/net/tcp6; on macOS it is not read and the identity is a bearer.</text>
-<text x="78" y="1490" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: the proxy identity, decided by maknaed with the connecting uid; a request without a valid one gets a 407 challenge or a refusal</text>
-<text x="78" y="1502" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">packaging/common/proxy.yaml · crates/maknae-config/src/proxy_file.rs · crates/maknae-proto/src/proxy_frame.rs · bins/maknae-proxy/src/policy.rs</text>
-<line x1="44" y1="1514" x2="916" y2="1514" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="1530" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I13</text>
-<text x="78" y="1530" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae-proxy  →  maknaed</text>
-<text x="916" y="1530" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
-<text x="78" y="1544" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">AF_UNIX stream at /run/maknae/proxy.sock (proxy.yaml `kernel_socket:`); one connection and one length-prefixed CBOR</text>
-<text x="78" y="1556" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">frame per exchange, capped at 4096 bytes. `Decide` (identity, host, port, peer uid, method) is answered `Admit`,</text>
-<text x="78" y="1568" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">`Challenge` or `Refuse`; `Closed` (ticket, reason, byte counts, duration) is answered `Recorded`. maknaed reads the</text>
-<text x="78" y="1580" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">peer's uid before the first byte and answers only `_maknae-proxy`; the proxy checks that the socket's listener is</text>
-<text x="78" y="1592" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">`_maknae` or root before it writes.</text>
-<text x="78" y="1604" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: kernel-attested peer uid `_maknae-proxy` on maknaed's side; the listener's uid on the proxy's side</text>
-<text x="78" y="1616" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-proto/src/proxy_frame.rs · crates/maknae-kernel/src/proxy_socket.rs · bins/maknae-proxy/src/kernel.rs · crates/maknae-config/src/proxy_cfg.rs</text>
-<line x1="44" y1="1628" x2="916" y2="1628" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="1644" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I14</text>
-<text x="78" y="1644" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae-proxy  →  decided site</text>
-<text x="916" y="1644" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
-<text x="78" y="1658" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">TCP, opened only after maknaed answers a `net.connect` request with `Admit`; the proxy resolves the host itself,</text>
-<text x="78" y="1670" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">checks the address against the screen rule maknaed returned, and connects to the address it checked. The proxy holds</text>
-<text x="78" y="1682" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">no credential and no policy.</text>
-<text x="78" y="1694" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: none presented by the proxy; the admitted site and port come from maknaed's decision</text>
-<text x="78" y="1706" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">bins/maknae-proxy/src/policy.rs · crates/maknae-proto/src/proxy_frame.rs · crates/maknae-kernel/src/proxy_socket.rs</text>
-<line x1="44" y1="1718" x2="916" y2="1718" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="1734" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I9</text>
-<text x="78" y="1734" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknaed  →  MCP server</text>
-<text x="916" y="1734" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#5F5E5A">stub — no interface</text>
-<text x="78" y="1748" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">none — maknae-mcp is a one-line CRATE_MARKER</text>
-<text x="78" y="1760" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: undecided</text>
-<text x="78" y="1772" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-mcp/src/lib.rs</text>
-<line x1="44" y1="1784" x2="916" y2="1784" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="1800" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">P1</text>
-<text x="78" y="1800" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">SELinux / AppArmor  →  maknaed</text>
-<text x="916" y="1800" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#8A5B00">host control</text>
-<text x="78" y="1814" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">The SELinux policy module maknae confines maknaed_t, with separate types for etc, private, secret, audit and runtime,</text>
-<text x="78" y="1826" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">plus maknae_vault_port_t on the outbound leg. Debian and Ubuntu get an equivalent AppArmor 3.x profile.</text>
-<text x="78" y="1838" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: the daemon's own domain — maknaed_t, entered via maknaed_exec_t</text>
-<text x="78" y="1850" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">packaging/common/maknae.te · packaging/common/maknae.fc · packaging/deb/apparmor/usr.bin.maknaed</text>
-<line x1="44" y1="1862" x2="916" y2="1862" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="1878" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">P2</text>
-<text x="78" y="1878" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">fapolicyd  →  maknaed</text>
-<text x="916" y="1878" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#8A5B00">host control</text>
-<text x="78" y="1892" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">Execution is gated by fapolicyd's rpmdb trust backend; the rpm-installed binary is trusted automatically. NO per-file</text>
-<text x="78" y="1904" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">trust record is shipped, deliberately — a static path/size/sha256 record goes stale on every rebuild, and a bare path</text>
-<text x="78" y="1916" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">is silently ignored.</text>
-<text x="78" y="1928" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: package provenance, not a credential</text>
-<text x="78" y="1940" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">packaging/common/maknae.fapolicyd.trust — verified on a STIG-hardened enforcing Rocky 10 host</text>
-<line x1="44" y1="1952" x2="916" y2="1952" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="1968" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">P3</text>
-<text x="78" y="1968" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknaed  →  journald</text>
-<text x="916" y="1968" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#8A5B00">host control</text>
-<text x="78" y="1982" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">StandardOutput=journal, StandardError=journal, SyslogIdentifier=maknaed. This is the DIAGNOSTIC channel and is not the</text>
-<text x="78" y="1994" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">audit trail — AU-3 records go to the append-only sink at I5, on a path whose write gates the reply.</text>
-<text x="78" y="2006" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: systemd unit identity</text>
-<text x="78" y="2018" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">packaging/common/maknaed.service:59</text>
-<line x1="44" y1="2030" x2="916" y2="2030" stroke="#E8E6DF" stroke-width="1"/>
-<text x="44" y="2046" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">P4</text>
-<text x="78" y="2046" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">agent uid fence  →  tool client</text>
-<text x="916" y="2046" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#8A5B00">host control</text>
-<text x="78" y="2060" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">Linux only. One nftables table per enrolled agent, `inet maknae_agent_&lt;uid&gt;`, matched on the account's uid and its</text>
-<text x="78" y="2072" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">/etc/subuid ranges. It accepts TCP to maknae-proxy's `listen:` addresses, TCP to the agent's Vault server, and UDP and</text>
-<text x="78" y="2084" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">TCP to port 53 at each resolver in /etc/resolv.conf, then drops the rest; every other uid is untouched. Those three</text>
-<text x="78" y="2096" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">are the agent account's only network paths.</text>
-<text x="78" y="2108" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: the agent account's uid; the table is enforced by the kernel, not by the agent runtime</text>
-<text x="78" y="2120" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-config/src/agent_fence.rs · packaging/isolation-contract.md · design/egress-and-tool-execution.md</text>
-<text x="44" y="2152" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#26215C">Stated negatives — surfaces that do not exist</text>
-<text x="44" y="2169" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#5F5E5A">Read this document for attack surface and an absent one looks like an oversight. These are absent on purpose.</text>
-<rect x="44" y="2188" width="872" height="110" rx="6" fill="#F6FBF9" stroke="#0F6E56" stroke-width="0.75"/>
-<text x="58" y="2208" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#04342C">No inbound network interface exists. The only TCP listeners are maknae-proxy's, and proxy.yaml admits only loopback</text>
-<text x="58" y="2221" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#04342C">addresses for them; the daemons bind Unix sockets. Every occurrence of :8200 is a Vault address to DIAL.</text>
-<text x="58" y="2234" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">There is nothing to ingress-filter, which is why no firewalld or ufw profile and no ingress nftables rule ships. The</text>
-<text x="58" y="2247" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">one nftables table Maknae installs is egress: on Linux, one per enrolled agent, which limits that account to</text>
-<text x="58" y="2260" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">maknae-proxy, its Vault server and its DNS resolvers (#566). #117's gateway is the first inbound listener, and the</text>
-<text x="58" y="2273" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">first thing that will need ingress filtering.</text>
-<text x="58" y="2287" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-kernel/src/run.rs:12318 — PlaneListener::bind on an AF_UNIX path · crates/maknae-config/src/proxy_file.rs:138 · crates/maknae-config/src/agent_fence.rs</text>
-<rect x="44" y="2310" width="872" height="149" rx="6" fill="#F6FBF9" stroke="#0F6E56" stroke-width="0.75"/>
-<text x="58" y="2330" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#04342C">Every network flow is EGRESS. The daemons' flows — I3 and I10 to Vault, I8 from the Egress Daemon to the provider, and</text>
-<text x="58" y="2343" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#04342C">I14 from maknae-proxy to the decided sites — are each constrained by something narrower than a firewall rule. I4, the</text>
-<text x="58" y="2356" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#04342C">CLI to Vault, is not: it is the user's own process.</text>
-<text x="58" y="2369" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">SELinux authorizes each daemon connect per DOMAIN, where a host firewall rule would authorize it per HOST:</text>
-<text x="58" y="2382" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">name_connect on maknae_vault_port_t for maknaed_t and maknae_egress_t, and the provider leg (http_port_t) for</text>
-<text x="58" y="2395" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">maknae_egress_t alone. maknae-proxy's domain connects to any TCP port, because maknaed's per-connection decision</text>
-<text x="58" y="2408" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">(I13), not the port, bounds I14. A packet filter cannot express 'this process and no other'. The policy's domains are</text>
-<text x="58" y="2421" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">maknaed_t, maknae_egress_t and maknae_tool_t (declared for tools, unused); none is the CLI's, and its executable is</text>
-<text x="58" y="2434" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">not labelled, so I4 runs in the user's own domain, usually unconfined, and SELinux does not confine it.</text>
-<text x="58" y="2448" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">packaging/common/maknae-selinux-ports.sh · packaging/common/maknae.te:8 · packaging/common/maknae.te:26 · packaging/common/maknae.fc</text>
-<rect x="44" y="2471" width="872" height="71" rx="6" fill="#F6FBF9" stroke="#0F6E56" stroke-width="0.75"/>
-<text x="58" y="2491" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#04342C">Reaching the client plane requires a local account in the gated group, not a route.</text>
-<text x="58" y="2504" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The socket is filesystem-mediated: group-gated at bind, then server-authenticated TLS over it. A network position buys</text>
-<text x="58" y="2517" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">nothing, so perimeter controls are not the boundary that matters here.</text>
-<text x="58" y="2531" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-kernel/src/run.rs:12318 · crates/maknae-config/src/transport.rs:15</text>
-<text x="24" y="2578" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/system-interfaces.toml@19fcabd92f · maknae 747aa5b5 · 2026-12-03</text><text x="936" y="2578" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">DoDAF 2.02 Change 1 · SV-1</text>
+<text x="78" y="1364" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">HTTPS; wrapping lookup + unwrap of the user's wrapping token, after the seal is opened; no Vault identity</text>
+<text x="78" y="1376" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: none — the wrapping token is the only credential presented</text>
+<text x="78" y="1388" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">bins/maknae-egress/src/opener.rs · crates/maknae-vault/src/wrap.rs:424</text>
+<line x1="44" y1="1400" x2="916" y2="1400" stroke="#E8E6DF" stroke-width="1"/>
+<text x="44" y="1416" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I11</text>
+<text x="78" y="1416" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknaed  →  maknae-egress</text>
+<text x="916" y="1416" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
+<text x="78" y="1430" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">AF_UNIX stream at egress.socket_path (default /run/maknae-egress/egress.sock); one connection per decided request; the</text>
+<text x="78" y="1442" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">peer's uid is checked before the first write</text>
+<text x="78" y="1454" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: the Egress Daemon's uid, from the socket's peer credentials</text>
+<text x="78" y="1466" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-kernel/src/egress_socket.rs · crates/maknae-config/src/egress_cfg.rs:27</text>
+<line x1="44" y1="1478" x2="916" y2="1478" stroke="#E8E6DF" stroke-width="1"/>
+<text x="44" y="1494" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I12</text>
+<text x="78" y="1494" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">tool client  →  maknae-proxy</text>
+<text x="916" y="1494" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
+<text x="78" y="1508" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">TCP to the loopback listeners 127.0.0.1:9797 and [::1]:9797 (proxy.yaml `listen:`; a non-loopback address is refused</text>
+<text x="78" y="1520" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">at load); a plain http request is forwarded in absolute form and an https request is a CONNECT; the client sends</text>
+<text x="78" y="1532" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">`Proxy-Authorization: Basic` over `maknae:&lt;identity&gt;`, where the identity is 64 lowercase hex characters. On Linux the</text>
+<text x="78" y="1544" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">connecting uid is read from /proc/net/tcp and /proc/net/tcp6; on macOS it is not read and the identity is a bearer.</text>
+<text x="78" y="1556" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">The listener and the launch-time identity hand-off are built; a tool container has no route to the listeners until the</text>
+<text x="78" y="1568" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">relay (#755) is built.</text>
+<text x="78" y="1580" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: the proxy identity, decided by maknaed together with the connecting uid; a request without a valid one gets a 407 challenge or a refusal</text>
+<text x="78" y="1592" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">packaging/common/proxy.yaml · crates/maknae-config/src/proxy_file.rs:138 · crates/maknae-io/src/tcp_owner.rs:26 · bins/maknae-proxy/src/boot.rs:361 · bins/maknae-proxy/src/boot.rs:464 · crates/maknae-loop/src/launch.rs:203</text>
+<line x1="44" y1="1604" x2="916" y2="1604" stroke="#E8E6DF" stroke-width="1"/>
+<text x="44" y="1620" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I13</text>
+<text x="78" y="1620" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae-proxy  →  maknaed</text>
+<text x="916" y="1620" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
+<text x="78" y="1634" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">AF_UNIX stream at /run/maknae/proxy.sock (macOS /usr/local/var/run/maknae-proxy/proxy.sock; proxy.yaml</text>
+<text x="78" y="1646" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">`kernel_socket:`); one connection and one length-prefixed CBOR frame per exchange, capped at 4096 bytes. `Decide`</text>
+<text x="78" y="1658" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">(identity, host, port, peer uid, method) is answered `Admit`, `Challenge` or `Refuse`; `Closed` (ticket, reason, byte</text>
+<text x="78" y="1670" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">counts, duration) is answered `Recorded`, or `Refuse` for an unknown ticket. maknaed reads the peer's uid before the</text>
+<text x="78" y="1682" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">first byte and answers only `_maknae-proxy`; the proxy checks that the socket's listener is `_maknae` or root before</text>
+<text x="78" y="1694" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">it writes.</text>
+<text x="78" y="1706" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: kernel-attested peer uid `_maknae-proxy` on maknaed's side; the listener's uid on the proxy's side</text>
+<text x="78" y="1718" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-proto/src/proxy_frame.rs:106 · crates/maknae-kernel/src/proxy_socket.rs:28 · crates/maknae-kernel/src/proxy_socket.rs:460 · bins/maknae-proxy/src/kernel.rs:34 · crates/maknae-io/src/peer_identity.rs:8 · crates/maknae-io/src/peer_identity.rs:32 · crates/maknae-config/src/proxy_cfg.rs:12</text>
+<line x1="44" y1="1730" x2="916" y2="1730" stroke="#E8E6DF" stroke-width="1"/>
+<text x="44" y="1746" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I14</text>
+<text x="78" y="1746" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae-proxy  →  decided site</text>
+<text x="916" y="1746" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
+<text x="78" y="1760" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">TCP, opened only after maknaed answers a `net.connect` request with `Admit`; the proxy resolves the host itself,</text>
+<text x="78" y="1772" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">checks the address against the screen rule maknaed returned, and connects to the address it checked. The proxy holds</text>
+<text x="78" y="1784" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">no credential and no policy.</text>
+<text x="78" y="1796" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: none presented by the proxy; the admitted site and port come from maknaed's decision</text>
+<text x="78" y="1808" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">bins/maknae-proxy/src/policy.rs:138 · bins/maknae-proxy/src/screen.rs:18 · crates/maknae-proto/src/proxy_frame.rs:23</text>
+<line x1="44" y1="1820" x2="916" y2="1820" stroke="#E8E6DF" stroke-width="1"/>
+<text x="44" y="1836" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I15</text>
+<text x="78" y="1836" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae-agentd  →  maknae-proxy</text>
+<text x="916" y="1836" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
+<text x="78" y="1850" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">The same loopback listeners as I12. The fence (P4) admits TCP from the agent account to each `listen:` address in</text>
+<text x="78" y="1862" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">proxy.yaml, so the Agent Daemon and any process of the account reach the proxy; a tool whose signed launch says</text>
+<text x="78" y="1874" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">network via proxy is handed a proxy identity at launch, and one whose launch does not say so is handed none.</text>
+<text x="78" y="1886" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: the proxy identity delivered at launch, decided by maknaed with the connecting uid</text>
+<text x="78" y="1898" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-config/src/agent_fence.rs · crates/maknae-loop/src/launch.rs:203 · bins/maknae-proxy/src/policy.rs:60</text>
+<line x1="44" y1="1910" x2="916" y2="1910" stroke="#E8E6DF" stroke-width="1"/>
+<text x="44" y="1926" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I16</text>
+<text x="78" y="1926" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae-agentd  →  maknaed</text>
+<text x="916" y="1926" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
+<text x="78" y="1940" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">AF_UNIX stream at transport.agent_socket_path (default /run/maknae-agent/maknaed.sock; macOS</text>
+<text x="78" y="1952" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">/usr/local/var/run/maknae-agent/maknaed.sock), group-gated on bind to `maknae-agents`, with TLS whose peer is verified</text>
+<text x="78" y="1964" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">as a plane leaf with an agent SAN; a control socket named beside it carries the control plane. The listener exists</text>
+<text x="78" y="1976" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">only in the host deployment modes.</text>
+<text x="78" y="1988" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: the agent's plane leaf, minted from its AppRole login (I17); admission is EnrolledAgent</text>
+<text x="78" y="2000" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-config/src/transport.rs:26 · crates/maknae-kernel/src/run.rs:12330 · crates/maknae-kernel/src/handler.rs:43 · crates/maknae-kernel/src/deployment.rs:43 · bins/maknae-agentd/src/plane_impl.rs:109</text>
+<line x1="44" y1="2012" x2="916" y2="2012" stroke="#E8E6DF" stroke-width="1"/>
+<text x="44" y="2028" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I17</text>
+<text x="78" y="2028" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae-agentd  →  HashiCorp Vault</text>
+<text x="916" y="2028" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
+<text x="78" y="2042" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">HTTPS; AppRole login under the agent's own role and mount, then pki sign for its plane leaf. SELinux allows the</text>
+<text x="78" y="2054" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">connect to maknae_vault_port_t for maknae_agentd_t.</text>
+<text x="78" y="2066" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: the agent's AppRole RoleID from agent.yaml plus its SecretID</text>
+<text x="78" y="2078" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-vault/src/client.rs:511 · crates/maknae-vault/src/client.rs:645 · bins/maknae-agentd/src/plane_impl.rs:33 · packaging/common/maknae.te:367</text>
+<line x1="44" y1="2090" x2="916" y2="2090" stroke="#E8E6DF" stroke-width="1"/>
+<text x="44" y="2106" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">P1</text>
+<text x="78" y="2106" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">SELinux / AppArmor  →  maknaed</text>
+<text x="916" y="2106" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#8A5B00">host control</text>
+<text x="78" y="2120" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">The SELinux policy module maknae confines maknaed_t, with separate types for etc, private, secret, audit and runtime,</text>
+<text x="78" y="2132" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">plus maknae_vault_port_t on the outbound leg. Debian and Ubuntu get an equivalent AppArmor 3.x profile.</text>
+<text x="78" y="2144" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: the daemon's own domain — maknaed_t, entered via maknaed_exec_t</text>
+<text x="78" y="2156" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">packaging/common/maknae.te · packaging/common/maknae.fc · packaging/deb/apparmor/usr.bin.maknaed</text>
+<line x1="44" y1="2168" x2="916" y2="2168" stroke="#E8E6DF" stroke-width="1"/>
+<text x="44" y="2184" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">P2</text>
+<text x="78" y="2184" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">fapolicyd  →  maknaed</text>
+<text x="916" y="2184" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#8A5B00">host control</text>
+<text x="78" y="2198" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">Execution is gated by fapolicyd's rpmdb trust backend; the rpm-installed binary is trusted automatically. NO per-file</text>
+<text x="78" y="2210" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">trust record is shipped, deliberately — a static path/size/sha256 record goes stale on every rebuild, and a bare path</text>
+<text x="78" y="2222" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">is silently ignored.</text>
+<text x="78" y="2234" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: package provenance, not a credential</text>
+<text x="78" y="2246" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">packaging/common/maknae.fapolicyd.trust — verified on a STIG-hardened enforcing Rocky 10 host</text>
+<line x1="44" y1="2258" x2="916" y2="2258" stroke="#E8E6DF" stroke-width="1"/>
+<text x="44" y="2274" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">P3</text>
+<text x="78" y="2274" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknaed  →  journald</text>
+<text x="916" y="2274" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#8A5B00">host control</text>
+<text x="78" y="2288" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">StandardOutput=journal, StandardError=journal, SyslogIdentifier=maknaed. This is the DIAGNOSTIC channel and is not the</text>
+<text x="78" y="2300" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">audit trail — AU-3 records go to the append-only sink at I5, on a path whose write gates the reply.</text>
+<text x="78" y="2312" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: systemd unit identity</text>
+<text x="78" y="2324" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">packaging/common/maknaed.service:95</text>
+<line x1="44" y1="2336" x2="916" y2="2336" stroke="#E8E6DF" stroke-width="1"/>
+<text x="44" y="2352" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">P4</text>
+<text x="78" y="2352" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">agent uid fence  →  maknae-agentd</text>
+<text x="916" y="2352" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#8A5B00">host control</text>
+<text x="78" y="2366" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">Linux only. One nftables table per enrolled agent, `inet maknae_agent_&lt;uid&gt;`, matched on the account's uid and its</text>
+<text x="78" y="2378" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">/etc/subuid ranges, so it confines the Agent Daemon and every process of the account. It accepts TCP to maknae-proxy's</text>
+<text x="78" y="2390" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">`listen:` addresses (I15), TCP to the agent's Vault server (I17), and UDP and TCP to port 53 at each resolver in</text>
+<text x="78" y="2402" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">/etc/resolv.conf, then drops the rest; every other uid is untouched. Those are the only destinations the account's own</text>
+<text x="78" y="2414" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">sockets may reach. Residuals: a local service that connects on the account's behalf under its own uid</text>
+<text x="78" y="2426" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">(systemd-resolved, nscd, sssd) is not confined; an out-of-band `nft flush ruleset` leaves the table gone and nothing</text>
+<text x="78" y="2438" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">detects it (#789).</text>
+<text x="78" y="2450" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: the agent account's uid; the table is enforced by the kernel, not by the agent runtime</text>
+<text x="78" y="2462" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-config/src/agent_fence.rs · packaging/isolation-contract.md · design/egress-and-tool-execution.md</text>
+<text x="44" y="2494" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#26215C">Stated negatives — surfaces that do not exist</text>
+<text x="44" y="2511" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#5F5E5A">Read this document for attack surface and an absent one looks like an oversight. These are absent on purpose.</text>
+<rect x="44" y="2530" width="872" height="110" rx="6" fill="#F6FBF9" stroke="#0F6E56" stroke-width="0.75"/>
+<text x="58" y="2550" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#04342C">No inbound network interface exists. The only TCP listeners are maknae-proxy's, and proxy.yaml admits only loopback</text>
+<text x="58" y="2563" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#04342C">addresses for them; the daemons bind Unix sockets. Every occurrence of :8200 is a Vault address to DIAL.</text>
+<text x="58" y="2576" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">There is nothing to ingress-filter, which is why no firewalld or ufw profile and no ingress nftables rule ships. The</text>
+<text x="58" y="2589" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">one nftables table Maknae installs is egress: on Linux, one per enrolled agent, which limits that account to</text>
+<text x="58" y="2602" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">maknae-proxy, its Vault server and its DNS resolvers (#566). #117's gateway is the first inbound listener, and the</text>
+<text x="58" y="2615" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">first thing that will need ingress filtering.</text>
+<text x="58" y="2629" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-kernel/src/run.rs:12318 — PlaneListener::bind on an AF_UNIX path · crates/maknae-config/src/proxy_file.rs:138 · crates/maknae-config/src/agent_fence.rs</text>
+<rect x="44" y="2652" width="872" height="162" rx="6" fill="#F6FBF9" stroke="#0F6E56" stroke-width="0.75"/>
+<text x="58" y="2672" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#04342C">Every off-host network flow is EGRESS; I12 and I15 are host-local loopback. The daemons' flows — I3, I10 and I17 to</text>
+<text x="58" y="2685" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#04342C">Vault, I8 from the Egress Daemon to the provider, and I14 from maknae-proxy to the decided sites — are each</text>
+<text x="58" y="2698" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#04342C">constrained by something narrower than a firewall rule. I4, the CLI to Vault, is not: it is the user's own process.</text>
+<text x="58" y="2711" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">SELinux authorizes each daemon connect per DOMAIN, where a host firewall rule would authorize it per HOST:</text>
+<text x="58" y="2724" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">name_connect on maknae_vault_port_t for maknaed_t, maknae_egress_t and maknae_agentd_t, and the provider leg</text>
+<text x="58" y="2737" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">(http_port_t) for maknae_egress_t alone. maknae-proxy's domain connects to any TCP port, because maknaed's</text>
+<text x="58" y="2750" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">per-connection decision (I13), not the port, bounds I14. A packet filter cannot express 'this process and no other'.</text>
+<text x="58" y="2763" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The policy's domains are maknaed_t, maknae_egress_t, maknae_agentd_t, maknae_proxy_t and maknae_tool_t (declared for</text>
+<text x="58" y="2776" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">tools, unused); none is the CLI's, and its executable is not labelled, so I4 runs in the user's own domain, usually</text>
+<text x="58" y="2789" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">unconfined, and SELinux does not confine it.</text>
+<text x="58" y="2803" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">packaging/common/maknae-selinux-ports.sh · packaging/common/maknae.te:8 · packaging/common/maknae.te:26 · packaging/common/maknae.te:95 · packaging/common/maknae.te:367 · packaging/common/maknae.te:397 · packaging/common/maknae.te:423 · packaging/common/maknae.fc</text>
+<rect x="44" y="2826" width="872" height="71" rx="6" fill="#F6FBF9" stroke="#0F6E56" stroke-width="0.75"/>
+<text x="58" y="2846" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#04342C">Reaching the client plane requires a local account in the gated group, not a route.</text>
+<text x="58" y="2859" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The socket is filesystem-mediated: group-gated at bind, then server-authenticated TLS over it. A network position buys</text>
+<text x="58" y="2872" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">nothing, so perimeter controls are not the boundary that matters here.</text>
+<text x="58" y="2886" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-kernel/src/run.rs:12318 · crates/maknae-config/src/transport.rs:25</text>
+<text x="24" y="2933" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/system-interfaces.toml@40c4c2ed8b · maknae 747aa5b5 · 2026-12-03</text><text x="936" y="2933" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">DoDAF 2.02 Change 1 · SV-1</text>
 </svg>

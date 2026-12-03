@@ -1658,6 +1658,19 @@ def d8_interfaces(prov: str) -> str:
                 x1, y1 = a["x"], a["y"] + NH / 2
                 x2, y2 = b["x"] + NW, b["y"] + NH * 3 / 4
         d = f' stroke-dasharray="{dash}"' if dash else ""
+        r = i.get("route")
+        if r:
+            # An edge from a lower row to a node far above it runs in the gap
+            # between columns rather than as one long curve through the boxes.
+            x1, y1 = a["x"] + NW, a["y"] + NH * r["leave"]
+            vx = x1 + r["via"]
+            x2, y2 = b["x"], b["y"] + NH * r["arrive"]
+            p.append(f'<path d="M {x1:.0f} {y1:.0f} L {vx:.0f} {y1:.0f} L {vx:.0f} {y2:.0f} '
+                     f'L {x2:.0f} {y2:.0f}" fill="none" stroke="{col}" '
+                     f'stroke-width="{sw}" stroke-linejoin="round"{d} marker-end="url(#if)"/>')
+            p.append(text(vx, y1 - r.get("label_up", 24), i["n"], 9, "700", fill=col,
+                          anchor="middle", halo="#FFFFFF"))
+            continue
         my = (y1 + y2) / 2
         p.append(f'<path d="M {x1:.0f} {y1:.0f} C {(x1+x2)/2:.0f} {y1:.0f} '
                  f'{(x1+x2)/2:.0f} {y2:.0f} {x2:.0f} {y2:.0f}" fill="none" '
@@ -1724,7 +1737,7 @@ def d8_interfaces(prov: str) -> str:
     ns = sum(1 for i in ifaces if i["status"] == "stub")
     p = [text(PAD, 44, "System interfaces — DoDAF SV-1", 16, "600"),
          text(PAD, 66, f"Every interface carries a status. {nb} peer interfaces exist and "
-              f"{npl} host-platform controls act on the daemon. {nr} are ratified by "
+              f"{npl} host-platform controls enforce on Maknae's processes and accounts. {nr} are ratified by "
               "ADR-0006 and", 11, fill=MUTED),
          text(PAD, 82, f"NOT implemented — that ADR carries its own banner saying so. {ns} "
               f"{'is a one-line marker crate' if ns == 1 else 'are one-line marker crates'} "
