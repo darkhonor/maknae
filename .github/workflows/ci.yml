@@ -353,6 +353,7 @@ jobs:
         shell: bash
         run: bash ci/gates/darwin-cross-check.sh 2>&1 | tee "$RUNNER_TEMP/darwin-cross-check.log"
       - name: The gate's counts match the independent metadata oracle (#788)
+        shell: bash
         run: python3 ci/gates/darwin-cross-oracle.py . "$RUNNER_TEMP/darwin-cross-check.log"
 
   darwin-native:

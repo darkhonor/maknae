@@ -20,6 +20,8 @@ LOG = '"$RUNNER_TEMP/darwin-cross-check.log"'
 
 GATE_RUN = f"bash {GATE} 2>&1 | tee {LOG}"
 ORACLE_RUN = f"python3 {ORACLE} . {LOG}"
+JOB_NEEDS = "affected"
+JOB_IF = "${{ always() && (needs.affected.result != 'success' || needs.affected.outputs.build == 'true') }}"
 
 
 def wiring_violations(doc):
@@ -36,26 +38,29 @@ def wiring_violations(doc):
     found = []
     if job.get("continue-on-error"):
         found.append("the darwin-cross job must not set continue-on-error")
-    if gs.get("shell") != "bash":
-        found.append("the gate step must set `shell: bash` so pipefail carries the gate's status through tee")
+    if job.get("needs") != JOB_NEEDS or job.get("if") != JOB_IF:
+        found.append(f"the darwin-cross job must keep `needs: {JOB_NEEDS}` and `if: {JOB_IF}` exactly")
+    for what, step in (("gate", gs), ("oracle", os_)):
+        if step.get("shell") != "bash":
+            found.append(f"the {what} step must set exactly `shell: bash`, which also overrides any inherited defaults.run.shell")
+        for key in ("if", "continue-on-error"):
+            if key in step:
+                found.append(f"the {what} step must not set `{key}`")
     if gs["run"].strip() != GATE_RUN:
         found.append(f"the gate step must run exactly `{GATE_RUN}`")
     if oi <= gi:
         found.append("the oracle step does not come after the gate step")
     if os_["run"].strip() != ORACLE_RUN:
         found.append(f"the oracle step must run exactly `{ORACLE_RUN}`")
-    for key in ("shell", "if", "continue-on-error"):
-        if key in os_ or (key in gs and key != "shell"):
-            found.append(f"the gate and oracle steps must not set `{key}` (only the gate's `shell: bash`)")
     return found
 
 
 def job(steps, **extra):
-    return {"jobs": {"darwin-cross": dict({"steps": steps}, **extra)}}
+    return {"jobs": {"darwin-cross": dict({"needs": JOB_NEEDS, "if": JOB_IF, "steps": steps}, **extra)}}
 
 
 GATE_STEP = {"shell": "bash", "run": GATE_RUN}
-ORACLE_STEP = {"run": ORACLE_RUN}
+ORACLE_STEP = {"shell": "bash", "run": ORACLE_RUN}
 
 
 class DarwinCrossOracleWiring(unittest.TestCase):
@@ -86,7 +91,7 @@ class DarwinCrossOracleWiring(unittest.TestCase):
     def test_conditional_or_soft_oracle_fails(self):
         for extra in ({"if": "false"}, {"continue-on-error": True}):
             step = dict(ORACLE_STEP, **extra)
-            self.assertTrue(any("must not set" in v for v in wiring_violations(job([GATE_STEP, step]))), extra)
+            self.assertTrue(any("oracle step must not set" in v for v in wiring_violations(job([GATE_STEP, step]))), extra)
 
     def test_muted_oracle_runs_fail(self):
         for run in (
@@ -100,7 +105,7 @@ class DarwinCrossOracleWiring(unittest.TestCase):
 
     def test_oracle_with_own_shell_fails(self):
         step = dict(ORACLE_STEP, shell="bash {0} || true")
-        self.assertTrue(any("`shell`" in v for v in wiring_violations(job([GATE_STEP, step]))))
+        self.assertTrue(any("oracle step must set exactly `shell: bash`" in v for v in wiring_violations(job([GATE_STEP, step]))))
 
     def test_job_level_continue_on_error_fails(self):
         got = wiring_violations(job([GATE_STEP, ORACLE_STEP], **{"continue-on-error": True}))
@@ -109,6 +114,22 @@ class DarwinCrossOracleWiring(unittest.TestCase):
     def test_muted_gate_run_fails(self):
         step = dict(GATE_STEP, run=f"{GATE_RUN} || true")
         self.assertTrue(any("gate step must run exactly" in v for v in wiring_violations(job([step, ORACLE_STEP]))))
+
+    def test_inherited_shell_fails(self):
+        shell = {"run": {"shell": 'bash -c "source {0}; true"'}}
+        bare = {"run": ORACLE_RUN}
+        for doc in (
+            job([GATE_STEP, bare], defaults=shell),
+            dict(job([GATE_STEP, bare]), defaults=shell),
+        ):
+            self.assertTrue(any("oracle step must set exactly `shell: bash`" in v for v in wiring_violations(doc)))
+
+    def test_disabled_or_narrowed_job_fails(self):
+        for cond in ("false", "${{ false }}", "${{ needs.affected.outputs.build == 'true' }}"):
+            got = wiring_violations(job([GATE_STEP, ORACLE_STEP], **{"if": cond}))
+            self.assertTrue(any("must keep `needs" in v for v in got), cond)
+        got = wiring_violations(job([GATE_STEP, ORACLE_STEP], needs=["affected", "gates"]))
+        self.assertTrue(any("must keep `needs" in v for v in got))
 
 
 if __name__ == "__main__":
