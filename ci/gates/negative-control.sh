@@ -4438,7 +4438,7 @@ expect_accept "darwin-cross-check/target-check-is-scoped-to-root-not-cwd" \
 # host that does not (which is how 17 stood for 20 after round 3 added three
 # -- and how 24 stood for 23 the first time this check ran, and 38 for 39
 # the third).
-darwin_block_probes=83
+darwin_block_probes=85
 if rustup target list --installed 2>/dev/null | grep -q '^aarch64-apple-darwin$'; then
   darwin_block_total_before=$total
   # Since round 11 the gates run cargo hermetically (env -i + an outside cwd),
@@ -5123,10 +5123,29 @@ SHIM
   expect_reject_because "darwin-cross-oracle/two-ok-lines-are-refused" \
     "the gate log has 2 ok lines" \
     python3 "$here/darwin-cross-oracle.py" "$fx_or" "$or_log.two"
-  tmpDor="$(mktemp -d -p "$NC_TMP")"
+  tmpDor="$(mktemp -d -p "$NC_TMP")"; cp "$here/../../rust-toolchain.toml" "$tmpDor/"
   expect_reject_because "darwin-cross-oracle/a-metadata-failure-is-not-a-guess" \
     "refusing to guess" \
     python3 "$here/darwin-cross-oracle.py" "$tmpDor" "$or_log"
+  # The oracle reads the root as the gate does: a `--cfg` that would pull
+  # `ring` into `root`'s darwin graph, from the root's `.cargo/config.toml` or
+  # from the caller's RUSTFLAGS, must not move its counts.
+  tmpDcf="$(mktemp -d -p "$NC_TMP")"
+  mkdir -p "$tmpDcf/crates/root/src" "$tmpDcf/crates/leaf/src" "$tmpDcf/deps/ring/src" "$tmpDcf/.cargo"
+  printf '[workspace]\nresolver = "3"\nmembers = ["crates/root", "crates/leaf"]\n' > "$tmpDcf/Cargo.toml"
+  cp "$here/../../rust-toolchain.toml" "$tmpDcf/rust-toolchain.toml"
+  printf '[package]\nname = "ring"\nversion = "0.0.0"\nedition = "2021"\n' > "$tmpDcf/deps/ring/Cargo.toml"; : > "$tmpDcf/deps/ring/src/lib.rs"
+  printf '[package]\nname = "leaf"\nversion = "0.0.0"\nedition = "2021"\n' > "$tmpDcf/crates/leaf/Cargo.toml"; : > "$tmpDcf/crates/leaf/src/lib.rs"
+  printf '[package]\nname = "root"\nversion = "0.0.0"\nedition = "2021"\n[target.%s.dependencies]\nring = { path = "../../deps/ring" }\n' "'cfg(maknae_forged)'" > "$tmpDcf/crates/root/Cargo.toml"; : > "$tmpDcf/crates/root/src/lib.rs"
+  ( cd "$tmpDcf" && cargo generate-lockfile --offline >/dev/null 2>&1 )
+  printf '[build]\nrustflags = ["--cfg", "maknae_forged"]\n' > "$tmpDcf/.cargo/config.toml"
+  expect_accept "darwin-cross-oracle/the-roots-cargo-config-cannot-move-the-counts" \
+    "^2 0$" \
+    python3 "$here/darwin-cross-oracle.py" --host x86_64-unknown-linux-gnu "$tmpDcf"
+  rm -f "$tmpDcf/.cargo/config.toml"
+  expect_accept "darwin-cross-oracle/the-callers-RUSTFLAGS-cannot-move-the-counts" \
+    "^2 0$" \
+    env RUSTFLAGS='--cfg maknae_forged' python3 "$here/darwin-cross-oracle.py" --host x86_64-unknown-linux-gnu "$tmpDcf"
   # The walk itself, where the SDK decides: `root` reaches a crate named
   # `ring` (a member too), so for a Linux host only `leaf` is expected checked.
   fx_os="$(darwin_fixture sdk-blocked ring)"

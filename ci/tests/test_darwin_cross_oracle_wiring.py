@@ -7,6 +7,7 @@ tests keep the wiring from being dropped or made mute.
 """
 
 import pathlib
+import re
 import unittest
 
 import yaml
@@ -130,6 +131,15 @@ class DarwinCrossOracleWiring(unittest.TestCase):
             self.assertTrue(any("must keep `needs" in v for v in got), cond)
         got = wiring_violations(job([GATE_STEP, ORACLE_STEP], needs=["affected", "gates"]))
         self.assertTrue(any("must keep `needs" in v for v in got))
+
+    def test_oracle_allowlist_is_the_gates(self):
+        gate = (ROOT / GATE).read_text()
+        m = re.search(r'^for v in ([A-Z_ ]+); do\n\s*\[ -z "\$\{!v:-\}" \] \|\| BASE_ENV\+=', gate, re.M)
+        self.assertIsNotNone(m, "the gate's BASE_ENV allowlist loop moved")
+        oracle = (ROOT / ORACLE).read_text()
+        o = re.search(r"^PASS_ENV = \(([^)]*)\)", oracle, re.M)
+        self.assertIsNotNone(o, "the oracle's PASS_ENV moved")
+        self.assertEqual(tuple(m.group(1).split()), tuple(re.findall(r'"([A-Z_]+)"', o.group(1))))
 
 
 if __name__ == "__main__":
