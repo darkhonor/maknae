@@ -350,7 +350,10 @@ jobs:
       - name: Add supported darwin target
         run: rustup target add aarch64-apple-darwin
       - name: Cross-compile check (Apple Silicon) — every member, cargo decides what the runner can build
-        run: bash ci/gates/darwin-cross-check.sh
+        shell: bash
+        run: bash ci/gates/darwin-cross-check.sh 2>&1 | tee "$RUNNER_TEMP/darwin-cross-check.log"
+      - name: The gate's counts match the independent metadata oracle (#788)
+        run: python3 ci/gates/darwin-cross-oracle.py . "$RUNNER_TEMP/darwin-cross-check.log"
 
   darwin-native:
     needs: affected

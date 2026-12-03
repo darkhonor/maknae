@@ -4438,47 +4438,7 @@ expect_accept "darwin-cross-check/target-check-is-scoped-to-root-not-cwd" \
 # host that does not (which is how 17 stood for 20 after round 3 added three
 # -- and how 24 stood for 23 the first time this check ran, and 38 for 39
 # the third).
-darwin_block_probes=77
-# The oracle walk, shared by the real-repo probe and the proc-macro fixture
-# probe below. Members, minus host-only (proc-macro-only) ones; from each,
-# normal+dev edges, then normal only; a member reaching an SDK crate is
-# expected blocked unless the host is darwin.
-darwin_oracle_py=$(cat <<'PYO'
-import json, sys
-host_is_darwin = sys.argv[1] == "aarch64-apple-darwin"
-m = json.load(sys.stdin)
-def host_only(p):
-    # proc-macro-only members compile for the HOST; the gate reports them
-    # host-only and counts them as neither (codex r8: the oracle said 2 where
-    # the gate correctly said 1).
-    kinds = {k for t in p["targets"] for k in t["kind"]}
-    return bool(kinds) and kinds <= {"proc-macro", "custom-build"}
-members = set(m["workspace_members"])
-ws = {p["id"] for p in m["packages"] if p["id"] in members and not host_only(p)}
-name = {p["id"]: p["name"] for p in m["packages"]}
-edges = {}
-for n in m["resolve"]["nodes"]:
-    for d in n["deps"]:
-        kinds = {(k.get("kind") or "normal") for k in d["dep_kinds"]}
-        edges.setdefault(n["id"], []).append((d["pkg"], kinds))
-SDK = {"aws-lc-sys", "aws-lc-fips-sys", "ring"}
-def reaches_sdk(start):
-    seen = set(); frontier = [(start, True)]
-    while frontier:
-        node, is_root = frontier.pop()
-        if node in seen: continue
-        seen.add(node)
-        if name[node] in SDK: return True
-        for dep, kinds in edges.get(node, []):
-            if "normal" in kinds or (is_root and "dev" in kinds):
-                frontier.append((dep, False))
-    return False
-checked_ids = [pid for pid in ws if host_is_darwin or not reaches_sdk(pid)]
-feats = {p["id"]: sorted(f for f in p.get("features", {}) if f != "default") for p in m["packages"]}
-# "<checked> <feature passes>": one darwin pass per declared feature of a checked member.
-print(len(checked_ids), sum(len(feats[pid]) for pid in checked_ids))
-PYO
-)
+darwin_block_probes=83
 if rustup target list --installed 2>/dev/null | grep -q '^aarch64-apple-darwin$'; then
   darwin_block_total_before=$total
   # Since round 11 the gates run cargo hermetically (env -i + an outside cwd),
@@ -4870,7 +4830,7 @@ SHIM
   # The ORACLE must not count a host-only member either (codex r8: it predicted
   # two checked on this fixture; the gate correctly says one).
   total=$((total+1))
-  pm_oracle="$( (cd "$fx_pm" && cargo metadata --format-version 1 --locked --filter-platform aarch64-apple-darwin 2>/dev/null) | python3 -c "$darwin_oracle_py" "$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')" 2>/dev/null)" || pm_oracle="walk failed"
+  pm_oracle="$(python3 "$here/darwin-cross-oracle.py" "$fx_pm" 2>/dev/null)" || pm_oracle="walk failed"
   if [ "${pm_oracle%% *}" = 1 ]; then
     echo "pos-ok: [darwin-cross-check/the-oracle-excludes-host-only-members] oracle predicts 1 on the proc-macro fixture, as the gate reports"; pass=$((pass+1))
   else
@@ -5137,44 +5097,46 @@ SHIM
     "every member is SDK-blocked" \
     "$here/darwin-cross-check.sh" --root "$tmpD8"
 
-  # ACCEPT, CROSS-CHECKED ON THE REAL REPO, BY A DIFFERENT MECHANISM. The gate
-  # lets cargo decide per member. The oracle is a metadata walk: from each
-  # member follow its own normal+dev edges, then normal edges only (a
-  # dependency's dev-deps are not inherited; build-deps compile for the HOST),
-  # over `--filter-platform aarch64-apple-darwin`; a member reaching an SDK
-  # crate is expected blocked. It FAILS CLOSED: a metadata error is a
-  # POS-FAIL, never "no SDK found". On a darwin host the gate blocks nothing,
-  # so the oracle's expected count is all members there and members-minus-
-  # blocked elsewhere. The two disagree exactly where the derivation was wrong
-  # (a build-dep on ring; a dep's dev-dep on ring; a sibling-enabled feature;
-  # a proc-macro dep on ring, which cargo compiles for the HOST)
-  # -- none of which the repo has today; if one appears, this probe surfaces
-  # the disagreement for a human instead of either side quietly winning.
-  oracle_out="$(cd "$here/../.." && cargo metadata --format-version 1 --locked --filter-platform aarch64-apple-darwin 2>/dev/null)" || oracle_out=""
-  if [ -z "$oracle_out" ]; then
-    total=$((total+1)); echo "POS-FAIL: [darwin-cross-check/real-repo-count-matches-the-oracle] the oracle's cargo metadata failed — refusing to guess"
+  # The real-repository comparison runs in the darwin-cross job, against that
+  # job's own gate log (#788; ci/tests/test_darwin_cross_oracle_wiring.py).
+  # Here the comparator is held to firing: it accepts a real gate log whose
+  # counts match, and refuses each way a log can disagree or say nothing.
+  fx_or="$(darwin_fixture clean-with-feature)"
+  or_log="$(mktemp -p "$NC_TMP")"
+  "$here/darwin-cross-check.sh" --root "$fx_or" >"$or_log" 2>&1 || true
+  expect_accept "darwin-cross-oracle/matching-counts-are-accepted" \
+    "darwin-cross-oracle: ok (gate reports 2 checked + 1 feature passes" \
+    python3 "$here/darwin-cross-oracle.py" "$fx_or" "$or_log"
+  sed 's/cross-checked 2 crates/cross-checked 3 crates/' "$or_log" >"$or_log.checked"
+  expect_reject_because "darwin-cross-oracle/a-checked-count-that-differs-is-refused" \
+    "gate reports 3 checked + 1 feature passes but the oracle derives 2 + 1" \
+    python3 "$here/darwin-cross-oracle.py" "$fx_or" "$or_log.checked"
+  sed 's/darwin + 1 feature pass/darwin + 0 feature pass/' "$or_log" >"$or_log.feature"
+  expect_reject_because "darwin-cross-oracle/a-feature-pass-count-that-differs-is-refused" \
+    "gate reports 2 checked + 0 feature passes but the oracle derives 2 + 1" \
+    python3 "$here/darwin-cross-oracle.py" "$fx_or" "$or_log.feature"
+  grep -v '^darwin-cross-check: ok (cross-checked' "$or_log" >"$or_log.none" || true
+  expect_reject_because "darwin-cross-oracle/a-log-without-the-ok-line-is-refused" \
+    "the gate log has 0 ok lines" \
+    python3 "$here/darwin-cross-oracle.py" "$fx_or" "$or_log.none"
+  { cat "$or_log.checked"; grep '^darwin-cross-check: ok (cross-checked' "$or_log"; } >"$or_log.two"
+  expect_reject_because "darwin-cross-oracle/two-ok-lines-are-refused" \
+    "the gate log has 2 ok lines" \
+    python3 "$here/darwin-cross-oracle.py" "$fx_or" "$or_log.two"
+  tmpDor="$(mktemp -d -p "$NC_TMP")"
+  expect_reject_because "darwin-cross-oracle/a-metadata-failure-is-not-a-guess" \
+    "refusing to guess" \
+    python3 "$here/darwin-cross-oracle.py" "$tmpDor" "$or_log"
+  # The walk itself, where the SDK decides: `root` reaches a crate named
+  # `ring` (a member too), so off darwin only `leaf` is expected checked.
+  fx_os="$(darwin_fixture sdk-blocked ring)"
+  case "$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')" in aarch64-apple-darwin) os_want="3 0" ;; *) os_want="1 0" ;; esac
+  total=$((total+1))
+  os_got="$(python3 "$here/darwin-cross-oracle.py" "$fx_os" 2>&1)" || os_got="walk failed: $os_got"
+  if [ "$os_got" = "$os_want" ]; then
+    echo "pos-ok: [darwin-cross-oracle/a-member-reaching-an-sdk-crate-is-expected-blocked-off-darwin] oracle derives $os_got"; pass=$((pass+1))
   else
-    host_triple="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')"
-    if ! darwin_expected="$(printf '%s' "$oracle_out" | python3 -c "$darwin_oracle_py" "$host_triple")"; then
-      # The walk itself failed: a POS-FAIL, never a mute death of the suite.
-      total=$((total+1)); echo "POS-FAIL: [darwin-cross-check/real-repo-count-matches-the-oracle] the oracle walk failed — refusing to guess"
-    else
-      # ONE cold run of the real repo (~2.5 min on Apple Silicon), BOTH fields
-      # checked against the oracle: `cross-checked N` and `+ M feature pass(es)`.
-      # (Two expect_reported_count calls would run the gate twice for nothing.)
-      total=$((total+1))
-      if oracle_run="$("$here/darwin-cross-check.sh" --root "$here/../.." 2>&1)"; then
-        got_n="$(printf '%s' "$oracle_run" | sed -n 's/.*cross-checked \([0-9][0-9]*\).*/\1/p' | head -1)"
-        got_f="$(printf '%s' "$oracle_run" | sed -n 's/.*aarch64-apple-darwin + \([0-9][0-9]*\).*/\1/p' | head -1)"
-        if [ "$got_n" = "${darwin_expected%% *}" ] && [ "$got_f" = "${darwin_expected##* }" ]; then
-          echo "pos-ok: [darwin-cross-check/real-repo-counts-match-the-oracle] gate reports $got_n checked + $got_f feature passes (independently derived: ${darwin_expected%% *} + ${darwin_expected##* })"; pass=$((pass+1))
-        else
-          echo "POS-FAIL: [darwin-cross-check/real-repo-counts-match-the-oracle] gate reports '$got_n' checked + '$got_f' feature passes but the oracle derives ${darwin_expected%% *} + ${darwin_expected##* } — the gate is walking a different set than it should: $oracle_run"
-        fi
-      else
-        echo "POS-FAIL: [darwin-cross-check/real-repo-counts-match-the-oracle] gate rejected the real repo: $(printf '%s' "$oracle_run" | tail -3)"
-      fi
-    fi
+    echo "POS-FAIL: [darwin-cross-oracle/a-member-reaching-an-sdk-crate-is-expected-blocked-off-darwin] oracle derives '$os_got', wanted '$os_want'"
   fi
   darwin_block_ran=$((total - darwin_block_total_before))
   total=$((total+1))

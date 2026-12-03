@@ -78,7 +78,8 @@ Every dependency-resolving Cargo command below carries `--locked`, exactly as CI
 ```bash
 cargo fmt --all --check
 bash ci/gates/clippy-all.sh          # every workspace crate + every declared feature
-bash ci/gates/darwin-cross-check.sh  # cross-check every member for aarch64-apple-darwin; names what this host cannot build (needs: rustup target add aarch64-apple-darwin)
+bash ci/gates/darwin-cross-check.sh 2>&1 | tee /tmp/dcc.log  # cross-check every member for aarch64-apple-darwin; names what this host cannot build (needs: rustup target add aarch64-apple-darwin)
+python3 ci/gates/darwin-cross-oracle.py . /tmp/dcc.log    # its counts match an independent metadata walk, as the darwin-cross job checks
 cargo test --locked --workspace
 ```
 
