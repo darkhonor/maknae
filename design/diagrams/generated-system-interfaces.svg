@@ -125,7 +125,7 @@
 <text x="916" y="876" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="700" fill="#0F6E56">built</text>
 <text x="78" y="890" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">HTTPS via vaultrs/reqwest; AppRole login, then pki sign; TLS 1.3 only (preferred profile), FIPS suite set asserted</text>
 <text x="78" y="902" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: AppRole role `maknaed` + per-plane SecretID</text>
-<text x="78" y="914" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-vault/src/client.rs:645 · crates/maknae-vault/src/client.rs:125</text>
+<text x="78" y="914" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-vault/src/client.rs:645 · crates/maknae-vault/src/client.rs:124</text>
 <line x1="44" y1="926" x2="916" y2="926" stroke="#E8E6DF" stroke-width="1"/>
 <text x="44" y="942" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I4</text>
 <text x="78" y="942" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae  →  HashiCorp Vault</text>
@@ -217,7 +217,7 @@
 <text x="78" y="1784" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">checks the address against the screen rule maknaed returned, and connects to the address it checked. The proxy holds</text>
 <text x="78" y="1796" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#2C2C2A">no credential and no policy.</text>
 <text x="78" y="1808" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">identity: none presented by the proxy; the admitted site and port come from maknaed's decision</text>
-<text x="78" y="1820" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">bins/maknae-proxy/src/policy.rs:98 · bins/maknae-proxy/src/screen.rs:18 · crates/maknae-proto/src/proxy_frame.rs:23</text>
+<text x="78" y="1820" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">bins/maknae-proxy/src/policy.rs:106 · bins/maknae-proxy/src/screen.rs:18 · crates/maknae-proto/src/proxy_frame.rs:23</text>
 <line x1="44" y1="1832" x2="916" y2="1832" stroke="#E8E6DF" stroke-width="1"/>
 <text x="44" y="1848" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#26215C">I15</text>
 <text x="78" y="1848" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">maknae-agentd  →  maknae-proxy</text>
@@ -314,5 +314,5 @@
 <text x="58" y="2919" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">The socket is filesystem-mediated: group-gated at bind, then server-authenticated TLS over it. A network position buys</text>
 <text x="58" y="2932" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="400" fill="#2C2C2A">nothing, so perimeter controls are not the boundary that matters here.</text>
 <text x="58" y="2946" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.5" font-weight="400" fill="#5F5E5A">crates/maknae-kernel/src/run.rs:12318 · crates/maknae-config/src/transport.rs:25</text>
-<text x="24" y="2993" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/system-interfaces.toml@3e9388bb9f · maknae 747aa5b5 · 2026-12-03</text><text x="936" y="2993" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">DoDAF 2.02 Change 1 · SV-1</text>
+<text x="24" y="2993" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">source: design/diagrams/system-interfaces.toml@f344bdd55c · maknae 747aa5b5 · 2026-12-03</text><text x="936" y="2993" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">DoDAF 2.02 Change 1 · SV-1</text>
 </svg>

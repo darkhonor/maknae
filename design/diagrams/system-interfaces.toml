@@ -184,7 +184,7 @@ to = "vault"
 status = "built"
 mechanism = "HTTPS via vaultrs/reqwest; AppRole login, then pki sign; TLS 1.3 only (preferred profile), FIPS suite set asserted"
 identity = "AppRole role `maknaed` + per-plane SecretID"
-evidence = "crates/maknae-vault/src/client.rs:645 · crates/maknae-vault/src/client.rs:125"
+evidence = "crates/maknae-vault/src/client.rs:645 · crates/maknae-vault/src/client.rs:124"
 
 [[iface]]
 n = "I4"
@@ -284,7 +284,7 @@ to = "site"
 status = "built"
 mechanism = "TCP, opened only after maknaed answers a `net.connect` request with `Admit`; the proxy resolves the host itself, checks the address against the screen rule maknaed returned, and connects to the address it checked. The proxy holds no credential and no policy."
 identity = "none presented by the proxy; the admitted site and port come from maknaed's decision"
-evidence = "bins/maknae-proxy/src/policy.rs:98 · bins/maknae-proxy/src/screen.rs:18 · crates/maknae-proto/src/proxy_frame.rs:23"
+evidence = "bins/maknae-proxy/src/policy.rs:106 · bins/maknae-proxy/src/screen.rs:18 · crates/maknae-proto/src/proxy_frame.rs:23"
 
 [[iface]]
 n = "I15"
