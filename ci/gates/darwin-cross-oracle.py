@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """The independent oracle for darwin-cross-check.sh's counts (#198, #788).
 
-  darwin-cross-oracle.py <root>             print "<checked> <feature passes>"
-  darwin-cross-oracle.py <root> <gate-log>  require the gate's ok line to match
+  darwin-cross-oracle.py [--host <triple>] <root>             print "<checked> <feature passes>"
+  darwin-cross-oracle.py [--host <triple>] <root> <gate-log>  require the gate's ok line to match
+
+--host replaces the host triple `rustc -vV` reports, so the walk can be
+exercised from any host.
 
 The gate lets cargo decide per member. The oracle is a metadata walk: from each
 member follow its own normal+dev edges, then normal edges only, over
@@ -76,11 +79,15 @@ def expected(meta, host):
 
 
 def main(argv):
-    if len(argv) not in (2, 3):
-        fail("usage: darwin-cross-oracle.py <root> [<gate-log>]")
+    host = None
+    if len(argv) > 2 and argv[1] == "--host":
+        host, argv = argv[2], argv[:1] + argv[3:]
+    if len(argv) not in (2, 3) or argv[1].startswith("-"):
+        fail("usage: darwin-cross-oracle.py [--host <triple>] <root> [<gate-log>]")
     root = argv[1]
     raw = run(root, "cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", TARGET)
-    host = next((ln[6:] for ln in run(root, "rustc", "-vV").splitlines() if ln.startswith("host: ")), "")
+    if host is None:
+        host = next((ln[6:] for ln in run(root, "rustc", "-vV").splitlines() if ln.startswith("host: ")), "")
     if not host:
         fail("rustc -vV reported no host triple — refusing to guess")
     try:

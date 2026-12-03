@@ -5128,11 +5128,11 @@ SHIM
     "refusing to guess" \
     python3 "$here/darwin-cross-oracle.py" "$tmpDor" "$or_log"
   # The walk itself, where the SDK decides: `root` reaches a crate named
-  # `ring` (a member too), so off darwin only `leaf` is expected checked.
+  # `ring` (a member too), so for a Linux host only `leaf` is expected checked.
   fx_os="$(darwin_fixture sdk-blocked ring)"
-  case "$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')" in aarch64-apple-darwin) os_want="3 0" ;; *) os_want="1 0" ;; esac
+  os_want="1 0"
   total=$((total+1))
-  os_got="$(python3 "$here/darwin-cross-oracle.py" "$fx_os" 2>&1)" || os_got="walk failed: $os_got"
+  os_got="$(python3 "$here/darwin-cross-oracle.py" --host x86_64-unknown-linux-gnu "$fx_os" 2>&1)" || os_got="walk failed: $os_got"
   if [ "$os_got" = "$os_want" ]; then
     echo "pos-ok: [darwin-cross-oracle/a-member-reaching-an-sdk-crate-is-expected-blocked-off-darwin] oracle derives $os_got"; pass=$((pass+1))
   else
