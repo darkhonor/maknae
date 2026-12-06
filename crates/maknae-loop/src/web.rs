@@ -136,25 +136,25 @@ async fn read(permit: &WebPermitted, filter: &ValueFilter) -> Result<Fetched, Fe
         return Err(FetchError::ContentType(content_type));
     }
     let max = usize::try_from(permit.max_bytes).unwrap_or(usize::MAX);
+    let limit = max.saturating_add(filter.longest_form());
     let mut buf = Zeroizing::new(Vec::new());
-    let mut truncated = false;
     while let Some(chunk) = resp.chunk().await.map_err(transport)? {
-        let room = max - buf.len();
+        let room = limit - buf.len();
         if chunk.len() > room {
             buf.extend_from_slice(&chunk[..=room]);
-            truncated = true;
             break;
         }
         buf.extend_from_slice(&chunk);
     }
     drop(resp);
+    filter.mask_in_place(&mut buf);
+    let truncated = buf.len() > max;
     let cut = if truncated {
         web::char_cut(&buf, max)
     } else {
         buf.len()
     };
     buf.truncate(cut);
-    filter.mask_in_place(&mut buf);
     Ok(Fetched {
         status: status.as_u16(),
         content_type,
@@ -387,6 +387,35 @@ mod tests {
             matches!(wrote.as_slice(), [Err(_)]),
             "the connection was dropped before the body was sent: {wrote:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_identity_straddling_the_cut_leaves_no_unmasked_prefix() {
+        crypto();
+        let hex: String = ID.bytes().map(|b| format!("{b:02x}")).collect();
+        let basic = base64(format!("maknae:{ID}").as_bytes());
+        for form in [ID.to_string(), hex, basic] {
+            for before in [8, 20, form.len() - 8] {
+                let body = format!("{}{form}{}", "x".repeat(100), "y".repeat(400));
+                let fake = serve(response(
+                    "200 OK",
+                    &[("content-type", "text/plain")],
+                    body.as_bytes(),
+                ))
+                .await;
+                let max = 100 + before as u64;
+                let got = fetch(
+                    &permit(fake.addr, "http://site.example:8080/", max),
+                    &filter(),
+                    &AtomicBool::new(false),
+                )
+                .await
+                .unwrap();
+                assert!(got.truncated);
+                assert_eq!(got.body.len(), 100 + before);
+                assert!(!got.body.contains(&form[..8]), "{before}: {}", got.body);
+            }
+        }
     }
 
     #[tokio::test]
