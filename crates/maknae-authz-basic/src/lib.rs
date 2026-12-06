@@ -38,7 +38,7 @@ use snapshot::Snapshot;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
-pub(crate) const USER_GRANTABLE: [&str; 11] = [
+pub(crate) const USER_GRANTABLE: [&str; 13] = [
     "session.prompt",
     "session.new",
     "session.close",
@@ -50,6 +50,8 @@ pub(crate) const USER_GRANTABLE: [&str; 11] = [
     "board.post",
     "board.read",
     "board.manage",
+    "web.fetch",
+    "web.search",
 ];
 
 /// Subject attribute key for the authenticated uid (pinned for #77; ADR-0018:
@@ -2319,7 +2321,9 @@ mod tests {
                 "tool.invoke",
                 "board.post",
                 "board.read",
-                "board.manage"
+                "board.manage",
+                "web.fetch",
+                "web.search"
             ]
         );
     }
@@ -3720,6 +3724,8 @@ mod tests {
             "board.post",
             "board.read",
             "board.manage",
+            "web.fetch",
+            "web.search",
             "tool.invoke",
         ]);
         assert_eq!(allowed("admin"), admin_terms);
@@ -5179,7 +5185,7 @@ mod tests {
     #[test]
     fn role_grants_take_family_wildcards_under_todays_role_rule() {
         let src = finish(parse_with_roles(
-            "roles:\n  admin:\n    allow: [\"admin.*\", \"session.*\"]\n    deny: [\"admin.contain\"]\n  user:\n    allow: [\"session.*\", \"tool.*\", \"board.*\"]\n",
+            "roles:\n  admin:\n    allow: [\"admin.*\", \"session.*\"]\n    deny: [\"admin.contain\"]\n  user:\n    allow: [\"session.*\", \"tool.*\", \"board.*\", \"web.*\"]\n",
         ))
         .unwrap();
         let grants = validate_grants(&src.policy().action_grants).unwrap();
@@ -7726,7 +7732,7 @@ mod tests {
                 .chain(KERNEL_TERMS.iter())
                 .copied()
                 .collect();
-            assert_eq!(terms.len(), 66);
+            assert_eq!(terms.len(), 68);
             let (uids, paths, homes, ops) = (uids(), paths(), homes(), operations());
             assert_eq!(
                 (uids.len(), paths.len(), homes.len(), ops.len()),
@@ -7754,7 +7760,7 @@ mod tests {
                     distinct(&ops),
                     distinct(&destinations),
                 ),
-                (66, 9, 22, 5, 8, 4)
+                (68, 9, 22, 5, 8, 4)
             );
             let mut cells = 0usize;
             let mut mismatches: Vec<String> = Vec::new();
@@ -7904,7 +7910,7 @@ mod tests {
                 &mismatches[..mismatches.len().min(10)]
             );
             let fs_cells = 6 * 8 * 22 * 5 + 8 * 22 * 5;
-            let other_cells = 59 + 4;
+            let other_cells = 61 + 4;
             assert_eq!(cells, 12 * 9 * (fs_cells + other_cells));
             assert_eq!(subject_entries, 1);
             assert_eq!(

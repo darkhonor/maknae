@@ -2089,6 +2089,9 @@ mod tests {
         );
     }
 
+    /// Decided, but their verbs reach no arm until the kernel stamps and mints them (#566 part 4).
+    const UNDISPATCHED_WEB_TERMS: [&str; 2] = ["web.fetch", "web.search"];
+
     /// The grantable-side tripwire (#181), replacing what the retired
     /// `NoBehaviour` pin provided: a FIFTH term joining `GRANTABLE_ACTIONS`
     /// without a dispatch arm — the "granted-but-unbuilt" state ADR-0010 makes
@@ -2119,14 +2122,24 @@ mod tests {
                 "tool.invoke",
                 "board.post",
                 "board.read",
-                "board.manage"
+                "board.manage",
+                "web.fetch",
+                "web.search"
             ],
             "the hand-copied list in the class test above must match the constant"
         );
+        let dispatched: Vec<&str> = real
+            .iter()
+            .copied()
+            .filter(|t| !UNDISPATCHED_WEB_TERMS.contains(t))
+            .collect();
         assert!(
-            all_dispatch(real),
+            all_dispatch(&dispatched),
             "every grantable term must dispatch to a real arm"
         );
+        for t in UNDISPATCHED_WEB_TERMS {
+            assert!(!all_dispatch(&[t]), "{t} dispatches now");
+        }
         // The discriminator discriminates: a known ungrantable term has no
         // real arm, so the helper must say false — otherwise the assert above
         // is vacuous.
@@ -3385,9 +3398,6 @@ mod tests {
         }
     }
 
-    /// Not yet in the PDP vocabulary, so no rule applies and they are refused (#566 part 4).
-    const UNCOMPILED_WEB_TERMS: [&str; 2] = ["web.fetch", "web.search"];
-
     /// The terms a request can be decided on are exactly the compiled vocabulary's.
     #[test]
     fn the_decidable_actions_are_the_compiled_vocabulary() {
@@ -3395,16 +3405,12 @@ mod tests {
             .iter()
             .map(verb_to_action)
             .chain(KERNEL_ACTIONS)
-            .filter(|a| !UNCOMPILED_WEB_TERMS.contains(a))
             .collect();
         let compiled: std::collections::BTreeSet<&str> = maknae_authz_basic::ACTION_TERMS
             .into_iter()
             .chain(maknae_authz_basic::KERNEL_TERMS)
             .collect();
         assert_eq!(decidable, compiled);
-        for term in UNCOMPILED_WEB_TERMS {
-            assert!(!compiled.contains(term), "{term} is compiled now");
-        }
     }
 
     /// Every term resolves to one of the closed classes. A term whose
@@ -3415,13 +3421,6 @@ mod tests {
         for v in all_verbs() {
             let a = verb_to_action(&v);
             let head = a.split('.').next().unwrap();
-            if UNCOMPILED_WEB_TERMS.contains(&a) {
-                assert!(
-                    !maknae_authz_basic::CLASSES.contains(&head),
-                    "{a} has a class now"
-                );
-                continue;
-            }
             assert!(
                 maknae_authz_basic::CLASSES.contains(&head),
                 "{a} resolves to no closed class"

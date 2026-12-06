@@ -196,6 +196,13 @@ pub const RESOURCE_NET_TARGET: &str = "net.target";
 pub const RESOURCE_NET_SITES: &str = "net.sites";
 pub const RESOURCE_NET_METHOD: &str = "net.method";
 pub const RESOURCE_NET_PEER: &str = "net.peer";
+/// The action the proxy grant was minted for, stamped by the kernel from the grant's origin;
+/// `net.connect` is decided on the role's grant of it.
+pub const RESOURCE_NET_GRANT_ACTION: &str = "net.grant_action";
+/// A `web.*` request's resource bag: the `host:port` asked for, and the sites it is decided
+/// against in canonical form.
+pub const RESOURCE_WEB_TARGET: &str = "web.target";
+pub const RESOURCE_WEB_SITES: &str = "web.sites";
 pub const NET_PEER_MATCH: &str = "match";
 pub const NET_PEER_MISMATCH: &str = "mismatch";
 pub const NET_PEER_UNKNOWN: &str = "unknown";

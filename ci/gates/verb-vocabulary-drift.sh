@@ -133,7 +133,7 @@ bad_clause=$(awk -F'	' '
     clause["grantable|grantable-shipped-granted"] = "operator MAY grant per-role via `roles:`; the shipped authz.yaml grants it to admin"
     clause["grantable|grantable-shipped-granted-admin-and-user"] = "operator MAY grant per-role via roles:; the shipped authz.yaml grants it to admin and user"
     clause["action-vocab|subject-limitable"]      = "a `subjects:` actions list may limit it; it never grants"
-    clause["channel-action|tool-invoke-grant"]    = "decided on its own channel, never for a Verb; permitted only on the role'\''s `tool.invoke` grant"
+    clause["channel-action|grant-action"]         = "decided on its own channel, never for a Verb; permitted only on the role'\''s grant of the action the proxy grant was minted for"
   }
   /^#/ || !NF { next }
   {

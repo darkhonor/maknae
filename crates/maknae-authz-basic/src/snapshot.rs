@@ -881,24 +881,24 @@ mod tests {
         let s = shipped_with_bindings();
         let snap = snap(&s);
         let g = snap.graph();
-        assert_eq!(g.nodes().iter().filter(|n| n.kind == TERM).count(), 66);
-        assert_eq!(g.nodes().iter().filter(|n| n.kind == CLASS).count(), 10);
+        assert_eq!(g.nodes().iter().filter(|n| n.kind == TERM).count(), 68);
+        assert_eq!(g.nodes().iter().filter(|n| n.kind == CLASS).count(), 11);
         let rules: Vec<_> = g.nodes().iter().filter(|n| n.kind == RULE).collect();
-        assert_eq!(rules.len(), 47);
+        assert_eq!(rules.len(), 51);
         let admin = g.lookup(ROLE, "admin").unwrap();
         assert_eq!(g.out_edges(admin.id, DENIES).count(), 18);
-        assert_eq!(g.out_edges(admin.id, PERMITS).count(), 18);
+        assert_eq!(g.out_edges(admin.id, PERMITS).count(), 20);
         let grants = g
             .lookup(SECTION, "/etc/maknae/authz.yaml#roles.admin")
             .unwrap();
-        assert_eq!(g.in_edges(grants.id, DECLARED_BY).count(), 16);
+        assert_eq!(g.in_edges(grants.id, DECLARED_BY).count(), 18);
         let user = g.lookup(ROLE, "user").unwrap();
         assert_eq!(g.out_edges(user.id, DENIES).count(), 18);
-        assert_eq!(g.out_edges(user.id, PERMITS).count(), 13);
+        assert_eq!(g.out_edges(user.id, PERMITS).count(), 15);
         let user_grants = g
             .lookup(SECTION, "/etc/maknae/authz.yaml#roles.user")
             .unwrap();
-        assert_eq!(g.in_edges(user_grants.id, DECLARED_BY).count(), 11);
+        assert_eq!(g.in_edges(user_grants.id, DECLARED_BY).count(), 13);
         let sec = g
             .lookup(SECTION, "/etc/maknae/authz.yaml#permissions")
             .unwrap();
@@ -929,7 +929,7 @@ mod tests {
         }
         assert_eq!(
             g.edges().len() - snap.persisted().edges().len(),
-            66 + 1 + 20 * 3 + 2 + 27 * 3
+            68 + 1 + 20 * 3 + 2 + 31 * 3
         );
 
         let deny0 = g.lookup(RULE, "rule:permissions:deny:0").unwrap();
@@ -1764,7 +1764,7 @@ mod tests {
             shown.starts_with("Snapshot { revision: 5, nodes: "),
             "{shown}"
         );
-        assert!(shown.ends_with(", rules: 47 }"), "{shown}");
+        assert!(shown.ends_with(", rules: 51 }"), "{shown}");
     }
 
     #[test]

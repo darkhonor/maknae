@@ -202,11 +202,11 @@ impl DestinationGrants {
 /// [`crate::USER_GRANTABLE`] may be granted to `user`; `admin.baseline.accept` changes state.
 // One line: the drift gate's extractor reads only the matched line.
 #[rustfmt::skip]
-pub(crate) const GRANTABLE_ACTIONS: [&str; 18] = ["admin.status", "admin.config.show", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.contain", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "tool.invoke", "board.post", "board.read", "board.manage"];
+pub(crate) const GRANTABLE_ACTIONS: [&str; 20] = ["admin.status", "admin.config.show", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.contain", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "tool.invoke", "board.post", "board.read", "board.manage", "web.fetch", "web.search"];
 
 /// The terms a `subjects:` action list or a family wildcard can name.
 #[rustfmt::skip]
-pub(crate) const ACTION_VOCABULARY: [&str; 23] = ["admin.status", "admin.config.show", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.contain", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "tool.invoke", "board.post", "board.read", "board.manage", "fs.read", "fs.write", "fs.delete", "fs.mkdir", "net.connect"];
+pub(crate) const ACTION_VOCABULARY: [&str; 25] = ["admin.status", "admin.config.show", "admin.subject.list", "admin.baseline.show", "admin.baseline.accept", "admin.contain", "admin.release", "session.prompt", "session.new", "session.close", "session.list", "session.delete", "session.task", "tool.catalog", "tool.invoke", "board.post", "board.read", "board.manage", "web.fetch", "web.search", "fs.read", "fs.write", "fs.delete", "fs.mkdir", "net.connect"];
 
 /// Decided as `fs.read` wherever an action is limited, and never named by a list (#161 M15).
 pub(crate) const DECIDED_AS_READ: [&str; 2] = ["fs.stat", "fs.list"];
@@ -281,7 +281,7 @@ const fn str_eq(a: &str, b: &str) -> bool {
 /// demands the fourth assertion, which is the failure mode an unrolled check
 /// would otherwise have had.
 const _: () = {
-    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r] = GRANTABLE_ACTIONS;
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t] = GRANTABLE_ACTIONS;
     const WHY: &str = "admin.whoami is unconditional for admins and must not be grantable";
     assert!(!str_eq(a, "admin.whoami"), "{}", WHY);
     assert!(!str_eq(b, "admin.whoami"), "{}", WHY);
@@ -301,6 +301,8 @@ const _: () = {
     assert!(!str_eq(p, "admin.whoami"), "{}", WHY);
     assert!(!str_eq(q, "admin.whoami"), "{}", WHY);
     assert!(!str_eq(r, "admin.whoami"), "{}", WHY);
+    assert!(!str_eq(s, "admin.whoami"), "{}", WHY);
+    assert!(!str_eq(t, "admin.whoami"), "{}", WHY);
 };
 
 /// One expanded grant: the term and the entry it was written as.
@@ -362,6 +364,7 @@ pub(crate) enum Class {
     Tool,
     Board,
     Net,
+    Web,
 }
 
 /// Exact-segment class match (spec §5): `a == c` or `a.starts_with(c + ".")`,
@@ -393,6 +396,8 @@ pub(crate) fn class_of(action: &str) -> Option<Class> {
         Some(Class::Board)
     } else if in_class(action, "net") {
         Some(Class::Net)
+    } else if in_class(action, "web") {
+        Some(Class::Web)
     } else {
         None
     }
@@ -996,6 +1001,9 @@ pub(crate) fn decide_loaded_cited(
         Role::Admin | Role::User if req.action.0 == "net.connect" => {
             decide_net(lp, req, role.key())
         }
+        Role::Admin | Role::User if matches!(req.action.0.as_str(), "web.fetch" | "web.search") => {
+            decide_web(lp, role.key(), &req.action.0, req)
+        }
         Role::Guest if req.action.0 == "tool.invoke" => match tool_ceiling(lp, req, uid) {
             Ok(call) => tool_denies(lp, &call, role.key(), uid).unwrap_or_else(|| {
                 (
@@ -1097,6 +1105,7 @@ pub(crate) fn decide_loaded_cited(
             | Some(Class::Tool)
             | Some(Class::Board)
             | Some(Class::Net)
+            | Some(Class::Web)
             | None => (
                 Verdict::NotApplicable {
                     note: Some(format!(
@@ -1243,7 +1252,8 @@ fn agent_arm(agents: &AgentUids, uid: u32, role: Role, req: &SecRequest) -> Opti
             | Class::Kernel
             | Class::Tool
             | Class::Board
-            | Class::Net,
+            | Class::Net
+            | Class::Web,
         )
         | None => None,
     }
@@ -1275,7 +1285,8 @@ fn action_limit(
             | Class::Mcp
             | Class::Tool
             | Class::Board
-            | Class::Net,
+            | Class::Net
+            | Class::Web,
         ) => {}
     }
     let (name, section) = (&entry.name, entry.section());
@@ -1893,10 +1904,20 @@ fn decide_tool(
     }
 }
 
-/// `net.connect` rides the role's `tool.invoke` grant; the kernel stamps the grant's sites and
-/// how the connecting uid compared with the grant's.
+const NET_GRANT_ACTIONS: [&str; 3] = ["tool.invoke", "web.fetch", "web.search"];
+
+/// `net.connect` rides the role's grant of the action the proxy grant was minted for; the kernel
+/// stamps that action, the grant's sites and how the connecting uid compared with the grant's.
 fn decide_net(lp: &LoadedPolicy, req: &SecRequest, role_key: &'static str) -> Decision {
-    let source = match granted(lp, role_key, "tool.invoke") {
+    let Some(action) = req
+        .resource
+        .0
+        .str(maknae_security::RESOURCE_NET_GRANT_ACTION)
+        .filter(|a| NET_GRANT_ACTIONS.contains(a))
+    else {
+        return (Verdict::Indeterminate, None);
+    };
+    let source = match granted(lp, role_key, action) {
         Ok(source) => source,
         Err(decision) => return decision,
     };
@@ -1907,19 +1928,26 @@ fn decide_net(lp: &LoadedPolicy, req: &SecRequest, role_key: &'static str) -> De
     }
 }
 
+fn host_port(target: &str) -> Option<(&str, u16)> {
+    let (host, port) = target.rsplit_once(':')?;
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((host, port.parse().ok()?))
+}
+
+fn sites_in(bag: &Attributes, key: &str) -> Option<Vec<maknae_config::Site>> {
+    bag.set_of(key)?
+        .iter()
+        .map(|text| maknae_config::Site::parse(text).ok())
+        .collect()
+}
+
 fn net_refusal(bag: &Attributes) -> Option<Result<Option<String>, ()>> {
     use maknae_security::{NET_PEER_MATCH, NET_PEER_MISMATCH, NET_PEER_UNKNOWN};
     let target = bag.str(maknae_security::RESOURCE_NET_TARGET)?;
-    let (host, port) = target.rsplit_once(':')?;
-    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let port: u16 = port.parse().ok()?;
-    let sites = bag
-        .set_of(maknae_security::RESOURCE_NET_SITES)?
-        .iter()
-        .map(|text| maknae_config::Site::parse(text).ok())
-        .collect::<Option<Vec<_>>>()?;
+    let (host, port) = host_port(target)?;
+    let sites = sites_in(bag, maknae_security::RESOURCE_NET_SITES)?;
     let peer = bag.str(maknae_security::RESOURCE_NET_PEER)?;
     let peer_ok = match peer {
         NET_PEER_MATCH => true,
@@ -1938,6 +1966,38 @@ fn net_refusal(bag: &Attributes) -> Option<Result<Option<String>, ()>> {
             "net.connect: {target} is not one of the grant's sites"
         ))
     }))
+}
+
+fn decide_web(
+    lp: &LoadedPolicy,
+    role_key: &'static str,
+    action: &str,
+    req: &SecRequest,
+) -> Decision {
+    let source = match granted(lp, role_key, action) {
+        Ok(source) => source,
+        Err(decision) => return decision,
+    };
+    let bag = &req.resource.0;
+    let Some(target) = bag.str(maknae_security::RESOURCE_WEB_TARGET) else {
+        return (Verdict::Indeterminate, None);
+    };
+    let (Some((host, port)), Some(sites)) = (
+        host_port(target),
+        sites_in(bag, maknae_security::RESOURCE_WEB_SITES),
+    ) else {
+        return (Verdict::Indeterminate, None);
+    };
+    if sites.iter().any(|s| s.allows(host, port)) {
+        grant_permit(role_key, source)
+    } else {
+        (
+            Verdict::Deny {
+                reason: format!("{action}: {target} is not one of the web sites"),
+            },
+            None,
+        )
+    }
 }
 
 fn tool_entries(
@@ -4870,6 +4930,24 @@ mod tests {
             "session.close" | "session.delete" => conv(uid, term, "active", uid.into()),
             "session.task" => task_req(uid, Some(AttrValue::Str("hobi".into()))),
             "tool.invoke" => build(uid, &["build"]),
+            "web.fetch" | "web.search" => {
+                let mut r = request(Some(uid.into()), term, None);
+                r.resource.0.insert(
+                    maknae_security::RESOURCE_WEB_TARGET,
+                    AttrValue::Str("example.com:443".into()),
+                );
+                r.resource.0.insert(
+                    maknae_security::RESOURCE_WEB_SITES,
+                    AttrValue::Set(
+                        [
+                            format!("sentinel-566-{case}.example.com"),
+                            "example.com".into(),
+                        ]
+                        .into(),
+                    ),
+                );
+                r
+            }
             _ => request(Some(uid.into()), term, None),
         }
     }
@@ -8637,6 +8715,10 @@ mod tests {
                 maknae_security::RESOURCE_NET_PEER,
                 AttrValue::Str(peer.into()),
             );
+            bag.insert(
+                maknae_security::RESOURCE_NET_GRANT_ACTION,
+                AttrValue::Str("tool.invoke".into()),
+            );
             r
         }
 
@@ -8826,6 +8908,12 @@ mod tests {
                     maknae_security::RESOURCE_NET_PEER,
                     Some(AttrValue::Bool(true)),
                 ),
+                (maknae_security::RESOURCE_NET_GRANT_ACTION, None),
+                (maknae_security::RESOURCE_NET_GRANT_ACTION, s("net.connect")),
+                (
+                    maknae_security::RESOURCE_NET_GRANT_ACTION,
+                    Some(AttrValue::Bool(true)),
+                ),
             ] {
                 assert_eq!(
                     decided(&lp, &with(key, v.clone())).verdict,
@@ -8886,6 +8974,315 @@ mod tests {
                 decided(&lp, &off).verdict,
                 deny("agent hobi: not on the agent channel")
             );
+        }
+    }
+
+    mod web {
+        use super::*;
+
+        const WEB_SENTINEL: &str = "web-566-sentinel";
+        const WEB_SENTINEL_UID: u32 = 1567;
+
+        fn lp_web(role: &str, grants: &str, subjects_block: &str) -> LoadedPolicy {
+            let policy = maknae_config::parse_authz(&format!(
+                "schema_version: 1\npermissions:\n  allow: [\"Read(~/**)\"]\nroles:\n  admin:\n    allow: [{grants}]\n  user:\n    allow: [{grants}]\n{subjects_block}"
+            ))
+            .unwrap();
+            let lookups: crate::Lookups =
+                [("operator", OPERATOR_UID), (WEB_SENTINEL, WEB_SENTINEL_UID)]
+                    .into_iter()
+                    .map(|(n, u)| (n.to_string(), Some(u)))
+                    .collect();
+            let mut bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            bindings.insert("admin".into(), vec!["operator".into()]);
+            bindings
+                .entry(role.into())
+                .or_default()
+                .push(WEB_SENTINEL.into());
+            let uid_map: UidMap = crate::found(&lookups);
+            LoadedPolicy {
+                roles: Roles::File(resolve(&Some(bindings), &uid_map).unwrap()),
+                action_grants: crate::validate_grants(&policy.action_grants).unwrap(),
+                destinations: crate::validate_destinations(&policy.destinations).unwrap(),
+                subjects: crate::validate_subjects(&policy, &lookups).unwrap(),
+                agents: Default::default(),
+                taskers: Default::default(),
+                boards: Default::default(),
+                policy,
+                sensitive: Default::default(),
+                tools: Default::default(),
+                fold: maknae_config::Fold::None,
+            }
+        }
+
+        const BOTH: &str = "\"web.fetch\", \"web.search\"";
+
+        fn asked(uid: u32, action: &str, target: &str, sites: &[&str]) -> SecRequest {
+            let mut r = request(Some(i64::from(uid)), action, None);
+            let bag = &mut r.resource.0;
+            bag.insert(
+                maknae_security::RESOURCE_WEB_TARGET,
+                AttrValue::Str(target.into()),
+            );
+            bag.insert(
+                maknae_security::RESOURCE_WEB_SITES,
+                AttrValue::Set(sites.iter().map(|s| s.to_string()).collect()),
+            );
+            r
+        }
+
+        fn decided(lp: &LoadedPolicy, r: &SecRequest) -> Decided {
+            decide_loaded_cited(lp, &principal(), r)
+        }
+
+        #[test]
+        fn the_class_and_the_vocabulary_carry_the_web_terms() {
+            assert_eq!(class_of("web.fetch"), Some(Class::Web));
+            assert_eq!(class_of("web.search"), Some(Class::Web));
+            assert_eq!(class_of("web"), Some(Class::Web));
+            assert_eq!(class_of("webx.fetch"), None);
+            assert_eq!(
+                expanded("web.*").unwrap(),
+                vec![
+                    ("web.fetch", "web.*".to_string()),
+                    ("web.search", "web.*".to_string())
+                ]
+            );
+            for t in ["web.fetch", "web.search"] {
+                assert!(GRANTABLE_ACTIONS.contains(&t));
+                assert!(crate::USER_GRANTABLE.contains(&t));
+            }
+            let lp = lp_web("user", "\"web.*\"", "");
+            assert_eq!(
+                lp.action_grants.evaluate3_action("user", "web.search"),
+                maknae_config::Match3::AllowMatch {
+                    source: "web.*".into()
+                }
+            );
+        }
+
+        #[test]
+        fn a_granted_role_reaches_a_site_the_web_sites_allow() {
+            for (role, uid) in [("user", WEB_SENTINEL_UID), ("admin", OPERATOR_UID)] {
+                let lp = lp_web(role, BOTH, "");
+                for action in ["web.fetch", "web.search"] {
+                    for (target, sites) in [
+                        ("example.com:443", &["example.com"][..]),
+                        ("example.com:80", &["example.com"][..]),
+                        ("example.com:8080", &["other.net", "example.com:8080"][..]),
+                        ("[2001:db8::1]:443", &["[2001:db8::1]"][..]),
+                    ] {
+                        let d = decided(&lp, &asked(uid, action, target, sites));
+                        assert_eq!(d.verdict, permit_with_audit(), "{role} {action} {target}");
+                        assert_eq!(
+                            d.cited,
+                            grant_cite(Role::from_key(role).unwrap().key(), action)
+                        );
+                    }
+                    for (target, sites) in [
+                        ("example.com:8080", &["example.com"][..]),
+                        ("evil.example:443", &["example.com"][..]),
+                        ("example.com:443", &[][..]),
+                    ] {
+                        let d = decided(&lp, &asked(uid, action, target, sites));
+                        assert_eq!(
+                            d.verdict,
+                            deny(&format!("{action}: {target} is not one of the web sites"))
+                        );
+                        assert_eq!(d.cited, None);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_role_without_the_web_grant_is_never_permitted() {
+            let r = |uid, action| asked(uid, action, "example.com:443", &["example.com"]);
+            let fetch_only = lp_web("user", "\"web.fetch\"", "");
+            assert_eq!(
+                decided(&fetch_only, &r(WEB_SENTINEL_UID, "web.search")).verdict,
+                Verdict::NotApplicable {
+                    note: Some("role user: no rule for web.search".into())
+                }
+            );
+            assert_eq!(
+                decided(&fetch_only, &r(WEB_SENTINEL_UID, "web.fetch")).verdict,
+                permit_with_audit()
+            );
+            let mut denied = lp_web("user", BOTH, "");
+            denied.action_grants = crate::validate_grants(
+                &maknae_config::parse_authz(
+                    "schema_version: 1\nroles:\n  user:\n    allow: [\"web.*\"]\n    deny: [\"web.fetch\"]\n",
+                )
+                .unwrap()
+                .action_grants,
+            )
+            .unwrap();
+            assert_eq!(
+                decided(&denied, &r(WEB_SENTINEL_UID, "web.fetch")).verdict,
+                deny("denied by role grant web.fetch")
+            );
+            for (role, verdict) in [
+                (
+                    "guest",
+                    Verdict::NotApplicable {
+                        note: Some("role guest: no rule for web.fetch".into()),
+                    },
+                ),
+                ("adversary", deny(CONTAINED)),
+            ] {
+                assert_eq!(
+                    decided(&lp_web(role, BOTH, ""), &r(WEB_SENTINEL_UID, "web.fetch")).verdict,
+                    verdict,
+                    "{role}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_web_bag_the_kernel_did_not_stamp_whole_is_indeterminate() {
+            let lp = lp_web("user", BOTH, "");
+            let good = asked(
+                WEB_SENTINEL_UID,
+                "web.fetch",
+                "example.com:443",
+                &["example.com"],
+            );
+            assert_eq!(decided(&lp, &good).verdict, permit_with_audit());
+            let with = |key: &str, v: Option<AttrValue>| {
+                let mut r = good.clone();
+                let mut kept = Attributes::new();
+                for (k, v) in r.resource.0.iter().filter(|(k, _)| *k != key) {
+                    kept.insert(k, v.clone());
+                }
+                if let Some(v) = v {
+                    kept.insert(key, v);
+                }
+                r.resource.0 = kept;
+                r
+            };
+            let s = |t: &str| Some(AttrValue::Str(t.into()));
+            for (key, v) in [
+                (maknae_security::RESOURCE_WEB_TARGET, None),
+                (maknae_security::RESOURCE_WEB_TARGET, s("example.com")),
+                (maknae_security::RESOURCE_WEB_TARGET, s("example.com:+443")),
+                (maknae_security::RESOURCE_WEB_TARGET, s("example.com:65536")),
+                (maknae_security::RESOURCE_WEB_TARGET, s("example.com:")),
+                (
+                    maknae_security::RESOURCE_WEB_TARGET,
+                    Some(AttrValue::Int(443)),
+                ),
+                (maknae_security::RESOURCE_WEB_SITES, None),
+                (maknae_security::RESOURCE_WEB_SITES, s("example.com")),
+                (
+                    maknae_security::RESOURCE_WEB_SITES,
+                    Some(AttrValue::Set(["*".to_string()].into())),
+                ),
+            ] {
+                assert_eq!(
+                    decided(&lp, &with(key, v.clone())).verdict,
+                    Verdict::Indeterminate,
+                    "{key} {v:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_subjects_actions_list_limits_the_web_terms() {
+            let r = asked(
+                WEB_SENTINEL_UID,
+                "web.fetch",
+                "example.com:443",
+                &["example.com"],
+            );
+            let limited = lp_web(
+                "user",
+                BOTH,
+                &format!(
+                    "subjects:\n  {WEB_SENTINEL}:\n    actions:\n      allow: [\"web.search\"]\n"
+                ),
+            );
+            assert_eq!(
+                decided(&limited, &r).verdict,
+                deny(&format!(
+                    "subject {WEB_SENTINEL}: web.fetch is not in subjects.{WEB_SENTINEL}.actions allow"
+                ))
+            );
+            let listed = lp_web(
+                "user",
+                BOTH,
+                &format!("subjects:\n  {WEB_SENTINEL}:\n    actions:\n      allow: [\"web.*\"]\n"),
+            );
+            assert_eq!(decided(&listed, &r).verdict, permit_with_audit());
+        }
+
+        #[test]
+        fn an_enrolled_agent_on_its_channel_is_decided_like_its_role() {
+            let mut lp = lp_agent_over("user", None, true);
+            lp.action_grants = crate::validate_grants(
+                &maknae_config::parse_authz(
+                    "schema_version: 1\nroles:\n  user:\n    allow: [\"web.fetch\"]\n",
+                )
+                .unwrap()
+                .action_grants,
+            )
+            .unwrap();
+            let r = asked(HOBI_UID, "web.fetch", "example.com:443", &["example.com"]);
+            let on = on_channel(
+                r.clone(),
+                Some(maknae_security::CHANNEL_AGENT),
+                Some("hobi"),
+            );
+            assert_eq!(decided(&lp, &on).verdict, permit_with_audit());
+            assert_eq!(
+                decided(&lp, &r).verdict,
+                deny("agent hobi: not on the agent channel")
+            );
+        }
+
+        #[test]
+        fn net_connect_is_decided_on_the_grant_action_it_carries() {
+            let connect = |action: &str| {
+                let mut r = request(Some(i64::from(WEB_SENTINEL_UID)), "net.connect", None);
+                let bag = &mut r.resource.0;
+                for (k, v) in [
+                    (maknae_security::RESOURCE_NET_TARGET, "example.com:443"),
+                    (maknae_security::RESOURCE_NET_METHOD, "connect"),
+                    (maknae_security::RESOURCE_NET_PEER, "match"),
+                    (maknae_security::RESOURCE_NET_GRANT_ACTION, action),
+                ] {
+                    bag.insert(k, AttrValue::Str(v.into()));
+                }
+                bag.insert(
+                    maknae_security::RESOURCE_NET_SITES,
+                    AttrValue::Set(["example.com".to_string()].into()),
+                );
+                r
+            };
+            let lp = lp_web("user", "\"web.fetch\"", "");
+            let d = decided(&lp, &connect("web.fetch"));
+            assert_eq!(d.verdict, permit_with_audit());
+            assert_eq!(d.cited, grant_cite("user", "web.fetch"));
+            for action in ["web.search", "tool.invoke"] {
+                assert_eq!(
+                    decided(&lp, &connect(action)).verdict,
+                    Verdict::NotApplicable {
+                        note: Some(format!("role user: no rule for {action}")),
+                    }
+                );
+            }
+            let lp = lp_web("user", "\"web.search\"", "");
+            assert_eq!(
+                decided(&lp, &connect("web.search")).verdict,
+                permit_with_audit()
+            );
+            for action in ["tool.catalog", "web.*", "net.connect", "WEB.FETCH"] {
+                assert_eq!(
+                    decided(&lp, &connect(action)).verdict,
+                    Verdict::Indeterminate,
+                    "{action}"
+                );
+            }
         }
     }
 }

@@ -409,6 +409,16 @@
 1002 board.manage None -> NotApplicable { note: Some("role guest: no rule for board.manage") } Some("guest") None
 666 board.manage None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
 4242 board.manage None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 web.fetch None -> Indeterminate Some("admin") None
+1001 web.fetch None -> Indeterminate Some("user") None
+1002 web.fetch None -> NotApplicable { note: Some("role guest: no rule for web.fetch") } Some("guest") None
+666 web.fetch None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 web.fetch None -> NotApplicable { note: Some("subject resolves to no role") } None None
+1000 web.search None -> Indeterminate Some("admin") None
+1001 web.search None -> Indeterminate Some("user") None
+1002 web.search None -> NotApplicable { note: Some("role guest: no rule for web.search") } Some("guest") None
+666 web.search None -> Deny { reason: "subject contained: role=adversary" } Some("adversary") None
+4242 web.search None -> NotApplicable { note: Some("subject resolves to no role") } None None
 1000 kernel.contain None -> NotApplicable { note: Some("kernel action requested by a subject that is not the kernel: kernel.contain") } None None
 1001 kernel.contain None -> NotApplicable { note: Some("kernel action requested by a subject that is not the kernel: kernel.contain") } None None
 1002 kernel.contain None -> NotApplicable { note: Some("kernel action requested by a subject that is not the kernel: kernel.contain") } None None

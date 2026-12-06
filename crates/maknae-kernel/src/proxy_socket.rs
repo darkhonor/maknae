@@ -117,6 +117,10 @@ pub(crate) fn connect_request(
         maknae_security::RESOURCE_NET_PEER,
         AttrValue::Str(peer.to_owned()),
     );
+    resource.insert(
+        maknae_security::RESOURCE_NET_GRANT_ACTION,
+        AttrValue::Str("tool.invoke".into()),
+    );
     Request {
         subject: crate::handler::stamp_subject(grant.run_as_uid, None, &stamp),
         resource: Resource(resource),
@@ -1162,6 +1166,10 @@ mod tests {
             Some("forward")
         );
         assert_eq!(bag.str(maknae_security::RESOURCE_NET_PEER), Some("match"));
+        assert_eq!(
+            bag.str(maknae_security::RESOURCE_NET_GRANT_ACTION),
+            Some("tool.invoke")
+        );
         let sites: Vec<&str> = bag
             .set_of(maknae_security::RESOURCE_NET_SITES)
             .unwrap()
@@ -2725,5 +2733,365 @@ mod tests {
         assert_eq!(records[0].connection.as_ref().unwrap().ticket, None);
         assert_eq!(records[0].source.uid, me);
         assert_eq!(records[0].subject.user.as_deref(), Some(PROXY_USER));
+    }
+
+    mod web {
+        use super::*;
+
+        const SHIPPED: &str = include_str!("../../../packaging/common/authz.yaml");
+
+        fn without(terms: &[&str]) -> String {
+            let mut policy = SHIPPED.to_owned();
+            for t in terms {
+                let line = format!("      - \"{t}\"\n");
+                assert!(policy.contains(&line), "{t}");
+                policy = policy.replace(&line, "");
+            }
+            policy
+        }
+
+        fn composed(tag: &str, policy: &str, bindings: &str) -> (DirGuard, Pdp) {
+            use maknae_authz_basic::Baseline;
+            let (g, basic) = crate::test_fixtures::fixture(tag, policy, Some(bindings));
+            basic.install(basic.compile_from_file().unwrap());
+            (
+                g,
+                crate::composition::Composition::with_us_baseline_ceiling(basic),
+            )
+        }
+
+        fn asked(uid: u32, action: &str, target: &str, sites: &[&str]) -> Request {
+            let mut bag = Attributes::new();
+            bag.insert(
+                maknae_security::RESOURCE_WEB_TARGET,
+                AttrValue::Str(target.into()),
+            );
+            bag.insert(
+                maknae_security::RESOURCE_WEB_SITES,
+                AttrValue::Set(sites.iter().map(|s| s.to_string()).collect()),
+            );
+            Request {
+                subject: crate::handler::stamp_subject(uid, None, &Stamp::Client),
+                resource: Resource(bag),
+                action: Action(action.into()),
+                context: Context(crate::handler::lane_context(maknae_security::Lane::Local)),
+            }
+        }
+
+        fn riding(action: Option<AttrValue>) -> Request {
+            let mut r = connect_request(
+                &grant(),
+                &grant().sites,
+                "example.com:443",
+                ProxyMethod::Connect,
+                "match",
+            );
+            let mut bag = Attributes::new();
+            for (k, v) in r
+                .resource
+                .0
+                .iter()
+                .filter(|(k, _)| *k != maknae_security::RESOURCE_NET_GRANT_ACTION)
+            {
+                bag.insert(k, v.clone());
+            }
+            if let Some(v) = action {
+                bag.insert(maknae_security::RESOURCE_NET_GRANT_ACTION, v);
+            }
+            r.resource = Resource(bag);
+            r
+        }
+
+        fn rides(action: &str) -> Request {
+            riding(Some(AttrValue::Str(action.into())))
+        }
+
+        fn decided(pdp: &Pdp, r: &Request) -> Decision {
+            finalize(combine(vec![guarded_decide_cited(pdp, r).verdict]))
+        }
+
+        fn permitted(d: &Decision) -> bool {
+            matches!(d, Decision::Permit { .. })
+        }
+
+        fn denied(reason: &str) -> Decision {
+            Decision::Deny {
+                reason: reason.into(),
+            }
+        }
+
+        #[test]
+        fn web_fetch_permits_a_listed_site() {
+            let (_g, pdp) = composed("web-566-listed", SHIPPED, USER_BINDINGS);
+            for (target, sites) in [
+                ("example.com:8443", &["other.net", "example.com:8443"][..]),
+                ("[2001:db8::1]:443", &["[2001:db8::1]:443"][..]),
+                ("192.0.2.7:80", &["192.0.2.7"][..]),
+            ] {
+                let d = decided(&pdp, &asked(nobody(), "web.fetch", target, sites));
+                assert!(permitted(&d), "{target}: {d:?}");
+            }
+        }
+
+        #[test]
+        fn web_fetch_permits_a_portless_site_on_443() {
+            let (_g, pdp) = composed("web-566-portless", SHIPPED, USER_BINDINGS);
+            let at = |target| {
+                decided(
+                    &pdp,
+                    &asked(nobody(), "web.fetch", target, &["example.com"]),
+                )
+            };
+            assert!(permitted(&at("example.com:443")));
+            assert_eq!(
+                at("example.com:8443"),
+                denied("web.fetch: example.com:8443 is not one of the web sites")
+            );
+        }
+
+        #[test]
+        fn web_fetch_denies_an_unlisted_site() {
+            let (_g, pdp) = composed("web-566-unlisted", SHIPPED, USER_BINDINGS);
+            for (target, sites) in [
+                ("evil.example:443", &["example.com"][..]),
+                ("example.com:443", &["example.com:8443"][..]),
+                ("sub.example.com:443", &["example.com"][..]),
+                ("example.com:443", &[][..]),
+            ] {
+                assert_eq!(
+                    decided(&pdp, &asked(nobody(), "web.fetch", target, sites)),
+                    denied(&format!("web.fetch: {target} is not one of the web sites")),
+                    "{target} {sites:?}"
+                );
+            }
+            let mut malformed = asked(nobody(), "web.fetch", "example.com", &["example.com"]);
+            assert_eq!(
+                decided(&pdp, &malformed),
+                denied("indeterminate operand blocks (fail-closed)")
+            );
+            malformed.action = Action("web.search".into());
+            assert_eq!(
+                decided(&pdp, &malformed),
+                denied("indeterminate operand blocks (fail-closed)")
+            );
+        }
+
+        #[test]
+        fn web_fetch_denies_a_role_without_the_grant() {
+            let r = |uid| asked(uid, "web.fetch", "example.com:443", &["example.com"]);
+            let (_w, withdrawn) =
+                composed("web-566-withdrawn", &without(&["web.fetch"]), USER_BINDINGS);
+            assert_eq!(
+                decided(&withdrawn, &r(nobody())),
+                denied("role user: no rule for web.fetch")
+            );
+            let refused = format!("{SHIPPED}    deny:\n      - \"web.fetch\"\n");
+            let (_d, deny) = composed("web-566-denied", &refused, USER_BINDINGS);
+            assert_eq!(
+                decided(&deny, &r(nobody())),
+                denied("denied by role grant web.fetch")
+            );
+            let guest = nix::unistd::User::from_name("daemon")
+                .unwrap()
+                .expect("the daemon system account exists on every supported host")
+                .uid
+                .as_raw();
+            let (_q, guests) = composed(
+                "web-566-guest",
+                SHIPPED,
+                "schema_version: 1\nbindings:\n  guest: [\"daemon\"]\n",
+            );
+            assert_eq!(
+                decided(&guests, &r(guest)),
+                denied("role guest: no rule for web.fetch")
+            );
+            let (_a, adversary) = composed(
+                "web-566-adversary",
+                SHIPPED,
+                "schema_version: 1\nbindings:\n  adversary: [\"nobody\"]\n",
+            );
+            assert_eq!(
+                decided(&adversary, &r(nobody())),
+                denied("subject contained: role=adversary")
+            );
+        }
+
+        #[test]
+        fn web_search_needs_its_own_grant() {
+            let search = |uid| asked(uid, "web.search", "search.example:443", &["search.example"]);
+            let fetch = |uid| asked(uid, "web.fetch", "example.com:443", &["example.com"]);
+            let (_s, no_search) = composed(
+                "web-566-no-search",
+                &without(&["web.search"]),
+                USER_BINDINGS,
+            );
+            assert_eq!(
+                decided(&no_search, &search(nobody())),
+                denied("role user: no rule for web.search")
+            );
+            assert!(permitted(&decided(&no_search, &fetch(nobody()))));
+            let (_f, no_fetch) =
+                composed("web-566-no-fetch", &without(&["web.fetch"]), USER_BINDINGS);
+            assert!(permitted(&decided(&no_fetch, &search(nobody()))));
+            assert_eq!(
+                decided(
+                    &no_fetch,
+                    &asked(
+                        nobody(),
+                        "web.search",
+                        "elsewhere.example:443",
+                        &["search.example"]
+                    )
+                ),
+                denied("web.search: elsewhere.example:443 is not one of the web sites")
+            );
+        }
+
+        #[test]
+        fn net_connect_rides_the_grant_action() {
+            let (_g, shipped) = composed("web-566-rides", SHIPPED, USER_BINDINGS);
+            for action in ["tool.invoke", "web.fetch", "web.search"] {
+                let d = decided(&shipped, &rides(action));
+                assert!(permitted(&d), "{action}: {d:?}");
+            }
+            for action in ["web.fetch", "web.search"] {
+                let (_w, withdrawn) = composed(
+                    &format!("web-566-rides-{action}"),
+                    &without(&[action]),
+                    USER_BINDINGS,
+                );
+                assert_eq!(
+                    decided(&withdrawn, &rides(action)),
+                    denied(&format!("role user: no rule for {action}"))
+                );
+                assert!(permitted(&decided(&withdrawn, &rides("tool.invoke"))));
+            }
+            let refused = format!("{SHIPPED}    deny:\n      - \"web.search\"\n");
+            let (_d, deny) = composed("web-566-rides-denied", &refused, USER_BINDINGS);
+            assert_eq!(
+                decided(&deny, &rides("web.search")),
+                denied("denied by role grant web.search")
+            );
+            let mut off_site = rides("web.fetch");
+            off_site.resource.0.insert(
+                maknae_security::RESOURCE_NET_TARGET,
+                AttrValue::Str("evil.example:443".into()),
+            );
+            assert_eq!(
+                decided(&shipped, &off_site),
+                denied("net.connect: evil.example:443 is not one of the grant's sites")
+            );
+        }
+
+        #[test]
+        fn net_connect_for_a_web_grant_does_not_need_tool_invoke() {
+            let (_g, pdp) = composed("web-566-no-tool", &without(&["tool.invoke"]), USER_BINDINGS);
+            assert_eq!(
+                decided(&pdp, &rides("tool.invoke")),
+                denied("role user: no rule for tool.invoke")
+            );
+            for action in ["web.fetch", "web.search"] {
+                let d = decided(&pdp, &rides(action));
+                assert!(permitted(&d), "{action}: {d:?}");
+            }
+        }
+
+        #[test]
+        fn net_connect_without_grant_action_is_indeterminate() {
+            let (_g, pdp) = composed("web-566-no-action", SHIPPED, USER_BINDINGS);
+            for v in [
+                None,
+                Some(AttrValue::Str("net.connect".into())),
+                Some(AttrValue::Str("tool.catalog".into())),
+                Some(AttrValue::Str("web.*".into())),
+                Some(AttrValue::Str("".into())),
+                Some(AttrValue::Bool(true)),
+                Some(AttrValue::Set(["web.fetch".to_string()].into())),
+            ] {
+                assert_eq!(
+                    decided(&pdp, &riding(v.clone())),
+                    denied("indeterminate operand blocks (fail-closed)"),
+                    "{v:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn mandatory_operands_abstain_on_web() {
+            let (_g, pdp) = composed("web-566-abstain", SHIPPED, USER_BINDINGS);
+            let agent = maknae_config::AgentId::parse("hobi").unwrap();
+            let task = crate::handler::TaskStamp {
+                id: maknae_proto::TaskId([1; 16]),
+                tasker: "users/1001".into(),
+                root: "users/1001".into(),
+                start: 0,
+            };
+            let on_agent = |action: &str| {
+                let mut r = asked(2001, action, "example.com:443", &["example.com"]);
+                r.subject = crate::handler::stamp_subject(
+                    2001,
+                    None,
+                    &Stamp::Agent {
+                        agent: &agent,
+                        task: Some(&task),
+                    },
+                );
+                r
+            };
+            let sensitive = pdp.sensitive_now();
+            let operands: [&dyn Authorizer; 3] = [
+                pdp.ceiling(),
+                &crate::sensitive_authz::SensitiveAuthorizer::new(&sensitive),
+                &crate::partition_authz::PartitionOperand,
+            ];
+            for action in ["web.fetch", "web.search"] {
+                for r in [
+                    asked(nobody(), action, "example.com:443", &["example.com"]),
+                    on_agent(action),
+                ] {
+                    for op in operands {
+                        assert!(
+                            matches!(op.decide(&r), Verdict::NotApplicable { .. }),
+                            "{action}: {:?}",
+                            op.decide(&r)
+                        );
+                    }
+                }
+                let d = decided(
+                    &pdp,
+                    &asked(nobody(), action, "example.com:443", &["example.com"]),
+                );
+                assert!(permitted(&d), "{action}: {d:?}");
+            }
+        }
+
+        #[test]
+        fn the_shipped_authz_grants_web_to_user_and_admin() {
+            let (_u, users) = composed("web-566-shipped-user", SHIPPED, USER_BINDINGS);
+            let (_a, admins) = shipped_composition_with("", None);
+            let admin = nix::unistd::geteuid().as_raw();
+            for action in ["web.fetch", "web.search"] {
+                for (pdp, uid) in [(&users, nobody()), (&admins, admin)] {
+                    let d = decided(
+                        pdp,
+                        &asked(uid, action, "example.com:443", &["example.com"]),
+                    );
+                    assert!(permitted(&d), "{action} {uid}: {d:?}");
+                }
+                for role in ["admin", "user"] {
+                    let block = SHIPPED
+                        .split(&format!("\n  {role}:\n"))
+                        .nth(1)
+                        .unwrap()
+                        .split("\n\n")
+                        .next()
+                        .unwrap();
+                    assert!(
+                        block.contains(&format!("      - \"{action}\"\n")),
+                        "{role} {action}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -750,7 +750,7 @@ expect_accept "feature-resolution-pin/clean" "feature-resolution-pin: ok" \
 VOCAB_DEFAULT='pub(crate) const ACTION_VOCABULARY: [&str; 1] = ["admin.status"];'
 VOCAB_ROW='action-vocab	admin.status	subject-limitable	a `subjects:` actions list may limit it; it never grants'
 CHANNEL_DEFAULT='pub const CHANNEL_ACTIONS: &[&str] = &["net.connect"];'
-CHANNEL_ROW="channel-action	net.connect	tool-invoke-grant	decided on its own channel, never for a Verb; permitted only on the role's \`tool.invoke\` grant"
+CHANNEL_ROW="channel-action	net.connect	grant-action	decided on its own channel, never for a Verb; permitted only on the role's grant of the action the proxy grant was minted for"
 # Every fixture carries this vocabulary line and its row together (#608), and the channel
 # line and its row (#566).
 vocab_fixture() { # <manifest-body> — builds a minimal repo the gate can read
