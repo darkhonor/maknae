@@ -788,7 +788,7 @@ mod tests {
             format!("fn f(g: &Grant) {{ g.{o}(); }}"),
             format!("use url::Url;\nfn f(g: &Grant) {{ g.{o}; }}"),
             format!("use url::Url;\nfn f(g: &Grant) {{ g.{o}_site(); }}"),
-            format!("fn f() {{ GrantOrigin::Web; }}"),
+            "fn f() { GrantOrigin::Web; }".to_string(),
         ] {
             assert_eq!(url_origin_call(&miss), None, "{miss}");
         }
