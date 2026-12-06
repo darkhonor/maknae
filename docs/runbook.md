@@ -1239,7 +1239,7 @@ A close that arrives after its ticket expired is recorded once as `expired, not 
    sudo jq -c 'select(.action == "web.fetch" or .action == "web.search") | {ts, action, result: .outcome.result, reason: .outcome.reason, object, web}' /var/log/maknae/audit.jsonl | tail
    ```
 
-Each call is one record, `web.fetch` or `web.search`. Its `object` is the `host:port` it was decided for, and its `web` block carries the `invocation` of a permitted call, the `stage` of a refused one and, for a search, `query_bytes`, the query's length. It never carries the identity, the URL's path or query, or the query's text. Each connection the call opens is a `proxy.connection.*` record with the same invocation (above). Every refusal answers the model `Unauthorized`; the stage says why:
+Each call is one record, `web.fetch` or `web.search`. Its `object` is the `host:port` it was decided for, and its `web` block carries the `invocation` of a permitted call, the `stage` of a refused one and, for a search, `query_bytes`, the query's length. It never carries the identity, the URL's path or query, or the query's text. Each connection the call opens is a `proxy.connection.*` record with the same invocation (above). Every refusal answers the loop `Unauthorized`, and the model is told only `unavailable — do not retry`; the reason is in the trail, and its stage says why:
 
 | Stage | Why |
 |---|---|
@@ -1253,7 +1253,7 @@ Each call is one record, `web.fetch` or `web.search`. Its `object` is the `host:
 | `policy` | An `actions:` limit, a contained account, or another refusal of the policy. |
 | `unavailable` | The decision could not be made, or no identity could be minted. |
 
-A permitted call can still fail in the tool. It tells the model why: `the proxy listener at <address> is uid <n>'s, not _maknae-proxy's` (`web.proxy` names another listener), `the proxy listener at <address> could not be attributed: <why>` (nothing listens there, so check that `maknae-proxy` is running; or the socket table could not be read, which on an SELinux or AppArmor host means a policy module or profile that does not let the caller read `/proc/net/tcp`), a content type it does not accept, or the proxy's `403` or `503` ([5. What the answers mean](#5-what-the-answers-mean)).
+A permitted call can still fail in the tool. The model is told the same `unavailable — do not retry`; the reason goes to the person, or to the agent's journal, as a line `maknae: web call failed: <why>`, where `<why>` is one of: `the proxy listener at <address> is uid <n>'s, not _maknae-proxy's` (`web.proxy` names another listener), `the proxy listener at <address> could not be attributed: <why>` (nothing listens there, so check that `maknae-proxy` is running; or the socket table could not be read, which on an SELinux or AppArmor host means a policy module or profile that does not let the caller read `/proc/net/tcp`), a content type it does not accept, or the proxy's `403` or `503` ([5. What the answers mean](#5-what-the-answers-mean)).
 
 ### Teardown
 
