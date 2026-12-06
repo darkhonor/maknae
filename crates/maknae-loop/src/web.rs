@@ -739,15 +739,65 @@ mod tests {
         }
     }
 
+    fn url_origin_call(text: &str) -> Option<&'static str> {
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        let mut tokens = Vec::new();
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            let len = if ident(c) {
+                rest.find(|c: char| !ident(c)).unwrap_or(rest.len())
+            } else {
+                c.len_utf8()
+            };
+            if !c.is_whitespace() {
+                tokens.push(&rest[..len]);
+            }
+            rest = &rest[len..];
+        }
+        let has = |seq: &[&str]| tokens.windows(seq.len()).any(|w| w == seq);
+        let origin = concat!("orig", "in");
+        let module = concat!("quir", "ks");
+        let names_url = has(&["url", ":", ":"]) || has(&["Url"]);
+        if has(&["Url", ":", ":", origin]) || has(&["Url", ">", ":", ":", origin]) {
+            Some(concat!("Url::orig", "in"))
+        } else if has(&[module, ":", ":", origin]) || (names_url && has(&[module])) {
+            Some(concat!("url::quir", "ks"))
+        } else if names_url && has(&[".", origin, "("]) {
+            Some(concat!(".orig", "in() in a file that names url"))
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn the_url_origin_scan_finds_the_calls_and_only_them() {
+        let o = concat!("orig", "in");
+        let q = concat!("quir", "ks");
+        for hit in [
+            format!("use url::Url;\nfn f(u: &Url) {{ u.{o}(); }}"),
+            format!("use url::Url;\nfn f(u: &Url) {{ u . {o} (); }}"),
+            format!("fn f(u: &url::Url) {{ url::Url::{o}(u); }}"),
+            format!("fn f(u: &url::Url) {{ <url::Url> :: {o}(u); }}"),
+            format!("fn f(u: &url::Url) {{ url::{q}::{o}(u); }}"),
+            format!("use url::{q}::{{self, {o}}};"),
+            format!("use url::{{{q}, Url}};"),
+        ] {
+            assert!(url_origin_call(&hit).is_some(), "missed: {hit}");
+        }
+        for miss in [
+            format!("fn f(g: &Grant) {{ g.{o}(); }}"),
+            format!("use url::Url;\nfn f(g: &Grant) {{ g.{o}; }}"),
+            format!("use url::Url;\nfn f(g: &Grant) {{ g.{o}_site(); }}"),
+            format!("fn f() {{ GrantOrigin::Web; }}"),
+        ] {
+            assert_eq!(url_origin_call(&miss), None, "{miss}");
+        }
+    }
+
     #[test]
     fn no_code_calls_url_origin() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut stack = vec![root.join("crates"), root.join("bins")];
-        let needles = [
-            concat!(".orig", "in()"),
-            concat!("quirks::orig", "in"),
-            concat!("Url::orig", "in"),
-        ];
         let mut seen = 0;
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
@@ -759,8 +809,8 @@ mod tests {
                 } else if path.extension() == Some("rs".as_ref()) {
                     seen += 1;
                     let text = std::fs::read_to_string(&path).unwrap();
-                    for n in needles {
-                        assert!(!text.contains(n), "{} calls {n}", path.display());
+                    if let Some(n) = url_origin_call(&text) {
+                        panic!("{} calls {n}", path.display());
                     }
                 }
             }
