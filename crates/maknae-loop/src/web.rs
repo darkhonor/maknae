@@ -104,12 +104,12 @@ fn header(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> Option
         .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
 }
 
-/// Appends at most `cap - buf.len()` bytes and says whether `buf` is now full; with
-/// `cap <= buf.capacity()` it never reallocates.
-fn fill(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> bool {
-    let take = chunk.len().min(cap - buf.len());
+/// Appends what fits in `buf`'s spare capacity, so it never reallocates, and says whether
+/// `buf` is now full.
+fn fill(buf: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    let take = chunk.len().min(buf.capacity() - buf.len());
     buf.extend_from_slice(&chunk[..take]);
-    buf.len() == cap
+    buf.len() == buf.capacity()
 }
 
 async fn read(permit: &WebPermitted, filter: &ValueFilter) -> Result<Fetched, FetchError> {
@@ -149,7 +149,7 @@ async fn read(permit: &WebPermitted, filter: &ValueFilter) -> Result<Fetched, Fe
     buf.try_reserve_exact(cap)
         .map_err(|_| FetchError::Transport(format!("cannot hold a {cap}-byte body")))?;
     while let Some(chunk) = resp.chunk().await.map_err(transport)? {
-        if fill(&mut buf, &chunk, cap) {
+        if fill(&mut buf, &chunk) {
             break;
         }
     }
@@ -356,15 +356,39 @@ mod tests {
     fn a_body_buffer_never_grows_past_its_preallocation() {
         let mut buf = Vec::with_capacity(5);
         let (cap, at) = (buf.capacity(), buf.as_ptr());
-        assert!(!fill(&mut buf, b"ab", cap));
-        assert!(!fill(&mut buf, b"", cap));
-        assert!(fill(&mut buf, b"cdefgh", cap));
-        assert_eq!(buf, b"abcde");
+        assert!(!fill(&mut buf, b"ab"));
+        assert!(!fill(&mut buf, b""));
+        assert!(fill(&mut buf, &b"cdefghijkl"[..cap]));
+        assert!(fill(&mut buf, b"more"));
+        assert_eq!(buf.len(), cap);
         assert_eq!((buf.capacity(), buf.as_ptr()), (cap, at));
-        let mut exact = Vec::with_capacity(3);
-        let cap = exact.capacity();
-        assert!(fill(&mut exact, b"xyz", cap));
-        assert_eq!(exact, b"xyz");
+        let mut unreserved = Vec::new();
+        assert!(fill(&mut unreserved, b"x"));
+        assert_eq!((unreserved.len(), unreserved.capacity()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn read_holds_the_body_only_in_what_it_reserved() {
+        crypto();
+        let body = vec![b'z'; 3000];
+        let fake = serve(response("200 OK", &[("content-type", "text/plain")], &body)).await;
+        let got = fetch(
+            &permit(fake.addr, "http://site.example:8080/", 2000),
+            &filter(),
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!((got.body.len(), got.truncated), (2000, true));
+        let small = serve(response("200 OK", &[("content-type", "text/plain")], b"ok")).await;
+        let got = fetch(
+            &permit(small.addr, "http://site.example:8080/", 2000),
+            &filter(),
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!((got.body.as_str(), got.truncated), ("ok", false));
     }
 
     #[tokio::test]

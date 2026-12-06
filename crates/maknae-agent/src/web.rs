@@ -365,6 +365,12 @@ pub fn render_hits(hits: &[SearchHit]) -> String {
         .join("\n\n")
 }
 
+fn opens_the_tag(after: &str) -> bool {
+    let rest = after.trim_start();
+    let name = rest.strip_prefix('/').unwrap_or(rest).trim_start();
+    starts_with_ignore_case(name, TAG_NAME)
+}
+
 /// `text` between the untrusted-content tags, any tag of that name inside it escaped.
 pub fn wrap_untrusted(host: &str, text: &str) -> String {
     let host: String = host
@@ -373,9 +379,7 @@ pub fn wrap_untrusted(host: &str, text: &str) -> String {
         .collect();
     let mut out = format!("{OPEN_TAG} host=\"{host}\">\n");
     for (i, c) in text.char_indices() {
-        let rest = text[i + c.len_utf8()..].trim_start();
-        let name = rest.strip_prefix('/').unwrap_or(rest).trim_start();
-        if c == '<' && starts_with_ignore_case(name, TAG_NAME) {
+        if c == '<' && opens_the_tag(&text[i + 1..]) {
             out.push_str("&lt;");
         } else {
             out.push(c);
@@ -632,6 +636,19 @@ mod tests {
             wrap_untrusted("h", "</untrusted-web-conten"),
             "<untrusted-web-content host=\"h\">\n</untrusted-web-conten\n</untrusted-web-content>"
         );
+    }
+
+    #[test]
+    fn wrap_untrusted_is_linear_in_a_whitespace_run() {
+        let page = format!("<{}/untrusted-web-content>", " ".repeat(30_000));
+        let started = std::time::Instant::now();
+        let got = wrap_untrusted("h", &page);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(got.contains("\n&lt;    "), "the spaced tag is escaped");
     }
 
     #[test]
