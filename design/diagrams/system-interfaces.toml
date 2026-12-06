@@ -263,9 +263,9 @@ n = "I12"
 from = "tool"
 to = "proxy"
 status = "built"
-mechanism = "TCP to the loopback listeners 127.0.0.1:9797 and [::1]:9797 (proxy.yaml `listen:`; a non-loopback address is refused at load); a plain http request is forwarded in absolute form and an https request is a CONNECT; the client sends `Proxy-Authorization: Basic` over `maknae:<identity>`, where the identity is 64 lowercase hex characters. On Linux the connecting uid is read from /proc/net/tcp and /proc/net/tcp6; on macOS it is not read and the identity is a bearer. The listener and the launch-time identity hand-off are built, but no launch helper is installed (#755): `NoHelper` refuses every launch, so no Maknae-launched tool reaches the listeners yet, and a tool container has no route to them until the relay is built."
+mechanism = "TCP to the loopback listeners 127.0.0.1:9797 and [::1]:9797 (proxy.yaml `listen:`; a non-loopback address is refused at load); a plain http request is forwarded in absolute form and an https request is a CONNECT; the client sends `Proxy-Authorization: Basic` over `maknae:<identity>`, where the identity is 64 lowercase hex characters. On Linux the connecting uid is read from /proc/net/tcp and /proc/net/tcp6; on macOS it is not read and the identity is a bearer. A person's `web_fetch` and `web_search` reach the listeners from the `maknae` loop at `web.proxy`, under a per-call identity, after the loop has checked on Linux that the listener is `_maknae-proxy`'s. The launch-time identity hand-off is built, but no launch helper is installed (#755): `NoHelper` refuses every launch, so no Maknae-launched tool reaches the listeners yet, and a tool container has no route to them until the relay is built."
 identity = "the proxy identity, decided by maknaed together with the connecting uid; a request without a valid one gets a 407 challenge or a refusal"
-evidence = "packaging/common/proxy.yaml · crates/maknae-config/src/proxy_file.rs:138 · crates/maknae-io/src/tcp_owner.rs:26 · bins/maknae-proxy/src/boot.rs:361 · bins/maknae-proxy/src/boot.rs:464 · crates/maknae-loop/src/launch.rs:106 · crates/maknae-loop/src/launch.rs:203"
+evidence = "packaging/common/proxy.yaml · crates/maknae-config/src/proxy_file.rs:138 · crates/maknae-io/src/tcp_owner.rs:26 · bins/maknae-proxy/src/boot.rs:361 · bins/maknae-proxy/src/boot.rs:464 · crates/maknae-loop/src/launch.rs:106 · crates/maknae-loop/src/launch.rs:203 · crates/maknae-loop/src/web.rs · crates/maknae-kernel/src/web_verb.rs"
 
 [[iface]]
 n = "I13"
@@ -291,9 +291,9 @@ n = "I15"
 from = "agentd"
 to = "proxy"
 status = "built"
-mechanism = "A path the fence (P4) permits, not a connection the Agent Daemon opens: a process of the agent account may reach the same loopback listeners as I12, at each `listen:` address in proxy.yaml. No launch helper is installed (#755); `NoHelper` refuses every launch, so no Maknae-launched tool reaches the listeners yet. Once one is, a tool whose signed launch says network via proxy is handed a proxy identity at launch, and one whose launch does not say so is handed none."
-identity = "the proxy identity delivered at launch, decided by maknaed with the connecting uid"
-evidence = "crates/maknae-config/src/agent_fence.rs · crates/maknae-loop/src/launch.rs:106 · crates/maknae-loop/src/launch.rs:203 · crates/maknae-loop/src/agent.rs:157 · bins/maknae-proxy/src/policy.rs:60"
+mechanism = "The fence (P4) admits the agent account to the same loopback listeners as I12, at each `listen:` address in proxy.yaml. The Agent Daemon opens these connections itself for the model's `web_fetch` and `web_search`: maknaed decides each call as web.fetch or web.search and mints a per-call identity for its one site, and the loop checks on Linux that the listener at `web.proxy` is `_maknae-proxy`'s (it reads /proc/net/tcp and /proc/net/tcp6) before it sends the identity. SELinux allows maknae_agentd_t name_connect on maknae_proxy_port_t. No launch helper is installed (#755); `NoHelper` refuses every launch, so no Maknae-launched tool reaches the listeners yet. Once one is, a tool whose signed launch says network via proxy is handed a proxy identity at launch, and one whose launch does not say so is handed none."
+identity = "the per-call identity of a web call, or the proxy identity delivered at launch; decided by maknaed with the connecting uid"
+evidence = "crates/maknae-config/src/agent_fence.rs · crates/maknae-loop/src/launch.rs:106 · crates/maknae-loop/src/launch.rs:203 · crates/maknae-loop/src/agent.rs:157 · bins/maknae-proxy/src/policy.rs:60 · crates/maknae-loop/src/web.rs · crates/maknae-kernel/src/web_verb.rs · packaging/common/maknae.te"
 
 [[iface]]
 n = "I16"
@@ -330,6 +330,39 @@ class = "platform"
 mechanism = "The SELinux policy module maknae confines maknaed_t, with separate types for etc, private, secret, audit and runtime, plus maknae_vault_port_t on the outbound leg. Debian and Ubuntu get an equivalent AppArmor 3.x profile."
 identity = "the daemon's own domain — maknaed_t, entered via maknaed_exec_t"
 evidence = "packaging/common/maknae.te · packaging/common/maknae.fc · packaging/deb/apparmor/usr.bin.maknaed"
+
+[[iface]]
+n = "P1"
+from = "mac"
+to = "egress"
+status = "built"
+class = "platform"
+route = { leave = 0.25, via = -190, arrive = 0.5, label_up = 30 }
+mechanism = "The same module confines maknae-egress in maknae_egress_t, entered from maknae_egress_exec_t under NNP. It reads its own configuration and bounds types, accepts maknaed's unix connection, connects out to the Vault port and the HTTP ports, and is denied the audit, secret and state types. Debian and Ubuntu get the AppArmor profile maknae-egress."
+identity = "the Egress Daemon's own domain — maknae_egress_t, entered via maknae_egress_exec_t"
+evidence = "packaging/common/maknae.te:26 · packaging/common/maknae.fc · packaging/deb/apparmor/usr.bin.maknae-egress"
+
+[[iface]]
+n = "P1"
+from = "mac"
+to = "agentd"
+status = "built"
+class = "platform"
+route = { leave = 0.6, via = -202, arrive = 0.2, label_up = -45 }
+mechanism = "The same module confines maknae-agentd in maknae_agentd_t, entered from maknae_agentd_exec_t under NNP. It reads its own configuration types, writes only the agent homes, connects by unix socket only to maknaed_t, and by TCP only to the Vault port, the proxy's port maknae_proxy_port_t and DNS; it reads the host's TCP socket table for the web tools' listener check, and executes nothing but itself. Debian and Ubuntu get the AppArmor profile maknae-agentd."
+identity = "the Agent Daemon's own domain — maknae_agentd_t, entered via maknae_agentd_exec_t"
+evidence = "packaging/common/maknae.te:95 · packaging/common/maknae.fc · packaging/deb/apparmor/usr.bin.maknae-agentd"
+
+[[iface]]
+n = "P1"
+from = "mac"
+to = "proxy"
+status = "built"
+class = "platform"
+route = { leave = 0.9, via = -214, arrive = 0.2, label_up = -215 }
+mechanism = "The same module confines maknae-proxy in maknae_proxy_t, entered from maknae_proxy_exec_t under NNP. It reads only proxy.yaml and the socket table, binds only maknae_proxy_port_t, connects out to any TCP port because maknaed, not the port, decides the destination, and connects by unix socket only to maknaed_t. Debian and Ubuntu get the AppArmor profile maknae-proxy."
+identity = "the proxy's own domain — maknae_proxy_t, entered via maknae_proxy_exec_t"
+evidence = "packaging/common/maknae.te:398 · packaging/common/maknae.fc · packaging/deb/apparmor/usr.bin.maknae-proxy"
 
 [[iface]]
 n = "P2"

@@ -21,7 +21,6 @@ impl Plane {
         }
     }
 
-    /// Config-file prefix (`<prefix>-approle-id`, `<prefix>-secret-id`); only the kernel plane has an AppRole.
     pub fn config_prefix(&self) -> Option<&'static str> {
         match self {
             Plane::Kernel => Some("maknaed"),

@@ -641,7 +641,7 @@ proc_net_max_bytes: 4194304
 
 | Key | Type, unit | Required | Meaning |
 |---|---|---|---|
-| `listen` | list of `address:port` strings | yes, at least one | Where the proxy accepts. **Loopback only:** only `127.0.0.1` and `::1` are admitted, and anything else (a LAN address, `0.0.0.0`, `::`) refuses the load. Port 0 and a repeated entry refuse the load. IPv6 is bracketed. |
+| `listen` | list of `address:port` strings | yes, at least one | Where the proxy accepts. **Loopback only:** only `127.0.0.1` and `::1` are admitted, and anything else (a LAN address, `0.0.0.0`, `::`) refuses the load. Port 0 and a repeated entry refuse the load. IPv6 is bracketed. `maknae.yaml`'s `web.proxy` must name one of these addresses (§6.9). |
 | `kernel_socket` | absolute path | no | The socket `maknaed` answers on. Defaults to the platform path (`/run/maknae/proxy.sock`; `/usr/local/var/run/maknae-proxy/proxy.sock` on macOS). It must be the path `proxy.socket_path` gives `maknaed` (§6.8), and the socket's listener must be the account `_maknae` or root, which the proxy checks before it serves. |
 | `bounds.head_read_ms` | milliseconds | yes | Time to read a request head. |
 | `bounds.head_max_bytes` | bytes | yes | Largest request or response head. The engine refuses a value below 8192. |
@@ -686,6 +686,8 @@ proc_net_max_bytes: 4194304
 > | `deployment` | `mode`, `account_source` (§6.5) |
 > | `board` | `enabled` (§6.7) |
 > | `proxy` | `socket_path` (§6.8) |
+> | `web` | `proxy`, `sites`, `max_bytes`, `timeout_ms`, `search` (§6.9) |
+> | `web.search` | `engine`, `url` (§6.9) |
 >
 > The CLI's own `maknae.yaml` registers `vault`, `transport` and `agent` only (`bins/maknae/src/cli.rs`), so any other section there — a `provider:` block included — refuses every CLI verb with `UnknownSection`. Standalone documents close their keys the same way: `egress-bounds.yaml` (§6.1.3), `providers.yaml` (§6.1.1) and `authz.yaml`.
 >
@@ -746,7 +748,7 @@ maknae baseline-accept <hash>        # the 64-character hash baseline-show print
 |---|---|
 | `principal`, and `providers` while it stays non-empty | **live**: the next decision uses it |
 | `audit.readers` | **live**: no restart; `maknaed` reads nothing from it. The grant follows the file: the packages and the runbook's "Grant the declared readers" block read `maknae.yaml`, and the accept records the list and resolves each account (§6.3) |
-| everything else, including all of `core.handling`: adding the block, the ceiling and its level, `accreditation_ref` and `policy` (the classification system); every other `core` key, `vault`, `deployment`, `transport`, `egress`, `forges`, `board`, `lake`, the other `audit` keys, `providers` going from empty to non-empty or back, and a section added or removed | **by restart** |
+| everything else, including all of `core.handling`: adding the block, the ceiling and its level, `accreditation_ref` and `policy` (the classification system); every other `core` key, `vault`, `deployment`, `transport`, `egress`, `forges`, `board`, `web`, `lake`, the other `audit` keys, `providers` going from empty to non-empty or back, and a section added or removed | **by restart** |
 
 A set that contains any restart change applies by restart as a whole. A live accept is persisted, then installed in one step once the decisions in flight have finished; no decision sees part of it. A restart accept is persisted and checkpointed, then `maknaed` stops admitting connections (each is closed unserved, recorded as `connect` denied `draining to apply an accepted baseline`), lets the requests in flight finish under the old baseline, and exits **6**. systemd (`Restart=on-failure`) and launchd (`KeepAlive` with `SuccessfulExit` false) start it again, and the new process runs the accepted baseline. A live accept whose install fails after the persist applies by restart in the same way. A restart accept whose persist fails after admission stopped exits 1, and the supervisor restarts the daemon on the unchanged baseline, with the set still pending.
 
@@ -942,7 +944,7 @@ an `UnknownSection` error.
 
 ## 6. Extension sections
 
-A section the daemon does not register is `ConfigError::UnknownSection`, which **refuses boot** and names the file it came from: `unknown config section '<section>' in '<path>' (no registered spec)`. The registered set is `crates/maknae-kernel/src/boot.rs`'s `boot_specs()` — `lake`, `vault`, `transport`, `audit`, `principal`, `providers`, `forges`, `egress`, `deployment`, `board`, plus `core` — so every row below marked Forthcoming or Withdrawn stops the daemon if written, rather than being ignored. Of the extension sections, `providers` (§6.1), `egress` (§6.2), `audit` (§6.3), `deployment` (§6.5), `forges` (§6.6) and `board` (§6.7) can be configured today.
+A section the daemon does not register is `ConfigError::UnknownSection`, which **refuses boot** and names the file it came from: `unknown config section '<section>' in '<path>' (no registered spec)`. The registered set is `crates/maknae-kernel/src/boot.rs`'s `boot_specs()` — `lake`, `vault`, `transport`, `audit`, `principal`, `providers`, `forges`, `egress`, `deployment`, `board`, `proxy`, `web`, plus `core` — so every row below marked Forthcoming or Withdrawn stops the daemon if written, rather than being ignored. Of the extension sections, `providers` (§6.1), `egress` (§6.2), `audit` (§6.3), `deployment` (§6.5), `forges` (§6.6), `board` (§6.7), `proxy` (§6.8) and `web` (§6.9) can be configured today.
 
 | Section | Owner | Status |
 |---|---|---|
@@ -952,6 +954,8 @@ A section the daemon does not register is `ConfigError::UnknownSection`, which *
 | `egress` | where `maknaed` finds the egress deputy, and the outer bound on one provider call (#240) — **see §6.2** | **Shipped** |
 | `deployment` | the kind of host `maknaed` runs on, and the account-state source it asks (#115) — **see §6.5** | **Shipped**; required |
 | `board` | the site switch for the agent message board (#698) — **see §6.7** | **Shipped** |
+| `proxy` | where `maknaed` answers `maknae-proxy` (#566) — **see §6.8** | **Shipped** |
+| `web` | the `web_fetch` and `web_search` tools: their sites, proxy and bounds (#566) — **see §6.9** | **Shipped** |
 | `provider` | the single registered provider, replaced by `providers` (#153) | Withdrawn — **writing it refuses boot** |
 | `llm` | LLM-provider authentication, replaced by `provider` and then `providers` | Withdrawn — **writing it refuses boot** |
 | `channels` | channel/comms adapters (Discord, Matrix, …) | Forthcoming |
@@ -1382,7 +1386,7 @@ board: true
 - Without `permissions`, the agent holds no file access beyond its tasks right. `permissions.allow` replaces the site allow list for the agent and adds to the right.
 - A `permissions.deny` whose path is `~/tasks` or begins `~/tasks/`, and an `actions.deny` that covers `session.new`, `session.prompt`, `session.close`, `tool.catalog`, `board.post` or `board.read` (`session.*`, `tool.*` and `board.*` included), refuse the reload. Any other deny loads and is outranked inside `~/tasks`.
 - `actions` limits `fs.stat` and `fs.list` by its `fs.read` entry; naming either refuses the reload (§2.5).
-- `actions` also limits `net.connect`, the action `maknaed` decides for each connection a tool opens through `maknae-proxy`. An agent with an `actions:` key that calls entries routed `network: { via: maknae-proxy }` must list `net.connect` (or `net.*`) beside `tool.invoke`; otherwise each of those connections is refused at stage `policy`. The same holds for a `subjects:` entry's `actions:` in `authz.yaml`.
+- `actions` also limits `net.connect`, the action `maknaed` decides for each connection opened through `maknae-proxy`. An agent with an `actions:` key that calls entries routed `network: { via: maknae-proxy }` must list `net.connect` (or `net.*`) beside `tool.invoke`, and one that uses the web tools must list `net.connect` beside `web.fetch` or `web.search` (§6.9); otherwise each of those connections is refused at stage `policy`. The same holds for a `subjects:` entry's `actions:` in `authz.yaml`. Neither web action is in the tasks right.
 - `admin.*` is always refused to an agent, except `admin.whoami`; no file can grant it.
 - `agent.control`, the notice poll on the control socket, comes with enrollment and is decided before the agent's `policy.yaml`: no file can grant it or deny it, and naming `agent.control` (or `agent.*`) in an `actions:` list or a role's `allow` refuses the reload. Containing the agent (binding its account under `adversary`) refuses its polls, which ends its working task.
 - `taskers` names who may task this agent with `session.task`: account names, `uid:<n>` entries and `agent:<id>` entries. Without the key, only people may task it; another agent may task it only when listed. `taskers: []` admits nobody. Each tasker also needs `session.task` from its own role; the shipped `authz.yaml` grants it to `admin` and `user`. How tasks are stored and bounded, and the partition each works in, are in §2.6.
@@ -1505,6 +1509,37 @@ proxy:
 - A mode with no client listener leaves the socket unbound, and `maknaed` says so in the journal (`maknaed: <path> is not bound: <why>`).
 - The proxy's own bounds are not here; they are `proxy.yaml` (§2.10).
 
+### 6.9 The `web` section (#566)
+
+The `web_fetch` and `web_search` tools. Absent, both are off: the model is not offered them, and a request for either is refused `web tools are not configured`. Each call is an ordinary `maknae-proxy` client: `maknaed` decides it, mints a proxy identity for that one call, and decides every connection under it (runbook, [Enable the web tools](runbook.md#enable-the-web-tools)).
+
+```yaml
+web:
+  proxy: "127.0.0.1:9797"
+  sites: [example.com, "docs.rs:443", "intranet.example:8080"]
+  max_bytes: 262144
+  timeout_ms: 15000
+  search:
+    engine: searxng
+    url: https://search.example.com
+```
+
+| Key | Type, unit | Required | Meaning |
+|---|---|---|---|
+| `proxy` | `ip:port` | yes | The `maknae-proxy` listener the tools connect to. Loopback only, and a port other than 0. **It must equal one of `proxy.yaml`'s `listen:` addresses** (§2.10); `maknaed` does not read `proxy.yaml`, so nothing checks that they agree. On Linux the tool reads `/proc/net/tcp` and `/proc/net/tcp6` before it sends the identity and refuses the call unless the listener at this address is the `_maknae-proxy` account's. macOS reads no listener owner, so there a value that names another listener sends it the call's identity and URL. |
+| `sites` | list of sites | yes, at least one | The sites `web_fetch` may reach, for people and agents alike, in the `tools.yaml` site grammar (§2.8): `host`, `host:port`, `[v6]`, `[v6]:port` or an address. A portless site admits `https` on 443. A plain `http` URL to a listed host needs a site that names its port (`example.com:80`), or it is refused. There is no `*` site. |
+| `max_bytes` | bytes | yes | The most bytes of a response body one call reads; the connection is dropped there, and the text is cut on a character boundary and marked truncated. The tool reserves this much for each call before it reads, so a value it cannot hold refuses the call. No default; the shipped example's value **has not been measured**. |
+| `timeout_ms` | milliseconds | yes | The bound on one call, and the lifetime of its proxy identity. No default. |
+| `search` | map | no | The search engine `web_search` asks. Without it only `web_fetch` is offered, and `web_search` is refused `web search is not configured`. `engine: duckduckgo` takes no `url` and reaches `html.duckduckgo.com:443`. `engine: searxng` needs `url`, an `https` URL with a host and no userinfo, query or fragment; the search is `<url>/search?format=json&q=<query>`, and the engine's host and port are the only site a search reaches. The engine's site need not be in `sites`. |
+
+**Who may call them.** Each call is decided as its own action, `web.fetch` or `web.search`, on the role's grant; `web.fetch` does not stand in for `web.search`, and `web.*` names both. The shipped `authz.yaml` grants both to `admin` and `user`; `guest` holds neither. An `actions:` allow list, in a `subjects:` entry of `authz.yaml` or an agent's `policy.yaml`, must list the web action **and** `net.connect` (or `web.*` and `net.*`): the call is decided as the web action, and each connection under its identity as `net.connect`, so a list without `net.connect` permits the call and refuses its connection at stage `policy`. Neither action is in an agent's tasks right (§6.4).
+
+**Refused before the decision.** A call off the local lane (`web tools need the local lane`); an agent's call that cites no task; a URL that is not an absolute `https` or `http` URL with a host, that carries a user name or password, or that is `http` to a listed host none of whose matching sites names a port. Every refusal answers the client `Unauthorized`, and the trail records why (runbook).
+
+**What the model sees.** Text only: a `text/plain`, `text/markdown`, `text/html`, `application/xhtml+xml` or `application/json` body, HTML reduced to its text; any other type is refused. A redirect is not followed: the model is told its target and may fetch it in a new call. A search shows at most 10 results. The text is wrapped in `<untrusted-web-content host="...">`, and the call's own identity is masked wherever it appears. Fetched content informs and never authorizes.
+
+**Applies by restart.** `web` is a baseline section (§3.2): an edit applies by `maknae baseline-accept` and a restart, never by `SIGHUP`. `maknae config-show` discloses `proxy`, `sites`, `max_bytes` and `timeout_ms`; `search` is withheld, since a SearXNG URL can itself be a deployment secret.
+
 ---
 
 ## 7. Accepted YAML
@@ -1566,7 +1601,7 @@ boot gate (`crates/maknae-kernel/src/boot_gate.rs`).
 | A duplicate section name in the registration | `DuplicateSpec` |
 | `egress-bounds.yaml` read but refused: a missing `vault` block or key, a fragment outside `[A-Za-z0-9._/-]` or with an empty, `.`, `..` or `data` segment, a value over 256 bytes, a `call_timeout_ms` that is not an integer or is outside `1000..=440000` (§6.1.3). Reads `egress-bounds.yaml: <reason>`; an unknown key such as `key_vault_path_prefix` or `approle_mount` is `UnknownKey` | `InvalidEgressBounds` |
 | The `egress` section (§6.2): a non-map section, a value of the wrong type or out of range (#240) | `InvalidEgress` |
-| **A key no parser reads** — in `maknae.yaml`'s `core` (own level), `transport`, `audit`, `principal`, each `providers` entry, each `forges` entry, `egress`, `deployment`, `board`, `vault` and `vault.user_auth`; in `core.handling` and `core.handling.ceiling`; in `egress-bounds.yaml` and its `vault` block (`egress-bounds.yaml/vault`); in `providers.yaml` at its top level (`providers.yaml`), each entry (`providers.yaml/providers`) and each entry's `key` (`providers.yaml/providers/key`); and at `authz.yaml`'s map levels (the document, `permissions`, each role body under `roles:`/`destinations:`, each `subjects:` entry, and its `permissions`, `actions` and `models` maps — a mistyped ROLE NAME is `UnknownRole`, not this). **Not** `lake` or `core.identity`, which are deliberately open (§3) (#210) | **`UnknownKey`** |
+| **A key no parser reads** — in `maknae.yaml`'s `core` (own level), `transport`, `audit`, `principal`, each `providers` entry, each `forges` entry, `egress`, `deployment`, `board`, `web`, `web.search`, `vault` and `vault.user_auth`; in `core.handling` and `core.handling.ceiling`; in `egress-bounds.yaml` and its `vault` block (`egress-bounds.yaml/vault`); in `providers.yaml` at its top level (`providers.yaml`), each entry (`providers.yaml/providers`) and each entry's `key` (`providers.yaml/providers/key`); and at `authz.yaml`'s map levels (the document, `permissions`, each role body under `roles:`/`destinations:`, each `subjects:` entry, and its `permissions`, `actions` and `models` maps — a mistyped ROLE NAME is `UnknownRole`, not this). **Not** `lake` or `core.identity`, which are deliberately open (§3) (#210) | **`UnknownKey`** |
 | A present-but-malformed `core.handling` ceiling | `InvalidCeiling` |
 | `transport.prompt_max_bytes` outside 65536..=16777216 (default 1048576 since #372; it bounds prompt-class frames only, and control and attempt frames have fixed caps) | `InvalidTransport` |
 | The `providers` section (§6.1): not a list (a null `providers:` included), more than 32 entries, a duplicate `name`, an entry that is not a map, a missing or malformed `name`, `endpoint` or `models`, a malformed `reasoning_effort`, an `output_tokens_field` other than `max_completion_tokens` or `max_tokens`. Reads `invalid provider config: <reason>` | `InvalidProvider` |
@@ -1581,6 +1616,7 @@ boot gate (`crates/maknae-kernel/src/boot_gate.rs`).
 | `audit.readers` not a list of strings, an entry outside `^[a-z_][a-z0-9_-]{0,30}[$]?$`, or a name listed twice (§6.3) | `InvalidAudit` |
 | The `deployment` section (§6.5) absent or not a map, `mode` missing, not a string or not one of the three: `invalid deployment config: deployment.mode: <what was found>; it must be one of linux-host, macos-host, container`. An `account_source` other than `userdb` or `none`, `userdb` on `macos-host`, or any `account_source` on `container`: `invalid deployment config: deployment.account_source: <reason>` | `InvalidDeployment` |
 | The `board` section (§6.7) not a map, or `board.enabled` not a boolean: `invalid board config: board: not a map` or `invalid board config: board.enabled: not a boolean` | `InvalidBoard` |
+| The `web` section (§6.9) not a map; `proxy` missing, not a loopback `ip:port` or port 0; `sites` missing, empty or holding an entry that is not a site; `max_bytes` or `timeout_ms` missing, not an integer or not positive; `search` not a map, `engine` missing or not `searxng` or `duckduckgo`, a `searxng` engine without an `https` `url` with a host and no userinfo, query or fragment, or a `duckduckgo` engine with a `url`: `invalid web config: web.<key>: <reason>`, for example `invalid web config: web.sites: empty` | `InvalidWeb` |
 | At an accept or in `sudo maknae audit-readers`: an `audit.readers` account that is missing or refused (§6.3): `audit.readers <name>: <why>` | `InvalidAudit` |
 
 The baseline (§3.2) adds refusals of its own. At a start over an accepted baseline, a file that fails any row above is not a refusal: the daemon keeps the accepted baseline and records the files as an invalid change. A trail move (§6.3) to a file outside the current trail's directory is `the audit trail may move only within <directory>`, and to a file root has not prepared, the open's own refusal, for example `<path> is not append-only; prepare it with chattr +a (Linux) or chflags sappnd (macOS) as root`; at a start either leaves the current trail in use. Once an accepted baseline exists, a missing trail refuses to start (exit 1): `the audit trail <path> is missing; prepare it as the runbook's "Move the audit trail" step does, then start`. An accepted baseline that no longer validates refuses to start with `accepted baseline cannot start: <cause>` in the journal, at the exit code of the row that failed; the trail records `accepted baseline cannot start (cause in the journal)`.

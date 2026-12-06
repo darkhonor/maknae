@@ -39,7 +39,7 @@ deployment:
 # board: { enabled: true }   # the agent message board; off when absent
 
 # web:                       # the web_fetch and web_search tools; off when absent
-#   proxy: "127.0.0.1:8899"  # must equal one of proxy.yaml's listen addresses
+#   proxy: "127.0.0.1:9797"  # must equal one of proxy.yaml's listen addresses
 #   sites: [example.com, "docs.rs:443"]   # an explicit port also admits http on that port
 #   max_bytes: 262144        # required: the most bytes read from one response
 #   timeout_ms: 15000        # required: the bound on one call
