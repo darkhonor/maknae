@@ -1541,6 +1541,8 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             proxies: Arc::clone(&agents.proxies),
             lane,
             stamped: session.agent().map(|agent| (agent.clone(), task.clone())),
+            cited,
+            tasks: Arc::clone(&agents.tasks),
             timeout: authz_decide_timeout,
         };
         crate::web_verb::serve_web_verb(&mut stream, &trail, request.verb, deciding).await;

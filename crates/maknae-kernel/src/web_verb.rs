@@ -18,6 +18,7 @@ use crate::handler::{Stamp, TaskStamp};
 use crate::proxy_identity::{GrantOrigin, GrantStamp, ProxyGrant, ProxyIdentities, WebAction};
 use crate::proxy_socket::{host_port, site_host, Stage};
 use crate::run::{rule_audit, Trail};
+use crate::task::{CitedTask, TaskStore};
 
 const NOT_CONFIGURED: &str = "web tools are not configured";
 const NO_SEARCH: &str = "web search is not configured";
@@ -33,6 +34,8 @@ const NO_EXPIRY: &str = "web: the deadline is past the clock's range";
 const NOT_MINTED: &str = "web: no identity could be minted";
 const UNDECIDED: &str = "web: the decision could not be made";
 const BAD_CONVERSATION: &str = "web: malformed request: conversation id";
+const NOT_WORKING: &str = "web: the cited task is no longer working";
+const NOT_WEB: &str = "web: the verb is not a web verb";
 const DDG_SEARCH: &str = "https://html.duckduckgo.com/html/?q=";
 
 const UNAUTHORIZED: &str = "unauthorized";
@@ -146,12 +149,12 @@ fn fetch_target(web: &WebConfig, text: &str) -> Result<(SecretText, Site), &'sta
         _ => return Err(NOT_A_URL),
     };
     let site = Site::parse(&host_port(&host, port)).map_err(|_| NOT_A_URL)?;
-    if scheme == "http"
-        && !web
-            .sites
-            .iter()
-            .any(|s| s.allows(&host, port) && scheme_allowed(s, scheme))
-    {
+    let mut listed = web
+        .sites
+        .iter()
+        .filter(|s| s.allows(&host, port))
+        .peekable();
+    if listed.peek().is_some() && !listed.any(|s| scheme_allowed(s, scheme)) {
         return Err(HTTP_PORTLESS);
     }
     Ok((SecretText::new(String::from(url)), site))
@@ -222,6 +225,7 @@ pub(crate) fn handle<P: CatalogNow + ?Sized>(
     proxies: &ProxyIdentities,
     asker: &Asker,
     ask: WebAsk<'_>,
+    working: &dyn Fn() -> bool,
     now: SystemTime,
 ) -> Handled {
     let web_action = ask.web_action();
@@ -266,6 +270,9 @@ pub(crate) fn handle<P: CatalogNow + ?Sized>(
     if let Err(u) = crate::handler::discharge_plan(&obligations) {
         let why = format!("unhonorable obligation: {}", u.0);
         return h.refused(Stage::Policy.as_str(), why);
+    }
+    if !working() {
+        return h.refused("task", NOT_WORKING);
     }
     let mut id = [0u8; 16];
     if maknae_crypto::random::fill(&mut id).is_err() {
@@ -340,7 +347,14 @@ pub(crate) struct WebDeciding<P> {
     pub(crate) proxies: Arc<ProxyIdentities>,
     pub(crate) lane: Lane,
     pub(crate) stamped: Option<(AgentId, Option<TaskStamp>)>,
+    pub(crate) cited: Option<CitedTask>,
+    pub(crate) tasks: Arc<TaskStore>,
     pub(crate) timeout: Duration,
+}
+
+/// Whether the cited task, if any, is still working in the run it was cited in.
+pub(crate) fn still_working(cited: Option<&CitedTask>, tasks: &TaskStore) -> bool {
+    cited.is_none_or(|task| tasks.while_working(task, || ()).is_some())
 }
 
 /// Every refusal is answered `Unauthorized` once its record is durable.
@@ -360,7 +374,11 @@ pub(crate) async fn serve_web_verb<S, E, P>(
             query,
             conversation,
         } => (WebAction::Search, query, conversation),
-        _ => return,
+        other => {
+            let action = crate::handler::verb_to_action(&other);
+            let rec = trail.record(action, "deny", NOT_WEB, UNAUTHORIZED);
+            return trail.unauthorized(stream, &rec).await;
+        }
     };
     let action = web_action.action();
     let base = |conversation: Option<String>| {
@@ -387,6 +405,8 @@ pub(crate) async fn serve_web_verb<S, E, P>(
         authorizer,
         web,
         proxies,
+        cited,
+        tasks,
         timeout,
         ..
     } = deciding;
@@ -401,6 +421,7 @@ pub(crate) async fn serve_web_verb<S, E, P>(
             &proxies,
             &asker,
             ask,
+            &|| still_working(cited.as_ref(), &tasks),
             SystemTime::now(),
         )
     })
@@ -505,7 +526,7 @@ mod tests {
         asker: &Asker,
         ask: WebAsk<'_>,
     ) -> Handled {
-        handle(pdp, web, proxies, asker, ask, now())
+        handle(pdp, web, proxies, asker, ask, &|| true, now())
     }
 
     fn permitted(h: Handled) -> (ProxyIdentityHex, std::net::SocketAddr, String, u64, u64) {
@@ -761,11 +782,7 @@ mod tests {
         let (_g, pdp) = pdp();
         let ids = ProxyIdentities::default();
         let w = web(None);
-        for url in [
-            "http://example.com/",
-            "http://example.com:80/",
-            "http://evil.example:18080/",
-        ] {
+        for url in ["http://example.com/", "http://example.com:80/"] {
             let h = asked(&pdp, Some(&w), &ids, &client(), WebAsk::Fetch(url));
             assert_eq!(
                 refusal(&h),
@@ -773,6 +790,19 @@ mod tests {
                 "{url}"
             );
             assert_eq!(h.target, None);
+        }
+        for (url, target) in [
+            ("http://evil.example/", "evil.example:80"),
+            ("http://evil.example:18080/", "evil.example:18080"),
+        ] {
+            let h = asked(&pdp, Some(&w), &ids, &client(), WebAsk::Fetch(url));
+            let reason = format!("web.fetch: {target} is not one of the web sites");
+            assert_eq!(
+                refusal(&h),
+                Some(("site", reason.as_str(), "unauthorized")),
+                "{url}"
+            );
+            assert_eq!(h.target.as_deref(), Some(target));
         }
         assert!(ids.is_empty());
         for url in ["http://127.0.0.1:18080/", "https://127.0.0.1:18080/"] {
@@ -1066,6 +1096,7 @@ mod tests {
                 &ids,
                 &client(),
                 WebAsk::Fetch("https://example.com/"),
+                &|| true,
                 now(),
             )
         };
@@ -1111,6 +1142,7 @@ mod tests {
             &ids,
             &client(),
             WebAsk::Fetch("https://example.com/"),
+            &|| true,
             UNIX_EPOCH + Duration::from_secs(i64::MAX as u64 - 1),
         );
         assert_eq!(refusal(&h), Some(("unavailable", NO_EXPIRY, "unavailable")));
@@ -1237,5 +1269,151 @@ mod tests {
                 [site("example.com")]
             );
         }
+    }
+
+    #[test]
+    fn the_parsers_normal_forms_are_decided_as_their_normal_form() {
+        let (_g, pdp) = pdp();
+        let ids = ProxyIdentities::default();
+        let w = web(None);
+        let fetch =
+            |w: &WebConfig, url: &str| asked(&pdp, Some(w), &ids, &client(), WebAsk::Fetch(url));
+        let h = fetch(&w, "https://0x7f.1/");
+        assert_eq!(h.target.as_deref(), Some("127.0.0.1:443"));
+        assert_eq!(
+            refusal(&h),
+            Some((
+                "site",
+                "web.fetch: 127.0.0.1:443 is not one of the web sites",
+                "unauthorized"
+            ))
+        );
+        let mut addressed = web(None);
+        addressed.sites.push(site("127.0.0.1"));
+        let (_, _, url, ..) = permitted(fetch(&addressed, "https://0x7f.1/"));
+        assert_eq!(url, "https://127.0.0.1/");
+        for (asked_url, normal) in [
+            ("https://exa%6Dple.com/", "https://example.com/"),
+            ("https:\\\\example.com\\x", "https://example.com/x"),
+            ("https://EXAMPLE.com:443/", "https://example.com/"),
+        ] {
+            let h = fetch(&w, asked_url);
+            assert_eq!(h.target.as_deref(), Some("example.com:443"), "{asked_url}");
+            assert_eq!(permitted(h).2, normal, "{asked_url}");
+        }
+        for refused in [
+            "https://example.com./",
+            "https://*.example.com/",
+            "https://example.com:0/",
+        ] {
+            let h = fetch(&w, refused);
+            assert_eq!(
+                refusal(&h),
+                Some(("url", NOT_A_URL, "unauthorized")),
+                "{refused}"
+            );
+            assert_eq!(h.target, None);
+        }
+        assert_eq!(ids.len(), 4);
+    }
+
+    #[test]
+    fn a_task_stopped_before_the_decision_gets_no_identity() {
+        let (_g, pdp) = pdp();
+        let ids = ProxyIdentities::default();
+        let store = TaskStore::new();
+        let cited = crate::test_fixtures::cited_task_in(&store, "hobi", 2001, Vec::new());
+        let asker = Asker {
+            uid: 2001,
+            stamped: Some((AgentId::parse("hobi").unwrap(), Some(TaskStamp::of(&cited)))),
+            ..client()
+        };
+        let fetch = |cited: Option<&CitedTask>| {
+            handle(
+                &*pdp,
+                Some(&web(None)),
+                &ids,
+                &asker,
+                WebAsk::Fetch("https://example.com/"),
+                &|| still_working(cited, &store),
+                now(),
+            )
+        };
+        assert!(refusal(&fetch(Some(&cited))).is_none());
+        assert_eq!(ids.len(), 1);
+        store
+            .stop(&cited.signed.task.task_id, &maknae_proto::Tasker::Uid(1000))
+            .unwrap();
+        let h = fetch(Some(&cited));
+        assert_eq!(refusal(&h), Some(("task", NOT_WORKING, "unauthorized")));
+        assert_eq!(h.role, Some("user"));
+        assert_eq!(ids.len(), 1);
+        assert!(still_working(None, &store));
+    }
+
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<AuditRecord>>);
+
+    impl AuditEmit for Recorder {
+        fn emit(
+            &self,
+            rec: &AuditRecord,
+        ) -> impl std::future::Future<Output = Result<(), maknae_audit_append::AuditError>> + Send
+        {
+            self.0.lock().unwrap().push(rec.clone());
+            async { Ok(()) }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_verb_that_is_not_a_web_verb_is_recorded_and_refused() {
+        use tokio::io::AsyncReadExt;
+        let (_g, pdp) = pdp();
+        let emit = Arc::new(Recorder::default());
+        let cfg = maknae_config::transport_from_section(None).unwrap();
+        let seq = maknae_audit_append::Seq::new();
+        let au = serde_json::json!({});
+        let trail = Trail {
+            emit: &emit,
+            cfg: &cfg,
+            class: maknae_proto::FrameClass::Attempt,
+            host: "h",
+            socket: "s",
+            uid: nobody(),
+            peer_uri: None,
+            peer_user: None,
+            session_id: 1,
+            seq: &seq,
+            au3_1: &au,
+            unseen: std::sync::Mutex::new(None),
+        };
+        let ids = Arc::new(ProxyIdentities::default());
+        let deciding = WebDeciding {
+            authorizer: Arc::clone(&pdp),
+            web: Some(Arc::new(web(None))),
+            proxies: Arc::clone(&ids),
+            lane: Lane::Local,
+            stamped: None,
+            cited: None,
+            tasks: Arc::new(TaskStore::new()),
+            timeout: Duration::from_secs(5),
+        };
+        let (mut ours, mut theirs) = tokio::io::duplex(1 << 16);
+        serve_web_verb(&mut ours, &trail, Verb::Ping, deciding).await;
+        drop(ours);
+        let mut written = Vec::new();
+        theirs.read_to_end(&mut written).await.unwrap();
+        assert!(!written.is_empty());
+        let recs = emit.0.lock().unwrap().clone();
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].action, "liveness.ping");
+        assert_eq!(
+            (
+                recs[0].outcome.result.as_str(),
+                recs[0].outcome.reason.as_str()
+            ),
+            ("deny", NOT_WEB)
+        );
+        assert!(ids.is_empty());
     }
 }

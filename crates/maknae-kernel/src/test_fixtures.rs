@@ -577,6 +577,16 @@ pub(crate) fn cited_task_of(
     agent_uid: u32,
     bindings: Vec<maknae_proto::Binding>,
 ) -> crate::task::CitedTask {
+    cited_task_in(&crate::task::TaskStore::new(), agent, agent_uid, bindings)
+}
+
+/// [`cited_task_of`], held in `store`.
+pub(crate) fn cited_task_in(
+    store: &crate::task::TaskStore,
+    agent: &str,
+    agent_uid: u32,
+    bindings: Vec<maknae_proto::Binding>,
+) -> crate::task::CitedTask {
     use crate::task::TaskObjectForTest;
     let mut task = maknae_proto::TaskObject::for_test(agent, 1000);
     task.bindings = bindings;
@@ -589,7 +599,6 @@ pub(crate) fn cited_task_of(
             sig: maknae_proto::Bytes::new(vec![2].into()),
         },
     };
-    let store = crate::task::TaskStore::new();
     let id = store.insert_for_test(signed, agent_uid).task.task_id;
     store.start_for_test(&id);
     store
