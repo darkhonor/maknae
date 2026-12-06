@@ -122,6 +122,7 @@ pub enum CallError {
     MalformedPath,
     /// A `~` form, in a session that has no home to expand it against.
     HomeUnavailable,
+    WebUnavailable,
 }
 
 /// Zeroizing from the first byte serde hands over, so a call refused after
@@ -477,6 +478,7 @@ pub fn parse(call: &ProposedToolCall, home: Option<&str>) -> Result<ToolRequest,
                 prompt: Zeroizing::new(std::mem::take(&mut *prompt.0)),
             })
         }
+        KernelTool::WebFetch | KernelTool::WebSearch => Err(CallError::WebUnavailable),
     }
 }
 
@@ -843,6 +845,23 @@ mod tests {
             parse(&call("fs.read", r#"{"path":"x"}"#), None),
             Err(CallError::UnknownTool(_))
         ));
+    }
+    #[test]
+    fn a_web_call_is_unavailable_until_the_loop_runs_it() {
+        for (name, args) in [
+            ("web_fetch", r#"{"url":"https://example.com/"}"#),
+            ("web_search", r#"{"query":"q"}"#),
+        ] {
+            assert_eq!(
+                parse(&call(name, args), None).unwrap_err(),
+                CallError::WebUnavailable,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            crate::render::render(&crate::drive::call_error(CallError::WebUnavailable), 1).as_str(),
+            crate::render::render(&crate::render::ToolOutcome::ReadUnavailable, 1).as_str()
+        );
     }
     #[test]
     fn malformed_or_over_specified_arguments_are_refused_before_any_plane_call() {

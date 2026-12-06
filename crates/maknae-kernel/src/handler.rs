@@ -203,7 +203,9 @@ pub fn dispatch_verb(verb: &Verb) -> Dispatch {
         | Verb::McpResourceRead
         | Verb::McpPromptGet
         | Verb::McpSamplingCreate
-        | Verb::ToolInvoke { .. } => Dispatch::NoBehaviour,
+        | Verb::ToolInvoke { .. }
+        | Verb::WebFetch { .. }
+        | Verb::WebSearch { .. } => Dispatch::NoBehaviour,
         Verb::ToolCatalog {} => Dispatch::ToolCatalogRequested,
         Verb::BoardPost { .. }
         | Verb::BoardRead { .. }
@@ -308,7 +310,9 @@ pub fn board_op(verb: &Verb) -> Option<&'static str> {
         | Verb::McpResourceRead
         | Verb::McpPromptGet
         | Verb::McpSamplingCreate
-        | Verb::ToolInvoke { .. } => None,
+        | Verb::ToolInvoke { .. }
+        | Verb::WebFetch { .. }
+        | Verb::WebSearch { .. } => None,
     }
 }
 
@@ -390,7 +394,9 @@ pub fn task_op(verb: &Verb) -> Option<&'static str> {
         | Verb::McpResourceRead
         | Verb::McpPromptGet
         | Verb::McpSamplingCreate
-        | Verb::ToolInvoke { .. } => None,
+        | Verb::ToolInvoke { .. }
+        | Verb::WebFetch { .. }
+        | Verb::WebSearch { .. } => None,
     }
 }
 
@@ -584,6 +590,8 @@ pub fn verb_to_action(verb: &Verb) -> &'static str {
         Verb::BoardManage { .. } => "board.manage",
         Verb::BoardList { .. } => "board.read",
         Verb::ToolInvoke { .. } => "tool.invoke",
+        Verb::WebFetch { .. } => "web.fetch",
+        Verb::WebSearch { .. } => "web.search",
     }
 }
 
@@ -3095,6 +3103,14 @@ mod tests {
                 },
                 conversation: None,
             },
+            Verb::WebFetch {
+                url: "https://example.com/".into(),
+                conversation: None,
+            },
+            Verb::WebSearch {
+                query: "q".into(),
+                conversation: None,
+            },
         ]
     }
 
@@ -3260,11 +3276,11 @@ mod tests {
 
     /// #67 D4: the vocabulary is the size the spec says.
     #[test]
-    fn the_vocabulary_is_sixty_four_client_reachable_terms() {
+    fn the_vocabulary_is_sixty_six_client_reachable_terms() {
         let terms: std::collections::BTreeSet<&str> =
             all_verbs().iter().map(verb_to_action).collect();
-        assert_eq!(terms.len(), 64);
-        assert_eq!(all_verbs().len(), 79);
+        assert_eq!(terms.len(), 66);
+        assert_eq!(all_verbs().len(), 81);
     }
 
     /// Two terms sharing an action string would be decided as one another —
@@ -3369,6 +3385,9 @@ mod tests {
         }
     }
 
+    /// Not yet in the PDP vocabulary, so no rule applies and they are refused (#566 part 4).
+    const UNCOMPILED_WEB_TERMS: [&str; 2] = ["web.fetch", "web.search"];
+
     /// The terms a request can be decided on are exactly the compiled vocabulary's.
     #[test]
     fn the_decidable_actions_are_the_compiled_vocabulary() {
@@ -3376,12 +3395,16 @@ mod tests {
             .iter()
             .map(verb_to_action)
             .chain(KERNEL_ACTIONS)
+            .filter(|a| !UNCOMPILED_WEB_TERMS.contains(a))
             .collect();
         let compiled: std::collections::BTreeSet<&str> = maknae_authz_basic::ACTION_TERMS
             .into_iter()
             .chain(maknae_authz_basic::KERNEL_TERMS)
             .collect();
         assert_eq!(decidable, compiled);
+        for term in UNCOMPILED_WEB_TERMS {
+            assert!(!compiled.contains(term), "{term} is compiled now");
+        }
     }
 
     /// Every term resolves to one of the closed classes. A term whose
@@ -3391,6 +3414,9 @@ mod tests {
     fn every_term_resolves_to_a_closed_class() {
         for v in all_verbs() {
             let a = verb_to_action(&v);
+            if UNCOMPILED_WEB_TERMS.contains(&a) {
+                continue;
+            }
             let head = a.split('.').next().unwrap();
             assert!(
                 maknae_authz_basic::CLASSES.contains(&head),

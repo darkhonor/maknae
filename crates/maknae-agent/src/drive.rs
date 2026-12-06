@@ -480,7 +480,7 @@ pub async fn drive_session<P: Plane>(
     }
 }
 
-fn call_error(e: CallError) -> ToolOutcome {
+pub(crate) fn call_error(e: CallError) -> ToolOutcome {
     match e {
         CallError::UnknownTool(n) => ToolOutcome::BadCall(format!("unknown tool {n}")),
         CallError::BadArguments(m) => ToolOutcome::BadCall(m),
@@ -500,6 +500,7 @@ fn call_error(e: CallError) -> ToolOutcome {
             "path must be canonical: no empty, \".\" or \"..\" segments and no trailing \"/\"; at most {} bytes and no NUL byte",
             maknae_proto::MAX_MUTATION_PATH_BYTES
         )),
+        CallError::WebUnavailable => ToolOutcome::WebUnavailable,
     }
 }
 

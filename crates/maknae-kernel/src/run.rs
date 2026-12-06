@@ -11839,10 +11839,11 @@ async fn boot_after_sink(
         return Err(graph_refusal(GraphFailure::Inconsistent(why), state_dir));
     }
     let audit_cfg = &audit;
-    let egress = crate::egress::production_egress_with(boot.providers(), &egress_cfg, |_| {
-        seams.env.egress_account()
-    })
-    .map_err(|e| RunError::Other(e.to_string()))?;
+    let egress =
+        crate::egress::production_egress_with(boot.providers(), &egress_cfg, boot.web(), |_| {
+            seams.env.egress_account()
+        })
+        .map_err(|e| RunError::Other(e.to_string()))?;
     let reach =
         crate::egress_socket::production_reach_with(&egress_cfg, |_| seams.env.egress_account());
     let banner = crate::boot_gate::banner_boot_gate(config_dir, seams.banner_load)

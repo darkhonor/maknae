@@ -61,6 +61,21 @@ pub struct EgressFrameRequest {
     /// there is no `System` variant, so the trusted preamble the deputy
     /// prepends is the only system message.
     pub turns: Vec<crate::Turn>,
+    /// Set by `maknaed` from its own `web:` configuration, never from the loop.
+    #[serde(default, skip_serializing_if = "WebTools::is_off")]
+    pub web_tools: WebTools,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebTools {
+    pub fetch: bool,
+    pub search: bool,
+}
+
+impl WebTools {
+    fn is_off(&self) -> bool {
+        *self == WebTools::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +108,7 @@ impl std::fmt::Debug for EgressFrameRequest {
             .field("output_tokens_field", &self.output_tokens_field)
             .field("conversation", &self.conversation)
             .field("turns", &format_args!("<{} turns>", self.turns.len()))
+            .field("web_tools", &self.web_tools)
             .finish()
     }
 }
@@ -849,6 +865,7 @@ mod tests {
             turns,
             output_tokens: None,
             output_tokens_field: None,
+            web_tools: WebTools::default(),
         }
     }
 
@@ -973,6 +990,57 @@ mod tests {
         assert_eq!(old.reasoning_effort, None);
         r.reasoning_effort = Some(String::new());
         assert!(!egress_frame_request_is_acceptable(&r));
+    }
+
+    #[test]
+    fn an_old_frame_without_web_tools_decodes_with_both_off() {
+        let mut r = req(
+            "conv1",
+            vec![crate::Turn::User {
+                content: vec![text("x")],
+            }],
+        );
+        let mut old = Vec::new();
+        ciborium::into_writer(&r, &mut old).unwrap();
+        let v: ciborium::Value = ciborium::from_reader(&old[..]).unwrap();
+        assert!(!v
+            .as_map()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k.as_text() == Some("web_tools")));
+        let back: EgressFrameRequest = ciborium::from_reader(&old[..]).unwrap();
+        assert_eq!(back.web_tools, WebTools::default());
+        assert_eq!(
+            WebTools::default(),
+            WebTools {
+                fetch: false,
+                search: false
+            }
+        );
+        for web_tools in [
+            WebTools {
+                fetch: true,
+                search: false,
+            },
+            WebTools {
+                fetch: false,
+                search: true,
+            },
+            WebTools {
+                fetch: true,
+                search: true,
+            },
+        ] {
+            r.web_tools = web_tools;
+            let mut buf = Vec::new();
+            ciborium::into_writer(&r, &mut buf).unwrap();
+            let back: EgressFrameRequest = ciborium::from_reader(&buf[..]).unwrap();
+            assert_eq!(back.web_tools, web_tools);
+            assert!(
+                format!("{r:?}").contains(&format!("{web_tools:?}")),
+                "{r:?}"
+            );
+        }
     }
 
     #[test]

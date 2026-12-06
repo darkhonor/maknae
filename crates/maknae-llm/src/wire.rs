@@ -535,10 +535,26 @@ pub fn baseline_catalog() -> Vec<ToolDef> {
         .get_or_init(|| {
             KernelTool::ALL
                 .into_iter()
+                .filter(|tool| !tool.is_web())
                 .map(|tool| tool_def(tool.signature()))
                 .collect()
         })
         .clone()
+}
+
+/// The baseline, and each web tool `maknaed` turned on for this frame.
+pub fn catalog(web: maknae_proto::WebTools) -> Vec<ToolDef> {
+    let mut tools = baseline_catalog();
+    tools.extend(
+        [
+            (web.fetch, KernelTool::WebFetch),
+            (web.search, KernelTool::WebSearch),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, tool)| tool_def(tool.signature())),
+    );
+    tools
 }
 
 fn tool_def(sig: &Signature) -> ToolDef {
@@ -640,7 +656,11 @@ mod tests {
     }
 
     fn rendered_menu() -> String {
-        serde_json::to_string(&baseline_catalog()).unwrap()
+        serde_json::to_string(&catalog(maknae_proto::WebTools {
+            fetch: true,
+            search: true,
+        }))
+        .unwrap()
     }
 
     fn offered() -> Vec<String> {
@@ -1116,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn baseline_catalog_is_exactly_the_seven_maknae_tools() {
+    fn baseline_catalog_is_still_the_seven() {
         let catalog = baseline_catalog();
         let names: Vec<&str> = catalog.iter().map(|t| t.function.name.as_str()).collect();
         assert_eq!(
@@ -1185,6 +1205,86 @@ mod tests {
                 schema["additionalProperties"], false,
                 "{name} must not accept extra arguments"
             );
+        }
+    }
+
+    fn json(catalog: &[ToolDef]) -> serde_json::Value {
+        serde_json::to_value(catalog).unwrap()
+    }
+
+    fn names(catalog: &[ToolDef]) -> Vec<&str> {
+        catalog.iter().map(|t| t.function.name.as_str()).collect()
+    }
+
+    const SEVEN: [&str; 7] = [
+        "read_file",
+        "write_file",
+        "list_directory",
+        "stat_path",
+        "make_directory",
+        "delete_path",
+        "task_agent",
+    ];
+
+    #[test]
+    fn catalog_with_fetch_only_adds_web_fetch() {
+        let on = |fetch, search| catalog(maknae_proto::WebTools { fetch, search });
+        assert_eq!(json(&on(false, false)), json(&baseline_catalog()));
+        let fetch = on(true, false);
+        assert_eq!(names(&fetch), [&SEVEN[..], &["web_fetch"]].concat());
+        assert_eq!(json(&fetch[..7]), json(&baseline_catalog()));
+        let search = on(false, true);
+        assert_eq!(names(&search), [&SEVEN[..], &["web_search"]].concat());
+    }
+
+    #[test]
+    fn catalog_with_both_adds_two() {
+        let both = catalog(maknae_proto::WebTools {
+            fetch: true,
+            search: true,
+        });
+        assert_eq!(
+            names(&both),
+            [&SEVEN[..], &["web_fetch", "web_search"]].concat()
+        );
+        assert_eq!(json(&both[..7]), json(&baseline_catalog()));
+        assert_eq!(
+            offered_names(&advertise(&both))[7..],
+            ["web_fetch".to_string(), "web_search".to_string()]
+        );
+    }
+
+    #[test]
+    fn web_fetch_schema_has_only_url() {
+        let both = catalog(maknae_proto::WebTools {
+            fetch: true,
+            search: true,
+        });
+        for (name, slot) in [("web_fetch", "url"), ("web_search", "query")] {
+            let t = both.iter().find(|t| t.function.name == name).unwrap();
+            assert_eq!(
+                t.function.parameters,
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        slot: {
+                            "type": "string",
+                            "description": t.function.parameters["properties"][slot]["description"],
+                        }
+                    },
+                    "required": [slot],
+                    "additionalProperties": false,
+                }),
+                "{name}"
+            );
+            assert!(
+                !t.function.parameters["properties"][slot]["description"]
+                    .as_str()
+                    .unwrap()
+                    .is_empty(),
+                "{name}"
+            );
+            assert!(t.function.description.contains("untrusted"), "{name}");
         }
     }
 

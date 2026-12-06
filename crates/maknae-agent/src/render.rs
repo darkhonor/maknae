@@ -41,6 +41,7 @@ pub enum ToolOutcome {
     DeleteUnavailable,
     ChangeUnknown,
     Protected,
+    WebUnavailable,
     NotRun,
     BadCall(String),
     TaskAgent(TaskAgentOutcome),
@@ -84,6 +85,7 @@ impl std::fmt::Debug for ToolOutcome {
             ToolOutcome::DeleteUnavailable => f.write_str("DeleteUnavailable"),
             ToolOutcome::ChangeUnknown => f.write_str("ChangeUnknown"),
             ToolOutcome::Protected => f.write_str("Protected"),
+            ToolOutcome::WebUnavailable => f.write_str("WebUnavailable"),
             ToolOutcome::NotRun => f.write_str("NotRun"),
             ToolOutcome::BadCall(why) => f.debug_tuple("BadCall").field(why).finish(),
             ToolOutcome::TaskAgent(got) => f.debug_tuple("TaskAgent").field(got).finish(),
@@ -422,7 +424,8 @@ pub fn render(outcome: &ToolOutcome, steps_remaining: u32) -> Zeroizing<String> 
         | ToolOutcome::ListUnavailable
         | ToolOutcome::StatUnavailable
         | ToolOutcome::MkdirUnavailable
-        | ToolOutcome::DeleteUnavailable => Zeroizing::new(UNAVAILABLE.to_string()),
+        | ToolOutcome::DeleteUnavailable
+        | ToolOutcome::WebUnavailable => Zeroizing::new(UNAVAILABLE.to_string()),
         ToolOutcome::Listing(page) => listing_text(page),
         ToolOutcome::Stat(view) => stat_json(view),
         ToolOutcome::WriteApplied => Zeroizing::new(APPLIED.to_string()),

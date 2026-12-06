@@ -206,6 +206,7 @@ mod tests {
             }],
             output_tokens: None,
             output_tokens_field: None,
+            web_tools: maknae_proto::WebTools::default(),
             sealed_key: maknae_proto::SealedKey::new(vec![7u8; maknae_proto::SEALED_KEY_MIN_BYTES])
                 .unwrap(),
         }

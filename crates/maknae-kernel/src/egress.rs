@@ -314,6 +314,7 @@ pub fn unavailable_egress() -> Arc<dyn Egress> {
 pub fn production_egress_with(
     providers: &maknae_config::ProviderSet,
     cfg: &maknae_config::EgressConfig,
+    web: Option<&maknae_config::WebConfig>,
     resolve_uid: impl FnOnce(&str) -> Result<Option<u32>, String>,
 ) -> Result<Arc<dyn Egress>, EgressBootRefusal> {
     if providers.is_empty() {
@@ -324,12 +325,15 @@ pub fn production_egress_with(
         Ok(None) => return Err(EgressBootRefusal::NoSuchAccount(EGRESS_USER.to_string())),
         Err(e) => return Err(EgressBootRefusal::Resolve(e)),
     };
-    Ok(Arc::new(crate::egress_socket::SocketEgress::new(
-        cfg.socket_path.clone(),
-        uid,
-        std::time::Duration::from_millis(cfg.deadline_ms),
-        EGRESS_MAX_REPLY_FRAME_BYTES,
-    )))
+    Ok(Arc::new(
+        crate::egress_socket::SocketEgress::new(
+            cfg.socket_path.clone(),
+            uid,
+            std::time::Duration::from_millis(cfg.deadline_ms),
+            EGRESS_MAX_REPLY_FRAME_BYTES,
+        )
+        .with_web(web),
+    ))
 }
 
 /// The real resolver over NSS: the account's uid, `None` when no such
@@ -342,8 +346,9 @@ pub(crate) fn resolve_account_uid(name: &str) -> Result<Option<u32>, String> {
 pub fn production_egress(
     providers: &maknae_config::ProviderSet,
     cfg: &maknae_config::EgressConfig,
+    web: Option<&maknae_config::WebConfig>,
 ) -> Result<Arc<dyn Egress>, EgressBootRefusal> {
-    production_egress_with(providers, cfg, resolve_account_uid)
+    production_egress_with(providers, cfg, web, resolve_account_uid)
 }
 
 /// Text only in Cooky (#153, #229). Names the FIRST non-text kind; an empty
@@ -1433,18 +1438,18 @@ mod tests {
             panic!("no providers authorized: the account must not be resolved")
         };
         assert_eq!(
-            production_egress_with(&maknae_config::ProviderSet::empty(), &cfg, never)
+            production_egress_with(&maknae_config::ProviderSet::empty(), &cfg, None, never)
                 .unwrap()
                 .ready(),
             Err(EgressFailure::NotConfigured)
         );
         let p = set();
-        match production_egress_with(&p, &cfg, |_| Ok(None)) {
+        match production_egress_with(&p, &cfg, None, |_| Ok(None)) {
             Err(EgressBootRefusal::NoSuchAccount(name)) => assert_eq!(name, EGRESS_USER),
             Err(other) => panic!("a missing account must refuse by name, got {other:?}"),
             Ok(_) => panic!("a missing account must refuse"),
         }
-        match production_egress_with(&p, &cfg, |_| Err("nss down".into())) {
+        match production_egress_with(&p, &cfg, None, |_| Err("nss down".into())) {
             Err(EgressBootRefusal::Resolve(m)) => assert!(m.contains("nss down"), "{m}"),
             Err(other) => panic!("an NSS failure must refuse, got {other:?}"),
             Ok(_) => panic!("an NSS failure must refuse"),
@@ -1457,7 +1462,7 @@ mod tests {
             deadline_ms: 7_000,
             reach_deadline_ms: 20_000,
         };
-        let b = production_egress_with(&p, &cfg, |name| {
+        let b = production_egress_with(&p, &cfg, None, |name| {
             assert_eq!(name, EGRESS_USER);
             Ok(Some(4242))
         })
@@ -1495,7 +1500,7 @@ mod tests {
                 EgressFailure::Transport("egress peer is not the expected uid".into())
             );
         }
-        let mine = production_egress_with(&p, &cfg, |_| Ok(Some(me))).unwrap();
+        let mine = production_egress_with(&p, &cfg, None, |_| Ok(Some(me))).unwrap();
         let e = mine.send(&intent, req()).unwrap_err();
         assert!(
             matches!(e, EgressFailure::AfterSend(_)),
@@ -1624,7 +1629,7 @@ mod tests {
         );
         let p = set();
         let cfg = maknae_config::EgressConfig::default();
-        match production_egress(&p, &cfg) {
+        match production_egress(&p, &cfg, None) {
             Err(EgressBootRefusal::NoSuchAccount(n)) => {
                 assert_eq!(n, EGRESS_USER);
                 assert_eq!(resolve_account_uid(EGRESS_USER), Ok(None));
@@ -1640,7 +1645,7 @@ mod tests {
         }
         // and no provider never resolves, through the real entry point too
         assert_eq!(
-            production_egress(&maknae_config::ProviderSet::empty(), &cfg)
+            production_egress(&maknae_config::ProviderSet::empty(), &cfg, None)
                 .unwrap()
                 .ready(),
             Err(EgressFailure::NotConfigured)

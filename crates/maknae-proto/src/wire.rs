@@ -822,6 +822,16 @@ pub enum Verb {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
     },
+    WebFetch {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<String>,
+    },
+    WebSearch {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -903,6 +913,15 @@ pub enum Payload {
     /// proxy; `identity` is the bearer the front end hands the tool, never part of the obligation.
     ToolPermittedProxy {
         identity: crate::ProxyIdentityHex,
+    },
+    /// A permitted `web.fetch` or `web.search`; for a search, `url` is the backend request
+    /// `maknaed` built.
+    WebPermitted {
+        identity: crate::ProxyIdentityHex,
+        proxy: std::net::SocketAddr,
+        url: String,
+        max_bytes: u64,
+        deadline_ms: u64,
     },
 }
 
@@ -1472,7 +1491,9 @@ pub fn takes_task_request_cap(verb: &Verb) -> bool {
         | Verb::BoardPost { .. }
         | Verb::BoardRead { .. }
         | Verb::BoardManage { .. }
-        | Verb::BoardList { .. } => false,
+        | Verb::BoardList { .. }
+        | Verb::WebFetch { .. }
+        | Verb::WebSearch { .. } => false,
     }
 }
 
@@ -1502,7 +1523,9 @@ pub fn class_of(verb: &Verb) -> FrameClass {
         | Verb::TaskCollect { .. }
         | Verb::BoardPost { .. }
         | Verb::BoardRead { .. }
-        | Verb::BoardList { .. } => FrameClass::Prompt,
+        | Verb::BoardList { .. }
+        | Verb::WebFetch { .. }
+        | Verb::WebSearch { .. } => FrameClass::Prompt,
         Verb::SessionNew { .. }
         | Verb::Read { .. }
         | Verb::FsWrite { .. }
@@ -5396,6 +5419,80 @@ mod tests {
         assert_eq!(decode_response(&bytes).unwrap(), response);
         assert_ne!(payload, Payload::ToolPermitted);
         assert!(!format!("{response:?}").contains("5e17e1d0"));
+    }
+
+    #[test]
+    fn web_verbs_round_trip_cbor() {
+        for verb in [
+            Verb::WebFetch {
+                url: "https://example.com/sentinel-566".into(),
+                conversation: Some("c-1".into()),
+            },
+            Verb::WebFetch {
+                url: "http://docs.rs:8080/".into(),
+                conversation: None,
+            },
+            Verb::WebSearch {
+                query: "sentinel-566 query".into(),
+                conversation: Some("c-1".into()),
+            },
+            Verb::WebSearch {
+                query: String::new(),
+                conversation: None,
+            },
+        ] {
+            let request = Request {
+                protocol_version: PROTOCOL_VERSION,
+                verb: verb.clone(),
+                task: None,
+            };
+            let bytes = encode_request(&request).unwrap();
+            assert_eq!(decode_request(&bytes).unwrap(), request);
+            assert_eq!(
+                bytes
+                    .windows(b"conversation".len())
+                    .any(|w| w == b"conversation"),
+                matches!(
+                    verb,
+                    Verb::WebFetch {
+                        conversation: Some(_),
+                        ..
+                    } | Verb::WebSearch {
+                        conversation: Some(_),
+                        ..
+                    }
+                ),
+                "{verb:?}"
+            );
+            assert_eq!(class_of(&verb), FrameClass::Prompt, "{verb:?}");
+            assert!(!takes_task_request_cap(&verb), "{verb:?}");
+            assert!(!carries_board_unseen(&verb), "{verb:?}");
+        }
+        let hex = "5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe0566";
+        let payload = Payload::WebPermitted {
+            identity: crate::ProxyIdentityHex::new(zeroize::Zeroizing::new(hex.into())).unwrap(),
+            proxy: "127.0.0.1:8899".parse().unwrap(),
+            url: "https://search.example/search?q=x".into(),
+            max_bytes: 65_536,
+            deadline_ms: 15_000,
+        };
+        let response = Response::new(PROTOCOL_VERSION, RespResult::Ok(payload.clone()), None);
+        let bytes = encode_response(&response).unwrap();
+        assert_eq!(decode_response(&bytes).unwrap(), response);
+        assert!(!format!("{response:?}").contains("5e17e1d0"));
+        let RespResult::Ok(Payload::WebPermitted {
+            proxy,
+            max_bytes,
+            deadline_ms,
+            ..
+        }) = decode_response(&bytes).unwrap().result
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (proxy, max_bytes, deadline_ms),
+            ("127.0.0.1:8899".parse().unwrap(), 65_536, 15_000)
+        );
     }
 
     #[test]

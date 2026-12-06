@@ -265,7 +265,7 @@ pub async fn fulfil<O: KeyOpener>(
     // because this is the only construction site in production (tests build
     // their own), and the preamble is applied
     // here rather than by the client, which has no system-role field at all.
-    let advertised = maknae_llm::advertise(&maknae_llm::baseline_catalog());
+    let advertised = maknae_llm::advertise(&maknae_llm::catalog(req.web_tools));
     // DERIVED, never passed in: what a reply may name is exactly what was
     // advertised. Tracking the two separately is how a model gets refused for
     // a tool we published, or accepted for one we never offered.
@@ -467,6 +467,7 @@ mod tests {
             }],
             output_tokens: None,
             output_tokens_field: None,
+            web_tools: maknae_proto::WebTools::default(),
             sealed_key: maknae_proto::SealedKey::new(vec![7u8; maknae_proto::SEALED_KEY_MIN_BYTES])
                 .unwrap(),
         }
@@ -1291,6 +1292,60 @@ mod tests {
         assert!(!j.as_str().contains("SENTINEL"));
         assert!(!err.to_string().contains("SENTINEL"));
         assert!(lines.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unoffered_web_call_is_refused_by_name() {
+        const WEB_CALL: &str = r#"{"choices":[{"message":{"tool_calls":[
+            {"id":"c1","function":{"name":"web_fetch","arguments":"{}"}}]}}]}"#;
+        fips();
+        let b = bounds();
+        let mut runs = Vec::new();
+        for web_tools in [
+            maknae_proto::WebTools::default(),
+            maknae_proto::WebTools {
+                fetch: false,
+                search: true,
+            },
+            maknae_proto::WebTools {
+                fetch: true,
+                search: false,
+            },
+        ] {
+            let (url, h) = provider("200 OK", WEB_CALL).await;
+            let mut f = frame_to(url);
+            f.web_tools = web_tools;
+            let admitted = crate::handle::decide(&f, &b).unwrap();
+            let r = fulfil(
+                &admitted,
+                &Fixed("sk-test-not-real"),
+                CallBounds::default(),
+                &mut |_| {},
+            )
+            .await;
+            runs.push((r, h.await.unwrap()));
+        }
+        for (r, sent) in &runs[..2] {
+            assert!(
+                matches!(
+                    r,
+                    Err(FulfilError::Unusable {
+                        defect: maknae_proto::ReplyDefect::UnknownTool,
+                        ..
+                    })
+                ),
+                "{r:?}"
+            );
+            assert!(!sent.contains("\"web_fetch\""), "sent:\n{sent}");
+        }
+        assert!(runs[1].1.contains("\"web_search\""), "{}", runs[1].1);
+        let (r, sent) = &runs[2];
+        let Ok(EgressFrameReply::Reply(reply)) = r else {
+            panic!("{r:?}");
+        };
+        assert_eq!(reply.tool_calls[0].name, "web_fetch");
+        assert!(sent.contains("\"web_fetch\""), "sent:\n{sent}");
+        assert!(!sent.contains("\"web_search\""), "sent:\n{sent}");
     }
 
     #[tokio::test]
