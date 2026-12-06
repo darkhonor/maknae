@@ -454,6 +454,7 @@ PAYLOAD_DISPOSITIONS=(
   "BoardSeen|unit"   # #715: the caller's own seen mark was set; carries nothing
   "ToolPermitted|unit"   # #771: a tool.invoke Permit; the signed launch obligation rides Response.obligations
   "ToolPermittedProxy|bytes"   # #566: the invocation's own proxy identity, released only on the tool.invoke Permit that minted it
+  "WebPermitted|bytes"   # #566: the call's own proxy identity, url and bounds, released only on the web.fetch or web.search Permit that minted the identity
 )
 payload_variants="$(awk '
   /^pub enum Payload \{/ { inenum=1; next }
