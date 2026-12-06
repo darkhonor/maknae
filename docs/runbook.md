@@ -1210,7 +1210,7 @@ A close that arrives after its ticket expired is recorded once as `expired, not 
 
 ### Enable the web tools
 
-`web_fetch` and `web_search` (#566) are tools the model calls; the loop runs them as the person or the agent, through `maknae-proxy`. `maknaed` decides each call as `web.fetch` or `web.search`, mints a proxy identity for that call alone, which expires at `web.timeout_ms`, and decides each of its connections as `net.connect`. Install and label the proxy first (steps 1 and 2).
+`web_fetch` and `web_search` (#566) are tools the model calls; the loop runs them as the person or the agent, through `maknae-proxy`. `maknaed` decides each call as `web.fetch` or `web.search`, mints a proxy identity for that call alone, which expires at `web.timeout_ms`, and decides each of its connections as `net.connect`. Install and label the proxy first ([1. Install and start](#1-install-and-start) and [2. Label the listen port (SELinux)](#2-label-the-listen-port-selinux)).
 
 1. Add a `web:` section to `/etc/maknae/maknae.yaml` (configuration reference §6.9). **`web.proxy` must equal one of `proxy.yaml`'s `listen:` addresses**; the shipped one is `127.0.0.1:9797`. `maknaed` does not read `proxy.yaml`, so nothing checks that the two agree: on Linux a call whose `web.proxy` names a listener that is not the `_maknae-proxy` account's is refused by the tool, and on macOS it would send that call's identity and URL to whatever holds the port.
 
@@ -1232,7 +1232,7 @@ A close that arrives after its ticket expired is recorded once as `expired, not 
    ```
 
 3. Check the grants. The shipped `authz.yaml` grants `web.fetch` and `web.search` to `admin` and `user`. A `subjects:` entry or an agent's `policy.yaml` with an `actions:` allow list must also list `net.connect` (or `net.*`) beside the web action, or the call is permitted and its connection refused at stage `policy`. Neither web action is in an agent's tasks right. After an edit, `sudo systemctl reload maknaed`.
-4. On SELinux, the proxy's listen port must be labeled `maknae_proxy_port_t` (step 2): the agent's domain may connect to that type and to no other port but Vault's. An enrolled agent's fence admits the proxy's `listen:` addresses; after changing them, run `sudo maknae enroll agent <id> --refresh-access`.
+4. On SELinux, the proxy's listen port must be labeled `maknae_proxy_port_t` ([2. Label the listen port (SELinux)](#2-label-the-listen-port-selinux)): the agent's domain may connect over TCP to that type and to Vault's port, and reaches port 53 for name resolution (`sysnet_dns_name_resolve`), and no other port. An enrolled agent's fence admits the proxy's `listen:` addresses; after changing them, run `sudo maknae enroll agent <id> --refresh-access`.
 5. Ask for a page and read the trail:
 
    ```bash
@@ -1253,7 +1253,7 @@ Each call is one record, `web.fetch` or `web.search`. Its `object` is the `host:
 | `policy` | An `actions:` limit, a contained account, or another refusal of the policy. |
 | `unavailable` | The decision could not be made, or no identity could be minted. |
 
-A permitted call can still fail in the tool. It tells the model why: `the proxy listener at <address> is uid <n>'s, not _maknae-proxy's` (`web.proxy` names another listener), `the proxy listener at <address> could not be attributed: <why>` (nothing listens there, so check that `maknae-proxy` is running; or the socket table could not be read, which on an SELinux or AppArmor host means a policy module or profile that does not let the caller read `/proc/net/tcp`), a content type it does not accept, or the proxy's `403` or `503` (step 5).
+A permitted call can still fail in the tool. It tells the model why: `the proxy listener at <address> is uid <n>'s, not _maknae-proxy's` (`web.proxy` names another listener), `the proxy listener at <address> could not be attributed: <why>` (nothing listens there, so check that `maknae-proxy` is running; or the socket table could not be read, which on an SELinux or AppArmor host means a policy module or profile that does not let the caller read `/proc/net/tcp`), a content type it does not accept, or the proxy's `403` or `503` ([5. What the answers mean](#5-what-the-answers-mean)).
 
 ### Teardown
 
