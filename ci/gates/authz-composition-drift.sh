@@ -33,9 +33,7 @@
 #      PRODUCTION code -- scanned across every crate's and bin's `src/`, because
 #      section constants live outside maknae-config too (`VAULT_SECTION`,
 #      `LAKE_SECTION`). A net, not a proof: a key spelled `engine` or `decider`
-#      passes it. One (path, literal) pair is exempt: "backend" in
-#      maknae-config's web.rs, the `web.search.backend` key that picks the
-#      search engine (#566). Integration tests, benches and examples are NOT scanned (they
+#      passes it. Integration tests, benches and examples are NOT scanned (they
 #      have no column-0 `#[cfg(test)]`, so the whole file would count as
 #      production). Comment blanking (check 1) runs over string literals too: a
 #      `//` or `*/` inside a string can only REMOVE candidate sites, never add
@@ -192,16 +190,12 @@ if basic:
         fail("authz-basic: `impl Baseline for BasicAuthorizer` is absent")
 
 # 4. None of the six plausible PDP-selection spellings appears in production.
-# `web.search.backend` names the search engine (#566): exempt by (path, literal), never by line.
-VOCAB_EXEMPT = {("crates/maknae-config/src/web.rs", "backend")}
 for p in all_rs:
     text = production_half(p.read_text(errors="replace"))
     # Attribute lines are NOT skipped: nothing in the tree needs it (no serde
     # rename of these names exists), and a selection mechanism written as
     # `#[cfg(feature = "backend")]` is exactly what this net is for.
     for mm in re.finditer(r'"(authz_backend|authz\.backend|backend|baseline|authorizer|pdp)"', text):
-        if (str(p.relative_to(root)), mm.group(1)) in VOCAB_EXEMPT:
-            continue
         fail(f"{p.relative_to(root)}: production vocabulary names the PDP/baseline ({mm.group(0)}) -- configuration expresses extensions only (ADR-0008 decision 1)")
 
 # 5. The boot-time evidence record is emitted.

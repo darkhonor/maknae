@@ -44,7 +44,7 @@ deployment:
 #   max_bytes: 262144        # required: the most bytes read from one response
 #   timeout_ms: 15000        # required: the bound on one call
 #   search:                  # optional: without it only web_fetch is offered
-#     backend: duckduckgo    # or: searxng, with url: https://search.example.com
+#     engine: duckduckgo    # or: searxng, with url: https://search.example.com
 
 # principal: written by `maknae enroll` (name / uid). Absent by design in
 # the shipped skeleton — its absence keeps the daemon from starting until

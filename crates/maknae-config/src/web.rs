@@ -8,7 +8,7 @@ use url::{Host, Url};
 pub const WEB_SECTION: &str = "web";
 
 pub(crate) const WEB_KEYS: [&str; 5] = ["proxy", "sites", "max_bytes", "timeout_ms", "search"];
-const SEARCH_KEYS: [&str; 2] = ["backend", "url"];
+const SEARCH_KEYS: [&str; 2] = ["engine", "url"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebConfig {
@@ -131,12 +131,12 @@ fn search(v: &Value) -> Result<SearchBackend, ConfigError> {
         _ => return Err(invalid("web.search: not a map")),
     };
     crate::reject_unknown_keys("web.search", entries, &SEARCH_KEYS)?;
-    let backend = match entries.iter().find(|(k, _)| k == "backend") {
-        None => return Err(invalid("web.search.backend: required")),
+    let engine = match entries.iter().find(|(k, _)| k == "engine") {
+        None => return Err(invalid("web.search.engine: required")),
         Some((_, Value::Str(s))) => s.as_str(),
-        Some(_) => return Err(invalid("web.search.backend: not a string")),
+        Some(_) => return Err(invalid("web.search.engine: not a string")),
     };
-    match backend {
+    match engine {
         "searxng" => Ok(SearchBackend::Searxng {
             url: searxng_url(entries)?,
         }),
@@ -146,7 +146,7 @@ fn search(v: &Value) -> Result<SearchBackend, ConfigError> {
             }
             Ok(SearchBackend::DuckDuckGo)
         }
-        _ => Err(invalid("web.search.backend: not searxng or duckduckgo")),
+        _ => Err(invalid("web.search.engine: not searxng or duckduckgo")),
     }
 }
 
@@ -214,7 +214,7 @@ mod tests {
     }
 
     fn searxng(url: &str) -> Value {
-        map(vec![("backend", s("searxng")), ("url", s(url))])
+        map(vec![("engine", s("searxng")), ("url", s(url))])
     }
 
     #[test]
@@ -352,7 +352,7 @@ mod tests {
                 key: "sitess".into(),
             })
         );
-        let bad = map(vec![("backend", s("duckduckgo")), ("extra", s("x"))]);
+        let bad = map(vec![("engine", s("duckduckgo")), ("extra", s("x"))]);
         assert_eq!(
             searched(bad),
             Err(ConfigError::UnknownKey {
@@ -402,14 +402,14 @@ mod tests {
                 other => panic!("{bad}: {other:?}"),
             }
         }
-        let no_url = map(vec![("backend", s("searxng"))]);
+        let no_url = map(vec![("engine", s("searxng"))]);
         assert_eq!(
             searched(no_url),
             Err(ConfigError::InvalidWeb(
                 "web.search.url: required for searxng".into()
             ))
         );
-        let url_int = map(vec![("backend", s("searxng")), ("url", Value::Int(1))]);
+        let url_int = map(vec![("engine", s("searxng")), ("url", Value::Int(1))]);
         assert_eq!(
             searched(url_int),
             Err(ConfigError::InvalidWeb(
@@ -420,12 +420,12 @@ mod tests {
 
     #[test]
     fn duckduckgo_takes_no_url() {
-        let ok = searched(map(vec![("backend", s("duckduckgo"))]))
+        let ok = searched(map(vec![("engine", s("duckduckgo"))]))
             .unwrap()
             .unwrap();
         assert_eq!(ok.search, Some(SearchBackend::DuckDuckGo));
         let with_url = map(vec![
-            ("backend", s("duckduckgo")),
+            ("engine", s("duckduckgo")),
             ("url", s("https://html.duckduckgo.com")),
         ]);
         assert_eq!(
@@ -440,14 +440,14 @@ mod tests {
     fn a_malformed_search_is_refused() {
         for (v, why) in [
             (s("searxng"), "web.search: not a map"),
-            (map(vec![]), "web.search.backend: required"),
+            (map(vec![]), "web.search.engine: required"),
             (
-                map(vec![("backend", Value::Int(1))]),
-                "web.search.backend: not a string",
+                map(vec![("engine", Value::Int(1))]),
+                "web.search.engine: not a string",
             ),
             (
-                map(vec![("backend", s("google"))]),
-                "web.search.backend: not searxng or duckduckgo",
+                map(vec![("engine", s("google"))]),
+                "web.search.engine: not searxng or duckduckgo",
             ),
         ] {
             assert_eq!(
@@ -459,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn search_site_is_the_backend_host() {
+    fn search_site_is_the_engine_host() {
         let site = |t: &str| Site::parse(t).unwrap();
         assert_eq!(
             search_site(&SearchBackend::DuckDuckGo),

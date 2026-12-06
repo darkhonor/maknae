@@ -533,7 +533,7 @@ mod tests {
         put(
             &on.0,
             "maknae.yaml",
-            "deployment:\n  mode: container\nweb:\n  proxy: \"127.0.0.1:8899\"\n  sites: [example.com, \"docs.rs:8080\"]\n  max_bytes: 65536\n  timeout_ms: 15000\n  search:\n    backend: duckduckgo\n",
+            "deployment:\n  mode: container\nweb:\n  proxy: \"127.0.0.1:8899\"\n  sites: [example.com, \"docs.rs:8080\"]\n  max_bytes: 65536\n  timeout_ms: 15000\n  search:\n    engine: duckduckgo\n",
             0o640,
         );
         let cfg = owned(&on.0).expect("boots");

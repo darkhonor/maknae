@@ -1677,7 +1677,7 @@ disclose	web.sites	the sites the web tools may reach
 disclose	web.sites[]	each site the web tools may reach
 disclose	web.max_bytes	the most bytes one web call reads
 disclose	web.timeout_ms	the bound on one web call
-omit	web.search	the search backend (prefix)
+omit	web.search	the search engine (prefix)
 omit	vault.insecure_plaintext_secret_path	presence is the finding
 omit	core.handling	presence says an above-baseline ceiling is configured
 always	status.version	ships by construction
@@ -2890,12 +2890,8 @@ composition_reject "config-names-the-pdp" "configuration expresses extensions on
   'p=root/"crates/maknae-config/src/lib.rs"; p.write_text(p.read_text()+"const K: &str = \"authz_backend\";\n")'
 composition_reject "section-const-outside-config-crate" "configuration expresses extensions only" \
   'p=root/"crates/maknae-kernel/src/boot.rs"; p.write_text(p.read_text()+"const AUTHZ_BACKEND_SECTION: &str = \"backend\";\n")'
-composition_reject "web-exemption-is-only-backend" "configuration expresses extensions only" \
-  'p=root/"crates/maknae-config/src/web.rs"; p.write_text("const SEARCH_KEYS: [&str; 2] = [\"backend\", \"url\"];\nconst K: &str = \"pdp\";\n")'
-composition_reject "web-exemption-is-only-web-rs" "configuration expresses extensions only" \
-  'p=root/"crates/maknae-config/src/search.rs"; p.write_text("const SEARCH_KEYS: [&str; 2] = [\"backend\", \"url\"];\n")'
-f="$(composition_fixture)"; printf 'const SEARCH_KEYS: [&str; 2] = ["backend", "url"];\n' > "$f/crates/maknae-config/src/web.rs"
-expect_accept "authz-composition-drift/web-search-backend-key" "authz-composition-drift: ok" "$f/ci/gates/authz-composition-drift.sh" "$f"
+composition_reject "web-search-key-named-backend" "configuration expresses extensions only" \
+  'p=root/"crates/maknae-config/src/web.rs"; p.write_text("const SEARCH_KEYS: [&str; 2] = [\"backend\", \"url\"];\n")'
 # check 5 -- boot-time evidence
 composition_reject "evidence-emit-removed" "constructed but never EMITTED" \
   'p=root/"crates/maknae-kernel/src/run.rs"; p.write_text(p.read_text().replace("    if let Err(e) = sink.emit_within(&composition_rec, AUDIT_APPEND_TIMEOUT).await { eprintln!(\"{e}\"); }\n", ""))'

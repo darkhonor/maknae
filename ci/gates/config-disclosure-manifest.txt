@@ -64,7 +64,7 @@ disclose	web.sites[]	each site the web tools may reach: a host, optionally with 
 disclose	web.max_bytes	the most bytes one web call reads (#566)
 disclose	web.timeout_ms	the bound on one web call (#566)
 omit	vault.insecure_plaintext_secret_path	PRESENCE says this host keeps an AppRole SecretID in plaintext on disk
-omit	web.search	the search backend is an enum, not a leaf set; a SearXNG URL path can itself be a deployment secret, so deny-by-default holds it back (prefix)
+omit	web.search	the search engine is an enum, not a leaf set; a SearXNG URL path can itself be a deployment secret, so deny-by-default holds it back (prefix)
 omit	core.handling	PRESENCE says this deployment configured an above-baseline classification ceiling (prefix)
 omit	audit.au3_1	deployer-authored sub-key NAMES with no schema; a path allowlist cannot classify what it cannot enumerate (prefix)
 mask	audit.siem	an offload endpoint with no schema, no validator and no consumer; common shapes embed a credential in the URL
