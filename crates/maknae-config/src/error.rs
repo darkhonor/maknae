@@ -114,6 +114,8 @@ pub enum ConfigError {
     InvalidDeployment(String),
     /// The `board` section is not a map, or `board.enabled` is not a boolean.
     InvalidBoard(String),
+    /// The `web` section is malformed (#566).
+    InvalidWeb(String),
     /// The `proxy` section is not a map, or `proxy.socket_path` is not an absolute path.
     InvalidProxy(String),
     /// `proxy.yaml` was refused by its parser (#566).
@@ -230,6 +232,7 @@ impl std::fmt::Display for ConfigError {
             ConfigError::InvalidBoard(reason) => {
                 write!(f, "invalid board config: {reason}")
             }
+            ConfigError::InvalidWeb(reason) => write!(f, "invalid web config: {reason}"),
             ConfigError::InvalidProxy(reason) => write!(f, "invalid proxy config: {reason}"),
             ConfigError::InvalidProxyFile(reason) => write!(f, "proxy.yaml: {reason}"),
             ConfigError::UserProviders(reason) => {
@@ -455,6 +458,14 @@ mod tests {
         assert_eq!(
             ConfigError::InvalidBoard("board.enabled: not a boolean".into()).to_string(),
             "invalid board config: board.enabled: not a boolean"
+        );
+    }
+
+    #[test]
+    fn display_covers_invalid_web() {
+        assert_eq!(
+            ConfigError::InvalidWeb("web.sites: empty".into()).to_string(),
+            "invalid web config: web.sites: empty"
         );
     }
 

@@ -349,6 +349,8 @@ files = [
   "crates/maknae-config/src/forges.rs",
   # #698: the `board` site switch; a wrong arm turns the message board on for the site.
   "crates/maknae-config/src/board.rs",
+  # #566: the `web` section; a wrong arm admits a site, scheme or proxy the operator did not name.
+  "crates/maknae-config/src/web.rs",
   # #566: the `proxy` section; a wrong arm binds the proxy socket where the operator did not say.
   "crates/maknae-config/src/proxy_cfg.rs",
   # #566: the agent uid fence; a wrong rule leaves an agent account a route off the host or fences the wrong uids.

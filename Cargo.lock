@@ -1164,6 +1164,7 @@ dependencies = [
  "maknae-security",
  "regex",
  "serde_json",
+ "url",
  "yaml-rust2",
 ]
 

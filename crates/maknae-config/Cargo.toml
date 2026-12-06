@@ -27,6 +27,10 @@ regex = { version = "1.13.1", default-features = false, features = ["std", "unic
 icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 icu_casemap = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 
+# 2.5.9 is the floor: earlier releases carry RUSTSEC-2026-0592, and the SearXNG URL
+# is parsed with this crate so it agrees with the parser reqwest uses to connect.
+url = "2.5.9"
+
 [target.'cfg(unix)'.dependencies]
 maknae-io = { path = "../maknae-io" }
 

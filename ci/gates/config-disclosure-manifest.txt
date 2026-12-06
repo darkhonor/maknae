@@ -58,7 +58,13 @@ disclose	transport.read_timeout_ms	transport shape
 disclose	deployment.mode	which kind of host the daemon runs on (#115); boot verifies it against the host
 disclose	deployment.account_source	whether this host checks account state (#115); a declared gap the operator must be able to see
 disclose	board.enabled	whether the agent message board is on for this site (#698); a boolean, off by default
+disclose	web.proxy	the loopback address of the proxy the web tools go through — deployment shape (#566)
+disclose	web.sites	the sites the web tools may reach, as a sequence (#566)
+disclose	web.sites[]	each site the web tools may reach: a host, optionally with a port (#566)
+disclose	web.max_bytes	the most bytes one web call reads (#566)
+disclose	web.timeout_ms	the bound on one web call (#566)
 omit	vault.insecure_plaintext_secret_path	PRESENCE says this host keeps an AppRole SecretID in plaintext on disk
+omit	web.search	the search backend is an enum, not a leaf set; a SearXNG URL path can itself be a deployment secret, so deny-by-default holds it back (prefix)
 omit	core.handling	PRESENCE says this deployment configured an above-baseline classification ceiling (prefix)
 omit	audit.au3_1	deployer-authored sub-key NAMES with no schema; a path allowlist cannot classify what it cannot enumerate (prefix)
 mask	audit.siem	an offload endpoint with no schema, no validator and no consumer; common shapes embed a credential in the URL

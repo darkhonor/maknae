@@ -362,6 +362,12 @@ const DISCLOSABLE: &[&str] = &[
     "deployment.mode",
     "deployment.account_source",
     "board.enabled",
+    // The `web` section (#566): where the web tools may reach and the bounds on a call.
+    "web.proxy",
+    "web.sites",
+    "web.sites[]",
+    "web.max_bytes",
+    "web.timeout_ms",
     // NOT classified, deliberately. Each carries its reason, because "absent
     // from the list" and "considered and withheld" are different states and
     // only one of them survives a review:
@@ -409,6 +415,9 @@ const DISCLOSABLE: &[&str] = &[
 /// Suppression beats disclosure: a path here is omitted even if a later edit
 /// also lists it on [`DISCLOSABLE`].
 const SUPPRESSED: &[&str] = &[
+    // A SearXNG URL's path can be a deployment secret, and the backend is an enum the disclosure
+    // inventory cannot walk.
+    "web.search",
     // Its PRESENCE is the finding. Absent on a correctly-enrolled host, so its
     // absence from the view is not itself a signal.
     "vault.insecure_plaintext_secret_path",
@@ -1607,6 +1616,7 @@ mod tests {
                 &crate::deployment::DEPLOYMENT_KEYS,
             ),
             (crate::BOARD_SECTION, &crate::board::BOARD_KEYS),
+            (crate::WEB_SECTION, &crate::web::WEB_KEYS),
         ];
         let mut matched: Vec<&str> = Vec::new();
         for path in DISCLOSABLE.iter().chain(SUPPRESSED.iter()) {
