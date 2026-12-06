@@ -3915,7 +3915,7 @@ mod tests {
                     ))
                     .unwrap(),
                     proxy: "127.0.0.1:8899".parse().unwrap(),
-                    url: "https://example.com/".into(),
+                    url: maknae_proto::SecretText::new("https://example.com/"),
                     max_bytes: 1,
                     deadline_ms: 1,
                 },

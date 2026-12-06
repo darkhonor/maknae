@@ -481,7 +481,7 @@ static WEB_FETCH: Signature = Signature {
         },
     }],
     model_fields: &["url"],
-    class: FrameClass::Prompt,
+    class: FrameClass::Attempt,
     takes_conversation: true,
 };
 
@@ -499,7 +499,7 @@ static WEB_SEARCH: Signature = Signature {
         },
     }],
     model_fields: &["query"],
-    class: FrameClass::Prompt,
+    class: FrameClass::Attempt,
     takes_conversation: true,
 };
 
@@ -600,7 +600,7 @@ pub fn wrap(verb: Verb) -> Result<Verb, Verb> {
         }
         Verb::WebFetch { url, conversation } => (
             KernelTool::WebFetch,
-            vec![("url", V::Text(SecretText::new(url)))],
+            vec![("url", V::Text(url))],
             conversation,
         ),
         Verb::WebSearch {
@@ -608,7 +608,7 @@ pub fn wrap(verb: Verb) -> Result<Verb, Verb> {
             conversation,
         } => (
             KernelTool::WebSearch,
-            vec![("query", V::Text(SecretText::new(query)))],
+            vec![("query", V::Text(query))],
             conversation,
         ),
         other => return Err(other),
@@ -839,15 +839,12 @@ impl KernelTool {
                 _ => return Err(SignatureError::WrongType),
             },
             KernelTool::WebFetch => match next() {
-                Some(Text(url)) => Verb::WebFetch {
-                    url: plain(url),
-                    conversation,
-                },
+                Some(Text(url)) => Verb::WebFetch { url, conversation },
                 _ => return Err(SignatureError::WrongType),
             },
             KernelTool::WebSearch => match next() {
                 Some(Text(query)) => Verb::WebSearch {
-                    query: plain(query),
+                    query,
                     conversation,
                 },
                 _ => return Err(SignatureError::WrongType),
@@ -952,19 +949,19 @@ mod tests {
             },
             task_submit("p"),
             Verb::WebFetch {
-                url: "https://example.com/a".into(),
+                url: SecretText::new("https://example.com/a"),
                 conversation: Some("c-1".into()),
             },
             Verb::WebFetch {
-                url: "https://example.com/b".into(),
+                url: SecretText::new("https://example.com/b"),
                 conversation: None,
             },
             Verb::WebSearch {
-                query: "rust url crate".into(),
+                query: SecretText::new("rust url crate"),
                 conversation: Some("c-1".into()),
             },
             Verb::WebSearch {
-                query: "q".into(),
+                query: SecretText::new("q"),
                 conversation: None,
             },
         ]
@@ -1393,7 +1390,7 @@ mod tests {
     #[test]
     fn wrap_and_unwrap_web_fetch() {
         let verb = Verb::WebFetch {
-            url: "https://sentinel-566.example/x".into(),
+            url: SecretText::new("https://sentinel-566.example/x"),
             conversation: Some("c-1".into()),
         };
         let Ok(Verb::ToolInvoke {
@@ -1418,7 +1415,7 @@ mod tests {
                 None
             ),
             Unwrapped::Kernel(Verb::WebSearch {
-                query: "sentinel-566-q".into(),
+                query: SecretText::new("sentinel-566-q"),
                 conversation: None,
             })
         );
@@ -1442,7 +1439,7 @@ mod tests {
                 "{entry}"
             );
             let sig = KernelTool::from_entry(entry).unwrap().signature();
-            assert_eq!(sig.class, FrameClass::Prompt, "{entry}");
+            assert_eq!(sig.class, FrameClass::Attempt, "{entry}");
             assert!(sig.takes_conversation, "{entry}");
         }
     }

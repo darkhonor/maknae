@@ -823,12 +823,12 @@ pub enum Verb {
         conversation: Option<String>,
     },
     WebFetch {
-        url: String,
+        url: SecretText,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
     },
     WebSearch {
-        query: String,
+        query: SecretText,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
     },
@@ -919,7 +919,7 @@ pub enum Payload {
     WebPermitted {
         identity: crate::ProxyIdentityHex,
         proxy: std::net::SocketAddr,
-        url: String,
+        url: SecretText,
         max_bytes: u64,
         deadline_ms: u64,
     },
@@ -1523,10 +1523,10 @@ pub fn class_of(verb: &Verb) -> FrameClass {
         | Verb::TaskCollect { .. }
         | Verb::BoardPost { .. }
         | Verb::BoardRead { .. }
-        | Verb::BoardList { .. }
-        | Verb::WebFetch { .. }
-        | Verb::WebSearch { .. } => FrameClass::Prompt,
+        | Verb::BoardList { .. } => FrameClass::Prompt,
         Verb::SessionNew { .. }
+        | Verb::WebFetch { .. }
+        | Verb::WebSearch { .. }
         | Verb::Read { .. }
         | Verb::FsWrite { .. }
         | Verb::FsDelete { .. }
@@ -5425,19 +5425,19 @@ mod tests {
     fn web_verbs_round_trip_cbor() {
         for verb in [
             Verb::WebFetch {
-                url: "https://example.com/sentinel-566".into(),
+                url: SecretText::new("https://example.com/sentinel-566"),
                 conversation: Some("c-1".into()),
             },
             Verb::WebFetch {
-                url: "http://docs.rs:8080/".into(),
+                url: SecretText::new("http://docs.rs:8080/"),
                 conversation: None,
             },
             Verb::WebSearch {
-                query: "sentinel-566 query".into(),
+                query: SecretText::new("sentinel-566 query"),
                 conversation: Some("c-1".into()),
             },
             Verb::WebSearch {
-                query: String::new(),
+                query: SecretText::new(""),
                 conversation: None,
             },
         ] {
@@ -5464,7 +5464,8 @@ mod tests {
                 ),
                 "{verb:?}"
             );
-            assert_eq!(class_of(&verb), FrameClass::Prompt, "{verb:?}");
+            assert_eq!(class_of(&verb), FrameClass::Attempt, "{verb:?}");
+            assert!(!format!("{verb:?}").contains("sentinel-566"), "{verb:?}");
             assert!(!takes_task_request_cap(&verb), "{verb:?}");
             assert!(!carries_board_unseen(&verb), "{verb:?}");
         }
@@ -5472,7 +5473,7 @@ mod tests {
         let payload = Payload::WebPermitted {
             identity: crate::ProxyIdentityHex::new(zeroize::Zeroizing::new(hex.into())).unwrap(),
             proxy: "127.0.0.1:8899".parse().unwrap(),
-            url: "https://search.example/search?q=x".into(),
+            url: SecretText::new("https://search.example/search?q=sentinel-566-url"),
             max_bytes: 65_536,
             deadline_ms: 15_000,
         };
@@ -5480,6 +5481,7 @@ mod tests {
         let bytes = encode_response(&response).unwrap();
         assert_eq!(decode_response(&bytes).unwrap(), response);
         assert!(!format!("{response:?}").contains("5e17e1d0"));
+        assert!(!format!("{response:?}").contains("sentinel-566-url"));
         let RespResult::Ok(Payload::WebPermitted {
             proxy,
             max_bytes,

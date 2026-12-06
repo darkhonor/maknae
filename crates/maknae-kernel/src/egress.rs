@@ -1508,6 +1508,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn production_egress_with_carries_the_web_section_onto_the_frame() {
+        use std::io::{Read, Write};
+        let p = set();
+        let mut web = maknae_config::WebConfig {
+            proxy: "127.0.0.1:8899".parse().unwrap(),
+            sites: vec![maknae_config::Site::parse("example.com").unwrap()],
+            max_bytes: 65_536,
+            timeout_ms: 15_000,
+            search: None,
+        };
+        let sent = |web: Option<&maknae_config::WebConfig>| {
+            let d = tempfile::tempdir().unwrap();
+            let cfg = maknae_config::EgressConfig {
+                socket_path: d.path().join("egress.sock"),
+                deadline_ms: 5_000,
+                reach_deadline_ms: 20_000,
+            };
+            let l = std::os::unix::net::UnixListener::bind(&cfg.socket_path).unwrap();
+            let me = nix::unistd::getuid().as_raw();
+            let b = production_egress_with(&p, &cfg, web, |_| Ok(Some(me))).unwrap();
+            let deputy = std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                let mut len = [0u8; 4];
+                c.read_exact(&mut len).unwrap();
+                let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+                c.read_exact(&mut body).unwrap();
+                let out = maknae_proto::encode_egress_socket_reply(
+                    &maknae_proto::EgressSocketReply::RefusedBeforeSend,
+                    maknae_proto::EGRESS_REPLY_FRAME_ENCODE_BYTES,
+                )
+                .unwrap();
+                c.write_all(&(out.len() as u32).to_be_bytes()).unwrap();
+                c.write_all(&out).unwrap();
+                match maknae_proto::decode_egress_frame(&body).unwrap() {
+                    maknae_proto::EgressFrame::Prompt(f) => f.web_tools,
+                    other => panic!("{other:?}"),
+                }
+            });
+            let intent = DurableEgressIntent {
+                record: intent_record(),
+            };
+            let _ = b.send(&intent, req());
+            deputy.join().unwrap()
+        };
+        let on = |fetch, search| maknae_proto::WebTools { fetch, search };
+        assert_eq!(sent(None), on(false, false));
+        assert_eq!(sent(Some(&web)), on(true, false));
+        web.search = Some(maknae_config::SearchBackend::DuckDuckGo);
+        assert_eq!(sent(Some(&web)), on(true, true));
+    }
+
     /// The two frame caps by VALUE, mirroring the deputy's
     /// `MAX_REQUEST_FRAME_BYTES`; a mutant changing either survives every test
     /// that uses them symbolically (measured: two such mutants missed until this test).

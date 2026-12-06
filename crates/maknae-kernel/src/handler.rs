@@ -3104,11 +3104,11 @@ mod tests {
                 conversation: None,
             },
             Verb::WebFetch {
-                url: "https://example.com/".into(),
+                url: maknae_proto::SecretText::new("https://example.com/"),
                 conversation: None,
             },
             Verb::WebSearch {
-                query: "q".into(),
+                query: maknae_proto::SecretText::new("q"),
                 conversation: None,
             },
         ]
@@ -3414,10 +3414,14 @@ mod tests {
     fn every_term_resolves_to_a_closed_class() {
         for v in all_verbs() {
             let a = verb_to_action(&v);
+            let head = a.split('.').next().unwrap();
             if UNCOMPILED_WEB_TERMS.contains(&a) {
+                assert!(
+                    !maknae_authz_basic::CLASSES.contains(&head),
+                    "{a} has a class now"
+                );
                 continue;
             }
-            let head = a.split('.').next().unwrap();
             assert!(
                 maknae_authz_basic::CLASSES.contains(&head),
                 "{a} resolves to no closed class"
