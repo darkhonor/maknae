@@ -13,6 +13,7 @@
 - **Amended:** 2026-11-29, design approved by the maintainer ([#770](https://github.com/darkhonor/maknae/issues/770)): the tool-invocation verb's name and wire shape. See the amendment after decision 21.
 - **Amended:** 2026-11-30, design approved by the maintainer ([#771](https://github.com/darkhonor/maknae/issues/771)): the configured-tool path. See the amendment after decision 21.
 - **Amended:** 2026-12-03 by maintainer ruling ([#566](https://github.com/darkhonor/maknae/issues/566) part 2, PR B): the agent uid fence is built on Linux, and admits the Vault server and the configured resolvers beside the proxy. See decision 10 and the amendment after decision 21.
+- **Amended:** 2026-12-06 by maintainer ruling ([#566](https://github.com/darkhonor/maknae/issues/566) part 3): a launched tool's traffic takes `maknae-proxy` whether or not it carries a credential; the Egress Daemon carries no tool tunnel, and credential classes name no destinations. See decisions 9 and 13 and the amendment after decision 21.
 
 ## Context
 
@@ -172,6 +173,8 @@ Three approaches were surveyed: a host fence (bubblewrap or systemd sandboxing o
 
     *Amended 2026-11-27: see the amendment of that date after decision 21.*
 
+    *Amended 2026-12-06: this decision holds for a launched tool's credentialed traffic too; see the amendment of that date after decision 21.*
+
 10. **Two fences, two threats.** Neither is built; the internal-network fence was measured on a test host (Context).
     - The internal network fences the tool's code, for both front ends.
     - The host network rule keyed on uid (`design/egress-and-tool-execution.md` §7) fences a compromised `maknae-agentd`: the agent's account can reach only `maknae-proxy`. It must cover the account's subordinate uid range (`/etc/subuid`) as well as its own uid, or be keyed on the account's SELinux type: rootless Podman gives the account a subordinate range, and a process in a user namespace that shares the host network carries a subordinate uid that a rule on the account's own uid would miss. A rule keyed on a cgroup does not hold, because the account's processes can move between their own cgroups, and Podman's own configuration does not hold either, because the account can override it. The rule applies to enrolled agent accounts only, because installing Maknae changes nobody's own traffic. **Not built:** today the agent account's network is not fenced (`packaging/isolation-contract.md`).
@@ -208,6 +211,8 @@ Three approaches were surveyed: a host fence (bubblewrap or systemd sandboxing o
     **Amended 2026-11-19 by [ADR-0038](ADR-0038-the-egress-daemon-mints-trust-plane-credentials.md) (#168):** `minting: trust-plane` is the Egress Daemon.
 
     *Amended 2026-11-27: see the amendment of that date after decision 21.*
+
+    *Amended 2026-12-06: credential classes name no destinations; see the amendment of that date after decision 21.*
 
 14. **Secrets go to tools; the model gets redacted output.** Redaction prevents accidental disclosure; it is not a barrier against code that holds the credential (below).
     - A credential reaches a container only through its class's delivery, and is never placed in arguments the model writes.
@@ -412,6 +417,17 @@ Maintainer ruling (2026-12-03) on what the fence admits: "That's fine then. As l
 7. **Not verified:** AppArmor and Debian, for want of a Debian host; rootless Podman under the subordinate range, which no agent runs yet (the unit sets `RestrictNamespaces=yes`, decision 19). macOS is unchanged: its cells stay advisory (decision 20).
 
 **This replaces:** in decision 10, "Neither is built" for the host rule and "**Not built:** today the agent account's network is not fenced" (statements 1 to 3: built on Linux), and "the agent's account can reach only `maknae-proxy`" as a statement of today (statement 2). In Consequences, the residual "Today no network rule fences it" and the Owed item "the uid network rule and its subordinate-range coverage". In the 2026-11-27 amendment, statement 20's "Once built, the uid network rule over the account and its subordinate range fences it": it is built. In the 2026-11-30 amendment, residual 9.7's "the agent account's host network fence is not built". In the 2026-12-01 amendment, "The uid network rule that fences an agent's account to the proxy is not built (PR B, decision 10)" and statement 10's "The uid fence (PR B, decision 10)", and R6 as statement 6 restates it.
+
+### Amendment 2026-12-06 ([#566](https://github.com/darkhonor/maknae/issues/566) part 3): no separate egress tunnel
+
+Maintainer ruling (2026-12-06). The 2026-11-30/12-01 rulings recorded in #566's banner had a tool container's authenticated traffic reach `maknae-egress` as its own `CONNECT` tunnel, admitting only sites a credential class names, with the tool keeping its credential. That route is struck; it will not be built. Four statements.
+
+1. **A launched tool's traffic takes `maknae-proxy`, credentialed or not.** A tool launched from a `tools.yaml` entry reaches the network through `maknae-proxy` (decision 9) with the same per-invocation identity, the same `net.connect` decision by `maknaed` on every connection, and the same admitted sites: the grant's decided sites that the installed entry still names (2026-12-01 amendment, statement 2). This ruling concerns only the struck egress route. A credential brokered by a trust-plane daemon that ends the protocol (2026-11-27 amendment, statement 4), such as `maknae-ssh` ([#456](https://github.com/darkhonor/maknae/issues/456)), is a different route and is unaffected.
+2. **Why there is no separate egress tunnel.** Whether a request carries a credential is known only to the tool, request by request: one tool may fetch a public image from a registry and push to it with a token in the same run, and GitHub and Docker Hub serve both. The site cannot say, the entry cannot say, and an HTTPS tunnel cannot see it, because the tunnel never opens the tool's TLS and the tool keeps its credential (decision 13). A second tunnel would therefore enforce exactly what `maknae-proxy` enforces, the destination and the decision, at the cost of another listener and parser. It would mean something only if the Egress Daemon attached the credential itself, which requires terminating the tool's TLS; decision 13 rejected that, and it stays rejected.
+3. **The Egress Daemon's role is unchanged.** It makes every trust-plane outbound call that spends or mints a credential, and mints and revokes trust-plane classes ([ADR-0038](ADR-0038-the-egress-daemon-mints-trust-plane-credentials.md) decision 1). Those controls act on the credential, not on the connection, so they need no tool traffic to pass through it. It gains no external parsing surface, so this ruling does not fire ADR-0038 decision 9's first trigger.
+4. **Credential classes name no destinations.** Where a credential may be used is bounded by the entry's admitted sites; a per-credential host list could not be enforced by the tunnel, for the reason in statement 2. The cross-forge residual of decision 6's 2026-11-30 amendment ([#768](https://github.com/darkhonor/maknae/issues/768): a person's own token sent to another forge in the same `network.sites`) stays, bounded by the kernel's provider and site checks, and, once built, by the launch helper's server pin ([#755](https://github.com/darkhonor/maknae/issues/755)). Credential kinds are to describe what a credential is, not which provider it serves ([#796](https://github.com/darkhonor/maknae/issues/796), not built).
+
+**This replaces:** #566's Part 1 banner text "a tool container's authenticated traffic reaches egress as a `CONNECT` tunnel that only admits sites a credential class names". Decision 9 is unchanged and now holds for a launched tool's credentialed traffic by ruling, not by omission.
 
 ## Consequences
 
