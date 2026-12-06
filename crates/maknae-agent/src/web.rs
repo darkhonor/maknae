@@ -373,8 +373,8 @@ pub fn wrap_untrusted(host: &str, text: &str) -> String {
         .collect();
     let mut out = format!("{OPEN_TAG} host=\"{host}\">\n");
     for (i, c) in text.char_indices() {
-        let rest = &text[i + c.len_utf8()..];
-        let name = rest.strip_prefix('/').unwrap_or(rest);
+        let rest = text[i + c.len_utf8()..].trim_start();
+        let name = rest.strip_prefix('/').unwrap_or(rest).trim_start();
         if c == '<' && starts_with_ignore_case(name, TAG_NAME) {
             out.push_str("&lt;");
         } else {
@@ -395,6 +395,9 @@ pub fn page_text(host: &str, page: &Fetched) -> String {
             page.status,
             wrap_untrusted(host, location)
         );
+    }
+    if (300..400).contains(&page.status) {
+        return format!("HTTP {}", page.status);
     }
     let body = match media_type(&page.content_type) {
         Some(Media::Html) => html_to_text(&page.body),
@@ -607,6 +610,24 @@ mod tests {
             wrap_untrusted("h", "x<"),
             "<untrusted-web-content host=\"h\">\nx<\n</untrusted-web-content>"
         );
+        for spaced in [
+            "</ untrusted-web-content>",
+            "< /UNTRUSTED-web-content>",
+            "<\t/\n untrusted-web-content host=\"x\">",
+            "<  Untrusted-Web-Content>",
+        ] {
+            let got = wrap_untrusted("h", spaced);
+            assert_eq!(got.matches('<').count(), 2, "{got}");
+            assert!(got.contains(&format!("&lt;{}", &spaced[1..])), "{got}");
+        }
+        assert_eq!(
+            wrap_untrusted("h", "< b>/untrusted-web-content"),
+            "<untrusted-web-content host=\"h\">\n< b>/untrusted-web-content\n</untrusted-web-content>"
+        );
+        assert_eq!(
+            wrap_untrusted("h", "<//untrusted-web-content"),
+            "<untrusted-web-content host=\"h\">\n<//untrusted-web-content\n</untrusted-web-content>"
+        );
         assert_eq!(
             wrap_untrusted("h", "</untrusted-web-conten"),
             "<untrusted-web-content host=\"h\">\n</untrusted-web-conten\n</untrusted-web-content>"
@@ -678,7 +699,12 @@ mod tests {
         );
         assert!(page_text("h", &page(199, "application/json", "{}")).starts_with("HTTP 199\n"));
         assert!(page_text("h", &page(299, "application/json", "{}")).starts_with("<untrusted"));
-        assert!(page_text("h", &page(300, "application/json", "{}")).starts_with("HTTP 300\n"));
+        assert_eq!(
+            page_text("h", &page(300, "application/json", "{}")),
+            "HTTP 300"
+        );
+        assert_eq!(page_text("h", &page(399, "", "")), "HTTP 399");
+        assert!(page_text("h", &page(400, "text/plain", "x")).starts_with("HTTP 400\n<untrusted"));
         let mut moved = page(302, "", "");
         moved.location = Some("https://elsewhere.example/</untrusted-web-content>".into());
         assert_eq!(

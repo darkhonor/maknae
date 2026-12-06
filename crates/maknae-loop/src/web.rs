@@ -104,6 +104,14 @@ fn header(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> Option
         .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
 }
 
+/// Appends at most `cap - buf.len()` bytes and says whether `buf` is now full; with
+/// `cap <= buf.capacity()` it never reallocates.
+fn fill(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> bool {
+    let take = chunk.len().min(cap - buf.len());
+    buf.extend_from_slice(&chunk[..take]);
+    buf.len() == cap
+}
+
 async fn read(permit: &WebPermitted, filter: &ValueFilter) -> Result<Fetched, FetchError> {
     maknae_crypto::assert_fips_provider()
         .map_err(|e| FetchError::Transport(format!("refusing to fetch: {e}")))?;
@@ -129,22 +137,21 @@ async fn read(permit: &WebPermitted, filter: &ValueFilter) -> Result<Fetched, Fe
             content_type,
             body: String::new(),
             truncated: false,
-            location: Some(header(&resp, reqwest::header::LOCATION).unwrap_or_default()),
+            location: header(&resp, reqwest::header::LOCATION).filter(|l| !l.is_empty()),
         });
     }
     if web::media_type(&content_type).is_none() {
         return Err(FetchError::ContentType(content_type));
     }
     let max = usize::try_from(permit.max_bytes).unwrap_or(usize::MAX);
-    let limit = max.saturating_add(filter.longest_form());
+    let cap = max.saturating_add(filter.longest_form()).saturating_add(1);
     let mut buf = Zeroizing::new(Vec::new());
+    buf.try_reserve_exact(cap)
+        .map_err(|_| FetchError::Transport(format!("cannot hold a {cap}-byte body")))?;
     while let Some(chunk) = resp.chunk().await.map_err(transport)? {
-        let room = limit - buf.len();
-        if chunk.len() > room {
-            buf.extend_from_slice(&chunk[..=room]);
+        if fill(&mut buf, &chunk, cap) {
             break;
         }
-        buf.extend_from_slice(&chunk);
     }
     drop(resp);
     filter.mask_in_place(&mut buf);
@@ -343,6 +350,50 @@ mod tests {
             heads[0].starts_with("GET http://site.example:8080/start HTTP/1.1\r\n"),
             "{heads:?}"
         );
+    }
+
+    #[test]
+    fn a_body_buffer_never_grows_past_its_preallocation() {
+        let mut buf = Vec::with_capacity(5);
+        let (cap, at) = (buf.capacity(), buf.as_ptr());
+        assert!(!fill(&mut buf, b"ab", cap));
+        assert!(!fill(&mut buf, b"", cap));
+        assert!(fill(&mut buf, b"cdefgh", cap));
+        assert_eq!(buf, b"abcde");
+        assert_eq!((buf.capacity(), buf.as_ptr()), (cap, at));
+        let mut exact = Vec::with_capacity(3);
+        let cap = exact.capacity();
+        assert!(fill(&mut exact, b"xyz", cap));
+        assert_eq!(exact, b"xyz");
+    }
+
+    #[tokio::test]
+    async fn a_max_bytes_too_large_to_hold_is_refused_before_reading() {
+        crypto();
+        let fake = serve(response("200 OK", &[("content-type", "text/plain")], b"x")).await;
+        let got = fetch(
+            &permit(fake.addr, "http://site.example:8080/", u64::MAX),
+            &filter(),
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert!(matches!(got, Err(FetchError::Transport(_))), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_with_no_location_carries_no_target() {
+        crypto();
+        for headers in [&[][..], &[("location", "")][..]] {
+            let fake = serve(response("301 Moved Permanently", headers, b"")).await;
+            let got = fetch(
+                &permit(fake.addr, "http://site.example:8080/", 1024),
+                &filter(),
+                &AtomicBool::new(false),
+            )
+            .await
+            .unwrap();
+            assert_eq!((got.status, got.location), (301, None));
+        }
     }
 
     #[tokio::test]

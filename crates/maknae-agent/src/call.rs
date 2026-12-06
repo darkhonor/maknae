@@ -42,11 +42,11 @@ pub enum ToolRequest {
     },
     WebFetch {
         call_id: String,
-        url: String,
+        url: Zeroizing<String>,
     },
     WebSearch {
         call_id: String,
-        query: String,
+        query: Zeroizing<String>,
     },
 }
 
@@ -117,7 +117,7 @@ impl std::fmt::Debug for ToolRequest {
             ToolRequest::WebFetch { call_id, url } => f
                 .debug_struct("WebFetch")
                 .field("call_id", call_id)
-                .field("url", url)
+                .field("url", &format_args!("<{} bytes>", url.len()))
                 .finish(),
             ToolRequest::WebSearch { call_id, query } => f
                 .debug_struct("WebSearch")
@@ -497,11 +497,11 @@ pub fn parse(call: &ProposedToolCall, home: Option<&str>) -> Result<ToolRequest,
         }
         KernelTool::WebFetch => Ok(ToolRequest::WebFetch {
             call_id,
-            url: a.text("url")?,
+            url: Zeroizing::new(a.text("url")?),
         }),
         KernelTool::WebSearch => Ok(ToolRequest::WebSearch {
             call_id,
-            query: a.text("query")?,
+            query: Zeroizing::new(a.text("query")?),
         }),
     }
 }
@@ -878,14 +878,14 @@ mod tests {
         ) {
             Ok(ToolRequest::WebFetch { call_id, url }) => {
                 assert_eq!(call_id, "c1");
-                assert_eq!(url, "https://example.com/sentinel-566");
+                assert_eq!(url.as_str(), "https://example.com/sentinel-566");
             }
             other => panic!("{other:?}"),
         }
         match parse(&call("web_search", r#"{"query":"sentinel-566-q"}"#), None) {
             Ok(ToolRequest::WebSearch { call_id, query }) => {
                 assert_eq!(call_id, "c1");
-                assert_eq!(query, "sentinel-566-q");
+                assert_eq!(query.as_str(), "sentinel-566-q");
             }
             other => panic!("{other:?}"),
         }
@@ -910,12 +910,13 @@ mod tests {
         assert!(printed.contains("<14 bytes>"), "{printed}");
         let printed = format!(
             "{:?}",
-            parse(&call("web_fetch", r#"{"url":"https://u.example/"}"#), None).unwrap()
+            parse(
+                &call("web_fetch", r#"{"url":"https://u.example/sentinel-566-u"}"#),
+                None
+            )
+            .unwrap()
         );
-        assert_eq!(
-            printed,
-            r#"WebFetch { call_id: "c1", url: "https://u.example/" }"#
-        );
+        assert_eq!(printed, r#"WebFetch { call_id: "c1", url: <32 bytes> }"#);
     }
     #[test]
     fn malformed_or_over_specified_arguments_are_refused_before_any_plane_call() {
