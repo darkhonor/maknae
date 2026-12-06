@@ -15,4 +15,5 @@ pub mod send;
 pub mod stand_in;
 pub mod task;
 pub mod tasker;
+pub mod web;
 pub mod workdir;

@@ -1088,7 +1088,11 @@ fn plane_for(
         hobi.clone(),
         recipient.public_key().clone(),
     );
-    let lp = LoopPlane::with_dial(dial, w.cfg.clone(), None, w.cfg.prompt_max_bytes, keys);
+    let lp = LoopPlane::with_dial(dial, w.cfg.clone(), None, w.cfg.prompt_max_bytes, keys)
+        .with_listener_check(maknae_loop::web::ListenerCheck {
+            expected: || Ok(nix::unistd::geteuid().as_raw()),
+            ..maknae_loop::web::ListenerCheck::HOST
+        });
     let seen = Arc::clone(events);
     AgentPlane::new(
         lp,
@@ -1231,6 +1235,95 @@ async fn an_agent_carries_out_a_prompt_task_in_its_taskers_partition() {
     assert_eq!(close[0].outcome.result, "permit");
     assert_eq!(close[0].subject.task_id, None, "the close is not cited");
     assert_eq!(close[0].subject.agent.as_deref(), Some("hobi"));
+}
+
+/// A site that answers one forward-proxy request and keeps its head.
+async fn web_site(body: &'static str) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&heads);
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if conn.read(&mut byte).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            kept.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&head).into_owned());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = conn.write_all(reply.as_bytes()).await;
+        }
+    });
+    (addr, heads)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_plane_web_fetch_reaches_the_verb_inside_a_task() {
+    let _one = ONE_DAEMON.lock().await;
+    let roles = ROLES.replace("\"session.close\"]", "\"session.close\", \"web.fetch\"]");
+    let policy = HOBI_POLICY.replace("\"fs.write\"]", "\"fs.write\", \"web.fetch\"]");
+    let w = world_over(
+        "web-566",
+        &format!("schema_version: 1\npermissions:\n  allow: []\n  deny: []\n{roles}"),
+        &[("hobi", HOBI_UID, &policy)],
+    );
+    let (proxy, heads) = web_site("sentinel-566-agent-page").await;
+    w.kernel.lock().unwrap().agents.web = Some(Arc::new(maknae_config::WebConfig {
+        proxy,
+        sites: vec![maknae_config::Site::parse("site.example:8080").unwrap()],
+        max_bytes: 4096,
+        timeout_ms: 10_000,
+        search: None,
+    }));
+    let id = w.submit("sentinel-566-web-prompt").await;
+    let model = Model::script(vec![
+        tool(
+            "web_fetch",
+            "f1",
+            serde_json::json!({ "url": "http://site.example:8080/sentinel-566" }).to_string(),
+        ),
+        answer("sentinel-566-answer"),
+    ]);
+    let d = start(&w, &model);
+    d.until("the report", |d| d.ended(&id)).await;
+    let endings = d.endings();
+    d.stop().await;
+    assert_eq!(endings, vec![(Some(id), Ending::Answered)]);
+    let prompts = model.prompts();
+    assert_eq!(prompts.len(), 2);
+    let results = tool_results(&prompts[1]);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(
+        results[0].starts_with(
+            "<untrusted-web-content host=\"site.example\">\nsentinel-566-agent-page\n</untrusted-web-content>"
+        ),
+        "{results:?}"
+    );
+    let heads = heads.lock().unwrap().clone();
+    assert_eq!(heads.len(), 1, "{heads:?}");
+    assert!(
+        heads[0].starts_with("GET http://site.example:8080/sentinel-566 HTTP/1.1\r\n"),
+        "{heads:?}"
+    );
+    assert!(
+        heads[0]
+            .to_ascii_lowercase()
+            .contains("proxy-authorization: basic "),
+        "{heads:?}"
+    );
+    let fetches = cited(&w, &id, "web.fetch");
+    assert_eq!(fetches.len(), 1, "{fetches:?}");
+    assert_eq!(fetches[0].outcome.result, "permit");
 }
 
 async fn works_one_task_on_the_tasks_right_alone(tag: &str, policy: &str) {

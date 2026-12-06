@@ -450,6 +450,32 @@ async fn connected<S>(
     }
 }
 
+/// A permitted web call's grant; `Err(None)` is the kernel's refusal, which needs no line.
+pub(crate) fn web_permitted(
+    sent: Result<SentOutcome, String>,
+) -> Result<crate::web::WebPermitted, Option<String>> {
+    match sent {
+        Ok(SentOutcome::Payload(Payload::WebPermitted {
+            identity,
+            proxy,
+            url,
+            max_bytes,
+            deadline_ms,
+        })) => Ok(crate::web::WebPermitted {
+            identity,
+            proxy,
+            url,
+            max_bytes,
+            deadline_ms,
+        }),
+        Ok(SentOutcome::Refused { .. }) => Err(None),
+        Ok(_) => Err(Some(
+            "protocol error: unexpected reply to a web call".into(),
+        )),
+        Err(why) => Err(Some(why)),
+    }
+}
+
 /// What the kernel answered a configured tool call.
 #[derive(Debug)]
 pub enum ConfiguredReply {

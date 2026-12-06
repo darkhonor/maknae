@@ -161,6 +161,22 @@ impl FixturePlane {
     }
 }
 impl Plane for FixturePlane {
+    async fn web_fetch(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> maknae_agent::plane::WebOutcome {
+        maknae_agent::plane::WebOutcome::Unavailable
+    }
+    async fn web_search(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> maknae_agent::plane::WebOutcome {
+        maknae_agent::plane::WebOutcome::Unavailable
+    }
     async fn is_configured(&mut self, _: &str) -> bool {
         false
     }

@@ -1098,6 +1098,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "unicode-width",
+ "url",
  "zeroize",
 ]
 
@@ -1305,6 +1306,7 @@ dependencies = [
  "maknae-seal",
  "maknae-vault",
  "nix",
+ "reqwest",
  "tempfile",
  "tokio",
  "zeroize",

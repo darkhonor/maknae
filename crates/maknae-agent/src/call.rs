@@ -40,6 +40,14 @@ pub enum ToolRequest {
         agent: String,
         prompt: Zeroizing<String>,
     },
+    WebFetch {
+        call_id: String,
+        url: String,
+    },
+    WebSearch {
+        call_id: String,
+        query: String,
+    },
 }
 
 /// Redacting by hand: a derived `Debug` would print the write content and the prompt.
@@ -106,6 +114,16 @@ impl std::fmt::Debug for ToolRequest {
                 .field("agent", agent)
                 .field("prompt", &format_args!("<{} bytes>", prompt.len()))
                 .finish(),
+            ToolRequest::WebFetch { call_id, url } => f
+                .debug_struct("WebFetch")
+                .field("call_id", call_id)
+                .field("url", url)
+                .finish(),
+            ToolRequest::WebSearch { call_id, query } => f
+                .debug_struct("WebSearch")
+                .field("call_id", call_id)
+                .field("query", &format_args!("<{} bytes>", query.len()))
+                .finish(),
         }
     }
 }
@@ -122,7 +140,6 @@ pub enum CallError {
     MalformedPath,
     /// A `~` form, in a session that has no home to expand it against.
     HomeUnavailable,
-    WebUnavailable,
 }
 
 /// Zeroizing from the first byte serde hands over, so a call refused after
@@ -478,7 +495,14 @@ pub fn parse(call: &ProposedToolCall, home: Option<&str>) -> Result<ToolRequest,
                 prompt: Zeroizing::new(std::mem::take(&mut *prompt.0)),
             })
         }
-        KernelTool::WebFetch | KernelTool::WebSearch => Err(CallError::WebUnavailable),
+        KernelTool::WebFetch => Ok(ToolRequest::WebFetch {
+            call_id,
+            url: a.text("url")?,
+        }),
+        KernelTool::WebSearch => Ok(ToolRequest::WebSearch {
+            call_id,
+            query: a.text("query")?,
+        }),
     }
 }
 
@@ -847,20 +871,50 @@ mod tests {
         ));
     }
     #[test]
-    fn a_web_call_is_unavailable_until_the_loop_runs_it() {
+    fn a_web_call_carries_its_one_argument() {
+        match parse(
+            &call("web_fetch", r#"{"url":"https://example.com/sentinel-566"}"#),
+            None,
+        ) {
+            Ok(ToolRequest::WebFetch { call_id, url }) => {
+                assert_eq!(call_id, "c1");
+                assert_eq!(url, "https://example.com/sentinel-566");
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&call("web_search", r#"{"query":"sentinel-566-q"}"#), None) {
+            Ok(ToolRequest::WebSearch { call_id, query }) => {
+                assert_eq!(call_id, "c1");
+                assert_eq!(query, "sentinel-566-q");
+            }
+            other => panic!("{other:?}"),
+        }
         for (name, args) in [
-            ("web_fetch", r#"{"url":"https://example.com/"}"#),
-            ("web_search", r#"{"query":"q"}"#),
+            ("web_fetch", r#"{"url":1}"#),
+            ("web_fetch", r#"{}"#),
+            ("web_search", r#"{"query":"q","url":"u"}"#),
         ] {
-            assert_eq!(
-                parse(&call(name, args), None).unwrap_err(),
-                CallError::WebUnavailable,
-                "{name}"
+            assert!(
+                matches!(
+                    parse(&call(name, args), None),
+                    Err(CallError::BadArguments(_))
+                ),
+                "{name} {args}"
             );
         }
+        let printed = format!(
+            "{:?}",
+            parse(&call("web_search", r#"{"query":"sentinel-566-q"}"#), None).unwrap()
+        );
+        assert!(!printed.contains("sentinel-566"), "{printed}");
+        assert!(printed.contains("<14 bytes>"), "{printed}");
+        let printed = format!(
+            "{:?}",
+            parse(&call("web_fetch", r#"{"url":"https://u.example/"}"#), None).unwrap()
+        );
         assert_eq!(
-            crate::render::render(&crate::drive::call_error(CallError::WebUnavailable), 1).as_str(),
-            crate::render::render(&crate::render::ToolOutcome::ReadUnavailable, 1).as_str()
+            printed,
+            r#"WebFetch { call_id: "c1", url: "https://u.example/" }"#
         );
     }
     #[test]

@@ -263,6 +263,22 @@ impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial, L: Launcher> Plane
     async fn delete(&mut self, conversation: &str, path: &str, recursive: bool) -> DeleteOutcome {
         Plane::delete(&mut self.plane, conversation, path, recursive).await
     }
+    async fn web_fetch(
+        &mut self,
+        conversation: &str,
+        url: &str,
+        stop: &AtomicBool,
+    ) -> maknae_agent::plane::WebOutcome {
+        self.plane.web_fetch(conversation, url, stop).await
+    }
+    async fn web_search(
+        &mut self,
+        conversation: &str,
+        query: &str,
+        stop: &AtomicBool,
+    ) -> maknae_agent::plane::WebOutcome {
+        self.plane.web_search(conversation, query, stop).await
+    }
     fn take_diagnostics(&mut self) -> Vec<String> {
         self.plane.take_diagnostics()
     }
@@ -484,7 +500,7 @@ mod tests {
         use crate::plane::fake::{refused, FakeKernel};
         use maknae_proto::Verb;
         let ca = TestCa::new(PlaneKey::MlDsa87);
-        let verbs = 21;
+        let verbs = 23;
         let lp = LoopPlane::with_dial(
             FakeKernel::answering(vec![refused(); verbs]),
             maknae_config::TransportConfig::default(),
@@ -537,6 +553,9 @@ mod tests {
         let _ = plane.stat("c", d).await;
         let _ = Plane::mkdir(&mut plane, "c", &format!("{d}/made-158")).await;
         let _ = Plane::delete(&mut plane, "c", &format!("{d}/gone-158"), true).await;
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let _ = plane.web_fetch("c", "https://h.example/566", &never).await;
+        let _ = plane.web_search("c", "sentinel-566-q", &never).await;
         let _ = plane.close(&conversation).await;
         plane.cite(None);
         let _ = plane
@@ -651,6 +670,20 @@ mod tests {
                     (true, Verb::FsWrite { .. }) => "write",
                     (true, Verb::FsList { .. }) => "list",
                     (true, Verb::FsStat { .. }) => "stat",
+                    (
+                        true,
+                        Verb::WebFetch {
+                            url,
+                            conversation: Some(c),
+                        },
+                    ) if c == "c" && url.expose() == "https://h.example/566" => "web_fetch",
+                    (
+                        true,
+                        Verb::WebSearch {
+                            query,
+                            conversation: Some(c),
+                        },
+                    ) if c == "c" && query.expose() == "sentinel-566-q" => "web_search",
                     (false, Verb::SessionClose { .. }) => "close",
                     (true, Verb::TaskSubmit { task, .. }) if task.agent == "jin" => "submit",
                     (false, Verb::TaskStatus { task }) if *task == sub => "status",
@@ -686,6 +719,8 @@ mod tests {
                 cited("stat"),
                 cited("model-mkdir"),
                 cited("delete"),
+                cited("web_fetch"),
+                cited("web_search"),
                 cited("close"),
                 ("report", None),
                 cited("persona"),

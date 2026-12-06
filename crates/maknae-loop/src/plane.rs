@@ -9,7 +9,7 @@ use crate::send::{send_stamped, send_via, write_request, Carry, SendFailure, Sen
 use maknae_agent::call::{ConfiguredCall, ConfiguredForm};
 use maknae_agent::plane::{
     ConfiguredOutcome, DeleteOutcome, ListOutcome, MkdirOutcome, OpenScope, Opened, Plane,
-    PlaneError, ReadBasis, ReadOutcome, StatOutcome, WriteOutcome,
+    PlaneError, ReadBasis, ReadOutcome, StatOutcome, WebOutcome, WriteOutcome,
 };
 use maknae_agent::wire::{
     check_for, close_outcome, list_outcome, open_outcome, prompt_outcome, read_outcome,
@@ -249,6 +249,7 @@ pub struct LoopPlane<K: KeySupply + OwnCredentials, D: Dial = PlaneDial, L: Laun
     catalog_answered: bool,
     stamp: Option<CatalogDigest>,
     bound_kinds: Vec<&'static str>,
+    listener: crate::web::ListenerCheck,
 }
 
 impl<K: KeySupply + OwnCredentials> LoopPlane<K, PlaneDial> {
@@ -373,7 +374,15 @@ impl<K: KeySupply + OwnCredentials, D: Dial> LoopPlane<K, D> {
             catalog_answered: false,
             stamp: None,
             bound_kinds: Vec::new(),
+            listener: crate::web::ListenerCheck::HOST,
         }
+    }
+
+    /// The check a web call makes of the proxy listener before the identity is sent.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_listener_check(mut self, check: crate::web::ListenerCheck) -> Self {
+        self.listener = check;
+        self
     }
 }
 
@@ -392,6 +401,7 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
             catalog_answered: self.catalog_answered,
             stamp: self.stamp,
             bound_kinds: self.bound_kinds,
+            listener: self.listener,
         }
     }
 
@@ -625,6 +635,43 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
             diagnostics.push(format!("write not performed: {why}; nothing was written"));
         }
         write_outcome(sent.map(WireOutcome::from))
+    }
+}
+
+impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
+    async fn web(
+        &mut self,
+        verb: Verb,
+        kind: crate::web::WebKind,
+        stop: &AtomicBool,
+    ) -> WebOutcome {
+        let diagnostics = &mut self.diagnostics;
+        let sent = self
+            .link
+            .invoke(
+                verb,
+                None,
+                crate::mutation::WriteCheck::Unchecked,
+                &mut |l| diagnostics.push(l),
+            )
+            .await;
+        let permit = match crate::send::web_permitted(sent) {
+            Ok(permit) => permit,
+            Err(None) => return WebOutcome::Unavailable,
+            Err(Some(why)) => {
+                self.diagnostics
+                    .push(format!("maknae: web call failed: {why}"));
+                return WebOutcome::Unavailable;
+            }
+        };
+        match crate::web::answer(permit, kind, &self.listener, stop).await {
+            Ok(text) => WebOutcome::Text(text),
+            Err(why) => {
+                self.diagnostics
+                    .push(format!("maknae: web call failed: {why}"));
+                WebOutcome::Unavailable
+            }
+        }
     }
 }
 
@@ -886,6 +933,25 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> Plane for LoopPlane<K,
         self.removed(path, recursive, Some(conversation), Carry::ToolInvoke)
             .await
             .into()
+    }
+    async fn web_fetch(&mut self, conversation: &str, url: &str, stop: &AtomicBool) -> WebOutcome {
+        let verb = Verb::WebFetch {
+            url: maknae_proto::SecretText::new(url),
+            conversation: Some(conversation.to_string()),
+        };
+        self.web(verb, crate::web::WebKind::Fetch, stop).await
+    }
+    async fn web_search(
+        &mut self,
+        conversation: &str,
+        query: &str,
+        stop: &AtomicBool,
+    ) -> WebOutcome {
+        let verb = Verb::WebSearch {
+            query: maknae_proto::SecretText::new(query),
+            conversation: Some(conversation.to_string()),
+        };
+        self.web(verb, crate::web::WebKind::Search, stop).await
     }
     fn take_diagnostics(&mut self) -> Vec<String> {
         std::mem::take(&mut self.diagnostics)
@@ -1523,13 +1589,16 @@ mod tests {
         let d = dir.path().to_str().unwrap();
         let at = |leaf: &str| format!("{d}/{leaf}");
         let conv = || Some("c".to_string());
-        let mut plane = fake_plane(vec![fake::refused(); 6]);
+        let mut plane = fake_plane(vec![fake::refused(); 8]);
         let _ = Plane::read(&mut plane, "c", &at("notes-770"), maknae_proto::WHOLE_FILE).await;
         let _ = Plane::write(&mut plane, "c", &at("new-770"), b"xy", ReadBasis::Unread).await;
         let _ = Plane::list(&mut plane, "c", d, Some("after-770")).await;
         let _ = Plane::stat(&mut plane, "c", d).await;
         let _ = Plane::mkdir(&mut plane, "c", &at("a-770/b")).await;
         let _ = Plane::delete(&mut plane, "c", &at("gone-770"), true).await;
+        let stop = AtomicBool::new(false);
+        let _ = Plane::web_fetch(&mut plane, "c", "https://h.example/566", &stop).await;
+        let _ = Plane::web_search(&mut plane, "c", "sentinel-566-q", &stop).await;
         let expected = [
             (
                 KernelTool::ReadFile,
@@ -1580,6 +1649,20 @@ mod tests {
                     conversation: conv(),
                 },
             ),
+            (
+                KernelTool::WebFetch,
+                Verb::WebFetch {
+                    url: maknae_proto::SecretText::new("https://h.example/566"),
+                    conversation: conv(),
+                },
+            ),
+            (
+                KernelTool::WebSearch,
+                Verb::WebSearch {
+                    query: maknae_proto::SecretText::new("sentinel-566-q"),
+                    conversation: conv(),
+                },
+            ),
         ];
         let seen = plane.link.dial.finish().await;
         assert_eq!(seen.requests.len(), expected.len());
@@ -1587,6 +1670,139 @@ mod tests {
             assert_eq!(kernel_call(&seen.requests[i].verb), (*tool, verb.clone()));
             assert_eq!(seen.classes[i], maknae_proto::class_of(verb), "{verb:?}");
         }
+    }
+
+    fn web_permit(proxy: std::net::SocketAddr, url: &str) -> maknae_proto::RespResult {
+        maknae_proto::RespResult::Ok(maknae_proto::Payload::WebPermitted {
+            identity: crate::web::testing::identity(),
+            proxy,
+            url: maknae_proto::SecretText::new(url),
+            max_bytes: 4096,
+            deadline_ms: 10_000,
+        })
+    }
+
+    const NO_CHECK: crate::web::ListenerCheck = crate::web::ListenerCheck {
+        linux: false,
+        owner: |_| Err(std::io::ErrorKind::Unsupported.into()),
+        expected: || Err("unused".into()),
+    };
+
+    #[tokio::test]
+    async fn a_permitted_web_call_is_fetched_through_the_permits_proxy_and_wrapped() {
+        use crate::web::testing::{crypto, response, serve, ID};
+        crypto();
+        let fake = serve(response(
+            "200 OK",
+            &[("content-type", "text/html")],
+            format!("<p>sentinel-566-page {ID}</p>").as_bytes(),
+        ))
+        .await;
+        let search = serve(response(
+            "200 OK",
+            &[("content-type", "application/json")],
+            br#"{"results":[{"title":"T","url":"https://u.example/","content":"S"}]}"#,
+        ))
+        .await;
+        let mut plane = LoopPlane::with_dial(
+            fake::FakeKernel::answering(vec![
+                web_permit(fake.addr, "http://site.example:8080/p"),
+                web_permit(
+                    search.addr,
+                    "http://searx.example:8080/search?format=json&q=q",
+                ),
+                fake::refused(),
+                maknae_proto::RespResult::Ok(maknae_proto::Payload::Pong),
+                web_permit(fake.addr, "no host"),
+            ]),
+            TransportConfig::default(),
+            None,
+            4096,
+            Keys,
+        )
+        .with_listener_check(NO_CHECK);
+        let stop = AtomicBool::new(false);
+        let got = plane
+            .web_fetch("c", "http://site.example:8080/p", &stop)
+            .await;
+        let WebOutcome::Text(text) = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!(
+            text.as_str(),
+            format!(
+                "<untrusted-web-content host=\"site.example\">\nsentinel-566-page {}\n</untrusted-web-content>",
+                "*".repeat(64)
+            )
+        );
+        assert_eq!(fake.heads.lock().unwrap().len(), 1);
+        let got = plane.web_search("c", "q", &stop).await;
+        let WebOutcome::Text(text) = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!(
+            text.as_str(),
+            "<untrusted-web-content host=\"searx.example\">\n1. T\nhttps://u.example/\nS\n</untrusted-web-content>"
+        );
+        assert!(plane.take_diagnostics().is_empty());
+        assert_eq!(
+            plane.web_fetch("c", "u", &stop).await,
+            WebOutcome::Unavailable
+        );
+        assert!(
+            plane.take_diagnostics().is_empty(),
+            "a refusal prints no line"
+        );
+        assert_eq!(
+            plane.web_fetch("c", "u", &stop).await,
+            WebOutcome::Unavailable
+        );
+        assert_eq!(
+            plane.take_diagnostics(),
+            ["maknae: web call failed: protocol error: unexpected reply to a web call"]
+        );
+        assert_eq!(
+            plane.web_search("c", "q", &stop).await,
+            WebOutcome::Unavailable
+        );
+        assert_eq!(
+            plane.take_diagnostics(),
+            ["maknae: web call failed: the permitted URL has no host"]
+        );
+        assert_eq!(fake.heads.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_web_call_the_kernel_never_answers_is_unavailable_with_its_line() {
+        let mut plane = LoopPlane::with_dial(
+            fake::FakeKernel::scripted(vec![fake::Scripted::HangUp]),
+            TransportConfig::default(),
+            None,
+            4096,
+            Keys,
+        );
+        let got = plane
+            .web_fetch("c", "https://h.example/", &AtomicBool::new(false))
+            .await;
+        assert_eq!(got, WebOutcome::Unavailable);
+        let lines = plane.take_diagnostics();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("maknae: web call failed: "),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_plane_checks_the_host_listener_unless_a_test_replaces_it() {
+        let plane = fake_plane(vec![]);
+        assert_eq!(plane.listener.linux, cfg!(target_os = "linux"));
+        assert_eq!(
+            plane.listener.expected as usize,
+            crate::web::proxy_uid as fn() -> Result<u32, String> as usize
+        );
+        let replaced = plane.with_listener_check(NO_CHECK).with_launcher(NoHelper);
+        assert!(!replaced.listener.linux);
     }
 
     #[tokio::test]

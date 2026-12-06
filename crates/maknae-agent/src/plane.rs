@@ -228,6 +228,22 @@ pub enum ConfiguredOutcome {
     Stopped,
 }
 
+/// A web call's model-bound text, already wrapped as untrusted and masked, or one refusal.
+#[derive(Clone, PartialEq, Eq)]
+pub enum WebOutcome {
+    Text(zeroize::Zeroizing<String>),
+    Unavailable,
+}
+
+impl std::fmt::Debug for WebOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WebOutcome::Text(t) => write!(f, "Text(<{} bytes>)", t.len()),
+            WebOutcome::Unavailable => f.write_str("Unavailable"),
+        }
+    }
+}
+
 /// What a conversation is opened with.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OpenScope {
@@ -299,6 +315,19 @@ pub trait Plane {
         stop: &AtomicBool,
         call: crate::call::ConfiguredCall,
     ) -> impl Future<Output = ConfiguredOutcome> + Send;
+    /// Setting `stop` ends a fetch the call waits on.
+    fn web_fetch(
+        &mut self,
+        conversation: &str,
+        url: &str,
+        stop: &AtomicBool,
+    ) -> impl Future<Output = WebOutcome> + Send;
+    fn web_search(
+        &mut self,
+        conversation: &str,
+        query: &str,
+        stop: &AtomicBool,
+    ) -> impl Future<Output = WebOutcome> + Send;
     /// Lines the plane would have printed during its last call, for the host
     /// to show. Drained after every call, so order is preserved.
     fn take_diagnostics(&mut self) -> Vec<String> {

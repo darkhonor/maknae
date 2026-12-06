@@ -37,6 +37,10 @@ tokio = { workspace = true, features = ["rt", "time", "io-util", "macros", "sync
 # A delivered task is the kernel's CBOR `SignedTask`, decoded here before its signature is checked.
 ciborium = { workspace = true }
 zeroize = "1"
+# web_fetch and web_search through maknae-proxy (#566). Exact, and the same pin as
+# maknae-llm's, so the graph carries one reqwest; `rustls-no-provider` and never `rustls`,
+# whose stock aws-lc-rs provider would race maknae-crypto's FIPS install (deny.toml bans it).
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
 
 [dev-dependencies]
 # The stand-in reads the credential frame through receive_for_test.

@@ -439,6 +439,22 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> Plane for Tool<'_, P, C> {
             .configured(conversation, Some(Path::new(self.cwd)), stop, call)
             .await
     }
+    async fn web_fetch(
+        &mut self,
+        conversation: &str,
+        url: &str,
+        stop: &AtomicBool,
+    ) -> crate::plane::WebOutcome {
+        self.plane.web_fetch(conversation, url, stop).await
+    }
+    async fn web_search(
+        &mut self,
+        conversation: &str,
+        query: &str,
+        stop: &AtomicBool,
+    ) -> crate::plane::WebOutcome {
+        self.plane.web_search(conversation, query, stop).await
+    }
     fn take_diagnostics(&mut self) -> Vec<String> {
         self.plane.take_diagnostics()
     }
@@ -1314,6 +1330,22 @@ mod tests {
     }
 
     impl Plane for Fake {
+        async fn web_fetch(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> crate::plane::WebOutcome {
+            crate::plane::WebOutcome::Unavailable
+        }
+        async fn web_search(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> crate::plane::WebOutcome {
+            crate::plane::WebOutcome::Unavailable
+        }
         async fn is_configured(&mut self, entry: &str) -> bool {
             self.configured_tools.contains(&entry)
         }
