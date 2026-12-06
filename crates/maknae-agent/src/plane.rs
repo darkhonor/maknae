@@ -386,6 +386,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_web_outcome_prints_its_length_never_its_text() {
+        let text = WebOutcome::Text(zeroize::Zeroizing::new("sentinel-566-web".into()));
+        assert_eq!(format!("{text:?}"), "Text(<16 bytes>)");
+        assert_eq!(format!("{:?}", WebOutcome::Unavailable), "Unavailable");
+    }
+
+    #[test]
     fn a_watch_ends_on_an_expired_login_whatever_its_leaf() {
         for at in [Some(u64::MAX), Some(1061), Some(1060), Some(900), None] {
             assert_eq!(

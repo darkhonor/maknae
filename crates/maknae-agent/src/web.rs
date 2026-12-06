@@ -59,12 +59,12 @@ pub struct SearchHit {
 
 /// The longest prefix of `bytes`, at most `max` long, that ends on a UTF-8 boundary.
 pub fn char_cut(bytes: &[u8], max: usize) -> usize {
-    let mut n = max.min(bytes.len());
+    let n = max.min(bytes.len());
     let floor = n.saturating_sub(3);
-    while n > floor && n < bytes.len() && bytes[n] & 0xC0 == 0x80 {
-        n -= 1;
-    }
-    n
+    (floor..=n)
+        .rev()
+        .find(|&k| k == bytes.len() || bytes[k] & 0xC0 != 0x80)
+        .unwrap_or(floor)
 }
 
 pub fn host_of(url: &str) -> Option<String> {
@@ -89,13 +89,6 @@ fn skip_element(rest: &str, name: &str) -> usize {
     })
 }
 
-fn push_text(out: &mut String, text: &str) {
-    out.extend(
-        text.chars()
-            .map(|c| if c.is_whitespace() { ' ' } else { c }),
-    );
-}
-
 fn tag_name(tag: &str) -> String {
     tag.trim_start_matches('/')
         .chars()
@@ -108,40 +101,40 @@ fn tag_name(tag: &str) -> String {
 /// break for a block tag), entities are decoded and whitespace is collapsed.
 pub fn html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
-    let mut at = 0;
-    while let Some(i) = html[at..].find('<') {
-        push_text(&mut out, &html[at..at + i]);
-        let rest = &html[at + i..];
-        if rest.starts_with("<!--") {
-            at += i + rest.find("-->").map_or(rest.len(), |j| j + 3);
+    let mut resume = 0;
+    for (i, c) in html.char_indices() {
+        if i < resume {
             continue;
         }
-        let Some(first) = rest[1..].chars().next() else {
-            out.push('<');
-            at += i + 1;
+        if c != '<' {
+            out.push(if c.is_whitespace() { ' ' } else { c });
             continue;
-        };
-        if !(first.is_ascii_alphabetic() || matches!(first, '/' | '!' | '?')) {
+        }
+        let rest = &html[i..];
+        if rest.starts_with("<!--") {
+            resume = i + rest.find("-->").map_or(rest.len(), |j| j + 3);
+            continue;
+        }
+        let opens = rest[1..]
+            .chars()
+            .next()
+            .is_some_and(|f| f.is_ascii_alphabetic() || matches!(f, '/' | '!' | '?'));
+        if !opens {
             out.push('<');
-            at += i + 1;
             continue;
         }
         let end = rest.find('>').map_or(rest.len(), |j| j + 1);
         let name = tag_name(&rest[1..end]);
-        let closing = rest[1..].starts_with('/');
-        if !closing && matches!(name.as_str(), "script" | "style") {
-            at += i + end + skip_element(&rest[end..], &name);
-            out.push(' ');
-            continue;
+        resume = i + end;
+        if !rest[1..].starts_with('/') && matches!(name.as_str(), "script" | "style") {
+            resume += skip_element(&rest[end..], &name);
         }
         out.push(if BLOCK_TAGS.contains(&name.as_str()) {
             '\n'
         } else {
             ' '
         });
-        at += i + end;
     }
-    push_text(&mut out, &html[at..]);
     collapse(&decode_entities(&out))
 }
 
@@ -195,21 +188,18 @@ fn entity(s: &str) -> Option<(char, usize)> {
 
 pub fn decode_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut at = 0;
-    while let Some(i) = s[at..].find('&') {
-        out.push_str(&s[at..at + i]);
-        match entity(&s[at + i..]) {
-            Some((c, used)) => {
-                out.push(c);
-                at += i + used;
-            }
-            None => {
-                out.push('&');
-                at += i + 1;
-            }
+    let mut resume = 0;
+    for (i, c) in s.char_indices() {
+        if i < resume {
+            continue;
         }
+        if let Some((decoded, used)) = (c == '&').then(|| entity(&s[i..])).flatten() {
+            out.push(decoded);
+            resume = i + used;
+            continue;
+        }
+        out.push(c);
     }
-    out.push_str(&s[at..]);
     out
 }
 
@@ -260,16 +250,12 @@ pub fn parse_searxng(body: &[u8]) -> Result<Vec<SearchHit>, String> {
 
 fn attribute(tag: &str, name: &str) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
-    let mut at = 0;
-    while let Some(i) = lower[at..].find(name) {
-        let from = at + i;
-        at = from + name.len();
+    for (from, _) in lower.match_indices(name) {
         let before = lower[..from].chars().next_back();
         if !before.is_some_and(char::is_whitespace) {
             continue;
         }
-        let rest = lower[at..].trim_start();
-        let Some(rest) = rest.strip_prefix('=') else {
+        let Some(rest) = lower[from + name.len()..].trim_start().strip_prefix('=') else {
             continue;
         };
         let rest = rest.trim_start();
@@ -319,13 +305,15 @@ fn has_class(tag: &str, class: &str) -> bool {
 pub fn parse_duckduckgo(html: &str) -> Vec<SearchHit> {
     let mut hits: Vec<SearchHit> = Vec::new();
     let mut open = false;
-    let mut at = 0;
-    while let Some(i) = html[at..].find('<') {
-        let from = at + i;
+    let mut resume = 0;
+    for (from, _) in html.match_indices('<') {
+        if from < resume {
+            continue;
+        }
         let Some(end) = html[from..].find('>').map(|j| from + j + 1) else {
             break;
         };
-        at = end;
+        resume = end;
         let tag = &html[from..end];
         let name = tag_name(&tag[1..]);
         if tag[1..].starts_with('/') || name.is_empty() {
@@ -341,21 +329,19 @@ pub fn parse_duckduckgo(html: &str) -> Vec<SearchHit> {
             let Some(url) = attribute(tag, "href").and_then(|h| result_url(&h)) else {
                 continue;
             };
-            let inner_end = inner_end();
+            resume = inner_end();
             hits.push(SearchHit {
-                title: html_to_text(&html[end..inner_end]),
+                title: html_to_text(&html[end..resume]),
                 url,
                 snippet: String::new(),
             });
             open = true;
-            at = inner_end;
         } else if open && has_class(tag, "result__snippet") {
-            let inner_end = inner_end();
+            resume = inner_end();
             if let Some(last) = hits.last_mut() {
-                last.snippet = html_to_text(&html[end..inner_end]);
+                last.snippet = html_to_text(&html[end..resume]);
             }
             open = false;
-            at = inner_end;
         }
     }
     hits
@@ -386,20 +372,15 @@ pub fn wrap_untrusted(host: &str, text: &str) -> String {
         .filter(|c| !matches!(c, '"' | '<' | '>' | '&'))
         .collect();
     let mut out = format!("{OPEN_TAG} host=\"{host}\">\n");
-    let mut at = 0;
-    while let Some(i) = text[at..].find('<') {
-        let from = at + i;
-        out.push_str(&text[at..from]);
-        let rest = &text[from + 1..];
+    for (i, c) in text.char_indices() {
+        let rest = &text[i + c.len_utf8()..];
         let name = rest.strip_prefix('/').unwrap_or(rest);
-        if starts_with_ignore_case(name, TAG_NAME) {
+        if c == '<' && starts_with_ignore_case(name, TAG_NAME) {
             out.push_str("&lt;");
         } else {
-            out.push('<');
+            out.push(c);
         }
-        at = from + 1;
     }
-    out.push_str(&text[at..]);
     out.push('\n');
     out.push_str(CLOSE_TAG);
     out
@@ -596,6 +577,12 @@ mod tests {
             parse_duckduckgo(r#"<a xclass="result__a" href="https://u.example/">T</a>"#),
             vec![]
         );
+        for hidden in [
+            r#"<!-- class="result__a" href="https://c.example/" -->"#,
+            r#"</a class="result__a" href="https://c.example/">"#,
+        ] {
+            assert_eq!(parse_duckduckgo(hidden), vec![], "{hidden}");
+        }
         assert_eq!(
             parse_duckduckgo(r#"<a class="result__a" href="ftp://u.example/">T</a>"#),
             vec![]
