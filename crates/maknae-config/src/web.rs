@@ -43,14 +43,6 @@ pub fn search_site(b: &SearchBackend) -> Site {
     }
 }
 
-pub fn scheme_allowed(site_entry: &Site, scheme: &str) -> bool {
-    match scheme {
-        "https" => true,
-        "http" => site_entry.port.is_some(),
-        _ => false,
-    }
-}
-
 fn invalid(reason: impl Into<String>) -> ConfigError {
     ConfigError::InvalidWeb(reason.into())
 }
@@ -107,8 +99,8 @@ fn searxng_url(entries: &[(String, Value)]) -> Result<Url, ConfigError> {
         Some(_) => return Err(invalid("web.search.url: not a string")),
     };
     let url = Url::parse(text).map_err(|_| invalid("web.search.url: not a URL"))?;
-    if url.scheme() != "https" {
-        return Err(invalid("web.search.url: not https"));
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return Err(invalid("web.search.url: not http or https"));
     }
     if url.host().is_none() {
         return Err(invalid("web.search.url: no host"));
@@ -363,14 +355,22 @@ mod tests {
     }
 
     #[test]
-    fn searxng_needs_an_https_url_without_query() {
-        let ok = searched(searxng("https://search.example.com/searx"))
-            .unwrap()
-            .unwrap();
-        assert!(matches!(ok.search, Some(SearchBackend::Searxng { .. })));
+    fn searxng_needs_an_http_or_https_url_without_query() {
+        for good in [
+            "https://search.example.com/searx",
+            "http://searxng.lan:8080",
+        ] {
+            let ok = searched(searxng(good)).unwrap().unwrap();
+            assert!(
+                matches!(ok.search, Some(SearchBackend::Searxng { .. })),
+                "{good}"
+            );
+        }
         for (bad, why) in [
-            ("http://search.example.com", "web.search.url: not https"),
-            ("ftp://search.example.com", "web.search.url: not https"),
+            (
+                "ftp://search.example.com",
+                "web.search.url: not http or https",
+            ),
             ("not a url", "web.search.url: not a URL"),
             (
                 "https://u:p@search.example.com",
@@ -485,18 +485,5 @@ mod tests {
             search_site(&url("https://search.example.com:443/")),
             site("search.example.com:443")
         );
-    }
-
-    #[test]
-    fn http_only_with_an_explicit_port() {
-        let bare = Site::parse("example.com").unwrap();
-        let ported = Site::parse("example.com:8080").unwrap();
-        assert!(scheme_allowed(&bare, "https"));
-        assert!(scheme_allowed(&ported, "https"));
-        assert!(!scheme_allowed(&bare, "http"));
-        assert!(scheme_allowed(&ported, "http"));
-        for other in ["ftp", "file", "HTTP", ""] {
-            assert!(!scheme_allowed(&ported, other), "{other}");
-        }
     }
 }

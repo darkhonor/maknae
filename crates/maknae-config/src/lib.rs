@@ -214,9 +214,7 @@ pub use user_providers::{
     user_providers_from_document, UserProviderEntry, UserProviders, USER_PROVIDERS_FILE,
 };
 pub use user_providers_io::{load_personal_forges, load_user_providers, load_user_sensitive};
-pub use web::{
-    scheme_allowed, search_site, web_from_section, SearchBackend, WebConfig, WEB_SECTION,
-};
+pub use web::{search_site, web_from_section, SearchBackend, WebConfig, WEB_SECTION};
 
 pub const PERSONAL_FORGES_FILE: &str = "forges.yaml";
 pub use value::{canonical_json, Value};

@@ -1247,7 +1247,7 @@ Each call is one record, `web.fetch` or `web.search`. Its `object` is the `host:
 | `config` | No `web:` section, or a search with no `search:` engine. |
 | `lane` | The call did not arrive on the local lane. |
 | `task` | An agent's call cites no task, or its task stopped working before the identity was minted. |
-| `url` | The URL is not an absolute `https` or `http` URL with a host, carries a user name or password, or is `http` to a listed host none of whose matching sites names a port. |
+| `url` | The URL is not an absolute `https` or `http` URL with a host, or carries a user name or password. |
 | `site` | The host and port are not in `web.sites` (for a search, not the engine's site). |
 | `grant` | The role does not hold `web.fetch` (or `web.search`), or the account has no role. |
 | `policy` | An `actions:` limit, a contained account, or another refusal of the policy. |

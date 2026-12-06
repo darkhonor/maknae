@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use maknae_audit_append::{AuditEmit, AuditRecord, WebAudit};
-use maknae_config::{scheme_allowed, search_site, AgentId, SearchBackend, Site, WebConfig};
+use maknae_config::{search_site, AgentId, SearchBackend, Site, WebConfig};
 use maknae_proto::{InvocationId, Payload, SecretText, Verb};
 use maknae_security::{
     combine, finalize, Action, AttrValue, Attributes, Context, Decision, Lane, Request, Resource,
@@ -28,7 +28,6 @@ const NO_PIN: &str = "web: the authorizer pins no policy";
 const NOT_A_URL: &str = "web.fetch: the url is not an absolute URL with a host";
 const USERINFO: &str = "web.fetch: the url carries userinfo";
 const SCHEME: &str = "web.fetch: the scheme is not https or http";
-const HTTP_PORTLESS: &str = "web.fetch: http needs a web.sites entry that names its port";
 const NO_ID: &str = "web: no invocation id";
 const NO_EXPIRY: &str = "web: the deadline is past the clock's range";
 const NOT_MINTED: &str = "web: no identity could be minted";
@@ -133,7 +132,7 @@ fn denied_at(reason: &str) -> &'static str {
 }
 
 /// The URL to fetch and the exact site it reaches, or the refusal's reason.
-fn fetch_target(web: &WebConfig, text: &str) -> Result<(SecretText, Site), &'static str> {
+fn fetch_target(text: &str) -> Result<(SecretText, Site), &'static str> {
     let url = url::Url::parse(text).map_err(|_| NOT_A_URL)?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(USERINFO);
@@ -149,14 +148,6 @@ fn fetch_target(web: &WebConfig, text: &str) -> Result<(SecretText, Site), &'sta
         _ => return Err(NOT_A_URL),
     };
     let site = Site::parse(&host_port(&host, port)).map_err(|_| NOT_A_URL)?;
-    let mut listed = web
-        .sites
-        .iter()
-        .filter(|s| s.allows(&host, port))
-        .peekable();
-    if listed.peek().is_some() && !listed.any(|s| scheme_allowed(s, scheme)) {
-        return Err(HTTP_PORTLESS);
-    }
     Ok((SecretText::new(String::from(url)), site))
 }
 
@@ -240,7 +231,7 @@ pub(crate) fn handle<P: CatalogNow + ?Sized>(
         return h.refused("task", NO_TASK);
     }
     let (url, site, sites) = match ask {
-        WebAsk::Fetch(text) => match fetch_target(web, text) {
+        WebAsk::Fetch(text) => match fetch_target(text) {
             Ok((url, site)) => (url, site, web.sites.clone()),
             Err(why) => return h.refused("url", why),
         },
@@ -778,18 +769,15 @@ mod tests {
     }
 
     #[test]
-    fn http_without_an_explicit_port_is_refused() {
+    fn http_reaches_a_listed_site_and_nothing_else() {
         let (_g, pdp) = pdp();
         let ids = ProxyIdentities::default();
         let w = web(None);
         for url in ["http://example.com/", "http://example.com:80/"] {
             let h = asked(&pdp, Some(&w), &ids, &client(), WebAsk::Fetch(url));
-            assert_eq!(
-                refusal(&h),
-                Some(("url", HTTP_PORTLESS, "unauthorized")),
-                "{url}"
-            );
-            assert_eq!(h.target, None);
+            assert_eq!(h.target.as_deref(), Some("example.com:80"), "{url}");
+            let (identity, ..) = permitted(h);
+            assert!(ids.resolve(&identity, now()).is_some(), "{url}");
         }
         for (url, target) in [
             ("http://evil.example/", "evil.example:80"),
@@ -804,7 +792,6 @@ mod tests {
             );
             assert_eq!(h.target.as_deref(), Some(target));
         }
-        assert!(ids.is_empty());
         for url in ["http://127.0.0.1:18080/", "https://127.0.0.1:18080/"] {
             let h = asked(&pdp, Some(&w), &ids, &client(), WebAsk::Fetch(url));
             assert_eq!(h.target.as_deref(), Some("127.0.0.1:18080"));
