@@ -1307,6 +1307,7 @@ dependencies = [
  "maknae-vault",
  "nix",
  "reqwest",
+ "serde_json",
  "tempfile",
  "tokio",
  "zeroize",

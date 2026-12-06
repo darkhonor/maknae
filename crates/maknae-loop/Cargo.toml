@@ -50,6 +50,7 @@ maknae-crypto = { path = "../maknae-crypto", features = ["test-support"] }
 # The test CA that signs the tasks agent.rs verifies.
 maknae-vault = { path = "../maknae-vault", features = ["test-support"] }
 tempfile = "3"
+serde_json = "1"
 # mutation.rs's tests stat files and check the euid; #421's real-buffer test sets socket buffer sizes.
 nix = { version = "0.32", default-features = false, features = ["fs", "user", "socket"] }
 # start_paused timing tests and #421's UnixStream pair.
