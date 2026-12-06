@@ -1291,6 +1291,7 @@ mod tests {
             mutation: None,
             board: None,
             connection: None,
+            web: None,
             notices: Vec::new(),
             outcome: Outcome {
                 result: "permit".into(),

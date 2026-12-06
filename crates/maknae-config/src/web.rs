@@ -38,7 +38,7 @@ pub fn search_site(b: &SearchBackend) -> Site {
                 Some(Host::Ipv6(a)) => SiteHost::Addr(a.into()),
                 None => SiteHost::Name(String::new()),
             },
-            port: url.port_or_known_default(),
+            port: Some(url.port_or_known_default().unwrap_or(443)),
         },
     }
 }
@@ -480,7 +480,11 @@ mod tests {
         assert_eq!(search_site(&url("https://[::1]:9/")), site("[::1]:9"));
         let hostless = search_site(&url("mailto:a@b.c"));
         assert!(!hostless.allows("b.c", 443));
-        assert_eq!(hostless.port, None);
+        assert_eq!(hostless.port, Some(443));
+        assert_eq!(
+            search_site(&url("https://search.example.com:443/")),
+            site("search.example.com:443")
+        );
     }
 
     #[test]

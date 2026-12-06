@@ -127,6 +127,8 @@ pub enum Dispatch {
     ToolCatalogRequested,
     /// A `board.post`, `board.read` or `board.manage`.
     BoardRequested,
+    /// A `web.fetch` or `web.search`; the arm stamps the target and mints the identity.
+    WebRequested,
 }
 
 /// The verbs routed to `mutation::handle`; only these resolve the requester's home.
@@ -203,9 +205,8 @@ pub fn dispatch_verb(verb: &Verb) -> Dispatch {
         | Verb::McpResourceRead
         | Verb::McpPromptGet
         | Verb::McpSamplingCreate
-        | Verb::ToolInvoke { .. }
-        | Verb::WebFetch { .. }
-        | Verb::WebSearch { .. } => Dispatch::NoBehaviour,
+        | Verb::ToolInvoke { .. } => Dispatch::NoBehaviour,
+        Verb::WebFetch { .. } | Verb::WebSearch { .. } => Dispatch::WebRequested,
         Verb::ToolCatalog {} => Dispatch::ToolCatalogRequested,
         Verb::BoardPost { .. }
         | Verb::BoardRead { .. }
@@ -2089,9 +2090,6 @@ mod tests {
         );
     }
 
-    /// Decided, but their verbs reach no arm until the kernel stamps and mints them (#566 part 4).
-    const UNDISPATCHED_WEB_TERMS: [&str; 2] = ["web.fetch", "web.search"];
-
     /// The grantable-side tripwire (#181), replacing what the retired
     /// `NoBehaviour` pin provided: a FIFTH term joining `GRANTABLE_ACTIONS`
     /// without a dispatch arm — the "granted-but-unbuilt" state ADR-0010 makes
@@ -2128,18 +2126,10 @@ mod tests {
             ],
             "the hand-copied list in the class test above must match the constant"
         );
-        let dispatched: Vec<&str> = real
-            .iter()
-            .copied()
-            .filter(|t| !UNDISPATCHED_WEB_TERMS.contains(t))
-            .collect();
         assert!(
-            all_dispatch(&dispatched),
+            all_dispatch(real),
             "every grantable term must dispatch to a real arm"
         );
-        for t in UNDISPATCHED_WEB_TERMS {
-            assert!(!all_dispatch(&[t]), "{t} dispatches now");
-        }
         // The discriminator discriminates: a known ungrantable term has no
         // real arm, so the helper must say false — otherwise the assert above
         // is vacuous.

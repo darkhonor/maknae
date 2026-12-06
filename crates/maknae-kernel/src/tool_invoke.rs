@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::composition::CatalogNow;
 use crate::conversation::store::ConversationStore;
 use crate::handler::{Forwarded, Stamp, TaskStamp};
-use crate::proxy_identity::{GrantStamp, ProxyGrant, ProxyIdentities};
+use crate::proxy_identity::{GrantOrigin, GrantStamp, ProxyGrant, ProxyIdentities};
 use crate::run::{decision_record, request_outcome_record, rule_audit, Trail};
 use crate::task::{CitedTask, TaskSigner, TaskStore};
 use crate::tool_call::{
@@ -544,7 +544,7 @@ fn minted(
     };
     let grant = ProxyGrant {
         invocation: sealed.invocation,
-        entry: reach.entry,
+        origin: GrantOrigin::Tool(reach.entry),
         subject: who.subject,
         role: cited.role.unwrap_or_default().to_owned(),
         stamp: who.stamp,
@@ -1345,7 +1345,7 @@ mod tests {
         );
         assert_eq!(grant.stamp, GrantStamp::Client);
         assert_eq!(grant.lane, Lane::Local);
-        assert_eq!(grant.entry, "sentinel-771-entry");
+        assert_eq!(grant.origin, GrantOrigin::Tool("sentinel-771-entry".into()));
         assert_eq!(
             grant.expires_at,
             std::time::UNIX_EPOCH + Duration::from_millis(301_000)

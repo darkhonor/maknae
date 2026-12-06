@@ -740,6 +740,7 @@ pub(crate) fn make_record(
         egress: None,
         board: None,
         connection: None,
+        web: None,
         notices: Vec::new(),
         conversation: None,
         graph: None,
@@ -1519,6 +1520,34 @@ pub async fn handle_with_attempt_caps<S, E, P>(
         return;
     }
 
+    if dispatch_verb(&request.verb) == Dispatch::WebRequested {
+        let trail = Trail {
+            emit: &emit,
+            cfg: &cfg,
+            class,
+            host: &host,
+            socket: &socket,
+            uid: peer_uid,
+            peer_uri: peer_uri.as_deref(),
+            peer_user: peer_user.as_deref(),
+            session_id,
+            seq,
+            au3_1: &au3_1,
+            unseen: std::sync::Mutex::new(None),
+        };
+        let deciding = crate::web_verb::WebDeciding {
+            authorizer: Arc::clone(&authorizer),
+            web: agents.web.clone(),
+            proxies: Arc::clone(&agents.proxies),
+            lane,
+            stamped: session.agent().map(|agent| (agent.clone(), task.clone())),
+            timeout: authz_decide_timeout,
+        };
+        crate::web_verb::serve_web_verb(&mut stream, &trail, request.verb, deciding).await;
+        close_bounded(&mut stream).await;
+        return;
+    }
+
     if dispatch_verb(&request.verb) == Dispatch::BoardRequested {
         let trail = Trail {
             emit: &emit,
@@ -1828,6 +1857,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
         | Dispatch::ConversationDeleteRequested
         | Dispatch::TaskRequested
         | Dispatch::BoardRequested
+        | Dispatch::WebRequested
         | Dispatch::ToolInvokeRequested => {
             let appended = emit_request_outcome(
                 &emit,
@@ -2497,6 +2527,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 | Dispatch::ToolInvokeRequested
                 | Dispatch::ToolCatalogRequested
                 | Dispatch::BoardRequested
+                | Dispatch::WebRequested
                 | Dispatch::MutationRequested
                 | Dispatch::PromptRequested
                 | Dispatch::ConversationNewRequested
@@ -3437,7 +3468,7 @@ impl<E: AuditEmit + Send + Sync> Trail<'_, E> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn deliver<S>(
+    pub(crate) async fn deliver<S>(
         &self,
         stream: &mut S,
         outcome: &AuditRecord,
@@ -6395,6 +6426,7 @@ pub struct AgentAdmission {
     pub homes: crate::authz::Homes,
     pub mutations: crate::mutation::Mutations,
     pub proxies: Arc<crate::proxy_identity::ProxyIdentities>,
+    pub web: Option<Arc<maknae_config::WebConfig>>,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -6416,6 +6448,7 @@ impl AgentAdmission {
             homes: Default::default(),
             mutations: Default::default(),
             proxies: Default::default(),
+            web: None,
         }
     }
 }
@@ -8217,6 +8250,7 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     held_stage: Duration,
     #[cfg(test)]
     held_between: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    web: Option<Arc<maknae_config::WebConfig>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8341,6 +8375,7 @@ where
             homes: Default::default(),
             mutations: Default::default(),
             proxies: Default::default(),
+            web: self.web.clone(),
         }
     }
 
@@ -12207,6 +12242,7 @@ async fn boot_after_sink(
         held_stage: Duration::from_millis(maknae_config::BLOCKING_STAGE_TIMEOUT_MS),
         #[cfg(test)]
         held_between: std::sync::Mutex::new(None),
+        web: boot.web().cloned().map(Arc::new),
     };
     let outcome = serve_after_mint(
         &client,
@@ -12392,7 +12428,7 @@ where
     let proxy = serve_proxy_socket(
         &proxy_cfg,
         &authorizer,
-        &agents.proxies,
+        &agents,
         sink,
         &wctx,
         &session_ids,
@@ -12499,7 +12535,7 @@ where
 fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
     cfg: &maknae_config::ProxyConfig,
     authorizer: &Arc<crate::composition::Composition<B>>,
-    identities: &Arc<crate::proxy_identity::ProxyIdentities>,
+    agents: &AgentAdmission,
     sink: &Arc<maknae_audit_append::AuditSink>,
     wctx: &WhereCtx,
     session_ids: &Arc<SessionIds>,
@@ -12534,7 +12570,8 @@ fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
     };
     let channel = Arc::new(crate::proxy_socket::ProxyChannel::new(
         Arc::clone(authorizer),
-        Arc::clone(identities),
+        Arc::clone(&agents.proxies),
+        agents.web.clone(),
         crate::handler::AUTHZ_DECIDE_TIMEOUT,
     ));
     let trail = Arc::new(crate::proxy_socket::ProxyTrail {
@@ -22819,6 +22856,7 @@ mod reload_fixture {
             release_resolved: std::sync::Mutex::new(None),
             held_stage: opts.held_stage,
             held_between: std::sync::Mutex::new(None),
+            web: None,
         });
         Fx {
             _guard: Guard(owned),

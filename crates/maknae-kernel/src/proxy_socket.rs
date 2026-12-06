@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use maknae_audit_append::{AuditEmit, AuditError, ConnectionAudit, ConnectionStatus, SessionIds};
-use maknae_config::{Site, SiteHost, ToolNetwork, ToolsCatalog};
+use maknae_config::{search_site, Site, SiteHost, ToolNetwork, ToolsCatalog, WebConfig};
 use maknae_proto::{
     decode_proxy_frame, encode_proxy_reply, InvocationId, ProxyFrame, ProxyIdentityHex,
     ProxyMethod, ProxyReply, ScreenRule, PROXY_FRAME_MAX,
@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::blocking_guard::{admit_blocking, BlockingBreaker};
 use crate::handler::{Stamp, CHANNEL_ACTIONS};
-use crate::proxy_identity::{GrantStamp, ProxyGrant, ProxyIdentities};
+use crate::proxy_identity::{GrantOrigin, GrantStamp, ProxyGrant, ProxyIdentities, WebAction};
 use crate::workspace::DecidesPinned;
 
 pub(crate) const PROXY_USER: &str = "_maknae-proxy";
@@ -71,16 +71,36 @@ fn method_name(method: ProxyMethod) -> &'static str {
     }
 }
 
-/// The grant's sites that the installed `tools.yaml` entry still names; none when the entry is
-/// gone, disabled or no longer routed through the proxy.
-pub(crate) fn installed_sites(tools: &ToolsCatalog, entry: &str, granted: &[Site]) -> Vec<Site> {
-    match tools.entry(entry).map(|e| &e.network) {
-        Some(ToolNetwork::Proxy { sites }) => granted
-            .iter()
-            .filter(|g| sites.contains(g))
-            .cloned()
-            .collect(),
-        Some(ToolNetwork::None) | None => Vec::new(),
+/// The grant's sites that the installed configuration still names: for a tool, its `tools.yaml`
+/// entry's sites; for a fetch, those some `web.sites` entry allows; for a search, the backend.
+pub(crate) fn installed_sites(
+    tools: &ToolsCatalog,
+    web: Option<&WebConfig>,
+    origin: &GrantOrigin,
+    granted: &[Site],
+) -> Vec<Site> {
+    let kept = |keep: &dyn Fn(&Site) -> bool| granted.iter().filter(|g| keep(g)).cloned().collect();
+    match (origin, web) {
+        (GrantOrigin::Tool(entry), _) => match tools.entry(entry).map(|e| &e.network) {
+            Some(ToolNetwork::Proxy { sites }) => kept(&|g| sites.contains(g)),
+            Some(ToolNetwork::None) | None => Vec::new(),
+        },
+        (GrantOrigin::Web(WebAction::Fetch), Some(web)) => kept(&|g| {
+            g.port
+                .is_some_and(|port| web.sites.iter().any(|s| s.allows(&site_host(g), port)))
+        }),
+        (GrantOrigin::Web(WebAction::Search), Some(web)) => match &web.search {
+            Some(backend) => kept(&|g| *g == search_site(backend)),
+            None => Vec::new(),
+        },
+        (GrantOrigin::Web(_), None) => Vec::new(),
+    }
+}
+
+pub(crate) fn site_host(site: &Site) -> String {
+    match &site.host {
+        SiteHost::Name(name) => name.clone(),
+        SiteHost::Addr(addr) => addr.to_string(),
     }
 }
 
@@ -119,7 +139,7 @@ pub(crate) fn connect_request(
     );
     resource.insert(
         maknae_security::RESOURCE_NET_GRANT_ACTION,
-        AttrValue::Str("tool.invoke".into()),
+        AttrValue::Str(grant.origin.action().into()),
     );
     Request {
         subject: crate::handler::stamp_subject(grant.run_as_uid, None, &stamp),
@@ -172,12 +192,14 @@ impl Stage {
     }
 
     /// The stage a composition's refusal of `net.connect` names, read from its reason.
-    fn denied_at(reason: &str) -> Self {
+    pub(crate) fn denied_at(reason: &str) -> Self {
         if reason.starts_with("net.connect: ")
             && reason.ends_with(" is not one of the grant's sites")
         {
             Stage::Site
         } else if reason.ends_with(": no rule for tool.invoke")
+            || reason.ends_with(": no rule for web.fetch")
+            || reason.ends_with(": no rule for web.search")
             || reason.starts_with("denied by role grant ")
             || reason == "subject resolves to no role"
         {
@@ -377,6 +399,7 @@ fn new_ticket() -> Option<String> {
 pub(crate) struct ProxyChannel<P> {
     authorizer: Arc<P>,
     identities: Arc<ProxyIdentities>,
+    web: Option<Arc<WebConfig>>,
     tickets: Mutex<HashMap<String, Ticket>>,
     stopped: AtomicBool,
     dropped_at_stop: AtomicUsize,
@@ -390,11 +413,13 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
     pub(crate) fn new(
         authorizer: Arc<P>,
         identities: Arc<ProxyIdentities>,
+        web: Option<Arc<WebConfig>>,
         decide_timeout: Duration,
     ) -> Self {
         Self {
             authorizer,
             identities,
+            web,
             tickets: Mutex::default(),
             stopped: AtomicBool::new(false),
             dropped_at_stop: AtomicUsize::new(0),
@@ -535,6 +560,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             return refused(&grant, target, Stage::Grant, why, Cited::default());
         }
         let authorizer = Arc::clone(&self.authorizer);
+        let web = self.web.clone();
         let (asked, net) = (grant.clone(), host_port(host, port));
         let decided = admit_blocking(
             &self.deciding,
@@ -542,7 +568,12 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             "proxy decision",
             move || {
                 authorizer.with_pinned(|pinned| {
-                    let sites = installed_sites(pinned.tools(), &asked.entry, &asked.sites);
+                    let sites = installed_sites(
+                        pinned.tools(),
+                        web.as_deref(),
+                        &asked.origin,
+                        &asked.sites,
+                    );
                     let req = connect_request(&asked, &sites, &net, method, peer);
                     (pinned.decide(&req), sites)
                 })
@@ -922,7 +953,7 @@ mod tests {
     fn grant() -> ProxyGrant {
         ProxyGrant {
             invocation: InvocationId([0x56; 16]),
-            entry: ENTRY.into(),
+            origin: GrantOrigin::Tool(ENTRY.into()),
             subject: SUBJECT.into(),
             role: "user".into(),
             stamp: GrantStamp::Client,
@@ -948,6 +979,10 @@ mod tests {
     }
 
     fn fixture(bindings: &str) -> Fixture {
+        fixture_web(bindings, None)
+    }
+
+    fn fixture_web(bindings: &str, web: Option<WebConfig>) -> Fixture {
         let (guard, pdp) = shipped_composition_with("", Some(bindings));
         crate::test_fixtures::write_tools(&guard.0, &tools_yaml(&GRANTED));
         {
@@ -960,6 +995,7 @@ mod tests {
         let channel = ProxyChannel::new(
             Arc::clone(&pdp),
             Arc::clone(&identities),
+            web.map(Arc::new),
             Duration::from_secs(5),
         );
         Fixture {
@@ -1050,7 +1086,7 @@ mod tests {
     fn only_the_grants_sites_the_installed_entry_still_names_are_asked() {
         let granted = grant().sites;
         let asked = |c: &ToolsCatalog, entry: &str| -> Vec<String> {
-            installed_sites(c, entry, &granted)
+            installed_sites(c, None, &GrantOrigin::Tool(entry.into()), &granted)
                 .iter()
                 .map(Site::canonical)
                 .collect()
@@ -1170,6 +1206,18 @@ mod tests {
             bag.str(maknae_security::RESOURCE_NET_GRANT_ACTION),
             Some("tool.invoke")
         );
+        for (web, action) in [
+            (WebAction::Fetch, "web.fetch"),
+            (WebAction::Search, "web.search"),
+        ] {
+            let mut g = grant();
+            g.origin = GrantOrigin::Web(web);
+            let r = connect_request(&g, &[], "a:1", ProxyMethod::Connect, "match");
+            assert_eq!(
+                r.resource.0.str(maknae_security::RESOURCE_NET_GRANT_ACTION),
+                Some(action)
+            );
+        }
         let sites: Vec<&str> = bag
             .set_of(maknae_security::RESOURCE_NET_SITES)
             .unwrap()
@@ -1825,6 +1873,58 @@ mod tests {
     }
 
     #[test]
+    fn a_web_origins_sites_are_kept_only_while_web_names_them() {
+        let site = |t: &str| Site::parse(t).unwrap();
+        let tools = catalog(&GRANTED);
+        let web = WebConfig {
+            proxy: "127.0.0.1:8899".parse().unwrap(),
+            sites: vec![site("example.com"), site("[2001:db8::1]:8443")],
+            max_bytes: 1,
+            timeout_ms: 1,
+            search: Some(maknae_config::SearchBackend::DuckDuckGo),
+        };
+        let fetch = GrantOrigin::Web(WebAction::Fetch);
+        let search = GrantOrigin::Web(WebAction::Search);
+        let granted = [
+            site("example.com:443"),
+            site("example.com:80"),
+            site("example.com:8080"),
+            site("example.com"),
+            site("[2001:db8::1]:8443"),
+            site("html.duckduckgo.com:443"),
+        ];
+        assert_eq!(
+            installed_sites(&tools, Some(&web), &fetch, &granted),
+            [
+                site("example.com:443"),
+                site("example.com:80"),
+                site("[2001:db8::1]:8443")
+            ]
+        );
+        assert_eq!(
+            installed_sites(&tools, Some(&web), &search, &granted),
+            [site("html.duckduckgo.com:443")]
+        );
+        for origin in [&fetch, &search] {
+            assert!(installed_sites(&tools, None, origin, &granted).is_empty());
+        }
+        let unsearched = WebConfig {
+            search: None,
+            ..web.clone()
+        };
+        assert!(installed_sites(&tools, Some(&unsearched), &search, &granted).is_empty());
+        assert_eq!(
+            installed_sites(
+                &tools,
+                Some(&web),
+                &GrantOrigin::Tool(ENTRY.into()),
+                &granted
+            ),
+            [site("example.com")]
+        );
+    }
+
+    #[test]
     fn a_refusal_names_the_stage_its_reason_reads_as() {
         for (reason, stage) in [
             (
@@ -1837,6 +1937,9 @@ mod tests {
                 Stage::Policy,
             ),
             ("role user: no rule for tool.invoke", Stage::Grant),
+            ("role user: no rule for web.fetch", Stage::Grant),
+            ("role user: no rule for web.search", Stage::Grant),
+            ("role user: no rule for web.fetched", Stage::Policy),
             ("denied by role grant tool.*", Stage::Grant),
             ("subject resolves to no role", Stage::Grant),
             ("subject resolves to no role at all", Stage::Policy),
@@ -2059,6 +2162,7 @@ mod tests {
         let channel = ProxyChannel::new(
             Arc::clone(&f.pdp),
             Arc::clone(&f.identities),
+            None,
             Duration::from_secs(2),
         );
         let identity = f.identities.mint(grant(), now()).unwrap();
@@ -2253,7 +2357,7 @@ mod tests {
         let pdp = Arc::new(Stubbed(Permits(
             obligations.iter().map(|o| obligation(o)).collect(),
         )));
-        let channel = ProxyChannel::new(pdp, Arc::clone(&identities), timeout);
+        let channel = ProxyChannel::new(pdp, Arc::clone(&identities), None, timeout);
         (identities, channel)
     }
 
@@ -2308,6 +2412,7 @@ mod tests {
         let channel = ProxyChannel::new(
             Arc::new(Stubbed(Slow)),
             Arc::clone(&identities),
+            None,
             Duration::from_millis(50),
         );
         let identity = identities.mint(grant(), now()).unwrap();

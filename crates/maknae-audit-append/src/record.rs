@@ -327,6 +327,18 @@ pub struct ConnectionAudit {
     pub duration_ms: u64,
 }
 
+/// The web block of a `web.fetch` or `web.search` record. It never carries the proxy identity,
+/// the URL's path or the query's text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebAudit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_bytes: Option<u64>,
+}
+
 impl EgressAudit {
     pub fn is_intent(&self) -> bool {
         self.status == EgressStatus::IntentOnly
@@ -531,6 +543,8 @@ pub struct AuditRecord {
     pub board: Option<BoardAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<ConnectionAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebAudit>,
     /// The notices a control poll returned: id, kind and task only, never a body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<NoticeAudit>,
@@ -660,6 +674,7 @@ mod tests {
             egress: None,
             board: None,
             connection: None,
+            web: None,
             notices: Vec::new(),
             conversation: None,
             graph: None,
@@ -1008,6 +1023,21 @@ mod tests {
         let back: AuditRecord =
             serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
         assert_eq!(back.connection.unwrap().port, 443);
+    }
+
+    #[test]
+    fn a_web_block_round_trips_and_is_absent_when_none() {
+        let mut rec = sample();
+        assert!(!serde_json::to_string(&rec).unwrap().contains("\"web\":"));
+        rec.web = Some(WebAudit {
+            invocation: Some("inv-566".into()),
+            stage: Some("site".into()),
+            query_bytes: Some(17),
+        });
+        let text = serde_json::to_string(&rec).unwrap();
+        assert!(text.contains(r#""web":{"invocation":"inv-566","stage":"site","query_bytes":17}"#));
+        let back: AuditRecord = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.web, rec.web);
     }
 
     #[test]
@@ -1381,6 +1411,7 @@ mod tests {
                 egress: None,
                 board: None,
                 connection: None,
+                web: None,
                 notices: Vec::new(),
                 conversation: None,
                 graph: None,

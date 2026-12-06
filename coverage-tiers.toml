@@ -74,6 +74,9 @@ files = [
   # #566: the proxy channel's net.connect decision and ticket table; a wrong arm admits a
   # connection the grant never allowed.
   "crates/maknae-kernel/src/proxy_socket.rs",
+  # #566 part 4: the web verbs' decision and identity mint; a wrong arm hands an identity for a
+  # site web.sites never named.
+  "crates/maknae-kernel/src/web_verb.rs",
   # #161: fs.list's per-entry decisions, bounds and order; a wrong arm releases a
   # withheld name.
   "crates/maknae-kernel/src/listing.rs",
