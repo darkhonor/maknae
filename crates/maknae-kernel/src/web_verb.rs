@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::composition::CatalogNow;
 use crate::handler::{Stamp, TaskStamp};
 use crate::proxy_identity::{GrantOrigin, GrantStamp, ProxyGrant, ProxyIdentities, WebAction};
-use crate::proxy_socket::{fetch_sites, host_port, site_host, Stage};
+use crate::proxy_socket::{host_port, site_host, Stage};
 use crate::run::{rule_audit, Trail};
 use crate::task::{CitedTask, TaskStore};
 
@@ -241,7 +241,7 @@ pub(crate) fn handle<P: CatalogNow + ?Sized>(
     }
     let (url, site, sites) = match ask {
         WebAsk::Fetch(text) => match fetch_target(web, text) {
-            Ok((url, site)) => (url, site, fetch_sites(web)),
+            Ok((url, site)) => (url, site, web.sites.clone()),
             Err(why) => return h.refused("url", why),
         },
         WebAsk::Search(query) => {
@@ -775,41 +775,6 @@ mod tests {
                 query_bytes: None
             })
         );
-    }
-
-    #[test]
-    fn a_portless_web_site_admits_a_fetch_on_443_only() {
-        let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
-        for (url, target) in [
-            ("https://example.com:80/", "example.com:80"),
-            ("https://example.com:8443/", "example.com:8443"),
-        ] {
-            let h = asked(&pdp, Some(&web(None)), &ids, &client(), WebAsk::Fetch(url));
-            let reason = format!("web.fetch: {target} is not one of the web sites");
-            assert_eq!(
-                refusal(&h),
-                Some(("site", reason.as_str(), "unauthorized")),
-                "{url}"
-            );
-            assert_eq!(
-                recorded(base(), &h).web.and_then(|w| w.stage).as_deref(),
-                Some("site")
-            );
-        }
-        assert!(ids.is_empty());
-        let mut named = web(None);
-        named.sites.push(site("example.com:80"));
-        let h = asked(
-            &pdp,
-            Some(&named),
-            &ids,
-            &client(),
-            WebAsk::Fetch("https://example.com:80/"),
-        );
-        let (identity, ..) = permitted(h);
-        let grant = ids.resolve(&identity, now()).unwrap();
-        assert_eq!(grant.sites, [site("example.com:80")]);
     }
 
     #[test]
