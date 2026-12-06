@@ -85,16 +85,30 @@ pub(crate) fn installed_sites(
             Some(ToolNetwork::Proxy { sites }) => kept(&|g| sites.contains(g)),
             Some(ToolNetwork::None) | None => Vec::new(),
         },
-        (GrantOrigin::Web(WebAction::Fetch), Some(web)) => kept(&|g| {
-            g.port
-                .is_some_and(|port| web.sites.iter().any(|s| s.allows(&site_host(g), port)))
-        }),
+        (GrantOrigin::Web(WebAction::Fetch), Some(web)) => {
+            let sites = fetch_sites(web);
+            kept(&|g| {
+                g.port
+                    .is_some_and(|port| sites.iter().any(|s| s.allows(&site_host(g), port)))
+            })
+        }
         (GrantOrigin::Web(WebAction::Search), Some(web)) => match &web.search {
             Some(backend) => kept(&|g| *g == search_site(backend)),
             None => Vec::new(),
         },
         (GrantOrigin::Web(_), None) => Vec::new(),
     }
+}
+
+/// The `web.sites` a fetch is decided against: a portless entry names port 443 only.
+pub(crate) fn fetch_sites(web: &WebConfig) -> Vec<Site> {
+    web.sites
+        .iter()
+        .map(|s| Site {
+            host: s.host.clone(),
+            port: Some(s.port.unwrap_or(443)),
+        })
+        .collect()
 }
 
 pub(crate) fn site_host(site: &Site) -> String {
@@ -1895,11 +1909,7 @@ mod tests {
         ];
         assert_eq!(
             installed_sites(&tools, Some(&web), &fetch, &granted),
-            [
-                site("example.com:443"),
-                site("example.com:80"),
-                site("[2001:db8::1]:8443")
-            ]
+            [site("example.com:443"), site("[2001:db8::1]:8443")]
         );
         assert_eq!(
             installed_sites(&tools, Some(&web), &search, &granted),
