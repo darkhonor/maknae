@@ -401,6 +401,10 @@ mod tests {
             ("/run/maknae-agent/control.sock", "rw"),
             ("owner @{MAKNAE_AGENT_HOMES}/**", "rwk"),
             ("owner @{PROC}/@{pid}/cgroup", "r"),
+            ("@{PROC}/@{pid}/net/tcp", "r"),
+            ("@{PROC}/@{pid}/net/tcp6", "r"),
+            ("network inet", "stream"),
+            ("network inet6", "stream"),
         ] {
             assert!(has_rule(path, mode), "{path} {mode}");
         }

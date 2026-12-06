@@ -660,6 +660,7 @@ mod tests {
             "dev_read_urand(maknae_agentd_t)",
             "files_search_var_lib(maknae_agentd_t)",
             "init_daemon_domain(maknae_agentd_t, maknae_agentd_exec_t)",
+            "kernel_read_network_state(maknae_agentd_t)",
             "kernel_read_system_state(maknae_agentd_t)",
             "manage_dirs_pattern(maknae_agentd_t, maknae_agent_home_t, maknae_agent_home_t)",
             "manage_files_pattern(maknae_agentd_t, maknae_agent_home_t, maknae_agent_home_t)",
@@ -719,12 +720,12 @@ mod tests {
 
     /// A connect is `write` on the socket file and `connectto` on the listener's domain.
     #[test]
-    fn the_agent_daemon_reaches_maknaed_only_on_its_socket_and_vault_only_on_the_labeled_port() {
+    fn the_agent_daemon_reaches_maknaed_only_on_its_socket_and_tcp_only_on_the_vault_and_proxy_ports(
+    ) {
         let rules = te_rules("allow maknae_agentd_t");
         for want in [
             "allow maknae_agentd_t maknae_runtime_t:sock_file write;",
             "allow maknae_agentd_t maknaed_t:unix_stream_socket connectto;",
-            "allow maknae_agentd_t maknae_vault_port_t:tcp_socket name_connect;",
         ] {
             assert!(rules.contains(&want), "{want}");
         }
@@ -734,7 +735,13 @@ mod tests {
             .iter()
             .filter(|l| l.contains("name_connect"))
             .collect();
-        assert_eq!(ports.len(), 1, "{ports:?}");
+        assert_eq!(
+            ports,
+            [
+                &"allow maknae_agentd_t maknae_vault_port_t:tcp_socket name_connect;",
+                &"allow maknae_agentd_t maknae_proxy_port_t:tcp_socket name_connect;",
+            ]
+        );
         assert!(!TE.contains("corenet_tcp_connect_http_port(maknae_agentd_t)"));
         assert!(TE
             .lines()

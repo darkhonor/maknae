@@ -1,4 +1,4 @@
-policy_module(maknae, 1.0.6)
+policy_module(maknae, 1.0.7)
 
 ########################################
 # Type declarations
@@ -385,6 +385,7 @@ auth_use_nsswitch(maknae_agentd_t)
 dev_read_urand(maknae_agentd_t)
 miscfiles_read_localization(maknae_agentd_t)
 kernel_read_system_state(maknae_agentd_t)
+kernel_read_network_state(maknae_agentd_t)
 
 neverallow maknae_agentd_t { maknae_private_t maknae_secret_t maknae_egress_etc_t maknae_egress_bounds_t }:file { read open };
 neverallow maknae_agentd_t { maknae_state_t maknae_audit_t }:{ dir file } *;
@@ -420,6 +421,7 @@ allow maknae_proxy_t self:unix_stream_socket { create connect read write getattr
 
 allow maknae_proxy_t self:tcp_socket { create connect bind listen accept setopt getopt read write getattr shutdown };
 allow maknae_proxy_t maknae_proxy_port_t:tcp_socket name_bind;
+allow maknae_agentd_t maknae_proxy_port_t:tcp_socket name_connect;
 corenet_tcp_connect_all_ports(maknae_proxy_t)
 corenet_tcp_bind_generic_node(maknae_proxy_t)
 corenet_tcp_sendrecv_generic_node(maknae_proxy_t)
