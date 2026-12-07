@@ -646,6 +646,11 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
                 capacity_key: grant.subject.clone(),
                 expires_at_unix_ms: unix_ms(grant.expires_at),
                 screen,
+                attribution: format!(
+                    "subject={}; invocation={}",
+                    grant.subject,
+                    grant.invocation.to_hex()
+                ),
             },
             record: Some(record),
             admitted: Some((ticket, held)),
@@ -1541,6 +1546,7 @@ mod tests {
                 capacity_key,
                 expires_at_unix_ms,
                 screen: got,
+                ..
             } = &a.reply
             else {
                 panic!("not admitted: {a:?}");
@@ -1585,6 +1591,46 @@ mod tests {
             )
             .await;
         assert!(matches!(a.reply, ProxyReply::Admit { .. }), "{a:?}");
+    }
+
+    #[tokio::test]
+    async fn an_admit_carries_the_subject_and_invocation_and_never_the_identity() {
+        let f = fixture(USER_BINDINGS);
+        let person = grant();
+        let mut agent = grant();
+        agent.invocation = InvocationId([0x57; 16]);
+        agent.subject = "sentinel-566-agent-account".into();
+        agent.run_as_uid = 2001;
+        agent.stamp = GrantStamp::Agent {
+            agent: maknae_config::AgentId::parse("hobi").unwrap(),
+            task: None,
+        };
+        for (g, uid) in [(person, nobody()), (agent, 2001)] {
+            let expected = format!(
+                "subject={}; invocation={}",
+                g.subject,
+                g.invocation.to_hex()
+            );
+            let identity = f.identities.mint(g, now()).unwrap();
+            let a = f
+                .channel
+                .answer(
+                    decide(
+                        &identity,
+                        "example.com",
+                        443,
+                        Some(uid),
+                        ProxyMethod::Connect,
+                    ),
+                    now(),
+                )
+                .await;
+            let ProxyReply::Admit { attribution, .. } = &a.reply else {
+                panic!("not admitted: {a:?}");
+            };
+            assert_eq!(*attribution, expected);
+            assert!(!attribution.contains(identity.as_str()));
+        }
     }
 
     #[tokio::test]

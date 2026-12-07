@@ -184,7 +184,8 @@ pub use providers::{
 };
 pub use proxy_cfg::{proxy_from_section, ProxyConfig, MACOS_PROXY_SOCKET_PATH, PROXY_SECTION};
 pub use proxy_file::{
-    load_proxy_file, proxy_file_from_document, ProxyBounds, ProxyCapacity, ProxyFile, PROXY_FILE,
+    load_proxy_file, proxy_file_from_document, ProxyBounds, ProxyCapacity, ProxyFile,
+    ProxyUpstream, PROXY_FILE,
 };
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use sensitive::load_host_sensitive_with_requirement;

@@ -5,10 +5,10 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use maknae_config::{ProxyBounds, ProxyCapacity, ProxyFile, PROXY_FILE};
+use maknae_config::{ProxyBounds, ProxyCapacity, ProxyFile, ProxyUpstream, PROXY_FILE};
 use microkosmos_proxy_engine::{
     Bounds, ConfigError, CountingCapacity, CountingCaps, Engine, EngineConfig, Resolver, Seams,
-    SystemResolver, TcpAcceptor,
+    SystemResolver, TcpAcceptor, UpstreamProxy,
 };
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
@@ -17,7 +17,7 @@ use tokio::task::JoinSet;
 use crate::audit::{Journal, Outcome, ProxyAudit, Reporter, UNREPORTED};
 use crate::hop::ProxyHop;
 use crate::kernel::Kernel;
-use crate::policy::{KernelPolicy, PeerLookup};
+use crate::policy::{route, KernelPolicy, PeerLookup};
 use crate::screen::TicketScreen;
 use crate::tickets::Tickets;
 
@@ -70,21 +70,33 @@ fn key_of(field: &str) -> String {
 }
 
 fn refusal(e: &ConfigError) -> String {
-    let field = match e {
+    let key = match e {
         ConfigError::Zero { field }
         | ConfigError::TooLarge { field }
-        | ConfigError::TooMany { field, .. } => Some(*field),
-        ConfigError::HeadMaxTooSmall { .. } => Some("head_max_bytes"),
+        | ConfigError::TooMany { field, .. } => Some(key_of(field)),
+        ConfigError::HeadMaxTooSmall { .. } => Some(key_of("head_max_bytes")),
+        ConfigError::ReservedAttribution { .. } => Some("upstream.attribution_header".into()),
         _ => None,
     };
-    match field {
-        Some(field) => format!("{PROXY_FILE}: '{}': {e}", key_of(field)),
+    match key {
+        Some(key) => format!("{PROXY_FILE}: '{key}': {e}"),
         None => format!("{PROXY_FILE}: {e}"),
     }
 }
 
-pub(crate) fn engine_config(b: &ProxyBounds) -> Result<EngineConfig, String> {
-    EngineConfig::new(bounds(b), Vec::new(), Vec::new()).map_err(|e| refusal(&e))
+pub(crate) fn engine_config(
+    b: &ProxyBounds,
+    upstream: Option<&ProxyUpstream>,
+) -> Result<EngineConfig, String> {
+    let upstreams = upstream
+        .map(|u| UpstreamProxy {
+            host: u.host.clone(),
+            port: u.port,
+            basic: None,
+        })
+        .into_iter()
+        .collect();
+    EngineConfig::new(bounds(b), upstreams, Vec::new()).map_err(|e| refusal(&e))
 }
 
 pub(crate) fn caps(c: &ProxyCapacity) -> CountingCaps {
@@ -120,7 +132,7 @@ fn proxy_resolving(
     journal: Journal,
     resolver: Arc<dyn Resolver>,
 ) -> Result<Proxy, String> {
-    let config = engine_config(&file.bounds)?;
+    let config = engine_config(&file.bounds, file.upstream.as_ref())?;
     let kernel = Arc::new(Kernel {
         path: file.kernel_socket.clone(),
         expected_uid: kernel_uid,
@@ -155,6 +167,7 @@ fn proxy_resolving(
             reporter: Arc::clone(&reporter),
             lookup,
             proc_net_max_bytes: file.proc_net_max_bytes,
+            route: route(file.upstream.as_ref()),
         }),
         capacity: CountingCapacity::new(caps(&file.capacity)),
         resolver,
@@ -164,9 +177,14 @@ fn proxy_resolving(
         audit: Arc::new(ProxyAudit {
             reporter: Arc::clone(&reporter),
         }),
-        hop: Arc::new(ProxyHop),
+        hop: Arc::new(ProxyHop::new(
+            Arc::clone(&tickets),
+            file.upstream
+                .as_ref()
+                .and_then(|u| u.attribution_header.as_deref()),
+        )?),
     };
-    let engine = Engine::new(config, seams).map_err(|e| e.to_string())?;
+    let engine = Engine::new(config, seams).map_err(|e| refusal(&e))?;
     Ok(Proxy {
         engine,
         tickets,
@@ -257,6 +275,7 @@ mod tests {
                 per_subject: 64,
             },
             proc_net_max_bytes: 1 << 20,
+            upstream: None,
         }
     }
 
@@ -307,11 +326,20 @@ mod tests {
                         capacity_key: "subject-566".into(),
                         expires_at_unix_ms: now_ms() + expires_in_ms,
                         screen,
+                        attribution: attribution(*n),
                     })
                 }
                 ProxyFrame::Closed { .. } => Some(ProxyReply::Recorded),
             }),
         )
+    }
+
+    fn attribution(n: u32) -> String {
+        if n == 3 {
+            format!("subject=sentinel-566\nX-Injected: 1; invocation={n}")
+        } else {
+            format!("subject=sentinel-566; invocation={n}")
+        }
     }
 
     fn answering(reply: fn() -> ProxyReply) -> FakeKernel {
@@ -744,6 +772,7 @@ mod tests {
                     capacity_key: "subject-566".into(),
                     expires_at_unix_ms: now_ms() + 60_000,
                     screen: ScreenRule::Literal("127.0.0.1".parse().unwrap()),
+                    attribution: attribution(1),
                 }),
                 ProxyFrame::Closed { .. } => Some(ProxyReply::Recorded),
             }),
@@ -798,9 +827,13 @@ mod tests {
         f.bounds.drain_ms = 2_000;
         let mut p = proxy(&f, me(), Arc::new(|_, _, _| Ok(PEER_UID)), journal).unwrap();
         p.drain = Duration::from_millis(100);
-        let _ = p
-            .tickets
-            .admit("held".into(), ScreenRule::Named, 7, Duration::from_secs(60));
+        let _ = p.tickets.admit(
+            "held".into(),
+            ScreenRule::Named,
+            7,
+            Duration::from_secs(60),
+            String::new(),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -825,7 +858,144 @@ mod tests {
         assert_eq!(file.capacity.per_peer_ip, file.capacity.peer_total);
         assert_eq!(file.capacity.per_subject, 64);
         assert!(file.bounds.decide_ms > 10_000, "{}", file.bounds.decide_ms);
-        engine_config(&file.bounds).unwrap();
+        assert_eq!(file.upstream, None);
+        engine_config(&file.bounds, None).unwrap();
+    }
+
+    fn upstream(port: u16, header: Option<&str>) -> ProxyUpstream {
+        ProxyUpstream {
+            host: "127.0.0.1".into(),
+            port,
+            attribution_header: header.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn the_engine_gets_one_upstream_when_configured() {
+        let none = engine_config(&test_bounds(1_000), None).unwrap();
+        assert!(none.upstreams().is_empty());
+        let up = upstream(3129, Some("X-Maknae-Attribution"));
+        let one = engine_config(&test_bounds(1_000), Some(&up)).unwrap();
+        let got: Vec<_> = one
+            .upstreams()
+            .iter()
+            .map(|u| (u.host.as_str(), u.port, u.basic.is_none()))
+            .collect();
+        assert_eq!(got, [("127.0.0.1", 3129, true)]);
+    }
+
+    #[tokio::test]
+    async fn a_reserved_or_malformed_attribution_header_fails_boot() {
+        let key = "proxy.yaml: 'upstream.attribution_header'";
+        for (name, why) in [
+            (
+                "Host",
+                format!("{key}: attribution header host is reserved"),
+            ),
+            (
+                "Proxy-Authorization",
+                format!("{key}: attribution header proxy-authorization is reserved"),
+            ),
+            ("Via", format!("{key}: attribution header via is reserved")),
+            ("X Maknae", format!("{key} 'X Maknae' is not a header name")),
+        ] {
+            let mut f = file("/run/x/proxy.sock".into(), 1_000);
+            f.upstream = Some(upstream(3129, Some(name)));
+            let (journal, _) = capture::journal();
+            let got = proxy(&f, me(), Arc::new(|_, _, _| Ok(PEER_UID)), journal).map(|_| ());
+            assert_eq!(got, Err(why), "{name}");
+        }
+    }
+
+    async fn fake_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&heads);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let h = head(&mut s).await;
+                    let tunnel = h.starts_with("CONNECT ");
+                    seen.lock().unwrap().push(h);
+                    if tunnel {
+                        s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                            .await
+                            .unwrap();
+                        let (mut r, mut w) = s.split();
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                    } else {
+                        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        (addr, heads)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chained_connect_and_forward_reach_the_upstream_with_the_attribution() {
+        let fake = admitting(ScreenRule::Named, 60_000);
+        let (up, heads) = fake_upstream().await;
+        let mut f = file(fake.path(), 2_000);
+        f.upstream = Some(upstream(up.port(), Some("X-Maknae-Attribution")));
+        let p = run_with(f, Arc::new(|_, _, _| Ok(PEER_UID))).await;
+        let forged = "X-Maknae-Attribution: forged\r\n";
+        let tunnel = format!(
+            "CONNECT origin.example:443 HTTP/1.1\r\nHost: origin.example:443\r\n{forged}{}\r\n",
+            basic(SENTINEL)
+        );
+        let (mut s, h) = ask(p.addr, tunnel.clone()).await;
+        assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+        s.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
+        let request = format!(
+            "GET http://origin.example/x HTTP/1.1\r\nHost: origin.example\r\n{forged}{}Connection: close\r\n\r\n",
+            basic(SENTINEL)
+        );
+        let (mut g, h) = ask(p.addr, request).await;
+        assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+        assert_eq!(body(&mut g).await, "ok");
+        let (_bad, h) = ask(p.addr, tunnel).await;
+        assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+        eventually("the upstream saw three heads", || {
+            heads.lock().unwrap().len() == 3
+        })
+        .await;
+        let heads: Vec<String> = heads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        assert!(
+            heads[0].starts_with("connect origin.example:443 http/1.1\r\n"),
+            "{}",
+            heads[0]
+        );
+        assert!(
+            heads[1].starts_with("get http://origin.example/x http/1.1\r\n"),
+            "{}",
+            heads[1]
+        );
+        for (h, n) in [(&heads[0], 1), (&heads[1], 2)] {
+            let line = format!("x-maknae-attribution: subject=sentinel-566; invocation={n}\r\n");
+            assert_eq!(h.matches("x-maknae-attribution").count(), 1, "{h}");
+            assert!(h.contains(&line), "{h}");
+            assert!(!h.contains("proxy-authorization"), "{h}");
+        }
+        assert!(
+            heads[2].starts_with("connect origin.example:443"),
+            "{}",
+            heads[2]
+        );
+        assert!(!heads[2].contains("x-maknae-attribution"), "{}", heads[2]);
+        assert!(!heads[2].contains("x-injected"), "{}", heads[2]);
     }
 
     #[test]
@@ -909,7 +1079,7 @@ mod tests {
             let mut b = test_bounds(1_000);
             set(&mut b);
             assert_eq!(
-                engine_config(&b).map(|_| ()),
+                engine_config(&b, None).map(|_| ()),
                 Err(format!("proxy.yaml: {why}"))
             );
         }
@@ -917,17 +1087,17 @@ mod tests {
         b.head_max_bytes = 8_192;
         b.head_max_count = 6_400;
         b.lifetime_ms = century_ms;
-        assert!(engine_config(&b).is_ok());
+        assert!(engine_config(&b, None).is_ok());
     }
 
     #[test]
-    fn an_engine_error_with_no_field_names_the_file_only() {
+    fn a_reserved_attribution_header_is_refused_by_its_proxy_yaml_key() {
         let e = ConfigError::ReservedAttribution {
             name: http::header::HOST,
         };
         assert_eq!(
             refusal(&e),
-            "proxy.yaml: attribution header host is reserved"
+            "proxy.yaml: 'upstream.attribution_header': attribution header host is reserved"
         );
         assert_eq!(key_of("copy_buffer"), "bounds.copy_buffer");
         assert_eq!(key_of("upstream_head"), "bounds.upstream_head_ms");

@@ -638,6 +638,10 @@ capacity:
   total: 4096
   per_subject: 64
 proc_net_max_bytes: 4194304
+# upstream:
+#   host: proxy.corp.example
+#   port: 3128
+#   attribution_header: X-Maknae-Attribution
 ```
 
 | Key | Type, unit | Required | Meaning |
@@ -651,7 +655,7 @@ proc_net_max_bytes: 4194304
 | `bounds.challenges` | count | yes | `407` challenges allowed per connection. **Zero is allowed** and means no retry: a client that sends no credential with its first request is refused and not re-challenged. Git's `anyauth` needs at least 1. |
 | `bounds.resolve_ms` | milliseconds | yes | Time for name resolution. |
 | `bounds.connect_ms` | milliseconds | yes | Time for the whole connect stage. |
-| `bounds.chain_ms` | milliseconds | yes | Time for a chained-proxy handshake. Required, though chaining is not built; it has no effect. |
+| `bounds.chain_ms` | milliseconds | yes | Time for the `CONNECT` handshake with the upstream proxy. Required; it has no effect without `upstream`. |
 | `bounds.upstream_head_ms` | milliseconds | yes | Time to read an upstream response head. |
 | `bounds.idle_ms` | milliseconds | yes | Idle time after which a relay closes. |
 | `bounds.stall_ms` | milliseconds | yes | Time a single direction may make no progress. |
@@ -665,8 +669,14 @@ proc_net_max_bytes: 4194304
 | `capacity.total` | count | yes | Tunnels held at once, after `maknaed` admits them. Each tunnel also holds a connection slot, so at most `peer_total` are ever held. |
 | `capacity.per_subject` | count | yes | Tunnels held at once under one subject, so one subject cannot hold all of `total`. |
 | `proc_net_max_bytes` | bytes | yes | The most the proxy reads of `/proc/net/tcp` or `/proc/net/tcp6` to find a client's owner. A table larger than this refuses the connection `503`. |
+| `upstream` | mapping | no | The one upstream proxy every admitted request is chained through. Absent, every request goes straight to its target. Any key other than the three below refuses the load. |
+| `upstream.host` | string | yes, in `upstream` | A host name or an IP address. Write an IPv6 address without brackets (`2001:db8::3`); a bracketed one refuses the load. |
+| `upstream.port` | integer | yes, in `upstream` | 1 to 65535. |
+| `upstream.attribution_header` | header name | no | The header that carries the attribution on the chained leg. Absent, none is sent. A name that is not a valid header name, or one the engine reserves (`Host`, `Via`, `Forwarded`, `Content-Length` or a hop-by-hop header such as `Proxy-Authorization`), refuses the start, naming the key. |
 
-**Zero.** Every count, size and duration must be a positive integer; zero refuses the load (`'bounds.decide_ms' must not be zero`) except `bounds.challenges`. Negative and non-integer values refuse it, and so does a duration over the engine's 100-year limit. The `*_ms` values must be at most that, and the engine also checks the limits in the table (`head_max_bytes`, `head_max_count`); a refusal names the `proxy.yaml` key. There is no upstream and no attribution-header key: chaining is not built.
+**Zero.** Every count, size and duration must be a positive integer; zero refuses the load (`'bounds.decide_ms' must not be zero`) except `bounds.challenges`. Negative and non-integer values refuse it, and so does a duration over the engine's 100-year limit. The `*_ms` values must be at most that, and the engine also checks the limits in the table (`head_max_bytes`, `head_max_count`); a refusal names the `proxy.yaml` key.
+
+**Upstream chaining.** With `upstream` set, the proxy still asks `maknaed` to decide every request and still holds the ticket, but it connects to the upstream instead of the target: a tunnel is a `CONNECT` to the upstream, and a plain `http://` request is forwarded to the upstream in absolute form. The proxy sends no credential to the upstream, and the leg is plain HTTP. With `attribution_header` set, the `CONNECT` and each forwarded request carry that header with `subject=<subject>; invocation=<invocation id>`: the subject is the person's username, or the agent's account for an agent's call, and the invocation id is the one in the `tool.invoke` and connection audit records. It never carries the proxy identity. A copy the client sent is removed first. A subject that cannot be written as a header value (it holds a control character) sends no header, and the request still goes. On a chained route the upstream resolves the target name, so the proxy screens no address: what the upstream reaches, a grant reaches, internal hosts included. A ticket revoked or expired between the decision and the connect still opens the connection to the upstream and sends its `CONNECT`; the relay is cut when the revocation fires. The value crosses the network in clear text, so trust the header only from the proxy's host, which is the upstream's configuration (ADR-0036 amendment 2026-12-07, residuals C1 to C3). An upstream `407`, or on a tunnel any answer other than `2xx`, refuses the request `502` (`refused: chain` in the connection record), and a tunnel the upstream does not answer within `chain_ms` is refused `504`. An upstream the proxy cannot connect to refuses the request `502` (`refused: connect`), or `504` past `connect_ms` (see the runbook).
 
 ## 3. Sections and precedence
 

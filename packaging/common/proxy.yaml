@@ -25,3 +25,9 @@ capacity:
   total: 4096                  # not measured
   per_subject: 64              # not measured
 proc_net_max_bytes: 4194304    # not measured
+# Chain every admitted connection through one plain-HTTP proxy, with no credential.
+# The upstream resolves the target, so its address screen is the network's.
+# upstream:
+#   host: proxy.corp.example
+#   port: 3128
+#   attribution_header: X-Maknae-Attribution

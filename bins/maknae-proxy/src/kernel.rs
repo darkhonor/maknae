@@ -96,6 +96,7 @@ mod tests {
                 capacity_key: "k".into(),
                 expires_at_unix_ms: 9,
                 screen: ScreenRule::Named,
+                attribution: "subject=s; invocation=i".into(),
             }
         }
         let fake = start(Duration::ZERO, Arc::new(|_| Some(admit())));
