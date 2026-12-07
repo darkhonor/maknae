@@ -418,7 +418,7 @@ evidence = "crates/maknae-config/src/agent_fence.rs · packaging/isolation-contr
 [[negative]]
 claim = "No inbound network interface exists. The only TCP listeners are maknae-proxy's, and proxy.yaml admits only loopback addresses for them; the daemons bind Unix sockets. Every occurrence of :8200 is a Vault address to DIAL."
 consequence = "There is nothing to ingress-filter, which is why no firewalld or ufw profile and no ingress nftables rule ships. The one nftables table Maknae installs is egress: on Linux, one per enrolled agent, which limits that account to maknae-proxy, its Vault server and its DNS resolvers (#566). #117's gateway is the first inbound listener, and the first thing that will need ingress filtering."
-evidence = "crates/maknae-kernel/src/run.rs:12318 — PlaneListener::bind on an AF_UNIX path · crates/maknae-config/src/proxy_file.rs:150 · crates/maknae-config/src/agent_fence.rs"
+evidence = "crates/maknae-kernel/src/run.rs:12361 — PlaneListener::bind on an AF_UNIX path · crates/maknae-config/src/proxy_file.rs:150 · crates/maknae-config/src/agent_fence.rs"
 
 [[negative]]
 claim = "Every off-host network flow is EGRESS; I12 and I15 are host-local loopback. The daemons' flows — I3, I10 and I17 to Vault, I8 from the Egress Daemon to the provider, I14 from maknae-proxy to the decided sites, and I18 from maknae-proxy to the upstream proxy — are each constrained by something narrower than a firewall rule. I4, the CLI to Vault, is not: it is the user's own process."
@@ -428,4 +428,4 @@ evidence = "packaging/common/maknae-selinux-ports.sh · packaging/common/maknae.
 [[negative]]
 claim = "Reaching the client plane requires a local account in the gated group, not a route."
 consequence = "The socket is filesystem-mediated: group-gated at bind, then server-authenticated TLS over it. A network position buys nothing, so perimeter controls are not the boundary that matters here."
-evidence = "crates/maknae-kernel/src/run.rs:12318 · crates/maknae-config/src/transport.rs:25"
+evidence = "crates/maknae-kernel/src/run.rs:12361 · crates/maknae-config/src/transport.rs:25"
