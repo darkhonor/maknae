@@ -93,16 +93,19 @@ fn scan<T>(
             (end, total) = (end + k, total + k);
             k == 0
         };
-        while let Some(nl) = buf[start..end].iter().position(|&b| b == b'\n') {
-            let line = start..start + nl;
-            start += nl + 1;
+        let complete = buf[start..end]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(start, |nl| start + nl + 1);
+        for line in buf[start..complete].split_inclusive(|&b| b == b'\n') {
             if std::mem::take(&mut overlong) {
                 continue;
             }
-            if let Some(t) = row(&String::from_utf8_lossy(&buf[line])) {
+            if let Some(t) = row(&String::from_utf8_lossy(&line[..line.len() - 1])) {
                 return Ok(Scan::Found(t));
             }
         }
+        start = complete;
         if eof {
             let tail = (!overlong && start < end)
                 .then(|| row(&String::from_utf8_lossy(&buf[start..end])))
@@ -175,7 +178,7 @@ fn listener_on<R: Read>(
 
 /// The uid owning the client end of the connection `client` -> `server`, read from
 /// `/proc/net/tcp` then `/proc/net/tcp6`; each table is read until the first matching row, at
-/// most `max_bytes`. Linux only; elsewhere `Unsupported`.
+/// most `max_bytes`, and a capped table does not stop the next. Linux only; elsewhere `Unsupported`.
 pub fn tcp_owner_uid(client: SocketAddr, server: SocketAddr, max_bytes: usize) -> io::Result<u32> {
     lookup_on(
         cfg!(target_os = "linux"),
@@ -210,19 +213,22 @@ fn lookup_with<R: Read>(
     max_bytes: usize,
 ) -> io::Result<u32> {
     let (client, server) = (canonical(client), canonical(server));
+    let mut capped = Vec::new();
     for table in TABLES {
         let mut src = open(Path::new(table)).map_err(|e| io::Error::other(e.to_string()))?;
         match scan(&mut src, max_bytes, |line| owner_row(line, client, server))
             .map_err(|e| io::Error::other(format!("{table}: {e}")))?
         {
             Scan::Found(uid) => return Ok(uid),
-            Scan::Capped => {
-                return Err(io::Error::other(format!(
-                    "{table}: no row for the connection within the {max_bytes}-byte read cap (proxy.yaml)"
-                )))
-            }
+            Scan::Capped => capped.push(table),
             Scan::End => {}
         }
+    }
+    if !capped.is_empty() {
+        return Err(io::Error::other(format!(
+            "{} reached the {max_bytes}-byte read cap (proxy.yaml) with no row for the connection",
+            capped.join(" and ")
+        )));
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
@@ -473,16 +479,24 @@ mod tests {
         );
         let table = format!("{HEADER}{}{late}", filler(100));
         let cap = table.len() - late.len();
-        let e = lookup_with(
-            reader(&table, Some(&late)),
-            sa("127.0.0.1:40000"),
-            sa("127.0.0.1:3128"),
-            cap,
-        )
-        .unwrap_err();
+        let ask = |t6: &str| {
+            lookup_with(
+                reader(&table, Some(t6)),
+                sa("127.0.0.1:40000"),
+                sa("127.0.0.1:3128"),
+                cap,
+            )
+            .unwrap_err()
+        };
+        let e = ask(HEADER);
         assert_ne!(e.kind(), io::ErrorKind::NotFound);
         assert!(e.to_string().contains(&format!("{cap}-byte")), "{e}");
-        assert!(e.to_string().contains("/proc/net/tcp:"), "{e}");
+        assert!(e.to_string().contains("/proc/net/tcp "), "{e}");
+        assert!(!e.to_string().contains("/proc/net/tcp6"), "{e}");
+        let both = ask(&table);
+        assert_ne!(both.kind(), io::ErrorKind::NotFound);
+        assert!(both.to_string().contains("/proc/net/tcp "), "{both}");
+        assert!(both.to_string().contains("/proc/net/tcp6"), "{both}");
         let whole = lookup_with(
             reader(&table, None),
             sa("127.0.0.1:40000"),
@@ -490,6 +504,27 @@ mod tests {
             table.len(),
         );
         assert_eq!(whole.unwrap(), 1001);
+    }
+
+    #[test]
+    fn a_capped_tcp_table_does_not_hide_a_tcp6_owner() {
+        let lo6 = "00000000000000000000000001000000";
+        let t4 = format!("{HEADER}{}", filler(100));
+        let t6 = format!(
+            "{HEADER}{}",
+            row(
+                &format!("{lo6}:{CLIENT_PORT_HEX}"),
+                &format!("{lo6}:{SERVER_PORT_HEX}"),
+                1001
+            )
+        );
+        let got = lookup_with(
+            reader(&t4, Some(&t6)),
+            sa("[::1]:40000"),
+            sa("[::1]:3128"),
+            t6.len(),
+        );
+        assert_eq!(got.unwrap(), 1001);
     }
 
     #[test]
@@ -530,19 +565,50 @@ mod tests {
         assert!(e.to_string().contains("read past the match"), "{e}");
     }
 
+    struct Flaky<'a> {
+        first: Option<io::ErrorKind>,
+        rest: &'a [u8],
+    }
+
+    impl Read for Flaky<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(kind) = self.first.take() {
+                return Err(io::Error::new(kind, "flaky read"));
+            }
+            self.rest.read(buf)
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_is_retried_and_any_other_read_error_is_returned() {
+        let table = v4_table();
+        let ask = |kind| {
+            lookup_with(
+                |_: &Path| {
+                    Ok(Flaky {
+                        first: Some(kind),
+                        rest: table.as_bytes(),
+                    })
+                },
+                sa("127.0.0.1:40000"),
+                sa("127.0.0.1:3128"),
+                1 << 20,
+            )
+        };
+        assert_eq!(ask(io::ErrorKind::Interrupted).unwrap(), 1001);
+        let e = ask(io::ErrorKind::Other).unwrap_err();
+        assert!(e.to_string().contains("flaky read"), "{e}");
+        assert!(e.to_string().contains("/proc/net/tcp"), "{e}");
+    }
+
     struct Trickle<'a>(&'a [u8]);
 
     impl Read for Trickle<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let Some((first, rest)) = self.0.split_first() else {
-                return Ok(0);
-            };
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            buf[0] = *first;
-            self.0 = rest;
-            Ok(1)
+            let n = self.0.len().min(buf.len()).min(61);
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
         }
     }
 

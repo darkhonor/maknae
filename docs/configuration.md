@@ -668,7 +668,7 @@ proc_net_max_bytes: 4194304
 | `capacity.per_peer_ip` | count | yes | Connections admitted at once from one client address, before the identity is read. The proxy listens on loopback, where every local process shares one address, so this is a host-wide limit rather than a per-client one; it ships equal to `peer_total`. Any local user can hold these slots (ADR-0036 amendment 2026-12-01, statement 11). |
 | `capacity.total` | count | yes | Tunnels held at once, after `maknaed` admits them. Each tunnel also holds a connection slot, so at most `peer_total` are ever held. |
 | `capacity.per_subject` | count | yes | Tunnels held at once under one subject, so one subject cannot hold all of `total`. |
-| `proc_net_max_bytes` | bytes | yes | The most the proxy reads of each of `/proc/net/tcp` and `/proc/net/tcp6` to find a client's owner. It stops at the connection's row; no row within this bound refuses the connection `503`. |
+| `proc_net_max_bytes` | bytes | yes | The most the proxy reads of each of `/proc/net/tcp` and `/proc/net/tcp6` to find a client's owner. It stops at the connection's row; a connection with no row within this bound in either table is refused `503`. |
 | `upstream` | mapping | no | The one upstream proxy every admitted request is chained through. Absent, every request goes straight to its target. Any key other than the three below refuses the load. |
 | `upstream.host` | string | yes, in `upstream` | A host name or an IP address. Write an IPv6 address without brackets (`2001:db8::3`); a bracketed one refuses the load. |
 | `upstream.port` | integer | yes, in `upstream` | 1 to 65535. |
