@@ -101,7 +101,7 @@ fn scan<T>(
             if std::mem::take(&mut overlong) {
                 continue;
             }
-            if let Some(t) = row(&String::from_utf8_lossy(&line[..line.len() - 1])) {
+            if let Some(t) = row(&String::from_utf8_lossy(line)) {
                 return Ok(Scan::Found(t));
             }
         }
