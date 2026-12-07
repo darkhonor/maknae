@@ -696,7 +696,7 @@ proc_net_max_bytes: 4194304
 > | `egress` | `socket_path`, `deadline_ms` (§6.2) |
 > | `deployment` | `mode`, `account_source` (§6.5) |
 > | `board` | `enabled` (§6.7) |
-> | `proxy` | `socket_path` (§6.8) |
+> | `proxy` | `socket_path`, `max_identities`, `max_identities_per_subject` (§6.8) |
 > | `web` | `proxy`, `sites`, `max_bytes`, `timeout_ms`, `search` (§6.9) |
 > | `web.search` | `engine`, `url` (§6.9) |
 >
@@ -759,7 +759,7 @@ maknae baseline-accept <hash>        # the 64-character hash baseline-show print
 |---|---|
 | `principal`, and `providers` while it stays non-empty | **live**: the next decision uses it |
 | `audit.readers` | **live**: no restart; `maknaed` reads nothing from it. The grant follows the file: the packages and the runbook's "Grant the declared readers" block read `maknae.yaml`, and the accept records the list and resolves each account (§6.3) |
-| everything else, including all of `core.handling`: adding the block, the ceiling and its level, `accreditation_ref` and `policy` (the classification system); every other `core` key, `vault`, `deployment`, `transport`, `egress`, `forges`, `board`, `web`, `lake`, the other `audit` keys, `providers` going from empty to non-empty or back, and a section added or removed | **by restart** |
+| everything else, including all of `core.handling`: adding the block, the ceiling and its level, `accreditation_ref` and `policy` (the classification system); every other `core` key, `vault`, `deployment`, `transport`, `egress`, `forges`, `board`, `proxy`, `web`, `lake`, the other `audit` keys, `providers` going from empty to non-empty or back, and a section added or removed | **by restart** |
 
 A set that contains any restart change applies by restart as a whole. A live accept is persisted, then installed in one step once the decisions in flight have finished; no decision sees part of it. A restart accept is persisted and checkpointed, then `maknaed` stops admitting connections (each is closed unserved, recorded as `connect` denied `draining to apply an accepted baseline`), lets the requests in flight finish under the old baseline, and exits **6**. systemd (`Restart=on-failure`) and launchd (`KeepAlive` with `SuccessfulExit` false) start it again, and the new process runs the accepted baseline. A live accept whose install fails after the persist applies by restart in the same way. A restart accept whose persist fails after admission stopped exits 1, and the supervisor restarts the daemon on the unchanged baseline, with the set still pending.
 
@@ -1509,16 +1509,20 @@ board:
 
 ### 6.8 The `proxy` section (#566)
 
-Where `maknaed` binds the socket `maknae-proxy` asks. One key, optional; a deployment on the packaged layout needs no `proxy` block.
+Where `maknaed` binds the socket `maknae-proxy` asks, and the bounds on its proxy identity map (#784). The section is required: without it `maknaed` refuses to start (`required config section 'proxy' is missing`).
 
 ```yaml
 proxy:
-  socket_path: /run/maknae/proxy.sock   # the default on Linux
+  socket_path: /run/maknae/proxy.sock   # optional; the default on Linux
+  max_identities: 4096
+  max_identities_per_subject: 256
 ```
 
-- **`socket_path`** is an absolute path. The default is `/run/maknae/proxy.sock` on Linux and `/usr/local/var/run/maknae-proxy/proxy.sock` on macOS. `maknaed` creates the socket `_maknae:_maknae-proxy 0660`, answers only the `_maknae-proxy` uid, and reads the peer uid before the first byte. A relative path, a non-string value, a non-map `proxy` and any other key under `proxy` refuse boot (`invalid proxy config: proxy.socket_path: not absolute`). Keep it equal to `proxy.yaml`'s `kernel_socket` (§2.10).
+- **`max_identities`** (required) is the most proxy identities `maknaed` holds at once, and **`max_identities_per_subject`** (required) the most one subject holds: one person, by username, or one agent, by its account. Each is an integer of at least 1, with no default. `maknaed` mints an identity for each permitted `tool.invoke` of an entry routed through `maknae-proxy` and for each permitted `web.fetch` or `web.search`, and holds it until its deadline. Before it mints one it drops the identities whose deadline has passed, so only live ones count. When the map is at either bound, the call is refused `Unavailable` and recorded once, with the reason `tool.invoke: the proxy identity map is full` or `web: the proxy identity map is full`. The shipped values are starting points that **have not been measured**. A missing bound, a value below 1 and a non-integer refuse boot (`invalid proxy config: proxy.max_identities: required`, `... must be at least 1`, `... not an integer`).
+- **`socket_path`** is optional, an absolute path. The default is `/run/maknae/proxy.sock` on Linux and `/usr/local/var/run/maknae-proxy/proxy.sock` on macOS. `maknaed` creates the socket `_maknae:_maknae-proxy 0660`, answers only the `_maknae-proxy` uid, and reads the peer uid before the first byte. A relative path, a non-string value, a non-map `proxy` and any other key under `proxy` refuse boot (`invalid proxy config: proxy.socket_path: not absolute`). Keep it equal to `proxy.yaml`'s `kernel_socket` (§2.10).
 - A mode with no client listener leaves the socket unbound, and `maknaed` says so in the journal (`maknaed: <path> is not bound: <why>`).
 - The proxy's own bounds are not here; they are `proxy.yaml` (§2.10).
+- An edit applies by `maknae baseline-accept` and a restart (§3.2), never by `SIGHUP`. `maknae config-show` discloses all three keys.
 
 ### 6.9 The `web` section (#566)
 
@@ -1612,7 +1616,7 @@ boot gate (`crates/maknae-kernel/src/boot_gate.rs`).
 | A duplicate section name in the registration | `DuplicateSpec` |
 | `egress-bounds.yaml` read but refused: a missing `vault` block or key, a fragment outside `[A-Za-z0-9._/-]` or with an empty, `.`, `..` or `data` segment, a value over 256 bytes, a `call_timeout_ms` that is not an integer or is outside `1000..=440000` (§6.1.3). Reads `egress-bounds.yaml: <reason>`; an unknown key such as `key_vault_path_prefix` or `approle_mount` is `UnknownKey` | `InvalidEgressBounds` |
 | The `egress` section (§6.2): a non-map section, a value of the wrong type or out of range (#240) | `InvalidEgress` |
-| **A key no parser reads** — in `maknae.yaml`'s `core` (own level), `transport`, `audit`, `principal`, each `providers` entry, each `forges` entry, `egress`, `deployment`, `board`, `web`, `web.search`, `vault` and `vault.user_auth`; in `core.handling` and `core.handling.ceiling`; in `egress-bounds.yaml` and its `vault` block (`egress-bounds.yaml/vault`); in `providers.yaml` at its top level (`providers.yaml`), each entry (`providers.yaml/providers`) and each entry's `key` (`providers.yaml/providers/key`); and at `authz.yaml`'s map levels (the document, `permissions`, each role body under `roles:`/`destinations:`, each `subjects:` entry, and its `permissions`, `actions` and `models` maps — a mistyped ROLE NAME is `UnknownRole`, not this). **Not** `lake` or `core.identity`, which are deliberately open (§3) (#210) | **`UnknownKey`** |
+| **A key no parser reads** — in `maknae.yaml`'s `core` (own level), `transport`, `audit`, `principal`, each `providers` entry, each `forges` entry, `egress`, `deployment`, `board`, `proxy`, `web`, `web.search`, `vault` and `vault.user_auth`; in `core.handling` and `core.handling.ceiling`; in `egress-bounds.yaml` and its `vault` block (`egress-bounds.yaml/vault`); in `providers.yaml` at its top level (`providers.yaml`), each entry (`providers.yaml/providers`) and each entry's `key` (`providers.yaml/providers/key`); and at `authz.yaml`'s map levels (the document, `permissions`, each role body under `roles:`/`destinations:`, each `subjects:` entry, and its `permissions`, `actions` and `models` maps — a mistyped ROLE NAME is `UnknownRole`, not this). **Not** `lake` or `core.identity`, which are deliberately open (§3) (#210) | **`UnknownKey`** |
 | A present-but-malformed `core.handling` ceiling | `InvalidCeiling` |
 | `transport.prompt_max_bytes` outside 65536..=16777216 (default 1048576 since #372; it bounds prompt-class frames only, and control and attempt frames have fixed caps) | `InvalidTransport` |
 | The `providers` section (§6.1): not a list (a null `providers:` included), more than 32 entries, a duplicate `name`, an entry that is not a map, a missing or malformed `name`, `endpoint` or `models`, a malformed `reasoning_effort`, an `output_tokens_field` other than `max_completion_tokens` or `max_tokens`. Reads `invalid provider config: <reason>` | `InvalidProvider` |
@@ -1627,6 +1631,7 @@ boot gate (`crates/maknae-kernel/src/boot_gate.rs`).
 | `audit.readers` not a list of strings, an entry outside `^[a-z_][a-z0-9_-]{0,30}[$]?$`, or a name listed twice (§6.3) | `InvalidAudit` |
 | The `deployment` section (§6.5) absent or not a map, `mode` missing, not a string or not one of the three: `invalid deployment config: deployment.mode: <what was found>; it must be one of linux-host, macos-host, container`. An `account_source` other than `userdb` or `none`, `userdb` on `macos-host`, or any `account_source` on `container`: `invalid deployment config: deployment.account_source: <reason>` | `InvalidDeployment` |
 | The `board` section (§6.7) not a map, or `board.enabled` not a boolean: `invalid board config: board: not a map` or `invalid board config: board.enabled: not a boolean` | `InvalidBoard` |
+| The `proxy` section (§6.8) not a map; `socket_path` not an absolute path or not a string; `max_identities` or `max_identities_per_subject` missing, not an integer or below 1: `invalid proxy config: proxy.<key>: <reason>`, for example `invalid proxy config: proxy.max_identities: required` | `InvalidProxy` |
 | The `web` section (§6.9) not a map; `proxy` missing, not a loopback `ip:port` or port 0; `sites` missing, empty or holding an entry that is not a site; `max_bytes` or `timeout_ms` missing, not an integer or not positive; `search` not a map, `engine` missing or not `searxng` or `duckduckgo`, a `searxng` engine without an `http` or `https` `url` with a host and no userinfo, query or fragment, or a `duckduckgo` engine with a `url`: `invalid web config: web.<key>: <reason>`, for example `invalid web config: web.sites: empty` | `InvalidWeb` |
 | At an accept or in `sudo maknae audit-readers`: an `audit.readers` account that is missing or refused (§6.3): `audit.readers <name>: <why>` | `InvalidAudit` |
 

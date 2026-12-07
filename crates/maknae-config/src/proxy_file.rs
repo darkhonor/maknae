@@ -3,7 +3,7 @@
 //! The optional `upstream:` names one plain-HTTP proxy that every admitted request is chained
 //! through, with no credential, and the header that carries the attribution on that leg.
 
-use crate::{ConfigError, ProxyConfig, Value};
+use crate::{ConfigError, Value};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -216,7 +216,7 @@ pub fn proxy_file_from_document(v: &Value) -> Result<ProxyFile, ConfigError> {
     crate::reject_unknown_keys(PROXY_FILE, top, &TOP_KEYS)?;
     let listen = listen(find(top, "listen"))?;
     let kernel_socket = match find(top, "kernel_socket") {
-        None => ProxyConfig::default().socket_path,
+        None => crate::default_proxy_socket_path(),
         Some(Value::Str(s)) if s.starts_with('/') => PathBuf::from(s),
         Some(Value::Str(_)) => return Err(err("'kernel_socket' is not absolute")),
         Some(_) => return Err(err("'kernel_socket' must be a string")),
@@ -629,7 +629,7 @@ mod tests {
         let without = good().replace("kernel_socket: /run/x/proxy.sock\n", "");
         assert_eq!(
             parse(&without).unwrap().kernel_socket,
-            ProxyConfig::default().socket_path
+            crate::default_proxy_socket_path()
         );
         let rel = good().replace("/run/x/proxy.sock", "proxy.sock");
         assert_eq!(reason(parse(&rel)), "'kernel_socket' is not absolute");

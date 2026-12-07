@@ -270,7 +270,7 @@ fn world_under(
         control: Default::default(),
         homes: Default::default(),
         mutations: Default::default(),
-        proxies: Default::default(),
+        proxies: Arc::new(maknae_kernel::ProxyIdentities::new(64, 64)),
         web: None,
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
@@ -580,7 +580,7 @@ impl World {
                 control: Default::default(),
                 homes: Default::default(),
                 mutations: Default::default(),
-                proxies: Default::default(),
+                proxies: Arc::new(maknae_kernel::ProxyIdentities::new(64, 64)),
                 web: None,
             },
             clock: self.clock.clone(),

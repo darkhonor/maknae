@@ -486,7 +486,7 @@ fn admission(
         control: Default::default(),
         homes: Default::default(),
         mutations: Default::default(),
-        proxies: Default::default(),
+        proxies: Arc::new(maknae_kernel::ProxyIdentities::new(64, 64)),
         web: None,
     }
 }

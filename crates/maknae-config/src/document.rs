@@ -351,8 +351,11 @@ const DISCLOSABLE: &[&str] = &[
     "egress.socket_path",
     "egress.deadline_ms",
     "egress.reach_deadline_ms",
-    // The `proxy` section (#566): where the daemon binds the socket the proxy asks.
+    // The `proxy` section (#566, #784): where the daemon binds the socket the proxy asks,
+    // and the bounds on the proxy identity map.
     "proxy.socket_path",
+    "proxy.max_identities",
+    "proxy.max_identities_per_subject",
     "transport.socket_path",
     "transport.agent_socket_path",
     "transport.max_connections",
@@ -850,10 +853,17 @@ pub fn effective_view(
     Document::merge_resolved(
         &mut v,
         "proxy",
-        &[(
-            "socket_path",
-            Some(r.proxy.socket_path.display().to_string()),
-        )],
+        &[
+            (
+                "socket_path",
+                Some(r.proxy.socket_path.display().to_string()),
+            ),
+            ("max_identities", Some(r.proxy.max_identities.to_string())),
+            (
+                "max_identities_per_subject",
+                Some(r.proxy.max_identities_per_subject.to_string()),
+            ),
+        ],
     );
     v
 }
@@ -886,6 +896,14 @@ mod tests {
         assert_eq!(doc.section("missing"), None);
         assert_eq!(doc.overrides().len(), 1);
         assert_eq!(doc.overrides()[0].section, "authz");
+    }
+
+    fn proxy_cfg() -> crate::ProxyConfig {
+        crate::ProxyConfig {
+            socket_path: crate::default_proxy_socket_path(),
+            max_identities: 32,
+            max_identities_per_subject: 4,
+        }
     }
 
     // ---- `admin.config.show` disclosure rule (#162 Phase 2) ----
@@ -1194,7 +1212,7 @@ mod tests {
                 vault_user_auth_mount: None,
                 vault_plane_key: None,
                 egress: &crate::EgressConfig::default(),
-                proxy: &crate::ProxyConfig::default(),
+                proxy: &proxy_cfg(),
             },
         );
         assert_eq!(
@@ -1219,7 +1237,7 @@ mod tests {
                 vault_user_auth_mount: None,
                 vault_plane_key: None,
                 egress: &crate::EgressConfig::default(),
-                proxy: &crate::ProxyConfig::default(),
+                proxy: &proxy_cfg(),
             },
         );
         assert_eq!(v2["audit"]["siem"], MASK);
@@ -1249,7 +1267,7 @@ mod tests {
                 vault_user_auth_mount: Some("maknae-userpass".into()),
                 vault_plane_key: Some("ml-dsa-87".into()),
                 egress: &crate::EgressConfig::default(),
-                proxy: &crate::ProxyConfig::default(),
+                proxy: &proxy_cfg(),
             },
         );
         assert_eq!(v["transport"]["prompt_max_bytes"], "1048576");
@@ -1265,11 +1283,10 @@ mod tests {
         assert_eq!(v["egress"]["deadline_ms"], "280000");
         assert_eq!(
             v["proxy"]["socket_path"],
-            crate::ProxyConfig::default()
-                .socket_path
-                .display()
-                .to_string()
+            crate::default_proxy_socket_path().display().to_string()
         );
+        assert_eq!(v["proxy"]["max_identities"], "32");
+        assert_eq!(v["proxy"]["max_identities_per_subject"], "4");
     }
 
     #[test]
@@ -1315,7 +1332,7 @@ mod tests {
                 vault_user_auth_mount: None,
                 vault_plane_key: None,
                 egress: &egress,
-                proxy: &crate::ProxyConfig::default(),
+                proxy: &proxy_cfg(),
             },
         );
         assert_eq!(v["egress"]["reach_deadline_ms"], "45000");
@@ -1342,7 +1359,7 @@ mod tests {
                 vault_user_auth_mount: None,
                 vault_plane_key: None,
                 egress: &crate::EgressConfig::default(),
-                proxy: &crate::ProxyConfig::default(),
+                proxy: &proxy_cfg(),
             },
         );
         assert_eq!(

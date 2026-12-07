@@ -6449,7 +6449,7 @@ impl AgentAdmission {
             control: Default::default(),
             homes: Default::default(),
             mutations: Default::default(),
-            proxies: Default::default(),
+            proxies: Arc::new(crate::proxy_identity::ProxyIdentities::new(64, 64)),
             web: None,
         }
     }
@@ -8361,6 +8361,7 @@ where
         &self,
         signer: Arc<dyn crate::task::TaskSigner>,
         reach: Arc<dyn crate::egress_socket::ReachEgress>,
+        proxy: &maknae_config::ProxyConfig,
     ) -> AgentAdmission {
         AgentAdmission {
             view: Arc::new(crate::enrollment::SnapshotEnrollment(Arc::clone(
@@ -8376,7 +8377,10 @@ where
             control: Default::default(),
             homes: Default::default(),
             mutations: Default::default(),
-            proxies: Default::default(),
+            proxies: Arc::new(crate::proxy_identity::ProxyIdentities::new(
+                proxy.max_identities,
+                proxy.max_identities_per_subject,
+            )),
             web: self.web.clone(),
         }
     }
@@ -12426,6 +12430,7 @@ where
     let agents = reloader.agent_admission(
         Arc::new(crate::task::PlaneSigner(Arc::clone(client))),
         reach,
+        &proxy_cfg,
     );
     let proxy = serve_proxy_socket(
         &proxy_cfg,
@@ -15863,11 +15868,12 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
              vault:\n  addr: https://v.example:8200\n  plane_key: ecdsa-p521-sha512\n\
              transport:\n  socket_path: {}\n\
              audit:\n  jsonl_path: {}\n\
-             {}{}",
+             {}{}{}",
             d.0.join("maknaed.sock").display(),
             d.0.join("audit.jsonl").display(),
             principal_block,
             crate::test_fixtures::DEPLOYMENT_YAML,
+            crate::test_fixtures::PROXY_YAML,
         );
         put(&d.0, "maknae.yaml", &yaml, 0o640);
         for f in [
@@ -18856,10 +18862,11 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     /// The common fixture's maknae.yaml with `core_extra` under `core:`, the trail at `audit`, and `tail` appended.
     fn write_yaml(d: &Dir, core_extra: &str, vault_addr: &str, audit: &Path, tail: &str) {
         let yaml = format!(
-            "core:\n  deployment_id: dev-01\n{core_extra}vault:\n  addr: {vault_addr}\ntransport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}{tail}",
+            "core:\n  deployment_id: dev-01\n{core_extra}vault:\n  addr: {vault_addr}\ntransport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}{}{tail}",
             d.0.join("maknaed.sock").display(),
             audit.display(),
             crate::test_fixtures::DEPLOYMENT_YAML,
+            crate::test_fixtures::PROXY_YAML,
         );
         put(&d.0, "maknae.yaml", &yaml, 0o640);
     }
@@ -19993,10 +20000,11 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
 
     fn yaml_with_offload(d: &Dir, trail: &Path) {
         let yaml = format!(
-            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\ntransport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n  siem: https://siem.example:6514\n{PRINCIPAL_BLOCK}{}",
+            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\ntransport:\n  socket_path: {}\naudit:\n  jsonl_path: {}\n  siem: https://siem.example:6514\n{PRINCIPAL_BLOCK}{}{}",
             d.0.join("maknaed.sock").display(),
             trail.display(),
             crate::test_fixtures::DEPLOYMENT_YAML,
+            crate::test_fixtures::PROXY_YAML,
         );
         put(&d.0, "maknae.yaml", &yaml, 0o640);
     }
@@ -20206,10 +20214,11 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         let d = fixture("accepted-restart");
         let _ = boot(&d);
         let yaml = format!(
-            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\ntransport:\n  socket_path: {}\n  max_connections: 7\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}",
+            "core:\n  deployment_id: dev-01\nvault:\n  addr: https://v.example:8200\ntransport:\n  socket_path: {}\n  max_connections: 7\naudit:\n  jsonl_path: {}\n{PRINCIPAL_BLOCK}{}{}",
             d.0.join("maknaed.sock").display(),
             d.0.join("audit.jsonl").display(),
             crate::test_fixtures::DEPLOYMENT_YAML,
+            crate::test_fixtures::PROXY_YAML,
         );
         put(&d.0, "maknae.yaml", &yaml, 0o640);
         accept_shown(&d);
@@ -21912,10 +21921,11 @@ mod reload_fixture {
             }
         }
         format!(
-            "core:\n  deployment_id: dev-01\n{core_extra}vault:\n  addr: {vault_addr}\ntransport:\n  socket_path: {socket}\n{transport}audit:\n  jsonl_path: {trail}\n{audit}principal:\n  name: {name}\n  uid: {uid}\n{deployment}{rest}",
+            "core:\n  deployment_id: dev-01\n{core_extra}vault:\n  addr: {vault_addr}\ntransport:\n  socket_path: {socket}\n{transport}audit:\n  jsonl_path: {trail}\n{audit}principal:\n  name: {name}\n  uid: {uid}\n{deployment}{proxy}{rest}",
             name = principal.name,
             uid = principal.uid,
             deployment = crate::test_fixtures::DEPLOYMENT_YAML,
+            proxy = crate::test_fixtures::PROXY_YAML,
         )
     }
 
@@ -30141,6 +30151,11 @@ mod agent_listener_tests {
         let agents = fx.reloader.agent_admission(
             Arc::new(crate::task::UnverifiedSigner),
             crate::egress_socket::no_reach("no egress socket in this test"),
+            &maknae_config::ProxyConfig {
+                socket_path: maknae_config::default_proxy_socket_path(),
+                max_identities: 64,
+                max_identities_per_subject: 64,
+            },
         );
         let peer = hobi_leaf();
         crate::authz::admit(
@@ -30912,6 +30927,11 @@ mod agent_listener_tests {
         fx.reloader.agent_admission(
             Arc::new(crate::task::UnverifiedSigner),
             crate::egress_socket::no_reach("no egress socket in this test"),
+            &maknae_config::ProxyConfig {
+                socket_path: maknae_config::default_proxy_socket_path(),
+                max_identities: 64,
+                max_identities_per_subject: 64,
+            },
         )
     }
 

@@ -237,7 +237,7 @@ fn world_bound(tag: &str, agents: &[Agent], bindings: &str) -> World {
         control: Default::default(),
         homes: Default::default(),
         mutations: Default::default(),
-        proxies: Default::default(),
+        proxies: Arc::new(maknae_kernel::ProxyIdentities::new(64, 64)),
         web: None,
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();

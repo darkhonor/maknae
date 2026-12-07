@@ -49,7 +49,10 @@ fn good_config_passes_gates_then_fails_without_vault() {
     put(
         &d.0,
         "maknae.yaml",
-        &format!("core:\n  identity:\n    name: t\ndeployment:\n  mode: {mode}\n"),
+        &format!(
+            "core:\n  identity:\n    name: t\ndeployment:\n  mode: {mode}\n\
+             proxy:\n  max_identities: 64\n  max_identities_per_subject: 64\n"
+        ),
         0o640,
     );
     let out = Command::new(bin())

@@ -135,6 +135,7 @@ const PRINCIPAL: &str = r#"{"name":"op","uid":1000}"#;
 pub(crate) const PROVIDERS: &str =
     r#"[{"endpoint":"https://api.example.test/v1","models":["m"],"name":"openai"}]"#;
 const VAULT: &str = r#"{"addr":"https://v:8200"}"#;
+const PROXY: &str = r#"{"max_identities":64,"max_identities_per_subject":64}"#;
 /// The `deployment` section this build's own host mode passes with.
 pub(crate) const DEPLOYMENT: &str = if cfg!(target_os = "macos") {
     r#"{"mode":"macos-host"}"#
@@ -204,6 +205,8 @@ pub(crate) fn write_empty_sensitive(dir: &Path) {
     write_sensitive(dir, "schema_version: 1\nsensitive: []\n");
 }
 
+pub(crate) const PROXY_YAML: &str =
+    "proxy:\n  max_identities: 64\n  max_identities_per_subject: 64\n";
 pub(crate) const DEPLOYMENT_YAML: &str = if cfg!(target_os = "macos") {
     "deployment:\n  mode: macos-host\n"
 } else {
@@ -216,6 +219,7 @@ pub(crate) fn minimal() -> Vec<(&'static str, &'static str)> {
         ("principal", PRINCIPAL),
         ("vault", VAULT),
         ("deployment", DEPLOYMENT),
+        ("proxy", PROXY),
     ]
 }
 

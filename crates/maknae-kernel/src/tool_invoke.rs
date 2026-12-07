@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::composition::CatalogNow;
 use crate::conversation::store::ConversationStore;
 use crate::handler::{Forwarded, Stamp, TaskStamp};
-use crate::proxy_identity::{GrantOrigin, GrantStamp, ProxyGrant, ProxyIdentities};
+use crate::proxy_identity::{GrantOrigin, GrantStamp, MintRefusal, ProxyGrant, ProxyIdentities};
 use crate::run::{decision_record, request_outcome_record, rule_audit, Trail};
 use crate::task::{CitedTask, TaskSigner, TaskStore};
 use crate::tool_call::{
@@ -560,11 +560,17 @@ fn minted(
             mount,
             proxy: Some(identity),
         },
-        Err(_) => Outcome::Refused {
-            audit: SealRefusal::Random.audit().into(),
-            cited,
-            posture: SealRefusal::Random.posture(),
-        },
+        Err(refusal) => {
+            let refusal = match refusal {
+                MintRefusal::Random => SealRefusal::Random,
+                MintRefusal::Full => SealRefusal::Full,
+            };
+            Outcome::Refused {
+                audit: refusal.audit().into(),
+                cited,
+                posture: refusal.posture(),
+            }
+        }
     }
 }
 
@@ -601,15 +607,17 @@ pub(crate) enum SealRefusal {
     NoWorkspace,
     Clock,
     Random,
+    Full,
     Unsigned,
 }
 
 impl SealRefusal {
     fn posture(self) -> Posture {
         match self {
-            SealRefusal::Clock | SealRefusal::Random | SealRefusal::Unsigned => {
-                Posture::Unavailable
-            }
+            SealRefusal::Clock
+            | SealRefusal::Random
+            | SealRefusal::Full
+            | SealRefusal::Unsigned => Posture::Unavailable,
             SealRefusal::Malformed
             | SealRefusal::NoDeadline
             | SealRefusal::OverSpan
@@ -625,6 +633,7 @@ impl SealRefusal {
             SealRefusal::NoWorkspace => "tool.invoke: the workspace was not identified",
             SealRefusal::Clock => "tool.invoke: no clock",
             SealRefusal::Random => "tool.invoke: no invocation id",
+            SealRefusal::Full => "tool.invoke: the proxy identity map is full",
             SealRefusal::Unsigned => "tool.invoke: the obligation could not be signed",
         }
     }
@@ -1174,6 +1183,10 @@ mod tests {
             (SealRefusal::Clock, "tool.invoke: no clock"),
             (SealRefusal::Random, "tool.invoke: no invocation id"),
             (
+                SealRefusal::Full,
+                "tool.invoke: the proxy identity map is full",
+            ),
+            (
                 SealRefusal::Unsigned,
                 "tool.invoke: the obligation could not be signed",
             ),
@@ -1191,6 +1204,7 @@ mod tests {
             (SealRefusal::NoWorkspace, Posture::Unauthorized),
             (SealRefusal::Clock, Posture::Unavailable),
             (SealRefusal::Random, Posture::Unavailable),
+            (SealRefusal::Full, Posture::Unavailable),
             (SealRefusal::Unsigned, Posture::Unavailable),
         ] {
             assert_eq!(refusal.posture(), posture, "{refusal:?}");
@@ -1321,7 +1335,7 @@ mod tests {
 
     #[test]
     fn a_signed_proxy_launch_is_minted_an_identity_bound_to_its_grant() {
-        let proxies = ProxyIdentities::default();
+        let proxies = ProxyIdentities::new(64, 64);
         let now = std::time::UNIX_EPOCH + Duration::from_millis(1_000);
         let outcome = sealed_outcome(proxy_launch(&["github.com"]), &Recording::default());
         let Outcome::Sealed {
@@ -1356,7 +1370,7 @@ mod tests {
 
     #[test]
     fn a_remote_lane_permit_carries_no_identity() {
-        let proxies = ProxyIdentities::default();
+        let proxies = ProxyIdentities::new(64, 64);
         let now = std::time::UNIX_EPOCH + Duration::from_millis(1_000);
         let outcome = sealed_outcome(proxy_launch(&["github.com"]), &Recording::default());
         let remote = Grantee {
@@ -1373,7 +1387,7 @@ mod tests {
 
     #[test]
     fn a_none_entry_and_a_refusal_mint_nothing() {
-        let proxies = ProxyIdentities::default();
+        let proxies = ProxyIdentities::new(64, 64);
         let now = std::time::UNIX_EPOCH;
         let outcome = sealed_outcome(
             launch(&[(key::TIMEOUT, "5m"), (key::NETWORK_VIA, "none")]),

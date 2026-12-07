@@ -573,6 +573,13 @@ impl Fixture {
         self.daemon.web = Some(Arc::new(web));
         self
     }
+    pub fn with_proxy_caps(mut self, max_total: usize, max_per_subject: usize) -> Self {
+        self.daemon.proxies = Arc::new(maknae_kernel::ProxyIdentities::new(
+            max_total,
+            max_per_subject,
+        ));
+        self
+    }
     pub fn proxies(&self) -> Arc<maknae_kernel::ProxyIdentities> {
         Arc::clone(&self.daemon.proxies)
     }

@@ -1006,7 +1006,7 @@ mod tests {
             basic.install(basic.compile_from_file().unwrap());
         }
         let pdp = Arc::new(pdp);
-        let identities = Arc::new(ProxyIdentities::default());
+        let identities = Arc::new(ProxyIdentities::new(64, 64));
         let channel = ProxyChannel::new(
             Arc::clone(&pdp),
             Arc::clone(&identities),
@@ -1425,7 +1425,7 @@ mod tests {
     async fn an_unknown_or_expired_identity_is_challenged_counted_and_never_recorded() {
         let f = fixture(USER_BINDINGS);
         let live = f.identities.mint(grant(), now()).unwrap();
-        let stranger = ProxyIdentities::default().mint(grant(), now()).unwrap();
+        let stranger = ProxyIdentities::new(64, 64).mint(grant(), now()).unwrap();
         let rec = trail(Recorder::default(), 0);
         for (identity, when) in [(&stranger, now()), (&live, at(2_000)), (&live, at(3_000))] {
             let answered = f
@@ -2486,7 +2486,7 @@ mod tests {
         obligations: &[&str],
         timeout: Duration,
     ) -> (Arc<ProxyIdentities>, ProxyChannel<Stubbed<Permits>>) {
-        let identities = Arc::new(ProxyIdentities::default());
+        let identities = Arc::new(ProxyIdentities::new(64, 64));
         let pdp = Arc::new(Stubbed(Permits(
             obligations.iter().map(|o| obligation(o)).collect(),
         )));
@@ -2541,7 +2541,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_decision_that_does_not_finish_in_time_is_unavailable() {
-        let identities = Arc::new(ProxyIdentities::default());
+        let identities = Arc::new(ProxyIdentities::new(64, 64));
         let channel = ProxyChannel::new(
             Arc::new(Stubbed(Slow)),
             Arc::clone(&identities),

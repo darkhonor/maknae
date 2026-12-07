@@ -1243,8 +1243,9 @@ mod tests {
     fn validate_file_refuses_what_config_d_shadowed_in_todays_order() {
         let vault = file_with(
             &format!(
-                "{}core:\n  deployment_id: d\naudit:\n  jsonl_path: /x\nprincipal:\n  name: op\n  uid: 1000\nvault:\n  addr: https://v:8200\n  kv_mount: kv\n",
-                crate::test_fixtures::DEPLOYMENT_YAML
+                "{}core:\n  deployment_id: d\naudit:\n  jsonl_path: /x\nprincipal:\n  name: op\n  uid: 1000\nvault:\n  addr: https://v:8200\n  kv_mount: kv\n{}",
+                crate::test_fixtures::DEPLOYMENT_YAML,
+                crate::test_fixtures::PROXY_YAML
             ),
             &[("10-vault.yaml", "vault:\n  addr: https://v:8200\n")],
         );
@@ -1256,8 +1257,9 @@ mod tests {
         );
         let both = file_with(
             &format!(
-                "{}core:\n  deployment_id: d\naudit:\n  jsonl_path: /x\n  siem: https://s\nprincipal:\n  name: op\n  uid: 1000\n  home: /h\nvault:\n  addr: https://v:8200\n",
-                crate::test_fixtures::DEPLOYMENT_YAML
+                "{}core:\n  deployment_id: d\naudit:\n  jsonl_path: /x\n  siem: https://s\nprincipal:\n  name: op\n  uid: 1000\n  home: /h\nvault:\n  addr: https://v:8200\n{}",
+                crate::test_fixtures::DEPLOYMENT_YAML,
+                crate::test_fixtures::PROXY_YAML
             ),
             &[("10-both.yaml", "principal:\n  name: op\n  uid: 1000\n")],
         );
@@ -1267,8 +1269,9 @@ mod tests {
         ));
         let principal_first = file_with(
             &format!(
-                "{}core:\n  deployment_id: d\naudit:\n  jsonl_path: /x\nprincipal:\n  name: op\n  uid: 1000\n  home: /h\nvault:\n  addr: https://v:8200\n  kv_mount: kv\n",
-                crate::test_fixtures::DEPLOYMENT_YAML
+                "{}core:\n  deployment_id: d\naudit:\n  jsonl_path: /x\nprincipal:\n  name: op\n  uid: 1000\n  home: /h\nvault:\n  addr: https://v:8200\n  kv_mount: kv\n{}",
+                crate::test_fixtures::DEPLOYMENT_YAML,
+                crate::test_fixtures::PROXY_YAML
             ),
             &[
                 ("10-principal.yaml", "principal:\n  name: op\n  uid: 1000\n"),

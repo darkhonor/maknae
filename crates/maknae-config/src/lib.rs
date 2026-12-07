@@ -182,7 +182,10 @@ pub use providers::{
     MAX_MODEL_BYTES, MAX_PROVIDERS, MAX_PROVIDER_NAME_BYTES, MAX_REASONING_EFFORT_BYTES,
     PROVIDERS_SECTION,
 };
-pub use proxy_cfg::{proxy_from_section, ProxyConfig, MACOS_PROXY_SOCKET_PATH, PROXY_SECTION};
+pub use proxy_cfg::{
+    default_proxy_socket_path, proxy_from_section, ProxyConfig, MACOS_PROXY_SOCKET_PATH,
+    PROXY_SECTION,
+};
 pub use proxy_file::{
     load_proxy_file, proxy_file_from_document, ProxyBounds, ProxyCapacity, ProxyFile,
     ProxyUpstream, PROXY_FILE,

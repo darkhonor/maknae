@@ -2333,6 +2333,36 @@ async fn a_proxy_entry_is_answered_with_an_identity_that_resolves_to_its_grant()
 }
 
 #[tokio::test]
+async fn a_full_identity_map_refuses_tool_invoke_unavailable_and_records_the_full_reason_once() {
+    let (_ca, signer) = ca_signer();
+    let fx = bound_fixture("ti784-full")
+        .with_signer(signer)
+        .with_proxy_caps(1, 1);
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let (bytes, recs) = answer_768(&fx, citing(view_768("sentinel-768-gh"), &conv)).await;
+    let answer = decoded(&bytes).await;
+    permitted_launch(&answer, &recs);
+    assert!(proxy_identity(&answer).is_some());
+    let (bytes, recs) = answer_768(&fx, citing(view_768("sentinel-768-gh"), &conv)).await;
+    let answer = decoded(&bytes).await;
+    assert!(
+        matches!(answer.result, RespResult::Err(ref e) if e.code == ProtoErrCode::Unauthorized),
+        "{answer:?}"
+    );
+    assert_eq!(answer.obligations, None, "{answer:?}");
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool.invoke: the proxy identity map is full"
+        )
+    );
+    assert_eq!(recs[0].outcome.posture, "unavailable");
+    assert_eq!(fx.proxies().len(), 1);
+}
+
+#[tokio::test]
 async fn a_none_network_entry_mints_nothing() {
     let (_ca, signer) = ca_signer();
     let fx = bound_fixture("ti566-none").with_signer(signer);

@@ -36,6 +36,11 @@ deployment:
   # systemd-userdbd); the key must be absent on container.
   mode: linux-host
 
+proxy:
+  # Starting values, not measured: size them for this host.
+  max_identities: 4096
+  max_identities_per_subject: 256
+
 # board: { enabled: true }   # the agent message board; off when absent
 
 # web:                       # the web_fetch and web_search tools; off when absent
