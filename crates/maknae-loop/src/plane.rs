@@ -1674,7 +1674,7 @@ mod tests {
 
     fn web_permit(proxy: std::net::SocketAddr, url: &str) -> maknae_proto::RespResult {
         maknae_proto::RespResult::Ok(maknae_proto::Payload::WebPermitted {
-            identity: crate::web::testing::identity(),
+            identity: crate::web_testing::identity(),
             proxy,
             url: maknae_proto::SecretText::new(url),
             max_bytes: 4096,
@@ -1690,7 +1690,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_permitted_web_call_is_fetched_through_the_permits_proxy_and_wrapped() {
-        use crate::web::testing::{crypto, response, serve, ID};
+        use crate::web_testing::{crypto, response, serve, ID};
         crypto();
         let fake = serve(response(
             "200 OK",

@@ -536,17 +536,17 @@ mod tests {
     }
 
     const DDG_PAGE: &str = r#"<html><body>
-<div class="result results_links">
+    <div class="result results_links">
   <h2 class="result__title"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.rust-lang.org%2Flearn%3Fa%3D1%26b%3D2&amp;rut=abc">Learn <b>Rust</b></a></h2>
   <a class="result__snippet" href="//duckduckgo.com/l/?uddg=x">The &lt;Rust&gt; book.</a>
-</div>
-<div class="result"><a class="result__a" href="https://duckduckgo.com/y.js?ad_provider=x">Ad</a>
+    </div>
+    <div class="result"><a class="result__a" href="https://duckduckgo.com/y.js?ad_provider=x">Ad</a>
   <a class="result__snippet">ad snippet</a></div>
-<div class="result"><a class='result__a' href='https://docs.rs/'>Docs</a></div>
-<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=javascript%3Aalert(1)">Bad</a></div>
-<div class="result"><a class="result__a" href="//duckduckgo.com/l/?rut=x">No target</a></div>
-<a class="result__snippet">orphan</a>
-</body></html>"#;
+    <div class="result"><a class='result__a' href='https://docs.rs/'>Docs</a></div>
+    <div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=javascript%3Aalert(1)">Bad</a></div>
+    <div class="result"><a class="result__a" href="//duckduckgo.com/l/?rut=x">No target</a></div>
+    <a class="result__snippet">orphan</a>
+    </body></html>"#;
 
     #[test]
     fn parse_duckduckgo_decodes_uddg_links() {

@@ -825,6 +825,10 @@ path = "crates/maknae-loop/src/lib.rs"
 why = "#470: module declarations only, as crates/maknae-agent/src/lib.rs"
 
 [[t3]]
+path = "crates/maknae-loop/src/web_testing.rs"
+why = "#566: test-only fixtures (a fake proxy, a permit, a base64 encoder) shared by web.rs and plane.rs tests; compiled only under cfg(test)"
+
+[[t3]]
 path = "crates/maknae-loop/src/send.rs"
 why = "#470: the wire client moved from bins/maknae/src/cli.rs (T3 there for the same reason): connect and frame I/O against a live daemon over an already-minted client, with no fail-closed decision of its own. Its frame-timing and write-bound tests moved with it; the arming line it emits is decided by mutation.rs's arming_diagnostic (T2) and the outcome it returns is mapped by maknae-agent::wire (T1). Amended 2026-11-26 (#715): reply_wait adds BOARD_UNSEEN_REPLY_STAGES (maknae-config transport, T1) for each verb carries_board_unseen (maknae-proto, T1) names, so the client waits for the kernel's unseen count; pinned by a_counted_verb_waits_one_stage_longer. Amended 2026-11-29 (#770): a model tool call is wrapped into ToolInvoke at encode, after prepare_checked, with class, caps and waits from the unwrapped verb; wrap is maknae-proto's (T1); pinned by every_plane_tool_call_crosses_the_wire_on_tool_invoke, a_task_agent_tool_invoke_reads_its_reply_with_the_prompt_cap and a_task_agent_call_at_the_prompt_bound_fits_the_task_request_cap. Amended 2026-11-30 (#771): send_configured arms the workspace descriptor before the write, sends one configured ToolInvoke on its class, and maps ToolPermitted carrying exactly one signed obligation to Permitted and any refusal to Refused; pinned by a_configured_call_arms_its_workspace_and_maps_the_reply"
 
