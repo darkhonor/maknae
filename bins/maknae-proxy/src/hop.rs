@@ -45,7 +45,10 @@ impl Hop for ProxyHop {
 
     fn attribution(&self, ticket: &Ticket) -> Option<HeaderValue> {
         let value = self.tickets.attribution_of(ticket.as_str())?;
-        HeaderValue::from_str(&value).ok()
+        value
+            .is_ascii()
+            .then(|| HeaderValue::from_str(&value).ok())
+            .flatten()
     }
 }
 
@@ -94,12 +97,13 @@ mod tests {
 
     #[tokio::test]
     async fn an_attribution_that_is_not_a_header_value_is_omitted() {
-        let hop = ProxyHop::new(
-            held("subject=alice\nX-Injected: 1; invocation=5656"),
-            Some("X-Maknae-Attribution"),
-        )
-        .unwrap();
-        assert_eq!(hop.attribution(&Ticket::new("t1")), None);
+        for bad in [
+            "subject=alice\nX-Injected: 1; invocation=5656",
+            "subject=jos\u{e9}; invocation=5656",
+        ] {
+            let hop = ProxyHop::new(held(bad), Some("X-Maknae-Attribution")).unwrap();
+            assert_eq!(hop.attribution(&Ticket::new("t1")), None, "{bad}");
+        }
     }
 
     #[tokio::test]
