@@ -14,6 +14,7 @@
 - **Amended:** 2026-11-30, design approved by the maintainer ([#771](https://github.com/darkhonor/maknae/issues/771)): the configured-tool path. See the amendment after decision 21.
 - **Amended:** 2026-12-03 by maintainer ruling ([#566](https://github.com/darkhonor/maknae/issues/566) part 2, PR B): the agent uid fence is built on Linux, and admits the Vault server and the configured resolvers beside the proxy. See decision 10 and the amendment after decision 21.
 - **Amended:** 2026-12-06 by maintainer ruling ([#566](https://github.com/darkhonor/maknae/issues/566) part 3): a launched tool's traffic takes `maknae-proxy` whether or not it carries a credential; the Egress Daemon carries no tool tunnel, and credential classes name no destinations. See decisions 9 and 13 and the amendment after decision 21.
+- **Amended:** 2026-12-07 by maintainer ruling ([#566](https://github.com/darkhonor/maknae/issues/566), final PR): a `*` site allows every host, screened as a named site. See the amendment after decision 21.
 
 ## Context
 
@@ -462,6 +463,22 @@ Design approved by the maintainer (2026-12-06; search engines keyless only, D1 (
     - **R1** and **R2** apply to the web identity as written: a bearer token on macOS, and no early revocation before `web.timeout_ms`.
 
 **This replaces:** in decision 2, its reach over every tool (statement 1: the web tools run in the loop, not in a container); in decision 21, "The model gets one new tool" (statement 1: two more, `web_fetch` and `web_search`). In the 2026-12-01 amendment, statement 2's "`maknae-authz-basic` permits it only when the role holds `tool.invoke`" (statement 4), statement 9's "a role without `tool.invoke` or an account with no role is `grant`" (statement 9), and statement 10's "An identity for a person's own non-invocation traffic ([#566](https://github.com/darkhonor/maknae/issues/566) part 4)" (statement 11: none is built, by ruling). In the 2026-12-03 amendment, statement 2's "until §10 item 1 is settled" (statement 11: it is settled, and the Vault server and resolvers stay admitted). In Consequences, "on Enterprise Linux its SELinux domain limits its TCP connections to the Vault port and port 53" (statement 8: and the proxy's port).
+
+### Amendment 2026-12-07 ([#566](https://github.com/darkhonor/maknae/issues/566), final PR): the `*` site
+
+Maintainer ruling (2026-12-07): `*` is allow-all, and an administrator who writes it means it.
+
+A. **A `*` site allows every host.** The shared site grammar (`tools.yaml` `network.sites` and `maknae.yaml` `web.sites`) gains one form: a bare `*` allows every host on ports 443 and 80, and `*:<port>` every host on exactly that port. Every other wildcard (`*.example.com`, `example.*`, `a*b`, `**`, `*.*`) stays refused. In YAML it must be quoted (`"*"`); unquoted it is an alias, which the loader refuses.
+   - **The screen.** A `*` match gets no public-only screen of its own. `maknaed` screens it `Named` (statement 8 of the 2026-12-01 amendment), whether the request names a host or an address literal. The engine screens a literal on a direct route as it screens a resolved name, so loopback, link-local (`169.254.169.254` included), unspecified and multicast addresses stay refused, and private, shared and unique-local addresses are admitted. There is no new `ScreenRule` variant, and the wire is unchanged.
+   - **A specific site wins.** `maknaed` takes the screen from the first site other than `*` that allows the target, and from `*` only when none does, so the order of the list never changes the rule: under `["*", "10.1.2.3"]` a request for `10.1.2.3` is screened `Literal(10.1.2.3)`.
+   - **A fetch is screened by `web.sites`.** A `web.fetch` grant's site is the URL's own `host:port`, so for a fetch the screen comes from the `web.sites` entry that allows the target, not from the grant's site. Under `web.sites: ["*"]`, `http://169.254.169.254/` is screened `Named` and refused at the screen.
+   - **The decision is unchanged.** `maknae-authz-basic` parses the stamped sites and permits `net.connect` when one allows the target; `*` needs nothing new there.
+   - **Decision 8's validator rule stands, as a credential-release rule.** A credentialed entry with network may not list `*`, because its credential is released to every server its sites match. The loader disables such an entry, naming the rule, whether or not the entry executes the workspace. Until now the rule held only because `*` did not parse.
+
+**Residual.** Each is a named gap, not a defect to re-file:
+   - **C4** A `*` grant reaches private, shared and unique-local addresses, as a named site does.
+
+**This replaces:** in the 2026-12-01 amendment, statement 6's "A literal `*` stays refused; there is no wildcard site in PR A", statement 8's "`ScreenRule::Public` does not exist, because there is no `*` site" (`*` is screened `Named`, so no `Public` rule is needed), and statement 10's "A `*` site, which reintroduces `ScreenRule::Public` on top of the engine's `PublicOnly`"; in the 2026-12-06 amendment (part 4), statement 2's "there is no `*` site".
 
 ## Consequences
 

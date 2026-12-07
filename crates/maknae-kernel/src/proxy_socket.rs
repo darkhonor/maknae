@@ -101,6 +101,7 @@ pub(crate) fn site_host(site: &Site) -> String {
     match &site.host {
         SiteHost::Name(name) => name.clone(),
         SiteHost::Addr(addr) => addr.to_string(),
+        SiteHost::Any => "*".to_owned(),
     }
 }
 
@@ -149,13 +150,16 @@ pub(crate) fn connect_request(
     }
 }
 
-/// The first of the grant's sites that allows the target: a literal address is screened to
-/// itself, a name by the engine's public-address screen.
+/// The first of the sites other than `*` that allows the target, else a `*` that does: a
+/// literal address is screened to itself, a name or `*` by the engine's public-address screen.
 pub(crate) fn screen_for(sites: &[Site], host: &str, port: u16) -> Option<ScreenRule> {
-    let site = sites.iter().find(|s| s.allows(host, port))?;
+    let allowing = || sites.iter().filter(|s| s.allows(host, port));
+    let site = allowing()
+        .find(|s| s.host != SiteHost::Any)
+        .or_else(|| allowing().next())?;
     Some(match site.host {
         SiteHost::Addr(addr) => ScreenRule::Literal(addr),
-        SiteHost::Name(_) => ScreenRule::Named,
+        SiteHost::Name(_) | SiteHost::Any => ScreenRule::Named,
     })
 }
 
@@ -607,7 +611,13 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
         (host, port): (&str, u16),
         cited: Cited,
     ) -> Answered {
-        let Some(screen) = screen_for(sites, host, port) else {
+        let screen = match (&grant.origin, self.web.as_deref()) {
+            (GrantOrigin::Web(WebAction::Fetch), Some(web)) => {
+                screen_for(sites, host, port).and_then(|_| screen_for(&web.sites, host, port))
+            }
+            _ => screen_for(sites, host, port),
+        };
+        let Some(screen) = screen else {
             let why = format!("{} is not one of the grant's sites", host_port(host, port));
             return refused(grant, (host, port), Stage::Site, why, cited);
         };
@@ -1170,6 +1180,83 @@ mod tests {
             Some(ScreenRule::Literal("192.0.2.7".parse().unwrap()))
         );
         assert_eq!(screen_for(&sites, "example.com", 8080), None);
+    }
+
+    #[test]
+    fn a_star_site_screens_every_host_as_named() {
+        let sites = [Site::parse("*").unwrap()];
+        for host in [
+            "example.com",
+            "192.0.2.7",
+            "2001:db8::1",
+            "127.0.0.1",
+            "169.254.169.254",
+        ] {
+            assert_eq!(
+                screen_for(&sites, host, 443),
+                Some(ScreenRule::Named),
+                "{host}"
+            );
+        }
+        assert_eq!(screen_for(&sites, "example.com", 8443), None);
+    }
+
+    #[test]
+    fn a_specific_site_wins_over_star_in_either_order() {
+        let sites =
+            |list: &[&str]| -> Vec<Site> { list.iter().map(|t| Site::parse(t).unwrap()).collect() };
+        let loopback = Some(ScreenRule::Literal("127.0.0.1".parse().unwrap()));
+        for list in [["*", "127.0.0.1"], ["127.0.0.1", "*"]] {
+            assert_eq!(
+                screen_for(&sites(&list), "127.0.0.1", 443),
+                loopback,
+                "{list:?}"
+            );
+        }
+        for list in [["*", "example.com"], ["example.com", "*"]] {
+            assert_eq!(
+                screen_for(&sites(&list), "192.0.2.7", 443),
+                Some(ScreenRule::Named),
+                "{list:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_web_fetch_under_star_screens_a_literal_url_host_as_named() {
+        let web = |sites: &[&str]| WebConfig {
+            proxy: "127.0.0.1:8899".parse().unwrap(),
+            sites: sites.iter().map(|t| Site::parse(t).unwrap()).collect(),
+            max_bytes: 1,
+            timeout_ms: 1,
+            search: None,
+        };
+        let fetch = |host: &str| {
+            let mut g = grant();
+            g.origin = GrantOrigin::Web(WebAction::Fetch);
+            g.sites = vec![Site::parse(&format!("{host}:80")).unwrap()];
+            g
+        };
+        let screen = |a: &Answered| match &a.reply {
+            ProxyReply::Admit { screen, .. } => *screen,
+            other => panic!("not admitted: {other:?}"),
+        };
+        let f = fixture_web(USER_BINDINGS, Some(web(&["*"])));
+        for host in ["169.254.169.254", "127.0.0.1"] {
+            let identity = f.identities.mint(fetch(host), now()).unwrap();
+            let a = f.channel.answer(connect(&identity, host, 80), now()).await;
+            assert_eq!(screen(&a), ScreenRule::Named, "{host}");
+        }
+        let f = fixture_web(USER_BINDINGS, Some(web(&["192.0.2.7"])));
+        let identity = f.identities.mint(fetch("192.0.2.7"), now()).unwrap();
+        let a = f
+            .channel
+            .answer(connect(&identity, "192.0.2.7", 80), now())
+            .await;
+        assert_eq!(
+            screen(&a),
+            ScreenRule::Literal("192.0.2.7".parse().unwrap())
+        );
     }
 
     #[test]

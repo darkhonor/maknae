@@ -8780,6 +8780,31 @@ mod tests {
         }
 
         #[test]
+        fn a_star_grant_permits_net_connect_to_any_host() {
+            let lp = lp_net("user", "", "");
+            for (target, sites) in [
+                ("example.com:443", &["*"][..]),
+                ("10.0.0.1:80", &["*"][..]),
+                ("[2001:db8::1]:443", &["*"][..]),
+                ("169.254.169.254:80", &["*"][..]),
+                ("example.com:8443", &["*:8443"][..]),
+            ] {
+                let d = decided(&lp, &connect(NET_SENTINEL_UID, target, sites, "match"));
+                assert_eq!(d.verdict, permit_with_audit(), "{target}");
+            }
+            for (target, sites) in [
+                ("example.com:8443", &["*"][..]),
+                ("example.com:443", &["*:8443"][..]),
+            ] {
+                assert_eq!(
+                    decided(&lp, &connect(NET_SENTINEL_UID, target, sites, "match")).verdict,
+                    off_site(target),
+                    "{target}"
+                );
+            }
+        }
+
+        #[test]
         fn a_target_no_site_allows_is_denied() {
             let lp = lp_net("user", "", "");
             for (target, sites) in [
@@ -8901,7 +8926,7 @@ mod tests {
                 (maknae_security::RESOURCE_NET_SITES, s("example.com")),
                 (
                     maknae_security::RESOURCE_NET_SITES,
-                    Some(AttrValue::Set(["*".to_string()].into())),
+                    Some(AttrValue::Set(["*.example.com".to_string()].into())),
                 ),
                 (maknae_security::RESOURCE_NET_PEER, None),
                 (
@@ -9176,7 +9201,7 @@ mod tests {
                 (maknae_security::RESOURCE_WEB_SITES, s("example.com")),
                 (
                     maknae_security::RESOURCE_WEB_SITES,
-                    Some(AttrValue::Set(["*".to_string()].into())),
+                    Some(AttrValue::Set(["*.example.com".to_string()].into())),
                 ),
             ] {
                 assert_eq!(

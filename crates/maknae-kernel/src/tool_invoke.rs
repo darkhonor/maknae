@@ -1308,7 +1308,7 @@ mod tests {
         };
         for ob in [
             proxy_launch(&[]),
-            proxy_launch(&["*"]),
+            proxy_launch(&["*.github.com"]),
             proxy_launch(&["github.com:0"]),
             unset,
             unnamed,

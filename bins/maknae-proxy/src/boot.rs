@@ -567,6 +567,28 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_star_grant_to_a_loopback_or_link_local_literal_is_refused_at_the_screen() {
+        let fake = admitting(ScreenRule::Named, 60_000);
+        let p = run(&fake).await;
+        let port = echo().await.port();
+        for host in ["127.0.0.1", "169.254.169.254"] {
+            let target: SocketAddr = format!("{host}:{port}").parse().unwrap();
+            let (_s, h) = ask(p.addr, connect(target, &basic(SENTINEL))).await;
+            assert!(h.starts_with("HTTP/1.1 403"), "{host}: {h}");
+        }
+        eventually("both refusals are reported", || fake.frames().len() == 4).await;
+        let reasons: Vec<String> = closes(&fake)
+            .into_iter()
+            .filter_map(|f| match f {
+                ProxyFrame::Closed { reason, .. } => Some(reason),
+                ProxyFrame::Decide { .. } => None,
+            })
+            .collect();
+        assert_eq!(reasons, ["refused: screen", "refused: screen"]);
+        assert_eq!(p.tickets.held(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn expiry_closes_every_tunnel_of_the_identity() {
         let fake = admitting(ScreenRule::Literal("127.0.0.1".parse().unwrap()), 600);
         let p = run(&fake).await;

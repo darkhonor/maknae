@@ -270,11 +270,34 @@ mod tests {
     }
 
     #[test]
-    fn star_is_refused() {
-        for star in ["*", "*.example.com", "*:443"] {
+    fn a_star_parses_and_every_other_wildcard_is_refused() {
+        for star in ["*", "*:443"] {
+            let v = with("sites", Some(Value::Seq(vec![s(star)])));
+            let got = web_from_section(Some(&v)).unwrap().unwrap();
+            assert_eq!(got.sites, [Site::parse(star).unwrap()], "{star}");
+            assert_eq!(got.sites[0].host, SiteHost::Any, "{star}");
+        }
+        for star in ["*.example.com", "example.*", "a*b", "**"] {
             let v = with("sites", Some(Value::Seq(vec![s(star)])));
             assert!(refusal(&v).starts_with("web.sites: "), "{star}");
         }
+    }
+
+    #[test]
+    fn a_quoted_star_loads_in_web_sites_and_an_unquoted_one_does_not() {
+        let section = |sites: &str| {
+            format!("web:\n  proxy: \"127.0.0.1:8899\"\n  sites: {sites}\n  max_bytes: 1\n  timeout_ms: 1\n")
+        };
+        let Value::Map(top) = crate::load_str(&section("[\"*\"]")).unwrap() else {
+            panic!("not a map");
+        };
+        let web = top.iter().find(|(k, _)| k == WEB_SECTION).map(|(_, v)| v);
+        assert_eq!(
+            web_from_section(web).unwrap().unwrap().sites,
+            [Site::parse("*").unwrap()]
+        );
+        assert!(crate::load_str(&section("[*]")).is_err());
+        assert!(crate::load_str(&section("\n    - *")).is_err());
     }
 
     #[test]
