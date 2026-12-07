@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use maknae_audit_append::{AuditEmit, AuditRecord, WebAudit};
-use maknae_config::{search_site, AgentId, SearchBackend, Site, WebConfig};
+use maknae_config::{search_site, AgentId, SearchBackend, Site, SiteHost, WebConfig};
 use maknae_proto::{InvocationId, Payload, SecretText, Verb};
 use maknae_security::{
     combine, finalize, Action, AttrValue, Attributes, Context, Decision, Lane, Request, Resource,
@@ -148,6 +148,9 @@ fn fetch_target(text: &str) -> Result<(SecretText, Site), &'static str> {
         _ => return Err(NOT_A_URL),
     };
     let site = Site::parse(&host_port(&host, port)).map_err(|_| NOT_A_URL)?;
+    if site.host == SiteHost::Any {
+        return Err(NOT_A_URL);
+    }
     Ok((SecretText::new(String::from(url)), site))
 }
 
@@ -819,6 +822,32 @@ mod tests {
             assert_eq!(refusal(&h), Some(("url", why, "unauthorized")), "{url}");
         }
         assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn a_url_whose_host_is_star_is_refused_under_a_star_site() {
+        let (_g, pdp) = pdp();
+        let ids = ProxyIdentities::default();
+        let mut w = web(None);
+        w.sites = vec![site("*")];
+        for url in ["http://*/", "https://*:8443/", "https://*/x"] {
+            let h = asked(&pdp, Some(&w), &ids, &client(), WebAsk::Fetch(url));
+            assert_eq!(
+                refusal(&h),
+                Some(("url", NOT_A_URL, "unauthorized")),
+                "{url}"
+            );
+            assert_eq!(h.target, None, "{url}");
+        }
+        assert!(ids.is_empty());
+        let (_, _, url, ..) = permitted(asked(
+            &pdp,
+            Some(&w),
+            &ids,
+            &client(),
+            WebAsk::Fetch("http://example.com/"),
+        ));
+        assert_eq!(url, "http://example.com/");
     }
 
     #[test]

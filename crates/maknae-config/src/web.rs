@@ -102,8 +102,12 @@ fn searxng_url(entries: &[(String, Value)]) -> Result<Url, ConfigError> {
     if url.scheme() != "https" && url.scheme() != "http" {
         return Err(invalid("web.search.url: not http or https"));
     }
-    if url.host().is_none() {
-        return Err(invalid("web.search.url: no host"));
+    match url.host() {
+        None => return Err(invalid("web.search.url: no host")),
+        Some(Host::Domain(d)) if Site::parse(d).is_ok_and(|s| s.host == SiteHost::Any) => {
+            return Err(invalid("web.search.url: the host is not a site"))
+        }
+        Some(_) => {}
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(invalid("web.search.url: carries userinfo"));
@@ -375,6 +379,18 @@ mod tests {
                 key: "extra".into(),
             })
         );
+    }
+
+    #[test]
+    fn a_searxng_url_whose_host_is_star_is_refused() {
+        for bad in ["https://*/", "http://*:8080/searx"] {
+            match searched(searxng(bad)) {
+                Err(ConfigError::InvalidWeb(m)) => {
+                    assert_eq!(m, "web.search.url: the host is not a site", "{bad}")
+                }
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
     }
 
     #[test]
