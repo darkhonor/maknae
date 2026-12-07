@@ -119,7 +119,7 @@ crates/maknae-audit-append/src/sink.rs|&maknae_io::AnchorRequired::OS_DAC,
 crates/maknae-io/src/mutation.rs|..TargetRequired::OS_DAC_REGULAR
 
 # #566 the kernel's socket tables are non-sensitive, world-readable attribute files; the row match, not the file, is the control.
-crates/maknae-io/src/tcp_owner.rs|crate::read_kernel_attribute(path, TargetRequired::OS_DAC_REGULAR, cap)
+crates/maknae-io/src/tcp_owner.rs|open_kernel_attribute(path, TargetRequired::OS_DAC_REGULAR)
 
 # #158: maknae-io's audit appender converts already checked owned descriptors to
 # persistent File handles for the primary writer and same-parent fsync.

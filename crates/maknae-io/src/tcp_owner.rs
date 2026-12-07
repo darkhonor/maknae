@@ -1,114 +1,198 @@
 //! Which uid owns the client end of a loopback TCP connection, from the kernel's socket tables.
+use crate::anchor::{open_kernel_attribute, KernelAttribute};
 use crate::{IoError, IoKind, TargetRequired};
-use std::io;
+use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use zeroize::Zeroizing;
 
 const TABLES: [&str; 2] = ["/proc/net/tcp", "/proc/net/tcp6"];
 const LISTEN: &str = "0A";
+const ROW_BUFFER_BYTES: usize = 4096;
 pub const LISTENER_TABLE_MAX_BYTES: usize = 8 << 20;
+
+type Endpoint = (IpAddr, u16);
 
 /// The uid of the row whose local address is `client` and whose remote address is `server`.
 /// A row that does not parse is skipped, never matched.
 pub fn owner_from_table(table: &str, client: SocketAddr, server: SocketAddr) -> Option<u32> {
     let (client, server) = (canonical(client), canonical(server));
-    table.lines().find_map(|line| {
-        let mut f = line.split_whitespace();
-        let (local, remote) = (f.nth(1)?, f.next()?);
-        if parse_endpoint(local)? != client || parse_endpoint(remote)? != server {
-            return None;
-        }
-        f.nth(4)?.parse().ok()
-    })
+    table
+        .lines()
+        .find_map(|line| owner_row(line, client, server))
+}
+
+fn owner_row(line: &str, client: Endpoint, server: Endpoint) -> Option<u32> {
+    let mut f = line.split_whitespace();
+    let (local, remote) = (f.nth(1)?, f.next()?);
+    if parse_endpoint(local)? != client || parse_endpoint(remote)? != server {
+        return None;
+    }
+    f.nth(4)?.parse().ok()
 }
 
 /// The uid of every LISTEN row a connection to `addr` could reach: the exact address, `::` (which
 /// may be dual-stack), or `0.0.0.0` for an IPv4 `addr`, on its port. No row, or rows of more than one uid, is `None`.
 pub fn listener_from_table(table: &str, addr: SocketAddr) -> Option<u32> {
-    listeners(table, addr)
-        .try_fold(None, |seen, uid| match seen {
-            Some(prior) if prior != uid => Err(()),
-            _ => Ok(Some(uid)),
-        })
+    table
+        .lines()
+        .filter_map(|line| listener_row(line, addr))
+        .fold(None, one_owner)?
         .ok()
-        .flatten()
 }
 
-fn listeners(table: &str, addr: SocketAddr) -> impl Iterator<Item = u32> + '_ {
-    let (ip, port) = canonical(addr);
-    table.lines().filter_map(move |line| {
-        let mut f = line.split_whitespace();
-        let (local, state) = (parse_endpoint(f.nth(1)?)?, f.nth(1)?);
-        let wildcard = local.0.is_unspecified() && (local.0.is_ipv6() || ip.is_ipv4());
-        let reaches = local.1 == port && (local.0 == ip || wildcard);
-        if !reaches || state != LISTEN {
-            return None;
-        }
-        f.nth(3)?.parse().ok()
+fn one_owner(seen: Option<Result<u32, ()>>, uid: u32) -> Option<Result<u32, ()>> {
+    Some(match seen {
+        None => Ok(uid),
+        Some(Ok(prior)) if prior == uid => Ok(uid),
+        _ => Err(()),
     })
+}
+
+fn listener_row(line: &str, addr: SocketAddr) -> Option<u32> {
+    let (ip, port) = canonical(addr);
+    let mut f = line.split_whitespace();
+    let (local, state) = (parse_endpoint(f.nth(1)?)?, f.nth(1)?);
+    let wildcard = local.0.is_unspecified() && (local.0.is_ipv6() || ip.is_ipv4());
+    let reaches = local.1 == port && (local.0 == ip || wildcard);
+    if !reaches || state != LISTEN {
+        return None;
+    }
+    f.nth(3)?.parse().ok()
+}
+
+enum Scan<T> {
+    Found(T),
+    End,
+    Capped,
+}
+
+/// Feeds each complete row of `src` to `row` until it returns `Some`, the table ends, or
+/// `max_bytes` have been read. A row longer than the fixed buffer is skipped.
+fn scan<T>(
+    src: &mut impl Read,
+    max_bytes: usize,
+    mut row: impl FnMut(&str) -> Option<T>,
+) -> io::Result<Scan<T>> {
+    let mut buf = Zeroizing::new(vec![0u8; ROW_BUFFER_BYTES]);
+    let (mut start, mut end, mut total, mut overlong) = (0, 0, 0, false);
+    loop {
+        buf.copy_within(start..end, 0);
+        (end, start) = (end - start, 0);
+        if end == buf.len() {
+            (end, overlong) = (0, true);
+        }
+        let room = (buf.len() - end).min(max_bytes - total);
+        let eof = if room == 0 {
+            if read_some(src, &mut buf[end..=end])? > 0 {
+                return Ok(Scan::Capped);
+            }
+            true
+        } else {
+            let k = read_some(src, &mut buf[end..end + room])?;
+            (end, total) = (end + k, total + k);
+            k == 0
+        };
+        while let Some(nl) = buf[start..end].iter().position(|&b| b == b'\n') {
+            let line = start..start + nl;
+            start += nl + 1;
+            if std::mem::take(&mut overlong) {
+                continue;
+            }
+            if let Some(t) = row(&String::from_utf8_lossy(&buf[line])) {
+                return Ok(Scan::Found(t));
+            }
+        }
+        if eof {
+            let tail = (!overlong && start < end)
+                .then(|| row(&String::from_utf8_lossy(&buf[start..end])))
+                .flatten();
+            return Ok(tail.map_or(Scan::End, Scan::Found));
+        }
+    }
+}
+
+fn read_some(src: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match src.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            r => return r,
+        }
+    }
 }
 
 /// The uid owning the listener a connection to `addr` reaches, from `/proc/net/tcp6` and, for an
 /// IPv4 `addr`, `/proc/net/tcp`; an absent `tcp6` is empty for IPv4. Linux only; elsewhere `Unsupported`. Rows of two uids are an error.
 pub fn listener_owner_uid(addr: SocketAddr) -> io::Result<u32> {
-    listener_on(cfg!(target_os = "linux"), read_table, addr)
+    listener_on(cfg!(target_os = "linux"), open_table, addr)
 }
 
-fn listener_on(
+fn listener_on<R: Read>(
     linux: bool,
-    read: impl Fn(&Path, usize) -> Result<Zeroizing<Vec<u8>>, IoError>,
+    open: impl Fn(&Path) -> Result<R, IoError>,
     addr: SocketAddr,
 ) -> io::Result<u32> {
     if !linux {
         return Err(io::ErrorKind::Unsupported.into());
     }
     let v4 = addr.ip().to_canonical().is_ipv4();
-    let mut all = String::new();
+    let mut seen = None;
     for table in TABLES {
         if table == TABLES[0] && !v4 {
             continue;
         }
-        let bytes = match read(Path::new(table), LISTENER_TABLE_MAX_BYTES) {
+        let mut src = match open(Path::new(table)) {
             Err(IoError::Io {
                 kind: IoKind::NotFound,
                 ..
             }) if v4 && table == TABLES[1] => continue,
             r => r.map_err(|e| io::Error::other(format!("{table}: {e}")))?,
         };
-        all.push_str(&String::from_utf8_lossy(&bytes));
-        all.push('\n');
+        let scanned = scan(&mut src, LISTENER_TABLE_MAX_BYTES, |line| {
+            if let Some(uid) = listener_row(line, addr) {
+                seen = one_owner(seen, uid);
+            }
+            None::<()>
+        })
+        .map_err(|e| io::Error::other(format!("{table}: {e}")))?;
+        if let Scan::Capped = scanned {
+            return Err(io::Error::other(format!(
+                "{table} exceeds the {LISTENER_TABLE_MAX_BYTES}-byte read cap"
+            )));
+        }
     }
-    if listeners(&all, addr).next().is_none() {
-        return Err(io::Error::new(
+    match seen {
+        None => Err(io::Error::new(
             io::ErrorKind::NotFound,
             "no listening socket-table row for the address",
-        ));
+        )),
+        Some(Err(())) => Err(io::Error::other(
+            "listening rows for the address belong to more than one uid",
+        )),
+        Some(Ok(uid)) => Ok(uid),
     }
-    listener_from_table(&all, addr).ok_or_else(|| {
-        io::Error::other("listening rows for the address belong to more than one uid")
-    })
 }
 
 /// The uid owning the client end of the connection `client` -> `server`, read from
-/// `/proc/net/tcp` then `/proc/net/tcp6`. Linux only; elsewhere `Unsupported`.
+/// `/proc/net/tcp` then `/proc/net/tcp6`; each table is read until the first matching row, at
+/// most `max_bytes`. Linux only; elsewhere `Unsupported`.
 pub fn tcp_owner_uid(client: SocketAddr, server: SocketAddr, max_bytes: usize) -> io::Result<u32> {
     lookup_on(
         cfg!(target_os = "linux"),
-        read_table,
+        open_table,
         client,
         server,
         max_bytes,
     )
 }
 
-fn read_table(path: &Path, cap: usize) -> Result<Zeroizing<Vec<u8>>, IoError> {
-    crate::read_kernel_attribute(path, TargetRequired::OS_DAC_REGULAR, cap)
+fn open_table(path: &Path) -> Result<KernelAttribute, IoError> {
+    open_kernel_attribute(path, TargetRequired::OS_DAC_REGULAR)
 }
 
-fn lookup_on(
+fn lookup_on<R: Read>(
     linux: bool,
-    read: impl Fn(&Path, usize) -> Result<Zeroizing<Vec<u8>>, IoError>,
+    open: impl Fn(&Path) -> Result<R, IoError>,
     client: SocketAddr,
     server: SocketAddr,
     max_bytes: usize,
@@ -116,25 +200,28 @@ fn lookup_on(
     if !linux {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    lookup_with(read, client, server, max_bytes)
+    lookup_with(open, client, server, max_bytes)
 }
 
-fn lookup_with(
-    read: impl Fn(&Path, usize) -> Result<Zeroizing<Vec<u8>>, IoError>,
+fn lookup_with<R: Read>(
+    open: impl Fn(&Path) -> Result<R, IoError>,
     client: SocketAddr,
     server: SocketAddr,
     max_bytes: usize,
 ) -> io::Result<u32> {
+    let (client, server) = (canonical(client), canonical(server));
     for table in TABLES {
-        let bytes = read(Path::new(table), max_bytes).map_err(|e| match e {
-            IoError::TargetTooLarge { .. } => io::Error::other(format!(
-                "{table} exceeds the {max_bytes}-byte read cap (proxy.yaml)"
-            )),
-            other => io::Error::other(other.to_string()),
-        })?;
-        let text = String::from_utf8_lossy(&bytes);
-        if let Some(uid) = owner_from_table(&text, client, server) {
-            return Ok(uid);
+        let mut src = open(Path::new(table)).map_err(|e| io::Error::other(e.to_string()))?;
+        match scan(&mut src, max_bytes, |line| owner_row(line, client, server))
+            .map_err(|e| io::Error::other(format!("{table}: {e}")))?
+        {
+            Scan::Found(uid) => return Ok(uid),
+            Scan::Capped => {
+                return Err(io::Error::other(format!(
+                    "{table}: no row for the connection within the {max_bytes}-byte read cap (proxy.yaml)"
+                )))
+            }
+            Scan::End => {}
         }
     }
     Err(io::Error::new(
@@ -143,12 +230,12 @@ fn lookup_with(
     ))
 }
 
-fn canonical(a: SocketAddr) -> (IpAddr, u16) {
+fn canonical(a: SocketAddr) -> Endpoint {
     (a.ip().to_canonical(), a.port())
 }
 
 /// `HEXADDR:HEXPORT`; the address words are the kernel's native-endian dump of the in-memory bytes.
-fn parse_endpoint(s: &str) -> Option<(IpAddr, u16)> {
+fn parse_endpoint(s: &str) -> Option<Endpoint> {
     let (addr, port) = s.split_once(':')?;
     let port = u16::from_str_radix(port, 16).ok()?;
     let ip = match addr.len() {
@@ -322,8 +409,8 @@ mod tests {
 
     #[test]
     fn a_read_failure_other_than_the_cap_is_an_error_that_is_not_not_found() {
-        let read = |p: &Path, _: usize| {
-            Err(IoError::Io {
+        let read = |p: &Path| {
+            Err::<&[u8], _>(IoError::Io {
                 path: p.to_path_buf(),
                 kind: crate::IoKind::PermissionDenied,
             })
@@ -347,16 +434,202 @@ mod tests {
     fn reader<'a>(
         tcp: &'a str,
         tcp6: Option<&'a str>,
-    ) -> impl Fn(&Path, usize) -> Result<Zeroizing<Vec<u8>>, IoError> + 'a {
-        move |p, _| match (p.to_str().unwrap(), tcp6) {
-            ("/proc/net/tcp", _) => Ok(Zeroizing::new(tcp.as_bytes().to_vec())),
-            ("/proc/net/tcp6", Some(t)) => Ok(Zeroizing::new(t.as_bytes().to_vec())),
-            _ => Err(IoError::TargetTooLarge {
+    ) -> impl Fn(&Path) -> Result<&'a [u8], IoError> + 'a {
+        move |p| match (p.to_str().unwrap(), tcp6) {
+            ("/proc/net/tcp", _) => Ok(tcp.as_bytes()),
+            ("/proc/net/tcp6", Some(t)) => Ok(t.as_bytes()),
+            _ => Err(IoError::Io {
                 path: p.to_path_buf(),
-                limit: 7,
-                actual: 9,
+                kind: crate::IoKind::NotFound,
             }),
         }
+    }
+
+    fn filler(rows: usize) -> String {
+        row("0100007F:0001", "0100007F:0002", 7).repeat(rows)
+    }
+
+    #[test]
+    fn a_match_before_the_cap_is_found_even_when_the_table_is_larger_than_the_cap() {
+        let table = format!("{}{}", v4_table(), filler(1000));
+        let cap = 4096;
+        assert!(table.len() > cap);
+        let got = lookup_with(
+            reader(&table, None),
+            sa("127.0.0.1:40000"),
+            sa("127.0.0.1:3128"),
+            cap,
+        );
+        assert_eq!(got.unwrap(), 1001);
+    }
+
+    #[test]
+    fn no_match_within_the_cap_refuses() {
+        let lo = "0100007F";
+        let late = row(
+            &format!("{lo}:{CLIENT_PORT_HEX}"),
+            &format!("{lo}:{SERVER_PORT_HEX}"),
+            1001,
+        );
+        let table = format!("{HEADER}{}{late}", filler(100));
+        let cap = table.len() - late.len();
+        let e = lookup_with(
+            reader(&table, Some(&late)),
+            sa("127.0.0.1:40000"),
+            sa("127.0.0.1:3128"),
+            cap,
+        )
+        .unwrap_err();
+        assert_ne!(e.kind(), io::ErrorKind::NotFound);
+        assert!(e.to_string().contains(&format!("{cap}-byte")), "{e}");
+        assert!(e.to_string().contains("/proc/net/tcp:"), "{e}");
+        let whole = lookup_with(
+            reader(&table, None),
+            sa("127.0.0.1:40000"),
+            sa("127.0.0.1:3128"),
+            table.len(),
+        );
+        assert_eq!(whole.unwrap(), 1001);
+    }
+
+    #[test]
+    fn the_cap_applies_to_each_table_separately() {
+        let lo = "00000000000000000000000001000000";
+        let t4 = format!("{HEADER}{}", filler(20));
+        let t6 = format!(
+            "{t4}{}",
+            row(
+                &format!("{lo}:{CLIENT_PORT_HEX}"),
+                &format!("{lo}:{SERVER_PORT_HEX}"),
+                1001
+            )
+        );
+        let got = lookup_with(
+            reader(&t4, Some(&t6)),
+            sa("[::1]:40000"),
+            sa("[::1]:3128"),
+            t6.len(),
+        );
+        assert_eq!(got.unwrap(), 1001);
+    }
+
+    #[test]
+    fn the_scan_stops_at_the_first_match() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read past the match"))
+            }
+        }
+        let table = v4_table();
+        let open = |_: &Path| Ok(table.as_bytes().chain(Broken));
+        let got = lookup_with(open, sa("127.0.0.1:40000"), sa("127.0.0.1:3128"), 1 << 20);
+        assert_eq!(got.unwrap(), 1001);
+        let e =
+            lookup_with(open, sa("127.0.0.1:40001"), sa("127.0.0.1:3128"), 1 << 20).unwrap_err();
+        assert!(e.to_string().contains("read past the match"), "{e}");
+    }
+
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some((first, rest)) = self.0.split_first() else {
+                return Ok(0);
+            };
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = *first;
+            self.0 = rest;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn a_row_split_across_reads_is_matched() {
+        let table = format!("{}{}", filler(30), v4_table());
+        let open = |_: &Path| Ok(Trickle(table.as_bytes()));
+        let got = lookup_with(open, sa("127.0.0.1:40000"), sa("127.0.0.1:3128"), 1 << 20);
+        assert_eq!(got.unwrap(), 1001);
+    }
+
+    #[test]
+    fn a_row_longer_than_the_buffer_is_skipped_and_the_next_row_is_read() {
+        let lo = "0100007F";
+        let (c, s) = (
+            format!("{lo}:{CLIENT_PORT_HEX}"),
+            format!("{lo}:{SERVER_PORT_HEX}"),
+        );
+        let long = row(&c, &s, 1001).replace('\n', &" ".repeat(ROW_BUFFER_BYTES)) + "\n";
+        let one = |t: String| {
+            lookup_with(
+                move |_: &Path| Ok(io::Cursor::new(t.clone().into_bytes())),
+                sa("127.0.0.1:40000"),
+                sa("127.0.0.1:3128"),
+                1 << 20,
+            )
+        };
+        let e = one(format!("{HEADER}{long}")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        let tail = format!("{} {c} {s}", "x".repeat(ROW_BUFFER_BYTES + 10));
+        let tail = row(&c, &s, 1001).replacen(&format!("0: {c} {s}"), &tail, 1);
+        let e = one(format!("{HEADER}{tail}")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            one(format!("{HEADER}{long}{}", row(&c, &s, 1002))).unwrap(),
+            1002
+        );
+        let fits = row(&c, &s, 1003).replace('\n', &" ".repeat(ROW_BUFFER_BYTES / 2)) + "\n";
+        assert_eq!(one(format!("{}{fits}", filler(25))).unwrap(), 1003);
+    }
+
+    #[test]
+    fn a_table_that_ends_at_the_cap_is_read_whole_and_its_last_row_counts() {
+        let t = format!("{HEADER}{}", filler(3));
+        let rows = |src: &mut &[u8], cap| {
+            let mut n = 0;
+            let r = scan(src, cap, |_| {
+                n += 1;
+                None::<()>
+            });
+            (r.unwrap(), n)
+        };
+        assert!(matches!(rows(&mut t.as_bytes(), t.len()), (Scan::End, 4)));
+        assert!(matches!(
+            rows(&mut t.as_bytes(), t.len() - 1),
+            (Scan::Capped, 3)
+        ));
+        assert!(matches!(rows(&mut "".as_bytes(), 0), (Scan::End, 0)));
+        assert!(matches!(rows(&mut "x".as_bytes(), 0), (Scan::Capped, 0)));
+        let unterminated = t.trim_end_matches('\n');
+        assert!(matches!(
+            rows(&mut unterminated.as_bytes(), unterminated.len()),
+            (Scan::End, 4)
+        ));
+        let mut last = None;
+        let r = scan(&mut unterminated.as_bytes(), unterminated.len(), |l| {
+            last = Some(l.to_owned());
+            None::<()>
+        });
+        assert!(matches!(r.unwrap(), Scan::End));
+        assert_eq!(last.as_deref(), unterminated.lines().last());
+    }
+
+    #[test]
+    fn a_listener_table_over_its_cap_is_an_error() {
+        let open = |_: &Path| {
+            Ok(HEADER
+                .as_bytes()
+                .chain(io::repeat(b' ').take(LISTENER_TABLE_MAX_BYTES as u64)))
+        };
+        let e = listener_on(true, open, sa("[::1]:3128")).unwrap_err();
+        assert_ne!(e.kind(), io::ErrorKind::NotFound);
+        assert!(
+            e.to_string()
+                .contains(&format!("{LISTENER_TABLE_MAX_BYTES}-byte")),
+            "{e}"
+        );
     }
 
     #[test]
@@ -403,31 +676,18 @@ mod tests {
     }
 
     #[test]
-    fn a_table_over_the_cap_is_an_error_naming_the_cap() {
-        let e = lookup_with(
-            reader(&v4_table(), None),
-            sa("[::1]:40000"),
-            sa("[::1]:3128"),
-            4096,
-        )
-        .unwrap_err();
-        assert_ne!(e.kind(), io::ErrorKind::NotFound);
-        assert!(e.to_string().contains("4096"), "{e}");
-    }
-
-    #[test]
-    fn the_reader_is_asked_for_each_table_with_the_cap() {
+    fn each_table_is_opened_in_order() {
         let seen = std::cell::RefCell::new(Vec::new());
-        let read = |p: &Path, cap: usize| {
-            seen.borrow_mut().push((p.to_path_buf(), cap));
-            Ok(Zeroizing::new(HEADER.as_bytes().to_vec()))
+        let read = |p: &Path| {
+            seen.borrow_mut().push(p.to_path_buf());
+            Ok(HEADER.as_bytes())
         };
-        let _ = lookup_with(read, sa("127.0.0.1:40000"), sa("127.0.0.1:3128"), 77);
+        let _ = lookup_with(read, sa("127.0.0.1:40000"), sa("127.0.0.1:3128"), 4096);
         assert_eq!(
             *seen.borrow(),
             vec![
-                (Path::new("/proc/net/tcp").to_path_buf(), 77),
-                (Path::new("/proc/net/tcp6").to_path_buf(), 77)
+                Path::new("/proc/net/tcp").to_path_buf(),
+                Path::new("/proc/net/tcp6").to_path_buf()
             ]
         );
     }
@@ -545,41 +805,32 @@ mod tests {
         let lo6 = "00000000000000000000000001000000";
         let t6 = listen(&format!("{lo6}:{SERVER_PORT_HEX}"), 996);
         let seen = std::cell::RefCell::new(Vec::new());
-        let read = |p: &Path, cap: usize| {
-            seen.borrow_mut().push((p.to_path_buf(), cap));
+        let read = |p: &Path| {
+            seen.borrow_mut().push(p.to_path_buf());
             match p.to_str().unwrap() {
-                "/proc/net/tcp" => Ok(Zeroizing::new(HEADER.as_bytes().to_vec())),
-                _ => Ok(Zeroizing::new(t6.as_bytes().to_vec())),
+                "/proc/net/tcp" => Ok(HEADER.as_bytes()),
+                _ => Ok(t6.as_bytes()),
             }
         };
         assert_eq!(listener_on(true, read, sa("[::1]:3128")).unwrap(), 996);
         assert_eq!(
             *seen.borrow(),
-            vec![(
-                Path::new("/proc/net/tcp6").to_path_buf(),
-                LISTENER_TABLE_MAX_BYTES
-            )]
+            vec![Path::new("/proc/net/tcp6").to_path_buf()]
         );
         seen.borrow_mut().clear();
         assert!(listener_on(true, read, sa("127.0.0.1:3128")).is_err());
         assert_eq!(
             *seen.borrow(),
             vec![
-                (
-                    Path::new("/proc/net/tcp").to_path_buf(),
-                    LISTENER_TABLE_MAX_BYTES
-                ),
-                (
-                    Path::new("/proc/net/tcp6").to_path_buf(),
-                    LISTENER_TABLE_MAX_BYTES
-                )
+                Path::new("/proc/net/tcp").to_path_buf(),
+                Path::new("/proc/net/tcp6").to_path_buf()
             ]
         );
         let absent = listener_on(true, read, sa("[::1]:3129")).unwrap_err();
         assert_eq!(absent.kind(), io::ErrorKind::NotFound);
-        let split = |p: &Path, _: usize| match p.to_str().unwrap() {
-            "/proc/net/tcp" => Ok(Zeroizing::new(HEADER.as_bytes().to_vec())),
-            _ => Ok(Zeroizing::new(
+        let split = |p: &Path| match p.to_str().unwrap() {
+            "/proc/net/tcp" => Ok(io::Cursor::new(HEADER.as_bytes().to_vec())),
+            _ => Ok(io::Cursor::new(
                 format!(
                     "{t6}{}",
                     listen(
@@ -593,8 +844,8 @@ mod tests {
         let two = listener_on(true, split, sa("[::1]:3128")).unwrap_err();
         assert_ne!(two.kind(), io::ErrorKind::NotFound);
         assert!(two.to_string().contains("more than one uid"), "{two}");
-        let failing = |p: &Path, _: usize| {
-            Err(IoError::Io {
+        let failing = |p: &Path| {
+            Err::<&[u8], _>(IoError::Io {
                 path: p.to_path_buf(),
                 kind: crate::IoKind::PermissionDenied,
             })
@@ -602,8 +853,8 @@ mod tests {
         let e = listener_on(true, failing, sa("[::1]:3128")).unwrap_err();
         assert!(e.to_string().contains("/proc/net/tcp"), "{e}");
         assert_ne!(e.kind(), io::ErrorKind::NotFound);
-        let no_v6 = |p: &Path, _: usize| match p.to_str().unwrap() {
-            "/proc/net/tcp" => Ok(Zeroizing::new(
+        let no_v6 = |p: &Path| match p.to_str().unwrap() {
+            "/proc/net/tcp" => Ok(io::Cursor::new(
                 listen(&format!("0100007F:{SERVER_PORT_HEX}"), 996).into_bytes(),
             )),
             _ => Err(IoError::Io {
@@ -614,8 +865,8 @@ mod tests {
         assert_eq!(listener_on(true, no_v6, sa("127.0.0.1:3128")).unwrap(), 996);
         let gone = listener_on(true, no_v6, sa("[::1]:3128")).unwrap_err();
         assert_ne!(gone.kind(), io::ErrorKind::NotFound);
-        let v6_denied = |p: &Path, _: usize| match p.to_str().unwrap() {
-            "/proc/net/tcp" => Ok(Zeroizing::new(
+        let v6_denied = |p: &Path| match p.to_str().unwrap() {
+            "/proc/net/tcp" => Ok(io::Cursor::new(
                 listen(&format!("0100007F:{SERVER_PORT_HEX}"), 996).into_bytes(),
             )),
             _ => Err(IoError::Io {
@@ -649,9 +900,9 @@ mod tests {
     #[test]
     fn only_linux_reads_a_socket_table() {
         let hits = std::cell::Cell::new(0);
-        let read = |_: &Path, _: usize| {
+        let read = |_: &Path| {
             hits.set(hits.get() + 1);
-            Ok(Zeroizing::new(v4_table().into_bytes()))
+            Ok(io::Cursor::new(v4_table().into_bytes()))
         };
         let (c, s) = (sa("127.0.0.1:40000"), sa("127.0.0.1:3128"));
         let off = lookup_on(false, read, c, s, 4096).unwrap_err();
@@ -663,7 +914,9 @@ mod tests {
 
     #[test]
     fn the_table_reader_refuses_a_file_that_is_not_there() {
-        let e = read_table(Path::new("/nonexistent/maknae/tcp"), 4096).unwrap_err();
+        let e = open_table(Path::new("/nonexistent/maknae/tcp"))
+            .err()
+            .unwrap();
         assert!(matches!(e, IoError::Io { .. }), "{e:?}");
     }
 
