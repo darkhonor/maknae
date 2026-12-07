@@ -316,13 +316,16 @@ the default and use `/run/maknae/maknaed.sock` on Linux).
 In terminal 1 (stays in the foreground — there is no daemonization/systemd unit yet at
 this stage):
 
-The daemon refuses to start without a `deployment` section. Add it to the daemon's
-`maknae.yaml` now; Chapter 1's mint test reads `vault` only and refuses any other
-section, so it is added after Chapter 1:
+The daemon refuses to start without a `deployment` section or a `proxy` section. Add
+both to the daemon's `maknae.yaml` now; Chapter 1's mint test reads `vault` only and
+refuses any other section, so they are added after Chapter 1:
 
 ```yaml
 deployment:
   mode: linux-host        # macos-host on macOS
+proxy:
+  max_identities: 4096
+  max_identities_per_subject: 256
 ```
 
 ```bash

@@ -1658,11 +1658,14 @@ core:
     urn_root: "urn:maknae"
 deployment:
   mode: linux-host
+proxy:
+  max_identities: 4096
+  max_identities_per_subject: 256
 ```
 
-`deployment` cannot be dropped (§6.5): without it, an empty `maknae.yaml` included, the
-daemon refuses to start, naming `deployment.mode`. Without `core` it still runs at the
-Public baseline.
+`deployment` and `proxy` cannot be dropped (§6.5, §6.8): without either, an empty
+`maknae.yaml` included, the daemon refuses to start, naming `deployment.mode` or the
+`proxy` section. Without `core` it still runs at the Public baseline.
 
 ### 9.2 CUI — a private-network deployment
 
@@ -1690,6 +1693,9 @@ core:
     accreditation_ref: "ATO-2026-0042"
 deployment:
   mode: linux-host
+proxy:
+  max_identities: 4096
+  max_identities_per_subject: 256
 ```
 
 > Remember: the whole block is required and strict. Setting only `cui_permitted: true`
