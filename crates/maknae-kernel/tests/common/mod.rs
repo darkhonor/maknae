@@ -569,6 +569,10 @@ impl Fixture {
         write_0640(&self.root.join(maknae_config::TOOLS_FILE), tools_yaml);
         self
     }
+    pub fn with_web(mut self, web: maknae_config::WebConfig) -> Self {
+        self.daemon.web = Some(Arc::new(web));
+        self
+    }
     pub fn proxies(&self) -> Arc<maknae_kernel::ProxyIdentities> {
         Arc::clone(&self.daemon.proxies)
     }

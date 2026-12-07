@@ -4,7 +4,7 @@ use maknae_graph::record::{AttrValue, Attrs};
 use maknae_graph::schema::{CompiledNode, CompiledSet};
 
 #[rustfmt::skip]
-pub const ACTION_TERMS: [&str; 64] = [
+pub const ACTION_TERMS: [&str; 66] = [
     "liveness.ping",
     "admin.whoami", "admin.status", "admin.config.show", "admin.audit.tail", "admin.policy.reload",
     "admin.subject.list", "admin.subject.bind", "admin.subject.unbind", "admin.contain", "admin.release",
@@ -20,10 +20,12 @@ pub const ACTION_TERMS: [&str; 64] = [
     "mcp.connect", "mcp.disconnect", "mcp.message", "mcp.tool.call", "mcp.resource.read", "mcp.prompt.get", "mcp.sampling.create",
     "tool.catalog", "tool.invoke",
     "board.post", "board.read", "board.manage",
+    "web.fetch", "web.search",
 ];
 pub const KERNEL_TERMS: [&str; 2] = ["kernel.contain", "kernel.session.terminate"];
-pub const CLASSES: [&str; 10] = [
+pub const CLASSES: [&str; 11] = [
     "liveness", "admin", "session", "fs", "terminal", "mcp", "kernel", "tool", "board", "net",
+    "web",
 ];
 const ATTR_CLASS: &str = "class";
 
@@ -39,6 +41,7 @@ pub fn class_name(term: &str) -> Option<&'static str> {
         Class::Tool => "tool",
         Class::Board => "board",
         Class::Net => "net",
+        Class::Web => "web",
     })
 }
 
@@ -127,6 +130,7 @@ mod tests {
                 Class::Tool => "tool",
                 Class::Board => "board",
                 Class::Net => "net",
+                Class::Web => "web",
             }
         }
         let variants = [
@@ -140,6 +144,7 @@ mod tests {
             Class::Tool,
             Class::Board,
             Class::Net,
+            Class::Web,
         ];
         assert_eq!(variants.map(name), CLASSES);
         for v in variants {
@@ -167,13 +172,13 @@ mod tests {
             set.iter()
                 .filter(|c| c.kind == maknae_graph::kernel::TERM)
                 .count(),
-            66
+            68
         );
         assert_eq!(
             set.iter()
                 .filter(|c| c.kind == maknae_graph::kernel::CLASS)
                 .count(),
-            10
+            11
         );
         let t = set.get(maknae_graph::kernel::TERM, "fs.read").unwrap();
         assert_eq!(

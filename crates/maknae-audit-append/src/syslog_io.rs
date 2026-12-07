@@ -157,6 +157,7 @@ mod tests {
             egress: None,
             board: None,
             connection: None,
+            web: None,
             notices: Vec::new(),
             conversation: None,
             graph: None,

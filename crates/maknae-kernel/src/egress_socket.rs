@@ -45,6 +45,7 @@ pub struct SocketEgress {
     /// is authenticated but untrusted, and a four-byte prefix must not be able
     /// to make the kernel reserve four gigabytes.
     max_frame_bytes: usize,
+    web_tools: maknae_proto::WebTools,
 }
 
 impl SocketEgress {
@@ -63,7 +64,22 @@ impl SocketEgress {
             expected_uid,
             timeout,
             max_frame_bytes,
+            web_tools: maknae_proto::WebTools::default(),
         }
+    }
+
+    pub fn with_web(self, web: Option<&maknae_config::WebConfig>) -> Self {
+        Self {
+            web_tools: maknae_proto::WebTools {
+                fetch: web.is_some(),
+                search: web.is_some_and(|w| w.search.is_some()),
+            },
+            ..self
+        }
+    }
+
+    fn frame(&self, req: EgressRequest) -> EgressFrameRequest {
+        frame_of(req, self.timeout, self.web_tools)
     }
 
     fn transport(e: impl std::fmt::Display) -> EgressFailure {
@@ -352,7 +368,7 @@ impl Egress for SocketEgress {
         req: EgressRequest,
     ) -> Result<EgressReply, EgressFailure> {
         let deadline_at = Instant::now() + self.timeout;
-        let frame = EgressFrame::Prompt(frame_of(req, self.timeout));
+        let frame = EgressFrame::Prompt(self.frame(req));
         match self.exchange(&frame, deadline_at)? {
             EgressSocketReply::Prompt(EgressFrameReply::Reply(reply)) => Ok(EgressReply { reply }),
             EgressSocketReply::Prompt(EgressFrameReply::Unusable { defect, usage }) => {
@@ -514,7 +530,11 @@ fn connect_failure(e: std::io::Error) -> EgressFailure {
     }
 }
 
-fn frame_of(req: EgressRequest, deadline: Duration) -> EgressFrameRequest {
+fn frame_of(
+    req: EgressRequest,
+    deadline: Duration,
+    web_tools: maknae_proto::WebTools,
+) -> EgressFrameRequest {
     EgressFrameRequest {
         deadline_ms: Some(deadline.as_millis() as u64),
         destination: req.destination,
@@ -528,6 +548,7 @@ fn frame_of(req: EgressRequest, deadline: Duration) -> EgressFrameRequest {
         turns: req.turns,
         output_tokens: req.output_tokens,
         output_tokens_field: req.output_tokens_field,
+        web_tools,
     }
 }
 
@@ -570,7 +591,11 @@ mod tests {
         let mut r = req();
         r.output_tokens = Some(4_096);
         r.output_tokens_field = Some(maknae_proto::OutputTokensField::MaxTokens);
-        let f = frame_of(r.clone(), Duration::from_secs(1));
+        let f = frame_of(
+            r.clone(),
+            Duration::from_secs(1),
+            maknae_proto::WebTools::default(),
+        );
         assert_eq!(f.destination, r.destination);
         assert_eq!(f.endpoint, r.endpoint);
         assert_eq!(f.model, r.model);
@@ -584,6 +609,32 @@ mod tests {
         assert_eq!(
             f.output_tokens_field,
             Some(maknae_proto::OutputTokensField::MaxTokens)
+        );
+    }
+
+    #[test]
+    fn frame_of_sets_web_tools_from_boot_config() {
+        let mut web = maknae_config::WebConfig {
+            proxy: "127.0.0.1:8899".parse().unwrap(),
+            sites: vec![maknae_config::Site::parse("example.com").unwrap()],
+            max_bytes: 65_536,
+            timeout_ms: 15_000,
+            search: None,
+        };
+        let egress = |web: Option<&maknae_config::WebConfig>| {
+            SocketEgress::new(PathBuf::from("/nonexistent"), 0, Duration::from_secs(1), 1)
+                .with_web(web)
+        };
+        let on = |fetch, search| maknae_proto::WebTools { fetch, search };
+        assert_eq!(egress(Some(&web)).frame(req()).web_tools, on(true, false));
+        web.search = Some(maknae_config::SearchBackend::DuckDuckGo);
+        assert_eq!(egress(Some(&web)).frame(req()).web_tools, on(true, true));
+        assert_eq!(egress(None).frame(req()).web_tools, on(false, false));
+        assert_eq!(
+            SocketEgress::new(PathBuf::from("/nonexistent"), 0, Duration::from_secs(1), 1)
+                .frame(req())
+                .web_tools,
+            on(false, false)
         );
     }
 
@@ -1247,7 +1298,11 @@ mod tests {
 
     #[test]
     fn the_frame_carries_the_kernels_egress_deadline() {
-        let f = frame_of(req(), Duration::from_millis(280_000));
+        let f = frame_of(
+            req(),
+            Duration::from_millis(280_000),
+            maknae_proto::WebTools::default(),
+        );
         assert_eq!(f.deadline_ms, Some(280_000));
     }
 
@@ -1288,6 +1343,7 @@ mod tests {
         maknae_proto::egress_frame_encoded_len(&EgressFrame::Prompt(frame_of(
             r.clone(),
             CAP_TEST_TIMEOUT,
+            maknae_proto::WebTools::default(),
         )))
         .unwrap()
     }
@@ -1324,7 +1380,12 @@ mod tests {
         );
 
         let over = request_of_tagged_len(cap + 1);
-        let bare = cbor(&frame_of(over.clone(), CAP_TEST_TIMEOUT)).len();
+        let bare = cbor(&frame_of(
+            over.clone(),
+            CAP_TEST_TIMEOUT,
+            maknae_proto::WebTools::default(),
+        ))
+        .len();
         assert!(bare <= cap, "the bare request alone fits: {bare}");
         let d = tempfile::tempdir().unwrap();
         let (path, seen) = fake_deputy(d.path(), None);

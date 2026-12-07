@@ -37,6 +37,10 @@ tokio = { workspace = true, features = ["rt", "time", "io-util", "macros", "sync
 # A delivered task is the kernel's CBOR `SignedTask`, decoded here before its signature is checked.
 ciborium = { workspace = true }
 zeroize = "1"
+# web_fetch and web_search through maknae-proxy (#566). Exact, and the same pin as
+# maknae-llm's, so the graph carries one reqwest; `rustls-no-provider` and never `rustls`,
+# whose stock aws-lc-rs provider would race maknae-crypto's FIPS install (deny.toml bans it).
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
 
 [dev-dependencies]
 # The stand-in reads the credential frame through receive_for_test.
@@ -46,6 +50,7 @@ maknae-crypto = { path = "../maknae-crypto", features = ["test-support"] }
 # The test CA that signs the tasks agent.rs verifies.
 maknae-vault = { path = "../maknae-vault", features = ["test-support"] }
 tempfile = "3"
+serde_json = "1"
 # mutation.rs's tests stat files and check the euid; #421's real-buffer test sets socket buffer sizes.
 nix = { version = "0.32", default-features = false, features = ["fs", "user", "socket"] }
 # start_paused timing tests and #421's UnixStream pair.

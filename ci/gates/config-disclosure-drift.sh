@@ -52,6 +52,8 @@ SURFACE=(
   "crates/maknae-config/src/deployment.rs|Deployment|deployment|2|config"
   # The `board` section (#698): the site switch for the agent message board.
   "crates/maknae-config/src/board.rs|BoardSite|board|1|config"
+  # The `web` section (#566): the sites, proxy and bounds of the web tools.
+  "crates/maknae-config/src/web.rs|WebConfig|web|5|config"
   # The `providers` section (#153): five disclosed leaves per authorized provider; keys are per user, never here.
   "crates/maknae-config/src/providers.rs|AuthorizedProvider|providers[]|5|config"
   # The `forges` section (#674): the git servers the site authorizes; link hosts, never a credential.
@@ -452,6 +454,7 @@ PAYLOAD_DISPOSITIONS=(
   "BoardSeen|unit"   # #715: the caller's own seen mark was set; carries nothing
   "ToolPermitted|unit"   # #771: a tool.invoke Permit; the signed launch obligation rides Response.obligations
   "ToolPermittedProxy|bytes"   # #566: the invocation's own proxy identity, released only on the tool.invoke Permit that minted it
+  "WebPermitted|bytes"   # #566: the call's own proxy identity, url and bounds, released only on the web.fetch or web.search Permit that minted the identity
 )
 payload_variants="$(awk '
   /^pub enum Payload \{/ { inenum=1; next }

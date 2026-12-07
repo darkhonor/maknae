@@ -750,7 +750,7 @@ expect_accept "feature-resolution-pin/clean" "feature-resolution-pin: ok" \
 VOCAB_DEFAULT='pub(crate) const ACTION_VOCABULARY: [&str; 1] = ["admin.status"];'
 VOCAB_ROW='action-vocab	admin.status	subject-limitable	a `subjects:` actions list may limit it; it never grants'
 CHANNEL_DEFAULT='pub const CHANNEL_ACTIONS: &[&str] = &["net.connect"];'
-CHANNEL_ROW="channel-action	net.connect	tool-invoke-grant	decided on its own channel, never for a Verb; permitted only on the role's \`tool.invoke\` grant"
+CHANNEL_ROW="channel-action	net.connect	grant-action	decided on its own channel, never for a Verb; permitted only on the role's grant of the action the proxy grant was minted for"
 # Every fixture carries this vocabulary line and its row together (#608), and the channel
 # line and its row (#566).
 vocab_fixture() { # <manifest-body> — builds a minimal repo the gate can read
@@ -1216,6 +1216,13 @@ pub enum Payload {
     ToolPermittedProxy {
         identity: crate::ProxyIdentityHex,
     },
+    WebPermitted {
+        identity: crate::ProxyIdentityHex,
+        proxy: std::net::SocketAddr,
+        url: SecretText,
+        max_bytes: u64,
+        deadline_ms: u64,
+    },
 }
 
 pub struct SecretText(zeroize::Zeroizing<String>);
@@ -1485,10 +1492,16 @@ const DISCLOSABLE: &[&str] = &[
     "deployment.account_source",
     "board.enabled",
     "proxy.socket_path",
+    "web.proxy",
+    "web.sites",
+    "web.sites[]",
+    "web.max_bytes",
+    "web.timeout_ms",
     ${3:-}
 ];
 const SUPPRESSED: &[&str] = &[
     "vault.insecure_plaintext_secret_path",
+    "web.search",
     "core.handling",
     "audit.au3_1",
 ];
@@ -1564,6 +1577,15 @@ FIX
   cat > "$fixture/crates/maknae-config/src/proxy_cfg.rs" <<'FIX'
 pub struct ProxyConfig {
     pub socket_path: PathBuf,
+}
+FIX
+  cat > "$fixture/crates/maknae-config/src/web.rs" <<'FIX'
+pub struct WebConfig {
+    pub proxy: SocketAddr,
+    pub sites: Vec<Site>,
+    pub max_bytes: u64,
+    pub timeout_ms: u64,
+    pub search: Option<SearchBackend>,
 }
 FIX
   cat > "$fixture/crates/maknae-config/src/deployment.rs" <<'FIX'
@@ -1650,6 +1672,12 @@ disclose	deployment.mode	which kind of host the daemon runs on
 disclose	deployment.account_source	whether this host checks account state
 disclose	board.enabled	whether the agent message board is on for this site
 disclose	proxy.socket_path	the socket the daemon binds for the proxy
+disclose	web.proxy	the proxy the web tools go through
+disclose	web.sites	the sites the web tools may reach
+disclose	web.sites[]	each site the web tools may reach
+disclose	web.max_bytes	the most bytes one web call reads
+disclose	web.timeout_ms	the bound on one web call
+omit	web.search	the search engine (prefix)
 omit	vault.insecure_plaintext_secret_path	presence is the finding
 omit	core.handling	presence says an above-baseline ceiling is configured
 always	status.version	ships by construction
@@ -1876,10 +1904,10 @@ expect_reject "config-disclosure-drift/struct-anchor-not-found" "$fx/ci/gates/co
 # the reader to delete manifest rows that were correct.
 fx="$(cfg_fixture "$CFG_OK")"
 cat > "$fx/crates/maknae-config/src/document.rs" <<'FIX'
-const DISCLOSABLE: &[&str] = &["transport", "providers[].name", "providers[].endpoint", "providers[].models", "providers[].models[]", "providers[].reasoning_effort", "providers[].output_tokens_field", "forges[].name", "forges[].kind", "forges[].host", "forges[].provider", "vault.addr", "vault.approle_mount", "vault.pki_int_mount", "vault.deployment_id", "vault.user_auth", "vault.user_auth.type", "vault.user_auth.mount", "vault.kv_mount", "vault.user_prefix", "vault.plane_key", "audit.jsonl_path", "principal", "egress.socket_path", "egress.deadline_ms", "egress.reach_deadline_ms", "deployment.mode", "deployment.account_source", "board.enabled", "proxy.socket_path"];
-const SUPPRESSED: &[&str] = &["vault.insecure_plaintext_secret_path", "core.handling", "audit.au3_1"];
+const DISCLOSABLE: &[&str] = &["transport", "providers[].name", "providers[].endpoint", "providers[].models", "providers[].models[]", "providers[].reasoning_effort", "providers[].output_tokens_field", "forges[].name", "forges[].kind", "forges[].host", "forges[].provider", "vault.addr", "vault.approle_mount", "vault.pki_int_mount", "vault.deployment_id", "vault.user_auth", "vault.user_auth.type", "vault.user_auth.mount", "vault.kv_mount", "vault.user_prefix", "vault.plane_key", "audit.jsonl_path", "principal", "egress.socket_path", "egress.deadline_ms", "egress.reach_deadline_ms", "deployment.mode", "deployment.account_source", "board.enabled", "proxy.socket_path", "web.proxy", "web.sites", "web.sites[]", "web.max_bytes", "web.timeout_ms"];
+const SUPPRESSED: &[&str] = &["vault.insecure_plaintext_secret_path", "web.search", "core.handling", "audit.au3_1"];
 FIX
-expect_accept "config-disclosure-drift/rustfmt-collapsed-array-still-read" ": 184 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+expect_accept "config-disclosure-drift/rustfmt-collapsed-array-still-read" ": 190 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # REJECT: a section registered in boot.rs with no SURFACE entry. THE THIRD
 # fail-open, and the one that closes the PROPERTY rather than an instance: the
@@ -2471,7 +2499,7 @@ fi
 # go check a sed flag. This probe pins the corrected order.
 fx="$(cfg_fixture "$CFG_OK" '' '' '' 'std::sync::Arc<String>')"
 expect_accept "config-disclosure-drift/qualified-wrapper-is-a-leaf" \
-  ": 184 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+  ": 190 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # ACCEPT: the config-surface `Vec` exemption holds for the QUALIFIED spelling
 # too. Under the old post-loop `s/.*:://`, `Vec<crate::Principal>` reduced to
@@ -2480,7 +2508,7 @@ expect_accept "config-disclosure-drift/qualified-wrapper-is-a-leaf" \
 # the unqualified `config-vec-of-struct-is-a-leaf` probe below cannot see.
 fx="$(cfg_fixture "$CFG_OK" '' '' '' 'Vec<crate::Principal>')"
 expect_accept "config-disclosure-drift/qualified-config-vec-is-still-a-leaf" \
-  ": 184 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+  ": 190 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # ACCEPT: the mirror image. `Vec<WorkspaceStruct>` on a CONFIG surface is a
 # LEAF -- only a sequence whose element paths are declared is walked;
@@ -2489,12 +2517,12 @@ expect_accept "config-disclosure-drift/qualified-config-vec-is-still-a-leaf" \
 # did not, and every config row was silently held to the wire rule.
 fx="$(cfg_fixture "$CFG_OK" '' '' '' 'Vec<Principal>')"
 expect_accept "config-disclosure-drift/config-vec-of-struct-is-a-leaf" \
-  ": 184 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
+  ": 190 paths decided" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # ACCEPT: the clean fixture passes and reports both counts. Without this every
 # rejection above would stay green against a gate that refuses everything.
 fx="$(cfg_fixture "$CFG_OK")"
-expect_accept "config-disclosure-drift/clean-fixture-passes" ": 184 paths decided, 211 struct fields covered" "$fx/ci/gates/config-disclosure-drift.sh"
+expect_accept "config-disclosure-drift/clean-fixture-passes" ": 190 paths decided, 216 struct fields covered" "$fx/ci/gates/config-disclosure-drift.sh"
 
 fx="$(cfg_fixture "$CFG_OK")"
 python3 - "$fx" <<'PYFIX'
@@ -2609,7 +2637,7 @@ expect_reported_count "p1-manifest/packages-match-the-workspace" "ok (" "$exp_p1
 # control; asserting it here means any future silent shrink is a red build.
 
 expect_accept "config-disclosure-drift/real-repo-counts-pinned" \
-  ": 196 paths decided, 211 struct fields covered" "$here/config-disclosure-drift.sh"
+  ": 202 paths decided, 216 struct fields covered" "$here/config-disclosure-drift.sh"
 
 
 # #158: a grant's own disclosure inventory must reject new data and type changes.
@@ -2862,6 +2890,8 @@ composition_reject "config-names-the-pdp" "configuration expresses extensions on
   'p=root/"crates/maknae-config/src/lib.rs"; p.write_text(p.read_text()+"const K: &str = \"authz_backend\";\n")'
 composition_reject "section-const-outside-config-crate" "configuration expresses extensions only" \
   'p=root/"crates/maknae-kernel/src/boot.rs"; p.write_text(p.read_text()+"const AUTHZ_BACKEND_SECTION: &str = \"backend\";\n")'
+composition_reject "web-search-key-named-backend" "configuration expresses extensions only" \
+  'p=root/"crates/maknae-config/src/web.rs"; p.write_text("const SEARCH_KEYS: [&str; 2] = [\"backend\", \"url\"];\n")'
 # check 5 -- boot-time evidence
 composition_reject "evidence-emit-removed" "constructed but never EMITTED" \
   'p=root/"crates/maknae-kernel/src/run.rs"; p.write_text(p.read_text().replace("    if let Err(e) = sink.emit_within(&composition_rec, AUDIT_APPEND_TIMEOUT).await { eprintln!(\"{e}\"); }\n", ""))'

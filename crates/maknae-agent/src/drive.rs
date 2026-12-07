@@ -7,7 +7,7 @@ use crate::budget::{Gate, Meter, Notice};
 use crate::call::{parse, parse_configured, CallError, ToolRequest};
 use crate::plane::{
     same_content, DeleteOutcome, ListOutcome, MkdirOutcome, Plane, PlaneError, ReadBasis,
-    ReadOutcome, StatOutcome, WriteOutcome,
+    ReadOutcome, StatOutcome, WebOutcome, WriteOutcome,
 };
 use crate::render::{render, ToolOutcome};
 use crate::transcript::Transcript;
@@ -465,6 +465,22 @@ pub async fn drive_session<P: Plane>(
                             }
                             ToolOutcome::TaskAgent(got)
                         }
+                        Ok(ToolRequest::WebFetch { url, .. }) => {
+                            let got = plane.web_fetch(transcript.conversation(), &url, stop).await;
+                            for d in plane.take_diagnostics() {
+                                emit(LoopEvent::Diagnostic(d));
+                            }
+                            web_outcome(got)
+                        }
+                        Ok(ToolRequest::WebSearch { query, .. }) => {
+                            let got = plane
+                                .web_search(transcript.conversation(), &query, stop)
+                                .await;
+                            for d in plane.take_diagnostics() {
+                                emit(LoopEvent::Diagnostic(d));
+                            }
+                            web_outcome(got)
+                        }
                     };
                     transcript.push_tool_result(&call.call_id, &render(&outcome, steps_remaining));
                 }
@@ -480,7 +496,7 @@ pub async fn drive_session<P: Plane>(
     }
 }
 
-fn call_error(e: CallError) -> ToolOutcome {
+pub(crate) fn call_error(e: CallError) -> ToolOutcome {
     match e {
         CallError::UnknownTool(n) => ToolOutcome::BadCall(format!("unknown tool {n}")),
         CallError::BadArguments(m) => ToolOutcome::BadCall(m),
@@ -500,6 +516,13 @@ fn call_error(e: CallError) -> ToolOutcome {
             "path must be canonical: no empty, \".\" or \"..\" segments and no trailing \"/\"; at most {} bytes and no NUL byte",
             maknae_proto::MAX_MUTATION_PATH_BYTES
         )),
+    }
+}
+
+fn web_outcome(got: WebOutcome) -> ToolOutcome {
+    match got {
+        WebOutcome::Text(text) => ToolOutcome::Web { text },
+        WebOutcome::Unavailable => ToolOutcome::WebUnavailable,
     }
 }
 
@@ -680,8 +703,24 @@ mod tests {
         configured_outcome: ConfiguredOutcome,
         stops: Option<crate::session::LoopHandle>,
         sessions_flag: Vec<bool>,
+        webs: Vec<(&'static str, String, String, usize)>,
+        web_outcomes: VecDeque<WebOutcome>,
     }
     impl Plane for Scripted {
+        async fn web_fetch(&mut self, c: &str, url: &str, stop: &AtomicBool) -> WebOutcome {
+            self.webs
+                .push(("fetch", c.into(), url.into(), stop as *const _ as usize));
+            self.web_outcomes
+                .pop_front()
+                .unwrap_or(WebOutcome::Unavailable)
+        }
+        async fn web_search(&mut self, c: &str, query: &str, stop: &AtomicBool) -> WebOutcome {
+            self.webs
+                .push(("search", c.into(), query.into(), stop as *const _ as usize));
+            self.web_outcomes
+                .pop_front()
+                .unwrap_or(WebOutcome::Unavailable)
+        }
         async fn is_configured(&mut self, entry: &str) -> bool {
             self.asked.push(entry.into());
             self.catalog.contains(&entry)
@@ -801,6 +840,8 @@ mod tests {
             configured_outcome: ConfiguredOutcome::NotAvailable,
             stops: None,
             sessions_flag: vec![],
+            webs: vec![],
+            web_outcomes: VecDeque::new(),
         }
     }
 
@@ -1363,6 +1404,7 @@ mod tests {
                 "maknae: 3 entries not released",
                 "maknae: 1 entry with a non-UTF-8 name not listed",
             ],
+            on_web: "unused",
             queued: vec![],
         };
         p.inner
@@ -2284,6 +2326,22 @@ mod tests {
         stop: &'a AtomicBool,
     }
     impl Plane for StopOnWrite<'_> {
+        async fn web_fetch(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> crate::plane::WebOutcome {
+            crate::plane::WebOutcome::Unavailable
+        }
+        async fn web_search(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> crate::plane::WebOutcome {
+            crate::plane::WebOutcome::Unavailable
+        }
         async fn is_configured(&mut self, _: &str) -> bool {
             false
         }
@@ -2357,6 +2415,22 @@ mod tests {
         stop: &'a AtomicBool,
     }
     impl Plane for StopOnFirstPrompt<'_> {
+        async fn web_fetch(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> crate::plane::WebOutcome {
+            crate::plane::WebOutcome::Unavailable
+        }
+        async fn web_search(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> crate::plane::WebOutcome {
+            crate::plane::WebOutcome::Unavailable
+        }
         async fn is_configured(&mut self, _: &str) -> bool {
             false
         }
@@ -2532,9 +2606,18 @@ mod tests {
         on_write: &'static str,
         on_read: &'static str,
         on_list: Vec<&'static str>,
+        on_web: &'static str,
         queued: Vec<String>,
     }
     impl Plane for Diagnosing {
+        async fn web_fetch(&mut self, c: &str, url: &str, stop: &AtomicBool) -> WebOutcome {
+            self.queued.push(self.on_web.into());
+            self.inner.web_fetch(c, url, stop).await
+        }
+        async fn web_search(&mut self, c: &str, query: &str, stop: &AtomicBool) -> WebOutcome {
+            self.queued.push(self.on_web.into());
+            self.inner.web_search(c, query, stop).await
+        }
         async fn is_configured(&mut self, _: &str) -> bool {
             false
         }
@@ -2594,6 +2677,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drive_renders_web_results_wrapped_untrusted() {
+        let wrapped = crate::web::wrap_untrusted("h.example", "sentinel-566-page");
+        let mut p = Diagnosing {
+            inner: scripted(vec![
+                PromptReply {
+                    reasoning: None,
+                    blocks: vec![],
+                    tool_calls: vec![
+                        call("w1", "web_fetch", r#"{"url":"https://h.example/a"}"#),
+                        call("w2", "web_search", r#"{"query":"sentinel-566-q"}"#),
+                    ],
+                    usage: None,
+                },
+                done(),
+            ]),
+            on_prompt: VecDeque::new(),
+            on_write: "unused",
+            on_read: "unused",
+            on_list: vec![],
+            on_web: "diag-web",
+            queued: vec![],
+        };
+        p.inner.web_outcomes = VecDeque::from([
+            WebOutcome::Text(Zeroizing::new(wrapped.clone())),
+            WebOutcome::Unavailable,
+        ]);
+        let stop = AtomicBool::new(false);
+        let mut events = vec![];
+        let mut t = Transcript::new("c", "q");
+        drive_session(
+            &mut p,
+            &mut t,
+            &mut Seen::new(),
+            &budget(),
+            &mut Meter::new(ContextBudget::new(maknae_proto::MAX_CONTEXT_TOKENS, None).unwrap()),
+            &stop,
+            &mut |e| events.push(e),
+            None,
+            None,
+            &mut NoHook,
+        )
+        .await;
+        let at = &stop as *const _ as usize;
+        assert_eq!(
+            p.inner.webs,
+            vec![
+                (
+                    "fetch",
+                    "c".to_string(),
+                    "https://h.example/a".to_string(),
+                    at
+                ),
+                ("search", "c".to_string(), "sentinel-566-q".to_string(), at),
+            ]
+        );
+        let body = |i: usize| {
+            tool_text(&t.turns()[i])
+                .split_once("\n\nsteps remaining: ")
+                .unwrap()
+                .0
+                .to_string()
+        };
+        assert_eq!(body(2), wrapped);
+        assert_eq!(tool_call_id(&t.turns()[2]), "w1");
+        assert_eq!(body(3), crate::render::UNAVAILABLE);
+        assert_eq!(tool_call_id(&t.turns()[3]), "w2");
+        let d = LoopEvent::Diagnostic("diag-web".into());
+        assert_eq!(events.iter().filter(|e| **e == d).count(), 2, "{events:?}");
+    }
+
+    #[tokio::test]
     async fn diagnostics_are_emitted_right_after_the_plane_call_that_made_them() {
         let mut p = Diagnosing {
             inner: scripted(vec![
@@ -2605,6 +2759,7 @@ mod tests {
             on_write: "diag-w",
             on_read: "diag-r",
             on_list: vec![],
+            on_web: "unused",
             queued: vec![],
         };
         // The read's result pushes the meter past 80%, so the notice is
@@ -2643,6 +2798,7 @@ mod tests {
             on_write: "diag-w",
             on_read: "unused",
             on_list: vec![],
+            on_web: "unused",
             queued: vec![],
         };
         let mut events = vec![];
@@ -2671,6 +2827,7 @@ mod tests {
             on_write: "unused",
             on_read: "unused",
             on_list: vec![],
+            on_web: "unused",
             queued: vec![],
         };
         let mut events = vec![];

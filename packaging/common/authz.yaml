@@ -36,7 +36,9 @@ permissions:
 # its own. Edit the lists to grant fewer or more; `admin.config.show` and `admin.contain`
 # are grantable too. `tool.invoke` (#771) lets a role call a configured tool at all; each
 # call still needs a tools.yaml entry and a matching Tool(...) grant, and `tool.*` names
-# both tool terms. Remove the line to turn tool calls off for a role.
+# both tool terms. Remove the line to turn tool calls off for a role. `web.fetch` and
+# `web.search` (#566) let a role use the web tools; they reach nothing until maknae.yaml
+# has a web: section, and `web.*` names both.
 roles:
   admin:
     allow:
@@ -55,6 +57,8 @@ roles:
       - "board.post"
       - "board.read"
       - "board.manage"
+      - "web.fetch"
+      - "web.search"
       - "tool.invoke"
   user:
     allow:
@@ -68,6 +72,8 @@ roles:
       - "board.post"
       - "board.read"
       - "board.manage"
+      - "web.fetch"
+      - "web.search"
       - "tool.invoke"
 
 # A role may also hold Tool(...) grants (#674): its allow joins the allow list in force

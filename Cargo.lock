@@ -1098,6 +1098,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "unicode-width",
+ "url",
  "zeroize",
 ]
 
@@ -1164,6 +1165,7 @@ dependencies = [
  "maknae-security",
  "regex",
  "serde_json",
+ "url",
  "yaml-rust2",
 ]
 
@@ -1273,6 +1275,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -1303,6 +1306,8 @@ dependencies = [
  "maknae-seal",
  "maknae-vault",
  "nix",
+ "reqwest",
+ "serde_json",
  "tempfile",
  "tokio",
  "zeroize",

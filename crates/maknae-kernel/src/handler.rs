@@ -127,6 +127,8 @@ pub enum Dispatch {
     ToolCatalogRequested,
     /// A `board.post`, `board.read` or `board.manage`.
     BoardRequested,
+    /// A `web.fetch` or `web.search`; the arm stamps the target and mints the identity.
+    WebRequested,
 }
 
 /// The verbs routed to `mutation::handle`; only these resolve the requester's home.
@@ -204,6 +206,7 @@ pub fn dispatch_verb(verb: &Verb) -> Dispatch {
         | Verb::McpPromptGet
         | Verb::McpSamplingCreate
         | Verb::ToolInvoke { .. } => Dispatch::NoBehaviour,
+        Verb::WebFetch { .. } | Verb::WebSearch { .. } => Dispatch::WebRequested,
         Verb::ToolCatalog {} => Dispatch::ToolCatalogRequested,
         Verb::BoardPost { .. }
         | Verb::BoardRead { .. }
@@ -308,7 +311,9 @@ pub fn board_op(verb: &Verb) -> Option<&'static str> {
         | Verb::McpResourceRead
         | Verb::McpPromptGet
         | Verb::McpSamplingCreate
-        | Verb::ToolInvoke { .. } => None,
+        | Verb::ToolInvoke { .. }
+        | Verb::WebFetch { .. }
+        | Verb::WebSearch { .. } => None,
     }
 }
 
@@ -390,7 +395,9 @@ pub fn task_op(verb: &Verb) -> Option<&'static str> {
         | Verb::McpResourceRead
         | Verb::McpPromptGet
         | Verb::McpSamplingCreate
-        | Verb::ToolInvoke { .. } => None,
+        | Verb::ToolInvoke { .. }
+        | Verb::WebFetch { .. }
+        | Verb::WebSearch { .. } => None,
     }
 }
 
@@ -584,6 +591,8 @@ pub fn verb_to_action(verb: &Verb) -> &'static str {
         Verb::BoardManage { .. } => "board.manage",
         Verb::BoardList { .. } => "board.read",
         Verb::ToolInvoke { .. } => "tool.invoke",
+        Verb::WebFetch { .. } => "web.fetch",
+        Verb::WebSearch { .. } => "web.search",
     }
 }
 
@@ -2111,7 +2120,9 @@ mod tests {
                 "tool.invoke",
                 "board.post",
                 "board.read",
-                "board.manage"
+                "board.manage",
+                "web.fetch",
+                "web.search"
             ],
             "the hand-copied list in the class test above must match the constant"
         );
@@ -3095,6 +3106,14 @@ mod tests {
                 },
                 conversation: None,
             },
+            Verb::WebFetch {
+                url: maknae_proto::SecretText::new("https://example.com/"),
+                conversation: None,
+            },
+            Verb::WebSearch {
+                query: maknae_proto::SecretText::new("q"),
+                conversation: None,
+            },
         ]
     }
 
@@ -3260,11 +3279,11 @@ mod tests {
 
     /// #67 D4: the vocabulary is the size the spec says.
     #[test]
-    fn the_vocabulary_is_sixty_four_client_reachable_terms() {
+    fn the_vocabulary_is_sixty_six_client_reachable_terms() {
         let terms: std::collections::BTreeSet<&str> =
             all_verbs().iter().map(verb_to_action).collect();
-        assert_eq!(terms.len(), 64);
-        assert_eq!(all_verbs().len(), 79);
+        assert_eq!(terms.len(), 66);
+        assert_eq!(all_verbs().len(), 81);
     }
 
     /// Two terms sharing an action string would be decided as one another —

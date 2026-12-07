@@ -1655,6 +1655,7 @@ fn agents(pairs: &[(&str, u32)]) -> maknae_kernel::AgentAdmission {
         homes: Default::default(),
         mutations: Default::default(),
         proxies: Default::default(),
+        web: None,
     }
 }
 

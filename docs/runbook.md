@@ -532,10 +532,10 @@ destinations:                # #172: per-role egress allowlist for session.promp
   and the subject's own `deny` adds to it. Absent, the site set applies. An entry for an
   account that does not resolve is inert, as for `bindings.yaml`; a `models:` entry that
   names an unlisted provider or model is inert too. An `actions:` list limits
-  `net.connect` too, the action decided for each connection a tool opens through
+  `net.connect` too, the action decided for each connection opened through
   `maknae-proxy`: a subject or agent whose tools are routed through the proxy must list
-  `net.connect` (or `net.*`) beside `tool.invoke`, or each connection is refused at stage
-  `policy`.
+  `net.connect` (or `net.*`) beside `tool.invoke`, and one that uses the web tools beside
+  `web.fetch` or `web.search`, or each connection is refused at stage `policy`.
 - **Deny beats allow, whatever the specificity.** Patterns expand at load, then a deny
   removes its terms from the allow list; there is no most-specific-wins rule. Two worked
   examples: `allow: [admin.*]` with `deny: [admin.contain]` is every admin action but
@@ -1147,7 +1147,7 @@ With enroll's defaults and the subpath `openai`, the path is `maknae-kv/metadata
 
 ## Chapter 5 — The forward proxy (`maknae-proxy`, #566)
 
-`maknae-proxy` is the one path for web access from tool invocations: a tool whose `tools.yaml` entry sets `network: { via: maknae-proxy, sites: [...] }` reaches exactly those sites, each connection decided by `maknaed`, recorded, and bounded. It listens on loopback only. Until the launch helper and its relay exist (#755), no tool reaches it in production; this chapter installs it and checks that it is up and refusing what it should. Its configuration is `proxy.yaml` (configuration reference §2.10) and the `proxy` section of `maknae.yaml` (§6.8).
+`maknae-proxy` is the one path for web access from tools: a tool whose `tools.yaml` entry sets `network: { via: maknae-proxy, sites: [...] }` reaches exactly those sites, and the model's `web_fetch` and `web_search` reach the sites in `maknae.yaml`'s `web:` section, each connection decided by `maknaed`, recorded, and bounded. It listens on loopback only. Until the launch helper and its relay exist (#755), no launched tool reaches it in production; the web tools do ([Enable the web tools](#enable-the-web-tools)). This chapter installs it and checks that it is up and refusing what it should. Its configuration is `proxy.yaml` (configuration reference §2.10) and the `proxy` section of `maknae.yaml` (§6.8).
 
 ### 1. Install and start
 
@@ -1193,7 +1193,7 @@ curl -sSv -o /dev/null -x http://127.0.0.1:9797 https://example.com/ 2>&1 | grep
 | Status | Meaning | Where to look |
 |---|---|---|
 | `407 Proxy Authentication Required`, `Proxy-Authenticate: Basic realm="maknae"` | No credential, an identity `maknaed` does not know, or one that has expired (an invocation's deadline passed, or `maknaed` restarted: grants live in memory). | Nothing is recorded per attempt. `maknaed` counts unresolved identities and journals the count at each power of two (`maknaed: proxy: N unresolved identities challenged`). |
-| `403 Forbidden` | `maknaed` decided and refused: stage `peer` (the connecting uid is not the invocation's), `grant` (the role lacks `tool.invoke`, or the account has no role), `site` (the host and port are not one of the invocation's sites that the entry installed now still names: a site or entry removed from `tools.yaml` since the call refuses here) or `policy` (an `actions:` limit without `net.connect`, a contained account, or another refusal of the policy), or the address screen refused the resolved address (`refused: screen`; a literal-address site reaches only that address, a named host never loopback or link-local). For a refusal `maknaed` decided the client is told only `not permitted`. | The trail: `proxy.connection.refused` with the `connection.stage` and `connection.reason`. |
+| `403 Forbidden` | `maknaed` decided and refused: stage `peer` (the connecting uid is not the invocation's), `grant` (the role lacks the action the identity was minted for, `tool.invoke`, `web.fetch` or `web.search`, or the account has no role), `site` (the host and port are not one of the invocation's sites that the entry installed now still names: a site or entry removed from `tools.yaml` since the call refuses here; for a web call, the one site its call was decided for) or `policy` (an `actions:` limit without `net.connect`, a contained account, or another refusal of the policy), or the address screen refused the resolved address (`refused: screen`; a literal-address site reaches only that address, a named host never loopback or link-local). For a refusal `maknaed` decided the client is told only `not permitted`. | The trail: `proxy.connection.refused` with the `connection.stage` and `connection.reason`. |
 | `503 Service Unavailable` | The proxy could not get a decision: `maknaed` is down, the proxy socket is absent or the account is wrong, the answer took longer than `bounds.decide_ms`, the connecting process could not be identified (`/proc/net/tcp` unreadable or over `proc_net_max_bytes`), `maknaed` could not record the connection (audit write failed), or `maknaed`'s proxy decision circuit breaker is open. The breaker is one for the whole host: after three consecutive decisions that each take longer than 5 seconds it opens, and for 30 seconds every proxy decision, for every user, is refused `503` without being decided; `maknaed` journals `maknaed: proxy decision circuit breaker tripped …` when it opens. Any local user can grow `/proc/net/tcp` past `proc_net_max_bytes` (for example with sockets left in `TIME_WAIT`), which refuses every proxied connection on the host until the table shrinks; this is a named residual (ADR-0036 amendment 2026-12-01, statement 11). Check the table's size with `wc -c /proc/net/tcp /proc/net/tcp6`. | `journalctl -u maknae-proxy` (`maknae-proxy: maknaed unavailable: …`), then `journalctl -u maknaed` (`maknaed: proxy decision circuit breaker tripped …`). |
 | `400` | The proxy itself refuses a request kind it does not handle (`unsupported request kind`); or `maknaed` refuses a malformed frame or a `Closed` for a ticket it does not hold. | The trail: `proxy.connection.refused`, stage `frame`. |
 | `502` | The upstream connect failed, or the proxy ran out of descriptors (step 3). | `journalctl -u maknae-proxy`. |
@@ -1207,6 +1207,53 @@ sudo jq -c 'select(.action | startswith("proxy.connection")) | {ts, action, role
 ```
 
 A close that arrives after its ticket expired is recorded once as `expired, not reported` with no byte counts, and a ticket the proxy's engine never reported is closed as `abandoned`. The proxy sends a close at most three times, within `bounds.drain_ms`, while `maknaed` cannot be reached or answers `503`, and journals `maknae-proxy: the outcome of ticket <ticket> was not recorded: <cause>` when it gives up. A resend answered `no such ticket` stops the resends: an earlier send may have been recorded, or `maknaed` already closed the ticket as `expired, not reported` or at stop. The proxy then journals `maknae-proxy: the outcome of ticket <ticket> may not be recorded: a resend was answered no such ticket; reason <reason>, <n> bytes up, <n> bytes down, <n> ms`, which keeps the outcome it observed; compare it with the ticket's records in the trail. A record `maknaed` could not confirm within its 5-second bound may still land: its ticket is set aside, not recorded again, and `maknaed` journals `maknaed: AUDIT WRITE UNCONFIRMED on the proxy connection record of ticket <ticket>: set aside, not recorded again (<n> set aside)`; look for the ticket in the trail.
+
+### Enable the web tools
+
+`web_fetch` and `web_search` (#566) are tools the model calls; the loop runs them as the person or the agent, through `maknae-proxy`. `maknaed` decides each call as `web.fetch` or `web.search`, mints a proxy identity for that call alone, which expires at `web.timeout_ms`, and decides each of its connections as `net.connect`. Install and label the proxy first ([1. Install and start](#1-install-and-start) and [2. Label the listen port (SELinux)](#2-label-the-listen-port-selinux)).
+
+1. Add a `web:` section to `/etc/maknae/maknae.yaml` (configuration reference §6.9). **`web.proxy` must equal one of `proxy.yaml`'s `listen:` addresses**; the shipped one is `127.0.0.1:9797`. `maknaed` does not read `proxy.yaml`, so nothing checks that the two agree: on Linux a call whose `web.proxy` names a listener that is not the `_maknae-proxy` account's is refused by the tool, and on macOS it would send that call's identity and URL to whatever holds the port.
+
+   ```yaml
+   web:
+     proxy: "127.0.0.1:9797"
+     sites: [docs.rs, "example.com:80"]
+     max_bytes: 262144
+     timeout_ms: 15000
+     search:
+       engine: duckduckgo
+   ```
+
+2. Apply it. `web` is a baseline section, so it applies by accept and restart, never by reload:
+
+   ```bash
+   maknae baseline-show
+   maknae baseline-accept <hash>
+   ```
+
+3. Check the grants. The shipped `authz.yaml` grants `web.fetch` and `web.search` to `admin` and `user`. A `subjects:` entry or an agent's `policy.yaml` with an `actions:` allow list must also list `net.connect` (or `net.*`) beside the web action, or the call is permitted and its connection refused at stage `policy`. Neither web action is in an agent's tasks right. After an edit, `sudo systemctl reload maknaed`.
+4. On SELinux, the proxy's listen port must be labeled `maknae_proxy_port_t` ([2. Label the listen port (SELinux)](#2-label-the-listen-port-selinux)): the agent's domain may connect over TCP to that type and to Vault's port, and reaches port 53 for name resolution (`sysnet_dns_name_resolve`), and no other port. An enrolled agent's fence admits the proxy's `listen:` addresses; after changing them, run `sudo maknae enroll agent <id> --refresh-access`.
+5. Ask for a page and read the trail:
+
+   ```bash
+   sudo jq -c 'select(.action == "web.fetch" or .action == "web.search") | {ts, action, result: .outcome.result, reason: .outcome.reason, object, web}' /var/log/maknae/audit.jsonl | tail
+   ```
+
+Each call is one record, `web.fetch` or `web.search`. Its `object` is the `host:port` it was decided for, and its `web` block carries the `invocation` of a permitted call, the `stage` of a refused one and, for a search, `query_bytes`, the query's length. It never carries the identity, the URL's path or query, or the query's text. Each connection the call opens is a `proxy.connection.*` record with the same invocation (above). Every refusal answers the loop `Unauthorized`, and the model is told only `unavailable — do not retry`; the reason is in the trail, and its stage says why:
+
+| Stage | Why |
+|---|---|
+| `request` | The request is malformed (its conversation id). |
+| `config` | No `web:` section, or a search with no `search:` engine. |
+| `lane` | The call did not arrive on the local lane. |
+| `task` | An agent's call cites no task, or its task stopped working before the identity was minted. |
+| `url` | The URL is not an absolute `https` or `http` URL with a host, or carries a user name or password. |
+| `site` | The host and port are not in `web.sites` (for a search, not the engine's site). |
+| `grant` | The role does not hold `web.fetch` (or `web.search`), or the account has no role. |
+| `policy` | An `actions:` limit, a contained account, or another refusal of the policy. |
+| `unavailable` | The decision could not be made, or no identity could be minted. |
+
+A permitted call can still fail in the tool. The model is told the same `unavailable — do not retry`; the reason goes to the person, or to the agent's journal, as a line `maknae: web call failed: <why>`, where `<why>` is one of: `the proxy listener at <address> is uid <n>'s, not _maknae-proxy's` (`web.proxy` names another listener), `the proxy listener at <address> could not be attributed: <why>` (nothing listens there, so check that `maknae-proxy` is running; or the socket table could not be read, which on an SELinux or AppArmor host means a policy module or profile that does not let the caller read `/proc/net/tcp`), a content type it does not accept, or the proxy's `403` or `503` ([5. What the answers mean](#5-what-the-answers-mean)).
 
 ### Teardown
 

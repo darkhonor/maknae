@@ -259,6 +259,22 @@ mod tests {
     }
 
     impl Plane for Fake {
+        async fn web_fetch(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> crate::plane::WebOutcome {
+            crate::plane::WebOutcome::Unavailable
+        }
+        async fn web_search(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> crate::plane::WebOutcome {
+            crate::plane::WebOutcome::Unavailable
+        }
         async fn is_configured(&mut self, _: &str) -> bool {
             false
         }

@@ -35,6 +35,9 @@ maknae-state = { path = "../maknae-state" }
 maknae-graph = { path = "../maknae-graph" }
 maknae-msgs = { path = "../maknae-msgs" }
 maknae-forge = { path = "../maknae-forge" }
+# 2.5.9 is the floor: earlier releases carry RUSTSEC-2026-0592, and a web_fetch URL is parsed
+# with this crate so its host and port agree with the parser reqwest uses to connect.
+url = "2.5.9"
 nix = { version = "0.32", default-features = false, features = ["user", "poll", "socket"] } # poll: the egress socket's and userdb call's wall-clock budgets; socket: the userdb call's non-blocking connect (session_facts/varlink.rs)
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util"] }
 serde_json = "1"

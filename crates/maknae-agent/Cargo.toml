@@ -47,6 +47,10 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # is a reviewed change, not a lockfile drift. No default features: `cjk` adds the
 # ambiguous-width table the screen does not use.
 unicode-width = { version = "=0.2.3", default-features = false }
+# A DuckDuckGo result link's `uddg` target is decoded with the parser reqwest connects with, so
+# the URL a model is shown is the one a later web_fetch is decided on. 2.5.9 is the floor:
+# earlier releases carry RUSTSEC-2026-0592.
+url = "2.5.9"
 
 [dev-dependencies]
 # PROMPT_MAX_CEILING, so the conversation-cap test is held to the real bound.

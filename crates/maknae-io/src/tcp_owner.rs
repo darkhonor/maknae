@@ -1,11 +1,13 @@
 //! Which uid owns the client end of a loopback TCP connection, from the kernel's socket tables.
-use crate::{IoError, TargetRequired};
+use crate::{IoError, IoKind, TargetRequired};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use zeroize::Zeroizing;
 
 const TABLES: [&str; 2] = ["/proc/net/tcp", "/proc/net/tcp6"];
+const LISTEN: &str = "0A";
+pub const LISTENER_TABLE_MAX_BYTES: usize = 8 << 20;
 
 /// The uid of the row whose local address is `client` and whose remote address is `server`.
 /// A row that does not parse is skipped, never matched.
@@ -18,6 +20,73 @@ pub fn owner_from_table(table: &str, client: SocketAddr, server: SocketAddr) -> 
             return None;
         }
         f.nth(4)?.parse().ok()
+    })
+}
+
+/// The uid of every LISTEN row a connection to `addr` could reach: the exact address, `::` (which
+/// may be dual-stack), or `0.0.0.0` for an IPv4 `addr`, on its port. No row, or rows of more than one uid, is `None`.
+pub fn listener_from_table(table: &str, addr: SocketAddr) -> Option<u32> {
+    listeners(table, addr)
+        .try_fold(None, |seen, uid| match seen {
+            Some(prior) if prior != uid => Err(()),
+            _ => Ok(Some(uid)),
+        })
+        .ok()
+        .flatten()
+}
+
+fn listeners(table: &str, addr: SocketAddr) -> impl Iterator<Item = u32> + '_ {
+    let (ip, port) = canonical(addr);
+    table.lines().filter_map(move |line| {
+        let mut f = line.split_whitespace();
+        let (local, state) = (parse_endpoint(f.nth(1)?)?, f.nth(1)?);
+        let wildcard = local.0.is_unspecified() && (local.0.is_ipv6() || ip.is_ipv4());
+        let reaches = local.1 == port && (local.0 == ip || wildcard);
+        if !reaches || state != LISTEN {
+            return None;
+        }
+        f.nth(3)?.parse().ok()
+    })
+}
+
+/// The uid owning the listener a connection to `addr` reaches, from `/proc/net/tcp6` and, for an
+/// IPv4 `addr`, `/proc/net/tcp`; an absent `tcp6` is empty for IPv4. Linux only; elsewhere `Unsupported`. Rows of two uids are an error.
+pub fn listener_owner_uid(addr: SocketAddr) -> io::Result<u32> {
+    listener_on(cfg!(target_os = "linux"), read_table, addr)
+}
+
+fn listener_on(
+    linux: bool,
+    read: impl Fn(&Path, usize) -> Result<Zeroizing<Vec<u8>>, IoError>,
+    addr: SocketAddr,
+) -> io::Result<u32> {
+    if !linux {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let v4 = addr.ip().to_canonical().is_ipv4();
+    let mut all = String::new();
+    for table in TABLES {
+        if table == TABLES[0] && !v4 {
+            continue;
+        }
+        let bytes = match read(Path::new(table), LISTENER_TABLE_MAX_BYTES) {
+            Err(IoError::Io {
+                kind: IoKind::NotFound,
+                ..
+            }) if v4 && table == TABLES[1] => continue,
+            r => r.map_err(|e| io::Error::other(format!("{table}: {e}")))?,
+        };
+        all.push_str(&String::from_utf8_lossy(&bytes));
+        all.push('\n');
+    }
+    if listeners(&all, addr).next().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no listening socket-table row for the address",
+        ));
+    }
+    listener_from_table(&all, addr).ok_or_else(|| {
+        io::Error::other("listening rows for the address belong to more than one uid")
     })
 }
 
@@ -401,6 +470,180 @@ mod tests {
         assert_eq!(got, nobody);
         let server_side = tcp_owner_uid(server, accepted.peer_addr().unwrap(), 1 << 20);
         assert_eq!(server_side.unwrap(), 0);
+    }
+
+    fn listen(local: &str, uid: u32) -> String {
+        row(local, "00000000:0000", uid).replacen(" 01 ", " 0A ", 1)
+    }
+
+    #[test]
+    fn listener_owner_uid_reads_the_listen_row() {
+        let lo = "0100007F";
+        let table = format!(
+            "{HEADER}{}{}{}",
+            row(&format!("{lo}:{SERVER_PORT_HEX}"), "0100007F:9C40", 1001),
+            listen(&format!("{lo}:0C39"), 1002),
+            listen(&format!("{lo}:{SERVER_PORT_HEX}"), 996),
+        );
+        assert_eq!(listener_from_table(&table, sa("127.0.0.1:3128")), Some(996));
+        assert_eq!(
+            listener_from_table(&table, sa("127.0.0.1:3129")),
+            Some(1002)
+        );
+        assert_eq!(listener_from_table(&table, sa("127.0.0.1:3130")), None);
+        assert_eq!(listener_from_table(&table, sa("127.0.0.2:3128")), None);
+        let established = format!(
+            "{HEADER}{}",
+            row(&format!("{lo}:{SERVER_PORT_HEX}"), "00000000:0000", 7)
+        );
+        assert_eq!(
+            listener_from_table(&established, sa("127.0.0.1:3128")),
+            None
+        );
+        let short = format!("0: {lo}:{SERVER_PORT_HEX} 00000000:0000 0A a b c");
+        assert_eq!(listener_from_table(&short, sa("127.0.0.1:3128")), None);
+        let bad_uid = listen(&format!("{lo}:{SERVER_PORT_HEX}"), 5).replace("    5 ", " x5 ");
+        assert_eq!(listener_from_table(&bad_uid, sa("127.0.0.1:3128")), None);
+    }
+
+    #[test]
+    fn a_wildcard_listener_on_the_port_counts_and_two_owners_are_none() {
+        let wild4 = listen(&format!("00000000:{SERVER_PORT_HEX}"), 1003);
+        let wild6 = listen(
+            &format!("00000000000000000000000000000000:{SERVER_PORT_HEX}"),
+            1004,
+        );
+        let exact = listen(&format!("0100007F:{SERVER_PORT_HEX}"), 996);
+        let a = sa("127.0.0.1:3128");
+        assert_eq!(listener_from_table(&wild4, a), Some(1003));
+        assert_eq!(listener_from_table(&wild6, a), Some(1004));
+        assert_eq!(
+            listener_from_table(&format!("{exact}{exact}"), a),
+            Some(996)
+        );
+        assert_eq!(listener_from_table(&format!("{exact}{wild4}"), a), None);
+        assert_eq!(listener_from_table(&format!("{wild6}{exact}"), a), None);
+        assert_eq!(
+            listener_from_table(&format!("{exact}{wild4}{exact}"), a),
+            None
+        );
+        let exact6 = listen(
+            &format!("00000000000000000000000001000000:{SERVER_PORT_HEX}"),
+            996,
+        );
+        let a6 = sa("[::1]:3128");
+        assert_eq!(listener_from_table(&wild4, a6), None);
+        assert_eq!(
+            listener_from_table(&format!("{wild4}{exact6}"), a6),
+            Some(996)
+        );
+        assert_eq!(listener_from_table(&format!("{wild6}{exact6}"), a6), None);
+    }
+
+    #[test]
+    fn the_listener_lookup_reads_both_tables_and_names_its_failures() {
+        let lo6 = "00000000000000000000000001000000";
+        let t6 = listen(&format!("{lo6}:{SERVER_PORT_HEX}"), 996);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let read = |p: &Path, cap: usize| {
+            seen.borrow_mut().push((p.to_path_buf(), cap));
+            match p.to_str().unwrap() {
+                "/proc/net/tcp" => Ok(Zeroizing::new(HEADER.as_bytes().to_vec())),
+                _ => Ok(Zeroizing::new(t6.as_bytes().to_vec())),
+            }
+        };
+        assert_eq!(listener_on(true, read, sa("[::1]:3128")).unwrap(), 996);
+        assert_eq!(
+            *seen.borrow(),
+            vec![(
+                Path::new("/proc/net/tcp6").to_path_buf(),
+                LISTENER_TABLE_MAX_BYTES
+            )]
+        );
+        seen.borrow_mut().clear();
+        assert!(listener_on(true, read, sa("127.0.0.1:3128")).is_err());
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                (
+                    Path::new("/proc/net/tcp").to_path_buf(),
+                    LISTENER_TABLE_MAX_BYTES
+                ),
+                (
+                    Path::new("/proc/net/tcp6").to_path_buf(),
+                    LISTENER_TABLE_MAX_BYTES
+                )
+            ]
+        );
+        let absent = listener_on(true, read, sa("[::1]:3129")).unwrap_err();
+        assert_eq!(absent.kind(), io::ErrorKind::NotFound);
+        let split = |p: &Path, _: usize| match p.to_str().unwrap() {
+            "/proc/net/tcp" => Ok(Zeroizing::new(HEADER.as_bytes().to_vec())),
+            _ => Ok(Zeroizing::new(
+                format!(
+                    "{t6}{}",
+                    listen(
+                        &format!("00000000000000000000000000000000:{SERVER_PORT_HEX}"),
+                        1
+                    )
+                )
+                .into_bytes(),
+            )),
+        };
+        let two = listener_on(true, split, sa("[::1]:3128")).unwrap_err();
+        assert_ne!(two.kind(), io::ErrorKind::NotFound);
+        assert!(two.to_string().contains("more than one uid"), "{two}");
+        let failing = |p: &Path, _: usize| {
+            Err(IoError::Io {
+                path: p.to_path_buf(),
+                kind: crate::IoKind::PermissionDenied,
+            })
+        };
+        let e = listener_on(true, failing, sa("[::1]:3128")).unwrap_err();
+        assert!(e.to_string().contains("/proc/net/tcp"), "{e}");
+        assert_ne!(e.kind(), io::ErrorKind::NotFound);
+        let no_v6 = |p: &Path, _: usize| match p.to_str().unwrap() {
+            "/proc/net/tcp" => Ok(Zeroizing::new(
+                listen(&format!("0100007F:{SERVER_PORT_HEX}"), 996).into_bytes(),
+            )),
+            _ => Err(IoError::Io {
+                path: p.to_path_buf(),
+                kind: crate::IoKind::NotFound,
+            }),
+        };
+        assert_eq!(listener_on(true, no_v6, sa("127.0.0.1:3128")).unwrap(), 996);
+        let gone = listener_on(true, no_v6, sa("[::1]:3128")).unwrap_err();
+        assert_ne!(gone.kind(), io::ErrorKind::NotFound);
+        let v6_denied = |p: &Path, _: usize| match p.to_str().unwrap() {
+            "/proc/net/tcp" => Ok(Zeroizing::new(
+                listen(&format!("0100007F:{SERVER_PORT_HEX}"), 996).into_bytes(),
+            )),
+            _ => Err(IoError::Io {
+                path: p.to_path_buf(),
+                kind: crate::IoKind::PermissionDenied,
+            }),
+        };
+        assert!(listener_on(true, v6_denied, sa("127.0.0.1:3128")).is_err());
+        let off = listener_on(false, read, sa("[::1]:3128")).unwrap_err();
+        assert_eq!(off.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_listener_is_attributed_to_its_owner() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let me = nix::unistd::getuid().as_raw();
+        assert_eq!(
+            listener_owner_uid(listener.local_addr().unwrap()).unwrap(),
+            me
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn off_linux_the_listener_lookup_is_unsupported() {
+        let e = listener_owner_uid(sa("127.0.0.1:3128")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]

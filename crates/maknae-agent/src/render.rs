@@ -41,6 +41,11 @@ pub enum ToolOutcome {
     DeleteUnavailable,
     ChangeUnknown,
     Protected,
+    /// Wrapped as untrusted and masked by the plane before it gets here.
+    Web {
+        text: Zeroizing<String>,
+    },
+    WebUnavailable,
     NotRun,
     BadCall(String),
     TaskAgent(TaskAgentOutcome),
@@ -84,6 +89,8 @@ impl std::fmt::Debug for ToolOutcome {
             ToolOutcome::DeleteUnavailable => f.write_str("DeleteUnavailable"),
             ToolOutcome::ChangeUnknown => f.write_str("ChangeUnknown"),
             ToolOutcome::Protected => f.write_str("Protected"),
+            ToolOutcome::Web { text } => write!(f, "Web(<{} bytes>)", text.len()),
+            ToolOutcome::WebUnavailable => f.write_str("WebUnavailable"),
             ToolOutcome::NotRun => f.write_str("NotRun"),
             ToolOutcome::BadCall(why) => f.debug_tuple("BadCall").field(why).finish(),
             ToolOutcome::TaskAgent(got) => f.debug_tuple("TaskAgent").field(got).finish(),
@@ -422,7 +429,13 @@ pub fn render(outcome: &ToolOutcome, steps_remaining: u32) -> Zeroizing<String> 
         | ToolOutcome::ListUnavailable
         | ToolOutcome::StatUnavailable
         | ToolOutcome::MkdirUnavailable
-        | ToolOutcome::DeleteUnavailable => Zeroizing::new(UNAVAILABLE.to_string()),
+        | ToolOutcome::DeleteUnavailable
+        | ToolOutcome::WebUnavailable => Zeroizing::new(UNAVAILABLE.to_string()),
+        ToolOutcome::Web { text } => {
+            let mut out = Zeroizing::new(String::with_capacity(text.len() + SUFFIX_HEADROOM));
+            out.push_str(text);
+            out
+        }
         ToolOutcome::Listing(page) => listing_text(page),
         ToolOutcome::Stat(view) => stat_json(view),
         ToolOutcome::WriteApplied => Zeroizing::new(APPLIED.to_string()),
@@ -473,6 +486,25 @@ pub fn render(outcome: &ToolOutcome, steps_remaining: u32) -> Zeroizing<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_web_outcome_is_its_text_and_never_prints() {
+        let text = "<untrusted-web-content host=\"h\">\nsentinel-566-web\n</untrusted-web-content>";
+        let outcome = ToolOutcome::Web {
+            text: Zeroizing::new(text.into()),
+        };
+        let rendered = render(&outcome, 3);
+        assert_eq!(*rendered, format!("{text}\n\nsteps remaining: 3"));
+        assert!(rendered.capacity() >= text.len() + SUFFIX_HEADROOM);
+        assert_eq!(
+            format!("{outcome:?}"),
+            format!("Web(<{} bytes>)", text.len())
+        );
+        assert_eq!(
+            *render(&ToolOutcome::WebUnavailable, 2),
+            "unavailable — do not retry\n\nsteps remaining: 2"
+        );
+    }
 
     #[test]
     fn a_configured_outcomes_text_never_carries_output() {

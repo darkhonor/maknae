@@ -28,4 +28,5 @@ pub mod tasking;
 #[cfg(test)]
 mod testutil;
 pub mod transcript;
+pub mod web;
 pub mod wire;

@@ -7,10 +7,10 @@
 use maknae_config::{
     board_from_section, ceiling_from_core, deployment_from_section, forges_from_section,
     load_config_root_owned, policy_name_from_core, providers_from_section, refuse_plaintext_keys,
-    BoardSite, Ceiling, ClassificationPolicy, ConfigError, Deployment, Document, ForgeSet,
-    IngestPosture, ProviderSet, SectionSpec, Value, AUDIT_SECTION, BOARD_SECTION,
-    DEPLOYMENT_SECTION, EGRESS_SECTION, FORGES_SECTION, PRINCIPAL_SECTION, PROVIDERS_SECTION,
-    PROXY_SECTION, TRANSPORT_SECTION,
+    web_from_section, BoardSite, Ceiling, ClassificationPolicy, ConfigError, Deployment, Document,
+    ForgeSet, IngestPosture, ProviderSet, SectionSpec, Value, WebConfig, AUDIT_SECTION,
+    BOARD_SECTION, DEPLOYMENT_SECTION, EGRESS_SECTION, FORGES_SECTION, PRINCIPAL_SECTION,
+    PROVIDERS_SECTION, PROXY_SECTION, TRANSPORT_SECTION, WEB_SECTION,
 };
 use maknae_vault::VAULT_SECTION;
 use std::path::Path;
@@ -30,6 +30,7 @@ pub struct BootConfig {
     forges: ForgeSet,
     deployment: Deployment,
     board: BoardSite,
+    web: Option<WebConfig>,
 }
 
 /// What a document declares about classification and providers, without the
@@ -40,6 +41,7 @@ pub(crate) struct Declared {
     pub(crate) providers: ProviderSet,
     pub(crate) forges: ForgeSet,
     pub(crate) board: BoardSite,
+    pub(crate) web: Option<WebConfig>,
 }
 
 impl std::fmt::Debug for BootConfig {
@@ -51,6 +53,7 @@ impl std::fmt::Debug for BootConfig {
             .field("forges", &self.forges)
             .field("deployment", &self.deployment)
             .field("board", &self.board)
+            .field("web", &self.web)
             .finish_non_exhaustive()
     }
 }
@@ -92,6 +95,10 @@ impl BootConfig {
 
     pub fn board(&self) -> BoardSite {
         self.board
+    }
+
+    pub fn web(&self) -> Option<&WebConfig> {
+        self.web.as_ref()
     }
 
     pub fn shadowed_sections<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
@@ -145,7 +152,7 @@ pub fn read_files_as_owner(config_dir: &Path) -> Result<Document, ConfigError> {
 /// The sections the daemon registers, as literal blocks: the disclosure drift
 /// gate reads each registration's `name:` operand from this file, so the list
 /// is never built by a loop (and this comment never spells the block's opener).
-fn boot_specs() -> [SectionSpec; 11] {
+fn boot_specs() -> [SectionSpec; 12] {
     [
         SectionSpec {
             name: LAKE_SECTION.to_string(),
@@ -191,6 +198,10 @@ fn boot_specs() -> [SectionSpec; 11] {
             name: PROXY_SECTION.to_string(),
             required: false,
         },
+        SectionSpec {
+            name: WEB_SECTION.to_string(),
+            required: false,
+        },
     ]
 }
 
@@ -209,6 +220,7 @@ pub(crate) fn assemble(document: Document) -> Result<BootConfig, ConfigError> {
         providers,
         forges,
         board,
+        web,
     } = declared(&document)?;
     let deployment = deployment_from_section(document.section(DEPLOYMENT_SECTION))?;
     Ok(BootConfig {
@@ -219,6 +231,7 @@ pub(crate) fn assemble(document: Document) -> Result<BootConfig, ConfigError> {
         forges,
         deployment,
         board,
+        web,
     })
 }
 
@@ -261,12 +274,14 @@ pub(crate) fn declared(document: &Document) -> Result<Declared, ConfigError> {
     let providers = providers_from_section(document.section(PROVIDERS_SECTION))?;
     let forges = forges_from_section(document.section(FORGES_SECTION))?;
     let board = board_from_section(document.section(BOARD_SECTION))?;
+    let web = web_from_section(document.section(WEB_SECTION))?;
     Ok(Declared {
         ceiling,
         policy,
         providers,
         forges,
         board,
+        web,
     })
 }
 
@@ -501,6 +516,54 @@ mod tests {
             0o640,
         );
         assert!(matches!(owned(&bad.0), Err(ConfigError::InvalidBoard(_))));
+    }
+
+    #[test]
+    fn boot_config_carries_web() {
+        let off = new_dir("web-absent");
+        put(
+            &off.0,
+            "maknae.yaml",
+            "deployment:\n  mode: container\n",
+            0o640,
+        );
+        let cfg = owned(&off.0).expect("boots");
+        assert_eq!(cfg.web(), None);
+        let on = new_dir("web-on");
+        put(
+            &on.0,
+            "maknae.yaml",
+            "deployment:\n  mode: container\nweb:\n  proxy: \"127.0.0.1:8899\"\n  sites: [example.com, \"docs.rs:8080\"]\n  max_bytes: 65536\n  timeout_ms: 15000\n  search:\n    engine: duckduckgo\n",
+            0o640,
+        );
+        let cfg = owned(&on.0).expect("boots");
+        let web = cfg.web().expect("carried");
+        assert_eq!(web.proxy, "127.0.0.1:8899".parse().unwrap());
+        assert_eq!(web.sites.len(), 2);
+        assert_eq!((web.max_bytes, web.timeout_ms), (65536, 15000));
+        assert_eq!(web.search, Some(maknae_config::SearchBackend::DuckDuckGo));
+        assert!(format!("{cfg:?}").contains("max_bytes: 65536"), "{cfg:?}");
+        let bad = new_dir("web-bad");
+        put(
+            &bad.0,
+            "maknae.yaml",
+            "deployment:\n  mode: container\nweb:\n  sites: [example.com]\n",
+            0o640,
+        );
+        assert!(matches!(owned(&bad.0), Err(ConfigError::InvalidWeb(_))));
+    }
+
+    #[test]
+    fn the_shipped_maknae_yaml_still_parses() {
+        let d = new_dir("shipped");
+        put(
+            &d.0,
+            "maknae.yaml",
+            include_str!("../../../packaging/common/maknae.yaml"),
+            0o640,
+        );
+        let cfg = owned(&d.0).expect("the shipped skeleton boots");
+        assert_eq!(cfg.web(), None);
     }
 
     #[cfg(unix)]

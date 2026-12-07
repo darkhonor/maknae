@@ -74,6 +74,9 @@ files = [
   # #566: the proxy channel's net.connect decision and ticket table; a wrong arm admits a
   # connection the grant never allowed.
   "crates/maknae-kernel/src/proxy_socket.rs",
+  # #566 part 4: the web verbs' decision and identity mint; a wrong arm hands an identity for a
+  # site web.sites never named.
+  "crates/maknae-kernel/src/web_verb.rs",
   # #161: fs.list's per-entry decisions, bounds and order; a wrong arm releases a
   # withheld name.
   "crates/maknae-kernel/src/listing.rs",
@@ -349,6 +352,8 @@ files = [
   "crates/maknae-config/src/forges.rs",
   # #698: the `board` site switch; a wrong arm turns the message board on for the site.
   "crates/maknae-config/src/board.rs",
+  # #566: the `web` section; a wrong arm admits a site, scheme or proxy the operator did not name.
+  "crates/maknae-config/src/web.rs",
   # #566: the `proxy` section; a wrong arm binds the proxy socket where the operator did not say.
   "crates/maknae-config/src/proxy_cfg.rs",
   # #566: the agent uid fence; a wrong rule leaves an agent account a route off the host or fences the wrong uids.
@@ -469,6 +474,9 @@ files = [
   "crates/maknae-agent/src/task_agent.rs",
   "crates/maknae-agent/src/session.rs",
   "crates/maknae-agent/src/call.rs",
+  # #566: web content reduced to the model's text, the untrusted wrapper and the cut. A
+  # defect lets a page forge the wrapper's close or hands the model an undecoded identity.
+  "crates/maknae-agent/src/web.rs",
   "crates/maknae-agent/src/render.rs",
   "crates/maknae-agent/src/drive.rs",
   "crates/maknae-agent/src/budget.rs",
@@ -662,6 +670,11 @@ files = [
   # owned by the tasker and not world-writable, a symlinked .git or config refused.
   # T2: a defect proposes a binding the kernel re-checks at intake, and carries no verdict.
   "crates/maknae-loop/src/workdir.rs",
+  # #566: web_fetch and web_search through maknae-proxy. T2: the kernel decided the call; this
+  # checks the proxy listener's owner on Linux, reads at most max_bytes with no redirect, and
+  # masks the identity in the raw body and the final text. Pinned by its unit tests against
+  # local fake proxies, and end to end by maknae-kernel's tests/agent_daemon.rs.
+  "crates/maknae-loop/src/web.rs",
 ]
 
 [project]
@@ -812,6 +825,10 @@ path = "crates/maknae-loop/src/lib.rs"
 why = "#470: module declarations only, as crates/maknae-agent/src/lib.rs"
 
 [[t3]]
+path = "crates/maknae-loop/src/web_testing.rs"
+why = "#566: test-only fixtures (a fake proxy, a permit, a base64 encoder) shared by web.rs and plane.rs tests; compiled only under cfg(test)"
+
+[[t3]]
 path = "crates/maknae-loop/src/send.rs"
 why = "#470: the wire client moved from bins/maknae/src/cli.rs (T3 there for the same reason): connect and frame I/O against a live daemon over an already-minted client, with no fail-closed decision of its own. Its frame-timing and write-bound tests moved with it; the arming line it emits is decided by mutation.rs's arming_diagnostic (T2) and the outcome it returns is mapped by maknae-agent::wire (T1). Amended 2026-11-26 (#715): reply_wait adds BOARD_UNSEEN_REPLY_STAGES (maknae-config transport, T1) for each verb carries_board_unseen (maknae-proto, T1) names, so the client waits for the kernel's unseen count; pinned by a_counted_verb_waits_one_stage_longer. Amended 2026-11-29 (#770): a model tool call is wrapped into ToolInvoke at encode, after prepare_checked, with class, caps and waits from the unwrapped verb; wrap is maknae-proto's (T1); pinned by every_plane_tool_call_crosses_the_wire_on_tool_invoke, a_task_agent_tool_invoke_reads_its_reply_with_the_prompt_cap and a_task_agent_call_at_the_prompt_bound_fits_the_task_request_cap. Amended 2026-11-30 (#771): send_configured arms the workspace descriptor before the write, sends one configured ToolInvoke on its class, and maps ToolPermitted carrying exactly one signed obligation to Permitted and any refusal to Refused; pinned by a_configured_call_arms_its_workspace_and_maps_the_reply"
 
@@ -821,7 +838,7 @@ why = "#630: the tasker's verbs over a Dial, one connection each: connect and fr
 
 [[t3]]
 path = "crates/maknae-loop/src/plane.rs"
-why = "#470: RealPlane moved from bins/maknae/src/agent.rs as LoopPlane, unchanged in what it needs: a live daemon, Vault and certificates. Every decision it feeds is T1 in maknae-agent::wire; frame_fits, take_spare and the frame-before-key ordering are unit-tested here Amended 2026-11-08 (#170): open and close send session.new (the cwd delegated as a directory descriptor by mutation.rs's prepare_checked, T2) and session.close; their answers are mapped by maknae-agent::wire's open_outcome and close_outcome (T1). Amended 2026-11-13 (#629): the connection is a Dial (PlaneDial in production, the client or agent socket), and the cited task rides every file, session and mkdir request; both are pinned against an in-process fake kernel by a_cited_task_is_stamped_on_every_request_until_uncited, maknae-loop::agent's every_verb_goes_to_the_kernel_through_the_loop_plane_and_only_claims_go_uncited and each_verb_opens_its_own_connection; for_agent dials the agent socket with its keys' own client and refuses a client that is not that agent's (constructed with a real agent PlaneClient). Amended 2026-11-26 (#715): open sends session.new through send_counted and keeps the board's unseen count its reply carried, only from a payload reply, for take_board_unseen to return; pinned by the_open_keeps_the_count_its_reply_carried and a_count_on_a_refused_open_is_never_kept. Amended 2026-11-28 (#746): a step the driver cuts drops an exchange in flight; a_dropped_exchange_leaves_the_plane_usable pins that the next verb opens its own connection and is answered. Amended 2026-11-29 (#770): the Plane trait's file methods, the model's tool calls, are carried on ToolInvoke, while read_whole, the inherent mkdir and delete and store stay on their own verbs; pinned by every_plane_tool_call_crosses_the_wire_on_tool_invoke and maknaes_own_requests_stay_on_their_own_verbs. Amended 2026-11-30 (#771): is_configured fetches the catalog on the first ask and again on a changed open stamp, and configured sends Link::configured and hands the permit to launch.rs's run_permitted (T2), which holds the stop race; pinned by is_configured_fetches_the_catalog_once_and_refetches_on_a_new_digest, a_configured_call_with_no_helper_reads_not_available_after_a_permit, a_permitted_call_hands_the_signed_launch_to_the_launcher_and_maps_its_exit and a_stop_during_a_launch_ends_the_call_within_the_poll_bound."
+why = "#470: RealPlane moved from bins/maknae/src/agent.rs as LoopPlane, unchanged in what it needs: a live daemon, Vault and certificates. Every decision it feeds is T1 in maknae-agent::wire; frame_fits, take_spare and the frame-before-key ordering are unit-tested here Amended 2026-11-08 (#170): open and close send session.new (the cwd delegated as a directory descriptor by mutation.rs's prepare_checked, T2) and session.close; their answers are mapped by maknae-agent::wire's open_outcome and close_outcome (T1). Amended 2026-11-13 (#629): the connection is a Dial (PlaneDial in production, the client or agent socket), and the cited task rides every file, session and mkdir request; both are pinned against an in-process fake kernel by a_cited_task_is_stamped_on_every_request_until_uncited, maknae-loop::agent's every_verb_goes_to_the_kernel_through_the_loop_plane_and_only_claims_go_uncited and each_verb_opens_its_own_connection; for_agent dials the agent socket with its keys' own client and refuses a client that is not that agent's (constructed with a real agent PlaneClient). Amended 2026-11-26 (#715): open sends session.new through send_counted and keeps the board's unseen count its reply carried, only from a payload reply, for take_board_unseen to return; pinned by the_open_keeps_the_count_its_reply_carried and a_count_on_a_refused_open_is_never_kept. Amended 2026-11-28 (#746): a step the driver cuts drops an exchange in flight; a_dropped_exchange_leaves_the_plane_usable pins that the next verb opens its own connection and is answered. Amended 2026-11-29 (#770): the Plane trait's file methods, the model's tool calls, are carried on ToolInvoke, while read_whole, the inherent mkdir and delete and store stay on their own verbs; pinned by every_plane_tool_call_crosses_the_wire_on_tool_invoke and maknaes_own_requests_stay_on_their_own_verbs. Amended 2026-11-30 (#771): is_configured fetches the catalog on the first ask and again on a changed open stamp, and configured sends Link::configured and hands the permit to launch.rs's run_permitted (T2), which holds the stop race; pinned by is_configured_fetches_the_catalog_once_and_refetches_on_a_new_digest, a_configured_call_with_no_helper_reads_not_available_after_a_permit, a_permitted_call_hands_the_signed_launch_to_the_launcher_and_maps_its_exit and a_stop_during_a_launch_ends_the_call_within_the_poll_bound. Amended 2026-12-07 (#566): web_fetch and web_search send WebFetch and WebSearch on ToolInvoke and hand the permit to web.rs (T2), with the listener check the plane holds; pinned by every_plane_tool_call_crosses_the_wire_on_tool_invoke, a_permitted_web_call_is_fetched_through_the_permits_proxy_and_wrapped, a_web_call_the_kernel_never_answers_is_unavailable_with_its_line and a_plane_checks_the_host_listener_unless_a_test_replaces_it."
 
 [[t3]]
 path = "crates/maknae-loop/src/control.rs"

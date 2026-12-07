@@ -443,6 +443,17 @@ impl ValueFilter {
         }
     }
 
+    /// The longest form any value is matched in, so a caller cutting a buffer can keep enough
+    /// past the cut for a form that straddles it to be found.
+    pub fn longest_form(&self) -> usize {
+        self.index
+            .forms
+            .iter()
+            .map(|f| f.bytes.len())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn skipped(&self) -> usize {
         self.skipped
     }
@@ -1321,6 +1332,25 @@ mod tests {
             FilterError::ValueTooLong.to_string(),
             "a value longer than 65536 bytes"
         );
+    }
+
+    #[test]
+    fn the_longest_form_is_the_widest_encoding_of_any_value() {
+        let slashes = MaknaeSecret::new(Zeroizing::new("/".repeat(20))).unwrap();
+        let word = MaknaeSecret::new(Zeroizing::new(String::from("abcdefghij"))).unwrap();
+        let tiny = MaknaeSecret::new(Zeroizing::new(String::from("abc"))).unwrap();
+        let f = |b: ValueFilterBuilder<'_>| b.build().unwrap().longest_form();
+        assert_eq!(f(ValueFilter::builder()), 0);
+        assert_eq!(f(ValueFilter::builder().secret("t", &tiny)), 0);
+        assert_eq!(f(ValueFilter::builder().secret("w", &word)), 10);
+        assert_eq!(
+            f(ValueFilter::builder()
+                .secret("w", &word)
+                .secret("s", &slashes)),
+            60
+        );
+        let hexed = MaknaeSecret::new(Zeroizing::new(String::from("abcdefghijklmnop"))).unwrap();
+        assert_eq!(f(ValueFilter::builder().secret("h", &hexed)), 32);
     }
 
     #[test]

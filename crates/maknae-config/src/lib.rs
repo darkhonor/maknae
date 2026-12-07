@@ -69,6 +69,7 @@ mod transport;
 mod user_providers;
 mod user_providers_io;
 mod value;
+mod web;
 
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use loader::load_config_root_owned_with_requirement;
@@ -213,6 +214,7 @@ pub use user_providers::{
     user_providers_from_document, UserProviderEntry, UserProviders, USER_PROVIDERS_FILE,
 };
 pub use user_providers_io::{load_personal_forges, load_user_providers, load_user_sensitive};
+pub use web::{search_site, web_from_section, SearchBackend, WebConfig, WEB_SECTION};
 
 pub const PERSONAL_FORGES_FILE: &str = "forges.yaml";
 pub use value::{canonical_json, Value};
@@ -220,7 +222,7 @@ pub use value::{canonical_json, Value};
 use builder::Builder;
 
 /// The sections `maknaed` reads from `maknae.yaml` and `config.d`.
-pub const DAEMON_SECTIONS: [&str; 11] = [
+pub const DAEMON_SECTIONS: [&str; 12] = [
     "lake",
     "vault",
     "transport",
@@ -232,6 +234,7 @@ pub const DAEMON_SECTIONS: [&str; 11] = [
     "deployment",
     "board",
     "proxy",
+    "web",
 ];
 
 /// Refuse a key the section's parser does not read (#210).
@@ -377,9 +380,17 @@ mod tests {
             DEPLOYMENT_SECTION,
             BOARD_SECTION,
             PROXY_SECTION,
+            WEB_SECTION,
         ] {
             assert!(DAEMON_SECTIONS.contains(&name), "{name}");
         }
+    }
+
+    #[test]
+    fn daemon_sections_name_web() {
+        assert!(DAEMON_SECTIONS.contains(&"web"));
+        assert_eq!(WEB_SECTION, "web");
+        assert_eq!(DAEMON_SECTIONS.len(), 12);
     }
 
     #[cfg(unix)]

@@ -24,10 +24,41 @@ pub enum GrantStamp {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebAction {
+    Fetch,
+    Search,
+}
+
+impl WebAction {
+    pub fn action(self) -> &'static str {
+        match self {
+            WebAction::Fetch => "web.fetch",
+            WebAction::Search => "web.search",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GrantOrigin {
+    Tool(String),
+    Web(WebAction),
+}
+
+impl GrantOrigin {
+    /// The action the grant was minted for, which `net.connect` rides.
+    pub fn action(&self) -> &'static str {
+        match self {
+            GrantOrigin::Tool(_) => "tool.invoke",
+            GrantOrigin::Web(web) => web.action(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyGrant {
     pub invocation: InvocationId,
-    pub entry: String,
+    pub origin: GrantOrigin,
     pub subject: String,
     pub role: String,
     pub stamp: GrantStamp,
@@ -132,7 +163,7 @@ mod tests {
     fn grant(tag: u8, expires: u64) -> ProxyGrant {
         ProxyGrant {
             invocation: InvocationId([tag; 16]),
-            entry: "github-read".into(),
+            origin: GrantOrigin::Tool("github-read".into()),
             subject: format!("subject-{tag}"),
             role: "dev".into(),
             stamp: GrantStamp::Client,
@@ -174,6 +205,13 @@ mod tests {
         assert_eq!(digest_of_hex(&"AB".repeat(32)), None);
         assert_eq!(digest_of_hex(&format!("{}g", &good[..63])), None);
         assert_eq!(digest_of_hex(&format!("g{}", &good[1..])), None);
+    }
+
+    #[test]
+    fn each_origin_names_the_action_it_was_minted_for() {
+        assert_eq!(GrantOrigin::Tool("x".into()).action(), "tool.invoke");
+        assert_eq!(GrantOrigin::Web(WebAction::Fetch).action(), "web.fetch");
+        assert_eq!(GrantOrigin::Web(WebAction::Search).action(), "web.search");
     }
 
     #[test]

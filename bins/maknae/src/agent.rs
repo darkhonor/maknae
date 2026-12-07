@@ -1735,6 +1735,22 @@ mod tests {
         }
         const KERNEL_ID: &str = "0123456789abcdef0123456789abcdef";
         impl Plane for Fake {
+            async fn web_fetch(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> maknae_agent::plane::WebOutcome {
+                maknae_agent::plane::WebOutcome::Unavailable
+            }
+            async fn web_search(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> maknae_agent::plane::WebOutcome {
+                maknae_agent::plane::WebOutcome::Unavailable
+            }
             async fn is_configured(&mut self, _: &str) -> bool {
                 false
             }
@@ -2259,6 +2275,22 @@ mod tests {
         closes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
     impl Plane for Hanging {
+        async fn web_fetch(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> maknae_agent::plane::WebOutcome {
+            maknae_agent::plane::WebOutcome::Unavailable
+        }
+        async fn web_search(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> maknae_agent::plane::WebOutcome {
+            maknae_agent::plane::WebOutcome::Unavailable
+        }
         async fn is_configured(&mut self, _: &str) -> bool {
             false
         }

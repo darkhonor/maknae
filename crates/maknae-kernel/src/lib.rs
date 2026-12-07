@@ -53,6 +53,7 @@ mod tool_invoke;
 mod tool_launch;
 mod uid_gate;
 pub mod vocabulary;
+mod web_verb;
 mod workspace;
 pub use authz::*;
 pub use blocking_guard::BLOCKING_BREAKER_MAX_IN_FLIGHT;

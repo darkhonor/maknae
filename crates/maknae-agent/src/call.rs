@@ -40,6 +40,14 @@ pub enum ToolRequest {
         agent: String,
         prompt: Zeroizing<String>,
     },
+    WebFetch {
+        call_id: String,
+        url: Zeroizing<String>,
+    },
+    WebSearch {
+        call_id: String,
+        query: Zeroizing<String>,
+    },
 }
 
 /// Redacting by hand: a derived `Debug` would print the write content and the prompt.
@@ -105,6 +113,16 @@ impl std::fmt::Debug for ToolRequest {
                 .field("call_id", call_id)
                 .field("agent", agent)
                 .field("prompt", &format_args!("<{} bytes>", prompt.len()))
+                .finish(),
+            ToolRequest::WebFetch { call_id, url } => f
+                .debug_struct("WebFetch")
+                .field("call_id", call_id)
+                .field("url", &format_args!("<{} bytes>", url.len()))
+                .finish(),
+            ToolRequest::WebSearch { call_id, query } => f
+                .debug_struct("WebSearch")
+                .field("call_id", call_id)
+                .field("query", &format_args!("<{} bytes>", query.len()))
                 .finish(),
         }
     }
@@ -477,6 +495,14 @@ pub fn parse(call: &ProposedToolCall, home: Option<&str>) -> Result<ToolRequest,
                 prompt: Zeroizing::new(std::mem::take(&mut *prompt.0)),
             })
         }
+        KernelTool::WebFetch => Ok(ToolRequest::WebFetch {
+            call_id,
+            url: Zeroizing::new(a.text("url")?),
+        }),
+        KernelTool::WebSearch => Ok(ToolRequest::WebSearch {
+            call_id,
+            query: Zeroizing::new(a.text("query")?),
+        }),
     }
 }
 
@@ -843,6 +869,54 @@ mod tests {
             parse(&call("fs.read", r#"{"path":"x"}"#), None),
             Err(CallError::UnknownTool(_))
         ));
+    }
+    #[test]
+    fn a_web_call_carries_its_one_argument() {
+        match parse(
+            &call("web_fetch", r#"{"url":"https://example.com/sentinel-566"}"#),
+            None,
+        ) {
+            Ok(ToolRequest::WebFetch { call_id, url }) => {
+                assert_eq!(call_id, "c1");
+                assert_eq!(url.as_str(), "https://example.com/sentinel-566");
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&call("web_search", r#"{"query":"sentinel-566-q"}"#), None) {
+            Ok(ToolRequest::WebSearch { call_id, query }) => {
+                assert_eq!(call_id, "c1");
+                assert_eq!(query.as_str(), "sentinel-566-q");
+            }
+            other => panic!("{other:?}"),
+        }
+        for (name, args) in [
+            ("web_fetch", r#"{"url":1}"#),
+            ("web_fetch", r#"{}"#),
+            ("web_search", r#"{"query":"q","url":"u"}"#),
+        ] {
+            assert!(
+                matches!(
+                    parse(&call(name, args), None),
+                    Err(CallError::BadArguments(_))
+                ),
+                "{name} {args}"
+            );
+        }
+        let printed = format!(
+            "{:?}",
+            parse(&call("web_search", r#"{"query":"sentinel-566-q"}"#), None).unwrap()
+        );
+        assert!(!printed.contains("sentinel-566"), "{printed}");
+        assert!(printed.contains("<14 bytes>"), "{printed}");
+        let printed = format!(
+            "{:?}",
+            parse(
+                &call("web_fetch", r#"{"url":"https://u.example/sentinel-566-u"}"#),
+                None
+            )
+            .unwrap()
+        );
+        assert_eq!(printed, r#"WebFetch { call_id: "c1", url: <32 bytes> }"#);
     }
     #[test]
     fn malformed_or_over_specified_arguments_are_refused_before_any_plane_call() {
