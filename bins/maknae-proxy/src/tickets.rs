@@ -284,7 +284,7 @@ mod tests {
         assert_ne!(t.digest(&identity('a')), t.digest(&identity('b')));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn expiry_revokes_every_ticket_of_the_identity_and_no_other() {
         let t = table(60_000);
         let (a, b) = (t.digest(&identity('a')), t.digest(&identity('b')));
@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(t.held(), 3);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_released_ticket_says_whether_its_identitys_expiry_revoked_it() {
         let t = table(60_000);
         let (a, b) = (t.digest(&identity('a')), t.digest(&identity('b')));
@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(t.release("4"), None);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_identity_revoked_now_revokes_its_tickets_and_drops_its_timer() {
         let t = table(60_000);
         let a = t.digest(&identity('a'));
@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(t.held(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_ticket_past_its_expiry_has_no_screen_before_its_timer_runs() {
         let t = table(60_000);
         let a = t.digest(&identity('a'));
@@ -349,7 +349,7 @@ mod tests {
         assert_eq!(t.screen_at("2", just_before), Some(ScreenRule::Named));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_expired_or_revoked_ticket_has_no_screen_through_its_grace() {
         let t = table(60_000);
         let (a, b) = (t.digest(&identity('a')), t.digest(&identity('b')));
@@ -363,7 +363,7 @@ mod tests {
         assert_eq!(t.held(), 2);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_past_expiry_revokes_at_once() {
         let t = table(60_000);
         let a = t.digest(&identity('a'));
@@ -374,7 +374,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn release_forgets_the_ticket_and_the_last_one_drops_the_group_without_revoking() {
         let t = table(60_000);
         let a = t.digest(&identity('a'));
@@ -403,7 +403,7 @@ mod tests {
         assert_eq!(fired(r3, Duration::from_millis(400)).await, None);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_timer_does_not_keep_the_table_alive() {
         let t = table(60_000);
         let a = t.digest(&identity('a'));
@@ -417,7 +417,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_ticket_the_engine_never_reports_is_abandoned_once_after_the_grace() {
         let t = table(150);
         let seen = recording(&t);
@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec!["1".to_owned()]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn without_a_sink_an_abandoned_ticket_is_released() {
         let t = table(50);
         let a = t.digest(&identity('a'));
@@ -438,7 +438,7 @@ mod tests {
         assert_eq!((t.held(), t.groups()), (0, 0));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_ticket_reported_within_the_grace_is_not_abandoned() {
         let t = table(300);
         let seen = recording(&t);
@@ -453,7 +453,7 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_challenge_abandons_what_the_engine_never_reports() {
         let t = table(50);
         let seen = recording(&t);
@@ -464,7 +464,7 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec!["1".to_owned()]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn abandon_all_abandons_every_held_ticket() {
         let t = table(60_000);
         let seen = recording(&t);
@@ -477,7 +477,7 @@ mod tests {
         assert_eq!(got, vec!["1".to_owned(), "2".to_owned()]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_stale_timer_cannot_end_a_newer_group_of_the_same_identity() {
         let t = table(60_000);
         let a = t.digest(&identity('a'));
