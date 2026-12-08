@@ -20,8 +20,7 @@ mod linux {
     use maknae_io::{MaknaeSecretBytes, RamLocks, SwapDevice, SwapKind, Zeroizing};
     use maknae_launch::boot::{boot, BootError, Booted, GateInputs, SOCKET};
     use maknae_launch::serve::{
-        peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches, MAX_LAUNCHERS,
-        MAX_LIVE_LAUNCHERS,
+        peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches, MAX_LIVE_LAUNCHERS,
     };
     use maknae_launch::target::{NoRuntime, ScriptedTarget, Target};
     use maknae_launch_gate::suite::{notice, rig, task, Behaviour, Rig, MINUTE};
@@ -559,28 +558,6 @@ mod linux {
         });
         let (_c, down) = hello_as(&h, numbered(MAX_LIVE_LAUNCHERS as u16 + 1));
         assert_eq!(down, ControlDown::Ready);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn hellos_past_the_lifetime_cap_are_refused() {
-        let h = start();
-        for batch in 0..(MAX_LAUNCHERS / 16) as u16 {
-            let held: Vec<UnixStream> = (0..16)
-                .map(|n| {
-                    let (c, down) = hello_as(&h, numbered(batch * 16 + n));
-                    assert_eq!(down, ControlDown::Ready);
-                    c
-                })
-                .collect();
-            drop(held);
-            let dropped = usize::from(batch + 1) * 16;
-            until("the batch is dropped", || {
-                h.gate.observe().dropped_launchers == dropped
-            });
-        }
-        let (mut c, down) = hello_as(&h, numbered(MAX_LAUNCHERS as u16));
-        assert_eq!(down, ControlDown::Refused);
-        assert!(closed(&mut c));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -130,6 +130,22 @@ struct Launchers {
     said: BTreeSet<LauncherId>,
 }
 
+impl Launchers {
+    /// A launcher id is said once for the helper's life, so a closed launcher's id never opens
+    /// again. At most `MAX_LIVE_LAUNCHERS` are open at once and `MAX_LAUNCHERS` are said in one
+    /// run; the helper's idle exit starts a new run.
+    fn hello(&mut self, launcher: LauncherId) -> bool {
+        if self.live.len() >= MAX_LIVE_LAUNCHERS
+            || self.said.len() >= MAX_LAUNCHERS
+            || !self.said.insert(launcher)
+        {
+            return false;
+        }
+        self.live.insert(launcher);
+        true
+    }
+}
+
 struct Shared {
     gate: Arc<Gate>,
     target: Arc<dyn Target>,
@@ -357,19 +373,8 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A launcher id is said once for the helper's life, so a closed launcher's id never opens
-    /// again. At most `MAX_LIVE_LAUNCHERS` are open at once and `MAX_LAUNCHERS` are said in one
-    /// run; the helper's idle exit starts a new run.
     fn hello(&self, launcher: LauncherId) -> bool {
-        let mut launchers = self.launchers();
-        if launchers.live.len() >= MAX_LIVE_LAUNCHERS
-            || launchers.said.len() >= MAX_LAUNCHERS
-            || !launchers.said.insert(launcher)
-        {
-            return false;
-        }
-        launchers.live.insert(launcher);
-        true
+        self.launchers().hello(launcher)
     }
 
     async fn control(&self, mut stream: UnixStream, first: ControlUp) {
@@ -673,6 +678,35 @@ mod tests {
         for (i, (e, want)) in cases.into_iter().enumerate() {
             assert_eq!(accept_step(&e), want, "case {i}");
         }
+    }
+
+    fn numbered(n: u16) -> LauncherId {
+        let mut id = [0xa0; 16];
+        id[..2].copy_from_slice(&n.to_be_bytes());
+        LauncherId(id)
+    }
+
+    #[test]
+    fn a_hello_past_the_live_cap_is_refused_until_one_closes() {
+        let mut l = Launchers::default();
+        for n in 0..MAX_LIVE_LAUNCHERS as u16 {
+            assert!(l.hello(numbered(n)));
+        }
+        assert!(!l.hello(numbered(MAX_LIVE_LAUNCHERS as u16)));
+        l.live.remove(&numbered(0));
+        assert!(l.hello(numbered(MAX_LIVE_LAUNCHERS as u16 + 1)));
+        assert!(!l.hello(numbered(1)), "an id is said once");
+    }
+
+    #[test]
+    fn a_hello_past_the_lifetime_cap_is_refused() {
+        let mut l = Launchers::default();
+        l.said.extend((0..MAX_LAUNCHERS as u16 - 1).map(numbered));
+        assert!(l.hello(numbered(MAX_LAUNCHERS as u16)));
+        l.live.clear();
+        assert!(!l.hello(numbered(MAX_LAUNCHERS as u16 + 1)));
+        assert_eq!(l.said.len(), MAX_LAUNCHERS);
+        assert!(l.live.is_empty());
     }
 
     #[test]
