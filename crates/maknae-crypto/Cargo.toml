@@ -17,7 +17,7 @@ test-support = ["crypto-profile-awslc4/test-support"]
 [dependencies]
 # Exact: a crypto-profile release can change the `preferred` lists, which
 # tests/offer_golden.rs pins (ADR-0031). The module line is ADR-0025's.
-crypto-profile-awslc4 = "=0.10.2"
+crypto-profile-awslc4 = "=0.10.3"
 
 [build-dependencies]
 # Exact: bindgen 0.73.1 and 0.73.2 let syn 3 pair with prettyplease 0.2, and
