@@ -316,13 +316,16 @@ the default and use `/run/maknae/maknaed.sock` on Linux).
 In terminal 1 (stays in the foreground — there is no daemonization/systemd unit yet at
 this stage):
 
-The daemon refuses to start without a `deployment` section. Add it to the daemon's
-`maknae.yaml` now; Chapter 1's mint test reads `vault` only and refuses any other
-section, so it is added after Chapter 1:
+The daemon refuses to start without a `deployment` section or a `proxy` section. Add
+both to the daemon's `maknae.yaml` now; Chapter 1's mint test reads `vault` only and
+refuses any other section, so they are added after Chapter 1:
 
 ```yaml
 deployment:
   mode: linux-host        # macos-host on macOS
+proxy:
+  max_identities: 4096
+  max_identities_per_subject: 256
 ```
 
 ```bash
@@ -450,7 +453,7 @@ choice). Connection, boot, reload and shutdown records carry no decision and no
 policy, and its record cites the rule for the last directory decided: on a permit,
 the requested directory; on a deny, the one refused.
 
-**A `tool.invoke` record (#771).** A permit names its `Tool(...)` grant in `rule` and the rule that permitted the workspace mount in `mount_rule`, which no other record carries. Its `object` is the invocation id (32 lowercase hex), the id the signed launch carries and the launch helper's metrics will carry (#772). Every `tool.invoke` record carries the call's `conversation` when it names one, and its `entry` and `program` unless the call could not be parsed. A refusal's `reason` is the precise cause (for example `tool.invoke: no deadline`); the caller is answered `not authorized` whatever it is. Its `posture` is `unavailable` when the kernel could not decide or seal the call (a decision past its bound, a busy worker pool or home lookup, or a clock, random or signing failure), and `unauthorized` otherwise.
+**A `tool.invoke` record (#771).** A permit names its `Tool(...)` grant in `rule` and the rule that permitted the workspace mount in `mount_rule`, which no other record carries. Its `object` is the invocation id (32 lowercase hex), the id the signed launch carries and the launch helper's metrics will carry (#772). Every `tool.invoke` record carries the call's `conversation` when it names one, and its `entry` and `program` unless the call could not be parsed. A refusal's `reason` is the precise cause (for example `tool.invoke: no deadline`); the caller is answered `not authorized` whatever it is. Its `posture` is `unavailable` when the kernel could not decide or seal the call (a decision past its bound, a busy worker pool or home lookup, a full proxy identity map, or a clock, random or signing failure; for `tool.invoke: the proxy identity map is full`, raise `proxy.max_identities` or `proxy.max_identities_per_subject` in `maknae.yaml`, then accept and restart), and `unauthorized` otherwise.
 
 **macOS: a `DEGRADED` mirror line means "read the JSONL" (#275/#273).** The
 unified log delivers one line and drops anything past 1015 bytes. With identity
@@ -1194,9 +1197,10 @@ curl -sSv -o /dev/null -x http://127.0.0.1:9797 https://example.com/ 2>&1 | grep
 |---|---|---|
 | `407 Proxy Authentication Required`, `Proxy-Authenticate: Basic realm="maknae"` | No credential, an identity `maknaed` does not know, or one that has expired (an invocation's deadline passed, or `maknaed` restarted: grants live in memory). | Nothing is recorded per attempt. `maknaed` counts unresolved identities and journals the count at each power of two (`maknaed: proxy: N unresolved identities challenged`). |
 | `403 Forbidden` | `maknaed` decided and refused: stage `peer` (the connecting uid is not the invocation's), `grant` (the role lacks the action the identity was minted for, `tool.invoke`, `web.fetch` or `web.search`, or the account has no role), `site` (the host and port are not one of the invocation's sites that the entry installed now still names: a site or entry removed from `tools.yaml` since the call refuses here; for a web call, the one site its call was decided for) or `policy` (an `actions:` limit without `net.connect`, a contained account, or another refusal of the policy), or the address screen refused the resolved address (`refused: screen`; a literal-address site reaches only that address, a named host never loopback or link-local). For a refusal `maknaed` decided the client is told only `not permitted`. | The trail: `proxy.connection.refused` with the `connection.stage` and `connection.reason`. |
-| `503 Service Unavailable` | The proxy could not get a decision: `maknaed` is down, the proxy socket is absent or the account is wrong, the answer took longer than `bounds.decide_ms`, the connecting process could not be identified (`/proc/net/tcp` unreadable or over `proc_net_max_bytes`), `maknaed` could not record the connection (audit write failed), or `maknaed`'s proxy decision circuit breaker is open. The breaker is one for the whole host: after three consecutive decisions that each take longer than 5 seconds it opens, and for 30 seconds every proxy decision, for every user, is refused `503` without being decided; `maknaed` journals `maknaed: proxy decision circuit breaker tripped …` when it opens. Any local user can grow `/proc/net/tcp` past `proc_net_max_bytes` (for example with sockets left in `TIME_WAIT`), which refuses every proxied connection on the host until the table shrinks; this is a named residual (ADR-0036 amendment 2026-12-01, statement 11). Check the table's size with `wc -c /proc/net/tcp /proc/net/tcp6`. | `journalctl -u maknae-proxy` (`maknae-proxy: maknaed unavailable: …`), then `journalctl -u maknaed` (`maknaed: proxy decision circuit breaker tripped …`). |
+| `503 Service Unavailable` | The proxy could not get a decision: `maknaed` is down, the proxy socket is absent or the account is wrong, the answer took longer than `bounds.decide_ms`, the connecting process could not be identified (`/proc/net/tcp` unreadable, or no row for the connection within the first `proc_net_max_bytes` of either `/proc/net/tcp` or `/proc/net/tcp6`), `maknaed` could not record the connection (audit write failed), or `maknaed`'s proxy decision circuit breaker is open. The breaker is one for the whole host: after three consecutive decisions that each take longer than 5 seconds it opens, and for 30 seconds every proxy decision, for every user, is refused `503` without being decided; `maknaed` journals `maknaed: proxy decision circuit breaker tripped …` when it opens. The proxy reads each table only until it finds the connection's row, so a table larger than `proc_net_max_bytes` refuses only a client whose row lies past that bound. Any local user can add rows ahead of a client's row (for example with sockets left in `TIME_WAIT`) and so push it past the bound; this is a named residual (ADR-0036 amendment 2026-12-07, statement D). Check the table's size with `wc -c /proc/net/tcp /proc/net/tcp6`; if it is near or over the bound, raise `proc_net_max_bytes`. | `journalctl -u maknae-proxy` (`maknae-proxy: maknaed unavailable: …`), then `journalctl -u maknaed` (`maknaed: proxy decision circuit breaker tripped …`). |
 | `400` | The proxy itself refuses a request kind it does not handle (`unsupported request kind`); or `maknaed` refuses a malformed frame or a `Closed` for a ticket it does not hold. | The trail: `proxy.connection.refused`, stage `frame`. |
-| `502` | The upstream connect failed, or the proxy ran out of descriptors (step 3). | `journalctl -u maknae-proxy`. |
+| `502` | The connect failed (to the target, or with `upstream` set to the upstream proxy: `refused: connect`), or the proxy ran out of descriptors (step 3). | `journalctl -u maknae-proxy`. |
+| `502`, stage `chain` | With `upstream` set in `proxy.yaml`: the upstream proxy answered `407` (the proxy sends it no credential, so it must admit the proxy's host without one), or answered a tunnel with anything other than `2xx`, or closed. A tunnel the upstream does not answer within `bounds.chain_ms` is `504`. | The trail: `proxy.connection.closed` with `connection.reason` `refused: chain`; then the upstream proxy's own log. |
 
 ### 6. Where decisions are recorded
 
@@ -1251,7 +1255,7 @@ Each call is one record, `web.fetch` or `web.search`. Its `object` is the `host:
 | `site` | The host and port are not in `web.sites` (for a search, not the engine's site). |
 | `grant` | The role does not hold `web.fetch` (or `web.search`), or the account has no role. |
 | `policy` | An `actions:` limit, a contained account, or another refusal of the policy. |
-| `unavailable` | The decision could not be made, or no identity could be minted. |
+| `unavailable` | The decision could not be made, or no identity could be minted (`web: the proxy identity map is full`: raise `proxy.max_identities` or `proxy.max_identities_per_subject` in `maknae.yaml`, then accept and restart). |
 
 A permitted call can still fail in the tool. The model is told the same `unavailable — do not retry`; the reason goes to the person, or to the agent's journal, as a line `maknae: web call failed: <why>`, where `<why>` is one of: `the proxy listener at <address> is uid <n>'s, not _maknae-proxy's` (`web.proxy` names another listener), `the proxy listener at <address> could not be attributed: <why>` (nothing listens there, so check that `maknae-proxy` is running; or the socket table could not be read, which on an SELinux or AppArmor host means a policy module or profile that does not let the caller read `/proc/net/tcp`), a content type it does not accept, or the proxy's `403` or `503` ([5. What the answers mean](#5-what-the-answers-mean)).
 

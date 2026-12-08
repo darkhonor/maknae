@@ -49,6 +49,8 @@ disclose	egress.socket_path	the socket the daemon connects to for egress (#240)
 disclose	egress.deadline_ms	the outer bound on one provider call — deployment shape (#240)
 disclose	egress.reach_deadline_ms	the bound on one reach exchange — deployment shape (#168)
 disclose	proxy.socket_path	the socket the daemon binds for maknae-proxy's decisions — deployment shape, never a credential (#566)
+disclose	proxy.max_identities	the bound on the proxy identity map — deployment shape, never a credential (#784)
+disclose	proxy.max_identities_per_subject	the bound on one subject's proxy identities — deployment shape, never a credential (#784)
 disclose	transport.socket_path	the socket the daemon is listening on
 disclose	transport.agent_socket_path	the socket the daemon accepts agents on
 disclose	transport.max_connections	transport shape

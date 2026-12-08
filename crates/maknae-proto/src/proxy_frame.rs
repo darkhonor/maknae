@@ -129,6 +129,7 @@ pub enum ProxyReply {
         capacity_key: String,
         expires_at_unix_ms: u64,
         screen: ScreenRule,
+        attribution: String,
     },
     Challenge,
     Refuse {
@@ -250,6 +251,7 @@ mod tests {
                 capacity_key: "k".into(),
                 expires_at_unix_ms: 1_700_000_000_000,
                 screen,
+                attribution: "subject=alice; invocation=56".into(),
             };
             let bytes = encode_proxy_reply(&r).unwrap();
             assert_eq!(decode_proxy_reply(&bytes).unwrap(), r);
@@ -265,6 +267,25 @@ mod tests {
             let bytes = encode_proxy_reply(&r).unwrap();
             assert_eq!(decode_proxy_reply(&bytes).unwrap(), r);
         }
+    }
+
+    #[test]
+    fn an_admit_carries_its_attribution_on_the_wire() {
+        let r = ProxyReply::Admit {
+            ticket: "t".into(),
+            capacity_key: "k".into(),
+            expires_at_unix_ms: 1,
+            screen: ScreenRule::Named,
+            attribution: "subject=bob; invocation=0a".into(),
+        };
+        let bytes = encode_proxy_reply(&r).unwrap();
+        let ProxyReply::Admit { attribution, .. } = decode_proxy_reply(&bytes).unwrap() else {
+            panic!("not an admit")
+        };
+        assert_eq!(attribution, "subject=bob; invocation=0a");
+        assert!(bytes
+            .windows(b"attribution".len())
+            .any(|w| w == b"attribution"));
     }
 
     #[test]

@@ -169,7 +169,11 @@ pub struct Site {
 pub enum SiteHost {
     Name(String),
     Addr(IpAddr),
+    Any,
 }
+
+pub(crate) const STAR_WITH_CREDENTIAL: &str =
+    "a credentialed entry may not list the `*` site: its credential would be released to every server";
 
 impl Site {
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -187,15 +191,19 @@ impl Site {
                 Some((name, port)) => (name, Some(port)),
                 None => (text, None),
             };
-            if !host_ok(name) {
-                return Err(bad());
+            if name == "*" {
+                (SiteHost::Any, port)
+            } else {
+                if !host_ok(name) {
+                    return Err(bad());
+                }
+                let host = match name.parse::<Ipv4Addr>() {
+                    Ok(addr) => SiteHost::Addr(IpAddr::V4(addr)),
+                    Err(_) if name_labels_ok(name) => SiteHost::Name(name.to_ascii_lowercase()),
+                    Err(_) => return Err(bad()),
+                };
+                (host, port)
             }
-            let host = match name.parse::<Ipv4Addr>() {
-                Ok(addr) => SiteHost::Addr(IpAddr::V4(addr)),
-                Err(_) if name_labels_ok(name) => SiteHost::Name(name.to_ascii_lowercase()),
-                Err(_) => return Err(bad()),
-            };
-            (host, port)
         };
         let port = port
             .map(|p| match p.parse::<u16>() {
@@ -226,6 +234,7 @@ impl Site {
         match &self.host {
             SiteHost::Name(name) => name.eq_ignore_ascii_case(host),
             SiteHost::Addr(addr) => bare.parse::<IpAddr>().is_ok_and(|a| a == *addr),
+            SiteHost::Any => true,
         }
     }
 
@@ -234,6 +243,7 @@ impl Site {
             SiteHost::Name(name) => name.clone(),
             SiteHost::Addr(IpAddr::V6(addr)) => format!("[{addr}]"),
             SiteHost::Addr(addr) => addr.to_string(),
+            SiteHost::Any => "*".to_string(),
         };
         match self.port {
             None => host,
@@ -1312,6 +1322,11 @@ fn parse_entry(
         binds: &binds,
         grammars,
     };
+    if let (Some(_), ToolNetwork::Proxy { sites }) = (&credential, &network) {
+        if sites.iter().any(|s| s.host == SiteHost::Any) {
+            return Err(STAR_WITH_CREDENTIAL.to_string());
+        }
+    }
     let commands =
         get(map, "commands").map_or(Ok(BTreeMap::new()), |v| parse_commands(v, &context))?;
     if enabled && image.is_none() {
@@ -1912,7 +1927,7 @@ mod tests {
             "network: { via: elsewhere, sites: [a.example] }",
             "network: { via: maknae-proxy, sites: [] }",
             "network: { via: maknae-proxy, sites: [\"a b\"] }",
-            "network: { via: maknae-proxy, sites: [\"*\"] }",
+            "network: { via: maknae-proxy, sites: [\"*.x.example\"] }",
             "network: { via: maknae-proxy, sites: [\"**\"] }",
             "network: { via: maknae-proxy, sites: [\"a*b\"] }",
             "network: { via: maknae-proxy, sites: [\"*.*\"] }",
@@ -1970,7 +1985,12 @@ mod tests {
                 );
                 let c = catalog(&doc(class, &text));
                 assert!(c.entry(SENTINEL).is_none(), "{site} {exec}");
-                assert!(reason(&c, SENTINEL).contains("not a host name"), "{site}");
+                let why = if site == "*" {
+                    STAR_WITH_CREDENTIAL
+                } else {
+                    "not a host name"
+                };
+                assert!(reason(&c, SENTINEL).contains(why), "{site}");
             }
         }
     }
@@ -3731,7 +3751,17 @@ mod tests {
 
     #[test]
     fn star_is_still_refused() {
-        for bad in ["*", "**", "a*b", "*.*", "*.github.com", "*.example.com:443"] {
+        for bad in [
+            "**",
+            "a*b",
+            "*.*",
+            "*.github.com",
+            "*.example.com:443",
+            "github.*",
+            "*:0",
+            "*:",
+            "[*]",
+        ] {
             assert!(Site::parse(bad).is_err(), "{bad}");
         }
         let c = catalog(&doc(
@@ -3741,6 +3771,99 @@ mod tests {
             ),
         ));
         assert!(reason(&c, SENTINEL).contains("not a host name"));
+    }
+
+    #[test]
+    fn a_bare_star_allows_every_host_on_443_and_80() {
+        let s = site("*");
+        assert_eq!(s.host, SiteHost::Any);
+        assert_eq!(s.port, None);
+        for (host, port) in [
+            ("example.com", 443),
+            ("10.0.0.1", 80),
+            ("2001:db8::1", 443),
+            ("[2001:db8::1]", 80),
+        ] {
+            assert!(s.allows(host, port), "{host}:{port}");
+        }
+        assert!(!s.allows("example.com", 8443));
+        assert!(!s.allows("example.com", 22));
+    }
+
+    #[test]
+    fn a_star_with_a_port_allows_exactly_that_port() {
+        let s = site("*:8443");
+        assert_eq!(s.host, SiteHost::Any);
+        assert_eq!(s.port, Some(8443));
+        assert!(s.allows("x.test", 8443));
+        assert!(s.allows("192.0.2.7", 8443));
+        assert!(!s.allows("x.test", 443));
+        assert!(!s.allows("x.test", 80));
+    }
+
+    #[test]
+    fn a_star_matches_every_server() {
+        for server in ["anything.local:3000", "github.com", "[2001:db8::1]:8443"] {
+            assert!(site("*").matches_host(server), "{server}");
+            assert!(site("*:8443").matches_host(server), "{server}");
+        }
+    }
+
+    #[test]
+    fn star_round_trips_through_canonical() {
+        for text in ["*", "*:8443"] {
+            let s = site(text);
+            assert_eq!(s.canonical(), text);
+            assert_eq!(site(&s.canonical()), s);
+        }
+    }
+
+    #[test]
+    fn a_credentialed_entry_without_workspace_execution_refuses_star_too() {
+        let class = "  c:\n    kind: github-machine-user\n";
+        for site in ["*", "*:443"] {
+            let text = format!(
+                "  {SENTINEL}:\n    executes_workspace: false\n{ESS}    credential: c\n    network: {{ via: maknae-proxy, sites: [\"github.com\", \"{site}\"] }}\n"
+            );
+            let c = catalog(&doc(class, &text));
+            assert!(c.entry(SENTINEL).is_none(), "{site}");
+            assert_eq!(reason(&c, SENTINEL), STAR_WITH_CREDENTIAL, "{site}");
+        }
+        let open = catalog(&doc(
+            class,
+            &format!(
+                "  {SENTINEL}:\n    executes_workspace: false\n{ESS}    network: {{ via: maknae-proxy, sites: [\"*\"] }}\n"
+            ),
+        ));
+        let entry = open
+            .entry(SENTINEL)
+            .expect("an uncredentialed entry may list `*`");
+        assert_eq!(
+            entry.network,
+            ToolNetwork::Proxy {
+                sites: vec![site("*")]
+            }
+        );
+    }
+
+    #[test]
+    fn a_quoted_star_loads_in_tools_yaml_and_an_unquoted_one_does_not() {
+        let quoted = catalog(&doc(
+            "  {}\n",
+            &format!(
+                "  {SENTINEL}:\n    executes_workspace: false\n{ESS}    network:\n      via: maknae-proxy\n      sites: [\"*\", \"*:8443\"]\n"
+            ),
+        ));
+        assert_eq!(
+            quoted.entry(SENTINEL).map(|e| &e.network),
+            Some(&ToolNetwork::Proxy {
+                sites: vec![site("*"), site("*:8443")]
+            })
+        );
+        let unquoted = format!(
+            "schema_version: 1\ncredential_classes: {{}}\ntools:\n  {SENTINEL}:\n    executes_workspace: false\n{ESS}    network:\n      via: maknae-proxy\n      sites: [*]\n"
+        );
+        assert!(ToolsCatalog::parse_with(&unquoted, &crate::grammar::shipped_grammars()).is_err());
     }
 
     #[test]

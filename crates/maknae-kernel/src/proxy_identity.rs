@@ -69,13 +69,17 @@ pub struct ProxyGrant {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MintRefusal;
+pub enum MintRefusal {
+    Random,
+    Full,
+}
 
 /// The map is replaced entry by entry under one lock hold, so a holder that panicked leaves
 /// it valid and the lock is recovered.
-#[derive(Default)]
 pub struct ProxyIdentities {
     grants: Mutex<HashMap<[u8; 32], ProxyGrant>>,
+    max_total: usize,
+    max_per_subject: usize,
 }
 
 impl std::fmt::Debug for ProxyIdentities {
@@ -102,28 +106,43 @@ fn digest_of_hex(text: &str) -> Option<[u8; 32]> {
 }
 
 impl ProxyIdentities {
+    pub fn new(max_total: usize, max_per_subject: usize) -> Self {
+        ProxyIdentities {
+            grants: Mutex::default(),
+            max_total,
+            max_per_subject,
+        }
+    }
+
     fn locked(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], ProxyGrant>> {
         self.grants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Drops every grant at or past `now` before it inserts, so the map holds only live
-    /// grants plus the one it adds.
+    /// Drops every grant at or past `now` before it checks the limits, so only live grants
+    /// count against them.
     pub fn mint(
         &self,
         grant: ProxyGrant,
         now: SystemTime,
     ) -> Result<ProxyIdentityHex, MintRefusal> {
         let mut raw = Zeroizing::new([0u8; RAW_LEN]);
-        maknae_crypto::random::fill(raw.as_mut_slice()).map_err(|_| MintRefusal)?;
+        maknae_crypto::random::fill(raw.as_mut_slice()).map_err(|_| MintRefusal::Random)?;
         let mut hex = Zeroizing::new(String::with_capacity(2 * RAW_LEN));
         for b in raw.iter() {
             hex.push(char::from(LOWER_HEX[usize::from(b >> 4)]));
             hex.push(char::from(LOWER_HEX[usize::from(b & 0x0f)]));
         }
         let digest = maknae_crypto::sha256(raw.as_slice());
-        let identity = ProxyIdentityHex::new(hex).map_err(|_| MintRefusal)?;
+        let identity = ProxyIdentityHex::new(hex).map_err(|_| MintRefusal::Random)?;
         let mut grants = self.locked();
         grants.retain(|_, g| g.expires_at > now);
+        let held = grants
+            .values()
+            .filter(|g| g.subject == grant.subject)
+            .count();
+        if grants.len() >= self.max_total || held >= self.max_per_subject {
+            return Err(MintRefusal::Full);
+        }
         grants.insert(digest, grant);
         Ok(identity)
     }
@@ -184,7 +203,7 @@ mod tests {
 
     #[test]
     fn a_minted_identity_resolves_to_its_grant() {
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let a = ids.mint(grant(1, 100), at(0)).unwrap();
         let b = ids.mint(grant(2, 100), at(0)).unwrap();
         assert_ne!(a, b);
@@ -216,16 +235,16 @@ mod tests {
 
     #[test]
     fn a_new_map_is_empty() {
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         assert!(ids.is_empty());
         assert_eq!(ids.len(), 0);
     }
 
     #[test]
     fn an_identity_never_minted_resolves_to_nothing() {
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let _held = ids.mint(grant(1, 100), at(0)).unwrap();
-        let other = ProxyIdentities::default()
+        let other = ProxyIdentities::new(64, 64)
             .mint(grant(1, 100), at(0))
             .unwrap();
         assert_eq!(ids.resolve(&other, at(1)), None);
@@ -233,7 +252,7 @@ mod tests {
 
     #[test]
     fn a_grant_is_live_strictly_before_its_expiry() {
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let id = ids.mint(grant(1, 100), at(0)).unwrap();
         assert!(ids.resolve(&id, at(99)).is_some());
         assert_eq!(ids.resolve(&id, at(100)), None);
@@ -242,7 +261,7 @@ mod tests {
 
     #[test]
     fn mint_sweeps_the_expired_and_keeps_the_live() {
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let old = ids.mint(grant(1, 10), at(0)).unwrap();
         let edge = ids.mint(grant(2, 20), at(0)).unwrap();
         let live = ids.mint(grant(3, 100), at(0)).unwrap();
@@ -258,7 +277,7 @@ mod tests {
 
     #[test]
     fn the_map_holds_the_digest_of_the_raw_bytes_and_never_the_raw_or_the_hex() {
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let id = ids.mint(grant(1, 100), at(0)).unwrap();
         let raw = raw_of(&id);
         assert_eq!(raw.len(), 32);
@@ -269,7 +288,7 @@ mod tests {
 
     #[test]
     fn nothing_printed_carries_the_identity() {
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let id = ids.mint(grant(1, 100), at(0)).unwrap();
         let resolved = ids.resolve(&id, at(1)).unwrap();
         assert_eq!(format!("{ids:?}"), "ProxyIdentities(<redacted>)");
@@ -282,9 +301,56 @@ mod tests {
         }
     }
 
+    fn subject_grant(subject: &str, tag: u8, expires: u64) -> ProxyGrant {
+        ProxyGrant {
+            subject: subject.into(),
+            ..grant(tag, expires)
+        }
+    }
+
+    #[test]
+    fn mint_refuses_past_the_per_subject_limit_and_admits_another_subject() {
+        let ids = ProxyIdentities::new(10, 2);
+        ids.mint(subject_grant("alice", 1, 100), at(0)).unwrap();
+        ids.mint(subject_grant("alice", 2, 100), at(0)).unwrap();
+        assert_eq!(
+            ids.mint(subject_grant("alice", 3, 100), at(0)),
+            Err(MintRefusal::Full)
+        );
+        assert!(ids.mint(subject_grant("bob", 4, 100), at(0)).is_ok());
+        assert_eq!(ids.len(), 3);
+    }
+
+    #[test]
+    fn mint_refuses_past_the_total_limit() {
+        let ids = ProxyIdentities::new(2, 2);
+        ids.mint(subject_grant("alice", 1, 100), at(0)).unwrap();
+        ids.mint(subject_grant("bob", 2, 100), at(0)).unwrap();
+        assert_eq!(
+            ids.mint(subject_grant("carol", 3, 100), at(0)),
+            Err(MintRefusal::Full)
+        );
+        assert_eq!(ids.len(), 2);
+    }
+
+    #[test]
+    fn an_expired_grant_frees_room_before_the_limit_is_checked() {
+        let ids = ProxyIdentities::new(2, 1);
+        let old = ids.mint(subject_grant("alice", 1, 10), at(0)).unwrap();
+        ids.mint(subject_grant("bob", 2, 100), at(0)).unwrap();
+        assert_eq!(
+            ids.mint(subject_grant("alice", 3, 100), at(9)),
+            Err(MintRefusal::Full)
+        );
+        let fresh = ids.mint(subject_grant("alice", 4, 100), at(10)).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids.resolve(&old, at(5)), None);
+        assert!(ids.resolve(&fresh, at(11)).is_some());
+    }
+
     #[test]
     fn a_poisoned_map_still_mints_and_resolves() {
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let held = ids.mint(grant(1, 100), at(0)).unwrap();
         let poisoner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = ids.grants.lock().unwrap();

@@ -144,3 +144,32 @@ async fn a_malformed_conversation_is_refused_before_any_decision() {
     assert_eq!(recs[0].object, None);
     assert!(fx.proxies().is_empty());
 }
+
+#[tokio::test]
+async fn a_full_identity_map_refuses_web_fetch_unavailable_and_records_the_full_reason_once() {
+    let fx = Fixture::with_policy("web-784-full", "Read", WEB_ROLE)
+        .with_web(web())
+        .with_proxy_caps(1, 1);
+    let (response, _) = answer(&fx, fetch("https://example.com/")).await;
+    assert!(
+        matches!(
+            response.result,
+            RespResult::Ok(Payload::WebPermitted { .. })
+        ),
+        "{response:?}"
+    );
+    let (response, recs) = answer(&fx, fetch("https://example.com/")).await;
+    assert!(
+        matches!(response.result, RespResult::Err(ref e) if e.code == ProtoErrCode::Unauthorized),
+        "{response:?}"
+    );
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].action, "web.fetch");
+    assert_eq!(recs[0].outcome.result, "deny");
+    assert_eq!(
+        recs[0].outcome.reason,
+        "web: the proxy identity map is full"
+    );
+    assert_eq!(recs[0].outcome.posture, "unavailable");
+    assert_eq!(fx.proxies().len(), 1);
+}

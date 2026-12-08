@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use maknae_audit_append::{AuditEmit, AuditRecord, WebAudit};
-use maknae_config::{search_site, AgentId, SearchBackend, Site, WebConfig};
+use maknae_config::{search_site, AgentId, SearchBackend, Site, SiteHost, WebConfig};
 use maknae_proto::{InvocationId, Payload, SecretText, Verb};
 use maknae_security::{
     combine, finalize, Action, AttrValue, Attributes, Context, Decision, Lane, Request, Resource,
@@ -15,7 +15,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::composition::CatalogNow;
 use crate::handler::{Stamp, TaskStamp};
-use crate::proxy_identity::{GrantOrigin, GrantStamp, ProxyGrant, ProxyIdentities, WebAction};
+use crate::proxy_identity::{
+    GrantOrigin, GrantStamp, MintRefusal, ProxyGrant, ProxyIdentities, WebAction,
+};
 use crate::proxy_socket::{host_port, site_host, Stage};
 use crate::run::{rule_audit, Trail};
 use crate::task::{CitedTask, TaskStore};
@@ -31,6 +33,7 @@ const SCHEME: &str = "web.fetch: the scheme is not https or http";
 const NO_ID: &str = "web: no invocation id";
 const NO_EXPIRY: &str = "web: the deadline is past the clock's range";
 const NOT_MINTED: &str = "web: no identity could be minted";
+const FULL: &str = "web: the proxy identity map is full";
 const UNDECIDED: &str = "web: the decision could not be made";
 const BAD_CONVERSATION: &str = "web: malformed request: conversation id";
 const NOT_WORKING: &str = "web: the cited task is no longer working";
@@ -148,6 +151,9 @@ fn fetch_target(text: &str) -> Result<(SecretText, Site), &'static str> {
         _ => return Err(NOT_A_URL),
     };
     let site = Site::parse(&host_port(&host, port)).map_err(|_| NOT_A_URL)?;
+    if site.host == SiteHost::Any {
+        return Err(NOT_A_URL);
+    }
     Ok((SecretText::new(String::from(url)), site))
 }
 
@@ -284,8 +290,10 @@ pub(crate) fn handle<P: CatalogNow + ?Sized>(
         sites: vec![site],
         expires_at,
     };
-    let Ok(identity) = proxies.mint(grant, now) else {
-        return h.unavailable(NOT_MINTED);
+    let identity = match proxies.mint(grant, now) {
+        Ok(identity) => identity,
+        Err(MintRefusal::Random) => return h.unavailable(NOT_MINTED),
+        Err(MintRefusal::Full) => return h.unavailable(FULL),
     };
     h.outcome = Outcome::Permitted {
         payload: Box::new(Payload::WebPermitted {
@@ -601,7 +609,7 @@ mod tests {
     #[test]
     fn fetch_permit_returns_identity_proxy_url_and_bounds() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let w = web(None);
         let h = asked(
             &pdp,
@@ -633,7 +641,7 @@ mod tests {
     #[test]
     fn an_agents_grant_carries_its_agent_and_task() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let task = TaskStamp {
             id: maknae_proto::TaskId([5; 16]),
             tasker: format!("users/{}", nobody()),
@@ -673,7 +681,7 @@ mod tests {
     #[tokio::test]
     async fn portless_web_site_connects_on_443() {
         let (_g, pdp) = pdp();
-        let ids = Arc::new(ProxyIdentities::default());
+        let ids = Arc::new(ProxyIdentities::new(64, 64));
         let w = web(None);
         let h = asked(
             &pdp,
@@ -703,7 +711,7 @@ mod tests {
     #[tokio::test]
     async fn a_fetch_site_withdrawn_from_web_sites_refuses_the_connect() {
         let (_g, pdp) = pdp();
-        let ids = Arc::new(ProxyIdentities::default());
+        let ids = Arc::new(ProxyIdentities::new(64, 64));
         let h = asked(
             &pdp,
             Some(&web(None)),
@@ -736,7 +744,7 @@ mod tests {
     #[test]
     fn fetch_of_an_unlisted_site_is_denied_and_recorded() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let h = asked(
             &pdp,
             Some(&web(None)),
@@ -771,7 +779,7 @@ mod tests {
     #[test]
     fn http_reaches_a_listed_site_and_nothing_else() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let w = web(None);
         for url in ["http://example.com/", "http://example.com:80/"] {
             let h = asked(&pdp, Some(&w), &ids, &client(), WebAsk::Fetch(url));
@@ -804,7 +812,7 @@ mod tests {
     #[test]
     fn a_url_with_userinfo_is_refused() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let w = web(None);
         for (url, why) in [
             ("https://user@example.com/", USERINFO),
@@ -822,9 +830,35 @@ mod tests {
     }
 
     #[test]
+    fn a_url_whose_host_is_star_is_refused_under_a_star_site() {
+        let (_g, pdp) = pdp();
+        let ids = ProxyIdentities::new(64, 64);
+        let mut w = web(None);
+        w.sites = vec![site("*")];
+        for url in ["http://*/", "https://*:8443/", "https://*/x"] {
+            let h = asked(&pdp, Some(&w), &ids, &client(), WebAsk::Fetch(url));
+            assert_eq!(
+                refusal(&h),
+                Some(("url", NOT_A_URL, "unauthorized")),
+                "{url}"
+            );
+            assert_eq!(h.target, None, "{url}");
+        }
+        assert!(ids.is_empty());
+        let (_, _, url, ..) = permitted(asked(
+            &pdp,
+            Some(&w),
+            &ids,
+            &client(),
+            WebAsk::Fetch("http://example.com/"),
+        ));
+        assert_eq!(url, "http://example.com/");
+    }
+
+    #[test]
     fn an_address_target_is_bracketed_and_decided() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let mut w = web(None);
         w.sites.push(site("[2001:db8::1]"));
         let h = asked(
@@ -845,7 +879,7 @@ mod tests {
     #[tokio::test]
     async fn search_identity_reaches_only_the_backend() {
         let (_g, pdp) = pdp();
-        let ids = Arc::new(ProxyIdentities::default());
+        let ids = Arc::new(ProxyIdentities::new(64, 64));
         let w = web(Some(SearchBackend::DuckDuckGo));
         let h = asked(&pdp, Some(&w), &ids, &client(), WebAsk::Search("rust lang"));
         assert_eq!(h.action, "web.search");
@@ -885,7 +919,7 @@ mod tests {
     #[test]
     fn a_searxng_search_is_built_under_its_url_and_needs_no_web_sites_entry() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         for (base, built, target) in [
             (
                 "https://search.example.com/",
@@ -918,7 +952,7 @@ mod tests {
     #[tokio::test]
     async fn search_identity_for_a_fetch_site_is_refused_at_stage_site() {
         let (_g, pdp) = pdp();
-        let ids = Arc::new(ProxyIdentities::default());
+        let ids = Arc::new(ProxyIdentities::new(64, 64));
         let w = web(Some(SearchBackend::DuckDuckGo));
         let h = asked(&pdp, Some(&w), &ids, &client(), WebAsk::Search("q"));
         let (identity, ..) = permitted(h);
@@ -943,7 +977,7 @@ mod tests {
             ("web.search", WebAsk::Search("q"), "html.duckduckgo.com"),
         ] {
             let (_g, pdp) = pdp();
-            let ids = Arc::new(ProxyIdentities::default());
+            let ids = Arc::new(ProxyIdentities::new(64, 64));
             let w = web(Some(SearchBackend::DuckDuckGo));
             let (identity, ..) = permitted(asked(&pdp, Some(&w), &ids, &client(), ask));
             let (_h, _o, without) = pdp_without(term);
@@ -968,7 +1002,7 @@ mod tests {
     #[test]
     fn no_web_section_refuses_both_with_unauthorized() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         for ask in [WebAsk::Fetch("https://example.com/"), WebAsk::Search("q")] {
             let h = asked(&pdp, None, &ids, &client(), ask);
             assert_eq!(
@@ -985,7 +1019,7 @@ mod tests {
     #[test]
     fn remote_lane_is_refused() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let asker = Asker {
             lane: Lane::Remote,
             ..client()
@@ -1001,7 +1035,7 @@ mod tests {
     #[test]
     fn agent_fetch_without_a_task_is_refused() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let asker = Asker {
             uid: 2001,
             stamped: Some((AgentId::parse("hobi").unwrap(), None)),
@@ -1075,7 +1109,7 @@ mod tests {
 
     #[test]
     fn a_pdp_that_pins_nothing_or_asks_an_obligation_refuses() {
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let fetch = |pdp: &Stub| {
             handle(
                 pdp,
@@ -1120,7 +1154,7 @@ mod tests {
     #[test]
     fn a_deadline_past_the_clocks_range_is_unavailable() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let mut w = web(None);
         w.timeout_ms = u64::MAX;
         let h = handle(
@@ -1180,7 +1214,7 @@ mod tests {
     #[test]
     fn the_query_and_path_are_not_recorded() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let w = web(Some(SearchBackend::DuckDuckGo));
         for (ask, action, target, bytes) in [
             (
@@ -1261,7 +1295,7 @@ mod tests {
     #[test]
     fn the_parsers_normal_forms_are_decided_as_their_normal_form() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let w = web(None);
         let fetch =
             |w: &WebConfig, url: &str| asked(&pdp, Some(w), &ids, &client(), WebAsk::Fetch(url));
@@ -1307,7 +1341,7 @@ mod tests {
     #[test]
     fn a_task_stopped_before_the_decision_gets_no_identity() {
         let (_g, pdp) = pdp();
-        let ids = ProxyIdentities::default();
+        let ids = ProxyIdentities::new(64, 64);
         let store = TaskStore::new();
         let cited = crate::test_fixtures::cited_task_in(&store, "hobi", 2001, Vec::new());
         let asker = Asker {
@@ -1374,7 +1408,7 @@ mod tests {
             au3_1: &au,
             unseen: std::sync::Mutex::new(None),
         };
-        let ids = Arc::new(ProxyIdentities::default());
+        let ids = Arc::new(ProxyIdentities::new(64, 64));
         let deciding = WebDeciding {
             authorizer: Arc::clone(&pdp),
             web: Some(Arc::new(web(None))),

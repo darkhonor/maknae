@@ -1,19 +1,21 @@
 //! `proxy.yaml`: the operating configuration of the `maknae-proxy` daemon (#566).
-//! Every bound, capacity and the `/proc` read cap is required and has no default;
-//! the file has no `upstream:` key because chaining is not built.
+//! Every bound, capacity and the `/proc` read cap is required and has no default.
+//! The optional `upstream:` names one plain-HTTP proxy that every admitted request is chained
+//! through, with no credential, and the header that carries the attribution on that leg.
 
-use crate::{ConfigError, ProxyConfig, Value};
+use crate::{ConfigError, Value};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 pub const PROXY_FILE: &str = "proxy.yaml";
 
-const TOP_KEYS: [&str; 5] = [
+const TOP_KEYS: [&str; 6] = [
     "listen",
     "kernel_socket",
     "bounds",
     "capacity",
     "proc_net_max_bytes",
+    "upstream",
 ];
 const BOUNDS_KEYS: [&str; 16] = [
     "head_read_ms",
@@ -34,6 +36,7 @@ const BOUNDS_KEYS: [&str; 16] = [
     "lingering",
 ];
 const CAPACITY_KEYS: [&str; 4] = ["peer_total", "per_peer_ip", "total", "per_subject"];
+const UPSTREAM_KEYS: [&str; 3] = ["host", "port", "attribution_header"];
 
 /// One field per engine `Bounds` field; durations in milliseconds, sizes in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +67,14 @@ pub struct ProxyCapacity {
     pub per_subject: usize,
 }
 
+/// The one upstream proxy every admitted request is chained through, over plain HTTP.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyUpstream {
+    pub host: String,
+    pub port: u16,
+    pub attribution_header: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyFile {
     pub listen: Vec<SocketAddr>,
@@ -71,6 +82,7 @@ pub struct ProxyFile {
     pub bounds: ProxyBounds,
     pub capacity: ProxyCapacity,
     pub proc_net_max_bytes: usize,
+    pub upstream: Option<ProxyUpstream>,
 }
 
 fn err(reason: impl Into<String>) -> ConfigError {
@@ -151,6 +163,52 @@ fn listen(v: Option<&Value>) -> Result<Vec<SocketAddr>, ConfigError> {
     Ok(out)
 }
 
+fn upstream(v: Option<&Value>) -> Result<Option<ProxyUpstream>, ConfigError> {
+    let Some(v) = v else {
+        return Ok(None);
+    };
+    let Value::Map(m) = v else {
+        return Err(err("'upstream' must be a mapping"));
+    };
+    crate::reject_unknown_keys(&format!("{PROXY_FILE}/upstream"), m, &UPSTREAM_KEYS)?;
+    let host = match find(m, "host") {
+        None => return Err(err("'upstream.host' is required")),
+        Some(Value::Str(s)) => s,
+        Some(_) => return Err(err("'upstream.host' must be a string")),
+    };
+    if host.is_empty() {
+        return Err(err("'upstream.host' must not be empty"));
+    }
+    if host.starts_with('[') {
+        return Err(err(format!(
+            "'upstream.host' '{host}' is bracketed; write an IPv6 address without brackets"
+        )));
+    }
+    let name = host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    if !name && host.parse::<IpAddr>().is_err() {
+        return Err(err(format!(
+            "'upstream.host' '{host}' is not a host name or an address"
+        )));
+    }
+    let port = u16::try_from(count(m, "upstream.", "port", false)?)
+        .map_err(|_| err("'upstream.port' is above 65535"))?;
+    let attribution_header = match find(m, "attribution_header") {
+        None => None,
+        Some(Value::Str(s)) if s.is_empty() => {
+            return Err(err("'upstream.attribution_header' must not be empty"))
+        }
+        Some(Value::Str(s)) => Some(s.clone()),
+        Some(_) => return Err(err("'upstream.attribution_header' must be a string")),
+    };
+    Ok(Some(ProxyUpstream {
+        host: host.clone(),
+        port,
+        attribution_header,
+    }))
+}
+
 pub fn proxy_file_from_document(v: &Value) -> Result<ProxyFile, ConfigError> {
     let Value::Map(top) = v else {
         return Err(err("expected a mapping at the top level"));
@@ -158,7 +216,7 @@ pub fn proxy_file_from_document(v: &Value) -> Result<ProxyFile, ConfigError> {
     crate::reject_unknown_keys(PROXY_FILE, top, &TOP_KEYS)?;
     let listen = listen(find(top, "listen"))?;
     let kernel_socket = match find(top, "kernel_socket") {
-        None => ProxyConfig::default().socket_path,
+        None => crate::default_proxy_socket_path(),
         Some(Value::Str(s)) if s.starts_with('/') => PathBuf::from(s),
         Some(Value::Str(_)) => return Err(err("'kernel_socket' is not absolute")),
         Some(_) => return Err(err("'kernel_socket' must be a string")),
@@ -200,6 +258,7 @@ pub fn proxy_file_from_document(v: &Value) -> Result<ProxyFile, ConfigError> {
         bounds,
         capacity,
         proc_net_max_bytes,
+        upstream: upstream(find(top, "upstream"))?,
     })
 }
 
@@ -301,6 +360,7 @@ mod tests {
             }
         );
         assert_eq!(f.proc_net_max_bytes, 35);
+        assert_eq!(f.upstream, None);
     }
 
     #[test]
@@ -462,9 +522,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_key_at_any_level_and_upstream_are_refused() {
+    fn an_unknown_key_at_any_level_is_refused() {
         for text in [
-            good() + "upstream: {}\n",
             good() + "attribution: x\n",
             good().replace("  idle_ms: 20\n", "  idle_ms: 20\n  zzz: 1\n"),
             good().replace("  total: 33\n", "  total: 33\n  zzz: 1\n"),
@@ -472,14 +531,83 @@ mod tests {
             let e = parse(&text).unwrap_err();
             assert!(matches!(e, ConfigError::UnknownKey { .. }), "{e:?}");
         }
-        let e = parse(&(good() + "upstream: {}\n")).unwrap_err();
+    }
+
+    #[test]
+    fn no_upstream_key_means_none() {
+        assert_eq!(parse(&good()).unwrap().upstream, None);
+    }
+
+    #[test]
+    fn an_upstream_parses_with_and_without_an_attribution_header() {
+        let with = parse(&(good()
+            + "upstream:\n  host: proxy.corp.example\n  port: 3128\n  attribution_header: X-Maknae-Attribution\n"))
+        .unwrap();
+        assert_eq!(
+            with.upstream,
+            Some(ProxyUpstream {
+                host: "proxy.corp.example".into(),
+                port: 3128,
+                attribution_header: Some("X-Maknae-Attribution".into()),
+            })
+        );
+        for (host, port) in [("10.1.2.3", 8080), ("2001:db8::3", 65535)] {
+            let f = parse(&(good() + &format!("upstream: {{ host: \"{host}\", port: {port} }}\n")))
+                .unwrap();
+            assert_eq!(
+                f.upstream,
+                Some(ProxyUpstream {
+                    host: host.into(),
+                    port,
+                    attribution_header: None,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn an_upstream_refuses_an_unknown_key_a_zero_port_an_empty_host_and_a_bracketed_address() {
+        let e = parse(&(good() + "upstream: { host: up, port: 1, basic: x }\n")).unwrap_err();
         assert_eq!(
             e,
             ConfigError::UnknownKey {
-                section: "proxy.yaml".into(),
-                key: "upstream".into()
+                section: "proxy.yaml/upstream".into(),
+                key: "basic".into()
             }
         );
+        for (upstream, expected) in [
+            ("{ host: up, port: 0 }", "'upstream.port' must not be zero"),
+            ("{ host: up, port: 65536 }", "'upstream.port' is above 65535"),
+            ("{ host: up, port: -1 }", "'upstream.port' must not be negative"),
+            ("{ host: up }", "'upstream.port' is required"),
+            ("{ port: 1 }", "'upstream.host' is required"),
+            ("{ host: \"\", port: 1 }", "'upstream.host' must not be empty"),
+            ("{ host: 7, port: 1 }", "'upstream.host' must be a string"),
+            (
+                "{ host: \"[2001:db8::3]\", port: 1 }",
+                "'upstream.host' '[2001:db8::3]' is bracketed; write an IPv6 address without brackets",
+            ),
+            (
+                "{ host: \"up:3128\", port: 1 }",
+                "'upstream.host' 'up:3128' is not a host name or an address",
+            ),
+            (
+                "{ host: \"up proxy\", port: 1 }",
+                "'upstream.host' 'up proxy' is not a host name or an address",
+            ),
+            (
+                "{ host: up, port: 1, attribution_header: \"\" }",
+                "'upstream.attribution_header' must not be empty",
+            ),
+            (
+                "{ host: up, port: 1, attribution_header: 7 }",
+                "'upstream.attribution_header' must be a string",
+            ),
+            ("[]", "'upstream' must be a mapping"),
+        ] {
+            let text = good() + &format!("upstream: {upstream}\n");
+            assert_eq!(reason(parse(&text)), expected, "{upstream}");
+        }
     }
 
     #[test]
@@ -501,7 +629,7 @@ mod tests {
         let without = good().replace("kernel_socket: /run/x/proxy.sock\n", "");
         assert_eq!(
             parse(&without).unwrap().kernel_socket,
-            ProxyConfig::default().socket_path
+            crate::default_proxy_socket_path()
         );
         let rel = good().replace("/run/x/proxy.sock", "proxy.sock");
         assert_eq!(reason(parse(&rel)), "'kernel_socket' is not absolute");

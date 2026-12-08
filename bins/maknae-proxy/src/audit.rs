@@ -335,9 +335,13 @@ mod tests {
 
     fn hold(r: &Rig, ticket: &str) {
         let d = 7;
-        let _ = r
-            .tickets
-            .admit(ticket.into(), ScreenRule::Named, d, Duration::from_secs(60));
+        let _ = r.tickets.admit(
+            ticket.into(),
+            ScreenRule::Named,
+            d,
+            Duration::from_secs(60),
+            String::new(),
+        );
     }
 
     #[tokio::test]

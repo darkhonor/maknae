@@ -507,6 +507,13 @@ pub fn read_kernel_attribute(
     target: TargetRequired,
     max_bytes: usize,
 ) -> Result<Zeroizing<Vec<u8>>, IoError> {
+    let (full, fd) = open_attribute(path)?;
+    read_attribute(&full, &target, max_bytes, syscall::fstat(&fd), |buf| {
+        nix::unistd::read(&fd, buf)
+    })
+}
+
+fn open_attribute(path: &Path) -> Result<(PathBuf, OwnedFd), IoError> {
     let (anchor, name) = parent_anchor(path, StrategyPref::ForcePortable)?;
     let full = anchor.path.join(&name);
     let name = name
@@ -514,9 +521,27 @@ pub fn read_kernel_attribute(
         .ok_or_else(|| IoError::NonUtf8Component { path: full.clone() })?;
     let fd = syscall::open_read_target(&anchor.fd, name)
         .map_err(|e| crate::checks::map_errno_no_disambiguation(e, &full))?;
-    read_attribute(&full, &target, max_bytes, syscall::fstat(&fd), |buf| {
-        nix::unistd::read(&fd, buf)
-    })
+    Ok((full, fd))
+}
+
+/// A kernel attribute file opened as [`read_kernel_attribute`] opens it, read by the caller.
+pub(crate) struct KernelAttribute(OwnedFd);
+
+impl std::io::Read for KernelAttribute {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        nix::unistd::read(&self.0, buf).map_err(std::io::Error::from)
+    }
+}
+
+pub(crate) fn open_kernel_attribute(
+    path: &Path,
+    target: TargetRequired,
+) -> Result<KernelAttribute, IoError> {
+    let (full, fd) = open_attribute(path)?;
+    let st = syscall::fstat(&fd)
+        .map_err(|errno| crate::checks::map_errno_no_disambiguation(errno, &full))?;
+    crate::checks::check_target(&st, &full, &target)?;
+    Ok(KernelAttribute(fd))
 }
 
 fn read_attribute(
@@ -4151,6 +4176,29 @@ mod tests {
         assert!(matches!(e, IoError::Io { .. }), "got {e:?}");
         let e = read_kernel_attribute(Path::new("/"), t_req(), 64).unwrap_err();
         assert!(matches!(e, IoError::RootAnchor), "got {e:?}");
+    }
+
+    #[test]
+    fn an_opened_kernel_attribute_is_held_to_its_target_and_reads_its_bytes() {
+        use std::io::Read;
+        let d = dir(0o750);
+        let f = attribute(d.path(), b"1\n", 0o666);
+        let mut got = Vec::new();
+        open_kernel_attribute(&f, t_req())
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, b"1\n");
+        let strict = TargetRequired {
+            mode_mask: Some(0o022),
+            ..t_req()
+        };
+        let e = open_kernel_attribute(&f, strict).err().unwrap();
+        assert!(!matches!(e, IoError::Symlink { .. }), "got {e:?}");
+        let link = d.path().join("link");
+        symlink(&f, &link).unwrap();
+        let e = open_kernel_attribute(&link, t_req()).err().unwrap();
+        assert!(matches!(e, IoError::Symlink { .. }), "got {e:?}");
     }
 
     #[test]

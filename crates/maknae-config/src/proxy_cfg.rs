@@ -1,12 +1,17 @@
-//! The `proxy` section (#566): where `maknaed` binds the socket `maknae-proxy` asks.
-//! One key, optional; an unknown key, a non-map section or a relative path is refused.
+//! The `proxy` section (#566): where `maknaed` binds the socket `maknae-proxy` asks, and the
+//! bounds on the proxy identity map (#784). Required; an unknown key, a non-map section, a
+//! relative path or a missing or non-positive bound is refused.
 
 use crate::{ConfigError, Value};
 use std::path::PathBuf;
 
 pub const PROXY_SECTION: &str = "proxy";
 
-pub(crate) const PROXY_KEYS: [&str; 1] = ["socket_path"];
+pub(crate) const PROXY_KEYS: [&str; 3] = [
+    "socket_path",
+    "max_identities",
+    "max_identities_per_subject",
+];
 
 /// The macOS daemon's proxy socket path.
 pub const MACOS_PROXY_SOCKET_PATH: &str = "/usr/local/var/run/maknae-proxy/proxy.sock";
@@ -19,23 +24,37 @@ const DEFAULT_SOCKET_PATH: &str = if cfg!(target_os = "macos") {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyConfig {
     pub socket_path: PathBuf,
+    pub max_identities: usize,
+    pub max_identities_per_subject: usize,
 }
 
-impl Default for ProxyConfig {
-    fn default() -> Self {
-        ProxyConfig {
-            socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
-        }
-    }
+/// The platform's packaged proxy socket path, used when `proxy.socket_path` is absent.
+pub fn default_proxy_socket_path() -> PathBuf {
+    PathBuf::from(DEFAULT_SOCKET_PATH)
 }
 
 fn invalid(reason: &str) -> ConfigError {
     ConfigError::InvalidProxy(reason.to_string())
 }
 
+fn cap(entries: &[(String, Value)], key: &str) -> Result<usize, ConfigError> {
+    match entries.iter().find(|(k, _)| k == key) {
+        None => Err(invalid(&format!("proxy.{key}: required"))),
+        Some((_, Value::Int(n))) => usize::try_from(*n)
+            .ok()
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| invalid(&format!("proxy.{key}: must be at least 1"))),
+        Some(_) => Err(invalid(&format!("proxy.{key}: not an integer"))),
+    }
+}
+
 pub fn proxy_from_section(v: Option<&Value>) -> Result<ProxyConfig, ConfigError> {
     let entries = match v {
-        None => return Ok(ProxyConfig::default()),
+        None => {
+            return Err(ConfigError::MissingSection {
+                section: PROXY_SECTION.into(),
+            })
+        }
         Some(Value::Map(entries)) => entries,
         Some(_) => return Err(invalid("proxy: not a map")),
     };
@@ -46,7 +65,11 @@ pub fn proxy_from_section(v: Option<&Value>) -> Result<ProxyConfig, ConfigError>
         Some((_, Value::Str(_))) => return Err(invalid("proxy.socket_path: not absolute")),
         Some(_) => return Err(invalid("proxy.socket_path: not a string")),
     };
-    Ok(ProxyConfig { socket_path })
+    Ok(ProxyConfig {
+        socket_path,
+        max_identities: cap(entries, "max_identities")?,
+        max_identities_per_subject: cap(entries, "max_identities_per_subject")?,
+    })
 }
 
 #[cfg(test)]
@@ -57,6 +80,12 @@ mod tests {
         Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
     }
 
+    fn with_caps(mut pairs: Vec<(&str, Value)>) -> Value {
+        pairs.push(("max_identities", Value::Int(8)));
+        pairs.push(("max_identities_per_subject", Value::Int(2)));
+        map(pairs)
+    }
+
     fn refusal(r: Result<ProxyConfig, ConfigError>) -> String {
         match r {
             Err(ConfigError::InvalidProxy(m)) => m,
@@ -65,24 +94,69 @@ mod tests {
     }
 
     #[test]
-    fn an_absent_section_or_key_is_the_packaged_path() {
+    fn an_absent_socket_path_is_the_packaged_path() {
         let packaged = if cfg!(target_os = "macos") {
             "/usr/local/var/run/maknae-proxy/proxy.sock"
         } else {
             "/run/maknae/proxy.sock"
         };
-        for v in [None, Some(Value::Map(vec![]))] {
+        assert_eq!(
+            proxy_from_section(Some(&with_caps(vec![]))),
+            Ok(ProxyConfig {
+                socket_path: PathBuf::from(packaged),
+                max_identities: 8,
+                max_identities_per_subject: 2,
+            })
+        );
+        assert_eq!(default_proxy_socket_path(), PathBuf::from(packaged));
+    }
+
+    #[test]
+    fn the_proxy_section_and_its_caps_are_required_and_at_least_one() {
+        assert_eq!(
+            proxy_from_section(None),
+            Err(ConfigError::MissingSection {
+                section: PROXY_SECTION.into()
+            })
+        );
+        for key in ["max_identities", "max_identities_per_subject"] {
+            let other = if key == "max_identities" {
+                "max_identities_per_subject"
+            } else {
+                "max_identities"
+            };
+            let only_other = map(vec![(other, Value::Int(1))]);
             assert_eq!(
-                proxy_from_section(v.as_ref()).unwrap().socket_path,
-                PathBuf::from(packaged)
+                refusal(proxy_from_section(Some(&only_other))),
+                format!("proxy.{key}: required")
+            );
+            for bad in [0, -1] {
+                let v = map(vec![(key, Value::Int(bad)), (other, Value::Int(1))]);
+                assert_eq!(
+                    refusal(proxy_from_section(Some(&v))),
+                    format!("proxy.{key}: must be at least 1")
+                );
+            }
+            let v = map(vec![(key, Value::Str("8".into())), (other, Value::Int(1))]);
+            assert_eq!(
+                refusal(proxy_from_section(Some(&v))),
+                format!("proxy.{key}: not an integer")
             );
         }
-        assert_eq!(ProxyConfig::default().socket_path, PathBuf::from(packaged));
+        let ones = proxy_from_section(Some(&map(vec![
+            ("max_identities", Value::Int(1)),
+            ("max_identities_per_subject", Value::Int(1)),
+        ])))
+        .unwrap();
+        assert_eq!(
+            (ones.max_identities, ones.max_identities_per_subject),
+            (1, 1)
+        );
     }
 
     #[test]
     fn an_absolute_path_is_carried() {
-        let c = proxy_from_section(Some(&map(vec![(
+        let c = proxy_from_section(Some(&with_caps(vec![(
             "socket_path",
             Value::Str("/run/maknae/other.sock".into()),
         )])))

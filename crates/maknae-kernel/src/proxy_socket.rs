@@ -101,6 +101,7 @@ pub(crate) fn site_host(site: &Site) -> String {
     match &site.host {
         SiteHost::Name(name) => name.clone(),
         SiteHost::Addr(addr) => addr.to_string(),
+        SiteHost::Any => "*".to_owned(),
     }
 }
 
@@ -149,13 +150,16 @@ pub(crate) fn connect_request(
     }
 }
 
-/// The first of the grant's sites that allows the target: a literal address is screened to
-/// itself, a name by the engine's public-address screen.
+/// The first of the sites other than `*` that allows the target, else a `*` that does: a
+/// literal address is screened to itself, a name or `*` by the engine's public-address screen.
 pub(crate) fn screen_for(sites: &[Site], host: &str, port: u16) -> Option<ScreenRule> {
-    let site = sites.iter().find(|s| s.allows(host, port))?;
+    let allowing = || sites.iter().filter(|s| s.allows(host, port));
+    let site = allowing()
+        .find(|s| s.host != SiteHost::Any)
+        .or_else(|| allowing().next())?;
     Some(match site.host {
         SiteHost::Addr(addr) => ScreenRule::Literal(addr),
-        SiteHost::Name(_) => ScreenRule::Named,
+        SiteHost::Name(_) | SiteHost::Any => ScreenRule::Named,
     })
 }
 
@@ -607,7 +611,13 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
         (host, port): (&str, u16),
         cited: Cited,
     ) -> Answered {
-        let Some(screen) = screen_for(sites, host, port) else {
+        let screen = match (&grant.origin, self.web.as_deref()) {
+            (GrantOrigin::Web(WebAction::Fetch), Some(web)) => {
+                screen_for(sites, host, port).and_then(|_| screen_for(&web.sites, host, port))
+            }
+            _ => screen_for(sites, host, port),
+        };
+        let Some(screen) = screen else {
             let why = format!("{} is not one of the grant's sites", host_port(host, port));
             return refused(grant, (host, port), Stage::Site, why, cited);
         };
@@ -636,6 +646,11 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
                 capacity_key: grant.subject.clone(),
                 expires_at_unix_ms: unix_ms(grant.expires_at),
                 screen,
+                attribution: format!(
+                    "subject={}; invocation={}",
+                    grant.subject,
+                    grant.invocation.to_hex()
+                ),
             },
             record: Some(record),
             admitted: Some((ticket, held)),
@@ -991,7 +1006,7 @@ mod tests {
             basic.install(basic.compile_from_file().unwrap());
         }
         let pdp = Arc::new(pdp);
-        let identities = Arc::new(ProxyIdentities::default());
+        let identities = Arc::new(ProxyIdentities::new(64, 64));
         let channel = ProxyChannel::new(
             Arc::clone(&pdp),
             Arc::clone(&identities),
@@ -1173,6 +1188,83 @@ mod tests {
     }
 
     #[test]
+    fn a_star_site_screens_every_host_as_named() {
+        let sites = [Site::parse("*").unwrap()];
+        for host in [
+            "example.com",
+            "192.0.2.7",
+            "2001:db8::1",
+            "127.0.0.1",
+            "169.254.169.254",
+        ] {
+            assert_eq!(
+                screen_for(&sites, host, 443),
+                Some(ScreenRule::Named),
+                "{host}"
+            );
+        }
+        assert_eq!(screen_for(&sites, "example.com", 8443), None);
+    }
+
+    #[test]
+    fn a_specific_site_wins_over_star_in_either_order() {
+        let sites =
+            |list: &[&str]| -> Vec<Site> { list.iter().map(|t| Site::parse(t).unwrap()).collect() };
+        let loopback = Some(ScreenRule::Literal("127.0.0.1".parse().unwrap()));
+        for list in [["*", "127.0.0.1"], ["127.0.0.1", "*"]] {
+            assert_eq!(
+                screen_for(&sites(&list), "127.0.0.1", 443),
+                loopback,
+                "{list:?}"
+            );
+        }
+        for list in [["*", "example.com"], ["example.com", "*"]] {
+            assert_eq!(
+                screen_for(&sites(&list), "192.0.2.7", 443),
+                Some(ScreenRule::Named),
+                "{list:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_web_fetch_under_star_screens_a_literal_url_host_as_named() {
+        let web = |sites: &[&str]| WebConfig {
+            proxy: "127.0.0.1:8899".parse().unwrap(),
+            sites: sites.iter().map(|t| Site::parse(t).unwrap()).collect(),
+            max_bytes: 1,
+            timeout_ms: 1,
+            search: None,
+        };
+        let fetch = |host: &str| {
+            let mut g = grant();
+            g.origin = GrantOrigin::Web(WebAction::Fetch);
+            g.sites = vec![Site::parse(&format!("{host}:80")).unwrap()];
+            g
+        };
+        let screen = |a: &Answered| match &a.reply {
+            ProxyReply::Admit { screen, .. } => *screen,
+            other => panic!("not admitted: {other:?}"),
+        };
+        let f = fixture_web(USER_BINDINGS, Some(web(&["*"])));
+        for host in ["169.254.169.254", "127.0.0.1"] {
+            let identity = f.identities.mint(fetch(host), now()).unwrap();
+            let a = f.channel.answer(connect(&identity, host, 80), now()).await;
+            assert_eq!(screen(&a), ScreenRule::Named, "{host}");
+        }
+        let f = fixture_web(USER_BINDINGS, Some(web(&["192.0.2.7"])));
+        let identity = f.identities.mint(fetch("192.0.2.7"), now()).unwrap();
+        let a = f
+            .channel
+            .answer(connect(&identity, "192.0.2.7", 80), now())
+            .await;
+        assert_eq!(
+            screen(&a),
+            ScreenRule::Literal("192.0.2.7".parse().unwrap())
+        );
+    }
+
+    #[test]
     fn the_request_carries_the_grants_subject_and_the_stamped_bag() {
         let mut g = grant();
         g.lane = maknae_security::Lane::Remote;
@@ -1333,7 +1425,7 @@ mod tests {
     async fn an_unknown_or_expired_identity_is_challenged_counted_and_never_recorded() {
         let f = fixture(USER_BINDINGS);
         let live = f.identities.mint(grant(), now()).unwrap();
-        let stranger = ProxyIdentities::default().mint(grant(), now()).unwrap();
+        let stranger = ProxyIdentities::new(64, 64).mint(grant(), now()).unwrap();
         let rec = trail(Recorder::default(), 0);
         for (identity, when) in [(&stranger, now()), (&live, at(2_000)), (&live, at(3_000))] {
             let answered = f
@@ -1454,6 +1546,7 @@ mod tests {
                 capacity_key,
                 expires_at_unix_ms,
                 screen: got,
+                ..
             } = &a.reply
             else {
                 panic!("not admitted: {a:?}");
@@ -1498,6 +1591,46 @@ mod tests {
             )
             .await;
         assert!(matches!(a.reply, ProxyReply::Admit { .. }), "{a:?}");
+    }
+
+    #[tokio::test]
+    async fn an_admit_carries_the_subject_and_invocation_and_never_the_identity() {
+        let f = fixture(USER_BINDINGS);
+        let person = grant();
+        let mut agent = grant();
+        agent.invocation = InvocationId([0x57; 16]);
+        agent.subject = "sentinel-566-agent-account".into();
+        agent.run_as_uid = 2001;
+        agent.stamp = GrantStamp::Agent {
+            agent: maknae_config::AgentId::parse("hobi").unwrap(),
+            task: None,
+        };
+        for (g, uid) in [(person, nobody()), (agent, 2001)] {
+            let expected = format!(
+                "subject={}; invocation={}",
+                g.subject,
+                g.invocation.to_hex()
+            );
+            let identity = f.identities.mint(g, now()).unwrap();
+            let a = f
+                .channel
+                .answer(
+                    decide(
+                        &identity,
+                        "example.com",
+                        443,
+                        Some(uid),
+                        ProxyMethod::Connect,
+                    ),
+                    now(),
+                )
+                .await;
+            let ProxyReply::Admit { attribution, .. } = &a.reply else {
+                panic!("not admitted: {a:?}");
+            };
+            assert_eq!(*attribution, expected);
+            assert!(!attribution.contains(identity.as_str()));
+        }
     }
 
     #[tokio::test]
@@ -2353,7 +2486,7 @@ mod tests {
         obligations: &[&str],
         timeout: Duration,
     ) -> (Arc<ProxyIdentities>, ProxyChannel<Stubbed<Permits>>) {
-        let identities = Arc::new(ProxyIdentities::default());
+        let identities = Arc::new(ProxyIdentities::new(64, 64));
         let pdp = Arc::new(Stubbed(Permits(
             obligations.iter().map(|o| obligation(o)).collect(),
         )));
@@ -2408,7 +2541,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_decision_that_does_not_finish_in_time_is_unavailable() {
-        let identities = Arc::new(ProxyIdentities::default());
+        let identities = Arc::new(ProxyIdentities::new(64, 64));
         let channel = ProxyChannel::new(
             Arc::new(Stubbed(Slow)),
             Arc::clone(&identities),

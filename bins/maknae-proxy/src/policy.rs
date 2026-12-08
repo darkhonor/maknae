@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use http::StatusCode;
+use maknae_config::ProxyUpstream;
 use maknae_io::Zeroizing;
 use maknae_proto::{ProxyFrame, ProxyIdentityHex, ProxyMethod, ProxyReply};
 use microkosmos_proxy_engine::{
     Admission, BoxFuture, CapacityKey, Decision, PeerAddr, Policy, ProxyCredential, ProxyRequest,
-    RequestKind, Route, Ticket,
+    RequestKind, Route, Ticket, UpstreamId,
 };
 
 use crate::audit::{Journal, Outcome, Reporter};
@@ -32,6 +33,14 @@ pub(crate) struct KernelPolicy {
     pub(crate) reporter: Arc<Reporter>,
     pub(crate) lookup: PeerLookup,
     pub(crate) proc_net_max_bytes: usize,
+    pub(crate) route: Route,
+}
+
+pub(crate) fn route(upstream: Option<&ProxyUpstream>) -> Route {
+    match upstream {
+        Some(_) => Route::Chain(UpstreamId(0)),
+        None => Route::Direct,
+    }
 }
 
 fn challenge() -> Decision {
@@ -96,6 +105,7 @@ pub(crate) fn settle(
     digest: u64,
     tickets: &Arc<Tickets>,
     journal: &Journal,
+    route: Route,
 ) -> Decision {
     let unavailable = |why: &str| {
         journal(format!("maknae-proxy: {UNAVAILABLE}: {why}"));
@@ -108,15 +118,16 @@ pub(crate) fn settle(
             capacity_key,
             expires_at_unix_ms,
             screen,
+            attribution,
         }) => {
             let expires_in =
                 Duration::from_millis(expires_at_unix_ms).saturating_sub(since_epoch());
-            let revocation = tickets.admit(ticket.clone(), screen, digest, expires_in);
+            let revocation = tickets.admit(ticket.clone(), screen, digest, expires_in, attribution);
             Decision::Admit(Admission {
                 ticket: Ticket::new(ticket),
                 capacity_key: CapacityKey::new(capacity_key),
                 revocation,
-                route: Route::Direct,
+                route,
             })
         }
         Ok(ProxyReply::Challenge) => {
@@ -172,10 +183,11 @@ impl Policy for KernelPolicy {
             let kernel = Arc::clone(&self.kernel);
             let tickets = Arc::clone(&self.tickets);
             let reporter = Arc::clone(&self.reporter);
+            let route = self.route.clone();
             tokio::spawn(async move {
                 let reply = kernel.exchange(&frame).await;
                 drop(frame);
-                let decision = settle(reply, digest, &tickets, &reporter.journal);
+                let decision = settle(reply, digest, &tickets, &reporter.journal, route);
                 if let Err(unclaimed) = tx.send(decision) {
                     abandon(unclaimed, &reporter);
                 }
@@ -305,6 +317,7 @@ mod tests {
             capacity_key: "subject-566".into(),
             expires_at_unix_ms,
             screen: ScreenRule::Literal("192.0.2.7".parse().unwrap()),
+            attribution: format!("subject=sentinel-566; invocation={ticket}"),
         }
     }
 
@@ -319,7 +332,7 @@ mod tests {
     async fn an_admit_is_held_with_its_screen_and_routes_direct() {
         let t = Arc::new(Tickets::default());
         let (j, lines) = capture::journal();
-        let d = settle(Ok(admit("t1", now_ms() + 60_000)), 1, &t, &j);
+        let d = settle(Ok(admit("t1", now_ms() + 60_000)), 1, &t, &j, Route::Direct);
         let Decision::Admit(a) = d else {
             panic!("not admitted")
         };
@@ -337,10 +350,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_admit_routes_direct_without_an_upstream_and_chain_with_one() {
+        let upstream = ProxyUpstream {
+            host: "proxy.corp.example".into(),
+            port: 3128,
+            attribution_header: None,
+        };
+        assert!(matches!(route(None), Route::Direct));
+        assert!(matches!(
+            route(Some(&upstream)),
+            Route::Chain(UpstreamId(0))
+        ));
+        let t = Arc::new(Tickets::default());
+        let (j, _) = capture::journal();
+        for (ticket, routed) in [("t1", route(None)), ("t2", route(Some(&upstream)))] {
+            let chained = matches!(routed, Route::Chain(_));
+            let Decision::Admit(a) =
+                settle(Ok(admit(ticket, now_ms() + 60_000)), 1, &t, &j, routed)
+            else {
+                panic!("not admitted")
+            };
+            assert_eq!(matches!(a.route, Route::Chain(UpstreamId(0))), chained);
+            assert_eq!(matches!(a.route, Route::Direct), !chained);
+            assert_eq!(
+                t.attribution_of(ticket),
+                Some(format!("subject=sentinel-566; invocation={ticket}"))
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn an_admit_revokes_at_its_expiry() {
         let t = Arc::new(Tickets::default());
         let (j, _) = capture::journal();
-        let Decision::Admit(a) = settle(Ok(admit("t1", now_ms() + 100)), 1, &t, &j) else {
+        let Decision::Admit(a) = settle(Ok(admit("t1", now_ms() + 100)), 1, &t, &j, Route::Direct)
+        else {
             panic!("not admitted")
         };
         let mut r = a.revocation;
@@ -352,7 +396,7 @@ mod tests {
     async fn an_expiry_already_past_revokes_at_once() {
         let t = Arc::new(Tickets::default());
         let (j, _) = capture::journal();
-        let Decision::Admit(a) = settle(Ok(admit("t1", 1)), 1, &t, &j) else {
+        let Decision::Admit(a) = settle(Ok(admit("t1", 1)), 1, &t, &j, Route::Direct) else {
             panic!("not admitted")
         };
         let mut r = a.revocation;
@@ -364,13 +408,17 @@ mod tests {
     async fn a_challenge_challenges_and_revokes_the_identitys_tickets() {
         let t = Arc::new(Tickets::default());
         let (j, _) = capture::journal();
-        let Decision::Admit(a) = settle(Ok(admit("t1", now_ms() + 60_000)), 9, &t, &j) else {
+        let Decision::Admit(a) =
+            settle(Ok(admit("t1", now_ms() + 60_000)), 9, &t, &j, Route::Direct)
+        else {
             panic!("not admitted")
         };
-        let Decision::Admit(other) = settle(Ok(admit("t2", now_ms() + 60_000)), 8, &t, &j) else {
+        let Decision::Admit(other) =
+            settle(Ok(admit("t2", now_ms() + 60_000)), 8, &t, &j, Route::Direct)
+        else {
             panic!("not admitted")
         };
-        let d = settle(Ok(ProxyReply::Challenge), 9, &t, &j);
+        let d = settle(Ok(ProxyReply::Challenge), 9, &t, &j, Route::Direct);
         assert!(matches!(d, Decision::Challenge { realm } if realm == "maknae"));
         let mut r = a.revocation;
         let fired = tokio::time::timeout(Duration::from_secs(1), r.fired()).await;
@@ -389,7 +437,7 @@ mod tests {
             reason: "not permitted".into(),
         };
         assert_eq!(
-            refusal(&settle(Ok(refuse(403)), 1, &t, &j)),
+            refusal(&settle(Ok(refuse(403)), 1, &t, &j, Route::Direct)),
             Some((StatusCode::FORBIDDEN, "not permitted".into()))
         );
         for (sent, kept) in [
@@ -404,7 +452,7 @@ mod tests {
             (599, StatusCode::from_u16(599).unwrap()),
         ] {
             assert_eq!(
-                refusal(&settle(Ok(refuse(sent)), 1, &t, &j)).map(|r| r.0),
+                refusal(&settle(Ok(refuse(sent)), 1, &t, &j, Route::Direct)).map(|r| r.0),
                 Some(kept),
                 "{sent}"
             );
@@ -412,11 +460,17 @@ mod tests {
         assert!(lines.lock().unwrap().is_empty());
         let unavailable = Some((StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE.to_owned()));
         assert_eq!(
-            refusal(&settle(Err("connect: refused".into()), 1, &t, &j)),
+            refusal(&settle(
+                Err("connect: refused".into()),
+                1,
+                &t,
+                &j,
+                Route::Direct
+            )),
             unavailable
         );
         assert_eq!(
-            refusal(&settle(Ok(ProxyReply::Recorded), 1, &t, &j)),
+            refusal(&settle(Ok(ProxyReply::Recorded), 1, &t, &j, Route::Direct)),
             unavailable
         );
         assert_eq!(
@@ -460,6 +514,7 @@ mod tests {
             reporter,
             lookup: Arc::new(|_, _, _| Ok(7)),
             proc_net_max_bytes: 1,
+            route: Route::Direct,
         };
         let req = ProxyRequest::new(
             RequestKind::Tunnel,

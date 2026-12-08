@@ -553,8 +553,9 @@ Every refusal on this path answers the caller the same way, `not authorized`, wh
 | `gitea.local:3000` | that host on exactly port 3000 |
 | `10.1.2.3`, `10.1.2.3:8443` | that IPv4 address, on 443 and 80, or on the named port |
 | `[2001:db8::1]`, `[2001:db8::1]:8443` | that IPv6 address, bracketed, on 443 and 80, or on the named port |
+| `"*"`, `"*:8443"` | every host, on 443 and 80, or on the named port |
 
-A port is 1 to 65535, written in decimal digits. Host names are compared without regard to case. A literal `*` or any pattern (`*.github.com`, `github.*`) is refused: there is no wildcard site. A `host` with no port means 443 and 80 (80 is new with `maknae-proxy`: a plain `http://` request to the site is forwarded, `ADR-0036` amendment 2026-12-01); name the port when only one is wanted. A site that is an address literal reaches exactly that address; a site that names a host reaches public addresses and, because an administrator named it, private, shared (`100.64.0.0/10`) and unique-local addresses, but never loopback, link-local, unspecified or multicast ones. `maknae-proxy` is the only path: a tool reaches a site only through the proxy and only on a connection `maknaed` decided against the entry's sites (§2.10). Each connection is decided on the entry installed when it opens: removing a site, or disabling or removing the entry, refuses the invocation's next connection to it, though a tunnel already open runs until the invocation's deadline. Sites are compared as written, not by the ports they allow, so narrowing a site's ports (`example.com` to `example.com:443`) withdraws the site entirely from every invocation granted the old form: its next connection to that host is refused on every port, and a new call is granted the new form.
+A port is 1 to 65535, written in decimal digits. Host names are compared without regard to case. In YAML `*` must be quoted (`sites: ["*"]`): unquoted it is an alias, and the file is refused. `*` is the only wildcard: a pattern (`*.github.com`, `github.*`, `a*b`, `**`) is refused. A `*` site reaches what a site that names a host reaches, whether the tool asks for a name or an address: public, private, shared and unique-local addresses, and on a direct route never loopback, link-local (`169.254.169.254` included), unspecified or multicast ones. With `upstream` set in `proxy.yaml` the proxy screens no address, so a `*` or named site reaches whatever the upstream reaches, the upstream host's own loopback and link-local addresses included (§2.10, upstream chaining). When a site other than `*` also allows the target, that site decides how it is screened, whatever the order of the list, so a listed address literal still reaches exactly that address. An entry that holds a credential and has network may not list `*`, because the credential would be released to every server; such an entry is disabled at load (``a credentialed entry may not list the `*` site: its credential would be released to every server``). A `host` with no port means 443 and 80 (80 is new with `maknae-proxy`: a plain `http://` request to the site is forwarded, `ADR-0036` amendment 2026-12-01); name the port when only one is wanted. A site that is an address literal reaches exactly that address; a site that names a host reaches public addresses and, because an administrator named it, private, shared (`100.64.0.0/10`) and unique-local addresses, but never loopback, link-local, unspecified or multicast ones. `maknae-proxy` is the only path: a tool reaches a site only through the proxy and only on a connection `maknaed` decided against the entry's sites (§2.10). Each connection is decided on the entry installed when it opens: removing a site, or disabling or removing the entry, refuses the invocation's next connection to it, though a tunnel already open runs until the invocation's deadline. Sites are compared as written, not by the ports they allow, so narrowing a site's ports (`example.com` to `example.com:443`) withdraws the site entirely from every invocation granted the old form: its next connection to that host is refused on every port, and a new call is granted the new form.
 
 **The tool catalog (`tool.catalog`).** A subject fetches its own catalog with the action `tool.catalog`: each enabled entry its `Tool(...)` grants reach, with the entry's own `subcommands` that some effective allow overlaps and no deny covers, and every forge (§6.6), whether or not one of its entries binds `git`. It never carries an entry's image, isolation, network, volumes, resources, `deny_args` or credential class. The packaged `authz.yaml` grants `tool.catalog` to `admin` and `user`, and every agent holds it through its tasks right (§6.4). It is grantable in `roles:`, and a `subjects:` entry's `actions:` limit refuses it like any other limited term. A contained subject is refused `tool.catalog` and its catalog is empty, and an agent's catalog leaves out every entry whose credential class has no reach check. The catalog is a menu, not a permission: the PDP decides every tool call, whatever the catalog lists.
 
@@ -637,6 +638,10 @@ capacity:
   total: 4096
   per_subject: 64
 proc_net_max_bytes: 4194304
+# upstream:
+#   host: proxy.corp.example
+#   port: 3128
+#   attribution_header: X-Maknae-Attribution
 ```
 
 | Key | Type, unit | Required | Meaning |
@@ -650,7 +655,7 @@ proc_net_max_bytes: 4194304
 | `bounds.challenges` | count | yes | `407` challenges allowed per connection. **Zero is allowed** and means no retry: a client that sends no credential with its first request is refused and not re-challenged. Git's `anyauth` needs at least 1. |
 | `bounds.resolve_ms` | milliseconds | yes | Time for name resolution. |
 | `bounds.connect_ms` | milliseconds | yes | Time for the whole connect stage. |
-| `bounds.chain_ms` | milliseconds | yes | Time for a chained-proxy handshake. Required, though chaining is not built; it has no effect. |
+| `bounds.chain_ms` | milliseconds | yes | Time for the `CONNECT` handshake with the upstream proxy. Required; it has no effect without `upstream`. |
 | `bounds.upstream_head_ms` | milliseconds | yes | Time to read an upstream response head. |
 | `bounds.idle_ms` | milliseconds | yes | Idle time after which a relay closes. |
 | `bounds.stall_ms` | milliseconds | yes | Time a single direction may make no progress. |
@@ -663,9 +668,15 @@ proc_net_max_bytes: 4194304
 | `capacity.per_peer_ip` | count | yes | Connections admitted at once from one client address, before the identity is read. The proxy listens on loopback, where every local process shares one address, so this is a host-wide limit rather than a per-client one; it ships equal to `peer_total`. Any local user can hold these slots (ADR-0036 amendment 2026-12-01, statement 11). |
 | `capacity.total` | count | yes | Tunnels held at once, after `maknaed` admits them. Each tunnel also holds a connection slot, so at most `peer_total` are ever held. |
 | `capacity.per_subject` | count | yes | Tunnels held at once under one subject, so one subject cannot hold all of `total`. |
-| `proc_net_max_bytes` | bytes | yes | The most the proxy reads of `/proc/net/tcp` or `/proc/net/tcp6` to find a client's owner. A table larger than this refuses the connection `503`. |
+| `proc_net_max_bytes` | bytes | yes | The most the proxy reads of each of `/proc/net/tcp` and `/proc/net/tcp6` to find a client's owner. It stops at the connection's row; a connection with no row within this bound in either table is refused `503`. |
+| `upstream` | mapping | no | The one upstream proxy every admitted request is chained through. Absent, every request goes straight to its target. Any key other than the three below refuses the load. |
+| `upstream.host` | string | yes, in `upstream` | A host name or an IP address. Write an IPv6 address without brackets (`2001:db8::3`); a bracketed one refuses the load. |
+| `upstream.port` | integer | yes, in `upstream` | 1 to 65535. |
+| `upstream.attribution_header` | header name | no | The header that carries the attribution on the chained leg. Absent, none is sent. A name that is not a valid header name, or one the engine reserves (`Host`, `Via`, `Forwarded`, `Content-Length` or a hop-by-hop header such as `Proxy-Authorization`), refuses the start, naming the key. |
 
-**Zero.** Every count, size and duration must be a positive integer; zero refuses the load (`'bounds.decide_ms' must not be zero`) except `bounds.challenges`. Negative and non-integer values refuse it, and so does a duration over the engine's 100-year limit. The `*_ms` values must be at most that, and the engine also checks the limits in the table (`head_max_bytes`, `head_max_count`); a refusal names the `proxy.yaml` key. There is no upstream and no attribution-header key: chaining is not built.
+**Zero.** Every count, size and duration must be a positive integer; zero refuses the load (`'bounds.decide_ms' must not be zero`) except `bounds.challenges`. Negative and non-integer values refuse it, and so does a duration over the engine's 100-year limit. The `*_ms` values must be at most that, and the engine also checks the limits in the table (`head_max_bytes`, `head_max_count`); a refusal names the `proxy.yaml` key.
+
+**Upstream chaining.** With `upstream` set, the proxy still asks `maknaed` to decide every request and still holds the ticket, but it connects to the upstream instead of the target: a tunnel is a `CONNECT` to the upstream, and a plain `http://` request is forwarded to the upstream in absolute form. The proxy sends no credential to the upstream, and the leg is plain HTTP. With `attribution_header` set, the `CONNECT` and each forwarded request carry that header with `subject=<subject>; invocation=<invocation id>`: the subject is the person's username, or the agent's account for an agent's call, and the invocation id is the one in the `tool.invoke` and connection audit records. It never carries the proxy identity. A copy the client sent is removed first. A subject that cannot be written as a header value (it holds a control or non-ASCII character) sends no header, and the request still goes. A plain `http://` request's destination also receives the header unless the upstream removes it before forwarding, so configure the upstream to drop it on the way out. On a chained route the upstream resolves the target name, so the proxy screens no address: what the upstream reaches, a grant reaches, internal hosts included. A ticket revoked or expired between the decision and the connect still opens the connection to the upstream and sends its `CONNECT`; the relay is cut when the revocation fires. The value crosses the network in clear text, so trust the header only from the proxy's host, which is the upstream's configuration (ADR-0036 amendment 2026-12-07, residuals C1 to C5). An upstream `407`, or on a tunnel any answer other than `2xx`, refuses the request `502` (`refused: chain` in the connection record), and a tunnel the upstream does not answer within `chain_ms` is refused `504`. An upstream the proxy cannot connect to refuses the request `502` (`refused: connect`), or `504` past `connect_ms` (see the runbook).
 
 ## 3. Sections and precedence
 
@@ -685,7 +696,7 @@ proc_net_max_bytes: 4194304
 > | `egress` | `socket_path`, `deadline_ms` (§6.2) |
 > | `deployment` | `mode`, `account_source` (§6.5) |
 > | `board` | `enabled` (§6.7) |
-> | `proxy` | `socket_path` (§6.8) |
+> | `proxy` | `socket_path`, `max_identities`, `max_identities_per_subject` (§6.8) |
 > | `web` | `proxy`, `sites`, `max_bytes`, `timeout_ms`, `search` (§6.9) |
 > | `web.search` | `engine`, `url` (§6.9) |
 >
@@ -748,7 +759,7 @@ maknae baseline-accept <hash>        # the 64-character hash baseline-show print
 |---|---|
 | `principal`, and `providers` while it stays non-empty | **live**: the next decision uses it |
 | `audit.readers` | **live**: no restart; `maknaed` reads nothing from it. The grant follows the file: the packages and the runbook's "Grant the declared readers" block read `maknae.yaml`, and the accept records the list and resolves each account (§6.3) |
-| everything else, including all of `core.handling`: adding the block, the ceiling and its level, `accreditation_ref` and `policy` (the classification system); every other `core` key, `vault`, `deployment`, `transport`, `egress`, `forges`, `board`, `web`, `lake`, the other `audit` keys, `providers` going from empty to non-empty or back, and a section added or removed | **by restart** |
+| everything else, including all of `core.handling`: adding the block, the ceiling and its level, `accreditation_ref` and `policy` (the classification system); every other `core` key, `vault`, `deployment`, `transport`, `egress`, `forges`, `board`, `proxy`, `web`, `lake`, the other `audit` keys, `providers` going from empty to non-empty or back, and a section added or removed | **by restart** |
 
 A set that contains any restart change applies by restart as a whole. A live accept is persisted, then installed in one step once the decisions in flight have finished; no decision sees part of it. A restart accept is persisted and checkpointed, then `maknaed` stops admitting connections (each is closed unserved, recorded as `connect` denied `draining to apply an accepted baseline`), lets the requests in flight finish under the old baseline, and exits **6**. systemd (`Restart=on-failure`) and launchd (`KeepAlive` with `SuccessfulExit` false) start it again, and the new process runs the accepted baseline. A live accept whose install fails after the persist applies by restart in the same way. A restart accept whose persist fails after admission stopped exits 1, and the supervisor restarts the daemon on the unchanged baseline, with the set still pending.
 
@@ -1498,16 +1509,20 @@ board:
 
 ### 6.8 The `proxy` section (#566)
 
-Where `maknaed` binds the socket `maknae-proxy` asks. One key, optional; a deployment on the packaged layout needs no `proxy` block.
+Where `maknaed` binds the socket `maknae-proxy` asks, and the bounds on its proxy identity map (#784). The section is required: without it `maknaed` refuses to start (`required config section 'proxy' is missing`).
 
 ```yaml
 proxy:
-  socket_path: /run/maknae/proxy.sock   # the default on Linux
+  socket_path: /run/maknae/proxy.sock   # optional; the default on Linux
+  max_identities: 4096
+  max_identities_per_subject: 256
 ```
 
-- **`socket_path`** is an absolute path. The default is `/run/maknae/proxy.sock` on Linux and `/usr/local/var/run/maknae-proxy/proxy.sock` on macOS. `maknaed` creates the socket `_maknae:_maknae-proxy 0660`, answers only the `_maknae-proxy` uid, and reads the peer uid before the first byte. A relative path, a non-string value, a non-map `proxy` and any other key under `proxy` refuse boot (`invalid proxy config: proxy.socket_path: not absolute`). Keep it equal to `proxy.yaml`'s `kernel_socket` (§2.10).
+- **`max_identities`** (required) is the most proxy identities `maknaed` holds at once, and **`max_identities_per_subject`** (required) the most one subject holds: one person, by username, or one agent, by its account. Each is an integer of at least 1, with no default. `maknaed` mints an identity for each permitted `tool.invoke` of an entry routed through `maknae-proxy` and for each permitted `web.fetch` or `web.search`, and holds it until its deadline. Before it mints one it drops the identities whose deadline has passed, so only live ones count. When the map is at either bound, the call is refused with posture `unavailable`, and the caller is answered `not authorized` and recorded once, with the reason `tool.invoke: the proxy identity map is full` or `web: the proxy identity map is full`. The shipped values, which `maknae enroll` also writes, are starting points that **have not been measured**. A missing bound, a value below 1 and a non-integer refuse boot (`invalid proxy config: proxy.max_identities: required`, `... must be at least 1`, `... not an integer`).
+- **`socket_path`** is optional, an absolute path. The default is `/run/maknae/proxy.sock` on Linux and `/usr/local/var/run/maknae-proxy/proxy.sock` on macOS. `maknaed` creates the socket `_maknae:_maknae-proxy 0660`, answers only the `_maknae-proxy` uid, and reads the peer uid before the first byte. A relative path, a non-string value, a non-map `proxy` and any other key under `proxy` refuse boot (`invalid proxy config: proxy.socket_path: not absolute`). Keep it equal to `proxy.yaml`'s `kernel_socket` (§2.10).
 - A mode with no client listener leaves the socket unbound, and `maknaed` says so in the journal (`maknaed: <path> is not bound: <why>`).
 - The proxy's own bounds are not here; they are `proxy.yaml` (§2.10).
+- An edit applies by `maknae baseline-accept` and a restart (§3.2), never by `SIGHUP`. `maknae config-show` discloses all three keys.
 
 ### 6.9 The `web` section (#566)
 
@@ -1527,7 +1542,7 @@ web:
 | Key | Type, unit | Required | Meaning |
 |---|---|---|---|
 | `proxy` | `ip:port` | yes | The `maknae-proxy` listener the tools connect to. Loopback only, and a port other than 0. **It must equal one of `proxy.yaml`'s `listen:` addresses** (§2.10); `maknaed` does not read `proxy.yaml`, so nothing checks that they agree. On Linux the tool reads `/proc/net/tcp` and `/proc/net/tcp6` before it sends the identity and refuses the call unless the listener at this address is the `_maknae-proxy` account's. macOS reads no listener owner, so there a value that names another listener sends it the call's identity and URL. |
-| `sites` | list of sites | yes, at least one | The sites `web_fetch` may reach, for people and agents alike, in the `tools.yaml` site grammar (§2.8): `host`, `host:port`, `[v6]`, `[v6]:port` or an address. A portless site admits ports 443 and 80, as in `tools.yaml`, for `http` and `https` URLs alike. There is no `*` site. |
+| `sites` | list of sites | yes, at least one | The sites `web_fetch` may reach, for people and agents alike, in the `tools.yaml` site grammar (§2.8): `host`, `host:port`, `[v6]`, `[v6]:port` or an address. A portless site admits ports 443 and 80, as in `tools.yaml`, for `http` and `https` URLs alike. `"*"` (quoted) admits every host; a fetch is screened by the `web.sites` entry that allows its target, so under `"*"` a URL naming a loopback or link-local address is refused on a direct route (with `upstream` set, the upstream decides what it reaches), and a site other than `*` that allows the target decides the screen. |
 | `max_bytes` | bytes | yes | The most bytes of a response body one call reads; the connection is dropped there, and the text is cut on a character boundary and marked truncated. The tool reserves this much for each call before it reads, so a value it cannot hold refuses the call. No default; the shipped example's value **has not been measured**. |
 | `timeout_ms` | milliseconds | yes | The bound on one call, and the lifetime of its proxy identity. No default. |
 | `search` | map | no | The search engine `web_search` asks. Without it only `web_fetch` is offered, and `web_search` is refused `web search is not configured`. `engine: duckduckgo` takes no `url` and reaches `html.duckduckgo.com:443`. `engine: searxng` needs `url`, an `http` or `https` URL with a host and no userinfo, query or fragment; the search is `<url>/search?format=json&q=<query>`, and the engine's host and port are the only site a search reaches. The engine's site need not be in `sites`. |
@@ -1601,7 +1616,7 @@ boot gate (`crates/maknae-kernel/src/boot_gate.rs`).
 | A duplicate section name in the registration | `DuplicateSpec` |
 | `egress-bounds.yaml` read but refused: a missing `vault` block or key, a fragment outside `[A-Za-z0-9._/-]` or with an empty, `.`, `..` or `data` segment, a value over 256 bytes, a `call_timeout_ms` that is not an integer or is outside `1000..=440000` (§6.1.3). Reads `egress-bounds.yaml: <reason>`; an unknown key such as `key_vault_path_prefix` or `approle_mount` is `UnknownKey` | `InvalidEgressBounds` |
 | The `egress` section (§6.2): a non-map section, a value of the wrong type or out of range (#240) | `InvalidEgress` |
-| **A key no parser reads** — in `maknae.yaml`'s `core` (own level), `transport`, `audit`, `principal`, each `providers` entry, each `forges` entry, `egress`, `deployment`, `board`, `web`, `web.search`, `vault` and `vault.user_auth`; in `core.handling` and `core.handling.ceiling`; in `egress-bounds.yaml` and its `vault` block (`egress-bounds.yaml/vault`); in `providers.yaml` at its top level (`providers.yaml`), each entry (`providers.yaml/providers`) and each entry's `key` (`providers.yaml/providers/key`); and at `authz.yaml`'s map levels (the document, `permissions`, each role body under `roles:`/`destinations:`, each `subjects:` entry, and its `permissions`, `actions` and `models` maps — a mistyped ROLE NAME is `UnknownRole`, not this). **Not** `lake` or `core.identity`, which are deliberately open (§3) (#210) | **`UnknownKey`** |
+| **A key no parser reads** — in `maknae.yaml`'s `core` (own level), `transport`, `audit`, `principal`, each `providers` entry, each `forges` entry, `egress`, `deployment`, `board`, `proxy`, `web`, `web.search`, `vault` and `vault.user_auth`; in `core.handling` and `core.handling.ceiling`; in `egress-bounds.yaml` and its `vault` block (`egress-bounds.yaml/vault`); in `providers.yaml` at its top level (`providers.yaml`), each entry (`providers.yaml/providers`) and each entry's `key` (`providers.yaml/providers/key`); and at `authz.yaml`'s map levels (the document, `permissions`, each role body under `roles:`/`destinations:`, each `subjects:` entry, and its `permissions`, `actions` and `models` maps — a mistyped ROLE NAME is `UnknownRole`, not this). **Not** `lake` or `core.identity`, which are deliberately open (§3) (#210) | **`UnknownKey`** |
 | A present-but-malformed `core.handling` ceiling | `InvalidCeiling` |
 | `transport.prompt_max_bytes` outside 65536..=16777216 (default 1048576 since #372; it bounds prompt-class frames only, and control and attempt frames have fixed caps) | `InvalidTransport` |
 | The `providers` section (§6.1): not a list (a null `providers:` included), more than 32 entries, a duplicate `name`, an entry that is not a map, a missing or malformed `name`, `endpoint` or `models`, a malformed `reasoning_effort`, an `output_tokens_field` other than `max_completion_tokens` or `max_tokens`. Reads `invalid provider config: <reason>` | `InvalidProvider` |
@@ -1616,6 +1631,7 @@ boot gate (`crates/maknae-kernel/src/boot_gate.rs`).
 | `audit.readers` not a list of strings, an entry outside `^[a-z_][a-z0-9_-]{0,30}[$]?$`, or a name listed twice (§6.3) | `InvalidAudit` |
 | The `deployment` section (§6.5) absent or not a map, `mode` missing, not a string or not one of the three: `invalid deployment config: deployment.mode: <what was found>; it must be one of linux-host, macos-host, container`. An `account_source` other than `userdb` or `none`, `userdb` on `macos-host`, or any `account_source` on `container`: `invalid deployment config: deployment.account_source: <reason>` | `InvalidDeployment` |
 | The `board` section (§6.7) not a map, or `board.enabled` not a boolean: `invalid board config: board: not a map` or `invalid board config: board.enabled: not a boolean` | `InvalidBoard` |
+| The `proxy` section (§6.8) not a map; `socket_path` not an absolute path or not a string; `max_identities` or `max_identities_per_subject` missing, not an integer or below 1: `invalid proxy config: proxy.<key>: <reason>`, for example `invalid proxy config: proxy.max_identities: required` | `InvalidProxy` |
 | The `web` section (§6.9) not a map; `proxy` missing, not a loopback `ip:port` or port 0; `sites` missing, empty or holding an entry that is not a site; `max_bytes` or `timeout_ms` missing, not an integer or not positive; `search` not a map, `engine` missing or not `searxng` or `duckduckgo`, a `searxng` engine without an `http` or `https` `url` with a host and no userinfo, query or fragment, or a `duckduckgo` engine with a `url`: `invalid web config: web.<key>: <reason>`, for example `invalid web config: web.sites: empty` | `InvalidWeb` |
 | At an accept or in `sudo maknae audit-readers`: an `audit.readers` account that is missing or refused (§6.3): `audit.readers <name>: <why>` | `InvalidAudit` |
 
@@ -1642,11 +1658,14 @@ core:
     urn_root: "urn:maknae"
 deployment:
   mode: linux-host
+proxy:
+  max_identities: 4096
+  max_identities_per_subject: 256
 ```
 
-`deployment` cannot be dropped (§6.5): without it, an empty `maknae.yaml` included, the
-daemon refuses to start, naming `deployment.mode`. Without `core` it still runs at the
-Public baseline.
+`deployment` and `proxy` cannot be dropped (§6.5, §6.8): without either, an empty
+`maknae.yaml` included, the daemon refuses to start, naming `deployment.mode` or the
+`proxy` section. Without `core` it still runs at the Public baseline.
 
 ### 9.2 CUI — a private-network deployment
 
@@ -1674,6 +1693,9 @@ core:
     accreditation_ref: "ATO-2026-0042"
 deployment:
   mode: linux-host
+proxy:
+  max_identities: 4096
+  max_identities_per_subject: 256
 ```
 
 > Remember: the whole block is required and strict. Setting only `cui_permitted: true`

@@ -157,6 +157,14 @@ col = 3
 row = 5
 kind = "external"
 
+[[node]]
+id = "upstream"
+label = "upstream proxy"
+sub = "external · proxy.yaml upstream"
+col = 2
+row = 6
+kind = "external"
+
 # --- interfaces ------------------------------------------------------------
 
 [[iface]]
@@ -265,7 +273,7 @@ to = "proxy"
 status = "built"
 mechanism = "TCP to the loopback listeners 127.0.0.1:9797 and [::1]:9797 (proxy.yaml `listen:`; a non-loopback address is refused at load); a plain http request is forwarded in absolute form and an https request is a CONNECT; the client sends `Proxy-Authorization: Basic` over `maknae:<identity>`, where the identity is 64 lowercase hex characters. On Linux the connecting uid is read from /proc/net/tcp and /proc/net/tcp6; on macOS it is not read and the identity is a bearer. A person's `web_fetch` and `web_search` reach the listeners from the `maknae` loop at `web.proxy`, under a per-call identity, after the loop has checked on Linux that the listener is `_maknae-proxy`'s. The launch-time identity hand-off is built, but no launch helper is installed (#755): `NoHelper` refuses every launch, so no Maknae-launched tool reaches the listeners yet, and a tool container has no route to them until the relay is built."
 identity = "the proxy identity, decided by maknaed together with the connecting uid; a request without a valid one gets a 407 challenge or a refusal"
-evidence = "packaging/common/proxy.yaml · crates/maknae-config/src/proxy_file.rs:138 · crates/maknae-io/src/tcp_owner.rs:26 · bins/maknae-proxy/src/boot.rs:361 · bins/maknae-proxy/src/boot.rs:464 · crates/maknae-loop/src/launch.rs:106 · crates/maknae-loop/src/launch.rs:203 · crates/maknae-loop/src/web.rs · crates/maknae-kernel/src/web_verb.rs"
+evidence = "packaging/common/proxy.yaml · crates/maknae-config/src/proxy_file.rs:150 · crates/maknae-io/src/tcp_owner.rs:26 · bins/maknae-proxy/src/boot.rs:389 · bins/maknae-proxy/src/boot.rs:492 · crates/maknae-loop/src/launch.rs:106 · crates/maknae-loop/src/launch.rs:203 · crates/maknae-loop/src/web.rs · crates/maknae-kernel/src/web_verb.rs"
 
 [[iface]]
 n = "I13"
@@ -282,9 +290,9 @@ n = "I14"
 from = "proxy"
 to = "site"
 status = "built"
-mechanism = "TCP, opened only after maknaed answers a `net.connect` request with `Admit`; the proxy resolves the host itself, checks the address against the screen rule maknaed returned, and connects to the address it checked. The proxy holds no credential and no policy."
+mechanism = "TCP, opened only after maknaed answers a `net.connect` request with `Admit`, when proxy.yaml names no `upstream`; the proxy resolves the host itself, checks the address against the screen rule maknaed returned, and connects to the address it checked. The proxy holds no credential and no policy. With an `upstream`, the site is reached through it instead (I18)."
 identity = "none presented by the proxy; the admitted site and port come from maknaed's decision"
-evidence = "bins/maknae-proxy/src/policy.rs:106 · bins/maknae-proxy/src/screen.rs:18 · crates/maknae-proto/src/proxy_frame.rs:23"
+evidence = "bins/maknae-proxy/src/policy.rs:116 · bins/maknae-proxy/src/screen.rs:18 · crates/maknae-proto/src/proxy_frame.rs:23"
 
 [[iface]]
 n = "I15"
@@ -293,7 +301,7 @@ to = "proxy"
 status = "built"
 mechanism = "The fence (P4) admits the agent account to the same loopback listeners as I12, at each `listen:` address in proxy.yaml. The Agent Daemon opens these connections itself for the model's `web_fetch` and `web_search`: maknaed decides each call as web.fetch or web.search and mints a per-call identity for its one site, and the loop checks on Linux that the listener at `web.proxy` is `_maknae-proxy`'s (it reads /proc/net/tcp and /proc/net/tcp6) before it sends the identity. SELinux allows maknae_agentd_t name_connect on maknae_proxy_port_t. No launch helper is installed (#755); `NoHelper` refuses every launch, so no Maknae-launched tool reaches the listeners yet. Once one is, a tool whose signed launch says network via proxy is handed a proxy identity at launch, and one whose launch does not say so is handed none."
 identity = "the per-call identity of a web call, or the proxy identity delivered at launch; decided by maknaed with the connecting uid"
-evidence = "crates/maknae-config/src/agent_fence.rs · crates/maknae-loop/src/launch.rs:106 · crates/maknae-loop/src/launch.rs:203 · crates/maknae-loop/src/agent.rs:157 · bins/maknae-proxy/src/policy.rs:60 · crates/maknae-loop/src/web.rs · crates/maknae-kernel/src/web_verb.rs · packaging/common/maknae.te"
+evidence = "crates/maknae-config/src/agent_fence.rs · crates/maknae-loop/src/launch.rs:106 · crates/maknae-loop/src/launch.rs:203 · crates/maknae-loop/src/agent.rs:157 · bins/maknae-proxy/src/policy.rs:69 · crates/maknae-loop/src/web.rs · crates/maknae-kernel/src/web_verb.rs · packaging/common/maknae.te"
 
 [[iface]]
 n = "I16"
@@ -320,6 +328,15 @@ evidence = "crates/maknae-vault/src/client.rs:511 · crates/maknae-vault/src/cli
 # than exchanging data with them, which is why they are drawn as a separate
 # band: they are MANDATORY controls, and per ADR-0020 a mandatory Deny is not
 # waivable by any discretionary grant the PDP could issue.
+
+[[iface]]
+n = "I18"
+from = "proxy"
+to = "upstream"
+status = "built"
+mechanism = "Plain HTTP over TCP to the one upstream proxy proxy.yaml names, for every admitted connection when it is set: a `CONNECT host:port` for a tunnel, or the forwarded `http://` request in absolute form. The proxy sends no credential and opens no TLS to it. Each request carries `Via: 1.1 maknae-proxy` and, under the header `upstream.attribution_header` names, `subject=<subject>; invocation=<invocation id>`, which maknaed builds with each `Admit`; never the proxy identity. The upstream resolves the target, so the address screen is the upstream's (ADR-0036 amendment 2026-12-07, C1 to C3)."
+identity = "none presented; the attribution header names the grant's subject and invocation in clear text"
+evidence = "bins/maknae-proxy/src/policy.rs:39 · bins/maknae-proxy/src/boot.rs:87 · bins/maknae-proxy/src/hop.rs:46 · crates/maknae-kernel/src/proxy_socket.rs:649 · crates/maknae-config/src/proxy_file.rs:166"
 
 [[iface]]
 n = "P1"
@@ -401,14 +418,14 @@ evidence = "crates/maknae-config/src/agent_fence.rs · packaging/isolation-contr
 [[negative]]
 claim = "No inbound network interface exists. The only TCP listeners are maknae-proxy's, and proxy.yaml admits only loopback addresses for them; the daemons bind Unix sockets. Every occurrence of :8200 is a Vault address to DIAL."
 consequence = "There is nothing to ingress-filter, which is why no firewalld or ufw profile and no ingress nftables rule ships. The one nftables table Maknae installs is egress: on Linux, one per enrolled agent, which limits that account to maknae-proxy, its Vault server and its DNS resolvers (#566). #117's gateway is the first inbound listener, and the first thing that will need ingress filtering."
-evidence = "crates/maknae-kernel/src/run.rs:12318 — PlaneListener::bind on an AF_UNIX path · crates/maknae-config/src/proxy_file.rs:138 · crates/maknae-config/src/agent_fence.rs"
+evidence = "crates/maknae-kernel/src/run.rs:12361 — PlaneListener::bind on an AF_UNIX path · crates/maknae-config/src/proxy_file.rs:150 · crates/maknae-config/src/agent_fence.rs"
 
 [[negative]]
-claim = "Every off-host network flow is EGRESS; I12 and I15 are host-local loopback. The daemons' flows — I3, I10 and I17 to Vault, I8 from the Egress Daemon to the provider, and I14 from maknae-proxy to the decided sites — are each constrained by something narrower than a firewall rule. I4, the CLI to Vault, is not: it is the user's own process."
-consequence = "SELinux authorizes each daemon connect per DOMAIN, where a host firewall rule would authorize it per HOST: name_connect on maknae_vault_port_t for maknaed_t, maknae_egress_t and maknae_agentd_t, name_connect on maknae_proxy_port_t for maknae_agentd_t alone (I15, the web tools), and the provider leg (http_port_t) for maknae_egress_t alone among the domains that dial a named port. maknae_proxy_t connects to any TCP port, because maknaed's per-connection decision (I13), not the port, bounds I14. A packet filter cannot express 'this process and no other'. The policy's domains are maknaed_t, maknae_egress_t, maknae_agentd_t, maknae_proxy_t and maknae_tool_t (declared for tools, unused); none is the CLI's, and its executable is not labelled, so I4 runs in the user's own domain, usually unconfined, and SELinux does not confine it."
+claim = "Every off-host network flow is EGRESS; I12 and I15 are host-local loopback. The daemons' flows — I3, I10 and I17 to Vault, I8 from the Egress Daemon to the provider, I14 from maknae-proxy to the decided sites, and I18 from maknae-proxy to the upstream proxy — are each constrained by something narrower than a firewall rule. I4, the CLI to Vault, is not: it is the user's own process."
+consequence = "SELinux authorizes each daemon connect per DOMAIN, where a host firewall rule would authorize it per HOST: name_connect on maknae_vault_port_t for maknaed_t, maknae_egress_t and maknae_agentd_t, name_connect on maknae_proxy_port_t for maknae_agentd_t alone (I15, the web tools), and the provider leg (http_port_t) for maknae_egress_t alone among the domains that dial a named port. maknae_proxy_t connects to any TCP port, because maknaed's per-connection decision (I13), not the port, bounds I14 and I18. A packet filter cannot express 'this process and no other'. The policy's domains are maknaed_t, maknae_egress_t, maknae_agentd_t, maknae_proxy_t and maknae_tool_t (declared for tools, unused); none is the CLI's, and its executable is not labelled, so I4 runs in the user's own domain, usually unconfined, and SELinux does not confine it."
 evidence = "packaging/common/maknae-selinux-ports.sh · packaging/common/maknae.te:8 · packaging/common/maknae.te:26 · packaging/common/maknae.te:95 · packaging/common/maknae.te:367 · packaging/common/maknae.te:398 · packaging/common/maknae.te:424 · packaging/common/maknae.te:425 · packaging/common/maknae.fc"
 
 [[negative]]
 claim = "Reaching the client plane requires a local account in the gated group, not a route."
 consequence = "The socket is filesystem-mediated: group-gated at bind, then server-authenticated TLS over it. A network position buys nothing, so perimeter controls are not the boundary that matters here."
-evidence = "crates/maknae-kernel/src/run.rs:12318 · crates/maknae-config/src/transport.rs:25"
+evidence = "crates/maknae-kernel/src/run.rs:12361 · crates/maknae-config/src/transport.rs:25"

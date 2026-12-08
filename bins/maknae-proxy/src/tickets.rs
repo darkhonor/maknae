@@ -15,6 +15,7 @@ use tokio::time::Instant;
 
 struct Entry {
     screen: ScreenRule,
+    attribution: String,
     digest: u64,
     revoker: Revoker,
     expires_at: Option<Instant>,
@@ -82,6 +83,7 @@ impl Tickets {
         screen: ScreenRule,
         digest: u64,
         expires_in: Duration,
+        attribution: String,
     ) -> Revocation {
         let (revoker, revocation) = revocation();
         let mut state = self.state();
@@ -102,6 +104,7 @@ impl Tickets {
             ticket,
             Entry {
                 screen,
+                attribution,
                 digest,
                 revoker,
                 expires_at: Instant::now().checked_add(expires_in),
@@ -134,6 +137,14 @@ impl Tickets {
             .get(ticket)
             .filter(|e| !e.revoked && e.expires_at.is_none_or(|at| now < at))
             .map(|e| e.screen)
+    }
+
+    /// The attribution `maknaed` sent with the ticket's admit, while the ticket is held.
+    pub(crate) fn attribution_of(&self, ticket: &str) -> Option<String> {
+        self.state()
+            .tickets
+            .get(ticket)
+            .map(|e| e.attribution.clone())
     }
 
     fn holds(&self, ticket: &str) -> bool {
@@ -231,6 +242,7 @@ impl Tickets {
             ticket.into(),
             Entry {
                 screen,
+                attribution: String::new(),
                 digest: 0,
                 revoker,
                 expires_at: None,
@@ -284,13 +296,19 @@ mod tests {
         assert_ne!(t.digest(&identity('a')), t.digest(&identity('b')));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn expiry_revokes_every_ticket_of_the_identity_and_no_other() {
         let t = table(60_000);
         let (a, b) = (t.digest(&identity('a')), t.digest(&identity('b')));
-        let r1 = t.admit("1".into(), ScreenRule::Named, a, later(150));
-        let r2 = t.admit("2".into(), ScreenRule::Named, a, later(150));
-        let r3 = t.admit("3".into(), ScreenRule::Named, b, later(60_000));
+        let r1 = t.admit("1".into(), ScreenRule::Named, a, later(150), String::new());
+        let r2 = t.admit("2".into(), ScreenRule::Named, a, later(150), String::new());
+        let r3 = t.admit(
+            "3".into(),
+            ScreenRule::Named,
+            b,
+            later(60_000),
+            String::new(),
+        );
         assert_eq!(t.groups(), 2);
         let s = Duration::from_secs(5);
         assert_eq!(fired(r1, s).await, Some(RevokeReason::Revoked));
@@ -300,28 +318,58 @@ mod tests {
         assert_eq!(t.held(), 3);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_released_ticket_says_whether_its_identitys_expiry_revoked_it() {
         let t = table(60_000);
         let (a, b) = (t.digest(&identity('a')), t.digest(&identity('b')));
-        let r1 = t.admit("1".into(), ScreenRule::Named, a, Duration::ZERO);
-        let r2 = t.admit("2".into(), ScreenRule::Named, b, later(60_000));
-        let _r3 = t.admit("3".into(), ScreenRule::Named, b, later(60_000));
+        let r1 = t.admit(
+            "1".into(),
+            ScreenRule::Named,
+            a,
+            Duration::ZERO,
+            String::new(),
+        );
+        let r2 = t.admit(
+            "2".into(),
+            ScreenRule::Named,
+            b,
+            later(60_000),
+            String::new(),
+        );
+        let _r3 = t.admit(
+            "3".into(),
+            ScreenRule::Named,
+            b,
+            later(60_000),
+            String::new(),
+        );
         assert!(fired(r1, Duration::from_secs(1)).await.is_some());
         t.revoke_identity(b);
         assert!(fired(r2, Duration::from_secs(1)).await.is_some());
         assert_eq!(t.release("1"), Some(Released { expired: true }));
         assert_eq!(t.release("2"), Some(Released { expired: false }));
-        let _r4 = t.admit("4".into(), ScreenRule::Named, a, later(60_000));
+        let _r4 = t.admit(
+            "4".into(),
+            ScreenRule::Named,
+            a,
+            later(60_000),
+            String::new(),
+        );
         assert_eq!(t.release("4"), Some(Released { expired: false }));
         assert_eq!(t.release("4"), None);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_identity_revoked_now_revokes_its_tickets_and_drops_its_timer() {
         let t = table(60_000);
         let a = t.digest(&identity('a'));
-        let r = t.admit("1".into(), ScreenRule::Named, a, later(60_000));
+        let r = t.admit(
+            "1".into(),
+            ScreenRule::Named,
+            a,
+            later(60_000),
+            String::new(),
+        );
         t.revoke_identity(a);
         assert_eq!(
             fired(r, Duration::from_secs(1)).await,
@@ -332,16 +380,34 @@ mod tests {
         assert_eq!(t.held(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_ticket_past_its_expiry_has_no_screen_before_its_timer_runs() {
         let t = table(60_000);
         let a = t.digest(&identity('a'));
-        let _r = t.admit("1".into(), ScreenRule::Named, a, Duration::ZERO);
+        let _r = t.admit(
+            "1".into(),
+            ScreenRule::Named,
+            a,
+            Duration::ZERO,
+            String::new(),
+        );
         assert_eq!(t.screen_of("1"), None);
         assert_eq!(t.held(), 1);
-        let _r = t.admit("2".into(), ScreenRule::Named, a, later(60_000));
+        let _r = t.admit(
+            "2".into(),
+            ScreenRule::Named,
+            a,
+            later(60_000),
+            String::new(),
+        );
         assert_eq!(t.screen_of("2"), Some(ScreenRule::Named));
-        let _r = t.admit("3".into(), ScreenRule::Named, a, Duration::MAX);
+        let _r = t.admit(
+            "3".into(),
+            ScreenRule::Named,
+            a,
+            Duration::MAX,
+            String::new(),
+        );
         assert_eq!(t.screen_of("3"), Some(ScreenRule::Named));
         let at = t.state().tickets["2"].expires_at.unwrap();
         assert_eq!(t.screen_at("2", at), None);
@@ -349,12 +415,18 @@ mod tests {
         assert_eq!(t.screen_at("2", just_before), Some(ScreenRule::Named));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_expired_or_revoked_ticket_has_no_screen_through_its_grace() {
         let t = table(60_000);
         let (a, b) = (t.digest(&identity('a')), t.digest(&identity('b')));
-        let r1 = t.admit("1".into(), ScreenRule::Named, a, later(50));
-        let _r2 = t.admit("2".into(), ScreenRule::Named, b, later(60_000));
+        let r1 = t.admit("1".into(), ScreenRule::Named, a, later(50), String::new());
+        let _r2 = t.admit(
+            "2".into(),
+            ScreenRule::Named,
+            b,
+            later(60_000),
+            String::new(),
+        );
         assert!(fired(r1, Duration::from_secs(1)).await.is_some());
         assert_eq!(t.screen_of("1"), None);
         assert_eq!(t.screen_of("2"), Some(ScreenRule::Named));
@@ -363,24 +435,30 @@ mod tests {
         assert_eq!(t.held(), 2);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_past_expiry_revokes_at_once() {
         let t = table(60_000);
         let a = t.digest(&identity('a'));
-        let r = t.admit("1".into(), ScreenRule::Named, a, Duration::ZERO);
+        let r = t.admit(
+            "1".into(),
+            ScreenRule::Named,
+            a,
+            Duration::ZERO,
+            String::new(),
+        );
         assert_eq!(
             fired(r, Duration::from_secs(1)).await,
             Some(RevokeReason::Revoked)
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn release_forgets_the_ticket_and_the_last_one_drops_the_group_without_revoking() {
         let t = table(60_000);
         let a = t.digest(&identity('a'));
         let lit = ScreenRule::Literal("192.0.2.7".parse().unwrap());
-        let _r1 = t.admit("1".into(), lit, a, later(150));
-        let r2 = t.admit("2".into(), ScreenRule::Named, a, later(150));
+        let _r1 = t.admit("1".into(), lit, a, later(150), String::new());
+        let r2 = t.admit("2".into(), ScreenRule::Named, a, later(150), String::new());
         assert_eq!(t.screen_of("1"), Some(lit));
         assert!(t.release_held("1"));
         assert!(!t.release_held("1"));
@@ -389,8 +467,20 @@ mod tests {
         assert!(t.release_held("2"));
         assert_eq!((t.held(), t.groups()), (0, 0));
         drop(r2);
-        let r4 = t.admit("4".into(), ScreenRule::Named, a, later(60_000));
-        let r5 = t.admit("5".into(), ScreenRule::Named, a, later(60_000));
+        let r4 = t.admit(
+            "4".into(),
+            ScreenRule::Named,
+            a,
+            later(60_000),
+            String::new(),
+        );
+        let r5 = t.admit(
+            "5".into(),
+            ScreenRule::Named,
+            a,
+            later(60_000),
+            String::new(),
+        );
         assert!(t.release_held("4"));
         t.revoke_identity(a);
         assert_eq!(
@@ -399,15 +489,21 @@ mod tests {
         );
         drop(r4);
         assert!(t.release_held("5"));
-        let r3 = t.admit("3".into(), ScreenRule::Named, a, later(60_000));
+        let r3 = t.admit(
+            "3".into(),
+            ScreenRule::Named,
+            a,
+            later(60_000),
+            String::new(),
+        );
         assert_eq!(fired(r3, Duration::from_millis(400)).await, None);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_timer_does_not_keep_the_table_alive() {
         let t = table(60_000);
         let a = t.digest(&identity('a'));
-        let r = t.admit("1".into(), ScreenRule::Named, a, later(100));
+        let r = t.admit("1".into(), ScreenRule::Named, a, later(100), String::new());
         let weak = Arc::downgrade(&t);
         drop(t);
         assert!(weak.upgrade().is_none());
@@ -417,33 +513,33 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_ticket_the_engine_never_reports_is_abandoned_once_after_the_grace() {
         let t = table(150);
         let seen = recording(&t);
         let a = t.digest(&identity('a'));
-        let _r = t.admit("1".into(), ScreenRule::Named, a, later(50));
+        let _r = t.admit("1".into(), ScreenRule::Named, a, later(50), String::new());
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(seen.lock().unwrap().is_empty());
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(*seen.lock().unwrap(), vec!["1".to_owned()]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn without_a_sink_an_abandoned_ticket_is_released() {
         let t = table(50);
         let a = t.digest(&identity('a'));
-        let _r = t.admit("1".into(), ScreenRule::Named, a, later(50));
+        let _r = t.admit("1".into(), ScreenRule::Named, a, later(50), String::new());
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!((t.held(), t.groups()), (0, 0));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_ticket_reported_within_the_grace_is_not_abandoned() {
         let t = table(300);
         let seen = recording(&t);
         let a = t.digest(&identity('a'));
-        let r = t.admit("1".into(), ScreenRule::Named, a, later(50));
+        let r = t.admit("1".into(), ScreenRule::Named, a, later(50), String::new());
         assert_eq!(
             fired(r, Duration::from_secs(1)).await,
             Some(RevokeReason::Revoked)
@@ -453,37 +549,67 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_challenge_abandons_what_the_engine_never_reports() {
         let t = table(50);
         let seen = recording(&t);
         let a = t.digest(&identity('a'));
-        let _r = t.admit("1".into(), ScreenRule::Named, a, later(60_000));
+        let _r = t.admit(
+            "1".into(),
+            ScreenRule::Named,
+            a,
+            later(60_000),
+            String::new(),
+        );
         t.revoke_identity(a);
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(*seen.lock().unwrap(), vec!["1".to_owned()]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn abandon_all_abandons_every_held_ticket() {
         let t = table(60_000);
         let seen = recording(&t);
         let (a, b) = (t.digest(&identity('a')), t.digest(&identity('b')));
-        let _r1 = t.admit("1".into(), ScreenRule::Named, a, later(60_000));
-        let _r2 = t.admit("2".into(), ScreenRule::Named, b, later(60_000));
+        let _r1 = t.admit(
+            "1".into(),
+            ScreenRule::Named,
+            a,
+            later(60_000),
+            String::new(),
+        );
+        let _r2 = t.admit(
+            "2".into(),
+            ScreenRule::Named,
+            b,
+            later(60_000),
+            String::new(),
+        );
         t.abandon_all();
         let mut got = seen.lock().unwrap().clone();
         got.sort();
         assert_eq!(got, vec!["1".to_owned(), "2".to_owned()]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_stale_timer_cannot_end_a_newer_group_of_the_same_identity() {
         let t = table(60_000);
         let a = t.digest(&identity('a'));
-        let _r1 = t.admit("1".into(), ScreenRule::Named, a, later(60_000));
+        let _r1 = t.admit(
+            "1".into(),
+            ScreenRule::Named,
+            a,
+            later(60_000),
+            String::new(),
+        );
         assert!(t.release_held("1"));
-        let r2 = t.admit("2".into(), ScreenRule::Named, a, later(60_000));
+        let r2 = t.admit(
+            "2".into(),
+            ScreenRule::Named,
+            a,
+            later(60_000),
+            String::new(),
+        );
         t.end_group(a, Some(1));
         assert_eq!(fired(r2, Duration::from_millis(200)).await, None);
         assert_eq!(t.groups(), 1);

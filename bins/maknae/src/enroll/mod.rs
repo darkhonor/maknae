@@ -923,6 +923,9 @@ fn deployment_yaml(macos: bool, userdb_available: bool) -> Yaml {
     artifact_write::yaml_map(pairs)
 }
 
+const PROXY_MAX_IDENTITIES: i64 = 4096;
+const PROXY_MAX_IDENTITIES_PER_SUBJECT: i64 = 256;
+
 #[allow(clippy::too_many_arguments)]
 fn build_daemon_yaml(
     deployment_id: &str,
@@ -972,6 +975,16 @@ fn build_daemon_yaml(
             ]),
         ),
         ("deployment", deployment_yaml(macos, userdb_available)),
+        (
+            "proxy",
+            artifact_write::yaml_map(vec![
+                ("max_identities", Yaml::Integer(PROXY_MAX_IDENTITIES)),
+                (
+                    "max_identities_per_subject",
+                    Yaml::Integer(PROXY_MAX_IDENTITIES_PER_SUBJECT),
+                ),
+            ]),
+        ),
     ];
     if macos {
         if let Some(sp) = socket_path {
@@ -4017,6 +4030,84 @@ mod tests {
         assert!(macos.contains("socket_path"));
         assert!(macos.contains(maknae_config::MACOS_EGRESS_SOCKET_PATH));
         assert!(!linux.contains("egress"));
+    }
+
+    fn enrolled_daemon_yaml(macos: bool) -> String {
+        let op = Operator {
+            uid: 1000,
+            gid: 1000,
+            name: "ops".to_string(),
+            home: PathBuf::from("/home/ops"),
+        };
+        build_daemon_yaml(
+            "dev-01",
+            "https://v.example:8200",
+            "am",
+            "pm",
+            "corp-userpass",
+            None,
+            "/var/log/maknae/audit.jsonl",
+            macos,
+            !macos,
+            macos.then_some(maknae_config::MACOS_DAEMON_SOCKET_PATH),
+            &op,
+            "ecdsa-p384-sha384",
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_enrolled_daemon_config_loads_and_every_section_validates() {
+        use std::os::unix::fs::PermissionsExt;
+        for macos in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "maknae-enroll-boots-{}-{macos}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let file = dir.join("maknae.yaml");
+            std::fs::write(&file, enrolled_daemon_yaml(macos)).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let specs: Vec<maknae_config::SectionSpec> = maknae_config::DAEMON_SECTIONS
+                .iter()
+                .map(|name| maknae_config::SectionSpec {
+                    name: (*name).to_string(),
+                    required: false,
+                })
+                .collect();
+            let doc = maknae_config::load_config(&dir, &specs).unwrap();
+            let section = |name: &str| doc.section(name);
+            maknae_config::transport_from_section(section(maknae_config::TRANSPORT_SECTION))
+                .unwrap();
+            maknae_config::egress_from_section(section(maknae_config::EGRESS_SECTION)).unwrap();
+            maknae_config::proxy_from_section(section(maknae_config::PROXY_SECTION))
+                .unwrap_or_else(|e| panic!("macos={macos}: {e}"));
+            maknae_config::audit_from_section(section(maknae_config::AUDIT_SECTION), &dir).unwrap();
+            assert!(maknae_config::principal_from_section(section(
+                maknae_config::PRINCIPAL_SECTION
+            ))
+            .unwrap()
+            .is_some());
+            maknae_config::deployment_from_section(section(maknae_config::DEPLOYMENT_SECTION))
+                .unwrap();
+            maknae_vault::vault_config_from_document(&doc).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn an_enrolled_config_carries_the_shipped_proxy_caps() {
+        let caps = |text: &str| {
+            let v = maknae_config::load_str(text).unwrap();
+            let p = maknae_config::proxy_from_section(section(&v, "proxy")).unwrap();
+            (p.max_identities, p.max_identities_per_subject)
+        };
+        let shipped = caps(include_str!("../../../../packaging/common/maknae.yaml"));
+        for macos in [false, true] {
+            assert_eq!(caps(&enrolled_daemon_yaml(macos)), shipped, "macos={macos}");
+        }
     }
 
     fn deployment_of(text: &str) -> maknae_config::Deployment {

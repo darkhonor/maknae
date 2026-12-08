@@ -2569,7 +2569,11 @@ mod tests {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::write(
                 dir.join("maknae.yaml"),
-                format!("{core}{}", crate::test_fixtures::DEPLOYMENT_YAML),
+                format!(
+                    "{core}{}{}",
+                    crate::test_fixtures::DEPLOYMENT_YAML,
+                    crate::test_fixtures::PROXY_YAML
+                ),
             )
             .unwrap();
             std::fs::set_permissions(

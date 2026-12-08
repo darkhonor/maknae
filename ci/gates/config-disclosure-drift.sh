@@ -46,7 +46,7 @@ SURFACE=(
   # The `egress` section (#240): the deputy's socket, the provider deadline and the reach deadline (#168).
   "crates/maknae-config/src/egress_cfg.rs|EgressConfig|egress|3|config"
   # The `proxy` section (#566): the socket maknae-proxy asks.
-  "crates/maknae-config/src/proxy_cfg.rs|ProxyConfig|proxy|1|config"
+  "crates/maknae-config/src/proxy_cfg.rs|ProxyConfig|proxy|3|config"
   "crates/maknae-config/src/audit_cfg.rs|AuditConfig|audit|4|config"
   "crates/maknae-config/src/principal.rs|Principal|principal|2|config"
   "crates/maknae-config/src/deployment.rs|Deployment|deployment|2|config"
