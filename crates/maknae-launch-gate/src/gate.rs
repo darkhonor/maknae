@@ -349,8 +349,9 @@ impl Gate {
             _ => None,
         };
         let mut st = self.lock();
-        let mut seen = self.seen(&mut st, now)?;
-        let stops = self.stops(&mut st, now)?;
+        let locked = (self.clock)().ok_or(Refusal::Clock)?;
+        let mut seen = self.seen(&mut st, locked)?;
+        let stops = self.stops(&mut st, locked)?;
         if seen.contains_key(&invocation.0) {
             return Err(Refusal::Replayed);
         }
@@ -422,10 +423,8 @@ impl Gate {
         Ok(seen)
     }
 
-    /// The stop records, pruned of every released one older than the longest launch span, with
-    /// each pending stop recorded at `now`, under the seen ids' rules. The stop records are
-    /// published before the pending file is emptied, so a failure between the two only records
-    /// a pending stop again, later.
+    /// The stop records, pruned and with each pending stop recorded at `now`, which must be read
+    /// under the state lock so it is no earlier than any pending stop.
     fn stops(&self, st: &mut State, now: u64) -> Result<Stops, Refusal> {
         let mut stops: Stops = self.dir.held(&mut st.stops).ok_or(Refusal::Stops)?;
         let pending: Pending = self.dir.held(&mut st.pending).ok_or(Refusal::Stops)?;
@@ -596,9 +595,9 @@ impl Gate {
     /// Cuts every launch whose deadline has passed, and every launch while the clock is
     /// unreadable.
     pub fn tick(&self) {
+        let mut st = self.lock();
         let now = (self.clock)();
-        self.lock()
-            .stop_where(Cut::Deadline, |r| now.is_none_or(|now| r.deadline <= now));
+        st.stop_where(Cut::Deadline, |r| now.is_none_or(|now| r.deadline <= now));
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1399,6 +1398,48 @@ mod tests {
             records_on_disk(&r).get(&records::task_key(task_n(1))),
             Some(&(r.now(), false))
         );
+    }
+
+    #[test]
+    fn a_pending_stop_is_recorded_at_a_reading_taken_under_the_lock() {
+        let r = rig();
+        let script = Arc::new(Mutex::new(std::collections::VecDeque::<Option<u64>>::new()));
+        let clock: Clock = {
+            let script = Arc::clone(&script);
+            let fallback = r.clock();
+            Arc::new(move || {
+                script
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| fallback())
+            })
+        };
+        let g = Gate::open(
+            &r.state_dir(),
+            r.trust(),
+            r.trust_domain(),
+            r.euid(),
+            r.agents(),
+            clock,
+        )
+        .unwrap();
+        let stale = r.now();
+        let probe = r.signed(1, None);
+        r.advance(10);
+        let between = signed_for(&r, 2, task_n(1));
+        script.lock().unwrap().push_back(None);
+        g.stop_task(launcher(1), task_n(1), LaunchSeq(0));
+        r.advance(1);
+        script.lock().unwrap().push_back(Some(stale));
+        let got = go(&g, 2, 1, &probe, &bare(&probe)).unwrap();
+        assert!(ran(&g, &got));
+        drop(g);
+        let at = records_on_disk(&r)[&records::task_key(task_n(1))].0;
+        assert!(at >= r.now(), "{at} < {}", r.now());
+        let g = r.open_gate().unwrap();
+        let got = go(&g, 3, 1, &between, &bare(&between)).unwrap();
+        assert!(cut_at_admission(&got));
     }
 
     #[test]
