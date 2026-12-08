@@ -12,6 +12,7 @@ pub const CONTROL_FRAME_MAX: usize = 256;
 pub const OPEN_FRAME_MAX: usize = 64;
 pub const NO_WORKSPACE: u8 = 0;
 pub const WORKSPACE_ATTACHED: u8 = 1;
+const SCRATCH: usize = 4096;
 
 pub trait Framed: Serialize + DeserializeOwned {
     const NAME: &'static str;
@@ -40,7 +41,8 @@ pub struct LaunchOpen {
     pub seq: LaunchSeq,
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 #[serde(deny_unknown_fields)]
 pub struct LaunchInputsWire {
     pub stdin: Option<Bytes>,
@@ -124,7 +126,8 @@ pub fn frame_len<T: Framed>(prefix: [u8; 4]) -> Result<usize, ProtoCodecError> {
 
 /// A big-endian `u32` length, then the CBOR, in one buffer of exactly that size.
 pub fn encode_frame<T: Framed>(v: &T) -> Result<Zeroizing<Vec<u8>>, ProtoCodecError> {
-    let len = crate::task::encoded_len(v);
+    let len =
+        crate::task::try_encoded_len(v).map_err(|e| ProtoCodecError::Encode(e.to_string()))?;
     let prefix = u32::try_from(len)
         .ok()
         .filter(|_| len <= T::MAX)
@@ -151,8 +154,10 @@ pub fn decode_frame<T: Framed>(b: &[u8]) -> Result<T, ProtoCodecError> {
     if body.len() != frame_len::<T>(*prefix)? {
         return Err(bad("frame length does not match its body"));
     }
+    let mut scratch = Zeroizing::new(vec![0u8; SCRATCH]);
     let mut rest = body;
-    let v = ciborium::from_reader(&mut rest).map_err(|e| ProtoCodecError::Decode(e.to_string()))?;
+    let v = ciborium::from_reader_with_buffer(&mut rest, scratch.as_mut_slice())
+        .map_err(|e| ProtoCodecError::Decode(e.to_string()))?;
     if !rest.is_empty() {
         return Err(bad("frame has trailing data"));
     }
@@ -165,22 +170,38 @@ mod tests {
     use crate::{WireAttr, WireObligation};
     use std::collections::BTreeMap;
 
-    const CODES: [LaunchRefusalCode; 14] = [
-        LaunchRefusalCode::BadSignature,
-        LaunchRefusalCode::Replayed,
-        LaunchRefusalCode::Expired,
-        LaunchRefusalCode::Issued,
-        LaunchRefusalCode::Seen,
-        LaunchRefusalCode::Stops,
-        LaunchRefusalCode::Frame,
-        LaunchRefusalCode::Credentials,
-        LaunchRefusalCode::NotMine,
-        LaunchRefusalCode::WorkspaceMismatch,
-        LaunchRefusalCode::Inputs,
-        LaunchRefusalCode::UnknownLauncher,
-        LaunchRefusalCode::NoRuntime,
-        LaunchRefusalCode::Busy,
-    ];
+    fn after(code: LaunchRefusalCode) -> Option<LaunchRefusalCode> {
+        use LaunchRefusalCode::*;
+        match code {
+            BadSignature => Some(Replayed),
+            Replayed => Some(Expired),
+            Expired => Some(Issued),
+            Issued => Some(Seen),
+            Seen => Some(Stops),
+            Stops => Some(Frame),
+            Frame => Some(Credentials),
+            Credentials => Some(NotMine),
+            NotMine => Some(WorkspaceMismatch),
+            WorkspaceMismatch => Some(Inputs),
+            Inputs => Some(UnknownLauncher),
+            UnknownLauncher => Some(NoRuntime),
+            NoRuntime => Some(Busy),
+            Busy => None,
+        }
+    }
+
+    fn codes() -> Vec<LaunchRefusalCode> {
+        std::iter::successors(Some(LaunchRefusalCode::BadSignature), |c| after(*c)).collect()
+    }
+
+    #[test]
+    fn every_refusal_code_is_listed_once() {
+        let all = codes();
+        assert_eq!(all.len(), 14);
+        for (i, a) in all.iter().enumerate() {
+            assert!(!all[i + 1..].contains(a), "{a:?}");
+        }
+    }
 
     fn launcher() -> LauncherId {
         LauncherId([0xa5; 16])
@@ -244,7 +265,7 @@ mod tests {
                 exit: WireExit::Stopped,
             },
         ];
-        all.extend(CODES.map(|code| LaunchDown::Refused { code }));
+        all.extend(codes().into_iter().map(|code| LaunchDown::Refused { code }));
         all
     }
 
@@ -407,6 +428,27 @@ mod tests {
         let mut frame = (body.len() as u32).to_be_bytes().to_vec();
         frame.extend(body);
         assert!(decode_frame::<LaunchOpen>(&frame).is_err());
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Unencodable;
+
+    impl Serialize for Unencodable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("sentinel-806-unencodable"))
+        }
+    }
+
+    impl Framed for Unencodable {
+        const NAME: &'static str = "test";
+        const MAX: usize = CONTROL_FRAME_MAX;
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_encoded_reports_its_own_error() {
+        let e = encode_frame(&Unencodable).unwrap_err().to_string();
+        assert!(e.contains("sentinel-806-unencodable"), "{e}");
+        assert!(!e.contains("over its cap"), "{e}");
     }
 
     #[test]
