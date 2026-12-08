@@ -1498,9 +1498,19 @@ mod direct {
         seq: u64,
     }
 
+    /// A restart waits for the stopped gate's last holder to let go of the state directory.
     fn start(r: &Rig) -> Direct {
+        let deadline = std::time::Instant::now() + WAIT;
+        let gate = loop {
+            match r.open_gate() {
+                Err(GateError::Held(_)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                gate => break gate.unwrap(),
+            }
+        };
         Direct {
-            gate: Arc::new(r.open_gate().unwrap()),
+            gate: Arc::new(gate),
             behaviour: Arc::new(Mutex::new(Behaviour::Exit(0))),
             next: AtomicU8::new(0),
         }

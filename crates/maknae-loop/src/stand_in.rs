@@ -329,17 +329,28 @@ mod tests {
     use super::*;
     use maknae_launch_gate::suite::Rig;
 
+    /// A restart waits for the stopped stand-in's last holder to let go of the state directory.
     fn start(r: &Rig) -> StandIn {
-        StandIn::new(
-            &r.state_dir(),
-            r.trust(),
-            r.trust_domain(),
-            r.euid(),
-            r.agents(),
-            Behaviour::Exit(0),
-            r.clock(),
-        )
-        .unwrap()
+        let deadline = std::time::Instant::now() + maknae_launch_gate::suite::WAIT;
+        loop {
+            let started = StandIn::new(
+                &r.state_dir(),
+                r.trust(),
+                r.trust_domain(),
+                r.euid(),
+                r.agents(),
+                Behaviour::Exit(0),
+                r.clock(),
+            );
+            match started {
+                Err(StandInError::Gate(GateError::Held(_)))
+                    if std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                started => return started.unwrap(),
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1778,9 +1778,13 @@ mod tests {
     fn task_stops_past_the_launcher_cap_widen_to_its_stop_all() {
         let r = rig();
         let g = r.open_gate().unwrap();
-        for n in 0..MAX_TASK_STOPS_PER_LAUNCHER as u16 {
-            g.stop_task(launcher(1), task_n(n), LaunchSeq(5)).unwrap();
-        }
+        g.lock()
+            .launchers
+            .entry(launcher(1))
+            .or_default()
+            .task_stops
+            .extend((1..MAX_TASK_STOPS_PER_LAUNCHER as u16).map(|n| (task_n(n), 2)));
+        g.stop_task(launcher(1), task_n(0), LaunchSeq(5)).unwrap();
         r.advance(1);
         let running = r.signed(1, None);
         let running = go(&g, 1, 4, &running, &bare(&running)).unwrap();
@@ -1809,10 +1813,11 @@ mod tests {
         let r = rig();
         let g = r.open_gate().unwrap();
         let registered = g.register(launcher(1), LaunchSeq(1)).unwrap();
-        for n in 0..MAX_TASK_CUTOFFS as u16 {
-            g.order(&crate::suite::notice(StopScope::Task(task_n(n))))
-                .unwrap();
-        }
+        g.lock()
+            .task_cutoffs
+            .extend((1..MAX_TASK_CUTOFFS as u16).map(|n| (task_n(n), 1)));
+        g.order(&crate::suite::notice(StopScope::Task(task_n(0))))
+            .unwrap();
         r.advance(1);
         let before = r.signed(1, None);
         let reg = g.register(launcher(1), LaunchSeq(2)).unwrap();
