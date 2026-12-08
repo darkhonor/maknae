@@ -16,7 +16,7 @@ pub(crate) const SEEN_FILE: &str = "seen-ids";
 pub(crate) const STOPS_FILE: &str = "stop-records";
 const RECORD_MAX: u64 = 1 << 20;
 const TASK_KEY: &str = "task:";
-const MERGED_KEY: &str = "merged";
+pub(crate) const MERGED_KEY: &str = "merged";
 /// The most stop records the file holds; past it, the oldest task records merge into one
 /// helper-wide cutoff (ADR-0036 residual 17).
 pub const STOP_RECORDS_MAX: usize = 1024;
@@ -98,7 +98,6 @@ fn merge_oldest(stops: &mut Stops) {
     }
 }
 
-/// One of the gate's record files: the seen ids or the stop records.
 pub(crate) trait Records: Sized + Default {
     const FILE: &'static str;
     fn decode(bytes: &[u8]) -> Option<Self>;
@@ -134,7 +133,6 @@ enum Unreadable {
     Undecodable,
 }
 
-/// The state directory and the uid that must own it and every file in it.
 pub(crate) struct StateDir {
     dir: Anchor,
     owner: u32,

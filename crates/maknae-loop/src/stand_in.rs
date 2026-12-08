@@ -8,11 +8,10 @@ use maknae_io::credential::LaunchCredentials;
 pub use maknae_launch_gate::suite::Behaviour;
 use maknae_launch_gate::suite::{exit_channel, script, Harness};
 pub use maknae_launch_gate::StopRequest;
-use maknae_launch_gate::{Clock, CutHandle, Gate, GateError, Refusal, Registration};
+use maknae_launch_gate::{invocation_of, Clock, CutHandle, Gate, GateError, Refusal, Registration};
 use maknae_proto::launch::{decode_launch_frame, encode_launch_frame, LAUNCH_FRAME_MAX};
 use maknae_proto::{
-    HelperNotice, InvocationId, LaunchSeq, LauncherId, Notice, StopScope, TaskId, WireAttr,
-    WireObligation,
+    HelperNotice, InvocationId, LaunchSeq, LauncherId, Notice, StopScope, TaskId, WireObligation,
 };
 use maknae_vault::TrustBundle;
 use std::collections::BTreeMap;
@@ -105,7 +104,6 @@ impl StandIn {
         &self.shared.gate
     }
 
-    /// The kernel's control-plane order.
     pub fn order(&self, notice: &Notice<HelperNotice>) {
         self.shared.gate.order(notice);
     }
@@ -320,13 +318,6 @@ fn read_frame(stream: &mut UnixStream) -> Option<WireObligation> {
     frame[..4].copy_from_slice(&prefix);
     stream.read_exact(&mut frame[4..]).ok()?;
     decode_launch_frame(&frame).ok()
-}
-
-fn invocation_of(signed: &WireObligation) -> Option<InvocationId> {
-    match signed.params.get("invocation.id")? {
-        WireAttr::Str(hex) => InvocationId::parse_hex(hex),
-        WireAttr::Int(_) | WireAttr::Bool(_) | WireAttr::Set(_) | WireAttr::List(_) => None,
-    }
 }
 
 #[cfg(test)]

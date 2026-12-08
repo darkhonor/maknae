@@ -42,7 +42,6 @@ pub enum Refusal {
     UnknownLauncher,
 }
 
-/// A `stop_task` or `stop_all` call that reached the gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopRequest {
     Task(TaskId),
@@ -55,7 +54,6 @@ pub enum GateError {
     StateFile(IoError),
 }
 
-/// Why a running launch must end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cut {
     Stopped,
@@ -85,7 +83,6 @@ impl CutHandle {
     }
 }
 
-/// A launch that passed every check, and its cut.
 #[derive(Debug)]
 pub struct Admitted {
     pub invocation: InvocationId,
@@ -117,22 +114,17 @@ struct LauncherState {
     dropped: bool,
 }
 
-/// What the suite reads back: every refusal, launch, exit and stop the gate saw. Kept only
-/// under `test-support`.
 #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 #[derive(Debug, Clone, Default)]
 pub struct Observations {
     pub refusals: Vec<Refusal>,
-    /// Every launch that passed its checks and started, in order.
     pub launches: Vec<WireObligation>,
-    /// How each launch the gate ended or cut ended, in order.
     pub exits: Vec<(InvocationId, LaunchExit)>,
     pub running: Vec<(InvocationId, Option<TaskId>)>,
     /// Each `stop_task` and `stop_all` call, in order; the dead-man is not one.
     pub stop_requests: Vec<StopRequest>,
     /// Agent names an order named that the gate's map does not hold.
     pub unresolved_agents: Vec<String>,
-    /// `Release` orders that lifted nothing.
     pub unheld_releases: Vec<StopScope>,
     pub dropped_launchers: usize,
 }
@@ -648,7 +640,7 @@ fn credentials_match(signed: &WireObligation, credentials: &LaunchCredentials) -
         && proxied == credentials.carries_proxy_identity()
 }
 
-pub(crate) fn invocation_of(signed: &WireObligation) -> Option<InvocationId> {
+pub fn invocation_of(signed: &WireObligation) -> Option<InvocationId> {
     match signed.params.get("invocation.id")? {
         WireAttr::Str(hex) => InvocationId::parse_hex(hex),
         WireAttr::Int(_) | WireAttr::Bool(_) | WireAttr::Set(_) | WireAttr::List(_) => None,
@@ -692,7 +684,6 @@ fn signed_list<'a>(signed: &'a WireObligation, key: &str) -> Option<&'a [String]
     }
 }
 
-/// Each file is matched to the signed hash beside its own `files.path`, in any order.
 fn inputs_match(signed: &WireObligation, inputs: &LaunchInputs) -> bool {
     let stdin = match (signed.params.get("stdin.sha256"), &inputs.stdin) {
         (None, None) => true,
@@ -841,13 +832,12 @@ mod tests {
         }
     }
 
-    fn full_stop_file(r: &Rig, held: Option<&str>) {
+    fn full_stop_file(r: &Rig, extra: &[(&str, u64, bool)]) {
         let mut stops = Stops::new();
-        let first = u16::from(held.is_some());
-        if let Some(key) = held {
-            stops.insert(key.into(), (r.now(), true));
+        for (key, at, held) in extra {
+            stops.insert((*key).into(), (*at, *held));
         }
-        for n in first..STOP_RECORDS_MAX as u16 {
+        for n in 0..STOP_RECORDS_MAX as u16 {
             stops.insert(
                 records::task_key(task_n(n)),
                 (r.now() + u64::from(n), false),
@@ -863,9 +853,10 @@ mod tests {
     fn the_stop_records_coalesce_at_the_cap() {
         let r = rig();
         let merged_before = signed_for(&r, 1, task_n(0));
+        full_stop_file(&r, &[]);
+        r.advance(600);
         let kept_before = signed_for(&r, 2, task_n(1000));
-        full_stop_file(&r, None);
-        r.advance(STOP_RECORDS_MAX as u64);
+        r.advance(STOP_RECORDS_MAX as u64 - 600);
         let g = r.open_gate().unwrap();
         g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0));
         let on_disk = records_on_disk(&r);
@@ -888,7 +879,7 @@ mod tests {
     #[test]
     fn a_stop_already_recorded_at_the_cap_merges_nothing() {
         let r = rig();
-        full_stop_file(&r, None);
+        full_stop_file(&r, &[]);
         r.advance(STOP_RECORDS_MAX as u64);
         let g = r.open_gate().unwrap();
         g.stop_task(launcher(1), task_n(0), LaunchSeq(0));
@@ -900,10 +891,30 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_never_lowers_the_merged_cutoff() {
+        let r = rig();
+        let high = r.now() + 5 * MINUTE;
+        full_stop_file(&r, &[(records::MERGED_KEY, high, false)]);
+        r.advance(STOP_RECORDS_MAX as u64);
+        let g = r.open_gate().unwrap();
+        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0));
+        let on_disk = records_on_disk(&r);
+        assert!(!on_disk.contains_key(&records::task_key(task_n(0))));
+        assert_eq!(on_disk.get(records::MERGED_KEY), Some(&(high, false)));
+        r.advance(1);
+        let between = signed_for(&r, 1, task_n(2000));
+        let got = go(&g, 2, 1, &between, &bare(&between)).unwrap();
+        assert!(
+            cut_at_admission(&got),
+            "issued after every merged task stop, before the earlier merged cutoff"
+        );
+    }
+
+    #[test]
     fn a_held_scope_record_is_never_coalesced() {
         let r = rig();
         let held_at = r.now();
-        full_stop_file(&r, Some("agent:hobi"));
+        full_stop_file(&r, &[("agent:hobi", held_at, true)]);
         r.advance(STOP_RECORDS_MAX as u64);
         let g = r.open_gate().unwrap();
         g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0));

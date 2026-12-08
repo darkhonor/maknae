@@ -12,7 +12,6 @@ rust-version.workspace = true
 workspace = true
 
 [features]
-# The behaviour suite, its signing rig and the gate's pause hooks; never in a production graph.
 test-support = ["dep:tempfile", "maknae-vault/test-support", "maknae-crypto/test-support", "tokio/rt", "tokio/time", "tokio/macros"]
 
 [dependencies]

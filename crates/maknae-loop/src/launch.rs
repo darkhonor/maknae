@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 /// How often a call waiting on a launch looks at its session's stop flag.
 pub const LAUNCH_STOP_POLL: Duration = Duration::from_millis(100);
 
-use maknae_launch_gate::delivery_slot;
+use maknae_launch_gate::{delivery_slot, invocation_of};
 pub use maknae_launch_gate::{LaunchError, LaunchExit, LaunchInputs, Launched, Launcher};
 
 /// No helper is installed: every launch is refused, and there is nothing to stop.
@@ -191,13 +191,6 @@ fn exact_copy(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut copy = Zeroizing::new(Vec::with_capacity(bytes.len()));
     copy.extend_from_slice(bytes);
     copy
-}
-
-fn invocation_of(signed: &WireObligation) -> Option<InvocationId> {
-    match signed.params.get("invocation.id")? {
-        WireAttr::Str(hex) => InvocationId::parse_hex(hex),
-        WireAttr::Int(_) | WireAttr::Bool(_) | WireAttr::Set(_) | WireAttr::List(_) => None,
-    }
 }
 
 /// The call's stdin and file slot contents, by the catalog's placement of each slot.

@@ -32,7 +32,6 @@ pub const WAIT: Duration = Duration::from_secs(5);
 /// How long a full launch frame may take to reach the helper.
 pub const IO_BOUND: Duration = Duration::from_secs(5);
 
-/// A helper under test: its launchers, the gate behind it, and what its target does.
 pub trait Harness {
     type L: Launcher;
     fn launcher(&self) -> Self::L;
@@ -43,7 +42,6 @@ pub trait Harness {
     fn target_runs(&self);
 }
 
-/// What a scripted target does with each launch it is handed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Behaviour {
     Exit(i32),
@@ -227,7 +225,6 @@ impl Rig {
         self.sign(ob)
     }
 
-    /// A new directory beside the state files, for a workspace.
     pub fn work_dir(&self, name: &str) -> PathBuf {
         let dir = self.state_dir().join(name);
         std::fs::create_dir(&dir).expect("a work dir");
@@ -246,7 +243,6 @@ impl Rig {
         std::fs::read(self.state_file(name)).expect("a state file")
     }
 
-    /// Writes `bytes` as the state file `name`, private to its owner.
     pub fn write_state(&self, name: &str, bytes: &[u8], mode: u32) {
         let path = self.state_file(name);
         std::fs::write(&path, bytes).expect("a state file written");

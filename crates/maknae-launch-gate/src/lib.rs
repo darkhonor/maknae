@@ -8,7 +8,8 @@ mod records;
 pub mod suite;
 
 pub use gate::{
-    Admitted, Clock, Cut, CutHandle, Gate, GateError, Refusal, Registration, StopRequest,
+    invocation_of, Admitted, Clock, Cut, CutHandle, Gate, GateError, Refusal, Registration,
+    StopRequest,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gate::{Observations, Pause};
@@ -22,8 +23,6 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 /// The call's stdin and file slot contents, which the helper checks against the signed hashes.
-/// Each file is keyed by its signed `files.path`, and the helper matches it by that path, never
-/// by position.
 #[derive(Default)]
 pub struct LaunchInputs {
     pub stdin: Option<Zeroizing<Vec<u8>>>,

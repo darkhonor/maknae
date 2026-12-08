@@ -20,7 +20,6 @@ test-support = ["maknae-io/test-support", "maknae-launch-gate/test-support"]
 # The loop's decision code; this crate is its hands.
 maknae-agent = { path = "../maknae-agent" }
 maknae-proto = { path = "../maknae-proto" }
-# The launcher interface, and the gate the stand-in wraps.
 maknae-launch-gate = { path = "../maknae-launch-gate" }
 # The catalog the kernel releases is a maknae-graph graph, decoded here.
 maknae-graph = { path = "../maknae-graph" }
@@ -47,7 +46,6 @@ reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-n
 [dev-dependencies]
 # The stand-in reads the credential frame through receive_for_test.
 maknae-io = { path = "../maknae-io", features = ["test-support"] }
-# The behaviour suite the stand-in runs.
 maknae-launch-gate = { path = "../maknae-launch-gate", features = ["test-support"] }
 # A real agent PlaneClient for the construction tests needs CA pins on disk.
 maknae-crypto = { path = "../maknae-crypto", features = ["test-support"] }
