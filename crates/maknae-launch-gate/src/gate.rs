@@ -54,7 +54,6 @@ pub enum StopRequest {
 pub enum GateError {
     StateDir(IoError),
     StateFile(IoError),
-    /// Another gate holds the state directory.
     Held(std::path::PathBuf),
 }
 
