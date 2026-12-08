@@ -31,7 +31,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "ti
 [dev-dependencies]
 maknae-launch = { path = ".", features = ["test-support"] }
 maknae-launch-gate = { path = "../../crates/maknae-launch-gate", features = ["test-support"] }
-# The behaviour suite runs against serve through the front end's real client.
 maknae-loop = { path = "../../crates/maknae-loop" }
 maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
 tempfile = "3"

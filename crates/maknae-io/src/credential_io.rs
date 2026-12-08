@@ -32,6 +32,10 @@ pub fn deny_core_dumps() -> io::Result<()> {
 }
 
 fn deny() -> rustix::io::Result<()> {
+    // A non-dumpable process cannot read /proc/self/auxv, rustix's only auxv source before
+    // Linux 6.4; one read caches every auxv parameter.
+    #[cfg(target_os = "linux")]
+    rustix::param::page_size();
     let hard = getrlimit(Resource::Core).maximum;
     setrlimit(
         Resource::Core,

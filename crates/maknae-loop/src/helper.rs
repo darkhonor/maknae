@@ -28,10 +28,24 @@ pub const LAUNCH_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `connect`, `stop_task` or `stop_all` waits for the helper's answer.
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy)]
+struct Bounds {
+    accept: Duration,
+    write: Duration,
+    control: Duration,
+}
+
+const BOUNDS: Bounds = Bounds {
+    accept: LAUNCH_ACCEPT_TIMEOUT,
+    write: LAUNCH_WRITE_TIMEOUT,
+    control: CONTROL_TIMEOUT,
+};
+
 /// A launcher over the helper's socket. It does not reconnect: once its control connection is
 /// gone, every later launch is `Lost`.
 pub struct HelperLauncher {
     socket: PathBuf,
+    bounds: Bounds,
     id: LauncherId,
     seq: AtomicU64,
     control: Option<UnixStream>,
@@ -62,6 +76,7 @@ impl HelperLauncher {
             .unwrap_or(Err(LaunchError::NoHelper))?;
         Ok(HelperLauncher {
             socket: socket.to_path_buf(),
+            bounds: BOUNDS,
             id,
             seq: AtomicU64::new(0),
             control: Some(control),
@@ -89,7 +104,7 @@ impl HelperLauncher {
         let Some(mut control) = self.control.take() else {
             return;
         };
-        let answer = tokio::time::timeout(CONTROL_TIMEOUT, async {
+        let answer = tokio::time::timeout(self.bounds.control, async {
             write_async(&mut control, &up).await?;
             read_async::<ControlDown>(&mut control).await
         })
@@ -116,6 +131,7 @@ impl Launcher for HelperLauncher {
             seq,
         };
         let socket = self.socket.clone();
+        let bounds = self.bounds;
         let lost = Arc::clone(&self.lost);
         async move {
             if !live {
@@ -125,11 +141,19 @@ impl Launcher for HelperLauncher {
             let stream = UnixStream::connect(&socket)
                 .await
                 .map_err(|_| LaunchError::Lost)?;
-            let stream = written(stream, open, signed, credentials, inputs, workspace).await?;
+            let stream = written(
+                stream,
+                bounds.write,
+                open,
+                signed,
+                credentials,
+                inputs,
+                workspace,
+            )
+            .await?;
             let mut stream = UnixStream::from_std(stream).map_err(|_| LaunchError::Lost)?;
             let reply =
-                tokio::time::timeout(LAUNCH_ACCEPT_TIMEOUT, read_async::<LaunchDown>(&mut stream))
-                    .await;
+                tokio::time::timeout(bounds.accept, read_async::<LaunchDown>(&mut stream)).await;
             match reply {
                 Ok(Ok(LaunchDown::Accepted)) => {
                     let (tx, rx) = oneshot::channel();
@@ -164,6 +188,7 @@ impl Launcher for HelperLauncher {
 /// write side, and the helper answers with its refusal.
 async fn written(
     stream: UnixStream,
+    bound: Duration,
     open: LaunchOpen,
     signed: WireObligation,
     credentials: LaunchCredentials,
@@ -184,7 +209,7 @@ async fn written(
     });
     let stream = tokio::select! {
         done = &mut writing => done,
-        () = tokio::time::sleep(LAUNCH_WRITE_TIMEOUT) => {
+        () = tokio::time::sleep(bound) => {
             let _ = watched.shutdown(std::net::Shutdown::Both);
             return Err(LaunchError::Lost);
         }
@@ -257,6 +282,7 @@ async fn write_async<T: Framed>(stream: &mut UnixStream, v: &T) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maknae_proto::launch_wire::CONTROL_FRAME_MAX;
     use maknae_proto::{InvocationId, WireAttr};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -267,6 +293,7 @@ mod tests {
         ups: Vec<ControlUp>,
         opens: Vec<LaunchOpen>,
         controls_closed: usize,
+        held: Vec<std::os::unix::net::UnixStream>,
     }
 
     struct Fake {
@@ -275,15 +302,41 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
+    enum Reply {
+        Down(LaunchDown),
+        Raw(Vec<u8>),
+    }
+
+    /// One launch connection's answer; `hold` keeps it open, unread, once the replies are sent.
+    #[derive(Default)]
+    struct Script {
+        replies: Vec<Reply>,
+        hold: bool,
+    }
+
+    fn downs(downs: impl IntoIterator<Item = LaunchDown>) -> Script {
+        Script {
+            replies: downs.into_iter().map(Reply::Down).collect(),
+            hold: false,
+        }
+    }
+
+    fn held(replies: Vec<Reply>) -> Script {
+        Script {
+            replies,
+            hold: true,
+        }
+    }
+
     impl Fake {
         fn seen<R>(&self, f: impl FnOnce(&Seen) -> R) -> R {
             f(&self.seen.lock().unwrap())
         }
     }
 
-    /// A helper that answers `Hello` with `hello` (closing on `None`), every stop with `stop`,
-    /// and each launch connection, in turn, with the next of `launches` before it closes.
-    fn fake(hello: Option<ControlDown>, stop: ControlDown, launches: Vec<Vec<LaunchDown>>) -> Fake {
+    /// A helper that answers `Hello` with `hello` (closing on `None`), every stop with `stop`
+    /// (never answering on `None`), and each launch connection, in turn, with the next script.
+    fn fake(hello: Option<ControlDown>, stop: Option<ControlDown>, launches: Vec<Script>) -> Fake {
         maknae_crypto::init().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("launch.sock");
@@ -310,9 +363,9 @@ mod tests {
     async fn answer(
         mut stream: UnixStream,
         hello: Option<ControlDown>,
-        stop: ControlDown,
+        stop: Option<ControlDown>,
         seen: Arc<Mutex<Seen>>,
-        launches: Arc<Mutex<std::vec::IntoIter<Vec<LaunchDown>>>>,
+        launches: Arc<Mutex<std::vec::IntoIter<Script>>>,
     ) {
         let mut prefix = [0u8; 4];
         stream.read_exact(&mut prefix).await.unwrap();
@@ -321,9 +374,15 @@ mod tests {
         stream.read_exact(&mut frame[4..]).await.unwrap();
         if let Ok(open) = decode_frame::<LaunchOpen>(&frame) {
             seen.lock().unwrap().opens.push(open);
-            let replies = launches.lock().unwrap().next().unwrap_or_default();
-            for down in replies {
-                write_async(&mut stream, &down).await.unwrap();
+            let script = launches.lock().unwrap().next().unwrap_or_default();
+            for reply in script.replies {
+                match reply {
+                    Reply::Down(down) => write_async(&mut stream, &down).await.unwrap(),
+                    Reply::Raw(bytes) => stream.write_all(&bytes).await.unwrap(),
+                }
+            }
+            if script.hold {
+                seen.lock().unwrap().held.push(stream.into_std().unwrap());
             }
             return;
         }
@@ -337,6 +396,9 @@ mod tests {
         write_async(&mut stream, &hello).await.unwrap();
         while let Ok(up) = read_async::<ControlUp>(&mut stream).await {
             seen.lock().unwrap().ups.push(up);
+            let Some(stop) = stop else {
+                continue;
+            };
             if write_async(&mut stream, &stop).await.is_err() || stop != ControlDown::Done {
                 break;
             }
@@ -375,8 +437,8 @@ mod tests {
         }
     }
 
-    fn refused(code: LaunchRefusalCode) -> Vec<LaunchDown> {
-        vec![LaunchDown::Refused { code }]
+    fn refused(code: LaunchRefusalCode) -> Script {
+        downs([LaunchDown::Refused { code }])
     }
 
     #[tokio::test]
@@ -389,17 +451,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_hello_the_helper_refuses_or_never_answers_is_not_a_launcher() {
-        let refusing = fake(Some(ControlDown::Refused), ControlDown::Done, vec![]);
+        let refusing = fake(Some(ControlDown::Refused), Some(ControlDown::Done), vec![]);
         let got = HelperLauncher::connect(&refusing.socket).await;
         assert_eq!(got.err(), Some(LaunchError::Refused));
-        let silent = fake(None, ControlDown::Done, vec![]);
+        let silent = fake(None, Some(ControlDown::Done), vec![]);
         let got = HelperLauncher::connect(&silent.socket).await;
         assert_eq!(got.err(), Some(LaunchError::NoHelper));
     }
 
     #[tokio::test]
     async fn each_launcher_says_hello_with_its_own_id() {
-        let f = fake(Some(ControlDown::Ready), ControlDown::Done, vec![]);
+        let f = fake(Some(ControlDown::Ready), Some(ControlDown::Done), vec![]);
         let (one, two) = (
             HelperLauncher::connect(&f.socket).await.unwrap(),
             HelperLauncher::connect(&f.socket).await.unwrap(),
@@ -411,11 +473,11 @@ mod tests {
     async fn stops_carry_the_last_assigned_seq_whatever_the_helper_answered() {
         let f = fake(
             Some(ControlDown::Ready),
-            ControlDown::Done,
+            Some(ControlDown::Done),
             vec![
                 refused(LaunchRefusalCode::Inputs),
-                vec![LaunchDown::Accepted],
-                vec![],
+                downs([LaunchDown::Accepted]),
+                Script::default(),
             ],
         );
         let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
@@ -465,7 +527,7 @@ mod tests {
     async fn an_unknown_launcher_is_lost_and_so_is_every_later_launch() {
         let f = fake(
             Some(ControlDown::Ready),
-            ControlDown::Done,
+            Some(ControlDown::Done),
             vec![refused(LaunchRefusalCode::UnknownLauncher)],
         );
         let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
@@ -490,7 +552,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stop_the_helper_does_not_confirm_closes_the_control_connection() {
-        let f = fake(Some(ControlDown::Ready), ControlDown::Refused, vec![]);
+        let f = fake(Some(ControlDown::Ready), Some(ControlDown::Refused), vec![]);
         let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
         l.stop_task(TaskId([1; 16])).await;
         until("the control connection closes", || {
@@ -510,7 +572,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_the_launcher_closes_its_control_connection() {
-        let f = fake(Some(ControlDown::Ready), ControlDown::Done, vec![]);
+        let f = fake(Some(ControlDown::Ready), Some(ControlDown::Done), vec![]);
         let l = HelperLauncher::connect(&f.socket).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(f.seen(|s| s.controls_closed), 0);
@@ -526,13 +588,13 @@ mod tests {
         let exit = |exit| LaunchDown::Exit { exit };
         let f = fake(
             Some(ControlDown::Ready),
-            ControlDown::Done,
+            Some(ControlDown::Done),
             vec![
-                vec![LaunchDown::Accepted, exit(WireExit::Code(7))],
-                vec![LaunchDown::Accepted, exit(WireExit::Stopped)],
-                vec![LaunchDown::Accepted],
-                vec![LaunchDown::Accepted, LaunchDown::Accepted],
-                vec![exit(WireExit::Code(0))],
+                downs([LaunchDown::Accepted, exit(WireExit::Code(7))]),
+                downs([LaunchDown::Accepted, exit(WireExit::Stopped)]),
+                downs([LaunchDown::Accepted]),
+                downs([LaunchDown::Accepted, LaunchDown::Accepted]),
+                downs([exit(WireExit::Code(0))]),
             ],
         );
         let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
@@ -554,5 +616,125 @@ mod tests {
             launch(&mut l, signed(5)).await.unwrap_err(),
             LaunchError::Lost
         );
+    }
+
+    fn short(l: &mut HelperLauncher) {
+        l.bounds = Bounds {
+            accept: Duration::from_millis(200),
+            write: Duration::from_millis(200),
+            control: Duration::from_millis(200),
+        };
+    }
+
+    #[tokio::test]
+    async fn a_launch_the_helper_never_answers_is_lost_at_the_accept_bound() {
+        let f = fake(
+            Some(ControlDown::Ready),
+            Some(ControlDown::Done),
+            vec![held(vec![])],
+        );
+        let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
+        short(&mut l);
+        let at = std::time::Instant::now();
+        assert_eq!(
+            launch(&mut l, signed(1)).await.unwrap_err(),
+            LaunchError::Lost
+        );
+        assert!(
+            at.elapsed() >= Duration::from_millis(200),
+            "{:?}",
+            at.elapsed()
+        );
+        assert_eq!(f.seen(|s| s.opens.len()), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stop_met_with_silence_times_out_and_closes_the_control_connection() {
+        let f = fake(Some(ControlDown::Ready), None, vec![]);
+        let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
+        short(&mut l);
+        tokio::time::timeout(Duration::from_secs(5), l.stop_all())
+            .await
+            .expect("the stop ends at its bound");
+        until("the control connection closes", || {
+            f.seen(|s| s.controls_closed == 1)
+        })
+        .await;
+        assert_eq!(
+            launch(&mut l, signed(1)).await.unwrap_err(),
+            LaunchError::Lost
+        );
+        f.seen(|s| {
+            assert_eq!(s.ups.len(), 1);
+            assert!(s.opens.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_launch_whose_frames_are_never_read_is_lost_and_its_writer_released() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let f = rt.block_on(async {
+            let f = fake(
+                Some(ControlDown::Ready),
+                Some(ControlDown::Done),
+                vec![held(vec![])],
+            );
+            let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
+            short(&mut l);
+            let inputs = LaunchInputs {
+                stdin: Some(Zeroizing::new(vec![b's'; 900_000])),
+                files: vec![],
+            };
+            let at = std::time::Instant::now();
+            let got = tokio::time::timeout(
+                Duration::from_secs(5),
+                l.launch(signed(1), LaunchCredentials::new([1; 16]), inputs, None),
+            )
+            .await
+            .expect("the launch ends at its write bound");
+            assert_eq!(got.unwrap_err(), LaunchError::Lost);
+            assert!(
+                at.elapsed() >= Duration::from_millis(200),
+                "{:?}",
+                at.elapsed()
+            );
+            f
+        });
+        let at = std::time::Instant::now();
+        drop(rt);
+        assert_eq!(f.seen(|s| s.held.len()), 1);
+        assert!(
+            at.elapsed() < LAUNCH_WRITE_TIMEOUT / 2,
+            "the writer stayed blocked for {:?}",
+            at.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_longer_than_its_cap_is_lost_before_its_body_is_read() {
+        let over = (CONTROL_FRAME_MAX as u32 + 1).to_be_bytes().to_vec();
+        let f = fake(
+            Some(ControlDown::Ready),
+            Some(ControlDown::Done),
+            vec![
+                held(vec![Reply::Raw(over.clone())]),
+                held(vec![Reply::Down(LaunchDown::Accepted), Reply::Raw(over)]),
+            ],
+        );
+        let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
+        let at = std::time::Instant::now();
+        assert_eq!(
+            launch(&mut l, signed(1)).await.unwrap_err(),
+            LaunchError::Lost
+        );
+        let launched = launch(&mut l, signed(2)).await.unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(2), launched.exit())
+            .await
+            .expect("the exit is refused without waiting for a body");
+        assert_eq!(exit, Err(LaunchError::Lost));
+        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
     }
 }
