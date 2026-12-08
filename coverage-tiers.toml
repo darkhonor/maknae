@@ -299,6 +299,9 @@ files = [
   # #566: `proxy.yaml`, the proxy daemon's bounds and loopback listen address; a
   # mis-parse widens the listener or sets a bound the engine never sees.
   "crates/maknae-config/src/proxy_file.rs",
+  # #806: `launch.yaml`, the launch helper's site settings; a mis-parse admits an
+  # unencrypted-swap host the default refuses.
+  "crates/maknae-config/src/launch_file.rs",
   # #240a: the deputy's decision — bounds containment and shape admission, and
   # the absence of any path by which it could chain to another call.
   "crates/maknae-deputy/src/handle.rs",

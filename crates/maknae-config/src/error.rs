@@ -120,6 +120,8 @@ pub enum ConfigError {
     InvalidProxy(String),
     /// `proxy.yaml` was refused by its parser (#566).
     InvalidProxyFile(String),
+    /// `launch.yaml` was refused by its parser (#806).
+    InvalidLaunchFile(String),
     /// `~/.maknae/providers.yaml` was refused, or names no entry that can be selected.
     UserProviders(String),
     /// A persisted baseline section is not the canonical JSON this crate writes (#490).
@@ -235,6 +237,7 @@ impl std::fmt::Display for ConfigError {
             ConfigError::InvalidWeb(reason) => write!(f, "invalid web config: {reason}"),
             ConfigError::InvalidProxy(reason) => write!(f, "invalid proxy config: {reason}"),
             ConfigError::InvalidProxyFile(reason) => write!(f, "proxy.yaml: {reason}"),
+            ConfigError::InvalidLaunchFile(reason) => write!(f, "launch.yaml: {reason}"),
             ConfigError::UserProviders(reason) => {
                 write!(f, "providers.yaml: {reason}")
             }
