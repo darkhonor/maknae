@@ -10,8 +10,8 @@ use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_io::IoError;
 use maknae_proto::launch::{CREDENTIAL_DELIVERY, NETWORK_VIA, VIA_PROXY};
 use maknae_proto::{
-    HelperNotice, InvocationId, LaunchSeq, LauncherId, Notice, StopScope, TaskId, WireAttr,
-    WireObligation,
+    is_identity_hex, HelperNotice, InvocationId, LaunchSeq, LauncherId, Notice, StopScope, TaskId,
+    WireAttr, WireObligation,
 };
 use maknae_vault::launch_sig::{verify_launch, LaunchSignatureError};
 use maknae_vault::TrustBundle;
@@ -612,7 +612,8 @@ impl Gate {
 const PAUSE_MAX: Duration = Duration::from_secs(5);
 
 /// The credential slots are exactly those the signed `credential.delivery` names, and a proxy
-/// identity travels exactly when the signed network route is the proxy.
+/// identity, in the shape the proxy accepts, travels exactly when the signed network route is the
+/// proxy.
 fn credentials_match(signed: &WireObligation, credentials: &LaunchCredentials) -> bool {
     let named: Vec<CredentialSlot> = match signed.params.get(CREDENTIAL_DELIVERY) {
         None => Vec::new(),
@@ -635,9 +636,12 @@ fn credentials_match(signed: &WireObligation, credentials: &LaunchCredentials) -
         signed.params.get(NETWORK_VIA),
         Some(WireAttr::Str(via)) if via == VIA_PROXY
     );
+    let shaped = !proxied
+        || credentials.proxy_identity_is(|id| std::str::from_utf8(id).is_ok_and(is_identity_hex));
     given.len() == named.len()
         && named.iter().all(|slot| given.contains(&slot))
         && proxied == credentials.carries_proxy_identity()
+        && shaped
 }
 
 pub fn invocation_of(signed: &WireObligation) -> Option<InvocationId> {
@@ -726,6 +730,8 @@ mod tests {
     use maknae_io::{MaknaeSecretBytes, Zeroizing};
 
     const SENTINEL: &[u8] = b"sentinel-806-credential";
+    const PROXY_IDENTITY: &[u8] =
+        b"0806abcd0806abcd0806abcd0806abcd0806abcd0806abcd0806abcd0806abcd";
 
     fn launcher(n: u8) -> LauncherId {
         LauncherId([n; 16])
@@ -1046,7 +1052,7 @@ mod tests {
                 .unwrap();
         }
         if proxy {
-            credential(b"sentinel-806-proxy").deliver_as_proxy_identity(&mut lc);
+            credential(PROXY_IDENTITY).deliver_as_proxy_identity(&mut lc);
         }
         lc
     }
@@ -1179,6 +1185,37 @@ mod tests {
         let proxied = r.sign(proxied);
         let given = placed(&proxied, &[], true);
         assert!(ran(&g, &go(&g, 1, 4, &proxied, &given).unwrap()));
+    }
+
+    #[test]
+    fn a_proxy_identity_not_in_the_proxys_shape_refuses_the_launch() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let upper = PROXY_IDENTITY.to_ascii_uppercase();
+        let mut not_utf8 = PROXY_IDENTITY.to_vec();
+        not_utf8[0] = 0xff;
+        let bad: [&[u8]; 5] = [
+            b"sentinel-806-proxy",
+            &PROXY_IDENTITY[1..],
+            &[PROXY_IDENTITY, b"0"].concat(),
+            &upper,
+            &not_utf8,
+        ];
+        for (n, identity) in (1u8..).zip(bad) {
+            let mut ob = r.unsigned(n, None);
+            ob.params
+                .insert("network.via".into(), WireAttr::Str("maknae-proxy".into()));
+            let ob = r.sign(ob);
+            let mut given = bare(&ob);
+            credential(identity).deliver_as_proxy_identity(&mut given);
+            assert_eq!(
+                go(&g, 1, u64::from(n), &ob, &given).unwrap_err(),
+                Refusal::Credentials,
+                "{:?}",
+                String::from_utf8_lossy(identity)
+            );
+        }
+        assert!(g.observe().launches.is_empty());
     }
 
     fn sentinel_in_state(r: &Rig) -> Vec<String> {

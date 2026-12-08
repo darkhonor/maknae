@@ -1,0 +1,1047 @@
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn main_refuses_on_macos() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_maknae-launch"))
+        .args(["--runtime-dir", "/tmp/x", "--state-dir", "/tmp/y"])
+        .output()
+        .expect("the binary runs");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "maknae-launch: tool execution is not built on macOS (#478)\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use maknae_config::{AgentId, ConfigError, LaunchFile};
+    use maknae_io::credential::{CredentialSlot, LaunchCredentials};
+    use maknae_io::{MaknaeSecretBytes, RamLocks, SwapDevice, SwapKind, Zeroizing};
+    use maknae_launch::boot::{boot, BootError, Booted, GateInputs, SOCKET};
+    use maknae_launch::serve::{peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches};
+    use maknae_launch::target::{NoRuntime, ScriptedTarget, Target};
+    use maknae_launch_gate::suite::{notice, rig, task, Behaviour, Rig, MINUTE};
+    use maknae_launch_gate::{invocation_of, Gate, LaunchExit, Refusal};
+    use maknae_proto::launch::LAUNCH_FRAME_MAX;
+    use maknae_proto::launch_wire::{
+        decode_frame, encode_frame, frame_len, ControlDown, ControlUp, Framed, LaunchDown,
+        LaunchInputsWire, LaunchOpen, LaunchRefusalCode, WireExit, NO_WORKSPACE,
+        WORKSPACE_ATTACHED,
+    };
+    use maknae_proto::Bytes;
+    use maknae_proto::{LaunchSeq, LauncherId, StopScope, TaskId, WireAttr, WireObligation};
+    use std::collections::BTreeMap;
+    use std::io::{self, Read, Write};
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::task::JoinHandle;
+
+    const IO: Duration = Duration::from_secs(5);
+    const LONG: Duration = Duration::from_secs(600);
+
+    fn private_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("a private directory")
+    }
+
+    fn inputs(r: &Rig) -> GateInputs {
+        GateInputs {
+            trust: r.trust(),
+            trust_domain: r.trust_domain().into(),
+            uid: r.euid(),
+            is_agent: false,
+            agents: Ok(BTreeMap::new()),
+            clock: r.clock(),
+        }
+    }
+
+    fn booted(r: &Rig, dir: &Path) -> Booted {
+        boot(
+            dir,
+            &r.state_dir(),
+            &LaunchFile::default(),
+            &[],
+            true,
+            inputs(r),
+        )
+        .expect("a boot")
+    }
+
+    enum Served {
+        Scripted,
+        NoRuntime,
+        Production,
+    }
+
+    struct Helper {
+        rig: Rig,
+        gate: Arc<Gate>,
+        scripted: Arc<ScriptedTarget>,
+        socket: PathBuf,
+        switches: Switches,
+        served: JoinHandle<Result<(), ServeError>>,
+        _runtime: tempfile::TempDir,
+    }
+
+    fn start_on(peer: PeerUid, served: Served, locks: RamLocks, idle: Duration) -> Helper {
+        let r = rig();
+        let runtime = private_dir();
+        let b = booted(&r, runtime.path());
+        b.listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::UnixListener::from_std(b.listener).unwrap();
+        let scripted = Arc::new(ScriptedTarget::default());
+        let switches = Switches::default();
+        let gate = Arc::clone(&b.gate);
+        let locks = Arc::new(locks);
+        let served = match served {
+            Served::Scripted => tokio::spawn(serve_for_test(
+                listener,
+                b.gate,
+                Arc::clone(&scripted) as Arc<dyn Target>,
+                locks,
+                peer,
+                idle,
+                switches.clone(),
+            )),
+            Served::NoRuntime => tokio::spawn(serve_for_test(
+                listener,
+                b.gate,
+                Arc::new(NoRuntime),
+                locks,
+                peer,
+                idle,
+                switches.clone(),
+            )),
+            Served::Production => tokio::spawn(serve(
+                listener,
+                b.gate,
+                Arc::clone(&scripted) as Arc<dyn Target>,
+                locks,
+                peer,
+                idle,
+            )),
+        };
+        Helper {
+            socket: runtime.path().join(SOCKET),
+            rig: r,
+            gate,
+            scripted,
+            switches,
+            served,
+            _runtime: runtime,
+        }
+    }
+
+    fn start() -> Helper {
+        start_on(
+            peer_uid(),
+            Served::Scripted,
+            RamLocks::process().clone(),
+            LONG,
+        )
+    }
+
+    fn connect(h: &Helper) -> UnixStream {
+        let s = UnixStream::connect(&h.socket).expect("a connection");
+        s.set_read_timeout(Some(IO)).unwrap();
+        s.set_write_timeout(Some(IO)).unwrap();
+        s
+    }
+
+    fn send<T: Framed>(s: &mut UnixStream, v: &T) {
+        s.write_all(&encode_frame(v).unwrap())
+            .expect("a frame written");
+    }
+
+    fn recv<T: Framed>(s: &mut UnixStream) -> T {
+        let mut prefix = [0u8; 4];
+        s.read_exact(&mut prefix).expect("a reply");
+        let len = frame_len::<T>(prefix).unwrap();
+        let mut frame = vec![0u8; 4 + len];
+        frame[..4].copy_from_slice(&prefix);
+        s.read_exact(&mut frame[4..]).expect("its body");
+        decode_frame::<T>(&frame).unwrap()
+    }
+
+    fn closed(s: &mut UnixStream) -> bool {
+        let mut byte = [0u8; 1];
+        match s.read(&mut byte) {
+            Ok(0) => true,
+            Err(e) => e.kind() == io::ErrorKind::ConnectionReset,
+            Ok(_) => false,
+        }
+    }
+
+    fn launcher(n: u8) -> LauncherId {
+        LauncherId([n; 16])
+    }
+
+    fn hello(h: &Helper, n: u8) -> UnixStream {
+        let mut c = connect(h);
+        send(
+            &mut c,
+            &ControlUp::Hello {
+                launcher: launcher(n),
+            },
+        );
+        assert_eq!(recv::<ControlDown>(&mut c), ControlDown::Ready);
+        c
+    }
+
+    fn stop_all(c: &mut UnixStream, through: u64) {
+        send(
+            c,
+            &ControlUp::StopAll {
+                through: LaunchSeq(through),
+            },
+        );
+        assert_eq!(recv::<ControlDown>(c), ControlDown::Done);
+    }
+
+    fn stop_task(c: &mut UnixStream, t: TaskId, through: u64) {
+        send(
+            c,
+            &ControlUp::StopTask {
+                task: t,
+                through: LaunchSeq(through),
+            },
+        );
+        assert_eq!(recv::<ControlDown>(c), ControlDown::Done);
+    }
+
+    fn open_only(h: &Helper, n: u8, seq: u64) -> UnixStream {
+        let mut l = connect(h);
+        send(
+            &mut l,
+            &LaunchOpen {
+                launcher: launcher(n),
+                seq: LaunchSeq(seq),
+            },
+        );
+        l
+    }
+
+    fn bare(ob: &WireObligation) -> LaunchCredentials {
+        LaunchCredentials::new(invocation_of(ob).unwrap().0)
+    }
+
+    fn open_with(
+        h: &Helper,
+        n: u8,
+        seq: u64,
+        ob: &WireObligation,
+        credentials: LaunchCredentials,
+    ) -> UnixStream {
+        let mut l = open_only(h, n, seq);
+        send(&mut l, ob);
+        credentials.send(&mut l).expect("the credentials written");
+        send(&mut l, &LaunchInputsWire::default());
+        l.write_all(&[NO_WORKSPACE]).unwrap();
+        l
+    }
+
+    fn open(h: &Helper, n: u8, seq: u64, ob: &WireObligation) -> UnixStream {
+        open_with(h, n, seq, ob, bare(ob))
+    }
+
+    fn answer(l: &mut UnixStream) -> LaunchDown {
+        recv::<LaunchDown>(l)
+    }
+
+    fn accepted(h: &Helper, n: u8, seq: u64, ob: &WireObligation) -> UnixStream {
+        let mut l = open(h, n, seq, ob);
+        assert_eq!(answer(&mut l), LaunchDown::Accepted, "{:?}", refusals(h));
+        l
+    }
+
+    fn exit(l: &mut UnixStream) -> WireExit {
+        match answer(l) {
+            LaunchDown::Exit { exit } => exit,
+            other => panic!("not an exit: {other:?}"),
+        }
+    }
+
+    fn refused(code: LaunchRefusalCode) -> LaunchDown {
+        LaunchDown::Refused { code }
+    }
+
+    fn refusals(h: &Helper) -> Vec<Refusal> {
+        h.gate.observe().refusals
+    }
+
+    fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + IO;
+        while !cond() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn invocation(ob: &WireObligation) -> maknae_proto::InvocationId {
+        invocation_of(ob).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_of_another_uid_is_refused_before_any_frame() {
+        let euid = maknae_io::effective_uid();
+        let peers: [PeerUid; 2] = [
+            Arc::new(move |_| Ok(euid + 1)),
+            Arc::new(|_| Err(io::Error::other("no credentials"))),
+        ];
+        for peer in peers {
+            let h = start_on(peer, Served::Scripted, RamLocks::process().clone(), LONG);
+            let mut c = connect(&h);
+            let at = Instant::now();
+            assert!(closed(&mut c), "closed with nothing read");
+            assert!(at.elapsed() < IO);
+            let mut c = connect(&h);
+            let _ = c.write_all(
+                &encode_frame(&ControlUp::Hello {
+                    launcher: launcher(1),
+                })
+                .unwrap(),
+            );
+            assert!(closed(&mut c), "a Hello is never answered");
+            let seen = h.gate.observe();
+            assert!(seen.refusals.is_empty() && seen.stop_requests.is_empty());
+            assert_eq!(seen.dropped_launchers, 0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_launch_citing_an_unknown_launcher_is_refused() {
+        let h = start();
+        let mut l = open_only(&h, 9, 1);
+        assert_eq!(answer(&mut l), refused(LaunchRefusalCode::UnknownLauncher));
+        assert!(closed(&mut l));
+        drop(hello(&h, 2));
+        until("the launcher is dropped", || {
+            h.gate.observe().dropped_launchers == 1
+        });
+        let mut l = open_only(&h, 2, 1);
+        assert_eq!(answer(&mut l), refused(LaunchRefusalCode::UnknownLauncher));
+        let seen = h.gate.observe();
+        assert!(
+            seen.refusals.is_empty(),
+            "the gate was never asked: {:?}",
+            seen.refusals
+        );
+        assert!(seen.launches.is_empty());
+        assert_eq!(h.scripted.starts(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_duplicate_hello_is_refused() {
+        let h = start();
+        let mut first = hello(&h, 1);
+        let mut again = connect(&h);
+        send(
+            &mut again,
+            &ControlUp::Hello {
+                launcher: launcher(1),
+            },
+        );
+        assert_eq!(recv::<ControlDown>(&mut again), ControlDown::Refused);
+        assert!(closed(&mut again));
+        stop_all(&mut first, 0);
+        send(
+            &mut first,
+            &ControlUp::Hello {
+                launcher: launcher(1),
+            },
+        );
+        assert_eq!(recv::<ControlDown>(&mut first), ControlDown::Refused);
+        assert!(closed(&mut first), "a second Hello on its own connection");
+        until("the launcher is dropped", || {
+            h.gate.observe().dropped_launchers == 1
+        });
+        let mut reused = connect(&h);
+        send(
+            &mut reused,
+            &ControlUp::Hello {
+                launcher: launcher(1),
+            },
+        );
+        assert_eq!(
+            recv::<ControlDown>(&mut reused),
+            ControlDown::Refused,
+            "a closed launcher's id never opens again"
+        );
+        let mut nameless = connect(&h);
+        send(
+            &mut nameless,
+            &ControlUp::StopAll {
+                through: LaunchSeq(1),
+            },
+        );
+        assert_eq!(recv::<ControlDown>(&mut nameless), ControlDown::Refused);
+        assert!(closed(&mut nameless));
+        assert_eq!(h.gate.observe().stop_requests.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_accepted_launch_reports_its_exit_code() {
+        let h = start();
+        h.scripted.set(Behaviour::Exit(7));
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let mut l = accepted(&h, 1, 1, &ob);
+        assert_eq!(exit(&mut l), WireExit::Code(7));
+        assert!(closed(&mut l));
+        assert_eq!(h.scripted.starts(), 1);
+        let seen = h.gate.observe();
+        assert_eq!(seen.exits, [(invocation(&ob), LaunchExit::Code(7))]);
+        assert!(seen.running.is_empty());
+        let mut replay = open(&h, 1, 2, &ob);
+        assert_eq!(answer(&mut replay), refused(LaunchRefusalCode::Replayed));
+        assert_eq!(h.scripted.starts(), 1);
+    }
+
+    fn open_mounting(h: &Helper, seq: u64, ob: &WireObligation, dir: &Path) -> UnixStream {
+        let mut l = open_only(h, 1, seq);
+        send(&mut l, ob);
+        bare(ob).send(&mut l).expect("the credentials written");
+        send(&mut l, &LaunchInputsWire::default());
+        let fd = maknae_io::open_directory_for_delegation(dir).expect("a workspace");
+        let sent = maknae_io::send_delegated(l.as_fd(), &[WORKSPACE_ATTACHED], fd.as_fd());
+        assert_eq!(sent.unwrap(), 1);
+        l
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_launch_is_admitted_on_its_workspace_descriptor() {
+        let h = start();
+        let _c = hello(&h, 1);
+        let work = h.rig.work_dir("work");
+        let elsewhere = h.rig.work_dir("elsewhere");
+        let ob = h.rig.mounting(1, &work);
+        let mut wrong = open_mounting(&h, 1, &ob, &elsewhere);
+        assert_eq!(
+            answer(&mut wrong),
+            refused(LaunchRefusalCode::WorkspaceMismatch)
+        );
+        let mut l = open_mounting(&h, 2, &ob, &work);
+        assert_eq!(answer(&mut l), LaunchDown::Accepted, "{:?}", refusals(&h));
+        assert_eq!(exit(&mut l), WireExit::Code(0));
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        maknae_crypto::sha256(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn bytes(b: &[u8]) -> Bytes {
+        Bytes::new(Zeroizing::new(b.to_vec()))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_inputs_reach_the_gate_as_sent() {
+        let h = start();
+        let _c = hello(&h, 1);
+        let body = "/run/maknae/slots/body";
+        let mut ob = h.rig.unsigned(1, None);
+        ob.params.insert(
+            "stdin.sha256".into(),
+            WireAttr::Str(sha256_hex(b"sentinel-806-stdin")),
+        );
+        ob.params
+            .insert("files.path".into(), WireAttr::List(vec![body.into()]));
+        ob.params.insert(
+            "files.sha256".into(),
+            WireAttr::List(vec![sha256_hex(b"sentinel-806-body")]),
+        );
+        let ob = h.rig.sign(ob);
+        let send_inputs = |seq: u64, file: &[u8]| {
+            let mut l = open_only(&h, 1, seq);
+            send(&mut l, &ob);
+            bare(&ob).send(&mut l).expect("the credentials written");
+            send(
+                &mut l,
+                &LaunchInputsWire {
+                    stdin: Some(bytes(b"sentinel-806-stdin")),
+                    files: vec![(body.into(), bytes(file))],
+                },
+            );
+            l.write_all(&[NO_WORKSPACE]).unwrap();
+            l
+        };
+        let mut edited = send_inputs(1, b"sentinel-806-edited");
+        assert_eq!(answer(&mut edited), refused(LaunchRefusalCode::Inputs));
+        let mut l = send_inputs(2, b"sentinel-806-body");
+        assert_eq!(answer(&mut l), LaunchDown::Accepted, "{:?}", refusals(&h));
+        assert_eq!(refusals(&h), [Refusal::Inputs]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_closed_control_connection_stops_its_launches() {
+        let h = start();
+        h.scripted.set(Behaviour::Run);
+        let c = hello(&h, 1);
+        let mut l = accepted(&h, 1, 1, &h.rig.signed(1, None));
+        drop(c);
+        assert_eq!(exit(&mut l), WireExit::Stopped);
+        assert_eq!(h.scripted.kills(), 1);
+        assert!(h.gate.observe().running.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop_task_stops_launches_from_every_launcher() {
+        let h = start();
+        h.scripted.set(Behaviour::Run);
+        let mut a = hello(&h, 1);
+        let _b = hello(&h, 2);
+        let mut from_a = accepted(&h, 1, 1, &h.rig.signed(1, Some(task(5))));
+        let mut from_b = accepted(&h, 2, 1, &h.rig.signed(2, Some(task(5))));
+        let other = h.rig.signed(3, Some(task(6)));
+        let _other = accepted(&h, 1, 2, &other);
+        stop_task(&mut a, task(5), 2);
+        assert_eq!(exit(&mut from_a), WireExit::Stopped);
+        assert_eq!(exit(&mut from_b), WireExit::Stopped);
+        assert_eq!(h.scripted.kills(), 2);
+        assert_eq!(
+            h.gate.observe().running,
+            [(invocation(&other), Some(task(6)))]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_all_overtaking_its_launch_still_cuts_it() {
+        let h = start();
+        let mut c = hello(&h, 1);
+        stop_all(&mut c, 1);
+        let mut l = accepted(&h, 1, 1, &h.rig.signed(1, None));
+        assert_eq!(exit(&mut l), WireExit::Stopped);
+        assert_eq!(h.scripted.starts(), 0, "the target never started");
+        let mut next = accepted(&h, 1, 2, &h.rig.signed(2, None));
+        assert_eq!(exit(&mut next), WireExit::Code(0));
+        assert_eq!(h.scripted.starts(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_task_overtaking_its_launch_still_cuts_it() {
+        let h = start();
+        let mut c = hello(&h, 1);
+        stop_task(&mut c, task(5), 1);
+        h.rig.advance(1_000);
+        let mut l = accepted(&h, 1, 1, &h.rig.signed(1, Some(task(5))));
+        assert_eq!(exit(&mut l), WireExit::Stopped, "issued after the stop");
+        assert_eq!(h.scripted.starts(), 0);
+        let mut next = accepted(&h, 1, 2, &h.rig.signed(2, Some(task(5))));
+        assert_eq!(exit(&mut next), WireExit::Code(0));
+        assert_eq!(h.scripted.starts(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_seventeenth_concurrent_launch_is_refused() {
+        let h = start();
+        h.scripted.set(Behaviour::Run);
+        let _c = hello(&h, 1);
+        let running: Vec<UnixStream> = (1..=16u8)
+            .map(|n| accepted(&h, 1, u64::from(n), &h.rig.signed(n, None)))
+            .collect();
+        let mut l = open_only(&h, 1, 17);
+        assert_eq!(answer(&mut l), refused(LaunchRefusalCode::Busy));
+        assert!(closed(&mut l));
+        assert_eq!(h.scripted.starts(), 16);
+        drop(running);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_deadline_kills_a_running_launch() {
+        let h = start();
+        h.scripted.set(Behaviour::Run);
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let mut l = accepted(&h, 1, 1, &ob);
+        h.rig.advance(2 * MINUTE);
+        assert_eq!(exit(&mut l), WireExit::Stopped);
+        assert_eq!(h.scripted.kills(), 1);
+        assert_eq!(
+            h.gate.observe().exits,
+            [(invocation(&ob), LaunchExit::Stopped)]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_launch_connection_closed_mid_frame_registers_nothing() {
+        let h = start();
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let frame = encode_frame(&ob).unwrap();
+        let credentials = {
+            let mut pair = UnixStream::pair().unwrap();
+            pair.0.set_write_timeout(Some(IO)).unwrap();
+            bare(&ob).send(&mut pair.0).unwrap();
+            let mut bytes = Vec::new();
+            drop(pair.0);
+            pair.1.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        let inputs = encode_frame(&LaunchInputsWire::default()).unwrap();
+        let over = u32::try_from(LAUNCH_FRAME_MAX + 1).unwrap().to_be_bytes();
+        let cuts: [(Vec<u8>, Refusal); 6] = [
+            (frame[..frame.len() / 2].to_vec(), Refusal::Frame),
+            (over.to_vec(), Refusal::Frame),
+            (
+                [&frame[..], &credentials[..credentials.len() / 2]].concat(),
+                Refusal::Credentials,
+            ),
+            ([&frame[..], &credentials[..]].concat(), Refusal::Frame),
+            (
+                [&frame[..], &credentials[..], &inputs[..], &[7u8]].concat(),
+                Refusal::Frame,
+            ),
+            (
+                [&frame[..], &credentials[..], &inputs[..], &[1u8]].concat(),
+                Refusal::Frame,
+            ),
+        ];
+        let mut want = Vec::new();
+        for (seq, (bytes, why)) in (1u64..).zip(cuts) {
+            let mut l = open_only(&h, 1, seq);
+            l.write_all(&bytes).unwrap();
+            l.shutdown(std::net::Shutdown::Write).unwrap();
+            want.push(why);
+            assert_eq!(
+                answer(&mut l),
+                refused(match why {
+                    Refusal::Credentials => LaunchRefusalCode::Credentials,
+                    _ => LaunchRefusalCode::Frame,
+                })
+            );
+            until("the refusal is recorded", || refusals(&h) == want);
+        }
+        let seen = h.gate.observe();
+        assert!(seen.launches.is_empty() && seen.running.is_empty());
+        assert_eq!(h.scripted.starts(), 0);
+        let mut whole = accepted(&h, 1, 9, &ob);
+        assert_eq!(
+            exit(&mut whole),
+            WireExit::Code(0),
+            "the id was never consumed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_production_target_refuses_with_no_runtime() {
+        let h = start_on(
+            peer_uid(),
+            Served::NoRuntime,
+            RamLocks::process().clone(),
+            LONG,
+        );
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let mut l = open(&h, 1, 1, &ob);
+        assert_eq!(answer(&mut l), refused(LaunchRefusalCode::NoRuntime));
+        assert!(closed(&mut l));
+        let seen = h.gate.observe();
+        assert!(seen.running.is_empty(), "{:?}", seen.running);
+        assert_eq!(seen.exits, [(invocation(&ob), LaunchExit::Stopped)]);
+    }
+
+    fn delivering_a_token(r: &Rig) -> (WireObligation, LaunchCredentials) {
+        let mut ob = r.unsigned(1, None);
+        ob.params.insert(
+            "credential.source".into(),
+            WireAttr::Str("own-forge".into()),
+        );
+        ob.params.insert(
+            "credential.server".into(),
+            WireAttr::Str("github.com".into()),
+        );
+        ob.params.insert(
+            "credential.delivery".into(),
+            WireAttr::Set(vec!["env:GH_TOKEN".into()]),
+        );
+        let ob = r.sign(ob);
+        let mut credentials = bare(&ob);
+        MaknaeSecretBytes::new(Zeroizing::new(b"sentinel-806-token".to_vec()))
+            .unwrap()
+            .into_delivered()
+            .deliver_to(
+                &mut credentials,
+                CredentialSlot::env_var("GH_TOKEN").unwrap(),
+            )
+            .unwrap();
+        (ob, credentials)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_credential_that_cannot_be_locked_in_ram_refuses_the_launch() {
+        let (failing, _trace) = RamLocks::traced(Some(0));
+        let h = start_on(peer_uid(), Served::Scripted, failing, LONG);
+        let _c = hello(&h, 1);
+        let (ob, credentials) = delivering_a_token(&h.rig);
+        let mut l = open_with(&h, 1, 1, &ob, credentials);
+        assert_eq!(answer(&mut l), refused(LaunchRefusalCode::Credentials));
+        assert_eq!(refusals(&h), [Refusal::Credentials]);
+        assert_eq!(h.scripted.starts(), 0);
+
+        let (locking, _trace) = RamLocks::traced(None);
+        let h = start_on(peer_uid(), Served::Scripted, locking, LONG);
+        let _c = hello(&h, 1);
+        let (ob, credentials) = delivering_a_token(&h.rig);
+        let mut l = open_with(&h, 1, 1, &ob, credentials);
+        assert_eq!(answer(&mut l), LaunchDown::Accepted);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_pause_holds_a_connection_before_its_first_frame() {
+        let h = start();
+        let pause = h.switches.pause_next_connection();
+        let mut c = connect(&h);
+        send(
+            &mut c,
+            &ControlUp::Hello {
+                launcher: launcher(1),
+            },
+        );
+        pause
+            .reached
+            .recv_timeout(IO)
+            .expect("the connection paused");
+        c.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        let held = c.read(&mut byte).unwrap_err();
+        assert_eq!(
+            held.kind(),
+            io::ErrorKind::WouldBlock,
+            "no reply while held"
+        );
+        pause.release.send(()).unwrap();
+        c.set_read_timeout(Some(IO)).unwrap();
+        assert_eq!(recv::<ControlDown>(&mut c), ControlDown::Ready);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_production_server_answers_a_launcher() {
+        let h = start_on(
+            peer_uid(),
+            Served::Production,
+            RamLocks::process().clone(),
+            Duration::from_millis(300),
+        );
+        let mut c = hello(&h, 1);
+        stop_all(&mut c, 0);
+        drop(c);
+        let ended = tokio::time::timeout(IO, h.served).await;
+        assert!(matches!(ended, Ok(Ok(Ok(())))), "{ended:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_connection_whose_first_frame_is_not_a_hello_or_a_launch_is_closed() {
+        let h = start();
+        let garbage = [0u8, 0, 0, 2, 0xff, 0xff];
+        let firsts: [&[u8]; 4] = [&[], &1000u32.to_be_bytes(), &[0, 0, 0, 9, 0xa1], &garbage];
+        for first in firsts {
+            let mut c = connect(&h);
+            c.write_all(first).unwrap();
+            c.shutdown(std::net::Shutdown::Write).unwrap();
+            assert!(closed(&mut c), "{first:?}");
+        }
+        let seen = h.gate.observe();
+        assert!(seen.refusals.is_empty() && seen.stop_requests.is_empty());
+        drop(hello(&h, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_server_exits_when_idle() {
+        let idle = Duration::from_millis(300);
+        let h = start_on(
+            peer_uid(),
+            Served::Scripted,
+            RamLocks::process().clone(),
+            idle,
+        );
+        let c = hello(&h, 1);
+        tokio::time::sleep(idle * 3).await;
+        assert!(!h.served.is_finished(), "an open connection keeps it");
+        drop(c);
+        let ended = tokio::time::timeout(IO, h.served).await;
+        assert!(matches!(ended, Ok(Ok(Ok(())))), "{ended:?}");
+
+        let h = start_on(
+            peer_uid(),
+            Served::Scripted,
+            RamLocks::process().clone(),
+            idle,
+        );
+        let ended = tokio::time::timeout(IO, h.served).await;
+        assert!(matches!(ended, Ok(Ok(Ok(())))), "{ended:?}");
+    }
+
+    #[test]
+    fn a_serve_error_names_the_socket() {
+        let e = ServeError::Accept(io::Error::other("sentinel-806-accept"));
+        assert_eq!(
+            e.to_string(),
+            "the launch socket stopped accepting: sentinel-806-accept"
+        );
+    }
+
+    fn swap(name: &str, kind: SwapKind) -> SwapDevice {
+        SwapDevice {
+            name: name.into(),
+            kind,
+        }
+    }
+
+    fn boot_with(
+        r: &Rig,
+        dir: &Path,
+        site: LaunchFile,
+        swaps: &[SwapDevice],
+        tmpfs: bool,
+        gate: GateInputs,
+    ) -> Result<Booted, BootError> {
+        boot(dir, &r.state_dir(), &site, swaps, tmpfs, gate)
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn boot_refuses_a_runtime_dir_not_on_tmpfs() {
+        let r = rig();
+        let dir = private_dir();
+        let got = boot_with(
+            &r,
+            dir.path(),
+            LaunchFile::default(),
+            &[],
+            false,
+            inputs(&r),
+        );
+        assert!(matches!(&got, Err(BootError::NotTmpfs(d)) if d == dir.path()));
+        assert!(!dir.path().join(SOCKET).exists());
+    }
+
+    #[test]
+    fn boot_refuses_unencrypted_swap_without_the_override() {
+        let r = rig();
+        let dir = private_dir();
+        let swaps = [
+            swap("/dev/zram0", SwapKind::Zram),
+            swap("/dev/sda2", SwapKind::Unencrypted),
+            swap("/dev/dm-1", SwapKind::Encrypted),
+            swap("/swapfile", SwapKind::Unencrypted),
+        ];
+        let got = boot_with(
+            &r,
+            dir.path(),
+            LaunchFile::default(),
+            &swaps,
+            true,
+            inputs(&r),
+        );
+        match got {
+            Err(BootError::UnencryptedSwap(names)) => {
+                assert_eq!(names, ["/dev/sda2", "/swapfile"]);
+            }
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("booted"),
+        }
+        assert!(!dir.path().join(SOCKET).exists());
+        let safe = [
+            swap("/dev/zram0", SwapKind::Zram),
+            swap("/dev/dm-1", SwapKind::Encrypted),
+        ];
+        let b = boot_with(
+            &r,
+            dir.path(),
+            LaunchFile::default(),
+            &safe,
+            true,
+            inputs(&r),
+        )
+        .expect("zram and dm-crypt swap boot");
+        assert!(b.warnings.is_empty());
+    }
+
+    #[test]
+    fn boot_accepts_it_with_the_override_and_warns() {
+        let r = rig();
+        let dir = private_dir();
+        let swaps = [
+            swap("/dev/sda2", SwapKind::Unencrypted),
+            swap("/dev/zram0", SwapKind::Zram),
+            swap("/swapfile", SwapKind::Unencrypted),
+        ];
+        let site = LaunchFile {
+            allow_unencrypted_swap: true,
+        };
+        let b = boot_with(&r, dir.path(), site, &swaps, true, inputs(&r)).expect("a boot");
+        assert_eq!(b.warnings.len(), 2, "{:?}", b.warnings);
+        assert!(b.warnings[0].contains("/dev/sda2"), "{:?}", b.warnings);
+        assert!(b.warnings[1].contains("/swapfile"), "{:?}", b.warnings);
+        assert_eq!(mode(&dir.path().join(SOCKET)), 0o600);
+    }
+
+    fn agent_inputs(
+        r: &Rig,
+        agents: Result<BTreeMap<AgentId, u32>, ConfigError>,
+        is_agent: bool,
+    ) -> GateInputs {
+        GateInputs {
+            is_agent,
+            agents,
+            ..inputs(r)
+        }
+    }
+
+    fn unresolved_after_an_agent_stop(b: &Booted) -> Vec<String> {
+        let hobi = maknae_proto::AgentName::parse("hobi").unwrap();
+        b.gate.order(&notice(StopScope::Agent(hobi)));
+        b.gate.observe().unresolved_agents
+    }
+
+    #[test]
+    fn an_agent_helper_missing_from_the_agent_map_refuses_to_start() {
+        let r = rig();
+        let dir = private_dir();
+        let jin_only = BTreeMap::from([(AgentId::parse("jin").unwrap(), r.euid() + 1)]);
+        let got = boot_with(
+            &r,
+            dir.path(),
+            LaunchFile::default(),
+            &[],
+            true,
+            agent_inputs(&r, Ok(jin_only), true),
+        );
+        assert!(matches!(got, Err(BootError::NotAnAgent(uid)) if uid == r.euid()));
+        let unreadable = Err(ConfigError::InvalidLaunchFile("sentinel-806".into()));
+        let got = boot_with(
+            &r,
+            dir.path(),
+            LaunchFile::default(),
+            &[],
+            true,
+            agent_inputs(&r, unreadable, true),
+        );
+        assert!(matches!(got, Err(BootError::Agents(_))));
+        assert!(!dir.path().join(SOCKET).exists());
+
+        let b = boot_with(
+            &r,
+            dir.path(),
+            LaunchFile::default(),
+            &[],
+            true,
+            agent_inputs(&r, Ok(r.agents()), true),
+        )
+        .expect("an enrolled agent boots");
+        assert!(unresolved_after_an_agent_stop(&b).is_empty());
+    }
+
+    #[test]
+    fn a_persons_helper_has_no_agent_map() {
+        let r = rig();
+        let dir = private_dir();
+        let unreadable = Err(ConfigError::InvalidLaunchFile("sentinel-806".into()));
+        let b = boot_with(
+            &r,
+            dir.path(),
+            LaunchFile::default(),
+            &[],
+            true,
+            agent_inputs(&r, unreadable, false),
+        )
+        .expect("a person's helper never reads the agent map");
+        assert_eq!(unresolved_after_an_agent_stop(&b), ["hobi"]);
+        let dir = private_dir();
+        let b = boot_with(
+            &r,
+            dir.path(),
+            LaunchFile::default(),
+            &[],
+            true,
+            agent_inputs(&r, Ok(r.agents()), false),
+        )
+        .unwrap();
+        assert_eq!(unresolved_after_an_agent_stop(&b), ["hobi"]);
+    }
+
+    #[test]
+    fn boot_replaces_a_stale_socket_and_refuses_a_live_one() {
+        let r = rig();
+        let dir = private_dir();
+        let path = dir.path().join(SOCKET);
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        let live = booted(&r, dir.path());
+        assert_eq!(mode(&path), 0o600);
+        let again = boot_with(&r, dir.path(), LaunchFile::default(), &[], true, inputs(&r));
+        assert!(matches!(&again, Err(BootError::Live(p)) if *p == path));
+        drop(live);
+        assert!(booted(&r, dir.path()).listener.local_addr().is_ok());
+    }
+
+    #[test]
+    fn boot_refuses_a_runtime_or_state_dir_others_can_reach() {
+        let r = rig();
+        let open = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o755))
+            .tempdir()
+            .unwrap();
+        let got = boot_with(
+            &r,
+            open.path(),
+            LaunchFile::default(),
+            &[],
+            true,
+            inputs(&r),
+        );
+        assert!(matches!(got, Err(BootError::RuntimeDir(_))));
+        let dir = private_dir();
+        std::fs::set_permissions(r.state_dir(), std::fs::Permissions::from_mode(0o750)).unwrap();
+        let got = boot_with(&r, dir.path(), LaunchFile::default(), &[], true, inputs(&r));
+        assert!(matches!(got, Err(BootError::Gate(_))));
+        assert!(!dir.path().join(SOCKET).exists());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn the_binary_refuses_a_host_it_cannot_serve() {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_maknae-launch"))
+            .args([
+                "--runtime-dir",
+                "/nonexistent-806/run",
+                "--state-dir",
+                "/nonexistent-806/state",
+            ])
+            .output()
+            .expect("the binary runs");
+        assert_eq!(out.status.code(), Some(1));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.starts_with("maknae-launch: refusing to start: "),
+            "{said}"
+        );
+        assert!(!said.contains("usage:"), "{said}");
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn the_binary_refuses_without_its_directories() {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_maknae-launch"))
+            .output()
+            .expect("the binary runs");
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "maknae-launch: refusing to start: usage: maknae-launch --runtime-dir <dir> --state-dir <dir>\n"
+        );
+    }
+}

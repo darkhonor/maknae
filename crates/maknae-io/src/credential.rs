@@ -389,6 +389,13 @@ impl LaunchCredentials {
         self.proxy_identity.is_some()
     }
 
+    /// False when no proxy identity travels.
+    pub fn proxy_identity_is(&self, shape: impl FnOnce(&[u8]) -> bool) -> bool {
+        self.proxy_identity
+            .as_ref()
+            .is_some_and(|id| shape(id.expose()))
+    }
+
     pub fn slots(&self) -> impl Iterator<Item = &CredentialSlot> {
         self.entries.iter().map(|(slot, _)| slot)
     }
@@ -806,6 +813,14 @@ mod tests {
             LaunchCredentials::decode(&b).unwrap_err(),
             DecodeError::TooMany
         );
+    }
+
+    #[test]
+    fn the_proxy_identity_is_shown_only_to_its_shape_check() {
+        let with = with_identity(sample());
+        assert!(with.proxy_identity_is(|id| id == IDENT));
+        assert!(!with.proxy_identity_is(|id| id != IDENT));
+        assert!(!sample().proxy_identity_is(|_| true));
     }
 
     #[test]

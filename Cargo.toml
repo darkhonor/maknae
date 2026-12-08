@@ -31,6 +31,7 @@ members = [
   "crates/maknae-vault",
   "bins/maknae-agentd",
   "bins/maknae-egress",
+  "bins/maknae-launch",
   "bins/maknae-proxy",
   "bins/maknaed",
   "bins/maknae",

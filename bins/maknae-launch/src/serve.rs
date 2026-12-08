@@ -1,0 +1,580 @@
+//! The helper's socket. Every connection is refused unless its peer runs as the helper's own
+//! uid. A control connection says `Hello` once and carries its launcher's stops; its close is the
+//! dead-man. A launch connection names a launcher whose control connection is open, then sends
+//! its frames; what the gate admits goes to the target, and the reply ends with its exit.
+use crate::target::{Running, Target};
+use maknae_io::credential::{LaunchCredentials, LockedCredentials, ReceiveError};
+use maknae_io::RamLocks;
+use maknae_io::Zeroizing;
+use maknae_launch_gate::{Admitted, Gate, LaunchExit, LaunchInputs, Refusal};
+use maknae_proto::launch_wire::{
+    decode_frame, encode_frame, frame_len, ControlDown, ControlUp, Framed, LaunchDown,
+    LaunchInputsWire, LaunchOpen, LaunchRefusalCode, WireExit, NO_WORKSPACE, WORKSPACE_ATTACHED,
+};
+use maknae_proto::{LauncherId, WireObligation};
+use std::collections::BTreeSet;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{watch, Semaphore};
+use tokio::time::{Instant, MissedTickBehavior};
+
+pub const MAX_CONCURRENT_LAUNCHES: usize = 16;
+pub const LAUNCH_IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub const IDLE_EXIT: Duration = Duration::from_secs(300);
+const TICK: Duration = Duration::from_secs(1);
+
+pub type PeerUid = Arc<dyn Fn(&UnixStream) -> io::Result<u32> + Send + Sync>;
+
+#[derive(Debug)]
+pub enum ServeError {
+    Accept(io::Error),
+}
+
+impl std::fmt::Display for ServeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServeError::Accept(e) => write!(f, "the launch socket stopped accepting: {e}"),
+        }
+    }
+}
+
+pub fn peer_uid() -> PeerUid {
+    Arc::new(|stream| maknae_io::peercred::capture(stream).map(|creds| creds.uid))
+}
+
+pub fn refusal_code(why: Refusal) -> LaunchRefusalCode {
+    match why {
+        Refusal::BadSignature(_) => LaunchRefusalCode::BadSignature,
+        Refusal::Replayed => LaunchRefusalCode::Replayed,
+        Refusal::Expired => LaunchRefusalCode::Expired,
+        Refusal::Issued => LaunchRefusalCode::Issued,
+        Refusal::Seen => LaunchRefusalCode::Seen,
+        Refusal::Stops => LaunchRefusalCode::Stops,
+        Refusal::Frame => LaunchRefusalCode::Frame,
+        Refusal::Credentials => LaunchRefusalCode::Credentials,
+        Refusal::NotMine => LaunchRefusalCode::NotMine,
+        Refusal::WorkspaceMismatch => LaunchRefusalCode::WorkspaceMismatch,
+        Refusal::Inputs => LaunchRefusalCode::Inputs,
+        Refusal::UnknownLauncher => LaunchRefusalCode::UnknownLauncher,
+    }
+}
+
+/// Serves until no connection is open and no launch runs for `idle`.
+pub async fn serve(
+    listener: UnixListener,
+    gate: Arc<Gate>,
+    target: Arc<dyn Target>,
+    locks: Arc<RamLocks>,
+    peer: PeerUid,
+    idle: Duration,
+) -> Result<(), ServeError> {
+    let shared = Shared::new(gate, target, locks, peer, Receive::Production);
+    accept_until_idle(listener, shared, idle).await
+}
+
+/// [`serve`], receiving credentials without denying core dumps, so the test process stays
+/// dumpable, and with `switches` to hold a connection.
+#[cfg(feature = "test-support")]
+pub async fn serve_for_test(
+    listener: UnixListener,
+    gate: Arc<Gate>,
+    target: Arc<dyn Target>,
+    locks: Arc<RamLocks>,
+    peer: PeerUid,
+    idle: Duration,
+    switches: Switches,
+) -> Result<(), ServeError> {
+    let mut shared = Shared::new(gate, target, locks, peer, Receive::Test);
+    shared.switches = switches;
+    accept_until_idle(listener, shared, idle).await
+}
+
+#[derive(Clone, Copy)]
+enum Receive {
+    Production,
+    #[cfg(feature = "test-support")]
+    Test,
+}
+
+#[derive(Default)]
+struct Launchers {
+    live: BTreeSet<LauncherId>,
+    said: BTreeSet<LauncherId>,
+}
+
+struct Shared {
+    gate: Arc<Gate>,
+    target: Arc<dyn Target>,
+    locks: Arc<RamLocks>,
+    peer: PeerUid,
+    euid: u32,
+    launchers: Mutex<Launchers>,
+    slots: Arc<Semaphore>,
+    active: watch::Sender<usize>,
+    receive: Receive,
+    #[cfg(feature = "test-support")]
+    switches: Switches,
+}
+
+struct Active(watch::Sender<usize>);
+
+impl Active {
+    fn new(count: &watch::Sender<usize>) -> Self {
+        count.send_modify(|n| *n += 1);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+enum First {
+    Control(ControlUp),
+    Launch(LaunchOpen),
+}
+
+struct Accepted {
+    stream: std::os::unix::net::UnixStream,
+    admitted: Admitted,
+    running: Option<Box<dyn Running>>,
+    credentials: LockedCredentials,
+}
+
+type Frames = (
+    WireObligation,
+    LaunchCredentials,
+    LaunchInputs,
+    Option<OwnedFd>,
+);
+
+async fn accept_until_idle(
+    listener: UnixListener,
+    shared: Shared,
+    idle: Duration,
+) -> Result<(), ServeError> {
+    let shared = Arc::new(shared);
+    let mut active = shared.active.subscribe();
+    let mut ticks = tokio::time::interval(TICK);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut quiet_since = None;
+    loop {
+        quiet_since = match *active.borrow_and_update() {
+            0 => quiet_since.or_else(|| Some(Instant::now())),
+            _ => None,
+        };
+        let idle_at = quiet_since.map(|since| since + idle);
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = accepted.map_err(ServeError::Accept)?;
+                let open = Active::new(&shared.active);
+                tokio::spawn(connection(Arc::clone(&shared), stream, open));
+            }
+            _ = ticks.tick() => shared.gate.tick(),
+            _ = active.changed() => {}
+            () = until(idle_at) => return Ok(()),
+        }
+    }
+}
+
+async fn until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn connection(shared: Arc<Shared>, mut stream: UnixStream, _open: Active) {
+    if !(shared.peer)(&stream).is_ok_and(|uid| uid == shared.euid) {
+        return;
+    }
+    #[cfg(feature = "test-support")]
+    shared.switches.hold().await;
+    let Ok(Ok(first)) = tokio::time::timeout(LAUNCH_IO_TIMEOUT, first_frame(&mut stream)).await
+    else {
+        return;
+    };
+    match first {
+        First::Control(up) => shared.control(stream, up).await,
+        First::Launch(open) => shared.launch(stream, open).await,
+    }
+}
+
+async fn first_frame(stream: &mut UnixStream) -> io::Result<First> {
+    let frame = read_async::<ControlUp>(stream).await?;
+    if let Ok(open) = decode_frame::<LaunchOpen>(&frame) {
+        return Ok(First::Launch(open));
+    }
+    decode_frame::<ControlUp>(&frame)
+        .map(First::Control)
+        .map_err(io::Error::other)
+}
+
+async fn read_async<T: Framed>(stream: &mut UnixStream) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut prefix = [0u8; 4];
+    stream.read_exact(&mut prefix).await?;
+    let len = frame_len::<T>(prefix).map_err(io::Error::other)?;
+    let mut frame = Zeroizing::new(vec![0u8; 4 + len]);
+    frame[..4].copy_from_slice(&prefix);
+    stream.read_exact(&mut frame[4..]).await?;
+    Ok(frame)
+}
+
+async fn write_async<T: Framed>(stream: &mut UnixStream, v: &T) -> io::Result<()> {
+    let frame = encode_frame(v).map_err(io::Error::other)?;
+    stream.write_all(&frame).await
+}
+
+fn read_blocking<T: Framed>(stream: &mut std::os::unix::net::UnixStream) -> Option<T> {
+    let mut prefix = [0u8; 4];
+    stream.read_exact(&mut prefix).ok()?;
+    let len = frame_len::<T>(prefix).ok()?;
+    let mut frame = Zeroizing::new(vec![0u8; 4 + len]);
+    frame[..4].copy_from_slice(&prefix);
+    stream.read_exact(&mut frame[4..]).ok()?;
+    decode_frame::<T>(&frame).ok()
+}
+
+fn reply(stream: &mut std::os::unix::net::UnixStream, down: &LaunchDown) -> io::Result<()> {
+    let frame = encode_frame(down).map_err(io::Error::other)?;
+    stream.write_all(&frame)
+}
+
+fn refused(code: LaunchRefusalCode) -> LaunchDown {
+    LaunchDown::Refused { code }
+}
+
+/// The workspace marker, read only through `recv_delegated` so an attached descriptor is
+/// never dropped by a plain read.
+fn workspace(stream: &std::os::unix::net::UnixStream) -> Option<Option<OwnedFd>> {
+    let mut marker = [0u8; 1];
+    let mut got = maknae_io::recv_delegated(stream.as_fd(), &mut marker).ok()?;
+    match (got.bytes, marker[0], got.fds.len()) {
+        (1, NO_WORKSPACE, 0) => Some(None),
+        (1, WORKSPACE_ATTACHED, 1) => got.fds.pop().map(Some),
+        _ => None,
+    }
+}
+
+fn inputs_of(wire: LaunchInputsWire) -> LaunchInputs {
+    LaunchInputs {
+        stdin: wire.stdin.map(|b| b.0),
+        files: wire
+            .files
+            .into_iter()
+            .map(|(path, b)| (path, b.0))
+            .collect(),
+    }
+}
+
+fn blocking(stream: UnixStream) -> io::Result<std::os::unix::net::UnixStream> {
+    let stream = stream.into_std()?;
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(LAUNCH_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(LAUNCH_IO_TIMEOUT))?;
+    Ok(stream)
+}
+
+impl Shared {
+    fn new(
+        gate: Arc<Gate>,
+        target: Arc<dyn Target>,
+        locks: Arc<RamLocks>,
+        peer: PeerUid,
+        receive: Receive,
+    ) -> Self {
+        Self {
+            gate,
+            target,
+            locks,
+            peer,
+            euid: maknae_io::effective_uid(),
+            launchers: Mutex::default(),
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LAUNCHES)),
+            active: watch::Sender::new(0),
+            receive,
+            #[cfg(feature = "test-support")]
+            switches: Switches::default(),
+        }
+    }
+
+    fn launchers(&self) -> MutexGuard<'_, Launchers> {
+        self.launchers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A launcher id is said once for the helper's life, so a closed launcher's id never opens
+    /// again.
+    fn hello(&self, launcher: LauncherId) -> bool {
+        let mut launchers = self.launchers();
+        if !launchers.said.insert(launcher) {
+            return false;
+        }
+        launchers.live.insert(launcher);
+        true
+    }
+
+    async fn control(&self, mut stream: UnixStream, first: ControlUp) {
+        let launcher = match first {
+            ControlUp::Hello { launcher } if self.hello(launcher) => launcher,
+            ControlUp::Hello { .. } | ControlUp::StopTask { .. } | ControlUp::StopAll { .. } => {
+                let _ = write_async(&mut stream, &ControlDown::Refused).await;
+                return;
+            }
+        };
+        let mut open = write_async(&mut stream, &ControlDown::Ready).await.is_ok();
+        while open {
+            let up = read_async::<ControlUp>(&mut stream)
+                .await
+                .and_then(|frame| decode_frame::<ControlUp>(&frame).map_err(io::Error::other));
+            let gate = Arc::clone(&self.gate);
+            let answer = match up {
+                Ok(ControlUp::StopTask { task, through }) => {
+                    tokio::task::spawn_blocking(move || gate.stop_task(launcher, task, through))
+                        .await
+                        .map(|()| ControlDown::Done)
+                        .ok()
+                }
+                Ok(ControlUp::StopAll { through }) => {
+                    tokio::task::spawn_blocking(move || gate.stop_all(launcher, through))
+                        .await
+                        .map(|()| ControlDown::Done)
+                        .ok()
+                }
+                Ok(ControlUp::Hello { .. }) => {
+                    let _ = write_async(&mut stream, &ControlDown::Refused).await;
+                    None
+                }
+                Err(_) => None,
+            };
+            open = match answer {
+                Some(down) => write_async(&mut stream, &down).await.is_ok(),
+                None => false,
+            };
+        }
+        self.launchers().live.remove(&launcher);
+        let gate = Arc::clone(&self.gate);
+        let _ = tokio::task::spawn_blocking(move || gate.drop_launcher(launcher)).await;
+    }
+
+    async fn launch(self: Arc<Self>, mut stream: UnixStream, open: LaunchOpen) {
+        let Ok(_slot) = Arc::clone(&self.slots).try_acquire_owned() else {
+            let _ = write_async(&mut stream, &refused(LaunchRefusalCode::Busy)).await;
+            return;
+        };
+        if !self.launchers().live.contains(&open.launcher) {
+            let refusal = refused(LaunchRefusalCode::UnknownLauncher);
+            let _ = write_async(&mut stream, &refusal).await;
+            return;
+        }
+        let Ok(stream) = blocking(stream) else {
+            return;
+        };
+        let shared = Arc::clone(&self);
+        let Ok(Some(accepted)) =
+            tokio::task::spawn_blocking(move || shared.accept(stream, open)).await
+        else {
+            return;
+        };
+        self.run(accepted).await;
+    }
+
+    fn accept(
+        &self,
+        mut stream: std::os::unix::net::UnixStream,
+        open: LaunchOpen,
+    ) -> Option<Accepted> {
+        let reg = match self.gate.register(open.launcher, open.seq) {
+            Ok(reg) => reg,
+            Err(why) => {
+                let _ = reply(&mut stream, &refused(refusal_code(why)));
+                return None;
+            }
+        };
+        let (signed, credentials, inputs, workspace) = match self.frames(&mut stream) {
+            Ok(frames) => frames,
+            Err(why) => {
+                self.gate.refuse(reg, why);
+                let _ = reply(&mut stream, &refused(refusal_code(why)));
+                return None;
+            }
+        };
+        let Ok(credentials) = credentials.lock_in_ram(&self.locks) else {
+            self.gate.refuse(reg, Refusal::Credentials);
+            let _ = reply(&mut stream, &refused(LaunchRefusalCode::Credentials));
+            return None;
+        };
+        let admitted = match self.gate.admit(
+            &reg,
+            &signed,
+            credentials.credentials(),
+            &inputs,
+            workspace.as_ref(),
+        ) {
+            Ok(admitted) => admitted,
+            Err(why) => {
+                let _ = reply(&mut stream, &refused(refusal_code(why)));
+                return None;
+            }
+        };
+        let running = match admitted.cut.now() {
+            Some(_) => None,
+            None => match self.target.start(&admitted, &signed) {
+                Ok(running) => Some(running),
+                Err(e) => {
+                    self.gate.finished(admitted.invocation, LaunchExit::Stopped);
+                    let _ = reply(&mut stream, &refused(e.code()));
+                    return None;
+                }
+            },
+        };
+        let _ = reply(&mut stream, &LaunchDown::Accepted);
+        Some(Accepted {
+            stream,
+            admitted,
+            running,
+            credentials,
+        })
+    }
+
+    fn frames(&self, stream: &mut std::os::unix::net::UnixStream) -> Result<Frames, Refusal> {
+        let signed = read_blocking::<WireObligation>(stream).ok_or(Refusal::Frame)?;
+        let credentials = self.receive(stream).map_err(|_| Refusal::Credentials)?;
+        let inputs = read_blocking::<LaunchInputsWire>(stream).ok_or(Refusal::Frame)?;
+        let workspace = workspace(stream).ok_or(Refusal::Frame)?;
+        Ok((signed, credentials, inputs_of(inputs), workspace))
+    }
+
+    fn receive(
+        &self,
+        stream: &mut std::os::unix::net::UnixStream,
+    ) -> Result<LaunchCredentials, ReceiveError> {
+        match self.receive {
+            Receive::Production => LaunchCredentials::receive(stream),
+            #[cfg(feature = "test-support")]
+            Receive::Test => LaunchCredentials::receive_for_test(stream),
+        }
+    }
+
+    /// The launch runs until it exits or is cut; the launch connection's close does not stop it.
+    async fn run(&self, accepted: Accepted) {
+        let Accepted {
+            mut stream,
+            admitted,
+            running,
+            credentials,
+        } = accepted;
+        let exit = match running {
+            None => WireExit::Stopped,
+            Some(mut running) => {
+                let ended = tokio::select! {
+                    code = running.wait() => Some(code),
+                    _ = admitted.cut.wait() => None,
+                };
+                match ended {
+                    Some(code) => {
+                        self.gate
+                            .finished(admitted.invocation, LaunchExit::Code(code));
+                        match admitted.cut.now() {
+                            Some(_) => WireExit::Stopped,
+                            None => WireExit::Code(code),
+                        }
+                    }
+                    None => {
+                        running.kill().await;
+                        WireExit::Stopped
+                    }
+                }
+            }
+        };
+        drop(credentials);
+        let _ = tokio::task::spawn_blocking(move || reply(&mut stream, &LaunchDown::Exit { exit }))
+            .await;
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub use switches::Switches;
+
+#[cfg(feature = "test-support")]
+mod switches {
+    use maknae_launch_gate::Pause;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    const PAUSE_MAX: Duration = Duration::from_secs(5);
+
+    type Hook = (Sender<()>, Receiver<()>);
+
+    #[derive(Clone, Default)]
+    pub struct Switches {
+        pause: Arc<Mutex<Option<Hook>>>,
+    }
+
+    impl Switches {
+        /// The next connection whose peer is admitted waits, before its first frame is read,
+        /// until the pause is released.
+        pub fn pause_next_connection(&self) -> Pause {
+            let (reached, at_pause) = channel();
+            let (release, released) = channel();
+            *self.pause.lock().unwrap_or_else(PoisonError::into_inner) = Some((reached, released));
+            Pause {
+                reached: at_pause,
+                release,
+            }
+        }
+
+        pub(super) async fn hold(&self) {
+            let hook = self
+                .pause
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some((reached, released)) = hook {
+                let _ = reached.send(());
+                let _ = tokio::task::spawn_blocking(move || released.recv_timeout(PAUSE_MAX)).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maknae_vault::launch_sig::LaunchSignatureError;
+
+    #[test]
+    fn each_refusal_travels_as_its_own_code() {
+        let pairs = [
+            (
+                Refusal::BadSignature(LaunchSignatureError::Unsigned),
+                LaunchRefusalCode::BadSignature,
+            ),
+            (Refusal::Replayed, LaunchRefusalCode::Replayed),
+            (Refusal::Expired, LaunchRefusalCode::Expired),
+            (Refusal::Issued, LaunchRefusalCode::Issued),
+            (Refusal::Seen, LaunchRefusalCode::Seen),
+            (Refusal::Stops, LaunchRefusalCode::Stops),
+            (Refusal::Frame, LaunchRefusalCode::Frame),
+            (Refusal::Credentials, LaunchRefusalCode::Credentials),
+            (Refusal::NotMine, LaunchRefusalCode::NotMine),
+            (
+                Refusal::WorkspaceMismatch,
+                LaunchRefusalCode::WorkspaceMismatch,
+            ),
+            (Refusal::Inputs, LaunchRefusalCode::Inputs),
+            (Refusal::UnknownLauncher, LaunchRefusalCode::UnknownLauncher),
+        ];
+        for (why, code) in pairs {
+            assert_eq!(refusal_code(why), code, "{why:?}");
+        }
+    }
+}

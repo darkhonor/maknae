@@ -565,6 +565,12 @@ files = [
   "bins/maknae-proxy/src/policy.rs",
   "bins/maknae-proxy/src/screen.rs",
   "bins/maknae-proxy/src/tickets.rs",
+  # #806: the launch helper. A defect serves another uid, admits a launch for a launcher with
+  # no open control connection, misses a stop, or holds a credential where it can reach disk.
+  "bins/maknae-launch/src/boot.rs",
+  "bins/maknae-launch/src/main.rs",
+  "bins/maknae-launch/src/serve.rs",
+  "bins/maknae-launch/src/target.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -573,14 +579,14 @@ files = [
 # critical crates whose fail-closed behavior must be provable to external
 # third parties. Zero missed mutants required.
 # It also carries the loop's decision code (maknae-agent), whose false-assurance surface is T1.
-mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy", "maknae-launch-gate"]
+mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy", "maknae-launch-gate", "maknae-launch"]
 # Crates whose mutation run needs a non-default feature so feature-gated seam
 # code is LIVE (mutants in cfg'd-out code are unkillable-MISSED — the
 # 2026-08-27 main-red class; #77 generalized the maknae-config special case).
 # Contract: every key MUST appear in mutants_crates; every value MUST be a
 # list of strings; an absent table is legal. Validated in coverage-tiers.sh's
 # prologue (BOTH lanes).
-mutants_features = { maknae-config = ["hermetic-test-seam"], maknae-authz-basic = ["hermetic-test-seam"], maknae-state = ["hermetic-test-seam"], maknae-crypto = ["test-support"], maknae-audit-append = ["test-support"], maknae-deputy = ["test-support"], maknae-io = ["test-support"], maknae-launch-gate = ["test-support"] }
+mutants_features = { maknae-config = ["hermetic-test-seam"], maknae-authz-basic = ["hermetic-test-seam"], maknae-state = ["hermetic-test-seam"], maknae-crypto = ["test-support"], maknae-audit-append = ["test-support"], maknae-deputy = ["test-support"], maknae-io = ["test-support"], maknae-launch-gate = ["test-support"], maknae-launch = ["test-support"] }
 
 [t2]
 floor_production_region = 90
@@ -1387,6 +1393,10 @@ path = "crates/maknae-io/src/lib.rs"
 why = "crate rustdoc and re-exports only; no executable production regions, so a [t1] classification hard-fails coverage_check.py's absent-from-coverage check"
 
 [[t3]]
+path = "bins/maknae-launch/src/lib.rs"
+why = "crate rustdoc and module declarations only; no executable production regions — same treatment as maknae-io/src/lib.rs"
+
+[[t3]]
 path = "crates/maknae-graph/src/lib.rs"
 why = "crate rustdoc and module declarations only; no executable production regions — same treatment as maknae-io/src/lib.rs"
 
@@ -1639,3 +1649,21 @@ why = "#566: the else of `let PeerAddr::Tcp { .. } = peer`; the engine's PeerAdd
 path = "bins/maknae-proxy/src/policy.rs"
 anchor = "return refuse(StatusCode::BAD_REQUEST, \"unsupported request kind\");"
 why = "#566: method_of returns None only for a RequestKind beyond Tunnel and Forward; the engine's RequestKind is #[non_exhaustive] with only those two, so no such request can be built outside the engine. A future kind is refused 400 before any frame is sent; method_of's two real arms are pinned by a_tunnel_is_connect_and_a_forward_is_forward"
+
+# #806: maknae-launch's main. The binary's refusal path is run by the_binary_refuses_without_its_directories;
+# what follows parse_args reads root-owned files under /etc/maknae, tmpfs and /proc/swaps.
+[[exception]]
+path = "bins/maknae-launch/src/main.rs"
+anchor = "Ok(()) => ExitCode::SUCCESS,"
+why = "run returns Ok only when the helper has served and gone idle, which needs the root-owned /etc/maknae a test cannot create; every check run makes before that is reached through boot.rs and serve.rs, which are T1 and tested"
+
+[[exception]]
+path = "bins/maknae-launch/src/main.rs"
+anchor = "maknae_io::deny_core_dumps().map_err("
+why = "deny_core_dumps fails only when the kernel refuses this process's own setrlimit or prctl; its error mapping is a message. deny_core_dumps itself is tested in maknae-io"
+
+[[exception]]
+path = "bins/maknae-launch/src/main.rs"
+anchor = "start(dirs)"
+end_anchor = "served.map_err(|e| e.to_string())"
+why = "the production assembly: maknae.yaml, the CA pin and launch.yaml must be root-owned, and the agent map, tmpfs and swap facts are the host's own. Each decision it feeds is made in boot.rs (the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock) and served by serve.rs, both T1 and tested; start and listen only read and pass values"

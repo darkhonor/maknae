@@ -1280,6 +1280,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "maknae-launch"
+version = "0.0.0"
+dependencies = [
+ "maknae-config",
+ "maknae-crypto",
+ "maknae-io",
+ "maknae-launch",
+ "maknae-launch-gate",
+ "maknae-proto",
+ "maknae-vault",
+ "rustix",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "maknae-launch-gate"
 version = "0.0.0"
 dependencies = [
