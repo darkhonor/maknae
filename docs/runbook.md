@@ -1389,6 +1389,7 @@ Each refusal is one line on standard error, `maknae-launch: refusing to start: <
 | `the runtime directory cannot be used (…); it must be owned by this uid and private to it`, or an owner or mode error for the runtime directory | Make the runtime directory the helper uid's own, mode `0700`. |
 | `the state directory cannot be opened (…); it must be owned by this uid and private to it` | The same, for the state directory and the files in it. A state file that cannot be read is never reset: once the helper has started, a removed or replaced file refuses every launch until you investigate. |
 | `<path> is held by a running helper; stop it before starting another` | One helper per uid. |
+| `the state directory <dir> is held by a running helper; stop it before starting another` | One helper per state directory. |
 | `uid <n> is in maknae-agents but no enrolled agent runs as it; …` | Enroll the agent, or remove the account from `maknae-agents`. |
 | `the agent's client file cannot be read (…); re-enroll the agent` | An agent's helper reads the agent's client file and the CA pin under `/etc/maknae`, as `maknae-agentd` does. |
 | `<home>/.maknae cannot be read (…); it must hold the configuration the maknae CLI uses` | A person's helper reads `~/.maknae` under the home in the passwd record, as `maknae enroll` writes it, and its CA pin in `~/.maknae/tls/`. It does not read `MAKNAE_CONFIG_DIR` or `$HOME`. |
