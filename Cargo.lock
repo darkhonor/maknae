@@ -402,18 +402,19 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "crypto-profile"
-version = "0.10.2"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44dd51cd73b75728a448e0c61a07cbcfc75a09f64cc85d9df1af32072491a140"
+checksum = "38271d85c6a0dc61d0362048dc9c9d00b57b6d94db6855cbc5effbaa9280c655"
 
 [[package]]
 name = "crypto-profile-awslc4"
-version = "0.10.2"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e4706d254c60dfd15011ad3fac0ad17abea147354cc2b04ee2dd5be8ee4cd94"
+checksum = "7d9184190860df438cf508c711eac60c3d33982b4a06d2212cae13a7cc400132"
 dependencies = [
  "aws-lc-fips-sys",
  "aws-lc-rs",
+ "bindgen",
  "crypto-profile",
  "pem",
  "rcgen",
