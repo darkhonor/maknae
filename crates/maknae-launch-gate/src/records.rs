@@ -1,7 +1,7 @@
-//! The gate's two record files, the seen invocation ids and the stop records, in a state
-//! directory owned by the helper's effective uid and private to it. Each file is held by the
-//! identity it had when the gate last read or wrote it, so a file removed or replaced after
-//! start refuses every later launch.
+//! The gate's record files, the seen invocation ids, the stop records and the stops waiting for
+//! a readable clock, in a state directory owned by the helper's effective uid and private to it.
+//! Each file is held by the identity it had when the gate last read or wrote it, so a file
+//! removed or replaced after start refuses every later launch.
 use maknae_config::AgentId;
 use maknae_io::{
     Anchor, AnchorRequired, EntryId, IoError, IoKind, Mode, StrategyPref, TargetRequired,
@@ -14,6 +14,7 @@ use std::path::Path;
 
 pub(crate) const SEEN_FILE: &str = "seen-ids";
 pub(crate) const STOPS_FILE: &str = "stop-records";
+pub(crate) const PENDING_FILE: &str = "pending-stops";
 const RECORD_MAX: u64 = 1 << 20;
 const TASK_KEY: &str = "task:";
 pub(crate) const MERGED_KEY: &str = "merged";
@@ -33,6 +34,9 @@ pub(crate) enum FileState {
 pub(crate) type Stops = BTreeMap<String, (u64, bool)>;
 
 pub(crate) type Seen = BTreeMap<[u8; 16], u64>;
+
+/// Each stop taken while the clock could not be read, by scope key, and whether it holds.
+pub(crate) type Pending = BTreeMap<String, bool>;
 
 /// A non-task stop that covers this helper's uid, held until its `Release`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -118,6 +122,18 @@ impl Records for Seen {
 
 impl Records for Stops {
     const FILE: &'static str = STOPS_FILE;
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        ciborium::from_reader(bytes).ok()
+    }
+    fn encode(&self) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(self, &mut bytes).ok()?;
+        Some(bytes)
+    }
+}
+
+impl Records for Pending {
+    const FILE: &'static str = PENDING_FILE;
     fn decode(bytes: &[u8]) -> Option<Self> {
         ciborium::from_reader(bytes).ok()
     }

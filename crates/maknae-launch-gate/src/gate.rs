@@ -3,7 +3,7 @@
 //! dead-man rule, by the kernel's control-plane order and at each launch's deadline. A scope's
 //! stop at time S refuses every obligation it covers issued at or before S, and a non-task stop
 //! holds the rest until its release; the stop records persist beside the seen ids.
-use crate::records::{self, FileState, Held, Seen, StateDir, Stops};
+use crate::records::{self, FileState, Held, Pending, Seen, StateDir, Stops};
 use crate::{delivery_slot, LaunchExit, LaunchInputs};
 use maknae_config::AgentId;
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
@@ -154,7 +154,7 @@ struct State {
     task_cutoffs: BTreeMap<TaskId, u64>,
     registered_all: u64,
     cutoff_helper: u64,
-    unrecorded: Vec<(String, bool)>,
+    pending: FileState,
     journal: Journal,
 }
 
@@ -238,6 +238,7 @@ impl Gate {
         let dir = StateDir::open(state_dir).map_err(GateError::StateDir)?;
         let seen = dir.first_run::<Seen>().map_err(GateError::StateFile)?;
         let stops = dir.first_run::<Stops>().map_err(GateError::StateFile)?;
+        let pending = dir.first_run::<Pending>().map_err(GateError::StateFile)?;
         Ok(Gate {
             dir,
             trust,
@@ -253,7 +254,7 @@ impl Gate {
                 task_cutoffs: BTreeMap::new(),
                 registered_all: 0,
                 cutoff_helper: 0,
-                unrecorded: Vec::new(),
+                pending,
                 journal: Journal::default(),
             }),
             #[cfg(any(test, feature = "test-support"))]
@@ -422,28 +423,37 @@ impl Gate {
     }
 
     /// The stop records, pruned of every released one older than the longest launch span, with
-    /// each stop made while the clock was unreadable recorded at `now`, under the seen ids' rules.
+    /// each pending stop recorded at `now`, under the seen ids' rules. The stop records are
+    /// published before the pending file is emptied, so a failure between the two only records
+    /// a pending stop again, later.
     fn stops(&self, st: &mut State, now: u64) -> Result<Stops, Refusal> {
         let mut stops: Stops = self.dir.held(&mut st.stops).ok_or(Refusal::Stops)?;
+        let pending: Pending = self.dir.held(&mut st.pending).ok_or(Refusal::Stops)?;
         let before = stops.len();
         stops.retain(|_, (at, held)| *held || at.saturating_add(records::span_ms()) > now);
-        let unrecorded = std::mem::take(&mut st.unrecorded);
-        let changed = stops.len() != before || !unrecorded.is_empty();
-        for (key, hold) in unrecorded {
-            records::add_stop(&mut stops, key, now, hold);
+        let changed = stops.len() != before || !pending.is_empty();
+        for (key, hold) in &pending {
+            records::add_stop(&mut stops, key.clone(), now, *hold);
         }
         if changed && self.dir.publish(&mut st.stops, &stops).is_err() {
+            return Err(Refusal::Stops);
+        }
+        if !pending.is_empty() && self.dir.publish(&mut st.pending, &Pending::new()).is_err() {
             return Err(Refusal::Stops);
         }
         Ok(stops)
     }
 
     /// A record the stop-record file cannot take leaves it damaged, which refuses every launch.
-    /// With the clock unreadable the stop waits in memory for the next reading, which is no
-    /// earlier than the stop.
+    /// With the clock unreadable the stop is written to the pending file, and recorded at the
+    /// next reading, which is no earlier than the stop.
     fn record_stop(&self, st: &mut State, key: String, hold: bool) {
         let Some(now) = (self.clock)() else {
-            st.unrecorded.push((key, hold));
+            let Some(mut pending) = self.dir.held::<Pending>(&mut st.pending) else {
+                return;
+            };
+            *pending.entry(key).or_default() |= hold;
+            let _ = self.dir.publish(&mut st.pending, &pending);
             return;
         };
         let Ok(mut stops) = self.stops(st, now) else {
@@ -454,17 +464,14 @@ impl Gate {
     }
 
     /// Lifts a held stop, keeping its time; false when `key` holds nothing. With the clock
-    /// unreadable nothing is pruned.
+    /// unreadable nothing is pruned, and a pending stop is lifted in the pending file.
     fn release(&self, st: &mut State, key: &str) -> bool {
-        let lifted = st.unrecorded.iter().any(|(k, held)| k == key && *held);
-        for (k, held) in &mut st.unrecorded {
-            if k == key {
-                *held = false;
+        let (stops, lifted) = match (self.clock)() {
+            Some(now) => (self.stops(st, now), false),
+            None => {
+                let lifted = self.release_pending(st, key);
+                (self.dir.held(&mut st.stops).ok_or(Refusal::Stops), lifted)
             }
-        }
-        let stops = match (self.clock)() {
-            Some(now) => self.stops(st, now),
-            None => self.dir.held(&mut st.stops).ok_or(Refusal::Stops),
         };
         let Ok(mut stops) = stops else {
             return lifted;
@@ -475,6 +482,17 @@ impl Gate {
         }
         let _ = self.dir.publish(&mut st.stops, &stops);
         true
+    }
+
+    fn release_pending(&self, st: &mut State, key: &str) -> bool {
+        let Some(mut pending) = self.dir.held::<Pending>(&mut st.pending) else {
+            return false;
+        };
+        match pending.get_mut(key) {
+            Some(held) if *held => *held = false,
+            Some(_) | None => return false,
+        }
+        self.dir.publish(&mut st.pending, &pending).is_ok()
     }
 
     fn stop_task_in(&self, st: &mut State, task: TaskId) {
@@ -751,7 +769,7 @@ fn inputs_match(signed: &WireObligation, inputs: &LaunchInputs) -> bool {
 mod tests {
     use super::*;
 
-    use crate::records::{SEEN_FILE, STOPS_FILE, STOP_RECORDS_MAX};
+    use crate::records::{PENDING_FILE, SEEN_FILE, STOPS_FILE, STOP_RECORDS_MAX};
     use crate::suite::{rig, task, Rig, MINUTE};
     use maknae_io::credential::CredentialSlot;
     use maknae_io::{MaknaeSecretBytes, Zeroizing};
@@ -805,6 +823,10 @@ mod tests {
         ciborium::from_reader(r.read_state(STOPS_FILE).as_slice()).unwrap()
     }
 
+    fn pending_on_disk(r: &Rig) -> Pending {
+        ciborium::from_reader(r.read_state(PENDING_FILE).as_slice()).unwrap()
+    }
+
     #[test]
     fn state_files_must_be_owned_by_the_helper_and_private() {
         let r = rig();
@@ -845,7 +867,11 @@ mod tests {
                 std::fs::rename(r.state_file("replacement"), r.state_file(file)).unwrap();
             }),
         ];
-        for (file, refusal) in [(SEEN_FILE, Refusal::Seen), (STOPS_FILE, Refusal::Stops)] {
+        for (file, refusal) in [
+            (SEEN_FILE, Refusal::Seen),
+            (STOPS_FILE, Refusal::Stops),
+            (PENDING_FILE, Refusal::Stops),
+        ] {
             for (how, damage) in damages {
                 let r = rig();
                 let g = r.open_gate().unwrap();
@@ -1349,6 +1375,57 @@ mod tests {
         let after = signed_for(&r, 4, task_n(2));
         let got = go(&g, 3, 3, &after, &bare(&after)).unwrap();
         assert!(ran(&g, &got));
+    }
+
+    #[test]
+    fn a_stop_taken_while_the_clock_is_unreadable_survives_a_restart() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let before = signed_for(&r, 1, task_n(1));
+        r.clock_unreadable(true);
+        g.stop_task(launcher(1), task_n(1), LaunchSeq(0));
+        drop(g);
+        let g = r.open_gate().unwrap();
+        assert_eq!(
+            go(&g, 1, 1, &before, &bare(&before)).unwrap_err(),
+            Refusal::Clock
+        );
+        r.clock_unreadable(false);
+        r.advance(1);
+        let got = go(&g, 1, 2, &before, &bare(&before)).unwrap();
+        assert!(cut_at_admission(&got));
+        assert!(pending_on_disk(&r).is_empty());
+        assert_eq!(
+            records_on_disk(&r).get(&records::task_key(task_n(1))),
+            Some(&(r.now(), false))
+        );
+    }
+
+    #[test]
+    fn a_pending_stop_never_reaches_the_merge() {
+        let r = rig();
+        full_stop_file(&r, &[]);
+        r.advance(STOP_RECORDS_MAX as u64);
+        let full = records_on_disk(&r);
+        let g = r.open_gate().unwrap();
+        r.clock_unreadable(true);
+        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0));
+        assert_eq!(records_on_disk(&r), full);
+        assert_eq!(
+            pending_on_disk(&r),
+            Pending::from([(records::task_key(task_n(STOP_RECORDS_MAX as u16)), false)])
+        );
+        r.clock_unreadable(false);
+        let fresh = r.signed(1, None);
+        let _ = go(&g, 2, 1, &fresh, &bare(&fresh)).unwrap();
+        let on_disk = records_on_disk(&r);
+        assert!(on_disk
+            .get(records::MERGED_KEY)
+            .is_some_and(|(at, _)| *at < r.now()));
+        assert_eq!(
+            on_disk.get(&records::task_key(task_n(STOP_RECORDS_MAX as u16))),
+            Some(&(r.now(), false))
+        );
     }
 
     #[test]
