@@ -24,22 +24,13 @@ fn run() -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn start(dirs: maknae_launch::boot::Dirs) -> Result<(), String> {
-    use maknae_config::{SectionSpec, DAEMON_SECTIONS, LAUNCH_FILE};
+    use maknae_config::LAUNCH_FILE;
     use maknae_io::{AnchorRequired, StrategyPref};
     use maknae_launch::boot::{self, GateInputs};
     use std::path::Path;
 
     maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
     let config_dir = Path::new("/etc/maknae");
-    let specs = DAEMON_SECTIONS.map(|name| SectionSpec {
-        name: name.into(),
-        required: false,
-    });
-    let document =
-        maknae_config::load_config_root_owned(config_dir, &specs).map_err(|e| e.to_string())?;
-    let vault = maknae_vault::vault_config_from_document(&document).map_err(|e| e.to_string())?;
-    let ca = maknae_vault::load_ca_pin(config_dir).map_err(|e| e.to_string())?;
-    let trust = maknae_vault::TrustBundle::from_pins(&[&ca]).map_err(|e| e.to_string())?;
     let site = maknae_config::load_launch_file(&config_dir.join(LAUNCH_FILE))
         .map_err(|e| e.to_string())?;
     let uid = maknae_io::effective_uid();
@@ -52,6 +43,12 @@ fn start(dirs: maknae_launch::boot::Dirs) -> Result<(), String> {
         true => boot::agent_uids(maknae_config::load_agents(config_dir)),
         false => Ok(Default::default()),
     };
+    let source = boot::trust_source(is_agent, uid, &agents, maknae_io::session_home())
+        .map_err(|e| e.to_string())?;
+    let inputs = boot::trust_inputs(&source, config_dir, maknae_config::load_agent_client)
+        .map_err(|e| e.to_string())?;
+    let ca = maknae_vault::load_ca_pin(&inputs.ca_dir).map_err(|e| e.to_string())?;
+    let trust = maknae_vault::TrustBundle::from_pins(&[&ca]).map_err(|e| e.to_string())?;
     let runtime_dir = maknae_io::open_anchor(
         &dirs.runtime,
         AnchorRequired {
@@ -71,7 +68,7 @@ fn start(dirs: maknae_launch::boot::Dirs) -> Result<(), String> {
         tmpfs,
         GateInputs {
             trust,
-            trust_domain: vault.deployment_id,
+            trust_domain: inputs.trust_domain,
             uid,
             is_agent,
             agents,

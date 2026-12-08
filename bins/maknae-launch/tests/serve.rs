@@ -781,6 +781,133 @@ mod linux {
         assert!(matches!(ended, Ok(Ok(Ok(())))), "{ended:?}");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_accept_retries_or_ends_by_its_cause() {
+        let h = start();
+        let raw = |e: rustix::io::Errno| io::Error::from_raw_os_error(e.raw_os_error());
+        h.switches.fail_accepts([
+            raw(rustix::io::Errno::CONNABORTED),
+            raw(rustix::io::Errno::INTR),
+            raw(rustix::io::Errno::MFILE),
+            raw(rustix::io::Errno::NFILE),
+        ]);
+        let at = Instant::now();
+        drop(hello(&h, 1));
+        drop(hello(&h, 2));
+        assert!(
+            at.elapsed() >= Duration::from_millis(200),
+            "EMFILE and ENFILE back off"
+        );
+        assert!(!h.served.is_finished());
+
+        h.switches
+            .fail_accepts([io::Error::other("sentinel-806-fatal")]);
+        drop(connect(&h));
+        let ended = tokio::time::timeout(IO, h.served).await;
+        assert!(
+            matches!(&ended, Ok(Ok(Err(ServeError::Accept(e)))) if e.to_string() == "sentinel-806-fatal"),
+            "{ended:?}"
+        );
+    }
+
+    /// A `LaunchOpen` whose first `heads` CBOR heads take their nine-byte form.
+    fn stretched_open(n: u8, heads: usize) -> Vec<u8> {
+        let wide = |major: u8, len: u64| {
+            let mut head = vec![major | 27];
+            head.extend_from_slice(&len.to_be_bytes());
+            head
+        };
+        let short = |major: u8, len: u8| vec![major | len];
+        let pick = |i: usize, major: u8, len: u8| match i < heads {
+            true => wide(major, len.into()),
+            false => short(major, len),
+        };
+        let mut body = Vec::new();
+        body.extend(pick(0, 0xa0, 2));
+        body.extend(pick(1, 0x60, 8));
+        body.extend_from_slice(b"launcher");
+        body.extend(pick(2, 0x40, 16));
+        body.extend_from_slice(&[n; 16]);
+        body.extend(pick(3, 0x60, 3));
+        body.extend_from_slice(b"seq");
+        body.extend(pick(4, 0x00, 1));
+        let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend(body);
+        frame
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_launch_open_over_its_cap_is_closed() {
+        let h = start();
+        let within = stretched_open(9, 2);
+        assert!(within.len() - 4 <= 64, "{}", within.len());
+        let mut l = connect(&h);
+        l.write_all(&within).unwrap();
+        assert_eq!(
+            answer(&mut l),
+            refused(LaunchRefusalCode::UnknownLauncher),
+            "a stretched open within its cap is read as an open"
+        );
+        let over = stretched_open(9, 5);
+        assert!((65..=256).contains(&(over.len() - 4)), "{}", over.len());
+        let mut l = connect(&h);
+        l.write_all(&over).unwrap();
+        assert!(closed(&mut l), "an open over 64 bytes is never answered");
+        assert!(h.gate.observe().refusals.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dripping_launch_is_cut_at_its_read_deadline() {
+        let h = start();
+        let window = Duration::from_millis(600);
+        h.switches.set_read_window(window);
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let frame = encode_frame(&ob).unwrap();
+        let at = Instant::now();
+        let mut l = open_only(&h, 1, 1);
+        for byte in frame.iter() {
+            if l.write_all(&[*byte]).is_err() || at.elapsed() > window * 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(answer(&mut l), refused(LaunchRefusalCode::Frame));
+        assert!(at.elapsed() < window * 4, "cut at {:?}", at.elapsed());
+        assert_eq!(refusals(&h), [Refusal::Frame]);
+        let seen = h.gate.observe();
+        assert!(seen.launches.is_empty() && seen.running.is_empty());
+        assert_eq!(h.scripted.starts(), 0);
+        let mut whole = accepted(&h, 1, 2, &ob);
+        assert_eq!(
+            exit(&mut whole),
+            WireExit::Code(0),
+            "the id was never consumed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_running_launch_keeps_the_helper_past_idle() {
+        let idle = Duration::from_millis(300);
+        let h = start_on(
+            peer_uid(),
+            Served::Scripted,
+            RamLocks::process().clone(),
+            idle,
+        );
+        h.scripted.set(Behaviour::Run);
+        let mut c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let mut l = accepted(&h, 1, 1, &ob);
+        tokio::time::sleep(idle * 4).await;
+        assert!(!h.served.is_finished(), "a running launch keeps the helper");
+        stop_all(&mut c, 1);
+        assert_eq!(exit(&mut l), WireExit::Stopped);
+        drop((c, l));
+        let ended = tokio::time::timeout(IO, h.served).await;
+        assert!(matches!(ended, Ok(Ok(Ok(())))), "{ended:?}");
+    }
+
     #[test]
     fn a_serve_error_names_the_socket() {
         let e = ServeError::Accept(io::Error::other("sentinel-806-accept"));

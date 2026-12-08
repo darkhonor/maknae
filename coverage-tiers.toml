@@ -1666,4 +1666,4 @@ why = "deny_core_dumps fails only when the kernel refuses this process's own set
 path = "bins/maknae-launch/src/main.rs"
 anchor = "start(dirs)"
 end_anchor = "served.map_err(|e| e.to_string())"
-why = "the production assembly: maknae.yaml, the CA pin and launch.yaml must be root-owned, and the agent map, tmpfs and swap facts are the host's own. Each decision it feeds is made in boot.rs (the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock) and served by serve.rs, both T1 and tested; start only reads and passes values"
+why = "the production assembly: launch.yaml and the agents directory must be root-owned, the CA pin and the agent client file or the person's CLI configuration are the host's, and so are the tmpfs and swap facts. Each decision it feeds is made in boot.rs (trust_source, trust_inputs, the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock) and served by serve.rs, both T1 and tested; start only reads and passes values"

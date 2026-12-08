@@ -26,6 +26,7 @@ pub const MAX_CONCURRENT_LAUNCHES: usize = 16;
 pub const LAUNCH_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const IDLE_EXIT: Duration = Duration::from_secs(300);
 const TICK: Duration = Duration::from_secs(1);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 pub type PeerUid = Arc<dyn Fn(&UnixStream) -> io::Result<u32> + Send + Sync>;
 
@@ -44,6 +45,28 @@ impl std::fmt::Display for ServeError {
 
 pub fn peer_uid() -> PeerUid {
     Arc::new(|stream| maknae_io::peercred::capture(stream).map(|creds| creds.uid))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptStep {
+    Retry,
+    BackOff,
+    Fatal,
+}
+
+/// A connection that failed before it was accepted costs only itself; running out of
+/// descriptors passes once a launch ends.
+fn accept_step(e: &io::Error) -> AcceptStep {
+    let raw = e.raw_os_error();
+    if raw == Some(rustix::io::Errno::MFILE.raw_os_error())
+        || raw == Some(rustix::io::Errno::NFILE.raw_os_error())
+    {
+        return AcceptStep::BackOff;
+    }
+    match e.kind() {
+        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => AcceptStep::Retry,
+        _ => AcceptStep::Fatal,
+    }
 }
 
 pub fn refusal_code(why: Refusal) -> LaunchRefusalCode {
@@ -170,16 +193,31 @@ async fn accept_until_idle(
         };
         let idle_at = quiet_since.map(|since| since + idle);
         tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, _) = accepted.map_err(ServeError::Accept)?;
-                let open = Active::new(&shared.active);
-                tokio::spawn(connection(Arc::clone(&shared), stream, open));
-            }
+            accepted = next_connection(&listener, &shared) => match accepted {
+                Ok(stream) => {
+                    let open = Active::new(&shared.active);
+                    tokio::spawn(connection(Arc::clone(&shared), stream, open));
+                }
+                Err(e) => match accept_step(&e) {
+                    AcceptStep::Retry => {}
+                    AcceptStep::BackOff => tokio::time::sleep(ACCEPT_BACKOFF).await,
+                    AcceptStep::Fatal => return Err(ServeError::Accept(e)),
+                },
+            },
             _ = ticks.tick() => shared.gate.tick(),
             _ = active.changed() => {}
             () = until(idle_at) => return Ok(()),
         }
     }
+}
+
+async fn next_connection(listener: &UnixListener, shared: &Shared) -> io::Result<UnixStream> {
+    #[cfg(feature = "test-support")]
+    if let Some(e) = shared.switches.injected_accept_error() {
+        return Err(e);
+    }
+    let _ = shared;
+    listener.accept().await.map(|(stream, _)| stream)
 }
 
 async fn until(at: Option<Instant>) {
@@ -195,13 +233,13 @@ async fn connection(shared: Arc<Shared>, mut stream: UnixStream, _open: Active) 
     }
     #[cfg(feature = "test-support")]
     shared.switches.hold().await;
-    let Ok(Ok(first)) = tokio::time::timeout(LAUNCH_IO_TIMEOUT, first_frame(&mut stream)).await
-    else {
+    let read_by = Instant::now() + shared.read_window();
+    let Ok(Ok(first)) = tokio::time::timeout_at(read_by, first_frame(&mut stream)).await else {
         return;
     };
     match first {
         First::Control(up) => shared.control(stream, up).await,
-        First::Launch(open) => shared.launch(stream, open).await,
+        First::Launch(open) => shared.launch(stream, open, read_by).await,
     }
 }
 
@@ -303,6 +341,14 @@ impl Shared {
         }
     }
 
+    fn read_window(&self) -> Duration {
+        #[cfg(feature = "test-support")]
+        if let Some(window) = self.switches.read_window() {
+            return window;
+        }
+        LAUNCH_IO_TIMEOUT
+    }
+
     fn launchers(&self) -> MutexGuard<'_, Launchers> {
         self.launchers
             .lock()
@@ -363,7 +409,9 @@ impl Shared {
         let _ = tokio::task::spawn_blocking(move || gate.drop_launcher(launcher)).await;
     }
 
-    async fn launch(self: Arc<Self>, mut stream: UnixStream, open: LaunchOpen) {
+    /// Every read of a launch, from its open to its workspace marker, ends by `read_by`: past
+    /// it the connection's read side is shut, so a peer dripping bytes is refused as cut.
+    async fn launch(self: Arc<Self>, mut stream: UnixStream, open: LaunchOpen, read_by: Instant) {
         let Ok(_slot) = Arc::clone(&self.slots).try_acquire_owned() else {
             let _ = write_async(&mut stream, &refused(LaunchRefusalCode::Busy)).await;
             return;
@@ -376,10 +424,20 @@ impl Shared {
         let Ok(stream) = blocking(stream) else {
             return;
         };
+        let Ok(watched) = stream.try_clone() else {
+            return;
+        };
         let shared = Arc::clone(&self);
-        let Ok(Some(accepted)) =
-            tokio::task::spawn_blocking(move || shared.accept(stream, open)).await
-        else {
+        let mut accepting = tokio::task::spawn_blocking(move || shared.accept(stream, open));
+        let accepted = tokio::select! {
+            accepted = &mut accepting => accepted,
+            () = tokio::time::sleep_until(read_by) => {
+                let _ = watched.shutdown(std::net::Shutdown::Read);
+                accepting.await
+            }
+        };
+        drop(watched);
+        let Ok(Some(accepted)) = accepted else {
             return;
         };
         self.run(accepted).await;
@@ -505,6 +563,8 @@ pub use switches::Switches;
 #[cfg(feature = "test-support")]
 mod switches {
     use maknae_launch_gate::Pause;
+    use std::collections::VecDeque;
+    use std::io;
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
@@ -516,6 +576,8 @@ mod switches {
     #[derive(Clone, Default)]
     pub struct Switches {
         pause: Arc<Mutex<Option<Hook>>>,
+        accept_errors: Arc<Mutex<VecDeque<io::Error>>>,
+        read_window: Arc<Mutex<Option<Duration>>>,
     }
 
     impl Switches {
@@ -529,6 +591,36 @@ mod switches {
                 reached: at_pause,
                 release,
             }
+        }
+
+        /// The accept loop takes these errors, in order, before it accepts again.
+        pub fn fail_accepts(&self, errors: impl IntoIterator<Item = io::Error>) {
+            self.accept_errors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(errors);
+        }
+
+        /// A connection's reads must end within `window` instead of the production bound.
+        pub fn set_read_window(&self, window: Duration) {
+            *self
+                .read_window
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(window);
+        }
+
+        pub(super) fn injected_accept_error(&self) -> Option<io::Error> {
+            self.accept_errors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+        }
+
+        pub(super) fn read_window(&self) -> Option<Duration> {
+            *self
+                .read_window
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
         }
 
         pub(super) async fn hold(&self) {
@@ -549,6 +641,25 @@ mod switches {
 mod tests {
     use super::*;
     use maknae_vault::launch_sig::LaunchSignatureError;
+
+    #[test]
+    fn an_accept_error_retries_backs_off_or_ends_by_its_cause() {
+        let raw = |e: rustix::io::Errno| io::Error::from_raw_os_error(e.raw_os_error());
+        let cases = [
+            (raw(rustix::io::Errno::CONNABORTED), AcceptStep::Retry),
+            (raw(rustix::io::Errno::INTR), AcceptStep::Retry),
+            (io::ErrorKind::Interrupted.into(), AcceptStep::Retry),
+            (io::ErrorKind::ConnectionAborted.into(), AcceptStep::Retry),
+            (raw(rustix::io::Errno::MFILE), AcceptStep::BackOff),
+            (raw(rustix::io::Errno::NFILE), AcceptStep::BackOff),
+            (raw(rustix::io::Errno::BADF), AcceptStep::Fatal),
+            (raw(rustix::io::Errno::INVAL), AcceptStep::Fatal),
+            (io::Error::other("sentinel-806"), AcceptStep::Fatal),
+        ];
+        for (e, want) in cases {
+            assert_eq!(accept_step(&e), want, "{e:?}");
+        }
+    }
 
     #[test]
     fn each_refusal_travels_as_its_own_code() {

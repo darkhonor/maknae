@@ -1,7 +1,7 @@
 //! Start-up: the host checks that refuse to hold a credential where it could reach disk, the
 //! gate over the state directory, and the socket. Process hardening and the reading of host facts
 //! stay in `main`, so each check here is reached by the test that names it.
-use maknae_config::{AgentId, AgentsLoad, ConfigError, LaunchFile};
+use maknae_config::{AgentClientConfig, AgentId, AgentsLoad, ConfigError, LaunchFile, SectionSpec};
 use maknae_io::{AnchorRequired, HostAccount, IoError, StrategyPref, SwapDevice, SwapKind};
 use maknae_launch_gate::{Clock, Gate, GateError};
 use maknae_vault::TrustBundle;
@@ -40,6 +40,9 @@ pub enum BootError {
     RuntimeDir(IoError),
     Live(PathBuf),
     Bind(io::Error),
+    NoHome(u32),
+    AgentClient(ConfigError),
+    PersonConfig(PathBuf, String),
 }
 
 impl std::fmt::Display for BootError {
@@ -77,6 +80,19 @@ impl std::fmt::Display for BootError {
                 path.display()
             ),
             BootError::Bind(e) => write!(f, "cannot listen on {SOCKET}: {e}"),
+            BootError::NoHome(uid) => write!(
+                f,
+                "uid {uid} has no usable home in its passwd record, so the maknae CLI's configuration cannot be found"
+            ),
+            BootError::AgentClient(e) => write!(
+                f,
+                "the agent's client file cannot be read ({e}); re-enroll the agent"
+            ),
+            BootError::PersonConfig(dir, e) => write!(
+                f,
+                "{} cannot be read ({e}); it must hold the configuration the maknae CLI uses",
+                dir.display()
+            ),
         }
     }
 }
@@ -121,6 +137,81 @@ pub fn boot(
         gate: Arc::new(opened),
         listener,
         warnings,
+    })
+}
+
+pub const PERSON_CONFIG_DIR: &str = ".maknae";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TrustSource {
+    Agent(AgentId),
+    Person(PathBuf),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TrustInputs {
+    pub trust_domain: String,
+    pub ca_dir: PathBuf,
+}
+
+/// The helper trusts what its subject's own client trusts: an agent its client file, a
+/// person the directory the `maknae` CLI reads by default.
+pub fn trust_source(
+    is_agent: bool,
+    uid: u32,
+    agents: &Result<BTreeMap<AgentId, u32>, ConfigError>,
+    home: Option<PathBuf>,
+) -> Result<TrustSource, BootError> {
+    if !is_agent {
+        return home
+            .map(|h| TrustSource::Person(h.join(PERSON_CONFIG_DIR)))
+            .ok_or(BootError::NoHome(uid));
+    }
+    let agents = agents.as_ref().map_err(|e| BootError::Agents(e.clone()))?;
+    agents
+        .iter()
+        .find(|(_, u)| **u == uid)
+        .map(|(id, _)| TrustSource::Agent(id.clone()))
+        .ok_or(BootError::NotAnAgent(uid))
+}
+
+pub fn trust_inputs(
+    source: &TrustSource,
+    etc: &Path,
+    agent_client: impl FnOnce(&Path, &AgentId) -> Result<AgentClientConfig, ConfigError>,
+) -> Result<TrustInputs, BootError> {
+    match source {
+        TrustSource::Agent(id) => {
+            let client = agent_client(etc, id).map_err(BootError::AgentClient)?;
+            Ok(TrustInputs {
+                trust_domain: client.trust_domain,
+                ca_dir: etc.to_path_buf(),
+            })
+        }
+        TrustSource::Person(dir) => {
+            let unreadable = |e: String| BootError::PersonConfig(dir.clone(), e);
+            let document = maknae_config::load_config(dir, &person_specs())
+                .map_err(|e| unreadable(e.to_string()))?;
+            let vault = maknae_vault::vault_config_from_document(&document)
+                .map_err(|e| unreadable(e.to_string()))?;
+            Ok(TrustInputs {
+                trust_domain: vault.deployment_id,
+                ca_dir: dir.clone(),
+            })
+        }
+    }
+}
+
+/// The registry `maknae`'s `cli_config_specs` loads under, so a file the CLI accepts loads here.
+fn person_specs() -> [SectionSpec; 3] {
+    [
+        (maknae_vault::VAULT_SECTION, true),
+        (maknae_config::TRANSPORT_SECTION, false),
+        ("agent", false),
+    ]
+    .map(|(name, required)| SectionSpec {
+        name: name.into(),
+        required,
     })
 }
 
@@ -234,6 +325,7 @@ pub fn system_clock() -> Clock {
 mod tests {
     use super::*;
     use maknae_config::{AgentEnrollment, AgentRole};
+    use std::os::unix::fs::PermissionsExt;
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
@@ -315,6 +407,106 @@ mod tests {
         assert!(before <= read && read <= after, "{before} {read} {after}");
     }
 
+    const CLIENT: &str = "agent_id: hobi\nvault:\n  addr: https://vault.example:8200\n  approle_mount: maknae-agent-approle\n  role_id: role-uuid-1\n  pki_int_mount: maknae-pki-int\n  plane_key: ml-dsa-87\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: sentinel-806-agent\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 262144\nprovider:\n  provider: openai\n  model: gpt-5.6\n  key:\n    subpath: openai/hobi\n    field: api_key\n  context_tokens: 128000\n  output_tokens: 16000\npersona: self\n";
+
+    fn id(s: &str) -> AgentId {
+        AgentId::parse(s).unwrap()
+    }
+
+    fn map() -> Result<BTreeMap<AgentId, u32>, ConfigError> {
+        Ok(BTreeMap::from([(id("hobi"), 2001), (id("jin"), 2002)]))
+    }
+
+    #[test]
+    fn an_agent_takes_its_client_files_domain() {
+        let source = trust_source(true, 2002, &map(), Some("/home/x".into())).unwrap();
+        assert_eq!(source, TrustSource::Agent(id("jin")));
+        let etc = Path::new("/etc/maknae");
+        let mut asked = None;
+        let inputs = trust_inputs(&source, etc, |dir, who| {
+            asked = Some((dir.to_path_buf(), who.clone()));
+            maknae_config::parse_agent_client(who, &CLIENT.replace("hobi", "jin"))
+        })
+        .unwrap();
+        assert_eq!(asked, Some((etc.to_path_buf(), id("jin"))));
+        assert_eq!(
+            inputs,
+            TrustInputs {
+                trust_domain: "sentinel-806-agent".into(),
+                ca_dir: etc.to_path_buf(),
+            }
+        );
+        let refused = trust_inputs(&source, etc, |_, _| {
+            Err(ConfigError::InvalidAgent("sentinel-806-client".into()))
+        });
+        assert!(
+            matches!(&refused, Err(BootError::AgentClient(ConfigError::InvalidAgent(w))) if w == "sentinel-806-client"),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_agent_missing_from_the_map_refuses() {
+        assert!(matches!(
+            trust_source(true, 2003, &map(), Some("/home/x".into())),
+            Err(BootError::NotAnAgent(2003))
+        ));
+        let unread = Err(ConfigError::InvalidLaunchFile("sentinel-806".into()));
+        assert!(matches!(
+            trust_source(true, 2001, &unread, Some("/home/x".into())),
+            Err(BootError::Agents(ConfigError::InvalidLaunchFile(_)))
+        ));
+    }
+
+    #[test]
+    fn a_person_takes_the_cli_configs_domain() {
+        let home = tempfile::tempdir().unwrap();
+        let unread = Err(ConfigError::InvalidLaunchFile("never read".into()));
+        let source = trust_source(false, 1000, &unread, Some(home.path().into())).unwrap();
+        let dir = home.path().join(".maknae");
+        assert_eq!(source, TrustSource::Person(dir.clone()));
+
+        let missing = trust_inputs(&source, Path::new("/etc/maknae"), |_, _| unreachable!());
+        assert!(
+            matches!(&missing, Err(BootError::PersonConfig(d, _)) if *d == dir),
+            "{missing:?}"
+        );
+
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join("maknae.yaml");
+        std::fs::write(
+            &file,
+            "core:\n  deployment_id: sentinel-806-person\nvault:\n  addr: https://v.example:8200\ntransport: {}\nagent: {}\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let inputs =
+            trust_inputs(&source, Path::new("/etc/maknae"), |_, _| unreachable!()).unwrap();
+        assert_eq!(
+            inputs,
+            TrustInputs {
+                trust_domain: "sentinel-806-person".into(),
+                ca_dir: dir.clone(),
+            }
+        );
+
+        std::fs::write(&file, "core:\n  deployment_id: d\n").unwrap();
+        let no_vault = trust_inputs(&source, Path::new("/etc/maknae"), |_, _| unreachable!());
+        assert!(
+            matches!(no_vault, Err(BootError::PersonConfig(..))),
+            "{no_vault:?}"
+        );
+    }
+
+    #[test]
+    fn a_person_with_no_home_refuses() {
+        assert!(matches!(
+            trust_source(false, 1000, &map(), None),
+            Err(BootError::NoHome(1000))
+        ));
+    }
+
     #[test]
     fn each_refusal_names_its_fix() {
         let root = || IoError::RootAnchor;
@@ -347,6 +539,15 @@ mod tests {
             (
                 BootError::Bind(io::Error::other("sentinel-806-bind")),
                 "sentinel-806-bind",
+            ),
+            (BootError::NoHome(1000), "uid 1000 has no usable home"),
+            (
+                BootError::AgentClient(ConfigError::InvalidAgent("sentinel-806-c".into())),
+                "sentinel-806-c",
+            ),
+            (
+                BootError::PersonConfig("/home/p/.maknae".into(), "sentinel-806-p".into()),
+                "/home/p/.maknae cannot be read (sentinel-806-p)",
             ),
         ];
         for (e, want) in cases {
