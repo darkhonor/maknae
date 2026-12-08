@@ -80,6 +80,7 @@ pub enum LaunchRefusalCode {
     UnknownLauncher,
     NoRuntime,
     Busy,
+    Clock,
 }
 
 impl Framed for ControlUp {
@@ -186,7 +187,8 @@ mod tests {
             Inputs => Some(UnknownLauncher),
             UnknownLauncher => Some(NoRuntime),
             NoRuntime => Some(Busy),
-            Busy => None,
+            Busy => Some(Clock),
+            Clock => None,
         }
     }
 
@@ -197,7 +199,7 @@ mod tests {
     #[test]
     fn every_refusal_code_is_listed_once() {
         let all = codes();
-        assert_eq!(all.len(), 14);
+        assert_eq!(all.len(), 15);
         for (i, a) in all.iter().enumerate() {
             assert!(!all[i + 1..].contains(a), "{a:?}");
         }

@@ -310,14 +310,11 @@ pub fn agent_uids(
     load.map(|l| l.enrollments.into_iter().map(|e| (e.id, e.uid)).collect())
 }
 
-/// Unix milliseconds; a clock that cannot be read reads as the end of time, so every launch
-/// is past its deadline.
 pub fn system_clock() -> Clock {
     Arc::new(|| {
         maknae_io::now_since_epoch()
             .ok()
             .and_then(|d| u64::try_from(d.as_millis()).ok())
-            .unwrap_or(u64::MAX)
     })
 }
 
@@ -402,7 +399,7 @@ mod tests {
     #[test]
     fn the_system_clock_is_unix_milliseconds() {
         let before = maknae_io::now_since_epoch().unwrap().as_millis() as u64;
-        let read = system_clock()();
+        let read = system_clock()().unwrap();
         let after = maknae_io::now_since_epoch().unwrap().as_millis() as u64;
         assert!(before <= read && read <= after, "{before} {read} {after}");
     }

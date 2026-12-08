@@ -81,6 +81,7 @@ pub fn refusal_code(why: Refusal) -> LaunchRefusalCode {
         Refusal::WorkspaceMismatch => LaunchRefusalCode::WorkspaceMismatch,
         Refusal::Inputs => LaunchRefusalCode::Inputs,
         Refusal::UnknownLauncher => LaunchRefusalCode::UnknownLauncher,
+        Refusal::Clock => LaunchRefusalCode::Clock,
     }
 }
 
@@ -680,6 +681,7 @@ mod tests {
             ),
             (Refusal::Inputs, LaunchRefusalCode::Inputs),
             (Refusal::UnknownLauncher, LaunchRefusalCode::UnknownLauncher),
+            (Refusal::Clock, LaunchRefusalCode::Clock),
         ];
         for (why, code) in pairs {
             assert_eq!(refusal_code(why), code, "{why:?}");

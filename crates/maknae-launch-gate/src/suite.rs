@@ -20,7 +20,7 @@ use maknae_vault::{PlaneIdentity, TrustBundle};
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -90,6 +90,7 @@ pub struct Rig {
     ca: TestCa,
     kernel: PlaneIdentity,
     now: Arc<AtomicU64>,
+    unreadable: Arc<AtomicBool>,
     euid: u32,
 }
 
@@ -106,6 +107,7 @@ pub fn rig() -> Rig {
         ca,
         kernel,
         now: Arc::new(AtomicU64::new(now)),
+        unreadable: Arc::new(AtomicBool::new(false)),
         euid: maknae_io::effective_uid(),
     }
 }
@@ -128,7 +130,17 @@ impl Rig {
 
     pub fn clock(&self) -> Clock {
         let now = Arc::clone(&self.now);
-        Arc::new(move || now.load(Ordering::SeqCst))
+        let unreadable = Arc::clone(&self.unreadable);
+        Arc::new(move || (!unreadable.load(Ordering::SeqCst)).then(|| now.load(Ordering::SeqCst)))
+    }
+
+    pub fn clock_unreadable(&self, unreadable: bool) {
+        self.unreadable.store(unreadable, Ordering::SeqCst);
+    }
+
+    pub fn unreadable_later(&self) -> Box<dyn FnOnce() + Send> {
+        let unreadable = Arc::clone(&self.unreadable);
+        Box::new(move || unreadable.store(true, Ordering::SeqCst))
     }
 
     pub fn euid(&self) -> u32 {

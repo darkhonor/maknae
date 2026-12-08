@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
 
-/// Unix milliseconds.
-pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+/// Unix milliseconds, or `None` when the clock cannot be read.
+pub type Clock = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -40,6 +40,7 @@ pub enum Refusal {
     WorkspaceMismatch,
     Inputs,
     UnknownLauncher,
+    Clock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +154,7 @@ struct State {
     task_cutoffs: BTreeMap<TaskId, u64>,
     registered_all: u64,
     cutoff_helper: u64,
+    unrecorded: Vec<(String, bool)>,
     journal: Journal,
 }
 
@@ -251,6 +253,7 @@ impl Gate {
                 task_cutoffs: BTreeMap::new(),
                 registered_all: 0,
                 cutoff_helper: 0,
+                unrecorded: Vec::new(),
                 journal: Journal::default(),
             }),
             #[cfg(any(test, feature = "test-support"))]
@@ -317,7 +320,7 @@ impl Gate {
         if credentials.invocation() != invocation.0 {
             return Err(Refusal::Credentials);
         }
-        let now = (self.clock)();
+        let now = (self.clock)().ok_or(Refusal::Clock)?;
         verify_launch(
             &self.trust,
             &self.trust_domain,
@@ -385,8 +388,10 @@ impl Gate {
                 cut: CutHandle { rx },
             });
         }
-        if deadline <= (self.clock)() {
-            return Err(Refusal::Expired);
+        match (self.clock)() {
+            Some(now) if deadline > now => {}
+            Some(_) => return Err(Refusal::Expired),
+            None => return Err(Refusal::Clock),
         }
         st.journal.note(|o| o.launches.push(signed.clone()));
         let (tx, rx) = watch::channel(None);
@@ -416,21 +421,31 @@ impl Gate {
         Ok(seen)
     }
 
-    /// The stop records, pruned of every released one older than the longest launch span, under
-    /// the seen ids' rules.
+    /// The stop records, pruned of every released one older than the longest launch span, with
+    /// each stop made while the clock was unreadable recorded at `now`, under the seen ids' rules.
     fn stops(&self, st: &mut State, now: u64) -> Result<Stops, Refusal> {
         let mut stops: Stops = self.dir.held(&mut st.stops).ok_or(Refusal::Stops)?;
         let before = stops.len();
         stops.retain(|_, (at, held)| *held || at.saturating_add(records::span_ms()) > now);
-        if stops.len() != before && self.dir.publish(&mut st.stops, &stops).is_err() {
+        let unrecorded = std::mem::take(&mut st.unrecorded);
+        let changed = stops.len() != before || !unrecorded.is_empty();
+        for (key, hold) in unrecorded {
+            records::add_stop(&mut stops, key, now, hold);
+        }
+        if changed && self.dir.publish(&mut st.stops, &stops).is_err() {
             return Err(Refusal::Stops);
         }
         Ok(stops)
     }
 
     /// A record the stop-record file cannot take leaves it damaged, which refuses every launch.
+    /// With the clock unreadable the stop waits in memory for the next reading, which is no
+    /// earlier than the stop.
     fn record_stop(&self, st: &mut State, key: String, hold: bool) {
-        let now = (self.clock)();
+        let Some(now) = (self.clock)() else {
+            st.unrecorded.push((key, hold));
+            return;
+        };
         let Ok(mut stops) = self.stops(st, now) else {
             return;
         };
@@ -438,15 +453,25 @@ impl Gate {
         let _ = self.dir.publish(&mut st.stops, &stops);
     }
 
-    /// Lifts a held stop, keeping its time; false when `key` holds nothing.
+    /// Lifts a held stop, keeping its time; false when `key` holds nothing. With the clock
+    /// unreadable nothing is pruned.
     fn release(&self, st: &mut State, key: &str) -> bool {
-        let now = (self.clock)();
-        let Ok(mut stops) = self.stops(st, now) else {
-            return false;
+        let lifted = st.unrecorded.iter().any(|(k, held)| k == key && *held);
+        for (k, held) in &mut st.unrecorded {
+            if k == key {
+                *held = false;
+            }
+        }
+        let stops = match (self.clock)() {
+            Some(now) => self.stops(st, now),
+            None => self.dir.held(&mut st.stops).ok_or(Refusal::Stops),
+        };
+        let Ok(mut stops) = stops else {
+            return lifted;
         };
         match stops.get_mut(key) {
             Some((_, held)) if *held => *held = false,
-            Some(_) | None => return false,
+            Some(_) | None => return lifted,
         }
         let _ = self.dir.publish(&mut st.stops, &stops);
         true
@@ -550,10 +575,12 @@ impl Gate {
         }
     }
 
-    /// Cuts every launch whose deadline has passed.
+    /// Cuts every launch whose deadline has passed, and every launch while the clock is
+    /// unreadable.
     pub fn tick(&self) {
         let now = (self.clock)();
-        self.lock().stop_where(Cut::Deadline, |r| r.deadline <= now);
+        self.lock()
+            .stop_where(Cut::Deadline, |r| now.is_none_or(|now| r.deadline <= now));
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1287,6 +1314,102 @@ mod tests {
         let given = placed(&refused, &slot, false);
         assert!(go(&g, 9, 1, &refused, &given).is_err());
         assert_eq!(sentinel_in_state(&r), Vec::<String>::new(), "refused");
+    }
+
+    #[test]
+    fn an_unreadable_clock_prunes_no_stop_record_and_refuses_every_launch() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let before_first = signed_for(&r, 1, task_n(1));
+        g.stop_task(launcher(1), task_n(1), LaunchSeq(0));
+        let before_second = signed_for(&r, 2, task_n(2));
+        r.advance(1);
+        r.clock_unreadable(true);
+        g.stop_task(launcher(1), task_n(2), LaunchSeq(0));
+        let on_disk = records_on_disk(&r);
+        assert!(on_disk.contains_key(&records::task_key(task_n(1))));
+        assert!(!on_disk.contains_key(&records::task_key(task_n(2))));
+        let fresh = r.signed(3, None);
+        assert_eq!(
+            go(&g, 2, 1, &fresh, &bare(&fresh)).unwrap_err(),
+            Refusal::Clock
+        );
+        r.clock_unreadable(false);
+        r.advance(1);
+        let recovered = r.now();
+        for (n, ob) in [before_first, before_second].iter().enumerate() {
+            let got = go(&g, 3, n as u64 + 1, ob, &bare(ob)).unwrap();
+            assert!(cut_at_admission(&got), "{n}");
+        }
+        assert_eq!(
+            records_on_disk(&r).get(&records::task_key(task_n(2))),
+            Some(&(recovered, false))
+        );
+        r.advance(1);
+        let after = signed_for(&r, 4, task_n(2));
+        let got = go(&g, 3, 3, &after, &bare(&after)).unwrap();
+        assert!(ran(&g, &got));
+    }
+
+    #[test]
+    fn a_hold_made_or_lifted_while_the_clock_is_unreadable_is_kept() {
+        use crate::suite::{notice, release};
+        let hobi = || StopScope::Agent(maknae_proto::AgentName::parse("hobi").unwrap());
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        g.stop_task(launcher(1), task_n(1), LaunchSeq(0));
+        g.order(&notice(StopScope::Site));
+        r.advance(records::span_ms() + 1);
+        r.clock_unreadable(true);
+        g.order(&release(StopScope::Site));
+        let on_disk = records_on_disk(&r);
+        assert!(on_disk.contains_key(&records::task_key(task_n(1))));
+        assert!(
+            matches!(on_disk.get("site"), Some((_, false))),
+            "{on_disk:?}"
+        );
+        g.order(&notice(StopScope::User(r.euid())));
+        g.order(&notice(hobi()));
+        g.order(&release(hobi()));
+        assert!(g.observe().unheld_releases.is_empty());
+        g.order(&release(hobi()));
+        assert_eq!(g.observe().unheld_releases, [hobi()]);
+        r.clock_unreadable(false);
+        r.advance(1);
+        let fresh = r.signed(1, None);
+        let got = go(&g, 2, 1, &fresh, &bare(&fresh)).unwrap();
+        assert!(
+            cut_at_admission(&got),
+            "the hold made while unreadable stands"
+        );
+        let on_disk = records_on_disk(&r);
+        assert_eq!(on_disk.get("agent:hobi"), Some(&(r.now(), false)));
+        g.order(&release(StopScope::User(r.euid())));
+        assert_eq!(g.observe().unheld_releases, [hobi()]);
+        r.advance(1);
+        let later = r.signed(2, None);
+        let got = go(&g, 2, 2, &later, &bare(&later)).unwrap();
+        assert!(ran(&g, &got));
+    }
+
+    #[test]
+    fn an_unreadable_clock_cuts_every_running_launch_and_a_launch_in_admission() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let first = r.signed(1, None);
+        let running = go(&g, 1, 1, &first, &bare(&first)).unwrap();
+        g.tick();
+        assert!(ran(&g, &running));
+        r.clock_unreadable(true);
+        g.tick();
+        assert_eq!(running.cut.now(), Some(Cut::Deadline));
+        r.clock_unreadable(false);
+        g.after_next_persist(r.unreadable_later());
+        let second = r.signed(2, None);
+        assert_eq!(
+            go(&g, 1, 2, &second, &bare(&second)).unwrap_err(),
+            Refusal::Clock
+        );
     }
 
     #[test]
