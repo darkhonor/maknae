@@ -4,7 +4,8 @@
 //! removed or replaced after start refuses every later launch.
 use maknae_config::AgentId;
 use maknae_io::{
-    Anchor, AnchorRequired, EntryId, IoError, IoKind, Mode, StrategyPref, TargetRequired,
+    Anchor, AnchorLock, AnchorRequired, EntryId, IoError, IoKind, Mode, StrategyPref,
+    TargetRequired,
 };
 use maknae_proto::launch::MAX_OBLIGATION_SPAN;
 use maknae_proto::TaskId;
@@ -15,7 +16,7 @@ use std::path::Path;
 pub(crate) const SEEN_FILE: &str = "seen-ids";
 pub(crate) const STOPS_FILE: &str = "stop-records";
 pub(crate) const PENDING_FILE: &str = "pending-stops";
-const RECORD_MAX: u64 = 1 << 20;
+pub(crate) const RECORD_MAX: u64 = 1 << 20;
 const TASK_KEY: &str = "task:";
 pub(crate) const MERGED_KEY: &str = "merged";
 /// The most stop records the file holds; past it, the oldest task records merge into one
@@ -149,12 +150,22 @@ enum Unreadable {
     Undecodable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unpublished {
+    /// Over the read cap: nothing was written and the file is still held.
+    TooLarge,
+    /// The write failed; the file is damaged.
+    Failed,
+}
+
 pub(crate) struct StateDir {
     dir: Anchor,
     owner: u32,
+    _lock: AnchorLock,
 }
 
 impl StateDir {
+    /// Holds an exclusive lock on the directory for its life, so a second gate cannot open it.
     pub(crate) fn open(path: &Path) -> Result<Self, IoError> {
         let owner = maknae_io::effective_uid();
         let dir = maknae_io::open_anchor(
@@ -165,7 +176,12 @@ impl StateDir {
             },
             StrategyPref::Auto,
         )?;
-        Ok(Self { dir, owner })
+        let lock = dir.try_lock_exclusive()?;
+        Ok(Self {
+            dir,
+            owner,
+            _lock: lock,
+        })
     }
 
     fn target(&self) -> TargetRequired {
@@ -197,9 +213,20 @@ impl StateDir {
     }
 
     /// The file is held by the identity it has once written; a write that fails, or whose
-    /// result cannot be identified, damages it.
-    pub(crate) fn publish<R: Records>(&self, state: &mut FileState, records: &R) -> Result<(), ()> {
-        let written = records.encode().is_some_and(|bytes| {
+    /// result cannot be identified, damages it. Records over the read cap are not written.
+    pub(crate) fn publish<R: Records>(
+        &self,
+        state: &mut FileState,
+        records: &R,
+    ) -> Result<(), Unpublished> {
+        let bytes = records.encode();
+        if bytes
+            .as_ref()
+            .is_some_and(|b| u64::try_from(b.len()).unwrap_or(u64::MAX) > RECORD_MAX)
+        {
+            return Err(Unpublished::TooLarge);
+        }
+        let written = bytes.is_some_and(|bytes| {
             self.dir
                 .publish(Path::new(R::FILE), None, &bytes, Mode(0o600))
                 .is_ok()
@@ -211,9 +238,22 @@ impl StateDir {
             }
             None => {
                 *state = FileState::Damaged;
-                Err(())
+                Err(Unpublished::Failed)
             }
         }
+    }
+
+    /// As [`StateDir::publish`], but records over the read cap damage the file too.
+    pub(crate) fn publish_or_damage<R: Records>(
+        &self,
+        state: &mut FileState,
+        records: &R,
+    ) -> Result<(), Unpublished> {
+        let published = self.publish(state, records);
+        if published == Err(Unpublished::TooLarge) {
+            *state = FileState::Damaged;
+        }
+        published
     }
 
     /// A file found at start is held; a missing one is created empty, a first run; one that

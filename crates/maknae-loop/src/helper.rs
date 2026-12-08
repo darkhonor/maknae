@@ -649,6 +649,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_stop_closes_the_control_connection() {
+        let f = fake(Some(ControlDown::Ready), Some(ControlDown::Refused), vec![]);
+        let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
+        l.stop_task(maknae_proto::TaskId([1; 16])).await;
+        until("the control connection closes", || {
+            f.seen(|s| s.controls_closed == 1)
+        })
+        .await;
+        assert_eq!(
+            launch(&mut l, signed(1)).await.unwrap_err(),
+            LaunchError::Lost
+        );
+        f.seen(|s| assert!(s.opens.is_empty()));
+    }
+
+    #[tokio::test]
     async fn a_stop_met_with_silence_times_out_and_closes_the_control_connection() {
         let f = fake(Some(ControlDown::Ready), None, vec![]);
         let mut l = HelperLauncher::connect(&f.socket).await.unwrap();

@@ -3,7 +3,7 @@
 //! dead-man rule, by the kernel's control-plane order and at each launch's deadline. A scope's
 //! stop at time S refuses every obligation it covers issued at or before S, and a non-task stop
 //! holds the rest until its release; the stop records persist beside the seen ids.
-use crate::records::{self, FileState, Held, Pending, Seen, StateDir, Stops};
+use crate::records::{self, FileState, Held, Pending, Seen, StateDir, Stops, Unpublished};
 use crate::{delivery_slot, LaunchExit, LaunchInputs};
 use maknae_config::AgentId;
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
@@ -41,6 +41,7 @@ pub enum Refusal {
     Inputs,
     UnknownLauncher,
     Clock,
+    Full,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +54,17 @@ pub enum StopRequest {
 pub enum GateError {
     StateDir(IoError),
     StateFile(IoError),
+    /// Another gate holds the state directory.
+    Held(std::path::PathBuf),
 }
+
+/// The stop cut what it covers, but could not be written to the state directory, which is
+/// now damaged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotDurable;
+
+pub const MAX_TASK_STOPS_PER_LAUNCHER: usize = 1024;
+pub const MAX_TASK_CUTOFFS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cut {
@@ -235,7 +246,10 @@ impl Gate {
         agents: BTreeMap<AgentId, u32>,
         clock: Clock,
     ) -> Result<Gate, GateError> {
-        let dir = StateDir::open(state_dir).map_err(GateError::StateDir)?;
+        let dir = StateDir::open(state_dir).map_err(|e| match e {
+            IoError::Locked { path } => GateError::Held(path),
+            e => GateError::StateDir(e),
+        })?;
         let seen = dir.first_run::<Seen>().map_err(GateError::StateFile)?;
         let stops = dir.first_run::<Stops>().map_err(GateError::StateFile)?;
         let pending = dir.first_run::<Pending>().map_err(GateError::StateFile)?;
@@ -366,8 +380,10 @@ impl Gate {
             return Err(Refusal::Inputs);
         }
         seen.insert(invocation.0, deadline);
-        if self.dir.publish(&mut st.seen, &seen).is_err() {
-            return Err(Refusal::Seen);
+        match self.dir.publish(&mut st.seen, &seen) {
+            Ok(()) => {}
+            Err(Unpublished::TooLarge) => return Err(Refusal::Full),
+            Err(Unpublished::Failed) => return Err(Refusal::Seen),
         }
         #[cfg(any(test, feature = "test-support"))]
         if let Some(then) = self
@@ -434,10 +450,15 @@ impl Gate {
         for (key, hold) in &pending {
             records::add_stop(&mut stops, key.clone(), now, *hold);
         }
-        if changed && self.dir.publish(&mut st.stops, &stops).is_err() {
+        if changed && self.dir.publish_or_damage(&mut st.stops, &stops).is_err() {
             return Err(Refusal::Stops);
         }
-        if !pending.is_empty() && self.dir.publish(&mut st.pending, &Pending::new()).is_err() {
+        if !pending.is_empty()
+            && self
+                .dir
+                .publish_or_damage(&mut st.pending, &Pending::new())
+                .is_err()
+        {
             return Err(Refusal::Stops);
         }
         Ok(stops)
@@ -446,58 +467,65 @@ impl Gate {
     /// A record the stop-record file cannot take leaves it damaged, which refuses every launch.
     /// With the clock unreadable the stop is written to the pending file, and recorded at the
     /// next reading, which is no earlier than the stop.
-    fn record_stop(&self, st: &mut State, key: String, hold: bool) {
+    fn record_stop(&self, st: &mut State, key: String, hold: bool) -> Result<(), NotDurable> {
         let Some(now) = (self.clock)() else {
-            let Some(mut pending) = self.dir.held::<Pending>(&mut st.pending) else {
-                return;
-            };
+            let mut pending: Pending = self.dir.held(&mut st.pending).ok_or(NotDurable)?;
             *pending.entry(key).or_default() |= hold;
-            let _ = self.dir.publish(&mut st.pending, &pending);
-            return;
+            return self
+                .dir
+                .publish_or_damage(&mut st.pending, &pending)
+                .map_err(|_| NotDurable);
         };
-        let Ok(mut stops) = self.stops(st, now) else {
-            return;
-        };
+        let mut stops = self.stops(st, now).map_err(|_| NotDurable)?;
         records::add_stop(&mut stops, key, now, hold);
-        let _ = self.dir.publish(&mut st.stops, &stops);
+        self.dir
+            .publish_or_damage(&mut st.stops, &stops)
+            .map_err(|_| NotDurable)
     }
 
     /// Lifts a held stop, keeping its time; false when `key` holds nothing. With the clock
     /// unreadable nothing is pruned, and a pending stop is lifted in the pending file.
-    fn release(&self, st: &mut State, key: &str) -> bool {
+    fn release(&self, st: &mut State, key: &str) -> Result<bool, NotDurable> {
         let (stops, lifted) = match (self.clock)() {
-            Some(now) => (self.stops(st, now), false),
+            Some(now) => (self.stops(st, now).ok(), false),
             None => {
-                let lifted = self.release_pending(st, key);
-                (self.dir.held(&mut st.stops).ok_or(Refusal::Stops), lifted)
+                let lifted = self.release_pending(st, key)?;
+                (self.dir.held::<Stops>(&mut st.stops), lifted)
             }
         };
-        let Ok(mut stops) = stops else {
-            return lifted;
-        };
+        let mut stops = stops.ok_or(NotDurable)?;
         match stops.get_mut(key) {
             Some((_, held)) if *held => *held = false,
-            Some(_) | None => return lifted,
+            Some(_) | None => return Ok(lifted),
         }
-        let _ = self.dir.publish(&mut st.stops, &stops);
-        true
+        self.dir
+            .publish_or_damage(&mut st.stops, &stops)
+            .map_err(|_| NotDurable)?;
+        Ok(true)
     }
 
-    fn release_pending(&self, st: &mut State, key: &str) -> bool {
-        let Some(mut pending) = self.dir.held::<Pending>(&mut st.pending) else {
-            return false;
-        };
+    fn release_pending(&self, st: &mut State, key: &str) -> Result<bool, NotDurable> {
+        let mut pending: Pending = self.dir.held(&mut st.pending).ok_or(NotDurable)?;
         match pending.get_mut(key) {
             Some(held) if *held => *held = false,
-            Some(_) | None => return false,
+            Some(_) | None => return Ok(false),
         }
-        self.dir.publish(&mut st.pending, &pending).is_ok()
+        self.dir
+            .publish_or_damage(&mut st.pending, &pending)
+            .map_err(|_| NotDurable)?;
+        Ok(true)
     }
 
-    fn stop_task_in(&self, st: &mut State, task: TaskId) {
-        self.record_stop(st, records::task_key(task), false);
+    /// Past `MAX_TASK_CUTOFFS` tasks the cutoffs widen to every launch registered so far.
+    fn stop_task_in(&self, st: &mut State, task: TaskId) -> Result<(), NotDurable> {
+        let recorded = self.record_stop(st, records::task_key(task), false);
+        if !st.task_cutoffs.contains_key(&task) && st.task_cutoffs.len() >= MAX_TASK_CUTOFFS {
+            st.task_cutoffs.clear();
+            st.cutoff_helper = st.registered_all;
+        }
         st.task_cutoffs.insert(task, st.registered_all);
         st.stop_where(Cut::Stopped, |r| r.task == Some(task));
+        recorded
     }
 
     /// The held stop a non-task scope names when it covers this helper's uid; every launch here
@@ -523,17 +551,37 @@ impl Gate {
 
     /// Stops `task`'s launches from every launcher, and refuses every obligation for it issued at
     /// or before now. A launch of `task` from `launcher` numbered at or below `through` is cut
-    /// even when it reaches the gate after the stop.
-    pub fn stop_task(&self, launcher: LauncherId, task: TaskId, through: LaunchSeq) {
+    /// even when it reaches the gate after the stop; past `MAX_TASK_STOPS_PER_LAUNCHER` tasks
+    /// that widens to every launch of `launcher` at or below the highest `through`. The cut
+    /// happens even when the stop cannot be made durable.
+    pub fn stop_task(
+        &self,
+        launcher: LauncherId,
+        task: TaskId,
+        through: LaunchSeq,
+    ) -> Result<(), NotDurable> {
         let mut st = self.lock();
         st.journal
             .note(|o| o.stop_requests.push(StopRequest::Task(task)));
         let l = st.launchers.entry(launcher).or_default();
+        let mut widened = None;
         if !l.dropped {
-            let cutoff = l.task_stops.entry(task).or_default();
-            *cutoff = (*cutoff).max(through.0);
+            if !l.task_stops.contains_key(&task)
+                && l.task_stops.len() >= MAX_TASK_STOPS_PER_LAUNCHER
+            {
+                let highest = l.task_stops.values().fold(through.0, |a, b| a.max(*b));
+                l.task_stops.clear();
+                l.cutoff_all = l.cutoff_all.max(highest);
+                widened = Some(highest);
+            } else {
+                let cutoff = l.task_stops.entry(task).or_default();
+                *cutoff = (*cutoff).max(through.0);
+            }
         }
-        self.stop_task_in(&mut st, task);
+        if let Some(highest) = widened {
+            st.stop_where(Cut::Stopped, |r| r.launcher == launcher && r.seq <= highest);
+        }
+        self.stop_task_in(&mut st, task)
     }
 
     /// Stops every launch of `launcher` numbered at or below `through`, and remembers `through`
@@ -561,25 +609,29 @@ impl Gate {
     }
 
     /// The kernel's control-plane order. A non-task stop holds until its `Release`; a task stop
-    /// has none.
-    pub fn order(&self, notice: &Notice<HelperNotice>) {
+    /// has none. A stop cuts even when it cannot be made durable.
+    pub fn order(&self, notice: &Notice<HelperNotice>) -> Result<(), NotDurable> {
         let mut st = self.lock();
         match &notice.body {
             HelperNotice::Stop(StopScope::Task(t)) => self.stop_task_in(&mut st, *t),
             HelperNotice::Stop(scope) => {
-                if let Some(held) = self.covering(&mut st, scope) {
-                    self.record_stop(&mut st, held.key(), true);
-                    st.cutoff_helper = st.registered_all;
-                    st.stop_where(Cut::Stopped, |_| true);
-                }
+                let Some(held) = self.covering(&mut st, scope) else {
+                    return Ok(());
+                };
+                let recorded = self.record_stop(&mut st, held.key(), true);
+                st.cutoff_helper = st.registered_all;
+                st.stop_where(Cut::Stopped, |_| true);
+                recorded
             }
             HelperNotice::Release(scope) => {
-                let lifted = self
-                    .covering(&mut st, scope)
-                    .is_some_and(|held| self.release(&mut st, &held.key()));
+                let lifted = match self.covering(&mut st, scope) {
+                    Some(held) => self.release(&mut st, &held.key())?,
+                    None => false,
+                };
                 if !lifted {
                     st.journal.note(|o| o.unheld_releases.push(scope.clone()));
                 }
+                Ok(())
             }
         }
     }
@@ -916,7 +968,8 @@ mod tests {
         let kept_before = signed_for(&r, 2, task_n(1000));
         r.advance(STOP_RECORDS_MAX as u64 - 600);
         let g = r.open_gate().unwrap();
-        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0));
+        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0))
+            .unwrap();
         let on_disk = records_on_disk(&r);
         assert!(on_disk.len() <= STOP_RECORDS_MAX, "{}", on_disk.len());
         assert!(!on_disk.contains_key(&records::task_key(task_n(0))));
@@ -940,8 +993,8 @@ mod tests {
         full_stop_file(&r, &[]);
         r.advance(STOP_RECORDS_MAX as u64);
         let g = r.open_gate().unwrap();
-        g.stop_task(launcher(1), task_n(0), LaunchSeq(0));
-        g.order(&crate::suite::notice(StopScope::Site));
+        g.stop_task(launcher(1), task_n(0), LaunchSeq(0)).unwrap();
+        g.order(&crate::suite::notice(StopScope::Site)).unwrap();
         let on_disk = records_on_disk(&r);
         assert!(on_disk.contains_key(&records::task_key(task_n(0))));
         assert!(on_disk.contains_key(&records::task_key(task_n(1))));
@@ -955,7 +1008,8 @@ mod tests {
         full_stop_file(&r, &[(records::MERGED_KEY, high, false)]);
         r.advance(STOP_RECORDS_MAX as u64);
         let g = r.open_gate().unwrap();
-        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0));
+        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0))
+            .unwrap();
         let on_disk = records_on_disk(&r);
         assert!(!on_disk.contains_key(&records::task_key(task_n(0))));
         assert_eq!(on_disk.get(records::MERGED_KEY), Some(&(high, false)));
@@ -975,7 +1029,8 @@ mod tests {
         full_stop_file(&r, &[("agent:hobi", held_at, true)]);
         r.advance(STOP_RECORDS_MAX as u64);
         let g = r.open_gate().unwrap();
-        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0));
+        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0))
+            .unwrap();
         let on_disk = records_on_disk(&r);
         assert!(on_disk.len() <= STOP_RECORDS_MAX, "{}", on_disk.len());
         assert!(!on_disk.contains_key(&records::task_key(task_n(1))));
@@ -1007,7 +1062,7 @@ mod tests {
     fn a_stop_task_cutoff_cuts_a_later_registration_of_that_launcher() {
         let r = rig();
         let g = r.open_gate().unwrap();
-        g.stop_task(launcher(1), task(1), LaunchSeq(2));
+        g.stop_task(launcher(1), task(1), LaunchSeq(2)).unwrap();
         r.advance(1);
         let overtaken = r.signed(1, Some(task(1)));
         let got = go(&g, 1, 2, &overtaken, &bare(&overtaken)).unwrap();
@@ -1035,7 +1090,7 @@ mod tests {
         late.params
             .insert("issued".into(), WireAttr::Int(r.now() as i64 + 1));
         let late = r.sign(late);
-        g.stop_task(launcher(1), task(1), LaunchSeq(0));
+        g.stop_task(launcher(1), task(1), LaunchSeq(0)).unwrap();
         let got = g
             .admit(
                 &in_flight,
@@ -1303,7 +1358,7 @@ mod tests {
             ),
             (
                 "task stop",
-                Box::new(|g, _, l, a| g.stop_task(l, a.task.unwrap(), LaunchSeq(0))),
+                Box::new(|g, _, l, a| g.stop_task(l, a.task.unwrap(), LaunchSeq(0)).unwrap()),
             ),
             (
                 "stop all",
@@ -1346,11 +1401,11 @@ mod tests {
         let r = rig();
         let g = r.open_gate().unwrap();
         let before_first = signed_for(&r, 1, task_n(1));
-        g.stop_task(launcher(1), task_n(1), LaunchSeq(0));
+        g.stop_task(launcher(1), task_n(1), LaunchSeq(0)).unwrap();
         let before_second = signed_for(&r, 2, task_n(2));
         r.advance(1);
         r.clock_unreadable(true);
-        g.stop_task(launcher(1), task_n(2), LaunchSeq(0));
+        g.stop_task(launcher(1), task_n(2), LaunchSeq(0)).unwrap();
         let on_disk = records_on_disk(&r);
         assert!(on_disk.contains_key(&records::task_key(task_n(1))));
         assert!(!on_disk.contains_key(&records::task_key(task_n(2))));
@@ -1382,7 +1437,7 @@ mod tests {
         let g = r.open_gate().unwrap();
         let before = signed_for(&r, 1, task_n(1));
         r.clock_unreadable(true);
-        g.stop_task(launcher(1), task_n(1), LaunchSeq(0));
+        g.stop_task(launcher(1), task_n(1), LaunchSeq(0)).unwrap();
         drop(g);
         let g = r.open_gate().unwrap();
         assert_eq!(
@@ -1429,7 +1484,7 @@ mod tests {
         r.advance(10);
         let between = signed_for(&r, 2, task_n(1));
         script.lock().unwrap().push_back(None);
-        g.stop_task(launcher(1), task_n(1), LaunchSeq(0));
+        g.stop_task(launcher(1), task_n(1), LaunchSeq(0)).unwrap();
         r.advance(1);
         script.lock().unwrap().push_back(Some(stale));
         let got = go(&g, 2, 1, &probe, &bare(&probe)).unwrap();
@@ -1450,7 +1505,8 @@ mod tests {
         let full = records_on_disk(&r);
         let g = r.open_gate().unwrap();
         r.clock_unreadable(true);
-        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0));
+        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0))
+            .unwrap();
         assert_eq!(records_on_disk(&r), full);
         assert_eq!(
             pending_on_disk(&r),
@@ -1475,22 +1531,22 @@ mod tests {
         let hobi = || StopScope::Agent(maknae_proto::AgentName::parse("hobi").unwrap());
         let r = rig();
         let g = r.open_gate().unwrap();
-        g.stop_task(launcher(1), task_n(1), LaunchSeq(0));
-        g.order(&notice(StopScope::Site));
+        g.stop_task(launcher(1), task_n(1), LaunchSeq(0)).unwrap();
+        g.order(&notice(StopScope::Site)).unwrap();
         r.advance(records::span_ms() + 1);
         r.clock_unreadable(true);
-        g.order(&release(StopScope::Site));
+        g.order(&release(StopScope::Site)).unwrap();
         let on_disk = records_on_disk(&r);
         assert!(on_disk.contains_key(&records::task_key(task_n(1))));
         assert!(
             matches!(on_disk.get("site"), Some((_, false))),
             "{on_disk:?}"
         );
-        g.order(&notice(StopScope::User(r.euid())));
-        g.order(&notice(hobi()));
-        g.order(&release(hobi()));
+        g.order(&notice(StopScope::User(r.euid()))).unwrap();
+        g.order(&notice(hobi())).unwrap();
+        g.order(&release(hobi())).unwrap();
         assert!(g.observe().unheld_releases.is_empty());
-        g.order(&release(hobi()));
+        g.order(&release(hobi())).unwrap();
         assert_eq!(g.observe().unheld_releases, [hobi()]);
         r.clock_unreadable(false);
         r.advance(1);
@@ -1502,7 +1558,7 @@ mod tests {
         );
         let on_disk = records_on_disk(&r);
         assert_eq!(on_disk.get("agent:hobi"), Some(&(r.now(), false)));
-        g.order(&release(StopScope::User(r.euid())));
+        g.order(&release(StopScope::User(r.euid()))).unwrap();
         assert_eq!(g.observe().unheld_releases, [hobi()]);
         r.advance(1);
         let later = r.signed(2, None);
@@ -1528,6 +1584,270 @@ mod tests {
             go(&g, 1, 2, &second, &bare(&second)).unwrap_err(),
             Refusal::Clock
         );
+    }
+
+    fn read_only_state(r: &Rig, read_only: bool) {
+        let mode = if read_only { 0o500 } else { 0o700 };
+        let perms = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(r.state_dir(), perms).unwrap();
+    }
+
+    fn as_root() -> bool {
+        maknae_io::effective_uid() == 0
+    }
+
+    #[test]
+    fn a_stop_that_cannot_be_written_is_not_durable_cuts_and_refuses_every_later_launch() {
+        if as_root() {
+            return;
+        }
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let first = signed_for(&r, 1, task_n(1));
+        let running = go(&g, 1, 1, &first, &bare(&first)).unwrap();
+        let before = r.read_state(STOPS_FILE);
+        read_only_state(&r, true);
+        assert_eq!(
+            g.stop_task(launcher(1), task_n(1), LaunchSeq(1)),
+            Err(NotDurable)
+        );
+        assert_eq!(
+            g.order(&crate::suite::notice(StopScope::Site)),
+            Err(NotDurable)
+        );
+        assert_eq!(
+            g.order(&crate::suite::release(StopScope::Site)),
+            Err(NotDurable)
+        );
+        read_only_state(&r, false);
+        assert_eq!(running.cut.now(), Some(Cut::Stopped));
+        assert_eq!(r.read_state(STOPS_FILE), before);
+        let later = r.signed(2, None);
+        assert_eq!(
+            go(&g, 2, 1, &later, &bare(&later)).unwrap_err(),
+            Refusal::Stops
+        );
+    }
+
+    #[test]
+    fn a_stop_or_release_that_cannot_be_pended_is_not_durable() {
+        if as_root() {
+            return;
+        }
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        g.order(&crate::suite::notice(StopScope::Site)).unwrap();
+        r.clock_unreadable(true);
+        g.order(&crate::suite::notice(StopScope::User(r.euid())))
+            .unwrap();
+        read_only_state(&r, true);
+        assert_eq!(
+            g.order(&crate::suite::release(StopScope::User(r.euid()))),
+            Err(NotDurable)
+        );
+        assert_eq!(
+            g.stop_task(launcher(1), task_n(1), LaunchSeq(0)),
+            Err(NotDurable)
+        );
+        read_only_state(&r, false);
+        r.clock_unreadable(false);
+        let later = r.signed(1, None);
+        assert_eq!(
+            go(&g, 1, 1, &later, &bare(&later)).unwrap_err(),
+            Refusal::Stops
+        );
+    }
+
+    #[test]
+    fn a_release_of_a_damaged_stop_file_is_not_durable() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        g.order(&crate::suite::notice(StopScope::Site)).unwrap();
+        r.remove_state(STOPS_FILE);
+        assert_eq!(
+            g.order(&crate::suite::release(StopScope::Site)),
+            Err(NotDurable)
+        );
+        r.clock_unreadable(true);
+        assert_eq!(
+            g.order(&crate::suite::release(StopScope::Site)),
+            Err(NotDurable)
+        );
+    }
+
+    #[test]
+    fn a_second_gate_on_a_held_state_directory_is_refused() {
+        let r = rig();
+        let first = r.open_gate().unwrap();
+        assert!(matches!(r.open_gate(), Err(GateError::Held(_))));
+        drop(first);
+        assert!(r.open_gate().is_ok());
+    }
+
+    /// The encoding of the most entries `build` makes that fits under the read cap.
+    fn largest_under<T: records::Records>(build: impl Fn(u32) -> T) -> Vec<u8> {
+        let encode = |n| build(n).encode().unwrap();
+        let (mut low, mut high) = (0, 1 << 20);
+        while low + 1 < high {
+            let mid = (low + high) / 2;
+            match encode(mid).len() as u64 > records::RECORD_MAX {
+                true => high = mid,
+                false => low = mid,
+            }
+        }
+        encode(low)
+    }
+
+    fn seen_near_the_cap(r: &Rig, deadline: u64) -> Vec<u8> {
+        let bytes = largest_under(|count| {
+            (0..count)
+                .map(|n| {
+                    let mut id = [0u8; 16];
+                    for (i, digit) in id.iter_mut().rev().take(6).enumerate() {
+                        *digit = (n / 20u32.pow(i as u32) % 20) as u8;
+                    }
+                    (id, deadline)
+                })
+                .collect::<Seen>()
+        });
+        r.write_state(SEEN_FILE, &bytes, 0o600);
+        bytes
+    }
+
+    #[test]
+    fn a_launch_that_would_take_the_seen_ids_past_the_cap_is_refused_until_they_expire() {
+        let r = rig();
+        let seeded = seen_near_the_cap(&r, r.now() + MINUTE);
+        let g = r.open_gate().unwrap();
+        let over = r.signed(1, None);
+        assert_eq!(
+            go(&g, 1, 1, &over, &bare(&over)).unwrap_err(),
+            Refusal::Full
+        );
+        assert_eq!(r.read_state(SEEN_FILE), seeded);
+        r.advance(MINUTE);
+        let after = r.signed(2, None);
+        let got = go(&g, 1, 2, &after, &bare(&after)).unwrap();
+        assert!(ran(&g, &got));
+    }
+
+    #[test]
+    fn a_pending_file_past_the_cap_is_not_durable_and_refuses_every_launch() {
+        let r = rig();
+        let bytes = largest_under(|count| {
+            (0..count)
+                .map(|n| (format!("task:{n:0>32}"), false))
+                .collect::<Pending>()
+        });
+        r.write_state(PENDING_FILE, &bytes, 0o600);
+        let g = r.open_gate().unwrap();
+        r.clock_unreadable(true);
+        assert_eq!(
+            g.stop_task(launcher(1), task_n(1), LaunchSeq(0)),
+            Err(NotDurable)
+        );
+        assert_eq!(r.read_state(PENDING_FILE), bytes);
+        r.clock_unreadable(false);
+        let later = r.signed(1, None);
+        assert_eq!(
+            go(&g, 1, 1, &later, &bare(&later)).unwrap_err(),
+            Refusal::Stops
+        );
+    }
+
+    #[test]
+    fn the_largest_stop_file_the_cap_allows_is_far_under_the_read_cap() {
+        let mut stops = Stops::new();
+        for n in 0..STOP_RECORDS_MAX as u16 {
+            stops.insert(records::task_key(task_n(n)), (u64::MAX, false));
+        }
+        stops.insert(records::MERGED_KEY.into(), (u64::MAX, false));
+        stops.insert("site".into(), (u64::MAX, true));
+        stops.insert(format!("user:{}", u32::MAX), (u64::MAX, true));
+        stops.insert(format!("agent:{}", "a".repeat(32)), (u64::MAX, true));
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&stops, &mut bytes).unwrap();
+        assert!(
+            (bytes.len() as u64) < records::RECORD_MAX / 8,
+            "{}",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn task_stops_past_the_launcher_cap_widen_to_its_stop_all() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        for n in 0..MAX_TASK_STOPS_PER_LAUNCHER as u16 {
+            g.stop_task(launcher(1), task_n(n), LaunchSeq(5)).unwrap();
+        }
+        r.advance(1);
+        let running = r.signed(1, None);
+        let running = go(&g, 1, 4, &running, &bare(&running)).unwrap();
+        assert!(ran(&g, &running));
+        g.stop_task(
+            launcher(1),
+            task_n(MAX_TASK_STOPS_PER_LAUNCHER as u16),
+            LaunchSeq(3),
+        )
+        .unwrap();
+        assert_eq!(running.cut.now(), Some(Cut::Stopped));
+        r.advance(1);
+        let covered = r.signed(2, None);
+        let got = go(&g, 1, 5, &covered, &bare(&covered)).unwrap();
+        assert!(cut_at_admission(&got));
+        let past = r.signed(3, None);
+        let got = go(&g, 1, 6, &past, &bare(&past)).unwrap();
+        assert!(ran(&g, &got));
+        let other = r.signed(4, None);
+        let got = go(&g, 2, 1, &other, &bare(&other)).unwrap();
+        assert!(ran(&g, &got));
+    }
+
+    #[test]
+    fn task_cutoffs_past_the_helper_cap_widen_to_every_registered_launch() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let registered = g.register(launcher(1), LaunchSeq(1)).unwrap();
+        for n in 0..MAX_TASK_CUTOFFS as u16 {
+            g.order(&crate::suite::notice(StopScope::Task(task_n(n))))
+                .unwrap();
+        }
+        r.advance(1);
+        let before = r.signed(1, None);
+        let reg = g.register(launcher(1), LaunchSeq(2)).unwrap();
+        let got = g
+            .admit(
+                &reg,
+                &before,
+                &bare(&before),
+                &LaunchInputs::default(),
+                None,
+            )
+            .unwrap();
+        assert!(
+            ran(&g, &got),
+            "under the cap a task stop cuts only its task"
+        );
+        g.order(&crate::suite::notice(StopScope::Task(task_n(
+            MAX_TASK_CUTOFFS as u16,
+        ))))
+        .unwrap();
+        r.advance(1);
+        let late = r.signed(2, None);
+        let got = g
+            .admit(
+                &registered,
+                &late,
+                &bare(&late),
+                &LaunchInputs::default(),
+                None,
+            )
+            .unwrap();
+        assert!(cut_at_admission(&got));
+        let fresh = r.signed(3, None);
+        let got = go(&g, 1, 3, &fresh, &bare(&fresh)).unwrap();
+        assert!(ran(&g, &got));
     }
 
     #[test]

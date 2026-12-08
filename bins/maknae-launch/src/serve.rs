@@ -23,6 +23,8 @@ use tokio::sync::{watch, Semaphore};
 use tokio::time::{Instant, MissedTickBehavior};
 
 pub const MAX_CONCURRENT_LAUNCHES: usize = 16;
+pub const MAX_LIVE_LAUNCHERS: usize = 64;
+pub const MAX_LAUNCHERS: usize = 4096;
 pub const LAUNCH_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const IDLE_EXIT: Duration = Duration::from_secs(300);
 const TICK: Duration = Duration::from_secs(1);
@@ -82,6 +84,7 @@ pub fn refusal_code(why: Refusal) -> LaunchRefusalCode {
         Refusal::Inputs => LaunchRefusalCode::Inputs,
         Refusal::UnknownLauncher => LaunchRefusalCode::UnknownLauncher,
         Refusal::Clock => LaunchRefusalCode::Clock,
+        Refusal::Full => LaunchRefusalCode::Full,
     }
 }
 
@@ -355,10 +358,14 @@ impl Shared {
     }
 
     /// A launcher id is said once for the helper's life, so a closed launcher's id never opens
-    /// again.
+    /// again. At most `MAX_LIVE_LAUNCHERS` are open at once and `MAX_LAUNCHERS` are said in one
+    /// run; the helper's idle exit starts a new run.
     fn hello(&self, launcher: LauncherId) -> bool {
         let mut launchers = self.launchers();
-        if !launchers.said.insert(launcher) {
+        if launchers.live.len() >= MAX_LIVE_LAUNCHERS
+            || launchers.said.len() >= MAX_LAUNCHERS
+            || !launchers.said.insert(launcher)
+        {
             return false;
         }
         launchers.live.insert(launcher);
@@ -381,10 +388,18 @@ impl Shared {
             let gate = Arc::clone(&self.gate);
             let answer = match up {
                 Ok(ControlUp::StopTask { task, through }) => {
-                    tokio::task::spawn_blocking(move || gate.stop_task(launcher, task, through))
-                        .await
-                        .map(|()| ControlDown::Done)
-                        .ok()
+                    match tokio::task::spawn_blocking(move || {
+                        gate.stop_task(launcher, task, through)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => Some(ControlDown::Done),
+                        Ok(Err(_)) => {
+                            let _ = write_async(&mut stream, &ControlDown::Refused).await;
+                            None
+                        }
+                        Err(_) => None,
+                    }
                 }
                 Ok(ControlUp::StopAll { through }) => {
                     tokio::task::spawn_blocking(move || gate.stop_all(launcher, through))
@@ -682,6 +697,7 @@ mod tests {
             (Refusal::Inputs, LaunchRefusalCode::Inputs),
             (Refusal::UnknownLauncher, LaunchRefusalCode::UnknownLauncher),
             (Refusal::Clock, LaunchRefusalCode::Clock),
+            (Refusal::Full, LaunchRefusalCode::Full),
         ];
         for (why, code) in pairs {
             assert_eq!(refusal_code(why), code, "{why:?}");

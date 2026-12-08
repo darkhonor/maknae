@@ -19,10 +19,13 @@ mod linux {
     use maknae_io::credential::{CredentialSlot, LaunchCredentials};
     use maknae_io::{MaknaeSecretBytes, RamLocks, SwapDevice, SwapKind, Zeroizing};
     use maknae_launch::boot::{boot, BootError, Booted, GateInputs, SOCKET};
-    use maknae_launch::serve::{peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches};
+    use maknae_launch::serve::{
+        peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches, MAX_LAUNCHERS,
+        MAX_LIVE_LAUNCHERS,
+    };
     use maknae_launch::target::{NoRuntime, ScriptedTarget, Target};
     use maknae_launch_gate::suite::{notice, rig, task, Behaviour, Rig, MINUTE};
-    use maknae_launch_gate::{invocation_of, Gate, LaunchExit, Refusal};
+    use maknae_launch_gate::{invocation_of, Gate, GateError, LaunchExit, Refusal};
     use maknae_proto::launch::LAUNCH_FRAME_MAX;
     use maknae_proto::launch_wire::{
         decode_frame, encode_frame, frame_len, ControlDown, ControlUp, Framed, LaunchDown,
@@ -491,6 +494,93 @@ mod linux {
         assert_eq!(exit(&mut l), WireExit::Stopped);
         assert_eq!(h.scripted.kills(), 1);
         assert!(h.gate.observe().running.is_empty());
+    }
+
+    fn read_only_state(h: &Helper, read_only: bool) {
+        let mode = if read_only { 0o500 } else { 0o700 };
+        std::fs::set_permissions(h.rig.state_dir(), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_that_cannot_be_made_durable_is_refused_and_ends_the_launcher() {
+        if maknae_io::effective_uid() == 0 {
+            return;
+        }
+        let h = start();
+        h.scripted.set(Behaviour::Run);
+        let mut c = hello(&h, 1);
+        let mut l = accepted(&h, 1, 1, &h.rig.signed(1, Some(task(1))));
+        read_only_state(&h, true);
+        send(
+            &mut c,
+            &ControlUp::StopTask {
+                task: task(2),
+                through: LaunchSeq(1),
+            },
+        );
+        assert_eq!(recv::<ControlDown>(&mut c), ControlDown::Refused);
+        assert!(closed(&mut c));
+        read_only_state(&h, false);
+        assert_eq!(exit(&mut l), WireExit::Stopped);
+        let _other = hello(&h, 2);
+        let mut later = open(&h, 2, 1, &h.rig.signed(2, None));
+        assert_eq!(answer(&mut later), refused(LaunchRefusalCode::Stops));
+    }
+
+    fn hello_as(h: &Helper, id: LauncherId) -> (UnixStream, ControlDown) {
+        let mut c = connect(h);
+        send(&mut c, &ControlUp::Hello { launcher: id });
+        let down = recv::<ControlDown>(&mut c);
+        (c, down)
+    }
+
+    fn numbered(n: u16) -> LauncherId {
+        let mut id = [0xa0; 16];
+        id[..2].copy_from_slice(&n.to_be_bytes());
+        LauncherId(id)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn control_connections_past_the_live_cap_are_refused() {
+        let h = start();
+        let mut open: Vec<UnixStream> = (0..MAX_LIVE_LAUNCHERS as u16)
+            .map(|n| {
+                let (c, down) = hello_as(&h, numbered(n));
+                assert_eq!(down, ControlDown::Ready);
+                c
+            })
+            .collect();
+        let (mut extra, down) = hello_as(&h, numbered(MAX_LIVE_LAUNCHERS as u16));
+        assert_eq!(down, ControlDown::Refused);
+        assert!(closed(&mut extra));
+        drop(open.pop());
+        until("a launcher is dropped", || {
+            h.gate.observe().dropped_launchers == 1
+        });
+        let (_c, down) = hello_as(&h, numbered(MAX_LIVE_LAUNCHERS as u16 + 1));
+        assert_eq!(down, ControlDown::Ready);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hellos_past_the_lifetime_cap_are_refused() {
+        let h = start();
+        for batch in 0..(MAX_LAUNCHERS / 32) as u16 {
+            let held: Vec<UnixStream> = (0..32)
+                .map(|n| {
+                    let (c, down) = hello_as(&h, numbered(batch * 32 + n));
+                    assert_eq!(down, ControlDown::Ready);
+                    c
+                })
+                .collect();
+            drop(held);
+            let dropped = usize::from(batch + 1) * 32;
+            until("the batch is dropped", || {
+                h.gate.observe().dropped_launchers == dropped
+            });
+        }
+        let (mut c, down) = hello_as(&h, numbered(MAX_LAUNCHERS as u16));
+        assert_eq!(down, ControlDown::Refused);
+        assert!(closed(&mut c));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1046,7 +1136,7 @@ mod linux {
 
     fn unresolved_after_an_agent_stop(b: &Booted) -> Vec<String> {
         let hobi = maknae_proto::AgentName::parse("hobi").unwrap();
-        b.gate.order(&notice(StopScope::Agent(hobi)));
+        b.gate.order(&notice(StopScope::Agent(hobi))).unwrap();
         b.gate.observe().unresolved_agents
     }
 
@@ -1125,7 +1215,32 @@ mod linux {
         assert!(path.exists());
         let live = booted(&r, dir.path());
         assert_eq!(mode(&path), 0o600);
-        let again = boot_with(&r, dir.path(), LaunchFile::default(), &[], true, inputs(&r));
+        let held = private_dir();
+        let held = boot_with(
+            &r,
+            held.path(),
+            LaunchFile::default(),
+            &[],
+            true,
+            inputs(&r),
+        );
+        assert!(matches!(&held, Err(BootError::Gate(GateError::Held(_)))));
+        assert_eq!(
+            held.err().unwrap().to_string(),
+            format!(
+                "the state directory {} is held by a running helper; stop it before starting another",
+                r.state_dir().display()
+            )
+        );
+        let other = rig();
+        let again = boot_with(
+            &other,
+            dir.path(),
+            LaunchFile::default(),
+            &[],
+            true,
+            inputs(&other),
+        );
         assert!(matches!(&again, Err(BootError::Live(p)) if *p == path));
         drop(live);
         assert!(booted(&r, dir.path()).listener.local_addr().is_ok());

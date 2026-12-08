@@ -8,8 +8,8 @@ mod records;
 pub mod suite;
 
 pub use gate::{
-    invocation_of, Admitted, Clock, Cut, CutHandle, Gate, GateError, Refusal, Registration,
-    StopRequest,
+    invocation_of, Admitted, Clock, Cut, CutHandle, Gate, GateError, NotDurable, Refusal,
+    Registration, StopRequest, MAX_TASK_CUTOFFS, MAX_TASK_STOPS_PER_LAUNCHER,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gate::{Observations, Pause};

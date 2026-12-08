@@ -66,6 +66,11 @@ impl std::fmt::Display for BootError {
                 f,
                 "uid {uid} is in maknae-agents but no enrolled agent runs as it; enroll the agent or remove the account from the group"
             ),
+            BootError::Gate(GateError::Held(dir)) => write!(
+                f,
+                "the state directory {} is held by a running helper; stop it before starting another",
+                dir.display()
+            ),
             BootError::Gate(e) => write!(
                 f,
                 "the state directory cannot be opened ({e:?}); it must be owned by this uid and private to it"
@@ -524,6 +529,10 @@ mod tests {
             (
                 BootError::Gate(GateError::StateDir(root())),
                 "the state directory cannot be opened",
+            ),
+            (
+                BootError::Gate(GateError::Held("/var/lib/x".into())),
+                "the state directory /var/lib/x is held by a running helper",
             ),
             (
                 BootError::RuntimeDir(root()),

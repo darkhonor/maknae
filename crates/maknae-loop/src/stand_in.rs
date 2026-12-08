@@ -8,7 +8,9 @@ use maknae_io::credential::LaunchCredentials;
 pub use maknae_launch_gate::suite::Behaviour;
 use maknae_launch_gate::suite::{exit_channel, script, Harness};
 pub use maknae_launch_gate::StopRequest;
-use maknae_launch_gate::{invocation_of, Clock, CutHandle, Gate, GateError, Refusal, Registration};
+use maknae_launch_gate::{
+    invocation_of, Clock, CutHandle, Gate, GateError, NotDurable, Refusal, Registration,
+};
 use maknae_proto::launch::{decode_launch_frame, encode_launch_frame, LAUNCH_FRAME_MAX};
 use maknae_proto::{
     HelperNotice, InvocationId, LaunchSeq, LauncherId, Notice, StopScope, TaskId, WireObligation,
@@ -104,8 +106,8 @@ impl StandIn {
         &self.shared.gate
     }
 
-    pub fn order(&self, notice: &Notice<HelperNotice>) {
-        self.shared.gate.order(notice);
+    pub fn order(&self, notice: &Notice<HelperNotice>) -> Result<(), NotDurable> {
+        self.shared.gate.order(notice)
     }
 
     /// Stops every launch whose deadline has passed.
@@ -245,10 +247,12 @@ impl Launcher for StandInLauncher {
         }
     }
 
+    /// A stop the gate cannot make durable drops this launcher, as the helper's client does.
     async fn stop_task(&mut self, task: TaskId) {
-        self.shared
-            .gate
-            .stop_task(self.id, task, LaunchSeq(self.seq));
+        let gate = &self.shared.gate;
+        if gate.stop_task(self.id, task, LaunchSeq(self.seq)).is_err() {
+            gate.drop_launcher(self.id);
+        }
     }
 
     async fn stop_all(&mut self) {

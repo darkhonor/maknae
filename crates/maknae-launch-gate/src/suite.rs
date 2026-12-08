@@ -849,8 +849,8 @@ pub async fn a_restarted_helper_still_refuses_a_pre_stop_obligation<H: Harness>(
     let first = start(&r);
     first.target_runs();
     first.launcher().stop_task(task(1)).await;
-    first.gate().order(&notice(StopScope::Site));
-    first.gate().order(&release(StopScope::Site));
+    first.gate().order(&notice(StopScope::Site)).unwrap();
+    first.gate().order(&release(StopScope::Site)).unwrap();
     drop(first);
     r.advance(1);
     let again = start(&r);
@@ -870,7 +870,7 @@ pub async fn a_restarted_helper_still_holds_an_unreleased_scope_stop<H: Harness>
 ) {
     let r = rig();
     let first = start(&r);
-    first.gate().order(&notice(StopScope::Site));
+    first.gate().order(&notice(StopScope::Site)).unwrap();
     drop(first);
     r.advance(1);
     let again = start(&r);
@@ -879,7 +879,7 @@ pub async fn a_restarted_helper_still_holds_an_unreleased_scope_stop<H: Harness>
     let got = launch(&mut l, r.signed(1, None)).await.unwrap();
     assert_eq!(exit_of(got).await, LaunchExit::Stopped);
     nothing_ran(&again);
-    again.gate().order(&release(StopScope::Site));
+    again.gate().order(&release(StopScope::Site)).unwrap();
     assert!(again.gate().observe().unheld_releases.is_empty());
     r.advance(1);
     let _fresh = launch(&mut l, r.signed(2, None)).await.unwrap();
@@ -895,7 +895,7 @@ pub async fn stop_records_are_pruned_after_the_longest_span<H: Harness>(
     let mut l = h.launcher();
     let at = r.now();
     l.stop_task(task(1)).await;
-    h.gate().order(&notice(StopScope::User(r.euid)));
+    h.gate().order(&notice(StopScope::User(r.euid))).unwrap();
     assert_eq!(
         r.stop_records(),
         BTreeMap::from([
@@ -903,7 +903,7 @@ pub async fn stop_records_are_pruned_after_the_longest_span<H: Harness>(
             (format!("user:{}", r.euid), (at, true)),
         ])
     );
-    h.gate().order(&release(StopScope::User(r.euid)));
+    h.gate().order(&release(StopScope::User(r.euid))).unwrap();
     r.advance(span_ms() - 1);
     launch(&mut l, r.signed(1, Some(task(2)))).await.unwrap();
     assert_eq!(r.stop_records().len(), 2, "kept until S + span");
@@ -917,7 +917,7 @@ pub async fn a_held_stop_is_never_pruned<H: Harness>(start: &impl Fn(&Rig) -> H)
     let h = start(&r);
     h.target_exit(0);
     let mut l = h.launcher();
-    h.gate().order(&notice(StopScope::Site));
+    h.gate().order(&notice(StopScope::Site)).unwrap();
     r.advance(span_ms() * 2);
     let got = launch(&mut l, r.signed(1, None)).await.unwrap();
     assert_eq!(exit_of(got).await, LaunchExit::Stopped);
@@ -931,10 +931,10 @@ pub async fn a_scope_stopped_again_after_its_release_is_held_again<H: Harness>(
     let h = start(&r);
     h.target_exit(0);
     let mut l = h.launcher();
-    h.gate().order(&notice(StopScope::Site));
-    h.gate().order(&release(StopScope::Site));
+    h.gate().order(&notice(StopScope::Site)).unwrap();
+    h.gate().order(&release(StopScope::Site)).unwrap();
     r.advance(1);
-    h.gate().order(&notice(StopScope::Site));
+    h.gate().order(&notice(StopScope::Site)).unwrap();
     r.advance(span_ms() * 2);
     let got = launch(&mut l, r.signed(1, None)).await.unwrap();
     assert_eq!(exit_of(got).await, LaunchExit::Stopped);
@@ -972,6 +972,7 @@ pub async fn a_stop_record_file_removed_after_start_refuses_every_launch<H: Harn
     launch(&mut l, r.signed(1, None)).await.unwrap();
     r.remove_state(STOPS_FILE);
     l.stop_task(task(1)).await;
+    let mut l = h.launcher();
     for id in [2, 3] {
         assert_eq!(
             launch(&mut l, r.signed(id, None)).await.unwrap_err(),
@@ -1149,7 +1150,7 @@ pub async fn a_helper_stop_order_stops_by_scope<H: Harness>(start: &impl Fn(&Rig
         let b = launch(&mut l, r.signed(base + 2, Some(task(2))))
             .await
             .unwrap();
-        h.gate().order(&notice(scope.clone()));
+        h.gate().order(&notice(scope.clone())).unwrap();
         let want: Vec<_> = [(a, 1u8), (b, 2u8)]
             .into_iter()
             .filter(|(_, t)| !stopped.contains(t))
@@ -1182,8 +1183,8 @@ async fn a_scope_stop_in_flight_cuts_the_launch<H: Harness>(
     h.target_runs();
     let mut l = h.launcher();
     let release_hook = held_at_the_hook(&h, &mut l, r.signed(1, Some(task(1)))).await;
-    h.gate().order(&notice(scope.clone()));
-    h.gate().order(&release(scope.clone()));
+    h.gate().order(&notice(scope.clone())).unwrap();
+    h.gate().order(&release(scope.clone())).unwrap();
     assert!(h.gate().observe().unheld_releases.is_empty(), "{scope:?}");
     release_hook.send(()).unwrap();
     assert_eq!(
@@ -1222,14 +1223,14 @@ pub async fn a_scope_stop_holds_until_its_release<H: Harness>(start: &impl Fn(&R
         let mut l = h.launcher();
         let before = r.signed(1, Some(task(1)));
         let kept = r.signed(2, Some(task(3)));
-        h.gate().order(&notice(scope.clone()));
+        h.gate().order(&notice(scope.clone())).unwrap();
         let got = launch(&mut l, before).await.unwrap();
         assert_eq!(exit_of(got).await, LaunchExit::Stopped, "{scope:?}");
         r.advance(1);
         let fresh = launch(&mut l, r.signed(3, Some(task(2)))).await.unwrap();
         assert_eq!(exit_of(fresh).await, LaunchExit::Stopped, "{scope:?}");
         nothing_ran(&h);
-        h.gate().order(&release(scope.clone()));
+        h.gate().order(&release(scope.clone())).unwrap();
         assert!(h.gate().observe().unheld_releases.is_empty(), "{scope:?}");
         let stale = launch(&mut l, kept).await.unwrap();
         assert_eq!(
@@ -1251,11 +1252,11 @@ pub async fn a_release_lifts_only_its_own_scope<H: Harness>(start: &impl Fn(&Rig
     let h = start(&r);
     h.target_runs();
     let mut l = h.launcher();
-    h.gate().order(&notice(StopScope::Site));
-    h.gate().order(&notice(StopScope::User(r.euid)));
-    h.gate().order(&release(StopScope::Site));
+    h.gate().order(&notice(StopScope::Site)).unwrap();
+    h.gate().order(&notice(StopScope::User(r.euid))).unwrap();
+    h.gate().order(&release(StopScope::Site)).unwrap();
     assert!(h.gate().observe().unheld_releases.is_empty());
-    h.gate().order(&release(StopScope::Site));
+    h.gate().order(&release(StopScope::Site)).unwrap();
     assert_eq!(
         h.gate().observe().unheld_releases,
         [StopScope::Site],
@@ -1264,7 +1265,7 @@ pub async fn a_release_lifts_only_its_own_scope<H: Harness>(start: &impl Fn(&Rig
     let got = launch(&mut l, r.signed(1, None)).await.unwrap();
     assert_eq!(exit_of(got).await, LaunchExit::Stopped);
     nothing_ran(&h);
-    h.gate().order(&release(StopScope::User(r.euid)));
+    h.gate().order(&release(StopScope::User(r.euid))).unwrap();
     r.advance(1);
     let _after = launch(&mut l, r.signed(2, None)).await.unwrap();
     assert_eq!(running(&h).len(), 1);
@@ -1277,7 +1278,7 @@ pub async fn a_release_of_a_scope_not_stopped_is_recorded_and_changes_nothing<H:
     let h = start(&r);
     h.target_runs();
     let mut l = h.launcher();
-    h.gate().order(&notice(StopScope::Task(task(1))));
+    h.gate().order(&notice(StopScope::Task(task(1)))).unwrap();
     let unheld = [
         StopScope::Site,
         StopScope::User(r.euid),
@@ -1287,7 +1288,7 @@ pub async fn a_release_of_a_scope_not_stopped_is_recorded_and_changes_nothing<H:
         StopScope::Task(task(1)),
     ];
     for scope in unheld.clone() {
-        h.gate().order(&release(scope));
+        h.gate().order(&release(scope)).unwrap();
     }
     assert_eq!(h.gate().observe().unheld_releases, unheld);
     let stopped = launch(&mut l, r.signed(1, Some(task(1)))).await.unwrap();
@@ -1587,7 +1588,13 @@ mod direct {
         }
 
         async fn stop_task(&mut self, task: TaskId) {
-            self.gate.stop_task(self.id, task, LaunchSeq(self.seq));
+            if self
+                .gate
+                .stop_task(self.id, task, LaunchSeq(self.seq))
+                .is_err()
+            {
+                self.gate.drop_launcher(self.id);
+            }
         }
 
         async fn stop_all(&mut self) {

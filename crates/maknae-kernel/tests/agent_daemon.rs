@@ -2687,11 +2687,13 @@ async fn a_kernel_stop_order_stops_the_work_when_the_agent_passes_nothing_on() {
     ]);
     let d = start(&w, &model);
     until_running(&w, 1).await;
-    w.stand_in.order(&maknae_proto::Notice {
-        id: maknae_proto::NoticeId([7; 16]),
-        task: Some(id),
-        body: maknae_proto::HelperNotice::Stop(maknae_proto::StopScope::Task(id)),
-    });
+    w.stand_in
+        .order(&maknae_proto::Notice {
+            id: maknae_proto::NoticeId([7; 16]),
+            task: Some(id),
+            body: maknae_proto::HelperNotice::Stop(maknae_proto::StopScope::Task(id)),
+        })
+        .unwrap();
     assert!(w.stand_in.running().is_empty());
     assert_eq!(w.stand_in.stop_calls(), 0);
     assert_eq!(w.state(&id), TaskState::Working);
