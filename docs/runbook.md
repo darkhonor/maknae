@@ -1286,7 +1286,7 @@ The state directory (production `/var/lib/maknae-launch/<uid>/`) has the same ow
 
 At every start the helper reads `/proc/swaps`. It refuses to start while any active swap device is unencrypted, unless `launch.yaml` admits it (step 4). A device counts as encrypted only when `/proc/swaps` lists it as a `partition` and it is one of these:
 
-- **zram.** Its pages stay in RAM.
+- **zram with no writeback device.** Its pages stay in RAM. A zram device can be given a writeback device (`backing_dev`, or zram-generator's `writeback-device=`), and the kernel then writes idle or incompressible pages to that block device in clear text. So zram counts only when `/sys/block/zram<n>/backing_dev` reads `none`, or is absent because the kernel was built without writeback support. A writeback device, or an attribute the helper cannot read, makes it unencrypted.
 - **dm-crypt.** A device-mapper device whose uuid (`/sys/block/dm-<n>/dm/uuid`) starts with `CRYPT-LUKS1-`, `CRYPT-LUKS2-`, `CRYPT-PLAIN-`, `CRYPT-TCRYPT-`, `CRYPT-BITLK-` or `CRYPT-LOOPAES-`.
 - **A device-mapper device whose underlying devices all count.** The helper checks them to a depth of eight. So a swap logical volume in an LVM volume group on LUKS (LVM on LUKS) counts as encrypted.
 
@@ -1295,20 +1295,23 @@ Everything else is unencrypted:
 - a plain partition;
 - a dm-integrity or dm-verity device;
 - a volume group with any leg that is not encrypted;
-- **any swap file**, even on an encrypted file system, because `/proc/swaps` does not say what lies beneath a file. Ubuntu's default encrypted install uses a swap file, so it is refused until you change it.
+- **any swap file**, even on an encrypted file system, because `/proc/swaps` does not say what lies beneath a file. Ubuntu's subiquity-based encrypted installs (Server, and Desktop from 23.10) use `/swap.img`, so they are refused until you change it. Older desktop installs used an LVM-on-LUKS swap volume, which passes.
 
-Check what is active, and what lies beneath each device-mapper device:
+Check what is active, and what lies beneath each device:
 
 ```bash
-cat /proc/swaps                       # Type column: partition or file
-lsblk -s -o NAME,TYPE /dev/dm-0       # the stack beneath a device-mapper swap device
-cat /sys/block/dm-0/dm/uuid           # CRYPT-LUKS2-… is encrypted; CRYPT-INTEGRITY-… is not
+cat /proc/swaps                         # Type column: partition or file
+cat /sys/block/zram0/backing_dev        # none (or no such file) for a RAM-only zram device
+lsblk -s -o NAME,TYPE /dev/dm-0         # the stack beneath a device-mapper swap device
+cat /sys/block/dm-0/dm/uuid             # CRYPT-LUKS2-… is encrypted; CRYPT-INTEGRITY-… is not
 ```
+
+On a GPT disk, `systemd-gpt-auto-generator` activates a partition of the Linux swap type even when `/etc/fstab` does not name it. After removing or replacing a swap partition, check `cat /proc/swaps` after the next boot. If such a partition still appears, change its partition type, or turn the generator's swap off with `sudo systemctl mask swap.target` (which stops every swap unit, so do this only for a host with no swap).
 
 To meet the rule, do one of these:
 
-- **No swap.** Run `sudo swapoff -a`, then remove the swap lines from `/etc/fstab`, and for a swap file delete the file.
-- **zram.** Use systemd's zram generator (packaged as `zram-generator` on Fedora and `systemd-zram-generator` on Debian and Ubuntu), and remove any disk swap as above.
+- **No swap.** Run `sudo swapoff -a`, then remove the swap lines from `/etc/fstab`, and for a swap file delete the file. Before rebooting, do the boot cleanup below.
+- **zram with no writeback device.** Use systemd's zram generator (packaged as `zram-generator` on Fedora and `systemd-zram-generator` on Debian and Ubuntu) without a `writeback-device=` line, and remove any disk swap as above.
 - **dm-crypt swap with a new random key at every boot.** Add a line to `/etc/crypttab`, naming the partition by a stable identifier. The `swap` option re-creates the swap area on every boot, so check that the identifier names the partition you mean:
 
   ```
@@ -1321,8 +1324,15 @@ To meet the rule, do one of these:
   /dev/mapper/cryptswap  none  swap  defaults  0  0
   ```
 
-  The mapped device's uuid starts `CRYPT-PLAIN-`.
+  The mapped device's uuid starts `CRYPT-PLAIN-`. Its key is new at every boot, so nothing can resume from it: do the boot cleanup below before rebooting.
 - **LVM on LUKS.** A swap logical volume in a volume group on LUKS already counts.
+
+**Boot cleanup, before you reboot.** The initramfs and the kernel command line may still name the old swap device: as the hibernation resume device (`resume=`), or, for a swap logical volume, as a volume to activate at boot (`rd.lvm.lv=<vg>/<swap lv>` on EL). A boot that waits for a device that is gone, or can no longer be opened, can hang. Remove those references, then rebuild the initramfs:
+
+- **EL (Rocky, RHEL, Fedora).** Remove the arguments with `sudo grubby --update-kernel=ALL --remove-args="resume rd.lvm.lv=<vg>/<swap lv>"`, and remove any `resume=` from `/etc/dracut.conf.d/*.conf`. Check `/etc/default/grub` too: `GRUB_CMDLINE_LINUX` is applied to kernels installed later. Then `sudo dracut -f --regenerate-all`.
+- **Debian and Ubuntu.** Remove `resume=` from `GRUB_CMDLINE_LINUX` and `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, then run `sudo update-grub`. Delete `/etc/initramfs-tools/conf.d/resume`, or set `RESUME=none` in it, then run `sudo update-initramfs -u -k all`.
+
+Check with `cat /proc/cmdline` after the reboot.
 
 ### 3. Hibernation off
 
@@ -1332,6 +1342,8 @@ A hibernation image writes RAM to disk, the locked pages that hold credentials i
 sudo systemctl mask hibernate.target hybrid-sleep.target suspend-then-hibernate.target
 systemctl is-enabled hibernate.target      # masked
 ```
+
+Then remove the resume device as in step 2's boot cleanup: `resume=` on the kernel command line, `/etc/initramfs-tools/conf.d/resume` or the dracut configuration, and rebuild the initramfs. A resume device that is left there points the initramfs at a swap device the host no longer uses for hibernation.
 
 ### 4. `launch.yaml`
 
@@ -1360,11 +1372,11 @@ maknae-launch: warning: swap /dev/sda3 is not encrypted; launch.yaml swap.allow_
 
 ### 5. Locked memory
 
-Each launch locks the memory pages that hold its credentials: at most 16 values and one proxy identity, each up to 64 KiB, with up to 16 launches at once. A launch whose credentials cannot be locked under the uid's `RLIMIT_MEMLOCK` (`ulimit -l`) is refused, and nothing is launched.
+Each launch locks the memory pages that hold its credentials. A launch whose credentials cannot be locked under the helper uid's `RLIMIT_MEMLOCK` is refused, and nothing is launched. The worst case comes from three constants: `MAX_CONCURRENT_LAUNCHES` (16 launches at once), `MAX_CREDENTIALS` (16 slots, plus one proxy identity, so 17 values) and `MAX_SECRET_BYTES` (65,536 bytes a value). That is 16 × 17 × 65,536 = 17,825,792 bytes (17 MiB). A value that does not start on a page boundary spans one more page: with 4 KiB pages, 17 pages (69,632 bytes) each, so 16 × 17 × 69,632 = 18,939,904 bytes (18,496 KiB). Set the limit to at least 18,496 KiB (`ulimit -l` reports KiB). With 64 KiB pages a value spans up to two pages, so allow 34 MiB (34,816 KiB). Real credentials are far smaller, and the limit only needs to cover what is in flight at once.
 
 ### 6. What a refusal says
 
-Each refusal is one line on standard error, `maknae-launch: refusing to start: <reason>`, and the exit status is 1:
+Each refusal is one line on standard error, `maknae-launch: refusing to start: <reason>`, and the exit status is 1. The table lists the refusals the helper words itself. An I/O error while reading a host fact (`/proc/swaps`, the runtime directory's file system, the account database) is printed as the operating system gives it:
 
 | Reason | Fix |
 |---|---|
@@ -1378,6 +1390,12 @@ Each refusal is one line on standard error, `maknae-launch: refusing to start: <
 | `the agent's client file cannot be read (…); re-enroll the agent` | An agent's helper reads the agent's client file and the CA pin under `/etc/maknae`, as `maknae-agentd` does. |
 | `<home>/.maknae cannot be read (…); it must hold the configuration the maknae CLI uses` | A person's helper reads `~/.maknae` under the home in the passwd record, as `maknae enroll` writes it, and its CA pin in `~/.maknae/tls/`. It does not read `MAKNAE_CONFIG_DIR` or `$HOME`. |
 | `uid <n> has no usable home in its passwd record, …` | Give the account a home. |
+| `this uid is in maknae-agents but the agents directory cannot be read: …` | An agent's helper reads `/etc/maknae/agents`, through the ACL enroll grants the agent's account. Re-run `sudo maknae enroll agent <id> --refresh-access`, or check the directory's ACL. |
+| `uid <n> has no account` | The helper's uid has no passwd record. Run the helper only as an account that exists. |
+| an error naming `tls/maknae-root-ca.crt` or `tls/maknae-int-ca.crt` | The CA pin: `/etc/maknae/tls/` for an agent's helper, `~/.maknae/tls/` for a person's. Re-enroll the agent, or have the person re-run `maknae enroll`. |
+| `the FIPS cryptographic provider is not active: …`, `the TLS provider does not match the crypto policy: …`, or another cryptography start-up error | The helper starts Maknae's cryptographic provider before it reads any configuration, as the other Maknae binaries do. The binary or its cryptographic library is not the one Maknae was built with: reinstall it. |
+| `core dumps cannot be denied: …` | The helper makes itself non-dumpable before anything else. Check that no policy forbids `prctl(PR_SET_DUMPABLE)` or lowering `RLIMIT_CORE`. |
+| `cannot listen on launch.sock: …` | The socket could not be created in the runtime directory: check free space and the directory's owner. |
 | `tool execution is not built on macOS (#478)` | The helper runs on Linux only. |
 
 ---

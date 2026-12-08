@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use crate::anchor::{open_anchor_resolved, read_kernel_attribute, Anchor, StrategyPref};
 #[cfg(target_os = "linux")]
 use crate::checks::{AnchorRequired, TargetRequired};
+#[cfg(target_os = "linux")]
+use crate::{IoError, IoKind};
 
 #[cfg(target_os = "linux")]
 const TMPFS_MAGIC: i128 = 0x0102_1994;
@@ -25,6 +27,8 @@ const ENCRYPTING: [&str; 6] = [
 const MAX_PROC_SWAPS: usize = 1 << 20;
 #[cfg(target_os = "linux")]
 const MAX_DM_UUID: usize = 256;
+#[cfg(target_os = "linux")]
+const MAX_ZRAM_BACKING: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwapKind {
@@ -39,12 +43,14 @@ pub struct SwapDevice {
     pub kind: SwapKind,
 }
 
-pub trait DmInfo {
+pub trait BlockInfo {
     fn uuid(&self, dm: &str) -> Option<String>;
     fn slaves(&self, dm: &str) -> Vec<String>;
+    /// The zram device's writeback device, `none` when it has none; `None` when unreadable.
+    fn zram_backing(&self, zram: &str) -> Option<String>;
 }
 
-pub fn classify_swaps(proc_swaps: &str, dm: &dyn DmInfo) -> Vec<SwapDevice> {
+pub fn classify_swaps(proc_swaps: &str, dm: &dyn BlockInfo) -> Vec<SwapDevice> {
     proc_swaps
         .lines()
         .skip(1)
@@ -59,13 +65,17 @@ pub fn classify_swaps(proc_swaps: &str, dm: &dyn DmInfo) -> Vec<SwapDevice> {
         .collect()
 }
 
-fn classify(name: &str, kind: Option<&str>, dm: &dyn DmInfo) -> SwapKind {
+fn classify(name: &str, kind: Option<&str>, dm: &dyn BlockInfo) -> SwapKind {
     if kind != Some("partition") {
         return SwapKind::Unencrypted;
     }
     let base = name.rsplit('/').next().unwrap_or(name);
     if base.starts_with("zram") {
-        SwapKind::Zram
+        if dm.zram_backing(base).as_deref() == Some("none") {
+            SwapKind::Zram
+        } else {
+            SwapKind::Unencrypted
+        }
     } else if encrypted(base, dm, MAX_DM_DEPTH, &mut Vec::new()) {
         SwapKind::Encrypted
     } else {
@@ -73,7 +83,7 @@ fn classify(name: &str, kind: Option<&str>, dm: &dyn DmInfo) -> SwapKind {
     }
 }
 
-fn encrypted(dev: &str, dm: &dyn DmInfo, remaining: usize, path: &mut Vec<String>) -> bool {
+fn encrypted(dev: &str, dm: &dyn BlockInfo, remaining: usize, path: &mut Vec<String>) -> bool {
     let Some(below) = remaining.checked_sub(1) else {
         return false;
     };
@@ -103,12 +113,12 @@ pub fn is_tmpfs(dir: &Anchor) -> io::Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
-struct SysDm<'a> {
+struct SysBlock<'a> {
     root: &'a std::path::Path,
 }
 
 #[cfg(target_os = "linux")]
-impl DmInfo for SysDm<'_> {
+impl BlockInfo for SysBlock<'_> {
     fn uuid(&self, dm: &str) -> Option<String> {
         let raw = read_kernel_attribute(
             &self.root.join(dm).join("dm/uuid"),
@@ -136,6 +146,28 @@ impl DmInfo for SysDm<'_> {
             Err(_) => Vec::new(),
         }
     }
+
+    /// The kernel defines `backing_dev` only under `CONFIG_ZRAM_WRITEBACK`
+    /// (`drivers/block/zram/zram_drv.c`), so a device whose `disksize` reads but which has no
+    /// `backing_dev` cannot write back, and reads as `none`.
+    fn zram_backing(&self, zram: &str) -> Option<String> {
+        let dev = self.root.join(zram);
+        let read = |name: &str| {
+            read_kernel_attribute(
+                &dev.join(name),
+                TargetRequired::OS_DAC_REGULAR,
+                MAX_ZRAM_BACKING,
+            )
+        };
+        match read("backing_dev") {
+            Ok(raw) => Some(String::from_utf8_lossy(&raw).trim().to_owned()),
+            Err(IoError::Io {
+                kind: IoKind::NotFound,
+                ..
+            }) => read("disksize").ok().map(|_| "none".to_owned()),
+            Err(_) => None,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -147,7 +179,7 @@ fn swaps_at(
         .map_err(io::Error::other)?;
     let text =
         std::str::from_utf8(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    Ok(classify_swaps(text, &SysDm { root: sys_block }))
+    Ok(classify_swaps(text, &SysBlock { root: sys_block }))
 }
 
 #[cfg(target_os = "linux")]
@@ -343,9 +375,18 @@ mod tests {
     struct Dm {
         uuid: HashMap<&'static str, &'static str>,
         slaves: HashMap<&'static str, Vec<&'static str>>,
+        backing: HashMap<&'static str, Option<&'static str>>,
     }
 
-    impl DmInfo for Dm {
+    impl BlockInfo for Dm {
+        fn zram_backing(&self, zram: &str) -> Option<String> {
+            self.backing
+                .get(zram)
+                .copied()
+                .unwrap_or(Some("none"))
+                .map(str::to_owned)
+        }
+
         fn uuid(&self, dm: &str) -> Option<String> {
             self.uuid.get(dm).map(|s| (*s).to_owned())
         }
@@ -377,6 +418,30 @@ mod tests {
     fn zram_is_ram_backed() {
         let got = kinds("/dev/zram0\tpartition\t8192\t0\t100\n", &Dm::default());
         assert_eq!(got, [("/dev/zram0".to_owned(), SwapKind::Zram)]);
+    }
+
+    #[test]
+    fn zram_with_no_writeback_device_is_encrypted() {
+        let mut dm = Dm::default();
+        dm.backing.insert("zram0", Some("none"));
+        let got = kinds("/dev/zram0\tpartition\t8192\t0\t100\n", &dm);
+        assert_eq!(got, [("/dev/zram0".to_owned(), SwapKind::Zram)]);
+    }
+
+    #[test]
+    fn zram_with_a_writeback_device_is_unencrypted() {
+        let mut dm = Dm::default();
+        dm.backing.insert("zram0", Some("/dev/sdb1"));
+        let got = kinds("/dev/zram0\tpartition\t8192\t0\t100\n", &dm);
+        assert_eq!(got, [("/dev/zram0".to_owned(), SwapKind::Unencrypted)]);
+    }
+
+    #[test]
+    fn zram_whose_writeback_cannot_be_read_is_unencrypted() {
+        let mut dm = Dm::default();
+        dm.backing.insert("zram0", None);
+        let got = kinds("/dev/zram0\tpartition\t8192\t0\t100\n", &dm);
+        assert_eq!(got, [("/dev/zram0".to_owned(), SwapKind::Unencrypted)]);
     }
 
     #[test]
@@ -595,17 +660,34 @@ mod tests {
         w("dm-1/dm/uuid", "LVM-z\n");
         w("dm-1/slaves/dm-0", "");
         w("dm-1/slaves/sdb2", "");
+        w("zram0/backing_dev", "none\n");
+        w("zram0/disksize", "1\n");
+        w("zram1/backing_dev", "/dev/sdb1\n");
+        w("zram1/disksize", "1\n");
+        w("zram2/disksize", "1\n");
         let swaps = d.path().join("swaps");
+        let zram: String = (0..4)
+            .map(|n| format!("/dev/zram{n}\tpartition\t1\t0\t5\n"))
+            .collect();
         fs::write(
             &swaps,
-            format!("{HEADER}/dev/dm-2\tpartition\t1\t0\t-2\n/dev/dm-1\tpartition\t1\t0\t-3\n/dev/zram0\tpartition\t1\t0\t5\n"),
+            format!(
+                "{HEADER}/dev/dm-2\tpartition\t1\t0\t-2\n/dev/dm-1\tpartition\t1\t0\t-3\n{zram}"
+            ),
         )
         .unwrap();
         let got = swaps_at(&swaps, &root).unwrap();
         let kinds: Vec<_> = got.iter().map(|d| d.kind).collect();
         assert_eq!(
             kinds,
-            [SwapKind::Encrypted, SwapKind::Unencrypted, SwapKind::Zram]
+            [
+                SwapKind::Encrypted,
+                SwapKind::Unencrypted,
+                SwapKind::Zram,
+                SwapKind::Unencrypted,
+                SwapKind::Zram,
+                SwapKind::Unencrypted
+            ]
         );
     }
 
