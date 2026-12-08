@@ -115,6 +115,11 @@ crates/maknae-io/src/delegated.rs|mode_mask: None,
 # #158 audit admission retains OS DAC on its configured parent; the leaf has artifact checks.
 crates/maknae-audit-append/src/sink.rs|&maknae_io::AnchorRequired::OS_DAC,
 
+# #806 /proc/swaps, /sys/block/<dm>/dm/uuid and /sys/block/<dm>/slaves are world-readable kernel attributes; the answer is classified, never trusted as a path.
+crates/maknae-io/src/host_memory.rs|TargetRequired::OS_DAC_REGULAR,
+crates/maknae-io/src/host_memory.rs|let raw = read_kernel_attribute(proc_swaps, TargetRequired::OS_DAC_REGULAR, MAX_PROC_SWAPS)
+crates/maknae-io/src/host_memory.rs|open_anchor_resolved(&dir, AnchorRequired::OS_DAC, StrategyPref::ForcePortable)
+
 # #365 the subject's re-open is where the OS decides the read or write; the held object need only be regular and single-link.
 crates/maknae-io/src/mutation.rs|..TargetRequired::OS_DAC_REGULAR
 

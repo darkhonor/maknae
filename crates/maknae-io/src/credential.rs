@@ -4,6 +4,7 @@ use std::io;
 use zeroize::Zeroizing;
 
 use crate::filter::{FilterError, Source, ValueFilter};
+use crate::host_memory::{RamLock, RamLocks};
 use crate::{MaknaeSecret, MaknaeSecretBytes, SecretError, MAX_SECRET_BYTES};
 
 /// A credential a front end holds to deliver to a tool. It never prints, copies or compares,
@@ -497,6 +498,63 @@ impl<'a> Reader<'a> {
 
     fn byte(&mut self) -> Result<u8, DecodeError> {
         Ok(self.take(1)?[0])
+    }
+}
+
+/// Launch credentials whose pages are pinned in RAM. Dropping it wipes every credential before
+/// any page is released, so a value is never left in swappable memory.
+pub struct LockedCredentials {
+    credentials: LaunchCredentials,
+    locks: Vec<RamLock>,
+    owner: RamLocks,
+}
+
+impl LaunchCredentials {
+    pub fn lock_in_ram(mut self, locks: &RamLocks) -> io::Result<LockedCredentials> {
+        let mut held = Vec::new();
+        let values = self
+            .entries
+            .iter()
+            .map(|(_, c)| c)
+            .chain(self.proxy_identity.as_ref());
+        for c in values {
+            match locks.lock(c.expose()) {
+                Ok(l) => held.push(l),
+                Err(e) => {
+                    self.wipe();
+                    locks.wiped();
+                    drop(held);
+                    return Err(io::Error::new(
+                        e.kind(),
+                        "credential memory could not be locked (RLIMIT_MEMLOCK)",
+                    ));
+                }
+            }
+        }
+        Ok(LockedCredentials {
+            credentials: self,
+            locks: held,
+            owner: locks.clone(),
+        })
+    }
+
+    fn wipe(&mut self) {
+        self.entries.clear();
+        self.proxy_identity = None;
+    }
+}
+
+impl LockedCredentials {
+    pub fn credentials(&self) -> &LaunchCredentials {
+        &self.credentials
+    }
+}
+
+impl Drop for LockedCredentials {
+    fn drop(&mut self) {
+        self.credentials.wipe();
+        self.owner.wiped();
+        self.locks.clear();
     }
 }
 
@@ -1092,5 +1150,79 @@ mod tests {
             );
         }
         assert!(CredentialSlot::env_var("CARGO_REGISTRY_TOKEN").is_ok());
+    }
+    fn two() -> LaunchCredentials {
+        let mut lc = LaunchCredentials::new([5; 16]);
+        cred().deliver_to(&mut lc, CredentialSlot::Netrc).unwrap();
+        cred()
+            .deliver_to(&mut lc, CredentialSlot::env_var("TOKEN_A").unwrap())
+            .unwrap();
+        cred().deliver_as_proxy_identity(&mut lc);
+        lc
+    }
+
+    #[test]
+    fn locked_credentials_wipe_before_unlocking() {
+        use crate::host_memory::LockEvent;
+        let (locks, trace) = RamLocks::traced(None);
+        let locked = two().lock_in_ram(&locks).unwrap();
+        assert!(locked.credentials().carries_proxy_identity());
+        assert_eq!(locked.credentials().slots().count(), 2);
+        assert!(trace
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, LockEvent::Lock(_))));
+        assert!(!trace.lock().unwrap().contains(&LockEvent::Wipe));
+        drop(locked);
+        let t = trace.lock().unwrap().clone();
+        let wipe = t.iter().position(|e| *e == LockEvent::Wipe).unwrap();
+        let first_unlock = t
+            .iter()
+            .position(|e| matches!(e, LockEvent::Unlock(_)))
+            .unwrap();
+        assert!(wipe < first_unlock, "{t:?}");
+        assert!(t
+            .iter()
+            .all(|e| !matches!(e, LockEvent::Unlock(_))
+                || t.iter().position(|x| x == e).unwrap() > wipe));
+    }
+
+    #[test]
+    fn credentials_without_values_lock_nothing() {
+        let (locks, trace) = RamLocks::traced(None);
+        let locked = LaunchCredentials::new([1; 16]).lock_in_ram(&locks).unwrap();
+        drop(locked);
+        assert_eq!(
+            *trace.lock().unwrap(),
+            [crate::host_memory::LockEvent::Wipe]
+        );
+    }
+
+    #[test]
+    fn a_failed_lock_refuses_with_the_rlimit_diagnostic_and_releases_what_it_held() {
+        use crate::host_memory::LockEvent;
+        let (locks, trace) = RamLocks::traced(Some(1));
+        let e = two().lock_in_ram(&locks).err().unwrap();
+        assert_eq!(
+            e.to_string(),
+            "credential memory could not be locked (RLIMIT_MEMLOCK)"
+        );
+        assert_eq!(e.raw_os_error(), None);
+        let t = trace.lock().unwrap().clone();
+        assert!(t.iter().any(|e| matches!(e, LockEvent::Lock(_))));
+        let wipe = t.iter().position(|e| *e == LockEvent::Wipe).unwrap();
+        let unlock = t
+            .iter()
+            .position(|e| matches!(e, LockEvent::Unlock(_)))
+            .unwrap();
+        assert!(wipe < unlock, "{t:?}");
+    }
+    #[test]
+    fn wiping_empties_every_credential() {
+        let mut lc = two();
+        lc.wipe();
+        assert_eq!(lc.slots().count(), 0);
+        assert!(!lc.carries_proxy_identity());
     }
 }

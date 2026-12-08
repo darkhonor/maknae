@@ -2,6 +2,8 @@
 
 mod flags;
 
+mod mem;
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod reply;
 
@@ -14,6 +16,7 @@ mod linux;
 mod macos;
 
 pub use flags::is_append_only;
+pub use mem::{lock_bytes, unlock_bytes, unlock_range};
 pub use term::window_size;
 
 #[cfg(target_os = "macos")]

@@ -513,6 +513,9 @@ files = [
   "crates/maknae-sys/src/linux.rs",
   # #630: the terminal's window size; a wrong answer lays the session's screen out past the terminal.
   "crates/maknae-sys/src/term.rs",
+  # #806: mlock and munlock of credential pages; a wrong range leaves a credential swappable or unlocks a page another holder still needs.
+  "crates/maknae-sys/src/mem.rs",
+  "crates/maknae-io/src/host_memory.rs",
   "crates/maknae-io/src/term.rs",
   # The kernel graph's schema and codec (#485): a wrong check loads a forged enforcement state.
   "crates/maknae-graph/src/bytes.rs",

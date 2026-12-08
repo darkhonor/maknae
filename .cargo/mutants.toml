@@ -127,6 +127,8 @@ exclude_re = [
   "^crates/maknae-proto/src/task\\.rs:[0-9]+:[0-9]+: replace > with >= in BannerColor::contrast$",
   # #566: the two host-table wrappers differ from their `_at` readers only by the fixed path; a test host without /etc/subuid or a resolver cannot tell `Ok(vec![])` from the real read, and the `_at` mutants are all tested.
   "^crates/maknae-io/src/host_net\\.rs:[0-9]+:[0-9]+: replace (subordinate_uids|host_resolvers) -> Result<Vec<[A-Za-z<>0-9]+>, IoError> with Ok\\(vec!\\[\\]\\)$",
+  # #806: active_swaps differs from swaps_at only by the fixed /proc/swaps and /sys/block paths; a host with no swap cannot tell Ok(vec![]) from the real read, and the swaps_at mutants are all tested.
+  "^crates/maknae-io/src/host_memory\\.rs:[0-9]+:[0-9]+: replace active_swaps -> io::Result<Vec<SwapDevice>> with Ok\\(vec!\\[\\]\\)$",
   "^crates/maknae-io/src/delegated\\.rs:[0-9]+:[0-9]+: replace < with <= in mtime$",
   "^crates/maknae-io/src/delegated\\.rs:[0-9]+:[0-9]+: replace \\+ with (-|\\*) in recv_delegated$",
 ]

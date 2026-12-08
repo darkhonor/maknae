@@ -22,11 +22,12 @@ multiple_unsafe_ops_per_block = "forbid"
 # attrlist, attrgroup_t, ATTR_BIT_MAP_COUNT, ATTR_CMN_OBJTYPE, ATTR_CMN_FULLPATH and
 # getattrlist; its linux_like/mod.rs declares FS_IOC_GETFLAGS and ioctl; its unix/mod.rs
 # declares winsize, and new/apple/xnu/sys/ttycom.rs and linux/arch/*/mod.rs declare
-# TIOCGWINSZ. It is not the first release that declares them. An `=` pin would hold
+# TIOCGWINSZ; its unix/mod.rs declares mlock and munlock. It is not the first release that declares them. An `=` pin would hold
 # every libc user in the workspace at this release and block a libc security fix.
 libc = "0.2.189"
 
 [dev-dependencies]
 # term — openpty, which hands the window-size test a real terminal whose size the test
-# chose. Test-only: the version is the one Cargo.lock already resolves for maknae-io.
-nix = { version = "0.32", default-features = false, features = ["term"] }
+# chose. resource — setrlimit, which the mlock test lowers to prove a refused lock is an error.
+# Test-only: the version is the one Cargo.lock already resolves for maknae-io.
+nix = { version = "0.32", default-features = false, features = ["term", "resource"] }

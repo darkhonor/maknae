@@ -280,6 +280,11 @@ enum DirSync {
 }
 
 impl Anchor {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn borrowed_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
     /// What the capability probe found, once, at construction.
     ///
     /// `Openat2` only where the syscall is actually usable — the probe issues a real
