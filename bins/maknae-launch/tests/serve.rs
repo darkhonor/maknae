@@ -806,7 +806,7 @@ mod linux {
         let ended = tokio::time::timeout(IO, h.served).await;
         assert!(
             matches!(&ended, Ok(Ok(Err(ServeError::Accept(e)))) if e.to_string() == "sentinel-806-fatal"),
-            "{ended:?}"
+            "only the sentinel error ends serve"
         );
     }
 

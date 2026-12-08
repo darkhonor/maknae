@@ -656,8 +656,8 @@ mod tests {
             (raw(rustix::io::Errno::INVAL), AcceptStep::Fatal),
             (io::Error::other("sentinel-806"), AcceptStep::Fatal),
         ];
-        for (e, want) in cases {
-            assert_eq!(accept_step(&e), want, "{e:?}");
+        for (i, (e, want)) in cases.into_iter().enumerate() {
+            assert_eq!(accept_step(&e), want, "case {i}");
         }
     }
 
