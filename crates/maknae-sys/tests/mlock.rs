@@ -3,7 +3,7 @@
 
 use std::os::unix::fs::MetadataExt;
 
-use maknae_sys::{lock_bytes, unlock_bytes};
+use maknae_sys::{lock_bytes, unlock_range};
 use nix::sys::resource::{setrlimit, Resource};
 
 fn vm_lck_kb() -> u64 {
@@ -21,7 +21,7 @@ fn locking_pins_pages_unlocking_releases_them_and_the_limit_refuses() {
     let before = vm_lck_kb();
     lock_bytes(&buf).unwrap();
     assert!(vm_lck_kb() >= before + 48, "{before} -> {}", vm_lck_kb());
-    unlock_bytes(&buf).unwrap();
+    unlock_range(buf.as_ptr() as usize, buf.len()).unwrap();
     assert_eq!(vm_lck_kb(), before);
 
     let root = std::fs::metadata("/proc/self").unwrap().uid() == 0;

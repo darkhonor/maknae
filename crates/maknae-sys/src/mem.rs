@@ -15,12 +15,6 @@ pub fn lock_bytes(bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Releases the pages holding `bytes` (`munlock`). It does not nest: one call unlocks every page
-/// the range touches, however many `lock_bytes` calls named them.
-pub fn unlock_bytes(bytes: &[u8]) -> io::Result<()> {
-    unlock_range(bytes.as_ptr() as usize, bytes.len())
-}
-
 /// `munlock` of the address range `[addr, addr + len)`, for a caller that tracks pages by address
 /// after the memory they held may have been freed. The call dereferences nothing: an unmapped range
 /// is `ENOMEM`, never a fault.
@@ -45,7 +39,6 @@ mod tests {
     #[test]
     fn an_empty_range_is_not_a_call() {
         lock_bytes(&[]).unwrap();
-        unlock_bytes(&[]).unwrap();
         unlock_range(1, 0).unwrap();
     }
 
@@ -53,7 +46,7 @@ mod tests {
     fn a_locked_buffer_unlocks() {
         let buf = vec![7u8; 4096];
         lock_bytes(&buf).unwrap();
-        unlock_bytes(&buf).unwrap();
+        unlock_range(buf.as_ptr() as usize, buf.len()).unwrap();
     }
 
     #[test]
