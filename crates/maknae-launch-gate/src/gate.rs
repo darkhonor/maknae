@@ -886,6 +886,20 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_already_recorded_at_the_cap_merges_nothing() {
+        let r = rig();
+        full_stop_file(&r, None);
+        r.advance(STOP_RECORDS_MAX as u64);
+        let g = r.open_gate().unwrap();
+        g.stop_task(launcher(1), task_n(0), LaunchSeq(0));
+        g.order(&crate::suite::notice(StopScope::Site));
+        let on_disk = records_on_disk(&r);
+        assert!(on_disk.contains_key(&records::task_key(task_n(0))));
+        assert!(on_disk.contains_key(&records::task_key(task_n(1))));
+        assert_eq!(on_disk.len(), STOP_RECORDS_MAX + 1);
+    }
+
+    #[test]
     fn a_held_scope_record_is_never_coalesced() {
         let r = rig();
         let held_at = r.now();
