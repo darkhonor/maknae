@@ -887,6 +887,22 @@ mod linux {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_launch_paced_within_its_read_window_is_accepted() {
+        let h = start();
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let mut l = open_only(&h, 1, 1);
+        std::thread::sleep(Duration::from_millis(300));
+        send(&mut l, &ob);
+        bare(&ob).send(&mut l).expect("the credentials written");
+        std::thread::sleep(Duration::from_millis(300));
+        send(&mut l, &LaunchInputsWire::default());
+        l.write_all(&[NO_WORKSPACE]).unwrap();
+        assert_eq!(answer(&mut l), LaunchDown::Accepted, "{:?}", refusals(&h));
+        assert_eq!(exit(&mut l), WireExit::Code(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_running_launch_keeps_the_helper_past_idle() {
         let idle = Duration::from_millis(300);
         let h = start_on(
