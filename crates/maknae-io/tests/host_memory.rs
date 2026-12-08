@@ -53,7 +53,7 @@ fn active_swaps_reads_this_hosts_swap() {
 #[test]
 fn locking_raises_vmlck() {
     let before = vm_lck_kb();
-    let locks = RamLocks::new();
+    let locks = RamLocks::process();
     let buf = vec![3u8; 16 * 4096];
     let lock = locks.lock(&buf).unwrap();
     assert!(vm_lck_kb() >= before + 48, "{} -> {}", before, vm_lck_kb());

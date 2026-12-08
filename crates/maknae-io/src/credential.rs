@@ -521,8 +521,7 @@ impl LaunchCredentials {
             match locks.lock(c.expose()) {
                 Ok(l) => held.push(l),
                 Err(e) => {
-                    self.wipe();
-                    locks.wiped();
+                    self.wipe(locks);
                     drop(held);
                     return Err(io::Error::new(
                         e.kind(),
@@ -538,9 +537,10 @@ impl LaunchCredentials {
         })
     }
 
-    fn wipe(&mut self) {
+    fn wipe(&mut self, owner: &RamLocks) {
         self.entries.clear();
         self.proxy_identity = None;
+        owner.wiped();
     }
 }
 
@@ -552,8 +552,7 @@ impl LockedCredentials {
 
 impl Drop for LockedCredentials {
     fn drop(&mut self) {
-        self.credentials.wipe();
-        self.owner.wiped();
+        self.credentials.wipe(&self.owner);
         self.locks.clear();
     }
 }
@@ -1220,8 +1219,13 @@ mod tests {
     }
     #[test]
     fn wiping_empties_every_credential() {
+        let (locks, trace) = RamLocks::traced(None);
         let mut lc = two();
-        lc.wipe();
+        lc.wipe(&locks);
+        assert_eq!(
+            *trace.lock().unwrap(),
+            [crate::host_memory::LockEvent::Wipe]
+        );
         assert_eq!(lc.slots().count(), 0);
         assert!(!lc.carries_proxy_identity());
     }

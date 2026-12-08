@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 #[cfg(target_os = "linux")]
 use crate::anchor::{open_anchor_resolved, read_kernel_attribute, Anchor, StrategyPref};
@@ -48,15 +48,21 @@ pub fn classify_swaps(proc_swaps: &str, dm: &dyn DmInfo) -> Vec<SwapDevice> {
     proc_swaps
         .lines()
         .skip(1)
-        .filter_map(|line| line.split_whitespace().next())
-        .map(|name| SwapDevice {
-            name: name.to_owned(),
-            kind: classify(name, dm),
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let name = cols.next()?;
+            Some(SwapDevice {
+                name: name.to_owned(),
+                kind: classify(name, cols.next(), dm),
+            })
         })
         .collect()
 }
 
-fn classify(name: &str, dm: &dyn DmInfo) -> SwapKind {
+fn classify(name: &str, kind: Option<&str>, dm: &dyn DmInfo) -> SwapKind {
+    if kind != Some("partition") {
+        return SwapKind::Unencrypted;
+    }
     let base = name.rsplit('/').next().unwrap_or(name);
     if base.starts_with("zram") {
         SwapKind::Zram
@@ -170,7 +176,17 @@ impl Backend for Sys {
     }
 
     fn unlock(&self, addr: usize, len: usize) {
-        let _ = maknae_sys::unlock_range(addr, len);
+        unmapped_is_expected(maknae_sys::unlock_range(addr, len));
+    }
+}
+
+fn unmapped_is_expected(released: io::Result<()>) {
+    if let Err(e) = released {
+        debug_assert_eq!(
+            e.raw_os_error(),
+            Some(rustix::io::Errno::NOMEM.raw_os_error()),
+            "munlock: {e}"
+        );
     }
 }
 
@@ -192,7 +208,12 @@ pub struct RamLock {
 }
 
 impl RamLocks {
-    pub fn new() -> Self {
+    pub fn process() -> &'static RamLocks {
+        static PROCESS: OnceLock<RamLocks> = OnceLock::new();
+        PROCESS.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
         Self(Arc::new(Inner {
             page: rustix::param::page_size(),
             pages: Mutex::default(),
@@ -226,12 +247,6 @@ impl RamLocks {
 
     pub(crate) fn wiped(&self) {
         self.0.backend.wiped();
-    }
-}
-
-impl Default for RamLocks {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -628,5 +643,39 @@ mod tests {
         dm.uuid.insert("dm-0", "CRYPT-VERITY-x");
         let got = kinds("/dev/dm-0\tpartition\t1\t0\t-2\n", &dm);
         assert_eq!(got, [("/dev/dm-0".to_owned(), SwapKind::Unencrypted)]);
+    }
+    #[test]
+    fn a_file_swap_is_unencrypted_whatever_its_name() {
+        let got = kinds("/var/zram.swap\tfile\t1\t0\t-2\n", &Dm::default());
+        assert_eq!(got, [("/var/zram.swap".to_owned(), SwapKind::Unencrypted)]);
+
+        let mut dm = Dm::default();
+        dm.uuid.insert("dm-0", "CRYPT-LUKS2-y");
+        let got = kinds("/swap/dm-0\tfile\t1\t0\t-2\n", &dm);
+        assert_eq!(got, [("/swap/dm-0".to_owned(), SwapKind::Unencrypted)]);
+
+        let got = kinds("/dev/zram0\tother\t1\t0\t-2\n/dev/dm-0\n", &dm);
+        assert_eq!(
+            got.iter().map(|(_, k)| *k).collect::<Vec<_>>(),
+            [SwapKind::Unencrypted, SwapKind::Unencrypted]
+        );
+    }
+
+    #[test]
+    fn an_unmapped_munlock_is_tolerated() {
+        unmapped_is_expected(Ok(()));
+        unmapped_is_expected(Err(io::Error::from_raw_os_error(12)));
+    }
+
+    #[test]
+    #[should_panic(expected = "munlock")]
+    #[cfg(debug_assertions)]
+    fn any_other_munlock_error_is_a_failure() {
+        unmapped_is_expected(Err(io::Error::from_raw_os_error(22)));
+    }
+
+    #[test]
+    fn the_process_instance_is_one_count() {
+        assert!(std::ptr::eq(RamLocks::process(), RamLocks::process()));
     }
 }
