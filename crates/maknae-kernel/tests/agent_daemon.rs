@@ -416,7 +416,7 @@ fn world_over(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)]) -> World {
         );
         Box::new(move || admission(&blobs, &clock, &pdp, &ca, &unsigned))
     };
-    let stand_in = stand_in_under(&root, &ca, Behaviour::Exit(0));
+    let stand_in = stand_in_under(&root.join("helper-run"), &ca, Behaviour::Exit(0));
     World {
         root,
         pdp,
@@ -443,13 +443,12 @@ fn world_over(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)]) -> World {
     }
 }
 
-/// hobi's launch helper, whose own uid is hobi's.
-fn stand_in_under(root: &Path, ca: &TestCa, behaviour: Behaviour) -> StandIn {
-    let run = root.join("helper-run");
-    let _ = std::fs::create_dir(&run);
-    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+/// hobi's launch helper, whose own uid is hobi's, with its state in `run`.
+fn stand_in_under(run: &Path, ca: &TestCa, behaviour: Behaviour) -> StandIn {
+    let _ = std::fs::create_dir(run);
+    std::fs::set_permissions(run, std::fs::Permissions::from_mode(0o700)).unwrap();
     StandIn::new(
-        &run,
+        run,
         ca.trust(),
         TRUST_DOMAIN,
         HOBI_UID,
@@ -2444,7 +2443,7 @@ fn tool_world(tag: &str, behaviour: Behaviour) -> World {
         &format!("schema_version: 1\npermissions:\n  allow: []\n  deny: []\n{TOOL_ROLES}"),
         &[("hobi", HOBI_UID, HOBI_TOOLS)],
     );
-    w.stand_in = stand_in_under(&w.root, &w.ca, behaviour);
+    w.stand_in = stand_in_under(&w.root.join("tool-helper-run"), &w.ca, behaviour);
     w
 }
 

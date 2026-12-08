@@ -564,16 +564,16 @@ mod linux {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn hellos_past_the_lifetime_cap_are_refused() {
         let h = start();
-        for batch in 0..(MAX_LAUNCHERS / 32) as u16 {
-            let held: Vec<UnixStream> = (0..32)
+        for batch in 0..(MAX_LAUNCHERS / 16) as u16 {
+            let held: Vec<UnixStream> = (0..16)
                 .map(|n| {
-                    let (c, down) = hello_as(&h, numbered(batch * 32 + n));
+                    let (c, down) = hello_as(&h, numbered(batch * 16 + n));
                     assert_eq!(down, ControlDown::Ready);
                     c
                 })
                 .collect();
             drop(held);
-            let dropped = usize::from(batch + 1) * 32;
+            let dropped = usize::from(batch + 1) * 16;
             until("the batch is dropped", || {
                 h.gate.observe().dropped_launchers == dropped
             });
@@ -1193,6 +1193,7 @@ mod linux {
         )
         .expect("a person's helper never reads the agent map");
         assert_eq!(unresolved_after_an_agent_stop(&b), ["hobi"]);
+        drop(b);
         let dir = private_dir();
         let b = boot_with(
             &r,
