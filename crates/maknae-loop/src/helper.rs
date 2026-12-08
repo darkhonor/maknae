@@ -198,7 +198,7 @@ async fn written(
     let mut stream = stream.into_std().map_err(|_| LaunchError::Lost)?;
     stream
         .set_nonblocking(false)
-        .and_then(|()| stream.set_write_timeout(Some(LAUNCH_WRITE_TIMEOUT)))
+        .and_then(|()| stream.set_write_timeout(Some(bound)))
         .map_err(|_| LaunchError::Lost)?;
     let watched = stream.try_clone().map_err(|_| LaunchError::Lost)?;
     let mut writing = tokio::task::spawn_blocking(move || {
@@ -711,6 +711,42 @@ mod tests {
             "the writer stayed blocked for {:?}",
             at.elapsed()
         );
+    }
+
+    #[test]
+    fn a_dropped_launch_whose_frames_are_never_read_releases_its_writer_at_the_bound() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let f = rt.block_on(async {
+            let f = fake(
+                Some(ControlDown::Ready),
+                Some(ControlDown::Done),
+                vec![held(vec![])],
+            );
+            let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
+            short(&mut l);
+            let inputs = LaunchInputs {
+                stdin: Some(Zeroizing::new(vec![b's'; 900_000])),
+                files: vec![],
+            };
+            let dropped = tokio::time::timeout(
+                Duration::from_millis(50),
+                l.launch(signed(1), LaunchCredentials::new([1; 16]), inputs, None),
+            )
+            .await;
+            assert!(dropped.is_err(), "the launch is dropped mid-write");
+            f
+        });
+        let at = std::time::Instant::now();
+        drop(rt);
+        assert!(
+            at.elapsed() < LAUNCH_WRITE_TIMEOUT / 2,
+            "the writer stayed blocked for {:?}",
+            at.elapsed()
+        );
+        drop(f);
     }
 
     #[tokio::test]
