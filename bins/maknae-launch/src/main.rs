@@ -1,15 +1,12 @@
 //! `maknae-launch --runtime-dir <dir> --state-dir <dir>`: one user's or agent's launch helper.
 use std::process::ExitCode;
 
-#[cfg(not(target_os = "linux"))]
 fn main() -> ExitCode {
-    eprintln!("maknae-launch: tool execution is not built on macOS (#478)");
-    ExitCode::FAILURE
-}
-
-#[cfg(target_os = "linux")]
-fn main() -> ExitCode {
-    match run() {
+    #[cfg(not(target_os = "linux"))]
+    let started: Result<(), String> = Err("tool execution is not built on macOS (#478)".into());
+    #[cfg(target_os = "linux")]
+    let started = run();
+    match started {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("maknae-launch: refusing to start: {e}");
@@ -89,30 +86,27 @@ fn start(dirs: maknae_launch::boot::Dirs) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    runtime.block_on(listen(booted))
-}
+    runtime.block_on(async move {
+        use maknae_launch::serve;
+        use std::sync::Arc;
 
-#[cfg(target_os = "linux")]
-async fn listen(booted: maknae_launch::boot::Booted) -> Result<(), String> {
-    use maknae_launch::serve;
-    use std::sync::Arc;
-
-    booted
-        .listener
-        .set_nonblocking(true)
-        .map_err(|e| e.to_string())?;
-    let listener =
-        tokio::net::UnixListener::from_std(booted.listener).map_err(|e| e.to_string())?;
-    let locks = Arc::new(maknae_io::RamLocks::process().clone());
-    let target = Arc::new(maknae_launch::target::NoRuntime);
-    let served = serve::serve(
-        listener,
-        booted.gate,
-        target,
-        locks,
-        serve::peer_uid(),
-        serve::IDLE_EXIT,
-    )
-    .await;
-    served.map_err(|e| e.to_string())
+        booted
+            .listener
+            .set_nonblocking(true)
+            .map_err(|e| e.to_string())?;
+        let listener =
+            tokio::net::UnixListener::from_std(booted.listener).map_err(|e| e.to_string())?;
+        let locks = Arc::new(maknae_io::RamLocks::process().clone());
+        let target = Arc::new(maknae_launch::target::NoRuntime);
+        let served = serve::serve(
+            listener,
+            booted.gate,
+            target,
+            locks,
+            serve::peer_uid(),
+            serve::IDLE_EXIT,
+        )
+        .await;
+        served.map_err(|e| e.to_string())
+    })
 }

@@ -63,7 +63,6 @@ pub fn refusal_code(why: Refusal) -> LaunchRefusalCode {
     }
 }
 
-/// Serves until no connection is open and no launch runs for `idle`.
 pub async fn serve(
     listener: UnixListener,
     gate: Arc<Gate>,

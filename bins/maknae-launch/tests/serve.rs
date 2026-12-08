@@ -9,7 +9,7 @@ fn main_refuses_on_macos() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        "maknae-launch: tool execution is not built on macOS (#478)\n"
+        "maknae-launch: refusing to start: tool execution is not built on macOS (#478)\n"
     );
 }
 
@@ -41,7 +41,7 @@ mod linux {
     use std::time::{Duration, Instant};
     use tokio::task::JoinHandle;
 
-    const IO: Duration = Duration::from_secs(5);
+    const IO: Duration = Duration::from_secs(2);
     const LONG: Duration = Duration::from_secs(600);
 
     fn private_dir() -> tempfile::TempDir {

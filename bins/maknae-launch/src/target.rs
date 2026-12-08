@@ -51,9 +51,7 @@ mod scripted {
     use maknae_launch_gate::suite::Behaviour;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
-    use tokio::sync::Notify;
 
-    /// A target whose every launch exits at once with a set code, or runs until it is killed.
     pub struct ScriptedTarget {
         behaviour: Mutex<Behaviour>,
         starts: AtomicUsize,
@@ -89,7 +87,6 @@ mod scripted {
 
     struct Scripted {
         behaviour: Behaviour,
-        killed: Arc<Notify>,
         kills: Arc<AtomicUsize>,
     }
 
@@ -101,7 +98,6 @@ mod scripted {
                     .behaviour
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner),
-                killed: Arc::default(),
                 kills: Arc::clone(&self.kills),
             }))
         }
@@ -112,10 +108,7 @@ mod scripted {
             Box::pin(async move {
                 match self.behaviour {
                     Behaviour::Exit(code) => code,
-                    Behaviour::Run => {
-                        self.killed.notified().await;
-                        -9
-                    }
+                    Behaviour::Run => std::future::pending().await,
                 }
             })
         }
@@ -123,7 +116,6 @@ mod scripted {
         fn kill(&mut self) -> BoxFuture<'_, ()> {
             Box::pin(async move {
                 self.kills.fetch_add(1, Ordering::SeqCst);
-                self.killed.notify_one();
             })
         }
     }

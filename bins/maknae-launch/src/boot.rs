@@ -27,7 +27,6 @@ pub struct GateInputs {
 pub struct Booted {
     pub gate: Arc<Gate>,
     pub listener: UnixListener,
-    /// Printed at every start.
     pub warnings: Vec<String>,
 }
 
@@ -82,8 +81,6 @@ impl std::fmt::Display for BootError {
     }
 }
 
-/// Refuses a runtime directory off tmpfs and an unencrypted swap device the site has not
-/// admitted, then opens the gate and binds `launch.sock`, mode `0o600`.
 pub fn boot(
     runtime_dir: &Path,
     state_dir: &Path,
