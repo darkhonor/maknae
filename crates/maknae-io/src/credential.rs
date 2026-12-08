@@ -533,8 +533,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Launch credentials whose pages are pinned in RAM. Dropping it wipes every credential before
-/// any page is released, so a value is never left in swappable memory.
+/// Launch credentials whose pages are pinned in RAM from `lock_in_ram` until drop, which wipes
+/// every value before any page is released. They were not pinned while being received (ADR-0036,
+/// amendment 2026-12-08, statement 9).
 pub struct LockedCredentials {
     credentials: LaunchCredentials,
     locks: Vec<RamLock>,

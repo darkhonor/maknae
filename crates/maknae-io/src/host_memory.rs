@@ -1,5 +1,5 @@
-//! Host facts the launch helper checks before it holds a credential: where its state lives,
-//! what its swap is made of, who it runs as, and which pages are pinned in RAM (#806).
+//! Host facts the launch helper checks before it holds a credential: whether its runtime directory
+//! is on tmpfs, what its swap is made of, who it runs as, and which pages are pinned in RAM (#806).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -380,11 +380,7 @@ mod tests {
 
     impl BlockInfo for Dm {
         fn zram_backing(&self, zram: &str) -> Option<String> {
-            self.backing
-                .get(zram)
-                .copied()
-                .unwrap_or(Some("none"))
-                .map(str::to_owned)
+            self.backing.get(zram).copied().flatten().map(str::to_owned)
         }
 
         fn uuid(&self, dm: &str) -> Option<String> {
@@ -412,12 +408,6 @@ mod tests {
     fn the_header_line_is_not_a_device() {
         assert!(classify_swaps(HEADER, &Dm::default()).is_empty());
         assert!(classify_swaps("", &Dm::default()).is_empty());
-    }
-
-    #[test]
-    fn zram_is_ram_backed() {
-        let got = kinds("/dev/zram0\tpartition\t8192\t0\t100\n", &Dm::default());
-        assert_eq!(got, [("/dev/zram0".to_owned(), SwapKind::Zram)]);
     }
 
     #[test]
@@ -545,7 +535,9 @@ mod tests {
 
     #[test]
     fn a_blank_or_malformed_line_is_skipped() {
-        let got = kinds("\n   \n/dev/zram1\tpartition\t1\t0\t1\n", &Dm::default());
+        let mut dm = Dm::default();
+        dm.backing.insert("zram1", Some("none"));
+        let got = kinds("\n   \n/dev/zram1\tpartition\t1\t0\t1\n", &dm);
         assert_eq!(got, [("/dev/zram1".to_owned(), SwapKind::Zram)]);
     }
 
@@ -728,10 +720,12 @@ mod tests {
     }
     #[test]
     fn a_file_swap_is_unencrypted_whatever_its_name() {
-        let got = kinds("/var/zram.swap\tfile\t1\t0\t-2\n", &Dm::default());
+        let mut dm = Dm::default();
+        dm.backing.insert("zram.swap", Some("none"));
+        dm.backing.insert("zram0", Some("none"));
+        let got = kinds("/var/zram.swap\tfile\t1\t0\t-2\n", &dm);
         assert_eq!(got, [("/var/zram.swap".to_owned(), SwapKind::Unencrypted)]);
 
-        let mut dm = Dm::default();
         dm.uuid.insert("dm-0", "CRYPT-LUKS2-y");
         let got = kinds("/swap/dm-0\tfile\t1\t0\t-2\n", &dm);
         assert_eq!(got, [("/swap/dm-0".to_owned(), SwapKind::Unencrypted)]);

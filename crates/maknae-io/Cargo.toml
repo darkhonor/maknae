@@ -41,7 +41,7 @@ nix = { version = "0.32", default-features = false, features = ["fs", "dir", "ui
 #       names. It also parses SCM_CREDENTIALS into `UCred` (#115).
 # `default-features = false` keeps it to "std", "net", "process" (`getrlimit`,
 # `setrlimit` and `set_dumpable_behavior` for `deny_core_dumps`, #751; `geteuid`), "fs"
-# (`fstatfs` on the anchor fd, to tell a tmpfs state directory, #806) and "param"
+# (`fstatfs` on the anchor fd, to tell a tmpfs runtime directory, #806) and "param"
 # (`page_size`, the granule `RamLocks` counts); the thread and event APIs are not
 # compiled in.
 # EXACT PIN: rustix holds the `unsafe` ancillary-data parsing this crate trusts for
