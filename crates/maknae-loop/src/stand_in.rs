@@ -338,6 +338,41 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proxied_launch_crosses_the_stand_in_with_its_identity() {
+        use maknae_launch_gate::suite;
+        use maknae_proto::launch::{NETWORK_VIA, VIA_PROXY};
+        let r = suite::rig();
+        let h = start(&r);
+        let mut ob = r.unsigned(1, None);
+        ob.params.insert(
+            NETWORK_VIA.into(),
+            maknae_proto::WireAttr::Str(VIA_PROXY.into()),
+        );
+        let ob = r.sign(ob);
+        let mut credentials = LaunchCredentials::new(invocation_of(&ob).unwrap().0);
+        maknae_io::MaknaeSecretBytes::new(maknae_io::Zeroizing::new(
+            b"sentinel-806-proxy".to_vec(),
+        ))
+        .unwrap()
+        .into_delivered()
+        .deliver_as_proxy_identity(&mut credentials);
+        let launched = suite::launch_with(
+            &mut h.launcher(),
+            ob,
+            credentials,
+            LaunchInputs::default(),
+            None,
+        )
+        .await;
+        assert!(launched.is_ok(), "{:?}", h.refusals());
+        assert_eq!(
+            suite::exit_of(launched.unwrap()).await,
+            maknae_launch_gate::LaunchExit::Code(0)
+        );
+        assert!(h.refusals().is_empty());
+    }
+
     macro_rules! cases {
         ($($case:ident),* $(,)?) => {$(
             #[tokio::test(flavor = "multi_thread")]

@@ -271,6 +271,8 @@ files = [
   "crates/maknae-proto/src/tool.rs",
   # #771: the signed launch's bytes and frame; a defect lets an edited obligation verify.
   "crates/maknae-proto/src/launch.rs",
+  # #806: the launch helper's protocol; a defect admits an oversized or trailing frame.
+  "crates/maknae-proto/src/launch_wire.rs",
   # #806: the launch helper's gate. Every check a signed launch passes, the seen ids, the
   # stop records and every cut; a defect runs a launch the kernel never signed, a replay, or
   # a launch a stop must cut.

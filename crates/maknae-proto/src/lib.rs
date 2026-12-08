@@ -8,6 +8,7 @@ mod error;
 mod frame;
 mod host;
 pub mod launch;
+pub mod launch_wire;
 mod mutation;
 mod proxy_frame;
 mod reach;
