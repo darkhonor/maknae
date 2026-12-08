@@ -1756,6 +1756,24 @@ mod tests {
     }
 
     #[test]
+    fn a_state_file_of_exactly_the_read_cap_is_published_and_read_back() {
+        use records::Records;
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let sized = |len: u64| Pending::from([("p".repeat(len as usize), true)]);
+        let at_cap = sized(records::RECORD_MAX - 7);
+        assert_eq!(at_cap.encode().unwrap().len() as u64, records::RECORD_MAX);
+        let mut st = g.lock();
+        assert_eq!(g.dir.publish(&mut st.pending, &at_cap), Ok(()));
+        assert_eq!(g.dir.held::<Pending>(&mut st.pending), Some(at_cap));
+        assert_eq!(
+            g.dir
+                .publish(&mut st.pending, &sized(records::RECORD_MAX - 6)),
+            Err(Unpublished::TooLarge)
+        );
+    }
+
+    #[test]
     fn the_largest_stop_file_the_cap_allows_is_far_under_the_read_cap() {
         let mut stops = Stops::new();
         for n in 0..STOP_RECORDS_MAX as u16 {
