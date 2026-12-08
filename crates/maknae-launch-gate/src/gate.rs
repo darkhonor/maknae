@@ -1789,6 +1789,9 @@ mod tests {
         let running = r.signed(1, None);
         let running = go(&g, 1, 4, &running, &bare(&running)).unwrap();
         assert!(ran(&g, &running));
+        let other = r.signed(4, None);
+        let other = go(&g, 2, 1, &other, &bare(&other)).unwrap();
+        let unregistered = g.register(launcher(1), LaunchSeq(5)).unwrap();
         g.stop_task(
             launcher(1),
             task_n(MAX_TASK_STOPS_PER_LAUNCHER as u16),
@@ -1796,15 +1799,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(running.cut.now(), Some(Cut::Stopped));
+        assert!(ran(&g, &other), "the widening cuts only its own launcher");
         r.advance(1);
         let covered = r.signed(2, None);
-        let got = go(&g, 1, 5, &covered, &bare(&covered)).unwrap();
+        let got = g
+            .admit(
+                &unregistered,
+                &covered,
+                &bare(&covered),
+                &LaunchInputs::default(),
+                None,
+            )
+            .unwrap();
         assert!(cut_at_admission(&got));
         let past = r.signed(3, None);
         let got = go(&g, 1, 6, &past, &bare(&past)).unwrap();
-        assert!(ran(&g, &got));
-        let other = r.signed(4, None);
-        let got = go(&g, 2, 1, &other, &bare(&other)).unwrap();
         assert!(ran(&g, &got));
     }
 
@@ -1813,14 +1822,16 @@ mod tests {
         let r = rig();
         let g = r.open_gate().unwrap();
         let registered = g.register(launcher(1), LaunchSeq(1)).unwrap();
+        let reg = g.register(launcher(1), LaunchSeq(2)).unwrap();
         g.lock()
             .task_cutoffs
             .extend((1..MAX_TASK_CUTOFFS as u16).map(|n| (task_n(n), 1)));
         g.order(&crate::suite::notice(StopScope::Task(task_n(0))))
             .unwrap();
+        g.order(&crate::suite::notice(StopScope::Task(task_n(1))))
+            .unwrap();
         r.advance(1);
         let before = r.signed(1, None);
-        let reg = g.register(launcher(1), LaunchSeq(2)).unwrap();
         let got = g
             .admit(
                 &reg,
