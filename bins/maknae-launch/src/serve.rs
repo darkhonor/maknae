@@ -54,8 +54,6 @@ enum AcceptStep {
     Fatal,
 }
 
-/// A connection that failed before it was accepted costs only itself; running out of
-/// descriptors passes once a launch ends.
 fn accept_step(e: &io::Error) -> AcceptStep {
     let raw = e.raw_os_error();
     if raw == Some(rustix::io::Errno::MFILE.raw_os_error())
