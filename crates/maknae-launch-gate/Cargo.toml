@@ -1,0 +1,33 @@
+[package]
+name = "maknae-launch-gate"
+publish.workspace = true
+description = "The launch helper's gate (#806): the checks a signed tool launch passes, the seen ids and stop records it persists, and every way a launch is cut; and the front end's launcher interface."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The behaviour suite, its signing rig and the gate's pause hooks; never in a production graph.
+test-support = ["dep:tempfile", "maknae-vault/test-support", "maknae-crypto/test-support", "tokio/rt", "tokio/time", "tokio/macros"]
+
+[dependencies]
+maknae-proto = { path = "../maknae-proto" }
+maknae-config = { path = "../maknae-config" }
+maknae-io = { path = "../maknae-io" }
+maknae-vault = { path = "../maknae-vault" }
+maknae-crypto = { path = "../maknae-crypto" }
+tokio = { workspace = true, features = ["sync"] }
+ciborium = { workspace = true }
+zeroize = "1"
+tempfile = { version = "3", optional = true }
+
+[dev-dependencies]
+maknae-vault = { path = "../maknae-vault", features = ["test-support"] }
+maknae-crypto = { path = "../maknae-crypto", features = ["test-support"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }

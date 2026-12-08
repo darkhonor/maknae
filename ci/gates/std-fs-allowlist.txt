@@ -103,9 +103,19 @@ crates/maknae-vault/src/stream.rs|let _ = std::fs::remove_file(&self.path);
 crates/maknae-kernel/src/handler.rs|owner: None,
 crates/maknae-kernel/src/handler.rs|mode_mask: None,
 
-# #771: the test-only launch stand-in checks its runtime files by mode only (owner checks are #755's).
-crates/maknae-loop/src/stand_in.rs|owner: None,
-crates/maknae-loop/src/stand_in.rs|owner: None,
+# #771: the launch gate checks its state directory and files by mode only (owner checks are #806's).
+crates/maknae-launch-gate/src/gate.rs|owner: None,
+crates/maknae-launch-gate/src/records.rs|owner: None,
+
+# #806: the behaviour suite's rig (test-support only) sets up workspaces and damaged, removed or
+# replaced state files beside a gate, and reads them back; it never runs in a production graph.
+crates/maknae-launch-gate/src/suite.rs|std::fs::create_dir(&dir).expect("a work dir");
+crates/maknae-launch-gate/src/suite.rs|std::fs::rename(from, to).expect("a rename");
+crates/maknae-launch-gate/src/suite.rs|std::fs::read(self.state_file(name)).expect("a state file")
+crates/maknae-launch-gate/src/suite.rs|std::fs::write(&path, bytes).expect("a state file written");
+crates/maknae-launch-gate/src/suite.rs|std::fs::set_permissions(&path, perms).expect("its mode set");
+crates/maknae-launch-gate/src/suite.rs|std::fs::remove_file(self.state_file(name)).expect("a state file removed");
+crates/maknae-launch-gate/src/suite.rs|let meta = std::fs::metadata(self.state_file(name)).expect("a state file");
 
 # The fs.stat target requirement (delegated.rs::verify_stat_delegated, #161): location
 # only, for the same reason as delegated_plan above; nlink is required unless a directory.

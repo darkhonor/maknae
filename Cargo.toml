@@ -13,6 +13,7 @@ members = [
   "crates/maknae-graph",
   "crates/maknae-io",
   "crates/maknae-kernel",
+  "crates/maknae-launch-gate",
   "crates/maknae-llm",
   "crates/maknae-loop",
   "crates/maknae-mcp",

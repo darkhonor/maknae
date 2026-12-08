@@ -15,6 +15,14 @@ pub const OWN_FORGE: &str = "own-forge";
 pub const NETWORK_VIA: &str = "network.via";
 pub const VIA_PROXY: &str = "maknae-proxy";
 
+/// A front end's control connection to its launch helper, chosen at random by the front end.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct LauncherId(pub [u8; 16]);
+
+/// A launch's place in its launcher's order, assigned before the launch's first await.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct LaunchSeq(pub u64);
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct InvocationId(pub [u8; 16]);
 

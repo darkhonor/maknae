@@ -271,6 +271,13 @@ files = [
   "crates/maknae-proto/src/tool.rs",
   # #771: the signed launch's bytes and frame; a defect lets an edited obligation verify.
   "crates/maknae-proto/src/launch.rs",
+  # #806: the launch helper's gate. Every check a signed launch passes, the seen ids, the
+  # stop records and every cut; a defect runs a launch the kernel never signed, a replay, or
+  # a launch a stop must cut.
+  "crates/maknae-launch-gate/src/gate.rs",
+  "crates/maknae-launch-gate/src/records.rs",
+  # #806: the launcher interface both sides share (moved from maknae-loop's launch.rs).
+  "crates/maknae-launch-gate/src/lib.rs",
   # #240a D3-A: the PURE peer-identity decision. It is a separate file from
   # peercred.rs because that one is whole-file mutation-excluded (syscall I/O),
   # which would make a T1 tier there vacuous — zero mutants, zero missed.
@@ -564,14 +571,14 @@ files = [
 # critical crates whose fail-closed behavior must be provable to external
 # third parties. Zero missed mutants required.
 # It also carries the loop's decision code (maknae-agent), whose false-assurance surface is T1.
-mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy"]
+mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy", "maknae-launch-gate"]
 # Crates whose mutation run needs a non-default feature so feature-gated seam
 # code is LIVE (mutants in cfg'd-out code are unkillable-MISSED — the
 # 2026-08-27 main-red class; #77 generalized the maknae-config special case).
 # Contract: every key MUST appear in mutants_crates; every value MUST be a
 # list of strings; an absent table is legal. Validated in coverage-tiers.sh's
 # prologue (BOTH lanes).
-mutants_features = { maknae-config = ["hermetic-test-seam"], maknae-authz-basic = ["hermetic-test-seam"], maknae-state = ["hermetic-test-seam"], maknae-crypto = ["test-support"], maknae-audit-append = ["test-support"], maknae-deputy = ["test-support"], maknae-io = ["test-support"] }
+mutants_features = { maknae-config = ["hermetic-test-seam"], maknae-authz-basic = ["hermetic-test-seam"], maknae-state = ["hermetic-test-seam"], maknae-crypto = ["test-support"], maknae-audit-append = ["test-support"], maknae-deputy = ["test-support"], maknae-io = ["test-support"], maknae-launch-gate = ["test-support"] }
 
 [t2]
 floor_production_region = 90
@@ -1013,7 +1020,11 @@ why = "#609: a test CA and the plane identities it issues, compiled only under c
 
 [[t3]]
 path = "crates/maknae-loop/src/stand_in.rs"
-why = "#771: the launch helper's test stand-in, compiled only under cfg(test) or test-support, as maknae-vault's test_pki.rs; fixture code with no production regions; #755 replaces it with the real helper"
+why = "#771: the launch helper's test stand-in, compiled only under cfg(test) or test-support, as maknae-vault's test_pki.rs; fixture code with no production regions; #755 replaces it with the real helper. Amended 2026-12-09 (#806): a socket-pair wrapper over maknae-launch-gate's Gate (T1); its decisions moved there"
+
+[[t3]]
+path = "crates/maknae-launch-gate/src/suite.rs"
+why = "#806: the launch helper's behaviour suite and its signing rig, compiled only under cfg(test) or test-support; fixture code with no production regions. It is run against the gate in place, the stand-in and the real helper"
 
 [[t3]]
 path = "crates/maknae-vault/src/transport_tests.rs"

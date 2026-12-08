@@ -1280,6 +1280,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "maknae-launch-gate"
+version = "0.0.0"
+dependencies = [
+ "ciborium",
+ "maknae-config",
+ "maknae-crypto",
+ "maknae-io",
+ "maknae-proto",
+ "maknae-vault",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "maknae-llm"
 version = "0.0.0"
 dependencies = [
@@ -1303,6 +1318,7 @@ dependencies = [
  "maknae-crypto",
  "maknae-graph",
  "maknae-io",
+ "maknae-launch-gate",
  "maknae-proto",
  "maknae-seal",
  "maknae-vault",
