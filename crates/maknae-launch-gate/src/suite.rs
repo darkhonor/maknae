@@ -95,6 +95,7 @@ pub struct Rig {
 }
 
 pub fn rig() -> Rig {
+    maknae_io::RamLocks::process();
     maknae_crypto::init().expect("the crypto profile installs");
     let ca = TestCa::new(KEY);
     let kernel = ca.kernel(KEY, None);
