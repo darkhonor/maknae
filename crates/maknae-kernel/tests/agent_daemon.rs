@@ -458,7 +458,7 @@ fn stand_in_under(root: &Path, ca: &TestCa, behaviour: Behaviour) -> StandIn {
             (maknae_config::AgentId::parse("jin").unwrap(), JIN_UID),
         ]),
         behaviour,
-        Arc::new(|| maknae_io::now_since_epoch().unwrap().as_millis() as u64),
+        Arc::new(|| Some(maknae_io::now_since_epoch().unwrap().as_millis() as u64)),
     )
     .unwrap()
 }
