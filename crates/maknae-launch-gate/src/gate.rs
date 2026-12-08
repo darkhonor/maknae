@@ -841,20 +841,38 @@ mod tests {
         }
     }
 
+    fn full_stop_file(r: &Rig, held: Option<&str>) {
+        let mut stops = Stops::new();
+        let first = u16::from(held.is_some());
+        if let Some(key) = held {
+            stops.insert(key.into(), (r.now(), true));
+        }
+        for n in first..STOP_RECORDS_MAX as u16 {
+            stops.insert(
+                records::task_key(task_n(n)),
+                (r.now() + u64::from(n), false),
+            );
+        }
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&stops, &mut bytes).unwrap();
+        r.state_dir();
+        r.write_state(STOPS_FILE, &bytes, 0o600);
+    }
+
     #[test]
     fn the_stop_records_coalesce_at_the_cap() {
         let r = rig();
-        let g = r.open_gate().unwrap();
         let merged_before = signed_for(&r, 1, task_n(0));
         let kept_before = signed_for(&r, 2, task_n(1000));
-        for n in 0..=STOP_RECORDS_MAX as u16 {
-            g.stop_task(launcher(1), task_n(n), LaunchSeq(0));
-            r.advance(1);
-        }
+        full_stop_file(&r, None);
+        r.advance(STOP_RECORDS_MAX as u64);
+        let g = r.open_gate().unwrap();
+        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0));
         let on_disk = records_on_disk(&r);
         assert!(on_disk.len() <= STOP_RECORDS_MAX, "{}", on_disk.len());
         assert!(!on_disk.contains_key(&records::task_key(task_n(0))));
         assert!(on_disk.contains_key(&records::task_key(task_n(1000))));
+        r.advance(1);
         let merged_after = signed_for(&r, 3, task_n(0));
         for (n, ob) in [merged_before, kept_before].iter().enumerate() {
             let got = go(&g, 2, n as u64 + 1, ob, &bare(ob)).unwrap();
@@ -870,16 +888,14 @@ mod tests {
     #[test]
     fn a_held_scope_record_is_never_coalesced() {
         let r = rig();
-        let g = r.open_gate().unwrap();
-        let hobi = maknae_proto::AgentName::parse("hobi").unwrap();
-        g.order(&crate::suite::notice(StopScope::Agent(hobi)));
         let held_at = r.now();
-        for n in 0..STOP_RECORDS_MAX as u16 {
-            r.advance(1);
-            g.stop_task(launcher(1), task_n(n), LaunchSeq(0));
-        }
+        full_stop_file(&r, Some("agent:hobi"));
+        r.advance(STOP_RECORDS_MAX as u64);
+        let g = r.open_gate().unwrap();
+        g.stop_task(launcher(1), task_n(STOP_RECORDS_MAX as u16), LaunchSeq(0));
         let on_disk = records_on_disk(&r);
         assert!(on_disk.len() <= STOP_RECORDS_MAX, "{}", on_disk.len());
+        assert!(!on_disk.contains_key(&records::task_key(task_n(1))));
         assert_eq!(on_disk.get("agent:hobi"), Some(&(held_at, true)));
         r.advance(MINUTE);
         let fresh = r.signed(1, None);
