@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 
 const KEY: PlaneKey = PlaneKey::EcdsaP384Sha384;
 pub const MINUTE: u64 = 60_000;
-pub const WAIT: Duration = Duration::from_secs(10);
+pub const WAIT: Duration = Duration::from_secs(5);
 /// How long a full launch frame may take to reach the helper.
 pub const IO_BOUND: Duration = Duration::from_secs(5);
 
@@ -651,6 +651,7 @@ pub async fn a_past_deadline_is_refused<H: Harness>(start: &impl Fn(&Rig) -> H) 
     assert_eq!(got.unwrap_err(), LaunchError::Refused);
     assert_eq!(refusals(&h), [Refusal::Expired]);
     nothing_ran(&h);
+    assert!(r.seen_ids().is_empty(), "an expired launch spends no id");
     let mut ob = r.unsigned(2, None);
     ob.params
         .insert("deadline".into(), WireAttr::Int(r.now() as i64 + 1));
@@ -911,6 +912,23 @@ pub async fn a_held_stop_is_never_pruned<H: Harness>(start: &impl Fn(&Rig) -> H)
     let got = launch(&mut l, r.signed(1, None)).await.unwrap();
     assert_eq!(exit_of(got).await, LaunchExit::Stopped);
     assert_eq!(r.stop_records().len(), 1);
+}
+
+pub async fn a_scope_stopped_again_after_its_release_is_held_again<H: Harness>(
+    start: &impl Fn(&Rig) -> H,
+) {
+    let r = rig();
+    let h = start(&r);
+    h.target_exit(0);
+    let mut l = h.launcher();
+    h.gate().order(&notice(StopScope::Site));
+    h.gate().order(&release(StopScope::Site));
+    r.advance(1);
+    h.gate().order(&notice(StopScope::Site));
+    r.advance(span_ms() * 2);
+    let got = launch(&mut l, r.signed(1, None)).await.unwrap();
+    assert_eq!(exit_of(got).await, LaunchExit::Stopped);
+    nothing_ran(&h);
 }
 
 pub async fn a_corrupt_stop_record_file_refuses_every_launch<H: Harness>(
@@ -1226,6 +1244,13 @@ pub async fn a_release_lifts_only_its_own_scope<H: Harness>(start: &impl Fn(&Rig
     h.gate().order(&notice(StopScope::Site));
     h.gate().order(&notice(StopScope::User(r.euid)));
     h.gate().order(&release(StopScope::Site));
+    assert!(h.gate().observe().unheld_releases.is_empty());
+    h.gate().order(&release(StopScope::Site));
+    assert_eq!(
+        h.gate().observe().unheld_releases,
+        [StopScope::Site],
+        "a released scope holds nothing to release again"
+    );
     let got = launch(&mut l, r.signed(1, None)).await.unwrap();
     assert_eq!(exit_of(got).await, LaunchExit::Stopped);
     nothing_ran(&h);
@@ -1598,6 +1623,7 @@ mod direct {
         a_restarted_helper_still_holds_an_unreleased_scope_stop,
         stop_records_are_pruned_after_the_longest_span,
         a_held_stop_is_never_pruned,
+        a_scope_stopped_again_after_its_release_is_held_again,
         a_corrupt_stop_record_file_refuses_every_launch,
         a_stop_record_file_removed_after_start_refuses_every_launch,
         an_obligation_with_no_issued_time_or_over_the_span_is_refused,

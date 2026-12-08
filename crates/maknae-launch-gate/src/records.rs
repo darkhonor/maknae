@@ -230,7 +230,6 @@ impl StateDir {
                 *state = FileState::Gone;
                 return None;
             }
-            Some(now) if now != id => None,
             Some(_) => self.read::<R>().ok().flatten(),
         };
         match read.filter(|_| self.identity::<R>() == Some(id)) {

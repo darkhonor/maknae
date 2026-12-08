@@ -928,6 +928,50 @@ mod tests {
     }
 
     #[test]
+    fn a_task_stop_cuts_another_launchers_launch_registered_before_it_whatever_its_issued() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let in_flight = g.register(launcher(2), LaunchSeq(1)).unwrap();
+        let mut late = r.unsigned(1, Some(task(1)));
+        late.params
+            .insert("issued".into(), WireAttr::Int(r.now() as i64 + 1));
+        let late = r.sign(late);
+        g.stop_task(launcher(1), task(1), LaunchSeq(0));
+        let got = g
+            .admit(
+                &in_flight,
+                &late,
+                &bare(&late),
+                &LaunchInputs::default(),
+                None,
+            )
+            .unwrap();
+        assert!(
+            cut_at_admission(&got),
+            "registered before the stop, though issued after it"
+        );
+        let after = g.register(launcher(2), LaunchSeq(2)).unwrap();
+        let mut fresh = r.unsigned(2, Some(task(1)));
+        fresh
+            .params
+            .insert("issued".into(), WireAttr::Int(r.now() as i64 + 1));
+        let fresh = r.sign(fresh);
+        let got = g
+            .admit(
+                &after,
+                &fresh,
+                &bare(&fresh),
+                &LaunchInputs::default(),
+                None,
+            )
+            .unwrap();
+        assert!(
+            ran(&g, &got),
+            "registered after the stop and issued after it"
+        );
+    }
+
+    #[test]
     fn a_dropped_launcher_refuses_later_registrations() {
         let r = rig();
         let g = r.open_gate().unwrap();
@@ -1003,6 +1047,13 @@ mod tests {
         assert_eq!(
             go(&g, 1, 2, &one, &extra).unwrap_err(),
             Refusal::Credentials
+        );
+        let twice = delivering(&r, 4, &["env:GH_TOKEN", "env:GH_TOKEN"], None);
+        let padded = placed(&twice, &[env("GH_TOKEN"), env("SENTINEL_EXTRA")], false);
+        assert_eq!(
+            go(&g, 1, 4, &twice, &padded).unwrap_err(),
+            Refusal::Credentials,
+            "a slot named twice is refused, never counted twice"
         );
         assert!(g.observe().launches.is_empty());
         let exact = delivering(&r, 3, &["env:GH_TOKEN"], None);

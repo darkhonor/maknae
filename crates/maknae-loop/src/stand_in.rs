@@ -380,6 +380,7 @@ mod tests {
         a_restarted_helper_still_holds_an_unreleased_scope_stop,
         stop_records_are_pruned_after_the_longest_span,
         a_held_stop_is_never_pruned,
+        a_scope_stopped_again_after_its_release_is_held_again,
         a_corrupt_stop_record_file_refuses_every_launch,
         a_stop_record_file_removed_after_start_refuses_every_launch,
         an_obligation_with_no_issued_time_or_over_the_span_is_refused,
