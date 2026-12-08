@@ -149,6 +149,7 @@ The host side, `<config-dir>` (`/etc/maknae` when packaged):
 ├── tools.d/              # 0750 root:_maknae, created by the package: tool drop-ins, read after tools.yaml (§2.8)
 ├── banner.yaml           # the operator's banner for the agent session — a SEPARATE document (§2.7)
 ├── proxy.yaml            # maknae-proxy's own bounds and listen addresses — a SEPARATE document read by the proxy alone (§2.10); 0640 root:_maknae-proxy
+├── launch.yaml           # the launch helper's site settings — a SEPARATE document read by maknae-launch alone (§2.11); root:root 0644
 ├── egress-bounds.yaml    # required WHEN any provider is authorized, read when a GitHub forge is configured (§6.1.3); written by `maknae enroll`, 0644 root:root
 ├── egress/               # 0750 root:_maknae-egress, created by the package; files written by `maknae enroll`
 │   ├── vault-ca.crt      # 0640 root:_maknae-egress — the deputy's Vault TLS anchor
@@ -677,6 +678,28 @@ proc_net_max_bytes: 4194304
 **Zero.** Every count, size and duration must be a positive integer; zero refuses the load (`'bounds.decide_ms' must not be zero`) except `bounds.challenges`. Negative and non-integer values refuse it, and so does a duration over the engine's 100-year limit. The `*_ms` values must be at most that, and the engine also checks the limits in the table (`head_max_bytes`, `head_max_count`); a refusal names the `proxy.yaml` key.
 
 **Upstream chaining.** With `upstream` set, the proxy still asks `maknaed` to decide every request and still holds the ticket, but it connects to the upstream instead of the target: a tunnel is a `CONNECT` to the upstream, and a plain `http://` request is forwarded to the upstream in absolute form. The proxy sends no credential to the upstream, and the leg is plain HTTP. With `attribution_header` set, the `CONNECT` and each forwarded request carry that header with `subject=<subject>; invocation=<invocation id>`: the subject is the person's username, or the agent's account for an agent's call, and the invocation id is the one in the `tool.invoke` and connection audit records. It never carries the proxy identity. A copy the client sent is removed first. A subject that cannot be written as a header value (it holds a control or non-ASCII character) sends no header, and the request still goes. A plain `http://` request's destination also receives the header unless the upstream removes it before forwarding, so configure the upstream to drop it on the way out. On a chained route the upstream resolves the target name, so the proxy screens no address: what the upstream reaches, a grant reaches, internal hosts included. A ticket revoked or expired between the decision and the connect still opens the connection to the upstream and sends its `CONNECT`; the relay is cut when the revocation fires. The value crosses the network in clear text, so trust the header only from the proxy's host, which is the upstream's configuration (ADR-0036 amendment 2026-12-07, residuals C1 to C5). An upstream `407`, or on a tunnel any answer other than `2xx`, refuses the request `502` (`refused: chain` in the connection record), and a tunnel the upstream does not answer within `chain_ms` is refused `504`. An upstream the proxy cannot connect to refuses the request `502` (`refused: connect`), or `504` past `connect_ms` (see the runbook).
+
+### 2.11 `launch.yaml` (#806)
+
+`<config-dir>/launch.yaml` holds the site settings of the launch helper, `maknae-launch`, the per-uid process that will start tool containers. It is read by the helper alone, at each start (`/etc/maknae/launch.yaml`, a path compiled into the helper). `maknaed` does not read it. It is a standalone document: it must be a regular file owned by root and not writable by group or other, and the helper's uid must be able to read it, `/etc/maknae` included. It holds no secret, so install it `root:root 0644`. A missing file is the default; a file the helper cannot read, or one that does not parse, refuses the start.
+
+```yaml
+schema_version: 1
+swap:
+  allow_unencrypted: false
+```
+
+| Key | Type | Required | Meaning |
+|---|---|---|---|
+| `schema_version` | integer | yes | Must be `1`. |
+| `swap` | mapping | no | Absent, every key under it takes its default. |
+| `swap.allow_unencrypted` | boolean | no, default `false` | Admits a host with an unencrypted swap device. With `false`, the helper refuses to start while any active swap device is unencrypted (the rule is in the runbook, [Prepare a host for the launch helper](runbook.md#chapter-6--prepare-a-host-for-the-launch-helper-806)). With `true`, it starts and logs `maknae-launch: warning: swap <device> is not encrypted; launch.yaml swap.allow_unencrypted admits it` for each such device, at every start. |
+
+Any other key, at the top level or under `swap`, refuses the file, as does a `schema_version` other than the integer `1` or a value of the wrong type. The helper then prints `maknae-launch: refusing to start: …` with the reason.
+
+The override accepts that a credential the helper holds can reach the swap device in clear text. Prefer removing the swap device, or making it zram or dm-crypt, to setting it.
+
+The helper's trust inputs are not in this file. An agent's helper reads the agent's client file and the CA pin under `/etc/maknae`, as `maknae-agentd` does. A person's helper reads `~/.maknae` under the home in the person's passwd record (§6.1.2), and does not read `MAKNAE_CONFIG_DIR` or `$HOME`.
 
 ## 3. Sections and precedence
 
@@ -1633,6 +1656,7 @@ boot gate (`crates/maknae-kernel/src/boot_gate.rs`).
 | The `board` section (§6.7) not a map, or `board.enabled` not a boolean: `invalid board config: board: not a map` or `invalid board config: board.enabled: not a boolean` | `InvalidBoard` |
 | The `proxy` section (§6.8) not a map; `socket_path` not an absolute path or not a string; `max_identities` or `max_identities_per_subject` missing, not an integer or below 1: `invalid proxy config: proxy.<key>: <reason>`, for example `invalid proxy config: proxy.max_identities: required` | `InvalidProxy` |
 | The `web` section (§6.9) not a map; `proxy` missing, not a loopback `ip:port` or port 0; `sites` missing, empty or holding an entry that is not a site; `max_bytes` or `timeout_ms` missing, not an integer or not positive; `search` not a map, `engine` missing or not `searxng` or `duckduckgo`, a `searxng` engine without an `http` or `https` `url` with a host and no userinfo, query or fragment, or a `duckduckgo` engine with a `url`: `invalid web config: web.<key>: <reason>`, for example `invalid web config: web.sites: empty` | `InvalidWeb` |
+| `launch.yaml` (§2.11), read by `maknae-launch` at start: not a mapping, `schema_version` missing or not the integer `1`, `swap` not a mapping, or `swap.allow_unencrypted` not a boolean. Reads `launch.yaml: <reason>`; a key the parser does not read is `UnknownKey` | `InvalidLaunchFile` |
 | At an accept or in `sudo maknae audit-readers`: an `audit.readers` account that is missing or refused (§6.3): `audit.readers <name>: <why>` | `InvalidAudit` |
 
 The baseline (§3.2) adds refusals of its own. At a start over an accepted baseline, a file that fails any row above is not a refusal: the daemon keeps the accepted baseline and records the files as an invalid change. A trail move (§6.3) to a file outside the current trail's directory is `the audit trail may move only within <directory>`, and to a file root has not prepared, the open's own refusal, for example `<path> is not append-only; prepare it with chattr +a (Linux) or chflags sappnd (macOS) as root`; at a start either leaves the current trail in use. Once an accepted baseline exists, a missing trail refuses to start (exit 1): `the audit trail <path> is missing; prepare it as the runbook's "Move the audit trail" step does, then start`. An accepted baseline that no longer validates refuses to start with `accepted baseline cannot start: <cause>` in the journal, at the exit code of the row that failed; the trail records `accepted baseline cannot start (cause in the journal)`.

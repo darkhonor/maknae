@@ -15,6 +15,7 @@
 - **Amended:** 2026-12-03 by maintainer ruling ([#566](https://github.com/darkhonor/maknae/issues/566) part 2, PR B): the agent uid fence is built on Linux, and admits the Vault server and the configured resolvers beside the proxy. See decision 10 and the amendment after decision 21.
 - **Amended:** 2026-12-06 by maintainer ruling ([#566](https://github.com/darkhonor/maknae/issues/566) part 3): a launched tool's traffic takes `maknae-proxy` whether or not it carries a credential; the Egress Daemon carries no tool tunnel, and credential classes name no destinations. See decisions 9 and 13 and the amendment after decision 21.
 - **Amended:** 2026-12-07 by maintainer ruling ([#566](https://github.com/darkhonor/maknae/issues/566), final PR): a `*` site allows every host, screened as a named site; the proxy can chain through one upstream proxy with an attribution header; the proxy identity map is bounded by `maknae.yaml`'s `proxy` caps (#784); and the socket table lookup stops at the first match (#785). See the amendment after decision 21.
+- **Amended:** 2026-12-08 by maintainer rulings ([#806](https://github.com/darkhonor/maknae/issues/806), part 1 of [#755](https://github.com/darkhonor/maknae/issues/755)): the launch helper's core is built on Linux: the gate crate, the launch protocol, the state directory and its owner checks, the stop-record cap, the start-up host checks and `launch.yaml`, and credentials locked in RAM. The proxy identity reaches the helper in the credential frame, and the 2026-12-01 amendment's deadline rule is corrected. See the amendment after decision 21.
 
 ## Context
 
@@ -493,6 +494,85 @@ D. **The socket table lookup stops at the first match ([#785](https://github.com
    - **C5** Raised for the maintainer in this PR, not ruled: on a chained route a forwarded plain `http://` request carries the attribution header to the upstream, which forwards the request to its destination, so the destination receives the subject and invocation id unless the upstream removes the header before forwarding. A tunnel's destination never sees it.
 
 **This replaces:** in the 2026-12-01 amendment, statement 6's "A literal `*` stays refused; there is no wildcard site in PR A", statement 8's "`ScreenRule::Public` does not exist, because there is no `*` site" (`*` is screened `Named`, so no `Public` rule is needed) and its "the proxy opens no upstream connection for it" (on a direct route; C3), statement 10's "A `*` site, which reintroduces `ScreenRule::Public` on top of the engine's `PublicOnly`", its "Upstream chaining … needs its own screen design" (statement B, with C1 in place of a screen design) and its "An attribution header" (statement B), and residual R3 (C1); in decision 9, "chains to the site's upstream proxy where one is required" (statement B: one upstream for every admit, or none); in the 2026-12-06 amendment (part 4), statement 2's "there is no `*` site" and residual W4's "The map has no size cap" (statement C); in the 2026-12-01 amendment, statement 11's residual "No identity-map size cap" (statement C) and its residual "The socket table bound" (statement D: the bound limits how far the scan reads, and a table larger than it no longer refuses a client whose row lies within it); in the 2026-12-06 amendment, residual W13's "as for the proxy's own bound" (statement D: the proxy's lookup stops at the first match, and the listener check does not).
+
+### Amendment 2026-12-08 ([#806](https://github.com/darkhonor/maknae/issues/806), part 1 of [#755](https://github.com/darkhonor/maknae/issues/755)): the launch helper core
+
+Maintainer rulings (2026-12-08, in the review of #755's design). The helper refuses to start unless its runtime directory is on tmpfs and every active swap device is encrypted or zram; a site setting overrides the swap refusal and is warned about at every start ("Swap check — ruled A"). Its persisted state never holds a credential. It locks its credential buffers in RAM. Hibernation off is a host-provided control. The install documentation guides the administrator through these prerequisites in the same change.
+
+**What is built, and what is not.** Built on Linux: the `maknae-launch` binary, the `maknae-launch-gate` crate, the launch protocol (`maknae_proto::launch_wire`), the front end's client of it (`maknae_loop::helper::HelperLauncher`), the host checks in `maknae-io` and `launch.yaml` in `maknae-config`. Not built:
+- the container runtime adapter, the sandbox and credential placement ([#807](https://github.com/darkhonor/maknae/issues/807));
+- the relay and image pulls ([#808](https://github.com/darkhonor/maknae/issues/808));
+- the `maknae-launch` package, its units, its SELinux module and polkit activation ([#809](https://github.com/darkhonor/maknae/issues/809)).
+
+The production target refuses every admitted launch with `NoRuntime`, and neither front end uses `HelperLauncher` yet. Every tool launch is still refused, and the model is told the tool is not available. On macOS the binary refuses to start: `tool execution is not built on macOS (#478)`. Eleven statements.
+
+1. **The gate is one crate.** `maknae-launch-gate` holds the launch decision of the 2026-11-30 amendment, statements 3 and 6: the signature, single use, the deadline and `issued`, `subject.uid`, the workspace descriptor, the input hashes, the stop records and the control-plane orders. It also checks the credential set: the frame must carry exactly the slots the obligation's `credential.delivery` names, each once, and a proxy identity exactly when `network.via` is `maknae-proxy`, in the proxy's own shape (64 lowercase hex characters). Anything else refuses the launch. The test stand-in in `maknae-loop` and the helper both wrap the gate. One suite of behaviour cases runs three ways: against the gate directly, against the stand-in, and against the helper over its socket through `HelperLauncher`.
+2. **Two kinds of connection, and launcher sequence numbers.** A launcher holds one control connection for its life and opens one connection per launch.
+   - **The control connection** opens with `Hello { launcher }`, a random 16-byte launcher id, and is answered `Ready`. It then carries `StopTask { task, through }` and `StopAll { through }`, each answered `Done` once the gate has recorded it. Its close is the dead-man rule.
+   - **A launch connection** opens with `LaunchOpen { launcher, seq }`. Then come the signed launch frame, the credential frame, the inputs frame (stdin and file contents) and one marker byte, which carries the workspace descriptor by `SCM_RIGHTS` when the call has a workspace. The helper answers `Accepted` or `Refused { code }`, and after `Accepted` one `Exit`, a code or `Stopped`.
+   - **Why the sequence number.** The two connections are separate sockets, so the helper can read a `StopAll` before the `LaunchOpen` of a launch the launcher started first. The launcher assigns each launch's `seq` before the client's first await, and every stop carries `through`, the last `seq` it assigned. The gate cuts a launch of that launcher numbered at or below `through` and remembers `through`, so a launch whose connection is read after the stop is cut when it registers. A `stop_all` therefore covers every launch its launcher began, whichever connection the helper reads first. `stop_task` carries `through` too, so it also covers that launcher's later-read launches of the task.
+   - **Every frame is length-prefixed and capped.** Control frames and replies are at most 256 bytes, `LaunchOpen` at most 64, and the launch and inputs frames at most `LAUNCH_FRAME_MAX` (1 MiB). A declared length over the cap is refused before its body is read. A frame must decode exactly, with no trailing bytes, and unknown fields are refused.
+   - The change is additive; `PROTOCOL_VERSION` is unchanged.
+3. **Connection rules.**
+   - A peer whose uid is not the helper's effective uid is closed before any byte is read.
+   - A launcher id is usable once per helper lifetime. A second `Hello` for an id already said, a second `Hello` on one connection, or a stop sent before `Hello` is refused, and the connection closes.
+   - A launch that cites a launcher with no open control connection is refused `UnknownLauncher` before the gate sees it.
+   - At most 16 launches are read and run at once; the 17th is refused `Busy`.
+   - One 10-second deadline covers a launch connection's whole read phase, from its first frame to the marker byte. Past it the read side is shut and the launch is refused.
+   - `Accepted` is sent only after the target has started. A launch the gate admits already cut is answered `Accepted` and then `Exit { Stopped }` at once, and never started.
+   - The helper's credential copies are wiped before `Exit` is written.
+   - The helper exits after 300 seconds with no connection open and no launch running.
+   - On the client, a stop the helper does not confirm with `Done` closes the control connection. The dead-man rule then stops everything that launcher started, and its later launches are lost (it fails closed). A launcher does not reconnect; a new one says a new id.
+4. **Where the helper takes its trust.** It verifies obligations against the trust domain and the CA pin its subject's own client already trusts. Any failure to read them refuses start.
+   - **An agent's helper** reads its agent's client file under `/etc/maknae` for the trust domain, and the CA pin from `/etc/maknae/tls`, as `maknae-agentd` does. The agent is the enrolled agent whose uid is the helper's.
+   - **A person's helper** reads the `maknae` CLI's default configuration directory, `.maknae` under the home in the uid's passwd record: the `vault` block's deployment id, and the CA pin in its `tls/`. `MAKNAE_CONFIG_DIR` and `$HOME` are not read, because a helper the system manager starts has no user environment.
+   - A uid in the `maknae-agents` group is an agent. An agent's helper whose uid no enrolled agent has refuses to start, since a `Stop(Agent)` order could otherwise never reach it.
+5. **The state directory.** The seen ids and the stop records live in a state directory, not the runtime directory. The directory is a start parameter, `--state-dir`; the production path is `/var/lib/maknae-launch/<uid>/`, and its unit is [#809](https://github.com/darkhonor/maknae/issues/809)'s.
+   - **Persistent, because the records must survive a reboot.** On tmpfs a reboot would lift every held stop and reopen replay inside the 24-hour span. Neither file holds a credential value: a test plants a sentinel credential, runs every way a launch ends, and finds its bytes in neither file.
+   - **Owner checks.** The directory and both files must be owned by the helper's effective uid, with no group or other permission bits (mask `0o077`). Each file must be a regular file with one link and at most 1 MiB, and is written `0600`. A directory that fails the check refuses start.
+   - **Held by identity.** Each file is held by the identity it had when the gate last read or wrote it. A missing file at start is a first run. A file that cannot be read, or that is removed or replaced after start, refuses every later launch and is never reset.
+6. **The stop records are capped.** `STOP_RECORDS_MAX` is 1024.
+   - A new task record added to a file that already holds 1024 records first merges the oldest 512 task records into one helper-wide cutoff record. The cutoff refuses every obligation issued at or before the latest merged stop, and it is raised with `max`, so a merge never lowers it.
+   - A held scope record (an agent, a user or the site, before its `Release`) is never merged. Non-task records do not trigger a merge, so they can take the file past 1024; the agent map and the three scopes bound them.
+   - A released record, the cutoff included, is pruned once its time plus `MAX_OBLIGATION_SPAN` has passed, as before.
+7. **The proxy identity travels in the credential frame.** The kernel still delivers the identity beside the obligation, never in it (the 2026-12-01 amendment, statement 3). The front end now hands it to the helper as one nameless entry of the credential frame, tag 6, after the slot entries and counted in the frame's entry count. A second identity refuses the frame, and slots alone are still capped at 16.
+   - **Why.** The stand-in held the identity in the front end's own memory. The helper is another process, so the identity must cross a socket. The credential frame is the path built for credential bytes: zeroizing on both sides, capped, bound to the call by the frame's invocation id, and never written to the helper's state.
+   - The identity is not a slot: no `credential.delivery` names it, and the gate requires it exactly when `network.via` is `maknae-proxy` (statement 1).
+   - Placing it in the container's proxy variables is [#808](https://github.com/darkhonor/maknae/issues/808)'s.
+8. **Start-up refusals and `launch.yaml`.** The helper refuses to start, naming the fix, when:
+   - its runtime directory is not on tmpfs;
+   - an active swap device is unencrypted and `launch.yaml` does not admit it;
+   - its runtime or state directory is not its own and private;
+   - its trust inputs cannot be read (statement 4);
+   - an agent's helper has no enrolled agent;
+   - its socket is held by a running helper.
+
+   **How swap is classified.** The helper reads `/proc/swaps` and classifies each entry:
+   - only an entry of type `partition` can count as encrypted; a `file` entry, or any other type, is unencrypted, whatever file system holds it;
+   - a `zram` device counts as encrypted, since it holds its pages in RAM;
+   - a device-mapper device counts as encrypted when its uuid has an encrypting prefix (`CRYPT-LUKS1-`, `-LUKS2-`, `-PLAIN-`, `-TCRYPT-`, `-BITLK-`, `-LOOPAES-`). It also counts when every device beneath it counts, checked recursively to a depth of eight, so LVM on LUKS counts as encrypted;
+   - an integrity or verity target is not encryption, and neither is any other device.
+
+   **`launch.yaml`.** `/etc/maknae/launch.yaml` holds the site settings: `schema_version: 1` and `swap.allow_unencrypted`, default `false`. An unknown key refuses the file. It must be owned by root and not writable by group or other, and the helper's uid must be able to read it. A missing file is the default. With the override set, the helper starts and logs a warning naming each unencrypted device at every start.
+
+   The runtime-version check, the image checks and the rootful acknowledgement are [#807](https://github.com/darkhonor/maknae/issues/807)'s. They will join `launch.yaml` there.
+9. **Credentials are locked in RAM.** Once received, the credential set is pinned with `mlock` (`maknae_sys::lock_bytes`, under [ADR-0027](ADR-0027-unsafe-code-is-confined-to-maknae-sys.md)) before the gate admits the launch.
+   - **One process-wide page count.** `mlock` does not nest, and two buffers can share a page, so `RamLocks::process()` keeps one count per page for the whole process. A page is unlocked when its last holder drops.
+   - **Wiped before unlocked.** Dropping the locked set wipes every value first and only then releases its pages. A lock that fails (for example at `RLIMIT_MEMLOCK`) wipes what was received and releases what was locked, and the launch is refused.
+   - **The unlocked window.** The bytes are not locked while `LaunchCredentials::receive` reads them, until `lock_in_ram` runs. Within that window the kernel may page them out. The swap rule enforced at start covers it, which is why the rule is a start-up refusal and not documentation alone.
+   - The helper is non-dumpable from start ([ADR-0026](ADR-0026-memory-hygiene-boundary.md), amendment 2026-11-27).
+10. **Residuals 15, 16 and 17 of the 2026-11-30 amendment.**
+    - **15** is narrowed: the owner and mode checks are built (statement 5). The runtime-directory and state-directory label that `maknae_agentd_t` cannot write is still owed ([#809](https://github.com/darkhonor/maknae/issues/809)). Until then a same-uid process can still delete a state file and force a restart, which reads as a first run.
+    - **16** is narrowed. A stop also cuts by order of arrival, whatever the obligation's `issued`: a task stop cuts every launch of its task registered before it, and an agent, user or site order every launch registered before it. A launcher's own stops cut its launches numbered at or below `through` (statement 2). The two wall clocks still decide in two cases: an obligation that first reaches the helper after the stop from another launcher, and any obligation after a restart, since the arrival order is kept in memory only.
+    - **17** is closed by the cap (statement 6).
+11. **Corrected: the deadline is the smaller of `lifetime.max` and `timeout`.** The 2026-12-01 amendment, statement 4, said the identity expires at "the entry's `lifetime.max`, else the command's `timeout`". That was wrong: it reads as `lifetime.max` whenever the entry sets one. The kernel's `deadline_ms` (`crates/maknae-kernel/src/tool_invoke.rs`) takes the smaller of the two when both are set, and the one that is set otherwise, as the 2026-11-30 amendment, statement 3, says ("the earlier of"). The identity and the obligation share that deadline.
+
+**This replaces:**
+1. In the 2026-11-27 amendment, statement 2's "**Proposed.** None of this is built". The gate, the protocol, single use, the deadline kill, the stops and the dead-man rule are built (statements 1 to 3). The rest of that statement is owed with #807 to #809.
+2. In the 2026-11-30 amendment, statement 3's "persists the ids it has seen in a file in its runtime directory", and statement 6's "keeps its stop records in its runtime directory". Both files live in the state directory (statement 5).
+3. In the 2026-11-30 amendment, statement 6's "The credential frame is written after the obligation and travels empty until [#765](https://github.com/darkhonor/maknae/issues/765)". It carries the proxy identity when the call routes through `maknae-proxy` (statement 7). Its slots stay empty until #765.
+4. In the 2026-11-30 amendment, residual 15's "Owner checks on the runtime directory and the files are #755's too; the stand-in checks their mode only", residual 16's "A monotonic or kernel-issued stop sequence is #755's to decide", and residual 17's "A record cap or coalescing is owed by #755". See statement 10.
+5. In the 2026-12-01 amendment, statement 4's "the entry's `lifetime.max`, else the command's `timeout`". It is the smaller of the two (statement 11).
 
 ## Consequences
 

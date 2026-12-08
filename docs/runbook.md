@@ -1268,6 +1268,120 @@ sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove 9797 proxy
 
 ---
 
+## Chapter 6 — Prepare a host for the launch helper (#806)
+
+The launch helper, `maknae-launch`, is the per-uid process that will start tool containers for `maknae` and `maknae-agentd`. It holds the credentials a tool needs in memory only, and at every start it refuses to run on a host that could write them to disk. This chapter prepares a Linux host for those checks. The helper's package, its systemd unit and the container runtime come in later parts of #755 (#807 to #809). No package installs the helper yet, no front end calls it, and every tool launch is still refused. On macOS the helper refuses to start (`tool execution is not built on macOS (#478)`). Its site settings are `launch.yaml` (configuration reference §2.11).
+
+### 1. The runtime directory on tmpfs
+
+The helper is started as `maknae-launch --runtime-dir <dir> --state-dir <dir>`. The runtime directory (production `/run/maknae-launch/<uid>/`) must be on tmpfs, owned by the helper's uid, with no group or other permission (`0700`). On a systemd host `/run` is tmpfs:
+
+```bash
+findmnt -no FSTYPE -T /run      # tmpfs
+```
+
+The state directory (production `/var/lib/maknae-launch/<uid>/`) has the same owner and mode rule, but belongs on persistent storage. It holds the invocation ids already used and the stop records, which must survive a reboot, and never a credential.
+
+### 2. Swap: none, zram, or encrypted
+
+At every start the helper reads `/proc/swaps`. It refuses to start while any active swap device is unencrypted, unless `launch.yaml` admits it (step 4). A device counts as encrypted only when `/proc/swaps` lists it as a `partition` and it is one of these:
+
+- **zram.** Its pages stay in RAM.
+- **dm-crypt.** A device-mapper device whose uuid (`/sys/block/dm-<n>/dm/uuid`) starts with `CRYPT-LUKS1-`, `CRYPT-LUKS2-`, `CRYPT-PLAIN-`, `CRYPT-TCRYPT-`, `CRYPT-BITLK-` or `CRYPT-LOOPAES-`.
+- **A device-mapper device whose underlying devices all count.** The helper checks them to a depth of eight. So a swap logical volume in an LVM volume group on LUKS (LVM on LUKS) counts as encrypted.
+
+Everything else is unencrypted:
+
+- a plain partition;
+- a dm-integrity or dm-verity device;
+- a volume group with any leg that is not encrypted;
+- **any swap file**, even on an encrypted file system, because `/proc/swaps` does not say what lies beneath a file. Ubuntu's default encrypted install uses a swap file, so it is refused until you change it.
+
+Check what is active, and what lies beneath each device-mapper device:
+
+```bash
+cat /proc/swaps                       # Type column: partition or file
+lsblk -s -o NAME,TYPE /dev/dm-0       # the stack beneath a device-mapper swap device
+cat /sys/block/dm-0/dm/uuid           # CRYPT-LUKS2-… is encrypted; CRYPT-INTEGRITY-… is not
+```
+
+To meet the rule, do one of these:
+
+- **No swap.** Run `sudo swapoff -a`, then remove the swap lines from `/etc/fstab`, and for a swap file delete the file.
+- **zram.** Use systemd's zram generator (packaged as `zram-generator` on Fedora and `systemd-zram-generator` on Debian and Ubuntu), and remove any disk swap as above.
+- **dm-crypt swap with a new random key at every boot.** Add a line to `/etc/crypttab`, naming the partition by a stable identifier. The `swap` option re-creates the swap area on every boot, so check that the identifier names the partition you mean:
+
+  ```
+  cryptswap  /dev/disk/by-partuuid/<partuuid>  /dev/urandom  swap,cipher=aes-xts-plain64,size=512
+  ```
+
+  Then point `/etc/fstab` at the mapped device:
+
+  ```
+  /dev/mapper/cryptswap  none  swap  defaults  0  0
+  ```
+
+  The mapped device's uuid starts `CRYPT-PLAIN-`.
+- **LVM on LUKS.** A swap logical volume in a volume group on LUKS already counts.
+
+### 3. Hibernation off
+
+A hibernation image writes RAM to disk, the locked pages that hold credentials included. The helper does not check this: it is a control the host provides. Turn hibernation off:
+
+```bash
+sudo systemctl mask hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+systemctl is-enabled hibernate.target      # masked
+```
+
+### 4. `launch.yaml`
+
+Write `/etc/maknae/launch.yaml`, owned by root and not writable by group or other. It holds no secret, so make it `0644`:
+
+```bash
+sudo tee /etc/maknae/launch.yaml >/dev/null <<'EOF'
+schema_version: 1
+swap:
+  allow_unencrypted: false
+EOF
+sudo chown root:root /etc/maknae/launch.yaml
+sudo chmod 0644 /etc/maknae/launch.yaml
+```
+
+A missing file is the default, which refuses unencrypted swap. The helper's uid must be able to read the file, `/etc/maknae` included; a file it cannot read refuses the start.
+
+- An enrolled agent's account reaches `/etc/maknae` through the ACL enroll grants.
+- A person's account cannot reach `/etc/maknae` on a packaged host (`root:_maknae 0750`), so a person's helper refuses to start there. The helper's package is #809.
+
+**The override.** Set `swap.allow_unencrypted: true` only when you accept that a credential can reach the swap device in clear text. The helper then starts. At every start it prints one line on standard error for each unencrypted device:
+
+```
+maknae-launch: warning: swap /dev/sda3 is not encrypted; launch.yaml swap.allow_unencrypted admits it
+```
+
+### 5. Locked memory
+
+Each launch locks the memory pages that hold its credentials: at most 16 values and one proxy identity, each up to 64 KiB, with up to 16 launches at once. A launch whose credentials cannot be locked under the uid's `RLIMIT_MEMLOCK` (`ulimit -l`) is refused, and nothing is launched.
+
+### 6. What a refusal says
+
+Each refusal is one line on standard error, `maknae-launch: refusing to start: <reason>`, and the exit status is 1:
+
+| Reason | Fix |
+|---|---|
+| `<dir> is not on tmpfs; credentials may only be held in memory, so mount the runtime directory as tmpfs` | Step 1. |
+| `swap <devices> is not encrypted; use zram or dm-crypt swap, or set swap.allow_unencrypted in /etc/maknae/launch.yaml` | Step 2, or the override in step 4. |
+| `launch.yaml: <reason>`, or an owner, mode or read error for `/etc/maknae/launch.yaml` | Step 4 and configuration reference §2.11. |
+| `the runtime directory cannot be used (…); it must be owned by this uid and private to it`, or an owner or mode error for the runtime directory | Make the runtime directory the helper uid's own, mode `0700`. |
+| `the state directory cannot be opened (…); it must be owned by this uid and private to it` | The same, for the state directory and the two files in it. A state file that cannot be read is never reset: once the helper has started, a removed or replaced file refuses every launch until you investigate. |
+| `<path> is held by a running helper; stop it before starting another` | One helper per uid. |
+| `uid <n> is in maknae-agents but no enrolled agent runs as it; …` | Enroll the agent, or remove the account from `maknae-agents`. |
+| `the agent's client file cannot be read (…); re-enroll the agent` | An agent's helper reads the agent's client file and the CA pin under `/etc/maknae`, as `maknae-agentd` does. |
+| `<home>/.maknae cannot be read (…); it must hold the configuration the maknae CLI uses` | A person's helper reads `~/.maknae` under the home in the passwd record, as `maknae enroll` writes it, and its CA pin in `~/.maknae/tls/`. It does not read `MAKNAE_CONFIG_DIR` or `$HOME`. |
+| `uid <n> has no usable home in its passwd record, …` | Give the account a home. |
+| `tool execution is not built on macOS (#478)` | The helper runs on Linux only. |
+
+---
+
 ## Reload the policy
 
 `maknaed` decides every request from a snapshot of `/etc/maknae/authz.yaml`, `/etc/maknae/bindings.yaml`, `/etc/maknae/sensitive.yaml`, `/etc/maknae/tools.yaml` and `/etc/maknae/agents/` compiled when it starts. An edit to any of them changes nothing until you reload the daemon or restart it:
