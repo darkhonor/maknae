@@ -1306,7 +1306,7 @@ lsblk -s -o NAME,TYPE /dev/dm-0         # the stack beneath a device-mapper swap
 cat /sys/block/dm-0/dm/uuid             # CRYPT-LUKS2-… is encrypted; CRYPT-INTEGRITY-… is not
 ```
 
-On a GPT disk, `systemd-gpt-auto-generator` activates a partition of the Linux swap type even when `/etc/fstab` does not name it. It acts only on the disk that holds the root partition, and only when the boot loader reports that disk. After removing or replacing a swap partition, check `cat /proc/swaps` after the next boot. If such a partition still appears, change its partition type, or add `systemd.swap=0` to the kernel command line, which stops systemd's generators from creating swap units. `sudo systemctl mask swap.target` also prevents swap units from starting at boot, so use it only for a host with no swap.
+On a GPT disk, `systemd-gpt-auto-generator` activates a partition of the Linux swap type even when `/etc/fstab` does not name it. It acts only on the disk that holds the root partition, and only when the boot loader reports that disk. After removing or replacing a swap partition, check `cat /proc/swaps` after the next boot. If such a partition still appears, change its partition type, or add `systemd.gpt_auto=0` to the kernel command line, which turns the generator off. `systemd.swap=0` and `sudo systemctl mask swap.target` disable every swap unit, the `/etc/fstab` dm-crypt swap below included, so use them only for a host with no swap.
 
 To meet the rule, do one of these:
 
