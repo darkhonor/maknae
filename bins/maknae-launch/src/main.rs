@@ -86,7 +86,7 @@ fn start(dirs: maknae_launch::boot::Dirs) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    runtime.block_on(async move {
+    let served = runtime.block_on(async move {
         use maknae_launch::serve;
         use std::sync::Arc;
 
@@ -98,15 +98,17 @@ fn start(dirs: maknae_launch::boot::Dirs) -> Result<(), String> {
             tokio::net::UnixListener::from_std(booted.listener).map_err(|e| e.to_string())?;
         let locks = Arc::new(maknae_io::RamLocks::process().clone());
         let target = Arc::new(maknae_launch::target::NoRuntime);
-        let served = serve::serve(
-            listener,
-            booted.gate,
-            target,
-            locks,
-            serve::peer_uid(),
-            serve::IDLE_EXIT,
+        Ok::<_, String>(
+            serve::serve(
+                listener,
+                booted.gate,
+                target,
+                locks,
+                serve::peer_uid(),
+                serve::IDLE_EXIT,
+            )
+            .await,
         )
-        .await;
-        served.map_err(|e| e.to_string())
-    })
+    })?;
+    served.map_err(|e| e.to_string())
 }
