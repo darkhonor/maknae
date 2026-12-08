@@ -1,19 +1,30 @@
-//! The gate's two record files: the seen invocation ids and the stop records.
+//! The gate's two record files, the seen invocation ids and the stop records, in a state
+//! directory owned by the helper's effective uid and private to it. Each file is held by the
+//! identity it had when the gate last read or wrote it, so a file removed or replaced after
+//! start refuses every later launch.
 use maknae_config::AgentId;
-use maknae_io::{Anchor, IoError, IoKind, Mode, TargetRequired};
+use maknae_io::{
+    Anchor, AnchorRequired, EntryId, IoError, IoKind, Mode, StrategyPref, TargetRequired,
+};
 use maknae_proto::launch::MAX_OBLIGATION_SPAN;
 use maknae_proto::TaskId;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::Path;
 
 pub(crate) const SEEN_FILE: &str = "seen-ids";
 pub(crate) const STOPS_FILE: &str = "stop-records";
 const RECORD_MAX: u64 = 1 << 20;
 const TASK_KEY: &str = "task:";
+const MERGED_KEY: &str = "merged";
+/// The most stop records the file holds; past it, the oldest task records merge into one
+/// helper-wide cutoff (ADR-0036 residual 17).
+pub const STOP_RECORDS_MAX: usize = 1024;
+const MERGE_BATCH: usize = STOP_RECORDS_MAX / 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileState {
-    Held,
+    Held(EntryId),
     Damaged,
     Gone,
 }
@@ -58,13 +69,32 @@ pub(crate) fn span_ms() -> u64 {
     u64::try_from(MAX_OBLIGATION_SPAN.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn record_target() -> TargetRequired {
-    TargetRequired {
-        owner: None,
-        mode_mask: Some(0o077),
-        nlink_exactly_one: true,
-        regular_file: true,
-        max_bytes: Some(RECORD_MAX),
+/// Records a stop at `now`. Adding a task record to a full file first merges the oldest
+/// `MERGE_BATCH` task records into the one helper-wide cutoff, which covers every obligation
+/// issued at or before the latest of them; a held record is never merged.
+pub(crate) fn add_stop(stops: &mut Stops, key: String, now: u64, hold: bool) {
+    if key.starts_with(TASK_KEY) && !stops.contains_key(&key) && stops.len() >= STOP_RECORDS_MAX {
+        merge_oldest(stops);
+    }
+    let record = stops.entry(key).or_insert((now, hold));
+    record.0 = record.0.max(now);
+    record.1 |= hold;
+}
+
+fn merge_oldest(stops: &mut Stops) {
+    let mut tasks: Vec<(u64, String)> = stops
+        .iter()
+        .filter(|(key, _)| key.starts_with(TASK_KEY))
+        .map(|(key, (at, _))| (*at, key.clone()))
+        .collect();
+    tasks.sort();
+    let mut cutoff = stops.get(MERGED_KEY).map(|(at, _)| *at);
+    for (at, key) in tasks.into_iter().take(MERGE_BATCH) {
+        stops.remove(&key);
+        cutoff = Some(cutoff.map_or(at, |c| c.max(at)));
+    }
+    if let Some(at) = cutoff {
+        stops.insert(MERGED_KEY.into(), (at, false));
     }
 }
 
@@ -99,53 +129,116 @@ impl Records for Stops {
     }
 }
 
-/// `Ok(None)` when the file does not exist.
-fn read_records<R: Records>(dir: &Anchor) -> Result<Option<R>, ()> {
-    match dir.read(Path::new(R::FILE), None, record_target()) {
-        Ok(out) => R::decode(out.value.as_slice()).map(Some).ok_or(()),
-        Err(IoError::Io {
-            kind: IoKind::NotFound,
-            ..
-        }) => Ok(None),
-        Err(_) => Err(()),
-    }
+enum Unreadable {
+    Io(IoError),
+    Undecodable,
 }
 
-pub(crate) fn publish<R: Records>(dir: &Anchor, records: &R) -> Result<(), ()> {
-    let bytes = records.encode().ok_or(())?;
-    dir.publish(Path::new(R::FILE), None, &bytes, Mode(0o600))
-        .map(|_| ())
-        .map_err(|_| ())
+/// The state directory and the uid that must own it and every file in it.
+pub(crate) struct StateDir {
+    dir: Anchor,
+    owner: u32,
 }
 
-/// A file found at start is held; a missing one is created empty, a first run.
-pub(crate) fn first_run<R: Records>(dir: &Anchor) -> FileState {
-    match read_records::<R>(dir) {
-        Ok(Some(_)) => FileState::Held,
-        Ok(None) => match publish(dir, &R::default()) {
-            Ok(()) => FileState::Held,
-            Err(()) => FileState::Damaged,
-        },
-        Err(()) => FileState::Damaged,
+impl StateDir {
+    pub(crate) fn open(path: &Path) -> Result<Self, IoError> {
+        let owner = maknae_io::effective_uid();
+        let dir = maknae_io::open_anchor(
+            path,
+            AnchorRequired {
+                owner: Some(owner),
+                mode_mask: Some(0o077),
+            },
+            StrategyPref::Auto,
+        )?;
+        Ok(Self { dir, owner })
     }
-}
 
-/// The file's records while it is held; a file gone after start, or one that cannot be read,
-/// is `None` from then on.
-pub(crate) fn held_file<R: Records>(dir: &Anchor, state: &mut FileState) -> Option<R> {
-    match state {
-        FileState::Held => {}
-        FileState::Damaged | FileState::Gone => return None,
-    }
-    match read_records(dir) {
-        Ok(Some(records)) => Some(records),
-        Ok(None) => {
-            *state = FileState::Gone;
-            None
+    fn target(&self) -> TargetRequired {
+        TargetRequired {
+            owner: Some(self.owner),
+            mode_mask: Some(0o077),
+            nlink_exactly_one: true,
+            regular_file: true,
+            max_bytes: Some(RECORD_MAX),
         }
-        Err(()) => {
-            *state = FileState::Damaged;
-            None
+    }
+
+    /// `Ok(None)` when the file does not exist.
+    fn read<R: Records>(&self) -> Result<Option<R>, Unreadable> {
+        match self.dir.read(Path::new(R::FILE), None, self.target()) {
+            Ok(out) => R::decode(out.value.as_slice())
+                .map(Some)
+                .ok_or(Unreadable::Undecodable),
+            Err(IoError::Io {
+                kind: IoKind::NotFound,
+                ..
+            }) => Ok(None),
+            Err(e) => Err(Unreadable::Io(e)),
+        }
+    }
+
+    fn identity<R: Records>(&self) -> Option<EntryId> {
+        self.dir.entry_identity(OsStr::new(R::FILE)).ok().flatten()
+    }
+
+    /// The file is held by the identity it has once written; a write that fails, or whose
+    /// result cannot be identified, damages it.
+    pub(crate) fn publish<R: Records>(&self, state: &mut FileState, records: &R) -> Result<(), ()> {
+        let written = records.encode().is_some_and(|bytes| {
+            self.dir
+                .publish(Path::new(R::FILE), None, &bytes, Mode(0o600))
+                .is_ok()
+        });
+        match self.identity::<R>().filter(|_| written) {
+            Some(id) => {
+                *state = FileState::Held(id);
+                Ok(())
+            }
+            None => {
+                *state = FileState::Damaged;
+                Err(())
+            }
+        }
+    }
+
+    /// A file found at start is held; a missing one is created empty, a first run; one that
+    /// does not decode is damaged; one the owner and mode checks refuse refuses the start.
+    pub(crate) fn first_run<R: Records>(&self) -> Result<FileState, IoError> {
+        match self.read::<R>() {
+            Ok(Some(_)) => Ok(self
+                .identity::<R>()
+                .map_or(FileState::Damaged, FileState::Held)),
+            Ok(None) => {
+                let mut state = FileState::Damaged;
+                let _ = self.publish(&mut state, &R::default());
+                Ok(state)
+            }
+            Err(Unreadable::Undecodable) => Ok(FileState::Damaged),
+            Err(Unreadable::Io(e)) => Err(e),
+        }
+    }
+
+    /// The file's records while it is still the file the gate holds. A file gone, replaced, or
+    /// one that cannot be read is `None` from then on.
+    pub(crate) fn held<R: Records>(&self, state: &mut FileState) -> Option<R> {
+        let FileState::Held(id) = *state else {
+            return None;
+        };
+        let read = match self.identity::<R>() {
+            None => {
+                *state = FileState::Gone;
+                return None;
+            }
+            Some(now) if now != id => None,
+            Some(_) => self.read::<R>().ok().flatten(),
+        };
+        match read.filter(|_| self.identity::<R>() == Some(id)) {
+            Some(records) => Some(records),
+            None => {
+                *state = FileState::Damaged;
+                None
+            }
         }
     }
 }

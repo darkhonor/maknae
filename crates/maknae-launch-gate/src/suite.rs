@@ -101,7 +101,10 @@ pub fn rig() -> Rig {
     let kernel = ca.kernel(KEY, None);
     let now = maknae_io::now_since_epoch().expect("a clock").as_millis() as u64;
     Rig {
-        dir: tempfile::tempdir().expect("a state directory"),
+        dir: tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .expect("a state directory private to its owner"),
         ca,
         kernel,
         now: Arc::new(AtomicU64::new(now)),

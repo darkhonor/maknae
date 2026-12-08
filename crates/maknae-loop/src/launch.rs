@@ -4,20 +4,19 @@ use crate::own_credentials::OwnCredentials;
 use maknae_agent::call::{ConfiguredCall, ConfiguredForm};
 use maknae_agent::plane::ConfiguredOutcome;
 use maknae_graph::graph::Graph;
-use maknae_io::credential::{CredentialSlot, DeliveredCredential, LaunchCredentials};
+use maknae_io::credential::{DeliveredCredential, LaunchCredentials};
 use maknae_io::{MaknaeSecret, MaknaeSecretBytes, SecretError};
 use maknae_proto::launch as key;
 use maknae_proto::{InvocationId, ProxyIdentityHex, TaskId, WireAttr, WireObligation};
-use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 /// How often a call waiting on a launch looks at its session's stop flag.
 pub const LAUNCH_STOP_POLL: Duration = Duration::from_millis(100);
 
+use maknae_launch_gate::delivery_slot;
 pub use maknae_launch_gate::{LaunchError, LaunchExit, LaunchInputs, Launched, Launcher};
 
 /// No helper is installed: every launch is refused, and there is nothing to stop.
@@ -184,13 +183,6 @@ async fn own_credentials<O: OwnCredentials>(
     Ok(credentials)
 }
 
-fn delivery_slot(delivery: &str) -> Option<CredentialSlot> {
-    match delivery.strip_prefix("env:") {
-        Some(name) => CredentialSlot::env_var(name).ok(),
-        None => (delivery == "git-credential-file").then_some(CredentialSlot::GitCredentialHelper),
-    }
-}
-
 fn slot_copy(token: &MaknaeSecret) -> Result<DeliveredCredential, SecretError> {
     Ok(MaknaeSecretBytes::new(exact_copy(token.expose().as_bytes()))?.into_delivered())
 }
@@ -241,8 +233,10 @@ pub(crate) fn launch_inputs(catalog: Option<&Graph>, call: &ConfiguredCall) -> L
 mod tests {
     use super::*;
     use crate::own_credentials::{NoOwnCredentials, OwnCredentialError};
+    use maknae_io::credential::CredentialSlot;
     use maknae_io::filter::Source;
     use std::collections::BTreeMap;
+    use tokio::sync::oneshot;
 
     fn signed() -> WireObligation {
         WireObligation {

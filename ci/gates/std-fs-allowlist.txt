@@ -103,10 +103,6 @@ crates/maknae-vault/src/stream.rs|let _ = std::fs::remove_file(&self.path);
 crates/maknae-kernel/src/handler.rs|owner: None,
 crates/maknae-kernel/src/handler.rs|mode_mask: None,
 
-# #771: the launch gate checks its state directory and files by mode only (owner checks are #806's).
-crates/maknae-launch-gate/src/gate.rs|owner: None,
-crates/maknae-launch-gate/src/records.rs|owner: None,
-
 # #806: the behaviour suite's rig (test-support only) sets up workspaces and damaged, removed or
 # replaced state files beside a gate, and reads them back; it never runs in a production graph.
 crates/maknae-launch-gate/src/suite.rs|std::fs::create_dir(&dir).expect("a work dir");

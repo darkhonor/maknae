@@ -12,8 +12,9 @@ pub use gate::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gate::{Observations, Pause};
+pub use records::STOP_RECORDS_MAX;
 
-use maknae_io::credential::LaunchCredentials;
+use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_proto::{InvocationId, TaskId, WireObligation};
 use std::future::Future;
 use std::os::fd::OwnedFd;
@@ -101,6 +102,14 @@ pub trait Launcher: Send {
     ) -> impl Future<Output = Result<Launched, LaunchError>> + Send;
     fn stop_task(&mut self, task: TaskId) -> impl Future<Output = ()> + Send;
     fn stop_all(&mut self) -> impl Future<Output = ()> + Send;
+}
+
+/// The slot a signed `credential.delivery` entry names: `env:<NAME>` or `git-credential-file`.
+pub fn delivery_slot(delivery: &str) -> Option<CredentialSlot> {
+    match delivery.strip_prefix("env:") {
+        Some(name) => CredentialSlot::env_var(name).ok(),
+        None => (delivery == "git-credential-file").then_some(CredentialSlot::GitCredentialHelper),
+    }
 }
 
 #[cfg(test)]

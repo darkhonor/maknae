@@ -3,11 +3,12 @@
 //! dead-man rule, by the kernel's control-plane order and at each launch's deadline. A scope's
 //! stop at time S refuses every obligation it covers issued at or before S, and a non-task stop
 //! holds the rest until its release; the stop records persist beside the seen ids.
-use crate::records::{self, FileState, Held, Seen, Stops};
-use crate::{LaunchExit, LaunchInputs};
+use crate::records::{self, FileState, Held, Seen, StateDir, Stops};
+use crate::{delivery_slot, LaunchExit, LaunchInputs};
 use maknae_config::AgentId;
-use maknae_io::credential::LaunchCredentials;
-use maknae_io::{Anchor, AnchorRequired, IoError, StrategyPref};
+use maknae_io::credential::{CredentialSlot, LaunchCredentials};
+use maknae_io::IoError;
+use maknae_proto::launch::{CREDENTIAL_DELIVERY, NETWORK_VIA, VIA_PROXY};
 use maknae_proto::{
     HelperNotice, InvocationId, LaunchSeq, LauncherId, Notice, StopScope, TaskId, WireAttr,
     WireObligation,
@@ -38,6 +39,7 @@ pub enum Refusal {
     NotMine,
     WorkspaceMismatch,
     Inputs,
+    UnknownLauncher,
 }
 
 /// A `stop_task` or `stop_all` call that reached the gate.
@@ -50,6 +52,7 @@ pub enum StopRequest {
 #[derive(Debug)]
 pub enum GateError {
     StateDir(IoError),
+    StateFile(IoError),
 }
 
 /// Why a running launch must end.
@@ -101,6 +104,7 @@ pub struct Registration {
 
 struct Running {
     launcher: LauncherId,
+    seq: u64,
     task: Option<TaskId>,
     deadline: u64,
     cut: watch::Sender<Option<Cut>>,
@@ -108,8 +112,9 @@ struct Running {
 
 #[derive(Default)]
 struct LauncherState {
-    registered: u64,
     cutoff_all: u64,
+    task_stops: BTreeMap<TaskId, u64>,
+    dropped: bool,
 }
 
 /// What the suite reads back: every refusal, launch, exit and stop the gate saw. Kept only
@@ -176,15 +181,19 @@ impl State {
         }
     }
 
-    /// Every stop cuts a launch registered at or before it, whenever its obligation was issued.
+    /// Every stop cuts a launch registered at or before it, whenever its obligation was issued;
+    /// a launcher's own stops also cut each of its launches numbered at or below the stop's
+    /// `through`, whichever the helper saw first.
     fn cut(&self, reg: &Registration, task: Option<TaskId>) -> bool {
         task.and_then(|t| self.task_cutoffs.get(&t))
             .is_some_and(|cutoff| reg.helper_seq <= *cutoff)
             || reg.helper_seq <= self.cutoff_helper
-            || self
-                .launchers
-                .get(&reg.launcher)
-                .is_none_or(|l| reg.seq <= l.cutoff_all)
+            || self.launchers.get(&reg.launcher).is_none_or(|l| {
+                reg.seq <= l.cutoff_all
+                    || task
+                        .and_then(|t| l.task_stops.get(&t))
+                        .is_some_and(|through| reg.seq <= *through)
+            })
     }
 }
 
@@ -208,7 +217,7 @@ struct Hooks {
 }
 
 pub struct Gate {
-    dir: Anchor,
+    dir: StateDir,
     trust: Arc<TrustBundle>,
     trust_domain: String,
     uid: u32,
@@ -220,9 +229,10 @@ pub struct Gate {
 }
 
 impl Gate {
-    /// `uid` is the subject uid every obligation must name. A missing seen-id or stop-record file
-    /// is a first run; one that cannot be read or decoded refuses every launch and is never
-    /// overwritten.
+    /// `uid` is the subject uid every obligation must name. The state directory and its files
+    /// must be owned by the effective uid and private to it, or the gate does not open. A
+    /// missing seen-id or stop-record file is a first run; one that does not decode refuses
+    /// every launch and is never overwritten.
     pub fn open(
         state_dir: &Path,
         trust: Arc<TrustBundle>,
@@ -231,17 +241,9 @@ impl Gate {
         agents: BTreeMap<AgentId, u32>,
         clock: Clock,
     ) -> Result<Gate, GateError> {
-        let dir = maknae_io::open_anchor(
-            state_dir,
-            AnchorRequired {
-                owner: None,
-                mode_mask: Some(0o022),
-            },
-            StrategyPref::Auto,
-        )
-        .map_err(GateError::StateDir)?;
-        let seen = records::first_run::<Seen>(&dir);
-        let stops = records::first_run::<Stops>(&dir);
+        let dir = StateDir::open(state_dir).map_err(GateError::StateDir)?;
+        let seen = dir.first_run::<Seen>().map_err(GateError::StateFile)?;
+        let stops = dir.first_run::<Stops>().map_err(GateError::StateFile)?;
         Ok(Gate {
             dir,
             trust,
@@ -269,13 +271,18 @@ impl Gate {
     }
 
     /// Counts the launch before any frame of it is read, so a stop that arrives while its frames
-    /// are in flight still cuts it.
+    /// are in flight still cuts it, and a `seq` a stop of its launcher already covers is cut when
+    /// it is admitted. A launcher that was dropped registers nothing more.
     pub fn register(&self, launcher: LauncherId, seq: LaunchSeq) -> Result<Registration, Refusal> {
         let mut st = self.lock();
+        if st.launchers.get(&launcher).is_some_and(|l| l.dropped) {
+            st.journal
+                .note(|o| o.refusals.push(Refusal::UnknownLauncher));
+            return Err(Refusal::UnknownLauncher);
+        }
         st.registered_all += 1;
         let helper_seq = st.registered_all;
-        let l = st.launchers.entry(launcher).or_default();
-        l.registered = l.registered.max(seq.0);
+        st.launchers.entry(launcher).or_default();
         Ok(Registration {
             launcher,
             seq: seq.0,
@@ -326,6 +333,9 @@ impl Gate {
             Duration::from_millis(now),
         )
         .map_err(Refusal::BadSignature)?;
+        if !credentials_match(signed, credentials) {
+            return Err(Refusal::Credentials);
+        }
         let deadline = signed_int(signed, "deadline")
             .and_then(|d| u64::try_from(d).ok())
             .filter(|d| *d > now)
@@ -359,8 +369,7 @@ impl Gate {
             return Err(Refusal::Inputs);
         }
         seen.insert(invocation.0, deadline);
-        if records::publish(&self.dir, &seen).is_err() {
-            st.seen = FileState::Damaged;
+        if self.dir.publish(&mut st.seen, &seen).is_err() {
             return Err(Refusal::Seen);
         }
         #[cfg(any(test, feature = "test-support"))]
@@ -393,6 +402,7 @@ impl Gate {
             invocation,
             Running {
                 launcher: reg.launcher,
+                seq: reg.seq,
                 task,
                 deadline,
                 cut: tx,
@@ -409,7 +419,7 @@ impl Gate {
     /// The seen ids still inside their deadline. A file gone after start, or one that cannot be
     /// read, refuses this launch and every later one.
     fn seen(&self, st: &mut State, now: u64) -> Result<Seen, Refusal> {
-        let mut seen: Seen = records::held_file(&self.dir, &mut st.seen).ok_or(Refusal::Seen)?;
+        let mut seen: Seen = self.dir.held(&mut st.seen).ok_or(Refusal::Seen)?;
         seen.retain(|_, deadline| *deadline > now);
         Ok(seen)
     }
@@ -417,12 +427,10 @@ impl Gate {
     /// The stop records, pruned of every released one older than the longest launch span, under
     /// the seen ids' rules.
     fn stops(&self, st: &mut State, now: u64) -> Result<Stops, Refusal> {
-        let mut stops: Stops =
-            records::held_file(&self.dir, &mut st.stops).ok_or(Refusal::Stops)?;
+        let mut stops: Stops = self.dir.held(&mut st.stops).ok_or(Refusal::Stops)?;
         let before = stops.len();
         stops.retain(|_, (at, held)| *held || at.saturating_add(records::span_ms()) > now);
-        if stops.len() != before && records::publish(&self.dir, &stops).is_err() {
-            st.stops = FileState::Damaged;
+        if stops.len() != before && self.dir.publish(&mut st.stops, &stops).is_err() {
             return Err(Refusal::Stops);
         }
         Ok(stops)
@@ -434,12 +442,8 @@ impl Gate {
         let Ok(mut stops) = self.stops(st, now) else {
             return;
         };
-        let record = stops.entry(key).or_insert((now, hold));
-        record.0 = record.0.max(now);
-        record.1 |= hold;
-        if records::publish(&self.dir, &stops).is_err() {
-            st.stops = FileState::Damaged;
-        }
+        records::add_stop(&mut stops, key, now, hold);
+        let _ = self.dir.publish(&mut st.stops, &stops);
     }
 
     /// Lifts a held stop, keeping its time; false when `key` holds nothing.
@@ -452,9 +456,7 @@ impl Gate {
             Some((_, held)) if *held => *held = false,
             Some(_) | None => return false,
         }
-        if records::publish(&self.dir, &stops).is_err() {
-            st.stops = FileState::Damaged;
-        }
+        let _ = self.dir.publish(&mut st.stops, &stops);
         true
     }
 
@@ -486,31 +488,40 @@ impl Gate {
     }
 
     /// Stops `task`'s launches from every launcher, and refuses every obligation for it issued at
-    /// or before now.
+    /// or before now. A launch of `task` from `launcher` numbered at or below `through` is cut
+    /// even when it reaches the gate after the stop.
     pub fn stop_task(&self, launcher: LauncherId, task: TaskId, through: LaunchSeq) {
-        let _ = (launcher, through);
         let mut st = self.lock();
         st.journal
             .note(|o| o.stop_requests.push(StopRequest::Task(task)));
+        let l = st.launchers.entry(launcher).or_default();
+        if !l.dropped {
+            let cutoff = l.task_stops.entry(task).or_default();
+            *cutoff = (*cutoff).max(through.0);
+        }
         self.stop_task_in(&mut st, task);
     }
 
-    /// Stops what `launcher` registered at or before this call.
+    /// Stops every launch of `launcher` numbered at or below `through`, and remembers `through`
+    /// so such a launch that reaches the gate later is cut too.
     pub fn stop_all(&self, launcher: LauncherId, through: LaunchSeq) {
-        let _ = through;
         let mut st = self.lock();
         st.journal.note(|o| o.stop_requests.push(StopRequest::All));
         let l = st.launchers.entry(launcher).or_default();
-        l.cutoff_all = l.registered;
-        st.stop_where(Cut::Stopped, |r| r.launcher == launcher);
+        l.cutoff_all = l.cutoff_all.max(through.0);
+        st.stop_where(Cut::Stopped, |r| {
+            r.launcher == launcher && r.seq <= through.0
+        });
     }
 
-    /// The dead-man: `launcher`'s connection closed, so everything it registered is cut.
+    /// The dead-man: `launcher`'s connection closed, so everything it registered is cut and it
+    /// registers nothing more.
     pub fn drop_launcher(&self, launcher: LauncherId) {
         let mut st = self.lock();
-        if let Some(l) = st.launchers.get_mut(&launcher) {
-            l.cutoff_all = u64::MAX;
-        }
+        let l = st.launchers.entry(launcher).or_default();
+        l.dropped = true;
+        l.cutoff_all = u64::MAX;
+        l.task_stops.clear();
         st.stop_where(Cut::Stopped, |r| r.launcher == launcher);
         st.journal.note(|o| o.dropped_launchers += 1);
     }
@@ -608,6 +619,35 @@ impl Gate {
 #[cfg(any(test, feature = "test-support"))]
 const PAUSE_MAX: Duration = Duration::from_secs(5);
 
+/// The credential slots are exactly those the signed `credential.delivery` names, and a proxy
+/// identity travels exactly when the signed network route is the proxy.
+fn credentials_match(signed: &WireObligation, credentials: &LaunchCredentials) -> bool {
+    let named: Vec<CredentialSlot> = match signed.params.get(CREDENTIAL_DELIVERY) {
+        None => Vec::new(),
+        Some(WireAttr::Set(delivery)) => {
+            let mut slots = Vec::with_capacity(delivery.len());
+            for d in delivery {
+                match delivery_slot(d) {
+                    Some(slot) if !slots.contains(&slot) => slots.push(slot),
+                    Some(_) | None => return false,
+                }
+            }
+            slots
+        }
+        Some(WireAttr::Str(_) | WireAttr::Int(_) | WireAttr::Bool(_) | WireAttr::List(_)) => {
+            return false
+        }
+    };
+    let given: Vec<&CredentialSlot> = credentials.slots().collect();
+    let proxied = matches!(
+        signed.params.get(NETWORK_VIA),
+        Some(WireAttr::Str(via)) if via == VIA_PROXY
+    );
+    given.len() == named.len()
+        && named.iter().all(|slot| given.contains(&slot))
+        && proxied == credentials.carries_proxy_identity()
+}
+
 pub(crate) fn invocation_of(signed: &WireObligation) -> Option<InvocationId> {
     match signed.params.get("invocation.id")? {
         WireAttr::Str(hex) => InvocationId::parse_hex(hex),
@@ -688,6 +728,437 @@ fn inputs_match(signed: &WireObligation, inputs: &LaunchInputs) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::records::{SEEN_FILE, STOPS_FILE, STOP_RECORDS_MAX};
+    use crate::suite::{rig, task, Rig, MINUTE};
+    use maknae_io::credential::CredentialSlot;
+    use maknae_io::{MaknaeSecretBytes, Zeroizing};
+
+    const SENTINEL: &[u8] = b"sentinel-806-credential";
+
+    fn launcher(n: u8) -> LauncherId {
+        LauncherId([n; 16])
+    }
+
+    fn bare(ob: &WireObligation) -> LaunchCredentials {
+        LaunchCredentials::new(invocation_of(ob).unwrap().0)
+    }
+
+    fn go(
+        g: &Gate,
+        l: u8,
+        seq: u64,
+        ob: &WireObligation,
+        credentials: &LaunchCredentials,
+    ) -> Result<Admitted, Refusal> {
+        let reg = g.register(launcher(l), LaunchSeq(seq))?;
+        g.admit(&reg, ob, credentials, &LaunchInputs::default(), None)
+    }
+
+    fn ran(g: &Gate, admitted: &Admitted) -> bool {
+        admitted.cut.now().is_none()
+            && g.observe()
+                .running
+                .iter()
+                .any(|(id, _)| *id == admitted.invocation)
+    }
+
+    fn cut_at_admission(admitted: &Admitted) -> bool {
+        admitted.cut.now() == Some(Cut::Stopped)
+    }
+
+    fn task_n(n: u16) -> TaskId {
+        let mut id = [0u8; 16];
+        id[..2].copy_from_slice(&n.to_be_bytes());
+        TaskId(id)
+    }
+
+    fn signed_for(r: &Rig, id: u8, task: TaskId) -> WireObligation {
+        r.signed(id, Some(task))
+    }
+
+    fn records_on_disk(r: &Rig) -> Stops {
+        ciborium::from_reader(r.read_state(STOPS_FILE).as_slice()).unwrap()
+    }
+
+    #[test]
+    fn state_files_must_be_owned_by_the_helper_and_private() {
+        let r = rig();
+        let mut empty = Vec::new();
+        ciborium::into_writer(&Seen::new(), &mut empty).unwrap();
+        r.write_state(SEEN_FILE, &empty, 0o644);
+        assert!(
+            matches!(
+                r.open_gate(),
+                Err(GateError::StateFile(IoError::InsecurePermissions { .. }))
+            ),
+            "a group-readable seen-ids file refuses the start"
+        );
+        r.write_state(SEEN_FILE, &empty, 0o600);
+        r.write_state(STOPS_FILE, &empty, 0o640);
+        assert!(matches!(
+            r.open_gate(),
+            Err(GateError::StateFile(IoError::InsecurePermissions { .. }))
+        ));
+        r.write_state(STOPS_FILE, &empty, 0o600);
+        assert!(r.open_gate().is_ok(), "private files open");
+        let perms = std::os::unix::fs::PermissionsExt::from_mode(0o750);
+        std::fs::set_permissions(r.state_dir(), perms).unwrap();
+        assert!(
+            matches!(r.open_gate(), Err(GateError::StateDir(_))),
+            "a group-readable state directory refuses the start"
+        );
+    }
+
+    #[test]
+    fn a_state_file_removed_after_start_refuses_every_launch() {
+        type Damage = fn(&Rig, &str);
+        let damages: [(&str, Damage); 2] = [
+            ("removed", |r, file| r.remove_state(file)),
+            ("replaced", |r, file| {
+                let bytes = r.read_state(file);
+                r.write_state("replacement", &bytes, 0o600);
+                std::fs::rename(r.state_file("replacement"), r.state_file(file)).unwrap();
+            }),
+        ];
+        for (file, refusal) in [(SEEN_FILE, Refusal::Seen), (STOPS_FILE, Refusal::Stops)] {
+            for (how, damage) in damages {
+                let r = rig();
+                let g = r.open_gate().unwrap();
+                let first = r.signed(1, None);
+                assert!(go(&g, 1, 1, &first, &bare(&first)).is_ok(), "{file} {how}");
+                damage(&r, file);
+                for id in [2, 3] {
+                    let ob = r.signed(id, None);
+                    assert_eq!(
+                        go(&g, 1, u64::from(id), &ob, &bare(&ob)).unwrap_err(),
+                        refusal,
+                        "{file} {how}"
+                    );
+                }
+                assert_eq!(g.observe().launches.len(), 1, "{file} {how}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_stop_records_coalesce_at_the_cap() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let merged_before = signed_for(&r, 1, task_n(0));
+        let kept_before = signed_for(&r, 2, task_n(1000));
+        for n in 0..=STOP_RECORDS_MAX as u16 {
+            g.stop_task(launcher(1), task_n(n), LaunchSeq(0));
+            r.advance(1);
+        }
+        let on_disk = records_on_disk(&r);
+        assert!(on_disk.len() <= STOP_RECORDS_MAX, "{}", on_disk.len());
+        assert!(!on_disk.contains_key(&records::task_key(task_n(0))));
+        assert!(on_disk.contains_key(&records::task_key(task_n(1000))));
+        let merged_after = signed_for(&r, 3, task_n(0));
+        for (n, ob) in [merged_before, kept_before].iter().enumerate() {
+            let got = go(&g, 2, n as u64 + 1, ob, &bare(ob)).unwrap();
+            assert!(cut_at_admission(&got), "{ob:?}");
+        }
+        let got = go(&g, 2, 3, &merged_after, &bare(&merged_after)).unwrap();
+        assert!(
+            ran(&g, &got),
+            "an obligation issued after the merged cutoff runs"
+        );
+    }
+
+    #[test]
+    fn a_held_scope_record_is_never_coalesced() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let hobi = maknae_proto::AgentName::parse("hobi").unwrap();
+        g.order(&crate::suite::notice(StopScope::Agent(hobi)));
+        let held_at = r.now();
+        for n in 0..STOP_RECORDS_MAX as u16 {
+            r.advance(1);
+            g.stop_task(launcher(1), task_n(n), LaunchSeq(0));
+        }
+        let on_disk = records_on_disk(&r);
+        assert!(on_disk.len() <= STOP_RECORDS_MAX, "{}", on_disk.len());
+        assert_eq!(on_disk.get("agent:hobi"), Some(&(held_at, true)));
+        r.advance(MINUTE);
+        let fresh = r.signed(1, None);
+        let got = go(&g, 2, 1, &fresh, &bare(&fresh)).unwrap();
+        assert!(cut_at_admission(&got), "the hold survives the merge");
+    }
+
+    #[test]
+    fn a_stop_all_cutoff_cuts_a_later_registration() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        g.stop_all(launcher(1), LaunchSeq(3));
+        let early = r.signed(1, None);
+        let got = go(&g, 1, 2, &early, &bare(&early)).unwrap();
+        assert!(cut_at_admission(&got));
+        assert!(g.observe().launches.is_empty());
+        let later = r.signed(2, None);
+        let got = go(&g, 1, 4, &later, &bare(&later)).unwrap();
+        assert!(ran(&g, &got), "a seq past the cutoff runs");
+        let other = r.signed(3, None);
+        let got = go(&g, 2, 1, &other, &bare(&other)).unwrap();
+        assert!(ran(&g, &got), "another launcher's seq is its own");
+    }
+
+    #[test]
+    fn a_stop_task_cutoff_cuts_a_later_registration_of_that_launcher() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        g.stop_task(launcher(1), task(1), LaunchSeq(2));
+        r.advance(1);
+        let overtaken = r.signed(1, Some(task(1)));
+        let got = go(&g, 1, 2, &overtaken, &bare(&overtaken)).unwrap();
+        assert!(
+            cut_at_admission(&got),
+            "issued after the stop, but at or below the launcher's seq"
+        );
+        let next = r.signed(2, Some(task(1)));
+        let got = go(&g, 1, 3, &next, &bare(&next)).unwrap();
+        assert!(ran(&g, &got), "a seq past the stop runs");
+        let elsewhere = r.signed(3, Some(task(1)));
+        let got = go(&g, 2, 1, &elsewhere, &bare(&elsewhere)).unwrap();
+        assert!(ran(&g, &got), "another launcher's seq is its own");
+        let unrelated = r.signed(4, Some(task(2)));
+        let got = go(&g, 1, 1, &unrelated, &bare(&unrelated)).unwrap();
+        assert!(ran(&g, &got), "another task is not cut");
+    }
+
+    #[test]
+    fn a_dropped_launcher_refuses_later_registrations() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let in_flight = g.register(launcher(1), LaunchSeq(1)).unwrap();
+        g.drop_launcher(launcher(1));
+        assert_eq!(
+            g.register(launcher(1), LaunchSeq(2)).unwrap_err(),
+            Refusal::UnknownLauncher
+        );
+        assert_eq!(g.observe().refusals, [Refusal::UnknownLauncher]);
+        let ob = r.signed(1, None);
+        let got = g
+            .admit(&in_flight, &ob, &bare(&ob), &LaunchInputs::default(), None)
+            .unwrap();
+        assert!(cut_at_admission(&got), "a launch in flight when it dropped");
+        let other = r.signed(2, None);
+        assert!(go(&g, 2, 1, &other, &bare(&other)).is_ok());
+    }
+
+    fn credential(bytes: &[u8]) -> maknae_io::credential::DeliveredCredential {
+        MaknaeSecretBytes::new(Zeroizing::new(bytes.to_vec()))
+            .unwrap()
+            .into_delivered()
+    }
+
+    fn placed(ob: &WireObligation, slots: &[CredentialSlot], proxy: bool) -> LaunchCredentials {
+        let mut lc = bare(ob);
+        for slot in slots {
+            credential(SENTINEL)
+                .deliver_to(&mut lc, slot.clone())
+                .unwrap();
+        }
+        if proxy {
+            credential(b"sentinel-806-proxy").deliver_as_proxy_identity(&mut lc);
+        }
+        lc
+    }
+
+    fn delivering(r: &Rig, id: u8, delivery: &[&str], via: Option<&str>) -> WireObligation {
+        let mut ob = r.unsigned(id, None);
+        ob.params.insert(
+            "credential.source".into(),
+            WireAttr::Str("own-forge".into()),
+        );
+        ob.params.insert(
+            "credential.server".into(),
+            WireAttr::Str("github.com".into()),
+        );
+        ob.params.insert(
+            "credential.delivery".into(),
+            WireAttr::Set(delivery.iter().map(|d| d.to_string()).collect()),
+        );
+        if let Some(via) = via {
+            ob.params
+                .insert("network.via".into(), WireAttr::Str(via.into()));
+        }
+        r.sign(ob)
+    }
+
+    fn env(name: &str) -> CredentialSlot {
+        CredentialSlot::env_var(name).unwrap()
+    }
+
+    #[test]
+    fn an_unnamed_credential_refuses_the_launch() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let plain = r.signed(1, None);
+        let got = go(&g, 1, 1, &plain, &placed(&plain, &[env("GH_TOKEN")], false));
+        assert_eq!(got.unwrap_err(), Refusal::Credentials);
+        let one = delivering(&r, 2, &["env:GH_TOKEN"], None);
+        let extra = placed(&one, &[env("GH_TOKEN"), env("SENTINEL_EXTRA")], false);
+        assert_eq!(
+            go(&g, 1, 2, &one, &extra).unwrap_err(),
+            Refusal::Credentials
+        );
+        assert!(g.observe().launches.is_empty());
+        let exact = delivering(&r, 3, &["env:GH_TOKEN"], None);
+        let given = placed(&exact, &[env("GH_TOKEN")], false);
+        assert!(ran(&g, &go(&g, 1, 3, &exact, &given).unwrap()));
+    }
+
+    #[test]
+    fn a_named_credential_missing_refuses_the_launch() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let both = ["env:GH_TOKEN", "git-credential-file"];
+        let ob = delivering(&r, 1, &both, None);
+        let short = placed(&ob, &[env("GH_TOKEN")], false);
+        assert_eq!(go(&g, 1, 1, &ob, &short).unwrap_err(), Refusal::Credentials);
+        let ob = delivering(&r, 2, &both, None);
+        let none = bare(&ob);
+        assert_eq!(go(&g, 1, 2, &ob, &none).unwrap_err(), Refusal::Credentials);
+        for (id, bad) in [(3, "env:PATH"), (4, "sentinel-806-nowhere")] {
+            let ob = delivering(&r, id, &[bad], None);
+            let given = placed(&ob, &[env("GH_TOKEN")], false);
+            assert_eq!(
+                go(&g, 1, u64::from(id), &ob, &given).unwrap_err(),
+                Refusal::Credentials,
+                "{bad}"
+            );
+        }
+        let mut odd = r.unsigned(5, None);
+        odd.params.insert(
+            "credential.delivery".into(),
+            WireAttr::Str("env:GH_TOKEN".into()),
+        );
+        let odd = r.sign(odd);
+        let given = placed(&odd, &[env("GH_TOKEN")], false);
+        assert_eq!(
+            go(&g, 1, 5, &odd, &given).unwrap_err(),
+            Refusal::Credentials
+        );
+        assert!(g.observe().launches.is_empty());
+        let ob = delivering(&r, 6, &both, None);
+        let given = placed(
+            &ob,
+            &[env("GH_TOKEN"), CredentialSlot::GitCredentialHelper],
+            false,
+        );
+        assert!(ran(&g, &go(&g, 1, 6, &ob, &given).unwrap()));
+    }
+
+    #[test]
+    fn a_proxy_identity_without_network_via_proxy_refuses_the_launch() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        for (id, via) in [(1, None), (2, Some("none"))] {
+            let mut ob = r.unsigned(id, None);
+            if let Some(via) = via {
+                ob.params
+                    .insert("network.via".into(), WireAttr::Str(via.into()));
+            }
+            let ob = r.sign(ob);
+            let given = placed(&ob, &[], true);
+            assert_eq!(
+                go(&g, 1, u64::from(id), &ob, &given).unwrap_err(),
+                Refusal::Credentials,
+                "{via:?}"
+            );
+        }
+        let mut proxied = r.unsigned(3, None);
+        proxied
+            .params
+            .insert("network.via".into(), WireAttr::Str("maknae-proxy".into()));
+        let proxied = r.sign(proxied);
+        assert_eq!(
+            go(&g, 1, 3, &proxied, &bare(&proxied)).unwrap_err(),
+            Refusal::Credentials,
+            "the proxy route needs its identity"
+        );
+        assert!(g.observe().launches.is_empty());
+        let mut proxied = r.unsigned(4, None);
+        proxied
+            .params
+            .insert("network.via".into(), WireAttr::Str("maknae-proxy".into()));
+        let proxied = r.sign(proxied);
+        let given = placed(&proxied, &[], true);
+        assert!(ran(&g, &go(&g, 1, 4, &proxied, &given).unwrap()));
+    }
+
+    fn sentinel_in_state(r: &Rig) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut dirs = vec![r.state_dir()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if std::fs::read(&path)
+                    .unwrap()
+                    .windows(SENTINEL.len())
+                    .any(|w| w == SENTINEL)
+                {
+                    found.push(path.display().to_string());
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_sentinel_credential_never_reaches_the_state_files() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let slot = [env("SENTINEL_TOKEN")];
+        type End = Box<dyn Fn(&Gate, &Rig, LauncherId, &Admitted)>;
+        let ends: Vec<(&str, End)> = vec![
+            (
+                "exit",
+                Box::new(|g, _, _, a| g.finished(a.invocation, LaunchExit::Code(0))),
+            ),
+            (
+                "task stop",
+                Box::new(|g, _, l, a| g.stop_task(l, a.task.unwrap(), LaunchSeq(0))),
+            ),
+            (
+                "stop all",
+                Box::new(|g, _, l, _| g.stop_all(l, LaunchSeq(1))),
+            ),
+            (
+                "deadline",
+                Box::new(|g, r, _, _| {
+                    r.advance(MINUTE);
+                    g.tick();
+                }),
+            ),
+            ("dead-man", Box::new(|g, _, l, _| g.drop_launcher(l))),
+        ];
+        for (n, (how, end)) in ends.into_iter().enumerate() {
+            let id = n as u8 + 1;
+            let ob = {
+                let mut ob = r.unsigned(id, Some(task(id)));
+                ob.params.insert(
+                    "credential.delivery".into(),
+                    WireAttr::Set(vec!["env:SENTINEL_TOKEN".into()]),
+                );
+                r.sign(ob)
+            };
+            let given = placed(&ob, &slot, false);
+            let admitted = go(&g, id, 1, &ob, &given).unwrap();
+            assert!(ran(&g, &admitted), "{how}");
+            end(&g, &r, launcher(id), &admitted);
+            assert!(g.observe().running.is_empty(), "{how}");
+            assert_eq!(sentinel_in_state(&r), Vec::<String>::new(), "{how}");
+        }
+        let refused = r.signed(9, None);
+        let given = placed(&refused, &slot, false);
+        assert!(go(&g, 9, 1, &refused, &given).is_err());
+        assert_eq!(sentinel_in_state(&r), Vec::<String>::new(), "refused");
+    }
 
     #[test]
     fn the_wire_agent_name_rule_is_the_agent_id_rule() {
