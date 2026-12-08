@@ -1288,6 +1288,7 @@ dependencies = [
  "maknae-io",
  "maknae-launch",
  "maknae-launch-gate",
+ "maknae-loop",
  "maknae-proto",
  "maknae-vault",
  "rustix",

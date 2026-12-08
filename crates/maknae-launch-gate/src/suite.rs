@@ -519,15 +519,15 @@ pub async fn an_edited_obligation_is_refused<H: Harness>(start: &impl Fn(&Rig) -
     assert_eq!(running(&h).len(), 1);
 }
 
-async fn mounted(
-    h: &impl Harness,
+async fn mounted<L: Launcher>(
+    l: &mut L,
     ob: WireObligation,
     dir: Option<&Path>,
 ) -> Result<Launched, LaunchError> {
     let id = invocation_of(&ob).unwrap();
     let fd = dir.map(|d| maknae_io::open_directory_for_delegation(d).unwrap());
     launch_with(
-        &mut h.launcher(),
+        l,
         ob,
         LaunchCredentials::new(id.0),
         LaunchInputs::default(),
@@ -543,11 +543,12 @@ pub async fn a_launcher_handed_another_directory_is_refused<H: Harness>(
     let (a, b) = (r.work_dir("a"), r.work_dir("b"));
     let h = start(&r);
     h.target_exit(0);
-    let got = mounted(&h, r.mounting(1, &a), Some(&b)).await;
+    let mut l = h.launcher();
+    let got = mounted(&mut l, r.mounting(1, &a), Some(&b)).await;
     assert_eq!(got.unwrap_err(), LaunchError::Refused);
     assert_eq!(refusals(&h), [Refusal::WorkspaceMismatch]);
     nothing_ran(&h);
-    let got = mounted(&h, r.mounting(2, &a), Some(&a)).await.unwrap();
+    let got = mounted(&mut l, r.mounting(2, &a), Some(&a)).await.unwrap();
     assert_eq!(exit_of(got).await, LaunchExit::Code(0));
 }
 
@@ -558,7 +559,7 @@ pub async fn a_mounting_launch_with_no_descriptor_is_refused<H: Harness>(
     let a = r.work_dir("a");
     let h = start(&r);
     h.target_exit(0);
-    let got = mounted(&h, r.mounting(1, &a), None).await;
+    let got = mounted(&mut h.launcher(), r.mounting(1, &a), None).await;
     assert_eq!(got.unwrap_err(), LaunchError::Refused);
     assert_eq!(refusals(&h), [Refusal::WorkspaceMismatch]);
     nothing_ran(&h);
@@ -576,8 +577,9 @@ pub async fn a_directory_renamed_after_signing_is_launched_on_the_signed_inode<H
     let a = r.work_dir("a");
     let h = start(&r);
     h.target_exit(0);
+    let mut l = h.launcher();
     let got = launch_with(
-        &mut h.launcher(),
+        &mut l,
         first,
         LaunchCredentials::new([1; 16]),
         LaunchInputs::default(),
@@ -586,7 +588,7 @@ pub async fn a_directory_renamed_after_signing_is_launched_on_the_signed_inode<H
     .await
     .unwrap();
     assert_eq!(exit_of(got).await, LaunchExit::Code(0));
-    let got = mounted(&h, second, Some(&a)).await;
+    let got = mounted(&mut l, second, Some(&a)).await;
     assert_eq!(got.unwrap_err(), LaunchError::Refused);
     assert_eq!(refusals(&h), [Refusal::WorkspaceMismatch]);
     assert_eq!(launches(&h).len(), 1);
@@ -1446,7 +1448,8 @@ pub async fn a_full_frame_reaches_the_helper<H: Harness>(start: &impl Fn(&Rig) -
     let h = start(&r);
     h.target_exit(0);
     let started = std::time::Instant::now();
-    let got = launch(&mut h.launcher(), ob).await.unwrap();
+    let mut l = h.launcher();
+    let got = launch(&mut l, ob).await.unwrap();
     assert_eq!(exit_of(got).await, LaunchExit::Code(0));
     assert!(started.elapsed() < IO_BOUND, "{:?}", started.elapsed());
     let over = filled(pad + 64);
