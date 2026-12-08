@@ -3,12 +3,12 @@ mod linux {
     use maknae_config::LaunchFile;
     use maknae_io::credential::LaunchCredentials;
     use maknae_io::RamLocks;
-    use maknae_launch::boot::{boot, GateInputs, SOCKET};
+    use maknae_launch::boot::{boot, BootError, GateInputs, SOCKET};
     use maknae_launch::serve::{peer_uid, serve_for_test, ServeError, Switches};
     use maknae_launch::target::{ScriptedTarget, Target};
     use maknae_launch_gate::suite::{rig, task, Behaviour, Harness, Rig, WAIT};
     use maknae_launch_gate::{
-        invocation_of, Gate, LaunchExit, LaunchInputs, Launcher, StopRequest,
+        invocation_of, Gate, GateError, LaunchExit, LaunchInputs, Launcher, StopRequest,
     };
     use maknae_loop::helper::HelperLauncher;
     use maknae_proto::InvocationId;
@@ -40,22 +40,32 @@ mod linux {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .expect("a private runtime directory");
-        let booted = boot(
-            runtime.path(),
-            &r.state_dir(),
-            &LaunchFile::default(),
-            &[],
-            true,
-            GateInputs {
-                trust: r.trust(),
-                trust_domain: r.trust_domain().into(),
-                uid: r.euid(),
-                is_agent: true,
-                agents: Ok(r.agents()),
-                clock: r.clock(),
-            },
-        )
-        .expect("a boot");
+        let boot_once = || {
+            boot(
+                runtime.path(),
+                &r.state_dir(),
+                &LaunchFile::default(),
+                &[],
+                true,
+                GateInputs {
+                    trust: r.trust(),
+                    trust_domain: r.trust_domain().into(),
+                    uid: r.euid(),
+                    is_agent: true,
+                    agents: Ok(r.agents()),
+                    clock: r.clock(),
+                },
+            )
+        };
+        let deadline = Instant::now() + WAIT;
+        let booted = loop {
+            match boot_once() {
+                Err(BootError::Gate(GateError::Held(_))) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                booted => break booted.expect("a boot once the stopped helper lets go"),
+            }
+        };
         booted.listener.set_nonblocking(true).unwrap();
         let listener = tokio::net::UnixListener::from_std(booted.listener).unwrap();
         let scripted = Arc::new(ScriptedTarget::default());
