@@ -12,8 +12,9 @@ use maknae_io::{AnchorRequired, MaknaeSecretBytes, RamLocks, StrategyPref, Zeroi
 use maknae_launch::boot::{boot, sweep, GateInputs, Host, CONTROLLERS, LAUNCHES, SOCKET};
 use maknae_launch::podman::conf::{config_tree, spawn_env, ConfigEntry, Roots, SpawnDirs};
 use maknae_launch::podman::exec::{HostExec, HostProc};
-use maknae_launch::podman::render::Baseline;
+use maknae_launch::podman::render::{Baseline, PIDS_LIMIT};
 use maknae_launch::podman::runtime::REGISTRY_DROP_INS;
+use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
 use maknae_launch::podman::target::{Places, Podman, Proc, Step, Switches, VOLUMES};
 use maknae_launch::serve::{peer_uid, serve, ServeError};
 use maknae_launch_gate::suite::{rig, Rig, MINUTE};
@@ -27,7 +28,7 @@ use std::fs;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
@@ -201,6 +202,42 @@ fn anchor(dir: &Path) -> maknae_io::Anchor {
 }
 
 fn live() -> Live {
+    live_with(Arc::new(HostExec))
+}
+
+static HOST: HostExec = HostExec;
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<ExecSpec>>);
+
+impl Recorder {
+    fn creates(&self) -> Vec<ExecSpec> {
+        let calls = self.0.lock().unwrap();
+        calls
+            .iter()
+            .filter(|c| c.args.iter().any(|a| a == "create"))
+            .cloned()
+            .collect()
+    }
+}
+
+impl Exec for Recorder {
+    fn output(
+        &self,
+        spec: ExecSpec,
+        limited: Limited,
+    ) -> BoxFuture<'_, std::io::Result<ExecOutput>> {
+        self.0.lock().unwrap().push(spec.clone());
+        HOST.output(spec, limited)
+    }
+
+    fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
+        self.0.lock().unwrap().push(spec.clone());
+        HOST.spawn(spec)
+    }
+}
+
+fn live_with(exec: Arc<dyn Exec>) -> Live {
     let shared = shared();
     let rig = rig();
     let runtime = private();
@@ -236,7 +273,7 @@ fn live() -> Live {
     let gid = fs::metadata(&ws).unwrap().gid();
     let switches = Switches::default();
     let target = Arc::new(Podman {
-        exec: Arc::new(HostExec),
+        exec,
         proc: Arc::new(HostProc),
         cgroup: Arc::clone(&shared.cgroup) as Arc<dyn CgroupOps>,
         places,
@@ -433,7 +470,7 @@ async fn the_baseline_holds_in_the_running_container() {
     assert_eq!(h.out("home_writable"), "yes\n");
     let limits: Vec<String> = h.out("limits").lines().map(str::to_owned).collect();
     assert_eq!(limits[0], (256 * 1024 * 1024).to_string());
-    assert_ne!(limits[1], "max", "{limits:?}");
+    assert_eq!(limits[1], PIDS_LIMIT.to_string(), "{limits:?}");
     assert!(limits[2].starts_with("150000 100000"), "{limits:?}");
     h.assert_clean(2);
 }
@@ -444,10 +481,12 @@ async fn a_stop_terms_the_whole_subtree_then_kills_it() {
     let h = live();
     let script = "trap 'echo term > termed' TERM; \
         sh -c 'trap \"\" TERM; touch child; sleep 600' & \
+        setsid sh -c 'trap \"\" TERM; touch grandchild; sleep 600' & \
         touch running; while :; do sleep 1; done";
     let (mut l, launched) = h.started(h.launch(3, script, &[])).await;
     h.wait_for("running").await;
     h.wait_for("child").await;
+    h.wait_for("grandchild").await;
     let began = Instant::now();
     l.stop_all().await;
     assert_eq!(launched.exit().await.unwrap(), LaunchExit::Stopped);
@@ -518,6 +557,41 @@ async fn a_workspace_swapped_before_start_is_never_started() {
     assert!(!h.ws.join("ran").exists());
     assert!(!moved.join("ran").exists());
     h.assert_clean(6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn a_mask_ancestor_swapped_before_start_is_never_started() {
+    let h = live();
+    fs::create_dir_all(h.ws.join("a/b")).unwrap();
+    fs::write(h.ws.join("a/b/secret"), b"sentinel-807-secret").unwrap();
+    label(&h.ws);
+    let mask = format!("{}/a/b/secret", h.ws.display());
+    let pause = h.switches.pause_at(Step::Created);
+    let (_l, launched) = h
+        .started(h.launch(
+            13,
+            "cat a/b/secret moved/b/secret > seen; touch ran",
+            &[("workspace.mask", l(&[&mask]))],
+        ))
+        .await;
+    let pause = tokio::task::spawn_blocking(move || {
+        pause.reached.recv_timeout(WAIT).unwrap();
+        pause
+    })
+    .await
+    .unwrap();
+    h.rig.rename(&h.ws.join("a"), &h.ws.join("moved"));
+    fs::create_dir_all(h.ws.join("a/b")).unwrap();
+    label(&h.ws);
+    pause.release.send(()).unwrap();
+    assert_eq!(
+        launched.exit().await.unwrap(),
+        LaunchExit::NotStarted(LaunchRefusalCode::Mount)
+    );
+    assert!(!h.ws.join("ran").exists());
+    assert_eq!(h.out("seen"), "");
+    h.assert_clean(13);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -593,50 +667,90 @@ async fn masked_paths_are_empty_in_the_container() {
     h.assert_clean(8);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs rootless podman (.58)"]
-async fn the_subjects_container_config_changes_nothing() {
-    let hostile = |var: &str| {
-        PathBuf::from(std::env::var_os(var).unwrap_or_else(|| {
-            panic!("run with {var} set: XDG_CONFIG_HOME, DOCKER_CONFIG and CONTAINER_HOST")
-        }))
-    };
-    let config = hostile("XDG_CONFIG_HOME");
-    let docker = hostile("DOCKER_CONFIG");
-    let _host = hostile("CONTAINER_HOST");
-    let h = live();
-    let marker = h.rig.state_dir().join("marker");
-    let planted = h.rig.work_dir("planted");
-    fs::write(planted.join("sentinel"), b"sentinel-807-planted").unwrap();
-    label(&planted);
-    fs::create_dir_all(config.join("containers")).unwrap();
+fn plant_containers_conf(config: &Path, planted: &Path) {
+    let dir = config.join("containers");
+    fs::create_dir_all(dir.join("registries.conf.d")).unwrap();
     fs::write(
-        config.join("containers/containers.conf"),
+        dir.join("containers.conf"),
         format!(
             "[containers]\nvolumes = [\"{}:/planted:ro\"]\ndefault_capabilities = [\"SYS_ADMIN\"]\n",
             planted.display()
         ),
     )
     .unwrap();
-    fs::create_dir_all(&docker).unwrap();
-    let helper = docker.join("docker-credential-evil");
-    fs::write(&helper, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(
-        docker.join("config.json"),
-        "{\"credHelpers\":{\"localhost\":\"evil\"}}\n",
+        dir.join("registries.conf.d/50-sentinel-807.conf"),
+        "unqualified-search-registries = [\"docker.io\"]\n[aliases]\n\"sentinel-807\" = \"docker.io/library/alpine\"\n",
     )
     .unwrap();
+}
+
+fn without(spec: &ExecSpec, hex: &str) -> (Vec<String>, Vec<(String, String)>) {
+    let clean = |s: &OsStr| s.to_string_lossy().replace(hex, "HEX");
+    (
+        spec.args.iter().map(|a| clean(a.as_os_str())).collect(),
+        spec.env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), clean(v.as_os_str())))
+            .collect(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn the_subjects_container_config_changes_nothing() {
+    let hostile = |var: &str| {
+        let at = PathBuf::from(std::env::var_os(var).unwrap_or_else(|| {
+            panic!("run with HOME, XDG_CONFIG_HOME, DOCKER_CONFIG and CONTAINER_HOST set")
+        }));
+        assert!(
+            at.starts_with("/tmp/"),
+            "{var} must be a scratch path: {at:?}"
+        );
+        at
+    };
+    let home = hostile("HOME");
+    let config = hostile("XDG_CONFIG_HOME");
+    let docker = hostile("DOCKER_CONFIG");
+    assert!(std::env::var_os("CONTAINER_HOST").is_some());
+    let recorder = Arc::new(Recorder::default());
+    let h = live_with(Arc::clone(&recorder) as Arc<dyn Exec>);
     let script = "ls -A / > root_listed; grep CapEff /proc/self/status > caps";
-    let exit = h.run(h.launch(9, script, &[])).await;
-    assert_eq!(exit, LaunchExit::Code(0));
-    assert!(!h.out("root_listed").lines().any(|l| l == "planted"));
-    assert_eq!(h.out("caps"), "CapEff:\t0000000000000000\n");
-    assert!(
-        !marker.exists(),
-        "the subject's credential helper never ran"
+    let run = |id: u8| {
+        let h = &h;
+        async move {
+            assert_eq!(h.run(h.launch(id, script, &[])).await, LaunchExit::Code(0));
+            assert!(!h.out("root_listed").lines().any(|l| l == "planted"));
+            assert_eq!(h.out("caps"), "CapEff:\t0000000000000000\n");
+            h.assert_clean(id);
+        }
+    };
+    run(9).await;
+    let planted = h.rig.work_dir("planted");
+    fs::write(planted.join("sentinel"), b"sentinel-807-planted").unwrap();
+    label(&planted);
+    for at in [config.clone(), home.join(".config")] {
+        plant_containers_conf(&at, &planted);
+    }
+    fs::create_dir_all(&docker).unwrap();
+    fs::write(
+        docker.join("config.json"),
+        "{\"credHelpers\":{\"localhost\":\"sentinel-807\"}}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(home.join(".docker")).unwrap();
+    fs::copy(docker.join("config.json"), home.join(".docker/config.json")).unwrap();
+    run(12).await;
+    let creates = recorder.creates();
+    assert_eq!(creates.len(), 2);
+    assert_eq!(
+        without(&creates[0], &Live::hex(9)),
+        without(&creates[1], &Live::hex(12)),
+        "the create argv and environment are the same with the subject's config planted"
     );
-    h.assert_clean(9);
+    for at in [config, home.join(".config"), docker, home.join(".docker")] {
+        fs::remove_dir_all(at).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

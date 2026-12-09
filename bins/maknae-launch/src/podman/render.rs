@@ -101,7 +101,6 @@ impl Baseline {
         }
     }
 
-    /// The helper's own baseline: rootless unless it runs as root.
     pub fn for_helper(uid: u32, gid: u32) -> Self {
         Self::new(uid, gid, uid != 0)
     }
@@ -510,7 +509,6 @@ fn volumes<'a>(p: &Params<'a>) -> Result<Vec<Volume<'a>>, RenderRefusal> {
     Ok(out)
 }
 
-/// Each signed volume's directory, relative to the layout's `volumes`, as `render` binds it.
 pub fn volume_dirs(signed: &WireObligation) -> Result<Vec<PathBuf>, RenderRefusal> {
     Ok(volumes(&Params(&signed.params))?
         .into_iter()
@@ -787,6 +785,7 @@ mod tests {
             dirs: vec!["secrets".into(), "a/b".into()],
             files: vec![".env".into(), "app/.env".into()],
             specials: vec!["run/sock".into()],
+            ancestors: Vec::new(),
         }
     }
 

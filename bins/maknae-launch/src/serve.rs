@@ -565,7 +565,8 @@ impl Shared {
                             _ = admitted.cut.wait() => None,
                         };
                         match ended {
-                            Some(code) => LaunchExit::Code(code),
+                            Some(Ok(code)) => LaunchExit::Code(code),
+                            Some(Err(e)) => e.exit(),
                             None => {
                                 running.kill().await;
                                 LaunchExit::Stopped

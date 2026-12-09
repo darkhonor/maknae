@@ -54,7 +54,7 @@ pub trait Target: Send + Sync + 'static {
 /// `wait` and `kill` each end the launch whole: every process, the container and the placed
 /// files are gone when they return.
 pub trait Running: Send {
-    fn wait(&mut self) -> BoxFuture<'_, i32>;
+    fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>>;
     fn kill(&mut self) -> BoxFuture<'_, ()>;
 }
 
@@ -94,7 +94,23 @@ mod scripted {
             LaunchRefusalCode::Mask => TargetError::Mask,
             LaunchRefusalCode::Image => TargetError::Image,
             LaunchRefusalCode::Mount => TargetError::Mount,
-            _ => TargetError::Runtime,
+            LaunchRefusalCode::Runtime => TargetError::Runtime,
+            LaunchRefusalCode::BadSignature
+            | LaunchRefusalCode::Replayed
+            | LaunchRefusalCode::Expired
+            | LaunchRefusalCode::Issued
+            | LaunchRefusalCode::Seen
+            | LaunchRefusalCode::Stops
+            | LaunchRefusalCode::Frame
+            | LaunchRefusalCode::Credentials
+            | LaunchRefusalCode::NotMine
+            | LaunchRefusalCode::WorkspaceMismatch
+            | LaunchRefusalCode::Inputs
+            | LaunchRefusalCode::UnknownLauncher
+            | LaunchRefusalCode::NoRuntime
+            | LaunchRefusalCode::Busy
+            | LaunchRefusalCode::Clock
+            | LaunchRefusalCode::Full => unreachable!("{code:?} is the gate's, not a target's"),
         }
     }
 
@@ -159,10 +175,10 @@ mod scripted {
     }
 
     impl Running for Scripted {
-        fn wait(&mut self) -> BoxFuture<'_, i32> {
+        fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>> {
             Box::pin(async move {
                 match self.behaviour {
-                    Behaviour::Exit(code) => code,
+                    Behaviour::Exit(code) => Ok(code),
                     Behaviour::Run | Behaviour::NotStarted(_) => std::future::pending().await,
                 }
             })
@@ -209,5 +225,12 @@ mod tests {
         ] {
             assert_eq!(scripted::refusal(code).exit(), LaunchExit::NotStarted(code));
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[should_panic(expected = "is the gate's")]
+    fn a_gate_code_is_never_a_scripted_refusal() {
+        scripted::refusal(LaunchRefusalCode::Seen);
     }
 }
