@@ -49,6 +49,12 @@ pub(crate) fn nlink_count(n: nix::libc::nlink_t) -> u64 {
     n as u64
 }
 
+#[allow(clippy::unnecessary_cast)]
+#[inline]
+pub(crate) fn file_id(st: &FileStat) -> (u64, u64) {
+    (st.st_dev as u64, st.st_ino as u64)
+}
+
 // FLAG-DELETION SWEEP — the complete result, both lanes, 2026-08-24.
 //
 // Mutation cannot isolate a single flag: `&` binds tighter than `|`, so every

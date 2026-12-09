@@ -112,6 +112,65 @@ pub(crate) fn pids_in(procs: &str) -> io::Result<Vec<i32>> {
         .collect()
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const MAX_TREE_DEPTH: usize = 32;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) type Children<N> = Option<Vec<(String, N)>>;
+
+/// A cgroup hierarchy as the walks see it; `None` is a cgroup removed under the walk.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) trait Tree {
+    type Node;
+    fn procs(&self, node: &Self::Node) -> io::Result<Option<Vec<i32>>>;
+    fn children(&self, node: &Self::Node) -> io::Result<Children<Self::Node>>;
+    fn signal(&self, pid: i32, signal: Signal) -> io::Result<()>;
+    fn remove(&self, parent: &Self::Node, name: &str) -> io::Result<()>;
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn too_deep(depth: usize) -> io::Result<()> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(io::Error::other("cgroup tree too deep"));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn signal_walk<T: Tree>(
+    tree: &T,
+    node: &T::Node,
+    signal: Signal,
+    depth: usize,
+) -> io::Result<usize> {
+    too_deep(depth)?;
+    let mut sent = 0;
+    for pid in tree.procs(node)?.unwrap_or_default() {
+        match tree.signal(pid, signal) {
+            Ok(()) => sent += 1,
+            Err(e) if matches!(e.raw_os_error(), Some(nix::libc::ESRCH | nix::libc::EPERM)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for (_, child) in tree.children(node)?.unwrap_or_default() {
+        sent += signal_walk(tree, &child, signal, depth + 1)?;
+    }
+    Ok(sent)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn remove_walk<T: Tree>(tree: &T, node: &T::Node, depth: usize) -> io::Result<()> {
+    too_deep(depth)?;
+    for (name, child) in tree.children(node)?.unwrap_or_default() {
+        remove_walk(tree, &child, depth + 1)?;
+        match tree.remove(node, &name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            r => r?,
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(test, feature = "test-support"))]
 mod fake {
     use super::*;
@@ -334,6 +393,106 @@ mod tests {
         for bad in ["0\n", "-1\n", "x\n", "1 2\n"] {
             assert!(pids_in(bad).is_err(), "{bad:?}");
         }
+    }
+
+    struct FakeTree {
+        procs: std::collections::HashMap<&'static str, Option<Vec<i32>>>,
+        children: std::collections::HashMap<&'static str, Option<Vec<&'static str>>>,
+        refuse: Vec<(i32, i32)>,
+        unremovable: Vec<(&'static str, i32)>,
+        signalled: std::sync::Mutex<Vec<i32>>,
+        removed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Tree for FakeTree {
+        type Node = &'static str;
+
+        fn procs(&self, node: &&'static str) -> io::Result<Option<Vec<i32>>> {
+            Ok(self.procs.get(node).cloned().unwrap_or(Some(vec![])))
+        }
+
+        fn children(&self, node: &&'static str) -> io::Result<Children<&'static str>> {
+            Ok(self
+                .children
+                .get(node)
+                .cloned()
+                .unwrap_or(Some(vec![]))
+                .map(|c| c.into_iter().map(|n| (n.to_owned(), n)).collect()))
+        }
+
+        fn signal(&self, pid: i32, _signal: Signal) -> io::Result<()> {
+            if let Some((_, errno)) = self.refuse.iter().find(|(p, _)| *p == pid) {
+                return Err(io::Error::from_raw_os_error(*errno));
+            }
+            self.signalled.lock().unwrap().push(pid);
+            Ok(())
+        }
+
+        fn remove(&self, _parent: &&'static str, name: &str) -> io::Result<()> {
+            if let Some((_, errno)) = self.unremovable.iter().find(|(n, _)| *n == name) {
+                return Err(io::Error::from_raw_os_error(*errno));
+            }
+            self.removed.lock().unwrap().push(name.to_owned());
+            Ok(())
+        }
+    }
+
+    fn tree() -> FakeTree {
+        FakeTree {
+            procs: [
+                ("launch", Some(vec![1])),
+                ("gone", None),
+                ("a", Some(vec![2, 3, 4, 6])),
+                ("b", Some(vec![5])),
+            ]
+            .into(),
+            children: [
+                ("launch", Some(vec!["a", "gone", "b"])),
+                ("a", Some(vec!["a1"])),
+                ("b", None),
+            ]
+            .into(),
+            refuse: vec![(3, nix::libc::EPERM), (6, nix::libc::ESRCH)],
+            unremovable: vec![("gone", nix::libc::ENOENT)],
+            signalled: Default::default(),
+            removed: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_vanished_cgroup_or_a_refused_pid_does_not_stop_the_others() {
+        let t = tree();
+        assert_eq!(signal_walk(&t, &"launch", Signal::Term, 0).unwrap(), 4);
+        assert_eq!(*t.signalled.lock().unwrap(), vec![1, 2, 4, 5]);
+        remove_walk(&t, &"launch", 0).unwrap();
+        assert_eq!(*t.removed.lock().unwrap(), vec!["a1", "a", "b"]);
+    }
+
+    #[test]
+    fn any_other_failure_stops_the_walk() {
+        let mut t = tree();
+        t.refuse.push((2, nix::libc::EINVAL));
+        assert_eq!(
+            signal_walk(&t, &"launch", Signal::Term, 0)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(nix::libc::EINVAL)
+        );
+        t.unremovable.push(("a1", nix::libc::EBUSY));
+        assert_eq!(
+            remove_walk(&t, &"launch", 0).unwrap_err().raw_os_error(),
+            Some(nix::libc::EBUSY)
+        );
+        assert!(t.removed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_tree_deeper_than_the_bound_is_refused() {
+        let t = tree();
+        assert!(signal_walk(&t, &"a1", Signal::Term, MAX_TREE_DEPTH).is_ok());
+        assert!(signal_walk(&t, &"a1", Signal::Term, MAX_TREE_DEPTH + 1).is_err());
+        assert!(remove_walk(&t, &"a1", MAX_TREE_DEPTH).is_ok());
+        assert!(remove_walk(&t, &"a1", MAX_TREE_DEPTH + 1).is_err());
     }
 
     #[test]

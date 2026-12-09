@@ -99,6 +99,7 @@ fn usable_server<'a>(
             b.is_ascii_whitespace()
                 || b.is_ascii_control()
                 || matches!(b, b'@' | b'/' | b'?' | b'#')
+                || (b == b':' && *slot == CredentialSlot::Netrc)
         });
     if bad {
         return Err(forbidden(slot));
@@ -388,11 +389,8 @@ impl Drop for Placement {
 
 type DirId = (u64, u64);
 
-// The stat field types differ on macOS, where these casts are not no-ops.
-#[allow(clippy::unnecessary_cast)]
 fn dir_id<F: AsFd>(fd: &F) -> nix::Result<DirId> {
-    let st = crate::syscall::fstat(&fd)?;
-    Ok((st.st_dev as u64, st.st_ino as u64))
+    Ok(crate::syscall::file_id(&crate::syscall::fstat(&fd)?))
 }
 
 fn descends(child: DirId, device: u64, ancestors: &[DirId]) -> bool {
@@ -511,6 +509,9 @@ fn zero_file(
     let st = crate::syscall::fstat(&fd)?;
     if crate::dir::kind_of_mode(crate::syscall::mode_bits(st.st_mode)) != Kind::File {
         return Err(nix::errno::Errno::EINVAL);
+    }
+    if crate::syscall::nlink_count(st.st_nlink) >= 2 {
+        return Err(nix::errno::Errno::EMLINK);
     }
     let len = usize::try_from(st.st_size).map_err(|_| nix::errno::Errno::EFBIG)?;
     for start in (0..len).step_by(ZEROS.len()) {
@@ -716,6 +717,63 @@ mod tests {
         assert!(matches!(r, Err(PlacementError::TooLong)), "{r:?}");
     }
 
+    const IMAGE: &str = "registry.access.redhat.com/ubi9/ubi@sha256:16e9e43d99e181463513cc84a514859b1abb9460f1c4d9e208da4b4e51cd5cc3";
+
+    fn podman_env(env_file: &Path) -> Vec<u8> {
+        let out = crate::program::command(crate::program::Program::Podman)
+            .args([
+                "run",
+                "--rm",
+                "--pull=never",
+                "--network=none",
+                "--env-file",
+            ])
+            .arg(env_file)
+            .args([IMAGE, "/usr/bin/env"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    fn has_line(out: &[u8], line: &[u8]) -> bool {
+        out.split(|b| *b == b'\n').any(|l| l == line)
+    }
+
+    #[test]
+    #[ignore = "needs rootless podman (.58)"]
+    fn podman_reads_a_placed_env_value_byte_exact() {
+        let value = b"\"lead # hash 'single' = eq  two  spaces\" tail ";
+        let (_t, _a, r) = place_with(&[(env("MAKNAE_807"), value)], None);
+        let p = r.unwrap();
+        let out = podman_env(p.view().env.as_ref().unwrap());
+        assert!(
+            has_line(&out, &[b"MAKNAE_807=".as_slice(), value].concat()),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    #[ignore = "needs rootless podman (.58)"]
+    fn podman_accepts_the_longest_env_line_place_allows() {
+        let name = "MAKNAE_807";
+        let fits = vec![b'x'; MAX_ENV_LINE - name.len() - 2];
+        let (_t, _a, r) = place_with(&[(env(name), &fits)], None);
+        let p = r.unwrap();
+        let file = p.view().env.unwrap();
+        assert_eq!(read(&file).len(), MAX_ENV_LINE);
+        let out = podman_env(&file);
+        assert!(has_line(&out, &[b"MAKNAE_807=".as_slice(), &fits].concat()));
+        let over = vec![b'x'; fits.len() + 1];
+        let (_t, _a, r) = place_with(&[(env(name), &over)], None);
+        assert!(matches!(r, Err(PlacementError::TooLong)), "{r:?}");
+    }
+
     #[test]
     fn a_git_helper_without_a_server_is_refused() {
         for slot in [CredentialSlot::GitCredentialHelper, CredentialSlot::Netrc] {
@@ -733,6 +791,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_netrc_server_with_a_port_is_refused() {
+        let (_t, _a, r) = place_with(&[(CredentialSlot::Netrc, b"v")], Some("h:8443"));
+        assert!(
+            matches!(
+                r,
+                Err(PlacementError::Forbidden {
+                    slot: CredentialSlot::Netrc
+                })
+            ),
+            "{r:?}"
+        );
+        let (_t, _a, r) = place_with(
+            &[(CredentialSlot::GitCredentialHelper, b"v")],
+            Some("h:8443"),
+        );
+        assert!(r.is_ok());
     }
 
     #[test]
@@ -959,6 +1036,21 @@ mod tests {
         assert!(!descends((1, 3), 1, &ancestors));
         assert!(!descends((1, 2), 1, &ancestors));
         assert!(!descends((2, 5), 1, &ancestors));
+    }
+
+    #[test]
+    fn a_wipe_never_writes_through_a_hard_link() {
+        let (_t, a) = fixture();
+        let p = place(&a, "launch", &creds(&[]), None, Some(b"s"), &[]).unwrap();
+        let root = p.view().dir;
+        let outside = a.path().join("outside");
+        std::fs::write(&outside, b"keep-807").unwrap();
+        std::fs::hard_link(&outside, root.join("planted")).unwrap();
+        let report = p.wipe();
+        assert_eq!(read(&outside), b"keep-807");
+        assert_eq!(report.failed, vec![PathBuf::from("planted")]);
+        assert_eq!(report.files, 1);
+        assert!(!root.exists());
     }
 
     #[test]

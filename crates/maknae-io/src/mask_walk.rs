@@ -22,6 +22,8 @@ pub struct MaskSet {
 #[derive(Debug, PartialEq, Eq)]
 pub enum WalkError {
     TooLarge,
+    /// A link whose own path a pattern names; the runtime would mount over its target.
+    MaskedSymlink(PathBuf),
     Io(IoError),
 }
 
@@ -128,6 +130,7 @@ impl Walk {
                         self.linked.push((id, path));
                     }
                 }
+                Kind::Symlink if matches(&path) => return Err(WalkError::MaskedSymlink(path)),
                 Kind::Symlink => {}
                 Kind::Other => self.set.specials.push(path),
             }
@@ -144,21 +147,17 @@ fn dir_flags() -> nix::fcntl::OFlag {
         .union(OFlag::O_CLOEXEC)
 }
 
-// The stat field types differ on macOS, where these casts are not no-ops.
-#[allow(clippy::unnecessary_cast)]
 fn dir_id<F: AsFd>(dir: &F, path: &Path) -> Result<FileId, IoError> {
     let st = crate::syscall::fstat(dir)
         .map_err(|e| crate::checks::map_errno_no_disambiguation(e, path))?;
-    Ok((st.st_dev as u64, st.st_ino as u64))
+    Ok(crate::syscall::file_id(&st))
 }
 
-// The stat field types differ on macOS, where these casts are not no-ops.
-#[allow(clippy::unnecessary_cast)]
 fn identity<F: AsFd>(dir: &F, name: &OsStr, path: &Path) -> Result<(FileId, bool), IoError> {
     let st = crate::syscall::fstatat_nofollow(dir, name)
         .map_err(|e| crate::checks::map_errno_no_disambiguation(e, path))?;
     Ok((
-        (st.st_dev as u64, st.st_ino as u64),
+        crate::syscall::file_id(&st),
         crate::syscall::nlink_count(st.st_nlink) >= 2,
     ))
 }
@@ -279,7 +278,10 @@ mod tests {
         .unwrap();
         assert_eq!(set.files, paths(&["real/.env"]));
         assert!(set.dirs.is_empty() && set.specials.is_empty());
-        assert!(asked.borrow().iter().all(|p| !p.starts_with("out")));
+        assert!(asked
+            .borrow()
+            .iter()
+            .all(|p| p == Path::new("out") || !p.starts_with("out")));
     }
 
     #[test]
@@ -344,6 +346,31 @@ mod tests {
             walk(&fd, &named(&["secrets"]), 4).unwrap().dirs,
             paths(&["secrets"])
         );
+    }
+
+    #[test]
+    fn a_symlink_whose_name_matches_a_mask_pattern_refuses_the_walk() {
+        let (t, fd) = ws();
+        let root = t.path();
+        std::fs::create_dir(root.join("cfg")).unwrap();
+        std::fs::write(root.join("cfg/prod"), b"secret").unwrap();
+        std::os::unix::fs::symlink("prod", root.join("cfg/.env")).unwrap();
+        assert_eq!(
+            walk(&fd, &named(&[".env"]), MAX_WALK_ENTRIES),
+            Err(WalkError::MaskedSymlink(PathBuf::from("cfg/.env")))
+        );
+    }
+
+    #[test]
+    fn a_matching_symlink_under_a_masked_directory_does_not_refuse() {
+        let (t, fd) = ws();
+        let root = t.path();
+        std::fs::create_dir(root.join("secrets")).unwrap();
+        std::fs::write(root.join("secrets/prod"), b"secret").unwrap();
+        std::os::unix::fs::symlink("prod", root.join("secrets/.env")).unwrap();
+        let set = walk(&fd, &named(&["secrets", ".env"]), MAX_WALK_ENTRIES).unwrap();
+        assert_eq!(set.dirs, paths(&["secrets"]));
+        assert!(set.files.is_empty() && set.specials.is_empty());
     }
 
     #[test]

@@ -1083,16 +1083,17 @@ impl Anchor {
 
     /// The identity of the entry `name` names in this directory, never following
     /// a symlink; `None` when there is no such entry.
-    // The stat field types differ on macOS, where these casts are not no-ops.
-    #[allow(clippy::unnecessary_cast)]
     pub fn entry_identity(&self, name: &std::ffi::OsStr) -> Result<Option<EntryId>, IoError> {
         let name = self.one_component(name)?;
         match syscall::fstatat_nofollow(&self.fd, name) {
-            Ok(st) => Ok(Some(EntryId {
-                dev: st.st_dev as u64,
-                ino: st.st_ino as u64,
-                socket: st.st_mode & nix::libc::S_IFMT == nix::libc::S_IFSOCK,
-            })),
+            Ok(st) => {
+                let (dev, ino) = syscall::file_id(&st);
+                Ok(Some(EntryId {
+                    dev,
+                    ino,
+                    socket: st.st_mode & nix::libc::S_IFMT == nix::libc::S_IFSOCK,
+                }))
+            }
             Err(nix::errno::Errno::ENOENT) => Ok(None),
             Err(e) => Err(crate::checks::map_errno_no_disambiguation(
                 e,

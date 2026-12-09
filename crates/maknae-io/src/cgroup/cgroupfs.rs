@@ -8,14 +8,13 @@ use nix::sys::stat::Mode as NixMode;
 use nix::unistd::UnlinkatFlags;
 
 use super::{
-    checked_name, child_relative, own_relative, pids_in, populated_in, subtree_control, CgroupOps,
-    Signal,
+    checked_name, child_relative, own_relative, pids_in, populated_in, remove_walk, signal_walk,
+    subtree_control, CgroupOps, Children, Signal, Tree,
 };
 use crate::anchor::Kind;
 
 const ROOT: &str = "/sys/fs/cgroup";
 const MAX_ATTRIBUTE: usize = 1 << 20;
-const MAX_DEPTH: usize = 32;
 
 /// A cgroup v2 directory, held open from its parent's descriptor without following a link.
 #[derive(Debug)]
@@ -82,8 +81,13 @@ fn write_attr<F: AsFd>(dir: &F, name: &str, value: &[u8]) -> io::Result<()> {
 }
 
 fn subdirs<F: AsFd>(dir: &F) -> io::Result<Vec<String>> {
-    let entries = crate::dir::enumerate_fd(dir, Path::new(ROOT))
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let entries = crate::dir::enumerate_fd(dir, Path::new(ROOT)).map_err(|e| match e {
+        crate::IoError::Io {
+            kind: crate::IoKind::NotFound,
+            ..
+        } => io::Error::from(io::ErrorKind::NotFound),
+        e => io::Error::other(format!("{e:?}")),
+    })?;
     Ok(entries
         .into_iter()
         .filter(|e| e.kind == Kind::Dir && e.name != OsStr::new(".") && e.name != OsStr::new(".."))
@@ -91,40 +95,49 @@ fn subdirs<F: AsFd>(dir: &F) -> io::Result<Vec<String>> {
         .collect())
 }
 
-fn signal_tree<F: AsFd>(
-    dir: &F,
-    signal: rustix::process::Signal,
-    depth: usize,
-) -> io::Result<usize> {
-    if depth > MAX_DEPTH {
-        return Err(io::Error::other("cgroup tree too deep"));
+fn gone<T>(r: io::Result<T>) -> io::Result<Option<T>> {
+    match r {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        r => r.map(Some),
     }
-    let mut sent = 0;
-    for pid in pids_in(&read_attr(dir, "cgroup.procs")?)? {
-        let Some(pid) = rustix::process::Pid::from_raw(pid) else {
-            continue;
-        };
-        match rustix::process::kill_process(pid, signal) {
-            Ok(()) => sent += 1,
-            Err(rustix::io::Errno::SRCH) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    for name in subdirs(dir)? {
-        sent += signal_tree(&open_dir(dir, &name)?, signal, depth + 1)?;
-    }
-    Ok(sent)
 }
 
-fn remove_children<F: AsFd>(dir: &F, depth: usize) -> io::Result<()> {
-    if depth > MAX_DEPTH {
-        return Err(io::Error::other("cgroup tree too deep"));
+struct Live;
+
+impl Tree for Live {
+    type Node = OwnedFd;
+
+    fn procs(&self, node: &OwnedFd) -> io::Result<Option<Vec<i32>>> {
+        gone(read_attr(node, "cgroup.procs"))?
+            .map(|text| pids_in(&text))
+            .transpose()
     }
-    for name in subdirs(dir)? {
-        remove_children(&open_dir(dir, &name)?, depth + 1)?;
-        nix::unistd::unlinkat(dir, name.as_str(), UnlinkatFlags::RemoveDir).map_err(errno)?;
+
+    fn children(&self, node: &OwnedFd) -> io::Result<Children<OwnedFd>> {
+        let Some(names) = gone(subdirs(node))? else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(fd) = gone(open_dir(node, &name))? {
+                out.push((name, fd));
+            }
+        }
+        Ok(Some(out))
     }
-    Ok(())
+
+    fn signal(&self, pid: i32, signal: Signal) -> io::Result<()> {
+        let pid = rustix::process::Pid::from_raw(pid).ok_or_else(|| io::Error::other("pid"))?;
+        let signal = match signal {
+            Signal::Term => rustix::process::Signal::TERM,
+            Signal::Kill => rustix::process::Signal::KILL,
+        };
+        rustix::process::kill_process(pid, signal).map_err(Into::into)
+    }
+
+    fn remove(&self, parent: &OwnedFd, name: &str) -> io::Result<()> {
+        nix::unistd::unlinkat(parent, name, UnlinkatFlags::RemoveDir).map_err(errno)
+    }
 }
 
 fn make_child<F: AsFd>(dir: &F, name: &str) -> io::Result<OwnedFd> {
@@ -194,11 +207,7 @@ impl CgroupOps for Cgroupfs {
     }
 
     fn signal_subtree(&self, signal: Signal) -> io::Result<usize> {
-        let signal = match signal {
-            Signal::Term => rustix::process::Signal::TERM,
-            Signal::Kill => rustix::process::Signal::KILL,
-        };
-        signal_tree(&self.dir, signal, 0)
+        signal_walk(&Live, &self.dir, signal, 0)
     }
 
     fn kill(&self) -> io::Result<()> {
@@ -206,7 +215,7 @@ impl CgroupOps for Cgroupfs {
     }
 
     fn remove_subtree(&self) -> io::Result<()> {
-        remove_children(&self.dir, 0)?;
+        remove_walk(&Live, &self.dir, 0)?;
         let Some((parent, name)) = &self.parent else {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
