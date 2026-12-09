@@ -473,6 +473,14 @@ mod tests {
     }
 
     #[test]
+    fn display_covers_invalid_launch_file() {
+        assert_eq!(
+            ConfigError::InvalidLaunchFile("'swap' must be a mapping".into()).to_string(),
+            "launch.yaml: 'swap' must be a mapping"
+        );
+    }
+
+    #[test]
     fn display_covers_user_providers() {
         let s = format!(
             "{}",
