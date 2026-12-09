@@ -1,0 +1,36 @@
+[package]
+name = "maknae-launch"
+publish.workspace = true
+description = "The per-uid launch helper (#806): it serves the launch protocol on its uid's socket, passes each launch through maknae-launch-gate and hands what the gate admits to its runtime target."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "maknae-launch"
+path = "src/main.rs"
+
+[features]
+test-support = ["maknae-launch-gate/test-support", "maknae-io/test-support"]
+
+[dependencies]
+maknae-config = { path = "../../crates/maknae-config" }
+maknae-crypto = { path = "../../crates/maknae-crypto" }
+maknae-io = { path = "../../crates/maknae-io" }
+maknae-launch-gate = { path = "../../crates/maknae-launch-gate" }
+maknae-proto = { path = "../../crates/maknae-proto" }
+maknae-vault = { path = "../../crates/maknae-vault" }
+rustix = { version = "1", default-features = false, features = ["std", "net", "fs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+
+[dev-dependencies]
+maknae-launch = { path = ".", features = ["test-support"] }
+maknae-launch-gate = { path = "../../crates/maknae-launch-gate", features = ["test-support"] }
+maknae-loop = { path = "../../crates/maknae-loop" }
+maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
+tempfile = "3"

@@ -4,102 +4,20 @@ use crate::own_credentials::OwnCredentials;
 use maknae_agent::call::{ConfiguredCall, ConfiguredForm};
 use maknae_agent::plane::ConfiguredOutcome;
 use maknae_graph::graph::Graph;
-use maknae_io::credential::{CredentialSlot, DeliveredCredential, LaunchCredentials};
+use maknae_io::credential::{DeliveredCredential, LaunchCredentials};
 use maknae_io::{MaknaeSecret, MaknaeSecretBytes, SecretError};
 use maknae_proto::launch as key;
 use maknae_proto::{InvocationId, ProxyIdentityHex, TaskId, WireAttr, WireObligation};
-use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 /// How often a call waiting on a launch looks at its session's stop flag.
 pub const LAUNCH_STOP_POLL: Duration = Duration::from_millis(100);
 
-/// The call's stdin and file slot contents, which the helper checks against the signed hashes.
-/// Each file is keyed by its signed `files.path`, and the helper matches it by that path, never
-/// by position.
-#[derive(Default)]
-pub struct LaunchInputs {
-    pub stdin: Option<Zeroizing<Vec<u8>>>,
-    pub files: Vec<(String, Zeroizing<Vec<u8>>)>,
-}
-
-impl std::fmt::Debug for LaunchInputs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LaunchInputs")
-            .field(
-                "stdin",
-                &self.stdin.as_ref().map(|b| format!("<{} bytes>", b.len())),
-            )
-            .field(
-                "files",
-                &self
-                    .files
-                    .iter()
-                    .map(|(name, b)| format!("{name}: <{} bytes>", b.len()))
-                    .collect::<Vec<_>>(),
-            )
-            .finish()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaunchExit {
-    Code(i32),
-    Stopped,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaunchError {
-    NoHelper,
-    Refused,
-    Lost,
-}
-
-/// A launch the helper accepted; [`Launched::exit`] waits for how it ended.
-#[derive(Debug)]
-pub struct Launched {
-    pub invocation: InvocationId,
-    exit: oneshot::Receiver<LaunchExit>,
-}
-
-impl Launched {
-    pub fn new(invocation: InvocationId, exit: oneshot::Receiver<LaunchExit>) -> Self {
-        Self { invocation, exit }
-    }
-
-    /// `Lost` when the helper dropped the launch without saying how it ended.
-    pub async fn exit(self) -> Result<LaunchExit, LaunchError> {
-        self.exit.await.map_err(|_| LaunchError::Lost)
-    }
-}
-
-/// Dropping the launcher closes its connection, and the helper then stops everything it started.
-///
-/// A launch is registered with the helper before its first await, so dropping its future at any
-/// await leaves a launch `stop_all` reaches. `stop_task(t)` is helper-wide:
-/// it stops `t`'s launches from every launcher, and refuses every obligation for `t` whose signed
-/// `issued` is at or before the stop, across a helper restart. `stop_all` stops what this
-/// launcher registered at or before it.
-///
-/// The helper checks `inputs` against the signed `stdin.sha256`, and each file against the
-/// `files.sha256` entry beside its own `files.path`, in any order.
-///
-/// `launch` must return within a bound the implementation sets (#755).
-pub trait Launcher: Send {
-    fn launch(
-        &mut self,
-        signed: WireObligation,
-        credentials: LaunchCredentials,
-        inputs: LaunchInputs,
-        workspace: Option<OwnedFd>,
-    ) -> impl Future<Output = Result<Launched, LaunchError>> + Send;
-    fn stop_task(&mut self, task: TaskId) -> impl Future<Output = ()> + Send;
-    fn stop_all(&mut self) -> impl Future<Output = ()> + Send;
-}
+use maknae_launch_gate::{delivery_slot, invocation_of};
+pub use maknae_launch_gate::{LaunchError, LaunchExit, LaunchInputs, Launched, Launcher};
 
 /// No helper is installed: every launch is refused, and there is nothing to stop.
 #[derive(Debug, Default, Clone, Copy)]
@@ -265,13 +183,6 @@ async fn own_credentials<O: OwnCredentials>(
     Ok(credentials)
 }
 
-fn delivery_slot(delivery: &str) -> Option<CredentialSlot> {
-    match delivery.strip_prefix("env:") {
-        Some(name) => CredentialSlot::env_var(name).ok(),
-        None => (delivery == "git-credential-file").then_some(CredentialSlot::GitCredentialHelper),
-    }
-}
-
 fn slot_copy(token: &MaknaeSecret) -> Result<DeliveredCredential, SecretError> {
     Ok(MaknaeSecretBytes::new(exact_copy(token.expose().as_bytes()))?.into_delivered())
 }
@@ -280,13 +191,6 @@ fn exact_copy(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut copy = Zeroizing::new(Vec::with_capacity(bytes.len()));
     copy.extend_from_slice(bytes);
     copy
-}
-
-fn invocation_of(signed: &WireObligation) -> Option<InvocationId> {
-    match signed.params.get("invocation.id")? {
-        WireAttr::Str(hex) => InvocationId::parse_hex(hex),
-        WireAttr::Int(_) | WireAttr::Bool(_) | WireAttr::Set(_) | WireAttr::List(_) => None,
-    }
 }
 
 /// The call's stdin and file slot contents, by the catalog's placement of each slot.
@@ -322,8 +226,10 @@ pub(crate) fn launch_inputs(catalog: Option<&Graph>, call: &ConfiguredCall) -> L
 mod tests {
     use super::*;
     use crate::own_credentials::{NoOwnCredentials, OwnCredentialError};
+    use maknae_io::credential::CredentialSlot;
     use maknae_io::filter::Source;
     use std::collections::BTreeMap;
+    use tokio::sync::oneshot;
 
     fn signed() -> WireObligation {
         WireObligation {
@@ -347,23 +253,6 @@ mod tests {
         assert_eq!(got.unwrap_err(), LaunchError::NoHelper);
         helper.stop_task(TaskId([1; 16])).await;
         helper.stop_all().await;
-    }
-
-    #[tokio::test]
-    async fn a_launched_handle_whose_helper_vanished_is_lost() {
-        let (tx, rx) = oneshot::channel();
-        drop(tx);
-        let gone = Launched::new(InvocationId([3; 16]), rx);
-        assert_eq!(gone.invocation, InvocationId([3; 16]));
-        assert_eq!(gone.exit().await, Err(LaunchError::Lost));
-        for exit in [LaunchExit::Code(4), LaunchExit::Stopped] {
-            let (tx, rx) = oneshot::channel();
-            tx.send(exit).unwrap();
-            assert_eq!(
-                Launched::new(InvocationId([3; 16]), rx).exit().await,
-                Ok(exit)
-            );
-        }
     }
 
     const INVOCATION: &str = "07070707070707070707070707070707";

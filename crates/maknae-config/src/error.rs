@@ -120,6 +120,8 @@ pub enum ConfigError {
     InvalidProxy(String),
     /// `proxy.yaml` was refused by its parser (#566).
     InvalidProxyFile(String),
+    /// `launch.yaml` was refused by its parser (#806).
+    InvalidLaunchFile(String),
     /// `~/.maknae/providers.yaml` was refused, or names no entry that can be selected.
     UserProviders(String),
     /// A persisted baseline section is not the canonical JSON this crate writes (#490).
@@ -235,6 +237,7 @@ impl std::fmt::Display for ConfigError {
             ConfigError::InvalidWeb(reason) => write!(f, "invalid web config: {reason}"),
             ConfigError::InvalidProxy(reason) => write!(f, "invalid proxy config: {reason}"),
             ConfigError::InvalidProxyFile(reason) => write!(f, "proxy.yaml: {reason}"),
+            ConfigError::InvalidLaunchFile(reason) => write!(f, "launch.yaml: {reason}"),
             ConfigError::UserProviders(reason) => {
                 write!(f, "providers.yaml: {reason}")
             }
@@ -466,6 +469,14 @@ mod tests {
         assert_eq!(
             ConfigError::InvalidWeb("web.sites: empty".into()).to_string(),
             "invalid web config: web.sites: empty"
+        );
+    }
+
+    #[test]
+    fn display_covers_invalid_launch_file() {
+        assert_eq!(
+            ConfigError::InvalidLaunchFile("'swap' must be a mapping".into()).to_string(),
+            "launch.yaml: 'swap' must be a mapping"
         );
     }
 

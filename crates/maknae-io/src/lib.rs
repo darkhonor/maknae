@@ -59,6 +59,7 @@ pub mod error;
 pub mod filter;
 mod home;
 mod host_facts;
+mod host_memory;
 mod host_net;
 pub mod mutation;
 pub mod normalize;
@@ -104,6 +105,13 @@ pub use delegated::{
 pub use error::{IoError, IoKind};
 pub use home::{canonical_home, session_home, unit_safe_home, UnsafeHome};
 pub use host_facts::{now_since_epoch, now_unix, presence};
+#[cfg(target_os = "linux")]
+pub use host_memory::{active_swaps, is_tmpfs};
+pub use host_memory::{
+    classify_swaps, effective_uid, BlockInfo, RamLock, RamLocks, SwapDevice, SwapKind,
+};
+#[cfg(feature = "test-support")]
+pub use host_memory::{LockEvent, Trace};
 pub use host_net::{host_resolvers, subordinate_uids};
 pub use mutation::{
     directory_identity, held_file_is_readable, read_held_file, read_held_page, replace_held_file,

@@ -416,7 +416,7 @@ fn world_over(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)]) -> World {
         );
         Box::new(move || admission(&blobs, &clock, &pdp, &ca, &unsigned))
     };
-    let stand_in = stand_in_under(&root, &ca, Behaviour::Exit(0));
+    let stand_in = stand_in_under(&root.join("helper-run"), &ca, Behaviour::Exit(0));
     World {
         root,
         pdp,
@@ -443,13 +443,12 @@ fn world_over(tag: &str, authz: &str, enrolled: &[(&str, u32, &str)]) -> World {
     }
 }
 
-/// hobi's launch helper, whose own uid is hobi's.
-fn stand_in_under(root: &Path, ca: &TestCa, behaviour: Behaviour) -> StandIn {
-    let run = root.join("helper-run");
-    let _ = std::fs::create_dir(&run);
-    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+/// hobi's launch helper, whose own uid is hobi's, with its state in `run`.
+fn stand_in_under(run: &Path, ca: &TestCa, behaviour: Behaviour) -> StandIn {
+    let _ = std::fs::create_dir(run);
+    std::fs::set_permissions(run, std::fs::Permissions::from_mode(0o700)).unwrap();
     StandIn::new(
-        &run,
+        run,
         ca.trust(),
         TRUST_DOMAIN,
         HOBI_UID,
@@ -458,7 +457,7 @@ fn stand_in_under(root: &Path, ca: &TestCa, behaviour: Behaviour) -> StandIn {
             (maknae_config::AgentId::parse("jin").unwrap(), JIN_UID),
         ]),
         behaviour,
-        Arc::new(|| maknae_io::now_since_epoch().unwrap().as_millis() as u64),
+        Arc::new(|| Some(maknae_io::now_since_epoch().unwrap().as_millis() as u64)),
     )
     .unwrap()
 }
@@ -2444,7 +2443,7 @@ fn tool_world(tag: &str, behaviour: Behaviour) -> World {
         &format!("schema_version: 1\npermissions:\n  allow: []\n  deny: []\n{TOOL_ROLES}"),
         &[("hobi", HOBI_UID, HOBI_TOOLS)],
     );
-    w.stand_in = stand_in_under(&w.root, &w.ca, behaviour);
+    w.stand_in = stand_in_under(&w.root.join("tool-helper-run"), &w.ca, behaviour);
     w
 }
 
@@ -2687,11 +2686,13 @@ async fn a_kernel_stop_order_stops_the_work_when_the_agent_passes_nothing_on() {
     ]);
     let d = start(&w, &model);
     until_running(&w, 1).await;
-    w.stand_in.order(&maknae_proto::Notice {
-        id: maknae_proto::NoticeId([7; 16]),
-        task: Some(id),
-        body: maknae_proto::HelperNotice::Stop(maknae_proto::StopScope::Task(id)),
-    });
+    w.stand_in
+        .order(&maknae_proto::Notice {
+            id: maknae_proto::NoticeId([7; 16]),
+            task: Some(id),
+            body: maknae_proto::HelperNotice::Stop(maknae_proto::StopScope::Task(id)),
+        })
+        .unwrap();
     assert!(w.stand_in.running().is_empty());
     assert_eq!(w.stand_in.stop_calls(), 0);
     assert_eq!(w.state(&id), TaskState::Working);

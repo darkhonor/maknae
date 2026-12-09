@@ -231,11 +231,15 @@ pub fn bindings_encoded_len<T: Serialize>(bindings: &[T]) -> usize {
 /// The CBOR length of `value`, counted without buffering it; `usize::MAX` when it cannot be
 /// encoded.
 pub(crate) fn encoded_len<T: Serialize + ?Sized>(value: &T) -> usize {
+    try_encoded_len(value).unwrap_or(usize::MAX)
+}
+
+pub(crate) fn try_encoded_len<T: Serialize + ?Sized>(
+    value: &T,
+) -> Result<usize, ciborium::ser::Error<std::io::Error>> {
     let mut len = EncodedLen(0);
-    match ciborium::into_writer(value, &mut len) {
-        Ok(()) => len.0,
-        Err(_) => usize::MAX,
-    }
+    ciborium::into_writer(value, &mut len)?;
+    Ok(len.0)
 }
 
 fn at_most<'de, D, T>(d: D, noun: &'static str) -> Result<Vec<T>, D::Error>

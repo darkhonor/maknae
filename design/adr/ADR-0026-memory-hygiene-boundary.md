@@ -59,9 +59,11 @@ Each is converted by the change that next touches it, or filed as its own issue 
 
 **Amended 2026-10-02 (#153 PR 4):** the vaultrs `kv2::read` row is removed (nothing reads KV through vaultrs); the seal private key, wrapping-token, wrapped-read and CLI user-token rows are added.
 
+**Amended 2026-12-08 (#806):** the ciborium row gains `maknae_proto::launch_wire::decode_frame::<LaunchInputsWire>`, the launch helper's decode of a launch's stdin and file contents. Those bytes are secret-class, up to `LAUNCH_FRAME_MAX` (1 MiB). ciborium's growth copies and its error-path buffer are the residual. The read scratch is Maknae's own zeroizing 4 KiB buffer (`from_reader_with_buffer`), so decision 1 has no row for it.
+
 | where | what stays unwiped |
 |---|---|
-| ciborium 0.2.2 (`decode_request`, `decode_response`, the egress frame decoders) | the growth copies of a value over 4096 bytes or of an indefinite-length value delivered in segments (each segment is appended separately), if freed; the plain owned buffer on a decode error (the scratch is decision 1's — Maknae chooses the entry point) |
+| ciborium 0.2.2 (`decode_request`, `decode_response`, the egress frame decoders, `maknae_proto::launch_wire::decode_frame::<LaunchInputsWire>`) | the growth copies of a value over 4096 bytes or of an indefinite-length value delivered in segments (each segment is appended separately), if freed; the plain owned buffer on a decode error (the scratch is decision 1's — Maknae chooses the entry point) |
 | rustls on the client↔kernel plane (`crates/maknae-vault/src/stream.rs`, both directions) | the TLS record and plaintext buffers (`ChunkVecBuffer`) for every frame, direct-read content included |
 | reqwest `.json()` → `serde_json::to_vec` → hyper / rustls (request) | the serialized provider request and its growth copies, the body for its lifetime, the transport's write buffers |
 | rustls / hyper / reqwest `chunk()` (reply) | the transport's plaintext read buffers and each reply chunk |

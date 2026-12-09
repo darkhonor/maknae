@@ -15,6 +15,38 @@ pub const OWN_FORGE: &str = "own-forge";
 pub const NETWORK_VIA: &str = "network.via";
 pub const VIA_PROXY: &str = "maknae-proxy";
 
+/// A front end's control connection to its launch helper, chosen at random by the front end.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct LauncherId(pub [u8; 16]);
+
+/// A launch's place in its launcher's order, assigned before the launch's first await.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct LaunchSeq(pub u64);
+
+impl Serialize for LauncherId {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for LauncherId {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> de::Visitor<'de> for V {
+            type Value = LauncherId;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a 16-byte launcher id")
+            }
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<LauncherId, E> {
+                <[u8; 16]>::try_from(v.as_slice())
+                    .map(LauncherId)
+                    .map_err(|_| E::invalid_length(v.len(), &self))
+            }
+        }
+        d.deserialize_byte_buf(V)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct InvocationId(pub [u8; 16]);
 
@@ -83,42 +115,11 @@ pub fn launch_signing_bytes(
 pub fn encode_launch_frame(
     ob: &WireObligation,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, ProtoCodecError> {
-    let over = || ProtoCodecError::Encode("launch frame over its cap".into());
-    let len = crate::task::encoded_len(ob);
-    let prefix = u32::try_from(len)
-        .ok()
-        .filter(|_| len <= LAUNCH_FRAME_MAX)
-        .ok_or_else(over)?;
-    let mut frame = zeroize::Zeroizing::new(vec![0; 4 + len]);
-    let (head, body) = frame.split_at_mut(4);
-    head.copy_from_slice(&prefix.to_be_bytes());
-    let mut writer = std::io::Cursor::new(body);
-    ciborium::into_writer(ob, &mut writer).map_err(|e| ProtoCodecError::Encode(e.to_string()))?;
-    if writer.position() as usize != len {
-        return Err(ProtoCodecError::Encode("launch frame changed size".into()));
-    }
-    Ok(frame)
+    crate::launch_wire::encode_frame(ob)
 }
 
 pub fn decode_launch_frame(b: &[u8]) -> Result<WireObligation, ProtoCodecError> {
-    let bad = |why: &str| ProtoCodecError::Decode(why.into());
-    let (prefix, body) = b
-        .split_first_chunk::<4>()
-        .ok_or_else(|| bad("launch frame has no length prefix"))?;
-    let len = u32::from_be_bytes(*prefix) as usize;
-    if len > LAUNCH_FRAME_MAX {
-        return Err(bad("launch frame over its cap"));
-    }
-    if body.len() != len {
-        return Err(bad("launch frame length does not match its body"));
-    }
-    let mut rest = body;
-    let ob =
-        ciborium::from_reader(&mut rest).map_err(|e| ProtoCodecError::Decode(e.to_string()))?;
-    if !rest.is_empty() {
-        return Err(bad("trailing launch frame data"));
-    }
-    Ok(ob)
+    crate::launch_wire::decode_frame(b)
 }
 
 #[cfg(test)]

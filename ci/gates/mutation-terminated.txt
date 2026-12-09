@@ -1,2 +1,3 @@
 # Mutants caught only by cargo-nextest termination (#443): <uname -s>\t<file>\t<function>\t<replacement-regex, fullmatched>\t<reason>
 Linux	crates/maknae-io/src/mutation.rs	replace_bytes	\*=	`offset *= count` keeps offset at 0, so the write loop re-writes the first chunk forever; termination is the only observable failure (seen when gating #488)
+Linux	crates/maknae-io/src/host_memory.rs	RamLocks::lock	[%*]	the page arithmetic of RamLocks::lock bounds a per-page loop; a replaced operator makes the page range astronomically long, so the loop runs until nextest terminates it

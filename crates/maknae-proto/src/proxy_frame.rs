@@ -28,7 +28,7 @@ pub enum ScreenRule {
 /// The bearer identity a client presents: exactly 64 lowercase hex characters.
 pub struct ProxyIdentityHex(Zeroizing<String>);
 
-fn is_identity_hex(s: &str) -> bool {
+pub fn is_identity_hex(s: &str) -> bool {
     s.len() == IDENTITY_HEX_LEN && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

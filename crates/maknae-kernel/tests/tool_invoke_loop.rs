@@ -1519,7 +1519,7 @@ fn stand_in_for(fx: &Fixture, ca: &TestCa, behaviour: Behaviour) -> StandIn {
         fx.peer_uid,
         BTreeMap::new(),
         behaviour,
-        Arc::new(|| unix_now().as_millis() as u64),
+        Arc::new(|| Some(unix_now().as_millis() as u64)),
     )
     .unwrap()
 }

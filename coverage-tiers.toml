@@ -271,6 +271,15 @@ files = [
   "crates/maknae-proto/src/tool.rs",
   # #771: the signed launch's bytes and frame; a defect lets an edited obligation verify.
   "crates/maknae-proto/src/launch.rs",
+  # #806: the launch helper's protocol; a defect admits an oversized or trailing frame.
+  "crates/maknae-proto/src/launch_wire.rs",
+  # #806: the launch helper's gate. Every check a signed launch passes, the seen ids, the
+  # stop records and every cut; a defect runs a launch the kernel never signed, a replay, or
+  # a launch a stop must cut.
+  "crates/maknae-launch-gate/src/gate.rs",
+  "crates/maknae-launch-gate/src/records.rs",
+  # #806: the launcher interface both sides share.
+  "crates/maknae-launch-gate/src/lib.rs",
   # #240a D3-A: the PURE peer-identity decision. It is a separate file from
   # peercred.rs because that one is whole-file mutation-excluded (syscall I/O),
   # which would make a T1 tier there vacuous — zero mutants, zero missed.
@@ -299,6 +308,9 @@ files = [
   # #566: `proxy.yaml`, the proxy daemon's bounds and loopback listen address; a
   # mis-parse widens the listener or sets a bound the engine never sees.
   "crates/maknae-config/src/proxy_file.rs",
+  # #806: `launch.yaml`, the launch helper's site settings; a mis-parse admits an
+  # unencrypted-swap host the default refuses.
+  "crates/maknae-config/src/launch_file.rs",
   # #240a: the deputy's decision — bounds containment and shape admission, and
   # the absence of any path by which it could chain to another call.
   "crates/maknae-deputy/src/handle.rs",
@@ -513,6 +525,10 @@ files = [
   "crates/maknae-sys/src/linux.rs",
   # #630: the terminal's window size; a wrong answer lays the session's screen out past the terminal.
   "crates/maknae-sys/src/term.rs",
+  # #806: mlock and munlock of credential pages; a wrong range leaves a credential swappable or unlocks a page another holder still needs.
+  "crates/maknae-sys/src/mem.rs",
+  "crates/maknae-io/src/host_memory.rs",
+  "crates/maknae-io/src/host_memory/linux.rs",
   "crates/maknae-io/src/term.rs",
   # The kernel graph's schema and codec (#485): a wrong check loads a forged enforcement state.
   "crates/maknae-graph/src/bytes.rs",
@@ -550,6 +566,13 @@ files = [
   "bins/maknae-proxy/src/policy.rs",
   "bins/maknae-proxy/src/screen.rs",
   "bins/maknae-proxy/src/tickets.rs",
+  # #806: the launch helper. A defect serves another uid, admits a launch for a launcher with
+  # no open control connection, misses a stop, or holds a credential where it can reach disk.
+  "bins/maknae-launch/src/boot.rs",
+  "bins/maknae-launch/src/main.rs",
+  "bins/maknae-launch/src/serve.rs",
+  "bins/maknae-launch/src/start.rs",
+  "bins/maknae-launch/src/target.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -558,14 +581,14 @@ files = [
 # critical crates whose fail-closed behavior must be provable to external
 # third parties. Zero missed mutants required.
 # It also carries the loop's decision code (maknae-agent), whose false-assurance surface is T1.
-mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy"]
+mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy", "maknae-launch-gate", "maknae-launch"]
 # Crates whose mutation run needs a non-default feature so feature-gated seam
 # code is LIVE (mutants in cfg'd-out code are unkillable-MISSED — the
 # 2026-08-27 main-red class; #77 generalized the maknae-config special case).
 # Contract: every key MUST appear in mutants_crates; every value MUST be a
 # list of strings; an absent table is legal. Validated in coverage-tiers.sh's
 # prologue (BOTH lanes).
-mutants_features = { maknae-config = ["hermetic-test-seam"], maknae-authz-basic = ["hermetic-test-seam"], maknae-state = ["hermetic-test-seam"], maknae-crypto = ["test-support"], maknae-audit-append = ["test-support"], maknae-deputy = ["test-support"], maknae-io = ["test-support"] }
+mutants_features = { maknae-config = ["hermetic-test-seam"], maknae-authz-basic = ["hermetic-test-seam"], maknae-state = ["hermetic-test-seam"], maknae-crypto = ["test-support"], maknae-audit-append = ["test-support"], maknae-deputy = ["test-support"], maknae-io = ["test-support"], maknae-launch-gate = ["test-support"], maknae-launch = ["test-support"] }
 
 [t2]
 floor_production_region = 90
@@ -653,6 +676,9 @@ files = [
   # #768: an own-forge permit's token is read once and copied into each delivery slot; any
   # unplaceable permit launches nothing (an_unknown_delivery_launches_nothing).
   "crates/maknae-loop/src/launch.rs",
+  # #806: HelperLauncher, the launch protocol's client. T2: the helper's gate decides; a defect
+  # loses or refuses a launch, or closes the control connection and the dead-man stops its work.
+  "crates/maknae-loop/src/helper.rs",
   # #768: the person's own forge login a launch places, and the Agent Daemon's refusal of it.
   # T2: the kernel's permit decides own-forge; a defect refuses a launch or misprints its line.
   "crates/maknae-loop/src/own_credentials.rs",
@@ -1007,7 +1033,11 @@ why = "#609: a test CA and the plane identities it issues, compiled only under c
 
 [[t3]]
 path = "crates/maknae-loop/src/stand_in.rs"
-why = "#771: the launch helper's test stand-in, compiled only under cfg(test) or test-support, as maknae-vault's test_pki.rs; fixture code with no production regions; #755 replaces it with the real helper"
+why = "#771: the launch helper's test stand-in, compiled only under cfg(test) or test-support, as maknae-vault's test_pki.rs; fixture code with no production regions; #755 replaces it with the real helper. Amended 2026-12-09 (#806): a socket-pair wrapper over maknae-launch-gate's Gate (T1); its decisions moved there"
+
+[[t3]]
+path = "crates/maknae-launch-gate/src/suite.rs"
+why = "#806: the launch helper's behaviour suite and its signing rig, compiled only under cfg(test) or test-support; fixture code with no production regions. It is run against the gate in place, the stand-in and the real helper"
 
 [[t3]]
 path = "crates/maknae-vault/src/transport_tests.rs"
@@ -1355,6 +1385,31 @@ path = "crates/maknae-sys/src/linux.rs"
 env_bound = "target_os:linux"
 why = "the FS_IOC_GETFLAGS ioctl (ADR-0027) compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor; the flag parsers it feeds, flags.rs, are plain T1 on both platforms"
 
+[[env_bound_override]]
+path = "bins/maknae-launch/src/boot.rs"
+env_bound = "target_os:linux"
+why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-launch/src/serve.rs"
+env_bound = "target_os:linux"
+why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-launch/src/start.rs"
+env_bound = "target_os:linux"
+why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-launch/src/target.rs"
+env_bound = "target_os:linux"
+why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "crates/maknae-io/src/host_memory/linux.rs"
+env_bound = "target_os:linux"
+why = "#806: the tmpfs and swap checks read Linux kernel files and are built only on Linux, so a macOS coverage run has no regions for them. The Linux CI lane enforces their floor"
+
 [[t3]]
 path = "crates/maknae-agent/src/testutil.rs"
 why = "test-only helper shared between the wire and drive test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); it builds fixtures and decides nothing"
@@ -1366,6 +1421,10 @@ why = "test-only helper shared between module test suites (it exists because the
 [[t3]]
 path = "crates/maknae-io/src/lib.rs"
 why = "crate rustdoc and re-exports only; no executable production regions, so a [t1] classification hard-fails coverage_check.py's absent-from-coverage check"
+
+[[t3]]
+path = "bins/maknae-launch/src/lib.rs"
+why = "crate rustdoc and module declarations only; no executable production regions — same treatment as maknae-io/src/lib.rs"
 
 [[t3]]
 path = "crates/maknae-graph/src/lib.rs"
@@ -1620,3 +1679,21 @@ why = "#566: the else of `let PeerAddr::Tcp { .. } = peer`; the engine's PeerAdd
 path = "bins/maknae-proxy/src/policy.rs"
 anchor = "return refuse(StatusCode::BAD_REQUEST, \"unsupported request kind\");"
 why = "#566: method_of returns None only for a RequestKind beyond Tunnel and Forward; the engine's RequestKind is #[non_exhaustive] with only those two, so no such request can be built outside the engine. A future kind is refused 400 before any frame is sent; method_of's two real arms are pinned by a_tunnel_is_connect_and_a_forward_is_forward"
+
+# #806: maknae-launch's main and start.rs. The binary's refusal path is run by the_binary_refuses_without_its_directories;
+# what follows parse_args reads root-owned files under /etc/maknae, tmpfs and /proc/swaps.
+[[exception]]
+path = "bins/maknae-launch/src/main.rs"
+anchor = "Ok(()) => ExitCode::SUCCESS,"
+why = "run returns Ok only when the helper has served and gone idle, which needs the root-owned /etc/maknae a test cannot create; every check run makes before that is reached through boot.rs and serve.rs, which are T1 and tested"
+
+[[exception]]
+path = "bins/maknae-launch/src/start.rs"
+anchor = "maknae_io::deny_core_dumps().map_err("
+why = "deny_core_dumps fails only when the kernel refuses this process's own setrlimit or prctl; its error mapping is a message. deny_core_dumps itself is tested in maknae-io"
+
+[[exception]]
+path = "bins/maknae-launch/src/start.rs"
+anchor = "start(dirs)"
+end_anchor = "served.map_err(|e| e.to_string())"
+why = "the production assembly: launch.yaml and the agents directory must be root-owned, the CA pin and the agent client file or the person's CLI configuration are the host's, and so are the tmpfs and swap facts. Each decision it feeds is made in boot.rs (trust_source, trust_inputs, the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock) and served by serve.rs, both T1 and tested; start only reads and passes values"

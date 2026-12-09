@@ -4,6 +4,7 @@ use std::io;
 use zeroize::Zeroizing;
 
 use crate::filter::{FilterError, Source, ValueFilter};
+use crate::host_memory::{RamLock, RamLocks};
 use crate::{MaknaeSecret, MaknaeSecretBytes, SecretError, MAX_SECRET_BYTES};
 
 /// A credential a front end holds to deliver to a tool. It never prints, copies or compares,
@@ -113,6 +114,7 @@ const TAG_GIT: u8 = 2;
 const TAG_CARGO: u8 = 3;
 const TAG_NETRC: u8 = 4;
 const TAG_FILE: u8 = 5;
+const TAG_PROXY: u8 = 6;
 const HIJACK_ENV: [&str; 40] = [
     "PATH",
     "HOME",
@@ -319,14 +321,18 @@ pub enum DecodeError {
     ValueTooLong,
     EmptyValue,
     DuplicateSlot,
+    DuplicateProxyIdentity,
     Trailing,
     Process,
 }
 
-/// One frame: the 4-byte tag, the invocation, the count, and at most `MAX_CREDENTIALS`
-/// entries of a tag, a name, a length and the value.
-pub(crate) const MAX_FRAME: usize =
-    4 + 16 + 1 + MAX_CREDENTIALS * (2 + MAX_NAME + 4 + MAX_SECRET_BYTES);
+/// One frame: the 4-byte tag, the invocation, the count, at most `MAX_CREDENTIALS` entries of a
+/// tag, a name, a length and the value, and at most one nameless proxy identity entry.
+pub(crate) const MAX_FRAME: usize = 4
+    + 16
+    + 1
+    + MAX_CREDENTIALS * (2 + MAX_NAME + 4 + MAX_SECRET_BYTES)
+    + (2 + 4 + MAX_SECRET_BYTES);
 
 #[derive(Debug)]
 pub enum ReceiveError {
@@ -359,8 +365,8 @@ impl DeliveredCredential {
 }
 
 impl DeliveredCredential {
-    /// The proxy bearer travels beside the helper frame, never in it, and a second one replaces
-    /// the first.
+    /// The proxy bearer is not a slot: it travels in the credential frame as its own entry, and
+    /// a second one replaces the first.
     pub fn deliver_as_proxy_identity(self, into: &mut LaunchCredentials) {
         into.proxy_identity = Some(self);
     }
@@ -381,6 +387,13 @@ impl LaunchCredentials {
 
     pub fn carries_proxy_identity(&self) -> bool {
         self.proxy_identity.is_some()
+    }
+
+    /// False when no proxy identity travels.
+    pub fn proxy_identity_is(&self, shape: impl FnOnce(&[u8]) -> bool) -> bool {
+        self.proxy_identity
+            .as_ref()
+            .is_some_and(|id| shape(id.expose()))
     }
 
     pub fn slots(&self) -> impl Iterator<Item = &CredentialSlot> {
@@ -420,15 +433,24 @@ impl LaunchCredentials {
                 .entries
                 .iter()
                 .map(|(s, c)| 2 + s.name().len() + 4 + c.expose().len())
-                .sum::<usize>();
+                .sum::<usize>()
+            + self
+                .proxy_identity
+                .as_ref()
+                .map_or(0, |c| 2 + 4 + c.expose().len());
         let mut out = Zeroizing::new(Vec::with_capacity(len));
         out.extend_from_slice(FRAME_TAG);
         out.extend_from_slice(&self.invocation);
-        out.push(self.entries.len() as u8);
-        for (slot, cred) in &self.entries {
-            out.push(slot.tag());
-            out.push(slot.name().len() as u8);
-            out.extend_from_slice(slot.name().as_bytes());
+        out.push((self.entries.len() + usize::from(self.carries_proxy_identity())) as u8);
+        let entries = self
+            .entries
+            .iter()
+            .map(|(slot, cred)| (slot.tag(), slot.name(), cred))
+            .chain(self.proxy_identity.iter().map(|cred| (TAG_PROXY, "", cred)));
+        for (tag, name, cred) in entries {
+            out.push(tag);
+            out.push(name.len() as u8);
+            out.extend_from_slice(name.as_bytes());
             out.extend_from_slice(&(cred.expose().len() as u32).to_be_bytes());
             out.extend_from_slice(cred.expose());
         }
@@ -442,14 +464,19 @@ impl LaunchCredentials {
         }
         let invocation: [u8; 16] = r.take(16)?.try_into().map_err(|_| DecodeError::Truncated)?;
         let count = usize::from(r.byte()?);
-        if count > MAX_CREDENTIALS {
+        if count > MAX_CREDENTIALS + 1 {
             return Err(DecodeError::TooMany);
         }
         let mut lc = Self::new(invocation);
         for _ in 0..count {
             let tag = r.byte()?;
             let name_len = usize::from(r.byte()?);
-            let slot = CredentialSlot::from_wire(tag, r.take(name_len)?)?;
+            let name = r.take(name_len)?;
+            let slot = match tag {
+                TAG_PROXY if !name.is_empty() => return Err(DecodeError::BadName),
+                TAG_PROXY => None,
+                _ => Some(CredentialSlot::from_wire(tag, name)?),
+            };
             let value_len =
                 u32::from_be_bytes(r.take(4)?.try_into().map_err(|_| DecodeError::Truncated)?)
                     as usize;
@@ -463,10 +490,16 @@ impl LaunchCredentials {
             let cred = MaknaeSecretBytes::new(value)
                 .map_err(|_: SecretError| DecodeError::Process)?
                 .into_delivered();
-            cred.deliver_to(&mut lc, slot).map_err(|e| match e.kind() {
-                DeliverErrorKind::DuplicateSlot => DecodeError::DuplicateSlot,
-                DeliverErrorKind::TooMany => DecodeError::TooMany,
-            })?;
+            match slot {
+                None if lc.carries_proxy_identity() => {
+                    return Err(DecodeError::DuplicateProxyIdentity)
+                }
+                None => cred.deliver_as_proxy_identity(&mut lc),
+                Some(slot) => cred.deliver_to(&mut lc, slot).map_err(|e| match e.kind() {
+                    DeliverErrorKind::DuplicateSlot => DecodeError::DuplicateSlot,
+                    DeliverErrorKind::TooMany => DecodeError::TooMany,
+                })?,
+            }
         }
         if !r.0.is_empty() {
             return Err(DecodeError::Trailing);
@@ -497,6 +530,63 @@ impl<'a> Reader<'a> {
 
     fn byte(&mut self) -> Result<u8, DecodeError> {
         Ok(self.take(1)?[0])
+    }
+}
+
+/// Launch credentials whose pages are pinned in RAM from `lock_in_ram` until drop, which wipes
+/// every value before any page is released. They were not pinned while being received (ADR-0036,
+/// amendment 2026-12-08, statement 9).
+pub struct LockedCredentials {
+    credentials: LaunchCredentials,
+    locks: Vec<RamLock>,
+    owner: RamLocks,
+}
+
+impl LaunchCredentials {
+    pub fn lock_in_ram(mut self, locks: &RamLocks) -> io::Result<LockedCredentials> {
+        let mut held = Vec::new();
+        let values = self
+            .entries
+            .iter()
+            .map(|(_, c)| c)
+            .chain(self.proxy_identity.as_ref());
+        for c in values {
+            match locks.lock(c.expose()) {
+                Ok(l) => held.push(l),
+                Err(e) => {
+                    self.wipe(locks);
+                    drop(held);
+                    return Err(io::Error::new(
+                        e.kind(),
+                        "credential memory could not be locked (RLIMIT_MEMLOCK)",
+                    ));
+                }
+            }
+        }
+        Ok(LockedCredentials {
+            credentials: self,
+            locks: held,
+            owner: locks.clone(),
+        })
+    }
+
+    fn wipe(&mut self, owner: &RamLocks) {
+        self.entries.clear();
+        self.proxy_identity = None;
+        owner.wiped();
+    }
+}
+
+impl LockedCredentials {
+    pub fn credentials(&self) -> &LaunchCredentials {
+        &self.credentials
+    }
+}
+
+impl Drop for LockedCredentials {
+    fn drop(&mut self) {
+        self.credentials.wipe(&self.owner);
+        self.locks.clear();
     }
 }
 
@@ -628,16 +718,110 @@ mod tests {
     }
 
     #[test]
-    fn a_proxy_identity_is_not_a_slot_and_not_in_the_frame() {
+    fn a_proxy_identity_is_not_a_slot_and_travels_in_the_frame() {
         let without = sample();
         let with = with_identity(sample());
         assert!(!without.carries_proxy_identity());
         assert!(with.carries_proxy_identity());
         assert_eq!(with.slots().count(), without.slots().count());
-        assert_eq!(*with.encode(), *without.encode());
+        assert_ne!(*with.encode(), *without.encode());
         let decoded = LaunchCredentials::decode(&with.encode()).unwrap();
-        assert!(decoded.proxy_identity.is_none());
+        assert!(decoded.carries_proxy_identity());
+        assert_eq!(decoded.slots().count(), without.slots().count());
+        assert!(!LaunchCredentials::decode(&without.encode())
+            .unwrap()
+            .carries_proxy_identity());
         assert!(!format!("{with:?}").contains("5e17e1d0"));
+    }
+
+    #[test]
+    fn the_proxy_identity_survives_the_wire() {
+        let sent = with_identity(two_env());
+        let bytes = sent.encode();
+        assert_eq!(bytes.capacity(), bytes.len());
+        let back = LaunchCredentials::decode(&bytes).unwrap();
+        assert_eq!(back.proxy_identity.as_ref().unwrap().expose(), IDENT);
+        assert_eq!(back.invocation(), sent.invocation());
+        let values = |l: &LaunchCredentials| {
+            l.entries
+                .iter()
+                .map(|(s, c)| (s.clone(), c.expose().to_vec()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&back), values(&sent));
+        let alone = with_identity(LaunchCredentials::new([4; 16]));
+        let back = LaunchCredentials::decode(&alone.encode()).unwrap();
+        assert_eq!(back.proxy_identity.unwrap().expose(), IDENT);
+        assert_eq!(back.entries.len(), 0);
+    }
+
+    fn proxy_entry(value: &[u8]) -> Vec<u8> {
+        let mut b = vec![TAG_PROXY, 0];
+        b.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        b.extend_from_slice(value);
+        b
+    }
+
+    #[test]
+    fn a_second_proxy_identity_is_refused() {
+        let mut two = one_env(b"GH_TOKEN", b"v");
+        two[20] = 3;
+        two.extend(proxy_entry(IDENT));
+        two.extend(proxy_entry(b"other"));
+        assert_eq!(
+            LaunchCredentials::decode(&two).unwrap_err(),
+            DecodeError::DuplicateProxyIdentity
+        );
+        let mut one = one_env(b"GH_TOKEN", b"v");
+        one[20] = 2;
+        one.extend(proxy_entry(IDENT));
+        assert!(LaunchCredentials::decode(&one)
+            .unwrap()
+            .carries_proxy_identity());
+    }
+
+    #[test]
+    fn a_malformed_proxy_identity_is_refused_with_its_reason() {
+        let with = |entry: Vec<u8>| {
+            let mut b = one_env(b"GH_TOKEN", b"v");
+            b[20] = 2;
+            b.extend(entry);
+            LaunchCredentials::decode(&b).unwrap_err()
+        };
+        let mut named = vec![TAG_PROXY, 1, b'x'];
+        named.extend_from_slice(&1u32.to_be_bytes());
+        named.push(b'v');
+        assert_eq!(with(named), DecodeError::BadName);
+        assert_eq!(with(proxy_entry(b"")), DecodeError::EmptyValue);
+        let mut long = vec![TAG_PROXY, 0];
+        long.extend_from_slice(&(MAX_SECRET_BYTES as u32 + 1).to_be_bytes());
+        assert_eq!(with(long), DecodeError::ValueTooLong);
+    }
+
+    #[test]
+    fn seventeen_slots_are_refused_even_beside_room_for_the_identity() {
+        let mut b = b"MKLC".to_vec();
+        b.extend_from_slice(&[3; 16]);
+        b.push(MAX_CREDENTIALS as u8 + 1);
+        for i in 0..=MAX_CREDENTIALS {
+            let name = format!("T{i:02}");
+            b.extend_from_slice(&[TAG_ENV, name.len() as u8]);
+            b.extend_from_slice(name.as_bytes());
+            b.extend_from_slice(&1u32.to_be_bytes());
+            b.push(b'v');
+        }
+        assert_eq!(
+            LaunchCredentials::decode(&b).unwrap_err(),
+            DecodeError::TooMany
+        );
+    }
+
+    #[test]
+    fn the_proxy_identity_is_shown_only_to_its_shape_check() {
+        let with = with_identity(sample());
+        assert!(with.proxy_identity_is(|id| id == IDENT));
+        assert!(!with.proxy_identity_is(|id| id != IDENT));
+        assert!(!sample().proxy_identity_is(|_| true));
     }
 
     #[test]
@@ -918,8 +1102,8 @@ mod tests {
         assert!(LaunchCredentials::decode(&one_env(b"GH_TOKEN", b"v")).is_ok());
         let mut bad_tag = one_env(b"GH_TOKEN", b"v");
         bad_tag[0] = b'X';
-        let mut count17 = one_env(b"GH_TOKEN", b"v");
-        count17[20] = 17;
+        let mut count18 = one_env(b"GH_TOKEN", b"v");
+        count18[20] = 18;
         let mut slot_tag = one_env(b"GH_TOKEN", b"v");
         slot_tag[21] = 99;
         let mut named_netrc = one_env(b"GH_TOKEN", b"v");
@@ -934,7 +1118,7 @@ mod tests {
         dup.extend_from_slice(&one_env(b"GH_TOKEN", b"w")[21..]);
         let cases: Vec<(&str, Vec<u8>, DecodeError)> = vec![
             ("bad tag", bad_tag, DecodeError::BadTag),
-            ("count 17", count17, DecodeError::TooMany),
+            ("count 18", count18, DecodeError::TooMany),
             ("unknown slot tag", slot_tag, DecodeError::BadSlotTag),
             (
                 "a name on a nameless slot",
@@ -1008,6 +1192,10 @@ mod tests {
                 .deliver_to(&mut lc, CredentialSlot::env_var(&name).unwrap())
                 .unwrap();
         }
+        MaknaeSecretBytes::new(Zeroizing::new(vec![b'p'; MAX_SECRET_BYTES]))
+            .unwrap()
+            .into_delivered()
+            .deliver_as_proxy_identity(&mut lc);
         lc
     }
 
@@ -1017,6 +1205,7 @@ mod tests {
         assert_eq!(bytes.len(), MAX_FRAME);
         let back = LaunchCredentials::decode(&bytes).unwrap();
         assert_eq!(back.slots().count(), MAX_CREDENTIALS);
+        assert!(back.carries_proxy_identity());
     }
 
     #[test]
@@ -1049,6 +1238,7 @@ mod tests {
         let got = LaunchCredentials::receive(&mut b).unwrap();
         sender.join().unwrap().unwrap();
         assert_eq!(got.slots().count(), MAX_CREDENTIALS);
+        assert!(got.carries_proxy_identity());
     }
 
     #[test]
@@ -1092,5 +1282,84 @@ mod tests {
             );
         }
         assert!(CredentialSlot::env_var("CARGO_REGISTRY_TOKEN").is_ok());
+    }
+    fn two() -> LaunchCredentials {
+        let mut lc = LaunchCredentials::new([5; 16]);
+        cred().deliver_to(&mut lc, CredentialSlot::Netrc).unwrap();
+        cred()
+            .deliver_to(&mut lc, CredentialSlot::env_var("TOKEN_A").unwrap())
+            .unwrap();
+        cred().deliver_as_proxy_identity(&mut lc);
+        lc
+    }
+
+    #[test]
+    fn locked_credentials_wipe_before_unlocking() {
+        use crate::host_memory::LockEvent;
+        let (locks, trace) = RamLocks::traced(None);
+        let locked = two().lock_in_ram(&locks).unwrap();
+        assert!(locked.credentials().carries_proxy_identity());
+        assert_eq!(locked.credentials().slots().count(), 2);
+        assert!(trace
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, LockEvent::Lock(_))));
+        assert!(!trace.lock().unwrap().contains(&LockEvent::Wipe));
+        drop(locked);
+        let t = trace.lock().unwrap().clone();
+        let wipe = t.iter().position(|e| *e == LockEvent::Wipe).unwrap();
+        let first_unlock = t
+            .iter()
+            .position(|e| matches!(e, LockEvent::Unlock(_)))
+            .unwrap();
+        assert!(wipe < first_unlock, "{t:?}");
+        assert!(t
+            .iter()
+            .all(|e| !matches!(e, LockEvent::Unlock(_))
+                || t.iter().position(|x| x == e).unwrap() > wipe));
+    }
+
+    #[test]
+    fn credentials_without_values_lock_nothing() {
+        let (locks, trace) = RamLocks::traced(None);
+        let locked = LaunchCredentials::new([1; 16]).lock_in_ram(&locks).unwrap();
+        drop(locked);
+        assert_eq!(
+            *trace.lock().unwrap(),
+            [crate::host_memory::LockEvent::Wipe]
+        );
+    }
+
+    #[test]
+    fn a_failed_lock_refuses_with_the_rlimit_diagnostic_and_releases_what_it_held() {
+        use crate::host_memory::LockEvent;
+        let (locks, trace) = RamLocks::traced(Some(1));
+        let e = two().lock_in_ram(&locks).err().unwrap();
+        assert_eq!(
+            e.to_string(),
+            "credential memory could not be locked (RLIMIT_MEMLOCK)"
+        );
+        assert_eq!(e.raw_os_error(), None);
+        let t = trace.lock().unwrap().clone();
+        assert!(t.iter().any(|e| matches!(e, LockEvent::Lock(_))));
+        let wipe = t.iter().position(|e| *e == LockEvent::Wipe).unwrap();
+        let unlock = t
+            .iter()
+            .position(|e| matches!(e, LockEvent::Unlock(_)))
+            .unwrap();
+        assert!(wipe < unlock, "{t:?}");
+    }
+    #[test]
+    fn wiping_empties_every_credential() {
+        let (locks, trace) = RamLocks::traced(None);
+        let mut lc = two();
+        lc.wipe(&locks);
+        assert_eq!(
+            *trace.lock().unwrap(),
+            [crate::host_memory::LockEvent::Wipe]
+        );
+        assert_eq!(lc.slots().count(), 0);
+        assert!(!lc.carries_proxy_identity());
     }
 }

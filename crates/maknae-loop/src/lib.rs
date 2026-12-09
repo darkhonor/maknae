@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod catalog;
 pub mod control;
+pub mod helper;
 pub mod keys;
 pub mod launch;
 pub mod mutation;
