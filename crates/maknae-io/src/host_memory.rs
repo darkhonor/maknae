@@ -6,14 +6,10 @@ use std::io;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 #[cfg(target_os = "linux")]
-use crate::anchor::{open_anchor_resolved, read_kernel_attribute, Anchor, StrategyPref};
+mod linux;
 #[cfg(target_os = "linux")]
-use crate::checks::{AnchorRequired, TargetRequired};
-#[cfg(target_os = "linux")]
-use crate::{IoError, IoKind};
+pub use linux::{active_swaps, is_tmpfs};
 
-#[cfg(target_os = "linux")]
-const TMPFS_MAGIC: i128 = 0x0102_1994;
 const MAX_DM_DEPTH: usize = 8;
 const ENCRYPTING: [&str; 6] = [
     "CRYPT-LUKS1-",
@@ -23,12 +19,6 @@ const ENCRYPTING: [&str; 6] = [
     "CRYPT-BITLK-",
     "CRYPT-LOOPAES-",
 ];
-#[cfg(target_os = "linux")]
-const MAX_PROC_SWAPS: usize = 1 << 20;
-#[cfg(target_os = "linux")]
-const MAX_DM_UUID: usize = 256;
-#[cfg(target_os = "linux")]
-const MAX_ZRAM_BACKING: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwapKind {
@@ -104,90 +94,6 @@ fn encrypted(dev: &str, dm: &dyn BlockInfo, remaining: usize, path: &mut Vec<Str
     let all = slaves.iter().all(|s| encrypted(s, dm, below, path));
     path.pop();
     all
-}
-
-#[cfg(target_os = "linux")]
-pub fn is_tmpfs(dir: &Anchor) -> io::Result<bool> {
-    let st = rustix::fs::fstatfs(dir.borrowed_fd())?;
-    Ok(i128::from(st.f_type) == TMPFS_MAGIC)
-}
-
-#[cfg(target_os = "linux")]
-struct SysBlock<'a> {
-    root: &'a std::path::Path,
-}
-
-#[cfg(target_os = "linux")]
-impl BlockInfo for SysBlock<'_> {
-    fn uuid(&self, dm: &str) -> Option<String> {
-        let raw = read_kernel_attribute(
-            &self.root.join(dm).join("dm/uuid"),
-            TargetRequired::OS_DAC_REGULAR,
-            MAX_DM_UUID,
-        )
-        .ok()?;
-        Some(String::from_utf8_lossy(&raw).trim().to_owned())
-    }
-
-    fn slaves(&self, dm: &str) -> Vec<String> {
-        let dir = self.root.join(dm).join("slaves");
-        let Ok(anchor) =
-            open_anchor_resolved(&dir, AnchorRequired::OS_DAC, StrategyPref::ForcePortable)
-        else {
-            return Vec::new();
-        };
-        match anchor.enumerate(std::path::Path::new(""), None) {
-            Ok(out) => out
-                .value
-                .into_iter()
-                .filter(|e| e.name != "." && e.name != "..")
-                .filter_map(|e| e.name.into_string().ok())
-                .collect(),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    /// The kernel defines `backing_dev` only under `CONFIG_ZRAM_WRITEBACK`
-    /// (`drivers/block/zram/zram_drv.c`), so a device whose `disksize` reads but which has no
-    /// `backing_dev` cannot write back, and reads as `none`.
-    fn zram_backing(&self, zram: &str) -> Option<String> {
-        let dev = self.root.join(zram);
-        let read = |name: &str| {
-            read_kernel_attribute(
-                &dev.join(name),
-                TargetRequired::OS_DAC_REGULAR,
-                MAX_ZRAM_BACKING,
-            )
-        };
-        match read("backing_dev") {
-            Ok(raw) => Some(String::from_utf8_lossy(&raw).trim().to_owned()),
-            Err(IoError::Io {
-                kind: IoKind::NotFound,
-                ..
-            }) => read("disksize").ok().map(|_| "none".to_owned()),
-            Err(_) => None,
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn swaps_at(
-    proc_swaps: &std::path::Path,
-    sys_block: &std::path::Path,
-) -> io::Result<Vec<SwapDevice>> {
-    let raw = read_kernel_attribute(proc_swaps, TargetRequired::OS_DAC_REGULAR, MAX_PROC_SWAPS)
-        .map_err(io::Error::other)?;
-    let text =
-        std::str::from_utf8(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    Ok(classify_swaps(text, &SysBlock { root: sys_block }))
-}
-
-#[cfg(target_os = "linux")]
-pub fn active_swaps() -> io::Result<Vec<SwapDevice>> {
-    swaps_at(
-        std::path::Path::new("/proc/swaps"),
-        std::path::Path::new("/sys/block"),
-    )
 }
 
 pub fn effective_uid() -> u32 {
@@ -395,7 +301,7 @@ mod tests {
         }
     }
 
-    const HEADER: &str = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
+    pub(super) const HEADER: &str = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
 
     fn kinds(body: &str, dm: &Dm) -> Vec<(String, SwapKind)> {
         classify_swaps(&format!("{HEADER}{body}"), dm)
@@ -633,61 +539,6 @@ mod tests {
         assert_eq!(e.raw_os_error(), Some(12));
         assert!(locks.0.pages.lock().unwrap().is_empty());
         assert!(trace.lock().unwrap().is_empty());
-    }
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn swaps_are_read_and_classified_from_the_kernel_files() {
-        #![allow(clippy::disallowed_methods)]
-        use std::fs;
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().join("block");
-        let w = |rel: &str, body: &str| {
-            let p = root.join(rel);
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(p, body).unwrap();
-        };
-        w("dm-2/dm/uuid", "LVM-x\n");
-        w("dm-2/slaves/dm-0", "");
-        w("dm-0/dm/uuid", "CRYPT-LUKS2-y\n");
-        w("dm-1/dm/uuid", "LVM-z\n");
-        w("dm-1/slaves/dm-0", "");
-        w("dm-1/slaves/sdb2", "");
-        w("zram0/backing_dev", "none\n");
-        w("zram0/disksize", "1\n");
-        w("zram1/backing_dev", "/dev/sdb1\n");
-        w("zram1/disksize", "1\n");
-        w("zram2/disksize", "1\n");
-        let swaps = d.path().join("swaps");
-        let zram: String = (0..4)
-            .map(|n| format!("/dev/zram{n}\tpartition\t1\t0\t5\n"))
-            .collect();
-        fs::write(
-            &swaps,
-            format!(
-                "{HEADER}/dev/dm-2\tpartition\t1\t0\t-2\n/dev/dm-1\tpartition\t1\t0\t-3\n{zram}"
-            ),
-        )
-        .unwrap();
-        let got = swaps_at(&swaps, &root).unwrap();
-        let kinds: Vec<_> = got.iter().map(|d| d.kind).collect();
-        assert_eq!(
-            kinds,
-            [
-                SwapKind::Encrypted,
-                SwapKind::Unencrypted,
-                SwapKind::Zram,
-                SwapKind::Unencrypted,
-                SwapKind::Zram,
-                SwapKind::Unencrypted
-            ]
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn an_unreadable_swap_table_is_an_error() {
-        let d = tempfile::tempdir().unwrap();
-        assert!(swaps_at(&d.path().join("absent"), d.path()).is_err());
     }
     #[test]
     fn every_encrypting_crypt_target_is_encryption() {

@@ -280,7 +280,7 @@ enum DirSync {
 }
 
 impl Anchor {
-    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn borrowed_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.fd.as_fd()
     }

@@ -147,13 +147,12 @@ struct Journal {
 }
 
 impl Journal {
-    #[cfg(any(test, feature = "test-support"))]
     fn note(&mut self, f: impl FnOnce(&mut Observations)) {
+        #[cfg(any(test, feature = "test-support"))]
         f(&mut self.seen);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = f;
     }
-
-    #[cfg(not(any(test, feature = "test-support")))]
-    fn note(&mut self, _: impl FnOnce(&mut Observations)) {}
 }
 
 struct State {

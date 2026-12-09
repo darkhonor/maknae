@@ -528,6 +528,7 @@ files = [
   # #806: mlock and munlock of credential pages; a wrong range leaves a credential swappable or unlocks a page another holder still needs.
   "crates/maknae-sys/src/mem.rs",
   "crates/maknae-io/src/host_memory.rs",
+  "crates/maknae-io/src/host_memory/linux.rs",
   "crates/maknae-io/src/term.rs",
   # The kernel graph's schema and codec (#485): a wrong check loads a forged enforcement state.
   "crates/maknae-graph/src/bytes.rs",
@@ -1403,6 +1404,11 @@ why = "#806: the launch helper is built only on Linux (#478), so a macOS coverag
 path = "bins/maknae-launch/src/target.rs"
 env_bound = "target_os:linux"
 why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "crates/maknae-io/src/host_memory/linux.rs"
+env_bound = "target_os:linux"
+why = "#806: the tmpfs and swap checks read Linux kernel files and are built only on Linux, so a macOS coverage run has no regions for them. The Linux CI lane enforces their floor"
 
 [[t3]]
 path = "crates/maknae-agent/src/testutil.rs"
