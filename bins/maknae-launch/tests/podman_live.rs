@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
 use maknae_io::mask_walk::MaskSet;
@@ -34,10 +35,16 @@ impl Drop for Scratch {
             .args(&self.global)
             .args(["rm", "--force", NAME])
             .output();
+        let kept = tempfile::NamedTempFile::new().unwrap();
+        let _ = fs::copy(
+            self.dir.path().join("xdg/libpod/tmp/pause.pid"),
+            kept.path(),
+        );
         let _ = command_clean(Program::Podman, &env)
             .args(["unshare", "rm", "-rf"])
             .arg(self.dir.path())
             .output();
+        let _ = maknae_io::container::end_named(kept.path(), "catatonit");
     }
 }
 

@@ -25,6 +25,11 @@ fn private_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+fn end_pause(dirs: &SpawnDirs) {
+    maknae_io::container::end_named(&dirs.runtime.join("libpod/tmp/pause.pid"), "catatonit")
+        .unwrap();
+}
+
 fn runtime() -> (tempfile::TempDir, PathBuf, Anchor) {
     let t = tempfile::tempdir().unwrap();
     let dir = t.path().canonicalize().unwrap();
@@ -88,6 +93,7 @@ async fn the_probe_reads_the_test_host() {
         "{said}"
     );
     fs::remove_dir_all(&home).unwrap();
+    end_pause(&made.dirs);
     let report = made.held.wipe();
     assert!(report.failed.is_empty(), "{report:?}");
 }
@@ -150,6 +156,7 @@ async fn the_host_exec_feeds_stdin_and_kills() {
         stdin: Some(dir.join("missing")),
     };
     assert!(output_within(&HostExec, missing, LIMIT).await.is_err());
+    end_pause(&made.dirs);
     made.held.wipe();
 }
 
@@ -209,6 +216,7 @@ async fn a_dead_helpers_container_is_swept_from_the_test_host() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!launch.exists());
     assert!(dir.join(LAUNCHES).is_dir());
+    end_pause(&made.dirs);
     let report = made.held.wipe();
     assert!(report.failed.is_empty(), "{report:?}");
 }
