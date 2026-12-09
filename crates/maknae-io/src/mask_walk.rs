@@ -1,7 +1,7 @@
 //! The workspace paths a launch hides from its tool, found relative to the workspace descriptor
 //! without following a link (#807).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,8 @@ pub struct MaskSet {
     pub dirs: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub specials: Vec<PathBuf>,
+    /// The identity each directory above a masked path had when it was walked.
+    pub ancestors: Vec<(PathBuf, (u64, u64))>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -58,14 +60,19 @@ pub fn walk(
         dir_id(&parent, Path::new(".."))?,
         dir_id(ws, Path::new(""))?,
     ]);
+    let mut ids = HashMap::new();
     let mut pending = vec![(PathBuf::new(), false)];
     while let Some((rel, masked)) = pending.pop() {
         if rel.as_os_str().is_empty() {
             walk.directory(ws, &rel, masked, matches, max_entries, &mut pending)?;
         } else {
             let dir = crate::walk::walk_dirs(ws, Path::new(""), &rel, None)?;
-            if !visited.insert(dir_id(&dir, &rel)?) {
+            let id = dir_id(&dir, &rel)?;
+            if !visited.insert(id) {
                 return Err(WalkError::Io(IoError::EscapesAnchor { path: rel }));
+            }
+            if !masked {
+                ids.insert(rel.clone(), id);
             }
             walk.directory(&dir, &rel, masked, matches, max_entries, &mut pending)?;
         }
@@ -85,6 +92,19 @@ pub fn walk(
     set.dirs.sort();
     set.files.sort();
     set.specials.sort();
+    let mut ancestors = BTreeSet::new();
+    for path in set.dirs.iter().chain(&set.files).chain(&set.specials) {
+        for up in path.ancestors().skip(1) {
+            if up.as_os_str().is_empty() {
+                continue;
+            }
+            let id = ids.get(up).ok_or_else(|| IoError::EscapesAnchor {
+                path: up.to_path_buf(),
+            })?;
+            ancestors.insert((up.to_path_buf(), *id));
+        }
+    }
+    set.ancestors = ancestors.into_iter().collect();
     Ok(set)
 }
 
@@ -188,6 +208,12 @@ mod tests {
         }
     }
 
+    fn id_of(p: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(p).unwrap();
+        (m.dev(), m.ino())
+    }
+
     fn paths(v: &[&str]) -> Vec<PathBuf> {
         v.iter().map(PathBuf::from).collect()
     }
@@ -220,6 +246,10 @@ mod tests {
                 dirs: paths(&["src/secrets"]),
                 files: paths(&["a/b/c/.env", "src/.env"]),
                 specials: vec![],
+                ancestors: ["a", "a/b", "a/b/c", "src"]
+                    .iter()
+                    .map(|d| (PathBuf::from(d), id_of(&root.join(d))))
+                    .collect(),
             }
         );
         assert!(asked
@@ -330,10 +360,30 @@ mod tests {
                     dirs: paths(&["m/secrets"]),
                     files: paths(&[alias]),
                     specials: vec![],
+                    ancestors: vec![(PathBuf::from("m"), id_of(&root.join("m")))],
                 },
                 "{alias}"
             );
         }
+    }
+
+    #[test]
+    fn each_directory_above_a_masked_path_is_recorded_at_its_identity() {
+        let (t, fd) = ws();
+        let root = t.path();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        std::fs::write(root.join("a/b/.env"), b"x").unwrap();
+        std::fs::write(root.join("other/plain"), b"x").unwrap();
+        let before = id_of(&root.join("a"));
+        let set = walk(&fd, &named(&[".env"]), MAX_WALK_ENTRIES).unwrap();
+        assert_eq!(
+            set.ancestors,
+            [
+                (PathBuf::from("a"), before),
+                (PathBuf::from("a/b"), id_of(&root.join("a/b"))),
+            ]
+        );
     }
 
     #[test]

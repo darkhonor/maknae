@@ -94,9 +94,6 @@ fn comm_of(pid: Pid) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Kills the process whose pid `pid_file` holds when its name is `comm`. A missing file, a
-/// process already gone, one whose name cannot be read or one with another name is left
-/// alone and answers `false`.
 pub fn end_named(pid_file: &Path, comm: &str) -> io::Result<bool> {
     let owner_only = TargetRequired {
         owner: Some(crate::effective_uid()),

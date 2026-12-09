@@ -341,8 +341,6 @@ pub fn create(dir: &Anchor, name: &str) -> Result<Placement, PlacementError> {
     Ok(holding(parent, name, fd, root))
 }
 
-/// The owner-only directory `name` under `dir`, made when absent. It is not held, so it is
-/// never wiped.
 pub fn private_dir(dir: &Anchor, name: &str) -> Result<Anchor, PlacementError> {
     let (root, parent) = held_at(dir, name)?;
     match crate::syscall::mkdir_at(&parent, name) {
