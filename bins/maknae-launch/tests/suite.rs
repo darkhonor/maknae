@@ -106,6 +106,9 @@ mod linux {
         fn target_runs(&self) {
             self.scripted.set(Behaviour::Run);
         }
+        fn target_refuses(&self, code: maknae_proto::launch_wire::LaunchRefusalCode) {
+            self.scripted.set(Behaviour::NotStarted(code));
+        }
     }
 
     async fn until_exit(h: &Helper, id: InvocationId) -> LaunchExit {
@@ -170,6 +173,7 @@ mod linux {
     cases!(
         a_deadline_that_passes_during_acceptance_refuses_the_launch,
         a_signed_launch_starts_and_exits_with_its_status,
+        a_runtime_refusal_ends_not_started,
         an_edited_obligation_is_refused,
         a_launcher_handed_another_directory_is_refused,
         a_mounting_launch_with_no_descriptor_is_refused,

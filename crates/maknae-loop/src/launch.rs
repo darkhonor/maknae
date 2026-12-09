@@ -102,6 +102,12 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
         }
         Some(Ok(LaunchExit::Code(code))) => ConfiguredOutcome::Exited(code),
         Some(Ok(LaunchExit::Stopped)) => ConfiguredOutcome::Stopped,
+        Some(Ok(LaunchExit::NotStarted(code))) => {
+            diagnostics.push(format!(
+                "the launch helper did not start the tool: {code:?}"
+            ));
+            ConfiguredOutcome::NotAvailable
+        }
         Some(Err(LaunchError::NoHelper)) => ConfiguredOutcome::NotAvailable,
         Some(Err(LaunchError::Refused | LaunchError::Lost)) => {
             launcher.stop_all().await;
@@ -455,6 +461,24 @@ mod tests {
                 "a lost launch may still run: {exit:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_launch_the_runtime_did_not_start_is_not_available_and_says_why() {
+        let code = maknae_proto::launch_wire::LaunchRefusalCode::Image;
+        let mut fake = Fake {
+            exit: Some(Ok(LaunchExit::NotStarted(code))),
+            ..Fake::default()
+        };
+        let stop = AtomicBool::new(false);
+        let (got, diagnostics) = run(&mut fake, permitted(INVOCATION), &stop).await;
+        assert_eq!(got, ConfiguredOutcome::NotAvailable);
+        assert_eq!(
+            diagnostics,
+            ["the launch helper did not start the tool: Image"]
+        );
+        assert_eq!(fake.launched.len(), 1);
+        assert_eq!(fake.stop_alls, 0);
     }
 
     #[tokio::test]

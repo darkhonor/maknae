@@ -699,7 +699,7 @@ mod linux {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_production_target_refuses_with_no_runtime() {
+    async fn a_runtime_refusal_after_acceptance_ends_not_started() {
         let h = start_on(
             peer_uid(),
             Served::NoRuntime,
@@ -708,12 +708,61 @@ mod linux {
         );
         let _c = hello(&h, 1);
         let ob = h.rig.signed(1, None);
-        let mut l = open(&h, 1, 1, &ob);
-        assert_eq!(answer(&mut l), refused(LaunchRefusalCode::NoRuntime));
+        let mut l = accepted(&h, 1, 1, &ob);
+        assert_eq!(
+            exit(&mut l),
+            WireExit::NotStarted {
+                code: LaunchRefusalCode::Runtime
+            }
+        );
         assert!(closed(&mut l));
         let seen = h.gate.observe();
         assert!(seen.running.is_empty(), "{:?}", seen.running);
-        assert_eq!(seen.exits, [(invocation(&ob), LaunchExit::Stopped)]);
+        assert_eq!(
+            seen.exits,
+            [(
+                invocation(&ob),
+                LaunchExit::NotStarted(LaunchRefusalCode::Runtime)
+            )]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn accepted_is_sent_before_runtime_work() {
+        let h = start();
+        let _c = hello(&h, 1);
+        let release = h.scripted.hold_next_start();
+        let mut l = open(&h, 1, 1, &h.rig.signed(1, None));
+        assert_eq!(answer(&mut l), LaunchDown::Accepted, "{:?}", refusals(&h));
+        until("the target is starting", || h.scripted.starts() == 1);
+        l.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        let early = l.read(&mut byte);
+        assert!(
+            early.as_ref().is_err_and(|e| matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )),
+            "nothing follows Accepted while the target starts: {early:?}"
+        );
+        l.set_read_timeout(Some(IO)).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(exit(&mut l), WireExit::Code(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_while_the_target_starts_ends_the_launch_stopped() {
+        let h = start();
+        let mut c = hello(&h, 1);
+        h.scripted.set(Behaviour::Run);
+        let release = h.scripted.hold_next_start();
+        let mut l = accepted(&h, 1, 1, &h.rig.signed(1, None));
+        until("the target is starting", || h.scripted.starts() == 1);
+        stop_all(&mut c, 1);
+        release.send(()).unwrap();
+        assert_eq!(exit(&mut l), WireExit::Stopped);
+        assert_eq!(h.scripted.kills(), 1);
     }
 
     fn delivering_a_token(r: &Rig) -> (WireObligation, LaunchCredentials) {

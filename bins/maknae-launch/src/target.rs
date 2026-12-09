@@ -1,34 +1,58 @@
-//! Where an admitted launch runs. The production target refuses every launch until the
-//! container runtime lands (#807).
-use maknae_launch_gate::Admitted;
+//! Where an admitted launch runs. The helper has already said `Accepted`; a target that does
+//! not start the tool ends the launch `NotStarted`, or `Stopped` when it was cut.
+use maknae_io::credential::LockedCredentials;
+use maknae_launch_gate::{Admitted, LaunchExit, LaunchInputs};
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::WireObligation;
 use std::future::Future;
+use std::os::fd::OwnedFd;
 use std::pin::Pin;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+pub struct LaunchRequest<'a> {
+    pub admitted: &'a Admitted,
+    pub signed: &'a WireObligation,
+    pub credentials: &'a LockedCredentials,
+    pub inputs: &'a LaunchInputs,
+    pub workspace: Option<&'a OwnedFd>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetError {
-    NoRuntime,
+    Render,
+    Placement,
+    Mask,
+    Image,
+    Mount,
+    Runtime,
+    Stopped,
 }
 
 impl TargetError {
-    pub fn code(self) -> LaunchRefusalCode {
-        match self {
-            TargetError::NoRuntime => LaunchRefusalCode::NoRuntime,
-        }
+    pub fn exit(self) -> LaunchExit {
+        let code = match self {
+            TargetError::Render => LaunchRefusalCode::Render,
+            TargetError::Placement => LaunchRefusalCode::Placement,
+            TargetError::Mask => LaunchRefusalCode::Mask,
+            TargetError::Image => LaunchRefusalCode::Image,
+            TargetError::Mount => LaunchRefusalCode::Mount,
+            TargetError::Runtime => LaunchRefusalCode::Runtime,
+            TargetError::Stopped => return LaunchExit::Stopped,
+        };
+        LaunchExit::NotStarted(code)
     }
 }
 
 pub trait Target: Send + Sync + 'static {
-    fn start(
-        &self,
-        admitted: &Admitted,
-        signed: &WireObligation,
-    ) -> Result<Box<dyn Running>, TargetError>;
+    fn start<'a>(
+        &'a self,
+        launch: LaunchRequest<'a>,
+    ) -> BoxFuture<'a, Result<Box<dyn Running>, TargetError>>;
 }
 
+/// `wait` and `kill` each end the launch whole: every process, the container and the placed
+/// files are gone when they return.
 pub trait Running: Send {
     fn wait(&mut self) -> BoxFuture<'_, i32>;
     fn kill(&mut self) -> BoxFuture<'_, ()>;
@@ -37,8 +61,11 @@ pub trait Running: Send {
 pub struct NoRuntime;
 
 impl Target for NoRuntime {
-    fn start(&self, _: &Admitted, _: &WireObligation) -> Result<Box<dyn Running>, TargetError> {
-        Err(TargetError::NoRuntime)
+    fn start<'a>(
+        &'a self,
+        _: LaunchRequest<'a>,
+    ) -> BoxFuture<'a, Result<Box<dyn Running>, TargetError>> {
+        Box::pin(async { Err(TargetError::Runtime) })
     }
 }
 
@@ -51,9 +78,11 @@ mod scripted {
     use maknae_launch_gate::suite::Behaviour;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
+    use tokio::sync::oneshot;
 
     pub struct ScriptedTarget {
         behaviour: Mutex<Behaviour>,
+        held: Mutex<Option<oneshot::Receiver<()>>>,
         starts: AtomicUsize,
         kills: Arc<AtomicUsize>,
     }
@@ -62,9 +91,21 @@ mod scripted {
         fn default() -> Self {
             Self {
                 behaviour: Mutex::new(Behaviour::Exit(0)),
+                held: Mutex::default(),
                 starts: AtomicUsize::new(0),
                 kills: Arc::default(),
             }
+        }
+    }
+
+    fn refusal(code: LaunchRefusalCode) -> TargetError {
+        match code {
+            LaunchRefusalCode::Render => TargetError::Render,
+            LaunchRefusalCode::Placement => TargetError::Placement,
+            LaunchRefusalCode::Mask => TargetError::Mask,
+            LaunchRefusalCode::Image => TargetError::Image,
+            LaunchRefusalCode::Mount => TargetError::Mount,
+            _ => TargetError::Runtime,
         }
     }
 
@@ -74,6 +115,13 @@ mod scripted {
                 .behaviour
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = behaviour;
+        }
+
+        /// The next start waits, after it is counted, until the sender is used or dropped.
+        pub fn hold_next_start(&self) -> oneshot::Sender<()> {
+            let (release, held) = oneshot::channel();
+            *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(held);
+            release
         }
 
         pub fn starts(&self) -> usize {
@@ -91,15 +139,33 @@ mod scripted {
     }
 
     impl Target for ScriptedTarget {
-        fn start(&self, _: &Admitted, _: &WireObligation) -> Result<Box<dyn Running>, TargetError> {
-            self.starts.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(Scripted {
-                behaviour: *self
+        fn start<'a>(
+            &'a self,
+            _: LaunchRequest<'a>,
+        ) -> BoxFuture<'a, Result<Box<dyn Running>, TargetError>> {
+            Box::pin(async move {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                let held = self
+                    .held
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(held) = held {
+                    let _ = held.await;
+                }
+                let behaviour = *self
                     .behaviour
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-                kills: Arc::clone(&self.kills),
-            }))
+                    .unwrap_or_else(PoisonError::into_inner);
+                match behaviour {
+                    Behaviour::NotStarted(code) => Err(refusal(code)),
+                    Behaviour::Exit(_) | Behaviour::Run => Ok(Box::new(Scripted {
+                        behaviour,
+                        kills: Arc::clone(&self.kills),
+                    })
+                        as Box<dyn Running>),
+                }
+            })
         }
     }
 
@@ -108,7 +174,7 @@ mod scripted {
             Box::pin(async move {
                 match self.behaviour {
                     Behaviour::Exit(code) => code,
-                    Behaviour::Run => std::future::pending().await,
+                    Behaviour::Run | Behaviour::NotStarted(_) => std::future::pending().await,
                 }
             })
         }
@@ -118,5 +184,26 @@ mod scripted {
                 self.kills.fetch_add(1, Ordering::SeqCst);
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_target_error_ends_the_launch_as_its_own_exit() {
+        let pairs = [
+            (TargetError::Render, LaunchRefusalCode::Render),
+            (TargetError::Placement, LaunchRefusalCode::Placement),
+            (TargetError::Mask, LaunchRefusalCode::Mask),
+            (TargetError::Image, LaunchRefusalCode::Image),
+            (TargetError::Mount, LaunchRefusalCode::Mount),
+            (TargetError::Runtime, LaunchRefusalCode::Runtime),
+        ];
+        for (e, code) in pairs {
+            assert_eq!(e.exit(), LaunchExit::NotStarted(code), "{e:?}");
+        }
+        assert_eq!(TargetError::Stopped.exit(), LaunchExit::Stopped);
     }
 }
