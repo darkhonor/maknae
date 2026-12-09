@@ -56,7 +56,11 @@ pub fn parse_launch_file(text: &str) -> Result<LaunchFile, ConfigError> {
 /// Read `launch.yaml` through `maknae-io`: root-owned and not group- or other-writable.
 /// A missing file is the default.
 pub fn load_launch_file(path: &Path) -> Result<LaunchFile, ConfigError> {
-    match crate::load_root_file(path) {
+    from_loaded(crate::load_root_file(path))
+}
+
+fn from_loaded(loaded: Result<Value, ConfigError>) -> Result<LaunchFile, ConfigError> {
+    match loaded {
         Ok(doc) => from_document(&doc),
         Err(ConfigError::NotFound { .. }) => Ok(LaunchFile::default()),
         Err(e) => Err(e),
@@ -166,6 +170,23 @@ mod tests {
         let p = std::env::temp_dir().join(format!("maknae_launch_absent_{}", std::process::id()));
         let _ = std::fs::remove_file(&p);
         assert_eq!(load_launch_file(&p).unwrap(), LaunchFile::default());
+    }
+
+    #[test]
+    fn a_loaded_document_is_decided_and_only_absence_is_the_default() {
+        let doc = crate::load_str("schema_version: 1\nswap: { allow_unencrypted: true }\n");
+        assert!(from_loaded(doc).unwrap().allow_unencrypted_swap);
+        let doc = crate::load_str("schema_version: 2\n");
+        assert_eq!(reason(from_loaded(doc)), "'schema_version' 2 is not 1");
+        let absent = Err(ConfigError::NotFound {
+            path: "launch.yaml".into(),
+        });
+        assert_eq!(from_loaded(absent).unwrap(), LaunchFile::default());
+        let refused = Err(ConfigError::Io("sentinel-launch-io".into()));
+        assert_eq!(
+            from_loaded(refused).unwrap_err(),
+            ConfigError::Io("sentinel-launch-io".into())
+        );
     }
 
     #[test]
