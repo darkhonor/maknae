@@ -1,6 +1,7 @@
 //! A signed `tool.launch` obligation, the compiled sandbox baseline, the mask set and the
 //! placement, rendered as the argv of one `podman create` (#807).
 
+use maknae_config::SLOT_FILE_DIR;
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
 use maknae_proto::{WireAttr, WireObligation};
@@ -386,9 +387,8 @@ fn input_path<'a>(
     if !plain_absolute(path) {
         return Err(RenderRefusal::Malformed("files.path"));
     }
-    let reserved = RESERVED
-        .iter()
-        .any(|r| within(r, path) || (*r != "/run/maknae" && within(path, r)));
+    let slot = path != SLOT_FILE_DIR && within(path, SLOT_FILE_DIR);
+    let reserved = !slot && RESERVED.iter().any(|r| overlaps(path, r));
     let placed = [CONTAINER_CREDENTIALS, CONTAINER_NETRC]
         .into_iter()
         .chain(workspace)
@@ -1653,6 +1653,10 @@ mod tests {
             "/run/maknae/credentials",
             "/run/maknae/credentials/token",
             "/run/maknae",
+            "/run/maknae/other",
+            "/run/maknae/slots-x",
+            "/run/maknae/slots-x/body",
+            "/run/maknae/slots",
             "/run",
             "/home/maknae/.netrc",
             "/home/maknae/body",
@@ -1703,6 +1707,8 @@ mod tests {
         for paths in [
             &["/run/maknae/slots/body"][..],
             &["/run/maknae/slots/body", "/run/maknae/slots/notes"],
+            &["/run/maknae/slots/7"],
+            &["/run/maknae/slots/a/b"],
             &["/opt/vx"],
         ] {
             assert!(input(paths, &volume).is_ok(), "{paths:?}");

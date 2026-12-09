@@ -157,6 +157,7 @@ pub use forges::{
 };
 #[cfg(feature = "hermetic-test-seam")]
 pub use grammar::shipped_grammars;
+pub use grammar::SLOT_FILE_DIR;
 pub use grammar::{
     check_open_argv, load_grammars, shape_name_ok, slot_file_path, ArgvToken, CallRefusal,
     Constraint, DisabledGrammar, ForgeNeed, Grammar, GrammarError, GrammarLoadError, GrammarName,
