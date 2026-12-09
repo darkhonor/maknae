@@ -61,23 +61,26 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let mut warnings = booted.warnings.clone();
+    let warn = |warnings: &[String]| {
+        for warning in warnings {
+            eprintln!("maknae-launch: warning: {warning}");
+        }
+    };
+    warn(&booted.warnings);
     let own =
         maknae_io::cgroup::Cgroupfs::own().map_err(|e| boot::BootError::Cgroup(e).to_string())?;
     let host = boot::Host {
         exec: &crate::podman::exec::HostExec,
         own: &own,
-        key_owner: 0,
+        root_owner: 0,
+        keys_from: Path::new("/"),
         drop_ins: Path::new(crate::podman::runtime::REGISTRY_DROP_INS),
     };
-    warnings.extend(
-        runtime
+    warn(
+        &runtime
             .block_on(boot::prepare(&site, &dirs.runtime, &runtime_dir, host))
             .map_err(|e| e.to_string())?,
     );
-    for warning in &warnings {
-        eprintln!("maknae-launch: warning: {warning}");
-    }
     let served = runtime.block_on(async move {
         use crate::serve;
         use std::sync::Arc;

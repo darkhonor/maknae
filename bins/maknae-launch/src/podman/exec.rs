@@ -1,11 +1,11 @@
 //! The real `Exec`: each spec is spawned by `command_clean`, so the child gets exactly the
 //! spec's environment. Standard error is never read.
-use super::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec};
+use super::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, MAX_STDOUT};
 use maknae_io::{StrategyPref, TargetRequired, Zeroizing};
 use std::ffi::OsStr;
 use std::io;
 use std::process::Stdio;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub struct HostExec;
 
@@ -71,10 +71,19 @@ impl Exec for HostExec {
             let stdin = stdin_bytes(&spec)?;
             let mut cmd = command(&spec);
             cmd.stdout(Stdio::piped());
-            let out = start(cmd, stdin)?.wait_with_output().await?;
+            let mut child = start(cmd, stdin)?;
+            let mut stdout = Vec::new();
+            if let Some(pipe) = child.stdout.take() {
+                pipe.take(MAX_STDOUT as u64 + 1)
+                    .read_to_end(&mut stdout)
+                    .await?;
+            }
+            if stdout.len() > MAX_STDOUT {
+                return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+            }
             Ok(ExecOutput {
-                code: out.status.code(),
-                stdout: out.stdout,
+                code: child.wait().await?.code(),
+                stdout,
             })
         })
     }

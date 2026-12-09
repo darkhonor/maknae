@@ -63,9 +63,6 @@ crates/maknae-vault/src/lib.rs|let target = maknae_io::TargetRequired::OS_DAC_RE
 # read_plane_secret via maknae_config::load_root_file.
 crates/maknae-vault/src/keychain.rs|maknae_io::AnchorRequired::OS_DAC,
 crates/maknae-vault/src/keychain.rs|maknae_io::TargetRequired::OS_DAC_REGULAR,
-# #807: has_drop_ins only asks whether Podman's system registries.conf.d holds any entry, to
-# refuse start-up when it does; no byte is read, and any owner or mode refuses alike.
-bins/maknae-launch/src/podman/runtime.rs|let anchor = match maknae_io::open_anchor(dir, AnchorRequired::OS_DAC, StrategyPref::Auto) {
 
 # owner: None means OS DAC is sufficient for OWNERSHIP at that scope; the mode
 # requirement standing beside it is named explicitly, and stronger artifact

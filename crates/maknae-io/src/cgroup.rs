@@ -19,7 +19,6 @@ pub trait CgroupOps: Send + Sync {
     /// The child `name`, created when absent.
     fn child(&self, name: &str) -> io::Result<Box<dyn CgroupOps>>;
     fn enable_controllers(&self, controllers: &[&str]) -> io::Result<()>;
-    /// The names of the cgroups directly beneath.
     fn children(&self) -> io::Result<Vec<String>>;
     fn populated(&self) -> io::Result<bool>;
     /// Signals every process in every `cgroup.procs` beneath, this cgroup's own included; a

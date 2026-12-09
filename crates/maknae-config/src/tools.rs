@@ -1174,7 +1174,9 @@ fn delivery_ok(d: &str) -> bool {
         })
 }
 
-fn image_ref_ok(r: &str) -> bool {
+/// `<registry>/<name>@sha256:<64 lowercase hex>`, where the registry is a host (it holds a
+/// `.` or `:`, or is `localhost`), so no short-name alias or search list can choose it.
+pub fn image_ref_ok(r: &str) -> bool {
     let Some((name, digest)) = r.split_once("@sha256:") else {
         return false;
     };
@@ -1901,6 +1903,9 @@ mod tests {
             ),
             format!("@sha256:{DIGEST}"),
             format!("reg istry/x@sha256:{DIGEST}"),
+            format!("library/rust@sha256:{DIGEST}"),
+            format!("localhostx/rust@sha256:{DIGEST}"),
+            format!("registry.example@sha256:{DIGEST}"),
         ] {
             let c = catalog(&doc(
                 "  {}\n",
@@ -1908,6 +1913,12 @@ mod tests {
             ));
             assert!(c.entry(SENTINEL).is_none(), "{bad}");
             assert!(reason(&c, SENTINEL).contains("image.ref"), "{bad}");
+        }
+        for ok in [
+            format!("localhost/x@sha256:{DIGEST}"),
+            format!("reg:5000/x/y@sha256:{DIGEST}"),
+        ] {
+            assert!(image_ref_ok(&ok), "{ok}");
         }
         let ok = format!("registry.example/x@sha256:{DIGEST}");
         let c = catalog(&doc(

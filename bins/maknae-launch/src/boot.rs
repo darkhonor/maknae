@@ -3,7 +3,7 @@
 //! stay in `main`, so each check here is reached by the test that names it.
 use crate::podman::conf::{config_tree, Roots, SpawnDirs};
 use crate::podman::runtime::RuntimeRefusal;
-use crate::podman::seam::Exec;
+use crate::podman::seam::{output_within, Bounded, Exec};
 use maknae_config::{AgentClientConfig, AgentId, AgentsLoad, ConfigError, LaunchFile, SectionSpec};
 use maknae_io::cgroup::CgroupOps;
 use maknae_io::placement::{Placement, PlacementError};
@@ -114,7 +114,7 @@ impl std::fmt::Display for BootError {
             ),
             BootError::ProbeDir(e) => write!(
                 f,
-                "the runtime directory's {PROBE} cannot be made ({e:?}); remove it"
+                "the runtime directory's {PROBE} cannot be made ({e}); remove it"
             ),
             BootError::Sweep(e) => write!(
                 f,
@@ -172,6 +172,7 @@ pub const LAUNCHES: &str = "launches";
 pub const HELPER_CGROUP: &str = "helper";
 pub const LAUNCH_CGROUP: &str = "launch-";
 pub const CONTROLLERS: [&str; 3] = ["cpu", "memory", "pids"];
+pub const RM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const CONFIG: &str = "config";
 
 /// The helper's own processes move to a leaf, so the unit's cgroup, the parent of every
@@ -263,7 +264,7 @@ pub async fn sweep(
             match held {
                 Some(Ok(held)) => warnings.extend(remove_launch(exec, dirs, held, &at).await),
                 Some(Err(e)) => warnings.push(format!(
-                    "{} is not a launch directory and was left ({e:?})",
+                    "{} is not a launch directory and was left ({e})",
                     at.display()
                 )),
                 None => warnings.push(format!(
@@ -284,10 +285,13 @@ pub async fn sweep(
     Ok(warnings)
 }
 
+/// What `prepare` reaches on the host. `root_owner` must own the site keys and the registry
+/// drop-ins, and every directory from `keys_from` down to each key.
 pub struct Host<'a> {
     pub exec: &'a dyn Exec,
     pub own: &'a dyn CgroupOps,
-    pub key_owner: u32,
+    pub root_owner: u32,
+    pub keys_from: &'a Path,
     pub drop_ins: &'a Path,
 }
 
@@ -302,20 +306,32 @@ pub async fn prepare(
     use crate::podman::{probe, runtime};
     cgroups(host.own)?;
     let made = probe_dir(runtime_dir)?;
-    let facts = probe::probe(host.exec, &made.dirs, &made.roots, host.drop_ins)
-        .await
-        .map_err(|e| BootError::Runtime(e.into()))?;
+    let drop_ins = runtime::DropIns {
+        dir: host.drop_ins,
+        owner: host.root_owner,
+    };
+    let facts = probe::probe(
+        host.exec,
+        &made.dirs,
+        &made.roots,
+        &drop_ins,
+        site.images.sbom,
+    )
+    .await
+    .map_err(|e| BootError::Runtime(e.into()))?;
     let mut warnings: Vec<String> = runtime::check(&facts, site)
         .map_err(BootError::Runtime)?
         .iter()
         .map(ToString::to_string)
         .collect();
-    runtime::site_keys(&site.images.keys, host.key_owner).map_err(BootError::Runtime)?;
+    runtime::site_keys(&site.images.keys, host.root_owner, host.keys_from)
+        .map_err(BootError::Runtime)?;
     warnings.extend(sweep(host.exec, host.own, runtime_path, &made.dirs).await?);
     let left = made.held.wipe().failed;
     if !left.is_empty() {
         warnings.push(format!(
-            "the runtime probe's directory was not wholly removed; left: {left:?}"
+            "the runtime probe's directory was not wholly removed; left: {}",
+            listed(&left)
         ));
     }
     Ok(warnings)
@@ -344,23 +360,35 @@ async fn remove_launch(
     let mut warnings = Vec::new();
     let roots = Roots::within(at);
     let rm = crate::podman::probe::podman(dirs, &roots, &["rm", "--all", "--force"]);
-    match exec.output(rm).await {
-        Ok(out) if out.success() => {}
-        Ok(out) => warnings.push(format!(
-            "podman rm in {} exited {:?}",
-            at.display(),
-            out.code
-        )),
-        Err(e) => warnings.push(format!("podman rm in {} could not run: {e}", at.display())),
+    let failed = match output_within(exec, rm, RM_TIMEOUT).await {
+        Ok(out) => match out.code {
+            Some(0) => None,
+            Some(code) => Some(format!("exited {code}")),
+            None => Some("was killed by a signal".to_owned()),
+        },
+        Err(Bounded::Io(e)) => Some(format!("could not run: {e}")),
+        Err(bound) => Some(bound.to_string()),
+    };
+    if let Some(failed) = failed {
+        warnings.push(format!("podman rm in {} {failed}", at.display()));
     }
     let left = held.wipe().failed;
     if !left.is_empty() {
         warnings.push(format!(
-            "{} was not wholly removed; left: {left:?}",
-            at.display()
+            "{} was not wholly removed; left: {}",
+            at.display(),
+            listed(&left)
         ));
     }
     warnings
+}
+
+fn listed(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub const PERSON_CONFIG_DIR: &str = ".maknae";
@@ -976,7 +1004,7 @@ mod tests {
             "the stray cgroup {UNIT}/launch-0a1b cannot be removed"
         )));
         for want in [
-            format!("podman rm in {a} exited Some(125)"),
+            format!("podman rm in {a} exited 125"),
             format!("{a} was not wholly removed"),
             format!("podman rm in {c} could not run: sentinel-807-spawn"),
         ] {
@@ -986,6 +1014,59 @@ mod tests {
             );
         }
         assert!(!launches.join("2c3d").exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_or_killed_podman_rm_warns_and_the_launch_is_still_wiped() {
+        let (_t, dir, _anchor) = runtime();
+        let launches = dead_helper(&dir);
+        std::fs::remove_file(launches.join("planted")).unwrap();
+        std::fs::remove_file(launches.join("junk")).unwrap();
+        let own = RecordingCgroup::new(UNIT);
+        let hung = RecordingExec::new(|_| {
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: Vec::new(),
+            })
+        })
+        .delayed(RM_TIMEOUT + std::time::Duration::from_secs(1));
+        let warnings = sweep(&hung, &own, &dir, &dirs()).await.unwrap();
+        assert_eq!(RM_TIMEOUT, std::time::Duration::from_secs(60));
+        assert_eq!(hung.kills(), 2);
+        let mut want: Vec<String> = ["0a1b", "2c3d"]
+            .iter()
+            .map(|n| {
+                format!(
+                    "podman rm in {} timed out after 60s",
+                    launches.join(n).display()
+                )
+            })
+            .collect();
+        let mut got = warnings.clone();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+        assert!(!launches.join("0a1b").exists());
+        assert!(!launches.join("2c3d").exists());
+
+        let launches = dead_helper(&dir);
+        std::fs::remove_file(launches.join("planted")).unwrap();
+        std::fs::remove_file(launches.join("junk")).unwrap();
+        let killed = RecordingExec::new(|_| Ok(ExecOutput::default()));
+        let warnings = sweep(&killed, &own, &dir, &dirs()).await.unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings
+            .iter()
+            .all(|w| w.ends_with(" was killed by a signal")));
+    }
+
+    #[test]
+    fn what_is_left_is_listed_by_path() {
+        assert_eq!(
+            listed(&[PathBuf::from("/a b"), PathBuf::from("/c")]),
+            "/a b, /c"
+        );
+        assert_eq!(listed(&[]), "");
     }
 
     #[tokio::test]
@@ -1069,15 +1150,21 @@ mod tests {
         let own = RecordingCgroup::new(UNIT);
         own.set_children(&["launch-0a1b"]);
         let exec = runtime_answer(VERSION);
-        let host = Host {
-            exec: &exec,
-            own: &own,
-            key_owner: maknae_io::effective_uid(),
-            drop_ins: Path::new("/nonexistent-807"),
-        };
-        let warnings = prepare(&launch_site(true), &dir, &anchor, host)
-            .await
-            .unwrap();
+        let shortnames = dir.join("drop-ins");
+        private_dir(&shortnames);
+        std::fs::write(
+            shortnames.join("000-shortnames.conf"),
+            "[aliases]\n  \"alpine\" = \"docker.io/library/alpine\"\n",
+        )
+        .unwrap();
+        let warnings = prepare(
+            &launch_site(true),
+            &dir,
+            &anchor,
+            host(&exec, &own, &dir, &shortnames),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             warnings,
             [crate::podman::runtime::Warning::SwapOverride.to_string()]
@@ -1117,13 +1204,41 @@ mod tests {
         assert!(own
             .calls()
             .contains(&CgroupCall::Kill(format!("{UNIT}/launch-0a1b"))));
+
+        let no_sbom = LaunchFile {
+            images: maknae_config::ImageChecks {
+                sbom: false,
+                ..maknae_config::ImageChecks::default()
+            },
+            ..launch_site(false)
+        };
+        let exec = runtime_answer(VERSION);
+        let warnings = prepare(
+            &no_sbom,
+            &dir,
+            &anchor,
+            host(&exec, &own, &dir, &shortnames),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            warnings,
+            [crate::podman::runtime::Warning::CheckOff("sbom").to_string()]
+        );
+        assert!(exec.calls().iter().all(|c| c.program == Program::Podman));
     }
 
-    fn host<'a>(exec: &'a RecordingExec, own: &'a RecordingCgroup, drop_ins: &'a Path) -> Host<'a> {
+    fn host<'a>(
+        exec: &'a RecordingExec,
+        own: &'a RecordingCgroup,
+        keys_from: &'a Path,
+        drop_ins: &'a Path,
+    ) -> Host<'a> {
         Host {
             exec,
             own,
-            key_owner: maknae_io::effective_uid(),
+            root_owner: maknae_io::effective_uid(),
+            keys_from,
             drop_ins,
         }
     }
@@ -1135,16 +1250,21 @@ mod tests {
         let absent = Path::new("/nonexistent-807");
         let own = RecordingCgroup::new(UNIT);
         let old = runtime_answer(br#"{"Client":{"Version":"5.7.9"}}"#);
-        let refused = prepare(&launch_site(false), &dir, &anchor, host(&old, &own, absent))
-            .await
-            .unwrap_err();
+        let refused = prepare(
+            &launch_site(false),
+            &dir,
+            &anchor,
+            host(&old, &own, &dir, absent),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(
             refused,
-            BootError::Runtime(RuntimeRefusal::RuntimeTooOld((5, 7, 9)))
+            BootError::Runtime(RuntimeRefusal::RuntimeTooOld((5, 7, 9), false))
         ));
         assert_eq!(
             refused.to_string(),
-            RuntimeRefusal::RuntimeTooOld((5, 7, 9)).to_string()
+            RuntimeRefusal::RuntimeTooOld((5, 7, 9), false).to_string()
         );
 
         let none = RecordingExec::new(|_| Err(io::Error::from(io::ErrorKind::NotFound)));
@@ -1152,7 +1272,7 @@ mod tests {
             &launch_site(false),
             &dir,
             &anchor,
-            host(&none, &own, absent),
+            host(&none, &own, &dir, absent),
         )
         .await
         .unwrap_err();
@@ -1172,7 +1292,7 @@ mod tests {
             },
             ..launch_site(false)
         };
-        let refused = prepare(&keyed, &dir, &anchor, host(&good, &own, absent))
+        let refused = prepare(&keyed, &dir, &anchor, host(&good, &own, &dir, absent))
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1183,17 +1303,18 @@ mod tests {
         let shortnames = dir.join("drop-ins");
         private_dir(&shortnames);
         std::fs::write(shortnames.join("000-shortnames.conf"), "[aliases]\n").unwrap();
+        std::fs::write(shortnames.join("50-mirror.conf"), "[[registry]]\n").unwrap();
         let refused = prepare(
             &launch_site(false),
             &dir,
             &anchor,
-            host(&good, &own, &shortnames),
+            host(&good, &own, &dir, &shortnames),
         )
         .await
         .unwrap_err();
         assert!(matches!(
             refused,
-            BootError::Runtime(RuntimeRefusal::RegistryDropIns(_))
+            BootError::Runtime(RuntimeRefusal::RegistryDropIns(file, _)) if file == shortnames.join("50-mirror.conf")
         ));
 
         let broken = RecordingCgroup::new(UNIT);
@@ -1202,7 +1323,7 @@ mod tests {
             &launch_site(false),
             &dir,
             &anchor,
-            host(&good, &broken, absent),
+            host(&good, &broken, &dir, absent),
         )
         .await
         .unwrap_err();

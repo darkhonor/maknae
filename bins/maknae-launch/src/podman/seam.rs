@@ -6,6 +6,7 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::time::Duration;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -17,7 +18,6 @@ pub struct ExecSpec {
     pub stdin: Option<PathBuf>,
 }
 
-/// A finished run: its exit code (`None` when a signal ended it) and its standard output.
 /// Standard error is never kept.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecOutput {
@@ -41,6 +41,41 @@ pub trait Exec: Send + Sync {
     fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>>;
 }
 
+pub const MAX_STDOUT: usize = 1 << 20;
+
+#[derive(Debug)]
+pub enum Bounded {
+    Io(io::Error),
+    TimedOut(Duration),
+    TooLarge,
+}
+
+impl std::fmt::Display for Bounded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Bounded::Io(e) => e.fmt(f),
+            Bounded::TimedOut(limit) => write!(f, "timed out after {}s", limit.as_secs()),
+            Bounded::TooLarge => write!(f, "printed more than {MAX_STDOUT} bytes"),
+        }
+    }
+}
+
+/// `exec.output` within `limit`; a run past it is dropped, which kills the child, and one
+/// that prints more than [`MAX_STDOUT`] is refused.
+pub async fn output_within(
+    exec: &dyn Exec,
+    spec: ExecSpec,
+    limit: Duration,
+) -> Result<ExecOutput, Bounded> {
+    match tokio::time::timeout(limit, exec.output(spec)).await {
+        Err(_) => Err(Bounded::TimedOut(limit)),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::FileTooLarge => Err(Bounded::TooLarge),
+        Ok(Err(e)) => Err(Bounded::Io(e)),
+        Ok(Ok(out)) if out.stdout.len() > MAX_STDOUT => Err(Bounded::TooLarge),
+        Ok(Ok(out)) => Ok(out),
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::RecordingExec;
 
@@ -53,12 +88,27 @@ mod fake {
     type Respond = dyn Fn(&ExecSpec) -> io::Result<ExecOutput> + Send + Sync;
 
     /// Records every spec and answers each from `respond`; a spawned child exits with the code
-    /// `respond` gives it.
+    /// `respond` gives it. An output run lasts `delay`, and one dropped before then counts as
+    /// a kill.
     #[derive(Clone)]
     pub struct RecordingExec {
         calls: Arc<Mutex<Vec<ExecSpec>>>,
         kills: Arc<AtomicUsize>,
         respond: Arc<Respond>,
+        delay: Duration,
+    }
+
+    struct Running {
+        kills: Arc<AtomicUsize>,
+        done: bool,
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            if !self.done {
+                self.kills.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     impl RecordingExec {
@@ -69,7 +119,12 @@ mod fake {
                 calls: Arc::default(),
                 kills: Arc::default(),
                 respond: Arc::new(respond),
+                delay: Duration::ZERO,
             }
+        }
+
+        pub fn delayed(self, delay: Duration) -> Self {
+            Self { delay, ..self }
         }
 
         pub fn calls(&self) -> Vec<ExecSpec> {
@@ -112,7 +167,15 @@ mod fake {
 
     impl Exec for RecordingExec {
         fn output(&self, spec: ExecSpec) -> BoxFuture<'_, io::Result<ExecOutput>> {
-            Box::pin(async move { self.answer(spec) })
+            Box::pin(async move {
+                let mut running = Running {
+                    kills: Arc::clone(&self.kills),
+                    done: false,
+                };
+                tokio::time::sleep(self.delay).await;
+                running.done = true;
+                self.answer(spec)
+            })
         }
 
         fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
@@ -174,5 +237,55 @@ mod tests {
             .collect();
         assert_eq!(args, ["ok", "seven", "gone", "seven", "gone"]);
         assert_eq!(exec.calls()[0], spec("ok"));
+    }
+
+    fn printing(bytes: usize) -> RecordingExec {
+        RecordingExec::new(move |_| {
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: vec![b'x'; bytes],
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn a_bounded_run_is_killed_at_its_limit_and_its_output_is_capped() {
+        let limit = Duration::from_millis(20);
+        let ok = output_within(&printing(MAX_STDOUT), spec("ok"), limit)
+            .await
+            .unwrap();
+        assert_eq!(ok.stdout.len(), MAX_STDOUT);
+
+        let slow = printing(1).delayed(Duration::from_secs(30));
+        let late = output_within(&slow, spec("slow"), limit).await.unwrap_err();
+        assert!(
+            matches!(late, Bounded::TimedOut(d) if d == limit),
+            "{late:?}"
+        );
+        assert_eq!(slow.kills(), 1);
+        assert!(slow.calls().is_empty());
+        assert_eq!(
+            Bounded::TimedOut(Duration::from_secs(30)).to_string(),
+            "timed out after 30s"
+        );
+
+        let on_time = printing(1).delayed(Duration::from_millis(1));
+        output_within(&on_time, spec("ok"), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(on_time.kills(), 0);
+
+        let large = output_within(&printing(MAX_STDOUT + 1), spec("big"), limit).await;
+        assert!(matches!(large, Err(Bounded::TooLarge)), "{large:?}");
+        let refused = RecordingExec::new(|_| Err(io::Error::from(io::ErrorKind::FileTooLarge)));
+        let large = output_within(&refused, spec("big"), limit).await;
+        assert!(matches!(large, Err(Bounded::TooLarge)), "{large:?}");
+        assert_eq!(
+            Bounded::TooLarge.to_string(),
+            format!("printed more than {MAX_STDOUT} bytes")
+        );
+        let gone = RecordingExec::new(|_| Err(io::Error::from(io::ErrorKind::NotFound)));
+        let gone = output_within(&gone, spec("gone"), limit).await;
+        assert!(matches!(gone, Err(Bounded::Io(e)) if e.kind() == io::ErrorKind::NotFound));
     }
 }

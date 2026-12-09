@@ -1,29 +1,33 @@
 //! Reads the host's container runtime through the clean environment, with explicit roots.
 use super::conf::{spawn_env, Roots, SpawnDirs};
 use super::runtime::{
-    cosign_version, has_drop_ins, podman_info, podman_version, RuntimeFacts, RuntimeRefusal,
-    Version, REGISTRY_DROP_INS,
+    cosign_version, podman_info, podman_version, registry_drop_in, DropIns, RuntimeFacts,
+    RuntimeRefusal, Version,
 };
-use super::seam::{Exec, ExecSpec};
+use super::seam::{output_within, Bounded, Exec, ExecSpec};
 use maknae_io::program::Program;
 use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::time::Duration;
+
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub enum RuntimeError {
     NoRuntime,
-    Spawn(&'static str, io::Error),
+    Run(&'static str, Bounded),
     Failed(&'static str, Option<i32>),
     Unreadable(&'static str),
-    DropIns(maknae_io::IoError),
 }
 
 impl From<RuntimeError> for RuntimeRefusal {
     fn from(e: RuntimeError) -> Self {
         match e {
             RuntimeError::NoRuntime => RuntimeRefusal::NoRuntime,
-            RuntimeError::Spawn(what, e) => RuntimeRefusal::Probe(format!("{what}: {e}")),
+            RuntimeError::Run(what, Bounded::Io(e)) => {
+                RuntimeRefusal::Probe(format!("{what}: {e}"))
+            }
+            RuntimeError::Run(what, bound) => RuntimeRefusal::Probe(format!("{what} {bound}")),
             RuntimeError::Failed(what, Some(code)) => {
                 RuntimeRefusal::Probe(format!("{what} exited {code}"))
             }
@@ -32,9 +36,6 @@ impl From<RuntimeError> for RuntimeRefusal {
             }
             RuntimeError::Unreadable(what) => {
                 RuntimeRefusal::Probe(format!("{what} printed nothing this helper can read"))
-            }
-            RuntimeError::DropIns(e) => {
-                RuntimeRefusal::Probe(format!("{REGISTRY_DROP_INS} cannot be read: {e}"))
             }
         }
     }
@@ -61,10 +62,12 @@ fn cosign(dirs: &SpawnDirs) -> ExecSpec {
 }
 
 async fn run(exec: &dyn Exec, spec: ExecSpec, what: &'static str) -> Result<Vec<u8>, RuntimeError> {
-    let out = exec.output(spec).await.map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => RuntimeError::NoRuntime,
-        _ => RuntimeError::Spawn(what, e),
-    })?;
+    let out = output_within(exec, spec, PROBE_TIMEOUT)
+        .await
+        .map_err(|e| match e {
+            Bounded::Io(e) if e.kind() == io::ErrorKind::NotFound => RuntimeError::NoRuntime,
+            e => RuntimeError::Run(what, e),
+        })?;
     match out.success() {
         true => Ok(out.stdout),
         false => Err(RuntimeError::Failed(what, out.code)),
@@ -76,9 +79,9 @@ async fn cosign_present(
     dirs: &SpawnDirs,
 ) -> Result<Option<Version>, RuntimeError> {
     const WHAT: &str = "cosign version";
-    let out = match exec.output(cosign(dirs)).await {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(RuntimeError::Spawn(WHAT, e)),
+    let out = match output_within(exec, cosign(dirs), PROBE_TIMEOUT).await {
+        Err(Bounded::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(RuntimeError::Run(WHAT, e)),
         Ok(out) => out,
     };
     if !out.success() {
@@ -89,11 +92,13 @@ async fn cosign_present(
         .ok_or(RuntimeError::Unreadable(WHAT))
 }
 
+/// cosign is asked for only when `sbom` is on.
 pub async fn probe(
     exec: &dyn Exec,
     dirs: &SpawnDirs,
     roots: &Roots,
-    drop_ins: &Path,
+    drop_ins: &DropIns<'_>,
+    sbom: bool,
 ) -> Result<RuntimeFacts, RuntimeError> {
     let version = run(
         exec,
@@ -101,7 +106,8 @@ pub async fn probe(
         "podman version",
     )
     .await?;
-    let version = podman_version(&version).ok_or(RuntimeError::Unreadable("podman version"))?;
+    let (version, prerelease) =
+        podman_version(&version).ok_or(RuntimeError::Unreadable("podman version"))?;
     let info = run(
         exec,
         podman(dirs, roots, &["info", "--format", "json"]),
@@ -110,15 +116,18 @@ pub async fn probe(
     .await?;
     let (rootless, cgroup_v2) =
         podman_info(&info).ok_or(RuntimeError::Unreadable("podman info"))?;
-    let cosign = cosign_present(exec, dirs).await?;
-    let registry_drop_ins = has_drop_ins(drop_ins).map_err(RuntimeError::DropIns)?;
+    let cosign = match sbom {
+        true => cosign_present(exec, dirs).await?,
+        false => None,
+    };
     Ok(RuntimeFacts {
         version,
+        prerelease,
         rootless,
         euid: maknae_io::effective_uid(),
         cgroup_v2,
         cosign,
-        registry_drop_ins,
+        registry_drop_in: registry_drop_in(drop_ins),
     })
 }
 
@@ -126,6 +135,7 @@ pub async fn probe(
 mod tests {
     use super::*;
     use crate::podman::seam::{ExecOutput, RecordingExec};
+    use std::path::Path;
 
     const VERSION: &[u8] = br#"{"Client":{"Version":"5.8.2"}}"#;
     const INFO: &[u8] = br#"{"host":{"cgroupVersion":"v2","security":{"rootless":true}}}"#;
@@ -158,23 +168,29 @@ mod tests {
         }
     }
 
-    fn absent() -> std::path::PathBuf {
-        std::path::PathBuf::from("/nonexistent-807/registries.conf.d")
+    fn absent() -> DropIns<'static> {
+        DropIns {
+            dir: Path::new("/nonexistent-807/registries.conf.d"),
+            owner: 0,
+        }
     }
 
     #[tokio::test]
     async fn the_probe_spawns_with_the_clean_environment_and_explicit_roots() {
         let exec = RecordingExec::new(answer);
-        let facts = probe(&exec, &dirs(), &roots(), &absent()).await.unwrap();
+        let facts = probe(&exec, &dirs(), &roots(), &absent(), true)
+            .await
+            .unwrap();
         assert_eq!(
             facts,
             RuntimeFacts {
                 version: (5, 8, 2),
+                prerelease: false,
                 rootless: true,
                 euid: maknae_io::effective_uid(),
                 cgroup_v2: true,
                 cosign: Some((3, 1, 6)),
-                registry_drop_ins: false,
+                registry_drop_in: None,
             }
         );
         let with_roots = |tail: &[&str]| -> Vec<OsString> {
@@ -205,13 +221,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cosign_is_not_asked_for_when_the_sbom_check_is_off() {
+        let exec = RecordingExec::new(answer);
+        let facts = probe(&exec, &dirs(), &roots(), &absent(), false)
+            .await
+            .unwrap();
+        assert_eq!(facts.cosign, None);
+        assert!(exec.calls().iter().all(|c| c.program == Program::Podman));
+        assert_eq!(exec.calls().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_that_hangs_or_floods_refuses() {
+        let slow = RecordingExec::new(answer).delayed(PROBE_TIMEOUT + Duration::from_secs(1));
+        let started = tokio::time::Instant::now();
+        let got = RuntimeRefusal::from(
+            probe(&slow, &dirs(), &roots(), &absent(), true)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(got, probe_said("podman version timed out after 30s"));
+        assert_eq!(slow.kills(), 1);
+        assert!(started.elapsed() >= PROBE_TIMEOUT);
+        assert_eq!(PROBE_TIMEOUT, Duration::from_secs(30));
+
+        let flood = |s: &ExecSpec| match s.program {
+            Program::Cosign => ok(&vec![b' '; crate::podman::seam::MAX_STDOUT + 1]),
+            _ => answer(s),
+        };
+        assert_eq!(
+            refused(flood).await,
+            probe_said(&format!(
+                "cosign version printed more than {} bytes",
+                crate::podman::seam::MAX_STDOUT
+            ))
+        );
+    }
+
+    #[tokio::test]
     async fn no_podman_names_the_fix() {
         let exec = RecordingExec::new(|s| match s.program {
             Program::Podman => Err(io::Error::from(io::ErrorKind::NotFound)),
             _ => ok(COSIGN),
         });
         let refusal = RuntimeRefusal::from(
-            probe(&exec, &dirs(), &roots(), &absent())
+            probe(&exec, &dirs(), &roots(), &absent(), true)
                 .await
                 .unwrap_err(),
         );
@@ -228,27 +282,43 @@ mod tests {
             Program::Cosign => Err(io::Error::from(io::ErrorKind::NotFound)),
             _ => answer(s),
         });
-        let facts = probe(&exec, &dirs(), &roots(), &absent()).await.unwrap();
+        let facts = probe(&exec, &dirs(), &roots(), &absent(), true)
+            .await
+            .unwrap();
         assert_eq!(facts.cosign, None);
     }
 
     #[tokio::test]
-    async fn the_probe_reports_a_drop_in_and_refuses_an_unreadable_directory() {
+    async fn the_probe_reads_the_drop_ins_it_is_given() {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().canonicalize().unwrap();
+        let drop_ins = DropIns {
+            dir: &dir,
+            owner: maknae_io::effective_uid(),
+        };
         std::fs::write(dir.join("000-shortnames.conf"), "[aliases]\n").unwrap();
         let exec = RecordingExec::new(answer);
-        let facts = probe(&exec, &dirs(), &roots(), &dir).await.unwrap();
-        assert!(facts.registry_drop_ins);
-        let plain = dir.join("000-shortnames.conf");
-        let refused = probe(&exec, &dirs(), &roots(), &plain).await.unwrap_err();
-        assert!(matches!(refused, RuntimeError::DropIns(_)), "{refused:?}");
+        let facts = probe(&exec, &dirs(), &roots(), &drop_ins, true)
+            .await
+            .unwrap();
+        assert_eq!(facts.registry_drop_in, None);
+        std::fs::write(dir.join("10-x.conf"), "[[registry]]\n").unwrap();
+        let facts = probe(&exec, &dirs(), &roots(), &drop_ins, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            facts.registry_drop_in,
+            Some((
+                dir.join("10-x.conf"),
+                "it has the table [[registry]]".into()
+            ))
+        );
     }
 
     async fn refused(respond: fn(&ExecSpec) -> io::Result<ExecOutput>) -> RuntimeRefusal {
         let exec = RecordingExec::new(respond);
         RuntimeRefusal::from(
-            probe(&exec, &dirs(), &roots(), &absent())
+            probe(&exec, &dirs(), &roots(), &absent(), true)
                 .await
                 .unwrap_err(),
         )
@@ -271,14 +341,14 @@ mod tests {
         };
         let exec = RecordingExec::new(failing(Some(125)));
         let got = RuntimeRefusal::from(
-            probe(&exec, &dirs(), &roots(), &absent())
+            probe(&exec, &dirs(), &roots(), &absent(), true)
                 .await
                 .unwrap_err(),
         );
         assert_eq!(got, probe_said("podman info exited 125"));
         let exec = RecordingExec::new(failing(None));
         let got = RuntimeRefusal::from(
-            probe(&exec, &dirs(), &roots(), &absent())
+            probe(&exec, &dirs(), &roots(), &absent(), true)
                 .await
                 .unwrap_err(),
         );
@@ -331,10 +401,5 @@ mod tests {
             refused(|_| Err(io::Error::other("sentinel-807-podman"))).await,
             probe_said("podman version: sentinel-807-podman")
         );
-        let unreadable =
-            RuntimeRefusal::from(RuntimeError::DropIns(maknae_io::IoError::RootAnchor));
-        assert!(unreadable
-            .to_string()
-            .contains("/etc/containers/registries.conf.d cannot be read"));
     }
 }

@@ -37,6 +37,23 @@ pub enum PlacementError {
     Io(IoError),
 }
 
+impl std::fmt::Display for PlacementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlacementError::Forbidden { .. } => {
+                write!(f, "a credential cannot be placed in its slot")
+            }
+            PlacementError::NoServer => write!(f, "a credential that needs a server names none"),
+            PlacementError::TooLong => write!(f, "an environment line is too long"),
+            PlacementError::BadDigest => write!(
+                f,
+                "an input's digest is not lowercase SHA-256 hex, or two inputs share one"
+            ),
+            PlacementError::Io(e) => e.fmt(f),
+        }
+    }
+}
+
 /// Where each placed file is; it holds no placed byte.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlacementView {
@@ -1186,6 +1203,32 @@ mod tests {
         );
         assert!(!root.join("stdin").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn each_placement_error_says_what_failed() {
+        let slot = CredentialSlot::Netrc;
+        for (e, said) in [
+            (
+                PlacementError::Forbidden { slot },
+                "a credential cannot be placed in its slot",
+            ),
+            (
+                PlacementError::NoServer,
+                "a credential that needs a server names none",
+            ),
+            (PlacementError::TooLong, "an environment line is too long"),
+            (
+                PlacementError::BadDigest,
+                "an input's digest is not lowercase SHA-256 hex, or two inputs share one",
+            ),
+        ] {
+            assert_eq!(e.to_string(), said);
+        }
+        let io = IoError::EscapesAnchor {
+            path: PathBuf::from("sentinel-807"),
+        };
+        assert_eq!(PlacementError::Io(io.clone()).to_string(), io.to_string());
     }
 
     #[test]

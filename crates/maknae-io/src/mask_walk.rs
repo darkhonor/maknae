@@ -53,7 +53,7 @@ pub fn walk(
 ) -> Result<MaskSet, WalkError> {
     let mut walk = Walk::default();
     let parent = nix::fcntl::openat(ws, "..", dir_flags(), nix::sys::stat::Mode::empty())
-        .map_err(|e| crate::checks::map_errno_no_disambiguation(e, Path::new("..")))?;
+        .map_err(errno_at(Path::new("..")))?;
     let mut visited = HashSet::from([
         dir_id(&parent, Path::new(".."))?,
         dir_id(ws, Path::new(""))?,
@@ -147,15 +147,17 @@ fn dir_flags() -> nix::fcntl::OFlag {
         .union(OFlag::O_CLOEXEC)
 }
 
+fn errno_at(path: &Path) -> impl FnOnce(nix::errno::Errno) -> IoError + '_ {
+    move |e| crate::checks::map_errno_no_disambiguation(e, path)
+}
+
 fn dir_id<F: AsFd>(dir: &F, path: &Path) -> Result<FileId, IoError> {
-    let st = crate::syscall::fstat(dir)
-        .map_err(|e| crate::checks::map_errno_no_disambiguation(e, path))?;
+    let st = crate::syscall::fstat(dir).map_err(errno_at(path))?;
     Ok(crate::syscall::file_id(&st))
 }
 
 fn identity<F: AsFd>(dir: &F, name: &OsStr, path: &Path) -> Result<(FileId, bool), IoError> {
-    let st = crate::syscall::fstatat_nofollow(dir, name)
-        .map_err(|e| crate::checks::map_errno_no_disambiguation(e, path))?;
+    let st = crate::syscall::fstatat_nofollow(dir, name).map_err(errno_at(path))?;
     Ok((
         crate::syscall::file_id(&st),
         crate::syscall::nlink_count(st.st_nlink) >= 2,
@@ -382,5 +384,97 @@ mod tests {
         }
         assert_eq!(walk(&fd, &named(&[]), 4), Err(WalkError::TooLarge));
         assert_eq!(walk(&fd, &named(&[]), 5), Ok(MaskSet::default()));
+        std::fs::remove_dir_all(t.path().join("d")).unwrap();
+        assert_eq!(walk(&fd, &named(&[]), 1), Err(WalkError::TooLarge));
+        assert_eq!(
+            walk(&fd, &named(&["4"]), 2),
+            Ok(MaskSet {
+                files: paths(&["4"]),
+                ..MaskSet::default()
+            })
+        );
+    }
+
+    #[test]
+    fn a_workspace_whose_parent_cannot_be_opened_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let parent = t.path().join("parent");
+        std::fs::create_dir_all(parent.join("ws")).unwrap();
+        let fd = nix::fcntl::open(
+            &parent.join("ws"),
+            nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_DIRECTORY,
+            nix::sys::stat::Mode::empty(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o311)).unwrap();
+        let r = walk(&fd, &named(&[]), MAX_WALK_ENTRIES);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            matches!(&r, Err(WalkError::Io(e)) if e.to_string().contains("..")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_removed_mid_walk_refuses() {
+        let (t, fd) = ws();
+        let root = t.path().to_path_buf();
+        for n in ["one", "two"] {
+            std::fs::write(root.join(n), b"x").unwrap();
+        }
+        let removed = std::cell::Cell::new(false);
+        let r = walk(
+            &fd,
+            &|p: &Path| {
+                if !removed.replace(true) {
+                    let other = if p == Path::new("one") { "two" } else { "one" };
+                    std::fs::remove_file(root.join(other)).unwrap();
+                }
+                false
+            },
+            MAX_WALK_ENTRIES,
+        );
+        assert!(
+            matches!(
+                &r,
+                Err(WalkError::Io(IoError::Io {
+                    kind: crate::IoKind::NotFound,
+                    ..
+                }))
+            ),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_directory_moved_onto_a_sibling_mid_walk_is_refused() {
+        let (t, fd) = ws();
+        let root = t.path().to_path_buf();
+        for d in ["a", "b"] {
+            std::fs::create_dir(root.join(d)).unwrap();
+            std::fs::write(root.join(d).join("f"), b"x").unwrap();
+        }
+        let moved = std::cell::Cell::new(false);
+        let r = walk(
+            &fd,
+            &|p: &Path| {
+                let mut parts = p.components();
+                if let (Some(first), Some(_)) = (parts.next(), parts.next()) {
+                    if !moved.replace(true) {
+                        let here = first.as_os_str();
+                        let other = if here == "a" { "b" } else { "a" };
+                        std::fs::rename(root.join(other), root.join("old")).unwrap();
+                        std::fs::rename(root.join(here), root.join(other)).unwrap();
+                    }
+                }
+                false
+            },
+            MAX_WALK_ENTRIES,
+        );
+        assert!(
+            matches!(&r, Err(WalkError::Io(IoError::EscapesAnchor { .. }))),
+            "{r:?}"
+        );
     }
 }

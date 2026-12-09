@@ -127,6 +127,7 @@ pub enum RenderRefusal {
     Vm,
     Relay,
     NoDigest,
+    Unqualified,
     UnknownKey(String),
     Workspace,
     Volume,
@@ -324,6 +325,9 @@ fn image_by_digest(image: &str) -> Result<&str, RenderRefusal> {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return Err(RenderRefusal::NoDigest);
+    }
+    if !maknae_config::image_ref_ok(image) {
+        return Err(RenderRefusal::Unqualified);
     }
     Ok(image)
 }
@@ -1204,6 +1208,29 @@ mod tests {
         )]))
         .unwrap();
         assert!(has(&got, &format!("reg.example:5000/a/b@sha256:{DIGEST}")));
+    }
+
+    #[test]
+    fn an_image_not_named_by_its_registry_is_refused() {
+        for image in [
+            format!("rust@sha256:{DIGEST}"),
+            format!("library/rust@sha256:{DIGEST}"),
+            format!("reg.example@sha256:{DIGEST}"),
+            format!("/rust@sha256:{DIGEST}"),
+        ] {
+            assert_eq!(
+                go(&launch(&[("image.ref", s(&image))])),
+                Err(RenderRefusal::Unqualified),
+                "{image}"
+            );
+        }
+        for image in [
+            format!("localhost/rust@sha256:{DIGEST}"),
+            format!("reg.example:5000/a/b@sha256:{DIGEST}"),
+        ] {
+            let got = go(&launch(&[("image.ref", s(&image))])).unwrap();
+            assert!(has(&got, &image), "{image}");
+        }
     }
 
     #[test]

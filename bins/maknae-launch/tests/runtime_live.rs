@@ -9,12 +9,13 @@ use maknae_launch::podman::conf::{spawn_env, Roots, SpawnDirs};
 use maknae_launch::podman::exec::HostExec;
 use maknae_launch::podman::probe::{podman, probe};
 use maknae_launch::podman::runtime::{
-    has_drop_ins, COSIGN_MAJOR, REGISTRY_DROP_INS, TESTED_BELOW, TESTED_FROM,
+    DropIns, COSIGN_MAJOR, REGISTRY_DROP_INS, TESTED_BELOW, TESTED_FROM,
 };
-use maknae_launch::podman::seam::{Exec, ExecSpec};
+use maknae_launch::podman::seam::{output_within, Bounded, Exec, ExecSpec};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn private_dir(path: &Path) {
     fs::create_dir_all(path).unwrap();
@@ -42,14 +43,16 @@ fn runtime() -> (tempfile::TempDir, PathBuf, Anchor) {
 async fn the_probe_reads_the_test_host() {
     let (_t, _dir, anchor) = runtime();
     let made = probe_dir(&anchor).unwrap();
-    let facts = probe(
-        &HostExec,
-        &made.dirs,
-        &made.roots,
-        Path::new(REGISTRY_DROP_INS),
-    )
-    .await
-    .unwrap();
+    let drop_ins = DropIns {
+        dir: Path::new(REGISTRY_DROP_INS),
+        owner: 0,
+    };
+    assert!(Path::new(REGISTRY_DROP_INS)
+        .join("000-shortnames.conf")
+        .is_file());
+    let facts = probe(&HostExec, &made.dirs, &made.roots, &drop_ins, true)
+        .await
+        .unwrap();
     assert!(
         TESTED_FROM <= facts.version && facts.version < TESTED_BELOW,
         "{facts:?}"
@@ -57,10 +60,7 @@ async fn the_probe_reads_the_test_host() {
     assert!(facts.rootless && facts.cgroup_v2, "{facts:?}");
     assert_eq!(facts.euid, maknae_io::effective_uid());
     assert_eq!(facts.cosign.map(|(major, _, _)| major), Some(COSIGN_MAJOR));
-    assert_eq!(
-        facts.registry_drop_ins,
-        has_drop_ins(Path::new(REGISTRY_DROP_INS)).unwrap()
-    );
+    assert_eq!(facts.registry_drop_in, None);
     let report = made.held.wipe();
     assert!(report.failed.is_empty(), "{report:?}");
 }
@@ -90,6 +90,28 @@ async fn the_host_exec_feeds_stdin_and_kills() {
         .unwrap();
     sleeper.kill().unwrap();
     assert_eq!(sleeper.wait().await.unwrap(), None);
+
+    let flood = podman(
+        &made.dirs,
+        &made.roots,
+        &["unshare", "head", "-c", "1048577", "/dev/zero"],
+    );
+    let got = output_within(&HostExec, flood, Duration::from_secs(30)).await;
+    assert!(matches!(got, Err(Bounded::TooLarge)), "{got:?}");
+    let exact = podman(
+        &made.dirs,
+        &made.roots,
+        &["unshare", "head", "-c", "1048576", "/dev/zero"],
+    );
+    let got = output_within(&HostExec, exact, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(got.stdout.len(), 1 << 20);
+    let hung = podman(&made.dirs, &made.roots, &["unshare", "sleep", "300"]);
+    let started = std::time::Instant::now();
+    let got = output_within(&HostExec, hung, Duration::from_millis(500)).await;
+    assert!(matches!(got, Err(Bounded::TimedOut(_))), "{got:?}");
+    assert!(started.elapsed() < Duration::from_secs(10));
 
     fs::set_permissions(&input, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(HostExec.output(cat.clone()).await.is_err());

@@ -38,3 +38,4 @@ maknae-launch-gate = { path = "../../crates/maknae-launch-gate", features = ["te
 maknae-loop = { path = "../../crates/maknae-loop" }
 maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

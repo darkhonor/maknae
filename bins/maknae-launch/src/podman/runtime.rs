@@ -1,6 +1,6 @@
 //! The start-up rules over the host's container runtime and the site's image checks (#807).
 use maknae_config::{KeyFormat, LaunchFile, SiteKey};
-use maknae_io::{AnchorRequired, StrategyPref, TargetRequired};
+use maknae_io::{AnchorRequired, IoError, IoKind, StrategyPref, TargetRequired, Zeroizing};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -11,26 +11,37 @@ pub const TESTED_BELOW: Version = (5, 9, 0);
 pub const COSIGN_MAJOR: u32 = 3;
 pub const REGISTRY_DROP_INS: &str = "/etc/containers/registries.conf.d";
 const MAX_KEY_BYTES: u64 = 1 << 20;
+const MAX_DROP_IN_BYTES: u64 = 1 << 20;
+const DROP_IN_SUFFIX: &[u8] = b".conf";
+const ALIASES: &str = "aliases";
 const PEM_PUBLIC: &[u8] = b"-----BEGIN PUBLIC KEY-----";
 const PEM_BEGIN: &[u8] = b"-----BEGIN";
 const PGP_PUBLIC: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----";
 const PRIVATE: &[u8] = b"PRIVATE KEY";
 const PGP_PUBLIC_KEY_TAG: u8 = 6;
-const PGP_SECRET_KEY_TAG: u8 = 5;
+const PGP_SECRET_KEY_TAGS: [u8; 2] = [5, 7];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeFacts {
     pub version: Version,
+    pub prerelease: bool,
     pub rootless: bool,
     pub euid: u32,
     pub cgroup_v2: bool,
     pub cosign: Option<Version>,
-    pub registry_drop_ins: bool,
+    pub registry_drop_in: Option<(PathBuf, String)>,
+}
+
+/// Where the registry drop-ins are, and the owner each must have.
+#[derive(Clone, Copy, Debug)]
+pub struct DropIns<'a> {
+    pub dir: &'a Path,
+    pub owner: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Warning {
-    UntestedRuntime(Version),
+    UntestedRuntime(Version, bool),
     Rootful,
     CheckOff(&'static str),
     SwapOverride,
@@ -39,10 +50,10 @@ pub enum Warning {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeRefusal {
     NoRuntime,
-    RuntimeTooOld(Version),
+    RuntimeTooOld(Version, bool),
     Rootful,
     CgroupV1,
-    RegistryDropIns(PathBuf),
+    RegistryDropIns(PathBuf, String),
     NoCosign(Option<Version>),
     KeyFile(PathBuf, String),
     Probe(String),
@@ -52,13 +63,20 @@ fn dotted((a, b, c): Version) -> String {
     format!("{a}.{b}.{c}")
 }
 
+fn named(v: Version, prerelease: bool) -> String {
+    match prerelease {
+        true => format!("{} (a pre-release)", dotted(v)),
+        false => dotted(v),
+    }
+}
+
 impl std::fmt::Display for Warning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Warning::UntestedRuntime(v) => write!(
+            Warning::UntestedRuntime(v, pre) => write!(
                 f,
-                "Podman {} is newer than the tested range ({} up to {}); launches run but are untested",
-                dotted(*v),
+                "Podman {} is outside the tested releases ({} up to {}); launches run but are untested",
+                named(*v, *pre),
                 dotted(TESTED_FROM),
                 dotted(TESTED_BELOW)
             ),
@@ -85,10 +103,10 @@ impl std::fmt::Display for RuntimeRefusal {
                 f,
                 "/usr/bin/podman is not installed; install rootless Podman; Docker and containerd are not supported"
             ),
-            RuntimeRefusal::RuntimeTooOld(v) => write!(
+            RuntimeRefusal::RuntimeTooOld(v, pre) => write!(
                 f,
                 "Podman {} is older than {}; install Podman {}",
-                dotted(*v),
+                named(*v, *pre),
                 dotted(TESTED_FROM),
                 dotted(TESTED_FROM)
             ),
@@ -100,10 +118,10 @@ impl std::fmt::Display for RuntimeRefusal {
                 f,
                 "the host uses cgroup v1; boot it with the unified cgroup v2 hierarchy"
             ),
-            RuntimeRefusal::RegistryDropIns(dir) => write!(
+            RuntimeRefusal::RegistryDropIns(file, why) => write!(
                 f,
-                "{} holds registry drop-ins, which Podman reads beside the helper's own registries.conf and which can change where an image is pulled from; move every file out of it",
-                dir.display()
+                "the registry drop-in {} cannot be admitted ({why}); Podman reads it beside the helper's own registries.conf, so it may hold only an [aliases] table, in a root-owned file and directory no group or other user can write; move it out of {REGISTRY_DROP_INS} or reduce it to [aliases]",
+                file.display()
             ),
             RuntimeRefusal::NoCosign(None) => write!(
                 f,
@@ -128,11 +146,14 @@ impl std::fmt::Display for RuntimeRefusal {
 
 pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, RuntimeRefusal> {
     let mut warnings = Vec::new();
-    if facts.version < TESTED_FROM {
-        return Err(RuntimeRefusal::RuntimeTooOld(facts.version));
+    if facts.version < TESTED_FROM || (facts.prerelease && facts.version == TESTED_FROM) {
+        return Err(RuntimeRefusal::RuntimeTooOld(
+            facts.version,
+            facts.prerelease,
+        ));
     }
-    if facts.version >= TESTED_BELOW {
-        warnings.push(Warning::UntestedRuntime(facts.version));
+    if facts.version >= TESTED_BELOW || facts.prerelease {
+        warnings.push(Warning::UntestedRuntime(facts.version, facts.prerelease));
     }
     if !facts.rootless || facts.euid == 0 {
         if !site.rootful_acknowledged {
@@ -143,10 +164,8 @@ pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, Ru
     if !facts.cgroup_v2 {
         return Err(RuntimeRefusal::CgroupV1);
     }
-    if facts.registry_drop_ins {
-        return Err(RuntimeRefusal::RegistryDropIns(PathBuf::from(
-            REGISTRY_DROP_INS,
-        )));
+    if let Some((file, why)) = &facts.registry_drop_in {
+        return Err(RuntimeRefusal::RegistryDropIns(file.clone(), why.clone()));
     }
     if site.images.sbom
         && facts
@@ -169,10 +188,19 @@ pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, Ru
     Ok(warnings)
 }
 
-pub fn parse_version(text: &str) -> Option<Version> {
+/// The version and whether it is a pre-release (`-` after the core; `+` build metadata is not).
+pub fn parse_version(text: &str) -> Option<(Version, bool)> {
     let text = text.trim();
     let text = text.strip_prefix('v').unwrap_or(text);
     let core = text.split(['-', '+']).next()?;
+    let prerelease = match text[core.len()..].strip_prefix('-') {
+        Some(rest) => rest
+            .split('+')
+            .next()
+            .is_some_and(|p| !p.is_empty())
+            .then_some(true)?,
+        None => false,
+    };
     let mut parts = core.split('.').map(|p| {
         p.bytes()
             .all(|b| b.is_ascii_digit())
@@ -180,15 +208,14 @@ pub fn parse_version(text: &str) -> Option<Version> {
             .flatten()
     });
     let version = (parts.next()??, parts.next()??, parts.next()??);
-    parts.next().is_none().then_some(version)
+    parts.next().is_none().then_some((version, prerelease))
 }
 
 fn json(stdout: &[u8]) -> Option<Value> {
     serde_json::from_slice(stdout).ok()
 }
 
-/// `podman version --format json`.
-pub fn podman_version(stdout: &[u8]) -> Option<Version> {
+pub fn podman_version(stdout: &[u8]) -> Option<(Version, bool)> {
     parse_version(json(stdout)?.get("Client")?.get("Version")?.as_str()?)
 }
 
@@ -201,22 +228,128 @@ pub fn podman_info(stdout: &[u8]) -> Option<(bool, bool)> {
     Some((rootless, cgroup_v2))
 }
 
-/// `cosign version --json`.
 pub fn cosign_version(stdout: &[u8]) -> Option<Version> {
-    parse_version(json(stdout)?.get("gitVersion")?.as_str()?)
+    parse_version(json(stdout)?.get("gitVersion")?.as_str()?).map(|(v, _)| v)
 }
 
-/// Whether `dir` holds any entry; a directory that does not exist holds none.
-pub fn has_drop_ins(dir: &Path) -> Result<bool, maknae_io::IoError> {
-    let anchor = match maknae_io::open_anchor(dir, AnchorRequired::OS_DAC, StrategyPref::Auto) {
-        Err(maknae_io::IoError::Io {
-            kind: maknae_io::IoKind::NotFound,
-            ..
-        }) => return Ok(false),
-        r => r?,
+/// The first registry drop-in Podman would read that is not an `[aliases]`-only file in a
+/// directory and file `owner` owns and no group or other user can write, and why. An absent
+/// directory holds none.
+pub fn registry_drop_in(drop_ins: &DropIns) -> Option<(PathBuf, String)> {
+    let owned = AnchorRequired {
+        owner: Some(drop_ins.owner),
+        mode_mask: Some(0o022),
     };
-    let entries = anchor.enumerate(Path::new(""), None)?.value;
-    Ok(entries.iter().any(|e| e.name != "." && e.name != ".."))
+    let refused = |path: &Path, why: String| Some((path.to_path_buf(), why));
+    let anchor = match maknae_io::open_anchor(drop_ins.dir, owned, StrategyPref::Auto) {
+        Err(IoError::Io {
+            kind: IoKind::NotFound,
+            ..
+        }) => return None,
+        Err(e) => return refused(drop_ins.dir, e.to_string()),
+        Ok(anchor) => anchor,
+    };
+    let mut names: Vec<_> = match anchor.enumerate(Path::new(""), None) {
+        Err(e) => return refused(drop_ins.dir, e.to_string()),
+        Ok(listed) => listed
+            .value
+            .into_iter()
+            .map(|e| e.name)
+            .filter(|n| n.as_encoded_bytes().ends_with(DROP_IN_SUFFIX))
+            .collect(),
+    };
+    names.sort();
+    for name in names {
+        let path = drop_ins.dir.join(&name);
+        let read = anchor.read(
+            Path::new(&name),
+            None,
+            TargetRequired {
+                owner: Some(drop_ins.owner),
+                mode_mask: Some(0o022),
+                nlink_exactly_one: false,
+                regular_file: true,
+                max_bytes: Some(MAX_DROP_IN_BYTES),
+            },
+        );
+        let why = match read {
+            Err(e) => e.to_string(),
+            Ok(bytes) => match std::str::from_utf8(&bytes.value) {
+                Err(_) => "it is not UTF-8".to_owned(),
+                Ok(text) => match aliases_only(text) {
+                    Ok(()) => continue,
+                    Err(why) => why,
+                },
+            },
+        };
+        return refused(&path, why);
+    }
+    None
+}
+
+/// The subset of TOML an `[aliases]`-only drop-in is written in: comments, blank lines, the
+/// `[aliases]` header and `"name" = "value"` pairs beneath it. Anything else is refused.
+pub fn aliases_only(text: &str) -> Result<(), String> {
+    let mut in_aliases = false;
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(array) = line.strip_prefix("[[") {
+            let table = array.split("]]").next().unwrap_or_default().trim();
+            return Err(format!("it has the table [[{table}]]"));
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            let (table, rest) = header
+                .split_once(']')
+                .ok_or_else(|| format!("line {} cannot be read", n + 1))?;
+            let table = table.trim();
+            if table != ALIASES || !trailing_comment(rest) {
+                return Err(format!("it has the table [{table}]"));
+            }
+            in_aliases = true;
+            continue;
+        }
+        let (key, rest) = toml_key(line).ok_or_else(|| format!("line {} cannot be read", n + 1))?;
+        if !in_aliases {
+            return Err(format!("it has the top-level key {key}"));
+        }
+        let value = rest
+            .trim_start()
+            .strip_prefix('=')
+            .map(str::trim_start)
+            .and_then(basic_string)
+            .ok_or_else(|| format!("line {} cannot be read", n + 1))?;
+        if !trailing_comment(value) {
+            return Err(format!("line {} cannot be read", n + 1));
+        }
+    }
+    Ok(())
+}
+
+fn trailing_comment(rest: &str) -> bool {
+    let rest = rest.trim();
+    rest.is_empty() || rest.starts_with('#')
+}
+
+fn toml_key(line: &str) -> Option<(&str, &str)> {
+    if line.starts_with('"') {
+        let rest = basic_string(line)?;
+        return Some((&line[..line.len() - rest.len()], rest));
+    }
+    let end = line
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .unwrap_or(line.len());
+    (end > 0).then(|| line.split_at(end))
+}
+
+/// The text after a `"…"` string with no escape, or `None`.
+fn basic_string(text: &str) -> Option<&str> {
+    let body = text.strip_prefix('"')?;
+    let end = body.find('"')?;
+    let inner = &body[..end];
+    (!inner.contains('\\') && !inner.chars().any(char::is_control)).then(|| &body[end + 1..])
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -245,41 +378,102 @@ pub fn key_format(format: KeyFormat, bytes: &[u8]) -> Result<(), &'static str> {
                 Err("a gpg key must be an armored or binary public keyring")
             }
         }
-        KeyFormat::Gpg => match bytes.first().copied().map(packet_tag) {
-            Some(Some(PGP_PUBLIC_KEY_TAG)) => Ok(()),
-            Some(Some(PGP_SECRET_KEY_TAG)) => Err("it holds a private key"),
+        KeyFormat::Gpg => match packet_tags(bytes) {
+            Some(tags) if tags.iter().any(|t| PGP_SECRET_KEY_TAGS.contains(t)) => {
+                Err("it holds a private key")
+            }
+            Some(tags) if tags.first() == Some(&PGP_PUBLIC_KEY_TAG) => Ok(()),
             _ => Err("a gpg key must be an armored or binary public keyring"),
         },
     }
 }
 
-fn packet_tag(first: u8) -> Option<u8> {
-    match (first & 0x80 != 0, first & 0x40 != 0) {
-        (false, _) => None,
-        (true, true) => Some(first & 0x3f),
-        (true, false) => Some((first >> 2) & 0x0f),
-    }
+fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Option<&'a [u8]> {
+    let end = at.checked_add(n)?;
+    let got = bytes.get(*at..end)?;
+    *at = end;
+    Some(got)
 }
 
-/// Each site key must be a public key of its format, in a file and directory `owner` owns
-/// that no group or other user can write.
-pub fn site_keys(keys: &[SiteKey], owner: u32) -> Result<(), RuntimeRefusal> {
+fn be(octets: &[u8]) -> usize {
+    octets.iter().fold(0, |n, &b| n * 256 + usize::from(b))
+}
+
+/// The tag of each OpenPGP packet (RFC 4880 §4.2), or `None` unless the packets fill `bytes`
+/// exactly. A partial or indeterminate length is refused.
+fn packet_tags(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut tags = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let first = take(bytes, &mut at, 1)?[0];
+        if first & 0x80 == 0 {
+            return None;
+        }
+        let (tag, len) = if first & 0x40 != 0 {
+            let len = match take(bytes, &mut at, 1)?[0] {
+                b0 @ 0..=191 => usize::from(b0),
+                b0 @ 192..=223 => {
+                    ((usize::from(b0) - 192) << 8) + usize::from(take(bytes, &mut at, 1)?[0]) + 192
+                }
+                255 => be(take(bytes, &mut at, 4)?),
+                _ => return None,
+            };
+            (first & 0x3f, len)
+        } else {
+            let octets = match first & 0x03 {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                _ => return None,
+            };
+            ((first >> 2) & 0x0f, be(take(bytes, &mut at, octets)?))
+        };
+        take(bytes, &mut at, len)?;
+        tags.push(tag);
+    }
+    Some(tags)
+}
+
+pub fn site_keys(keys: &[SiteKey], owner: u32, from: &Path) -> Result<(), RuntimeRefusal> {
     for key in keys {
-        key_file(key, owner).map_err(|why| RuntimeRefusal::KeyFile(key.path.clone(), why))?;
+        site_key(key, owner, from)?;
     }
     Ok(())
 }
 
-fn key_file(key: &SiteKey, owner: u32) -> Result<(), String> {
+/// The bytes of a public key of the key's format, in a file `owner` owns that no group or
+/// other user can write, whose every directory from `from` down is the same; no directory on
+/// the way is a link.
+pub fn site_key(
+    key: &SiteKey,
+    owner: u32,
+    from: &Path,
+) -> Result<Zeroizing<Vec<u8>>, RuntimeRefusal> {
+    key_file(key, owner, from).map_err(|why| RuntimeRefusal::KeyFile(key.path.clone(), why))
+}
+
+fn key_file(key: &SiteKey, owner: u32, from: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
     let (Some(dir), Some(name)) = (key.path.parent(), key.path.file_name()) else {
         return Err("it is not a file path".into());
     };
-    let writable_only_by_owner = AnchorRequired {
+    let below = dir
+        .strip_prefix(from)
+        .map_err(|_| format!("it is not under {}", from.display()))?;
+    let owned = AnchorRequired {
         owner: Some(owner),
         mode_mask: Some(0o022),
     };
-    let anchor = maknae_io::open_anchor_resolved(dir, writable_only_by_owner, StrategyPref::Auto)
+    let mut at = from.to_path_buf();
+    let mut anchor = maknae_io::open_anchor_resolved(&at, owned.clone(), StrategyPref::Auto)
         .map_err(|e| e.to_string())?;
+    for part in below.components() {
+        let std::path::Component::Normal(part) = part else {
+            return Err("it is not a plain path".into());
+        };
+        at.push(part);
+        anchor = maknae_io::open_anchor(&at, owned.clone(), StrategyPref::Auto)
+            .map_err(|e| e.to_string())?;
+    }
     let bytes = anchor
         .read(
             Path::new(name),
@@ -294,7 +488,8 @@ fn key_file(key: &SiteKey, owner: u32) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?
         .value;
-    key_format(key.format, &bytes).map_err(str::to_owned)
+    key_format(key.format, &bytes).map_err(str::to_owned)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -307,11 +502,12 @@ mod tests {
     fn facts() -> RuntimeFacts {
         RuntimeFacts {
             version: (5, 8, 2),
+            prerelease: false,
             rootless: true,
             euid: 1001,
             cgroup_v2: true,
             cosign: Some((3, 1, 6)),
-            registry_drop_ins: false,
+            registry_drop_in: None,
         }
     }
 
@@ -349,9 +545,9 @@ mod tests {
     fn an_old_podman_is_refused() {
         for v in [(5, 7, 99), (4, 9, 4), (0, 0, 0)] {
             let got = check(&with(|f| f.version = v), &site());
-            assert_eq!(got, Err(RuntimeRefusal::RuntimeTooOld(v)), "{v:?}");
+            assert_eq!(got, Err(RuntimeRefusal::RuntimeTooOld(v, false)), "{v:?}");
         }
-        let said = RuntimeRefusal::RuntimeTooOld((5, 7, 1)).to_string();
+        let said = RuntimeRefusal::RuntimeTooOld((5, 7, 1), false).to_string();
         assert_eq!(
             said,
             "Podman 5.7.1 is older than 5.8.0; install Podman 5.8.0"
@@ -359,14 +555,46 @@ mod tests {
     }
 
     #[test]
+    fn a_pre_release_of_the_floor_is_refused_and_any_other_warns() {
+        let pre = |v| {
+            with(|f| {
+                f.version = v;
+                f.prerelease = true;
+            })
+        };
+        assert_eq!(
+            check(&pre((5, 8, 0)), &site()),
+            Err(RuntimeRefusal::RuntimeTooOld((5, 8, 0), true))
+        );
+        assert_eq!(
+            check(&pre((5, 7, 9)), &site()),
+            Err(RuntimeRefusal::RuntimeTooOld((5, 7, 9), true))
+        );
+        for v in [(5, 8, 1), (5, 8, 2), (5, 9, 0), (6, 0, 0)] {
+            assert_eq!(
+                check(&pre(v), &site()),
+                Ok(vec![Warning::UntestedRuntime(v, true)]),
+                "{v:?}"
+            );
+        }
+        assert_eq!(
+            RuntimeRefusal::RuntimeTooOld((5, 8, 0), true).to_string(),
+            "Podman 5.8.0 (a pre-release) is older than 5.8.0; install Podman 5.8.0"
+        );
+        assert!(Warning::UntestedRuntime((5, 8, 2), true)
+            .to_string()
+            .starts_with("Podman 5.8.2 (a pre-release) is outside the tested releases"));
+    }
+
+    #[test]
     fn a_newer_podman_starts_with_a_warning() {
         for v in [(5, 9, 0), (6, 0, 0)] {
             let got = check(&with(|f| f.version = v), &site());
-            assert_eq!(got, Ok(vec![Warning::UntestedRuntime(v)]), "{v:?}");
+            assert_eq!(got, Ok(vec![Warning::UntestedRuntime(v, false)]), "{v:?}");
         }
-        assert!(Warning::UntestedRuntime((5, 9, 1))
+        assert!(Warning::UntestedRuntime((5, 9, 1), false)
             .to_string()
-            .starts_with("Podman 5.9.1 is newer than the tested range (5.8.0 up to 5.9.0)"));
+            .starts_with("Podman 5.9.1 is outside the tested releases (5.8.0 up to 5.9.0)"));
     }
 
     #[test]
@@ -399,25 +627,145 @@ mod tests {
         assert!(RuntimeRefusal::CgroupV1.to_string().contains("cgroup v2"));
     }
 
+    const SHORTNAMES: &str = "[aliases]\n  # almalinux\n  \"almalinux\" = \"docker.io/library/almalinux\"\n  \"alpine\" = \"docker.io/library/alpine\" # docker\n";
+
+    fn drop_ins(dir: &Path) -> Option<(PathBuf, String)> {
+        registry_drop_in(&DropIns {
+            dir,
+            owner: maknae_io::effective_uid(),
+        })
+    }
+
+    fn drop_in_dir() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap().join("registries.conf.d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (t, dir)
+    }
+
     #[test]
     fn a_registry_drop_in_is_refused() {
-        let got = check(&with(|f| f.registry_drop_ins = true), &site());
+        let refused = (
+            "/etc/containers/registries.conf.d/50-mirror.conf".into(),
+            "it has the table [[registry]]".to_owned(),
+        );
+        let got = check(
+            &with(|f| f.registry_drop_in = Some(refused.clone())),
+            &site(),
+        );
         assert_eq!(
             got,
-            Err(RuntimeRefusal::RegistryDropIns(REGISTRY_DROP_INS.into()))
+            Err(RuntimeRefusal::RegistryDropIns(refused.0, refused.1))
         );
         let said = got.unwrap_err().to_string();
-        assert!(said.starts_with("/etc/containers/registries.conf.d holds registry drop-ins"));
-        assert!(said.contains("move every file out of it"), "{said}");
+        assert!(
+            said.starts_with("the registry drop-in /etc/containers/registries.conf.d/50-mirror.conf cannot be admitted (it has the table [[registry]])"),
+            "{said}"
+        );
+        assert!(said.contains("may hold only an [aliases] table"), "{said}");
+        assert!(
+            said.contains(
+                "move it out of /etc/containers/registries.conf.d or reduce it to [aliases]"
+            ),
+            "{said}"
+        );
 
-        let t = tempfile::tempdir().unwrap();
-        let dir = t.path().canonicalize().unwrap();
-        assert!(!has_drop_ins(&dir.join("absent")).unwrap());
-        assert!(!has_drop_ins(&dir).unwrap());
-        std::fs::write(dir.join("000-shortnames.conf"), "[aliases]\n").unwrap();
-        assert!(has_drop_ins(&dir).unwrap());
-        std::fs::write(dir.join("plain"), "").unwrap();
-        assert!(has_drop_ins(&dir.join("plain")).is_err());
+        let (_t, dir) = drop_in_dir();
+        std::fs::write(dir.join("000-shortnames.conf"), SHORTNAMES).unwrap();
+        let mirror = "[[registry]]\nprefix = \"docker.io\"\nlocation = \"mirror.example\"\n";
+        std::fs::write(dir.join("50-mirror.conf"), mirror).unwrap();
+        assert_eq!(
+            drop_ins(&dir),
+            Some((
+                dir.join("50-mirror.conf"),
+                "it has the table [[registry]]".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn an_aliases_only_drop_in_is_admitted() {
+        let (_t, dir) = drop_in_dir();
+        assert_eq!(drop_ins(&dir.join("absent")), None);
+        assert_eq!(drop_ins(&dir), None);
+        std::fs::write(dir.join("000-shortnames.conf"), SHORTNAMES).unwrap();
+        std::fs::write(dir.join("README"), "[[registry]]\n").unwrap();
+        std::fs::write(dir.join("01-empty.conf"), "# nothing\n\n").unwrap();
+        assert_eq!(drop_ins(&dir), None);
+        assert_eq!(aliases_only(SHORTNAMES), Ok(()));
+        assert_eq!(
+            aliases_only("[ aliases ] # x\nbare-key_1 = \"v\"\n"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_drop_in_that_cannot_be_read_or_parsed_refuses() {
+        let unreadable = [
+            ("[aliases]\n\"x\" = \"a\\\"b\"\n", "line 2 cannot be read"),
+            ("[aliases]\n\"x\" = [\"a\"]\n", "line 2 cannot be read"),
+            ("[aliases]\n\"x\" = \"a\" junk\n", "line 2 cannot be read"),
+            ("[aliases]\n\"x\" \"a\"\n", "line 2 cannot be read"),
+            ("[aliases]\n\"x = \"a\"\n", "line 2 cannot be read"),
+            ("[aliases\n", "line 1 cannot be read"),
+            ("[aliases]\n= \"a\"\n", "line 2 cannot be read"),
+            ("[aliases]\n\"x\" = \"a\u{1}\"\n", "line 2 cannot be read"),
+            ("[aliases.extra]\n", "it has the table [aliases.extra]"),
+            ("[aliases] x\n", "it has the table [aliases]"),
+            ("[[registry]]\n", "it has the table [[registry]]"),
+            ("[[ registry ]] # x\n", "it has the table [[registry]]"),
+            (
+                "short-name-mode = \"permissive\"\n[aliases]\n",
+                "it has the top-level key short-name-mode",
+            ),
+            (
+                "\"unqualified-search-registries\" = \"x\"\n",
+                "it has the top-level key \"unqualified-search-registries\"",
+            ),
+        ];
+        for (text, why) in unreadable {
+            assert_eq!(aliases_only(text), Err(why.to_owned()), "{text:?}");
+        }
+
+        let (_t, dir) = drop_in_dir();
+        let bad = dir.join("10-bad.conf");
+        std::fs::write(&bad, b"[aliases]\n\xff\n").unwrap();
+        assert_eq!(
+            drop_ins(&dir),
+            Some((bad.clone(), "it is not UTF-8".into()))
+        );
+        std::fs::write(&bad, SHORTNAMES).unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let (path, why) = drop_ins(&dir).unwrap();
+        assert_eq!(path, bad);
+        assert!(why.starts_with("insecure permissions"), "{why}");
+        std::fs::remove_file(&bad).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &bad).unwrap();
+        assert_eq!(drop_ins(&dir).map(|(p, _)| p), Some(bad.clone()));
+        std::fs::remove_file(&bad).unwrap();
+        std::fs::write(
+            dir.join("big.conf"),
+            vec![b'#'; (MAX_DROP_IN_BYTES + 1) as usize],
+        )
+        .unwrap();
+        assert_eq!(drop_ins(&dir).map(|(p, _)| p), Some(dir.join("big.conf")));
+        std::fs::remove_file(dir.join("big.conf")).unwrap();
+        assert_eq!(drop_ins(&dir), None);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let (path, why) = drop_ins(&dir).unwrap();
+        assert_eq!(path, dir);
+        assert!(why.starts_with("insecure permissions"), "{why}");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let other = registry_drop_in(&DropIns {
+            dir: &dir,
+            owner: maknae_io::effective_uid().wrapping_add(1),
+        });
+        assert_eq!(other.map(|(p, _)| p), Some(dir.clone()));
+        let plain = dir.join("plain");
+        std::fs::write(&plain, "").unwrap();
+        assert_eq!(drop_ins(&plain).map(|(p, _)| p), Some(plain));
     }
 
     #[test]
@@ -506,10 +854,14 @@ mod tests {
     #[test]
     fn versions_parse_strictly() {
         for (text, want) in [
-            ("5.8.2", Some((5, 8, 2))),
-            ("v3.1.6", Some((3, 1, 6))),
-            (" 5.9.0-rc1\n", Some((5, 9, 0))),
-            ("5.8.2+dev", Some((5, 8, 2))),
+            ("5.8.2", Some(((5, 8, 2), false))),
+            ("v3.1.6", Some(((3, 1, 6), false))),
+            (" 5.9.0-rc1\n", Some(((5, 9, 0), true))),
+            ("5.8.0-dev+abc", Some(((5, 8, 0), true))),
+            ("5.8.2+dev", Some(((5, 8, 2), false))),
+            ("5.8.2+dev-1", Some(((5, 8, 2), false))),
+            ("5.8.2-", None),
+            ("5.8.2-+x", None),
             ("5.8", None),
             ("5.8.2.1", None),
             ("5.x.2", None),
@@ -524,7 +876,9 @@ mod tests {
     #[test]
     fn the_runtime_reports_are_read_from_their_json() {
         let version = br#"{"Client":{"APIVersion":"5.8.2","Version":"5.8.2"}}"#;
-        assert_eq!(podman_version(version), Some((5, 8, 2)));
+        assert_eq!(podman_version(version), Some(((5, 8, 2), false)));
+        let pre = br#"{"Client":{"Version":"5.8.0-rc2"}}"#;
+        assert_eq!(podman_version(pre), Some(((5, 8, 0), true)));
         for bad in [&b"{}"[..], br#"{"Client":{"Version":7}}"#, b"not json"] {
             assert_eq!(podman_version(bad), None);
         }
@@ -552,6 +906,10 @@ mod tests {
         }
         let cosign = br#"{"gitVersion":"v3.1.6","gitCommit":"x"}"#;
         assert_eq!(cosign_version(cosign), Some((3, 1, 6)));
+        assert_eq!(
+            cosign_version(br#"{"gitVersion":"v3.0.0-rc1"}"#),
+            Some((3, 0, 0))
+        );
         assert_eq!(cosign_version(br#"{"gitVersion":"devel"}"#), None);
         assert_eq!(cosign_version(b"{}"), None);
     }
@@ -566,8 +924,33 @@ mod tests {
             (KeyFormat::Cosign, COSIGN_PUB.as_bytes().to_vec()),
             (KeyFormat::Cosign, format!("\n {COSIGN_PUB}").into_bytes()),
             (KeyFormat::Gpg, PGP_PUB.as_bytes().to_vec()),
-            (KeyFormat::Gpg, vec![0x99, 0x01, 0x0d]),
-            (KeyFormat::Gpg, vec![0xc6, 0x01]),
+            (KeyFormat::Gpg, [&[0x99, 0x00, 0x02][..], &[1, 2]].concat()),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 9]),
+            (
+                KeyFormat::Gpg,
+                [&[0x98, 0x01, 7][..], &[0xb4, 0x00]].concat(),
+            ),
+            (
+                KeyFormat::Gpg,
+                [&[0xc6, 0xc0, 0x00][..], &[0; 192]].concat(),
+            ),
+            (
+                KeyFormat::Gpg,
+                [&[0xc6, 0xff, 0, 0, 0, 2][..], &[1, 2], &[0xcd, 0]].concat(),
+            ),
+            (KeyFormat::Gpg, [&[0x9a, 0, 0, 0, 1][..], &[1]].concat()),
+            (
+                KeyFormat::Gpg,
+                [&[0x99, 0x01, 0x00][..], &[0; 256]].concat(),
+            ),
+            (
+                KeyFormat::Gpg,
+                [&[0x9a, 0, 0, 0x01, 0x02][..], &[0; 258]].concat(),
+            ),
+            (
+                KeyFormat::Gpg,
+                [&[0xc6, 0xc1, 0x05][..], &[0; 453]].concat(),
+            ),
         ];
         for (format, bytes) in ok {
             assert_eq!(key_format(format, &bytes), Ok(()), "{format:?} {bytes:?}");
@@ -575,7 +958,7 @@ mod tests {
         let private = "it holds a private key";
         let not_cosign = "a cosign key must be a PEM public key";
         let not_gpg = "a gpg key must be an armored or binary public keyring";
-        let refused: [(KeyFormat, Vec<u8>, &str); 11] = [
+        let refused: [(KeyFormat, Vec<u8>, &str); 21] = [
             (
                 KeyFormat::Cosign,
                 b"-----BEGIN ENCRYPTED SIGSTORE PRIVATE KEY-----\n".to_vec(),
@@ -594,10 +977,28 @@ mod tests {
                 private,
             ),
             (KeyFormat::Gpg, COSIGN_PUB.as_bytes().to_vec(), not_gpg),
-            (KeyFormat::Gpg, vec![0x95, 0x01], private),
-            (KeyFormat::Gpg, vec![0xc5, 0x01], private),
-            (KeyFormat::Gpg, vec![0x89, 0x01], not_gpg),
+            (KeyFormat::Gpg, vec![0x95, 0x00, 0x00], private),
+            (KeyFormat::Gpg, vec![0xc5, 0x01, 0], private),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0xc5, 0x00], private),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0x9c, 0x00], private),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0xc7, 0x00], private),
+            (KeyFormat::Gpg, vec![0x89, 0x01, 0], not_gpg),
             (KeyFormat::Gpg, vec![0x19, 0x01], not_gpg),
+            (KeyFormat::Gpg, vec![0x18, 0x00], not_gpg),
+            (
+                KeyFormat::Gpg,
+                [&[0xc6, 0xc1, 0x05][..], &[0; 452]].concat(),
+                not_gpg,
+            ),
+            (
+                KeyFormat::Gpg,
+                [&[0x99, 0x01, 0x00][..], &[0; 255]].concat(),
+                not_gpg,
+            ),
+            (KeyFormat::Gpg, vec![0xc6, 0x05, 0], not_gpg),
+            (KeyFormat::Gpg, vec![0xc6, 0xe1, 0, 0], not_gpg),
+            (KeyFormat::Gpg, vec![0x9b, 0], not_gpg),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0x00], not_gpg),
             (KeyFormat::Gpg, Vec::new(), not_gpg),
         ];
         for (format, bytes, why) in refused {
@@ -616,29 +1017,76 @@ mod tests {
     }
 
     #[test]
+    fn a_site_keys_every_directory_from_the_root_down_is_checked() {
+        let me = maknae_io::effective_uid();
+        let t = tempfile::tempdir().unwrap();
+        let top = t.path().canonicalize().unwrap();
+        std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let keys = top.join("etc/maknae/keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        for d in ["etc", "etc/maknae", "etc/maknae/keys"] {
+            std::fs::set_permissions(top.join(d), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let key = key_in(&keys, "k.pub", COSIGN_PUB, 0o644);
+        assert_eq!(site_keys(std::slice::from_ref(&key), me, &top), Ok(()));
+        for d in ["", "etc", "etc/maknae"] {
+            let at = top.join(d);
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o757)).unwrap();
+            let got = site_key(&key, me, &top);
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                matches!(&got, Err(RuntimeRefusal::KeyFile(p, why)) if *p == key.path && why.starts_with("insecure permissions")),
+                "{d}: {got:?}"
+            );
+        }
+        std::fs::rename(top.join("etc/maknae"), top.join("real")).unwrap();
+        std::os::unix::fs::symlink(top.join("real"), top.join("etc/maknae")).unwrap();
+        assert!(site_key(&key, me, &top).is_err());
+        let dotted = SiteKey {
+            path: top.join("etc/../real/keys/k.pub"),
+            format: KeyFormat::Cosign,
+        };
+        assert_eq!(
+            site_key(&dotted, me, &top),
+            Err(RuntimeRefusal::KeyFile(
+                dotted.path.clone(),
+                "it is not a plain path".into()
+            ))
+        );
+    }
+
+    #[test]
     fn a_writable_site_key_is_refused() {
         let me = maknae_io::effective_uid();
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().canonicalize().unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let from = dir.parent().unwrap();
         let good = key_in(&dir, "good.pub", COSIGN_PUB, 0o644);
-        assert_eq!(site_keys(std::slice::from_ref(&good), me), Ok(()));
-        assert_eq!(site_keys(&[], me), Ok(()));
+        assert_eq!(site_keys(std::slice::from_ref(&good), me, &dir), Ok(()));
+        assert_eq!(site_keys(&[], me, &dir), Ok(()));
+        assert_eq!(
+            site_key(&good, me, &dir).unwrap().as_slice(),
+            COSIGN_PUB.as_bytes()
+        );
 
-        let refused =
-            |key: &SiteKey, owner: u32| match site_keys(&[good.clone(), key.clone()], owner) {
-                Err(RuntimeRefusal::KeyFile(path, why)) => {
-                    assert_eq!(path, key.path);
-                    why
-                }
-                other => panic!("{other:?}"),
-            };
+        let refused = |key: &SiteKey, owner: u32| match site_keys(
+            &[good.clone(), key.clone()],
+            owner,
+            &dir,
+        ) {
+            Err(RuntimeRefusal::KeyFile(path, why)) => {
+                assert_eq!(path, key.path);
+                why
+            }
+            other => panic!("{other:?}"),
+        };
         for mode in [0o664, 0o646, 0o666] {
             let key = key_in(&dir, &format!("w{mode:o}.pub"), COSIGN_PUB, mode);
             let why = refused(&key, me);
             assert!(why.starts_with("insecure permissions"), "{why}");
         }
-        assert!(site_keys(std::slice::from_ref(&good), me.wrapping_add(1)).is_err());
+        assert!(site_keys(std::slice::from_ref(&good), me.wrapping_add(1), &dir).is_err());
         let private = key_in(&dir, "private.key", "-----BEGIN PRIVATE KEY-----\n", 0o600);
         assert_eq!(refused(&private, me), "it holds a private key");
         let missing = SiteKey {
@@ -655,6 +1103,16 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
         refused(&good, me);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            refused(
+                &SiteKey {
+                    path: from.join("k.pub"),
+                    format: KeyFormat::Cosign
+                },
+                me
+            ),
+            format!("it is not under {}", dir.display())
+        );
 
         let said =
             RuntimeRefusal::KeyFile("/etc/maknae/k.pub".into(), "sentinel-807".into()).to_string();
