@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(60);
-pub const TERM_GRACE: Duration = Duration::from_secs(10);
 pub const POPULATED_POLL: Duration = Duration::from_millis(100);
+pub const GRACE_POLLS: u32 = 100;
 pub const UNKNOWN_EXIT: i32 = -1;
 pub const EMPTY_FILE: &str = "empty";
 pub const EMPTY_DIR: &str = "empty.d";
@@ -281,8 +281,10 @@ impl Launch {
     async fn end(&mut self, normal: bool) -> Option<i32> {
         if let Some(cgroup) = &self.cgroup {
             let _ = cgroup.signal_subtree(Signal::Term);
-            let until = tokio::time::Instant::now() + TERM_GRACE;
-            while cgroup.populated().unwrap_or(false) && tokio::time::Instant::now() < until {
+            for _ in 0..GRACE_POLLS {
+                if !cgroup.populated().unwrap_or(false) {
+                    break;
+                }
                 tokio::time::sleep(POPULATED_POLL).await;
             }
             let _ = cgroup.kill();
@@ -1018,7 +1020,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_steps_run_in_order_with_the_clean_environment() {
         let b = bench();
         let r = b.request(&[], true);
@@ -1110,12 +1112,11 @@ mod tests {
         assert_eq!(b.verbs().len(), 7, "a second end does nothing more");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_kill_ends_the_launch_without_reading_an_exit() {
         let b = bench();
         let r = b.request(&[], false);
         let mut running = b.start(&r).await.unwrap();
-        tokio::time::pause();
         let before = tokio::time::Instant::now();
         running.kill().await;
         assert!(
@@ -1127,7 +1128,7 @@ mod tests {
         b.assert_ended();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_exit_code_comes_from_inspect() {
         let b = bench();
         let r = b.request(&[], false);
@@ -1142,24 +1143,23 @@ mod tests {
         b.assert_ended();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_still_populated_cgroup_is_killed_after_the_grace() {
-        tokio::time::pause();
         let b = bench();
         let r = b.request(&[], false);
         let mut running = b.start(&r).await.unwrap();
         b.cgroup.set_populated(true);
         let before = tokio::time::Instant::now();
         running.kill().await;
-        assert!(before.elapsed() >= TERM_GRACE);
+        assert!(before.elapsed() >= POPULATED_POLL * GRACE_POLLS);
         let polls = b
             .cgroup
             .calls()
             .iter()
             .filter(|c| matches!(c, CgroupCall::Populated(_)))
             .count();
-        assert_eq!(polls, 101);
-        assert!(before.elapsed() < TERM_GRACE + 2 * POPULATED_POLL);
+        assert_eq!(polls, 100);
+        assert!(before.elapsed() < POPULATED_POLL * (GRACE_POLLS + 2));
         assert!(b
             .cgroup
             .calls()
@@ -1173,7 +1173,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_cut_before_each_step_stops_without_starting() {
         for at in ["create", "init", "inspect"] {
             let b = bench();
@@ -1191,7 +1191,7 @@ mod tests {
         assert!(!b.dir().exists());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn start_cleans_up_when_a_later_step_fails() {
         for (at, steps) in [("create", 1), ("init", 2), ("inspect", 3), ("start", 5)] {
             let b = bench();
@@ -1204,7 +1204,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_spawn_that_fails_is_a_runtime_refusal() {
         let b = bench();
         let r = b.request(&[], false);
@@ -1217,7 +1217,7 @@ mod tests {
         assert_eq!(refused(&b, &r).await, TargetError::Runtime);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_registry_drop_in_refuses_before_anything_is_placed() {
         let b = bench();
         let drop_ins = b.rig.state_dir().join("drop-ins");
@@ -1233,7 +1233,7 @@ mod tests {
         assert!(!b.dir().exists());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_mount_mismatch_removes_the_container_and_refuses() {
         type Swap = fn(&Bench) -> (PathBuf, PathBuf);
         let cases: [(&str, Swap); 4] = [
@@ -1255,7 +1255,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_unmasked_target_after_init_refuses() {
         let b = bench();
         let r = b.request(&[], false);
@@ -1279,7 +1279,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_signed_input_file_is_placed_under_its_digest() {
         let b = bench();
         let body = b"sentinel-807-input";
@@ -1305,7 +1305,7 @@ mod tests {
         assert!(b.exec.calls()[0].args.contains(&want.into()));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_test_pause_holds_the_launch_at_its_step_only() {
         for (step, done) in [(Step::Image, 0), (Step::Created, 1)] {
             let b = Arc::new(bench());
@@ -1330,7 +1330,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_pid_change_during_the_check_refuses() {
         let b = bench();
         let r = b.request(&[], false);
@@ -1340,7 +1340,7 @@ mod tests {
         b.assert_ended();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_unreachable_container_path_refuses() {
         let b = bench();
         let r = b.request(&[], false);
@@ -1351,7 +1351,7 @@ mod tests {
         assert_eq!(refused(&b, &r).await, TargetError::Mount);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_refused_step_before_create_refuses_as_itself() {
         let b = bench();
         let r = b.request(&[("workspace.mask", l(&["[unclosed"]))], false);
