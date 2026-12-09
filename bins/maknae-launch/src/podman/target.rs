@@ -43,18 +43,6 @@ pub trait Proc: Send + Sync {
     fn end_pause(&self, pid_file: &Path) -> io::Result<bool>;
 }
 
-pub struct HostProc;
-
-impl Proc for HostProc {
-    fn reach(&self, pid: u32, path: &Path) -> io::Result<Reached> {
-        maknae_io::container::reach(pid, path)
-    }
-
-    fn end_pause(&self, pid_file: &Path) -> io::Result<bool> {
-        maknae_io::container::end_named(pid_file, PAUSE_COMM)
-    }
-}
-
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::RecordingProc;
 
@@ -503,10 +491,10 @@ impl Podman {
         Ok(())
     }
 
-    async fn pull_and_verify_image(&self, cut: &CutHandle) -> Result<(), TargetError> {
+    async fn pull_and_verify_image(&self) -> Result<(), TargetError> {
         #[cfg(feature = "test-support")]
         self.switches.hold(Step::Image).await;
-        not_cut(cut)
+        Ok(())
     }
 
     fn volume_dirs(&self, signed: &WireObligation) -> Result<(), TargetError> {
@@ -597,7 +585,7 @@ impl Podman {
         self.configure(placement)?;
         let view = placement.view();
         not_cut(cut)?;
-        self.pull_and_verify_image(cut).await?;
+        self.pull_and_verify_image().await?;
         not_cut(cut)?;
         let create = render(
             req.signed,
@@ -902,6 +890,15 @@ mod tests {
         }
 
         fn request(&self, extra: &[(&str, WireAttr)], creds: bool) -> Request {
+            self.request_with(extra, creds, Vec::new())
+        }
+
+        fn request_with(
+            &self,
+            extra: &[(&str, WireAttr)],
+            creds: bool,
+            files: Vec<(String, Zeroizing<Vec<u8>>)>,
+        ) -> Request {
             let workspace = maknae_io::open_directory_for_delegation(&self.ws).unwrap();
             let at = maknae_io::directory_identity(workspace.as_fd()).unwrap();
             let mut ob = self.rig.unsigned(1, None);
@@ -957,7 +954,7 @@ mod tests {
             let signed = self.rig.sign(ob);
             let inputs = LaunchInputs {
                 stdin: Some(Zeroizing::new(b"sentinel-807-stdin".to_vec())),
-                files: Vec::new(),
+                files,
             };
             let reg = self.gate.register(LAUNCHER, LaunchSeq(1)).unwrap();
             let admitted = self
@@ -1118,7 +1115,13 @@ mod tests {
         let b = bench();
         let r = b.request(&[], false);
         let mut running = b.start(&r).await.unwrap();
+        tokio::time::pause();
+        let before = tokio::time::Instant::now();
         running.kill().await;
+        assert!(
+            before.elapsed() < POPULATED_POLL,
+            "an emptied cgroup is not waited on"
+        );
         assert_eq!(b.verbs()[5..], ["rm"]);
         assert_eq!(b.exec.kills(), 1, "the attached start is killed");
         b.assert_ended();
@@ -1135,7 +1138,7 @@ mod tests {
         let mut running = b.start(&r).await.unwrap();
         *b.pids.lock().unwrap() = vec![];
         *b.fail.lock().unwrap() = Some("inspect");
-        assert_eq!(running.wait().await, UNKNOWN_EXIT);
+        assert_eq!(running.wait().await, -1);
         b.assert_ended();
     }
 
@@ -1155,7 +1158,8 @@ mod tests {
             .iter()
             .filter(|c| matches!(c, CgroupCall::Populated(_)))
             .count();
-        assert!(polls >= 100, "{polls}");
+        assert_eq!(polls, 101);
+        assert!(before.elapsed() < TERM_GRACE + 2 * POPULATED_POLL);
         assert!(b
             .cgroup
             .calls()
@@ -1273,6 +1277,57 @@ mod tests {
             TargetError::Mount,
             "a file masked by a dir"
         );
+    }
+
+    #[tokio::test]
+    async fn a_signed_input_file_is_placed_under_its_digest() {
+        let b = bench();
+        let body = b"sentinel-807-input";
+        let digest = hex_of(&maknae_crypto::sha256(body));
+        let r = b.request_with(
+            &[
+                ("files.path", l(&["/run/maknae/slots/body"])),
+                ("files.sha256", l(&[&digest])),
+            ],
+            false,
+            vec![(
+                "/run/maknae/slots/body".into(),
+                Zeroizing::new(body.to_vec()),
+            )],
+        );
+        let _running = b.start(&r).await.unwrap();
+        let placed = b.dir().join("inputs").join(&digest);
+        assert_eq!(std::fs::read(&placed).unwrap(), body);
+        let want = format!(
+            "--volume={}:/run/maknae/slots/body:ro,noexec,nosuid,nodev",
+            placed.display()
+        );
+        assert!(b.exec.calls()[0].args.contains(&want.into()));
+    }
+
+    #[tokio::test]
+    async fn a_test_pause_holds_the_launch_at_its_step_only() {
+        for (step, done) in [(Step::Image, 0), (Step::Created, 1)] {
+            let b = Arc::new(bench());
+            let pause = b.podman.switches.pause_at(step);
+            let started = {
+                let b = Arc::clone(&b);
+                tokio::spawn(async move {
+                    let r = b.request(&[], false);
+                    b.start(&r).await.map(drop)
+                })
+            };
+            let pause = tokio::task::spawn_blocking(move || {
+                pause.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+                pause
+            })
+            .await
+            .unwrap();
+            assert_eq!(b.exec.calls().len(), done, "{step:?}");
+            pause.release.send(()).unwrap();
+            assert_eq!(started.await.unwrap(), Ok(()));
+            assert_eq!(b.verbs().len(), 5, "{step:?}: one pause, then the rest");
+        }
     }
 
     #[tokio::test]

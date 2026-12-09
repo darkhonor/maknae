@@ -7,12 +7,12 @@ use maknae_io::{Anchor, AnchorRequired, StrategyPref};
 use maknae_launch::boot::{probe_dir, sweep, Host, LAUNCHES};
 use maknae_launch::podman::conf::{spawn_env, Roots, SpawnDirs};
 use maknae_launch::podman::exec::HostExec;
+use maknae_launch::podman::exec::HostProc;
 use maknae_launch::podman::probe::{podman, probe};
 use maknae_launch::podman::runtime::{
     DropIns, COSIGN_MAJOR, REGISTRY_DROP_INS, TESTED_BELOW, TESTED_FROM,
 };
 use maknae_launch::podman::seam::{output_within, Bounded, Exec, ExecSpec};
-use maknae_launch::podman::target::HostProc;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

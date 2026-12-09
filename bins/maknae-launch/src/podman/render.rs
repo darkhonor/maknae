@@ -100,6 +100,11 @@ impl Baseline {
             pids_limit: PIDS_LIMIT,
         }
     }
+
+    /// The helper's own baseline: rootless unless it runs as root.
+    pub fn for_helper(uid: u32, gid: u32) -> Self {
+        Self::new(uid, gid, uid != 0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -727,6 +732,15 @@ mod tests {
 
     fn base() -> Baseline {
         Baseline::new(1000, 1001, true)
+    }
+
+    #[test]
+    fn only_a_root_helper_is_rootful() {
+        assert_eq!(
+            Baseline::for_helper(1000, 1001),
+            Baseline::new(1000, 1001, true)
+        );
+        assert_eq!(Baseline::for_helper(0, 0), Baseline::new(0, 0, false));
     }
 
     #[test]

@@ -7,9 +7,10 @@ pub fn run() -> Result<(), String> {
 fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     use crate::boot::{self, GateInputs};
     use crate::podman::exec::HostExec;
+    use crate::podman::exec::HostProc;
     use crate::podman::render::Baseline;
     use crate::podman::runtime::REGISTRY_DROP_INS;
-    use crate::podman::target::{HostProc, Places, Podman};
+    use crate::podman::target::{Places, Podman};
     use maknae_config::LAUNCH_FILE;
     use maknae_io::{AnchorRequired, StrategyPref};
     use std::path::Path;
@@ -105,7 +106,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         proc: Arc::new(HostProc),
         cgroup: own,
         places,
-        baseline: Baseline::new(uid, account.primary_gid, uid != 0),
+        baseline: Baseline::for_helper(uid, account.primary_gid),
         site,
         drop_ins: REGISTRY_DROP_INS.into(),
         root_owner: 0,

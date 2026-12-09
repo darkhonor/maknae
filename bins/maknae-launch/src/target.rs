@@ -87,7 +87,7 @@ mod scripted {
         }
     }
 
-    fn refusal(code: LaunchRefusalCode) -> TargetError {
+    pub(super) fn refusal(code: LaunchRefusalCode) -> TargetError {
         match code {
             LaunchRefusalCode::Render => TargetError::Render,
             LaunchRefusalCode::Placement => TargetError::Placement,
@@ -194,5 +194,20 @@ mod tests {
             assert_eq!(e.exit(), LaunchExit::NotStarted(code), "{e:?}");
         }
         assert_eq!(TargetError::Stopped.exit(), LaunchExit::Stopped);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_scripted_refusal_ends_as_its_own_code() {
+        for code in [
+            LaunchRefusalCode::Render,
+            LaunchRefusalCode::Placement,
+            LaunchRefusalCode::Mask,
+            LaunchRefusalCode::Image,
+            LaunchRefusalCode::Mount,
+            LaunchRefusalCode::Runtime,
+        ] {
+            assert_eq!(scripted::refusal(code).exit(), LaunchExit::NotStarted(code));
+        }
     }
 }

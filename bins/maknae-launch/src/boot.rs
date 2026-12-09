@@ -1037,13 +1037,10 @@ mod tests {
                 },
             );
 
-        let warnings = sweep(
-            &hosted(&exec, &own, &RecordingProc::default()),
-            &dir,
-            &dirs(),
-        )
-        .await
-        .unwrap();
+        let proc = RecordingProc::default().failing_pause();
+        let warnings = sweep(&hosted(&exec, &own, &proc), &dir, &dirs())
+            .await
+            .unwrap();
         std::fs::set_permissions(
             launches.join("0a1b/root/locked"),
             std::fs::Permissions::from_mode(0o700),
@@ -1052,20 +1049,24 @@ mod tests {
 
         let a = launches.join("0a1b").display().to_string();
         let c = launches.join("2c3d").display().to_string();
-        assert_eq!(warnings.len(), 5, "{warnings:?}");
+        assert_eq!(warnings.len(), 7, "{warnings:?}");
         assert!(warnings[0].starts_with(&format!(
             "the stray cgroup {UNIT}/launch-0a1b cannot be killed"
         )));
-        assert!(warnings[4].starts_with(&format!(
+        assert!(warnings[6].starts_with(&format!(
             "the stray cgroup {UNIT}/launch-0a1b cannot be removed"
         )));
         for want in [
             format!("podman rm in {a} exited 125"),
+            format!("the pause process of {a} cannot be ended: sentinel-807-pause"),
             format!("{a} was not wholly removed"),
             format!("podman rm in {c} could not run: sentinel-807-spawn"),
+            format!("the pause process of {c} cannot be ended: sentinel-807-pause"),
         ] {
             assert!(
-                warnings[1..4].iter().any(|w| w.starts_with(&want)),
+                warnings[1..6]
+                    .iter()
+                    .any(|w| w == &want || w.starts_with(&want)),
                 "{want}: {warnings:?}"
             );
         }
@@ -1303,17 +1304,28 @@ mod tests {
             ..launch_site(false)
         };
         let exec = runtime_answer(VERSION);
+        let failing = RecordingProc::default().failing_pause();
         let warnings = prepare(
             &no_sbom,
             &dir,
             &anchor,
-            host(&exec, &own, &dir, &shortnames),
+            Host {
+                proc: &failing,
+                ..host(&exec, &own, &dir, &shortnames)
+            },
         )
         .await
         .unwrap();
         assert_eq!(
             warnings,
-            [crate::podman::runtime::Warning::CheckOff("sbom").to_string()]
+            [
+                crate::podman::runtime::Warning::CheckOff("sbom").to_string(),
+                "the runtime probe's pause process cannot be ended: sentinel-807-pause".into()
+            ]
+        );
+        assert_eq!(
+            failing.paused(),
+            [dir.join(PROBE).join("xdg/libpod/tmp/pause.pid")]
         );
         assert!(exec.calls().iter().all(|c| c.program == Program::Podman));
     }

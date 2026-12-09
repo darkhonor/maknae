@@ -1,13 +1,28 @@
 //! The real `Exec`: each spec is spawned by `command_clean`, so the child gets exactly the
 //! spec's environment. Standard error is never read.
 use super::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited, MAX_STDOUT};
+use super::target::{Proc, PAUSE_COMM};
+use maknae_io::container::Reached;
 use maknae_io::{StrategyPref, TargetRequired, Zeroizing};
 use std::ffi::OsStr;
 use std::io;
+use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub struct HostExec;
+
+pub struct HostProc;
+
+impl Proc for HostProc {
+    fn reach(&self, pid: u32, path: &Path) -> io::Result<Reached> {
+        maknae_io::container::reach(pid, path)
+    }
+
+    fn end_pause(&self, pid_file: &Path) -> io::Result<bool> {
+        maknae_io::container::end_named(pid_file, PAUSE_COMM)
+    }
+}
 
 fn command(spec: &ExecSpec) -> tokio::process::Command {
     let env: Vec<(&str, &OsStr)> = spec.env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();

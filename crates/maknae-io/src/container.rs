@@ -15,6 +15,7 @@ use crate::checks::TargetRequired;
 const TMPFS_MAGIC: i128 = 0x0102_1994;
 const MAX_PID_FILE: u64 = 32;
 const MAX_COMM: usize = 64;
+const FINAL: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reached {
@@ -27,10 +28,10 @@ fn invalid(what: &str) -> io::Error {
 }
 
 fn step(dir: &OwnedFd, name: &OsStr, last: bool) -> io::Result<OwnedFd> {
-    let mut flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    if !last {
-        flags |= OFlags::DIRECTORY;
-    }
+    let flags = match last {
+        true => FINAL,
+        false => FINAL.union(OFlags::DIRECTORY),
+    };
     Ok(rustix::fs::openat(dir, name, flags, Mode::empty())?)
 }
 
@@ -54,7 +55,7 @@ pub fn reach(pid: u32, path: &Path) -> io::Result<Reached> {
     let mut at = rustix::fs::openat(
         CWD,
         root.as_str(),
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC),
         Mode::empty(),
     )?;
     for (i, name) in names.iter().enumerate() {
@@ -82,7 +83,7 @@ fn comm_of(pid: i32) -> io::Result<Vec<u8>> {
     let fd = rustix::fs::openat(
         CWD,
         path.as_str(),
-        OFlags::RDONLY | OFlags::CLOEXEC,
+        OFlags::RDONLY.union(OFlags::CLOEXEC),
         Mode::empty(),
     )?;
     let mut buf = vec![0u8; MAX_COMM];
@@ -92,7 +93,8 @@ fn comm_of(pid: i32) -> io::Result<Vec<u8>> {
 }
 
 /// Kills the process whose pid `pid_file` holds when its name is `comm`. A missing file, a
-/// process already gone or one with another name is left alone and answers `false`.
+/// process already gone, one whose name cannot be read or one with another name is left
+/// alone and answers `false`.
 pub fn end_named(pid_file: &Path, comm: &str) -> io::Result<bool> {
     let owner_only = TargetRequired {
         owner: Some(crate::effective_uid()),
@@ -116,11 +118,8 @@ pub fn end_named(pid_file: &Path, comm: &str) -> io::Result<bool> {
         Err(rustix::io::Errno::SRCH) => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    let named = match comm_of(pid) {
-        Ok(name) => name.strip_suffix(b"\n").unwrap_or(&name) == comm.as_bytes(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e),
-    };
+    let named =
+        comm_of(pid).is_ok_and(|name| name.strip_suffix(b"\n").unwrap_or(&name) == comm.as_bytes());
     if !named {
         return Ok(false);
     }
