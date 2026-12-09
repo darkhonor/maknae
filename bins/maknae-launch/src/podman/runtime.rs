@@ -1086,6 +1086,14 @@ mod tests {
                 .into_bytes(),
             ),
             (KeyFormat::Gpg, format!("{PGP_PUB}\r\n \n\t\n").into_bytes()),
+            (
+                KeyFormat::Gpg,
+                format!(
+                    "pub\t4096R/FD431D51 key\n{}",
+                    armor("Comment: \tx\n", "mQACAQI=")
+                )
+                .into_bytes(),
+            ),
             (KeyFormat::Gpg, [&[0x99, 0x00, 0x02][..], &[1, 2]].concat()),
             (KeyFormat::Gpg, vec![0xc6, 0x01, 9]),
             (
@@ -1127,7 +1135,15 @@ mod tests {
         let not_cosign = "a cosign key must be a PEM public key";
         let not_gpg = "a gpg key must be an armored or binary public keyring";
         let foreign = "it holds an OpenPGP packet a public keyring does not";
-        let refused: [(KeyFormat, Vec<u8>, &str); 41] = [
+        let refused: [(KeyFormat, Vec<u8>, &str); 45] = [
+            (KeyFormat::Gpg, format!("pre\x0camble\n{PGP_PUB}").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("Comment: \x01\n", "mQACAQI=").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("not a header\n", "mQACAQI=").into_bytes(), not_gpg),
+            (
+                KeyFormat::Gpg,
+                format!("-----BEGIN PGP SIGNED MESSAGE-----\n{PGP_PUB}").into_bytes(),
+                not_gpg,
+            ),
             (KeyFormat::Gpg, armor("", "lQACAQI=").into_bytes(), private),
             (KeyFormat::Gpg, armor("", "mQACAQLIAQE=").into_bytes(), foreign),
             (KeyFormat::Gpg, armor("", "iAAA").into_bytes(), not_gpg),
