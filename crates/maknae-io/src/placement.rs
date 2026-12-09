@@ -341,6 +341,22 @@ pub fn create(dir: &Anchor, name: &str) -> Result<Placement, PlacementError> {
     Ok(holding(parent, name, fd, root))
 }
 
+/// The owner-only directory `name` under `dir`, made when absent. It is not held, so it is
+/// never wiped.
+pub fn private_dir(dir: &Anchor, name: &str) -> Result<Anchor, PlacementError> {
+    let (root, parent) = held_at(dir, name)?;
+    match crate::syscall::mkdir_at(&parent, name) {
+        Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+        Err(e) => return Err(errno_at(&root)(e)),
+    }
+    let private = crate::checks::AnchorRequired {
+        owner: Some(crate::effective_uid()),
+        mode_mask: Some(0o077),
+    };
+    crate::anchor::open_anchor(&root, private, crate::anchor::StrategyPref::Auto)
+        .map_err(PlacementError::Io)
+}
+
 /// The existing directory `name` under `dir`, held for wiping. A link is not followed, and a
 /// directory another uid owns is refused.
 pub fn adopt(dir: &Anchor, name: &str) -> Result<Placement, PlacementError> {
@@ -1153,6 +1169,43 @@ mod tests {
         assert_eq!(report.failed, vec![PathBuf::from("planted")]);
         assert_eq!(report.files, 1);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_private_dir_is_made_once_and_kept() {
+        let (_t, a) = fixture();
+        let made = private_dir(&a, "launches").unwrap();
+        let at = a.path().join("launches");
+        assert_eq!(made.path(), at.as_path());
+        let mode = std::fs::metadata(&at).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        std::fs::write(at.join("kept"), b"x").unwrap();
+        drop(made);
+        let again = private_dir(&a, "launches").unwrap();
+        assert!(
+            at.join("kept").exists(),
+            "an existing directory is reused, not replaced"
+        );
+        drop(again);
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(
+            private_dir(&a, "launches").is_err(),
+            "a group-readable one is refused"
+        );
+        std::os::unix::fs::symlink(&at, a.path().join("link")).unwrap();
+        assert!(private_dir(&a, "link").is_err(), "a link is not followed");
+        assert!(private_dir(&a, "a/b").is_err());
+        std::fs::write(a.path().join("file"), b"x").unwrap();
+        assert!(private_dir(&a, "file").is_err());
+        std::fs::set_permissions(a.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let denied = private_dir(&a, "new");
+        std::fs::set_permissions(a.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        if crate::effective_uid() != 0 {
+            assert!(
+                denied.is_err(),
+                "a directory that cannot be made is refused"
+            );
+        }
     }
 
     #[test]

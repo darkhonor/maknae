@@ -6,9 +6,14 @@ pub fn run() -> Result<(), String> {
 
 fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     use crate::boot::{self, GateInputs};
+    use crate::podman::exec::HostExec;
+    use crate::podman::render::Baseline;
+    use crate::podman::runtime::REGISTRY_DROP_INS;
+    use crate::podman::target::{HostProc, Places, Podman};
     use maknae_config::LAUNCH_FILE;
     use maknae_io::{AnchorRequired, StrategyPref};
     use std::path::Path;
+    use std::sync::Arc;
 
     maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
     let config_dir = Path::new("/etc/maknae");
@@ -67,23 +72,48 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         }
     };
     warn(&booted.warnings);
-    let own =
-        maknae_io::cgroup::Cgroupfs::own().map_err(|e| boot::BootError::Cgroup(e).to_string())?;
+    let own = Arc::new(
+        maknae_io::cgroup::Cgroupfs::own().map_err(|e| boot::BootError::Cgroup(e).to_string())?,
+    );
+    let state_dir = maknae_io::open_anchor(
+        &dirs.state,
+        AnchorRequired {
+            owner: Some(uid),
+            mode_mask: Some(0o077),
+        },
+        StrategyPref::Auto,
+    )
+    .map_err(|e| e.to_string())?;
+    let places = Places::open(&runtime_dir, &dirs.runtime, &state_dir, &dirs.state)
+        .map_err(|e| e.to_string())?;
     let host = boot::Host {
-        exec: &crate::podman::exec::HostExec,
-        own: &own,
+        exec: &HostExec,
+        proc: &HostProc,
+        own: &*own,
         root_owner: 0,
         keys_from: Path::new("/"),
-        drop_ins: Path::new(crate::podman::runtime::REGISTRY_DROP_INS),
+        drop_ins: Path::new(REGISTRY_DROP_INS),
+        image_store: &places.image_store,
     };
     warn(
         &runtime
             .block_on(boot::prepare(&site, &dirs.runtime, &runtime_dir, host))
             .map_err(|e| e.to_string())?,
     );
+    let target = Arc::new(Podman {
+        exec: Arc::new(HostExec),
+        proc: Arc::new(HostProc),
+        cgroup: own,
+        places,
+        baseline: Baseline::new(uid, account.primary_gid, uid != 0),
+        site,
+        drop_ins: REGISTRY_DROP_INS.into(),
+        root_owner: 0,
+        #[cfg(feature = "test-support")]
+        switches: Default::default(),
+    });
     let served = runtime.block_on(async move {
         use crate::serve;
-        use std::sync::Arc;
 
         booted
             .listener
@@ -92,7 +122,6 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         let listener =
             tokio::net::UnixListener::from_std(booted.listener).map_err(|e| e.to_string())?;
         let locks = Arc::new(maknae_io::RamLocks::process().clone());
-        let target = Arc::new(crate::target::NoRuntime);
         Ok::<_, String>(
             serve::serve(
                 listener,

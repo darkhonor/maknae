@@ -24,11 +24,25 @@ pub const POLICY: &str = "policy.json";
 pub const POLICY_COSIGN: &str = "policy-cosign.json";
 pub const POLICY_GPG: &str = "policy-gpg.json";
 
+pub const CONFIG_DIR: &str = "config";
+pub const XDG_DIR: &str = "xdg";
+pub const TMP_DIR: &str = "tmp";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnDirs {
     pub config: PathBuf,
     pub runtime: PathBuf,
     pub tmp: PathBuf,
+}
+
+impl SpawnDirs {
+    pub fn within(dir: &Path) -> Self {
+        Self {
+            config: dir.join(CONFIG_DIR),
+            runtime: dir.join(XDG_DIR),
+            tmp: dir.join(TMP_DIR),
+        }
+    }
 }
 
 pub const ROOT: &str = "root";
@@ -519,6 +533,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn spawn_dirs_are_named_beneath_a_directory() {
+        let at = Path::new("/run/maknae-launch/1000/launches/ab");
+        assert_eq!(
+            SpawnDirs::within(at),
+            SpawnDirs {
+                config: at.join("config"),
+                runtime: at.join("xdg"),
+                tmp: at.join("tmp"),
+            }
+        );
     }
 
     #[test]

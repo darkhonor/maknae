@@ -474,20 +474,18 @@ fn mount_targets<'a>(
     Ok(taken)
 }
 
-fn mount_args(p: &Params, layout: &Layout, args: &mut Vec<OsString>) -> Result<(), RenderRefusal> {
-    let ephemeral = p.list("ephemeral.path")?;
+struct Volume<'a> {
+    dir: PathBuf,
+    access: &'a str,
+    path: &'a str,
+}
+
+fn volumes<'a>(p: &Params<'a>) -> Result<Vec<Volume<'a>>, RenderRefusal> {
     let names = p.list("volumes.name")?;
     let access = p.list("volumes.access")?;
     let scopes = p.list("volumes.scope")?;
     let paths = p.list("volumes.path")?;
-    for path in ephemeral {
-        separator_free(OsStr::new(path))?;
-        args.push(arg(&[
-            text("--tmpfs="),
-            text(path),
-            text(":rw,noexec,nosuid,nodev,mode=0700,U"),
-        ]));
-    }
+    let mut out = Vec::new();
     for (((name, access), scope), path) in names.iter().zip(access).zip(scopes).zip(paths) {
         let access = match access.as_str() {
             "ro" | "rw" => access.as_str(),
@@ -498,17 +496,43 @@ fn mount_args(p: &Params, layout: &Layout, args: &mut Vec<OsString>) -> Result<(
             "task" => task_key(p.str("task")?, p.str("conversation")?)?,
             _ => return Err(RenderRefusal::Volume),
         };
-        let src = layout.volumes.join(key).join(volume_name(name)?);
+        out.push(Volume {
+            dir: Path::new(&key).join(volume_name(name)?),
+            access,
+            path,
+        });
+    }
+    Ok(out)
+}
+
+/// Each signed volume's directory, relative to the layout's `volumes`, as `render` binds it.
+pub fn volume_dirs(signed: &WireObligation) -> Result<Vec<PathBuf>, RenderRefusal> {
+    Ok(volumes(&Params(&signed.params))?
+        .into_iter()
+        .map(|v| v.dir)
+        .collect())
+}
+
+fn mount_args(p: &Params, layout: &Layout, args: &mut Vec<OsString>) -> Result<(), RenderRefusal> {
+    for path in p.list("ephemeral.path")? {
+        separator_free(OsStr::new(path))?;
+        args.push(arg(&[
+            text("--tmpfs="),
+            text(path),
+            text(":rw,noexec,nosuid,nodev,mode=0700,U"),
+        ]));
+    }
+    for volume in volumes(p)? {
         args.push(bind(
-            &src,
-            Path::new(path),
-            &format!("{access},noexec,nosuid,nodev"),
+            &layout.volumes.join(&volume.dir),
+            Path::new(volume.path),
+            &format!("{},noexec,nosuid,nodev", volume.access),
         )?);
     }
     Ok(())
 }
 
-fn global_args(layout: &Layout) -> Result<Vec<OsString>, RenderRefusal> {
+pub fn global_args(layout: &Layout) -> Result<Vec<OsString>, RenderRefusal> {
     separator_free(layout.image_store.as_os_str())?;
     Ok(vec![
         arg(&[text("--root="), layout.root.as_os_str()]),
@@ -1371,6 +1395,29 @@ mod tests {
             volume_src(&tasked).unwrap(),
             "/var/lib/maknae-launch/1000/volumes/task-0a1b/v"
         );
+    }
+
+    #[test]
+    fn the_volume_dirs_are_the_ones_render_binds() {
+        let rel = |p: &str| PathBuf::from(p);
+        assert_eq!(
+            volume_dirs(&rust_build()).unwrap(),
+            [
+                rel("tasker-users-1000/cargo_registry"),
+                rel("session-c0ffee-01/cargo_target")
+            ]
+        );
+        assert_eq!(volume_dirs(&launch(&[])).unwrap(), Vec::<PathBuf>::new());
+        let keyless = one_volume("task", &[("task.partition", s("users/1000"))]);
+        assert_eq!(volume_dirs(&keyless), Err(RenderRefusal::NoVolumeKey));
+        let unnamed = launch(&[
+            ("volumes.name", l(&[".."])),
+            ("volumes.access", l(&["rw"])),
+            ("volumes.scope", l(&["task"])),
+            ("volumes.path", l(&["/opt/v"])),
+            ("task", s("t")),
+        ]);
+        assert_eq!(volume_dirs(&unnamed), Err(RenderRefusal::Volume));
     }
 
     #[test]

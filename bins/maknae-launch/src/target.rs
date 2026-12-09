@@ -58,17 +58,6 @@ pub trait Running: Send {
     fn kill(&mut self) -> BoxFuture<'_, ()>;
 }
 
-pub struct NoRuntime;
-
-impl Target for NoRuntime {
-    fn start<'a>(
-        &'a self,
-        _: LaunchRequest<'a>,
-    ) -> BoxFuture<'a, Result<Box<dyn Running>, TargetError>> {
-        Box::pin(async { Err(TargetError::Runtime) })
-    }
-}
-
 #[cfg(feature = "test-support")]
 pub use scripted::ScriptedTarget;
 

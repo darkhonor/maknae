@@ -8,7 +8,7 @@ case "${1:-$(uname -s)}" in
          inactive_files='|^crates/maknae-sys/src/macos\.rs:|^crates/maknae-kernel/src/session_facts/host_account_macos\.rs:'
          root_only='';;
   Darwin) absent='linux_mutation_directory_flags|linux_fd_path|linux_probe_openat2|openat2_resolve|unsupported_fd_path|linux_path_delegation_flags|linux_reopen_writable|linux_confers_no_write|linux_reopen_readable|linux_dir_kernel_form|linux_path_stat_flags'
-          inactive_files='|^crates/maknae-sys/src/linux\.rs:|^crates/maknae-kernel/src/session_facts/host_account_linux\.rs:|^crates/maknae-kernel/src/session_facts/userdb\.rs:|^crates/maknae-kernel/src/session_facts/varlink\.rs:|^crates/maknae-io/src/host_memory/linux\.rs:|^bins/maknae-launch/src/boot\.rs:|^bins/maknae-launch/src/serve\.rs:|^bins/maknae-launch/src/start\.rs:|^bins/maknae-launch/src/target\.rs:|^bins/maknae-launch/src/podman/probe\.rs:'
+          inactive_files='|^crates/maknae-sys/src/linux\.rs:|^crates/maknae-kernel/src/session_facts/host_account_linux\.rs:|^crates/maknae-kernel/src/session_facts/userdb\.rs:|^crates/maknae-kernel/src/session_facts/varlink\.rs:|^crates/maknae-io/src/host_memory/linux\.rs:|^bins/maknae-launch/src/boot\.rs:|^bins/maknae-launch/src/serve\.rs:|^bins/maknae-launch/src/start\.rs:|^bins/maknae-launch/src/target\.rs:|^bins/maknae-launch/src/podman/probe\.rs:|^bins/maknae-launch/src/podman/target\.rs:|^crates/maknae-io/src/container\.rs:'
           # Only a file root flagged sappnd yields true; the compensating control is the
           # root-only agrees_with_stat_on_a_file_flagged_sappnd. Linux mutates this function.
           root_only='|^crates/maknae-sys/src/flags\.rs:[0-9]+:[0-9]+: replace is_append_only -> io::Result<bool> with Ok\(false\)$';;

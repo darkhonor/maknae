@@ -4,7 +4,7 @@
 use maknae_io::cgroup::RecordingCgroup;
 use maknae_io::program::Program;
 use maknae_io::{Anchor, AnchorRequired, StrategyPref};
-use maknae_launch::boot::{probe_dir, sweep, LAUNCHES};
+use maknae_launch::boot::{probe_dir, sweep, Host, LAUNCHES};
 use maknae_launch::podman::conf::{spawn_env, Roots, SpawnDirs};
 use maknae_launch::podman::exec::HostExec;
 use maknae_launch::podman::probe::{podman, probe};
@@ -12,6 +12,7 @@ use maknae_launch::podman::runtime::{
     DropIns, COSIGN_MAJOR, REGISTRY_DROP_INS, TESTED_BELOW, TESTED_FROM,
 };
 use maknae_launch::podman::seam::{output_within, Bounded, Exec, ExecSpec};
+use maknae_launch::podman::target::HostProc;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -194,7 +195,17 @@ async fn a_dead_helpers_container_is_swept_from_the_test_host() {
     assert!(!listed.stdout.is_empty());
 
     let own = RecordingCgroup::new("/sentinel-807");
-    let warnings = sweep(&HostExec, &own, &dir, &made.dirs).await.unwrap();
+    private_dir(&dir.join("storage"));
+    let host = Host {
+        exec: &HostExec,
+        proc: &HostProc,
+        own: &own,
+        root_owner: 0,
+        keys_from: Path::new("/"),
+        drop_ins: Path::new("/nonexistent"),
+        image_store: &dir.join("storage"),
+    };
+    let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!launch.exists());
     assert!(dir.join(LAUNCHES).is_dir());

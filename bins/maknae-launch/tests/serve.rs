@@ -22,7 +22,7 @@ mod linux {
     use maknae_launch::serve::{
         peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches, MAX_LIVE_LAUNCHERS,
     };
-    use maknae_launch::target::{NoRuntime, ScriptedTarget, Target};
+    use maknae_launch::target::{ScriptedTarget, Target};
     use maknae_launch_gate::suite::{notice, rig, task, Behaviour, Rig, MINUTE};
     use maknae_launch_gate::{invocation_of, Gate, GateError, LaunchExit, Refusal};
     use maknae_proto::launch::LAUNCH_FRAME_MAX;
@@ -78,7 +78,6 @@ mod linux {
 
     enum Served {
         Scripted,
-        NoRuntime,
         Production,
     }
 
@@ -107,15 +106,6 @@ mod linux {
                 listener,
                 b.gate,
                 Arc::clone(&scripted) as Arc<dyn Target>,
-                locks,
-                peer,
-                idle,
-                switches.clone(),
-            )),
-            Served::NoRuntime => tokio::spawn(serve_for_test(
-                listener,
-                b.gate,
-                Arc::new(NoRuntime),
                 locks,
                 peer,
                 idle,
@@ -700,12 +690,9 @@ mod linux {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_runtime_refusal_after_acceptance_ends_not_started() {
-        let h = start_on(
-            peer_uid(),
-            Served::NoRuntime,
-            RamLocks::process().clone(),
-            LONG,
-        );
+        let h = start();
+        h.scripted
+            .set(Behaviour::NotStarted(LaunchRefusalCode::Runtime));
         let _c = hello(&h, 1);
         let ob = h.rig.signed(1, None);
         let mut l = accepted(&h, 1, 1, &ob);

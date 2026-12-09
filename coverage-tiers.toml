@@ -534,6 +534,8 @@ files = [
   "crates/maknae-io/src/placement.rs",
   "crates/maknae-io/src/mask_walk.rs",
   "crates/maknae-io/src/cgroup.rs",
+  # #807: what a path reaches inside a started container and the end of its pause process; a wrong arm passes an aliased mount or kills another process.
+  "crates/maknae-io/src/container.rs",
   # The kernel graph's schema and codec (#485): a wrong check loads a forged enforcement state.
   "crates/maknae-graph/src/bytes.rs",
   "crates/maknae-graph/src/format.rs",
@@ -588,6 +590,9 @@ files = [
   "bins/maknae-launch/src/podman/probe.rs",
   "bins/maknae-launch/src/podman/runtime.rs",
   "bins/maknae-launch/src/podman/seam.rs",
+  # #807: the Podman target. A defect starts a container whose mounts were not checked,
+  # misses a cut, or leaves a container, a process or a placed credential behind.
+  "bins/maknae-launch/src/podman/target.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -1432,6 +1437,16 @@ why = "#806: the launch helper is built only on Linux (#478), so a macOS coverag
 path = "bins/maknae-launch/src/podman/probe.rs"
 env_bound = "target_os:linux"
 why = "#807: the probe is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-launch/src/podman/target.rs"
+env_bound = "target_os:linux"
+why = "#807: the Podman target is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "crates/maknae-io/src/container.rs"
+env_bound = "target_os:linux"
+why = "#807: reads /proc and opens pidfds, built only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-io/src/host_memory/linux.rs"

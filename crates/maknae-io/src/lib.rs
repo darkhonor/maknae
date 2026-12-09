@@ -51,6 +51,8 @@ pub mod anchor;
 mod audit_append;
 pub mod cgroup;
 pub mod checks;
+#[cfg(target_os = "linux")]
+pub mod container;
 pub mod credential;
 mod credential_io;
 pub use credential_io::deny_core_dumps;
