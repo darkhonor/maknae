@@ -487,6 +487,21 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_deeper_than_the_bound_is_refused_from_its_root() {
+        let names: Vec<&'static str> = (0..=MAX_TREE_DEPTH + 1)
+            .map(|i| &*Box::leak(format!("c{i}").into_boxed_str()))
+            .collect();
+        let mut t = tree();
+        t.children = names.windows(2).map(|w| (w[0], Some(vec![w[1]]))).collect();
+        let last = names.len() - 1;
+        assert!(signal_walk(&t, &names[1], Signal::Term, 0).is_ok());
+        assert!(signal_walk(&t, &names[0], Signal::Term, 0).is_err());
+        assert!(remove_walk(&t, &names[1], 0).is_ok());
+        assert!(remove_walk(&t, &names[0], 0).is_err());
+        assert!(t.removed.lock().unwrap().len() >= last - 1);
+    }
+
+    #[test]
     fn a_tree_deeper_than_the_bound_is_refused() {
         let t = tree();
         assert!(signal_walk(&t, &"a1", Signal::Term, MAX_TREE_DEPTH).is_ok());
