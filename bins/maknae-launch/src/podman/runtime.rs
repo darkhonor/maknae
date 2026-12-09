@@ -400,7 +400,7 @@ fn armor_crc(line: &[u8]) -> Option<u32> {
     let decoded = base64::engine::general_purpose::STANDARD
         .decode_slice(encoded, &mut crc)
         .ok()?;
-    (encoded.len() == 4 && decoded == 3).then(|| u32::from_be_bytes([0, crc[0], crc[1], crc[2]]))
+    (decoded == 3).then(|| u32::from_be_bytes([0, crc[0], crc[1], crc[2]]))
 }
 
 /// The decoded body of each public key block, or `None` if anything but text precedes the
