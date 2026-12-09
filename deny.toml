@@ -9,6 +9,10 @@ unsound = "all"
 ignore = [
   { id = "RUSTSEC-2026-0649", reason = "#804 removes this when serde_json 1.0.157 clears the dependabot.yml cooldown (2026-12-12 03:08 UTC); no crate in the graph enables serde_json's raw_value feature, without which RawValue and its marker key are not compiled" },
   { id = "RUSTSEC-2026-0650", reason = "#804 removes this when serde_json 1.0.157 clears the dependabot.yml cooldown (2026-12-12 03:08 UTC); no crate in the graph enables serde_json's raw_value feature, without which the RawValue marker key is parsed as an ordinary string" },
+  { id = "RUSTSEC-2026-0659", reason = "#804 removes this when serde_json 1.0.157 clears the dependabot.yml cooldown (2026-12-12 03:08 UTC); a non-UTF-8 error message needs a map keyed by bool, and Maknae deserializes none" },
+  { crate = "serde@1.0.229", reason = "#804 removes this when serde 1.0.230 clears the dependabot.yml cooldown (2026-12-13 22:29 UTC); 1.0.229 was yanked without an advisory or a stated reason" },
+  { crate = "serde_core@1.0.229", reason = "#804 removes this when serde_core 1.0.230 clears the dependabot.yml cooldown (2026-12-13 22:29 UTC); yanked with serde 1.0.229, without an advisory or a stated reason" },
+  { crate = "serde_derive@1.0.229", reason = "#804 removes this when serde_derive 1.0.230 clears the dependabot.yml cooldown (2026-12-13 22:29 UTC); yanked with serde 1.0.229, without an advisory or a stated reason" },
 ]
 
 [bans]
