@@ -36,8 +36,22 @@ pub trait ExecChild: Send {
     fn kill(&mut self) -> io::Result<()>;
 }
 
+/// Only [`output_within`] can make one, so every run of [`Exec::output`] is bounded.
+///
+/// ```compile_fail
+/// use maknae_launch::podman::seam::{Exec, ExecSpec};
+/// fn unbounded(exec: &dyn Exec, spec: ExecSpec) {
+///     let _ = exec.output(spec);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// let _ = maknae_launch::podman::seam::Limited(());
+/// ```
+pub struct Limited(());
+
 pub trait Exec: Send + Sync {
-    fn output(&self, spec: ExecSpec) -> BoxFuture<'_, io::Result<ExecOutput>>;
+    fn output(&self, spec: ExecSpec, limited: Limited) -> BoxFuture<'_, io::Result<ExecOutput>>;
     fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>>;
 }
 
@@ -67,7 +81,7 @@ pub async fn output_within(
     spec: ExecSpec,
     limit: Duration,
 ) -> Result<ExecOutput, Bounded> {
-    match tokio::time::timeout(limit, exec.output(spec)).await {
+    match tokio::time::timeout(limit, exec.output(spec, Limited(()))).await {
         Err(_) => Err(Bounded::TimedOut(limit)),
         Ok(Err(e)) if e.kind() == io::ErrorKind::FileTooLarge => Err(Bounded::TooLarge),
         Ok(Err(e)) => Err(Bounded::Io(e)),
@@ -166,7 +180,7 @@ mod fake {
     }
 
     impl Exec for RecordingExec {
-        fn output(&self, spec: ExecSpec) -> BoxFuture<'_, io::Result<ExecOutput>> {
+        fn output(&self, spec: ExecSpec, _: Limited) -> BoxFuture<'_, io::Result<ExecOutput>> {
             Box::pin(async move {
                 let mut running = Running {
                     kills: Arc::clone(&self.kills),
@@ -214,13 +228,20 @@ mod tests {
             }),
             _ => Err(io::Error::from(io::ErrorKind::NotFound)),
         });
-        let ok = exec.output(spec("ok")).await.unwrap();
+        let ok = exec.output(spec("ok"), Limited(())).await.unwrap();
         assert!(ok.success());
         assert_eq!(ok.stdout, b"sentinel-807");
-        assert!(!exec.output(spec("seven")).await.unwrap().success());
+        assert!(!exec
+            .output(spec("seven"), Limited(()))
+            .await
+            .unwrap()
+            .success());
         assert!(!ExecOutput::default().success());
         assert_eq!(
-            exec.output(spec("gone")).await.unwrap_err().kind(),
+            exec.output(spec("gone"), Limited(()))
+                .await
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::NotFound
         );
         let mut child = exec.spawn(spec("seven")).unwrap();

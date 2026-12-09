@@ -1,6 +1,6 @@
 //! The real `Exec`: each spec is spawned by `command_clean`, so the child gets exactly the
 //! spec's environment. Standard error is never read.
-use super::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, MAX_STDOUT};
+use super::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited, MAX_STDOUT};
 use maknae_io::{StrategyPref, TargetRequired, Zeroizing};
 use std::ffi::OsStr;
 use std::io;
@@ -66,7 +66,7 @@ impl ExecChild for HostChild {
 }
 
 impl Exec for HostExec {
-    fn output(&self, spec: ExecSpec) -> BoxFuture<'_, io::Result<ExecOutput>> {
+    fn output(&self, spec: ExecSpec, _: Limited) -> BoxFuture<'_, io::Result<ExecOutput>> {
         Box::pin(async move {
             let stdin = stdin_bytes(&spec)?;
             let mut cmd = command(&spec);

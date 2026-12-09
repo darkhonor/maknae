@@ -17,6 +17,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const LIMIT: Duration = Duration::from_secs(60);
+
 fn private_dir(path: &Path) {
     fs::create_dir_all(path).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -61,6 +63,30 @@ async fn the_probe_reads_the_test_host() {
     assert_eq!(facts.euid, maknae_io::effective_uid());
     assert_eq!(facts.cosign.map(|(major, _, _)| major), Some(COSIGN_MAJOR));
     assert_eq!(facts.registry_drop_in, None);
+    let home = made
+        .dirs
+        .config
+        .join(".config/containers/registries.conf.d");
+    assert!(home.starts_with(&made.dirs.config) && !home.exists());
+    private_dir(&home);
+    fs::write(
+        home.join("50-block.conf"),
+        "[[registry]]\nlocation = \"blocked-807.example\"\nblocked = true\n",
+    )
+    .unwrap();
+    let env = maknae_launch::podman::conf::spawn_env(&made.dirs);
+    let env: Vec<(&str, &std::ffi::OsStr)> = env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+    let pulled = maknae_io::program::command_clean(Program::Podman, &env)
+        .args(made.roots.args())
+        .args(["pull", "blocked-807.example/x:latest"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&pulled.stderr);
+    assert!(
+        !pulled.status.success() && said.contains("blocked"),
+        "{said}"
+    );
+    fs::remove_dir_all(&home).unwrap();
     let report = made.held.wipe();
     assert!(report.failed.is_empty(), "{report:?}");
 }
@@ -75,7 +101,7 @@ async fn the_host_exec_feeds_stdin_and_kills() {
     fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
     let mut cat = podman(&made.dirs, &made.roots, &["unshare", "cat"]);
     cat.stdin = Some(input.clone());
-    let out = HostExec.output(cat.clone()).await.unwrap();
+    let out = output_within(&HostExec, cat.clone(), LIMIT).await.unwrap();
     assert!(out.success(), "{out:?}");
     assert_eq!(out.stdout, b"sentinel-807-stdin\n");
 
@@ -114,7 +140,7 @@ async fn the_host_exec_feeds_stdin_and_kills() {
     assert!(started.elapsed() < Duration::from_secs(10));
 
     fs::set_permissions(&input, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(HostExec.output(cat.clone()).await.is_err());
+    assert!(output_within(&HostExec, cat.clone(), LIMIT).await.is_err());
     assert!(HostExec.spawn(cat).is_err());
     let missing = ExecSpec {
         program: Program::Podman,
@@ -122,7 +148,7 @@ async fn the_host_exec_feeds_stdin_and_kills() {
         env: spawn_env(&made.dirs),
         stdin: Some(dir.join("missing")),
     };
-    assert!(HostExec.output(missing).await.is_err());
+    assert!(output_within(&HostExec, missing, LIMIT).await.is_err());
     made.held.wipe();
 }
 
@@ -153,16 +179,18 @@ async fn a_dead_helpers_container_is_swept_from_the_test_host() {
         ][..],
         &["volume", "create", "sentinel-807"],
     ] {
-        let out = HostExec
-            .output(podman(&theirs, &roots, args))
+        let out = output_within(&HostExec, podman(&theirs, &roots, args), LIMIT)
             .await
             .unwrap();
         assert!(out.success(), "{args:?} {out:?}");
     }
-    let listed = HostExec
-        .output(podman(&theirs, &roots, &["ps", "--all", "--quiet"]))
-        .await
-        .unwrap();
+    let listed = output_within(
+        &HostExec,
+        podman(&theirs, &roots, &["ps", "--all", "--quiet"]),
+        LIMIT,
+    )
+    .await
+    .unwrap();
     assert!(!listed.stdout.is_empty());
 
     let own = RecordingCgroup::new("/sentinel-807");

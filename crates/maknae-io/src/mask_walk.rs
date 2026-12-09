@@ -398,6 +398,9 @@ mod tests {
     #[test]
     fn a_workspace_whose_parent_cannot_be_opened_refuses() {
         use std::os::unix::fs::PermissionsExt;
+        if crate::effective_uid() == 0 {
+            return;
+        }
         let t = tempfile::tempdir().unwrap();
         let parent = t.path().join("parent");
         std::fs::create_dir_all(parent.join("ws")).unwrap();

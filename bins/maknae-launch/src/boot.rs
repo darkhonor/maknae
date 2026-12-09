@@ -847,6 +847,9 @@ mod tests {
             assert_eq!(mode & 0o777, 0o700, "{d}");
         }
 
+        assert!(!probe
+            .join("config/.config/containers/registries.conf.d")
+            .exists());
         made.held.wipe();
         assert!(!probe.exists());
         std::os::unix::fs::symlink(dir.join("elsewhere"), &probe).unwrap();

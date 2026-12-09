@@ -20,6 +20,7 @@ const PGP_PUBLIC: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----";
 const PRIVATE: &[u8] = b"PRIVATE KEY";
 const PGP_PUBLIC_KEY_TAG: u8 = 6;
 const PGP_SECRET_KEY_TAGS: [u8; 2] = [5, 7];
+const PGP_KEYRING_TAGS: [u8; 6] = [6, 13, 2, 14, 17, 12];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeFacts {
@@ -288,8 +289,15 @@ pub fn registry_drop_in(drop_ins: &DropIns) -> Option<(PathBuf, String)> {
 }
 
 /// The subset of TOML an `[aliases]`-only drop-in is written in: comments, blank lines, the
-/// `[aliases]` header and `"name" = "value"` pairs beneath it. Anything else is refused.
+/// `[aliases]` header and `"name" = "value"` pairs beneath it, with no control character but
+/// tab, and CR only before LF. Anything else is refused.
 pub fn aliases_only(text: &str) -> Result<(), String> {
+    for (n, line) in text.split('\n').enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(format!("line {} has a control character", n + 1));
+        }
+    }
     let mut in_aliases = false;
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -349,7 +357,7 @@ fn basic_string(text: &str) -> Option<&str> {
     let body = text.strip_prefix('"')?;
     let end = body.find('"')?;
     let inner = &body[..end];
-    (!inner.contains('\\') && !inner.chars().any(char::is_control)).then(|| &body[end + 1..])
+    (!inner.contains('\\')).then(|| &body[end + 1..])
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -382,7 +390,11 @@ pub fn key_format(format: KeyFormat, bytes: &[u8]) -> Result<(), &'static str> {
             Some(tags) if tags.iter().any(|t| PGP_SECRET_KEY_TAGS.contains(t)) => {
                 Err("it holds a private key")
             }
-            Some(tags) if tags.first() == Some(&PGP_PUBLIC_KEY_TAG) => Ok(()),
+            Some(tags) if tags.first() != Some(&PGP_PUBLIC_KEY_TAG) => {
+                Err("a gpg key must be an armored or binary public keyring")
+            }
+            Some(tags) if tags.iter().all(|t| PGP_KEYRING_TAGS.contains(t)) => Ok(()),
+            Some(_) => Err("it holds an OpenPGP packet a public keyring does not"),
             _ => Err("a gpg key must be an armored or binary public keyring"),
         },
     }
@@ -694,6 +706,8 @@ mod tests {
         std::fs::write(dir.join("01-empty.conf"), "# nothing\n\n").unwrap();
         assert_eq!(drop_ins(&dir), None);
         assert_eq!(aliases_only(SHORTNAMES), Ok(()));
+        assert_eq!(aliases_only(&SHORTNAMES.replace('\n', "\r\n")), Ok(()));
+        assert_eq!(aliases_only("[aliases]\n\t\"a\"\t=\t\"b\"\t# x\n"), Ok(()));
         assert_eq!(
             aliases_only("[ aliases ] # x\nbare-key_1 = \"v\"\n"),
             Ok(())
@@ -710,7 +724,21 @@ mod tests {
             ("[aliases]\n\"x = \"a\"\n", "line 2 cannot be read"),
             ("[aliases\n", "line 1 cannot be read"),
             ("[aliases]\n= \"a\"\n", "line 2 cannot be read"),
-            ("[aliases]\n\"x\" = \"a\u{1}\"\n", "line 2 cannot be read"),
+            (
+                "[aliases]\n\"x\" = \"a\u{1}\"\n",
+                "line 2 has a control character",
+            ),
+            ("# x\r[[registry]]\n", "line 1 has a control character"),
+            (
+                "[aliases]\n\"a\" = \"b\" # x\r[[registry]]\n",
+                "line 2 has a control character",
+            ),
+            ("[aliases]\r\r\n", "line 1 has a control character"),
+            ("[aliases]\n# \u{7}\n", "line 2 has a control character"),
+            ("[aliases]\n\u{0}\n", "line 2 has a control character"),
+            ("[aliases]\n# \u{1b}[2J\n", "line 2 has a control character"),
+            ("[aliases]\n# \u{7f}\n", "line 2 has a control character"),
+            ("[aliases]\n# \u{85}\n", "line 2 has a control character"),
             ("[aliases.extra]\n", "it has the table [aliases.extra]"),
             ("[aliases] x\n", "it has the table [aliases]"),
             ("[[registry]]\n", "it has the table [[registry]]"),
@@ -938,6 +966,12 @@ mod tests {
                 KeyFormat::Gpg,
                 [&[0xc6, 0xff, 0, 0, 0, 2][..], &[1, 2], &[0xcd, 0]].concat(),
             ),
+            (
+                KeyFormat::Gpg,
+                vec![
+                    0xc6, 0, 0xcd, 0, 0xc2, 0, 0xce, 0, 0xc2, 0, 0xd1, 0, 0xcc, 0, 0xc6, 0,
+                ],
+            ),
             (KeyFormat::Gpg, [&[0x9a, 0, 0, 0, 1][..], &[1]].concat()),
             (
                 KeyFormat::Gpg,
@@ -958,7 +992,8 @@ mod tests {
         let private = "it holds a private key";
         let not_cosign = "a cosign key must be a PEM public key";
         let not_gpg = "a gpg key must be an armored or binary public keyring";
-        let refused: [(KeyFormat, Vec<u8>, &str); 21] = [
+        let foreign = "it holds an OpenPGP packet a public keyring does not";
+        let refused: [(KeyFormat, Vec<u8>, &str); 26] = [
             (
                 KeyFormat::Cosign,
                 b"-----BEGIN ENCRYPTED SIGSTORE PRIVATE KEY-----\n".to_vec(),
@@ -985,6 +1020,15 @@ mod tests {
             (KeyFormat::Gpg, vec![0x89, 0x01, 0], not_gpg),
             (KeyFormat::Gpg, vec![0x19, 0x01], not_gpg),
             (KeyFormat::Gpg, vec![0x18, 0x00], not_gpg),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0xc8, 0x01, 1], foreign),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0xcb, 0x01, 1], foreign),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0xc1, 0x00], foreign),
+            (
+                KeyFormat::Gpg,
+                vec![0xc6, 0x01, 0, 0xcd, 0, 0xd2, 0x00],
+                foreign,
+            ),
+            (KeyFormat::Gpg, vec![0xcd, 0x00, 0xc6, 0x00], not_gpg),
             (
                 KeyFormat::Gpg,
                 [&[0xc6, 0xc1, 0x05][..], &[0; 452]].concat(),

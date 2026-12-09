@@ -493,6 +493,35 @@ mod tests {
     }
 
     #[test]
+    fn the_per_user_registry_drop_ins_are_inside_the_generated_config_and_never_written() {
+        let dirs = SpawnDirs {
+            config: PathBuf::from("/run/maknae-launch/1001/l-1/config"),
+            runtime: PathBuf::from("/run/maknae-launch/1001/l-1/xdg"),
+            tmp: PathBuf::from("/run/maknae-launch/1001/l-1/tmp"),
+        };
+        let env: BTreeMap<_, _> = spawn_env(&dirs).into_iter().collect();
+        assert_eq!(env["HOME"], dirs.config.as_os_str());
+        let user = PathBuf::from(&env["HOME"]).join(".config/containers/registries.conf.d");
+        assert!(user.starts_with(&dirs.config));
+        let roots = Roots::within(Path::new("/run/maknae-launch/1001/l-1"));
+        let keys = [SiteKey {
+            path: "/etc/maknae/k.pub".into(),
+            format: KeyFormat::Cosign,
+        }];
+        for policies in [vec![], policy_json("reg.example/x", true, &keys)] {
+            for entry in config_tree(&roots, &BTreeMap::new(), &policies) {
+                let (ConfigEntry::Dir(rel) | ConfigEntry::File(rel, _)) = entry;
+                for drop_ins in [
+                    ".config/containers/registries.conf.d",
+                    "containers/registries.conf.d",
+                ] {
+                    assert!(!rel.starts_with(drop_ins), "{}", rel.display());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn roots_are_named_beneath_a_directory_and_passed_as_flags() {
         let roots = Roots::within(Path::new("/run/maknae-launch/1000/launches/ab"));
         assert_eq!(
