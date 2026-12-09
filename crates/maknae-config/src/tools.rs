@@ -1455,13 +1455,14 @@ fn parse_ephemeral(v: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 
-const RESERVED_CONTAINER_PATHS: [&str; 6] = [
+const RESERVED_CONTAINER_PATHS: [&str; 7] = [
     "/proc",
     "/sys",
     "/dev",
     "/tmp",
     "/home/maknae",
     "/run/maknae",
+    "/var/run",
 ];
 
 fn within(inner: &str, outer: &str) -> bool {
@@ -2146,10 +2147,26 @@ mod tests {
             "/run/maknae-x",
             "/procs",
             "/opt/tmp",
-            "/var/run",
+            "/var/runner",
         ] {
             let field = format!("volumes: {{ v: {{ access: rw, scope: tasker, path: {path} }} }}");
             assert_eq!(mounts(&field).unwrap().volumes["v"].path, path);
+        }
+    }
+
+    #[test]
+    fn a_volume_under_var_run_is_refused() {
+        for path in ["/var/run", "/var/run/gh", "/var"] {
+            let field = format!("volumes: {{ v: {{ access: rw, scope: tasker, path: {path} }} }}");
+            assert_eq!(
+                mounts(&field).unwrap_err(),
+                format!("volume path `{path}` overlaps the reserved /var/run"),
+            );
+            let field = format!("ephemeral: [{path}]");
+            assert_eq!(
+                mounts(&field).unwrap_err(),
+                format!("ephemeral path `{path}` overlaps the reserved /var/run"),
+            );
         }
     }
 

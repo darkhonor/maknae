@@ -26,7 +26,9 @@ maknae-launch-gate = { path = "../../crates/maknae-launch-gate" }
 maknae-proto = { path = "../../crates/maknae-proto" }
 maknae-vault = { path = "../../crates/maknae-vault" }
 rustix = { version = "1", default-features = false, features = ["std", "net", "fs"] }
+serde_json = "1"
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+url = "2.5.9"
 
 [dev-dependencies]
 maknae-launch = { path = ".", features = ["test-support"] }

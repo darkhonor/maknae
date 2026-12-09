@@ -577,6 +577,11 @@ files = [
   "bins/maknae-launch/src/serve.rs",
   "bins/maknae-launch/src/start.rs",
   "bins/maknae-launch/src/target.rs",
+  # #807: the Podman renderer and configuration writer. A defect renders a flag the sandbox
+  # baseline forbids, mounts a path the obligation did not sign, or lets the subject's
+  # environment or a default configuration reach the runtime.
+  "bins/maknae-launch/src/podman/conf.rs",
+  "bins/maknae-launch/src/podman/render.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -1433,6 +1438,14 @@ why = "crate rustdoc and re-exports only; no executable production regions, so a
 [[t3]]
 path = "bins/maknae-launch/src/lib.rs"
 why = "crate rustdoc and module declarations only; no executable production regions — same treatment as maknae-io/src/lib.rs"
+
+[[t3]]
+path = "bins/maknae-launch/src/podman/mod.rs"
+why = "#807: module rustdoc and declarations only; no executable production regions — same treatment as maknae-io/src/lib.rs"
+
+[[t3]]
+path = "crates/maknae-kernel/src/launch_for_test.rs"
+why = "#807: a launch built by the real launch_obligation and sealed by the real seal, for the launch helper's renderer tests; compiled only under the test-support feature, as maknae-launch-gate's suite.rs; fixture code with no production regions"
 
 [[t3]]
 path = "crates/maknae-graph/src/lib.rs"

@@ -1260,6 +1260,7 @@ dependencies = [
  "maknae-graph",
  "maknae-io",
  "maknae-kernel",
+ "maknae-launch",
  "maknae-loop",
  "maknae-msgs",
  "maknae-plane",
@@ -1292,8 +1293,10 @@ dependencies = [
  "maknae-proto",
  "maknae-vault",
  "rustix",
+ "serde_json",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]

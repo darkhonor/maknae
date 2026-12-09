@@ -6,7 +6,9 @@
 # claim-vs-control gap. Since #609 the same holds for the test-only `test-support`
 # features of maknae-vault (test PKI, `PlaneIdentity` from parts) and maknae-crypto
 # (the `rcgen` re-export, ADR-0030), since #629 of maknae-loop (`LoopPlane::with_dial`), and since
-# #771 of maknae-io (`LaunchCredentials::receive_for_test`, which leaves the process dumpable).
+# #771 of maknae-io (`LaunchCredentials::receive_for_test`, which leaves the process dumpable), and
+# since #807 of maknae-kernel (`sealed_launch_for_test`) and maknae-launch (a registries.conf that
+# trusts a plain-HTTP registry).
 #
 # Soundness precondition (documented, load-bearing): per-package `-e normal`
 # resolution is authoritative ONLY because build-invocation-lint.sh forbids
@@ -23,7 +25,7 @@ export GIT_NO_REPLACE_OBJECTS=1
 root="${1:-$(git rev-parse --show-toplevel)}"
 fail=0
 
-for bin in maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc; do
+for bin in maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc maknae-launch; do
   out="$(cd "$root" && cargo tree -p "$bin" -e normal -f '{p} {f}' 2>/dev/null)" || {
     echo "FAIL: cargo tree -p $bin failed"
     fail=1
@@ -34,7 +36,7 @@ for bin in maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc;
     echo "FAIL: $bin's normal resolution enables hermetic-test-seam (production must never select the weaker authz-load requirement)"
     fail=1
   fi
-  for crate in maknae-vault maknae-crypto maknae-loop maknae-audit-append maknae-io; do
+  for crate in maknae-vault maknae-crypto maknae-loop maknae-audit-append maknae-io maknae-kernel maknae-launch maknae-launch-gate; do
     if printf '%s\n' "$out" | grep -E "(^|[^a-z-])$crate v[0-9]" | grep -q 'test-support'; then
       echo "FAIL: $bin's normal resolution enables $crate/test-support (a test-only feature)"
       fail=1

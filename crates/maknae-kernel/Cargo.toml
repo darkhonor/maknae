@@ -14,6 +14,8 @@ workspace = true
 [features]
 # Test-only doors over euid-owned fixtures; enabled from [dev-dependencies] alone.
 hermetic-test-seam = ["maknae-config/hermetic-test-seam"]
+# The launch helper's renderer tests (#807): a launch built and sealed by the real builder.
+test-support = ["hermetic-test-seam"]
 
 [dependencies]
 maknae-proto = { path = "../maknae-proto" }
@@ -45,7 +47,7 @@ serde = { workspace = true, features = ["derive"] }
 ciborium = { workspace = true }
 
 [dev-dependencies]
-maknae-kernel = { path = ".", features = ["hermetic-test-seam"] }
+maknae-kernel = { path = ".", features = ["hermetic-test-seam", "test-support"] }
 maknae-vault = { path = "../maknae-vault", features = ["test-support"] }
 maknae-audit-append = { path = "../maknae-audit-append", features = ["test-support"] }
 maknae-plane = { path = "../maknae-plane" }
@@ -71,5 +73,8 @@ maknae-agent = { path = "../maknae-agent" }
 # (tests/task_loop.rs, tests/agent_daemon.rs). DEV-ONLY, as maknae-agent above.
 maknae-loop = { path = "../maknae-loop", features = ["test-support"] }
 maknae-seal = { path = "../maknae-seal" }
+# #807: the launch helper's renderer, driven over launches the kernel builds and seals
+# (tests/launch_render.rs). DEV-ONLY, as maknae-agent above.
+maknae-launch = { path = "../../bins/maknae-launch" }
 # signal: the mount fixtures sweep entries whose test process is gone (`kill(pid, 0)`).
 nix = { version = "0.32", default-features = false, features = ["user", "poll", "socket", "signal"] }

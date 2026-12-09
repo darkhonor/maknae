@@ -106,10 +106,15 @@ fn site_key(v: &Value) -> Result<SiteKey, ConfigError> {
     crate::reject_unknown_keys(&format!("{LAUNCH_FILE}/images/keys"), m, &KEY_KEYS)?;
     let path = match find(m, "path") {
         None => return Err(err("'images.keys' path is required")),
-        Some(Value::Str(p)) if p.starts_with('/') => PathBuf::from(p),
-        Some(Value::Str(p)) => {
-            return Err(err(format!("'images.keys' path '{p}' is not absolute")))
-        }
+        Some(Value::Str(p)) => match p.strip_prefix('/') {
+            None => return Err(err(format!("'images.keys' path '{p}' is not absolute"))),
+            Some(rest) if rest.split('/').any(|c| matches!(c, "" | "." | "..")) => {
+                return Err(err(format!(
+                    "'images.keys' path '{p}' is not a plain absolute path"
+                )))
+            }
+            Some(_) => PathBuf::from(p),
+        },
         Some(_) => return Err(err("'images.keys' path must be a string")),
     };
     let format = match find(m, "format") {
@@ -471,6 +476,26 @@ mod tests {
             assert_eq!(
                 reason(parse_launch_file(&doc)),
                 format!("'images.keys' path '{path}' is not absolute")
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_path_with_a_dot_dot_component_is_refused() {
+        for path in [
+            "/etc/maknae/../a.pub",
+            "/etc/maknae/./a.pub",
+            "/etc//a.pub",
+            "/etc/maknae/a.pub/",
+            "/..",
+            "/",
+        ] {
+            let doc = format!(
+                "schema_version: 1\nimages:\n  keys: [{{ path: \"{path}\", format: cosign }}]\n"
+            );
+            assert_eq!(
+                reason(parse_launch_file(&doc)),
+                format!("'images.keys' path '{path}' is not a plain absolute path")
             );
         }
     }
