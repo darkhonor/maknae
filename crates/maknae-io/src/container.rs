@@ -200,6 +200,15 @@ mod tests {
             .arg("30")
             .spawn()
             .unwrap();
+        let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while comm_of(pid).unwrap() != b"sleep\n" {
+            assert!(
+                std::time::Instant::now() < until,
+                "the child never ran sleep"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let at = pid_file(&dir, &format!("{}\n", child.id()));
         assert!(!end_named(&at, "catatonit").unwrap());
         assert!(!end_named(&at, "slee").unwrap());
