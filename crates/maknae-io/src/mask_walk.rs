@@ -41,21 +41,22 @@ struct Walk {
     seen: usize,
 }
 
-/// A directory that `matches` is masked whole and not descended; a matching regular file, and
-/// every other regular file with its `(dev, ino)`, is masked; a socket, FIFO or device is masked.
+/// A directory that `matches` is masked whole and walked only for the identities of its
+/// multiply linked files; a matching regular file, and every other regular file with the
+/// `(dev, ino)` of a masked one, is masked; a socket, FIFO or device is masked.
 pub fn walk(
     ws: &OwnedFd,
     matches: &dyn Fn(&Path) -> bool,
     max_entries: usize,
 ) -> Result<MaskSet, WalkError> {
     let mut walk = Walk::default();
-    let mut pending = vec![PathBuf::new()];
-    while let Some(rel) = pending.pop() {
+    let mut pending = vec![(PathBuf::new(), false)];
+    while let Some((rel, masked)) = pending.pop() {
         if rel.as_os_str().is_empty() {
-            walk.directory(ws, &rel, matches, max_entries, &mut pending)?;
+            walk.directory(ws, &rel, masked, matches, max_entries, &mut pending)?;
         } else {
             let dir = crate::walk::walk_dirs(ws, Path::new(""), &rel, None)?;
-            walk.directory(&dir, &rel, matches, max_entries, &mut pending)?;
+            walk.directory(&dir, &rel, masked, matches, max_entries, &mut pending)?;
         }
     }
     let Walk {
@@ -81,9 +82,10 @@ impl Walk {
         &mut self,
         dir: &F,
         rel: &Path,
+        masked: bool,
         matches: &dyn Fn(&Path) -> bool,
         max_entries: usize,
-        pending: &mut Vec<PathBuf>,
+        pending: &mut Vec<(PathBuf, bool)>,
     ) -> Result<(), WalkError> {
         for entry in crate::dir::enumerate_fd(dir, rel)? {
             if entry.name == OsStr::new(".") || entry.name == OsStr::new("..") {
@@ -95,8 +97,19 @@ impl Walk {
             }
             let path = rel.join(&entry.name);
             match entry.kind {
-                Kind::Dir if matches(&path) => self.set.dirs.push(path),
-                Kind::Dir => pending.push(path),
+                Kind::Dir if masked => pending.push((path, true)),
+                Kind::File if masked => {
+                    let (id, linked) = identity(dir, &entry.name, &path)?;
+                    if linked {
+                        self.matched.insert(id);
+                    }
+                }
+                Kind::Symlink | Kind::Other if masked => {}
+                Kind::Dir if matches(&path) => {
+                    self.set.dirs.push(path.clone());
+                    pending.push((path, true));
+                }
+                Kind::Dir => pending.push((path, false)),
                 Kind::File => {
                     let (id, linked) = identity(dir, &entry.name, &path)?;
                     if matches(&path) {
@@ -265,6 +278,46 @@ mod tests {
         assert!(
             matches!(r, Err(WalkError::Io(IoError::Symlink { .. }))),
             "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_hard_link_alias_of_a_file_in_a_masked_directory_is_masked() {
+        for alias in ["a-alias", "z-alias", "m/inner-alias"] {
+            let (t, fd) = ws();
+            let root = t.path();
+            std::fs::create_dir_all(root.join("m/secrets/deep")).unwrap();
+            std::fs::write(root.join("m/secrets/deep/key"), b"secret").unwrap();
+            std::fs::write(root.join("m/secrets/single"), b"x").unwrap();
+            nix::unistd::mkfifo(&root.join("m/secrets/pipe"), nix::sys::stat::Mode::S_IRWXU)
+                .unwrap();
+            std::os::unix::fs::symlink(root.join("plain"), root.join("m/secrets/link")).unwrap();
+            std::fs::hard_link(root.join("m/secrets/deep/key"), root.join(alias)).unwrap();
+            std::fs::write(root.join("plain"), b"x").unwrap();
+            let set = walk(&fd, &named(&["secrets"]), MAX_WALK_ENTRIES).unwrap();
+            assert_eq!(
+                set,
+                MaskSet {
+                    dirs: paths(&["m/secrets"]),
+                    files: paths(&[alias]),
+                    specials: vec![],
+                },
+                "{alias}"
+            );
+        }
+    }
+
+    #[test]
+    fn entries_under_a_masked_directory_count_toward_the_cap() {
+        let (t, fd) = ws();
+        std::fs::create_dir_all(t.path().join("secrets/d")).unwrap();
+        for n in ["secrets/1", "secrets/d/2"] {
+            std::fs::write(t.path().join(n), b"x").unwrap();
+        }
+        assert_eq!(walk(&fd, &named(&["secrets"]), 3), Err(WalkError::TooLarge));
+        assert_eq!(
+            walk(&fd, &named(&["secrets"]), 4).unwrap().dirs,
+            paths(&["secrets"])
         );
     }
 
