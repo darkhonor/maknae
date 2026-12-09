@@ -869,7 +869,7 @@ mod linux {
 
         h.switches
             .fail_accepts([io::Error::other("sentinel-806-fatal")]);
-        drop(connect(&h));
+        let _ = UnixStream::connect(&h.socket);
         let ended = tokio::time::timeout(IO, h.served).await;
         assert!(
             matches!(&ended, Ok(Ok(Err(ServeError::Accept(e)))) if e.to_string() == "sentinel-806-fatal"),
