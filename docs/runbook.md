@@ -1402,7 +1402,8 @@ Each refusal is one line on standard error, `maknae-launch: refusing to start: <
 | `Podman runs rootful or the helper runs as root; run the helper as its own uid with rootless Podman, or set runtime.rootful_acknowledged in /etc/maknae/launch.yaml` | Run the helper as the account's own uid. Set `runtime.rootful_acknowledged: true` only when you accept that the helper's authority is then root on the host. |
 | `the host uses cgroup v1; boot it with the unified cgroup v2 hierarchy`, or `the helper's cgroup cannot be set up (…); run it as a systemd service with Delegate=yes on a cgroup v2 host` | Step 7. |
 | `the registry drop-in <file> cannot be admitted (…); …` | Step 7. |
-| `the SBOM check is on but /usr/bin/cosign is not installed; install cosign 3, or set images.sbom: false in /etc/maknae/launch.yaml`, or the same for a cosign of another major version | Step 7. |
+| `rootless Podman maps no subordinate ids for this uid; give it ranges in /etc/subuid and /etc/subgid, and install newuidmap and newgidmap` | Step 7. |
+| `the SBOM check is on but /usr/bin/cosign is not installed; install cosign 3, or set images.sbom: false in /etc/maknae/launch.yaml`, or `the SBOM check, which launch.yaml or a tool entry with a cosign key turns on, needs cosign 3 but /usr/bin/cosign is <version>; …` | Step 7. |
 | `the image key <file> cannot be used (…); it must be a public key in a root-owned file and directory that no group or other user can write` | Step 7. |
 | `the container runtime could not be probed: …` | A `podman` or `cosign` run failed, printed more than 1 MiB, or took more than 30 seconds. Run `podman version --format json` as the helper's uid. |
 | `core dumps cannot be denied: …` | The helper makes itself non-dumpable before anything else. Check that no policy forbids `prctl(PR_SET_DUMPABLE)` or lowering `RLIMIT_CORE`. |
@@ -1411,11 +1412,12 @@ Each refusal is one line on standard error, `maknae-launch: refusing to start: <
 
 ### 7. The container runtime
 
-At every start the helper runs `podman version`, `podman info` and, when the SBOM check is on, `cosign version`, each for at most 30 seconds, and refuses to start unless the host meets all of these.
+At every start the helper runs `podman version`, `podman info` and, when the SBOM check is on or a site key is in `cosign` format, `cosign version`, each for at most 30 seconds, and refuses to start unless the host meets all of these.
 
 - **Rootless Podman, `5.8.0` up to but not including `5.9.0`**, at `/usr/bin/podman`, with `crun`, `conmon` and the helper binaries at the paths Podman's package installs (`/usr/bin/crun`, `/usr/bin/conmon`, `/usr/libexec/podman`). Docker and containerd are not supported. Older than `5.8.0`, and any pre-release of `5.8.0`, refuse. `5.9.0` or later, or another pre-release, starts with a warning at every start that the release is untested. `podman info` must report `rootless: true`.
+- **Subordinate ids for the helper's uid.** Rootless Podman maps the container's users through ranges in `/etc/subuid` and `/etc/subgid`, using the setuid `newuidmap` and `newgidmap` (the `shadow-utils` package on Enterprise Linux, `uidmap` on Debian and Ubuntu). Give the helper's account a range in both files, for example `sudo usermod --add-subuids 165536-231071 --add-subgids 165536-231071 <account>`, and check that `podman info` as that account lists more than one id under `idMappings`. Without them start is refused.
 - **cgroup v2 with a delegated subtree.** The helper's unit needs `Delegate=yes`. At start the helper moves itself into a `helper` leaf of its unit's cgroup and enables the `cpu`, `memory` and `pids` controllers on the unit's cgroup, and each launch gets its own `launch-<id>` cgroup beneath it. A host on cgroup v1, or a unit without delegation, refuses start.
-- **`cosign` 3 at `/usr/bin/cosign`**, while the SBOM check is on (`images.sbom: true`, the default). Install it from your distribution's package or from the upstream release, verifying it as cosign's own release documentation describes. With the SBOM check off, `cosign` is not run.
+- **`cosign` 3 at `/usr/bin/cosign`**, while the SBOM check is on (`images.sbom: true`, the default). Install it from your distribution's package or from the upstream release, verifying it as cosign's own release documentation describes. With the SBOM check off, a tool entry with `image.verify.sbom: required` still turns it on for its own launches, so the helper also probes `cosign` whenever `images.keys` holds a `cosign` key: a cosign of another major version refuses start, and with none installed such an entry's launches are refused `Image`. With the SBOM check off and no `cosign` key, `cosign` is never run.
 - **No registry configuration of its own.** The helper's Podman reads `/etc/containers/registries.conf.d`, so a drop-in there can redirect a registry. The helper admits only a drop-in that holds an `[aliases]` table, as the stock `000-shortnames.conf` does. It must be in a root-owned file and directory that no group or other user can write, and it must be plain TOML: blank lines, comments, an `[aliases]` header, and key/value pairs whose values are plain double-quoted strings. Anything else refuses start and names the file and what it holds. A drop-in added after start is caught at the next launch.
 - **Keys for the image checks.** Both image checks are on by default, so put at least one key in `images.keys` (configuration reference §2.11):
   - a `cosign` public key checks signatures and SBOM attestations;
@@ -1429,7 +1431,7 @@ sudo install -o root -g root -m 0644 site.pub /etc/maknae/keys/site.pub
 
 Images must be signed in the format Podman reads, which cosign 3 does not write by default. Sign them as configuration reference §2.11 shows, with `--use-signing-config=false --tlog-upload=false --new-bundle-format=false`.
 
-The helper's image store is under its state directory (`storage/`), and a pull goes out on the host's own network until the relay (#808). On a host with SELinux enforcing, a container cannot read the workspace, a volume or the placed credentials until #809 labels them, and a launch fails closed.
+The helper's image store is under its state directory (`storage/`), and so is `pull-tmp/`, where a pull stages each layer before it is stored: give the state directory room for the largest image's compressed layers, beside the store. A pull goes out on the host's own network until the relay (#808). On a host with SELinux enforcing, a container cannot read the workspace, a volume or the placed credentials until #809 labels them, and a launch fails closed.
 
 ---
 
