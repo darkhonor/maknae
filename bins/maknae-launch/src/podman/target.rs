@@ -2,7 +2,8 @@
 //! cgroup, its files in `<runtime>/launches/<invocation>` and every trace of it removed when
 //! it ends (#807).
 use super::conf::{
-    config_tree, key_copies, spawn_env, ConfigEntry, Roots, SpawnDirs, CONFIG_DIR, TMP_DIR, XDG_DIR,
+    config_tree, key_copies, pull_containers_conf, spawn_env, ConfigEntry, Roots, SpawnDirs,
+    CONFIG_DIR, PULL_CONTAINERS_CONF, TMP_DIR, XDG_DIR,
 };
 use super::image::{ensure, policies, Store, Wanted};
 use super::render::{
@@ -129,16 +130,19 @@ mod fake {
 pub const STORAGE: &str = "storage";
 pub const STORE_RUNROOT: &str = "store-runroot";
 pub const STORE_TMP: &str = "store-tmp";
+pub const PULL_TMP: &str = "pull-tmp";
 pub const VOLUMES: &str = "volumes";
 
 /// `store_runroot` and `store_tmp` are the one run root and tmp dir every pull into
-/// `image_store` uses: libpod records both in the store.
+/// `image_store` uses: libpod records both in the store. `pull_tmp` is on persistent storage
+/// because a pull stages each layer there.
 pub struct Places {
     pub launches: Anchor,
     pub launches_path: PathBuf,
     pub image_store: PathBuf,
     pub store_runroot: PathBuf,
     pub store_tmp: PathBuf,
+    pub pull_tmp: PathBuf,
     pub volumes: Anchor,
     pub volumes_path: PathBuf,
 }
@@ -150,11 +154,15 @@ impl Places {
         state: &Anchor,
         state_path: &Path,
     ) -> Result<Places, maknae_io::placement::PlacementError> {
-        use maknae_io::placement::private_dir;
+        use maknae_io::placement::{adopt, private_dir};
         let launches = private_dir(runtime, LAUNCHES)?;
         private_dir(runtime, STORE_RUNROOT)?;
         private_dir(runtime, STORE_TMP)?;
         private_dir(state, STORAGE)?;
+        if let Ok(stale) = adopt(state, PULL_TMP) {
+            stale.wipe();
+        }
+        private_dir(state, PULL_TMP)?;
         let volumes = private_dir(state, VOLUMES)?;
         Ok(Places {
             launches,
@@ -162,6 +170,7 @@ impl Places {
             image_store: state_path.join(STORAGE),
             store_runroot: runtime_path.join(STORE_RUNROOT),
             store_tmp: runtime_path.join(STORE_TMP),
+            pull_tmp: state_path.join(PULL_TMP),
             volumes,
             volumes_path: state_path.join(VOLUMES),
         })
@@ -360,6 +369,7 @@ pub enum Step {
     Walk,
     Configure,
     Image,
+    Inputs,
     Render,
     Volumes,
     Create,
@@ -370,12 +380,13 @@ pub enum Step {
     Start,
 }
 
-pub const STEPS: [Step; 13] = [
+pub const STEPS: [Step; 14] = [
     Step::DropIn,
     Step::Place,
     Step::Walk,
     Step::Configure,
     Step::Image,
+    Step::Inputs,
     Step::Render,
     Step::Volumes,
     Step::Create,
@@ -498,7 +509,9 @@ impl Podman {
         })
     }
 
-    fn place(&self, hex: &str, req: &LaunchRequest<'_>) -> Result<Placement, TargetError> {
+    fn input_files<'r>(
+        req: &'r LaunchRequest<'_>,
+    ) -> Result<Vec<(&'r str, &'r [u8])>, TargetError> {
         let paths = list_param(req.signed, "files.path");
         let digests = list_param(req.signed, "files.sha256");
         let mut files = Vec::new();
@@ -510,15 +523,30 @@ impl Podman {
             let digest = digests.get(i).ok_or(TargetError::Placement)?;
             files.push((digest.as_str(), bytes.as_slice()));
         }
-        maknae_io::placement::place(
-            &self.places.launches,
-            hex,
+        Ok(files)
+    }
+
+    /// Makes the launch's directory, refusing first what `fill` would refuse.
+    fn place(&self, hex: &str, req: &LaunchRequest<'_>) -> Result<Placement, TargetError> {
+        let files = Self::input_files(req)?;
+        maknae_io::placement::check(
             req.credentials,
             str_param(req.signed, "credential.server"),
-            req.inputs.stdin.as_deref().map(Vec::as_slice),
             &files,
         )
-        .map_err(|_| TargetError::Placement)
+        .map_err(|_| TargetError::Placement)?;
+        maknae_io::placement::create(&self.places.launches, hex).map_err(|_| TargetError::Placement)
+    }
+
+    fn fill(placement: &mut Placement, req: &LaunchRequest<'_>) -> Result<(), TargetError> {
+        placement
+            .fill(
+                req.credentials,
+                str_param(req.signed, "credential.server"),
+                req.inputs.stdin.as_deref().map(Vec::as_slice),
+                &Self::input_files(req)?,
+            )
+            .map_err(|_| TargetError::Placement)
     }
 
     async fn masks(&self, req: &LaunchRequest<'_>) -> Result<MaskSet, TargetError> {
@@ -633,12 +661,19 @@ impl Podman {
                 .add_file(&config.join(policy.file), policy.json.as_bytes())
                 .map_err(|_| TargetError::Image)?;
         }
+        placement
+            .add_file(
+                &config.join(PULL_CONTAINERS_CONF),
+                pull_containers_conf(&self.places.pull_tmp).as_bytes(),
+            )
+            .map_err(|_| TargetError::Image)?;
         let store = Store {
             roots: Roots {
                 root: self.places.image_store.clone(),
                 runroot: self.places.store_runroot.clone(),
             },
             tmpdir: self.places.store_tmp.clone(),
+            pull_tmp: self.places.pull_tmp.clone(),
         };
         let cut = &req.admitted.cut;
         tokio::select! {
@@ -751,6 +786,8 @@ impl Podman {
         self.configure(placement)?;
         self.at(Step::Image, cut).await?;
         self.image(&launch.dir, placement, req).await?;
+        self.at(Step::Inputs, cut).await?;
+        Self::fill(placement, req)?;
         let view = placement.view();
         self.at(Step::Render, cut).await?;
         let create = render(
@@ -801,7 +838,10 @@ impl Podman {
         }
         self.at(Step::Start, cut).await?;
         let podman = &launch.podman;
-        let mut start = podman.spec(&["start", "--attach", &podman.name]);
+        let mut start = match view.stdin {
+            Some(_) => podman.spec(&["start", "--attach", "--interactive", &podman.name]),
+            None => podman.spec(&["start", "--attach", &podman.name]),
+        };
         start.stdin = view.stdin;
         launch.child = Some(self.exec.spawn(start).map_err(|_| TargetError::Runtime)?);
         Ok(())
@@ -864,6 +904,7 @@ mod tests {
         pids: Arc<Mutex<Vec<&'static str>>>,
         fail: Arc<Mutex<Option<&'static str>>>,
         seen_conf: Arc<Mutex<Vec<(bool, bool)>>>,
+        placed_at_pull: Arc<Mutex<Vec<String>>>,
         state: Arc<Mutex<&'static str>>,
         stopped_for: Arc<Mutex<u32>>,
         state_at: Arc<Mutex<Option<usize>>>,
@@ -945,6 +986,7 @@ mod tests {
         let pids: Arc<Mutex<Vec<&'static str>>> = Arc::default();
         let fail: Arc<Mutex<Option<&'static str>>> = Arc::default();
         let seen_conf: Arc<Mutex<Vec<(bool, bool)>>> = Arc::default();
+        let placed_at_pull: Arc<Mutex<Vec<String>>> = Arc::default();
         let state: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("exited false 7\n"));
         let state_at: Arc<Mutex<Option<usize>>> = Arc::default();
         let stopped_for: Arc<Mutex<u32>> = Arc::default();
@@ -959,8 +1001,19 @@ mod tests {
             let (state, state_at, cgroup) =
                 (Arc::clone(&state), Arc::clone(&state_at), cgroup.clone());
             let stopped_for = Arc::clone(&stopped_for);
+            let placed_at_pull = Arc::clone(&placed_at_pull);
             RecordingExec::new(move |spec| {
                 let verb = verb(spec);
+                if verb == "pull" {
+                    let config = spec.env.iter().find(|(k, _)| *k == "HOME").unwrap();
+                    let dir = PathBuf::from(&config.1).parent().unwrap().to_path_buf();
+                    let mut placed = placed_at_pull.lock().unwrap();
+                    for name in ["env", "credentials", "netrc", "stdin", "inputs"] {
+                        if dir.join(name).exists() {
+                            placed.push(name.to_owned());
+                        }
+                    }
+                }
                 if verb == "create" {
                     *created.lock().unwrap() = spec.args.clone();
                     let home = spec.env.iter().find(|(k, _)| *k == "HOME").unwrap();
@@ -1056,6 +1109,7 @@ mod tests {
             pids,
             fail,
             seen_conf,
+            placed_at_pull,
             state,
             stopped_for,
             state_at,
@@ -1102,6 +1156,16 @@ mod tests {
             extra: &[(&str, WireAttr)],
             creds: bool,
             files: Vec<(String, Zeroizing<Vec<u8>>)>,
+        ) -> Request {
+            self.request_full(extra, creds, files, true)
+        }
+
+        fn request_full(
+            &self,
+            extra: &[(&str, WireAttr)],
+            creds: bool,
+            files: Vec<(String, Zeroizing<Vec<u8>>)>,
+            stdin: bool,
         ) -> Request {
             let workspace = maknae_io::open_directory_for_delegation(&self.ws).unwrap();
             let at = maknae_io::directory_identity(workspace.as_fd()).unwrap();
@@ -1155,9 +1219,12 @@ mod tests {
             for (k, v) in extra {
                 ob.params.insert((*k).into(), v.clone());
             }
+            if !stdin {
+                ob.params.remove("stdin.sha256");
+            }
             let signed = self.rig.sign(ob);
             let inputs = LaunchInputs {
-                stdin: Some(Zeroizing::new(b"sentinel-807-stdin".to_vec())),
+                stdin: stdin.then(|| Zeroizing::new(b"sentinel-807-stdin".to_vec())),
                 files,
             };
             let reg = self.gate.register(LAUNCHER, LaunchSeq(1)).unwrap();
@@ -1260,8 +1327,21 @@ mod tests {
         }
         .args();
         pulled.push(format!("--tmpdir={}", b.runtime.join(STORE_TMP).display()).into());
+        let pull_tmp = b.rig.state_dir().join("state/pull-tmp");
+        let pull_conf = dirs.config.join("containers/pull.conf");
+        let mut pull_env = spawn_env(&dirs);
+        for (k, v) in pull_env.iter_mut() {
+            match *k {
+                "TMPDIR" => *v = pull_tmp.clone().into_os_string(),
+                "CONTAINERS_CONF" => *v = pull_conf.clone().into_os_string(),
+                _ => {}
+            }
+        }
         for call in b.exec.calls() {
-            assert_eq!(call.env, spawn_env(&dirs));
+            match verb(&call).as_str() {
+                "pull" => assert_eq!(call.env, pull_env),
+                _ => assert_eq!(call.env, spawn_env(&dirs)),
+            }
             match verb(&call).as_str() {
                 "verify-attestation" => assert_eq!(call.program, Program::Cosign),
                 "pull" => {
@@ -1276,6 +1356,23 @@ mod tests {
                     assert!(call.args.contains(&"--cgroup-manager=cgroupfs".into()));
                 }
             }
+        }
+        let mode = std::fs::metadata(&pull_tmp).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let conf = std::fs::read_to_string(&pull_conf).unwrap();
+        let want = format!("image_copy_tmp_dir = \"{}\"\n", pull_tmp.display());
+        assert!(conf.contains(&want), "{conf}");
+        assert_eq!(
+            conf.replace(&want, ""),
+            crate::podman::conf::containers_conf()
+        );
+        assert!(
+            b.placed_at_pull.lock().unwrap().is_empty(),
+            "nothing of the subject's is placed before the pull: {:?}",
+            b.placed_at_pull.lock().unwrap()
+        );
+        for placed in ["env", "credentials", "stdin"] {
+            assert!(b.dir().join(placed).exists(), "{placed}");
         }
         let copy = dirs.config.join("keys/0.cosign");
         assert_eq!(std::fs::read(&copy).unwrap(), KEY);
@@ -1295,9 +1392,12 @@ mod tests {
             .contains(&copy.clone().into_os_string()));
         let start = b.exec.calls().pop().unwrap();
         let name = format!("maknae-{}", b.hex());
-        assert!(start
-            .args
-            .ends_with(&["start".into(), "--attach".into(), name.clone().into()]));
+        assert!(start.args.ends_with(&[
+            "start".into(),
+            "--attach".into(),
+            "--interactive".into(),
+            name.clone().into()
+        ]));
         let stdin = start.stdin.clone().unwrap();
         assert!(stdin.starts_with(b.dir()));
         assert_eq!(std::fs::read(&stdin).unwrap(), b"sentinel-807-stdin");
@@ -1371,6 +1471,20 @@ mod tests {
         assert_eq!(b.verbs()[7..], ["rm"]);
         assert_eq!(b.exec.kills(), 1, "the attached start is killed");
         b.assert_ended();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_attach_takes_stdin_only_when_one_is_placed() {
+        let b = bench();
+        let r = b.request_full(&[], false, Vec::new(), false);
+        let _running = b.start(&r).await.unwrap();
+        let start = b.exec.calls().pop().unwrap();
+        let name = format!("maknae-{}", b.hex());
+        assert!(start
+            .args
+            .ends_with(&["start".into(), "--attach".into(), name.into()]));
+        assert_eq!(start.stdin, None);
+        assert!(!b.call("create").args.contains(&"--interactive".into()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1586,7 +1700,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn start_cleans_up_when_a_later_step_fails() {
-        let cases: [(&str, Setup, TargetError, Step); 17] = [
+        let cases: [(&str, Setup, TargetError, Step); 18] = [
             (
                 "drop-in",
                 |b| {
@@ -1652,6 +1766,18 @@ mod tests {
                 },
                 TargetError::Image,
                 Step::Image,
+            ),
+            (
+                "inputs",
+                |b| {
+                    let stdin = b.dir().join("stdin");
+                    b.podman.switches.on(Step::Inputs, move || {
+                        std::fs::write(stdin, b"sentinel-807").unwrap();
+                    });
+                    b.request(&[], true)
+                },
+                TargetError::Placement,
+                Step::Inputs,
             ),
             (
                 "render",
@@ -1751,6 +1877,25 @@ mod tests {
             assert_eq!(refused(&b, &r).await, error, "{what}");
             b.assert_made(what, made(at));
         }
+    }
+
+    #[test]
+    fn places_sweep_the_pull_staging_directory() {
+        let rig = rig();
+        let runtime = rig.work_dir("runtime");
+        let state = rig.work_dir("state");
+        let stale = state.join(PULL_TMP);
+        std::fs::create_dir_all(stale.join("container_images_storage1")).unwrap();
+        std::fs::write(
+            stale.join("container_images_storage1/blob"),
+            b"sentinel-807-layer",
+        )
+        .unwrap();
+        let places = Places::open(&private(&runtime), &runtime, &private(&state), &state).unwrap();
+        assert_eq!(places.pull_tmp, stale);
+        assert_eq!(std::fs::read_dir(&stale).unwrap().count(), 0);
+        let mode = std::fs::metadata(&stale).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1974,7 +2119,15 @@ mod tests {
             stdin: None,
             files: vec![("/run/maknae/slots/body".into(), body())],
         };
-        for (signed, inputs) in [(&r.signed, &unnamed), (&undigested, &named)] {
+        let mut bad_digest = undigested.clone();
+        bad_digest
+            .params
+            .insert("files.sha256".into(), l(&["NOT-SHA-256"]));
+        for (signed, inputs) in [
+            (&r.signed, &unnamed),
+            (&undigested, &named),
+            (&bad_digest, &named),
+        ] {
             let placed = b.podman.place(
                 &b.hex(),
                 &LaunchRequest {

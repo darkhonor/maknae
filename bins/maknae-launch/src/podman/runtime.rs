@@ -36,8 +36,16 @@ pub struct RuntimeFacts {
     pub rootless: bool,
     pub euid: u32,
     pub cgroup_v2: bool,
+    pub subordinate_ids: bool,
     pub cosign: Option<Version>,
     pub registry_drop_in: Option<(PathBuf, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PodmanInfo {
+    pub rootless: bool,
+    pub cgroup_v2: bool,
+    pub subordinate_ids: bool,
 }
 
 /// Where the registry drop-ins are, and the owner each must have.
@@ -60,6 +68,7 @@ pub enum RuntimeRefusal {
     NoRuntime,
     RuntimeTooOld(Version, bool),
     Rootful,
+    NoSubordinateIds,
     CgroupV1,
     RegistryDropIns(PathBuf, String),
     NoCosign(Option<Version>),
@@ -122,6 +131,10 @@ impl std::fmt::Display for RuntimeRefusal {
                 f,
                 "Podman runs rootful or the helper runs as root; run the helper as its own uid with rootless Podman, or set runtime.rootful_acknowledged in /etc/maknae/launch.yaml"
             ),
+            RuntimeRefusal::NoSubordinateIds => write!(
+                f,
+                "rootless Podman maps no subordinate ids for this uid; give it ranges in /etc/subuid and /etc/subgid, and install newuidmap and newgidmap"
+            ),
             RuntimeRefusal::CgroupV1 => write!(
                 f,
                 "the host uses cgroup v1; boot it with the unified cgroup v2 hierarchy"
@@ -137,7 +150,7 @@ impl std::fmt::Display for RuntimeRefusal {
             ),
             RuntimeRefusal::NoCosign(Some(v)) => write!(
                 f,
-                "the SBOM check needs cosign {COSIGN_MAJOR} but /usr/bin/cosign is {}; install cosign {COSIGN_MAJOR}, or set images.sbom: false in /etc/maknae/launch.yaml",
+                "the SBOM check, which launch.yaml or a tool entry with a cosign key turns on, needs cosign {COSIGN_MAJOR} but /usr/bin/cosign is {}; install cosign {COSIGN_MAJOR}, or set images.sbom: false and list no cosign key in images.keys in /etc/maknae/launch.yaml",
                 dotted(*v)
             ),
             RuntimeRefusal::KeyFile(path, why) => write!(
@@ -169,16 +182,19 @@ pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, Ru
         }
         warnings.push(Warning::Rootful);
     }
+    if facts.rootless && !facts.subordinate_ids {
+        return Err(RuntimeRefusal::NoSubordinateIds);
+    }
     if !facts.cgroup_v2 {
         return Err(RuntimeRefusal::CgroupV1);
     }
     if let Some((file, why)) = &facts.registry_drop_in {
         return Err(RuntimeRefusal::RegistryDropIns(file.clone(), why.clone()));
     }
-    if site.images.sbom
-        && facts
-            .cosign
-            .is_none_or(|(major, _, _)| major != COSIGN_MAJOR)
+    let other_major = facts
+        .cosign
+        .is_some_and(|(major, _, _)| major != COSIGN_MAJOR);
+    if (site.images.sbom && facts.cosign.is_none()) || (cosign_probed(&site.images) && other_major)
     {
         return Err(RuntimeRefusal::NoCosign(facts.cosign));
     }
@@ -227,13 +243,33 @@ pub fn podman_version(stdout: &[u8]) -> Option<(Version, bool)> {
     parse_version(json(stdout)?.get("Client")?.get("Version")?.as_str()?)
 }
 
-/// `podman info --format json`: whether it runs rootless, and whether the host is cgroup v2.
-pub fn podman_info(stdout: &[u8]) -> Option<(bool, bool)> {
+/// An entry's `image.verify.sbom: required` turns the SBOM check on for its launches, and it
+/// passes only with a cosign key.
+pub fn cosign_probed(images: &ImageChecks) -> bool {
+    images.sbom || images.keys.iter().any(|k| k.format == KeyFormat::Cosign)
+}
+
+fn maps_more_than_one(map: Option<&Value>) -> bool {
+    let sizes = map.and_then(Value::as_array).map(|entries| {
+        entries
+            .iter()
+            .map(|e| e.get("size").and_then(Value::as_u64).unwrap_or(0))
+            .fold(0u64, u64::saturating_add)
+    });
+    sizes.is_some_and(|ids| ids > 1)
+}
+
+pub fn podman_info(stdout: &[u8]) -> Option<PodmanInfo> {
     let doc = json(stdout)?;
     let host = doc.get("host")?;
-    let rootless = host.get("security")?.get("rootless")?.as_bool()?;
-    let cgroup_v2 = host.get("cgroupVersion")?.as_str()? == "v2";
-    Some((rootless, cgroup_v2))
+    let mappings = host.get("idMappings");
+    Some(PodmanInfo {
+        rootless: host.get("security")?.get("rootless")?.as_bool()?,
+        cgroup_v2: host.get("cgroupVersion")?.as_str()? == "v2",
+        subordinate_ids: ["uidmap", "gidmap"]
+            .iter()
+            .all(|m| maps_more_than_one(mappings.and_then(|ids| ids.get(m)))),
+    })
 }
 
 pub fn cosign_version(stdout: &[u8]) -> Option<Version> {
@@ -667,6 +703,7 @@ mod tests {
             rootless: true,
             euid: 1001,
             cgroup_v2: true,
+            subordinate_ids: true,
             cosign: Some((3, 1, 6)),
             registry_drop_in: None,
         }
@@ -969,6 +1006,41 @@ mod tests {
         };
         let got = check(&with(|f| f.cosign = None), &no_sbom);
         assert_eq!(got, Ok(vec![Warning::CheckOff("sbom")]));
+        let cosign_key = SiteKey {
+            path: "/etc/maknae/keys/site.pub".into(),
+            format: KeyFormat::Cosign,
+        };
+        let keyed = |keys: Vec<SiteKey>| LaunchFile {
+            images: ImageChecks {
+                sbom: false,
+                keys,
+                ..ImageChecks::default()
+            },
+            ..site()
+        };
+        for (keys, cosign, refused) in [
+            (vec![cosign_key.clone()], Some((2, 6, 0)), true),
+            (vec![cosign_key.clone()], Some((3, 0, 0)), false),
+            (vec![cosign_key.clone()], None, false),
+            (vec![], Some((2, 6, 0)), false),
+        ] {
+            let got = check(&with(|f| f.cosign = cosign), &keyed(keys.clone()));
+            let want = match refused {
+                true => Err(RuntimeRefusal::NoCosign(cosign)),
+                false => Ok(vec![Warning::CheckOff("sbom")]),
+            };
+            assert_eq!(got, want, "{keys:?} {cosign:?}");
+        }
+        assert!(cosign_probed(&keyed(vec![cosign_key.clone()]).images));
+        assert!(!cosign_probed(&keyed(vec![]).images));
+        assert!(!cosign_probed(
+            &keyed(vec![SiteKey {
+                format: KeyFormat::Gpg,
+                ..cosign_key
+            }])
+            .images
+        ));
+        assert!(cosign_probed(&site().images));
         assert!(RuntimeRefusal::NoCosign(None)
             .to_string()
             .contains("/usr/bin/cosign is not installed; install cosign 3"));
@@ -1014,6 +1086,40 @@ mod tests {
         assert!(Warning::SwapOverride
             .to_string()
             .contains("swap.allow_unencrypted"));
+    }
+
+    #[test]
+    fn rootless_podman_needs_subordinate_ids() {
+        assert_eq!(
+            check(&with(|f| f.subordinate_ids = false), &site()),
+            Err(RuntimeRefusal::NoSubordinateIds)
+        );
+        let rootful = LaunchFile {
+            rootful_acknowledged: true,
+            ..site()
+        };
+        let got = check(
+            &with(|f| {
+                f.rootless = false;
+                f.subordinate_ids = false;
+            }),
+            &rootful,
+        );
+        assert_eq!(got, Ok(vec![Warning::Rootful]));
+        assert_eq!(
+            check(
+                &with(|f| {
+                    f.subordinate_ids = false;
+                    f.cgroup_v2 = false;
+                }),
+                &site()
+            ),
+            Err(RuntimeRefusal::NoSubordinateIds)
+        );
+        let text = RuntimeRefusal::NoSubordinateIds.to_string();
+        for fix in ["/etc/subuid", "/etc/subgid", "newuidmap", "newgidmap"] {
+            assert!(text.contains(fix), "{text}");
+        }
     }
 
     #[test]
@@ -1064,14 +1170,46 @@ mod tests {
                 r#"{{"host":{{"cgroupVersion":{cgroup},"security":{{"rootless":{rootless}}}}}}}"#
             )
         };
+        let read = |rootless, cgroup_v2, subordinate_ids| {
+            Some(PodmanInfo {
+                rootless,
+                cgroup_v2,
+                subordinate_ids,
+            })
+        };
         assert_eq!(
             podman_info(info("true", "\"v2\"").as_bytes()),
-            Some((true, true))
+            read(true, true, false)
         );
         assert_eq!(
             podman_info(info("false", "\"v1\"").as_bytes()),
-            Some((false, false))
+            read(false, false, false)
         );
+        let mapped = |uids: &str, gids: &str| {
+            format!(
+                r#"{{"host":{{"cgroupVersion":"v2","security":{{"rootless":true}},"idMappings":{{"uidmap":{uids},"gidmap":{gids}}}}}}}"#
+            )
+        };
+        let own = r#"[{"container_id":0,"host_id":1001,"size":1}]"#;
+        let sub = r#"[{"container_id":0,"host_id":1001,"size":1},{"container_id":1,"host_id":165536,"size":65536}]"#;
+        let two = r#"[{"container_id":0,"host_id":1001,"size":2}]"#;
+        for (uids, gids, want) in [
+            (sub, sub, true),
+            (two, two, true),
+            (own, own, false),
+            (sub, own, false),
+            (own, sub, false),
+            ("[]", "[]", false),
+            ("null", "null", false),
+            (r#"[{"size":"many"}]"#, sub, false),
+            (r#"[{"size":18446744073709551615},{"size":1}]"#, sub, true),
+        ] {
+            assert_eq!(
+                podman_info(mapped(uids, gids).as_bytes()),
+                read(true, true, want),
+                "{uids} {gids}"
+            );
+        }
         for bad in [
             info("\"true\"", "\"v2\""),
             info("true", "2"),

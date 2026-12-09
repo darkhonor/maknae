@@ -92,13 +92,12 @@ async fn cosign_present(
         .ok_or(RuntimeError::Unreadable(WHAT))
 }
 
-/// cosign is asked for only when `sbom` is on.
 pub async fn probe(
     exec: &dyn Exec,
     dirs: &SpawnDirs,
     roots: &Roots,
     drop_ins: &DropIns<'_>,
-    sbom: bool,
+    cosign: bool,
 ) -> Result<RuntimeFacts, RuntimeError> {
     let version = run(
         exec,
@@ -114,18 +113,18 @@ pub async fn probe(
         "podman info",
     )
     .await?;
-    let (rootless, cgroup_v2) =
-        podman_info(&info).ok_or(RuntimeError::Unreadable("podman info"))?;
-    let cosign = match sbom {
+    let info = podman_info(&info).ok_or(RuntimeError::Unreadable("podman info"))?;
+    let cosign = match cosign {
         true => cosign_present(exec, dirs).await?,
         false => None,
     };
     Ok(RuntimeFacts {
         version,
         prerelease,
-        rootless,
+        rootless: info.rootless,
         euid: maknae_io::effective_uid(),
-        cgroup_v2,
+        cgroup_v2: info.cgroup_v2,
+        subordinate_ids: info.subordinate_ids,
         cosign,
         registry_drop_in: registry_drop_in(drop_ins),
     })
@@ -138,7 +137,7 @@ mod tests {
     use std::path::Path;
 
     const VERSION: &[u8] = br#"{"Client":{"Version":"5.8.2"}}"#;
-    const INFO: &[u8] = br#"{"host":{"cgroupVersion":"v2","security":{"rootless":true}}}"#;
+    const INFO: &[u8] = br#"{"host":{"cgroupVersion":"v2","security":{"rootless":true},"idMappings":{"uidmap":[{"container_id":0,"host_id":1001,"size":1},{"container_id":1,"host_id":165536,"size":65536}],"gidmap":[{"container_id":0,"host_id":1001,"size":1},{"container_id":1,"host_id":165536,"size":65536}]}}}"#;
     const COSIGN: &[u8] = br#"{"gitVersion":"v3.1.6"}"#;
 
     fn dirs() -> SpawnDirs {
@@ -189,6 +188,7 @@ mod tests {
                 rootless: true,
                 euid: maknae_io::effective_uid(),
                 cgroup_v2: true,
+                subordinate_ids: true,
                 cosign: Some((3, 1, 6)),
                 registry_drop_in: None,
             }
@@ -221,7 +221,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cosign_is_not_asked_for_when_the_sbom_check_is_off() {
+    async fn cosign_is_asked_for_only_when_the_caller_needs_it() {
         let exec = RecordingExec::new(answer);
         let facts = probe(&exec, &dirs(), &roots(), &absent(), false)
             .await

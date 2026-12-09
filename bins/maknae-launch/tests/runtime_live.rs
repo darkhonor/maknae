@@ -65,7 +65,10 @@ async fn the_probe_reads_the_test_host() {
         TESTED_FROM <= facts.version && facts.version < TESTED_BELOW,
         "{facts:?}"
     );
-    assert!(facts.rootless && facts.cgroup_v2, "{facts:?}");
+    assert!(
+        facts.rootless && facts.cgroup_v2 && facts.subordinate_ids,
+        "{facts:?}"
+    );
     assert_eq!(facts.euid, maknae_io::effective_uid());
     assert_eq!(facts.cosign.map(|(major, _, _)| major), Some(COSIGN_MAJOR));
     assert_eq!(facts.registry_drop_in, None);

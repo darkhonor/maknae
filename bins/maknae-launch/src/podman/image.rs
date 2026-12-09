@@ -1,6 +1,6 @@
 //! The launch's image: pulled into the helper's store under the launch's own signature policy
 //! on every launch, then its SBOM attestation verified with the site's cosign keys (#807).
-use super::conf::{policy_json, spawn_env, Policy, Roots, SpawnDirs};
+use super::conf::{policy_json, pull_env, spawn_env, Policy, Roots, SpawnDirs};
 use super::runtime::{keys_for, repository, Checks, ImageRefusal};
 use super::seam::{output_within, Exec, ExecSpec};
 use maknae_config::{KeyFormat, SiteKey};
@@ -18,6 +18,7 @@ pub const SBOM_TYPES: [&str; 2] = ["spdxjson", "cyclonedx"];
 pub struct Store {
     pub roots: Roots,
     pub tmpdir: PathBuf,
+    pub pull_tmp: PathBuf,
 }
 
 impl Store {
@@ -68,7 +69,7 @@ fn pull(dirs: &SpawnDirs, store: &Store, policy: &Policy, image_ref: &str) -> Ex
     ExecSpec {
         program: Program::Podman,
         args,
-        env: spawn_env(dirs),
+        env: pull_env(dirs, &store.pull_tmp),
         stdin: None,
     }
 }
@@ -99,7 +100,6 @@ fn attestation(dirs: &SpawnDirs, wanted: &Wanted<'_>, key: &Path, kind: &str) ->
     }
 }
 
-/// The policies must already be in the launch's configuration directory.
 pub async fn ensure(
     exec: &dyn Exec,
     launch_dir: &Path,
@@ -158,6 +158,7 @@ mod tests {
     const STORE: &str = "/var/lib/maknae-launch/1000/storage";
     const RUNROOT: &str = "/run/maknae-launch/1000/store-runroot";
     const TMPDIR: &str = "/run/maknae-launch/1000/store-tmp";
+    const PULL_TMP: &str = "/var/lib/maknae-launch/1000/pull-tmp";
 
     fn image() -> String {
         format!("reg.example/team/tool:1@sha256:{}", "a".repeat(64))
@@ -170,6 +171,7 @@ mod tests {
                 runroot: RUNROOT.into(),
             },
             tmpdir: TMPDIR.into(),
+            pull_tmp: PULL_TMP.into(),
         }
     }
 
@@ -250,7 +252,10 @@ mod tests {
         );
         let pull = &calls[0];
         assert_eq!(pull.program, Program::Podman);
-        assert_eq!(pull.env, spawn_env(&SpawnDirs::within(Path::new(LAUNCH))));
+        assert_eq!(
+            pull.env,
+            pull_env(&SpawnDirs::within(Path::new(LAUNCH)), Path::new(PULL_TMP))
+        );
         assert_eq!(pull.stdin, None);
         let want: Vec<String> = [
             format!("--root={STORE}"),
@@ -283,7 +288,7 @@ mod tests {
         assert_eq!(policy_of(&args), Some(format!("{other}/config/{POLICY}")));
         assert_eq!(
             e.calls()[0].env,
-            spawn_env(&SpawnDirs::within(Path::new(other)))
+            pull_env(&SpawnDirs::within(Path::new(other)), Path::new(PULL_TMP))
         );
     }
 

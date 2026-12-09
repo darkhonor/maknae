@@ -51,7 +51,7 @@ pub const RENDERED: [&str; 22] = [
     "conversation",
 ];
 
-pub const CHECKED: [&str; 13] = [
+pub const CHECKED: [&str; 12] = [
     "invocation.id",
     "deadline",
     "issued",
@@ -64,10 +64,9 @@ pub const CHECKED: [&str; 13] = [
     "credential.source",
     "credential.server",
     "credential.delivery",
-    "network.sites",
 ];
 
-pub const NOT_RENDERED: [&str; 11] = [
+pub const NOT_RENDERED: [&str; 12] = [
     "entry",
     "mode",
     "shape",
@@ -79,6 +78,7 @@ pub const NOT_RENDERED: [&str; 11] = [
     "timeout",
     "output",
     "output_to_model",
+    "network.sites",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1308,6 +1308,7 @@ mod tests {
         for key in ["task", "conversation"] {
             assert!(RENDERED.contains(&key), "{key}");
         }
+        assert!(NOT_RENDERED.contains(&"network.sites"));
         for key in fixtures()
             .iter()
             .flat_map(|f| f.0.params.keys().cloned().collect::<Vec<_>>())

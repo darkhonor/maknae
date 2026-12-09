@@ -313,7 +313,7 @@ pub async fn prepare(
         &made.dirs,
         &made.roots,
         &drop_ins,
-        site.images.sbom,
+        runtime::cosign_probed(&site.images),
     )
     .await
     .map_err(|e| BootError::Runtime(e.into()))?;
@@ -1201,9 +1201,14 @@ mod tests {
     }
 
     const VERSION: &[u8] = br#"{"Client":{"Version":"5.8.2"}}"#;
-    const INFO: &[u8] = br#"{"host":{"cgroupVersion":"v2","security":{"rootless":true}}}"#;
+    const INFO: &[u8] = br#"{"host":{"cgroupVersion":"v2","security":{"rootless":true},"idMappings":{"uidmap":[{"container_id":0,"host_id":1001,"size":1},{"container_id":1,"host_id":165536,"size":65536}],"gidmap":[{"container_id":0,"host_id":1001,"size":1},{"container_id":1,"host_id":165536,"size":65536}]}}}"#;
+    const INFO_NO_SUBIDS: &[u8] = br#"{"host":{"cgroupVersion":"v2","security":{"rootless":true},"idMappings":{"uidmap":[{"container_id":0,"host_id":1001,"size":1}],"gidmap":[{"container_id":0,"host_id":1001,"size":1}]}}}"#;
 
     fn runtime_answer(version: &'static [u8]) -> RecordingExec {
+        runtime_answer_with(version, INFO)
+    }
+
+    fn runtime_answer_with(version: &'static [u8], info: &'static [u8]) -> RecordingExec {
         RecordingExec::new(move |s| {
             let out = |b: &[u8]| {
                 Ok(ExecOutput {
@@ -1217,7 +1222,7 @@ mod tests {
                 s.args.iter().any(|a| a == "rm"),
             ) {
                 (Program::Cosign, _, _) => out(br#"{"gitVersion":"v3.1.6"}"#),
-                (_, true, _) => out(INFO),
+                (_, true, _) => out(info),
                 (_, _, true) => out(b""),
                 _ => out(version),
             }
@@ -1420,6 +1425,65 @@ mod tests {
             refused,
             BootError::Runtime(RuntimeRefusal::RegistryDropIns(file, _)) if file == shortnames.join("50-mirror.conf")
         ));
+
+        let old_cosign = RecordingExec::new(|s| {
+            let stdout: &[u8] = match (s.program, s.args.iter().any(|a| a == "info")) {
+                (Program::Cosign, _) => br#"{"gitVersion":"v2.6.0"}"#,
+                (_, true) => INFO,
+                _ => VERSION,
+            };
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: stdout.to_vec(),
+            })
+        });
+        let sbom_off_with_a_cosign_key = LaunchFile {
+            images: maknae_config::ImageChecks {
+                sbom: false,
+                keys: vec![maknae_config::SiteKey {
+                    path: dir.join("missing.pub"),
+                    format: maknae_config::KeyFormat::Cosign,
+                }],
+                ..maknae_config::ImageChecks::default()
+            },
+            ..launch_site(false)
+        };
+        let refused = prepare(
+            &sbom_off_with_a_cosign_key,
+            &dir,
+            &anchor,
+            host(&old_cosign, &own, &dir, absent),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                BootError::Runtime(RuntimeRefusal::NoCosign(Some((2, 6, 0))))
+            ),
+            "{refused}"
+        );
+
+        let unmapped = runtime_answer_with(VERSION, INFO_NO_SUBIDS);
+        let refused = prepare(
+            &launch_site(false),
+            &dir,
+            &anchor,
+            host(&unmapped, &own, &dir, absent),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                BootError::Runtime(RuntimeRefusal::NoSubordinateIds)
+            ),
+            "{refused}"
+        );
+        assert!(unmapped
+            .calls()
+            .iter()
+            .all(|c| !c.args.iter().any(|a| a == "rm")));
 
         let broken = RecordingCgroup::new(UNIT);
         broken.fail(CgroupOp::Enable);

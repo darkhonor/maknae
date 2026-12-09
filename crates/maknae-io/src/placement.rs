@@ -282,8 +282,28 @@ fn write_file<F: AsFd>(dir: &F, name: &str, bytes: &[u8], at: &Path) -> Result<(
     crate::write::write_all(&fd, bytes).map_err(errno_at(at))
 }
 
-/// Places a launch's credentials and inputs in a new owner-only directory `name` under `dir`.
+/// Whether `Placement::fill` would refuse these credentials and inputs, without writing any.
 /// `files` pairs each input's signed SHA-256 (lowercase hex) with its bytes.
+pub fn check(
+    creds: &LockedCredentials,
+    server: Option<&str>,
+    files: &[(&str, &[u8])],
+) -> Result<(), PlacementError> {
+    planned(creds, server, files).map(drop)
+}
+
+fn planned(
+    creds: &LockedCredentials,
+    server: Option<&str>,
+    files: &[(&str, &[u8])],
+) -> Result<Planned, PlacementError> {
+    if files.iter().any(|(digest, _)| !is_digest(digest)) {
+        return Err(PlacementError::BadDigest);
+    }
+    plan(creds, server)
+}
+
+/// Places a launch's credentials and inputs in a new owner-only directory `name` under `dir`.
 pub fn place(
     dir: &Anchor,
     name: &str,
@@ -292,20 +312,8 @@ pub fn place(
     stdin: Option<&[u8]>,
     files: &[(&str, &[u8])],
 ) -> Result<Placement, PlacementError> {
-    if !one_component(name) {
-        return Err(PlacementError::Io(IoError::EscapesAnchor {
-            path: PathBuf::from(name),
-        }));
-    }
-    if files.iter().any(|(digest, _)| !is_digest(digest)) {
-        return Err(PlacementError::BadDigest);
-    }
-    let planned = plan(creds, server)?;
     let mut placement = create(dir, name)?;
-    if let Some(held) = placement.held.as_mut() {
-        let root = held.view.dir.clone();
-        fill(held, &root, &planned, stdin, files)?;
-    }
+    placement.fill(creds, server, stdin, files)?;
     Ok(placement)
 }
 
@@ -435,6 +443,23 @@ fn components(rel: &Path) -> Result<Vec<&str>, PlacementError> {
 }
 
 impl Placement {
+    /// Places the credentials and inputs `check` admits in this placement's own directory.
+    pub fn fill(
+        &mut self,
+        creds: &LockedCredentials,
+        server: Option<&str>,
+        stdin: Option<&[u8]>,
+        files: &[(&str, &[u8])],
+    ) -> Result<(), PlacementError> {
+        let planned = planned(creds, server, files)?;
+        let held = self
+            .held
+            .as_mut()
+            .ok_or(PlacementError::Io(IoError::EmptyRemainder))?;
+        let root = held.view.dir.clone();
+        fill(held, &root, &planned, stdin, files)
+    }
+
     /// The directory `rel` beneath, owner-only; its parent must already exist.
     pub fn add_dir(&mut self, rel: &Path) -> Result<PathBuf, PlacementError> {
         self.add(rel, |parent, name, at| make_dir(parent, name, at).map(drop))
@@ -1309,6 +1334,68 @@ mod tests {
         assert_eq!(report.files, 1, "{report:?}");
         assert_eq!(report.dirs, 3, "{report:?}");
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_created_placement_is_filled_later() {
+        let (_t, a) = fixture();
+        let mut p = create(&a, "launch").unwrap();
+        let root = p.view().dir;
+        p.add_dir(Path::new("config")).unwrap();
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            1,
+            "only what was added"
+        );
+        let held = creds(&[(env("GH_TOKEN"), SENTINEL)]);
+        p.fill(&held, None, Some(b"stdin-807"), &[(DIGEST, b"test")])
+            .unwrap();
+        let v = p.view();
+        assert_eq!(
+            read(v.env.as_ref().unwrap()),
+            b"GH_TOKEN=sentinel-807-value\n"
+        );
+        assert_eq!(read(v.stdin.as_ref().unwrap()), b"stdin-807");
+        assert_eq!(read(&root.join("inputs").join(DIGEST)), b"test");
+        assert_eq!(mode(v.env.as_ref().unwrap()), 0o600);
+        assert!(p.fill(&held, None, None, &[]).is_err(), "filled once");
+        assert_eq!(
+            read(v.env.as_ref().unwrap()),
+            b"GH_TOKEN=sentinel-807-value\n"
+        );
+        let report = p.wipe();
+        assert_eq!(report.files, 3, "{report:?}");
+        assert!(!root.exists());
+        let mut empty = Placement { held: None };
+        assert!(matches!(
+            empty.fill(&held, None, None, &[]),
+            Err(PlacementError::Io(IoError::EmptyRemainder))
+        ));
+    }
+
+    #[test]
+    fn check_refuses_what_fill_would_and_writes_nothing() {
+        let (_t, a) = fixture();
+        let git = creds(&[(CredentialSlot::GitCredentialHelper, SENTINEL)]);
+        assert!(check(&git, Some("github.com"), &[(DIGEST, b"test")]).is_ok());
+        assert!(matches!(
+            check(&git, None, &[]),
+            Err(PlacementError::NoServer)
+        ));
+        assert!(matches!(
+            check(&creds(&[]), None, &[("NOT-SHA-256", b"x")]),
+            Err(PlacementError::BadDigest)
+        ));
+        let mut p = create(&a, "launch").unwrap();
+        assert!(matches!(
+            p.fill(&git, None, None, &[]),
+            Err(PlacementError::NoServer)
+        ));
+        assert!(matches!(
+            p.fill(&creds(&[]), None, None, &[("NOT-SHA-256", b"x")]),
+            Err(PlacementError::BadDigest)
+        ));
+        assert_eq!(std::fs::read_dir(p.view().dir).unwrap().count(), 0);
     }
 
     #[test]

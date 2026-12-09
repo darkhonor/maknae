@@ -19,7 +19,7 @@ use maknae_launch::podman::render::{Baseline, PIDS_LIMIT};
 use maknae_launch::podman::runtime::REGISTRY_DROP_INS;
 use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
 use maknae_launch::podman::target::{
-    Places, Podman, Proc, Step, Switches, STORAGE, STORE_TMP, VOLUMES,
+    Places, Podman, Proc, Step, Switches, PULL_TMP, STORAGE, STORE_TMP, VOLUMES,
 };
 use maknae_launch::serve::{peer_uid, serve, ServeError};
 use maknae_launch_gate::suite::{rig, Rig, MINUTE};
@@ -491,6 +491,10 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
             image_store: shared.store.clone(),
             store_runroot: shared.store_runroot.clone(),
             store_tmp: shared.store_tmp.clone(),
+            pull_tmp: {
+                private_dir(&anchor(&state), PULL_TMP).unwrap();
+                state.join(PULL_TMP)
+            },
             volumes: private_dir(&anchor(&state), VOLUMES).unwrap(),
             volumes_path: state.join(VOLUMES),
         },
@@ -590,10 +594,17 @@ impl Live {
     }
 
     async fn started(&self, launch: Launch) -> (HelperLauncher, Launched) {
+        self.started_with(launch, LaunchInputs::default()).await
+    }
+
+    async fn started_with(
+        &self,
+        launch: Launch,
+        inputs: LaunchInputs,
+    ) -> (HelperLauncher, Launched) {
         let signed = self.rig.sign(launch.signed);
         let fd = maknae_io::open_directory_for_delegation(&self.ws).unwrap();
         let mut l = HelperLauncher::connect(&self.socket).await.unwrap();
-        let inputs = LaunchInputs::default();
         let launched = l
             .launch(signed, launch.credentials, inputs, Some(fd))
             .await
@@ -662,6 +673,133 @@ async fn a_signed_obligation_runs_a_real_container() {
     );
     h.assert_clean(1);
     assert_eq!(catatonits(), pauses, "the launch's pause process is ended");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn a_signed_stdin_reaches_the_tool() {
+    let h = live();
+    let mut body = b"sentinel-807-stdin\n\x00\xff".to_vec();
+    body.extend((0..200_000u32).map(|i| (i % 251) as u8));
+    let digest: String = maknae_crypto::sha256(&body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let launch = h.launch(61, "cat > got-stdin", &[("stdin.sha256", s(&digest))]);
+    let inputs = LaunchInputs {
+        stdin: Some(Zeroizing::new(body.clone())),
+        files: Vec::new(),
+    };
+    let (_l, launched) = h.started_with(launch, inputs).await;
+    let exit = tokio::time::timeout(WAIT, launched.exit())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit, LaunchExit::Code(0));
+    assert_eq!(fs::read(h.ws.join("got-stdin")).unwrap(), body);
+    h.assert_clean(61);
+}
+
+fn bytes_under(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => bytes_under(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn a_pull_stages_its_layers_off_the_runtime_tmpfs() {
+    const BIG: &str = "localhost/sentinel-807-big:1";
+    const LAYER: u64 = 64 << 20;
+    let base = &shared().base;
+    let ctx = base.join("big");
+    fs::create_dir_all(&ctx).unwrap();
+    fs::write(
+        ctx.join("Containerfile"),
+        format!("FROM {BASE}\nRUN head -c {LAYER} /dev/urandom > /tmp/sentinel-807-big\n"),
+    )
+    .unwrap();
+    let build = |args: &[&str]| {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        ok(podman_once("build", "brr", &args), &format!("{args:?}"))
+    };
+    build(&[
+        "build",
+        "--quiet",
+        "--network=none",
+        &format!("--tag={BIG}"),
+        ctx.to_str().unwrap(),
+    ]);
+    let repo = format!("127.0.0.1:{}/sentinel-807/big", shared().port);
+    let digest = base.join("big.digest");
+    build(&[
+        "push",
+        "--quiet",
+        "--tls-verify=false",
+        &format!("--digestfile={}", digest.display()),
+        BIG,
+        &format!("docker://{repo}:1"),
+    ]);
+    build(&["rmi", "--force", BIG]);
+    let image = format!("{repo}@{}", fs::read_to_string(&digest).unwrap().trim());
+
+    let h = live_on(Arc::new(HostExec), site(false, false, &[]), true);
+    let launches = h.runtime.path().canonicalize().unwrap().join(LAUNCHES);
+    let pull_tmp = h.rig.state_dir().join(PULL_TMP);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let done = Arc::clone(&done);
+        let pull_tmp = pull_tmp.clone();
+        std::thread::spawn(move || {
+            let (mut on_tmpfs, mut staged) = (0, 0);
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let launch_tmp: u64 = fs::read_dir(&launches)
+                    .map(|d| {
+                        d.filter_map(Result::ok)
+                            .map(|e| bytes_under(&e.path().join("tmp")))
+                            .sum()
+                    })
+                    .unwrap_or(0);
+                on_tmpfs = launch_tmp.max(on_tmpfs);
+                staged = bytes_under(&pull_tmp).max(staged);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (on_tmpfs, staged)
+        })
+    };
+    let exit = h
+        .run(h.launch(62, "true", &[("image.ref", s(&image))]))
+        .await;
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (on_tmpfs, staged) = sampler.join().unwrap();
+    assert_eq!(exit, LaunchExit::Code(0));
+    h.assert_clean(62);
+    assert!(
+        on_tmpfs < 1 << 20,
+        "{on_tmpfs} bytes staged in the launch's tmp/"
+    );
+    assert!(staged >= LAYER / 2, "the staging was seen: {staged} bytes");
+    assert_eq!(fs::read_dir(&pull_tmp).unwrap().count(), 0);
+    let store = h.rig.state_dir().join(STORAGE);
+    let out = podman_once(
+        "build",
+        "brr",
+        &[
+            OsStr::new("unshare"),
+            OsStr::new("rm"),
+            OsStr::new("-rf"),
+            store.as_os_str(),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -14,6 +14,7 @@ pub const HELPER_BINARIES: &str = "/usr/libexec/podman";
 pub const SPAWN_PATH: &str = "/usr/bin:/usr/sbin";
 
 pub const CONTAINERS_CONF: &str = "containers/containers.conf";
+pub const PULL_CONTAINERS_CONF: &str = "containers/pull.conf";
 pub const STORAGE_CONF: &str = "containers/storage.conf";
 pub const REGISTRIES_CONF: &str = "containers/registries.conf";
 pub const REGISTRIES_D: &str = ".config/containers/registries.d/default.yaml";
@@ -95,6 +96,16 @@ fn path_str(p: &Path) -> String {
 }
 
 pub fn containers_conf() -> String {
+    engine_conf("")
+}
+
+/// The configuration a pull alone reads: its layers are staged in `pull_tmp`, not in the
+/// launch's tmpfs.
+pub fn pull_containers_conf(pull_tmp: &Path) -> String {
+    engine_conf(&format!("image_copy_tmp_dir = {}\n", path_str(pull_tmp)))
+}
+
+fn engine_conf(image_copy_tmp_dir: &str) -> String {
     format!(
         "[containers]\n\
          annotations = []\n\
@@ -112,6 +123,7 @@ pub fn containers_conf() -> String {
          events_logger = \"none\"\n\
          helper_binaries_dir = [{helpers}]\n\
          hooks_dir = []\n\
+         {image_copy_tmp_dir}\
          image_volume_mode = \"ignore\"\n\
          remote = false\n\
          runtime = \"crun\"\n\
@@ -248,6 +260,18 @@ pub fn config_tree(
     ];
     tree.extend(policies.iter().map(|p| file(p.file, p.json.clone())));
     tree
+}
+
+pub fn pull_env(dirs: &SpawnDirs, pull_tmp: &Path) -> Vec<(&'static str, OsString)> {
+    let mut env = spawn_env(dirs);
+    for (name, value) in env.iter_mut() {
+        match *name {
+            "TMPDIR" => *value = pull_tmp.as_os_str().to_owned(),
+            "CONTAINERS_CONF" => *value = dirs.config.join(PULL_CONTAINERS_CONF).into_os_string(),
+            _ => {}
+        }
+    }
+    env
 }
 
 pub fn spawn_env(dirs: &SpawnDirs) -> Vec<(&'static str, OsString)> {
@@ -565,6 +589,27 @@ mod tests {
                 "--runroot=/run/maknae-launch/1000/launches/ab/runroot",
             ]
         );
+    }
+
+    #[test]
+    fn a_pull_alone_stages_its_layers_in_the_pull_directory() {
+        let tmp = Path::new("/var/lib/maknae-launch/1000/pull-tmp");
+        let conf = pull_containers_conf(tmp);
+        let line = "image_copy_tmp_dir = \"/var/lib/maknae-launch/1000/pull-tmp\"\n";
+        assert_eq!(conf.replace(line, ""), containers_conf());
+        assert!(conf.contains(&format!("hooks_dir = []\n{line}image_volume_mode")));
+        let c = "/run/maknae-launch/1000/l-1/config";
+        let pull: Vec<(&str, OsString)> = pull_env(&dirs(), tmp);
+        let mut want = spawn_env(&dirs());
+        for (k, v) in want.iter_mut() {
+            match *k {
+                "TMPDIR" => *v = tmp.into(),
+                "CONTAINERS_CONF" => *v = format!("{c}/containers/pull.conf").into(),
+                _ => {}
+            }
+        }
+        assert_eq!(pull, want);
+        assert_ne!(pull, spawn_env(&dirs()));
     }
 
     #[test]
