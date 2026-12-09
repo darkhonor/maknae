@@ -570,6 +570,7 @@ files = [
   "bins/maknae-launch/src/boot.rs",
   "bins/maknae-launch/src/main.rs",
   "bins/maknae-launch/src/serve.rs",
+  "bins/maknae-launch/src/start.rs",
   "bins/maknae-launch/src/target.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
@@ -1383,6 +1384,26 @@ path = "crates/maknae-sys/src/linux.rs"
 env_bound = "target_os:linux"
 why = "the FS_IOC_GETFLAGS ioctl (ADR-0027) compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor; the flag parsers it feeds, flags.rs, are plain T1 on both platforms"
 
+[[env_bound_override]]
+path = "bins/maknae-launch/src/boot.rs"
+env_bound = "target_os:linux"
+why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-launch/src/serve.rs"
+env_bound = "target_os:linux"
+why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-launch/src/start.rs"
+env_bound = "target_os:linux"
+why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-launch/src/target.rs"
+env_bound = "target_os:linux"
+why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
 [[t3]]
 path = "crates/maknae-agent/src/testutil.rs"
 why = "test-only helper shared between the wire and drive test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); it builds fixtures and decides nothing"
@@ -1653,7 +1674,7 @@ path = "bins/maknae-proxy/src/policy.rs"
 anchor = "return refuse(StatusCode::BAD_REQUEST, \"unsupported request kind\");"
 why = "#566: method_of returns None only for a RequestKind beyond Tunnel and Forward; the engine's RequestKind is #[non_exhaustive] with only those two, so no such request can be built outside the engine. A future kind is refused 400 before any frame is sent; method_of's two real arms are pinned by a_tunnel_is_connect_and_a_forward_is_forward"
 
-# #806: maknae-launch's main. The binary's refusal path is run by the_binary_refuses_without_its_directories;
+# #806: maknae-launch's main and start.rs. The binary's refusal path is run by the_binary_refuses_without_its_directories;
 # what follows parse_args reads root-owned files under /etc/maknae, tmpfs and /proc/swaps.
 [[exception]]
 path = "bins/maknae-launch/src/main.rs"
@@ -1661,12 +1682,12 @@ anchor = "Ok(()) => ExitCode::SUCCESS,"
 why = "run returns Ok only when the helper has served and gone idle, which needs the root-owned /etc/maknae a test cannot create; every check run makes before that is reached through boot.rs and serve.rs, which are T1 and tested"
 
 [[exception]]
-path = "bins/maknae-launch/src/main.rs"
+path = "bins/maknae-launch/src/start.rs"
 anchor = "maknae_io::deny_core_dumps().map_err("
 why = "deny_core_dumps fails only when the kernel refuses this process's own setrlimit or prctl; its error mapping is a message. deny_core_dumps itself is tested in maknae-io"
 
 [[exception]]
-path = "bins/maknae-launch/src/main.rs"
+path = "bins/maknae-launch/src/start.rs"
 anchor = "start(dirs)"
 end_anchor = "served.map_err(|e| e.to_string())"
 why = "the production assembly: launch.yaml and the agents directory must be root-owned, the CA pin and the agent client file or the person's CLI configuration are the host's, and so are the tmpfs and swap facts. Each decision it feeds is made in boot.rs (trust_source, trust_inputs, the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock) and served by serve.rs, both T1 and tested; start only reads and passes values"
