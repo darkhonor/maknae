@@ -1,6 +1,7 @@
 //! The start-up rules over the host's container runtime and the site's image checks (#807).
-use maknae_config::{KeyFormat, LaunchFile, SiteKey};
+use maknae_config::{ImageChecks, KeyFormat, LaunchFile, SiteKey, ToolVerify};
 use maknae_io::{AnchorRequired, IoError, IoKind, StrategyPref, TargetRequired, Zeroizing};
+use maknae_proto::{WireAttr, WireObligation};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -364,6 +365,23 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+fn armor_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    (0..bytes.len())
+        .map(|at| &bytes[at..])
+        .filter(|rest| rest.starts_with(PEM_BEGIN))
+}
+
+fn armored(bytes: &[u8]) -> bool {
+    bytes
+        .windows(PEM_BEGIN.len())
+        .position(|w| w == PEM_BEGIN)
+        .is_some_and(|at| {
+            bytes[..at]
+                .iter()
+                .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+        })
+}
+
 /// A shallow check that `bytes` is the public key `format` names and holds no private key.
 pub fn key_format(format: KeyFormat, bytes: &[u8]) -> Result<(), &'static str> {
     let text = bytes.trim_ascii_start();
@@ -377,10 +395,10 @@ pub fn key_format(format: KeyFormat, bytes: &[u8]) -> Result<(), &'static str> {
                 Err("a cosign key must be a PEM public key")
             }
         }
-        KeyFormat::Gpg if text.starts_with(PEM_BEGIN) => {
+        KeyFormat::Gpg if armored(bytes) => {
             if contains(bytes, PRIVATE) {
                 Err("it holds a private key")
-            } else if text.starts_with(PGP_PUBLIC) {
+            } else if armor_lines(bytes).all(|at| at.starts_with(PGP_PUBLIC)) {
                 Ok(())
             } else {
                 Err("a gpg key must be an armored or binary public keyring")
@@ -502,6 +520,57 @@ fn key_file(key: &SiteKey, owner: u32, from: &Path) -> Result<Zeroizing<Vec<u8>>
         .value;
     key_format(key.format, &bytes).map_err(str::to_owned)?;
     Ok(bytes)
+}
+
+pub const VERIFY_SIGNATURE: &str = "image.verify.signature";
+pub const VERIFY_SBOM: &str = "image.verify.sbom";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checks {
+    pub signature: bool,
+    pub sbom: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageRefusal {
+    NoKeys,
+    Signature,
+    Sbom,
+    Pull,
+}
+
+fn tightened(site: bool, signed: &WireObligation, key: &str) -> bool {
+    site || match signed.params.get(key) {
+        None => false,
+        Some(WireAttr::Str(v)) => v != ToolVerify::Optional.as_str(),
+        Some(_) => true,
+    }
+}
+
+pub fn required(site: &ImageChecks, signed: &WireObligation) -> Checks {
+    Checks {
+        signature: tightened(site.signature, signed, VERIFY_SIGNATURE),
+        sbom: tightened(site.sbom, signed, VERIFY_SBOM),
+    }
+}
+
+pub fn keys_for(checks: Checks, keys: &[SiteKey]) -> Result<(), ImageRefusal> {
+    let cosign = keys.iter().any(|k| k.format == KeyFormat::Cosign);
+    if (checks.signature && keys.is_empty()) || (checks.sbom && !cosign) {
+        return Err(ImageRefusal::NoKeys);
+    }
+    Ok(())
+}
+
+pub fn repository(image_ref: &str) -> &str {
+    let name = image_ref
+        .split_once('@')
+        .map_or(image_ref, |(name, _)| name);
+    let last = name.rfind('/').map_or(0, |at| at + 1);
+    match name[last..].find(':') {
+        Some(tag) => &name[..last + tag],
+        None => name,
+    }
 }
 
 #[cfg(test)]
@@ -952,6 +1021,11 @@ mod tests {
             (KeyFormat::Cosign, COSIGN_PUB.as_bytes().to_vec()),
             (KeyFormat::Cosign, format!("\n {COSIGN_PUB}").into_bytes()),
             (KeyFormat::Gpg, PGP_PUB.as_bytes().to_vec()),
+            (
+                KeyFormat::Gpg,
+                format!("The following public key can be used.\n\n{PGP_PUB}\n{PGP_PUB}")
+                    .into_bytes(),
+            ),
             (KeyFormat::Gpg, [&[0x99, 0x00, 0x02][..], &[1, 2]].concat()),
             (KeyFormat::Gpg, vec![0xc6, 0x01, 9]),
             (
@@ -993,7 +1067,27 @@ mod tests {
         let not_cosign = "a cosign key must be a PEM public key";
         let not_gpg = "a gpg key must be an armored or binary public keyring";
         let foreign = "it holds an OpenPGP packet a public keyring does not";
-        let refused: [(KeyFormat, Vec<u8>, &str); 26] = [
+        let refused: [(KeyFormat, Vec<u8>, &str); 30] = [
+            (
+                KeyFormat::Gpg,
+                format!("preamble\n{PGP_PUB}-----BEGIN PGP PRIVATE KEY BLOCK-----\n").into_bytes(),
+                private,
+            ),
+            (
+                KeyFormat::Gpg,
+                format!("preamble\n{PGP_PUB}\n{COSIGN_PUB}").into_bytes(),
+                not_gpg,
+            ),
+            (
+                KeyFormat::Gpg,
+                format!("preamble\n{COSIGN_PUB}").into_bytes(),
+                not_gpg,
+            ),
+            (
+                KeyFormat::Gpg,
+                [&[0xc6, 0x01, 0][..], PGP_PUB.as_bytes()].concat(),
+                not_gpg,
+            ),
             (
                 KeyFormat::Cosign,
                 b"-----BEGIN ENCRYPTED SIGSTORE PRIVATE KEY-----\n".to_vec(),
@@ -1164,5 +1258,162 @@ mod tests {
             said.starts_with("the image key /etc/maknae/k.pub cannot be used (sentinel-807)"),
             "{said}"
         );
+    }
+
+    fn obligation(entries: &[(&str, WireAttr)]) -> WireObligation {
+        let mut ob = WireObligation {
+            id: "sentinel-807".into(),
+            params: Default::default(),
+            signature: None,
+        };
+        for (k, v) in entries {
+            ob.params.insert((*k).into(), v.clone());
+        }
+        ob
+    }
+
+    fn site_checks(signature: bool, sbom: bool) -> ImageChecks {
+        ImageChecks {
+            signature,
+            sbom,
+            ..ImageChecks::default()
+        }
+    }
+
+    fn verify(v: &str) -> WireAttr {
+        WireAttr::Str(v.into())
+    }
+
+    #[test]
+    fn a_site_check_cannot_be_loosened_by_an_entry() {
+        let on = site_checks(true, true);
+        for entry in [
+            vec![],
+            vec![
+                (VERIFY_SIGNATURE, verify("optional")),
+                (VERIFY_SBOM, verify("optional")),
+            ],
+            vec![
+                (VERIFY_SIGNATURE, verify("required")),
+                (VERIFY_SBOM, verify("required")),
+            ],
+        ] {
+            assert_eq!(
+                required(&on, &obligation(&entry)),
+                Checks {
+                    signature: true,
+                    sbom: true
+                },
+                "{entry:?}"
+            );
+        }
+        assert_eq!(
+            required(
+                &site_checks(true, false),
+                &obligation(&[(VERIFY_SIGNATURE, verify("optional"))])
+            ),
+            Checks {
+                signature: true,
+                sbom: false
+            }
+        );
+        assert_eq!(
+            required(
+                &site_checks(false, true),
+                &obligation(&[(VERIFY_SBOM, verify("optional"))])
+            ),
+            Checks {
+                signature: false,
+                sbom: true
+            }
+        );
+    }
+
+    #[test]
+    fn an_entry_can_tighten_a_check_the_site_turned_off() {
+        let off = site_checks(false, false);
+        let none = Checks {
+            signature: false,
+            sbom: false,
+        };
+        assert_eq!(required(&off, &obligation(&[])), none);
+        assert_eq!(
+            required(
+                &off,
+                &obligation(&[
+                    (VERIFY_SIGNATURE, verify("optional")),
+                    (VERIFY_SBOM, verify("optional"))
+                ])
+            ),
+            none
+        );
+        for (key, want) in [
+            (
+                VERIFY_SIGNATURE,
+                Checks {
+                    signature: true,
+                    sbom: false,
+                },
+            ),
+            (
+                VERIFY_SBOM,
+                Checks {
+                    signature: false,
+                    sbom: true,
+                },
+            ),
+        ] {
+            for value in [
+                verify("required"),
+                verify("sentinel-807"),
+                WireAttr::Int(0),
+                WireAttr::List(vec!["optional".into()]),
+            ] {
+                assert_eq!(
+                    required(&off, &obligation(&[(key, value.clone())])),
+                    want,
+                    "{key} {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_without_its_key_format_has_no_keys() {
+        let key = |format| SiteKey {
+            path: "/etc/maknae/k".into(),
+            format,
+        };
+        let cosign = [key(KeyFormat::Cosign)];
+        let gpg = [key(KeyFormat::Gpg)];
+        let checks = |signature, sbom| Checks { signature, sbom };
+        for (c, keys, want) in [
+            (checks(false, false), &[][..], Ok(())),
+            (checks(true, false), &[][..], Err(ImageRefusal::NoKeys)),
+            (checks(false, true), &[][..], Err(ImageRefusal::NoKeys)),
+            (checks(true, false), &gpg[..], Ok(())),
+            (checks(true, false), &cosign[..], Ok(())),
+            (checks(false, true), &gpg[..], Err(ImageRefusal::NoKeys)),
+            (checks(true, true), &gpg[..], Err(ImageRefusal::NoKeys)),
+            (checks(false, true), &cosign[..], Ok(())),
+            (checks(true, true), &cosign[..], Ok(())),
+        ] {
+            assert_eq!(keys_for(c, keys), want, "{c:?} {keys:?}");
+        }
+    }
+
+    #[test]
+    fn a_policy_scope_is_the_repository_alone() {
+        let digest = format!("@sha256:{}", "a".repeat(64));
+        for (image, want) in [
+            ("reg.example/team/tool", "reg.example/team/tool"),
+            ("reg.example/team/tool:1.2", "reg.example/team/tool"),
+            ("127.0.0.1:5000/tool", "127.0.0.1:5000/tool"),
+            ("127.0.0.1:5000/t/tool:v1", "127.0.0.1:5000/t/tool"),
+            ("localhost/tool:1", "localhost/tool"),
+        ] {
+            assert_eq!(repository(&format!("{image}{digest}")), want, "{image}");
+            assert_eq!(repository(image), want, "{image}");
+        }
     }
 }

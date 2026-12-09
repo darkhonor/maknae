@@ -593,6 +593,9 @@ files = [
   # #807: the Podman target. A defect starts a container whose mounts were not checked,
   # misses a cut, or leaves a container, a process or a placed credential behind.
   "bins/maknae-launch/src/podman/target.rs",
+  # #807: the image store and image checks. A defect runs an image whose signature or SBOM
+  # the site or the entry requires unverified, or verifies against a key the site did not name.
+  "bins/maknae-launch/src/podman/image.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -1442,6 +1445,11 @@ why = "#807: the probe is part of the launch helper, which is built only on Linu
 path = "bins/maknae-launch/src/podman/target.rs"
 env_bound = "target_os:linux"
 why = "#807: the Podman target is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-launch/src/podman/image.rs"
+env_bound = "target_os:linux"
+why = "#807: the image checks are part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for them. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-io/src/container.rs"

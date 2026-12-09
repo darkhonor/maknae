@@ -2,17 +2,18 @@
 //! cgroup, its files in `<runtime>/launches/<invocation>` and every trace of it removed when
 //! it ends (#807).
 use super::conf::{
-    config_tree, spawn_env, ConfigEntry, Roots, SpawnDirs, CONFIG_DIR, TMP_DIR, XDG_DIR,
+    config_tree, key_copies, spawn_env, ConfigEntry, Roots, SpawnDirs, CONFIG_DIR, TMP_DIR, XDG_DIR,
 };
+use super::image::{ensure, policies, Wanted};
 use super::render::{
-    global_args, render, volume_dirs, Baseline, Layout, CONTAINER_CREDENTIALS, CONTAINER_HOME,
-    CONTAINER_NETRC,
+    global_args, image_by_digest, render, volume_dirs, Baseline, Layout, CONTAINER_CREDENTIALS,
+    CONTAINER_HOME, CONTAINER_NETRC,
 };
-use super::runtime::{registry_drop_in, DropIns};
+use super::runtime::{registry_drop_in, required, site_key, Checks, DropIns};
 use super::seam::{output_within, Exec, ExecChild, ExecOutput, ExecSpec};
 use crate::boot::{CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, RM_TIMEOUT};
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
-use maknae_config::{LaunchFile, PathGlob};
+use maknae_config::{LaunchFile, PathGlob, SiteKey};
 use maknae_io::cgroup::{CgroupOps, Signal};
 use maknae_io::container::Reached;
 use maknae_io::mask_walk::{MaskSet, MAX_WALK_ENTRIES};
@@ -122,12 +123,16 @@ mod fake {
 }
 
 pub const STORAGE: &str = "storage";
+pub const STORE_RUNROOT: &str = "store-runroot";
 pub const VOLUMES: &str = "volumes";
 
+/// `store_runroot` is the one run root every pull into `image_store` uses: libpod records it
+/// in the store and refuses another.
 pub struct Places {
     pub launches: Anchor,
     pub launches_path: PathBuf,
     pub image_store: PathBuf,
+    pub store_runroot: PathBuf,
     pub volumes: Anchor,
     pub volumes_path: PathBuf,
 }
@@ -141,12 +146,14 @@ impl Places {
     ) -> Result<Places, maknae_io::placement::PlacementError> {
         use maknae_io::placement::private_dir;
         let launches = private_dir(runtime, LAUNCHES)?;
+        private_dir(runtime, STORE_RUNROOT)?;
         private_dir(state, STORAGE)?;
         let volumes = private_dir(state, VOLUMES)?;
         Ok(Places {
             launches,
             launches_path: runtime_path.join(LAUNCHES),
             image_store: state_path.join(STORAGE),
+            store_runroot: runtime_path.join(STORE_RUNROOT),
             volumes,
             volumes_path: state_path.join(VOLUMES),
         })
@@ -162,6 +169,7 @@ pub struct Podman {
     pub site: LaunchFile,
     pub drop_ins: PathBuf,
     pub root_owner: u32,
+    pub keys_from: PathBuf,
     #[cfg(feature = "test-support")]
     pub switches: Switches,
 }
@@ -377,9 +385,24 @@ mod switches {
     pub struct Switches {
         pause: Arc<Mutex<Option<Hook>>>,
         act: Arc<Mutex<Option<Act>>>,
+        plain_http: Arc<Mutex<Option<u16>>>,
     }
 
     impl Switches {
+        pub fn plain_http_registry(&self, port: u16) {
+            *self
+                .plain_http
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(port);
+        }
+
+        pub(super) fn plain_http(&self) -> Option<u16> {
+            *self
+                .plain_http
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        }
+
         pub fn pause_at(&self, step: Step) -> Pause {
             let (reached, at_pause) = channel();
             let (release, released) = channel();
@@ -514,13 +537,79 @@ impl Podman {
         for entry in config_tree(&Roots::within(&dir), &self.site.images.lookaside, &[]) {
             match entry {
                 ConfigEntry::Dir(rel) => placement.add_dir(&config.join(rel)).map(drop),
-                ConfigEntry::File(rel, body) => placement
-                    .add_file(&config.join(rel), body.as_bytes())
-                    .map(drop),
+                ConfigEntry::File(rel, body) => {
+                    #[cfg(feature = "test-support")]
+                    let body = match self.switches.plain_http() {
+                        Some(port) if rel == Path::new(super::conf::REGISTRIES_CONF) => {
+                            super::conf::registries_conf_with_insecure_local(port)
+                        }
+                        _ => body,
+                    };
+                    placement
+                        .add_file(&config.join(rel), body.as_bytes())
+                        .map(drop)
+                }
             }
             .map_err(failed)?;
         }
         Ok(())
+    }
+
+    fn keys(&self, placement: &mut Placement, checks: Checks) -> Result<Vec<SiteKey>, TargetError> {
+        if !checks.signature && !checks.sbom {
+            return Ok(Vec::new());
+        }
+        let dir = placement.view().dir;
+        let copies = key_copies(&SpawnDirs::within(&dir), &self.site.images.keys);
+        for (key, copy) in self.site.images.keys.iter().zip(&copies) {
+            let bytes =
+                site_key(key, self.root_owner, &self.keys_from).map_err(|_| TargetError::Image)?;
+            let rel = copy
+                .path
+                .strip_prefix(&dir)
+                .map_err(|_| TargetError::Image)?;
+            placement
+                .add_file(rel, &bytes)
+                .map_err(|_| TargetError::Image)?;
+        }
+        Ok(copies)
+    }
+
+    async fn image(
+        &self,
+        dir: &Path,
+        placement: &mut Placement,
+        req: &LaunchRequest<'_>,
+    ) -> Result<(), TargetError> {
+        let image_ref = str_param(req.signed, "image.ref").ok_or(TargetError::Render)?;
+        let image_ref = image_by_digest(image_ref).map_err(|_| TargetError::Render)?;
+        let checks = required(&self.site.images, req.signed);
+        let keys = self.keys(placement, checks)?;
+        let wanted = Wanted {
+            image_ref,
+            checks,
+            keys: &keys,
+            #[cfg(feature = "test-support")]
+            plain_http: self.switches.plain_http().is_some(),
+        };
+        let config = Path::new(CONFIG_DIR);
+        for policy in policies(&wanted) {
+            placement
+                .add_file(&config.join(policy.file), policy.json.as_bytes())
+                .map_err(|_| TargetError::Image)?;
+        }
+        let store = Roots {
+            root: self.places.image_store.clone(),
+            runroot: self.places.store_runroot.clone(),
+        };
+        let cut = &req.admitted.cut;
+        tokio::select! {
+            biased;
+            _ = cut.wait() => Err(TargetError::Stopped),
+            done = ensure(&*self.exec, dir, &wanted, &store) => {
+                done.map_err(|_| TargetError::Image)
+            }
+        }
     }
 
     async fn at(&self, step: Step, cut: &CutHandle) -> Result<(), TargetError> {
@@ -622,8 +711,9 @@ impl Podman {
         let masks = self.masks(req).await?;
         self.at(Step::Configure, cut).await?;
         self.configure(placement)?;
-        let view = placement.view();
         self.at(Step::Image, cut).await?;
+        self.image(&launch.dir, placement, req).await?;
+        let view = placement.view();
         self.at(Step::Render, cut).await?;
         let create = render(
             req.signed,
@@ -738,8 +828,11 @@ mod tests {
         seen_conf: Arc<Mutex<Vec<(bool, bool)>>>,
         state: Arc<Mutex<&'static str>>,
         state_at: Arc<Mutex<Option<usize>>>,
+        keys: PathBuf,
         podman: Podman,
     }
+
+    const KEY: &[u8] = b"-----BEGIN PUBLIC KEY-----\nsentinel-807-key\n-----END PUBLIC KEY-----\n";
 
     fn private(dir: &Path) -> Anchor {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -800,6 +893,14 @@ mod tests {
         let runtime = rig.work_dir("runtime");
         let state = rig.work_dir("state");
         let places = Places::open(&private(&runtime), &runtime, &private(&state), &state).unwrap();
+        let keys = rig.work_dir("keys");
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(keys.join("site.pub"), KEY).unwrap();
+        std::fs::set_permissions(
+            keys.join("site.pub"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
         let overrides: Overrides = Arc::default();
         let created: Arc<Mutex<Vec<OsString>>> = Arc::default();
         let pids: Arc<Mutex<Vec<&'static str>>> = Arc::default();
@@ -880,11 +981,18 @@ mod tests {
             baseline: Baseline::new(1000, 1001, true),
             site: LaunchFile {
                 allow_unencrypted_swap: false,
-                images: maknae_config::ImageChecks::default(),
+                images: maknae_config::ImageChecks {
+                    keys: vec![SiteKey {
+                        path: keys.join("site.pub"),
+                        format: maknae_config::KeyFormat::Cosign,
+                    }],
+                    ..maknae_config::ImageChecks::default()
+                },
                 rootful_acknowledged: false,
             },
             drop_ins: rig.state_dir().join("drop-ins"),
             root_owner: maknae_io::effective_uid(),
+            keys_from: keys.clone(),
             #[cfg(feature = "test-support")]
             switches: Switches::default(),
         };
@@ -902,6 +1010,7 @@ mod tests {
             seen_conf,
             state,
             state_at,
+            keys,
             podman,
         }
     }
@@ -1041,6 +1150,14 @@ mod tests {
                 .collect()
         }
 
+        fn call(&self, verb_is: &str) -> ExecSpec {
+            self.exec
+                .calls()
+                .into_iter()
+                .find(|c| verb(c) == verb_is)
+                .unwrap()
+        }
+
         fn launch_cgroup(&self) -> String {
             format!("{UNIT}/{LAUNCH_CGROUP}{}", self.hex())
         }
@@ -1073,6 +1190,8 @@ mod tests {
         assert_eq!(
             b.verbs(),
             [
+                "pull",
+                "verify-attestation",
                 "create",
                 "init",
                 "inspect {{.State.Pid}}",
@@ -1086,13 +1205,42 @@ mod tests {
             "--storage-opt=additionalimagestore={}",
             b.rig.state_dir().join("state/storage").display()
         );
+        let pulled = Roots {
+            root: b.rig.state_dir().join("state/storage"),
+            runroot: b.runtime.join(STORE_RUNROOT),
+        };
         for call in b.exec.calls() {
-            assert_eq!(call.program, Program::Podman);
             assert_eq!(call.env, spawn_env(&dirs));
-            assert!(call.args.starts_with(&roots.args()), "{:?}", call.args);
-            assert!(call.args.contains(&store.clone().into()), "{:?}", call.args);
-            assert!(call.args.contains(&"--cgroup-manager=cgroupfs".into()));
+            match verb(&call).as_str() {
+                "verify-attestation" => assert_eq!(call.program, Program::Cosign),
+                "pull" => {
+                    assert_eq!(call.program, Program::Podman);
+                    assert!(call.args.starts_with(&pulled.args()), "{:?}", call.args);
+                    assert!(!call.args.contains(&store.clone().into()));
+                }
+                _ => {
+                    assert_eq!(call.program, Program::Podman);
+                    assert!(call.args.starts_with(&roots.args()), "{:?}", call.args);
+                    assert!(call.args.contains(&store.clone().into()), "{:?}", call.args);
+                    assert!(call.args.contains(&"--cgroup-manager=cgroupfs".into()));
+                }
+            }
         }
+        let copy = dirs.config.join("keys/0.cosign");
+        assert_eq!(std::fs::read(&copy).unwrap(), KEY);
+        let policy = dirs.config.join(crate::podman::conf::POLICY_COSIGN);
+        let want = format!("--signature-policy={}", policy.display());
+        assert!(b.call("pull").args.contains(&want.into()));
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&policy).unwrap()).unwrap();
+        assert_eq!(
+            written["transports"]["docker"]["reg.example/rust"][0]["keyPaths"],
+            serde_json::json!([copy])
+        );
+        assert!(b
+            .call("verify-attestation")
+            .args
+            .contains(&copy.clone().into_os_string()));
         let start = b.exec.calls().pop().unwrap();
         let name = format!("maknae-{}", b.hex());
         assert!(start
@@ -1102,7 +1250,7 @@ mod tests {
         assert!(stdin.starts_with(b.dir()));
         assert_eq!(std::fs::read(&stdin).unwrap(), b"sentinel-807-stdin");
         assert_eq!(*b.seen_conf.lock().unwrap(), [(true, false)]);
-        let create = &b.exec.calls()[0].args;
+        let create = &b.call("create").args;
         assert!(create.contains(&format!("--name={name}").into()));
         assert!(create.contains(&format!("--cgroup-parent={}", b.launch_cgroup()).into()));
         let volume = b
@@ -1142,7 +1290,7 @@ mod tests {
 
         assert_eq!(running.wait().await, Ok(7));
         let verbs = b.verbs();
-        assert_eq!(verbs[5..], ["inspect state", "rm"]);
+        assert_eq!(verbs[7..], ["inspect state", "rm"]);
         b.assert_ended();
         assert_eq!(
             b.cgroup.calls()[2..],
@@ -1154,7 +1302,7 @@ mod tests {
             ]
         );
         running.kill().await;
-        assert_eq!(b.verbs().len(), 7, "a second end does nothing more");
+        assert_eq!(b.verbs().len(), 9, "a second end does nothing more");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1168,7 +1316,7 @@ mod tests {
             before.elapsed() < POPULATED_POLL,
             "an emptied cgroup is not waited on"
         );
-        assert_eq!(b.verbs()[5..], ["rm"]);
+        assert_eq!(b.verbs()[7..], ["rm"]);
         assert_eq!(b.exec.kills(), 1, "the attached start is killed");
         b.assert_ended();
     }
@@ -1309,25 +1457,37 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_cut_during_a_runtime_call_kills_it() {
-        let b = bench_with(Duration::from_secs(10));
-        let r = b.request(&[], false);
-        let gate = Arc::clone(&b.gate);
-        let cut = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            gate.stop_all(LAUNCHER, LaunchSeq(1));
-        });
-        assert_eq!(refused(&b, &r).await, TargetError::Stopped);
-        cut.await.unwrap();
-        assert_eq!(b.exec.kills(), 1, "the running create is killed");
-        assert_eq!(b.verbs(), ["rm"]);
-        b.assert_made("create", made(Step::Created));
+        let cases: [(&str, u64, &[&str], Step); 3] = [
+            ("pull", 5, &[], Step::Image),
+            ("attestation", 15, &["pull"], Step::Image),
+            (
+                "create",
+                25,
+                &["pull", "verify-attestation", "rm"],
+                Step::Created,
+            ),
+        ];
+        for (what, at, verbs, step) in cases {
+            let b = bench_with(Duration::from_secs(10));
+            let r = b.request(&[], false);
+            let gate = Arc::clone(&b.gate);
+            let cut = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(at)).await;
+                gate.stop_all(LAUNCHER, LaunchSeq(1));
+            });
+            assert_eq!(refused(&b, &r).await, TargetError::Stopped, "{what}");
+            cut.await.unwrap();
+            assert_eq!(b.exec.kills(), 1, "the running {what} is killed");
+            assert_eq!(b.verbs(), verbs, "{what}");
+            b.assert_made(what, made(step));
+        }
     }
 
     type Setup = fn(&Bench) -> Request;
 
     #[tokio::test(start_paused = true)]
     async fn start_cleans_up_when_a_later_step_fails() {
-        let cases: [(&str, Setup, TargetError, Step); 13] = [
+        let cases: [(&str, Setup, TargetError, Step); 17] = [
             (
                 "drop-in",
                 |b| {
@@ -1360,6 +1520,39 @@ mod tests {
                 },
                 TargetError::Runtime,
                 Step::Configure,
+            ),
+            (
+                "key file",
+                |b| {
+                    std::fs::remove_file(b.keys.join("site.pub")).unwrap();
+                    b.request(&[], true)
+                },
+                TargetError::Image,
+                Step::Image,
+            ),
+            (
+                "image ref",
+                |b| b.request(&[("image.ref", s("reg.example/rust:latest"))], true),
+                TargetError::Render,
+                Step::Image,
+            ),
+            (
+                "pull",
+                |b| {
+                    *b.fail.lock().unwrap() = Some("pull");
+                    b.request(&[], true)
+                },
+                TargetError::Image,
+                Step::Image,
+            ),
+            (
+                "attestation",
+                |b| {
+                    *b.fail.lock().unwrap() = Some("verify-attestation");
+                    b.request(&[], true)
+                },
+                TargetError::Image,
+                Step::Image,
             ),
             (
                 "render",
@@ -1601,7 +1794,7 @@ mod tests {
             "--volume={}:/run/maknae/slots/body:ro,noexec,nosuid,nodev",
             placed.display()
         );
-        assert!(b.exec.calls()[0].args.contains(&want.into()));
+        assert!(b.call("create").args.contains(&want.into()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1639,7 +1832,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_test_pause_holds_the_launch_at_its_step_only() {
-        for (step, done) in [(Step::Image, 0), (Step::Created, 1)] {
+        for (step, done) in [(Step::Image, 0), (Step::Render, 2), (Step::Created, 3)] {
             let b = Arc::new(bench());
             let pause = b.podman.switches.pause_at(step);
             let started = {
@@ -1658,7 +1851,7 @@ mod tests {
             assert_eq!(b.exec.calls().len(), done, "{step:?}");
             pause.release.send(()).unwrap();
             assert_eq!(started.await.unwrap(), Ok(()));
-            assert_eq!(b.verbs().len(), 5, "{step:?}: one pause, then the rest");
+            assert_eq!(b.verbs().len(), 7, "{step:?}: one pause, then the rest");
         }
     }
 
@@ -1699,8 +1892,12 @@ mod tests {
         let b = bench();
         let r = b.request(&[("isolation", s("vm"))], false);
         assert_eq!(refused(&b, &r).await, TargetError::Render);
-        assert!(b.exec.calls().is_empty());
+        assert_eq!(b.verbs(), ["pull", "verify-attestation"]);
         assert!(!b.dir().exists());
+        let b = bench();
+        let r = b.request(&[("image.ref", s("-reg.example/rust"))], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Render);
+        assert!(b.exec.calls().is_empty(), "nothing is pulled but by digest");
         let mut b = bench();
         b.podman.places.image_store = b.rig.state_dir().join("a:b");
         let r = b.request(&[], false);
@@ -1716,5 +1913,83 @@ mod tests {
             "a directory it did not place is not wiped"
         );
         assert!(b.proc.paused().is_empty(), "nor is its pause process ended");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checks_on_with_no_keys_refuse_the_launch() {
+        for keys in [vec![], vec![("gpg", maknae_config::KeyFormat::Gpg)]] {
+            let mut b = bench();
+            b.podman.site.images.keys = keys
+                .iter()
+                .map(|(name, format)| SiteKey {
+                    path: b.keys.join(name),
+                    format: *format,
+                })
+                .collect();
+            if !keys.is_empty() {
+                std::fs::write(
+                    b.keys.join("gpg"),
+                    b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n",
+                )
+                .unwrap();
+            }
+            let r = b.request(&[], true);
+            assert_eq!(refused(&b, &r).await, TargetError::Image, "{keys:?}");
+            assert!(b.exec.calls().is_empty(), "{keys:?}");
+            b.assert_made("no keys", made(Step::Image));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checks_follow_the_site_and_the_entry() {
+        let mut b = bench();
+        b.podman.site.images.signature = false;
+        b.podman.site.images.sbom = false;
+        std::fs::remove_file(b.keys.join("site.pub")).unwrap();
+        let r = b.request(&[], false);
+        let _running = b.start(&r).await.unwrap();
+        assert_eq!(b.verbs()[..2], ["pull", "create"]);
+        let config = SpawnDirs::within(&b.dir()).config;
+        assert!(config.join(crate::podman::conf::POLICY).is_file());
+        assert_eq!(std::fs::read_dir(config.join("keys")).unwrap().count(), 0);
+
+        let mut b = bench();
+        b.podman.site.images.signature = false;
+        b.podman.site.images.sbom = false;
+        let r = b.request(&[("image.verify.sbom", s("required"))], false);
+        let _running = b.start(&r).await.unwrap();
+        assert_eq!(b.verbs()[..3], ["pull", "verify-attestation", "create"]);
+        let pull = b.call("pull");
+        let policy = SpawnDirs::within(&b.dir())
+            .config
+            .join(crate::podman::conf::POLICY);
+        let want = format!("--signature-policy={}", policy.display());
+        assert!(pull.args.contains(&want.into()));
+        let written = std::fs::read_to_string(&policy).unwrap();
+        assert!(written.contains("insecureAcceptAnything"), "{written}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_plain_http_switch_reaches_the_launch_config_and_cosign() {
+        for (port, plain) in [(None, false), (Some(5807), true)] {
+            let b = bench();
+            if let Some(port) = port {
+                b.podman.switches.plain_http_registry(port);
+            }
+            let r = b.request(&[], false);
+            let _running = b.start(&r).await.unwrap();
+            let conf = std::fs::read_to_string(
+                SpawnDirs::within(&b.dir())
+                    .config
+                    .join(crate::podman::conf::REGISTRIES_CONF),
+            )
+            .unwrap();
+            assert_eq!(conf.contains("127.0.0.1:5807"), plain, "{conf}");
+            let cosign = b.call("verify-attestation");
+            assert_eq!(
+                cosign.args.contains(&"--allow-http-registry=true".into()),
+                plain
+            );
+        }
     }
 }

@@ -317,7 +317,7 @@ fn cpus(value: &str) -> Result<&str, RenderRefusal> {
     Err(RenderRefusal::Malformed("resources.cpus"))
 }
 
-fn image_by_digest(image: &str) -> Result<&str, RenderRefusal> {
+pub fn image_by_digest(image: &str) -> Result<&str, RenderRefusal> {
     let digest = image
         .rsplit_once("@sha256:")
         .map(|(_, d)| d)

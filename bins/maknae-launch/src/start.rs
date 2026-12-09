@@ -110,6 +110,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         site,
         drop_ins: REGISTRY_DROP_INS.into(),
         root_owner: 0,
+        keys_from: "/".into(),
         #[cfg(feature = "test-support")]
         switches: Default::default(),
     });

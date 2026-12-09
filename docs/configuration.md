@@ -715,7 +715,7 @@ runtime:
 
 Any other key, at the top level, under `swap`, `images`, an `images.keys` item or `runtime`, refuses the file, as do an `images.keys` `format` other than `cosign` or `gpg`, a `schema_version` other than the integer `1`, and a value of the wrong type. The helper then prints `maknae-launch: refusing to start: …` with the reason.
 
-The helper starts no tool container yet, so it reads and checks `images` and `runtime` but acts on neither.
+Every launch pulls its image, by digest, into the helper's image store under a signature policy written for that launch alone, so a check one launch requires is never waived by another launch of the same repository, and an image already in the store is checked again. A cosign signature must be in the `sha256-<digest>.sig` attachment Podman reads: cosign 3 writes it only when signing with `--new-bundle-format=false --use-signing-config=false`, and an image signed in cosign 3's default bundle format is refused. The SBOM check runs `cosign verify-attestation` with each `cosign` key in `images.keys`, keys only: it never reads a transparency log or a certificate authority. A launch whose image fails a required check, or whose required check has no key in `images.keys` that can make it, ends not started (`Image`).
 
 The override accepts that a credential the helper holds can reach the swap device in clear text. Prefer removing the swap device, or making it zram or dm-crypt, to setting it.
 
