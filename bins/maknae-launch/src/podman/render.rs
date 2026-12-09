@@ -468,6 +468,7 @@ fn global_args(layout: &Layout) -> Result<Vec<OsString>, RenderRefusal> {
         ]),
         "--cgroup-manager=cgroupfs".into(),
         "--events-backend=none".into(),
+        "--default-mounts-file=/dev/null".into(),
     ])
 }
 
@@ -745,6 +746,7 @@ mod tests {
             "--storage-opt=additionalimagestore=/var/lib/maknae-launch/1000/storage",
             "--cgroup-manager=cgroupfs",
             "--events-backend=none",
+            "--default-mounts-file=/dev/null",
             "create",
             "--name=maknae-l-1",
             "--pull=never",
@@ -932,16 +934,34 @@ mod tests {
         let got = go(&none(None)).unwrap();
         assert!(volumes(&got).is_empty());
         assert_eq!(go(&none(Some(WS))), Err(RenderRefusal::Workspace));
-        assert_eq!(
-            go_with(
-                &none(None),
-                &base(),
-                &layout(),
-                &PlacementView::default(),
-                &masks()
-            ),
-            Err(RenderRefusal::Workspace)
-        );
+        let full = masks();
+        for one in [
+            MaskSet {
+                dirs: full.dirs.clone(),
+                ..MaskSet::default()
+            },
+            MaskSet {
+                files: full.files.clone(),
+                ..MaskSet::default()
+            },
+            MaskSet {
+                specials: full.specials.clone(),
+                ..MaskSet::default()
+            },
+            full,
+        ] {
+            assert_eq!(
+                go_with(
+                    &none(None),
+                    &base(),
+                    &layout(),
+                    &PlacementView::default(),
+                    &one
+                ),
+                Err(RenderRefusal::Workspace),
+                "{one:?}"
+            );
+        }
         for ob in [
             without(launch(&[]), &["workspace.root"]),
             launch(&[("workspace.mode", s("exec"))]),
