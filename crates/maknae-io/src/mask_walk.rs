@@ -50,12 +50,21 @@ pub fn walk(
     max_entries: usize,
 ) -> Result<MaskSet, WalkError> {
     let mut walk = Walk::default();
+    let parent = nix::fcntl::openat(ws, "..", dir_flags(), nix::sys::stat::Mode::empty())
+        .map_err(|e| crate::checks::map_errno_no_disambiguation(e, Path::new("..")))?;
+    let mut visited = HashSet::from([
+        dir_id(&parent, Path::new(".."))?,
+        dir_id(ws, Path::new(""))?,
+    ]);
     let mut pending = vec![(PathBuf::new(), false)];
     while let Some((rel, masked)) = pending.pop() {
         if rel.as_os_str().is_empty() {
             walk.directory(ws, &rel, masked, matches, max_entries, &mut pending)?;
         } else {
             let dir = crate::walk::walk_dirs(ws, Path::new(""), &rel, None)?;
+            if !visited.insert(dir_id(&dir, &rel)?) {
+                return Err(WalkError::Io(IoError::EscapesAnchor { path: rel }));
+            }
             walk.directory(&dir, &rel, masked, matches, max_entries, &mut pending)?;
         }
     }
@@ -125,6 +134,22 @@ impl Walk {
         }
         Ok(())
     }
+}
+
+fn dir_flags() -> nix::fcntl::OFlag {
+    use nix::fcntl::OFlag;
+    OFlag::O_RDONLY
+        .union(OFlag::O_DIRECTORY)
+        .union(OFlag::O_NOFOLLOW)
+        .union(OFlag::O_CLOEXEC)
+}
+
+// The stat field types differ on macOS, where these casts are not no-ops.
+#[allow(clippy::unnecessary_cast)]
+fn dir_id<F: AsFd>(dir: &F, path: &Path) -> Result<FileId, IoError> {
+    let st = crate::syscall::fstat(dir)
+        .map_err(|e| crate::checks::map_errno_no_disambiguation(e, path))?;
+    Ok((st.st_dev as u64, st.st_ino as u64))
 }
 
 // The stat field types differ on macOS, where these casts are not no-ops.

@@ -391,7 +391,7 @@ type DirId = (u64, u64);
 // The stat field types differ on macOS, where these casts are not no-ops.
 #[allow(clippy::unnecessary_cast)]
 fn dir_id<F: AsFd>(fd: &F) -> nix::Result<DirId> {
-    let st = nix::sys::stat::fstat(fd.as_fd())?;
+    let st = crate::syscall::fstat(&fd)?;
     Ok((st.st_dev as u64, st.st_ino as u64))
 }
 
@@ -508,7 +508,7 @@ fn zero_file(
     observe: &mut Observer<'_>,
 ) -> nix::Result<()> {
     let fd = nix::fcntl::openat(dir, name, file_flags(), NixMode::empty())?;
-    let st = nix::sys::stat::fstat(fd.as_fd())?;
+    let st = crate::syscall::fstat(&fd)?;
     if crate::dir::kind_of_mode(crate::syscall::mode_bits(st.st_mode)) != Kind::File {
         return Err(nix::errno::Errno::EINVAL);
     }
@@ -522,7 +522,8 @@ fn zero_file(
     }
     nix::unistd::fsync(fd.as_fd())?;
     if let Some(observe) = observe.as_mut() {
-        let mut seen = vec![0u8; len];
+        let now = crate::syscall::fstat(&fd)?.st_size;
+        let mut seen = vec![0u8; usize::try_from(now).map_err(|_| nix::errno::Errno::EFBIG)?];
         let got = nix::sys::uio::pread(fd.as_fd(), &mut seen, 0)?;
         seen.truncate(got);
         observe(at, &seen);
