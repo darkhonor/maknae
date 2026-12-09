@@ -1,0 +1,398 @@
+//! Control of the cgroup v2 subtree a launch's processes run in (#807).
+
+use std::io;
+
+#[cfg(target_os = "linux")]
+mod cgroupfs;
+#[cfg(target_os = "linux")]
+pub use cgroupfs::Cgroupfs;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal {
+    Term,
+    Kill,
+}
+
+pub trait CgroupOps: Send + Sync {
+    /// Moves this process into the child `name`, creating it when absent.
+    fn enter_leaf(&self, name: &str) -> io::Result<()>;
+    /// The child `name`, created when absent.
+    fn child(&self, name: &str) -> io::Result<Box<dyn CgroupOps>>;
+    fn enable_controllers(&self, controllers: &[&str]) -> io::Result<()>;
+    fn populated(&self) -> io::Result<bool>;
+    /// Signals every process in every `cgroup.procs` beneath, this cgroup's own included; a
+    /// process gone before its signal is not counted.
+    fn signal_subtree(&self, signal: Signal) -> io::Result<usize>;
+    fn kill(&self) -> io::Result<()>;
+    /// Removes every cgroup beneath, deepest first, then this one.
+    fn remove_subtree(&self) -> io::Result<()>;
+    /// The path below the cgroup root, as `--cgroup-parent` takes it.
+    fn relative(&self) -> &str;
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what.to_owned())
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn checked_name(name: &str) -> io::Result<&str> {
+    let ok = !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if ok {
+        Ok(name)
+    } else {
+        Err(invalid("not a cgroup name"))
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn child_relative(parent: &str, name: &str) -> String {
+    let mut out = String::with_capacity(parent.len() + 1 + name.len());
+    out.push_str(parent.trim_end_matches('/'));
+    out.push('/');
+    out.push_str(name);
+    out
+}
+
+/// The unified hierarchy's line of `/proc/self/cgroup`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn own_relative(proc_self_cgroup: &str) -> io::Result<&str> {
+    let path = proc_self_cgroup
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .ok_or_else(|| invalid("no cgroup v2 entry"))?;
+    let lexical =
+        path.starts_with('/') && path.split('/').skip(1).all(|c| !matches!(c, "." | ".."));
+    if lexical {
+        Ok(path)
+    } else {
+        Err(invalid("not an absolute cgroup path"))
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn subtree_control(controllers: &[&str]) -> io::Result<String> {
+    let mut out = String::new();
+    for c in controllers {
+        if c.is_empty() || !c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            return Err(invalid("not a controller name"));
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push('+');
+        out.push_str(c);
+    }
+    Ok(out)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn populated_in(events: &str) -> io::Result<bool> {
+    match events.lines().find_map(|l| l.strip_prefix("populated ")) {
+        Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        _ => Err(invalid("no populated line in cgroup.events")),
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn pids_in(procs: &str) -> io::Result<Vec<i32>> {
+    procs
+        .lines()
+        .map(|l| {
+            l.parse::<i32>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| invalid("not a pid in cgroup.procs"))
+        })
+        .collect()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+mod fake {
+    use super::*;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum CgroupCall {
+        EnterLeaf(String),
+        Child(String),
+        Enable(String, Vec<String>),
+        Populated(String),
+        Signal(String, Signal),
+        Kill(String),
+        RemoveSubtree(String),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CgroupOp {
+        EnterLeaf,
+        Child,
+        Enable,
+        Populated,
+        Signal,
+        Kill,
+        RemoveSubtree,
+    }
+
+    #[derive(Default)]
+    struct State {
+        calls: Vec<CgroupCall>,
+        populated: bool,
+        signalled: usize,
+        failing: Vec<CgroupOp>,
+    }
+
+    /// Records every call; its children share the record.
+    #[derive(Clone)]
+    pub struct RecordingCgroup {
+        relative: String,
+        state: Arc<Mutex<State>>,
+    }
+
+    impl RecordingCgroup {
+        pub fn new(relative: &str) -> Self {
+            Self {
+                relative: relative.to_owned(),
+                state: Arc::default(),
+            }
+        }
+
+        pub fn calls(&self) -> Vec<CgroupCall> {
+            self.with(|s| s.calls.clone())
+        }
+
+        pub fn set_populated(&self, populated: bool) {
+            self.with(|s| s.populated = populated);
+        }
+
+        pub fn set_signalled(&self, signalled: usize) {
+            self.with(|s| s.signalled = signalled);
+        }
+
+        pub fn fail(&self, op: CgroupOp) {
+            self.with(|s| s.failing.push(op));
+        }
+
+        fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+            f(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+
+        fn record(&self, op: CgroupOp, call: CgroupCall) -> io::Result<()> {
+            self.with(|s| {
+                s.calls.push(call);
+                if s.failing.contains(&op) {
+                    Err(io::Error::other("injected cgroup failure"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn at(&self, name: &str) -> io::Result<String> {
+            Ok(child_relative(&self.relative, checked_name(name)?))
+        }
+    }
+
+    impl CgroupOps for RecordingCgroup {
+        fn enter_leaf(&self, name: &str) -> io::Result<()> {
+            self.record(CgroupOp::EnterLeaf, CgroupCall::EnterLeaf(self.at(name)?))
+        }
+
+        fn child(&self, name: &str) -> io::Result<Box<dyn CgroupOps>> {
+            let relative = self.at(name)?;
+            self.record(CgroupOp::Child, CgroupCall::Child(relative.clone()))?;
+            Ok(Box::new(Self {
+                relative,
+                state: Arc::clone(&self.state),
+            }))
+        }
+
+        fn enable_controllers(&self, controllers: &[&str]) -> io::Result<()> {
+            subtree_control(controllers)?;
+            self.record(
+                CgroupOp::Enable,
+                CgroupCall::Enable(
+                    self.relative.clone(),
+                    controllers.iter().map(|c| (*c).to_owned()).collect(),
+                ),
+            )
+        }
+
+        fn populated(&self) -> io::Result<bool> {
+            self.record(
+                CgroupOp::Populated,
+                CgroupCall::Populated(self.relative.clone()),
+            )?;
+            Ok(self.with(|s| s.populated))
+        }
+
+        fn signal_subtree(&self, signal: Signal) -> io::Result<usize> {
+            self.record(
+                CgroupOp::Signal,
+                CgroupCall::Signal(self.relative.clone(), signal),
+            )?;
+            Ok(self.with(|s| s.signalled))
+        }
+
+        fn kill(&self) -> io::Result<()> {
+            self.record(CgroupOp::Kill, CgroupCall::Kill(self.relative.clone()))?;
+            self.with(|s| s.populated = false);
+            Ok(())
+        }
+
+        fn remove_subtree(&self) -> io::Result<()> {
+            self.record(
+                CgroupOp::RemoveSubtree,
+                CgroupCall::RemoveSubtree(self.relative.clone()),
+            )
+        }
+
+        fn relative(&self) -> &str {
+            &self.relative
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub use fake::{CgroupCall, CgroupOp, RecordingCgroup};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_own_cgroup_is_the_unified_line() {
+        let proc = "12:pids:/user.slice\n0::/system.slice/maknae-launch@1001.service\n";
+        assert_eq!(
+            own_relative(proc).unwrap(),
+            "/system.slice/maknae-launch@1001.service"
+        );
+        assert_eq!(own_relative("0::/\n").unwrap(), "/");
+        for bad in [
+            "",
+            "1:name=systemd:/x\n",
+            "0::relative\n",
+            "0::/a/../b\n",
+            "0::/a/./b\n",
+            "0::/..\n",
+        ] {
+            assert_eq!(
+                own_relative(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_child_is_named_below_its_parent() {
+        assert_eq!(child_relative("/a/b", "launch-1"), "/a/b/launch-1");
+        assert_eq!(child_relative("/", "helper"), "/helper");
+        for good in ["helper", "launch-0af3", "libpod_x", &"a".repeat(128)] {
+            assert_eq!(checked_name(good).unwrap(), good);
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "cgroup.procs",
+            "a b",
+            &"a".repeat(129),
+        ] {
+            assert!(checked_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn controllers_are_written_as_one_line() {
+        assert_eq!(
+            subtree_control(&["cpu", "memory", "pids"]).unwrap(),
+            "+cpu +memory +pids"
+        );
+        assert_eq!(subtree_control(&["rdma_x"]).unwrap(), "+rdma_x");
+        assert_eq!(subtree_control(&[]).unwrap(), "");
+        for bad in [&[""][..], &["-cpu"], &["cpu memory"], &["CPU"]] {
+            assert!(subtree_control(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn populated_and_procs_are_parsed_strictly() {
+        assert!(!populated_in("populated 0\nfrozen 0\n").unwrap());
+        assert!(populated_in("frozen 0\npopulated 1\n").unwrap());
+        for bad in ["", "populated 2\n", "populated\n", "frozen 0\n"] {
+            assert!(populated_in(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(pids_in("1\n42\n").unwrap(), vec![1, 42]);
+        assert_eq!(pids_in("").unwrap(), Vec::<i32>::new());
+        for bad in ["0\n", "-1\n", "x\n", "1 2\n"] {
+            assert!(pids_in(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_recording_cgroup_records_and_injects() {
+        let own = RecordingCgroup::new("/system.slice/u.service");
+        own.enter_leaf("helper").unwrap();
+        own.enable_controllers(&["cpu", "pids"]).unwrap();
+        let launch = own.child("launch-1").unwrap();
+        assert_eq!(launch.relative(), "/system.slice/u.service/launch-1");
+        own.set_populated(true);
+        own.set_signalled(3);
+        assert!(launch.populated().unwrap());
+        assert_eq!(launch.signal_subtree(Signal::Term).unwrap(), 3);
+        launch.kill().unwrap();
+        assert!(!launch.populated().unwrap());
+        launch.remove_subtree().unwrap();
+        assert!(own.child("../x").is_err());
+        assert!(own.enable_controllers(&["bad name"]).is_err());
+        own.fail(CgroupOp::Kill);
+        assert!(launch.kill().is_err());
+        let l = "/system.slice/u.service/launch-1".to_owned();
+        assert_eq!(
+            own.calls(),
+            vec![
+                CgroupCall::EnterLeaf("/system.slice/u.service/helper".into()),
+                CgroupCall::Enable(
+                    "/system.slice/u.service".into(),
+                    vec!["cpu".into(), "pids".into()]
+                ),
+                CgroupCall::Child(l.clone()),
+                CgroupCall::Populated(l.clone()),
+                CgroupCall::Signal(l.clone(), Signal::Term),
+                CgroupCall::Kill(l.clone()),
+                CgroupCall::Populated(l.clone()),
+                CgroupCall::RemoveSubtree(l.clone()),
+                CgroupCall::Kill(l),
+            ]
+        );
+        for op in [
+            CgroupOp::EnterLeaf,
+            CgroupOp::Child,
+            CgroupOp::Enable,
+            CgroupOp::Populated,
+            CgroupOp::Signal,
+            CgroupOp::RemoveSubtree,
+        ] {
+            let c = RecordingCgroup::new("/c");
+            c.fail(op);
+            let failed = match op {
+                CgroupOp::EnterLeaf => c.enter_leaf("h").is_err(),
+                CgroupOp::Child => c.child("h").is_err(),
+                CgroupOp::Enable => c.enable_controllers(&["cpu"]).is_err(),
+                CgroupOp::Populated => c.populated().is_err(),
+                CgroupOp::Signal => c.signal_subtree(Signal::Kill).is_err(),
+                CgroupOp::Kill => c.kill().is_err(),
+                CgroupOp::RemoveSubtree => c.remove_subtree().is_err(),
+            };
+            assert!(failed, "{op:?}");
+            assert_eq!(c.calls().len(), 1, "{op:?}");
+        }
+    }
+}

@@ -1,0 +1,281 @@
+//! The workspace paths a launch hides from its tool, found relative to the workspace descriptor
+//! without following a link (#807).
+
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+use crate::anchor::Kind;
+use crate::error::IoError;
+
+pub const MAX_WALK_ENTRIES: usize = 1_000_000;
+
+/// Paths relative to the walked root, each list sorted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MaskSet {
+    pub dirs: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+    pub specials: Vec<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WalkError {
+    TooLarge,
+    Io(IoError),
+}
+
+impl From<IoError> for WalkError {
+    fn from(e: IoError) -> Self {
+        Self::Io(e)
+    }
+}
+
+type FileId = (u64, u64);
+
+#[derive(Default)]
+struct Walk {
+    set: MaskSet,
+    matched: HashSet<FileId>,
+    linked: Vec<(FileId, PathBuf)>,
+    seen: usize,
+}
+
+/// A directory that `matches` is masked whole and not descended; a matching regular file, and
+/// every other regular file with its `(dev, ino)`, is masked; a socket, FIFO or device is masked.
+pub fn walk(
+    ws: &OwnedFd,
+    matches: &dyn Fn(&Path) -> bool,
+    max_entries: usize,
+) -> Result<MaskSet, WalkError> {
+    let mut walk = Walk::default();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(rel) = pending.pop() {
+        if rel.as_os_str().is_empty() {
+            walk.directory(ws, &rel, matches, max_entries, &mut pending)?;
+        } else {
+            let dir = crate::walk::walk_dirs(ws, Path::new(""), &rel, None)?;
+            walk.directory(&dir, &rel, matches, max_entries, &mut pending)?;
+        }
+    }
+    let Walk {
+        mut set,
+        matched,
+        linked,
+        ..
+    } = walk;
+    set.files.extend(
+        linked
+            .into_iter()
+            .filter(|(id, _)| matched.contains(id))
+            .map(|(_, path)| path),
+    );
+    set.dirs.sort();
+    set.files.sort();
+    set.specials.sort();
+    Ok(set)
+}
+
+impl Walk {
+    fn directory<F: AsFd>(
+        &mut self,
+        dir: &F,
+        rel: &Path,
+        matches: &dyn Fn(&Path) -> bool,
+        max_entries: usize,
+        pending: &mut Vec<PathBuf>,
+    ) -> Result<(), WalkError> {
+        for entry in crate::dir::enumerate_fd(dir, rel)? {
+            if entry.name == OsStr::new(".") || entry.name == OsStr::new("..") {
+                continue;
+            }
+            self.seen += 1;
+            if self.seen > max_entries {
+                return Err(WalkError::TooLarge);
+            }
+            let path = rel.join(&entry.name);
+            match entry.kind {
+                Kind::Dir if matches(&path) => self.set.dirs.push(path),
+                Kind::Dir => pending.push(path),
+                Kind::File => {
+                    let (id, linked) = identity(dir, &entry.name, &path)?;
+                    if matches(&path) {
+                        self.matched.insert(id);
+                        self.set.files.push(path);
+                    } else if linked {
+                        self.linked.push((id, path));
+                    }
+                }
+                Kind::Symlink => {}
+                Kind::Other => self.set.specials.push(path),
+            }
+        }
+        Ok(())
+    }
+}
+
+// The stat field types differ on macOS, where these casts are not no-ops.
+#[allow(clippy::unnecessary_cast)]
+fn identity<F: AsFd>(dir: &F, name: &OsStr, path: &Path) -> Result<(FileId, bool), IoError> {
+    let st = crate::syscall::fstatat_nofollow(dir, name)
+        .map_err(|e| crate::checks::map_errno_no_disambiguation(e, path))?;
+    Ok((
+        (st.st_dev as u64, st.st_ino as u64),
+        crate::syscall::nlink_count(st.st_nlink) >= 2,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::disallowed_methods)]
+    use super::*;
+
+    fn ws() -> (tempfile::TempDir, OwnedFd) {
+        let t = tempfile::tempdir().unwrap();
+        let fd = nix::fcntl::open(
+            t.path(),
+            nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_DIRECTORY,
+            nix::sys::stat::Mode::empty(),
+        )
+        .unwrap();
+        (t, fd)
+    }
+
+    fn named(names: &'static [&'static str]) -> impl Fn(&Path) -> bool {
+        move |p: &Path| {
+            p.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|n| names.contains(&n))
+        }
+    }
+
+    fn paths(v: &[&str]) -> Vec<PathBuf> {
+        v.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn a_matching_directory_is_masked_whole() {
+        let (t, fd) = ws();
+        let root = t.path();
+        std::fs::create_dir_all(root.join("src/secrets/inner")).unwrap();
+        std::fs::write(root.join("src/secrets/inner/.env"), b"x").unwrap();
+        std::fs::write(root.join("src/secrets/key"), b"x").unwrap();
+        std::fs::write(root.join("src/.env"), b"x").unwrap();
+        std::fs::write(root.join("src/main.rs"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::write(root.join("a/b/c/.env"), b"x").unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let matcher = named(&["secrets", ".env"]);
+        let set = walk(
+            &fd,
+            &|p: &Path| {
+                asked.borrow_mut().push(p.to_path_buf());
+                matcher(p)
+            },
+            MAX_WALK_ENTRIES,
+        )
+        .unwrap();
+        assert_eq!(
+            set,
+            MaskSet {
+                dirs: paths(&["src/secrets"]),
+                files: paths(&["a/b/c/.env", "src/.env"]),
+                specials: vec![],
+            }
+        );
+        assert!(asked
+            .borrow()
+            .iter()
+            .all(|p| p == Path::new("src/secrets") || !p.starts_with("src/secrets")));
+    }
+
+    #[test]
+    fn a_hard_link_alias_of_a_match_is_masked() {
+        let (t, fd) = ws();
+        let root = t.path();
+        std::fs::create_dir(root.join("d")).unwrap();
+        std::fs::write(root.join(".env"), b"secret").unwrap();
+        std::fs::hard_link(root.join(".env"), root.join("d/alias")).unwrap();
+        std::fs::hard_link(root.join(".env"), root.join("z-alias")).unwrap();
+        std::fs::write(root.join("plain"), b"x").unwrap();
+        std::fs::write(root.join("linked"), b"x").unwrap();
+        std::fs::hard_link(root.join("linked"), root.join("linked2")).unwrap();
+        let set = walk(&fd, &named(&[".env"]), MAX_WALK_ENTRIES).unwrap();
+        assert_eq!(set.files, paths(&[".env", "d/alias", "z-alias"]));
+        assert!(set.dirs.is_empty() && set.specials.is_empty());
+    }
+
+    #[test]
+    fn a_socket_and_a_fifo_are_masked() {
+        let (t, fd) = ws();
+        let root = t.path();
+        std::fs::create_dir(root.join("run")).unwrap();
+        let _l = std::os::unix::net::UnixListener::bind(root.join("run/agent.sock")).unwrap();
+        nix::unistd::mkfifo(&root.join("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let set = walk(&fd, &named(&[]), MAX_WALK_ENTRIES).unwrap();
+        assert_eq!(set.specials, paths(&["pipe", "run/agent.sock"]));
+        assert!(set.dirs.is_empty() && set.files.is_empty());
+    }
+
+    #[test]
+    fn a_symlink_is_never_followed() {
+        let (t, fd) = ws();
+        let root = t.path();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("secrets")).unwrap();
+        std::fs::write(outside.path().join(".env"), b"x").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("out")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join(".env"), root.join("link")).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/.env"), b"x").unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let matcher = named(&["secrets", ".env"]);
+        let set = walk(
+            &fd,
+            &|p: &Path| {
+                asked.borrow_mut().push(p.to_path_buf());
+                matcher(p)
+            },
+            MAX_WALK_ENTRIES,
+        )
+        .unwrap();
+        assert_eq!(set.files, paths(&["real/.env"]));
+        assert!(set.dirs.is_empty() && set.specials.is_empty());
+        assert!(asked.borrow().iter().all(|p| !p.starts_with("out")));
+    }
+
+    #[test]
+    fn a_directory_swapped_for_a_link_mid_walk_is_refused() {
+        let (t, fd) = ws();
+        std::fs::create_dir_all(t.path().join("a/b")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = t.path().to_path_buf();
+        let swapped = std::cell::Cell::new(false);
+        let r = walk(
+            &fd,
+            &|p: &Path| {
+                if p == Path::new("a") && !swapped.replace(true) {
+                    std::fs::rename(root.join("a"), root.join("moved")).unwrap();
+                    std::os::unix::fs::symlink(outside.path(), root.join("a")).unwrap();
+                }
+                false
+            },
+            MAX_WALK_ENTRIES,
+        );
+        assert!(
+            matches!(r, Err(WalkError::Io(IoError::Symlink { .. }))),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_walk_over_the_cap_refuses() {
+        let (t, fd) = ws();
+        std::fs::create_dir(t.path().join("d")).unwrap();
+        for n in ["d/1", "d/2", "3", "4"] {
+            std::fs::write(t.path().join(n), b"x").unwrap();
+        }
+        assert_eq!(walk(&fd, &named(&[]), 4), Err(WalkError::TooLarge));
+        assert_eq!(walk(&fd, &named(&[]), 5), Ok(MaskSet::default()));
+    }
+}

@@ -348,7 +348,7 @@ fn publish_raw<F: AsFd>(
 
 /// The shared write loop. Both modes need it, and duplicating it would duplicate its
 /// unprovokable non-progress arms — and make the exception anchor ambiguous.
-fn write_all(fd: &OwnedFd, bytes: &[u8]) -> nix::Result<()> {
+pub(crate) fn write_all(fd: &OwnedFd, bytes: &[u8]) -> nix::Result<()> {
     // Advance a SLICE rather than an index. The index form (`n += k`, loop on
     // `n != bytes.len()`) carries an arithmetic operator that cargo-mutants
     // rewrites to `n *= k`; that pins n at zero, the write keeps succeeding, and

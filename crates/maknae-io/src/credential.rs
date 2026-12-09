@@ -222,7 +222,7 @@ impl CredentialSlot {
         }
     }
 
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Self::EnvVar(EnvVarName(n)) | Self::File(FileName(n)) => n,
             Self::GitCredentialHelper | Self::CargoCredentialProvider | Self::Netrc => "",
@@ -398,6 +398,10 @@ impl LaunchCredentials {
 
     pub fn slots(&self) -> impl Iterator<Item = &CredentialSlot> {
         self.entries.iter().map(|(slot, _)| slot)
+    }
+
+    pub(crate) fn placed_values(&self) -> impl Iterator<Item = (&CredentialSlot, &[u8])> {
+        self.entries.iter().map(|(slot, c)| (slot, c.expose()))
     }
 
     pub fn value_filter(&self) -> Result<ValueFilter, FilterError> {

@@ -1,0 +1,287 @@
+use std::ffi::OsStr;
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::Path;
+
+use nix::fcntl::OFlag;
+use nix::sys::stat::Mode as NixMode;
+use nix::unistd::UnlinkatFlags;
+
+use super::{
+    checked_name, child_relative, own_relative, pids_in, populated_in, subtree_control, CgroupOps,
+    Signal,
+};
+use crate::anchor::Kind;
+
+const ROOT: &str = "/sys/fs/cgroup";
+const MAX_ATTRIBUTE: usize = 1 << 20;
+const MAX_DEPTH: usize = 32;
+
+/// A cgroup v2 directory, held open from its parent's descriptor without following a link.
+#[derive(Debug)]
+pub struct Cgroupfs {
+    dir: OwnedFd,
+    parent: Option<(OwnedFd, String)>,
+    relative: String,
+}
+
+fn errno(e: nix::errno::Errno) -> io::Error {
+    io::Error::from_raw_os_error(e as i32)
+}
+
+fn read_all<F: AsFd>(fd: &F) -> io::Result<String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match nix::unistd::read(fd, &mut buf) {
+            Ok(0) => break,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(e) => return Err(errno(e)),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+        }
+        if out.len() > MAX_ATTRIBUTE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "attribute too long",
+            ));
+        }
+    }
+    String::from_utf8(out).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8"))
+}
+
+fn open_dir<F: AsFd>(dir: &F, name: &str) -> io::Result<OwnedFd> {
+    crate::syscall::open_dir_at(dir, name).map_err(errno)
+}
+
+fn read_attr<F: AsFd>(dir: &F, name: &str) -> io::Result<String> {
+    let fd = nix::fcntl::openat(
+        dir,
+        name,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        NixMode::empty(),
+    )
+    .map_err(errno)?;
+    read_all(&fd)
+}
+
+fn write_attr<F: AsFd>(dir: &F, name: &str, value: &[u8]) -> io::Result<()> {
+    let fd = nix::fcntl::openat(
+        dir,
+        name,
+        OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        NixMode::empty(),
+    )
+    .map_err(errno)?;
+    match nix::unistd::write(&fd, value).map_err(errno)? {
+        n if n == value.len() => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "short cgroup write",
+        )),
+    }
+}
+
+fn subdirs<F: AsFd>(dir: &F) -> io::Result<Vec<String>> {
+    let entries = crate::dir::enumerate_fd(dir, Path::new(ROOT))
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    Ok(entries
+        .into_iter()
+        .filter(|e| e.kind == Kind::Dir && e.name != OsStr::new(".") && e.name != OsStr::new(".."))
+        .filter_map(|e| e.name.into_string().ok())
+        .collect())
+}
+
+fn signal_tree<F: AsFd>(
+    dir: &F,
+    signal: rustix::process::Signal,
+    depth: usize,
+) -> io::Result<usize> {
+    if depth > MAX_DEPTH {
+        return Err(io::Error::other("cgroup tree too deep"));
+    }
+    let mut sent = 0;
+    for pid in pids_in(&read_attr(dir, "cgroup.procs")?)? {
+        let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+            continue;
+        };
+        match rustix::process::kill_process(pid, signal) {
+            Ok(()) => sent += 1,
+            Err(rustix::io::Errno::SRCH) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    for name in subdirs(dir)? {
+        sent += signal_tree(&open_dir(dir, &name)?, signal, depth + 1)?;
+    }
+    Ok(sent)
+}
+
+fn remove_children<F: AsFd>(dir: &F, depth: usize) -> io::Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(io::Error::other("cgroup tree too deep"));
+    }
+    for name in subdirs(dir)? {
+        remove_children(&open_dir(dir, &name)?, depth + 1)?;
+        nix::unistd::unlinkat(dir, name.as_str(), UnlinkatFlags::RemoveDir).map_err(errno)?;
+    }
+    Ok(())
+}
+
+fn make_child<F: AsFd>(dir: &F, name: &str) -> io::Result<OwnedFd> {
+    match crate::syscall::mkdir_at(dir, name) {
+        Ok(()) | Err(nix::errno::Errno::EEXIST) => open_dir(dir, name),
+        Err(e) => Err(errno(e)),
+    }
+}
+
+impl Cgroupfs {
+    /// This process's own cgroup, from `/proc/self/cgroup`.
+    pub fn own() -> io::Result<Self> {
+        let proc = nix::fcntl::open(
+            "/proc/self/cgroup",
+            OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+            NixMode::empty(),
+        )
+        .map_err(errno)?;
+        let text = read_all(&proc)?;
+        let relative = own_relative(&text)?.to_owned();
+        let root = crate::syscall::open_parent_by_path(Path::new(ROOT)).map_err(errno)?;
+        let mut parent = None;
+        let mut dir = root;
+        for component in relative.split('/').filter(|c| !c.is_empty()) {
+            let next = open_dir(&dir, component)?;
+            parent = Some((dir, component.to_owned()));
+            dir = next;
+        }
+        Ok(Self {
+            dir,
+            parent,
+            relative,
+        })
+    }
+}
+
+impl CgroupOps for Cgroupfs {
+    fn enter_leaf(&self, name: &str) -> io::Result<()> {
+        let leaf = make_child(&self.dir, checked_name(name)?)?;
+        write_attr(
+            &leaf,
+            "cgroup.procs",
+            std::process::id().to_string().as_bytes(),
+        )
+    }
+
+    fn child(&self, name: &str) -> io::Result<Box<dyn CgroupOps>> {
+        let name = checked_name(name)?;
+        let dir = make_child(&self.dir, name)?;
+        Ok(Box::new(Self {
+            dir,
+            parent: Some((nix::unistd::dup(&self.dir).map_err(errno)?, name.to_owned())),
+            relative: child_relative(&self.relative, name),
+        }))
+    }
+
+    fn enable_controllers(&self, controllers: &[&str]) -> io::Result<()> {
+        write_attr(
+            &self.dir,
+            "cgroup.subtree_control",
+            subtree_control(controllers)?.as_bytes(),
+        )
+    }
+
+    fn populated(&self) -> io::Result<bool> {
+        populated_in(&read_attr(&self.dir, "cgroup.events")?)
+    }
+
+    fn signal_subtree(&self, signal: Signal) -> io::Result<usize> {
+        let signal = match signal {
+            Signal::Term => rustix::process::Signal::TERM,
+            Signal::Kill => rustix::process::Signal::KILL,
+        };
+        signal_tree(&self.dir, signal, 0)
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        write_attr(&self.dir, "cgroup.kill", b"1")
+    }
+
+    fn remove_subtree(&self) -> io::Result<()> {
+        remove_children(&self.dir, 0)?;
+        let Some((parent, name)) = &self.parent else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the cgroup root",
+            ));
+        };
+        nix::unistd::unlinkat(parent, name.as_str(), UnlinkatFlags::RemoveDir).map_err(errno)
+    }
+
+    fn relative(&self) -> &str {
+        &self.relative
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::disallowed_methods)]
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+
+    fn sleeper_in(cg: &dyn CgroupOps) -> std::process::Child {
+        let child = std::process::Command::new("/usr/bin/sleep")
+            .arg("300")
+            .spawn()
+            .unwrap();
+        let procs = Path::new(ROOT)
+            .join(cg.relative().trim_start_matches('/'))
+            .join("cgroup.procs");
+        std::fs::write(procs, child.id().to_string()).unwrap();
+        child
+    }
+
+    fn drained(cg: &dyn CgroupOps) -> bool {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if !cg.populated().unwrap() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    #[ignore = "needs rootless podman (.58)"]
+    fn cgroupfs_signal_subtree_and_kill_empty_a_real_tree() {
+        let own = Cgroupfs::own().unwrap();
+        own.enter_leaf("helper").unwrap();
+        own.enable_controllers(&["pids"]).unwrap();
+        let launch = own.child("launch-807test").unwrap();
+        assert_eq!(
+            launch.relative(),
+            child_relative(own.relative(), "launch-807test")
+        );
+        let inner = launch.child("libpod-807test").unwrap();
+        assert!(!launch.populated().unwrap());
+
+        let mut first = [sleeper_in(&*inner), sleeper_in(&*inner)];
+        assert!(launch.populated().unwrap());
+        assert_eq!(launch.signal_subtree(Signal::Term).unwrap(), 2);
+        for c in &mut first {
+            assert_eq!(c.wait().unwrap().signal(), Some(nix::libc::SIGTERM));
+        }
+        assert!(drained(&*launch));
+        assert_eq!(launch.signal_subtree(Signal::Term).unwrap(), 0);
+
+        let mut second = sleeper_in(&*inner);
+        assert!(launch.populated().unwrap());
+        launch.kill().unwrap();
+        assert_eq!(second.wait().unwrap().signal(), Some(nix::libc::SIGKILL));
+        assert!(drained(&*launch));
+
+        launch.remove_subtree().unwrap();
+        let gone = Path::new(ROOT).join(launch.relative().trim_start_matches('/'));
+        assert!(!gone.exists());
+    }
+}

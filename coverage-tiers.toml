@@ -530,6 +530,10 @@ files = [
   "crates/maknae-io/src/host_memory.rs",
   "crates/maknae-io/src/host_memory/linux.rs",
   "crates/maknae-io/src/term.rs",
+  # #807: a launch's placed files, its workspace masks and its cgroup seam; a wrong arm leaves a credential on disk, shows the tool a masked path or leaves a process running.
+  "crates/maknae-io/src/placement.rs",
+  "crates/maknae-io/src/mask_walk.rs",
+  "crates/maknae-io/src/cgroup.rs",
   # The kernel graph's schema and codec (#485): a wrong check loads a forged enforcement state.
   "crates/maknae-graph/src/bytes.rs",
   "crates/maknae-graph/src/format.rs",
@@ -1022,6 +1026,10 @@ why = "pathname-UDS bind/accept/connect + fs hardening (Stage 2); I/O"
 [[t3]]
 path = "crates/maknae-io/src/peercred.rs"
 why = "nix getsockopt peer-creds; syscall I/O, cross-platform"
+
+[[t3]]
+path = "crates/maknae-io/src/cgroup/cgroupfs.rs"
+why = "#807: writes cgroupfs; reached only by the live suite on .58"
 
 [[t3]]
 path = "crates/maknae-vault/src/stream.rs"

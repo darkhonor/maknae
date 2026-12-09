@@ -23,10 +23,12 @@ pub enum Program {
     Stat,
     Nft,
     Pgrep,
+    Podman,
+    Cosign,
 }
 
 impl Program {
-    pub const ALL: [Program; 19] = [
+    pub const ALL: [Program; 21] = [
         Program::SystemdCreds,
         Program::Setfacl,
         Program::Getfacl,
@@ -46,6 +48,8 @@ impl Program {
         Program::Stat,
         Program::Nft,
         Program::Pgrep,
+        Program::Podman,
+        Program::Cosign,
     ];
 
     pub fn path(self) -> &'static Path {
@@ -69,6 +73,8 @@ impl Program {
             Program::Stat => "/usr/bin/stat",
             Program::Nft => "/usr/sbin/nft",
             Program::Pgrep => "/usr/bin/pgrep",
+            Program::Podman => "/usr/bin/podman",
+            Program::Cosign => "/usr/bin/cosign",
         })
     }
 }
@@ -87,6 +93,14 @@ impl std::fmt::Display for Program {
 )]
 pub fn command(program: Program) -> std::process::Command {
     std::process::Command::new(program.path())
+}
+
+/// `command` with an emptied environment and exactly `env` set.
+pub fn command_clean(program: Program, env: &[(&str, &std::ffi::OsStr)]) -> std::process::Command {
+    let mut cmd = command(program);
+    cmd.env_clear();
+    cmd.envs(env.iter().copied());
+    cmd
 }
 
 #[cfg(test)]
@@ -114,6 +128,8 @@ mod tests {
             Program::Stat => 16,
             Program::Nft => 17,
             Program::Pgrep => 18,
+            Program::Podman => 19,
+            Program::Cosign => 20,
         }
     }
 
@@ -127,7 +143,7 @@ mod tests {
             seen[position(p)] = true;
         }
         assert!(seen.iter().all(|s| *s));
-        assert_eq!(position(Program::Pgrep), Program::ALL.len() - 1);
+        assert_eq!(position(Program::Cosign), Program::ALL.len() - 1);
     }
 
     #[test]
@@ -187,7 +203,40 @@ mod tests {
                 (Program::Stat, "/usr/bin/stat"),
                 (Program::Nft, "/usr/sbin/nft"),
                 (Program::Pgrep, "/usr/bin/pgrep"),
+                (Program::Podman, "/usr/bin/podman"),
+                (Program::Cosign, "/usr/bin/cosign"),
             ]
         );
+    }
+
+    #[test]
+    fn the_runtime_programs_are_at_fixed_paths() {
+        assert_eq!(Program::Podman.path(), Path::new("/usr/bin/podman"));
+        assert_eq!(Program::Cosign.path(), Path::new("/usr/bin/cosign"));
+    }
+
+    #[test]
+    fn command_clean_passes_only_the_named_environment() {
+        let value = std::ffi::OsStr::new("/run/maknae-launch/1001/launches/x/config");
+        let cmd = command_clean(
+            Program::Podman,
+            &[("HOME", value), ("PATH", "/usr/bin:/usr/sbin".as_ref())],
+        );
+        assert_eq!(cmd.get_program(), Program::Podman.path().as_os_str());
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert_eq!(
+            envs,
+            vec![
+                (std::ffi::OsStr::new("HOME"), Some(value)),
+                (
+                    std::ffi::OsStr::new("PATH"),
+                    Some(std::ffi::OsStr::new("/usr/bin:/usr/sbin"))
+                ),
+            ]
+        );
+        let out = command_clean(Program::Env, &[("MAKNAE_ONLY", "sentinel-807".as_ref())])
+            .output()
+            .unwrap();
+        assert_eq!(out.stdout, b"MAKNAE_ONLY=sentinel-807\n");
     }
 }

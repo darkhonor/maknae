@@ -280,9 +280,12 @@ enum DirSync {
 }
 
 impl Anchor {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn borrowed_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.fd.as_fd()
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
     /// What the capability probe found, once, at construction.
