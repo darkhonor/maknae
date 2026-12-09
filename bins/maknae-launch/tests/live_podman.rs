@@ -953,6 +953,41 @@ fn without(spec: &ExecSpec, hex: &str) -> (Vec<String>, Vec<(String, String)>) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs rootless podman (.58)"]
+async fn a_file_name_that_is_not_utf8_under_a_mask_is_never_started() {
+    use std::os::unix::ffi::OsStrExt;
+    let h = live();
+    let key = h.ws.join(OsStr::from_bytes(b"key\xff.pem"));
+    fs::write(&key, b"sentinel-807-masked").unwrap();
+    label(&h.ws);
+    let ws = h.ws.display().to_string();
+    let exit = h
+        .run(h.launch(
+            60,
+            "cat key* > seen",
+            &[("workspace.mask", l(&[&format!("{ws}/**/*.pem")]))],
+        ))
+        .await;
+    assert_eq!(
+        exit,
+        LaunchExit::NotStarted(LaunchRefusalCode::Mask),
+        "seen: {:?}",
+        h.out("seen")
+    );
+    let names: Vec<_> = fs::read_dir(&h.ws)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        names,
+        [key.file_name().unwrap()],
+        "nothing is added to the workspace"
+    );
+    assert_eq!(fs::read(&key).unwrap(), b"sentinel-807-masked");
+    h.assert_clean(60);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
 async fn the_subjects_container_config_changes_nothing() {
     let hostile = |var: &str| {
         let at = PathBuf::from(std::env::var_os(var).unwrap_or_else(|| {

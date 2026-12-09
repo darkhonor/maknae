@@ -533,16 +533,23 @@ impl Podman {
             .map_err(|_| TargetError::Mask)?;
         let root = PathBuf::from(root);
         let ws = ws.try_clone().map_err(|_| TargetError::Mask)?;
-        tokio::task::spawn_blocking(move || {
+        let set = tokio::task::spawn_blocking(move || {
             let matches = |rel: &Path| {
                 let at = root.join(rel);
-                globs.iter().any(|g| g.matches(&at, None).unwrap_or(true))
+                globs
+                    .iter()
+                    .any(|g| at.to_str().is_none() || g.matches(&at, None).unwrap_or(true))
             };
             maknae_io::mask_walk::walk(&ws, &matches, MAX_WALK_ENTRIES)
         })
         .await
         .map_err(|_| TargetError::Mask)?
-        .map_err(|_| TargetError::Mask)
+        .map_err(|_| TargetError::Mask)?;
+        let mut masked = set.dirs.iter().chain(&set.files).chain(&set.specials);
+        match masked.all(|p| p.to_str().is_some()) {
+            true => Ok(set),
+            false => Err(TargetError::Mask),
+        }
     }
 
     fn configure(&self, placement: &mut Placement) -> Result<(), TargetError> {
@@ -1844,6 +1851,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    impl Bench {
+        async fn masks_of(&self, pattern: &str) -> Result<MaskSet, TargetError> {
+            let mask = format!("{}/{pattern}", self.ws.display());
+            let r = self.request(&[("workspace.mask", l(&[&mask]))], false);
+            self.podman
+                .masks(&LaunchRequest {
+                    admitted: &r.admitted,
+                    signed: &r.signed,
+                    credentials: &r.credentials,
+                    inputs: &r.inputs,
+                    workspace: Some(&r.workspace),
+                })
+                .await
+        }
+    }
+
+    fn not_utf8(name: &[u8]) -> PathBuf {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(name))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_name_that_is_not_utf8_under_a_mask_refuses() {
+        let b = bench();
+        let key = not_utf8(b"key\xff.pem");
+        std::fs::write(b.ws.join(&key), b"sentinel-807-key").unwrap();
+        std::fs::write(b.ws.join("plain.txt"), b"sentinel-807-plain").unwrap();
+        assert_eq!(b.masks_of("**/*.pem").await, Err(TargetError::Mask));
+        let b = bench();
+        std::fs::write(b.ws.join(&key), b"sentinel-807-key").unwrap();
+        assert_eq!(
+            b.masks_of("**/*.txt").await,
+            Err(TargetError::Mask),
+            "a name no pattern can be evaluated against counts as a match"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_directory_name_that_is_not_utf8_refuses_the_launch() {
+        let b = bench();
+        let dir = not_utf8(b"d\xff");
+        std::fs::create_dir_all(b.ws.join(&dir)).unwrap();
+        std::fs::write(b.ws.join(&dir).join("key.pem"), b"sentinel-807-key").unwrap();
+        let mask = format!("{}/**/*.pem", b.ws.display());
+        let r = b.request(&[("workspace.mask", l(&[&mask]))], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Mask);
+        assert!(b.exec.calls().is_empty());
+        assert!(!b.dir().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_name_that_is_not_utf8_refuses_as_a_masked_link() {
+        let b = bench();
+        std::fs::write(b.ws.join("key.pem"), b"sentinel-807-key").unwrap();
+        std::os::unix::fs::symlink("key.pem", b.ws.join(not_utf8(b"alias\xff.pem"))).unwrap();
+        let mask = format!("{}/**/*.pem", b.ws.display());
+        let r = b.request(&[("workspace.mask", l(&[&mask]))], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Mask);
+        assert!(b.exec.calls().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
