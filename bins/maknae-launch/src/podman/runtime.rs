@@ -376,9 +376,36 @@ fn text_line(line: &[u8]) -> bool {
         .all(|b| b.is_ascii_graphic() || *b == b' ' || *b == b'\t')
 }
 
+/// OpenPGP's CRC-24 (RFC 4880 §6.1).
+fn crc24(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xB7_04CE;
+    for byte in bytes {
+        crc ^= u32::from(*byte) << 16;
+        for _ in 0..8 {
+            crc <<= 1;
+            if crc & 0x100_0000 != 0 {
+                crc ^= 0x186_4CFB;
+            }
+        }
+    }
+    crc & 0xFF_FFFF
+}
+
+fn armor_crc(line: &[u8]) -> Option<u32> {
+    use base64::Engine;
+    let [b'=', encoded @ ..] = line else {
+        return None;
+    };
+    let mut crc = [0; 3];
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode_slice(encoded, &mut crc)
+        .ok()?;
+    (encoded.len() == 4 && decoded == 3).then(|| u32::from_be_bytes([0, crc[0], crc[1], crc[2]]))
+}
+
 /// The decoded body of each public key block, or `None` if anything but text precedes the
 /// first block or anything but whitespace follows it.
-fn armor_blocks(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+fn armor_blocks(bytes: &[u8]) -> Option<Vec<Zeroizing<Vec<u8>>>> {
     use base64::Engine;
     let mut blocks = Vec::new();
     let mut lines = bytes.split(|b| *b == b'\n').map(<[u8]>::trim_ascii);
@@ -392,23 +419,29 @@ fn armor_blocks(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
                     return None;
                 }
             }
-            let mut body = Vec::new();
+            let mut body = Zeroizing::new(Vec::with_capacity(bytes.len()));
+            let mut crc = None;
             loop {
                 let line = lines.next()?;
-                if line.first() == Some(&b'=') {
-                    (lines.next()? == PGP_PUBLIC_END).then_some(())?;
+                if line == PGP_PUBLIC_END {
                     break;
                 }
-                if line == PGP_PUBLIC_END {
+                if line.first() == Some(&b'=') {
+                    crc = Some(armor_crc(line)?);
+                    (lines.next()? == PGP_PUBLIC_END).then_some(())?;
                     break;
                 }
                 body.extend_from_slice(line);
             }
-            blocks.push(
-                base64::engine::general_purpose::STANDARD
-                    .decode(&body)
-                    .ok()?,
-            );
+            let mut decoded = Zeroizing::new(vec![0; base64::decoded_len_estimate(body.len())]);
+            let len = base64::engine::general_purpose::STANDARD
+                .decode_slice(&*body, &mut decoded)
+                .ok()?;
+            decoded.truncate(len);
+            if crc.is_some_and(|crc| crc != crc24(&decoded)) {
+                return None;
+            }
+            blocks.push(decoded);
         } else if !line.is_empty()
             && (!blocks.is_empty() || line.starts_with(ARMOR_DASHES) || !text_line(line))
         {
@@ -1081,7 +1114,7 @@ mod tests {
                 KeyFormat::Gpg,
                 armor(
                     "Version: resf.keykeeper.v1\nComment: x\n",
-                    "mQAC\nAQI=\n=Ab3d",
+                    "mQAC\nAQI=\n=Mxfq",
                 )
                 .into_bytes(),
             ),
@@ -1135,7 +1168,17 @@ mod tests {
         let not_cosign = "a cosign key must be a PEM public key";
         let not_gpg = "a gpg key must be an armored or binary public keyring";
         let foreign = "it holds an OpenPGP packet a public keyring does not";
-        let refused: [(KeyFormat, Vec<u8>, &str); 45] = [
+        let refused: [(KeyFormat, Vec<u8>, &str); 51] = [
+            (KeyFormat::Gpg, armor("", "mQACAQI=\n=Mxfr").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("", "mQACAQI=\n=Mxfq =").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("", "mQACAQI=\n=Mxf").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("", "mQACAQI=\n=Mx==").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("", "mQACAQI=\n=Mxfqxxxx").into_bytes(), not_gpg),
+            (
+                KeyFormat::Gpg,
+                [&b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQACAQI=\n="[..], &[0x95, 0, 2, 1, 2], b"\n-----END PGP PUBLIC KEY BLOCK-----\n"].concat(),
+                not_gpg,
+            ),
             (KeyFormat::Gpg, format!("pre\x0camble\n{PGP_PUB}").into_bytes(), not_gpg),
             (KeyFormat::Gpg, armor("Comment: \x01\n", "mQACAQI=").into_bytes(), not_gpg),
             (KeyFormat::Gpg, armor("not a header\n", "mQACAQI=").into_bytes(), not_gpg),
@@ -1168,7 +1211,7 @@ mod tests {
             ),
             (
                 KeyFormat::Gpg,
-                armor("", "mQACAQI=\n=Ab3d\nmQACAQI=").into_bytes(),
+                armor("", "mQACAQI=\n=Mxfq\nmQACAQI=").into_bytes(),
                 not_gpg,
             ),
             (

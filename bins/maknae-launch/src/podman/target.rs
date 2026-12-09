@@ -32,7 +32,7 @@ pub const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 pub const POPULATED_POLL: Duration = Duration::from_millis(100);
 pub const GRACE_POLLS: u32 = 100;
 pub const EXIT_POLL: Duration = Duration::from_millis(100);
-pub const EXIT_POLLS: u32 = 100;
+pub const EXIT_WINDOW: Duration = Duration::from_secs(10);
 pub const UNKNOWN_EXIT: i32 = -1;
 pub const EMPTY_FILE: &str = "empty";
 pub const EMPTY_DIR: &str = "empty.d";
@@ -281,17 +281,22 @@ impl Runner {
     /// `stopped` is the state between the runtime's exit and conmon's exit file, whose code
     /// Podman has not read yet.
     async fn exit(&self) -> Result<i32, TargetError> {
-        for _ in 0..EXIT_POLLS {
+        let deadline = tokio::time::Instant::now() + EXIT_WINDOW;
+        loop {
             let spec = self.spec(&["inspect", "--format", STATE, &self.name]);
-            match output_within(&*self.exec, spec, STEP_TIMEOUT).await {
-                Ok(out) if out.success() && out.stdout.starts_with(b"stopped ") => {
-                    tokio::time::sleep(EXIT_POLL).await;
-                }
-                Ok(out) if out.success() => return exit_of(&out),
+            let read = output_within(&*self.exec, spec, STEP_TIMEOUT);
+            let out = match tokio::time::timeout_at(deadline, read).await {
+                Ok(Ok(out)) if out.success() => out,
                 _ => return Ok(UNKNOWN_EXIT),
+            };
+            if !out.stdout.starts_with(b"stopped false ") {
+                return exit_of(&out);
             }
+            if tokio::time::Instant::now() + EXIT_POLL >= deadline {
+                return Ok(UNKNOWN_EXIT);
+            }
+            tokio::time::sleep(EXIT_POLL).await;
         }
-        Ok(UNKNOWN_EXIT)
     }
 }
 
@@ -1369,6 +1374,7 @@ mod tests {
             ("created true 0\n", Err(TargetError::Runtime)),
             ("exited true 0\n", Err(TargetError::Runtime)),
             ("running false 0\n", Ok(UNKNOWN_EXIT)),
+            ("stopped true 0\n", Err(TargetError::Runtime)),
             ("exited false x\n", Ok(UNKNOWN_EXIT)),
             ("exited false\n", Ok(UNKNOWN_EXIT)),
             ("\n", Ok(UNKNOWN_EXIT)),
@@ -1392,27 +1398,49 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_exit_code_waits_out_the_stopped_state() {
-        for (stopped, want) in [
-            (1, Ok(7)),
-            (EXIT_POLLS - 1, Ok(7)),
-            (EXIT_POLLS, Ok(UNKNOWN_EXIT)),
-        ] {
+        let reads = (EXIT_WINDOW.as_millis() / EXIT_POLL.as_millis()) as u32;
+        for (stopped, want) in [(1, Ok(7)), (reads - 1, Ok(7)), (reads, Ok(UNKNOWN_EXIT))] {
             let b = bench();
             let r = b.request(&[], false);
             let mut running = b.start(&r).await.unwrap();
             *b.stopped_for.lock().unwrap() = stopped;
             let before = tokio::time::Instant::now();
             assert_eq!(running.wait().await, want, "{stopped}");
-            assert!(before.elapsed() >= EXIT_POLL * stopped, "{stopped}");
+            let took = before.elapsed();
+            assert!(took >= EXIT_POLL * stopped.min(reads - 1), "{stopped}");
+            assert!(took < EXIT_WINDOW, "{stopped}: {took:?}");
             let asked = b
                 .exec
                 .calls()
                 .iter()
                 .filter(|c| format_of(c) == STATE)
                 .count();
-            assert_eq!(asked as u32, stopped.min(EXIT_POLLS - 1) + 1, "{stopped}");
+            assert_eq!(asked as u32, stopped.min(reads - 1) + 1, "{stopped}");
             b.assert_ended();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_deadline_bounds_every_read_of_the_exit() {
+        let mut b = bench();
+        let read = Duration::from_secs(3);
+        b.podman.exec = Arc::new(b.exec.clone().delayed(read));
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        *b.stopped_for.lock().unwrap() = u32::MAX;
+        let kills = b.exec.kills();
+        assert_eq!(running.wait().await, Ok(UNKNOWN_EXIT));
+        let asked = b
+            .exec
+            .calls()
+            .iter()
+            .filter(|c| format_of(c) == STATE)
+            .count();
+        assert_eq!(
+            asked, 3,
+            "reads end at 3.1 s, 6.2 s and 9.3 s; the fourth is cut at 10 s"
+        );
+        assert_eq!(b.exec.kills(), kills + 1);
     }
 
     #[tokio::test(start_paused = true)]
