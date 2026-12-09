@@ -228,6 +228,8 @@ fn podman_render_matches_the_obligation() {
     assert!(got.contains(&"--cpus=2".to_string()));
     assert!(got.contains(&"--memory=4294967296".to_string()));
     assert!(!got.contains(&"--interactive".to_string()));
+    assert!(got.contains(&"--entrypoint=".to_string()));
+    assert!(got.contains(&format!("--workdir={WS}")));
 
     let shaped = &fixtures[4];
     let paths = list(shaped, "files.path");
@@ -249,7 +251,9 @@ fn podman_render_matches_the_obligation() {
     let got = go(shaped, &placement).unwrap();
     assert!(got.contains(&format!("--volume={WS}:{WS}:ro,noexec,nosuid,nodev")));
     for (path, hash) in paths.iter().zip(&hashes) {
-        let bind = format!("--volume=/run/maknae-launch/2001/l-1/inputs/{hash}:{path}:ro");
+        let bind = format!(
+            "--volume=/run/maknae-launch/2001/l-1/inputs/{hash}:{path}:ro,noexec,nosuid,nodev"
+        );
         assert!(got.contains(&bind), "{bind}");
     }
     assert!(got.contains(&"--tmpfs=/root:rw,noexec,nosuid,nodev,mode=0700,U".to_string()));

@@ -25,7 +25,7 @@ pub const RESERVED: [&str; 7] = [
     "/var/run",
 ];
 
-pub const RENDERED: [&str; 20] = [
+pub const RENDERED: [&str; 22] = [
     "image.ref",
     "isolation",
     "network.via",
@@ -46,9 +46,11 @@ pub const RENDERED: [&str; 20] = [
     "volumes.path",
     "ephemeral.path",
     "task.partition",
+    "task",
+    "conversation",
 ];
 
-pub const CHECKED: [&str; 14] = [
+pub const CHECKED: [&str; 13] = [
     "invocation.id",
     "deadline",
     "issued",
@@ -62,10 +64,9 @@ pub const CHECKED: [&str; 14] = [
     "credential.server",
     "credential.delivery",
     "network.sites",
-    "task",
 ];
 
-pub const NOT_RENDERED: [&str; 12] = [
+pub const NOT_RENDERED: [&str; 11] = [
     "entry",
     "mode",
     "shape",
@@ -77,7 +78,6 @@ pub const NOT_RENDERED: [&str; 12] = [
     "timeout",
     "output",
     "output_to_model",
-    "conversation",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +123,7 @@ pub enum RenderRefusal {
     NoVolumeKey,
     ReservedPath(String),
     Separator(String),
+    Stdin,
     Malformed(&'static str),
 }
 
@@ -294,7 +295,8 @@ fn cpus(value: &str) -> Result<&str, RenderRefusal> {
     let whole = parts.next().unwrap_or_default();
     let frac = parts.next();
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if digits(whole) && frac.is_none_or(digits) && parts.next().is_none() {
+    let nonzero = value.bytes().any(|b| matches!(b, b'1'..=b'9'));
+    if digits(whole) && frac.is_none_or(digits) && parts.next().is_none() && nonzero {
         return Ok(value);
     }
     Err(RenderRefusal::Malformed("resources.cpus"))
@@ -374,9 +376,37 @@ fn workspace_args(
     Ok(Some(root.to_string()))
 }
 
-fn input_args(
-    p: &Params,
+const READ_ONLY: &str = "ro,noexec,nosuid,nodev";
+
+fn input_path<'a>(
+    path: &'a str,
+    workspace: Option<&str>,
+    taken: &[&str],
+) -> Result<&'a str, RenderRefusal> {
+    if !plain_absolute(path) {
+        return Err(RenderRefusal::Malformed("files.path"));
+    }
+    let reserved = RESERVED
+        .iter()
+        .any(|r| within(r, path) || (*r != "/run/maknae" && within(path, r)));
+    let placed = [CONTAINER_CREDENTIALS, CONTAINER_NETRC]
+        .into_iter()
+        .chain(workspace)
+        .any(|r| overlaps(path, r));
+    if reserved || placed {
+        return Err(RenderRefusal::ReservedPath(path.to_string()));
+    }
+    if taken.iter().any(|t| overlaps(t, path)) {
+        return Err(RenderRefusal::Volume);
+    }
+    Ok(path)
+}
+
+fn input_args<'a>(
+    p: &Params<'a>,
     placement: &PlacementView,
+    workspace: Option<&str>,
+    mut taken: Vec<&'a str>,
     args: &mut Vec<OsString>,
 ) -> Result<(), RenderRefusal> {
     let paths = p.list("files.path")?;
@@ -385,21 +415,20 @@ fn input_args(
         return Err(RenderRefusal::Malformed("files.sha256"));
     }
     for (path, hash) in paths.iter().zip(hashes) {
-        if !plain_absolute(path) {
-            return Err(RenderRefusal::Malformed("files.path"));
-        }
+        let path = input_path(path, workspace, &taken)?;
+        taken.push(path);
         let (_, placed) = placement
             .inputs
             .iter()
             .find(|(digest, _)| digest == hash)
             .ok_or(RenderRefusal::Malformed("files.sha256"))?;
-        args.push(bind(placed, Path::new(path), "ro")?);
+        args.push(bind(placed, Path::new(path), READ_ONLY)?);
     }
     if let Some(dir) = &placement.credentials {
-        args.push(bind(dir, Path::new(CONTAINER_CREDENTIALS), "ro")?);
+        args.push(bind(dir, Path::new(CONTAINER_CREDENTIALS), READ_ONLY)?);
     }
     if let Some(netrc) = &placement.netrc {
-        args.push(bind(netrc, Path::new(CONTAINER_NETRC), "ro")?);
+        args.push(bind(netrc, Path::new(CONTAINER_NETRC), READ_ONLY)?);
     }
     if let Some(env) = &placement.env {
         args.push(arg(&[text("--env-file="), env.as_os_str()]));
@@ -407,28 +436,37 @@ fn input_args(
     Ok(())
 }
 
-fn mount_args(
-    p: &Params,
-    layout: &Layout,
+fn mount_targets<'a>(
+    p: &Params<'a>,
     workspace: Option<&str>,
-    args: &mut Vec<OsString>,
-) -> Result<(), RenderRefusal> {
-    let ephemeral = p.list("ephemeral.path")?;
+) -> Result<Vec<&'a str>, RenderRefusal> {
     let names = p.list("volumes.name")?;
-    let access = p.list("volumes.access")?;
-    let scopes = p.list("volumes.scope")?;
     let paths = p.list("volumes.path")?;
-    if [access.len(), scopes.len(), paths.len()] != [names.len(); 3] {
+    if [
+        p.list("volumes.access")?.len(),
+        p.list("volumes.scope")?.len(),
+        paths.len(),
+    ] != [names.len(); 3]
+    {
         return Err(RenderRefusal::Volume);
     }
     let mut taken: Vec<&str> = Vec::new();
-    for path in ephemeral.iter().chain(paths) {
+    for path in p.list("ephemeral.path")?.iter().chain(paths) {
         let path = mount_path(path, workspace)?;
         if taken.iter().any(|t| overlaps(t, path)) {
             return Err(RenderRefusal::Volume);
         }
         taken.push(path);
     }
+    Ok(taken)
+}
+
+fn mount_args(p: &Params, layout: &Layout, args: &mut Vec<OsString>) -> Result<(), RenderRefusal> {
+    let ephemeral = p.list("ephemeral.path")?;
+    let names = p.list("volumes.name")?;
+    let access = p.list("volumes.access")?;
+    let scopes = p.list("volumes.scope")?;
+    let paths = p.list("volumes.path")?;
     for path in ephemeral {
         separator_free(OsStr::new(path))?;
         args.push(arg(&[
@@ -495,6 +533,12 @@ fn baseline_args(base: &Baseline, layout: &Layout, name: &str) -> Vec<OsString> 
             format!("--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={}", base.tmp_size),
             format!("--tmpfs={CONTAINER_HOME}:rw,noexec,nosuid,nodev,mode=0700,U"),
             format!("--env=HOME={CONTAINER_HOME}"),
+            "--entrypoint=".into(),
+            "--image-volume=ignore".into(),
+            "--no-healthcheck".into(),
+            "--systemd=false".into(),
+            "--no-hosts".into(),
+            "--http-proxy=false".into(),
         ]
         .map(OsString::from),
     );
@@ -538,12 +582,19 @@ pub fn render(
     let argv = p.list("argv")?;
     let mut args = global_args(layout)?;
     args.extend(baseline_args(base, layout, name));
-    if p.str("stdin.sha256")?.is_some() {
-        args.push("--interactive".into());
+    match (p.str("stdin.sha256")?, &placement.stdin) {
+        (Some(_), Some(_)) => args.push("--interactive".into()),
+        (None, None) => {}
+        _ => return Err(RenderRefusal::Stdin),
     }
     let workspace = workspace_args(&p, layout, masks, &mut args)?;
-    input_args(&p, placement, &mut args)?;
-    mount_args(&p, layout, workspace.as_deref(), &mut args)?;
+    let taken = mount_targets(&p, workspace.as_deref())?;
+    input_args(&p, placement, workspace.as_deref(), taken, &mut args)?;
+    mount_args(&p, layout, &mut args)?;
+    args.push(arg(&[
+        text("--workdir="),
+        text(workspace.as_deref().unwrap_or(CONTAINER_HOME)),
+    ]));
     if let Some(value) = p.str("resources.cpus")? {
         args.push(format!("--cpus={}", cpus(value)?).into());
     }
@@ -686,11 +737,18 @@ mod tests {
             env: Some("/run/maknae-launch/1000/l-1/placed/env".into()),
             credentials: Some("/run/maknae-launch/1000/l-1/placed/credentials".into()),
             netrc: Some("/run/maknae-launch/1000/l-1/placed/netrc".into()),
-            stdin: Some("/run/maknae-launch/1000/l-1/placed/stdin".into()),
+            stdin: None,
             inputs: vec![(
                 DIGEST.to_string(),
                 format!("/run/maknae-launch/1000/l-1/placed/inputs/{DIGEST}").into(),
             )],
+        }
+    }
+
+    fn fed() -> PlacementView {
+        PlacementView {
+            stdin: Some("/run/maknae-launch/1000/l-1/placed/stdin".into()),
+            ..placed()
         }
     }
 
@@ -732,8 +790,8 @@ mod tests {
                 MaskSet::default(),
             ),
             (launch(&[]), rootful.clone(), placed(), masks()),
-            (shaped.clone(), base(), placed(), masks()),
-            (shaped, rootful, placed(), MaskSet::default()),
+            (shaped.clone(), base(), fed(), masks()),
+            (shaped, rootful, fed(), MaskSet::default()),
             (rust_build(), base(), placed(), masks()),
             (none, base(), PlacementView::default(), MaskSet::default()),
         ]
@@ -767,6 +825,12 @@ mod tests {
             "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m",
             "--tmpfs=/home/maknae:rw,noexec,nosuid,nodev,mode=0700,U",
             "--env=HOME=/home/maknae",
+            "--entrypoint=",
+            "--image-volume=ignore",
+            "--no-healthcheck",
+            "--systemd=false",
+            "--no-hosts",
+            "--http-proxy=false",
         ]);
         want.into_iter().map(String::from).collect()
     }
@@ -777,6 +841,7 @@ mod tests {
         want.extend(
             [
                 "--volume=/home/alice/ws:/home/alice/ws:rw,noexec,nosuid,nodev",
+                "--workdir=/home/alice/ws",
                 &image(),
                 "cargo",
                 "build",
@@ -789,6 +854,17 @@ mod tests {
             let got = go_with(&ob, &base, &layout(), &placement, &masks).unwrap();
             let want = baseline_args(base.rootless);
             assert_eq!(got[..want.len()], want[..]);
+            let workdir = match ob.params.get("workspace.root") {
+                Some(WireAttr::Str(root)) => format!("--workdir={root}"),
+                _ => "--workdir=/home/maknae".to_string(),
+            };
+            let at = got.iter().position(|a| a.starts_with("--workdir")).unwrap();
+            assert_eq!(got[at], workdir);
+            assert!(!got[at + 1..].iter().any(|a| a.starts_with("--workdir")));
+            assert_eq!(
+                got.iter().filter(|a| a.starts_with("--entrypoint")).count(),
+                1
+            );
             assert_eq!(base.tmp_size, "256m");
             assert_eq!(base.pids_limit, 1024);
         }
@@ -813,7 +889,7 @@ mod tests {
             ("resources.cpus", s("2")),
             ("resources.memory", s("512Mi")),
         ]);
-        let got = go_with(&ob, &base(), &layout(), &placed(), &masks()).unwrap();
+        let got = go_with(&ob, &base(), &layout(), &fed(), &masks()).unwrap();
         let mut want = baseline_args(true);
         want.extend(
             [
@@ -824,13 +900,14 @@ mod tests {
                 "--volume=/run/maknae-launch/1000/empty:/home/alice/ws/.env:ro",
                 "--volume=/run/maknae-launch/1000/empty:/home/alice/ws/app/.env:ro",
                 "--volume=/run/maknae-launch/1000/empty:/home/alice/ws/run/sock:ro",
-                &format!("--volume=/run/maknae-launch/1000/l-1/placed/inputs/{DIGEST}:/run/maknae/slots/body:ro"),
-                "--volume=/run/maknae-launch/1000/l-1/placed/credentials:/run/maknae/credentials:ro",
-                "--volume=/run/maknae-launch/1000/l-1/placed/netrc:/home/maknae/.netrc:ro",
+                &format!("--volume=/run/maknae-launch/1000/l-1/placed/inputs/{DIGEST}:/run/maknae/slots/body:ro,noexec,nosuid,nodev"),
+                "--volume=/run/maknae-launch/1000/l-1/placed/credentials:/run/maknae/credentials:ro,noexec,nosuid,nodev",
+                "--volume=/run/maknae-launch/1000/l-1/placed/netrc:/home/maknae/.netrc:ro,noexec,nosuid,nodev",
                 "--env-file=/run/maknae-launch/1000/l-1/placed/env",
                 "--tmpfs=/root:rw,noexec,nosuid,nodev,mode=0700,U",
                 "--volume=/var/lib/maknae-launch/1000/volumes/tasker-agents-hobi/cargo_registry:/usr/local/cargo/registry:ro,noexec,nosuid,nodev",
                 "--volume=/var/lib/maknae-launch/1000/volumes/task-0a1b/cargo_target:/var/cache/cargo-target:rw,noexec,nosuid,nodev",
+                "--workdir=/home/alice/ws",
                 "--cpus=2",
                 "--memory=536870912",
                 &image(),
@@ -857,6 +934,13 @@ mod tests {
             "label=disable",
             ":z",
             ":Z",
+            "--systemd=true",
+            "--systemd=always",
+            "--health-",
+            "--image-volume=bind",
+            "--image-volume=tmpfs",
+            "--http-proxy=true",
+            "--dns",
         ];
         for (ob, base, placement, masks) in fixtures() {
             let got = go_with(&ob, &base, &layout(), &placement, &masks).unwrap();
@@ -1140,6 +1224,9 @@ mod tests {
             assert!(is_classified(key));
         }
         assert!(!is_classified("sentinel-807-key"));
+        for key in ["task", "conversation"] {
+            assert!(RENDERED.contains(&key), "{key}");
+        }
         for key in fixtures()
             .iter()
             .flat_map(|f| f.0.params.keys().cloned().collect::<Vec<_>>())
@@ -1510,8 +1597,8 @@ mod tests {
         assert_eq!(
             volumes(&got)[1..3],
             [
-                format!("{input}:/run/maknae/slots/body:ro"),
-                format!("{input}:/run/maknae/slots/notes:ro"),
+                format!("{input}:/run/maknae/slots/body:ro,noexec,nosuid,nodev"),
+                format!("{input}:/run/maknae/slots/notes:ro,noexec,nosuid,nodev"),
             ]
         );
         let other = "f".repeat(64);
@@ -1546,6 +1633,110 @@ mod tests {
         assert!(!bare.iter().any(|a| a.contains("/run/maknae/credentials")));
         assert!(!bare.iter().any(|a| a.contains(".netrc")));
         assert!(!has(&bare, "--interactive"));
+    }
+
+    #[test]
+    fn an_input_over_a_reserved_or_mounted_path_is_refused() {
+        let input = |paths: &[&str], extra: &[(&str, WireAttr)]| {
+            let hashes: Vec<&str> = paths.iter().map(|_| DIGEST).collect();
+            let mut pairs = vec![("files.path", l(paths)), ("files.sha256", l(&hashes))];
+            pairs.extend(extra.iter().cloned());
+            go_with(
+                &launch(&pairs),
+                &base(),
+                &layout(),
+                &placed(),
+                &MaskSet::default(),
+            )
+        };
+        for path in [
+            "/run/maknae/credentials",
+            "/run/maknae/credentials/token",
+            "/run/maknae",
+            "/run",
+            "/home/maknae/.netrc",
+            "/home/maknae/body",
+            "/home/maknae",
+            "/home",
+            "/tmp/body",
+            "/var/run/body",
+            "/proc/body",
+            "/dev/body",
+            "/sys/body",
+            WS,
+            "/home/alice/ws/body",
+            "/home/alice",
+        ] {
+            assert_eq!(
+                input(&[path], &[]),
+                Err(RenderRefusal::ReservedPath(path.into())),
+                "{path}"
+            );
+        }
+        let volume = [
+            ("volumes.name", l(&["v"])),
+            ("volumes.access", l(&["rw"])),
+            ("volumes.scope", l(&["task"])),
+            ("volumes.path", l(&["/opt/v"])),
+            ("task", s("t")),
+        ];
+        for path in ["/opt/v", "/opt/v/body", "/opt"] {
+            assert_eq!(
+                input(&[path], &volume),
+                Err(RenderRefusal::Volume),
+                "{path}"
+            );
+            assert_eq!(
+                input(&[path], &[("ephemeral.path", l(&["/opt/v"]))]),
+                Err(RenderRefusal::Volume),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            input(&["/opt/a", "/opt/a"], &[]),
+            Err(RenderRefusal::Volume)
+        );
+        assert_eq!(
+            input(&["/opt/a", "/opt/a/b"], &[]),
+            Err(RenderRefusal::Volume)
+        );
+        for paths in [
+            &["/run/maknae/slots/body"][..],
+            &["/run/maknae/slots/body", "/run/maknae/slots/notes"],
+            &["/opt/vx"],
+        ] {
+            assert!(input(paths, &volume).is_ok(), "{paths:?}");
+        }
+    }
+
+    #[test]
+    fn a_stdin_digest_and_a_placed_stdin_go_together() {
+        let fed_ob = launch(&[("stdin.sha256", s(DIGEST))]);
+        assert_eq!(
+            go_with(&fed_ob, &base(), &layout(), &placed(), &MaskSet::default()),
+            Err(RenderRefusal::Stdin)
+        );
+        assert_eq!(
+            go_with(
+                &launch(&[]),
+                &base(),
+                &layout(),
+                &fed(),
+                &MaskSet::default()
+            ),
+            Err(RenderRefusal::Stdin)
+        );
+        let got = go_with(&fed_ob, &base(), &layout(), &fed(), &MaskSet::default()).unwrap();
+        assert!(has(&got, "--interactive"));
+        let got = go_with(
+            &launch(&[]),
+            &base(),
+            &layout(),
+            &placed(),
+            &MaskSet::default(),
+        )
+        .unwrap();
+        assert!(!has(&got, "--interactive"));
     }
 
     #[test]
@@ -1605,8 +1796,10 @@ mod tests {
         assert!(text.iter().any(|a| a.starts_with("--env-file=")));
         assert!(text
             .iter()
-            .any(|a| a.ends_with(":/run/maknae/credentials:ro")));
-        assert!(text.iter().any(|a| a.ends_with(":/home/maknae/.netrc:ro")));
+            .any(|a| a.ends_with(":/run/maknae/credentials:ro,noexec,nosuid,nodev")));
+        assert!(text
+            .iter()
+            .any(|a| a.ends_with(":/home/maknae/.netrc:ro,noexec,nosuid,nodev")));
         placement.wipe();
     }
 
@@ -1684,11 +1877,13 @@ mod tests {
                 "{memory}"
             );
         }
-        for cpus in ["1", "0.5", "12.25"] {
+        for cpus in ["1", "0.5", "12.25", "10", "0.01"] {
             let got = go(&launch(&[("resources.cpus", s(cpus))])).unwrap();
             assert!(has(&got, &format!("--cpus={cpus}")));
         }
-        for cpus in ["", ".5", "1.", "1.2.3", "a", "-1", "1e3"] {
+        for cpus in [
+            "", ".5", "1.", "1.2.3", "a", "-1", "1e3", "0", "0.0", "00", "0.000", "-0.5",
+        ] {
             assert_eq!(
                 go(&launch(&[("resources.cpus", s(cpus))])),
                 Err(RenderRefusal::Malformed("resources.cpus")),

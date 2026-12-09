@@ -70,6 +70,7 @@ pub fn containers_conf() -> String {
          events_logger = \"none\"\n\
          helper_binaries_dir = [{helpers}]\n\
          hooks_dir = []\n\
+         image_volume_mode = \"ignore\"\n\
          remote = false\n\
          runtime = \"crun\"\n\
          \n\
@@ -279,6 +280,7 @@ mod tests {
              events_logger = \"none\"\n\
              helper_binaries_dir = [\"/usr/libexec/podman\"]\n\
              hooks_dir = []\n\
+             image_volume_mode = \"ignore\"\n\
              remote = false\n\
              runtime = \"crun\"\n\
              \n\

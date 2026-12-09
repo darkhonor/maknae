@@ -1,0 +1,214 @@
+#![allow(clippy::disallowed_methods)]
+
+use maknae_io::mask_walk::MaskSet;
+use maknae_io::placement::PlacementView;
+use maknae_io::program::{command_clean, Program};
+use maknae_launch::podman::conf::{config_tree, spawn_env, ConfigEntry, SpawnDirs};
+use maknae_launch::podman::render::{render, Baseline, Layout};
+use maknae_proto::{WireAttr, WireObligation};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+const BASE_IMAGE: &str =
+    "docker.io/library/alpine@sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9bea4045fa6c8c44de311d1";
+const NAME: &str = "maknae-live-807";
+
+const CONTAINERFILE: &str = "FROM docker.io/library/alpine@sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9bea4045fa6c8c44de311d1\n\
+ENTRYPOINT [\"/bin/echo\", \"sentinel-807-entrypoint\"]\n\
+CMD [\"sentinel-807-cmd\"]\n";
+
+struct Scratch {
+    dir: tempfile::TempDir,
+    global: Vec<OsString>,
+    env: Vec<(&'static str, OsString)>,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let env: Vec<(&str, &std::ffi::OsStr)> =
+            self.env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+        let _ = command_clean(Program::Podman, &env)
+            .args(&self.global)
+            .args(["rm", "--force", NAME])
+            .output();
+        let _ = command_clean(Program::Podman, &env)
+            .args(["unshare", "rm", "-rf"])
+            .arg(self.dir.path())
+            .output();
+    }
+}
+
+fn delegated_cgroup() -> String {
+    let own = fs::read_to_string("/proc/self/cgroup").unwrap();
+    let own = own
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .unwrap()
+        .to_string();
+    let dir = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
+    let leaf = dir.join("leaf");
+    fs::create_dir_all(&leaf).expect("run in a systemd unit with Delegate=yes");
+    for pid in fs::read_to_string(dir.join("cgroup.procs"))
+        .unwrap()
+        .lines()
+    {
+        let _ = fs::write(leaf.join("cgroup.procs"), pid);
+    }
+    fs::write(dir.join("cgroup.subtree_control"), "+pids +memory +cpu")
+        .expect("enable the delegated controllers");
+    own
+}
+
+fn ok(out: std::process::Output, what: &str) -> String {
+    assert!(
+        out.status.success(),
+        "{what}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+#[ignore = "needs rootless podman (.58)"]
+fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
+    let cgroup = delegated_cgroup();
+    let dir = tempfile::tempdir().unwrap();
+    let b = dir.path().to_path_buf();
+    let at = |rel: &str| -> PathBuf { b.join(rel) };
+    for d in [
+        "config", "xdg", "tmp", "store", "root", "runroot", "volumes", "empty.d", "ctx",
+    ] {
+        fs::create_dir(at(d)).unwrap();
+    }
+    fs::set_permissions(at("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(at("empty"), b"").unwrap();
+    fs::write(at("ctx/Containerfile"), CONTAINERFILE).unwrap();
+
+    let layout = Layout {
+        root: at("root"),
+        runroot: at("runroot"),
+        image_store: at("store"),
+        cgroup_parent: format!("{cgroup}/launch-1"),
+        volumes: at("volumes"),
+        empty_file: at("empty"),
+        empty_dir: at("empty.d"),
+    };
+    let dirs = SpawnDirs {
+        config: at("config"),
+        runtime: at("xdg"),
+        tmp: at("tmp"),
+    };
+    for entry in config_tree(&layout, &BTreeMap::new(), &[]) {
+        match entry {
+            ConfigEntry::Dir(rel) => fs::create_dir_all(dirs.config.join(rel)).unwrap(),
+            ConfigEntry::File(rel, body) => fs::write(dirs.config.join(rel), body).unwrap(),
+        }
+    }
+    let mut scratch = Scratch {
+        dir,
+        global: Vec::new(),
+        env: spawn_env(&dirs),
+    };
+
+    let store = |sub: &[&str]| {
+        let env: Vec<(&str, &std::ffi::OsStr)> = scratch
+            .env
+            .iter()
+            .map(|(k, v)| (*k, v.as_os_str()))
+            .collect();
+        let mut cmd = command_clean(Program::Podman, &env);
+        cmd.arg(format!("--root={}", layout.image_store.display()))
+            .arg(format!("--runroot={}", at("build-rr").display()))
+            .args(sub);
+        cmd
+    };
+    ok(
+        store(&["pull", "--quiet", BASE_IMAGE]).output().unwrap(),
+        "pull",
+    );
+    let ctx = at("ctx");
+    ok(
+        store(&["build", "--quiet", "--tag=localhost/sentinel-807-entry:1"])
+            .arg(&ctx)
+            .output()
+            .unwrap(),
+        "build",
+    );
+    let digest = ok(
+        store(&[
+            "image",
+            "inspect",
+            "--format={{.Digest}}",
+            "localhost/sentinel-807-entry:1",
+        ])
+        .output()
+        .unwrap(),
+        "inspect",
+    );
+
+    let params: BTreeMap<String, WireAttr> = [
+        (
+            "image.ref",
+            WireAttr::Str(format!("localhost/sentinel-807-entry@{}", digest.trim())),
+        ),
+        ("isolation", WireAttr::Str("container".into())),
+        ("network.via", WireAttr::Str("none".into())),
+        ("workspace.mode", WireAttr::Str("none".into())),
+        ("program", WireAttr::Str("sh".into())),
+        (
+            "argv",
+            WireAttr::List(vec!["-c".into(), "echo sentinel-807-signed; pwd".into()]),
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let signed = WireObligation {
+        id: "tool.launch".into(),
+        params,
+        signature: None,
+    };
+    let meta = fs::metadata(&b).unwrap();
+    let argv = render(
+        &signed,
+        &Baseline::new(meta.uid(), meta.gid(), true),
+        &layout,
+        &PlacementView::default(),
+        &MaskSet::default(),
+        NAME,
+    )
+    .unwrap();
+    let create = argv.iter().position(|a| a == "create").unwrap();
+    scratch.global = argv[..create].to_vec();
+    let env: Vec<(&str, &std::ffi::OsStr)> = scratch
+        .env
+        .iter()
+        .map(|(k, v)| (*k, v.as_os_str()))
+        .collect();
+
+    ok(
+        command_clean(Program::Podman, &env)
+            .args(&argv)
+            .output()
+            .unwrap(),
+        "create",
+    );
+    let out = ok(
+        command_clean(Program::Podman, &env)
+            .args(&scratch.global)
+            .args(["start", "--attach", NAME])
+            .output()
+            .unwrap(),
+        "start",
+    );
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["sentinel-807-signed", "/home/maknae"],
+        "{out}"
+    );
+    assert!(!out.contains("sentinel-807-entrypoint"), "{out}");
+    assert!(!out.contains("sentinel-807-cmd"), "{out}");
+}
