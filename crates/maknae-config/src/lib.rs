@@ -165,7 +165,9 @@ pub use grammar::{
 };
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use grammar::{load_grammars_with_requirement, GrammarRequirement};
-pub use launch_file::{load_launch_file, parse_launch_file, LaunchFile, LAUNCH_FILE};
+pub use launch_file::{
+    load_launch_file, parse_launch_file, ImageChecks, KeyFormat, LaunchFile, SiteKey, LAUNCH_FILE,
+};
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use maknae_io::TargetRequired;
 pub use maknae_security::{ClassificationPolicy, Level};

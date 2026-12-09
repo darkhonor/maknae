@@ -1091,6 +1091,7 @@ mod linux {
         ];
         let site = LaunchFile {
             allow_unencrypted_swap: true,
+            ..LaunchFile::default()
         };
         let b = boot_with(&r, dir.path(), site, &swaps, true, inputs(&r)).expect("a boot");
         assert_eq!(b.warnings.len(), 2, "{:?}", b.warnings);

@@ -3,11 +3,11 @@
 use crate::conversation::scope::{match_forge, Matched};
 use crate::handler::Stamp;
 use crate::run::lower_hex;
+use crate::task_store::RootTasker;
 use crate::tool_call::Work;
 use maknae_config::{
     canonical_json, personal_forge, ArgvToken, AuthorizedForge, CredentialClass, ForgeSet,
-    Rendered, Shape, Site, ToolCommand, ToolEntry, ToolNetwork, ToolVolumeScope,
-    ToolWorkspaceAccess, Value,
+    Rendered, Shape, Site, ToolCommand, ToolEntry, ToolNetwork, ToolWorkspaceAccess, Value,
 };
 use maknae_forge::CredentialForge;
 use maknae_proto::launch::VIA_PROXY;
@@ -147,12 +147,18 @@ fn fixed(launch: &Launch) -> Result<Attributes, NoImage> {
     );
     p.insert(
         key::VOLUMES_SCOPE,
-        list(
-            volumes
-                .values()
-                .map(|v| v.scope.map_or("", ToolVolumeScope::as_str)),
-        ),
+        list(volumes.values().map(|v| v.scope.as_str())),
     );
+    p.insert(
+        key::VOLUMES_PATH,
+        list(volumes.values().map(|v| v.path.as_str())),
+    );
+    if !entry.ephemeral.is_empty() {
+        p.insert(
+            key::EPHEMERAL_PATH,
+            list(entry.ephemeral.iter().map(String::as_str)),
+        );
+    }
     Ok(p)
 }
 
@@ -261,6 +267,19 @@ fn own_credential(
     ])
 }
 
+fn task_partition(per_call: &PerCall) -> Option<String> {
+    match (per_call.work, per_call.stamp) {
+        (Work::Task(cited), _) => Some(cited.root.partition()),
+        (Work::Uncited | Work::Conversation(_), Stamp::Client) => Some(
+            RootTasker::Person {
+                uid: per_call.subject_uid,
+            }
+            .partition(),
+        ),
+        (Work::Uncited | Work::Conversation(_), Stamp::Agent { .. }) => None,
+    }
+}
+
 pub(crate) fn launch_obligation(
     launch: &Launch,
     per_call: &PerCall,
@@ -315,6 +334,9 @@ pub(crate) fn launch_obligation(
     }
     if let Some(task) = &per_call.task {
         p.insert(key::TASK, text(task));
+    }
+    if let Some(partition) = task_partition(per_call) {
+        p.insert(key::TASK_PARTITION, text(partition));
     }
     p.insert(
         key::SUBJECT_UID,
@@ -518,13 +540,14 @@ mod tests {
         .unwrap();
         assert_eq!(ob.id, "tool.launch");
         let p = &ob.params;
-        let want: [(&str, AttrValue); 28] = [
+        let want: [(&str, AttrValue); 30] = [
             (
                 "argv",
                 s(&["pr", "comment", "42", "-R", "octo/repo", "--body-file", "-"]),
             ),
             ("credential", str_("post")),
             ("entry", str_("gh-post")),
+            ("ephemeral.path", s(&["/var/run/gh", "/root"])),
             ("executes_workspace", AttrValue::Bool(false)),
             ("forge.base", set(&["read", "review"])),
             ("forge.head", set(&["push-head"])),
@@ -551,7 +574,8 @@ mod tests {
             ("timeout", str_("2m")),
             ("volumes.access", s(&["rw", "ro"])),
             ("volumes.name", s(&["cache", "tmp"])),
-            ("volumes.scope", s(&["task", ""])),
+            ("volumes.path", s(&["/var/cache/gh", "/opt/tmp"])),
+            ("volumes.scope", s(&["task", "tasker"])),
             ("workspace.mode", str_("ro")),
         ];
         let mut expected = Attributes::new();
@@ -591,12 +615,100 @@ mod tests {
             ("subject.uid", AttrValue::Int(1001)),
             ("volumes.access", s(&[])),
             ("volumes.name", s(&[])),
+            ("volumes.path", s(&[])),
             ("volumes.scope", s(&[])),
             ("workspace.mode", str_("none")),
         ] {
             expected.insert(k, v);
         }
         assert_eq!(p, &expected, "{:?}", keys(p));
+    }
+
+    fn partition_of(per_call: &PerCall) -> Option<String> {
+        let c = catalog();
+        let scratch = c.entry("scratch").unwrap();
+        let open = open_call(scratch, "cargo", &[]);
+        let ob = launch_obligation(&open, per_call).unwrap();
+        ob.params.str(key::TASK_PARTITION).map(str::to_string)
+    }
+
+    #[test]
+    fn a_tasker_scope_partition_is_the_root_taskers() {
+        let person = crate::test_fixtures::cited_task(Vec::new());
+        assert_eq!(person.root, RootTasker::Person { uid: 1000 });
+        let mut agent = person.clone();
+        agent.root = RootTasker::Agent {
+            agent: "sentinel-807-jin".into(),
+        };
+        for (cited, want) in [(&person, "users/1000"), (&agent, "agents/sentinel-807-jin")] {
+            for stamp in [&*AGENT, &Stamp::Client] {
+                let mut pc = per_call("/w", Some("t-1"), 4321);
+                pc.stamp = stamp;
+                pc.work = Work::Task(cited);
+                assert_eq!(partition_of(&pc).as_deref(), Some(want));
+            }
+        }
+    }
+
+    #[test]
+    fn an_operators_partition_is_their_own_uid() {
+        let mut pc = per_call("/w", None, 4321);
+        pc.stamp = &Stamp::Client;
+        assert_eq!(partition_of(&pc).as_deref(), Some("users/4321"));
+        pc.subject_uid = 0;
+        assert_eq!(partition_of(&pc).as_deref(), Some("users/0"));
+        let agent = per_call("/w", None, 4321);
+        assert_eq!(partition_of(&agent), None);
+    }
+
+    #[test]
+    fn the_sealed_obligation_signs_volume_paths_ephemeral_paths_and_the_task_partition() {
+        use maknae_proto::WireAttr;
+        let c = catalog();
+        let call = comment(&c, "LGTM", "42");
+        let cited = crate::test_fixtures::cited_task(Vec::new());
+        let mut pc = per_call("/w", Some("t-7"), 1000);
+        pc.work = Work::Task(&cited);
+        let ob = launch_obligation(&call, &pc).unwrap();
+        let identity = maknae_io::DirectoryIdentity { dev: 7, ino: 11 };
+        let sealed = crate::tool_invoke::seal(
+            vec![ob],
+            None,
+            Some(identity),
+            1_000,
+            &crate::task::UnverifiedSigner,
+        )
+        .unwrap();
+        let signed = &sealed.obligation;
+        assert!(signed.signature.is_some());
+        let list = |v: &[&str]| WireAttr::List(v.iter().map(|t| (*t).to_string()).collect());
+        let p = &signed.params;
+        assert_eq!(p.get(key::VOLUMES_NAME), Some(&list(&["cache", "tmp"])));
+        assert_eq!(
+            p.get(key::VOLUMES_PATH),
+            Some(&list(&["/var/cache/gh", "/opt/tmp"]))
+        );
+        assert_eq!(
+            p.get(key::EPHEMERAL_PATH),
+            Some(&list(&["/var/run/gh", "/root"]))
+        );
+        assert_eq!(
+            p.get(key::TASK_PARTITION),
+            Some(&WireAttr::Str("users/1000".into()))
+        );
+
+        let scratch = c.entry("scratch").unwrap();
+        let open = open_call(scratch, "cargo", &[]);
+        let mut timed = launch_obligation(&open, &per_call("/w", None, 1)).unwrap();
+        timed.params.insert(key::TIMEOUT, str_("5m"));
+        let sealed =
+            crate::tool_invoke::seal(vec![timed], None, None, 0, &crate::task::UnverifiedSigner)
+                .unwrap();
+        let p = &sealed.obligation.params;
+        assert_eq!(p.get(key::VOLUMES_PATH), Some(&list(&[])));
+        for absent in [key::EPHEMERAL_PATH, key::TASK_PARTITION] {
+            assert_eq!(p.get(absent), None, "{absent}");
+        }
     }
 
     #[test]
@@ -807,8 +919,11 @@ mod tests {
             e.volumes.get_mut("tmp").unwrap().access = maknae_config::ToolVolumeAccess::Rw
         });
         variant(&|e| {
-            e.volumes.get_mut("tmp").unwrap().scope = Some(maknae_config::ToolVolumeScope::Tasker)
+            e.volumes.get_mut("tmp").unwrap().scope = maknae_config::ToolVolumeScope::Task
         });
+        variant(&|e| e.volumes.get_mut("tmp").unwrap().path = "/opt/other".into());
+        variant(&|e| e.ephemeral.clear());
+        variant(&|e| e.ephemeral.reverse());
         variant(&|e| e.commands.get_mut("gh").unwrap().timeout = None);
         variant(&|e| e.commands.get_mut("gh").unwrap().output = None);
         let distinct: BTreeSet<&String> = each.iter().collect();
@@ -1021,7 +1136,7 @@ mod tests {
         "files.sha256",
     ];
 
-    const NOT_RENDERED: [&str; 23] = [
+    const NOT_RENDERED: [&str; 26] = [
         "entry",
         "executes_workspace",
         "image.verify.signature",
@@ -1044,7 +1159,10 @@ mod tests {
         "volumes.name",
         "volumes.access",
         "volumes.scope",
+        "volumes.path",
+        "ephemeral.path",
         "task",
+        "task.partition",
     ];
 
     #[derive(Debug, Default, PartialEq, Eq)]
