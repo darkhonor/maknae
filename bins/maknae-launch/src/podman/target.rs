@@ -1306,6 +1306,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_input_file_the_obligation_does_not_name_is_never_placed() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let body = || Zeroizing::new(b"sentinel-807-input".to_vec());
+        let unnamed = LaunchInputs {
+            stdin: None,
+            files: vec![("/run/maknae/slots/other".into(), body())],
+        };
+        let mut undigested = r.signed.clone();
+        undigested
+            .params
+            .insert("files.path".into(), l(&["/run/maknae/slots/body"]));
+        let named = LaunchInputs {
+            stdin: None,
+            files: vec![("/run/maknae/slots/body".into(), body())],
+        };
+        for (signed, inputs) in [(&r.signed, &unnamed), (&undigested, &named)] {
+            let placed = b.podman.place(
+                &b.hex(),
+                &LaunchRequest {
+                    admitted: &r.admitted,
+                    signed,
+                    credentials: &r.credentials,
+                    inputs,
+                    workspace: None,
+                },
+            );
+            assert!(matches!(placed, Err(TargetError::Placement)));
+        }
+        assert!(!b.dir().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_test_pause_holds_the_launch_at_its_step_only() {
         for (step, done) in [(Step::Image, 0), (Step::Created, 1)] {
             let b = Arc::new(bench());
@@ -1358,6 +1391,12 @@ mod tests {
         assert_eq!(refused(&b, &r).await, TargetError::Mask);
         assert!(b.exec.calls().is_empty());
         assert!(!b.dir().exists());
+        let b = bench();
+        std::os::unix::fs::symlink("/etc", b.ws.join("link")).unwrap();
+        let link = format!("{}/link", b.ws.display());
+        let r = b.request(&[("workspace.mask", l(&[&link]))], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Mask, "a masked link");
+        assert!(b.exec.calls().is_empty());
         let b = bench();
         let r = b.request(&[("isolation", s("vm"))], false);
         assert_eq!(refused(&b, &r).await, TargetError::Render);

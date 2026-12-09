@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use rustix::fs::{Mode, OFlags, CWD};
+use rustix::process::Pid;
 
 use crate::anchor::{read_absolute, StrategyPref};
 use crate::checks::TargetRequired;
@@ -69,17 +70,18 @@ pub fn reach(pid: u32, path: &Path) -> io::Result<Reached> {
     })
 }
 
-fn pid_in(text: &[u8]) -> io::Result<i32> {
+fn pid_in(text: &[u8]) -> io::Result<Pid> {
     std::str::from_utf8(text)
         .ok()
         .map(str::trim)
         .and_then(|t| t.parse::<i32>().ok())
         .filter(|p| *p > 1)
+        .and_then(Pid::from_raw)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not a pid"))
 }
 
-fn comm_of(pid: i32) -> io::Result<Vec<u8>> {
-    let path = format!("/proc/{pid}/comm");
+fn comm_of(pid: Pid) -> io::Result<Vec<u8>> {
+    let path = format!("/proc/{}/comm", pid.as_raw_nonzero());
     let fd = rustix::fs::openat(
         CWD,
         path.as_str(),
@@ -112,8 +114,7 @@ pub fn end_named(pid_file: &Path, comm: &str) -> io::Result<bool> {
         Err(e) => return Err(io::Error::other(e.to_string())),
     };
     let pid = pid_in(&text)?;
-    let raw = rustix::process::Pid::from_raw(pid).ok_or_else(|| invalid("not a pid"))?;
-    let pidfd = match rustix::process::pidfd_open(raw, rustix::process::PidfdFlags::empty()) {
+    let pidfd = match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::SRCH) => return Ok(false),
         Err(e) => return Err(e.into()),
@@ -123,11 +124,8 @@ pub fn end_named(pid_file: &Path, comm: &str) -> io::Result<bool> {
     if !named {
         return Ok(false);
     }
-    match rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL) {
-        Ok(()) => Ok(true),
-        Err(rustix::io::Errno::SRCH) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+    rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -234,5 +232,26 @@ mod tests {
             end_named(&at, "sleep").is_err(),
             "a writable pid file is refused"
         );
+        let at = pid_file(&dir, &i32::MAX.to_string());
+        assert!(!end_named(&at, "sleep").unwrap(), "no such process");
+    }
+
+    #[test]
+    fn a_thread_id_is_not_a_process_to_end() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let link = std::fs::read_link("/proc/thread-self").unwrap();
+            let tid = link.file_name().unwrap().to_string_lossy().into_owned();
+            tid_tx.send(tid).unwrap();
+            let _ = done_rx.recv();
+        });
+        let tid = tid_rx.recv().unwrap();
+        let at = pid_file(&dir, &tid);
+        assert!(end_named(&at, "sleep").is_err());
+        done_tx.send(()).unwrap();
+        thread.join().unwrap();
     }
 }
