@@ -1538,7 +1538,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_mask_ancestor_replaced_after_the_walk_refuses() {
-        for swapped in [false, true] {
+        for swapped in [true, false] {
             let b = bench();
             std::fs::create_dir_all(b.ws.join("a/b")).unwrap();
             std::fs::write(b.ws.join("a/b/secret"), b"sentinel-807-secret").unwrap();

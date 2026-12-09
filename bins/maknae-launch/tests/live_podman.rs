@@ -713,6 +713,17 @@ async fn the_subjects_container_config_changes_nothing() {
     let config = hostile("XDG_CONFIG_HOME");
     let docker = hostile("DOCKER_CONFIG");
     assert!(std::env::var_os("CONTAINER_HOST").is_some());
+    for at in [
+        &config,
+        &docker,
+        &home.join(".config"),
+        &home.join(".docker"),
+    ] {
+        assert!(
+            !at.exists(),
+            "{at:?} is planted by this test, so it starts absent"
+        );
+    }
     let recorder = Arc::new(Recorder::default());
     let h = live_with(Arc::clone(&recorder) as Arc<dyn Exec>);
     let script = "ls -A / > root_listed; grep CapEff /proc/self/status > caps";
