@@ -1985,6 +1985,22 @@ mod tests {
             )
             .unwrap();
             assert_eq!(conf.contains("127.0.0.1:5807"), plain, "{conf}");
+            let config = SpawnDirs::within(&b.dir()).config;
+            for entry in config_tree(
+                &Roots::within(&b.dir()),
+                &b.podman.site.images.lookaside,
+                &[],
+            ) {
+                if let ConfigEntry::File(rel, body) = entry {
+                    if rel != Path::new(crate::podman::conf::REGISTRIES_CONF) {
+                        assert_eq!(
+                            std::fs::read_to_string(config.join(&rel)).unwrap(),
+                            body,
+                            "{rel:?}"
+                        );
+                    }
+                }
+            }
             let cosign = b.call("verify-attestation");
             assert_eq!(
                 cosign.args.contains(&"--allow-http-registry=true".into()),

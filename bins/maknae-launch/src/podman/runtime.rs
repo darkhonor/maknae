@@ -566,10 +566,9 @@ pub fn repository(image_ref: &str) -> &str {
     let name = image_ref
         .split_once('@')
         .map_or(image_ref, |(name, _)| name);
-    let last = name.rfind('/').map_or(0, |at| at + 1);
-    match name[last..].find(':') {
-        Some(tag) => &name[..last + tag],
-        None => name,
+    match name.rsplit_once(':') {
+        Some((repository, tag)) if !tag.contains('/') => repository,
+        _ => name,
     }
 }
 
