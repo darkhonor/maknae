@@ -248,3 +248,15 @@ A choice that constrains future work — an interface, a security property, a vo
 Issue #158 includes an opt-in test using two existing non-root development accounts. Build `cargo test -p maknae-io --test subject_mutations --no-run`, then run the emitted test binary as root with `MAKNAE_TEST_SUBJECT` and `MAKNAE_TEST_SERVICE` set, selecting `--ignored --exact distinct_credentials_preserve_os_authority --nocapture`. On a packaged host these are an ordinary login account and the `_maknae` service account. The test creates and removes only its unique temporary fixture; child processes run via `sudo -u` with each account's actual groups. The ownership tests also run as root on the Linux test hosts: `sudo cargo test -p maknae-config --features hermetic-test-seam` and `sudo cargo test -p maknae-kernel run::boot_gate_tests`.
 
 It transfers real descriptors between the subject and service, checks that the delegated no-access descriptor confers no write on the service and that the subject's own re-open replaces the file, and verifies that the directory descriptor confers no namespace permission on the service. The subject then creates, deletes, and makes a directory in a write/search-only project directory. This developmental test is excluded from ordinary CI account provisioning; run it on both approved Rocky hosts before pushing changes to this boundary. The ordinary composed-policy, audit, report, and filesystem suites remain in CI.
+
+### Launch helper live tests
+
+The launch helper's Podman target is exercised end to end by ignored tests in `bins/maknae-launch/tests/` (`live_podman.rs`, `podman_live.rs`, `runtime_live.rs`). They run only on a Linux host with rootless Podman in the tested range (`5.8.0` up to, not including, `5.9.0`), `cosign` 3 at `/usr/bin/cosign`, `chcon`, Red Hat's and Rocky's GPG keys under `/etc/pki/rpm-gpg/`, and network access to pull their base images by digest. On an SELinux-enforcing host they label their own test directories `container_file_t` with `chcon`; the helper itself never relabels.
+
+Run them as an unprivileged test account in a transient system service with `Delegate=yes`, because the helper divides its unit's cgroup, and pass `--ignored --test-threads=1 --nocapture`:
+
+```bash
+cargo test -p maknae-launch --features test-support --test live_podman --test podman_live --test runtime_live -- --ignored --test-threads=1 --nocapture
+```
+
+`--nocapture` is required: the sentinel case reads the helper's standard error from the process's own file descriptor, which libtest's capture would hide, and it fails by design without the flag. `the_subjects_container_config_changes_nothing` also needs `HOME`, `XDG_CONFIG_HOME` and `DOCKER_CONFIG` set to scratch paths under `/tmp/` that do not exist yet, and `CONTAINER_HOST` set to any value; it plants hostile configuration there and panics with the variable names when they are missing.
