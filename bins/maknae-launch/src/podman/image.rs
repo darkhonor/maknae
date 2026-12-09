@@ -6,12 +6,27 @@ use super::seam::{output_within, Exec, ExecSpec};
 use maknae_config::{KeyFormat, SiteKey};
 use maknae_io::program::Program;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const PULL_TIMEOUT: Duration = Duration::from_secs(600);
 pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(240);
 pub const SBOM_TYPES: [&str; 2] = ["spdxjson", "cyclonedx"];
+
+/// libpod records a store's tmp dir in its database on first use and reuses it silently, so
+/// every call into the store names the same helper-owned one.
+pub struct Store {
+    pub roots: Roots,
+    pub tmpdir: PathBuf,
+}
+
+impl Store {
+    fn args(&self) -> Vec<OsString> {
+        let mut args = self.roots.args();
+        args.push(joined("--tmpdir=", &self.tmpdir));
+        args
+    }
+}
 
 /// `keys` are the launch's own copies of the site keys.
 pub struct Wanted<'a> {
@@ -40,7 +55,7 @@ async fn ran(exec: &dyn Exec, spec: ExecSpec, limit: Duration) -> bool {
     matches!(output_within(exec, spec, limit).await, Ok(out) if out.success())
 }
 
-fn pull(dirs: &SpawnDirs, store: &Roots, policy: &Policy, image_ref: &str) -> ExecSpec {
+fn pull(dirs: &SpawnDirs, store: &Store, policy: &Policy, image_ref: &str) -> ExecSpec {
     let mut args = store.args();
     args.extend([
         "--cgroup-manager=cgroupfs".into(),
@@ -89,7 +104,7 @@ pub async fn ensure(
     exec: &dyn Exec,
     launch_dir: &Path,
     wanted: &Wanted<'_>,
-    store: &Roots,
+    store: &Store,
 ) -> Result<(), ImageRefusal> {
     keys_for(wanted.checks, wanted.keys)?;
     let dirs = SpawnDirs::within(launch_dir);
@@ -142,15 +157,19 @@ mod tests {
     const LAUNCH: &str = "/run/maknae-launch/1000/launches/0a1b";
     const STORE: &str = "/var/lib/maknae-launch/1000/storage";
     const RUNROOT: &str = "/run/maknae-launch/1000/store-runroot";
+    const TMPDIR: &str = "/run/maknae-launch/1000/store-tmp";
 
     fn image() -> String {
         format!("reg.example/team/tool:1@sha256:{}", "a".repeat(64))
     }
 
-    fn store() -> Roots {
-        Roots {
-            root: STORE.into(),
-            runroot: RUNROOT.into(),
+    fn store() -> Store {
+        Store {
+            roots: Roots {
+                root: STORE.into(),
+                runroot: RUNROOT.into(),
+            },
+            tmpdir: TMPDIR.into(),
         }
     }
 
@@ -236,6 +255,7 @@ mod tests {
         let want: Vec<String> = [
             format!("--root={STORE}"),
             format!("--runroot={RUNROOT}"),
+            format!("--tmpdir={TMPDIR}"),
             "--cgroup-manager=cgroupfs".into(),
             "--events-backend=none".into(),
             "pull".into(),

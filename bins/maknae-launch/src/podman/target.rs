@@ -4,7 +4,7 @@
 use super::conf::{
     config_tree, key_copies, spawn_env, ConfigEntry, Roots, SpawnDirs, CONFIG_DIR, TMP_DIR, XDG_DIR,
 };
-use super::image::{ensure, policies, Wanted};
+use super::image::{ensure, policies, Store, Wanted};
 use super::render::{
     global_args, image_by_digest, render, volume_dirs, Baseline, Layout, CONTAINER_CREDENTIALS,
     CONTAINER_HOME, CONTAINER_NETRC,
@@ -31,10 +31,14 @@ use std::time::Duration;
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 pub const POPULATED_POLL: Duration = Duration::from_millis(100);
 pub const GRACE_POLLS: u32 = 100;
+pub const EXIT_POLL: Duration = Duration::from_millis(100);
+pub const EXIT_POLLS: u32 = 100;
 pub const UNKNOWN_EXIT: i32 = -1;
 pub const EMPTY_FILE: &str = "empty";
 pub const EMPTY_DIR: &str = "empty.d";
 pub const PAUSE_PID: &str = "xdg/libpod/tmp/pause.pid";
+/// With `--tmpdir` set, Podman writes `PAUSE_PID` but no longer creates its directory.
+const PAUSE_DIRS: [&str; 2] = ["xdg/libpod", "xdg/libpod/tmp"];
 pub const PAUSE_COMM: &str = "catatonit";
 const STATE: &str = "{{.State.Status}} {{.State.StartedAt.IsZero}} {{.State.ExitCode}}";
 
@@ -124,15 +128,17 @@ mod fake {
 
 pub const STORAGE: &str = "storage";
 pub const STORE_RUNROOT: &str = "store-runroot";
+pub const STORE_TMP: &str = "store-tmp";
 pub const VOLUMES: &str = "volumes";
 
-/// `store_runroot` is the one run root every pull into `image_store` uses: libpod records it
-/// in the store and refuses another.
+/// `store_runroot` and `store_tmp` are the one run root and tmp dir every pull into
+/// `image_store` uses: libpod records both in the store.
 pub struct Places {
     pub launches: Anchor,
     pub launches_path: PathBuf,
     pub image_store: PathBuf,
     pub store_runroot: PathBuf,
+    pub store_tmp: PathBuf,
     pub volumes: Anchor,
     pub volumes_path: PathBuf,
 }
@@ -147,6 +153,7 @@ impl Places {
         use maknae_io::placement::private_dir;
         let launches = private_dir(runtime, LAUNCHES)?;
         private_dir(runtime, STORE_RUNROOT)?;
+        private_dir(runtime, STORE_TMP)?;
         private_dir(state, STORAGE)?;
         let volumes = private_dir(state, VOLUMES)?;
         Ok(Places {
@@ -154,6 +161,7 @@ impl Places {
             launches_path: runtime_path.join(LAUNCHES),
             image_store: state_path.join(STORAGE),
             store_runroot: runtime_path.join(STORE_RUNROOT),
+            store_tmp: runtime_path.join(STORE_TMP),
             volumes,
             volumes_path: state_path.join(VOLUMES),
         })
@@ -270,12 +278,20 @@ impl Runner {
         pid_of(&out)
     }
 
+    /// `stopped` is the state between the runtime's exit and conmon's exit file, whose code
+    /// Podman has not read yet.
     async fn exit(&self) -> Result<i32, TargetError> {
-        let spec = self.spec(&["inspect", "--format", STATE, &self.name]);
-        match output_within(&*self.exec, spec, STEP_TIMEOUT).await {
-            Ok(out) if out.success() => exit_of(&out),
-            _ => Ok(UNKNOWN_EXIT),
+        for _ in 0..EXIT_POLLS {
+            let spec = self.spec(&["inspect", "--format", STATE, &self.name]);
+            match output_within(&*self.exec, spec, STEP_TIMEOUT).await {
+                Ok(out) if out.success() && out.stdout.starts_with(b"stopped ") => {
+                    tokio::time::sleep(EXIT_POLL).await;
+                }
+                Ok(out) if out.success() => return exit_of(&out),
+                _ => return Ok(UNKNOWN_EXIT),
+            }
         }
+        Ok(UNKNOWN_EXIT)
     }
 }
 
@@ -527,7 +543,14 @@ impl Podman {
     fn configure(&self, placement: &mut Placement) -> Result<(), TargetError> {
         let dir = placement.view().dir;
         let failed = |_| TargetError::Runtime;
-        for rel in [CONFIG_DIR, XDG_DIR, TMP_DIR, EMPTY_DIR] {
+        for rel in [
+            CONFIG_DIR,
+            XDG_DIR,
+            PAUSE_DIRS[0],
+            PAUSE_DIRS[1],
+            TMP_DIR,
+            EMPTY_DIR,
+        ] {
             placement.add_dir(Path::new(rel)).map_err(failed)?;
         }
         placement
@@ -598,9 +621,12 @@ impl Podman {
                 .add_file(&config.join(policy.file), policy.json.as_bytes())
                 .map_err(|_| TargetError::Image)?;
         }
-        let store = Roots {
-            root: self.places.image_store.clone(),
-            runroot: self.places.store_runroot.clone(),
+        let store = Store {
+            roots: Roots {
+                root: self.places.image_store.clone(),
+                runroot: self.places.store_runroot.clone(),
+            },
+            tmpdir: self.places.store_tmp.clone(),
         };
         let cut = &req.admitted.cut;
         tokio::select! {
@@ -827,6 +853,7 @@ mod tests {
         fail: Arc<Mutex<Option<&'static str>>>,
         seen_conf: Arc<Mutex<Vec<(bool, bool)>>>,
         state: Arc<Mutex<&'static str>>,
+        stopped_for: Arc<Mutex<u32>>,
         state_at: Arc<Mutex<Option<usize>>>,
         keys: PathBuf,
         podman: Podman,
@@ -908,6 +935,7 @@ mod tests {
         let seen_conf: Arc<Mutex<Vec<(bool, bool)>>> = Arc::default();
         let state: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("exited false 7\n"));
         let state_at: Arc<Mutex<Option<usize>>> = Arc::default();
+        let stopped_for: Arc<Mutex<u32>> = Arc::default();
         let cgroup = RecordingCgroup::new(UNIT);
         let exec = {
             let (created, pids, fail, seen_conf) = (
@@ -918,6 +946,7 @@ mod tests {
             );
             let (state, state_at, cgroup) =
                 (Arc::clone(&state), Arc::clone(&state_at), cgroup.clone());
+            let stopped_for = Arc::clone(&stopped_for);
             RecordingExec::new(move |spec| {
                 let verb = verb(spec);
                 if verb == "create" {
@@ -946,7 +975,14 @@ mod tests {
                     }
                     STATE => {
                         *state_at.lock().unwrap() = Some(cgroup.calls().len());
-                        *state.lock().unwrap()
+                        let mut stopped = stopped_for.lock().unwrap();
+                        match *stopped {
+                            0 => *state.lock().unwrap(),
+                            _ => {
+                                *stopped -= 1;
+                                "stopped false 0\n"
+                            }
+                        }
                     }
                     _ => "",
                 };
@@ -1009,6 +1045,7 @@ mod tests {
             fail,
             seen_conf,
             state,
+            stopped_for,
             state_at,
             keys,
             podman,
@@ -1205,17 +1242,19 @@ mod tests {
             "--storage-opt=additionalimagestore={}",
             b.rig.state_dir().join("state/storage").display()
         );
-        let pulled = Roots {
+        let mut pulled = Roots {
             root: b.rig.state_dir().join("state/storage"),
             runroot: b.runtime.join(STORE_RUNROOT),
-        };
+        }
+        .args();
+        pulled.push(format!("--tmpdir={}", b.runtime.join(STORE_TMP).display()).into());
         for call in b.exec.calls() {
             assert_eq!(call.env, spawn_env(&dirs));
             match verb(&call).as_str() {
                 "verify-attestation" => assert_eq!(call.program, Program::Cosign),
                 "pull" => {
                     assert_eq!(call.program, Program::Podman);
-                    assert!(call.args.starts_with(&pulled.args()), "{:?}", call.args);
+                    assert!(call.args.starts_with(&pulled), "{:?}", call.args);
                     assert!(!call.args.contains(&store.clone().into()));
                 }
                 _ => {
@@ -1228,6 +1267,7 @@ mod tests {
         }
         let copy = dirs.config.join("keys/0.cosign");
         assert_eq!(std::fs::read(&copy).unwrap(), KEY);
+        assert!(b.dir().join(PAUSE_PID).parent().unwrap().is_dir());
         let policy = dirs.config.join(crate::podman::conf::POLICY_COSIGN);
         let want = format!("--signature-policy={}", policy.display());
         assert!(b.call("pull").args.contains(&want.into()));
@@ -1329,7 +1369,6 @@ mod tests {
             ("created true 0\n", Err(TargetError::Runtime)),
             ("exited true 0\n", Err(TargetError::Runtime)),
             ("running false 0\n", Ok(UNKNOWN_EXIT)),
-            ("stopped false 3\n", Ok(UNKNOWN_EXIT)),
             ("exited false x\n", Ok(UNKNOWN_EXIT)),
             ("exited false\n", Ok(UNKNOWN_EXIT)),
             ("\n", Ok(UNKNOWN_EXIT)),
@@ -1349,6 +1388,31 @@ mod tests {
         *b.fail.lock().unwrap() = Some("inspect");
         assert_eq!(running.wait().await, Ok(UNKNOWN_EXIT));
         b.assert_ended();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_exit_code_waits_out_the_stopped_state() {
+        for (stopped, want) in [
+            (1, Ok(7)),
+            (EXIT_POLLS - 1, Ok(7)),
+            (EXIT_POLLS, Ok(UNKNOWN_EXIT)),
+        ] {
+            let b = bench();
+            let r = b.request(&[], false);
+            let mut running = b.start(&r).await.unwrap();
+            *b.stopped_for.lock().unwrap() = stopped;
+            let before = tokio::time::Instant::now();
+            assert_eq!(running.wait().await, want, "{stopped}");
+            assert!(before.elapsed() >= EXIT_POLL * stopped, "{stopped}");
+            let asked = b
+                .exec
+                .calls()
+                .iter()
+                .filter(|c| format_of(c) == STATE)
+                .count();
+            assert_eq!(asked as u32, stopped.min(EXIT_POLLS - 1) + 1, "{stopped}");
+            b.assert_ended();
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1929,7 +1993,7 @@ mod tests {
             if !keys.is_empty() {
                 std::fs::write(
                     b.keys.join("gpg"),
-                    b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n",
+                    b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQACAQI=\n-----END PGP PUBLIC KEY BLOCK-----\n",
                 )
                 .unwrap();
             }

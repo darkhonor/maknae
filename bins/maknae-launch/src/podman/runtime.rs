@@ -2,6 +2,9 @@
 use maknae_config::{ImageChecks, KeyFormat, LaunchFile, SiteKey, ToolVerify};
 use maknae_io::{AnchorRequired, IoError, IoKind, StrategyPref, TargetRequired, Zeroizing};
 use maknae_proto::{WireAttr, WireObligation};
+pub use maknae_security::tool_launch::{
+    IMAGE_VERIFY_SBOM as VERIFY_SBOM, IMAGE_VERIFY_SIGNATURE as VERIFY_SIGNATURE,
+};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -11,6 +14,7 @@ pub const TESTED_FROM: Version = (5, 8, 0);
 pub const TESTED_BELOW: Version = (5, 9, 0);
 pub const COSIGN_MAJOR: u32 = 3;
 pub const REGISTRY_DROP_INS: &str = "/etc/containers/registries.conf.d";
+pub const SITE_KEYS_FROM: &str = "/";
 const MAX_KEY_BYTES: u64 = 1 << 20;
 const MAX_DROP_IN_BYTES: u64 = 1 << 20;
 const DROP_IN_SUFFIX: &[u8] = b".conf";
@@ -18,6 +22,8 @@ const ALIASES: &str = "aliases";
 const PEM_PUBLIC: &[u8] = b"-----BEGIN PUBLIC KEY-----";
 const PEM_BEGIN: &[u8] = b"-----BEGIN";
 const PGP_PUBLIC: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----";
+const PGP_PUBLIC_END: &[u8] = b"-----END PGP PUBLIC KEY BLOCK-----";
+const ARMOR_DASHES: &[u8] = b"-----";
 const PRIVATE: &[u8] = b"PRIVATE KEY";
 const PGP_PUBLIC_KEY_TAG: u8 = 6;
 const PGP_SECRET_KEY_TAGS: [u8; 2] = [5, 7];
@@ -365,10 +371,65 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn armor_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
-    (0..bytes.len())
-        .map(|at| &bytes[at..])
-        .filter(|rest| rest.starts_with(PEM_BEGIN))
+fn text_line(line: &[u8]) -> bool {
+    line.iter()
+        .all(|b| b.is_ascii_graphic() || *b == b' ' || *b == b'\t')
+}
+
+/// The decoded body of each public key block, or `None` if anything but text precedes the
+/// first block or anything but whitespace follows it.
+fn armor_blocks(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    use base64::Engine;
+    let mut blocks = Vec::new();
+    let mut lines = bytes.split(|b| *b == b'\n').map(<[u8]>::trim_ascii);
+    while let Some(line) = lines.next() {
+        if line == PGP_PUBLIC {
+            for header in lines.by_ref() {
+                if header.is_empty() {
+                    break;
+                }
+                if !text_line(header) || !contains(header, b": ") {
+                    return None;
+                }
+            }
+            let mut body = Vec::new();
+            loop {
+                let line = lines.next()?;
+                if line.first() == Some(&b'=') {
+                    (lines.next()? == PGP_PUBLIC_END).then_some(())?;
+                    break;
+                }
+                if line == PGP_PUBLIC_END {
+                    break;
+                }
+                body.extend_from_slice(line);
+            }
+            blocks.push(
+                base64::engine::general_purpose::STANDARD
+                    .decode(&body)
+                    .ok()?,
+            );
+        } else if !line.is_empty()
+            && (!blocks.is_empty() || line.starts_with(ARMOR_DASHES) || !text_line(line))
+        {
+            return None;
+        }
+    }
+    (!blocks.is_empty()).then_some(blocks)
+}
+
+fn keyring(bytes: &[u8]) -> Result<(), &'static str> {
+    match packet_tags(bytes) {
+        Some(tags) if tags.iter().any(|t| PGP_SECRET_KEY_TAGS.contains(t)) => {
+            Err("it holds a private key")
+        }
+        Some(tags) if tags.first() != Some(&PGP_PUBLIC_KEY_TAG) => {
+            Err("a gpg key must be an armored or binary public keyring")
+        }
+        Some(tags) if tags.iter().all(|t| PGP_KEYRING_TAGS.contains(t)) => Ok(()),
+        Some(_) => Err("it holds an OpenPGP packet a public keyring does not"),
+        _ => Err("a gpg key must be an armored or binary public keyring"),
+    }
 }
 
 fn armored(bytes: &[u8]) -> bool {
@@ -397,24 +458,14 @@ pub fn key_format(format: KeyFormat, bytes: &[u8]) -> Result<(), &'static str> {
         }
         KeyFormat::Gpg if armored(bytes) => {
             if contains(bytes, PRIVATE) {
-                Err("it holds a private key")
-            } else if armor_lines(bytes).all(|at| at.starts_with(PGP_PUBLIC)) {
-                Ok(())
-            } else {
-                Err("a gpg key must be an armored or binary public keyring")
+                return Err("it holds a private key");
             }
+            armor_blocks(bytes)
+                .ok_or("a gpg key must be an armored or binary public keyring")?
+                .iter()
+                .try_for_each(|block| keyring(block))
         }
-        KeyFormat::Gpg => match packet_tags(bytes) {
-            Some(tags) if tags.iter().any(|t| PGP_SECRET_KEY_TAGS.contains(t)) => {
-                Err("it holds a private key")
-            }
-            Some(tags) if tags.first() != Some(&PGP_PUBLIC_KEY_TAG) => {
-                Err("a gpg key must be an armored or binary public keyring")
-            }
-            Some(tags) if tags.iter().all(|t| PGP_KEYRING_TAGS.contains(t)) => Ok(()),
-            Some(_) => Err("it holds an OpenPGP packet a public keyring does not"),
-            _ => Err("a gpg key must be an armored or binary public keyring"),
-        },
+        KeyFormat::Gpg => keyring(bytes),
     }
 }
 
@@ -521,9 +572,6 @@ fn key_file(key: &SiteKey, owner: u32, from: &Path) -> Result<Zeroizing<Vec<u8>>
     key_format(key.format, &bytes).map_err(str::to_owned)?;
     Ok(bytes)
 }
-
-pub const VERIFY_SIGNATURE: &str = "image.verify.signature";
-pub const VERIFY_SBOM: &str = "image.verify.sbom";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Checks {
@@ -1012,7 +1060,11 @@ mod tests {
 
     const COSIGN_PUB: &str = "-----BEGIN PUBLIC KEY-----\nMFkw\n-----END PUBLIC KEY-----\n";
     const PGP_PUB: &str =
-        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQIN\n-----END PGP PUBLIC KEY BLOCK-----\n";
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQACAQI=\n-----END PGP PUBLIC KEY BLOCK-----\n";
+
+    fn armor(headers: &str, body: &str) -> String {
+        format!("-----BEGIN PGP PUBLIC KEY BLOCK-----\n{headers}\n{body}\n-----END PGP PUBLIC KEY BLOCK-----\n")
+    }
 
     #[test]
     fn a_key_must_be_the_public_key_its_format_names() {
@@ -1025,6 +1077,15 @@ mod tests {
                 format!("The following public key can be used.\n\n{PGP_PUB}\n{PGP_PUB}")
                     .into_bytes(),
             ),
+            (
+                KeyFormat::Gpg,
+                armor(
+                    "Version: resf.keykeeper.v1\nComment: x\n",
+                    "mQAC\nAQI=\n=Ab3d",
+                )
+                .into_bytes(),
+            ),
+            (KeyFormat::Gpg, format!("{PGP_PUB}\r\n \n\t\n").into_bytes()),
             (KeyFormat::Gpg, [&[0x99, 0x00, 0x02][..], &[1, 2]].concat()),
             (KeyFormat::Gpg, vec![0xc6, 0x01, 9]),
             (
@@ -1066,7 +1127,39 @@ mod tests {
         let not_cosign = "a cosign key must be a PEM public key";
         let not_gpg = "a gpg key must be an armored or binary public keyring";
         let foreign = "it holds an OpenPGP packet a public keyring does not";
-        let refused: [(KeyFormat, Vec<u8>, &str); 30] = [
+        let refused: [(KeyFormat, Vec<u8>, &str); 41] = [
+            (KeyFormat::Gpg, armor("", "lQACAQI=").into_bytes(), private),
+            (KeyFormat::Gpg, armor("", "mQACAQLIAQE=").into_bytes(), foreign),
+            (KeyFormat::Gpg, armor("", "iAAA").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("", "mQIN").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("", "mQ*CAQI=").into_bytes(), not_gpg),
+            (
+                KeyFormat::Gpg,
+                format!("{PGP_PUB}{}", armor("", "lQACAQI=")).into_bytes(),
+                private,
+            ),
+            (
+                KeyFormat::Gpg,
+                [PGP_PUB.as_bytes(), &[0x95, 0, 2, 1, 2]].concat(),
+                not_gpg,
+            ),
+            (KeyFormat::Gpg, format!("{PGP_PUB}trailing text\n").into_bytes(), not_gpg),
+            (
+                KeyFormat::Gpg,
+                "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmQACAQI=\n-----END PGP PUBLIC KEY BLOCK-----\n"
+                    .into(),
+                not_gpg,
+            ),
+            (
+                KeyFormat::Gpg,
+                armor("", "mQACAQI=\n=Ab3d\nmQACAQI=").into_bytes(),
+                not_gpg,
+            ),
+            (
+                KeyFormat::Gpg,
+                "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQACAQI=\n".into(),
+                not_gpg,
+            ),
             (
                 KeyFormat::Gpg,
                 format!("preamble\n{PGP_PUB}-----BEGIN PGP PRIVATE KEY BLOCK-----\n").into_bytes(),

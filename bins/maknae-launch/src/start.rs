@@ -9,7 +9,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     use crate::podman::exec::HostExec;
     use crate::podman::exec::HostProc;
     use crate::podman::render::Baseline;
-    use crate::podman::runtime::REGISTRY_DROP_INS;
+    use crate::podman::runtime::{REGISTRY_DROP_INS, SITE_KEYS_FROM};
     use crate::podman::target::{Places, Podman};
     use maknae_config::LAUNCH_FILE;
     use maknae_io::{AnchorRequired, StrategyPref};
@@ -92,7 +92,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         proc: &HostProc,
         own: &*own,
         root_owner: 0,
-        keys_from: Path::new("/"),
+        keys_from: Path::new(SITE_KEYS_FROM),
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &places.image_store,
     };
@@ -110,7 +110,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         site,
         drop_ins: REGISTRY_DROP_INS.into(),
         root_owner: 0,
-        keys_from: "/".into(),
+        keys_from: SITE_KEYS_FROM.into(),
         #[cfg(feature = "test-support")]
         switches: Default::default(),
     });

@@ -1284,6 +1284,7 @@ dependencies = [
 name = "maknae-launch"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "maknae-config",
  "maknae-crypto",
  "maknae-io",
@@ -1291,6 +1292,7 @@ dependencies = [
  "maknae-launch-gate",
  "maknae-loop",
  "maknae-proto",
+ "maknae-security",
  "maknae-vault",
  "rustix",
  "serde_json",

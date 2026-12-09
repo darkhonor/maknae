@@ -18,7 +18,9 @@ use maknae_launch::podman::exec::{HostExec, HostProc};
 use maknae_launch::podman::render::{Baseline, PIDS_LIMIT};
 use maknae_launch::podman::runtime::REGISTRY_DROP_INS;
 use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
-use maknae_launch::podman::target::{Places, Podman, Proc, Step, Switches, VOLUMES};
+use maknae_launch::podman::target::{
+    Places, Podman, Proc, Step, Switches, STORAGE, STORE_TMP, VOLUMES,
+};
 use maknae_launch::serve::{peer_uid, serve, ServeError};
 use maknae_launch_gate::suite::{rig, Rig, MINUTE};
 use maknae_launch_gate::{LaunchExit, LaunchInputs, Launched, Launcher};
@@ -59,6 +61,7 @@ struct Shared {
     base: PathBuf,
     store: PathBuf,
     store_runroot: PathBuf,
+    store_tmp: PathBuf,
     keys: PathBuf,
     port: u16,
     live: String,
@@ -102,12 +105,22 @@ fn harness_env(base: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
     })
 }
 
+fn roots(base: &Path, root: &str, runroot: &str) -> Vec<String> {
+    let mut args = vec![
+        format!("--root={}", base.join(root).display()),
+        format!("--runroot={}", base.join(runroot).display()),
+    ];
+    if root == "store" {
+        args.push(format!("--tmpdir={}", base.join("store-tmp").display()));
+    }
+    args
+}
+
 fn podman_at(base: &Path, root: &str, runroot: &str, args: &[&OsStr]) -> std::process::Output {
     let env = harness_env(base);
     let env: Vec<(&str, &OsStr)> = env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
     command_clean(Program::Podman, &env)
-        .arg(format!("--root={}", base.join(root).display()))
-        .arg(format!("--runroot={}", base.join(runroot).display()))
+        .args(roots(base, root, runroot))
         .args(["--cgroup-manager=cgroupfs", "--events-backend=none"])
         .args(args)
         .output()
@@ -118,6 +131,7 @@ fn podman_at(base: &Path, root: &str, runroot: &str, args: &[&OsStr]) -> std::pr
 fn podman_once(root: &str, runroot: &str, args: &[&OsStr]) -> std::process::Output {
     let base = &shared().base;
     let xdg = private();
+    fs::create_dir_all(xdg.path().join("libpod/tmp")).unwrap();
     let mut env = harness_env(base);
     for (k, v) in env.iter_mut() {
         if *k == "XDG_RUNTIME_DIR" {
@@ -126,8 +140,7 @@ fn podman_once(root: &str, runroot: &str, args: &[&OsStr]) -> std::process::Outp
     }
     let env: Vec<(&str, &OsStr)> = env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
     let out = command_clean(Program::Podman, &env)
-        .arg(format!("--root={}", base.join(root).display()))
-        .arg(format!("--runroot={}", base.join(runroot).display()))
+        .args(roots(base, root, runroot))
         .args(["--cgroup-manager=cgroupfs", "--events-backend=none"])
         .args(args)
         .output()
@@ -172,8 +185,20 @@ fn shared() -> &'static Shared {
             .keep();
         let at = |rel: &str| base.join(rel);
         for d in [
-            "config", "xdg", "tmp", "build", "brr", "store", "rr", "reg", "regrr", "ctx", "alias",
-            "keys", "cosign",
+            "config",
+            "xdg",
+            "tmp",
+            "build",
+            "brr",
+            "store",
+            "rr",
+            "reg",
+            "regrr",
+            "ctx",
+            "alias",
+            "keys",
+            "cosign",
+            "store-tmp",
         ] {
             fs::create_dir(at(d)).unwrap();
         }
@@ -297,6 +322,7 @@ fn shared() -> &'static Shared {
             base: base.clone(),
             store: at("store"),
             store_runroot: at("rr"),
+            store_tmp: at("store-tmp"),
             keys: at("keys"),
             port,
             live,
@@ -424,6 +450,10 @@ impl Exec for Recorder {
 }
 
 fn live_with(exec: Arc<dyn Exec>, site: LaunchFile) -> Live {
+    live_on(exec, site, false)
+}
+
+fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
     let shared = shared();
     let rig = rig();
     let runtime = private();
@@ -447,13 +477,23 @@ fn live_with(exec: Arc<dyn Exec>, site: LaunchFile) -> Live {
     label(&rig.state_dir());
     let runtime_path = runtime.path().canonicalize().unwrap();
     let state = rig.state_dir();
-    let places = Places {
-        launches: private_dir(&anchor(&runtime_path), LAUNCHES).unwrap(),
-        launches_path: runtime_path.join(LAUNCHES),
-        image_store: shared.store.clone(),
-        store_runroot: shared.store_runroot.clone(),
-        volumes: private_dir(&anchor(&state), VOLUMES).unwrap(),
-        volumes_path: state.join(VOLUMES),
+    let places = match fresh_store {
+        true => Places::open(
+            &anchor(&runtime_path),
+            &runtime_path,
+            &anchor(&state),
+            &state,
+        )
+        .unwrap(),
+        false => Places {
+            launches: private_dir(&anchor(&runtime_path), LAUNCHES).unwrap(),
+            launches_path: runtime_path.join(LAUNCHES),
+            image_store: shared.store.clone(),
+            store_runroot: shared.store_runroot.clone(),
+            store_tmp: shared.store_tmp.clone(),
+            volumes: private_dir(&anchor(&state), VOLUMES).unwrap(),
+            volumes_path: state.join(VOLUMES),
+        },
     };
     let ws = rig.work_dir("ws");
     label(&ws);
@@ -970,6 +1010,18 @@ async fn the_subjects_container_config_changes_nothing() {
     fs::create_dir_all(home.join(".docker")).unwrap();
     fs::copy(docker.join("config.json"), home.join(".docker/config.json")).unwrap();
     run(12).await;
+    for call in recorder.calls() {
+        let named = call.env.iter().map(|(_, v)| v).chain(&call.args);
+        for value in named {
+            for at in [&home, &config, &docker] {
+                assert!(
+                    !Path::new(value).starts_with(at),
+                    "{:?} reaches the subject's {at:?}: {value:?}",
+                    call.program
+                );
+            }
+        }
+    }
     for (what, calls) in [
         ("create", recorder.creates()),
         ("pull", recorder.pulls()),
@@ -1115,6 +1167,18 @@ fn not_started_image() -> LaunchExit {
     LaunchExit::NotStarted(LaunchRefusalCode::Image)
 }
 
+const UBI_EXIT: LaunchExit = LaunchExit::Code(0);
+
+fn policies_tried(recorder: &Recorder) -> Vec<String> {
+    recorder.pulls().iter().map(policy_of).collect()
+}
+
+fn refused_by(recorder: &Recorder, policies: &[&str]) {
+    assert_eq!(policies_tried(recorder), policies);
+    assert!(recorder.cosigns().is_empty());
+    assert!(recorder.creates().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs rootless podman (.58)"]
 async fn a_signed_image_passes_the_signature_check() {
@@ -1134,19 +1198,21 @@ async fn a_signed_image_passes_the_signature_check() {
 async fn red_hat_ubi_passes_with_the_red_hat_gpg_key() {
     let (recorder, h) = recorded(site(true, false, &["red-hat.gpg"]));
     let exit = h.run(h.launch(21, "true", &[("image.ref", s(UBI))])).await;
-    assert!(matches!(exit, LaunchExit::Code(_)), "{exit:?}");
-    assert_eq!(policy_of(&recorder.pulls()[0]), POLICY_GPG);
+    assert_eq!(exit, UBI_EXIT);
+    assert_eq!(policies_tried(&recorder), [POLICY_GPG]);
+    assert_eq!(recorder.creates().len(), 1);
     h.assert_clean(21);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs rootless podman (.58)"]
 async fn a_gpg_signed_image_fails_against_another_gpg_key() {
-    let h = live_with(Arc::new(HostExec), site(true, false, &["other.gpg"]));
+    let (recorder, h) = recorded(site(true, false, &["other.gpg"]));
     let exit = h
         .run(h.launch(22, "touch ran", &[("image.ref", s(UBI))]))
         .await;
     assert_eq!(exit, not_started_image());
+    refused_by(&recorder, &[POLICY_GPG]);
     assert!(!h.ws.join("ran").exists());
     h.assert_clean(22);
 }
@@ -1158,9 +1224,12 @@ async fn a_site_with_both_key_formats_accepts_either() {
     let exit = h.run(h.launch(23, "touch ran", &[])).await;
     assert_eq!(exit, LaunchExit::Code(0));
     let exit = h.run(h.launch(24, "true", &[("image.ref", s(UBI))])).await;
-    assert!(matches!(exit, LaunchExit::Code(_)), "{exit:?}");
-    let tried: Vec<String> = recorder.pulls().iter().map(policy_of).collect();
-    assert_eq!(tried, [POLICY_COSIGN, POLICY_COSIGN, POLICY_GPG]);
+    assert_eq!(exit, UBI_EXIT);
+    assert_eq!(
+        policies_tried(&recorder),
+        [POLICY_COSIGN, POLICY_COSIGN, POLICY_GPG]
+    );
+    assert_eq!(recorder.creates().len(), 2);
     let exit = h
         .run(h.launch(
             25,
@@ -1170,17 +1239,29 @@ async fn a_site_with_both_key_formats_accepts_either() {
         .await;
     assert_eq!(exit, not_started_image());
     assert!(!h.ws.join("unsigned").exists());
+    assert_eq!(
+        policies_tried(&recorder),
+        [
+            POLICY_COSIGN,
+            POLICY_COSIGN,
+            POLICY_GPG,
+            POLICY_COSIGN,
+            POLICY_GPG
+        ]
+    );
+    assert_eq!(recorder.creates().len(), 2);
     h.assert_clean(25);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs rootless podman (.58)"]
 async fn an_unsigned_image_is_refused_with_the_check_on() {
-    let h = live_with(Arc::new(HostExec), site(true, false, &["site.pub"]));
+    let (recorder, h) = recorded(site(true, false, &["site.pub"]));
     let exit = h
         .run(h.launch(26, "touch ran", &[("image.ref", s(&shared().unsigned))]))
         .await;
     assert_eq!(exit, not_started_image());
+    refused_by(&recorder, &[POLICY_COSIGN]);
     assert!(!h.ws.join("ran").exists());
     h.assert_clean(26);
 }
@@ -1195,11 +1276,12 @@ async fn an_unsigned_image_already_in_the_store_is_refused_once_checks_are_on() 
         .await;
     assert_eq!(exit, LaunchExit::Code(0), "the unchecked launch pulls it");
     off.assert_clean(27);
-    let on = live_with(Arc::new(HostExec), site(true, false, &["site.pub"]));
+    let (recorder, on) = recorded(site(true, false, &["site.pub"]));
     let exit = on
         .run(on.launch(28, "touch ran", &[("image.ref", s(unsigned))]))
         .await;
     assert_eq!(exit, not_started_image());
+    refused_by(&recorder, &[POLICY_COSIGN]);
     assert!(!on.ws.join("ran").exists());
     on.assert_clean(28);
 }
@@ -1301,9 +1383,11 @@ async fn pulls_in_sequence_and_concurrently_share_the_store() {
     }
     let store = format!("--root={}", shared().store.display());
     let runroot = format!("--runroot={}", shared().store_runroot.display());
+    let tmpdir = format!("--tmpdir={}", shared().store_tmp.display());
     for pull in recorder.pulls() {
         assert!(pull.args.contains(&store.clone().into()));
         assert!(pull.args.contains(&runroot.clone().into()));
+        assert!(pull.args.contains(&tmpdir.clone().into()));
     }
     let listed = ok(
         podman_once(
@@ -1325,7 +1409,51 @@ async fn pulls_in_sequence_and_concurrently_share_the_store() {
     assert_eq!(held, 1, "{listed}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn a_store_first_written_by_a_launch_leaves_no_launch_behind() {
+    let recorder = Arc::new(Recorder::default());
+    let h = live_on(Arc::clone(&recorder) as Arc<dyn Exec>, checked(), true);
+    let store = h.rig.state_dir().join(STORAGE);
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    for id in [36, 37] {
+        let exit = h.run(h.launch(id, &format!("touch ran-{id}"), &[])).await;
+        assert_eq!(exit, LaunchExit::Code(0), "{id}");
+        h.assert_clean(id);
+    }
+    let (a, b) = tokio::join!(
+        h.run(h.launch(38, "touch ran-38", &[])),
+        h.run(h.launch(39, "touch ran-39", &[]))
+    );
+    assert_eq!((a, b), (LaunchExit::Code(0), LaunchExit::Code(0)));
+    h.assert_clean(39);
+    let tmp = h.runtime.path().canonicalize().unwrap().join(STORE_TMP);
+    let tmpdir = format!("--tmpdir={}", tmp.display());
+    let pulls = recorder.pulls();
+    assert_eq!(pulls.len(), 4);
+    for pull in pulls {
+        assert!(
+            pull.args.contains(&tmpdir.clone().into()),
+            "{:?}",
+            pull.args
+        );
+    }
+    assert!(tmp.join("alive.lck").exists());
+    let out = podman_once(
+        "build",
+        "brr",
+        &[
+            OsStr::new("unshare"),
+            OsStr::new("rm"),
+            OsStr::new("-rf"),
+            store.as_os_str(),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
 const END_SENTINEL: &[u8] = b"sentinel-807-endpaths-5d1c";
+const LOG_CONTROL: &str = "sentinel-807-log-control";
 
 /// Read as root of the user namespace, so files Podman's subuids own are searched too.
 fn found(paths: &[PathBuf]) -> Vec<String> {
@@ -1387,6 +1515,9 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
     let h = live();
     let log = h.rig.work_dir("log").join("stderr");
     let captured = Captured::start(&log);
+    tokio::spawn(async { eprintln!("{LOG_CONTROL}") })
+        .await
+        .unwrap();
     let persistent = vec![
         h.rig.state_dir(),
         shared().store.clone(),
@@ -1448,13 +1579,32 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
         h.assert_clean(id);
     };
 
-    let exit = h
-        .run(with_sentinel(
-            40,
-            "test \"$GH_TOKEN\" = sentinel-807-endpaths-5d1c",
-            &[],
-        ))
-        .await;
+    let held_at = |step: Step, id: u8, launch: Launch| {
+        let h = &h;
+        let pause = h.switches.pause_at(step);
+        let while_running = &while_running;
+        async move {
+            let (l, launched) = h.started(launch).await;
+            let pause = tokio::task::spawn_blocking(move || {
+                pause.reached.recv_timeout(WAIT).unwrap();
+                pause
+            })
+            .await
+            .unwrap();
+            while_running(id);
+            pause.release.send(()).unwrap();
+            let exit = tokio::time::timeout(WAIT, launched.exit()).await.unwrap();
+            drop(l);
+            exit.unwrap()
+        }
+    };
+
+    let exit = held_at(
+        Step::Start,
+        40,
+        with_sentinel(40, "test \"$GH_TOKEN\" = sentinel-807-endpaths-5d1c", &[]),
+    )
+    .await;
     assert_eq!(exit, LaunchExit::Code(0), "exit");
     after(40);
 
@@ -1477,13 +1627,12 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
     assert_eq!(exit.unwrap(), LaunchExit::Stopped, "dead-man");
     after(42);
 
-    let exit = h
-        .run(with_sentinel(
-            43,
-            "touch ran-43",
-            &[("image.ref", s(&shared().unsigned))],
-        ))
-        .await;
+    let exit = held_at(
+        Step::Image,
+        43,
+        with_sentinel(43, "touch ran-43", &[("image.ref", s(&shared().unsigned))]),
+    )
+    .await;
     assert_eq!(
         exit,
         not_started_image(),
@@ -1504,6 +1653,12 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
 
     drop(captured);
     let logged = fs::read(&log).unwrap();
+    assert!(
+        logged
+            .windows(LOG_CONTROL.len())
+            .any(|w| w == LOG_CONTROL.as_bytes()),
+        "the capture never saw a line logged from the runtime: run with --nocapture"
+    );
     assert!(
         !logged
             .windows(END_SENTINEL.len())
