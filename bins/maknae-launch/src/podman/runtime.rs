@@ -48,7 +48,6 @@ pub struct PodmanInfo {
     pub subordinate_ids: bool,
 }
 
-/// Where the registry drop-ins are, and the owner each must have.
 #[derive(Clone, Copy, Debug)]
 pub struct DropIns<'a> {
     pub dir: &'a Path,

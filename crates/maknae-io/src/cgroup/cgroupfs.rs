@@ -148,7 +148,6 @@ fn make_child<F: AsFd>(dir: &F, name: &str) -> io::Result<OwnedFd> {
 }
 
 impl Cgroupfs {
-    /// This process's own cgroup, from `/proc/self/cgroup`.
     pub fn own() -> io::Result<Self> {
         let proc = nix::fcntl::open(
             "/proc/self/cgroup",

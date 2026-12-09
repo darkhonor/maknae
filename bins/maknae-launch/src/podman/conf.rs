@@ -99,8 +99,6 @@ pub fn containers_conf() -> String {
     engine_conf("")
 }
 
-/// The configuration a pull alone reads: its layers are staged in `pull_tmp`, not in the
-/// launch's tmpfs.
 pub fn pull_containers_conf(pull_tmp: &Path) -> String {
     engine_conf(&format!("image_copy_tmp_dir = {}\n", path_str(pull_tmp)))
 }

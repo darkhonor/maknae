@@ -14,9 +14,7 @@ pub enum Signal {
 }
 
 pub trait CgroupOps: Send + Sync {
-    /// Moves this process into the child `name`, creating it when absent.
     fn enter_leaf(&self, name: &str) -> io::Result<()>;
-    /// The child `name`, created when absent.
     fn child(&self, name: &str) -> io::Result<Box<dyn CgroupOps>>;
     fn enable_controllers(&self, controllers: &[&str]) -> io::Result<()>;
     fn children(&self) -> io::Result<Vec<String>>;

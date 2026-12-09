@@ -189,8 +189,6 @@ pub struct ProbeDir {
     pub roots: Roots,
 }
 
-/// A fresh owner-only directory holding the probe's generated configuration and roots; one a
-/// dead helper left is wiped first.
 pub fn probe_dir(runtime: &Anchor) -> Result<ProbeDir, BootError> {
     if let Ok(stale) = maknae_io::placement::adopt(runtime, PROBE) {
         stale.wipe();
@@ -218,9 +216,7 @@ pub fn probe_dir(runtime: &Anchor) -> Result<ProbeDir, BootError> {
     })
 }
 
-/// Ends what a dead helper left: each stray `launch-*` cgroup is killed, each directory
-/// under `launches/` has its containers removed and is then wiped, and the cgroups are
-/// removed. Nothing is followed out of `launches/`. What cannot be removed is warned of.
+/// Nothing is followed out of `launches/`.
 pub async fn sweep(
     host: &Host<'_>,
     runtime_dir: &Path,
@@ -281,8 +277,8 @@ pub async fn sweep(
     Ok(warnings)
 }
 
-/// What `prepare` reaches on the host. `root_owner` must own the site keys and the registry
-/// drop-ins, and every directory from `keys_from` down to each key.
+/// `root_owner` must own the site keys and the registry drop-ins, and every directory from
+/// `keys_from` down to each key.
 pub struct Host<'a> {
     pub exec: &'a dyn Exec,
     pub proc: &'a dyn Proc,
@@ -293,8 +289,6 @@ pub struct Host<'a> {
     pub image_store: &'a Path,
 }
 
-/// The runtime start-up, in order: the helper's cgroup, the probe and its rules, the site keys,
-/// then the sweep. Every warning is returned for the caller to log.
 pub async fn prepare(
     site: &LaunchFile,
     runtime_path: &Path,

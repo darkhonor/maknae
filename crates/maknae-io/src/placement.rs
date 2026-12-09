@@ -303,7 +303,6 @@ fn planned(
     plan(creds, server)
 }
 
-/// Places a launch's credentials and inputs in a new owner-only directory `name` under `dir`.
 pub fn place(
     dir: &Anchor,
     name: &str,
@@ -443,7 +442,6 @@ fn components(rel: &Path) -> Result<Vec<&str>, PlacementError> {
 }
 
 impl Placement {
-    /// Places the credentials and inputs `check` admits in this placement's own directory.
     pub fn fill(
         &mut self,
         creds: &LockedCredentials,
