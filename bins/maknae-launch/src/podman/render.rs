@@ -113,6 +113,15 @@ pub struct Layout {
     pub empty_dir: PathBuf,
 }
 
+impl Layout {
+    pub fn roots(&self) -> super::conf::Roots {
+        super::conf::Roots {
+            root: self.root.clone(),
+            runroot: self.runroot.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderRefusal {
     Vm,
@@ -690,6 +699,14 @@ mod tests {
 
     fn base() -> Baseline {
         Baseline::new(1000, 1001, true)
+    }
+
+    #[test]
+    fn a_layouts_roots_are_its_root_and_runroot() {
+        assert_eq!(
+            layout().roots(),
+            crate::podman::conf::Roots::within(Path::new("/run/maknae-launch/1000/l-1"))
+        );
     }
 
     fn go(ob: &WireObligation) -> Result<Vec<String>, RenderRefusal> {

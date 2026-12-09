@@ -582,6 +582,12 @@ files = [
   # environment or a default configuration reach the runtime.
   "bins/maknae-launch/src/podman/conf.rs",
   "bins/maknae-launch/src/podman/render.rs",
+  # #807: the runtime start-up rules, the probe and the spawn seam. A defect starts the helper
+  # on an untested or rootful runtime, a cgroup v1 host, with host registry drop-ins or a
+  # writable image key, or lets a spawn carry an environment other than the generated one.
+  "bins/maknae-launch/src/podman/probe.rs",
+  "bins/maknae-launch/src/podman/runtime.rs",
+  "bins/maknae-launch/src/podman/seam.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -1037,6 +1043,10 @@ path = "crates/maknae-io/src/cgroup/cgroupfs.rs"
 why = "#807: writes cgroupfs; reached only by the live suite on .58"
 
 [[t3]]
+path = "bins/maknae-launch/src/podman/exec.rs"
+why = "spawns processes; reached only by the live suite on .58"
+
+[[t3]]
 path = "crates/maknae-vault/src/stream.rs"
 why = "PlaneListener/PlaneConnector/AuthenticatedStream (Stage 2); async I/O"
 
@@ -1419,6 +1429,11 @@ env_bound = "target_os:linux"
 why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
+path = "bins/maknae-launch/src/podman/probe.rs"
+env_bound = "target_os:linux"
+why = "#807: the probe is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
 path = "crates/maknae-io/src/host_memory/linux.rs"
 env_bound = "target_os:linux"
 why = "#806: the tmpfs and swap checks read Linux kernel files and are built only on Linux, so a macOS coverage run has no regions for them. The Linux CI lane enforces their floor"
@@ -1717,4 +1732,4 @@ why = "deny_core_dumps fails only when the kernel refuses this process's own set
 path = "bins/maknae-launch/src/start.rs"
 anchor = "start(dirs)"
 end_anchor = "served.map_err(|e| e.to_string())"
-why = "the production assembly: launch.yaml and the agents directory must be root-owned, the CA pin and the agent client file or the person's CLI configuration are the host's, and so are the tmpfs and swap facts. Each decision it feeds is made in boot.rs (trust_source, trust_inputs, the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock) and served by serve.rs, both T1 and tested; start only reads and passes values"
+why = "the production assembly: launch.yaml and the agents directory must be root-owned, the CA pin and the agent client file or the person's CLI configuration are the host's, and so are the tmpfs and swap facts, the unit's delegated cgroup and the host's Podman. Each decision it feeds is made in boot.rs (trust_source, trust_inputs, the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock, and prepare: the cgroups, the probe, the runtime rules, the site keys and the sweep, through the Exec and CgroupOps seams) and served by serve.rs, both T1 and tested; start only reads and passes values"

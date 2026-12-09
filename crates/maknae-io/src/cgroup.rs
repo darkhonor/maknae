@@ -19,6 +19,8 @@ pub trait CgroupOps: Send + Sync {
     /// The child `name`, created when absent.
     fn child(&self, name: &str) -> io::Result<Box<dyn CgroupOps>>;
     fn enable_controllers(&self, controllers: &[&str]) -> io::Result<()>;
+    /// The names of the cgroups directly beneath.
+    fn children(&self) -> io::Result<Vec<String>>;
     fn populated(&self) -> io::Result<bool>;
     /// Signals every process in every `cgroup.procs` beneath, this cgroup's own included; a
     /// process gone before its signal is not counted.
@@ -181,6 +183,7 @@ mod fake {
         EnterLeaf(String),
         Child(String),
         Enable(String, Vec<String>),
+        Children(String),
         Populated(String),
         Signal(String, Signal),
         Kill(String),
@@ -192,6 +195,7 @@ mod fake {
         EnterLeaf,
         Child,
         Enable,
+        Children,
         Populated,
         Signal,
         Kill,
@@ -201,6 +205,7 @@ mod fake {
     #[derive(Default)]
     struct State {
         calls: Vec<CgroupCall>,
+        children: Vec<String>,
         populated: bool,
         signalled: usize,
         failing: Vec<CgroupOp>,
@@ -223,6 +228,10 @@ mod fake {
 
         pub fn calls(&self) -> Vec<CgroupCall> {
             self.with(|s| s.calls.clone())
+        }
+
+        pub fn set_children(&self, children: &[&str]) {
+            self.with(|s| s.children = children.iter().map(|c| (*c).to_owned()).collect());
         }
 
         pub fn set_populated(&self, populated: bool) {
@@ -280,6 +289,14 @@ mod fake {
                     controllers.iter().map(|c| (*c).to_owned()).collect(),
                 ),
             )
+        }
+
+        fn children(&self) -> io::Result<Vec<String>> {
+            self.record(
+                CgroupOp::Children,
+                CgroupCall::Children(self.relative.clone()),
+            )?;
+            Ok(self.with(|s| s.children.clone()))
         }
 
         fn populated(&self) -> io::Result<bool> {
@@ -515,6 +532,8 @@ mod tests {
         let own = RecordingCgroup::new("/system.slice/u.service");
         own.enter_leaf("helper").unwrap();
         own.enable_controllers(&["cpu", "pids"]).unwrap();
+        own.set_children(&["helper", "launch-1"]);
+        assert_eq!(own.children().unwrap(), ["helper", "launch-1"]);
         let launch = own.child("launch-1").unwrap();
         assert_eq!(launch.relative(), "/system.slice/u.service/launch-1");
         own.set_populated(true);
@@ -537,6 +556,7 @@ mod tests {
                     "/system.slice/u.service".into(),
                     vec!["cpu".into(), "pids".into()]
                 ),
+                CgroupCall::Children("/system.slice/u.service".into()),
                 CgroupCall::Child(l.clone()),
                 CgroupCall::Populated(l.clone()),
                 CgroupCall::Signal(l.clone(), Signal::Term),
@@ -550,6 +570,7 @@ mod tests {
             CgroupOp::EnterLeaf,
             CgroupOp::Child,
             CgroupOp::Enable,
+            CgroupOp::Children,
             CgroupOp::Populated,
             CgroupOp::Signal,
             CgroupOp::RemoveSubtree,
@@ -560,6 +581,7 @@ mod tests {
                 CgroupOp::EnterLeaf => c.enter_leaf("h").is_err(),
                 CgroupOp::Child => c.child("h").is_err(),
                 CgroupOp::Enable => c.enable_controllers(&["cpu"]).is_err(),
+                CgroupOp::Children => c.children().is_err(),
                 CgroupOp::Populated => c.populated().is_err(),
                 CgroupOp::Signal => c.signal_subtree(Signal::Kill).is_err(),
                 CgroupOp::Kill => c.kill().is_err(),

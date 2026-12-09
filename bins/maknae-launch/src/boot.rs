@@ -1,8 +1,13 @@
 //! Start-up: the host checks that refuse to hold a credential where it could reach disk, the
 //! gate over the state directory, and the socket. Process hardening and the reading of host facts
 //! stay in `main`, so each check here is reached by the test that names it.
+use crate::podman::conf::{config_tree, Roots, SpawnDirs};
+use crate::podman::runtime::RuntimeRefusal;
+use crate::podman::seam::Exec;
 use maknae_config::{AgentClientConfig, AgentId, AgentsLoad, ConfigError, LaunchFile, SectionSpec};
-use maknae_io::{AnchorRequired, HostAccount, IoError, StrategyPref, SwapDevice, SwapKind};
+use maknae_io::cgroup::CgroupOps;
+use maknae_io::placement::{Placement, PlacementError};
+use maknae_io::{Anchor, AnchorRequired, HostAccount, IoError, StrategyPref, SwapDevice, SwapKind};
 use maknae_launch_gate::{Clock, Gate, GateError};
 use maknae_vault::TrustBundle;
 use std::collections::BTreeMap;
@@ -43,6 +48,10 @@ pub enum BootError {
     NoHome(u32),
     AgentClient(ConfigError),
     PersonConfig(PathBuf, String),
+    Runtime(RuntimeRefusal),
+    Cgroup(io::Error),
+    ProbeDir(PlacementError),
+    Sweep(IoError),
 }
 
 impl std::fmt::Display for BootError {
@@ -98,6 +107,19 @@ impl std::fmt::Display for BootError {
                 "{} cannot be read ({e}); it must hold the configuration the maknae CLI uses",
                 dir.display()
             ),
+            BootError::Runtime(e) => e.fmt(f),
+            BootError::Cgroup(e) => write!(
+                f,
+                "the helper's cgroup cannot be set up ({e}); run it as a systemd service with Delegate=yes on a cgroup v2 host"
+            ),
+            BootError::ProbeDir(e) => write!(
+                f,
+                "the runtime directory's {PROBE} cannot be made ({e:?}); remove it"
+            ),
+            BootError::Sweep(e) => write!(
+                f,
+                "the runtime directory's {LAUNCHES} cannot be swept ({e}); it must be owned by this uid and private to it"
+            ),
         }
     }
 }
@@ -143,6 +165,202 @@ pub fn boot(
         listener,
         warnings,
     })
+}
+
+pub const PROBE: &str = "probe";
+pub const LAUNCHES: &str = "launches";
+pub const HELPER_CGROUP: &str = "helper";
+pub const LAUNCH_CGROUP: &str = "launch-";
+pub const CONTROLLERS: [&str; 3] = ["cpu", "memory", "pids"];
+const CONFIG: &str = "config";
+
+/// The helper's own processes move to a leaf, so the unit's cgroup, the parent of every
+/// launch's, can take the domain controllers.
+pub fn cgroups(own: &dyn CgroupOps) -> Result<(), BootError> {
+    own.enter_leaf(HELPER_CGROUP).map_err(BootError::Cgroup)?;
+    own.enable_controllers(&CONTROLLERS)
+        .map_err(BootError::Cgroup)
+}
+
+pub struct ProbeDir {
+    pub held: Placement,
+    pub dirs: SpawnDirs,
+    pub roots: Roots,
+}
+
+/// A fresh owner-only directory holding the probe's generated configuration and roots; one a
+/// dead helper left is wiped first.
+pub fn probe_dir(runtime: &Anchor) -> Result<ProbeDir, BootError> {
+    if let Ok(stale) = maknae_io::placement::adopt(runtime, PROBE) {
+        stale.wipe();
+    }
+    let mut held = maknae_io::placement::create(runtime, PROBE).map_err(BootError::ProbeDir)?;
+    let base = held.view().dir;
+    let roots = Roots::within(&base);
+    for dir in [CONFIG, "xdg", "tmp"] {
+        held.add_dir(Path::new(dir)).map_err(BootError::ProbeDir)?;
+    }
+    let config = Path::new(CONFIG);
+    for entry in config_tree(&roots, &BTreeMap::new(), &[]) {
+        match entry {
+            crate::podman::conf::ConfigEntry::Dir(rel) => held.add_dir(&config.join(rel)),
+            crate::podman::conf::ConfigEntry::File(rel, body) => {
+                held.add_file(&config.join(rel), body.as_bytes())
+            }
+        }
+        .map_err(BootError::ProbeDir)?;
+    }
+    Ok(ProbeDir {
+        held,
+        dirs: SpawnDirs {
+            config: base.join(CONFIG),
+            runtime: base.join("xdg"),
+            tmp: base.join("tmp"),
+        },
+        roots,
+    })
+}
+
+/// Ends what a dead helper left: each stray `launch-*` cgroup is killed, each directory
+/// under `launches/` has its containers removed and is then wiped, and the cgroups are
+/// removed. Nothing is followed out of `launches/`. What cannot be removed is warned of.
+pub async fn sweep(
+    exec: &dyn Exec,
+    own: &dyn CgroupOps,
+    runtime_dir: &Path,
+    dirs: &SpawnDirs,
+) -> Result<Vec<String>, BootError> {
+    let mut warnings = Vec::new();
+    let mut stray = Vec::new();
+    for name in own.children().map_err(BootError::Cgroup)? {
+        if name.starts_with(LAUNCH_CGROUP) {
+            stray.push(own.child(&name).map_err(BootError::Cgroup)?);
+        }
+    }
+    for cgroup in &stray {
+        if let Err(e) = cgroup.kill() {
+            warnings.push(format!(
+                "the stray cgroup {} cannot be killed: {e}",
+                cgroup.relative()
+            ));
+        }
+    }
+    let launches = runtime_dir.join(LAUNCHES);
+    if let Some(anchor) = launches_anchor(&launches)? {
+        let entries = anchor
+            .enumerate(Path::new(""), None)
+            .map_err(BootError::Sweep)?
+            .value;
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            let at = launches.join(&entry.name);
+            let held = entry
+                .name
+                .to_str()
+                .map(|name| maknae_io::placement::adopt(&anchor, name));
+            match held {
+                Some(Ok(held)) => warnings.extend(remove_launch(exec, dirs, held, &at).await),
+                Some(Err(e)) => warnings.push(format!(
+                    "{} is not a launch directory and was left ({e:?})",
+                    at.display()
+                )),
+                None => warnings.push(format!(
+                    "{} is not a launch directory and was left",
+                    at.display()
+                )),
+            }
+        }
+    }
+    for cgroup in &stray {
+        if let Err(e) = cgroup.remove_subtree() {
+            warnings.push(format!(
+                "the stray cgroup {} cannot be removed: {e}",
+                cgroup.relative()
+            ));
+        }
+    }
+    Ok(warnings)
+}
+
+pub struct Host<'a> {
+    pub exec: &'a dyn Exec,
+    pub own: &'a dyn CgroupOps,
+    pub key_owner: u32,
+    pub drop_ins: &'a Path,
+}
+
+/// The runtime start-up, in order: the helper's cgroup, the probe and its rules, the site keys,
+/// then the sweep. Every warning is returned for the caller to log.
+pub async fn prepare(
+    site: &LaunchFile,
+    runtime_path: &Path,
+    runtime_dir: &Anchor,
+    host: Host<'_>,
+) -> Result<Vec<String>, BootError> {
+    use crate::podman::{probe, runtime};
+    cgroups(host.own)?;
+    let made = probe_dir(runtime_dir)?;
+    let facts = probe::probe(host.exec, &made.dirs, &made.roots, host.drop_ins)
+        .await
+        .map_err(|e| BootError::Runtime(e.into()))?;
+    let mut warnings: Vec<String> = runtime::check(&facts, site)
+        .map_err(BootError::Runtime)?
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    runtime::site_keys(&site.images.keys, host.key_owner).map_err(BootError::Runtime)?;
+    warnings.extend(sweep(host.exec, host.own, runtime_path, &made.dirs).await?);
+    let left = made.held.wipe().failed;
+    if !left.is_empty() {
+        warnings.push(format!(
+            "the runtime probe's directory was not wholly removed; left: {left:?}"
+        ));
+    }
+    Ok(warnings)
+}
+
+fn launches_anchor(launches: &Path) -> Result<Option<Anchor>, BootError> {
+    let private = AnchorRequired {
+        owner: Some(maknae_io::effective_uid()),
+        mode_mask: Some(0o077),
+    };
+    match maknae_io::open_anchor(launches, private, StrategyPref::Auto) {
+        Err(IoError::Io {
+            kind: maknae_io::IoKind::NotFound,
+            ..
+        }) => Ok(None),
+        r => r.map(Some).map_err(BootError::Sweep),
+    }
+}
+
+async fn remove_launch(
+    exec: &dyn Exec,
+    dirs: &SpawnDirs,
+    held: Placement,
+    at: &Path,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let roots = Roots::within(at);
+    let rm = crate::podman::probe::podman(dirs, &roots, &["rm", "--all", "--force"]);
+    match exec.output(rm).await {
+        Ok(out) if out.success() => {}
+        Ok(out) => warnings.push(format!(
+            "podman rm in {} exited {:?}",
+            at.display(),
+            out.code
+        )),
+        Err(e) => warnings.push(format!("podman rm in {} could not run: {e}", at.display())),
+    }
+    let left = held.wipe().failed;
+    if !left.is_empty() {
+        warnings.push(format!(
+            "{} was not wholly removed; left: {left:?}",
+            at.display()
+        ));
+    }
+    warnings
 }
 
 pub const PERSON_CONFIG_DIR: &str = ".maknae";
@@ -509,6 +727,494 @@ mod tests {
         ));
     }
 
+    use crate::podman::conf::spawn_env;
+    use crate::podman::seam::{ExecOutput, ExecSpec, RecordingExec};
+    use maknae_io::cgroup::{CgroupCall, CgroupOp, RecordingCgroup};
+    use maknae_io::program::Program;
+
+    const UNIT: &str = "/system.slice/maknae-launch@1001.service";
+
+    #[test]
+    fn the_helper_moves_to_a_leaf_before_the_unit_takes_controllers() {
+        let own = RecordingCgroup::new(UNIT);
+        cgroups(&own).unwrap();
+        assert_eq!(
+            own.calls(),
+            [
+                CgroupCall::EnterLeaf(format!("{UNIT}/helper")),
+                CgroupCall::Enable(
+                    UNIT.into(),
+                    vec!["cpu".into(), "memory".into(), "pids".into()]
+                ),
+            ]
+        );
+        for op in [CgroupOp::EnterLeaf, CgroupOp::Enable] {
+            let own = RecordingCgroup::new(UNIT);
+            own.fail(op);
+            let refused = cgroups(&own).unwrap_err();
+            assert!(matches!(refused, BootError::Cgroup(_)), "{op:?}");
+            assert!(refused.to_string().contains("Delegate=yes"), "{refused}");
+        }
+    }
+
+    fn private_dir(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn runtime() -> (tempfile::TempDir, PathBuf, Anchor) {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        private_dir(&dir);
+        let anchor = maknae_io::open_anchor(
+            &dir,
+            AnchorRequired {
+                owner: Some(maknae_io::effective_uid()),
+                mode_mask: Some(0o077),
+            },
+            StrategyPref::Auto,
+        )
+        .unwrap();
+        (t, dir, anchor)
+    }
+
+    #[test]
+    fn the_probe_gets_a_fresh_directory_of_generated_configuration() {
+        let (_t, dir, anchor) = runtime();
+        let probe = dir.join(PROBE);
+        private_dir(&probe.join("root/overlay"));
+        std::fs::write(probe.join("root/overlay/stale"), b"sentinel-807").unwrap();
+
+        let made = probe_dir(&anchor).unwrap();
+        assert!(!probe.join("root").exists());
+        assert_eq!(made.roots, Roots::within(&probe));
+        assert_eq!(
+            made.dirs,
+            SpawnDirs {
+                config: probe.join("config"),
+                runtime: probe.join("xdg"),
+                tmp: probe.join("tmp"),
+            }
+        );
+        for (_, value) in spawn_env(&made.dirs) {
+            let value = PathBuf::from(value);
+            if value.starts_with(&probe) {
+                assert!(value.exists(), "{}", value.display());
+            }
+        }
+        let storage =
+            std::fs::read_to_string(probe.join("config/containers/storage.conf")).unwrap();
+        assert_eq!(storage, crate::podman::conf::storage_conf(&made.roots));
+        for d in [
+            "xdg",
+            "tmp",
+            "config/docker",
+            ".",
+            "config/.config/containers/registries.d",
+        ] {
+            let mode = std::fs::metadata(probe.join(d))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{d}");
+        }
+
+        made.held.wipe();
+        assert!(!probe.exists());
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &probe).unwrap();
+        let refused = probe_dir(&anchor).map(drop).unwrap_err();
+        assert!(matches!(refused, BootError::ProbeDir(_)));
+        assert!(
+            refused.to_string().contains("probe cannot be made"),
+            "{refused}"
+        );
+        assert!(!dir.join("elsewhere").exists());
+    }
+
+    fn dirs() -> SpawnDirs {
+        SpawnDirs {
+            config: "/run/maknae-launch/1001/probe/config".into(),
+            runtime: "/run/maknae-launch/1001/probe/xdg".into(),
+            tmp: "/run/maknae-launch/1001/probe/tmp".into(),
+        }
+    }
+
+    fn rm_in(dir: &Path) -> ExecSpec {
+        let roots = Roots::within(dir);
+        let mut args = roots.args();
+        args.extend(["rm", "--all", "--force"].map(std::ffi::OsString::from));
+        ExecSpec {
+            program: Program::Podman,
+            args,
+            env: spawn_env(&dirs()),
+            stdin: None,
+        }
+    }
+
+    fn dead_helper(dir: &Path) -> PathBuf {
+        let launches = dir.join(LAUNCHES);
+        private_dir(&launches);
+        for name in ["0a1b", "2c3d"] {
+            private_dir(&launches.join(name).join("root/overlay"));
+            private_dir(&launches.join(name).join("runroot"));
+            std::fs::write(launches.join(name).join("env"), b"GH_TOKEN=sentinel-807").unwrap();
+        }
+        let outside = dir.join("outside");
+        private_dir(&outside);
+        std::fs::write(outside.join("kept"), b"kept").unwrap();
+        std::os::unix::fs::symlink(&outside, launches.join("planted")).unwrap();
+        std::fs::write(launches.join("junk"), b"j").unwrap();
+        launches
+    }
+
+    #[tokio::test]
+    async fn the_sweep_removes_a_dead_helpers_launches() {
+        let (_t, dir, _anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let own = RecordingCgroup::new(UNIT);
+        own.set_children(&["helper", "launch-0a1b", "launch-gone", "other", "launcher"]);
+        let seen = own.clone();
+        let exec = RecordingExec::new(move |spec| {
+            let killed = seen
+                .calls()
+                .iter()
+                .filter(|c| matches!(c, CgroupCall::Kill(_)))
+                .count();
+            assert_eq!(killed, 2, "the stray cgroups are killed before podman runs");
+            let root = PathBuf::from(spec.args[0].to_str().unwrap().trim_start_matches("--root="));
+            assert!(
+                root.parent().unwrap().join("env").exists(),
+                "rm runs before the wipe"
+            );
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: Vec::new(),
+            })
+        });
+
+        let warnings = sweep(&exec, &own, &dir, &dirs()).await.unwrap();
+
+        let mut calls = exec.calls();
+        calls.sort_by(|a, b| a.args.cmp(&b.args));
+        assert_eq!(
+            calls,
+            [rm_in(&launches.join("0a1b")), rm_in(&launches.join("2c3d"))]
+        );
+        assert!(!launches.join("0a1b").exists());
+        assert!(!launches.join("2c3d").exists());
+        assert!(launches.join("junk").exists());
+        assert!(std::fs::symlink_metadata(launches.join("planted")).is_ok());
+        assert_eq!(std::fs::read(dir.join("outside/kept")).unwrap(), b"kept");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        for name in ["planted", "junk"] {
+            let named = launches.join(name).display().to_string();
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.starts_with(&named) && w.contains("is not a launch directory")),
+                "{name}: {warnings:?}"
+            );
+        }
+        let a = format!("{UNIT}/launch-0a1b");
+        let gone = format!("{UNIT}/launch-gone");
+        assert_eq!(
+            own.calls(),
+            [
+                CgroupCall::Children(UNIT.into()),
+                CgroupCall::Child(a.clone()),
+                CgroupCall::Child(gone.clone()),
+                CgroupCall::Kill(a.clone()),
+                CgroupCall::Kill(gone.clone()),
+                CgroupCall::RemoveSubtree(a),
+                CgroupCall::RemoveSubtree(gone),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sweep_that_cannot_finish_warns_and_carries_on() {
+        let (_t, dir, _anchor) = runtime();
+        let launches = dead_helper(&dir);
+        std::fs::remove_file(launches.join("planted")).unwrap();
+        std::fs::remove_file(launches.join("junk")).unwrap();
+        private_dir(&launches.join("0a1b/root/locked"));
+        std::fs::write(launches.join("0a1b/root/locked/f"), b"x").unwrap();
+        std::fs::set_permissions(
+            launches.join("0a1b/root/locked"),
+            std::fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        let own = RecordingCgroup::new(UNIT);
+        own.set_children(&["launch-0a1b"]);
+        own.fail(CgroupOp::Kill);
+        own.fail(CgroupOp::RemoveSubtree);
+        let exec =
+            RecordingExec::new(
+                |spec| match spec.args[0].to_str().unwrap().contains("0a1b") {
+                    true => Ok(ExecOutput {
+                        code: Some(125),
+                        stdout: Vec::new(),
+                    }),
+                    false => Err(io::Error::other("sentinel-807-spawn")),
+                },
+            );
+
+        let warnings = sweep(&exec, &own, &dir, &dirs()).await.unwrap();
+        std::fs::set_permissions(
+            launches.join("0a1b/root/locked"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        let a = launches.join("0a1b").display().to_string();
+        let c = launches.join("2c3d").display().to_string();
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
+        assert!(warnings[0].starts_with(&format!(
+            "the stray cgroup {UNIT}/launch-0a1b cannot be killed"
+        )));
+        assert!(warnings[4].starts_with(&format!(
+            "the stray cgroup {UNIT}/launch-0a1b cannot be removed"
+        )));
+        for want in [
+            format!("podman rm in {a} exited Some(125)"),
+            format!("{a} was not wholly removed"),
+            format!("podman rm in {c} could not run: sentinel-807-spawn"),
+        ] {
+            assert!(
+                warnings[1..4].iter().any(|w| w.starts_with(&want)),
+                "{want}: {warnings:?}"
+            );
+        }
+        assert!(!launches.join("2c3d").exists());
+    }
+
+    #[tokio::test]
+    async fn a_sweep_reaches_nothing_it_cannot_trust() {
+        let (_t, dir, _anchor) = runtime();
+        let own = RecordingCgroup::new(UNIT);
+        let exec = RecordingExec::new(|_| unreachable!());
+        assert_eq!(
+            sweep(&exec, &own, &dir, &dirs()).await.unwrap(),
+            Vec::<String>::new()
+        );
+
+        std::fs::create_dir(dir.join(LAUNCHES)).unwrap();
+        std::fs::set_permissions(dir.join(LAUNCHES), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let refused = sweep(&exec, &own, &dir, &dirs()).await.unwrap_err();
+        assert!(matches!(refused, BootError::Sweep(_)), "{refused:?}");
+        assert!(
+            refused.to_string().contains("launches cannot be swept"),
+            "{refused}"
+        );
+
+        std::fs::remove_dir(dir.join(LAUNCHES)).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join(LAUNCHES)).unwrap();
+        private_dir(&dir.join("elsewhere/x"));
+        assert!(matches!(
+            sweep(&exec, &own, &dir, &dirs()).await,
+            Err(BootError::Sweep(_))
+        ));
+        assert!(dir.join("elsewhere/x").exists());
+
+        for op in [CgroupOp::Children, CgroupOp::Child] {
+            let own = RecordingCgroup::new(UNIT);
+            own.set_children(&["launch-1"]);
+            own.fail(op);
+            assert!(matches!(
+                sweep(&exec, &own, &dir, &dirs()).await,
+                Err(BootError::Cgroup(_))
+            ));
+        }
+    }
+
+    const VERSION: &[u8] = br#"{"Client":{"Version":"5.8.2"}}"#;
+    const INFO: &[u8] = br#"{"host":{"cgroupVersion":"v2","security":{"rootless":true}}}"#;
+
+    fn runtime_answer(version: &'static [u8]) -> RecordingExec {
+        RecordingExec::new(move |s| {
+            let out = |b: &[u8]| {
+                Ok(ExecOutput {
+                    code: Some(0),
+                    stdout: b.to_vec(),
+                })
+            };
+            match (
+                s.program,
+                s.args.iter().any(|a| a == "info"),
+                s.args.iter().any(|a| a == "rm"),
+            ) {
+                (Program::Cosign, _, _) => out(br#"{"gitVersion":"v3.1.6"}"#),
+                (_, true, _) => out(INFO),
+                (_, _, true) => out(b""),
+                _ => out(version),
+            }
+        })
+    }
+
+    fn launch_site(swap: bool) -> LaunchFile {
+        LaunchFile {
+            allow_unencrypted_swap: swap,
+            images: maknae_config::ImageChecks::default(),
+            rootful_acknowledged: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_start_up_sets_cgroups_probes_checks_then_sweeps() {
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        std::fs::remove_file(launches.join("planted")).unwrap();
+        std::fs::remove_file(launches.join("junk")).unwrap();
+        let own = RecordingCgroup::new(UNIT);
+        own.set_children(&["launch-0a1b"]);
+        let exec = runtime_answer(VERSION);
+        let host = Host {
+            exec: &exec,
+            own: &own,
+            key_owner: maknae_io::effective_uid(),
+            drop_ins: Path::new("/nonexistent-807"),
+        };
+        let warnings = prepare(&launch_site(true), &dir, &anchor, host)
+            .await
+            .unwrap();
+        assert_eq!(
+            warnings,
+            [crate::podman::runtime::Warning::SwapOverride.to_string()]
+        );
+        assert!(!dir.join(PROBE).exists());
+        assert!(!launches.join("0a1b").exists());
+        let programs: Vec<(Program, String)> = exec
+            .calls()
+            .iter()
+            .map(|c| {
+                (
+                    c.program,
+                    c.args.last().unwrap().to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            programs[..3],
+            [
+                (Program::Podman, "json".to_owned()),
+                (Program::Podman, "json".to_owned()),
+                (Program::Cosign, "--json".to_owned()),
+            ]
+        );
+        assert_eq!(programs.len(), 5);
+        assert!(!launches.join("2c3d").exists());
+        assert_eq!(
+            own.calls()[..2],
+            [
+                CgroupCall::EnterLeaf(format!("{UNIT}/helper")),
+                CgroupCall::Enable(
+                    UNIT.into(),
+                    vec!["cpu".into(), "memory".into(), "pids".into()]
+                ),
+            ]
+        );
+        assert!(own
+            .calls()
+            .contains(&CgroupCall::Kill(format!("{UNIT}/launch-0a1b"))));
+    }
+
+    fn host<'a>(exec: &'a RecordingExec, own: &'a RecordingCgroup, drop_ins: &'a Path) -> Host<'a> {
+        Host {
+            exec,
+            own,
+            key_owner: maknae_io::effective_uid(),
+            drop_ins,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_up_rule_refuses_before_the_sweep() {
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let absent = Path::new("/nonexistent-807");
+        let own = RecordingCgroup::new(UNIT);
+        let old = runtime_answer(br#"{"Client":{"Version":"5.7.9"}}"#);
+        let refused = prepare(&launch_site(false), &dir, &anchor, host(&old, &own, absent))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            refused,
+            BootError::Runtime(RuntimeRefusal::RuntimeTooOld((5, 7, 9)))
+        ));
+        assert_eq!(
+            refused.to_string(),
+            RuntimeRefusal::RuntimeTooOld((5, 7, 9)).to_string()
+        );
+
+        let none = RecordingExec::new(|_| Err(io::Error::from(io::ErrorKind::NotFound)));
+        let refused = prepare(
+            &launch_site(false),
+            &dir,
+            &anchor,
+            host(&none, &own, absent),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            refused,
+            BootError::Runtime(RuntimeRefusal::NoRuntime)
+        ));
+
+        let good = runtime_answer(VERSION);
+        let keyed = LaunchFile {
+            images: maknae_config::ImageChecks {
+                keys: vec![maknae_config::SiteKey {
+                    path: dir.join("missing.pub"),
+                    format: maknae_config::KeyFormat::Cosign,
+                }],
+                ..maknae_config::ImageChecks::default()
+            },
+            ..launch_site(false)
+        };
+        let refused = prepare(&keyed, &dir, &anchor, host(&good, &own, absent))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            refused,
+            BootError::Runtime(RuntimeRefusal::KeyFile(..))
+        ));
+
+        let shortnames = dir.join("drop-ins");
+        private_dir(&shortnames);
+        std::fs::write(shortnames.join("000-shortnames.conf"), "[aliases]\n").unwrap();
+        let refused = prepare(
+            &launch_site(false),
+            &dir,
+            &anchor,
+            host(&good, &own, &shortnames),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            refused,
+            BootError::Runtime(RuntimeRefusal::RegistryDropIns(_))
+        ));
+
+        let broken = RecordingCgroup::new(UNIT);
+        broken.fail(CgroupOp::Enable);
+        let refused = prepare(
+            &launch_site(false),
+            &dir,
+            &anchor,
+            host(&good, &broken, absent),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(refused, BootError::Cgroup(_)));
+
+        assert!(good
+            .calls()
+            .iter()
+            .all(|c| !c.args.iter().any(|a| a == "rm")));
+        assert!(launches.join("0a1b").exists());
+    }
+
     #[test]
     fn each_refusal_names_its_fix() {
         let root = || IoError::RootAnchor;
@@ -554,6 +1260,14 @@ mod tests {
             (
                 BootError::PersonConfig("/home/p/.maknae".into(), "sentinel-806-p".into()),
                 "/home/p/.maknae cannot be read (sentinel-806-p)",
+            ),
+            (
+                BootError::Runtime(RuntimeRefusal::CgroupV1),
+                "the host uses cgroup v1",
+            ),
+            (
+                BootError::Cgroup(io::Error::other("sentinel-807-cg")),
+                "the helper's cgroup cannot be set up (sentinel-807-cg)",
             ),
         ];
         for (e, want) in cases {

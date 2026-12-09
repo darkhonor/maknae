@@ -284,24 +284,55 @@ pub fn place(
         return Err(PlacementError::BadDigest);
     }
     let planned = plan(creds, server)?;
-    let root = dir.path().join(name);
-    let parent = nix::unistd::dup(dir.borrowed_fd()).map_err(errno_at(&root))?;
-    let fd = make_dir(&parent, name, &root)?;
-    let mut placement = Placement {
-        held: Some(Held {
-            parent,
-            name: name.to_owned(),
-            dir: fd,
-            view: PlacementView {
-                dir: root.clone(),
-                ..PlacementView::default()
-            },
-        }),
-    };
+    let mut placement = create(dir, name)?;
     if let Some(held) = placement.held.as_mut() {
+        let root = held.view.dir.clone();
         fill(held, &root, &planned, stdin, files)?;
     }
     Ok(placement)
+}
+
+fn held_at(dir: &Anchor, name: &str) -> Result<(PathBuf, OwnedFd), PlacementError> {
+    if !one_component(name) {
+        return Err(PlacementError::Io(IoError::EscapesAnchor {
+            path: PathBuf::from(name),
+        }));
+    }
+    let root = dir.path().join(name);
+    let parent = nix::unistd::dup(dir.borrowed_fd()).map_err(errno_at(&root))?;
+    Ok((root, parent))
+}
+
+fn holding(parent: OwnedFd, name: &str, dir: OwnedFd, root: PathBuf) -> Placement {
+    Placement {
+        held: Some(Held {
+            parent,
+            name: name.to_owned(),
+            dir,
+            view: PlacementView {
+                dir: root,
+                ..PlacementView::default()
+            },
+        }),
+    }
+}
+
+/// A new, empty owner-only directory `name` under `dir`, wiped like any placement.
+pub fn create(dir: &Anchor, name: &str) -> Result<Placement, PlacementError> {
+    let (root, parent) = held_at(dir, name)?;
+    let fd = make_dir(&parent, name, &root)?;
+    Ok(holding(parent, name, fd, root))
+}
+
+/// The existing directory `name` under `dir`, held for wiping. A link is not followed, and a
+/// directory another uid owns is refused.
+pub fn adopt(dir: &Anchor, name: &str) -> Result<Placement, PlacementError> {
+    let (root, parent) = held_at(dir, name)?;
+    let fd = crate::syscall::open_dir_at(&parent, name).map_err(errno_at(&root))?;
+    let st = crate::syscall::fstat(&fd).map_err(errno_at(&root))?;
+    crate::checks::check_owner_mode(&st, &root, Some(crate::effective_uid()), None)
+        .map_err(PlacementError::Io)?;
+    Ok(holding(parent, name, fd, root))
 }
 
 fn fill(
@@ -353,7 +384,61 @@ fn fill(
     Ok(())
 }
 
+fn components(rel: &Path) -> Result<Vec<&str>, PlacementError> {
+    let escapes = || {
+        PlacementError::Io(IoError::EscapesAnchor {
+            path: rel.to_path_buf(),
+        })
+    };
+    let parts = rel
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(n) => n.to_str().ok_or_else(escapes),
+            _ => Err(escapes()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if parts.is_empty() {
+        return Err(escapes());
+    }
+    Ok(parts)
+}
+
 impl Placement {
+    /// The directory `rel` beneath, owner-only; its parent must already exist.
+    pub fn add_dir(&mut self, rel: &Path) -> Result<PathBuf, PlacementError> {
+        self.add(rel, |parent, name, at| make_dir(parent, name, at).map(drop))
+    }
+
+    /// The owner-only file `rel` beneath holding `bytes`; its parent must already exist and the
+    /// file must not.
+    pub fn add_file(&mut self, rel: &Path, bytes: &[u8]) -> Result<PathBuf, PlacementError> {
+        self.add(rel, |parent, name, at| write_file(parent, name, bytes, at))
+    }
+
+    fn add(
+        &mut self,
+        rel: &Path,
+        make: impl FnOnce(&OwnedFd, &str, &Path) -> Result<(), PlacementError>,
+    ) -> Result<PathBuf, PlacementError> {
+        let held = self
+            .held
+            .as_ref()
+            .ok_or(PlacementError::Io(IoError::EmptyRemainder))?;
+        let parts = components(rel)?;
+        let at = held.view.dir.join(rel);
+        let (last, dirs) = parts
+            .split_last()
+            .ok_or(PlacementError::Io(IoError::EmptyRemainder))?;
+        let mut opened: Option<OwnedFd> = None;
+        for part in dirs {
+            let next = crate::syscall::open_dir_at(opened.as_ref().unwrap_or(&held.dir), part)
+                .map_err(errno_at(&at))?;
+            opened = Some(next);
+        }
+        make(opened.as_ref().unwrap_or(&held.dir), last, &at)?;
+        Ok(at)
+    }
+
     pub fn view(&self) -> PlacementView {
         self.held
             .as_ref()
@@ -1101,5 +1186,93 @@ mod tests {
         );
         assert!(!root.join("stdin").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_created_placement_holds_the_tree_it_is_given() {
+        let (_t, a) = fixture();
+        let mut p = create(&a, "probe").unwrap();
+        let root = p.view().dir;
+        assert_eq!(root, a.path().join("probe"));
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(p.add_dir(Path::new("config")).unwrap(), root.join("config"));
+        p.add_dir(Path::new("config/containers")).unwrap();
+        let file = p
+            .add_file(Path::new("config/containers/c.conf"), SENTINEL)
+            .unwrap();
+        assert_eq!(file, root.join("config/containers/c.conf"));
+        assert_eq!(read(&file), SENTINEL);
+        assert_eq!(mode(&root.join("config/containers")), 0o700);
+        assert_eq!(mode(&file), 0o600);
+        assert!(p
+            .add_file(Path::new("config/containers/c.conf"), b"x")
+            .is_err());
+        assert_eq!(read(&file), SENTINEL);
+        assert!(p.add_dir(Path::new("config")).is_err());
+        assert!(p.add_dir(Path::new("missing/below")).is_err());
+        assert!(!root.join("missing").exists());
+        let report = p.wipe();
+        assert_eq!(report.files, 1, "{report:?}");
+        assert_eq!(report.dirs, 3, "{report:?}");
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn nothing_is_added_outside_the_placement() {
+        let (_t, a) = fixture();
+        let mut p = create(&a, "probe").unwrap();
+        let root = p.view().dir;
+        let outside = a.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        for bad in ["", "..", "../x", "/abs", "./x", "a/../b", "link/x"] {
+            assert!(p.add_dir(Path::new(bad)).is_err(), "{bad}");
+            assert!(p.add_file(Path::new(bad), b"x").is_err(), "{bad}");
+        }
+        assert!(p.add_dir(Path::new("link")).is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(!a.path().join("x").exists());
+        assert!(!root.join("b").exists());
+        assert!(matches!(
+            create(&a, "probe"),
+            Err(PlacementError::Io(IoError::Io {
+                kind: crate::IoKind::AlreadyExists,
+                ..
+            }))
+        ));
+        for bad in ["", ".", "..", "a/b"] {
+            assert!(create(&a, bad).is_err(), "{bad}");
+        }
+        drop(p);
+        assert!(outside.is_dir());
+    }
+
+    #[test]
+    fn an_adopted_directory_is_wiped_and_a_link_is_not_followed() {
+        let (_t, a) = fixture();
+        let left = a.path().join("dead");
+        std::fs::create_dir_all(left.join("root/overlay")).unwrap();
+        std::fs::write(left.join("root/overlay/db.sql"), SENTINEL).unwrap();
+        let outside = a.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), b"kept").unwrap();
+        std::os::unix::fs::symlink(&outside, a.path().join("planted")).unwrap();
+        std::fs::write(a.path().join("plain"), b"p").unwrap();
+
+        assert!(adopt(&a, "planted").is_err());
+        assert!(adopt(&a, "plain").is_err());
+        assert!(adopt(&a, "absent").is_err());
+        for bad in ["", "..", "a/b", "/abs"] {
+            assert!(adopt(&a, bad).is_err(), "{bad}");
+        }
+        assert_eq!(read(&outside.join("kept")), b"kept");
+
+        let p = adopt(&a, "dead").unwrap();
+        assert_eq!(p.view().dir, left);
+        let report = p.wipe();
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!((report.files, report.dirs), (1, 3));
+        assert!(!left.exists());
+        assert_eq!(read(&outside.join("kept")), b"kept");
     }
 }

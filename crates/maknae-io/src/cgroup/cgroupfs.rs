@@ -202,6 +202,10 @@ impl CgroupOps for Cgroupfs {
         )
     }
 
+    fn children(&self) -> io::Result<Vec<String>> {
+        subdirs(&self.dir)
+    }
+
     fn populated(&self) -> io::Result<bool> {
         populated_in(&read_attr(&self.dir, "cgroup.events")?)
     }
@@ -272,6 +276,13 @@ mod tests {
             child_relative(own.relative(), "launch-807test")
         );
         let inner = launch.child("libpod-807test").unwrap();
+        assert_eq!(launch.children().unwrap(), ["libpod-807test"]);
+        let mut names = own.children().unwrap();
+        names.sort();
+        assert!(
+            names.contains(&"helper".to_owned()) && names.contains(&"launch-807test".to_owned()),
+            "{names:?}"
+        );
         assert!(!launch.populated().unwrap());
 
         let mut first = [sleeper_in(&*inner), sleeper_in(&*inner)];

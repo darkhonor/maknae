@@ -167,6 +167,7 @@ exclude_globs = [
   "crates/maknae-vault/src/socket.rs",        # UDS bind/accept/connect + fs hardening — I/O (T3)
   "crates/maknae-io/src/peercred.rs",      # nix getsockopt peer-creds — syscall I/O (T3)
   "crates/maknae-io/src/cgroup/cgroupfs.rs", # #807: writes cgroupfs; reached only by the live suite on .58
+  "bins/maknae-launch/src/podman/exec.rs",  # #807: spawns processes; reached only by the live suite on .58
   "crates/maknae-vault/src/stream.rs",        # PlaneListener/Connector/AuthenticatedStream — I/O (T3)
   "crates/maknae-vault/src/transport_tests.rs", # #[cfg(test)] loopback suite — test-only, uniform T3 story
   "crates/maknae-launch-gate/src/suite.rs",  # #806: the behaviour suite and rig, test-support only (T3); the gate it drives is gate.rs (T1, NOT excluded)

@@ -1,0 +1,86 @@
+//! The real `Exec`: each spec is spawned by `command_clean`, so the child gets exactly the
+//! spec's environment. Standard error is never read.
+use super::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec};
+use maknae_io::{StrategyPref, TargetRequired, Zeroizing};
+use std::ffi::OsStr;
+use std::io;
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
+
+pub struct HostExec;
+
+fn command(spec: &ExecSpec) -> tokio::process::Command {
+    let env: Vec<(&str, &OsStr)> = spec.env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+    let mut cmd =
+        tokio::process::Command::from(maknae_io::program::command_clean(spec.program, &env));
+    cmd.args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+
+fn stdin_bytes(spec: &ExecSpec) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let Some(path) = &spec.stdin else {
+        return Ok(None);
+    };
+    let owner_only = TargetRequired {
+        owner: Some(maknae_io::effective_uid()),
+        mode_mask: Some(0o077),
+        nlink_exactly_one: true,
+        regular_file: true,
+        max_bytes: None,
+    };
+    maknae_io::read_absolute(path, owner_only, StrategyPref::Auto)
+        .map(|o| Some(o.value))
+        .map_err(|e| io::Error::other(e.to_string()))
+}
+
+fn start(
+    mut cmd: tokio::process::Command,
+    stdin: Option<Zeroizing<Vec<u8>>>,
+) -> io::Result<tokio::process::Child> {
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn()?;
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        tokio::spawn(async move {
+            let _ = pipe.write_all(&bytes).await;
+        });
+    }
+    Ok(child)
+}
+
+struct HostChild(tokio::process::Child);
+
+impl ExecChild for HostChild {
+    fn wait(&mut self) -> BoxFuture<'_, io::Result<Option<i32>>> {
+        Box::pin(async move { Ok(self.0.wait().await?.code()) })
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        self.0.start_kill()
+    }
+}
+
+impl Exec for HostExec {
+    fn output(&self, spec: ExecSpec) -> BoxFuture<'_, io::Result<ExecOutput>> {
+        Box::pin(async move {
+            let stdin = stdin_bytes(&spec)?;
+            let mut cmd = command(&spec);
+            cmd.stdout(Stdio::piped());
+            let out = start(cmd, stdin)?.wait_with_output().await?;
+            Ok(ExecOutput {
+                code: out.status.code(),
+                stdout: out.stdout,
+            })
+        })
+    }
+
+    fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
+        let stdin = stdin_bytes(&spec)?;
+        Ok(Box::new(HostChild(start(command(&spec), stdin)?)))
+    }
+}

@@ -1,0 +1,153 @@
+#![cfg(target_os = "linux")]
+#![allow(clippy::disallowed_methods)]
+
+use maknae_io::cgroup::RecordingCgroup;
+use maknae_io::program::Program;
+use maknae_io::{Anchor, AnchorRequired, StrategyPref};
+use maknae_launch::boot::{probe_dir, sweep, LAUNCHES};
+use maknae_launch::podman::conf::{spawn_env, Roots, SpawnDirs};
+use maknae_launch::podman::exec::HostExec;
+use maknae_launch::podman::probe::{podman, probe};
+use maknae_launch::podman::runtime::{
+    has_drop_ins, COSIGN_MAJOR, REGISTRY_DROP_INS, TESTED_BELOW, TESTED_FROM,
+};
+use maknae_launch::podman::seam::{Exec, ExecSpec};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+fn private_dir(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn runtime() -> (tempfile::TempDir, PathBuf, Anchor) {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().canonicalize().unwrap();
+    private_dir(&dir);
+    let anchor = maknae_io::open_anchor(
+        &dir,
+        AnchorRequired {
+            owner: Some(maknae_io::effective_uid()),
+            mode_mask: Some(0o077),
+        },
+        StrategyPref::Auto,
+    )
+    .unwrap();
+    (t, dir, anchor)
+}
+
+#[tokio::test]
+#[ignore = "needs rootless podman (.58)"]
+async fn the_probe_reads_the_test_host() {
+    let (_t, _dir, anchor) = runtime();
+    let made = probe_dir(&anchor).unwrap();
+    let facts = probe(
+        &HostExec,
+        &made.dirs,
+        &made.roots,
+        Path::new(REGISTRY_DROP_INS),
+    )
+    .await
+    .unwrap();
+    assert!(
+        TESTED_FROM <= facts.version && facts.version < TESTED_BELOW,
+        "{facts:?}"
+    );
+    assert!(facts.rootless && facts.cgroup_v2, "{facts:?}");
+    assert_eq!(facts.euid, maknae_io::effective_uid());
+    assert_eq!(facts.cosign.map(|(major, _, _)| major), Some(COSIGN_MAJOR));
+    assert_eq!(
+        facts.registry_drop_ins,
+        has_drop_ins(Path::new(REGISTRY_DROP_INS)).unwrap()
+    );
+    let report = made.held.wipe();
+    assert!(report.failed.is_empty(), "{report:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs rootless podman (.58)"]
+async fn the_host_exec_feeds_stdin_and_kills() {
+    let (_t, dir, anchor) = runtime();
+    let made = probe_dir(&anchor).unwrap();
+    let input = dir.join("stdin");
+    fs::write(&input, b"sentinel-807-stdin\n").unwrap();
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut cat = podman(&made.dirs, &made.roots, &["unshare", "cat"]);
+    cat.stdin = Some(input.clone());
+    let out = HostExec.output(cat.clone()).await.unwrap();
+    assert!(out.success(), "{out:?}");
+    assert_eq!(out.stdout, b"sentinel-807-stdin\n");
+
+    let mut child = HostExec.spawn(cat.clone()).unwrap();
+    assert_eq!(child.wait().await.unwrap(), Some(0));
+    let mut sleeper = HostExec
+        .spawn(podman(
+            &made.dirs,
+            &made.roots,
+            &["unshare", "sleep", "300"],
+        ))
+        .unwrap();
+    sleeper.kill().unwrap();
+    assert_eq!(sleeper.wait().await.unwrap(), None);
+
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(HostExec.output(cat.clone()).await.is_err());
+    assert!(HostExec.spawn(cat).is_err());
+    let missing = ExecSpec {
+        program: Program::Podman,
+        args: vec!["version".into()],
+        env: spawn_env(&made.dirs),
+        stdin: Some(dir.join("missing")),
+    };
+    assert!(HostExec.output(missing).await.is_err());
+    made.held.wipe();
+}
+
+#[tokio::test]
+#[ignore = "needs rootless podman (.58)"]
+async fn a_dead_helpers_container_is_swept_from_the_test_host() {
+    let (_t, dir, anchor) = runtime();
+    let made = probe_dir(&anchor).unwrap();
+    let launch = dir.join(LAUNCHES).join("0a1b");
+    private_dir(&dir.join(LAUNCHES));
+    private_dir(&launch.join("xdg"));
+    private_dir(&dir.join("rootfs"));
+    fs::write(launch.join("env"), b"GH_TOKEN=sentinel-807").unwrap();
+    let theirs = SpawnDirs {
+        runtime: launch.join("xdg"),
+        ..made.dirs.clone()
+    };
+    let roots = Roots::within(&launch);
+    let rootfs = dir.join("rootfs").display().to_string();
+    for args in [
+        &[
+            "create",
+            "--name=maknae-sweep-807",
+            "--network=none",
+            "--rootfs",
+            &rootfs,
+            "/bin/true",
+        ][..],
+        &["volume", "create", "sentinel-807"],
+    ] {
+        let out = HostExec
+            .output(podman(&theirs, &roots, args))
+            .await
+            .unwrap();
+        assert!(out.success(), "{args:?} {out:?}");
+    }
+    let listed = HostExec
+        .output(podman(&theirs, &roots, &["ps", "--all", "--quiet"]))
+        .await
+        .unwrap();
+    assert!(!listed.stdout.is_empty());
+
+    let own = RecordingCgroup::new("/sentinel-807");
+    let warnings = sweep(&HostExec, &own, &dir, &made.dirs).await.unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!launch.exists());
+    assert!(dir.join(LAUNCHES).is_dir());
+    let report = made.held.wipe();
+    assert!(report.failed.is_empty(), "{report:?}");
+}

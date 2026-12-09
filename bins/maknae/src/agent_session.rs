@@ -1452,6 +1452,8 @@ mod tests {
                 "/usr/bin/stat",
                 "/usr/sbin/nft",
                 "/usr/bin/pgrep",
+                "/usr/bin/podman",
+                "/usr/bin/cosign",
             ]
         );
     }

@@ -1,7 +1,6 @@
 //! Every Podman configuration file a launch generates, and the exact environment each runtime
 //! spawn gets, so nothing of the subject's reaches Podman or cosign (#807).
 
-use super::render::Layout;
 use maknae_config::{KeyFormat, SiteKey};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -30,6 +29,35 @@ pub struct SpawnDirs {
     pub config: PathBuf,
     pub runtime: PathBuf,
     pub tmp: PathBuf,
+}
+
+pub const ROOT: &str = "root";
+pub const RUNROOT: &str = "runroot";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Roots {
+    pub root: PathBuf,
+    pub runroot: PathBuf,
+}
+
+impl Roots {
+    pub fn within(dir: &Path) -> Self {
+        Self {
+            root: dir.join(ROOT),
+            runroot: dir.join(RUNROOT),
+        }
+    }
+
+    pub fn args(&self) -> Vec<OsString> {
+        [("--root=", &self.root), ("--runroot=", &self.runroot)]
+            .into_iter()
+            .map(|(flag, path)| {
+                let mut arg = OsString::from(flag);
+                arg.push(path);
+                arg
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,11 +110,11 @@ pub fn containers_conf() -> String {
     )
 }
 
-pub fn storage_conf(layout: &Layout) -> String {
+pub fn storage_conf(roots: &Roots) -> String {
     format!(
         "[storage]\ndriver = \"overlay\"\ngraphroot = {}\nrunroot = {}\n",
-        path_str(&layout.root),
-        path_str(&layout.runroot),
+        path_str(&roots.root),
+        path_str(&roots.runroot),
     )
 }
 
@@ -186,7 +214,7 @@ pub fn key_copies(dirs: &SpawnDirs, keys: &[SiteKey]) -> Vec<SiteKey> {
 }
 
 pub fn config_tree(
-    layout: &Layout,
+    roots: &Roots,
     lookaside: &BTreeMap<String, Url>,
     policies: &[Policy],
 ) -> Vec<ConfigEntry> {
@@ -199,7 +227,7 @@ pub fn config_tree(
         ConfigEntry::Dir(PathBuf::from(DOCKER_CONFIG)),
         ConfigEntry::Dir(PathBuf::from(KEYS)),
         file(CONTAINERS_CONF, containers_conf()),
-        file(STORAGE_CONF, storage_conf(layout)),
+        file(STORAGE_CONF, storage_conf(roots)),
         file(REGISTRIES_CONF, registries_conf()),
         file(REGISTRIES_D, registries_d(lookaside)),
         file(AUTH_FILE, "{\"auths\":{}}\n".to_owned()),
@@ -229,16 +257,8 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
-    fn layout() -> Layout {
-        Layout {
-            root: "/run/maknae-launch/1000/l-1/root".into(),
-            runroot: "/run/maknae-launch/1000/l-1/runroot".into(),
-            image_store: "/var/lib/maknae-launch/1000/storage".into(),
-            cgroup_parent: "/launch-1".into(),
-            volumes: "/var/lib/maknae-launch/1000/volumes".into(),
-            empty_file: "/run/maknae-launch/1000/empty".into(),
-            empty_dir: "/run/maknae-launch/1000/empty.d".into(),
-        }
+    fn layout() -> Roots {
+        Roots::within(Path::new("/run/maknae-launch/1000/l-1"))
     }
 
     fn dirs() -> SpawnDirs {
@@ -468,6 +488,25 @@ mod tests {
                     "/run/maknae-launch/1000/l-1/config/keys/1.gpg",
                     KeyFormat::Gpg
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn roots_are_named_beneath_a_directory_and_passed_as_flags() {
+        let roots = Roots::within(Path::new("/run/maknae-launch/1000/launches/ab"));
+        assert_eq!(
+            roots,
+            Roots {
+                root: "/run/maknae-launch/1000/launches/ab/root".into(),
+                runroot: "/run/maknae-launch/1000/launches/ab/runroot".into(),
+            }
+        );
+        assert_eq!(
+            roots.args(),
+            [
+                "--root=/run/maknae-launch/1000/launches/ab/root",
+                "--runroot=/run/maknae-launch/1000/launches/ab/runroot",
             ]
         );
     }
