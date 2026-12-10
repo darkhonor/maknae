@@ -1454,6 +1454,7 @@ mod tests {
                 "/usr/bin/pgrep",
                 "/usr/bin/podman",
                 "/usr/bin/cosign",
+                "/usr/bin/maknae-launch",
             ]
         );
     }
