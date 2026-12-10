@@ -211,13 +211,7 @@ pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, Ru
     if let Some((file, why)) = &facts.registry_drop_in {
         return Err(RuntimeRefusal::RegistryDropIns(file.clone(), why.clone()));
     }
-    let other_major = facts
-        .cosign
-        .is_some_and(|(major, _, _)| major != COSIGN_MAJOR);
-    if (site.images.sbom && facts.cosign.is_none()) || (cosign_probed(&site.images) && other_major)
-    {
-        return Err(RuntimeRefusal::NoCosign(facts.cosign));
-    }
+    cosign_gate(&site.images, facts.cosign)?;
     for (on, name) in [
         (site.images.signature, "signature"),
         (site.images.sbom, "sbom"),
@@ -229,12 +223,7 @@ pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, Ru
     if site.allow_unencrypted_swap {
         warnings.push(Warning::SwapOverride);
     }
-    warnings.extend(
-        site.registries
-            .insecure_entries()
-            .into_iter()
-            .map(Warning::InsecureRegistry),
-    );
+    warnings.extend(launch_warnings(site));
     Ok(warnings)
 }
 
@@ -267,6 +256,22 @@ fn json(stdout: &[u8]) -> Option<Value> {
 
 pub fn podman_version(stdout: &[u8]) -> Option<(Version, bool)> {
     parse_version(json(stdout)?.get("Client")?.get("Version")?.as_str()?)
+}
+
+pub fn cosign_gate(images: &ImageChecks, cosign: Option<Version>) -> Result<(), RuntimeRefusal> {
+    let other_major = cosign.is_some_and(|(major, _, _)| major != COSIGN_MAJOR);
+    match (images.sbom && cosign.is_none()) || (cosign_probed(images) && other_major) {
+        true => Err(RuntimeRefusal::NoCosign(cosign)),
+        false => Ok(()),
+    }
+}
+
+pub fn launch_warnings(site: &LaunchFile) -> Vec<Warning> {
+    site.registries
+        .insecure_entries()
+        .into_iter()
+        .map(Warning::InsecureRegistry)
+        .collect()
 }
 
 /// An entry's `image.verify.sbom: required` turns the SBOM check on for its launches, and it

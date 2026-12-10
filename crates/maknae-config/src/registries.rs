@@ -196,13 +196,17 @@ struct Mirror {
 }
 
 impl Mirror {
-    /// `None` when the rewritten path is not a valid repository.
+    /// The first rewrite that changes the path, as k3s applies them; `None` when the rewritten
+    /// path is not a valid repository.
     fn rewrite(&self, repository: &str) -> Option<String> {
-        let Some(r) = self.rewrites.iter().find(|r| r.regex.is_match(repository)) else {
-            return Some(repository.to_string());
-        };
-        let out = r.regex.replace_all(repository, r.replacement.as_str());
-        repository_ok(&out).then(|| out.into_owned())
+        let changed = self.rewrites.iter().find_map(|r| {
+            let out = r.regex.replace_all(repository, r.replacement.as_str());
+            (out != repository).then(|| out.into_owned())
+        });
+        match changed {
+            None => Some(repository.to_string()),
+            Some(out) => repository_ok(&out).then_some(out),
+        }
     }
 }
 
@@ -1038,6 +1042,18 @@ configs:
             .resolve(&pinned("docker.io/library/banana"))
             .unwrap();
         assert_eq!(r.mirrors[0].repository, "libraary/baanaanaa");
+    }
+
+    #[test]
+    fn a_rewrite_that_leaves_the_path_unchanged_falls_through_to_the_next() {
+        let r = mirrored("      \"library\": \"library\"\n      \"^library/(.*)\": \"x/$1\"\n")
+            .resolve(&pinned("docker.io/library/alpine"))
+            .unwrap();
+        assert_eq!(r.mirrors[0].repository, "x/alpine");
+        let r = mirrored("      \"library\": \"library\"\n")
+            .resolve(&pinned("docker.io/library/alpine"))
+            .unwrap();
+        assert_eq!(r.mirrors[0].repository, "library/alpine");
     }
 
     #[test]

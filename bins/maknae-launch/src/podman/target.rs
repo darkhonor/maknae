@@ -11,17 +11,21 @@ use super::network::{
     allocated, create_args, gateway_is, inspect_args, network_name, relay_args, remove_args,
     GATEWAY, PASTA_CGROUP, PASTA_COMMS, PASTA_PID, READY_WITHIN, RELAY_CGROUP, RELAY_PORT, SUBNET,
 };
+use super::probe::cosign_present;
 use super::proxy::{check_listener, proxy_url, signed_proxy};
 use super::render::{
     global_args, image_by_digest, render, volume_dirs, Baseline, Layout, CONTAINER_CREDENTIALS,
     CONTAINER_HOME, CONTAINER_NETRC,
 };
-use super::runtime::{registry_drop_in, registry_file, required, site_key, Checks, DropIns};
+use super::runtime::{
+    cosign_gate, cosign_probed, launch_warnings, registry_drop_in, registry_file, required,
+    site_key, Checks, DropIns, RuntimeRefusal, Version,
+};
 use super::seam::{output_within, Exec, ExecChild, ExecOutput, ExecSpec};
 use crate::boot::{CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, RM_TIMEOUT};
 use crate::relay::READY;
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
-use maknae_config::{ConfigError, LaunchFile, PathGlob, Resolution, SiteKey, LAUNCH_FILE};
+use maknae_config::{LaunchFile, PathGlob, Resolution, SiteKey, LAUNCH_FILE};
 use maknae_io::cgroup::{CgroupOps, Signal};
 use maknae_io::container::Reached;
 use maknae_io::mask_walk::{MaskSet, MAX_WALK_ENTRIES};
@@ -36,7 +40,7 @@ use std::ffi::OsString;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -244,19 +248,25 @@ impl Places {
     }
 }
 
-type LoadSite = dyn Fn() -> Result<LaunchFile, ConfigError> + Send + Sync;
+type LoadSite = dyn Fn() -> Result<LaunchFile, String> + Send + Sync;
 
 pub struct Site(Box<LoadSite>);
 
 impl Site {
-    pub fn file(path: PathBuf) -> Self {
-        Site(Box::new(move || maknae_config::load_launch_file(&path)))
+    /// A file that existed when the helper started must exist at each launch.
+    pub fn file(path: PathBuf, existed_at_start: bool) -> Self {
+        Site(Box::new(
+            move || match maknae_config::load_launch_file_if_present(&path) {
+                Ok(Some(site)) => Ok(site),
+                Ok(None) if !existed_at_start => Ok(LaunchFile::default()),
+                Ok(None) => Err("it existed when the helper started and is now missing".into()),
+                Err(e) => Err(e.to_string()),
+            },
+        ))
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn read(
-        load: impl Fn() -> Result<LaunchFile, ConfigError> + Send + Sync + 'static,
-    ) -> Self {
+    pub fn read(load: impl Fn() -> Result<LaunchFile, String> + Send + Sync + 'static) -> Self {
         Site(Box::new(load))
     }
 
@@ -273,6 +283,29 @@ impl Site {
     }
 }
 
+/// cosign's version, probed once per helper process by the first launch that needs it.
+#[derive(Default)]
+pub struct CosignVersion(Mutex<Option<Option<Version>>>);
+
+impl CosignVersion {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn probed(version: Option<Version>) -> Self {
+        CosignVersion(Mutex::new(Some(version)))
+    }
+
+    async fn get(&self, exec: &dyn Exec, dirs: &SpawnDirs) -> Result<Option<Version>, TargetError> {
+        if let Some(known) = *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            return Ok(known);
+        }
+        let version = cosign_present(exec, dirs).await.map_err(|e| {
+            eprintln!("maknae-launch: launch refused: {}", RuntimeRefusal::from(e));
+            TargetError::Image
+        })?;
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(version);
+        Ok(version)
+    }
+}
+
 pub struct Podman {
     pub exec: Arc<dyn Exec>,
     pub proc: Arc<dyn Proc>,
@@ -280,6 +313,7 @@ pub struct Podman {
     pub places: Places,
     pub baseline: Baseline,
     pub site: Site,
+    pub cosign: CosignVersion,
     pub drop_ins: PathBuf,
     pub root_owner: u32,
     pub keys_from: PathBuf,
@@ -869,6 +903,16 @@ impl Podman {
         let credentials = req.credentials.credentials();
         let identity = credentials.pull_identity().ok_or(TargetError::Placement)?;
         let url = proxy_url(proxy, identity)?;
+        if cosign_probed(&site.images) {
+            let version = self
+                .cosign
+                .get(&*self.exec, &SpawnDirs::within(dir))
+                .await?;
+            cosign_gate(&site.images, version).map_err(|refusal| {
+                eprintln!("maknae-launch: launch refused: {refusal}");
+                TargetError::Image
+            })?;
+        }
         let checks = required(&site.images, req.signed);
         let keys = self.keys(site, placement, checks)?;
         let wanted = Wanted {
@@ -1094,6 +1138,9 @@ impl Podman {
     ) -> Result<(), TargetError> {
         let cut = &req.admitted.cut;
         let site = self.site.load()?;
+        for warning in launch_warnings(&site) {
+            eprintln!("maknae-launch: warning: {warning}");
+        }
         self.at(Step::DropIn, cut).await?;
         let drop_ins = DropIns {
             dir: &self.drop_ins,
@@ -1278,6 +1325,7 @@ mod tests {
         state_at: Arc<Mutex<Option<usize>>>,
         keys: PathBuf,
         site: Arc<Mutex<LaunchFile>>,
+        cosign_out: Arc<Mutex<&'static str>>,
         id: u8,
         podman: Podman,
     }
@@ -1362,6 +1410,8 @@ mod tests {
         let state: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("exited false 7\n"));
         let state_at: Arc<Mutex<Option<usize>>> = Arc::default();
         let stopped_for: Arc<Mutex<u32>> = Arc::default();
+        let cosign_out: Arc<Mutex<&'static str>> =
+            Arc::new(Mutex::new(r#"{"gitVersion":"v3.1.6"}"#));
         let cgroup = RecordingCgroup::new(UNIT);
         let exec = {
             let (created, pids, fail, seen_conf) = (
@@ -1376,6 +1426,7 @@ mod tests {
             let stopped_for = Arc::clone(&stopped_for);
             let placed_at_pull = Arc::clone(&placed_at_pull);
             let auth_seen = Arc::clone(&auth_seen);
+            let cosign_out = Arc::clone(&cosign_out);
             RecordingExec::new(move |spec| {
                 let verb = verb(spec);
                 if verb == "pull" || verb == "verify-attestation" {
@@ -1418,6 +1469,9 @@ mod tests {
                 }
                 let stdout = match format_of(spec).as_str() {
                     _ if verb == "unshare" && !failed => "ready\n",
+                    _ if spec.program == Program::Cosign && verb == "version" => {
+                        *cosign_out.lock().unwrap()
+                    }
                     crate::podman::network::SUBNET => "10.89.0.0/24\n",
                     crate::podman::network::GATEWAY => "10.89.0.1\n",
                     "{{.State.Pid}}" => {
@@ -1486,6 +1540,7 @@ mod tests {
                 let site = Arc::clone(&site);
                 Site::read(move || Ok(site.lock().unwrap().clone()))
             },
+            cosign: CosignVersion::probed(Some((3, 1, 6))),
             drop_ins: rig.state_dir().join("drop-ins"),
             root_owner: maknae_io::effective_uid(),
             keys_from: keys.clone(),
@@ -1514,6 +1569,7 @@ mod tests {
             state_at,
             keys,
             site,
+            cosign_out,
             id: 1,
             podman,
         }
@@ -2729,7 +2785,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn checks_on_with_no_keys_refuse_the_launch() {
         for keys in [vec![], vec![("gpg", maknae_config::KeyFormat::Gpg)]] {
-            let mut b = bench();
+            let b = bench();
             b.site().images.keys = keys
                 .iter()
                 .map(|(name, format)| SiteKey {
@@ -2753,7 +2809,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn checks_follow_the_site_and_the_entry() {
-        let mut b = bench();
+        let b = bench();
         b.site().images.signature = false;
         b.site().images.sbom = false;
         std::fs::remove_file(b.keys.join("site.pub")).unwrap();
@@ -2764,7 +2820,7 @@ mod tests {
         assert!(config.join(crate::podman::conf::POLICY).is_file());
         assert_eq!(std::fs::read_dir(config.join("keys")).unwrap().count(), 0);
 
-        let mut b = bench();
+        let b = bench();
         b.site().images.signature = false;
         b.site().images.sbom = false;
         let r = b.request(&[("image.verify.sbom", s("required"))], false);
@@ -2788,7 +2844,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_auth_files_hold_only_the_refs_registry_and_are_wiped_before_create() {
-        let mut b = bench();
+        let b = bench();
         b.site().registries = registries(
             "  mirrors:\n    reg.example:\n      endpoint: [\"https://mirror.lab.example:5000\"]\n",
         );
@@ -2898,7 +2954,7 @@ mod tests {
                 "  configs:\n    reg.example:\n      tls:\n        ca_file: {k}/ca.pem\n        cert_file: {k}/client.pem\n        key_file: {k}/client.key\n"
             ))
         };
-        let mut b = bench();
+        let b = bench();
         b.site().registries = tls(&b, 0o640);
         let r = b.request(&[], false);
         let mut running = b.start(&r).await.unwrap();
@@ -2929,7 +2985,7 @@ mod tests {
         b.assert_ended();
 
         for mode in [0o644, 0o604] {
-            let mut b = bench();
+            let b = bench();
             b.site().registries = tls(&b, mode);
             let r = b.request(&[], false);
             assert_eq!(refused(&b, &r).await, TargetError::Image, "{mode:o}");
@@ -3023,9 +3079,7 @@ mod tests {
             let count = Arc::clone(&refused_site);
             b.podman.site = Site::read(move || {
                 *count.lock().unwrap() += 1;
-                Err(ConfigError::InvalidLaunchFile(
-                    "sentinel-808-refused".into(),
-                ))
+                Err("sentinel-808-refused".into())
             });
             b
         };
@@ -3033,6 +3087,60 @@ mod tests {
         assert_eq!(refused(&b, &r).await, TargetError::Image);
         assert_eq!(*refused_site.lock().unwrap(), 1);
         assert!(b.exec.calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_file_that_turns_cosign_on_runs_the_cosign_gate_at_that_launch() {
+        let mut b = bench();
+        b.podman.cosign = CosignVersion::default();
+        *b.cosign_out.lock().unwrap() = r#"{"gitVersion":"v2.6.0"}"#;
+        {
+            let mut site = b.site();
+            site.images.signature = false;
+            site.images.sbom = false;
+            site.images.keys = Vec::new();
+        }
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        assert!(!b.verbs().iter().any(|v| v == "version"), "{:?}", b.verbs());
+        running.kill().await;
+
+        let key = SiteKey {
+            path: b.keys.join("site.pub"),
+            format: maknae_config::KeyFormat::Cosign,
+        };
+        {
+            let mut site = b.site();
+            site.images.sbom = true;
+            site.images.keys = vec![key];
+        }
+        b.id = 2;
+        let pulls = b.verbs().iter().filter(|v| *v == "pull").count();
+        let r = b.request(&[], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Image);
+        assert_eq!(b.verbs().iter().filter(|v| *v == "version").count(), 1);
+        assert_eq!(
+            b.verbs().iter().filter(|v| *v == "pull").count(),
+            pulls,
+            "the gate refuses before the pull"
+        );
+
+        let b = bench();
+        b.podman.cosign.0.lock().unwrap().take();
+        let r = b.request(&[], false);
+        let _running = b.start(&r).await.unwrap();
+        assert_eq!(b.verbs().iter().filter(|v| *v == "version").count(), 1);
+    }
+
+    #[test]
+    fn a_launch_file_gone_at_a_launch_refuses_it_only_if_it_existed_at_start() {
+        let gone = std::env::temp_dir().join(format!("maknae_808_gone_{}", std::process::id()));
+        let _ = std::fs::remove_file(&gone);
+        assert_eq!(
+            Site::file(gone.clone(), true).load(),
+            Err(TargetError::Image)
+        );
+        assert_eq!(Site::file(gone, false).load(), Ok(LaunchFile::default()));
     }
 
     #[test]

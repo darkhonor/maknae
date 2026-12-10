@@ -747,6 +747,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         places,
         baseline: Baseline::new(rig.euid(), gid, true),
         site: Site::fixed(site),
+        cosign: Default::default(),
         drop_ins: rig.state_dir().join("drop-ins"),
         root_owner: rig.euid(),
         keys_from: shared.keys.clone(),

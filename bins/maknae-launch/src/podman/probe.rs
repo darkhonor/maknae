@@ -74,7 +74,7 @@ async fn run(exec: &dyn Exec, spec: ExecSpec, what: &'static str) -> Result<Vec<
     }
 }
 
-async fn cosign_present(
+pub(crate) async fn cosign_present(
     exec: &dyn Exec,
     dirs: &SpawnDirs,
 ) -> Result<Option<Version>, RuntimeError> {

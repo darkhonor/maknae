@@ -877,6 +877,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         places,
         baseline: Baseline::for_helper(uid, account.primary_gid),
         site: LaunchSite::fixed(file),
+        cosign: Default::default(),
         drop_ins: state_path.join("drop-ins"),
         root_owner: uid,
         keys_from: site.keys.clone(),

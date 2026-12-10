@@ -226,6 +226,15 @@ pub fn load_launch_file(path: &Path) -> Result<LaunchFile, ConfigError> {
     from_loaded(crate::load_root_file(path))
 }
 
+/// As [`load_launch_file`], with `None` for a missing file.
+pub fn load_launch_file_if_present(path: &Path) -> Result<Option<LaunchFile>, ConfigError> {
+    match crate::load_root_file(path) {
+        Ok(doc) => from_document(&doc).map(Some),
+        Err(ConfigError::NotFound { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn from_loaded(loaded: Result<Value, ConfigError>) -> Result<LaunchFile, ConfigError> {
     match loaded {
         Ok(doc) => from_document(&doc),
@@ -240,6 +249,19 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     const SHIPPED: &str = include_str!("../../../packaging/common/launch.yaml");
+
+    #[test]
+    fn a_missing_file_is_absent_and_a_present_one_is_read() {
+        let gone = std::env::temp_dir().join(format!("maknae_launch_gone_{}", std::process::id()));
+        let _ = std::fs::remove_file(&gone);
+        assert_eq!(load_launch_file_if_present(&gone).unwrap(), None);
+        let present = fixture("present", 0o644);
+        assert_eq!(
+            load_launch_file_if_present(&present).is_ok(),
+            is_root(&present)
+        );
+        std::fs::remove_file(&present).unwrap();
+    }
 
     fn reason(r: Result<LaunchFile, ConfigError>) -> String {
         match r {
