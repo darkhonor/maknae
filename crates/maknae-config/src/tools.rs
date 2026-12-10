@@ -3060,7 +3060,11 @@ mod tests {
             let r = format!("{bad}@sha256:{DIGEST}");
             assert!(!image_ref_ok(&r), "{r}");
         }
-        for good in ["docker.io/library/alpine", "docker.io/acme/tool", "quay.io/alpine"] {
+        for good in [
+            "docker.io/library/alpine",
+            "docker.io/acme/tool",
+            "quay.io/alpine",
+        ] {
             let r = format!("{good}@sha256:{DIGEST}");
             assert!(image_ref_ok(&r), "{r}");
         }

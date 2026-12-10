@@ -163,7 +163,10 @@ fn layout() -> Layout {
         volumes: "/var/lib/maknae-launch/2001/volumes".into(),
         empty_file: "/run/maknae-launch/2001/empty".into(),
         empty_dir: "/run/maknae-launch/2001/empty.d".into(),
-        host_dirs: vec!["/run/maknae-launch/2001".into(), "/var/lib/maknae-launch/2001".into()],
+        host_dirs: vec![
+            "/run/maknae-launch/2001".into(),
+            "/var/lib/maknae-launch/2001".into(),
+        ],
     }
 }
 

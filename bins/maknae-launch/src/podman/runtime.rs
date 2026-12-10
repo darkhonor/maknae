@@ -1158,11 +1158,7 @@ mod tests {
         std::os::unix::fs::symlink(&exec, &link).unwrap();
         let absent = t.path().join("absent");
         let dir = t.path().to_path_buf();
-        for paths in [
-            vec![exec.clone()],
-            vec![absent.clone(), exec],
-            vec![link],
-        ] {
+        for paths in [vec![exec.clone()], vec![absent.clone(), exec], vec![link]] {
             assert_eq!(pause_binary(true, &paths), Ok(()), "{paths:?}");
         }
         for paths in [vec![], vec![absent.clone()], vec![plain], vec![dir]] {
@@ -1172,12 +1168,18 @@ mod tests {
                 "{paths:?}"
             );
         }
-        assert_eq!(pause_binary(false, &[absent]), Ok(()), "rootful has no pause process");
+        assert_eq!(
+            pause_binary(false, &[absent]),
+            Ok(()),
+            "rootful has no pause process"
+        );
         assert_eq!(
             CATATONIT,
             ["/usr/libexec/podman/catatonit", "/usr/bin/catatonit"]
         );
-        assert!(RuntimeRefusal::NoCatatonit.to_string().contains("install catatonit"));
+        assert!(RuntimeRefusal::NoCatatonit
+            .to_string()
+            .contains("install catatonit"));
     }
 
     #[test]

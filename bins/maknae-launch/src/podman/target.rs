@@ -667,7 +667,8 @@ impl Podman {
         placement: &mut Placement,
         req: &LaunchRequest<'_>,
     ) -> Result<(), TargetError> {
-        let image_ref = str_param(req.signed, "image.ref", TargetError::Render)?.ok_or(TargetError::Render)?;
+        let image_ref =
+            str_param(req.signed, "image.ref", TargetError::Render)?.ok_or(TargetError::Render)?;
         let image_ref = image_by_digest(image_ref).map_err(|_| TargetError::Render)?;
         let checks = required(&self.site.images, req.signed);
         let keys = self.keys(placement, checks)?;
@@ -1699,7 +1700,11 @@ mod tests {
         let mask = format!("{}/**/*.pem", bench().ws.display());
         let cases: [(&str, WireAttr, TargetError); 2] = [
             ("workspace.mask", s(&mask), TargetError::Mask),
-            ("credential.server", l(&["github.com"]), TargetError::Placement),
+            (
+                "credential.server",
+                l(&["github.com"]),
+                TargetError::Placement,
+            ),
         ];
         for (key, value, want) in cases {
             let b = bench();

@@ -778,7 +778,10 @@ mod tests {
             "/var/lib/maknae-launch-ws",
             "/srv/ws",
         ] {
-            assert!(go(&launch(&[("workspace.root", s(root))])).is_ok(), "{root}");
+            assert!(
+                go(&launch(&[("workspace.root", s(root))])).is_ok(),
+                "{root}"
+            );
         }
     }
 
