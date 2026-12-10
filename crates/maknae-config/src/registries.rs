@@ -677,25 +677,26 @@ mod tests {
     use super::*;
 
     const HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const SPEC: &str = r#"
-disable_default_endpoint: false
-mirrors:
-  docker.io:
-    endpoint:
-      - "https://harbor.lab.example:5000"
-    rewrite:
-      "^library/(.*)": "dockerhub/library/$1"
-  "*":
-    endpoint:
-      - "https://harbor.lab.example"
-configs:
-  "harbor.lab.example:5000":
-    tls:
-      ca_file: /etc/maknae/registries/harbor-ca.pem
-      cert_file: /etc/maknae/registries/client.pem
-      key_file: /etc/maknae/registries/client.key
-      insecure_skip_verify: false
-"#;
+    const SPEC: &str = concat!(
+        "\n",
+        "disable_default_endpoint: false\n",
+        "mirrors:\n",
+        "  docker.io:\n",
+        "    endpoint:\n",
+        "      - \"https://harbor.lab.example:5000\"\n",
+        "    rewrite:\n",
+        "      \"^library/(.*)\": \"dockerhub/library/$1\"\n",
+        "  \"*\":\n",
+        "    endpoint:\n",
+        "      - \"https://harbor.lab.example\"\n",
+        "configs:\n",
+        "  \"harbor.lab.example:5000\":\n",
+        "    tls:\n",
+        "      ca_file: /etc/maknae/registries/harbor-ca.pem\n",
+        "      cert_file: /etc/maknae/registries/client.pem\n",
+        "      key_file: /etc/maknae/registries/client.key\n",
+        "      insecure_skip_verify: false\n",
+    );
 
     fn reg(text: &str) -> Result<Registries, ConfigError> {
         registries_from_value(&crate::load_str(text)?)

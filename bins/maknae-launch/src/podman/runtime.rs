@@ -1587,21 +1587,20 @@ mod tests {
 
     #[test]
     fn boot_warns_once_per_insecure_registry() {
-        let insecure = maknae_config::parse_launch_file(
-            r#"
-schema_version: 1
-registries:
-  mirrors:
-    docker.io:
-      endpoint: ["http://cache.lab.example:8080", "https://harbor.lab.example"]
-    ghcr.io:
-      endpoint: ["http://cache.lab.example:8080", "http://plain.lab.example"]
-  configs:
-    "quay.io":
-      tls:
-        ca_file: /etc/maknae/registries/quay.pem
-"#,
-        )
+        let insecure = maknae_config::parse_launch_file(concat!(
+            "\n",
+            "schema_version: 1\n",
+            "registries:\n",
+            "  mirrors:\n",
+            "    docker.io:\n",
+            "      endpoint: [\"http://cache.lab.example:8080\", \"https://harbor.lab.example\"]\n",
+            "    ghcr.io:\n",
+            "      endpoint: [\"http://cache.lab.example:8080\", \"http://plain.lab.example\"]\n",
+            "  configs:\n",
+            "    \"quay.io\":\n",
+            "      tls:\n",
+            "        ca_file: /etc/maknae/registries/quay.pem\n",
+        ))
         .unwrap();
         let want = vec![
             Warning::InsecureRegistry("http://cache.lab.example:8080".into()),

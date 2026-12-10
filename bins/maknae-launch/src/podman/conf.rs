@@ -722,26 +722,27 @@ mod tests {
     }
 
     const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const SITE: &str = r#"
-schema_version: 1
-registries:
-  mirrors:
-    docker.io:
-      endpoint:
-        - "https://harbor.lab.example:5000"
-        - "http://cache.lab.example:8080"
-      rewrite:
-        "^library/(.*)": "dockerhub/library/$1"
-  configs:
-    "harbor.lab.example:5000":
-      tls:
-        ca_file: /etc/maknae/registries/harbor-ca.pem
-        cert_file: /etc/maknae/registries/client.pem
-        key_file: /etc/maknae/registries/client.key
-    "reg.example":
-      tls:
-        ca_file: /etc/maknae/registries/reg-ca.pem
-"#;
+    const SITE: &str = concat!(
+        "\n",
+        "schema_version: 1\n",
+        "registries:\n",
+        "  mirrors:\n",
+        "    docker.io:\n",
+        "      endpoint:\n",
+        "        - \"https://harbor.lab.example:5000\"\n",
+        "        - \"http://cache.lab.example:8080\"\n",
+        "      rewrite:\n",
+        "        \"^library/(.*)\": \"dockerhub/library/$1\"\n",
+        "  configs:\n",
+        "    \"harbor.lab.example:5000\":\n",
+        "      tls:\n",
+        "        ca_file: /etc/maknae/registries/harbor-ca.pem\n",
+        "        cert_file: /etc/maknae/registries/client.pem\n",
+        "        key_file: /etc/maknae/registries/client.key\n",
+        "    \"reg.example\":\n",
+        "      tls:\n",
+        "        ca_file: /etc/maknae/registries/reg-ca.pem\n",
+    );
 
     fn resolved(site: &str, image: &str) -> Resolution {
         maknae_config::parse_launch_file(site)

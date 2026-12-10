@@ -220,23 +220,24 @@ mod tests {
         Zeroizing::new("http://maknae:sentinel-808-pull@127.0.0.1:9797".to_owned())
     }
 
-    const SITE: &str = r#"
-schema_version: 1
-registries:
-  mirrors:
-    reg.example:
-      endpoint:
-        - "https://mirror.lab.example:5000"
-        - "http://cache.lab.example:8080"
-      rewrite:
-        "^team/(.*)": "proxied/team/$1"
-  configs:
-    "mirror.lab.example:5000":
-      tls:
-        ca_file: /etc/maknae/registries/ca.pem
-        cert_file: /etc/maknae/registries/client.pem
-        key_file: /etc/maknae/registries/client.key
-"#;
+    const SITE: &str = concat!(
+        "\n",
+        "schema_version: 1\n",
+        "registries:\n",
+        "  mirrors:\n",
+        "    reg.example:\n",
+        "      endpoint:\n",
+        "        - \"https://mirror.lab.example:5000\"\n",
+        "        - \"http://cache.lab.example:8080\"\n",
+        "      rewrite:\n",
+        "        \"^team/(.*)\": \"proxied/team/$1\"\n",
+        "  configs:\n",
+        "    \"mirror.lab.example:5000\":\n",
+        "      tls:\n",
+        "        ca_file: /etc/maknae/registries/ca.pem\n",
+        "        cert_file: /etc/maknae/registries/client.pem\n",
+        "        key_file: /etc/maknae/registries/client.key\n",
+    );
 
     fn resolution(site: &str) -> Resolution {
         maknae_config::parse_launch_file(site)
