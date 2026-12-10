@@ -1,6 +1,6 @@
 //! `launch.yaml`: the site settings of the per-uid launch helper (#806).
 
-use crate::registries::{https, registries_from_value, registry_ok, Registries};
+use crate::registries::{https, registries_from_value, registry_name, Registries};
 use crate::{ConfigError, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -141,31 +141,25 @@ fn lookaside(v: Option<&Value>) -> Result<BTreeMap<String, Url>, ConfigError> {
         Some(Value::Map(items)) => items,
         Some(_) => return Err(err("'images.lookaside' must be a mapping")),
     };
-    items
-        .iter()
-        .map(|(host, url)| {
-            if !registry_ok(host) {
-                return Err(err(format!(
-                    "'images.lookaside' registry '{host}' is not a host"
-                )));
-            }
-            if host == "index.docker.io" {
-                return Err(err(format!(
-                    "'images.lookaside' registry '{host}' is read as 'docker.io'; write 'docker.io'"
-                )));
-            }
-            match url {
-                Value::Str(u) => https(u),
-                _ => None,
-            }
-            .map(|u| (host.clone(), u))
-            .ok_or_else(|| {
-                err(format!(
-                    "'images.lookaside' for '{host}' must be an https URL"
-                ))
-            })
-        })
-        .collect()
+    let mut out = BTreeMap::new();
+    for (host, url) in items {
+        let key = registry_name(host, "images.lookaside")?;
+        let url = match url {
+            Value::Str(u) => https(u),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            err(format!(
+                "'images.lookaside' for '{host}' must be an https URL"
+            ))
+        })?;
+        if out.insert(key.clone(), url).is_some() {
+            return Err(err(format!(
+                "'images.lookaside' names registry '{key}' twice (a ':443' port is the same registry)"
+            )));
+        }
+    }
+    Ok(out)
 }
 
 fn images(top: &[(String, Value)]) -> Result<ImageChecks, ConfigError> {
@@ -564,6 +558,49 @@ mod tests {
             )),
             "'images.lookaside' must be a mapping"
         );
+    }
+
+    #[test]
+    fn a_lookaside_registry_has_one_spelling() {
+        for host in [
+            "REG.example",
+            "reg.example.",
+            "reg.example:0443",
+            "reg.example:05000",
+            "reg.example:+443",
+            "reg.example:",
+            "reg.example:0",
+            "010.0.0.1",
+            "127.1",
+            "reg..example",
+            "-reg.example",
+            "\"*\"",
+        ] {
+            let host = if host.starts_with('"') {
+                host.to_string()
+            } else {
+                format!("\"{host}\"")
+            };
+            let doc = format!(
+                "schema_version: 1\nimages:\n  lookaside:\n    {host}: https://sig.example\n"
+            );
+            assert!(
+                reason(parse_launch_file(&doc)).starts_with("'images.lookaside' registry '"),
+                "{host}"
+            );
+        }
+        let f = parse_launch_file(
+            "schema_version: 1\nimages:\n  lookaside:\n    \"reg.example:443\": https://sig.example\n",
+        )
+        .unwrap();
+        assert_eq!(
+            f.images.lookaside.keys().collect::<Vec<_>>(),
+            ["reg.example"]
+        );
+        let twice = parse_launch_file(
+            "schema_version: 1\nimages:\n  lookaside:\n    reg.example: https://a.example\n    \"reg.example:443\": https://b.example\n",
+        );
+        assert!(reason(twice).contains("twice"));
     }
 
     #[test]

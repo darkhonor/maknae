@@ -17,22 +17,65 @@ const REWRITE_SIZE_LIMIT: usize = 64 * 1024;
 const WILDCARD: &str = "*";
 const DOCKER_IO: &str = "docker.io";
 
-pub(crate) fn registry_ok(host: &str) -> bool {
-    let (name, port) = match host.split_once(':') {
-        Some((name, port)) => (name, Some(port)),
-        None => (host, None),
-    };
-    !name.is_empty()
-        && !non_canonical(name)
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+const CASE_FAULT: &str = "must be lowercase and must not end in a dot";
+const HOST_FAULT: &str = "is not a host";
+const PORT_FAULT: &str = "has a port that is not 1-65535 written without leading zeros";
+const NUMERIC_FAULT: &str =
+    "is a numeric host that is not a dotted-quad IPv4 address without leading zeros";
+
+fn dotted_quad(host: &str) -> bool {
+    let octets: Vec<&str> = host.split('.').collect();
+    octets.len() == 4
+        && octets.iter().all(|o| {
+            o.bytes().all(|b| b.is_ascii_digit())
+                && (o.len() == 1 || !o.starts_with('0'))
+                && o.parse::<u8>().is_ok()
+        })
 }
 
-fn non_canonical(registry: &str) -> bool {
-    let host = registry.split_once(':').map_or(registry, |(h, _)| h);
-    host.ends_with('.') || host.bytes().any(|b| b.is_ascii_uppercase())
+/// The one grammar of `host[:port]`: a lowercase DNS name or a canonical dotted-quad IPv4
+/// address, and a port written 1-65535 without leading zeros.
+pub(crate) fn parse_authority(text: &str) -> Result<(String, Option<u16>), &'static str> {
+    let (host, port) = match text.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (text, None),
+    };
+    if host.ends_with('.') || host.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(CASE_FAULT);
+    }
+    let labels_ok = host
+        .split('.')
+        .all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-'));
+    if !labels_ok
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+    {
+        return Err(HOST_FAULT);
+    }
+    let last = host.rsplit('.').next().unwrap_or(host);
+    if (last.bytes().all(|b| b.is_ascii_digit()) || last.starts_with("0x")) && !dotted_quad(host) {
+        return Err(NUMERIC_FAULT);
+    }
+    let port = match port {
+        None => None,
+        Some(p) => Some(
+            p.parse::<u16>()
+                .ok()
+                .filter(|n| *n != 0 && p.bytes().all(|b| b.is_ascii_digit()) && !p.starts_with('0'))
+                .ok_or(PORT_FAULT)?,
+        ),
+    };
+    Ok((host.to_string(), port))
+}
+
+/// `host[:port]` with a `:443` port dropped: the key a registry is looked up by.
+pub(crate) fn canonical_registry(text: &str) -> Result<String, &'static str> {
+    let (host, port) = parse_authority(text)?;
+    Ok(match port {
+        None | Some(443) => host,
+        Some(p) => format!("{host}:{p}"),
+    })
 }
 
 fn canonical_key(registry: &str) -> &str {
@@ -156,10 +199,6 @@ pub struct Registries {
     configs: BTreeMap<String, RegistryTls>,
 }
 
-fn port_ok(registry: &str) -> bool {
-    !registry.contains(':') || split_registry(registry).1.is_some_and(|p| p != 0)
-}
-
 fn split_registry(registry: &str) -> (&str, Option<u16>) {
     match registry.split_once(':') {
         Some((host, port)) => (host, port.parse().ok()),
@@ -198,15 +237,9 @@ fn parse_ref(text: &str) -> Result<ImageRef, ConfigError> {
         .split_once('/')
         .filter(|(r, _)| r.contains(['.', ':']))
         .ok_or_else(|| bad("does not name its registry"))?;
-    if non_canonical(registry) {
-        return Err(bad(
-            "names a registry that is not lowercase or ends in a dot",
-        ));
-    }
-    if !registry_ok(registry) || !port_ok(registry) {
-        return Err(bad("names an invalid registry"));
-    }
-    let registry = canonical_key(registry);
+    let registry = canonical_registry(registry)
+        .map_err(|fault| bad(&format!("names a registry that {fault}")))?;
+    let registry = registry.as_str();
     if split_registry(registry).0 == "index.docker.io" {
         return Err(bad("names 'index.docker.io'; write 'docker.io'"));
     }
@@ -312,24 +345,22 @@ impl Registries {
     }
 }
 
-fn registry_key(key: &str, what: &str) -> Result<String, ConfigError> {
-    if key == WILDCARD {
-        return Ok(key.to_string());
-    }
-    if non_canonical(key) {
-        return Err(err(format!(
-            "'{what}' registry '{key}' must be lowercase and must not end in a dot"
-        )));
-    }
-    if !registry_ok(key) || !port_ok(key) {
-        return Err(err(format!("'{what}' registry '{key}' is not a host")));
-    }
-    if split_registry(key).0 == "index.docker.io" {
+pub(crate) fn registry_name(key: &str, what: &str) -> Result<String, ConfigError> {
+    let canonical = canonical_registry(key)
+        .map_err(|fault| err(format!("'{what}' registry '{key}' {fault}")))?;
+    if split_registry(&canonical).0 == "index.docker.io" {
         return Err(err(format!(
             "'{what}' registry '{key}' is read as 'docker.io'; write 'docker.io'"
         )));
     }
-    Ok(canonical_key(key).to_string())
+    Ok(canonical)
+}
+
+fn registry_key(key: &str, what: &str) -> Result<String, ConfigError> {
+    if key == WILDCARD {
+        return Ok(key.to_string());
+    }
+    registry_name(key, what)
 }
 
 fn keyed<T>(
@@ -362,11 +393,6 @@ fn endpoint(text: &str, key: &str) -> Result<MirrorEndpoint, ConfigError> {
     } else {
         return Err(bad());
     };
-    if non_canonical(rest.split('/').next().unwrap_or(rest)) {
-        return Err(err(format!(
-            "'registries.mirrors' endpoint '{text}' for '{key}' must be lowercase and must not end in a dot"
-        )));
-    }
     if rest.contains(['@', '?', '#']) || rest.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(bad());
     }
@@ -374,18 +400,15 @@ fn endpoint(text: &str, key: &str) -> Result<MirrorEndpoint, ConfigError> {
         Some(i) => rest.split_at(i),
         None => (rest, ""),
     };
-    if !matches!(path, "" | "/" | "/v2" | "/v2/") || !registry_ok(authority) {
+    if !matches!(path, "" | "/" | "/v2" | "/v2/") {
         return Err(bad());
     }
-    let (host, port) = split_registry(authority);
-    if authority.contains(':') && port.is_none_or(|p| p == 0) {
-        return Err(bad());
-    }
-    Ok(MirrorEndpoint {
-        scheme,
-        host: host.to_string(),
-        port,
-    })
+    let (host, port) = parse_authority(authority).map_err(|fault| {
+        err(format!(
+            "'registries.mirrors' endpoint '{text}' for '{key}' has a host that {fault}"
+        ))
+    })?;
+    Ok(MirrorEndpoint { scheme, host, port })
 }
 
 fn replacement_ok(rep: &str, groups: usize) -> Result<(), String> {
@@ -1175,5 +1198,103 @@ configs:
             );
             assert!(m.contains("no endpoint to pull from"), "{text}: {m}");
         }
+    }
+
+    const REFUSED_SPELLINGS: [&str; 33] = [
+        "QUAY.io",
+        "quay.io.",
+        "quay.io.:443",
+        "quay.io:0443",
+        "quay.io:00443",
+        "quay.io:+443",
+        "quay.io:-443",
+        "quay.io:",
+        "quay.io:443x",
+        "quay.io:0",
+        "quay.io:65536",
+        "quay.io:1:2",
+        "quay.io :443",
+        " quay.io",
+        "quay.io ",
+        "quay.io\t",
+        "quay%2eio",
+        "quay..io",
+        ".quay.io",
+        "-quay.io",
+        "quay-.io",
+        "quay_io.example",
+        "010.0.0.1",
+        "0x7f.0.0.1",
+        "127.1",
+        "2130706433",
+        "1.2.3",
+        "1.2.3.4.5",
+        "256.1.1.1",
+        "[::1]",
+        "q.example:05000",
+        "127.0.0.1:05000",
+        "quay.\u{ff49}o",
+    ];
+
+    #[test]
+    fn registry_spellings_have_one_canonical_form() {
+        for s in REFUSED_SPELLINGS {
+            let in_ref = Registries::default().resolve(&pinned(&format!("{s}/a/b")));
+            assert!(
+                matches!(in_ref, Err(ConfigError::InvalidLaunchFile(_))),
+                "ref {s:?}"
+            );
+            for section in ["mirrors", "configs"] {
+                let r = reg(&format!("{section}: {{\"{s}\": {{}}}}"));
+                assert!(
+                    matches!(r, Err(ConfigError::InvalidLaunchFile(_))),
+                    "{section} {s:?}"
+                );
+            }
+            if s.contains(':') && s.ends_with(':') || s.contains(' ') || s.contains('\t') {
+                continue;
+            }
+            let r = reg(&format!("mirrors: {{h: {{endpoint: [\"https://{s}\"]}}}}"));
+            assert!(
+                matches!(r, Err(ConfigError::InvalidLaunchFile(_))),
+                "endpoint {s:?}"
+            );
+        }
+        for s in ["quay.io:", "quay.io ", "quay.io\t"] {
+            let r = reg(&format!("mirrors: {{h: {{endpoint: [\"https://{s}\"]}}}}"));
+            assert!(r.is_err(), "endpoint {s:?}");
+        }
+        for s in [
+            "127.0.0.1:5000",
+            "10.0.0.1",
+            "0.0.0.0",
+            "xn--bcher-kva.example",
+            "a-b.c1.io",
+        ] {
+            Registries::default()
+                .resolve(&pinned(&format!("{s}/a/b")))
+                .unwrap();
+            ok(&format!(
+                "mirrors: {{\"{s}\": {{}}}}\nconfigs: {{\"{s}\": {{}}}}"
+            ));
+        }
+        let r = ok("mirrors: {\"quay.io:443\": {endpoint: [\"https://q.example\"]}}");
+        assert!(r.mirrors.contains_key("quay.io"));
+        assert_eq!(
+            Registries::default()
+                .resolve(&pinned("quay.io:443/a/b"))
+                .unwrap()
+                .registry,
+            "quay.io"
+        );
+    }
+
+    #[test]
+    fn a_leading_zero_port_cannot_reach_a_default_or_miss_a_key() {
+        let r = ok("disable_default_endpoint: true\nmirrors:\n  quay.io: {endpoint: [\"https://q.example\"]}\n");
+        assert!(r.resolve(&pinned("quay.io:0443/a/b")).is_err());
+        let r = ok("mirrors:\n  quay.io: {endpoint: [\"https://q.example:5000\"]}\nconfigs:\n  \"q.example:5000\": {tls: {ca_file: /q.pem}}\n");
+        let res = r.resolve(&pinned("quay.io/a/b")).unwrap();
+        assert_eq!(res.mirrors[0].tls.ca_file, Some("/q.pem".into()));
     }
 }
