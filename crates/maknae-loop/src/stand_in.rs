@@ -372,7 +372,7 @@ mod tests {
             maknae_proto::WireAttr::Str(VIA_PROXY.into()),
         );
         let ob = r.sign(ob);
-        let mut credentials = LaunchCredentials::new(invocation_of(&ob).unwrap().0);
+        let mut credentials = suite::credentials(invocation_of(&ob).unwrap().0);
         maknae_io::MaknaeSecretBytes::new(maknae_io::Zeroizing::new(
             b"0806abcd0806abcd0806abcd0806abcd0806abcd0806abcd0806abcd0806abcd".to_vec(),
         ))

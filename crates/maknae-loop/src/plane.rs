@@ -457,8 +457,8 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
             .link
             .configured(wire_call(call), Some(conversation.to_string()), for_kernel)
             .await;
-        let (signed, identity) = match reply {
-            Ok(crate::send::ConfiguredReply::Permitted(signed, identity)) => (signed, identity),
+        let (signed, identities) = match reply {
+            Ok(crate::send::ConfiguredReply::Permitted(signed, identities)) => (signed, identities),
             Ok(crate::send::ConfiguredReply::Refused) => return ConfiguredOutcome::NotAvailable,
             Err(failure) => {
                 self.diagnostics.push(failure.why);
@@ -469,7 +469,7 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
             &mut self.launcher,
             &mut self.keys,
             signed,
-            identity,
+            identities,
             inputs,
             for_helper,
             stop,

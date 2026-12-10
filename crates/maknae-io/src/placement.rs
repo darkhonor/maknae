@@ -195,7 +195,7 @@ fn env_capacity(creds: &LockedCredentials) -> usize {
                 CARGO_TOKEN.len() + value.len() + CARGO_PROVIDER.len() + 3
             }
             CredentialSlot::GitCredentialHelper => GIT_ENV.iter().map(|l| l.len() + 1).sum(),
-            CredentialSlot::Netrc | CredentialSlot::File(_) => 0,
+            CredentialSlot::Netrc | CredentialSlot::File(_) | CredentialSlot::ImagePull => 0,
         })
         .sum()
 }
@@ -239,6 +239,7 @@ fn plan(creds: &LockedCredentials, server: Option<&str>) -> Result<Planned, Plac
                 }
                 planned.netrc = Some(netrc(value, usable_server(slot, server)?));
             }
+            CredentialSlot::ImagePull => return Err(forbidden(slot)),
             CredentialSlot::File(_) => {
                 let name = slot.name();
                 if git_present && name == GIT_FILE {

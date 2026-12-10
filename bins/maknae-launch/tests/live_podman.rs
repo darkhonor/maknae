@@ -585,7 +585,7 @@ impl Live {
         }
         Launch {
             signed: ob,
-            credentials: LaunchCredentials::new([id; 16]),
+            credentials: maknae_launch_gate::suite::credentials([id; 16]),
         }
     }
 

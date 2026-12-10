@@ -10,6 +10,7 @@ use crate::{
 use maknae_config::AgentId;
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_io::credential::LaunchCredentials;
+use maknae_io::MaknaeSecretBytes;
 use maknae_proto::launch::{encode_launch_frame, LAUNCH_FRAME_MAX};
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{
@@ -325,16 +326,21 @@ pub async fn launch_with<L: Launcher>(
         .expect("the launch answers within its bound")
 }
 
+pub const PULL_IDENTITY: &[u8] =
+    b"0808abcd0808abcd0808abcd0808abcd0808abcd0808abcd0808abcd08080002";
+
+pub fn credentials(invocation: [u8; 16]) -> LaunchCredentials {
+    let mut lc = LaunchCredentials::new(invocation);
+    MaknaeSecretBytes::new(Zeroizing::new(PULL_IDENTITY.to_vec()))
+        .expect("a pull identity")
+        .into_delivered()
+        .deliver_as_pull_identity(&mut lc);
+    lc
+}
+
 pub async fn launch<L: Launcher>(l: &mut L, ob: WireObligation) -> Result<Launched, LaunchError> {
     let id = invocation_of(&ob).expect("an invocation id");
-    launch_with(
-        l,
-        ob,
-        LaunchCredentials::new(id.0),
-        LaunchInputs::default(),
-        None,
-    )
-    .await
+    launch_with(l, ob, credentials(id.0), LaunchInputs::default(), None).await
 }
 
 pub async fn exit_of(launched: Launched) -> LaunchExit {
@@ -371,7 +377,7 @@ async fn held_at_the_hook<L: Launcher>(
     let at_pause = pause.reached;
     let id = invocation_of(&ob).expect("an invocation id");
     tokio::select! {
-        _ = l.launch(ob, LaunchCredentials::new(id.0), LaunchInputs::default(), None) => {
+        _ = l.launch(ob, credentials(id.0), LaunchInputs::default(), None) => {
             panic!("the launch answered past the hook")
         }
         got = tokio::task::spawn_blocking(move || at_pause.recv_timeout(WAIT)) => {
@@ -530,7 +536,7 @@ pub async fn an_edited_obligation_is_refused<H: Harness>(start: &impl Fn(&Rig) -
         let got = launch_with(
             &mut l,
             ob,
-            LaunchCredentials::new(id.0),
+            credentials(id.0),
             LaunchInputs::default(),
             Some(fd),
         )
@@ -548,7 +554,7 @@ pub async fn an_edited_obligation_is_refused<H: Harness>(start: &impl Fn(&Rig) -
     let got = launch_with(
         &mut l,
         ob,
-        LaunchCredentials::new([9; 16]),
+        credentials([9; 16]),
         LaunchInputs::default(),
         Some(fd),
     )
@@ -564,14 +570,7 @@ async fn mounted<L: Launcher>(
 ) -> Result<Launched, LaunchError> {
     let id = invocation_of(&ob).unwrap();
     let fd = dir.map(|d| maknae_io::open_directory_for_delegation(d).unwrap());
-    launch_with(
-        l,
-        ob,
-        LaunchCredentials::new(id.0),
-        LaunchInputs::default(),
-        fd,
-    )
-    .await
+    launch_with(l, ob, credentials(id.0), LaunchInputs::default(), fd).await
 }
 
 pub async fn a_launcher_handed_another_directory_is_refused<H: Harness>(
@@ -619,7 +618,7 @@ pub async fn a_directory_renamed_after_signing_is_launched_on_the_signed_inode<H
     let got = launch_with(
         &mut l,
         first,
-        LaunchCredentials::new([1; 16]),
+        credentials([1; 16]),
         LaunchInputs::default(),
         Some(original),
     )
@@ -654,7 +653,7 @@ pub async fn a_credential_frame_for_another_invocation_is_refused<H: Harness>(
     let got = launch_with(
         &mut h.launcher(),
         r.signed(1, None),
-        LaunchCredentials::new([9; 16]),
+        credentials([9; 16]),
         LaunchInputs::default(),
         None,
     )
@@ -1375,14 +1374,7 @@ pub async fn mismatched_inputs_are_refused<H: Harness>(start: &impl Fn(&Rig) -> 
         },
     ];
     for (n, given) in cases.into_iter().enumerate() {
-        let got = launch_with(
-            &mut l,
-            ob.clone(),
-            LaunchCredentials::new([1; 16]),
-            given,
-            None,
-        )
-        .await;
+        let got = launch_with(&mut l, ob.clone(), credentials([1; 16]), given, None).await;
         assert_eq!(got.unwrap_err(), LaunchError::Refused, "case {n}");
         assert_eq!(refusals(&h).last(), Some(&Refusal::Inputs), "case {n}");
     }
@@ -1390,7 +1382,7 @@ pub async fn mismatched_inputs_are_refused<H: Harness>(start: &impl Fn(&Rig) -> 
     let got = launch_with(
         &mut l,
         ob,
-        LaunchCredentials::new([1; 16]),
+        credentials([1; 16]),
         inputs(b"sentinel-771-right", b"sentinel-771-body"),
         None,
     )
@@ -1399,7 +1391,7 @@ pub async fn mismatched_inputs_are_refused<H: Harness>(start: &impl Fn(&Rig) -> 
     let stray = launch_with(
         &mut l,
         r.signed(2, None),
-        LaunchCredentials::new([2; 16]),
+        credentials([2; 16]),
         inputs(b"sentinel-771-right", b"sentinel-771-body"),
         None,
     )
@@ -1443,7 +1435,7 @@ pub async fn files_are_matched_by_their_signed_path_not_their_order<H: Harness>(
     let swapped = launch_with(
         &mut l,
         signed(1),
-        LaunchCredentials::new([1; 16]),
+        credentials([1; 16]),
         given([(NOTES, b"sentinel-771-notes"), (BODY, b"sentinel-771-body")]),
         None,
     )
@@ -1452,7 +1444,7 @@ pub async fn files_are_matched_by_their_signed_path_not_their_order<H: Harness>(
     let crossed = launch_with(
         &mut l,
         signed(2),
-        LaunchCredentials::new([2; 16]),
+        credentials([2; 16]),
         given([(BODY, b"sentinel-771-notes"), (NOTES, b"sentinel-771-body")]),
         None,
     )

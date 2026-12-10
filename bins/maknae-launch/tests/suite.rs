@@ -135,7 +135,7 @@ mod linux {
         {
             let launching = l.launch(
                 ob,
-                LaunchCredentials::new(id.0),
+                maknae_launch_gate::suite::credentials(id.0),
                 LaunchInputs::default(),
                 None,
             );

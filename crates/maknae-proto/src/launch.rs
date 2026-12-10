@@ -12,6 +12,9 @@ pub const CREDENTIAL_SOURCE: &str = "credential.source";
 pub const CREDENTIAL_SERVER: &str = "credential.server";
 pub const CREDENTIAL_DELIVERY: &str = "credential.delivery";
 pub const OWN_FORGE: &str = "own-forge";
+pub const IMAGE_CREDENTIAL: &str = "image.credential";
+pub const IMAGE_CREDENTIAL_DELIVERY: &str = "image.credential.delivery";
+pub const PULL: &str = "pull";
 pub const NETWORK_VIA: &str = "network.via";
 pub const VIA_PROXY: &str = "maknae-proxy";
 

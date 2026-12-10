@@ -115,6 +115,8 @@ const TAG_CARGO: u8 = 3;
 const TAG_NETRC: u8 = 4;
 const TAG_FILE: u8 = 5;
 const TAG_PROXY: u8 = 6;
+const TAG_PULL: u8 = 7;
+const TAG_IMAGE_PULL: u8 = 8;
 const HIJACK_ENV: [&str; 40] = [
     "PATH",
     "HOME",
@@ -173,6 +175,7 @@ pub enum CredentialSlot {
     CargoCredentialProvider,
     Netrc,
     File(FileName),
+    ImagePull,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,13 +222,17 @@ impl CredentialSlot {
             Self::CargoCredentialProvider => TAG_CARGO,
             Self::Netrc => TAG_NETRC,
             Self::File(_) => TAG_FILE,
+            Self::ImagePull => TAG_IMAGE_PULL,
         }
     }
 
     pub(crate) fn name(&self) -> &str {
         match self {
             Self::EnvVar(EnvVarName(n)) | Self::File(FileName(n)) => n,
-            Self::GitCredentialHelper | Self::CargoCredentialProvider | Self::Netrc => "",
+            Self::GitCredentialHelper
+            | Self::CargoCredentialProvider
+            | Self::Netrc
+            | Self::ImagePull => "",
         }
     }
 
@@ -249,6 +256,7 @@ impl CredentialSlot {
             TAG_CARGO => nameless(Self::CargoCredentialProvider),
             TAG_NETRC => nameless(Self::Netrc),
             TAG_FILE => named(Self::file),
+            TAG_IMAGE_PULL => nameless(Self::ImagePull),
             _ => Err(DecodeError::BadSlotTag),
         }
     }
@@ -287,6 +295,7 @@ pub struct LaunchCredentials {
     invocation: [u8; 16],
     entries: Vec<(CredentialSlot, DeliveredCredential)>,
     proxy_identity: Option<DeliveredCredential>,
+    pull_identity: Option<DeliveredCredential>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,17 +331,19 @@ pub enum DecodeError {
     EmptyValue,
     DuplicateSlot,
     DuplicateProxyIdentity,
+    DuplicatePullIdentity,
     Trailing,
     Process,
 }
 
 /// One frame: the 4-byte tag, the invocation, the count, at most `MAX_CREDENTIALS` entries of a
-/// tag, a name, a length and the value, and at most one nameless proxy identity entry.
+/// tag, a name, a length and the value, and at most one nameless entry each for the proxy
+/// identity and the pull identity.
 pub(crate) const MAX_FRAME: usize = 4
     + 16
     + 1
     + MAX_CREDENTIALS * (2 + MAX_NAME + 4 + MAX_SECRET_BYTES)
-    + (2 + 4 + MAX_SECRET_BYTES);
+    + 2 * (2 + 4 + MAX_SECRET_BYTES);
 
 #[derive(Debug)]
 pub enum ReceiveError {
@@ -370,6 +381,12 @@ impl DeliveredCredential {
     pub fn deliver_as_proxy_identity(self, into: &mut LaunchCredentials) {
         into.proxy_identity = Some(self);
     }
+
+    /// The pull bearer is the helper's own: it never reaches the container, and a second one
+    /// replaces the first.
+    pub fn deliver_as_pull_identity(self, into: &mut LaunchCredentials) {
+        into.pull_identity = Some(self);
+    }
 }
 
 impl LaunchCredentials {
@@ -378,6 +395,7 @@ impl LaunchCredentials {
             invocation,
             entries: Vec::new(),
             proxy_identity: None,
+            pull_identity: None,
         }
     }
 
@@ -396,12 +414,44 @@ impl LaunchCredentials {
             .is_some_and(|id| shape(id.expose()))
     }
 
+    pub fn carries_pull_identity(&self) -> bool {
+        self.pull_identity.is_some()
+    }
+
+    /// False when no pull identity travels.
+    pub fn pull_identity_is(&self, shape: impl FnOnce(&[u8]) -> bool) -> bool {
+        self.pull_identity
+            .as_ref()
+            .is_some_and(|id| shape(id.expose()))
+    }
+
+    pub fn pull_identity(&self) -> Option<&[u8]> {
+        self.pull_identity.as_ref().map(DeliveredCredential::expose)
+    }
+
+    pub fn image_pull_credential(&self) -> Option<&[u8]> {
+        self.entries
+            .iter()
+            .find(|(slot, _)| *slot == CredentialSlot::ImagePull)
+            .map(|(_, c)| c.expose())
+    }
+
+    pub fn identities_are_distinct(&self) -> bool {
+        match (&self.proxy_identity, &self.pull_identity) {
+            (Some(a), Some(b)) => a.expose() != b.expose(),
+            _ => true,
+        }
+    }
+
     pub fn slots(&self) -> impl Iterator<Item = &CredentialSlot> {
         self.entries.iter().map(|(slot, _)| slot)
     }
 
     pub(crate) fn placed_values(&self) -> impl Iterator<Item = (&CredentialSlot, &[u8])> {
-        self.entries.iter().map(|(slot, c)| (slot, c.expose()))
+        self.entries
+            .iter()
+            .filter(|(slot, _)| *slot != CredentialSlot::ImagePull)
+            .map(|(slot, c)| (slot, c.expose()))
     }
 
     pub fn value_filter(&self) -> Result<ValueFilter, FilterError> {
@@ -414,7 +464,8 @@ impl LaunchCredentials {
                 CredentialSlot::GitCredentialHelper
                 | CredentialSlot::CargoCredentialProvider
                 | CredentialSlot::Netrc
-                | CredentialSlot::File(_) => builder.skip(),
+                | CredentialSlot::File(_)
+                | CredentialSlot::ImagePull => builder.skip(),
             };
         }
         let basic = self
@@ -441,16 +492,25 @@ impl LaunchCredentials {
             + self
                 .proxy_identity
                 .as_ref()
+                .map_or(0, |c| 2 + 4 + c.expose().len())
+            + self
+                .pull_identity
+                .as_ref()
                 .map_or(0, |c| 2 + 4 + c.expose().len());
         let mut out = Zeroizing::new(Vec::with_capacity(len));
         out.extend_from_slice(FRAME_TAG);
         out.extend_from_slice(&self.invocation);
-        out.push((self.entries.len() + usize::from(self.carries_proxy_identity())) as u8);
+        out.push(
+            (self.entries.len()
+                + usize::from(self.carries_proxy_identity())
+                + usize::from(self.carries_pull_identity())) as u8,
+        );
         let entries = self
             .entries
             .iter()
             .map(|(slot, cred)| (slot.tag(), slot.name(), cred))
-            .chain(self.proxy_identity.iter().map(|cred| (TAG_PROXY, "", cred)));
+            .chain(self.proxy_identity.iter().map(|cred| (TAG_PROXY, "", cred)))
+            .chain(self.pull_identity.iter().map(|cred| (TAG_PULL, "", cred)));
         for (tag, name, cred) in entries {
             out.push(tag);
             out.push(name.len() as u8);
@@ -468,7 +528,7 @@ impl LaunchCredentials {
         }
         let invocation: [u8; 16] = r.take(16)?.try_into().map_err(|_| DecodeError::Truncated)?;
         let count = usize::from(r.byte()?);
-        if count > MAX_CREDENTIALS + 1 {
+        if count > MAX_CREDENTIALS + 2 {
             return Err(DecodeError::TooMany);
         }
         let mut lc = Self::new(invocation);
@@ -478,7 +538,8 @@ impl LaunchCredentials {
             let name = r.take(name_len)?;
             let slot = match tag {
                 TAG_PROXY if !name.is_empty() => return Err(DecodeError::BadName),
-                TAG_PROXY => None,
+                TAG_PULL if !name.is_empty() => return Err(DecodeError::BadName),
+                TAG_PROXY | TAG_PULL => None,
                 _ => Some(CredentialSlot::from_wire(tag, name)?),
             };
             let value_len =
@@ -495,6 +556,10 @@ impl LaunchCredentials {
                 .map_err(|_: SecretError| DecodeError::Process)?
                 .into_delivered();
             match slot {
+                None if tag == TAG_PULL && lc.carries_pull_identity() => {
+                    return Err(DecodeError::DuplicatePullIdentity)
+                }
+                None if tag == TAG_PULL => cred.deliver_as_pull_identity(&mut lc),
                 None if lc.carries_proxy_identity() => {
                     return Err(DecodeError::DuplicateProxyIdentity)
                 }
@@ -553,7 +618,8 @@ impl LaunchCredentials {
             .entries
             .iter()
             .map(|(_, c)| c)
-            .chain(self.proxy_identity.as_ref());
+            .chain(self.proxy_identity.as_ref())
+            .chain(self.pull_identity.as_ref());
         for c in values {
             match locks.lock(c.expose()) {
                 Ok(l) => held.push(l),
@@ -577,6 +643,7 @@ impl LaunchCredentials {
     fn wipe(&mut self, owner: &RamLocks) {
         self.entries.clear();
         self.proxy_identity = None;
+        self.pull_identity = None;
         owner.wiped();
     }
 }
@@ -818,6 +885,101 @@ mod tests {
             LaunchCredentials::decode(&b).unwrap_err(),
             DecodeError::TooMany
         );
+    }
+
+    const PULL: &[u8] = b"a9b8c7d6e5f4a9b8c7d6e5f4a9b8c7d6e5f4a9b8c7d6e5f4a9b8c7d6e5f40002";
+
+    fn secret(bytes: &[u8]) -> DeliveredCredential {
+        MaknaeSecretBytes::new(Zeroizing::new(bytes.to_vec()))
+            .unwrap()
+            .into_delivered()
+    }
+
+    fn pull_entry(value: &[u8]) -> Vec<u8> {
+        let mut b = vec![TAG_PULL, 0];
+        b.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        b.extend_from_slice(value);
+        b
+    }
+
+    #[test]
+    fn the_pull_identity_round_trips_and_a_duplicate_is_refused() {
+        let mut sent = with_identity(two_env());
+        secret(PULL).deliver_as_pull_identity(&mut sent);
+        secret(b"registry-secret")
+            .deliver_to(&mut sent, CredentialSlot::ImagePull)
+            .unwrap();
+        let bytes = sent.encode();
+        assert_eq!(bytes.capacity(), bytes.len());
+        let back = LaunchCredentials::decode(&bytes).unwrap();
+        assert_eq!(back.pull_identity(), Some(PULL));
+        assert_eq!(back.proxy_identity.as_ref().unwrap().expose(), IDENT);
+        assert_eq!(
+            back.image_pull_credential(),
+            Some(b"registry-secret".as_slice())
+        );
+        assert_eq!(back.slots().count(), 3);
+        assert!(!format!("{back:?}").contains("a9b8c7d6"));
+        assert!(!LaunchCredentials::decode(&sample().encode())
+            .unwrap()
+            .carries_pull_identity());
+
+        let mut two = one_env(b"GH_TOKEN", b"v");
+        two[20] = 3;
+        two.extend(pull_entry(PULL));
+        two.extend(pull_entry(b"other"));
+        assert_eq!(
+            LaunchCredentials::decode(&two).unwrap_err(),
+            DecodeError::DuplicatePullIdentity
+        );
+        let mut named = one_env(b"GH_TOKEN", b"v");
+        named[20] = 2;
+        named.extend([TAG_PULL, 1, b'x']);
+        named.extend_from_slice(&1u32.to_be_bytes());
+        named.push(b'v');
+        assert_eq!(
+            LaunchCredentials::decode(&named).unwrap_err(),
+            DecodeError::BadName
+        );
+    }
+
+    #[test]
+    fn the_pull_identity_stays_out_of_the_value_filter_and_the_placed_values() {
+        let mut lc = with_identity(two_env());
+        secret(PULL).deliver_as_pull_identity(&mut lc);
+        secret(b"registry-secret")
+            .deliver_to(&mut lc, CredentialSlot::ImagePull)
+            .unwrap();
+        let (screened, _) = screened(&lc, output(&[b"x", PULL, b"registry-secret"]));
+        assert!(matches!(screened, Screened::Clean(_)), "{screened:?}");
+        assert_eq!(lc.placed_values().count(), 2);
+        assert!(lc.identities_are_distinct());
+        secret(IDENT).deliver_as_pull_identity(&mut lc);
+        assert!(!lc.identities_are_distinct());
+    }
+
+    #[test]
+    fn the_pull_identity_is_pinned_and_wiped() {
+        use crate::host_memory::LockEvent;
+        let mut lc = LaunchCredentials::new([5; 16]);
+        secret(PULL).deliver_as_pull_identity(&mut lc);
+        let (locks, trace) = RamLocks::traced(None);
+        let locked = lc.lock_in_ram(&locks).unwrap();
+        assert!(locked.credentials().carries_pull_identity());
+        let t = trace.lock().unwrap().clone();
+        assert_eq!(
+            t.iter().filter(|e| matches!(e, LockEvent::Lock(_))).count(),
+            1
+        );
+        drop(locked);
+        let t = trace.lock().unwrap().clone();
+        assert!(t.contains(&LockEvent::Wipe));
+
+        let (locks, _) = RamLocks::traced(None);
+        let mut lc = LaunchCredentials::new([5; 16]);
+        secret(PULL).deliver_as_pull_identity(&mut lc);
+        lc.wipe(&locks);
+        assert!(!lc.carries_pull_identity());
     }
 
     #[test]
@@ -1106,8 +1268,8 @@ mod tests {
         assert!(LaunchCredentials::decode(&one_env(b"GH_TOKEN", b"v")).is_ok());
         let mut bad_tag = one_env(b"GH_TOKEN", b"v");
         bad_tag[0] = b'X';
-        let mut count18 = one_env(b"GH_TOKEN", b"v");
-        count18[20] = 18;
+        let mut count19 = one_env(b"GH_TOKEN", b"v");
+        count19[20] = 19;
         let mut slot_tag = one_env(b"GH_TOKEN", b"v");
         slot_tag[21] = 99;
         let mut named_netrc = one_env(b"GH_TOKEN", b"v");
@@ -1122,7 +1284,7 @@ mod tests {
         dup.extend_from_slice(&one_env(b"GH_TOKEN", b"w")[21..]);
         let cases: Vec<(&str, Vec<u8>, DecodeError)> = vec![
             ("bad tag", bad_tag, DecodeError::BadTag),
-            ("count 18", count18, DecodeError::TooMany),
+            ("count 19", count19, DecodeError::TooMany),
             ("unknown slot tag", slot_tag, DecodeError::BadSlotTag),
             (
                 "a name on a nameless slot",
@@ -1200,6 +1362,10 @@ mod tests {
             .unwrap()
             .into_delivered()
             .deliver_as_proxy_identity(&mut lc);
+        MaknaeSecretBytes::new(Zeroizing::new(vec![b'q'; MAX_SECRET_BYTES]))
+            .unwrap()
+            .into_delivered()
+            .deliver_as_pull_identity(&mut lc);
         lc
     }
 

@@ -221,7 +221,7 @@ mod linux {
     }
 
     fn bare(ob: &WireObligation) -> LaunchCredentials {
-        LaunchCredentials::new(invocation_of(ob).unwrap().0)
+        maknae_launch_gate::suite::credentials(invocation_of(ob).unwrap().0)
     }
 
     fn open_with(

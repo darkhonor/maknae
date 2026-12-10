@@ -8,7 +8,9 @@ use crate::{delivery_slot, LaunchExit, LaunchInputs};
 use maknae_config::AgentId;
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_io::IoError;
-use maknae_proto::launch::{CREDENTIAL_DELIVERY, NETWORK_VIA, VIA_PROXY};
+use maknae_proto::launch::{
+    CREDENTIAL_DELIVERY, IMAGE_CREDENTIAL, IMAGE_CREDENTIAL_DELIVERY, NETWORK_VIA, PULL, VIA_PROXY,
+};
 use maknae_proto::{
     is_identity_hex, HelperNotice, InvocationId, LaunchSeq, LauncherId, Notice, StopScope, TaskId,
     WireAttr, WireObligation,
@@ -705,9 +707,10 @@ impl Gate {
 #[cfg(any(test, feature = "test-support"))]
 const PAUSE_MAX: Duration = Duration::from_secs(5);
 
-/// The credential slots are exactly those the signed `credential.delivery` names, and a proxy
-/// identity, in the shape the proxy accepts, travels exactly when the signed network route is the
-/// proxy.
+/// The credential slots are exactly those the signed `credential.delivery` names, plus the image
+/// pull slot exactly when an `image.credential` is signed with a pull delivery; a proxy identity,
+/// in the shape the proxy accepts, travels exactly when the signed network route is the proxy;
+/// and every launch carries a pull identity in that shape, distinct from the proxy identity.
 fn credentials_match(signed: &WireObligation, credentials: &LaunchCredentials) -> bool {
     let named: Vec<CredentialSlot> = match signed.params.get(CREDENTIAL_DELIVERY) {
         None => Vec::new(),
@@ -725,7 +728,22 @@ fn credentials_match(signed: &WireObligation, credentials: &LaunchCredentials) -
             return false
         }
     };
-    let given: Vec<&CredentialSlot> = credentials.slots().collect();
+    let image_credential = match signed.params.get(IMAGE_CREDENTIAL) {
+        None => false,
+        Some(WireAttr::Str(class)) if !class.is_empty() => {
+            match signed.params.get(IMAGE_CREDENTIAL_DELIVERY) {
+                Some(WireAttr::Set(delivery))
+                    if delivery.len() == 1 && delivery.contains(&PULL.to_owned()) => {}
+                _ => return false,
+            }
+            true
+        }
+        Some(_) => return false,
+    };
+    let given: Vec<&CredentialSlot> = credentials
+        .slots()
+        .filter(|s| **s != CredentialSlot::ImagePull)
+        .collect();
     let proxied = matches!(
         signed.params.get(NETWORK_VIA),
         Some(WireAttr::Str(via)) if via == VIA_PROXY
@@ -734,8 +752,11 @@ fn credentials_match(signed: &WireObligation, credentials: &LaunchCredentials) -
         || credentials.proxy_identity_is(|id| std::str::from_utf8(id).is_ok_and(is_identity_hex));
     given.len() == named.len()
         && named.iter().all(|slot| given.contains(&slot))
+        && image_credential == credentials.image_pull_credential().is_some()
         && proxied == credentials.carries_proxy_identity()
         && shaped
+        && credentials.pull_identity_is(|id| std::str::from_utf8(id).is_ok_and(is_identity_hex))
+        && credentials.identities_are_distinct()
 }
 
 pub fn invocation_of(signed: &WireObligation) -> Option<InvocationId> {
@@ -824,6 +845,9 @@ mod tests {
     use maknae_io::{MaknaeSecretBytes, Zeroizing};
 
     const SENTINEL: &[u8] = b"sentinel-806-credential";
+    const PULL_IDENTITY: &[u8] =
+        b"0808abcd0808abcd0808abcd0808abcd0808abcd0808abcd0808abcd08080002";
+
     const PROXY_IDENTITY: &[u8] =
         b"0806abcd0806abcd0806abcd0806abcd0806abcd0806abcd0806abcd0806abcd";
 
@@ -832,7 +856,9 @@ mod tests {
     }
 
     fn bare(ob: &WireObligation) -> LaunchCredentials {
-        LaunchCredentials::new(invocation_of(ob).unwrap().0)
+        let mut lc = LaunchCredentials::new(invocation_of(ob).unwrap().0);
+        credential(PULL_IDENTITY).deliver_as_pull_identity(&mut lc);
+        lc
     }
 
     fn go(
@@ -1321,6 +1347,132 @@ mod tests {
             );
         }
         assert!(g.observe().launches.is_empty());
+    }
+
+    fn proxied(r: &Rig, id: u8) -> WireObligation {
+        let mut ob = r.unsigned(id, None);
+        ob.params
+            .insert("network.via".into(), WireAttr::Str("maknae-proxy".into()));
+        r.sign(ob)
+    }
+
+    #[test]
+    fn a_launch_without_a_pull_identity_is_refused() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = r.signed(1, None);
+        let none = LaunchCredentials::new(invocation_of(&ob).unwrap().0);
+        assert_eq!(go(&g, 1, 1, &ob, &none).unwrap_err(), Refusal::Credentials);
+        assert!(g.observe().launches.is_empty());
+        let ob = r.signed(2, None);
+        assert!(ran(&g, &go(&g, 1, 2, &ob, &bare(&ob)).unwrap()));
+    }
+
+    #[test]
+    fn a_pull_identity_equal_to_the_tool_identity_is_refused() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = proxied(&r, 1);
+        let mut same = LaunchCredentials::new(invocation_of(&ob).unwrap().0);
+        credential(PROXY_IDENTITY).deliver_as_proxy_identity(&mut same);
+        credential(PROXY_IDENTITY).deliver_as_pull_identity(&mut same);
+        assert_eq!(go(&g, 1, 1, &ob, &same).unwrap_err(), Refusal::Credentials);
+        assert!(g.observe().launches.is_empty());
+        let ob = proxied(&r, 2);
+        let mut apart = bare(&ob);
+        credential(PROXY_IDENTITY).deliver_as_proxy_identity(&mut apart);
+        assert!(ran(&g, &go(&g, 1, 2, &ob, &apart).unwrap()));
+    }
+
+    #[test]
+    fn a_malformed_pull_identity_is_refused() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let upper = PULL_IDENTITY.to_ascii_uppercase();
+        let mut not_utf8 = PULL_IDENTITY.to_vec();
+        not_utf8[0] = 0xff;
+        let bad: [&[u8]; 5] = [
+            b"sentinel-808-pull",
+            &PULL_IDENTITY[1..],
+            &[PULL_IDENTITY, b"0"].concat(),
+            &upper,
+            &not_utf8,
+        ];
+        for (n, identity) in (1u8..).zip(bad) {
+            let ob = r.signed(n, None);
+            let mut given = LaunchCredentials::new(invocation_of(&ob).unwrap().0);
+            credential(identity).deliver_as_pull_identity(&mut given);
+            assert_eq!(
+                go(&g, 1, u64::from(n), &ob, &given).unwrap_err(),
+                Refusal::Credentials,
+                "{:?}",
+                String::from_utf8_lossy(identity)
+            );
+        }
+        assert!(g.observe().launches.is_empty());
+    }
+
+    fn with_image_credential(r: &Rig, id: u8, delivery: Option<&[&str]>) -> WireObligation {
+        let mut ob = r.unsigned(id, None);
+        ob.params.insert(
+            "image.credential".into(),
+            WireAttr::Str("harbor-pull".into()),
+        );
+        if let Some(delivery) = delivery {
+            ob.params.insert(
+                "image.credential.delivery".into(),
+                WireAttr::Set(delivery.iter().map(|d| d.to_string()).collect()),
+            );
+        }
+        r.sign(ob)
+    }
+
+    #[test]
+    fn an_image_pull_credential_without_a_signed_image_credential_is_refused() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = r.signed(1, None);
+        let mut given = bare(&ob);
+        credential(SENTINEL)
+            .deliver_to(&mut given, CredentialSlot::ImagePull)
+            .unwrap();
+        assert_eq!(go(&g, 1, 1, &ob, &given).unwrap_err(), Refusal::Credentials);
+        assert!(g.observe().launches.is_empty());
+    }
+
+    #[test]
+    fn a_signed_image_credential_without_its_value_is_refused() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = with_image_credential(&r, 1, Some(&["pull"]));
+        assert_eq!(
+            go(&g, 1, 1, &ob, &bare(&ob)).unwrap_err(),
+            Refusal::Credentials
+        );
+        for (id, delivery) in [
+            (2u8, None),
+            (3, Some(&["env:GH_TOKEN"][..])),
+            (4, Some(&["pull", "env:GH_TOKEN"][..])),
+            (5, Some(&[][..])),
+        ] {
+            let ob = with_image_credential(&r, id, delivery);
+            let mut given = bare(&ob);
+            credential(SENTINEL)
+                .deliver_to(&mut given, CredentialSlot::ImagePull)
+                .unwrap();
+            assert_eq!(
+                go(&g, 1, u64::from(id), &ob, &given).unwrap_err(),
+                Refusal::Credentials,
+                "{delivery:?}"
+            );
+        }
+        assert!(g.observe().launches.is_empty());
+        let ob = with_image_credential(&r, 6, Some(&["pull"]));
+        let mut given = bare(&ob);
+        credential(SENTINEL)
+            .deliver_to(&mut given, CredentialSlot::ImagePull)
+            .unwrap();
+        assert!(ran(&g, &go(&g, 1, 6, &ob, &given).unwrap()));
     }
 
     fn sentinel_in_state(r: &Rig) -> Vec<String> {
