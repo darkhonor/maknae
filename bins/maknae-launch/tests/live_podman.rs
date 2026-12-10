@@ -700,6 +700,102 @@ async fn a_signed_stdin_reaches_the_tool() {
     h.assert_clean(61);
 }
 
+/// In the host's mount namespace, since this unit's `/usr` is read-only. Not through
+/// `systemd-run`: SELinux refuses this unit's bus connection.
+fn as_root(args: &[&OsStr], stdin: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("/usr/bin/sudo")
+        .args(["-n", "/usr/bin/nsenter", "-t", "1", "-m", "--"])
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let out = child.wait_with_output().unwrap();
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("{args:?}: {out:?}"))
+    }
+}
+
+struct PlantedHook {
+    file: PathBuf,
+    made: Vec<PathBuf>,
+}
+
+impl PlantedHook {
+    fn plant(json: &str) -> Self {
+        let oci = Path::new("/usr/share/containers/oci");
+        let dir = oci.join("hooks.d");
+        let made = [oci, &dir]
+            .into_iter()
+            .filter(|d| !d.exists())
+            .map(Path::to_path_buf)
+            .collect();
+        let file = dir.join(format!("sentinel-807-{}.json", std::process::id()));
+        let hook = Self { file, made };
+        as_root(
+            &[
+                OsStr::new("/usr/bin/install"),
+                OsStr::new("-D"),
+                OsStr::new("-m"),
+                OsStr::new("0644"),
+                OsStr::new("/dev/stdin"),
+                hook.file.as_os_str(),
+            ],
+            json.as_bytes(),
+        )
+        .unwrap();
+        hook
+    }
+}
+
+impl Drop for PlantedHook {
+    fn drop(&mut self) {
+        let mut left = vec![as_root(
+            &[
+                OsStr::new("/usr/bin/rm"),
+                OsStr::new("-f"),
+                self.file.as_os_str(),
+            ],
+            b"",
+        )];
+        for dir in self.made.iter().rev() {
+            left.push(as_root(
+                &[OsStr::new("/usr/bin/rmdir"), dir.as_os_str()],
+                b"",
+            ));
+        }
+        let left: Vec<String> = left.into_iter().filter_map(Result::err).collect();
+        if !left.is_empty() && !std::thread::panicking() {
+            panic!("the planted hook was not removed: {left:?}");
+        }
+        for e in &left {
+            eprintln!("the planted hook was not removed: {e}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman and sudo (.58)"]
+async fn a_system_oci_hook_never_runs() {
+    let h = live();
+    let scratch = private();
+    let marker = scratch.path().join("sentinel-807-hook-ran");
+    let _hook = PlantedHook::plant(&format!(
+        "{{\"version\":\"1.0.0\",\"hook\":{{\"path\":\"/usr/bin/touch\",\"args\":[\"touch\",\"{}\"]}},\"when\":{{\"always\":true}},\"stages\":[\"prestart\"]}}\n",
+        marker.display()
+    ));
+    let exit = h.run(h.launch(63, "echo ran > ran", &[])).await;
+    assert_eq!(exit, LaunchExit::Code(0));
+    assert_eq!(h.out("ran"), "ran\n");
+    assert!(!marker.exists(), "a system OCI hook ran in the launch");
+    h.assert_clean(63);
+}
+
 fn bytes_under(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;

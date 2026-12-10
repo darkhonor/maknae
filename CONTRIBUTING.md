@@ -251,7 +251,7 @@ It transfers real descriptors between the subject and service, checks that the d
 
 ### Launch helper live tests
 
-The launch helper's Podman target is exercised end to end by ignored tests in `bins/maknae-launch/tests/` (`live_podman.rs`, `podman_live.rs`, `runtime_live.rs`). They run only on a Linux host with rootless Podman in the tested range (`5.8.0` up to, not including, `5.9.0`), `cosign` 3 at `/usr/bin/cosign`, `chcon`, Red Hat's and Rocky's GPG keys under `/etc/pki/rpm-gpg/`, and network access to pull their base images by digest. On an SELinux-enforcing host they label their own test directories `container_file_t` with `chcon`; the helper itself never relabels.
+The launch helper's Podman target is exercised end to end by ignored tests in `bins/maknae-launch/tests/` (`live_podman.rs`, `podman_live.rs`, `runtime_live.rs`). They run only on a Linux host with rootless Podman in the tested range (`5.8.0` up to, not including, `5.9.0`), `cosign` 3 at `/usr/bin/cosign`, `chcon`, passwordless `sudo` for `nsenter` (`a_system_oci_hook_never_runs` plants a hook in `/usr/share/containers/oci/hooks.d` and removes it), Red Hat's and Rocky's GPG keys under `/etc/pki/rpm-gpg/`, and network access to pull their base images by digest. On an SELinux-enforcing host they label their own test directories `container_file_t` with `chcon`; the helper itself never relabels.
 
 Run them as an unprivileged test account in a transient system service with `Delegate=yes`, because the helper divides its unit's cgroup, and pass `--ignored --test-threads=1 --nocapture`:
 
