@@ -348,7 +348,7 @@ pub(crate) fn launch_obligation(
         key::SUBJECT_UID,
         AttrValue::Int(i64::from(per_call.subject_uid)),
     );
-    if let (Some(_), Some(class)) = (
+    match (
         launch
             .entry
             .image
@@ -356,13 +356,21 @@ pub(crate) fn launch_obligation(
             .and_then(|i| i.credential.as_ref()),
         per_call.image_class,
     ) {
-        if let Some(source) = class.source {
-            p.insert(key::IMAGE_CREDENTIAL_SOURCE, text(source.as_str()));
+        (None, _) => {}
+        (Some(name), None) => {
+            return Err(Unlaunchable::Refused(format!(
+                "tool: image credential class {name} is not defined"
+            )))
         }
-        p.insert(
-            key::IMAGE_CREDENTIAL_DELIVERY,
-            AttrValue::Set([key::PULL.to_string()].into()),
-        );
+        (Some(_), Some(class)) => {
+            if let Some(source) = class.source {
+                p.insert(key::IMAGE_CREDENTIAL_SOURCE, text(source.as_str()));
+            }
+            p.insert(
+                key::IMAGE_CREDENTIAL_DELIVERY,
+                AttrValue::Set([key::PULL.to_string()].into()),
+            );
+        }
     }
     let own = own_credential(
         launch.entry,
@@ -901,6 +909,19 @@ mod tests {
             assert_eq!(p.str(key::IMAGE_CREDENTIAL_SERVER), Some(server));
             assert_eq!(p.get(key::IMAGE_CREDENTIAL_DELIVERY), Some(&set(&["pull"])));
         }
+    }
+
+    #[test]
+    fn an_image_credential_whose_class_is_missing_refuses_the_launch() {
+        let c = catalog();
+        let call = comment(&c, "b", "1");
+        let mut e = c.entry("gh-post").unwrap().clone();
+        e.image.as_mut().unwrap().credential = Some("post".into());
+        let pc = per_call("/w", None, 1);
+        assert!(matches!(
+            launch_obligation(&on(&call, &e), &pc),
+            Err(Unlaunchable::Refused(_))
+        ));
     }
 
     #[test]
