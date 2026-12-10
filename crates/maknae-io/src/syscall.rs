@@ -49,6 +49,12 @@ pub(crate) fn nlink_count(n: nix::libc::nlink_t) -> u64 {
     n as u64
 }
 
+#[allow(clippy::unnecessary_cast)]
+#[inline]
+pub(crate) fn file_id(st: &FileStat) -> (u64, u64) {
+    (st.st_dev as u64, st.st_ino as u64)
+}
+
 // FLAG-DELETION SWEEP — the complete result, both lanes, 2026-08-24.
 //
 // Mutation cannot isolate a single flag: `&` binds tighter than `|`, so every
@@ -280,13 +286,15 @@ fn macos_full_path_error(e: std::io::Error) -> nix::Result<nix::Result<std::path
     }
 }
 
-/// `try_clone_to_owned` is `F_DUPFD_CLOEXEC`, so the lock's descriptor is never inherited.
-pub(crate) fn lock_exclusive_nonblock<F: AsFd>(fd: &F) -> nix::Result<Flock<OwnedFd>> {
-    let dup = fd
-        .as_fd()
+/// `try_clone_to_owned` is `F_DUPFD_CLOEXEC`, so the copy is never inherited by a child.
+pub(crate) fn dup_cloexec<F: AsFd>(fd: &F) -> nix::Result<OwnedFd> {
+    fd.as_fd()
         .try_clone_to_owned()
-        .map_err(|e| nix::errno::Errno::from_raw(e.raw_os_error().unwrap_or(nix::libc::EIO)))?;
-    Flock::lock(dup, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| e)
+        .map_err(|e| nix::errno::Errno::from_raw(e.raw_os_error().unwrap_or(nix::libc::EIO)))
+}
+
+pub(crate) fn lock_exclusive_nonblock<F: AsFd>(fd: &F) -> nix::Result<Flock<OwnedFd>> {
+    Flock::lock(dup_cloexec(fd)?, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| e)
 }
 
 pub(crate) fn lstat_path(path: &Path) -> nix::Result<FileStat> {

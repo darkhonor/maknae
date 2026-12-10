@@ -13,7 +13,8 @@ tools:
     output_to_model: redacted
     resources: { cpus: 2, memory: 1Gi }
     lifetime: { max: 10m }
-    volumes: { tmp: { access: ro }, cache: { access: rw, scope: task } }
+    volumes: { tmp: { access: ro, scope: tasker, path: /opt/tmp }, cache: { access: rw, scope: task, path: /var/cache/gh } }
+    ephemeral: [/var/lib/gh, /root]
     binds: { git: { resolver: git } }
     commands:
       gh: { grammar: gh, shapes: [pr.comment, issue.create], timeout: 2m, output: 1MiB }

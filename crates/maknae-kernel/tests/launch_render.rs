@@ -1,0 +1,350 @@
+use maknae_config::{Grammar, GrammarSet, ToolsCatalog};
+use maknae_io::mask_walk::MaskSet;
+use maknae_io::placement::PlacementView;
+use maknae_kernel::{sealed_launch_for_test, CallForTest, LaunchForTest, RootTasker, WorkForTest};
+use maknae_launch::podman::render::{
+    is_classified, render, Baseline, Layout, RenderRefusal, CHECKED, NOT_RENDERED, RENDERED,
+};
+use maknae_proto::{WireAttr, WireObligation};
+use std::collections::BTreeSet;
+
+const WS: &str = "/var/lib/maknae-agents/hobi/tasks/users/1000";
+const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+const SHAPED: &str = r#"schema_version: 1
+tools:
+  sentinel-807-shaped:
+    image: { ref: "ghcr.io/example/maknae-rust-build@sha256:0000000000000000000000000000000000000000000000000000000000000000" }
+    isolation: container
+    executes_workspace: false
+    network: none
+    workspace: ro
+    output_to_model: redacted
+    resources: { cpus: 1, memory: 512Mi }
+    lifetime: { max: 5m }
+    ephemeral: [/root]
+    binds: { git: { resolver: git } }
+    commands:
+      gh: { grammar: gh, shapes: [pr.comment, issue.create], timeout: 2m, output: 1MiB }
+"#;
+
+fn grammar(name: &str, text: &str) -> GrammarSet {
+    let mut set = GrammarSet::empty();
+    set.grammars
+        .insert(name.to_string(), Grammar::parse(name, text).unwrap());
+    set
+}
+
+fn homelab() -> ToolsCatalog {
+    ToolsCatalog::parse_with(
+        include_str!("../../../packaging/common/tools-homelab.yaml"),
+        &grammar(
+            "gh",
+            include_str!("../../../packaging/common/grammars/gh.yaml"),
+        ),
+    )
+    .unwrap()
+}
+
+fn shaped() -> ToolsCatalog {
+    let c = ToolsCatalog::parse_with(
+        SHAPED,
+        &grammar(
+            "gh",
+            include_str!("../src/testdata/tool_launch_grammar.yaml"),
+        ),
+    )
+    .unwrap();
+    assert!(c.disabled().is_empty(), "{:?}", c.disabled());
+    c
+}
+
+fn agent(root: RootTasker) -> WorkForTest<'static> {
+    WorkForTest::Agent {
+        agent: "hobi",
+        root,
+    }
+}
+
+fn person() -> RootTasker {
+    RootTasker::Person { uid: 1000 }
+}
+
+const BOUND: &[(&str, &str)] = &[("git.base", "octo/repo"), ("git.change", "42")];
+
+fn sealed(
+    catalog: &ToolsCatalog,
+    entry: &str,
+    program: &str,
+    call: CallForTest,
+    work: WorkForTest,
+    mask: &[&str],
+) -> WireObligation {
+    sealed_launch_for_test(&LaunchForTest {
+        catalog,
+        entry,
+        program,
+        call,
+        workspace_root: WS,
+        subject_uid: 2001,
+        work,
+        mask,
+    })
+}
+
+fn fixtures() -> Vec<WireObligation> {
+    let (h, s) = (homelab(), shaped());
+    vec![
+        sealed(
+            &h,
+            "github-post",
+            "gh",
+            CallForTest::Shape {
+                shape: "pr.comment",
+                slots: &[("body", "LGTM")],
+                bound: BOUND,
+            },
+            agent(person()),
+            &["/**/.env"],
+        ),
+        sealed(
+            &h,
+            "rust-build",
+            "cargo",
+            CallForTest::Open(&["build", "--release"]),
+            WorkForTest::Operator {
+                conversation: Some("c0ffee"),
+            },
+            &[],
+        ),
+        sealed(
+            &h,
+            "rust-scratch",
+            "cargo",
+            CallForTest::Positional(&["build"]),
+            agent(RootTasker::Agent {
+                agent: "jin".into(),
+            }),
+            &[],
+        ),
+        sealed(
+            &h,
+            "github-issues-read",
+            "gh",
+            CallForTest::Shape {
+                shape: "issue.list",
+                slots: &[("state", "open")],
+                bound: BOUND,
+            },
+            agent(person()),
+            &[],
+        ),
+        sealed(
+            &s,
+            "sentinel-807-shaped",
+            "gh",
+            CallForTest::Shape {
+                shape: "issue.create",
+                slots: &[("title", "t"), ("notes", "n"), ("body", "the body")],
+                bound: BOUND,
+            },
+            agent(person()),
+            &[],
+        ),
+    ]
+}
+
+fn layout() -> Layout {
+    Layout {
+        root: "/run/maknae-launch/2001/l-1/root".into(),
+        runroot: "/run/maknae-launch/2001/l-1/runroot".into(),
+        image_store: "/var/lib/maknae-launch/2001/storage".into(),
+        cgroup_parent: "/user.slice/launch-1".into(),
+        volumes: "/var/lib/maknae-launch/2001/volumes".into(),
+        empty_file: "/run/maknae-launch/2001/empty".into(),
+        empty_dir: "/run/maknae-launch/2001/empty.d".into(),
+        host_dirs: vec![
+            "/run/maknae-launch/2001".into(),
+            "/var/lib/maknae-launch/2001".into(),
+        ],
+    }
+}
+
+fn go(ob: &WireObligation, placement: &PlacementView) -> Result<Vec<String>, RenderRefusal> {
+    render(
+        ob,
+        &Baseline::new(2001, 2001, true),
+        &layout(),
+        placement,
+        &MaskSet::default(),
+        "maknae-l-1",
+    )
+    .map(|args| args.into_iter().map(|a| a.into_string().unwrap()).collect())
+}
+
+fn text<'a>(ob: &'a WireObligation, key: &str) -> &'a str {
+    match ob.params.get(key) {
+        Some(WireAttr::Str(s)) => s,
+        other => panic!("{key}: {other:?}"),
+    }
+}
+
+fn list(ob: &WireObligation, key: &str) -> Vec<String> {
+    match ob.params.get(key) {
+        Some(WireAttr::List(items)) => items.clone(),
+        None => Vec::new(),
+        other => panic!("{key}: {other:?}"),
+    }
+}
+
+#[test]
+fn every_key_of_a_sealed_obligation_is_classified() {
+    let mut seen = BTreeSet::new();
+    for ob in fixtures() {
+        assert!(ob.signature.is_some());
+        for key in ob.params.keys() {
+            assert!(is_classified(key), "{key} is not classified");
+            seen.insert(key.clone());
+        }
+    }
+    let forge_only = [
+        "credential.source",
+        "credential.server",
+        "credential.delivery",
+    ];
+    for key in RENDERED.iter().chain(&CHECKED).chain(&NOT_RENDERED) {
+        assert!(
+            seen.contains(*key) || forge_only.contains(key),
+            "{key} is classified but no sealed launch carries it"
+        );
+    }
+}
+
+#[test]
+fn podman_render_matches_the_obligation() {
+    let fixtures = fixtures();
+    let scratch = &fixtures[2];
+    let got = go(scratch, &PlacementView::default()).unwrap();
+    let n = got.len();
+    assert_eq!(got[n - 3..], [text(scratch, "image.ref"), "cargo", "build"]);
+    assert!(got.contains(&format!("--volume={WS}:{WS}:rw,nosuid,nodev")));
+    assert!(got.contains(&"--network=none".to_string()));
+    assert!(got.contains(&"--cpus=2".to_string()));
+    assert!(got.contains(&"--memory=4294967296".to_string()));
+    assert!(!got.contains(&"--interactive".to_string()));
+    assert!(got.contains(&"--entrypoint=".to_string()));
+    assert!(got.contains(&format!("--workdir={WS}")));
+
+    let shaped = &fixtures[4];
+    let paths = list(shaped, "files.path");
+    let hashes = list(shaped, "files.sha256");
+    assert_eq!(paths.len(), 2);
+    let placement = PlacementView {
+        stdin: None,
+        inputs: hashes
+            .iter()
+            .map(|h| {
+                (
+                    h.clone(),
+                    format!("/run/maknae-launch/2001/l-1/inputs/{h}").into(),
+                )
+            })
+            .collect(),
+        ..PlacementView::default()
+    };
+    let got = go(shaped, &placement).unwrap();
+    assert!(got.contains(&format!("--volume={WS}:{WS}:ro,noexec,nosuid,nodev")));
+    for (path, hash) in paths.iter().zip(&hashes) {
+        let bind = format!(
+            "--volume=/run/maknae-launch/2001/l-1/inputs/{hash}:{path}:ro,noexec,nosuid,nodev"
+        );
+        assert!(got.contains(&bind), "{bind}");
+    }
+    assert!(got.contains(&"--tmpfs=/root:rw,noexec,nosuid,nodev,mode=0700,U".to_string()));
+    let argv = list(shaped, "argv");
+    assert_eq!(got[got.len() - argv.len()..], argv[..]);
+    assert_eq!(got[got.len() - argv.len() - 1], "gh");
+
+    let issues = &fixtures[3];
+    assert_eq!(
+        go(issues, &PlacementView::default()),
+        Err(RenderRefusal::Relay)
+    );
+}
+
+#[test]
+fn the_kernel_keys_each_volume_scope_the_renderer_renders() {
+    let fixtures = fixtures();
+    let build = &fixtures[1];
+    assert_eq!(text(build, "task.partition"), "users/2001");
+    let got = go(build, &PlacementView::default()).unwrap();
+    let volumes: Vec<&String> = got
+        .iter()
+        .filter(|a| a.starts_with("--volume=/var/lib/maknae-launch"))
+        .collect();
+    assert_eq!(
+        volumes,
+        [
+            "--volume=/var/lib/maknae-launch/2001/volumes/tasker-users-2001/cargo_registry:/usr/local/cargo/registry:ro,noexec,nosuid,nodev",
+            "--volume=/var/lib/maknae-launch/2001/volumes/session-c0ffee/cargo_target:/var/cache/cargo-target:rw,noexec,nosuid,nodev",
+            "--volume=/var/lib/maknae-launch/2001/volumes/tasker-users-2001/shared_tools:/opt/maknae-tools:ro,noexec,nosuid,nodev",
+        ]
+    );
+
+    let h = homelab();
+    let tasked = sealed(
+        &h,
+        "rust-build",
+        "cargo",
+        CallForTest::Open(&["test"]),
+        agent(RootTasker::Agent {
+            agent: "jin".into(),
+        }),
+        &[],
+    );
+    let task = text(&tasked, "task").to_string();
+    let got = go(&tasked, &PlacementView::default()).unwrap();
+    assert!(got.contains(&format!(
+        "--volume=/var/lib/maknae-launch/2001/volumes/task-{task}/cargo_target:/var/cache/cargo-target:rw,noexec,nosuid,nodev"
+    )));
+    assert!(got.contains(&"--volume=/var/lib/maknae-launch/2001/volumes/tasker-agents-jin/cargo_registry:/usr/local/cargo/registry:ro,noexec,nosuid,nodev".to_string()));
+
+    let unkeyed = sealed(
+        &h,
+        "rust-build",
+        "cargo",
+        CallForTest::Open(&["test"]),
+        WorkForTest::Operator { conversation: None },
+        &[],
+    );
+    assert_eq!(
+        go(&unkeyed, &PlacementView::default()),
+        Err(RenderRefusal::NoVolumeKey)
+    );
+}
+
+#[test]
+fn podman_render_refuses_what_it_cannot_launch() {
+    let fixtures = fixtures();
+    let post = &fixtures[0];
+    assert_eq!(text(post, "network.via"), "maknae-proxy");
+    assert_eq!(
+        go(post, &PlacementView::default()),
+        Err(RenderRefusal::Relay)
+    );
+    let mut vm = fixtures[2].clone();
+    vm.params
+        .insert("isolation".into(), WireAttr::Str("vm".into()));
+    assert_eq!(go(&vm, &PlacementView::default()), Err(RenderRefusal::Vm));
+    let mut tagged = fixtures[2].clone();
+    tagged.params.insert(
+        "image.ref".into(),
+        WireAttr::Str("registry.example/gh:latest".into()),
+    );
+    assert_eq!(
+        go(&tagged, &PlacementView::default()),
+        Err(RenderRefusal::NoDigest)
+    );
+    assert!(text(&fixtures[2], "image.ref").ends_with(DIGEST));
+    assert_eq!(list(post, "workspace.mask"), ["/**/.env".to_string()]);
+}

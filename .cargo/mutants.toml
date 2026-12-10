@@ -166,9 +166,12 @@ exclude_globs = [
   "crates/maknae-vault/src/resolver.rs",      # ArcSwapOption cert resolver — TLS hot path (T3)
   "crates/maknae-vault/src/socket.rs",        # UDS bind/accept/connect + fs hardening — I/O (T3)
   "crates/maknae-io/src/peercred.rs",      # nix getsockopt peer-creds — syscall I/O (T3)
+  "crates/maknae-io/src/cgroup/cgroupfs.rs", # #807: writes cgroupfs; reached only by the live suite on .58
+  "bins/maknae-launch/src/podman/exec.rs",  # #807: spawns processes; reached only by the live suite on .58
   "crates/maknae-vault/src/stream.rs",        # PlaneListener/Connector/AuthenticatedStream — I/O (T3)
   "crates/maknae-vault/src/transport_tests.rs", # #[cfg(test)] loopback suite — test-only, uniform T3 story
   "crates/maknae-launch-gate/src/suite.rs",  # #806: the behaviour suite and rig, test-support only (T3); the gate it drives is gate.rs (T1, NOT excluded)
+  "crates/maknae-kernel/src/launch_for_test.rs",  # #807: a launch the real builder and seal produce, test-support only (T3); the builder is tool_launch.rs and the seal tool_invoke.rs (T1, NOT excluded)
   "crates/maknae-vault/src/secret_io.rs",      # PR-J1 Task 4: reads an already-resolved secret source — file I/O; the fail-closed precedence decisions it consumes stay in secret_source.rs (T1), NOT excluded
   "crates/maknae-vault/src/keychain.rs",       # #76: Security.framework I/O; the gate, pointer and order decisions are keychain_policy.rs (T1, NOT excluded)
   "crates/maknae-vault/src/token_store.rs",

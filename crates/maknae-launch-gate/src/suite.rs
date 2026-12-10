@@ -11,6 +11,7 @@ use maknae_config::AgentId;
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_io::credential::LaunchCredentials;
 use maknae_proto::launch::{encode_launch_frame, LAUNCH_FRAME_MAX};
+use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{
     HelperNotice, InvocationId, Notice, StopScope, TaskId, WireAttr, WireObligation,
 };
@@ -40,6 +41,8 @@ pub trait Harness {
     fn target_exit(&self, code: i32);
     /// Every later launch runs until it is cut.
     fn target_runs(&self);
+    /// Every later launch is accepted, then refused by the runtime with `code`.
+    fn target_refuses(&self, code: LaunchRefusalCode);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +50,7 @@ pub enum Behaviour {
     Exit(i32),
     /// Runs until it is stopped or its deadline passes.
     Run,
+    NotStarted(LaunchRefusalCode),
 }
 
 /// A scripted target's end of an admitted launch: its exit now, or `None` while it runs.
@@ -54,16 +58,16 @@ pub fn script(gate: &Gate, admitted: &Admitted, behaviour: Behaviour) -> Option<
     if admitted.cut.now().is_some() {
         return Some(LaunchExit::Stopped);
     }
-    match behaviour {
-        Behaviour::Exit(code) => {
-            gate.finished(admitted.invocation, LaunchExit::Code(code));
-            Some(match admitted.cut.now() {
-                Some(_) => LaunchExit::Stopped,
-                None => LaunchExit::Code(code),
-            })
-        }
-        Behaviour::Run => None,
-    }
+    let ended = match behaviour {
+        Behaviour::Exit(code) => LaunchExit::Code(code),
+        Behaviour::NotStarted(code) => LaunchExit::NotStarted(code),
+        Behaviour::Run => return None,
+    };
+    gate.finished(admitted.invocation, ended);
+    Some(match admitted.cut.now() {
+        Some(_) => LaunchExit::Stopped,
+        None => ended,
+    })
 }
 
 /// The launcher's view of a scripted launch: its exit, or `Stopped` once it is cut.
@@ -447,6 +451,27 @@ pub async fn a_signed_launch_starts_and_exits_with_its_status<H: Harness>(
     assert_eq!(launches(&h).len(), 1);
     assert!(refusals(&h).is_empty());
     assert!(running(&h).is_empty());
+}
+
+pub async fn a_runtime_refusal_ends_not_started<H: Harness>(start: &impl Fn(&Rig) -> H) {
+    let r = rig();
+    let h = start(&r);
+    h.target_refuses(LaunchRefusalCode::Mount);
+    let mut l = h.launcher();
+    let launched = launch(&mut l, r.signed(1, None)).await.unwrap();
+    assert_eq!(
+        exit_of(launched).await,
+        LaunchExit::NotStarted(LaunchRefusalCode::Mount)
+    );
+    assert_eq!(
+        until_exit(&h, InvocationId([1; 16])).await,
+        LaunchExit::NotStarted(LaunchRefusalCode::Mount)
+    );
+    assert!(refusals(&h).is_empty(), "{:?}", refusals(&h));
+    assert!(running(&h).is_empty());
+    h.target_exit(4);
+    let next = launch(&mut l, r.signed(2, None)).await.unwrap();
+    assert_eq!(exit_of(next).await, LaunchExit::Code(4));
 }
 
 pub async fn an_edited_obligation_is_refused<H: Harness>(start: &impl Fn(&Rig) -> H) {
@@ -1537,6 +1562,9 @@ mod direct {
         fn target_runs(&self) {
             *self.behaviour.lock().unwrap() = Behaviour::Run;
         }
+        fn target_refuses(&self, code: LaunchRefusalCode) {
+            *self.behaviour.lock().unwrap() = Behaviour::NotStarted(code);
+        }
     }
 
     type Served = Result<(Option<LaunchExit>, CutHandle), ()>;
@@ -1631,6 +1659,7 @@ mod direct {
     cases!(
         a_deadline_that_passes_during_acceptance_refuses_the_launch,
         a_signed_launch_starts_and_exits_with_its_status,
+        a_runtime_refusal_ends_not_started,
         an_edited_obligation_is_refused,
         a_launcher_handed_another_directory_is_refused,
         a_mounting_launch_with_no_descriptor_is_refused,

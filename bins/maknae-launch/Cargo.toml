@@ -24,13 +24,22 @@ maknae-crypto = { path = "../../crates/maknae-crypto" }
 maknae-io = { path = "../../crates/maknae-io" }
 maknae-launch-gate = { path = "../../crates/maknae-launch-gate" }
 maknae-proto = { path = "../../crates/maknae-proto" }
+maknae-security = { path = "../../crates/maknae-security" }
 maknae-vault = { path = "../../crates/maknae-vault" }
 rustix = { version = "1", default-features = false, features = ["std", "net", "fs"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+# The version reqwest and pem already resolve, so decoding an armored site key adds no second base64 0.23.
+base64 = "=0.23.1"
+serde_json = "1"
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
+# 2.5.9 is the floor: earlier releases carry RUSTSEC-2026-0592; the lookaside URLs from
+# launch.yaml are written into registries.d with this crate.
+url = "2.5.9"
 
 [dev-dependencies]
 maknae-launch = { path = ".", features = ["test-support"] }
 maknae-launch-gate = { path = "../../crates/maknae-launch-gate", features = ["test-support"] }
 maknae-loop = { path = "../../crates/maknae-loop" }
 maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
+rustix = { version = "1", default-features = false, features = ["std", "stdio"] }
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

@@ -182,8 +182,8 @@ tools:
     network: { via: maknae-proxy, sites: [index.crates.io, static.crates.io, github.com] }
     workspace: rw
     volumes:
-      shared_tools: { access: ro, scope: tasker }
-      cargo_registry: { access: rw, scope: tasker }
+      shared_tools: { access: ro, scope: tasker, path: /opt/maknae-tools }
+      cargo_registry: { access: rw, scope: tasker, path: /usr/local/cargo/registry }
     credential: none
     output_to_model: redacted
     resources: { cpus: 2, memory: 2Gi }
@@ -205,9 +205,9 @@ tools:
     network: none
     workspace: rw
     volumes:
-      shared_tools: { access: ro, scope: tasker }
-      cargo_registry: { access: ro, scope: tasker }
-      cargo_target: { access: rw, scope: task }
+      shared_tools: { access: ro, scope: tasker, path: /opt/maknae-tools }
+      cargo_registry: { access: ro, scope: tasker, path: /usr/local/cargo/registry }
+      cargo_target: { access: rw, scope: task, path: /var/cache/cargo-target }
     credential: none
     output_to_model: redacted
     resources: { cpus: 4, memory: 8Gi }

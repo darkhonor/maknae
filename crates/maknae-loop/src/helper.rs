@@ -259,6 +259,9 @@ async fn exit_of(mut stream: UnixStream, tx: oneshot::Sender<LaunchExit>) {
         Ok(LaunchDown::Exit {
             exit: WireExit::Stopped,
         }) => LaunchExit::Stopped,
+        Ok(LaunchDown::Exit {
+            exit: WireExit::NotStarted { code },
+        }) => LaunchExit::NotStarted(code),
         Ok(LaunchDown::Accepted | LaunchDown::Refused { .. }) | Err(_) => return,
     };
     let _ = tx.send(exit);
@@ -592,6 +595,12 @@ mod tests {
             vec![
                 downs([LaunchDown::Accepted, exit(WireExit::Code(7))]),
                 downs([LaunchDown::Accepted, exit(WireExit::Stopped)]),
+                downs([
+                    LaunchDown::Accepted,
+                    exit(WireExit::NotStarted {
+                        code: LaunchRefusalCode::Runtime,
+                    }),
+                ]),
                 downs([LaunchDown::Accepted]),
                 downs([LaunchDown::Accepted, LaunchDown::Accepted]),
                 downs([exit(WireExit::Code(0))]),
@@ -601,19 +610,20 @@ mod tests {
         for (n, want) in [
             (1, Ok(LaunchExit::Code(7))),
             (2, Ok(LaunchExit::Stopped)),
-            (3, Err(LaunchError::Lost)),
+            (3, Ok(LaunchExit::NotStarted(LaunchRefusalCode::Runtime))),
             (4, Err(LaunchError::Lost)),
+            (5, Err(LaunchError::Lost)),
         ] {
             let launched = launch(&mut l, signed(n)).await.unwrap();
             assert_eq!(launched.invocation, InvocationId([n; 16]));
             assert_eq!(launched.exit().await, want, "{n}");
         }
         assert_eq!(
-            launch(&mut l, signed(5)).await.unwrap_err(),
+            launch(&mut l, signed(6)).await.unwrap_err(),
             LaunchError::Lost
         );
         assert_eq!(
-            launch(&mut l, signed(5)).await.unwrap_err(),
+            launch(&mut l, signed(6)).await.unwrap_err(),
             LaunchError::Lost
         );
     }

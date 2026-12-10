@@ -69,6 +69,8 @@ pub mod tool_launch {
     pub const VOLUMES_NAME: &str = "volumes.name";
     pub const VOLUMES_ACCESS: &str = "volumes.access";
     pub const VOLUMES_SCOPE: &str = "volumes.scope";
+    pub const VOLUMES_PATH: &str = "volumes.path";
+    pub const EPHEMERAL_PATH: &str = "ephemeral.path";
     pub const SHAPE_SHA256: &str = "shape.sha256";
     pub const GRAMMAR_SHA256: &str = "grammar.sha256";
     pub const ARGV: &str = "argv";
@@ -78,6 +80,7 @@ pub mod tool_launch {
     pub const FORGE_BASE: &str = "forge.base";
     pub const FORGE_HEAD: &str = "forge.head";
     pub const TASK: &str = "task";
+    pub const TASK_PARTITION: &str = "task.partition";
     pub const SUBJECT_UID: &str = "subject.uid";
     pub const INVOCATION_ID: &str = "invocation.id";
     pub const DEADLINE: &str = "deadline";

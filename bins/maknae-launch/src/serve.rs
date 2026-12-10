@@ -2,7 +2,7 @@
 //! uid. A control connection says `Hello` once and carries its launcher's stops; its close is the
 //! dead-man. A launch connection names a launcher whose control connection is open, then sends
 //! its frames; what the gate admits goes to the target, and the reply ends with its exit.
-use crate::target::{Running, Target};
+use crate::target::{LaunchRequest, Target};
 use maknae_io::credential::{LaunchCredentials, LockedCredentials, ReceiveError};
 use maknae_io::RamLocks;
 use maknae_io::Zeroizing;
@@ -183,8 +183,10 @@ enum First {
 struct Accepted {
     stream: std::os::unix::net::UnixStream,
     admitted: Admitted,
-    running: Option<Box<dyn Running>>,
+    signed: WireObligation,
     credentials: LockedCredentials,
+    inputs: LaunchInputs,
+    workspace: Option<OwnedFd>,
 }
 
 type Frames = (
@@ -500,23 +502,14 @@ impl Shared {
                 return None;
             }
         };
-        let running = match admitted.cut.now() {
-            Some(_) => None,
-            None => match self.target.start(&admitted, &signed) {
-                Ok(running) => Some(running),
-                Err(e) => {
-                    self.gate.finished(admitted.invocation, LaunchExit::Stopped);
-                    let _ = reply(&mut stream, &refused(e.code()));
-                    return None;
-                }
-            },
-        };
         let _ = reply(&mut stream, &LaunchDown::Accepted);
         Some(Accepted {
             stream,
             admitted,
-            running,
+            signed,
             credentials,
+            inputs,
+            workspace,
         })
     }
 
@@ -539,40 +532,66 @@ impl Shared {
         }
     }
 
-    /// The launch runs until it exits or is cut; the launch connection's close does not stop it.
+    /// The target starts the launch after `Accepted`; it runs until it exits or is cut, and the
+    /// launch connection's close does not stop it.
     async fn run(&self, accepted: Accepted) {
         let Accepted {
             mut stream,
             admitted,
-            running,
+            signed,
             credentials,
+            inputs,
+            workspace,
         } = accepted;
-        let exit = match running {
-            None => WireExit::Stopped,
-            Some(mut running) => {
-                let ended = tokio::select! {
-                    code = running.wait() => Some(code),
-                    _ = admitted.cut.wait() => None,
-                };
-                match ended {
-                    Some(code) => {
-                        self.gate
-                            .finished(admitted.invocation, LaunchExit::Code(code));
-                        match admitted.cut.now() {
-                            Some(_) => WireExit::Stopped,
-                            None => WireExit::Code(code),
+        let exit = match admitted.cut.now() {
+            Some(_) => LaunchExit::Stopped,
+            None => {
+                let started = self
+                    .target
+                    .start(LaunchRequest {
+                        admitted: &admitted,
+                        signed: &signed,
+                        credentials: &credentials,
+                        inputs: &inputs,
+                        workspace: workspace.as_ref(),
+                    })
+                    .await;
+                drop((credentials, inputs, workspace));
+                let ended = match started {
+                    Err(e) => e.exit(),
+                    Ok(mut running) => {
+                        let ended = tokio::select! {
+                            code = running.wait() => Some(code),
+                            _ = admitted.cut.wait() => None,
+                        };
+                        match ended {
+                            Some(Ok(code)) => LaunchExit::Code(code),
+                            Some(Err(e)) => e.exit(),
+                            None => {
+                                running.kill().await;
+                                LaunchExit::Stopped
+                            }
                         }
                     }
-                    None => {
-                        running.kill().await;
-                        WireExit::Stopped
-                    }
+                };
+                self.gate.finished(admitted.invocation, ended);
+                match admitted.cut.now() {
+                    Some(_) => LaunchExit::Stopped,
+                    None => ended,
                 }
             }
         };
-        drop(credentials);
+        let exit = wire_exit(exit);
         let _ = tokio::task::spawn_blocking(move || reply(&mut stream, &LaunchDown::Exit { exit }))
             .await;
+    }
+}
+
+fn wire_exit(exit: LaunchExit) -> WireExit {
+    match exit {
+        LaunchExit::Code(code) => WireExit::Code(code),
+        LaunchExit::Stopped => WireExit::Stopped,
+        LaunchExit::NotStarted(code) => WireExit::NotStarted { code },
     }
 }
 
@@ -707,6 +726,18 @@ mod tests {
         assert!(!l.hello(numbered(MAX_LAUNCHERS as u16 + 1)));
         assert_eq!(l.said.len(), MAX_LAUNCHERS);
         assert!(l.live.is_empty());
+    }
+
+    #[test]
+    fn each_exit_travels_as_its_own_wire_exit() {
+        assert_eq!(wire_exit(LaunchExit::Code(-3)), WireExit::Code(-3));
+        assert_eq!(wire_exit(LaunchExit::Stopped), WireExit::Stopped);
+        assert_eq!(
+            wire_exit(LaunchExit::NotStarted(LaunchRefusalCode::Image)),
+            WireExit::NotStarted {
+                code: LaunchRefusalCode::Image
+            }
+        );
     }
 
     #[test]

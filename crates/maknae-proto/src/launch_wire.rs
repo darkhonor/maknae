@@ -61,9 +61,11 @@ pub enum LaunchDown {
 pub enum WireExit {
     Code(i32),
     Stopped,
+    NotStarted { code: LaunchRefusalCode },
 }
 
-/// The gate's refusals, without their detail, and the helper's own two.
+/// The gate's refusals, without their detail, the helper's own, and why an accepted launch's
+/// runtime did not start it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaunchRefusalCode {
     BadSignature,
@@ -82,6 +84,12 @@ pub enum LaunchRefusalCode {
     Busy,
     Clock,
     Full,
+    Render,
+    Placement,
+    Mask,
+    Image,
+    Mount,
+    Runtime,
 }
 
 impl Framed for ControlUp {
@@ -190,7 +198,13 @@ mod tests {
             NoRuntime => Some(Busy),
             Busy => Some(Clock),
             Clock => Some(Full),
-            Full => None,
+            Full => Some(Render),
+            Render => Some(Placement),
+            Placement => Some(Mask),
+            Mask => Some(Image),
+            Image => Some(Mount),
+            Mount => Some(Runtime),
+            Runtime => None,
         }
     }
 
@@ -201,7 +215,7 @@ mod tests {
     #[test]
     fn every_refusal_code_is_listed_once() {
         let all = codes();
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), 22);
         for (i, a) in all.iter().enumerate() {
             assert!(!all[i + 1..].contains(a), "{a:?}");
         }
@@ -270,6 +284,9 @@ mod tests {
             },
         ];
         all.extend(codes().into_iter().map(|code| LaunchDown::Refused { code }));
+        all.extend(codes().into_iter().map(|code| LaunchDown::Exit {
+            exit: WireExit::NotStarted { code },
+        }));
         all
     }
 

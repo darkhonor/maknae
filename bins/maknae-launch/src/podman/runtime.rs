@@ -1,0 +1,1769 @@
+//! The start-up rules over the host's container runtime and the site's image checks (#807).
+use maknae_config::{ImageChecks, KeyFormat, LaunchFile, SiteKey, ToolVerify};
+use maknae_io::{AnchorRequired, IoError, IoKind, StrategyPref, TargetRequired, Zeroizing};
+use maknae_proto::{WireAttr, WireObligation};
+pub use maknae_security::tool_launch::{
+    IMAGE_VERIFY_SBOM as VERIFY_SBOM, IMAGE_VERIFY_SIGNATURE as VERIFY_SIGNATURE,
+};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+pub type Version = (u32, u32, u32);
+
+pub const TESTED_FROM: Version = (5, 8, 0);
+pub const TESTED_BELOW: Version = (5, 9, 0);
+pub const COSIGN_MAJOR: u32 = 3;
+pub const REGISTRY_DROP_INS: &str = "/etc/containers/registries.conf.d";
+pub const SITE_KEYS_FROM: &str = "/";
+const MAX_KEY_BYTES: u64 = 1 << 20;
+const MAX_DROP_IN_BYTES: u64 = 1 << 20;
+const DROP_IN_SUFFIX: &[u8] = b".conf";
+const ALIASES: &str = "aliases";
+const PEM_PUBLIC: &[u8] = b"-----BEGIN PUBLIC KEY-----";
+const PEM_BEGIN: &[u8] = b"-----BEGIN";
+const PGP_PUBLIC: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----";
+const PGP_PUBLIC_END: &[u8] = b"-----END PGP PUBLIC KEY BLOCK-----";
+const ARMOR_DASHES: &[u8] = b"-----";
+const PRIVATE: &[u8] = b"PRIVATE KEY";
+const PGP_PUBLIC_KEY_TAG: u8 = 6;
+const PGP_SECRET_KEY_TAGS: [u8; 2] = [5, 7];
+const PGP_KEYRING_TAGS: [u8; 6] = [6, 13, 2, 14, 17, 12];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeFacts {
+    pub version: Version,
+    pub prerelease: bool,
+    pub rootless: bool,
+    pub euid: u32,
+    pub cgroup_v2: bool,
+    pub subordinate_ids: bool,
+    pub cosign: Option<Version>,
+    pub registry_drop_in: Option<(PathBuf, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PodmanInfo {
+    pub rootless: bool,
+    pub cgroup_v2: bool,
+    pub subordinate_ids: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DropIns<'a> {
+    pub dir: &'a Path,
+    pub owner: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Warning {
+    UntestedRuntime(Version, bool),
+    Rootful,
+    CheckOff(&'static str),
+    SwapOverride,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeRefusal {
+    NoRuntime,
+    RuntimeTooOld(Version, bool),
+    Rootful,
+    NoSubordinateIds,
+    NoCatatonit,
+    CgroupV1,
+    RegistryDropIns(PathBuf, String),
+    NoCosign(Option<Version>),
+    KeyFile(PathBuf, String),
+    Probe(String),
+}
+
+fn dotted((a, b, c): Version) -> String {
+    format!("{a}.{b}.{c}")
+}
+
+fn named(v: Version, prerelease: bool) -> String {
+    match prerelease {
+        true => format!("{} (a pre-release)", dotted(v)),
+        false => dotted(v),
+    }
+}
+
+impl std::fmt::Display for Warning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Warning::UntestedRuntime(v, pre) => write!(
+                f,
+                "Podman {} is outside the tested releases ({} up to {}); launches run but are untested",
+                named(*v, *pre),
+                dotted(TESTED_FROM),
+                dotted(TESTED_BELOW)
+            ),
+            Warning::Rootful => write!(
+                f,
+                "Podman runs rootful; launch.yaml runtime.rootful_acknowledged admits it"
+            ),
+            Warning::CheckOff(check) => write!(
+                f,
+                "the image {check} check is off in launch.yaml images.{check}; images run unchecked"
+            ),
+            Warning::SwapOverride => write!(
+                f,
+                "launch.yaml swap.allow_unencrypted is set; a placed credential may reach unencrypted swap"
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for RuntimeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RuntimeRefusal::NoRuntime => write!(
+                f,
+                "/usr/bin/podman is not installed; install rootless Podman; Docker and containerd are not supported"
+            ),
+            RuntimeRefusal::RuntimeTooOld(v, pre) => write!(
+                f,
+                "Podman {} is older than {}; install Podman {}",
+                named(*v, *pre),
+                dotted(TESTED_FROM),
+                dotted(TESTED_FROM)
+            ),
+            RuntimeRefusal::Rootful => write!(
+                f,
+                "Podman runs rootful or the helper runs as root; run the helper as its own uid with rootless Podman, or set runtime.rootful_acknowledged in /etc/maknae/launch.yaml"
+            ),
+            RuntimeRefusal::NoSubordinateIds => write!(
+                f,
+                "rootless Podman maps no subordinate ids for this uid; give it ranges in /etc/subuid and /etc/subgid, and install newuidmap and newgidmap"
+            ),
+            RuntimeRefusal::NoCatatonit => write!(
+                f,
+                "rootless Podman's pause process needs catatonit at /usr/libexec/podman/catatonit or /usr/bin/catatonit, and without it a launch's pause process cannot be ended; install catatonit"
+            ),
+            RuntimeRefusal::CgroupV1 => write!(
+                f,
+                "the host uses cgroup v1; boot it with the unified cgroup v2 hierarchy"
+            ),
+            RuntimeRefusal::RegistryDropIns(file, why) => write!(
+                f,
+                "the registry drop-in {} cannot be admitted ({why}); Podman reads it beside the helper's own registries.conf, so it may hold only an [aliases] table, in a root-owned file and directory no group or other user can write; move it out of {REGISTRY_DROP_INS} or reduce it to [aliases]",
+                file.display()
+            ),
+            RuntimeRefusal::NoCosign(None) => write!(
+                f,
+                "the SBOM check is on but /usr/bin/cosign is not installed; install cosign {COSIGN_MAJOR}, or set images.sbom: false in /etc/maknae/launch.yaml"
+            ),
+            RuntimeRefusal::NoCosign(Some(v)) => write!(
+                f,
+                "the SBOM check, which launch.yaml or a tool entry with a cosign key turns on, needs cosign {COSIGN_MAJOR} but /usr/bin/cosign is {}; install cosign {COSIGN_MAJOR}, or set images.sbom: false and list no cosign key in images.keys in /etc/maknae/launch.yaml",
+                dotted(*v)
+            ),
+            RuntimeRefusal::KeyFile(path, why) => write!(
+                f,
+                "the image key {} cannot be used ({why}); it must be a public key in a root-owned file and directory that no group or other user can write",
+                path.display()
+            ),
+            RuntimeRefusal::Probe(why) => {
+                write!(f, "the container runtime could not be probed: {why}")
+            }
+        }
+    }
+}
+
+pub const CATATONIT: [&str; 2] = ["/usr/libexec/podman/catatonit", "/usr/bin/catatonit"];
+
+/// Podman execs the first of `CATATONIT` it can; without one its pause process is named
+/// `podman pause`, which `end_named` would never end.
+pub fn pause_binary(rootless: bool, paths: &[PathBuf]) -> Result<(), RuntimeRefusal> {
+    match !rootless || paths.iter().any(|p| maknae_io::program::executable(p)) {
+        true => Ok(()),
+        false => Err(RuntimeRefusal::NoCatatonit),
+    }
+}
+
+pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, RuntimeRefusal> {
+    let mut warnings = Vec::new();
+    if facts.version < TESTED_FROM || (facts.prerelease && facts.version == TESTED_FROM) {
+        return Err(RuntimeRefusal::RuntimeTooOld(
+            facts.version,
+            facts.prerelease,
+        ));
+    }
+    if facts.version >= TESTED_BELOW || facts.prerelease {
+        warnings.push(Warning::UntestedRuntime(facts.version, facts.prerelease));
+    }
+    if !facts.rootless || facts.euid == 0 {
+        if !site.rootful_acknowledged {
+            return Err(RuntimeRefusal::Rootful);
+        }
+        warnings.push(Warning::Rootful);
+    }
+    if facts.rootless && !facts.subordinate_ids {
+        return Err(RuntimeRefusal::NoSubordinateIds);
+    }
+    if !facts.cgroup_v2 {
+        return Err(RuntimeRefusal::CgroupV1);
+    }
+    if let Some((file, why)) = &facts.registry_drop_in {
+        return Err(RuntimeRefusal::RegistryDropIns(file.clone(), why.clone()));
+    }
+    let other_major = facts
+        .cosign
+        .is_some_and(|(major, _, _)| major != COSIGN_MAJOR);
+    if (site.images.sbom && facts.cosign.is_none()) || (cosign_probed(&site.images) && other_major)
+    {
+        return Err(RuntimeRefusal::NoCosign(facts.cosign));
+    }
+    for (on, name) in [
+        (site.images.signature, "signature"),
+        (site.images.sbom, "sbom"),
+    ] {
+        if !on {
+            warnings.push(Warning::CheckOff(name));
+        }
+    }
+    if site.allow_unencrypted_swap {
+        warnings.push(Warning::SwapOverride);
+    }
+    Ok(warnings)
+}
+
+/// The version and whether it is a pre-release (`-` after the core; `+` build metadata is not).
+pub fn parse_version(text: &str) -> Option<(Version, bool)> {
+    let text = text.trim();
+    let text = text.strip_prefix('v').unwrap_or(text);
+    let core = text.split(['-', '+']).next()?;
+    let prerelease = match text[core.len()..].strip_prefix('-') {
+        Some(rest) => rest
+            .split('+')
+            .next()
+            .is_some_and(|p| !p.is_empty())
+            .then_some(true)?,
+        None => false,
+    };
+    let mut parts = core.split('.').map(|p| {
+        p.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| p.parse().ok())
+            .flatten()
+    });
+    let version = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some((version, prerelease))
+}
+
+fn json(stdout: &[u8]) -> Option<Value> {
+    serde_json::from_slice(stdout).ok()
+}
+
+pub fn podman_version(stdout: &[u8]) -> Option<(Version, bool)> {
+    parse_version(json(stdout)?.get("Client")?.get("Version")?.as_str()?)
+}
+
+/// An entry's `image.verify.sbom: required` turns the SBOM check on for its launches, and it
+/// passes only with a cosign key.
+pub fn cosign_probed(images: &ImageChecks) -> bool {
+    images.sbom || images.keys.iter().any(|k| k.format == KeyFormat::Cosign)
+}
+
+fn maps_more_than_one(map: Option<&Value>) -> bool {
+    let sizes = map.and_then(Value::as_array).map(|entries| {
+        entries
+            .iter()
+            .map(|e| e.get("size").and_then(Value::as_u64).unwrap_or(0))
+            .fold(0u64, u64::saturating_add)
+    });
+    sizes.is_some_and(|ids| ids > 1)
+}
+
+pub fn podman_info(stdout: &[u8]) -> Option<PodmanInfo> {
+    let doc = json(stdout)?;
+    let host = doc.get("host")?;
+    let mappings = host.get("idMappings");
+    Some(PodmanInfo {
+        rootless: host.get("security")?.get("rootless")?.as_bool()?,
+        cgroup_v2: host.get("cgroupVersion")?.as_str()? == "v2",
+        subordinate_ids: ["uidmap", "gidmap"]
+            .iter()
+            .all(|m| maps_more_than_one(mappings.and_then(|ids| ids.get(m)))),
+    })
+}
+
+pub fn cosign_version(stdout: &[u8]) -> Option<Version> {
+    parse_version(json(stdout)?.get("gitVersion")?.as_str()?).map(|(v, _)| v)
+}
+
+/// The first registry drop-in Podman would read that is not an `[aliases]`-only file in a
+/// directory and file `owner` owns and no group or other user can write, and why. An absent
+/// directory holds none.
+pub fn registry_drop_in(drop_ins: &DropIns) -> Option<(PathBuf, String)> {
+    let owned = AnchorRequired {
+        owner: Some(drop_ins.owner),
+        mode_mask: Some(0o022),
+    };
+    let refused = |path: &Path, why: String| Some((path.to_path_buf(), why));
+    let anchor = match maknae_io::open_anchor(drop_ins.dir, owned, StrategyPref::Auto) {
+        Err(IoError::Io {
+            kind: IoKind::NotFound,
+            ..
+        }) => return None,
+        Err(e) => return refused(drop_ins.dir, e.to_string()),
+        Ok(anchor) => anchor,
+    };
+    let mut names: Vec<_> = match anchor.enumerate(Path::new(""), None) {
+        Err(e) => return refused(drop_ins.dir, e.to_string()),
+        Ok(listed) => listed
+            .value
+            .into_iter()
+            .map(|e| e.name)
+            .filter(|n| n.as_encoded_bytes().ends_with(DROP_IN_SUFFIX))
+            .collect(),
+    };
+    names.sort();
+    for name in names {
+        let path = drop_ins.dir.join(&name);
+        let read = anchor.read(
+            Path::new(&name),
+            None,
+            TargetRequired {
+                owner: Some(drop_ins.owner),
+                mode_mask: Some(0o022),
+                nlink_exactly_one: false,
+                regular_file: true,
+                max_bytes: Some(MAX_DROP_IN_BYTES),
+            },
+        );
+        let why = match read {
+            Err(e) => e.to_string(),
+            Ok(bytes) => match std::str::from_utf8(&bytes.value) {
+                Err(_) => "it is not UTF-8".to_owned(),
+                Ok(text) => match aliases_only(text) {
+                    Ok(()) => continue,
+                    Err(why) => why,
+                },
+            },
+        };
+        return refused(&path, why);
+    }
+    None
+}
+
+/// The subset of TOML an `[aliases]`-only drop-in is written in: comments, blank lines, the
+/// `[aliases]` header and `"name" = "value"` pairs beneath it, with no control character but
+/// tab, and CR only before LF. Anything else is refused.
+pub fn aliases_only(text: &str) -> Result<(), String> {
+    for (n, line) in text.split('\n').enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(format!("line {} has a control character", n + 1));
+        }
+    }
+    let mut in_aliases = false;
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(array) = line.strip_prefix("[[") {
+            let table = array.split("]]").next().unwrap_or_default().trim();
+            return Err(format!("it has the table [[{table}]]"));
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            let (table, rest) = header
+                .split_once(']')
+                .ok_or_else(|| format!("line {} cannot be read", n + 1))?;
+            let table = table.trim();
+            if table != ALIASES || !trailing_comment(rest) {
+                return Err(format!("it has the table [{table}]"));
+            }
+            in_aliases = true;
+            continue;
+        }
+        let (key, rest) = toml_key(line).ok_or_else(|| format!("line {} cannot be read", n + 1))?;
+        if !in_aliases {
+            return Err(format!("it has the top-level key {key}"));
+        }
+        let value = rest
+            .trim_start()
+            .strip_prefix('=')
+            .map(str::trim_start)
+            .and_then(basic_string)
+            .ok_or_else(|| format!("line {} cannot be read", n + 1))?;
+        if !trailing_comment(value) {
+            return Err(format!("line {} cannot be read", n + 1));
+        }
+    }
+    Ok(())
+}
+
+fn trailing_comment(rest: &str) -> bool {
+    let rest = rest.trim();
+    rest.is_empty() || rest.starts_with('#')
+}
+
+fn toml_key(line: &str) -> Option<(&str, &str)> {
+    if line.starts_with('"') {
+        let rest = basic_string(line)?;
+        return Some((&line[..line.len() - rest.len()], rest));
+    }
+    let end = line
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .unwrap_or(line.len());
+    (end > 0).then(|| line.split_at(end))
+}
+
+/// The text after a `"…"` string with no escape, or `None`.
+fn basic_string(text: &str) -> Option<&str> {
+    let body = text.strip_prefix('"')?;
+    let end = body.find('"')?;
+    let inner = &body[..end];
+    (!inner.contains('\\')).then(|| &body[end + 1..])
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn text_line(line: &[u8]) -> bool {
+    line.iter()
+        .all(|b| b.is_ascii_graphic() || *b == b' ' || *b == b'\t')
+}
+
+/// OpenPGP's CRC-24 (RFC 4880 §6.1).
+fn crc24(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xB7_04CE;
+    for byte in bytes {
+        crc ^= u32::from(*byte) << 16;
+        for _ in 0..8 {
+            crc <<= 1;
+            if crc & 0x100_0000 != 0 {
+                crc ^= 0x186_4CFB;
+            }
+        }
+    }
+    crc & 0xFF_FFFF
+}
+
+fn armor_crc(line: &[u8]) -> Option<u32> {
+    use base64::Engine;
+    let [b'=', encoded @ ..] = line else {
+        return None;
+    };
+    let mut crc = [0; 3];
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode_slice(encoded, &mut crc)
+        .ok()?;
+    (decoded == 3).then(|| u32::from_be_bytes([0, crc[0], crc[1], crc[2]]))
+}
+
+/// The decoded body of each public key block, or `None` if anything but text precedes the
+/// first block or anything but whitespace follows it.
+fn armor_blocks(bytes: &[u8]) -> Option<Vec<Zeroizing<Vec<u8>>>> {
+    use base64::Engine;
+    let mut blocks = Vec::new();
+    let mut lines = bytes.split(|b| *b == b'\n').map(<[u8]>::trim_ascii);
+    while let Some(line) = lines.next() {
+        if line == PGP_PUBLIC {
+            for header in lines.by_ref() {
+                if header.is_empty() {
+                    break;
+                }
+                if !text_line(header) || !contains(header, b": ") {
+                    return None;
+                }
+            }
+            let mut body = Zeroizing::new(Vec::with_capacity(bytes.len()));
+            let mut crc = None;
+            loop {
+                let line = lines.next()?;
+                if line == PGP_PUBLIC_END {
+                    break;
+                }
+                if line.first() == Some(&b'=') {
+                    crc = Some(armor_crc(line)?);
+                    (lines.next()? == PGP_PUBLIC_END).then_some(())?;
+                    break;
+                }
+                body.extend_from_slice(line);
+            }
+            let mut decoded = Zeroizing::new(vec![0; base64::decoded_len_estimate(body.len())]);
+            let len = base64::engine::general_purpose::STANDARD
+                .decode_slice(&*body, &mut decoded)
+                .ok()?;
+            decoded.truncate(len);
+            if crc.is_some_and(|crc| crc != crc24(&decoded)) {
+                return None;
+            }
+            blocks.push(decoded);
+        } else if !line.is_empty()
+            && (!blocks.is_empty() || line.starts_with(ARMOR_DASHES) || !text_line(line))
+        {
+            return None;
+        }
+    }
+    (!blocks.is_empty()).then_some(blocks)
+}
+
+fn keyring(bytes: &[u8]) -> Result<(), &'static str> {
+    match packet_tags(bytes) {
+        Some(tags) if tags.iter().any(|t| PGP_SECRET_KEY_TAGS.contains(t)) => {
+            Err("it holds a private key")
+        }
+        Some(tags) if tags.first() != Some(&PGP_PUBLIC_KEY_TAG) => {
+            Err("a gpg key must be an armored or binary public keyring")
+        }
+        Some(tags) if tags.iter().all(|t| PGP_KEYRING_TAGS.contains(t)) => Ok(()),
+        Some(_) => Err("it holds an OpenPGP packet a public keyring does not"),
+        _ => Err("a gpg key must be an armored or binary public keyring"),
+    }
+}
+
+fn armored(bytes: &[u8]) -> bool {
+    bytes
+        .windows(PEM_BEGIN.len())
+        .position(|w| w == PEM_BEGIN)
+        .is_some_and(|at| {
+            bytes[..at]
+                .iter()
+                .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+        })
+}
+
+/// A shallow check that `bytes` is the public key `format` names and holds no private key.
+pub fn key_format(format: KeyFormat, bytes: &[u8]) -> Result<(), &'static str> {
+    let text = bytes.trim_ascii_start();
+    match format {
+        KeyFormat::Cosign => {
+            if contains(bytes, PRIVATE) {
+                Err("it holds a private key")
+            } else if text.starts_with(PEM_PUBLIC) {
+                Ok(())
+            } else {
+                Err("a cosign key must be a PEM public key")
+            }
+        }
+        KeyFormat::Gpg if armored(bytes) => {
+            if contains(bytes, PRIVATE) {
+                return Err("it holds a private key");
+            }
+            armor_blocks(bytes)
+                .ok_or("a gpg key must be an armored or binary public keyring")?
+                .iter()
+                .try_for_each(|block| keyring(block))
+        }
+        KeyFormat::Gpg => keyring(bytes),
+    }
+}
+
+fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Option<&'a [u8]> {
+    let end = at.checked_add(n)?;
+    let got = bytes.get(*at..end)?;
+    *at = end;
+    Some(got)
+}
+
+fn be(octets: &[u8]) -> usize {
+    octets.iter().fold(0, |n, &b| n * 256 + usize::from(b))
+}
+
+/// The tag of each OpenPGP packet (RFC 4880 §4.2), or `None` unless the packets fill `bytes`
+/// exactly. A partial or indeterminate length is refused.
+fn packet_tags(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut tags = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let first = take(bytes, &mut at, 1)?[0];
+        if first & 0x80 == 0 {
+            return None;
+        }
+        let (tag, len) = if first & 0x40 != 0 {
+            let len = match take(bytes, &mut at, 1)?[0] {
+                b0 @ 0..=191 => usize::from(b0),
+                b0 @ 192..=223 => {
+                    ((usize::from(b0) - 192) << 8) + usize::from(take(bytes, &mut at, 1)?[0]) + 192
+                }
+                255 => be(take(bytes, &mut at, 4)?),
+                _ => return None,
+            };
+            (first & 0x3f, len)
+        } else {
+            let octets = match first & 0x03 {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                _ => return None,
+            };
+            ((first >> 2) & 0x0f, be(take(bytes, &mut at, octets)?))
+        };
+        take(bytes, &mut at, len)?;
+        tags.push(tag);
+    }
+    Some(tags)
+}
+
+pub fn site_keys(keys: &[SiteKey], owner: u32, from: &Path) -> Result<(), RuntimeRefusal> {
+    for key in keys {
+        site_key(key, owner, from)?;
+    }
+    Ok(())
+}
+
+/// The bytes of a public key of the key's format, in a file `owner` owns that no group or
+/// other user can write, whose every directory from `from` down is the same; no directory on
+/// the way is a link.
+pub fn site_key(
+    key: &SiteKey,
+    owner: u32,
+    from: &Path,
+) -> Result<Zeroizing<Vec<u8>>, RuntimeRefusal> {
+    key_file(key, owner, from).map_err(|why| RuntimeRefusal::KeyFile(key.path.clone(), why))
+}
+
+fn key_file(key: &SiteKey, owner: u32, from: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    let (Some(dir), Some(name)) = (key.path.parent(), key.path.file_name()) else {
+        return Err("it is not a file path".into());
+    };
+    let below = dir
+        .strip_prefix(from)
+        .map_err(|_| format!("it is not under {}", from.display()))?;
+    let owned = AnchorRequired {
+        owner: Some(owner),
+        mode_mask: Some(0o022),
+    };
+    let mut at = from.to_path_buf();
+    let mut anchor = maknae_io::open_anchor_resolved(&at, owned.clone(), StrategyPref::Auto)
+        .map_err(|e| e.to_string())?;
+    for part in below.components() {
+        let std::path::Component::Normal(part) = part else {
+            return Err("it is not a plain path".into());
+        };
+        at.push(part);
+        anchor = maknae_io::open_anchor(&at, owned.clone(), StrategyPref::Auto)
+            .map_err(|e| e.to_string())?;
+    }
+    let bytes = anchor
+        .read(
+            Path::new(name),
+            None,
+            TargetRequired {
+                owner: Some(owner),
+                mode_mask: Some(0o022),
+                nlink_exactly_one: false,
+                regular_file: true,
+                max_bytes: Some(MAX_KEY_BYTES),
+            },
+        )
+        .map_err(|e| e.to_string())?
+        .value;
+    key_format(key.format, &bytes).map_err(str::to_owned)?;
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checks {
+    pub signature: bool,
+    pub sbom: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageRefusal {
+    NoKeys,
+    Signature,
+    Sbom,
+    Pull,
+}
+
+fn tightened(site: bool, signed: &WireObligation, key: &str) -> bool {
+    site || match signed.params.get(key) {
+        None => false,
+        Some(WireAttr::Str(v)) => v != ToolVerify::Optional.as_str(),
+        Some(_) => true,
+    }
+}
+
+pub fn required(site: &ImageChecks, signed: &WireObligation) -> Checks {
+    Checks {
+        signature: tightened(site.signature, signed, VERIFY_SIGNATURE),
+        sbom: tightened(site.sbom, signed, VERIFY_SBOM),
+    }
+}
+
+pub fn keys_for(checks: Checks, keys: &[SiteKey]) -> Result<(), ImageRefusal> {
+    let cosign = keys.iter().any(|k| k.format == KeyFormat::Cosign);
+    if (checks.signature && keys.is_empty()) || (checks.sbom && !cosign) {
+        return Err(ImageRefusal::NoKeys);
+    }
+    Ok(())
+}
+
+pub fn repository(image_ref: &str) -> &str {
+    let name = image_ref
+        .split_once('@')
+        .map_or(image_ref, |(name, _)| name);
+    match name.rsplit_once(':') {
+        Some((repository, tag)) if !tag.contains('/') => repository,
+        _ => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::disallowed_methods)]
+    use super::*;
+    use maknae_config::ImageChecks;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn facts() -> RuntimeFacts {
+        RuntimeFacts {
+            version: (5, 8, 2),
+            prerelease: false,
+            rootless: true,
+            euid: 1001,
+            cgroup_v2: true,
+            subordinate_ids: true,
+            cosign: Some((3, 1, 6)),
+            registry_drop_in: None,
+        }
+    }
+
+    fn site() -> LaunchFile {
+        LaunchFile {
+            allow_unencrypted_swap: false,
+            images: ImageChecks::default(),
+            rootful_acknowledged: false,
+        }
+    }
+
+    fn with(f: impl FnOnce(&mut RuntimeFacts)) -> RuntimeFacts {
+        let mut out = facts();
+        f(&mut out);
+        out
+    }
+
+    #[test]
+    fn the_tested_range_is_pinned() {
+        assert_eq!(TESTED_FROM, (5, 8, 0));
+        assert_eq!(TESTED_BELOW, (5, 9, 0));
+        assert_eq!(COSIGN_MAJOR, 3);
+        assert_eq!(REGISTRY_DROP_INS, "/etc/containers/registries.conf.d");
+        assert_eq!(check(&facts(), &site()), Ok(vec![]));
+        for v in [(5, 8, 0), (5, 8, 99)] {
+            assert_eq!(
+                check(&with(|f| f.version = v), &site()),
+                Ok(vec![]),
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_old_podman_is_refused() {
+        for v in [(5, 7, 99), (4, 9, 4), (0, 0, 0)] {
+            let got = check(&with(|f| f.version = v), &site());
+            assert_eq!(got, Err(RuntimeRefusal::RuntimeTooOld(v, false)), "{v:?}");
+        }
+        let said = RuntimeRefusal::RuntimeTooOld((5, 7, 1), false).to_string();
+        assert_eq!(
+            said,
+            "Podman 5.7.1 is older than 5.8.0; install Podman 5.8.0"
+        );
+    }
+
+    #[test]
+    fn a_pre_release_of_the_floor_is_refused_and_any_other_warns() {
+        let pre = |v| {
+            with(|f| {
+                f.version = v;
+                f.prerelease = true;
+            })
+        };
+        assert_eq!(
+            check(&pre((5, 8, 0)), &site()),
+            Err(RuntimeRefusal::RuntimeTooOld((5, 8, 0), true))
+        );
+        assert_eq!(
+            check(&pre((5, 7, 9)), &site()),
+            Err(RuntimeRefusal::RuntimeTooOld((5, 7, 9), true))
+        );
+        for v in [(5, 8, 1), (5, 8, 2), (5, 9, 0), (6, 0, 0)] {
+            assert_eq!(
+                check(&pre(v), &site()),
+                Ok(vec![Warning::UntestedRuntime(v, true)]),
+                "{v:?}"
+            );
+        }
+        assert_eq!(
+            RuntimeRefusal::RuntimeTooOld((5, 8, 0), true).to_string(),
+            "Podman 5.8.0 (a pre-release) is older than 5.8.0; install Podman 5.8.0"
+        );
+        assert!(Warning::UntestedRuntime((5, 8, 2), true)
+            .to_string()
+            .starts_with("Podman 5.8.2 (a pre-release) is outside the tested releases"));
+    }
+
+    #[test]
+    fn a_newer_podman_starts_with_a_warning() {
+        for v in [(5, 9, 0), (6, 0, 0)] {
+            let got = check(&with(|f| f.version = v), &site());
+            assert_eq!(got, Ok(vec![Warning::UntestedRuntime(v, false)]), "{v:?}");
+        }
+        assert!(Warning::UntestedRuntime((5, 9, 1), false)
+            .to_string()
+            .starts_with("Podman 5.9.1 is outside the tested releases (5.8.0 up to 5.9.0)"));
+    }
+
+    #[test]
+    fn rootful_is_refused_unless_acknowledged() {
+        for rootful in [with(|f| f.rootless = false), with(|f| f.euid = 0)] {
+            assert_eq!(check(&rootful, &site()), Err(RuntimeRefusal::Rootful));
+        }
+        assert!(RuntimeRefusal::Rootful
+            .to_string()
+            .contains("runtime.rootful_acknowledged"));
+    }
+
+    #[test]
+    fn an_acknowledged_rootful_runtime_warns() {
+        let acknowledged = LaunchFile {
+            rootful_acknowledged: true,
+            ..site()
+        };
+        for rootful in [with(|f| f.rootless = false), with(|f| f.euid = 0)] {
+            assert_eq!(check(&rootful, &acknowledged), Ok(vec![Warning::Rootful]));
+        }
+        assert_eq!(check(&facts(), &acknowledged), Ok(vec![]));
+        assert!(Warning::Rootful.to_string().contains("rootful"));
+    }
+
+    #[test]
+    fn cgroup_v1_is_refused() {
+        let got = check(&with(|f| f.cgroup_v2 = false), &site());
+        assert_eq!(got, Err(RuntimeRefusal::CgroupV1));
+        assert!(RuntimeRefusal::CgroupV1.to_string().contains("cgroup v2"));
+    }
+
+    const SHORTNAMES: &str = "[aliases]\n  # almalinux\n  \"almalinux\" = \"docker.io/library/almalinux\"\n  \"alpine\" = \"docker.io/library/alpine\" # docker\n";
+
+    fn drop_ins(dir: &Path) -> Option<(PathBuf, String)> {
+        registry_drop_in(&DropIns {
+            dir,
+            owner: maknae_io::effective_uid(),
+        })
+    }
+
+    fn drop_in_dir() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap().join("registries.conf.d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (t, dir)
+    }
+
+    #[test]
+    fn a_registry_drop_in_is_refused() {
+        let refused = (
+            "/etc/containers/registries.conf.d/50-mirror.conf".into(),
+            "it has the table [[registry]]".to_owned(),
+        );
+        let got = check(
+            &with(|f| f.registry_drop_in = Some(refused.clone())),
+            &site(),
+        );
+        assert_eq!(
+            got,
+            Err(RuntimeRefusal::RegistryDropIns(refused.0, refused.1))
+        );
+        let said = got.unwrap_err().to_string();
+        assert!(
+            said.starts_with("the registry drop-in /etc/containers/registries.conf.d/50-mirror.conf cannot be admitted (it has the table [[registry]])"),
+            "{said}"
+        );
+        assert!(said.contains("may hold only an [aliases] table"), "{said}");
+        assert!(
+            said.contains(
+                "move it out of /etc/containers/registries.conf.d or reduce it to [aliases]"
+            ),
+            "{said}"
+        );
+
+        let (_t, dir) = drop_in_dir();
+        std::fs::write(dir.join("000-shortnames.conf"), SHORTNAMES).unwrap();
+        let mirror = "[[registry]]\nprefix = \"docker.io\"\nlocation = \"mirror.example\"\n";
+        std::fs::write(dir.join("50-mirror.conf"), mirror).unwrap();
+        assert_eq!(
+            drop_ins(&dir),
+            Some((
+                dir.join("50-mirror.conf"),
+                "it has the table [[registry]]".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn an_aliases_only_drop_in_is_admitted() {
+        let (_t, dir) = drop_in_dir();
+        assert_eq!(drop_ins(&dir.join("absent")), None);
+        assert_eq!(drop_ins(&dir), None);
+        std::fs::write(dir.join("000-shortnames.conf"), SHORTNAMES).unwrap();
+        std::fs::write(dir.join("README"), "[[registry]]\n").unwrap();
+        std::fs::write(dir.join("01-empty.conf"), "# nothing\n\n").unwrap();
+        assert_eq!(drop_ins(&dir), None);
+        assert_eq!(aliases_only(SHORTNAMES), Ok(()));
+        assert_eq!(aliases_only(&SHORTNAMES.replace('\n', "\r\n")), Ok(()));
+        assert_eq!(aliases_only("[aliases]\n\t\"a\"\t=\t\"b\"\t# x\n"), Ok(()));
+        assert_eq!(
+            aliases_only("[ aliases ] # x\nbare-key_1 = \"v\"\n"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_drop_in_that_cannot_be_read_or_parsed_refuses() {
+        let unreadable = [
+            ("[aliases]\n\"x\" = \"a\\\"b\"\n", "line 2 cannot be read"),
+            ("[aliases]\n\"x\" = [\"a\"]\n", "line 2 cannot be read"),
+            ("[aliases]\n\"x\" = \"a\" junk\n", "line 2 cannot be read"),
+            ("[aliases]\n\"x\" \"a\"\n", "line 2 cannot be read"),
+            ("[aliases]\n\"x = \"a\"\n", "line 2 cannot be read"),
+            ("[aliases\n", "line 1 cannot be read"),
+            ("[aliases]\n= \"a\"\n", "line 2 cannot be read"),
+            (
+                "[aliases]\n\"x\" = \"a\u{1}\"\n",
+                "line 2 has a control character",
+            ),
+            ("# x\r[[registry]]\n", "line 1 has a control character"),
+            (
+                "[aliases]\n\"a\" = \"b\" # x\r[[registry]]\n",
+                "line 2 has a control character",
+            ),
+            ("[aliases]\r\r\n", "line 1 has a control character"),
+            ("[aliases]\n# \u{7}\n", "line 2 has a control character"),
+            ("[aliases]\n\u{0}\n", "line 2 has a control character"),
+            ("[aliases]\n# \u{1b}[2J\n", "line 2 has a control character"),
+            ("[aliases]\n# \u{7f}\n", "line 2 has a control character"),
+            ("[aliases]\n# \u{85}\n", "line 2 has a control character"),
+            ("[aliases.extra]\n", "it has the table [aliases.extra]"),
+            ("[aliases] x\n", "it has the table [aliases]"),
+            ("[[registry]]\n", "it has the table [[registry]]"),
+            ("[[ registry ]] # x\n", "it has the table [[registry]]"),
+            (
+                "short-name-mode = \"permissive\"\n[aliases]\n",
+                "it has the top-level key short-name-mode",
+            ),
+            (
+                "\"unqualified-search-registries\" = \"x\"\n",
+                "it has the top-level key \"unqualified-search-registries\"",
+            ),
+        ];
+        for (text, why) in unreadable {
+            assert_eq!(aliases_only(text), Err(why.to_owned()), "{text:?}");
+        }
+
+        let (_t, dir) = drop_in_dir();
+        let bad = dir.join("10-bad.conf");
+        std::fs::write(&bad, b"[aliases]\n\xff\n").unwrap();
+        assert_eq!(
+            drop_ins(&dir),
+            Some((bad.clone(), "it is not UTF-8".into()))
+        );
+        std::fs::write(&bad, SHORTNAMES).unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let (path, why) = drop_ins(&dir).unwrap();
+        assert_eq!(path, bad);
+        assert!(why.starts_with("insecure permissions"), "{why}");
+        std::fs::remove_file(&bad).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &bad).unwrap();
+        assert_eq!(drop_ins(&dir).map(|(p, _)| p), Some(bad.clone()));
+        std::fs::remove_file(&bad).unwrap();
+        std::fs::write(
+            dir.join("big.conf"),
+            vec![b'#'; (MAX_DROP_IN_BYTES + 1) as usize],
+        )
+        .unwrap();
+        assert_eq!(drop_ins(&dir).map(|(p, _)| p), Some(dir.join("big.conf")));
+        std::fs::remove_file(dir.join("big.conf")).unwrap();
+        assert_eq!(drop_ins(&dir), None);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let (path, why) = drop_ins(&dir).unwrap();
+        assert_eq!(path, dir);
+        assert!(why.starts_with("insecure permissions"), "{why}");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let other = registry_drop_in(&DropIns {
+            dir: &dir,
+            owner: maknae_io::effective_uid().wrapping_add(1),
+        });
+        assert_eq!(other.map(|(p, _)| p), Some(dir.clone()));
+        let plain = dir.join("plain");
+        std::fs::write(&plain, "").unwrap();
+        assert_eq!(drop_ins(&plain).map(|(p, _)| p), Some(plain));
+    }
+
+    #[test]
+    fn the_sbom_check_without_cosign_is_refused() {
+        for (cosign, refused) in [
+            (None, true),
+            (Some((2, 6, 0)), true),
+            (Some((4, 0, 0)), true),
+            (Some((3, 0, 0)), false),
+        ] {
+            let got = check(&with(|f| f.cosign = cosign), &site());
+            let want = match refused {
+                true => Err(RuntimeRefusal::NoCosign(cosign)),
+                false => Ok(vec![]),
+            };
+            assert_eq!(got, want, "{cosign:?}");
+        }
+        let no_sbom = LaunchFile {
+            images: ImageChecks {
+                sbom: false,
+                ..ImageChecks::default()
+            },
+            ..site()
+        };
+        let got = check(&with(|f| f.cosign = None), &no_sbom);
+        assert_eq!(got, Ok(vec![Warning::CheckOff("sbom")]));
+        let cosign_key = SiteKey {
+            path: "/etc/maknae/keys/site.pub".into(),
+            format: KeyFormat::Cosign,
+        };
+        let keyed = |keys: Vec<SiteKey>| LaunchFile {
+            images: ImageChecks {
+                sbom: false,
+                keys,
+                ..ImageChecks::default()
+            },
+            ..site()
+        };
+        for (keys, cosign, refused) in [
+            (vec![cosign_key.clone()], Some((2, 6, 0)), true),
+            (vec![cosign_key.clone()], Some((3, 0, 0)), false),
+            (vec![cosign_key.clone()], None, false),
+            (vec![], Some((2, 6, 0)), false),
+        ] {
+            let got = check(&with(|f| f.cosign = cosign), &keyed(keys.clone()));
+            let want = match refused {
+                true => Err(RuntimeRefusal::NoCosign(cosign)),
+                false => Ok(vec![Warning::CheckOff("sbom")]),
+            };
+            assert_eq!(got, want, "{keys:?} {cosign:?}");
+        }
+        assert!(cosign_probed(&keyed(vec![cosign_key.clone()]).images));
+        assert!(!cosign_probed(&keyed(vec![]).images));
+        assert!(!cosign_probed(
+            &keyed(vec![SiteKey {
+                format: KeyFormat::Gpg,
+                ..cosign_key
+            }])
+            .images
+        ));
+        assert!(cosign_probed(&site().images));
+        assert!(RuntimeRefusal::NoCosign(None)
+            .to_string()
+            .contains("/usr/bin/cosign is not installed; install cosign 3"));
+        assert!(RuntimeRefusal::NoCosign(Some((2, 1, 0)))
+            .to_string()
+            .contains("/usr/bin/cosign is 2.1.0"));
+    }
+
+    #[test]
+    fn turning_off_a_check_warns_at_every_start() {
+        let all_off = LaunchFile {
+            allow_unencrypted_swap: true,
+            images: ImageChecks {
+                signature: false,
+                sbom: false,
+                ..ImageChecks::default()
+            },
+            rootful_acknowledged: false,
+        };
+        let want = vec![
+            Warning::CheckOff("signature"),
+            Warning::CheckOff("sbom"),
+            Warning::SwapOverride,
+        ];
+        for _ in 0..2 {
+            assert_eq!(check(&facts(), &all_off), Ok(want.clone()));
+        }
+        let signature_off = LaunchFile {
+            images: ImageChecks {
+                signature: false,
+                ..ImageChecks::default()
+            },
+            ..site()
+        };
+        assert_eq!(
+            check(&facts(), &signature_off),
+            Ok(vec![Warning::CheckOff("signature")])
+        );
+        assert_eq!(
+            Warning::CheckOff("sbom").to_string(),
+            "the image sbom check is off in launch.yaml images.sbom; images run unchecked"
+        );
+        assert!(Warning::SwapOverride
+            .to_string()
+            .contains("swap.allow_unencrypted"));
+    }
+
+    #[test]
+    fn rootless_podman_needs_subordinate_ids() {
+        assert_eq!(
+            check(&with(|f| f.subordinate_ids = false), &site()),
+            Err(RuntimeRefusal::NoSubordinateIds)
+        );
+        let rootful = LaunchFile {
+            rootful_acknowledged: true,
+            ..site()
+        };
+        let got = check(
+            &with(|f| {
+                f.rootless = false;
+                f.subordinate_ids = false;
+            }),
+            &rootful,
+        );
+        assert_eq!(got, Ok(vec![Warning::Rootful]));
+        assert_eq!(
+            check(
+                &with(|f| {
+                    f.subordinate_ids = false;
+                    f.cgroup_v2 = false;
+                }),
+                &site()
+            ),
+            Err(RuntimeRefusal::NoSubordinateIds)
+        );
+        let text = RuntimeRefusal::NoSubordinateIds.to_string();
+        for fix in ["/etc/subuid", "/etc/subgid", "newuidmap", "newgidmap"] {
+            assert!(text.contains(fix), "{text}");
+        }
+    }
+
+    #[test]
+    fn rootless_podman_needs_catatonit_to_end_its_pause_process() {
+        let t = tempfile::tempdir().unwrap();
+        let at = |name: &str, mode: u32| {
+            let path = t.path().join(name);
+            std::fs::write(&path, b"#!/bin/true\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let exec = at("catatonit", 0o755);
+        let plain = at("plain", 0o644);
+        let others = at("others", 0o001);
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&exec, &link).unwrap();
+        let absent = t.path().join("absent");
+        let dir = t.path().to_path_buf();
+        for paths in [vec![exec.clone()], vec![absent.clone(), exec], vec![link]] {
+            assert_eq!(pause_binary(true, &paths), Ok(()), "{paths:?}");
+        }
+        for paths in [
+            vec![],
+            vec![absent.clone()],
+            vec![plain],
+            vec![dir],
+            vec![others],
+        ] {
+            assert_eq!(
+                pause_binary(true, &paths),
+                Err(RuntimeRefusal::NoCatatonit),
+                "{paths:?}"
+            );
+        }
+        assert_eq!(
+            pause_binary(false, &[absent]),
+            Ok(()),
+            "rootful has no pause process"
+        );
+        assert_eq!(
+            CATATONIT,
+            ["/usr/libexec/podman/catatonit", "/usr/bin/catatonit"]
+        );
+        assert!(RuntimeRefusal::NoCatatonit
+            .to_string()
+            .contains("install catatonit"));
+    }
+
+    #[test]
+    fn each_refusal_names_its_fix() {
+        assert_eq!(
+            RuntimeRefusal::NoRuntime.to_string(),
+            "/usr/bin/podman is not installed; install rootless Podman; Docker and containerd are not supported"
+        );
+        assert_eq!(
+            RuntimeRefusal::Probe("sentinel-807".into()).to_string(),
+            "the container runtime could not be probed: sentinel-807"
+        );
+    }
+
+    #[test]
+    fn versions_parse_strictly() {
+        for (text, want) in [
+            ("5.8.2", Some(((5, 8, 2), false))),
+            ("v3.1.6", Some(((3, 1, 6), false))),
+            (" 5.9.0-rc1\n", Some(((5, 9, 0), true))),
+            ("5.8.0-dev+abc", Some(((5, 8, 0), true))),
+            ("5.8.2+dev", Some(((5, 8, 2), false))),
+            ("5.8.2+dev-1", Some(((5, 8, 2), false))),
+            ("5.8.2-", None),
+            ("5.8.2-+x", None),
+            ("5.8", None),
+            ("5.8.2.1", None),
+            ("5.x.2", None),
+            ("5.+8.2", None),
+            ("", None),
+            ("vv5.8.2", None),
+        ] {
+            assert_eq!(parse_version(text), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_runtime_reports_are_read_from_their_json() {
+        let version = br#"{"Client":{"APIVersion":"5.8.2","Version":"5.8.2"}}"#;
+        assert_eq!(podman_version(version), Some(((5, 8, 2), false)));
+        let pre = br#"{"Client":{"Version":"5.8.0-rc2"}}"#;
+        assert_eq!(podman_version(pre), Some(((5, 8, 0), true)));
+        for bad in [&b"{}"[..], br#"{"Client":{"Version":7}}"#, b"not json"] {
+            assert_eq!(podman_version(bad), None);
+        }
+        let info = |rootless: &str, cgroup: &str| {
+            format!(
+                r#"{{"host":{{"cgroupVersion":{cgroup},"security":{{"rootless":{rootless}}}}}}}"#
+            )
+        };
+        let read = |rootless, cgroup_v2, subordinate_ids| {
+            Some(PodmanInfo {
+                rootless,
+                cgroup_v2,
+                subordinate_ids,
+            })
+        };
+        assert_eq!(
+            podman_info(info("true", "\"v2\"").as_bytes()),
+            read(true, true, false)
+        );
+        assert_eq!(
+            podman_info(info("false", "\"v1\"").as_bytes()),
+            read(false, false, false)
+        );
+        let mapped = |uids: &str, gids: &str| {
+            format!(
+                r#"{{"host":{{"cgroupVersion":"v2","security":{{"rootless":true}},"idMappings":{{"uidmap":{uids},"gidmap":{gids}}}}}}}"#
+            )
+        };
+        let own = r#"[{"container_id":0,"host_id":1001,"size":1}]"#;
+        let sub = r#"[{"container_id":0,"host_id":1001,"size":1},{"container_id":1,"host_id":165536,"size":65536}]"#;
+        let two = r#"[{"container_id":0,"host_id":1001,"size":2}]"#;
+        for (uids, gids, want) in [
+            (sub, sub, true),
+            (two, two, true),
+            (own, own, false),
+            (sub, own, false),
+            (own, sub, false),
+            ("[]", "[]", false),
+            ("null", "null", false),
+            (r#"[{"size":"many"}]"#, sub, false),
+            (r#"[{"size":18446744073709551615},{"size":1}]"#, sub, true),
+        ] {
+            assert_eq!(
+                podman_info(mapped(uids, gids).as_bytes()),
+                read(true, true, want),
+                "{uids} {gids}"
+            );
+        }
+        for bad in [
+            info("\"true\"", "\"v2\""),
+            info("true", "2"),
+            r#"{"host":{"cgroupVersion":"v2"}}"#.into(),
+            r#"{"host":{"security":{"rootless":true}}}"#.into(),
+            "{}".into(),
+        ] {
+            assert_eq!(podman_info(bad.as_bytes()), None, "{bad}");
+        }
+        let cosign = br#"{"gitVersion":"v3.1.6","gitCommit":"x"}"#;
+        assert_eq!(cosign_version(cosign), Some((3, 1, 6)));
+        assert_eq!(
+            cosign_version(br#"{"gitVersion":"v3.0.0-rc1"}"#),
+            Some((3, 0, 0))
+        );
+        assert_eq!(cosign_version(br#"{"gitVersion":"devel"}"#), None);
+        assert_eq!(cosign_version(b"{}"), None);
+    }
+
+    const COSIGN_PUB: &str = "-----BEGIN PUBLIC KEY-----\nMFkw\n-----END PUBLIC KEY-----\n";
+    const PGP_PUB: &str =
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQACAQI=\n-----END PGP PUBLIC KEY BLOCK-----\n";
+
+    fn armor(headers: &str, body: &str) -> String {
+        format!("-----BEGIN PGP PUBLIC KEY BLOCK-----\n{headers}\n{body}\n-----END PGP PUBLIC KEY BLOCK-----\n")
+    }
+
+    #[test]
+    fn a_key_must_be_the_public_key_its_format_names() {
+        let ok = [
+            (KeyFormat::Cosign, COSIGN_PUB.as_bytes().to_vec()),
+            (KeyFormat::Cosign, format!("\n {COSIGN_PUB}").into_bytes()),
+            (KeyFormat::Gpg, PGP_PUB.as_bytes().to_vec()),
+            (
+                KeyFormat::Gpg,
+                format!("The following public key can be used.\n\n{PGP_PUB}\n{PGP_PUB}")
+                    .into_bytes(),
+            ),
+            (
+                KeyFormat::Gpg,
+                armor(
+                    "Version: resf.keykeeper.v1\nComment: x\n",
+                    "mQAC\nAQI=\n=Mxfq",
+                )
+                .into_bytes(),
+            ),
+            (KeyFormat::Gpg, format!("{PGP_PUB}\r\n \n\t\n").into_bytes()),
+            (
+                KeyFormat::Gpg,
+                format!(
+                    "pub\t4096R/FD431D51 key\n{}",
+                    armor("Comment: \tx\n", "mQACAQI=")
+                )
+                .into_bytes(),
+            ),
+            (KeyFormat::Gpg, [&[0x99, 0x00, 0x02][..], &[1, 2]].concat()),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 9]),
+            (
+                KeyFormat::Gpg,
+                [&[0x98, 0x01, 7][..], &[0xb4, 0x00]].concat(),
+            ),
+            (
+                KeyFormat::Gpg,
+                [&[0xc6, 0xc0, 0x00][..], &[0; 192]].concat(),
+            ),
+            (
+                KeyFormat::Gpg,
+                [&[0xc6, 0xff, 0, 0, 0, 2][..], &[1, 2], &[0xcd, 0]].concat(),
+            ),
+            (
+                KeyFormat::Gpg,
+                vec![
+                    0xc6, 0, 0xcd, 0, 0xc2, 0, 0xce, 0, 0xc2, 0, 0xd1, 0, 0xcc, 0, 0xc6, 0,
+                ],
+            ),
+            (KeyFormat::Gpg, [&[0x9a, 0, 0, 0, 1][..], &[1]].concat()),
+            (
+                KeyFormat::Gpg,
+                [&[0x99, 0x01, 0x00][..], &[0; 256]].concat(),
+            ),
+            (
+                KeyFormat::Gpg,
+                [&[0x9a, 0, 0, 0x01, 0x02][..], &[0; 258]].concat(),
+            ),
+            (
+                KeyFormat::Gpg,
+                [&[0xc6, 0xc1, 0x05][..], &[0; 453]].concat(),
+            ),
+        ];
+        for (format, bytes) in ok {
+            assert_eq!(key_format(format, &bytes), Ok(()), "{format:?} {bytes:?}");
+        }
+        let private = "it holds a private key";
+        let not_cosign = "a cosign key must be a PEM public key";
+        let not_gpg = "a gpg key must be an armored or binary public keyring";
+        let foreign = "it holds an OpenPGP packet a public keyring does not";
+        let refused: [(KeyFormat, Vec<u8>, &str); 51] = [
+            (KeyFormat::Gpg, armor("", "mQACAQI=\n=Mxfr").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("", "mQACAQI=\n=Mxfq =").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("", "mQACAQI=\n=Mxf").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("", "mQACAQI=\n=Mx==").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("", "mQACAQI=\n=Mxfqxxxx").into_bytes(), not_gpg),
+            (
+                KeyFormat::Gpg,
+                [&b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQACAQI=\n="[..], &[0x95, 0, 2, 1, 2], b"\n-----END PGP PUBLIC KEY BLOCK-----\n"].concat(),
+                not_gpg,
+            ),
+            (KeyFormat::Gpg, format!("pre\x0camble\n{PGP_PUB}").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("Comment: \x01\n", "mQACAQI=").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("not a header\n", "mQACAQI=").into_bytes(), not_gpg),
+            (
+                KeyFormat::Gpg,
+                format!("-----BEGIN PGP SIGNED MESSAGE-----\n{PGP_PUB}").into_bytes(),
+                not_gpg,
+            ),
+            (KeyFormat::Gpg, armor("", "lQACAQI=").into_bytes(), private),
+            (KeyFormat::Gpg, armor("", "mQACAQLIAQE=").into_bytes(), foreign),
+            (KeyFormat::Gpg, armor("", "iAAA").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("", "mQIN").into_bytes(), not_gpg),
+            (KeyFormat::Gpg, armor("", "mQ*CAQI=").into_bytes(), not_gpg),
+            (
+                KeyFormat::Gpg,
+                format!("{PGP_PUB}{}", armor("", "lQACAQI=")).into_bytes(),
+                private,
+            ),
+            (
+                KeyFormat::Gpg,
+                [PGP_PUB.as_bytes(), &[0x95, 0, 2, 1, 2]].concat(),
+                not_gpg,
+            ),
+            (KeyFormat::Gpg, format!("{PGP_PUB}trailing text\n").into_bytes(), not_gpg),
+            (
+                KeyFormat::Gpg,
+                "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmQACAQI=\n-----END PGP PUBLIC KEY BLOCK-----\n"
+                    .into(),
+                not_gpg,
+            ),
+            (
+                KeyFormat::Gpg,
+                armor("", "mQACAQI=\n=Mxfq\nmQACAQI=").into_bytes(),
+                not_gpg,
+            ),
+            (
+                KeyFormat::Gpg,
+                "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQACAQI=\n".into(),
+                not_gpg,
+            ),
+            (
+                KeyFormat::Gpg,
+                format!("preamble\n{PGP_PUB}-----BEGIN PGP PRIVATE KEY BLOCK-----\n").into_bytes(),
+                private,
+            ),
+            (
+                KeyFormat::Gpg,
+                format!("preamble\n{PGP_PUB}\n{COSIGN_PUB}").into_bytes(),
+                not_gpg,
+            ),
+            (
+                KeyFormat::Gpg,
+                format!("preamble\n{COSIGN_PUB}").into_bytes(),
+                not_gpg,
+            ),
+            (
+                KeyFormat::Gpg,
+                [&[0xc6, 0x01, 0][..], PGP_PUB.as_bytes()].concat(),
+                not_gpg,
+            ),
+            (
+                KeyFormat::Cosign,
+                b"-----BEGIN ENCRYPTED SIGSTORE PRIVATE KEY-----\n".to_vec(),
+                private,
+            ),
+            (
+                KeyFormat::Cosign,
+                format!("{COSIGN_PUB}-----BEGIN EC PRIVATE KEY-----\n").into_bytes(),
+                private,
+            ),
+            (KeyFormat::Cosign, PGP_PUB.as_bytes().to_vec(), not_cosign),
+            (KeyFormat::Cosign, Vec::new(), not_cosign),
+            (
+                KeyFormat::Gpg,
+                b"-----BEGIN PGP PRIVATE KEY BLOCK-----\n".to_vec(),
+                private,
+            ),
+            (KeyFormat::Gpg, COSIGN_PUB.as_bytes().to_vec(), not_gpg),
+            (KeyFormat::Gpg, vec![0x95, 0x00, 0x00], private),
+            (KeyFormat::Gpg, vec![0xc5, 0x01, 0], private),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0xc5, 0x00], private),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0x9c, 0x00], private),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0xc7, 0x00], private),
+            (KeyFormat::Gpg, vec![0x89, 0x01, 0], not_gpg),
+            (KeyFormat::Gpg, vec![0x19, 0x01], not_gpg),
+            (KeyFormat::Gpg, vec![0x18, 0x00], not_gpg),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0xc8, 0x01, 1], foreign),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0xcb, 0x01, 1], foreign),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0xc1, 0x00], foreign),
+            (
+                KeyFormat::Gpg,
+                vec![0xc6, 0x01, 0, 0xcd, 0, 0xd2, 0x00],
+                foreign,
+            ),
+            (KeyFormat::Gpg, vec![0xcd, 0x00, 0xc6, 0x00], not_gpg),
+            (
+                KeyFormat::Gpg,
+                [&[0xc6, 0xc1, 0x05][..], &[0; 452]].concat(),
+                not_gpg,
+            ),
+            (
+                KeyFormat::Gpg,
+                [&[0x99, 0x01, 0x00][..], &[0; 255]].concat(),
+                not_gpg,
+            ),
+            (KeyFormat::Gpg, vec![0xc6, 0x05, 0], not_gpg),
+            (KeyFormat::Gpg, vec![0xc6, 0xe1, 0, 0], not_gpg),
+            (KeyFormat::Gpg, vec![0x9b, 0], not_gpg),
+            (KeyFormat::Gpg, vec![0xc6, 0x01, 0, 0x00], not_gpg),
+            (KeyFormat::Gpg, Vec::new(), not_gpg),
+        ];
+        for (format, bytes, why) in refused {
+            assert_eq!(key_format(format, &bytes), Err(why), "{format:?} {bytes:?}");
+        }
+    }
+
+    fn key_in(dir: &Path, name: &str, body: &str, mode: u32) -> SiteKey {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        SiteKey {
+            path,
+            format: KeyFormat::Cosign,
+        }
+    }
+
+    #[test]
+    fn a_site_keys_every_directory_from_the_root_down_is_checked() {
+        let me = maknae_io::effective_uid();
+        let t = tempfile::tempdir().unwrap();
+        let top = t.path().canonicalize().unwrap();
+        std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let keys = top.join("etc/maknae/keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        for d in ["etc", "etc/maknae", "etc/maknae/keys"] {
+            std::fs::set_permissions(top.join(d), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let key = key_in(&keys, "k.pub", COSIGN_PUB, 0o644);
+        assert_eq!(site_keys(std::slice::from_ref(&key), me, &top), Ok(()));
+        for d in ["", "etc", "etc/maknae"] {
+            let at = top.join(d);
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o757)).unwrap();
+            let got = site_key(&key, me, &top);
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                matches!(&got, Err(RuntimeRefusal::KeyFile(p, why)) if *p == key.path && why.starts_with("insecure permissions")),
+                "{d}: {got:?}"
+            );
+        }
+        std::fs::rename(top.join("etc/maknae"), top.join("real")).unwrap();
+        std::os::unix::fs::symlink(top.join("real"), top.join("etc/maknae")).unwrap();
+        assert!(site_key(&key, me, &top).is_err());
+        let dotted = SiteKey {
+            path: top.join("etc/../real/keys/k.pub"),
+            format: KeyFormat::Cosign,
+        };
+        assert_eq!(
+            site_key(&dotted, me, &top),
+            Err(RuntimeRefusal::KeyFile(
+                dotted.path.clone(),
+                "it is not a plain path".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_writable_site_key_is_refused() {
+        let me = maknae_io::effective_uid();
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let from = dir.parent().unwrap();
+        let good = key_in(&dir, "good.pub", COSIGN_PUB, 0o644);
+        assert_eq!(site_keys(std::slice::from_ref(&good), me, &dir), Ok(()));
+        assert_eq!(site_keys(&[], me, &dir), Ok(()));
+        assert_eq!(
+            site_key(&good, me, &dir).unwrap().as_slice(),
+            COSIGN_PUB.as_bytes()
+        );
+
+        let refused = |key: &SiteKey, owner: u32| match site_keys(
+            &[good.clone(), key.clone()],
+            owner,
+            &dir,
+        ) {
+            Err(RuntimeRefusal::KeyFile(path, why)) => {
+                assert_eq!(path, key.path);
+                why
+            }
+            other => panic!("{other:?}"),
+        };
+        for mode in [0o664, 0o646, 0o666] {
+            let key = key_in(&dir, &format!("w{mode:o}.pub"), COSIGN_PUB, mode);
+            let why = refused(&key, me);
+            assert!(why.starts_with("insecure permissions"), "{why}");
+        }
+        assert!(site_keys(std::slice::from_ref(&good), me.wrapping_add(1), &dir).is_err());
+        let private = key_in(&dir, "private.key", "-----BEGIN PRIVATE KEY-----\n", 0o600);
+        assert_eq!(refused(&private, me), "it holds a private key");
+        let missing = SiteKey {
+            path: dir.join("missing.pub"),
+            format: KeyFormat::Cosign,
+        };
+        refused(&missing, me);
+        let not_a_file = SiteKey {
+            path: PathBuf::from("/"),
+            format: KeyFormat::Cosign,
+        };
+        assert_eq!(refused(&not_a_file, me), "it is not a file path");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        refused(&good, me);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            refused(
+                &SiteKey {
+                    path: from.join("k.pub"),
+                    format: KeyFormat::Cosign
+                },
+                me
+            ),
+            format!("it is not under {}", dir.display())
+        );
+
+        let said =
+            RuntimeRefusal::KeyFile("/etc/maknae/k.pub".into(), "sentinel-807".into()).to_string();
+        assert!(
+            said.starts_with("the image key /etc/maknae/k.pub cannot be used (sentinel-807)"),
+            "{said}"
+        );
+    }
+
+    fn obligation(entries: &[(&str, WireAttr)]) -> WireObligation {
+        let mut ob = WireObligation {
+            id: "sentinel-807".into(),
+            params: Default::default(),
+            signature: None,
+        };
+        for (k, v) in entries {
+            ob.params.insert((*k).into(), v.clone());
+        }
+        ob
+    }
+
+    fn site_checks(signature: bool, sbom: bool) -> ImageChecks {
+        ImageChecks {
+            signature,
+            sbom,
+            ..ImageChecks::default()
+        }
+    }
+
+    fn verify(v: &str) -> WireAttr {
+        WireAttr::Str(v.into())
+    }
+
+    #[test]
+    fn a_site_check_cannot_be_loosened_by_an_entry() {
+        let on = site_checks(true, true);
+        for entry in [
+            vec![],
+            vec![
+                (VERIFY_SIGNATURE, verify("optional")),
+                (VERIFY_SBOM, verify("optional")),
+            ],
+            vec![
+                (VERIFY_SIGNATURE, verify("required")),
+                (VERIFY_SBOM, verify("required")),
+            ],
+        ] {
+            assert_eq!(
+                required(&on, &obligation(&entry)),
+                Checks {
+                    signature: true,
+                    sbom: true
+                },
+                "{entry:?}"
+            );
+        }
+        assert_eq!(
+            required(
+                &site_checks(true, false),
+                &obligation(&[(VERIFY_SIGNATURE, verify("optional"))])
+            ),
+            Checks {
+                signature: true,
+                sbom: false
+            }
+        );
+        assert_eq!(
+            required(
+                &site_checks(false, true),
+                &obligation(&[(VERIFY_SBOM, verify("optional"))])
+            ),
+            Checks {
+                signature: false,
+                sbom: true
+            }
+        );
+    }
+
+    #[test]
+    fn an_entry_can_tighten_a_check_the_site_turned_off() {
+        let off = site_checks(false, false);
+        let none = Checks {
+            signature: false,
+            sbom: false,
+        };
+        assert_eq!(required(&off, &obligation(&[])), none);
+        assert_eq!(
+            required(
+                &off,
+                &obligation(&[
+                    (VERIFY_SIGNATURE, verify("optional")),
+                    (VERIFY_SBOM, verify("optional"))
+                ])
+            ),
+            none
+        );
+        for (key, want) in [
+            (
+                VERIFY_SIGNATURE,
+                Checks {
+                    signature: true,
+                    sbom: false,
+                },
+            ),
+            (
+                VERIFY_SBOM,
+                Checks {
+                    signature: false,
+                    sbom: true,
+                },
+            ),
+        ] {
+            for value in [
+                verify("required"),
+                verify("sentinel-807"),
+                WireAttr::Int(0),
+                WireAttr::List(vec!["optional".into()]),
+            ] {
+                assert_eq!(
+                    required(&off, &obligation(&[(key, value.clone())])),
+                    want,
+                    "{key} {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_without_its_key_format_has_no_keys() {
+        let key = |format| SiteKey {
+            path: "/etc/maknae/k".into(),
+            format,
+        };
+        let cosign = [key(KeyFormat::Cosign)];
+        let gpg = [key(KeyFormat::Gpg)];
+        let checks = |signature, sbom| Checks { signature, sbom };
+        for (c, keys, want) in [
+            (checks(false, false), &[][..], Ok(())),
+            (checks(true, false), &[][..], Err(ImageRefusal::NoKeys)),
+            (checks(false, true), &[][..], Err(ImageRefusal::NoKeys)),
+            (checks(true, false), &gpg[..], Ok(())),
+            (checks(true, false), &cosign[..], Ok(())),
+            (checks(false, true), &gpg[..], Err(ImageRefusal::NoKeys)),
+            (checks(true, true), &gpg[..], Err(ImageRefusal::NoKeys)),
+            (checks(false, true), &cosign[..], Ok(())),
+            (checks(true, true), &cosign[..], Ok(())),
+        ] {
+            assert_eq!(keys_for(c, keys), want, "{c:?} {keys:?}");
+        }
+    }
+
+    #[test]
+    fn a_policy_scope_is_the_repository_alone() {
+        let digest = format!("@sha256:{}", "a".repeat(64));
+        for (image, want) in [
+            ("reg.example/team/tool", "reg.example/team/tool"),
+            ("reg.example/team/tool:1.2", "reg.example/team/tool"),
+            ("127.0.0.1:5000/tool", "127.0.0.1:5000/tool"),
+            ("127.0.0.1:5000/t/tool:v1", "127.0.0.1:5000/t/tool"),
+            ("localhost/tool:1", "localhost/tool"),
+        ] {
+            assert_eq!(repository(&format!("{image}{digest}")), want, "{image}");
+            assert_eq!(repository(image), want, "{image}");
+        }
+    }
+}

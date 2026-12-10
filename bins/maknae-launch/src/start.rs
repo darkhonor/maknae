@@ -6,9 +6,14 @@ pub fn run() -> Result<(), String> {
 
 fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     use crate::boot::{self, GateInputs};
+    use crate::podman::exec::HostExec;
+    use crate::podman::exec::HostProc;
+    use crate::podman::render::Baseline;
+    use crate::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
+    use crate::podman::target::{Places, Podman};
     use maknae_config::LAUNCH_FILE;
-    use maknae_io::{AnchorRequired, StrategyPref};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
     let config_dir = Path::new("/etc/maknae");
@@ -30,15 +35,9 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let ca = maknae_vault::load_ca_pin(&inputs.ca_dir).map_err(|e| e.to_string())?;
     let trust = maknae_vault::TrustBundle::from_pins(&[&ca]).map_err(|e| e.to_string())?;
-    let runtime_dir = maknae_io::open_anchor(
-        &dirs.runtime,
-        AnchorRequired {
-            owner: Some(uid),
-            mode_mask: Some(0o077),
-        },
-        StrategyPref::Auto,
-    )
-    .map_err(|e| e.to_string())?;
+    let runtime_dir =
+        boot::open_dir("--runtime-dir", &dirs.runtime, uid).map_err(|e| e.to_string())?;
+    let state_dir = boot::open_dir("--state-dir", &dirs.state, uid).map_err(|e| e.to_string())?;
     let tmpfs = maknae_io::is_tmpfs(&runtime_dir).map_err(|e| e.to_string())?;
     let swaps = maknae_io::active_swaps().map_err(|e| e.to_string())?;
     let booted = boot::boot(
@@ -57,16 +56,51 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         },
     )
     .map_err(|e| e.to_string())?;
-    for warning in &booted.warnings {
-        eprintln!("maknae-launch: warning: {warning}");
-    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
+    let warn = |warnings: &[String]| {
+        for warning in warnings {
+            eprintln!("maknae-launch: warning: {warning}");
+        }
+    };
+    warn(&booted.warnings);
+    let own = Arc::new(
+        maknae_io::cgroup::Cgroupfs::own().map_err(|e| boot::BootError::Cgroup(e).to_string())?,
+    );
+    let places = Places::open(&runtime_dir, &dirs.runtime, &state_dir, &dirs.state)
+        .map_err(|e| e.to_string())?;
+    let host = boot::Host {
+        exec: &HostExec,
+        proc: &HostProc,
+        own: &*own,
+        root_owner: 0,
+        keys_from: Path::new(SITE_KEYS_FROM),
+        drop_ins: Path::new(REGISTRY_DROP_INS),
+        image_store: &places.image_store,
+        pause: &CATATONIT.map(PathBuf::from),
+    };
+    warn(
+        &runtime
+            .block_on(boot::prepare(&site, &dirs.runtime, &runtime_dir, host))
+            .map_err(|e| e.to_string())?,
+    );
+    let target = Arc::new(Podman {
+        exec: Arc::new(HostExec),
+        proc: Arc::new(HostProc),
+        cgroup: own,
+        places,
+        baseline: Baseline::for_helper(uid, account.primary_gid),
+        site,
+        drop_ins: REGISTRY_DROP_INS.into(),
+        root_owner: 0,
+        keys_from: SITE_KEYS_FROM.into(),
+        #[cfg(feature = "test-support")]
+        switches: Default::default(),
+    });
     let served = runtime.block_on(async move {
         use crate::serve;
-        use std::sync::Arc;
 
         booted
             .listener
@@ -75,7 +109,6 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         let listener =
             tokio::net::UnixListener::from_std(booted.listener).map_err(|e| e.to_string())?;
         let locks = Arc::new(maknae_io::RamLocks::process().clone());
-        let target = Arc::new(crate::target::NoRuntime);
         Ok::<_, String>(
             serve::serve(
                 listener,

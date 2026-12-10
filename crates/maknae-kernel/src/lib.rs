@@ -27,6 +27,8 @@ mod groupres;
 mod handler;
 mod host_env;
 pub mod identity_report;
+#[cfg(feature = "test-support")]
+mod launch_for_test;
 mod listing;
 pub mod live;
 mod membership;
@@ -106,6 +108,8 @@ pub use handler::{
     is_filesystem_verb, may_respond, may_stop, serve_outcome_to_exit_code, Admission, ChannelClass,
     ChannelPlane, Dispatch, Drain, ServeOutcome, Stamp, APPLY_BY_RESTART_EXIT_CODE, KERNEL_ACTIONS,
 };
+#[cfg(feature = "test-support")]
+pub use launch_for_test::{sealed_launch_for_test, CallForTest, LaunchForTest, WorkForTest};
 pub use live::{LiveConfig, LiveValues};
 pub use mutation::AttemptCaps;
 pub use mutation_exchange::{MutationExchange, PendingReport, ReportError};

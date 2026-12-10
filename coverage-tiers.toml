@@ -530,6 +530,12 @@ files = [
   "crates/maknae-io/src/host_memory.rs",
   "crates/maknae-io/src/host_memory/linux.rs",
   "crates/maknae-io/src/term.rs",
+  # #807: a launch's placed files, its workspace masks and its cgroup seam; a wrong arm leaves a credential on disk, shows the tool a masked path or leaves a process running.
+  "crates/maknae-io/src/placement.rs",
+  "crates/maknae-io/src/mask_walk.rs",
+  "crates/maknae-io/src/cgroup.rs",
+  # #807: what a path reaches inside a started container and the end of its pause process; a wrong arm passes an aliased mount or kills another process.
+  "crates/maknae-io/src/container.rs",
   # The kernel graph's schema and codec (#485): a wrong check loads a forged enforcement state.
   "crates/maknae-graph/src/bytes.rs",
   "crates/maknae-graph/src/format.rs",
@@ -573,6 +579,23 @@ files = [
   "bins/maknae-launch/src/serve.rs",
   "bins/maknae-launch/src/start.rs",
   "bins/maknae-launch/src/target.rs",
+  # #807: the Podman renderer and configuration writer. A defect renders a flag the sandbox
+  # baseline forbids, mounts a path the obligation did not sign, or lets the subject's
+  # environment or a default configuration reach the runtime.
+  "bins/maknae-launch/src/podman/conf.rs",
+  "bins/maknae-launch/src/podman/render.rs",
+  # #807: the runtime start-up rules, the probe and the spawn seam. A defect starts the helper
+  # on an untested or rootful runtime, a cgroup v1 host, with host registry drop-ins or a
+  # writable image key, or lets a spawn carry an environment other than the generated one.
+  "bins/maknae-launch/src/podman/probe.rs",
+  "bins/maknae-launch/src/podman/runtime.rs",
+  "bins/maknae-launch/src/podman/seam.rs",
+  # #807: the Podman target. A defect starts a container whose mounts were not checked,
+  # misses a cut, or leaves a container, a process or a placed credential behind.
+  "bins/maknae-launch/src/podman/target.rs",
+  # #807: the image store and image checks. A defect runs an image whose signature or SBOM
+  # the site or the entry requires unverified, or verifies against a key the site did not name.
+  "bins/maknae-launch/src/podman/image.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -1024,6 +1047,14 @@ path = "crates/maknae-io/src/peercred.rs"
 why = "nix getsockopt peer-creds; syscall I/O, cross-platform"
 
 [[t3]]
+path = "crates/maknae-io/src/cgroup/cgroupfs.rs"
+why = "#807: writes cgroupfs; reached only by the live suite on .58"
+
+[[t3]]
+path = "bins/maknae-launch/src/podman/exec.rs"
+why = "spawns processes; reached only by the live suite on .58"
+
+[[t3]]
 path = "crates/maknae-vault/src/stream.rs"
 why = "PlaneListener/PlaneConnector/AuthenticatedStream (Stage 2); async I/O"
 
@@ -1406,6 +1437,26 @@ env_bound = "target_os:linux"
 why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
+path = "bins/maknae-launch/src/podman/probe.rs"
+env_bound = "target_os:linux"
+why = "#807: the probe is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-launch/src/podman/target.rs"
+env_bound = "target_os:linux"
+why = "#807: the Podman target is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-launch/src/podman/image.rs"
+env_bound = "target_os:linux"
+why = "#807: the image checks are part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for them. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "crates/maknae-io/src/container.rs"
+env_bound = "target_os:linux"
+why = "#807: reads /proc and opens pidfds, built only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
 path = "crates/maknae-io/src/host_memory/linux.rs"
 env_bound = "target_os:linux"
 why = "#806: the tmpfs and swap checks read Linux kernel files and are built only on Linux, so a macOS coverage run has no regions for them. The Linux CI lane enforces their floor"
@@ -1425,6 +1476,14 @@ why = "crate rustdoc and re-exports only; no executable production regions, so a
 [[t3]]
 path = "bins/maknae-launch/src/lib.rs"
 why = "crate rustdoc and module declarations only; no executable production regions — same treatment as maknae-io/src/lib.rs"
+
+[[t3]]
+path = "bins/maknae-launch/src/podman/mod.rs"
+why = "#807: module rustdoc and declarations only; no executable production regions — same treatment as maknae-io/src/lib.rs"
+
+[[t3]]
+path = "crates/maknae-kernel/src/launch_for_test.rs"
+why = "#807: a launch built by the real launch_obligation and sealed by the real seal, for the launch helper's renderer tests; compiled only under the test-support feature, as maknae-launch-gate's suite.rs; fixture code with no production regions"
 
 [[t3]]
 path = "crates/maknae-graph/src/lib.rs"
@@ -1696,4 +1755,4 @@ why = "deny_core_dumps fails only when the kernel refuses this process's own set
 path = "bins/maknae-launch/src/start.rs"
 anchor = "start(dirs)"
 end_anchor = "served.map_err(|e| e.to_string())"
-why = "the production assembly: launch.yaml and the agents directory must be root-owned, the CA pin and the agent client file or the person's CLI configuration are the host's, and so are the tmpfs and swap facts. Each decision it feeds is made in boot.rs (trust_source, trust_inputs, the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock) and served by serve.rs, both T1 and tested; start only reads and passes values"
+why = "the production assembly: launch.yaml and the agents directory must be root-owned, the CA pin and the agent client file or the person's CLI configuration are the host's, and so are the tmpfs and swap facts, the unit's delegated cgroup and the host's Podman. Each decision it feeds is made in boot.rs (trust_source, trust_inputs, the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock, and prepare: the cgroups, the probe, the runtime rules, the site keys and the sweep, through the Exec and CgroupOps seams) and served by serve.rs, both T1 and tested; start only reads and passes values"

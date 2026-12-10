@@ -321,10 +321,11 @@ impl ToolVolumeScope {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolVolume {
     pub access: ToolVolumeAccess,
-    pub scope: Option<ToolVolumeScope>,
+    pub scope: ToolVolumeScope,
+    pub path: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -386,6 +387,7 @@ pub struct ToolEntry {
     pub network: ToolNetwork,
     pub workspace: ToolWorkspaceAccess,
     pub volumes: BTreeMap<String, ToolVolume>,
+    pub ephemeral: Vec<String>,
     pub output_to_model: OutputToModel,
     pub resources: Option<ToolResources>,
     pub lifetime_max: Option<String>,
@@ -1172,10 +1174,15 @@ fn delivery_ok(d: &str) -> bool {
         })
 }
 
-fn image_ref_ok(r: &str) -> bool {
+/// `<registry>/<name>@sha256:<64 lowercase hex>`, where the registry is a host (it holds a
+/// `.` or `:`, or is `localhost`), so no short-name alias or search list can choose it.
+pub fn image_ref_ok(r: &str) -> bool {
     let Some((name, digest)) = r.split_once("@sha256:") else {
         return false;
     };
+    if docker_hub_rewrite(name).is_some() {
+        return false;
+    }
     let slash = |c: char| c == '/';
     let first = name.split(slash).next().unwrap_or_default();
     let last = name.rsplit(slash).next().unwrap_or_default();
@@ -1188,6 +1195,17 @@ fn image_ref_ok(r: &str) -> bool {
         && digest
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn docker_hub_rewrite(name: &str) -> Option<String> {
+    let (registry, rest) = name.split_once('/')?;
+    let library = !rest.contains('/');
+    match registry {
+        "docker.io" if library => Some(format!("docker.io/library/{rest}")),
+        "index.docker.io" if library => Some(format!("docker.io/library/{rest}")),
+        "index.docker.io" => Some(format!("docker.io/{rest}")),
+        _ => None,
+    }
 }
 
 fn name_labels_ok(name: &str) -> bool {
@@ -1238,6 +1256,7 @@ fn parse_entry(
             "network",
             "workspace",
             "volumes",
+            "ephemeral",
             "credential",
             "output_to_model",
             "resources",
@@ -1274,6 +1293,8 @@ fn parse_entry(
         )
     })?;
     let volumes = get(map, "volumes").map_or(Ok(BTreeMap::new()), parse_volumes)?;
+    let ephemeral = get(map, "ephemeral").map_or(Ok(Vec::new()), parse_ephemeral)?;
+    separate_mounts(&volumes, &ephemeral)?;
     let credential = match get(map, "credential") {
         None => None,
         Some(v) => match text(v, "credential")? {
@@ -1346,6 +1367,7 @@ fn parse_entry(
             network,
             workspace,
             volumes,
+            ephemeral,
             output_to_model,
             resources,
             lifetime_max,
@@ -1356,6 +1378,14 @@ fn parse_entry(
 fn parse_image(v: &Value) -> Result<ToolImage, String> {
     let m = fields(v, "image", &["ref", "verify"])?;
     let reference = text(get(m, "ref").ok_or("image.ref is required")?, "image.ref")?;
+    if let Some((written, digest)) = reference
+        .split_once("@sha256:")
+        .and_then(|(name, digest)| Some((docker_hub_rewrite(name)?, digest)))
+    {
+        return Err(format!(
+            "image.ref `{reference}` is not the name containers/image reads it as; write `{written}@sha256:{digest}`"
+        ));
+    }
     if !image_ref_ok(reference) {
         return Err(format!(
             "image.ref `{reference}` must be `<registry>/<name>@sha256:<64 lowercase hex>`"
@@ -1412,24 +1442,103 @@ fn parse_volumes(v: &Value) -> Result<BTreeMap<String, ToolVolume>, String> {
             if !name_ok(role) {
                 return Err(format!("volume role `{role}` is not a name"));
             }
-            let m = fields(body, "the volume", &["access", "scope"])?;
+            let m = fields(body, "the volume", &["access", "scope", "path"])?;
             let access = choice(
                 get(m, "access").ok_or("volume access is required")?,
                 "volume access",
                 &ToolVolumeAccess::ALL.map(|t| (t.as_str(), t)),
             )?;
-            let scope = get(m, "scope")
-                .map(|v| {
-                    choice(
-                        v,
-                        "volume scope",
-                        &ToolVolumeScope::ALL.map(|t| (t.as_str(), t)),
-                    )
-                })
-                .transpose()?;
-            Ok((role.clone(), ToolVolume { access, scope }))
+            let scope = choice(
+                get(m, "scope").ok_or("volume scope is required")?,
+                "volume scope",
+                &ToolVolumeScope::ALL.map(|t| (t.as_str(), t)),
+            )?;
+            let path = container_path(
+                get(m, "path").ok_or("volume path is required")?,
+                "volume path",
+            )?;
+            Ok((
+                role.clone(),
+                ToolVolume {
+                    access,
+                    scope,
+                    path: path.to_string(),
+                },
+            ))
         })
         .collect()
+}
+
+fn parse_ephemeral(v: &Value) -> Result<Vec<String>, String> {
+    let Value::Seq(items) = v else {
+        return Err("ephemeral must be a list".to_string());
+    };
+    items
+        .iter()
+        .map(|i| container_path(i, "ephemeral path").map(str::to_string))
+        .collect()
+}
+
+const RESERVED_CONTAINER_PATHS: [&str; 7] = [
+    "/proc",
+    "/sys",
+    "/dev",
+    "/tmp",
+    "/home/maknae",
+    "/run/maknae",
+    "/var/run",
+];
+
+fn within(inner: &str, outer: &str) -> bool {
+    inner
+        .strip_prefix(outer)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn overlaps(a: &str, b: &str) -> bool {
+    within(a, b) || within(b, a)
+}
+
+fn container_path<'a>(v: &'a Value, what: &str) -> Result<&'a str, String> {
+    let path = text(v, what)?;
+    let Some(rest) = path.strip_prefix('/') else {
+        return Err(format!("{what} `{path}` is not absolute"));
+    };
+    if rest.is_empty() {
+        return Err(format!("{what} `/` is reserved"));
+    }
+    if rest.split('/').any(|c| matches!(c, "" | "." | "..")) {
+        return Err(format!("{what} `{path}` is not a plain absolute path"));
+    }
+    if path
+        .bytes()
+        .any(|b| b.is_ascii_control() || matches!(b, b':' | b','))
+    {
+        return Err(format!(
+            "{what} `{path}` holds a control character, `:` or `,`"
+        ));
+    }
+    if let Some(reserved) = RESERVED_CONTAINER_PATHS.iter().find(|r| overlaps(path, r)) {
+        return Err(format!("{what} `{path}` overlaps the reserved {reserved}"));
+    }
+    Ok(path)
+}
+
+fn separate_mounts(
+    volumes: &BTreeMap<String, ToolVolume>,
+    ephemeral: &[String],
+) -> Result<(), String> {
+    let paths: Vec<&str> = volumes
+        .values()
+        .map(|v| v.path.as_str())
+        .chain(ephemeral.iter().map(String::as_str))
+        .collect();
+    for (i, a) in paths.iter().enumerate() {
+        if let Some(b) = paths[i + 1..].iter().find(|b| overlaps(a, b)) {
+            return Err(format!("container paths `{a}` and `{b}` overlap"));
+        }
+    }
+    Ok(())
 }
 
 fn cpus(v: &Value) -> Result<String, String> {
@@ -1816,6 +1925,9 @@ mod tests {
             ),
             format!("@sha256:{DIGEST}"),
             format!("reg istry/x@sha256:{DIGEST}"),
+            format!("library/rust@sha256:{DIGEST}"),
+            format!("localhostx/rust@sha256:{DIGEST}"),
+            format!("registry.example@sha256:{DIGEST}"),
         ] {
             let c = catalog(&doc(
                 "  {}\n",
@@ -1823,6 +1935,12 @@ mod tests {
             ));
             assert!(c.entry(SENTINEL).is_none(), "{bad}");
             assert!(reason(&c, SENTINEL).contains("image.ref"), "{bad}");
+        }
+        for ok in [
+            format!("localhost/x@sha256:{DIGEST}"),
+            format!("reg:5000/x/y@sha256:{DIGEST}"),
+        ] {
+            assert!(image_ref_ok(&ok), "{ok}");
         }
         let ok = format!("registry.example/x@sha256:{DIGEST}");
         let c = catalog(&doc(
@@ -1931,8 +2049,11 @@ mod tests {
             "network: { via: maknae-proxy, sites: [\"**\"] }",
             "network: { via: maknae-proxy, sites: [\"a*b\"] }",
             "network: { via: maknae-proxy, sites: [\"*.*\"] }",
-            "volumes: { v: { access: sentinel } }",
-            "volumes: { v: { access: ro, scope: sentinel } }",
+            "volumes: { v: { access: sentinel, scope: task, path: /v } }",
+            "volumes: { v: { access: ro, scope: sentinel, path: /v } }",
+            "volumes: { v: { access: ro, scope: task, path: /v, extra: 1 } }",
+            "ephemeral: /e",
+            "ephemeral: [\"\"]",
             "resources: { memory: lots }",
             "resources: { cpus: 0 }",
             "lifetime: { max: soon }",
@@ -1947,6 +2068,186 @@ mod tests {
             ));
             assert!(c.entry(SENTINEL).is_none(), "{field}");
             assert!(!reason(&c, SENTINEL).is_empty(), "{field}");
+        }
+    }
+
+    fn mounts(field: &str) -> Result<ToolEntry, String> {
+        let c = catalog(&doc(
+            "  {}\n",
+            &format!("  {SENTINEL}:\n    executes_workspace: false\n{ESS}    {field}\n"),
+        ));
+        match c.entry(SENTINEL) {
+            Some(e) => Ok(e.clone()),
+            None => Err(reason(&c, SENTINEL).to_string()),
+        }
+    }
+
+    #[test]
+    fn a_volume_without_a_path_is_refused() {
+        assert_eq!(
+            mounts("volumes: { v: { access: rw, scope: task } }").unwrap_err(),
+            "volume path is required"
+        );
+        let e = mounts("volumes: { v: { access: rw, scope: task, path: /sentinel-807 } }").unwrap();
+        assert_eq!(
+            e.volumes["v"],
+            ToolVolume {
+                access: ToolVolumeAccess::Rw,
+                scope: ToolVolumeScope::Task,
+                path: "/sentinel-807".into(),
+            }
+        );
+        assert!(e.ephemeral.is_empty());
+    }
+
+    #[test]
+    fn a_volume_without_a_scope_is_refused() {
+        assert_eq!(
+            mounts("volumes: { v: { access: ro, path: /v } }").unwrap_err(),
+            "volume scope is required"
+        );
+        assert_eq!(
+            mounts("volumes: { v: { scope: tasker, path: /v } }").unwrap_err(),
+            "volume access is required"
+        );
+        let e = mounts("volumes: { v: { access: ro, scope: tasker, path: /v } }").unwrap();
+        assert_eq!(e.volumes["v"].scope, ToolVolumeScope::Tasker);
+    }
+
+    #[test]
+    fn a_relative_volume_path_is_refused() {
+        for (path, why) in [
+            ("v", "volume path `v` is not absolute"),
+            ("./v", "volume path `./v` is not absolute"),
+            ("/", "volume path `/` is reserved"),
+            (
+                "/a/../proc",
+                "volume path `/a/../proc` is not a plain absolute path",
+            ),
+            (
+                "/a/./b",
+                "volume path `/a/./b` is not a plain absolute path",
+            ),
+            ("//a", "volume path `//a` is not a plain absolute path"),
+            ("/a/", "volume path `/a/` is not a plain absolute path"),
+            (
+                "\"/a:b\"",
+                "volume path `/a:b` holds a control character, `:` or `,`",
+            ),
+            (
+                "\"/a,b\"",
+                "volume path `/a,b` holds a control character, `:` or `,`",
+            ),
+            (
+                "\"/a\\tb\"",
+                "volume path `/a\tb` holds a control character, `:` or `,`",
+            ),
+        ] {
+            let field = format!("volumes: {{ v: {{ access: ro, scope: task, path: {path} }} }}");
+            assert_eq!(mounts(&field).unwrap_err(), why, "{path}");
+        }
+        assert_eq!(
+            mounts("ephemeral: [cache]").unwrap_err(),
+            "ephemeral path `cache` is not absolute"
+        );
+        let e = mounts("volumes: { v: { access: ro, scope: task, path: /a.b/..c/d } }").unwrap();
+        assert_eq!(e.volumes["v"].path, "/a.b/..c/d");
+    }
+
+    #[test]
+    fn a_volume_under_home_maknae_is_refused() {
+        for (path, reserved) in [
+            ("/home/maknae", "/home/maknae"),
+            ("/home/maknae/.cache", "/home/maknae"),
+            ("/home", "/home/maknae"),
+            ("/run/maknae", "/run/maknae"),
+            ("/run/maknae/credentials", "/run/maknae"),
+            ("/run", "/run/maknae"),
+            ("/proc", "/proc"),
+            ("/sys/fs", "/sys"),
+            ("/dev", "/dev"),
+            ("/tmp/x", "/tmp"),
+        ] {
+            let field = format!("volumes: {{ v: {{ access: rw, scope: tasker, path: {path} }} }}");
+            assert_eq!(
+                mounts(&field).unwrap_err(),
+                format!("volume path `{path}` overlaps the reserved {reserved}"),
+            );
+        }
+        for path in [
+            "/home/maknaex",
+            "/homes",
+            "/run/maknae-x",
+            "/procs",
+            "/opt/tmp",
+            "/var/runner",
+        ] {
+            let field = format!("volumes: {{ v: {{ access: rw, scope: tasker, path: {path} }} }}");
+            assert_eq!(mounts(&field).unwrap().volumes["v"].path, path);
+        }
+    }
+
+    #[test]
+    fn a_volume_under_var_run_is_refused() {
+        for path in ["/var/run", "/var/run/gh", "/var"] {
+            let field = format!("volumes: {{ v: {{ access: rw, scope: tasker, path: {path} }} }}");
+            assert_eq!(
+                mounts(&field).unwrap_err(),
+                format!("volume path `{path}` overlaps the reserved /var/run"),
+            );
+            let field = format!("ephemeral: [{path}]");
+            assert_eq!(
+                mounts(&field).unwrap_err(),
+                format!("ephemeral path `{path}` overlaps the reserved /var/run"),
+            );
+        }
+    }
+
+    #[test]
+    fn an_ephemeral_path_overlapping_a_volume_is_refused() {
+        let volumes = "volumes: { v: { access: rw, scope: task, path: /data }, w: { access: ro, scope: task, path: /srv/y } }";
+        for (ephemeral, why) in [
+            ("/data", "container paths `/data` and `/data` overlap"),
+            ("/data/x", "container paths `/data` and `/data/x` overlap"),
+            ("/srv", "container paths `/srv/y` and `/srv` overlap"),
+            ("/", "ephemeral path `/` is reserved"),
+        ] {
+            let field = format!("{volumes}\n    ephemeral: [{ephemeral}]");
+            assert_eq!(mounts(&field).unwrap_err(), why, "{ephemeral}");
+        }
+        assert_eq!(
+            mounts("volumes: { v: { access: rw, scope: task, path: /a }, w: { access: ro, scope: task, path: /a/b } }").unwrap_err(),
+            "container paths `/a` and `/a/b` overlap"
+        );
+        assert_eq!(
+            mounts("ephemeral: [/e, /f, /e]").unwrap_err(),
+            "container paths `/e` and `/e` overlap"
+        );
+        assert_eq!(
+            mounts("ephemeral: [/e, /f/g, /f]").unwrap_err(),
+            "container paths `/f/g` and `/f` overlap"
+        );
+        let e = mounts(
+            "volumes: { v: { access: rw, scope: task, path: /data } }\n    ephemeral: [/datum, /e, /f]",
+        )
+        .unwrap();
+        assert_eq!(e.ephemeral, ["/datum", "/e", "/f"]);
+    }
+
+    #[test]
+    fn an_ephemeral_path_at_proc_is_refused() {
+        for path in [
+            "/proc",
+            "/proc/self",
+            "/home/maknae",
+            "/run/maknae/x",
+            "/tmp",
+        ] {
+            let got = mounts(&format!("ephemeral: [{path}]")).unwrap_err();
+            assert!(
+                got.starts_with(&format!("ephemeral path `{path}` overlaps the reserved ")),
+                "{got}"
+            );
         }
     }
 
@@ -2175,7 +2476,7 @@ mod tests {
         for field in [
             "labels: 3",
             "volumes: 3",
-            "volumes: { \"a b\": { access: ro } }",
+            "volumes: { \"a b\": { access: ro, scope: task, path: /v } }",
             "binds: 3",
             "binds: { git: { resolver: git, extra: 1 } }",
             "binds: { git: {} }",
@@ -2582,6 +2883,52 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_homelab_tools_parse() {
+        let c = catalog(HOMELAB);
+        assert!(c.disabled().is_empty(), "{:?}", c.disabled());
+        let volume = |access, scope, path: &str| ToolVolume {
+            access,
+            scope,
+            path: path.to_string(),
+        };
+        let (ro, rw) = (ToolVolumeAccess::Ro, ToolVolumeAccess::Rw);
+        let (task, tasker) = (ToolVolumeScope::Task, ToolVolumeScope::Tasker);
+        assert_eq!(
+            c.entry("rust-fetch").unwrap().volumes,
+            BTreeMap::from([
+                (
+                    "cargo_registry".to_string(),
+                    volume(rw, tasker, "/usr/local/cargo/registry")
+                ),
+                (
+                    "shared_tools".to_string(),
+                    volume(ro, tasker, "/opt/maknae-tools")
+                ),
+            ])
+        );
+        assert_eq!(
+            c.entry("rust-build").unwrap().volumes,
+            BTreeMap::from([
+                (
+                    "cargo_registry".to_string(),
+                    volume(ro, tasker, "/usr/local/cargo/registry")
+                ),
+                (
+                    "cargo_target".to_string(),
+                    volume(rw, task, "/var/cache/cargo-target")
+                ),
+                (
+                    "shared_tools".to_string(),
+                    volume(ro, tasker, "/opt/maknae-tools")
+                ),
+            ])
+        );
+        for e in c.entries() {
+            assert!(e.ephemeral.is_empty(), "{}", e.name);
+        }
+    }
+
+    #[test]
     fn homelab_header_installs_a_file_maknaed_can_read() {
         assert!(HOMELAB.contains("install -o root -g _maknae -m 0640 "));
         assert!(!HOMELAB.contains("-g root"));
@@ -2708,6 +3055,54 @@ mod tests {
         ] {
             let r = format!("{good}@sha256:{DIGEST}");
             assert!(image_ref_ok(&r), "{r}");
+        }
+    }
+
+    #[test]
+    fn a_one_component_docker_hub_name_is_refused_with_the_library_form() {
+        for bad in ["docker.io/alpine", "index.docker.io/alpine"] {
+            let r = format!("{bad}@sha256:{DIGEST}");
+            assert!(!image_ref_ok(&r), "{r}");
+        }
+        for good in [
+            "docker.io/library/alpine",
+            "docker.io/acme/tool",
+            "quay.io/alpine",
+        ] {
+            let r = format!("{good}@sha256:{DIGEST}");
+            assert!(image_ref_ok(&r), "{r}");
+        }
+        let c = catalog(&doc(
+            "  {}\n",
+            &format!("  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"docker.io/alpine@sha256:{DIGEST}\" }}\n    output_to_model: redacted\n    commands:\n      echo: {{ subcommands: [\"hi *\"] }}\n"),
+        ));
+        assert!(c.entry(SENTINEL).is_none());
+        assert!(
+            reason(&c, SENTINEL).contains("write `docker.io/library/alpine@sha256:"),
+            "{}",
+            reason(&c, SENTINEL)
+        );
+    }
+
+    #[test]
+    fn an_index_docker_io_name_is_refused_with_the_docker_io_form() {
+        for (bad, write) in [
+            ("index.docker.io/alpine", "docker.io/library/alpine"),
+            ("index.docker.io/library/alpine", "docker.io/library/alpine"),
+            ("index.docker.io/acme/tool", "docker.io/acme/tool"),
+        ] {
+            let r = format!("{bad}@sha256:{DIGEST}");
+            assert!(!image_ref_ok(&r), "{r}");
+            let c = catalog(&doc(
+                "  {}\n",
+                &format!("  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"{r}\" }}\n    output_to_model: redacted\n    commands:\n      echo: {{ subcommands: [\"hi *\"] }}\n"),
+            ));
+            assert!(c.entry(SENTINEL).is_none(), "{r}");
+            assert!(
+                reason(&c, SENTINEL).contains(&format!("write `{write}@sha256:{DIGEST}`")),
+                "{}",
+                reason(&c, SENTINEL)
+            );
         }
     }
 

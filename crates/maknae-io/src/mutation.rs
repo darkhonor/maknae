@@ -153,13 +153,9 @@ pub struct DirectoryIdentity {
 }
 
 impl DirectoryIdentity {
-    // The stat field types differ on macOS, where these casts are not no-ops.
-    #[allow(clippy::unnecessary_cast)]
     fn of(st: &nix::sys::stat::FileStat) -> Self {
-        Self {
-            dev: st.st_dev as u64,
-            ino: st.st_ino as u64,
-        }
+        let (dev, ino) = crate::syscall::file_id(st);
+        Self { dev, ino }
     }
 }
 
@@ -434,7 +430,6 @@ pub struct FileVersion {
 }
 
 impl FileVersion {
-    // The stat field types differ on macOS, where these casts are not no-ops.
     #[allow(clippy::unnecessary_cast)]
     pub fn of(s: &nix::sys::stat::FileStat) -> Self {
         Self {

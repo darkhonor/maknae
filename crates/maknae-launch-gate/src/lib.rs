@@ -16,6 +16,7 @@ pub use gate::{Observations, Pause};
 pub use records::STOP_RECORDS_MAX;
 
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
+use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{InvocationId, TaskId, WireObligation};
 use std::future::Future;
 use std::os::fd::OwnedFd;
@@ -52,6 +53,8 @@ impl std::fmt::Debug for LaunchInputs {
 pub enum LaunchExit {
     Code(i32),
     Stopped,
+    /// Accepted, then refused by the runtime before the tool started.
+    NotStarted(LaunchRefusalCode),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +125,11 @@ mod tests {
         let gone = Launched::new(InvocationId([3; 16]), rx);
         assert_eq!(gone.invocation, InvocationId([3; 16]));
         assert_eq!(gone.exit().await, Err(LaunchError::Lost));
-        for exit in [LaunchExit::Code(4), LaunchExit::Stopped] {
+        for exit in [
+            LaunchExit::Code(4),
+            LaunchExit::Stopped,
+            LaunchExit::NotStarted(LaunchRefusalCode::Mount),
+        ] {
             let (tx, rx) = oneshot::channel();
             tx.send(exit).unwrap();
             assert_eq!(

@@ -1,0 +1,312 @@
+//! The one way the runtime adapter starts Podman or cosign, so its decisions are tested
+//! through a recording stand-in and only `exec.rs` spawns.
+use maknae_io::program::Program;
+use std::ffi::OsString;
+use std::future::Future;
+use std::io;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::time::Duration;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecSpec {
+    pub program: Program,
+    pub args: Vec<OsString>,
+    pub env: Vec<(&'static str, OsString)>,
+    pub stdin: Option<PathBuf>,
+}
+
+/// Standard error is never kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+}
+
+impl ExecOutput {
+    pub fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+pub trait ExecChild: Send {
+    fn wait(&mut self) -> BoxFuture<'_, io::Result<Option<i32>>>;
+    fn kill(&mut self) -> io::Result<()>;
+}
+
+/// Only [`output_within`] can make one, so every run of [`Exec::output`] is bounded.
+///
+/// ```compile_fail
+/// use maknae_launch::podman::seam::{Exec, ExecSpec};
+/// fn unbounded(exec: &dyn Exec, spec: ExecSpec) {
+///     let _ = exec.output(spec);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// let _ = maknae_launch::podman::seam::Limited(());
+/// ```
+pub struct Limited(());
+
+pub trait Exec: Send + Sync {
+    fn output(&self, spec: ExecSpec, limited: Limited) -> BoxFuture<'_, io::Result<ExecOutput>>;
+    fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>>;
+}
+
+pub const MAX_STDOUT: usize = 1 << 20;
+
+#[derive(Debug)]
+pub enum Bounded {
+    Io(io::Error),
+    TimedOut(Duration),
+    TooLarge,
+}
+
+impl std::fmt::Display for Bounded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Bounded::Io(e) => e.fmt(f),
+            Bounded::TimedOut(limit) => write!(f, "timed out after {}s", limit.as_secs()),
+            Bounded::TooLarge => write!(f, "printed more than {MAX_STDOUT} bytes"),
+        }
+    }
+}
+
+/// `exec.output` within `limit`; a run past it is dropped, which kills the child, and one
+/// that prints more than [`MAX_STDOUT`] is refused.
+pub async fn output_within(
+    exec: &dyn Exec,
+    spec: ExecSpec,
+    limit: Duration,
+) -> Result<ExecOutput, Bounded> {
+    match tokio::time::timeout(limit, exec.output(spec, Limited(()))).await {
+        Err(_) => Err(Bounded::TimedOut(limit)),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::FileTooLarge => Err(Bounded::TooLarge),
+        Ok(Err(e)) => Err(Bounded::Io(e)),
+        Ok(Ok(out)) if out.stdout.len() > MAX_STDOUT => Err(Bounded::TooLarge),
+        Ok(Ok(out)) => Ok(out),
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub use fake::RecordingExec;
+
+#[cfg(any(test, feature = "test-support"))]
+mod fake {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    type Respond = dyn Fn(&ExecSpec) -> io::Result<ExecOutput> + Send + Sync;
+
+    /// Records every spec and answers each from `respond`; a spawned child exits with the code
+    /// `respond` gives it. An output run lasts `delay`, and one dropped before then counts as
+    /// a kill.
+    #[derive(Clone)]
+    pub struct RecordingExec {
+        calls: Arc<Mutex<Vec<ExecSpec>>>,
+        kills: Arc<AtomicUsize>,
+        respond: Arc<Respond>,
+        delay: Duration,
+    }
+
+    struct Running {
+        kills: Arc<AtomicUsize>,
+        done: bool,
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            if !self.done {
+                self.kills.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl RecordingExec {
+        pub fn new(
+            respond: impl Fn(&ExecSpec) -> io::Result<ExecOutput> + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                calls: Arc::default(),
+                kills: Arc::default(),
+                respond: Arc::new(respond),
+                delay: Duration::ZERO,
+            }
+        }
+
+        pub fn delayed(self, delay: Duration) -> Self {
+            Self { delay, ..self }
+        }
+
+        pub fn calls(&self) -> Vec<ExecSpec> {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        pub fn kills(&self) -> usize {
+            self.kills.load(Ordering::SeqCst)
+        }
+
+        fn answer(&self, spec: ExecSpec) -> io::Result<ExecOutput> {
+            let out = (self.respond)(&spec);
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(spec);
+            out
+        }
+    }
+
+    struct FakeChild {
+        code: Option<i32>,
+        kills: Arc<AtomicUsize>,
+    }
+
+    impl ExecChild for FakeChild {
+        fn wait(&mut self) -> BoxFuture<'_, io::Result<Option<i32>>> {
+            Box::pin(async move { Ok(self.code) })
+        }
+
+        fn kill(&mut self) -> io::Result<()> {
+            self.kills.fetch_add(1, Ordering::SeqCst);
+            self.code = None;
+            Ok(())
+        }
+    }
+
+    impl Exec for RecordingExec {
+        fn output(&self, spec: ExecSpec, _: Limited) -> BoxFuture<'_, io::Result<ExecOutput>> {
+            Box::pin(async move {
+                let mut running = Running {
+                    kills: Arc::clone(&self.kills),
+                    done: false,
+                };
+                tokio::time::sleep(self.delay).await;
+                running.done = true;
+                self.answer(spec)
+            })
+        }
+
+        fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
+            let out = self.answer(spec)?;
+            Ok(Box::new(FakeChild {
+                code: out.code,
+                kills: Arc::clone(&self.kills),
+            }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(arg: &str) -> ExecSpec {
+        ExecSpec {
+            program: Program::Podman,
+            args: vec![arg.into()],
+            env: vec![("PATH", "/usr/bin".into())],
+            stdin: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_recording_exec_records_and_answers() {
+        let exec = RecordingExec::new(|s| match s.args[0].to_str() {
+            Some("ok") => Ok(ExecOutput {
+                code: Some(0),
+                stdout: b"sentinel-807".to_vec(),
+            }),
+            Some("seven") => Ok(ExecOutput {
+                code: Some(7),
+                stdout: Vec::new(),
+            }),
+            _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+        });
+        let ok = exec.output(spec("ok"), Limited(())).await.unwrap();
+        assert!(ok.success());
+        assert_eq!(ok.stdout, b"sentinel-807");
+        assert!(!exec
+            .output(spec("seven"), Limited(()))
+            .await
+            .unwrap()
+            .success());
+        assert!(!ExecOutput::default().success());
+        assert_eq!(
+            exec.output(spec("gone"), Limited(()))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        let mut child = exec.spawn(spec("seven")).unwrap();
+        assert_eq!(child.wait().await.unwrap(), Some(7));
+        assert_eq!(exec.kills(), 0);
+        child.kill().unwrap();
+        assert_eq!(child.wait().await.unwrap(), None);
+        assert_eq!(exec.kills(), 1);
+        assert!(exec.spawn(spec("gone")).is_err());
+        let args: Vec<_> = exec
+            .calls()
+            .into_iter()
+            .map(|s| s.args[0].clone())
+            .collect();
+        assert_eq!(args, ["ok", "seven", "gone", "seven", "gone"]);
+        assert_eq!(exec.calls()[0], spec("ok"));
+    }
+
+    fn printing(bytes: usize) -> RecordingExec {
+        RecordingExec::new(move |_| {
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: vec![b'x'; bytes],
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn a_bounded_run_is_killed_at_its_limit_and_its_output_is_capped() {
+        let limit = Duration::from_millis(20);
+        let ok = output_within(&printing(MAX_STDOUT), spec("ok"), limit)
+            .await
+            .unwrap();
+        assert_eq!(ok.stdout.len(), MAX_STDOUT);
+
+        let slow = printing(1).delayed(Duration::from_secs(30));
+        let late = output_within(&slow, spec("slow"), limit).await.unwrap_err();
+        assert!(
+            matches!(late, Bounded::TimedOut(d) if d == limit),
+            "{late:?}"
+        );
+        assert_eq!(slow.kills(), 1);
+        assert!(slow.calls().is_empty());
+        assert_eq!(
+            Bounded::TimedOut(Duration::from_secs(30)).to_string(),
+            "timed out after 30s"
+        );
+
+        let on_time = printing(1).delayed(Duration::from_millis(1));
+        output_within(&on_time, spec("ok"), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(on_time.kills(), 0);
+
+        let large = output_within(&printing(MAX_STDOUT + 1), spec("big"), limit).await;
+        assert!(matches!(large, Err(Bounded::TooLarge)), "{large:?}");
+        let refused = RecordingExec::new(|_| Err(io::Error::from(io::ErrorKind::FileTooLarge)));
+        let large = output_within(&refused, spec("big"), limit).await;
+        assert!(matches!(large, Err(Bounded::TooLarge)), "{large:?}");
+        assert_eq!(
+            Bounded::TooLarge.to_string(),
+            format!("printed more than {MAX_STDOUT} bytes")
+        );
+        let gone = RecordingExec::new(|_| Err(io::Error::from(io::ErrorKind::NotFound)));
+        let gone = output_within(&gone, spec("gone"), limit).await;
+        assert!(matches!(gone, Err(Bounded::Io(e)) if e.kind() == io::ErrorKind::NotFound));
+    }
+}

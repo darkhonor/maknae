@@ -477,7 +477,7 @@ fn check_slot_use(argv: &[ArgvToken], slots: &BTreeMap<String, Slot>) -> Result<
     Ok(())
 }
 
-const SLOT_FILE_DIR: &str = "/run/maknae/slots";
+pub const SLOT_FILE_DIR: &str = "/run/maknae/slots";
 const TOKEN_MAX: usize = 256;
 const OPTION_MAX: usize = 4096;
 const BODY_MAX: usize = 65_536;

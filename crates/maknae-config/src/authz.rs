@@ -1068,7 +1068,7 @@ enum GlobSeg {
 impl PathGlob {
     /// `~` is kept symbolic and bound at match time to the home the request carries (#435);
     /// `~name` is refused (#438).
-    pub(crate) fn parse(spec: &str) -> Result<PathGlob, AuthzError> {
+    pub fn parse(spec: &str) -> Result<PathGlob, AuthzError> {
         let mut glob = Self::parse_one(spec)?;
         let lowered = Self::parse_one(&crate::sensitive::case_folded(spec))?;
         let aliased = lowered.aliased();

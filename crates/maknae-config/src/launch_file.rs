@@ -1,17 +1,66 @@
 //! `launch.yaml`: the site settings of the per-uid launch helper (#806).
 
 use crate::{ConfigError, Value};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use url::Url;
 
 pub const LAUNCH_FILE: &str = "launch.yaml";
 
-const TOP_KEYS: [&str; 2] = ["schema_version", "swap"];
+const TOP_KEYS: [&str; 4] = ["schema_version", "swap", "images", "runtime"];
 const SWAP_KEYS: [&str; 1] = ["allow_unencrypted"];
+const IMAGES_KEYS: [&str; 4] = ["signature", "sbom", "keys", "lookaside"];
+const KEY_KEYS: [&str; 2] = ["path", "format"];
+const RUNTIME_KEYS: [&str; 1] = ["rootful_acknowledged"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyFormat {
+    Cosign,
+    Gpg,
+}
+
+impl KeyFormat {
+    pub const ALL: [KeyFormat; 2] = [KeyFormat::Cosign, KeyFormat::Gpg];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyFormat::Cosign => "cosign",
+            KeyFormat::Gpg => "gpg",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiteKey {
+    pub path: PathBuf,
+    pub format: KeyFormat,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageChecks {
+    pub signature: bool,
+    pub sbom: bool,
+    pub keys: Vec<SiteKey>,
+    pub lookaside: BTreeMap<String, Url>,
+}
+
+impl Default for ImageChecks {
+    fn default() -> Self {
+        Self {
+            signature: true,
+            sbom: true,
+            keys: Vec::new(),
+            lookaside: BTreeMap::new(),
+        }
+    }
+}
 
 /// `allow_unencrypted_swap` admits a host whose swap is not encrypted; the default refuses it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchFile {
     pub allow_unencrypted_swap: bool,
+    pub images: ImageChecks,
+    pub rootful_acknowledged: bool,
 }
 
 fn err(reason: impl Into<String>) -> ConfigError {
@@ -20,6 +69,134 @@ fn err(reason: impl Into<String>) -> ConfigError {
 
 fn find<'a>(m: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
     m.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+}
+
+fn section<'a>(
+    top: &'a [(String, Value)],
+    name: &str,
+    keys: &[&str],
+) -> Result<&'a [(String, Value)], ConfigError> {
+    match find(top, name) {
+        None => Ok(&[]),
+        Some(Value::Map(m)) => {
+            crate::reject_unknown_keys(&format!("{LAUNCH_FILE}/{name}"), m, keys)?;
+            Ok(m)
+        }
+        Some(_) => Err(err(format!("'{name}' must be a mapping"))),
+    }
+}
+
+fn boolean(
+    m: &[(String, Value)],
+    key: &str,
+    what: &str,
+    default: bool,
+) -> Result<bool, ConfigError> {
+    match find(m, key) {
+        None => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(err(format!("'{what}' must be a boolean"))),
+    }
+}
+
+fn site_key(v: &Value) -> Result<SiteKey, ConfigError> {
+    let Value::Map(m) = v else {
+        return Err(err("each of 'images.keys' must be a mapping"));
+    };
+    crate::reject_unknown_keys(&format!("{LAUNCH_FILE}/images/keys"), m, &KEY_KEYS)?;
+    let path = match find(m, "path") {
+        None => return Err(err("'images.keys' path is required")),
+        Some(Value::Str(p)) => match p.strip_prefix('/') {
+            None => return Err(err(format!("'images.keys' path '{p}' is not absolute"))),
+            Some(rest) if rest.split('/').any(|c| matches!(c, "" | "." | "..")) => {
+                return Err(err(format!(
+                    "'images.keys' path '{p}' is not a plain absolute path"
+                )))
+            }
+            Some(_) => PathBuf::from(p),
+        },
+        Some(_) => return Err(err("'images.keys' path must be a string")),
+    };
+    let format = match find(m, "format") {
+        None => return Err(err("'images.keys' format is required")),
+        Some(Value::Str(f)) => KeyFormat::ALL
+            .into_iter()
+            .find(|k| k.as_str() == f)
+            .ok_or_else(|| err(format!("'images.keys' format '{f}' is not cosign or gpg")))?,
+        Some(_) => return Err(err("'images.keys' format must be a string")),
+    };
+    Ok(SiteKey { path, format })
+}
+
+fn registry_ok(host: &str) -> bool {
+    let (name, port) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn https(text: &str) -> Option<Url> {
+    let url = Url::parse(text).ok()?;
+    let plain = url.scheme() == "https"
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    plain.then_some(url)
+}
+
+fn lookaside(v: Option<&Value>) -> Result<BTreeMap<String, Url>, ConfigError> {
+    let items = match v {
+        None => return Ok(BTreeMap::new()),
+        Some(Value::Map(items)) => items,
+        Some(_) => return Err(err("'images.lookaside' must be a mapping")),
+    };
+    items
+        .iter()
+        .map(|(host, url)| {
+            if !registry_ok(host) {
+                return Err(err(format!(
+                    "'images.lookaside' registry '{host}' is not a host"
+                )));
+            }
+            if host == "index.docker.io" {
+                return Err(err(format!(
+                    "'images.lookaside' registry '{host}' is read as 'docker.io'; write 'docker.io'"
+                )));
+            }
+            match url {
+                Value::Str(u) => https(u),
+                _ => None,
+            }
+            .map(|u| (host.clone(), u))
+            .ok_or_else(|| {
+                err(format!(
+                    "'images.lookaside' for '{host}' must be an https URL"
+                ))
+            })
+        })
+        .collect()
+}
+
+fn images(top: &[(String, Value)]) -> Result<ImageChecks, ConfigError> {
+    let m = section(top, "images", &IMAGES_KEYS)?;
+    let keys = match find(m, "keys") {
+        None => Vec::new(),
+        Some(Value::Seq(items)) => items.iter().map(site_key).collect::<Result<_, _>>()?,
+        Some(_) => return Err(err("'images.keys' must be a list")),
+    };
+    Ok(ImageChecks {
+        signature: boolean(m, "signature", "images.signature", true)?,
+        sbom: boolean(m, "sbom", "images.sbom", true)?,
+        keys,
+        lookaside: lookaside(find(m, "lookaside"))?,
+    })
 }
 
 fn from_document(v: &Value) -> Result<LaunchFile, ConfigError> {
@@ -33,20 +210,23 @@ fn from_document(v: &Value) -> Result<LaunchFile, ConfigError> {
         Some(Value::Int(n)) => return Err(err(format!("'schema_version' {n} is not 1"))),
         Some(_) => return Err(err("'schema_version' must be an integer")),
     }
-    let Some(swap) = find(top, "swap") else {
-        return Ok(LaunchFile::default());
-    };
-    let Value::Map(swap) = swap else {
-        return Err(err("'swap' must be a mapping"));
-    };
-    crate::reject_unknown_keys(&format!("{LAUNCH_FILE}/swap"), swap, &SWAP_KEYS)?;
-    match find(swap, "allow_unencrypted") {
-        None => Ok(LaunchFile::default()),
-        Some(Value::Bool(b)) => Ok(LaunchFile {
-            allow_unencrypted_swap: *b,
-        }),
-        Some(_) => Err(err("'swap.allow_unencrypted' must be a boolean")),
-    }
+    let swap = section(top, "swap", &SWAP_KEYS)?;
+    let runtime = section(top, "runtime", &RUNTIME_KEYS)?;
+    Ok(LaunchFile {
+        allow_unencrypted_swap: boolean(
+            swap,
+            "allow_unencrypted",
+            "swap.allow_unencrypted",
+            false,
+        )?,
+        images: images(top)?,
+        rootful_acknowledged: boolean(
+            runtime,
+            "rootful_acknowledged",
+            "runtime.rootful_acknowledged",
+            false,
+        )?,
+    })
 }
 
 pub fn parse_launch_file(text: &str) -> Result<LaunchFile, ConfigError> {
@@ -190,8 +370,265 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_file_parses_to_the_default() {
-        assert_eq!(parse_launch_file(SHIPPED).unwrap(), LaunchFile::default());
+    fn the_shipped_launch_file_parses_to_the_default() {
+        let shipped = parse_launch_file(SHIPPED).unwrap();
+        assert_eq!(shipped, LaunchFile::default());
+        assert!(SHIPPED.contains("images:"), "{SHIPPED}");
+        assert!(SHIPPED.contains("runtime:"), "{SHIPPED}");
+    }
+
+    #[test]
+    fn image_checks_default_on() {
+        let d = LaunchFile::default();
+        assert!(d.images.signature);
+        assert!(d.images.sbom);
+        assert!(d.images.keys.is_empty());
+        assert!(d.images.lookaside.is_empty());
+        for text in [
+            "schema_version: 1\n",
+            "schema_version: 1\nimages: {}\n",
+            "schema_version: 1\nimages: { keys: [] }\n",
+        ] {
+            assert_eq!(parse_launch_file(text).unwrap().images, d.images, "{text}");
+        }
+    }
+
+    #[test]
+    fn turning_off_a_check_is_read() {
+        let f = parse_launch_file(
+            "schema_version: 1\nimages:\n  signature: false\n  keys:\n    - { path: /etc/maknae/keys/a.pub, format: cosign }\n",
+        )
+        .unwrap();
+        assert!(!f.images.signature);
+        assert!(f.images.sbom);
+        assert_eq!(
+            f.images.keys,
+            [SiteKey {
+                path: "/etc/maknae/keys/a.pub".into(),
+                format: KeyFormat::Cosign
+            }]
+        );
+        let f = parse_launch_file("schema_version: 1\nimages: { sbom: false }\n").unwrap();
+        assert!(f.images.signature);
+        assert!(!f.images.sbom);
+        assert_eq!(
+            reason(parse_launch_file(
+                "schema_version: 1\nimages: { sbom: \"no\" }\n"
+            )),
+            "'images.sbom' must be a boolean"
+        );
+        assert_eq!(
+            reason(parse_launch_file(
+                "schema_version: 1\nimages: { signature: 0 }\n"
+            )),
+            "'images.signature' must be a boolean"
+        );
+    }
+
+    #[test]
+    fn a_gpg_key_is_read() {
+        let f = parse_launch_file(
+            "schema_version: 1\nimages:\n  keys:\n    - { path: /etc/maknae/keys/rh.gpg, format: gpg }\n    - { path: /etc/maknae/keys/site.pub, format: cosign }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            f.images.keys,
+            [
+                SiteKey {
+                    path: "/etc/maknae/keys/rh.gpg".into(),
+                    format: KeyFormat::Gpg
+                },
+                SiteKey {
+                    path: "/etc/maknae/keys/site.pub".into(),
+                    format: KeyFormat::Cosign
+                },
+            ]
+        );
+        for (text, why) in [
+            (
+                "{ path: /k, format: pgp }",
+                "'images.keys' format 'pgp' is not cosign or gpg",
+            ),
+            (
+                "{ path: /k, format: 1 }",
+                "'images.keys' format must be a string",
+            ),
+            ("{ path: /k }", "'images.keys' format is required"),
+            ("{ format: gpg }", "'images.keys' path is required"),
+            (
+                "{ path: 7, format: gpg }",
+                "'images.keys' path must be a string",
+            ),
+            ("/k", "each of 'images.keys' must be a mapping"),
+        ] {
+            let doc = format!("schema_version: 1\nimages:\n  keys: [{text}]\n");
+            assert_eq!(reason(parse_launch_file(&doc)), why, "{text}");
+        }
+        assert_eq!(
+            reason(parse_launch_file(
+                "schema_version: 1\nimages: { keys: /k }\n"
+            )),
+            "'images.keys' must be a list"
+        );
+    }
+
+    #[test]
+    fn a_relative_key_path_is_refused() {
+        for path in ["keys/a.pub", "./a.pub", "a.pub"] {
+            let doc = format!(
+                "schema_version: 1\nimages:\n  keys: [{{ path: {path}, format: cosign }}]\n"
+            );
+            assert_eq!(
+                reason(parse_launch_file(&doc)),
+                format!("'images.keys' path '{path}' is not absolute")
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_path_with_a_dot_dot_component_is_refused() {
+        for path in [
+            "/etc/maknae/../a.pub",
+            "/etc/maknae/./a.pub",
+            "/etc//a.pub",
+            "/etc/maknae/a.pub/",
+            "/..",
+            "/",
+        ] {
+            let doc = format!(
+                "schema_version: 1\nimages:\n  keys: [{{ path: \"{path}\", format: cosign }}]\n"
+            );
+            assert_eq!(
+                reason(parse_launch_file(&doc)),
+                format!("'images.keys' path '{path}' is not a plain absolute path")
+            );
+        }
+    }
+
+    #[test]
+    fn a_lookaside_is_read_per_registry() {
+        let f = parse_launch_file(
+            "schema_version: 1\nimages:\n  lookaside:\n    registry.access.redhat.com: https://access.redhat.com/webassets/docker/content/sigstore\n    reg.example:5000: https://sig.example/x\n",
+        )
+        .unwrap();
+        assert_eq!(
+            f.images.lookaside,
+            BTreeMap::from([
+                (
+                    "reg.example:5000".to_string(),
+                    Url::parse("https://sig.example/x").unwrap()
+                ),
+                (
+                    "registry.access.redhat.com".to_string(),
+                    Url::parse("https://access.redhat.com/webassets/docker/content/sigstore")
+                        .unwrap()
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_lookaside_that_is_not_https_is_refused() {
+        for url in [
+            "http://sig.example/x",
+            "file:///etc/sigs",
+            "https://",
+            "\"https://u:p@sig.example/x\"",
+            "\"https://sig.example/x?q=1\"",
+            "\"https://sig.example/x#f\"",
+            "\"https://user@sig.example/x\"",
+            "sig.example",
+            "7",
+        ] {
+            let doc = format!("schema_version: 1\nimages:\n  lookaside:\n    reg.example: {url}\n");
+            assert_eq!(
+                reason(parse_launch_file(&doc)),
+                "'images.lookaside' for 'reg.example' must be an https URL",
+                "{url}"
+            );
+        }
+        for host in [
+            "\"\"",
+            "\"a b\"",
+            "\"reg.example:\"",
+            "\"reg.example:x\"",
+            "\"a/b\"",
+        ] {
+            let doc = format!(
+                "schema_version: 1\nimages:\n  lookaside:\n    {host}: https://sig.example\n"
+            );
+            assert!(
+                reason(parse_launch_file(&doc)).starts_with("'images.lookaside' registry '"),
+                "{host}"
+            );
+        }
+        assert_eq!(
+            reason(parse_launch_file(
+                "schema_version: 1\nimages:\n  lookaside:\n    index.docker.io: https://sig.example\n"
+            )),
+            "'images.lookaside' registry 'index.docker.io' is read as 'docker.io'; write 'docker.io'"
+        );
+        assert_eq!(
+            reason(parse_launch_file(
+                "schema_version: 1\nimages: { lookaside: [] }\n"
+            )),
+            "'images.lookaside' must be a mapping"
+        );
+    }
+
+    #[test]
+    fn rootful_is_unacknowledged_by_default() {
+        assert!(!LaunchFile::default().rootful_acknowledged);
+        for text in ["schema_version: 1\n", "schema_version: 1\nruntime: {}\n"] {
+            assert!(!parse_launch_file(text).unwrap().rootful_acknowledged);
+        }
+        let on = parse_launch_file("schema_version: 1\nruntime: { rootful_acknowledged: true }\n")
+            .unwrap();
+        assert!(on.rootful_acknowledged);
+        assert_eq!(
+            reason(parse_launch_file(
+                "schema_version: 1\nruntime: { rootful_acknowledged: yes please }\n"
+            )),
+            "'runtime.rootful_acknowledged' must be a boolean"
+        );
+        assert_eq!(
+            reason(parse_launch_file("schema_version: 1\nruntime: 1\n")),
+            "'runtime' must be a mapping"
+        );
+    }
+
+    #[test]
+    fn an_unknown_images_key_is_refused() {
+        for (text, section, key) in [
+            (
+                "schema_version: 1\nimages: { signatures: true }\n",
+                "launch.yaml/images",
+                "signatures",
+            ),
+            (
+                "schema_version: 1\nimages: { keys: [{ path: /k, format: gpg, id: x }] }\n",
+                "launch.yaml/images/keys",
+                "id",
+            ),
+            (
+                "schema_version: 1\nruntime: { rootful: true }\n",
+                "launch.yaml/runtime",
+                "rootful",
+            ),
+        ] {
+            assert_eq!(
+                parse_launch_file(text).unwrap_err(),
+                ConfigError::UnknownKey {
+                    section: section.into(),
+                    key: key.into()
+                },
+                "{text}"
+            );
+        }
+        assert_eq!(
+            reason(parse_launch_file("schema_version: 1\nimages: 3\n")),
+            "'images' must be a mapping"
+        );
     }
 
     #[test]

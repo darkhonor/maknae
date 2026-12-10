@@ -1,0 +1,2411 @@
+//! The production target: each admitted launch as one rootless Podman container in its own
+//! cgroup, its files in `<runtime>/launches/<invocation>` and every trace of it removed when
+//! it ends (#807).
+use super::conf::{
+    config_tree, key_copies, pull_containers_conf, spawn_env, ConfigEntry, Roots, SpawnDirs,
+    CONFIG_DIR, PULL_CONTAINERS_CONF, TMP_DIR, XDG_DIR,
+};
+use super::image::{ensure, policies, Store, Wanted};
+use super::render::{
+    global_args, image_by_digest, render, volume_dirs, Baseline, Layout, CONTAINER_CREDENTIALS,
+    CONTAINER_HOME, CONTAINER_NETRC,
+};
+use super::runtime::{registry_drop_in, required, site_key, Checks, DropIns};
+use super::seam::{output_within, Exec, ExecChild, ExecOutput, ExecSpec};
+use crate::boot::{CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, RM_TIMEOUT};
+use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
+use maknae_config::{LaunchFile, PathGlob, SiteKey};
+use maknae_io::cgroup::{CgroupOps, Signal};
+use maknae_io::container::Reached;
+use maknae_io::mask_walk::{MaskSet, MAX_WALK_ENTRIES};
+use maknae_io::placement::{Placement, PlacementView};
+use maknae_io::program::Program;
+use maknae_io::Anchor;
+use maknae_launch_gate::CutHandle;
+use maknae_proto::{WireAttr, WireObligation};
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+pub const POPULATED_POLL: Duration = Duration::from_millis(100);
+pub const GRACE_POLLS: u32 = 100;
+pub const EXIT_POLL: Duration = Duration::from_millis(100);
+pub const EXIT_WINDOW: Duration = Duration::from_secs(10);
+pub const UNKNOWN_EXIT: i32 = -1;
+pub const EMPTY_FILE: &str = "empty";
+pub const EMPTY_DIR: &str = "empty.d";
+pub const PAUSE_PID: &str = "xdg/libpod/tmp/pause.pid";
+/// With `--tmpdir` set, Podman writes `PAUSE_PID` but no longer creates its directory.
+const PAUSE_DIRS: [&str; 2] = ["xdg/libpod", "xdg/libpod/tmp"];
+pub const PAUSE_COMM: &str = "catatonit";
+const STATE: &str = "{{.State.Status}} {{.State.StartedAt.IsZero}} {{.State.ExitCode}}";
+
+pub trait Proc: Send + Sync {
+    fn reach(&self, pid: u32, path: &Path) -> io::Result<Reached>;
+    fn end_pause(&self, pid_file: &Path) -> io::Result<bool>;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub use fake::RecordingProc;
+
+#[cfg(any(test, feature = "test-support"))]
+mod fake {
+    use super::*;
+    use std::sync::{Mutex, PoisonError};
+
+    type Respond = dyn Fn(u32, &Path) -> io::Result<Reached> + Send + Sync;
+
+    pub struct RecordingProc {
+        respond: Box<Respond>,
+        reached: Mutex<Vec<(u32, PathBuf)>>,
+        paused: Mutex<Vec<PathBuf>>,
+        pause_fails: bool,
+    }
+
+    impl Default for RecordingProc {
+        fn default() -> Self {
+            Self::new(|_, _| Err(io::ErrorKind::NotFound.into()))
+        }
+    }
+
+    impl RecordingProc {
+        pub fn new(
+            respond: impl Fn(u32, &Path) -> io::Result<Reached> + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                respond: Box::new(respond),
+                reached: Mutex::default(),
+                paused: Mutex::default(),
+                pause_fails: false,
+            }
+        }
+
+        pub fn failing_pause(self) -> Self {
+            Self {
+                pause_fails: true,
+                ..self
+            }
+        }
+
+        pub fn reached(&self) -> Vec<(u32, PathBuf)> {
+            self.reached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        pub fn paused(&self) -> Vec<PathBuf> {
+            self.paused
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Proc for RecordingProc {
+        fn reach(&self, pid: u32, path: &Path) -> io::Result<Reached> {
+            self.reached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((pid, path.to_path_buf()));
+            (self.respond)(pid, path)
+        }
+
+        fn end_pause(&self, pid_file: &Path) -> io::Result<bool> {
+            self.paused
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(pid_file.to_path_buf());
+            match self.pause_fails {
+                true => Err(io::Error::other("sentinel-807-pause")),
+                false => Ok(true),
+            }
+        }
+    }
+}
+
+pub const STORAGE: &str = "storage";
+pub const STORE_RUNROOT: &str = "store-runroot";
+pub const STORE_TMP: &str = "store-tmp";
+pub const PULL_TMP: &str = "pull-tmp";
+pub const VOLUMES: &str = "volumes";
+
+/// `store_runroot` and `store_tmp` are the one run root and tmp dir every pull into
+/// `image_store` uses: libpod records both in the store.
+pub struct Places {
+    pub launches: Anchor,
+    pub launches_path: PathBuf,
+    pub image_store: PathBuf,
+    pub store_runroot: PathBuf,
+    pub store_tmp: PathBuf,
+    pub pull_tmp: PathBuf,
+    pub volumes: Anchor,
+    pub volumes_path: PathBuf,
+}
+
+impl Places {
+    pub fn open(
+        runtime: &Anchor,
+        runtime_path: &Path,
+        state: &Anchor,
+        state_path: &Path,
+    ) -> Result<Places, maknae_io::placement::PlacementError> {
+        use maknae_io::placement::{adopt, private_dir};
+        let launches = private_dir(runtime, LAUNCHES)?;
+        private_dir(runtime, STORE_RUNROOT)?;
+        private_dir(runtime, STORE_TMP)?;
+        private_dir(state, STORAGE)?;
+        if let Ok(stale) = adopt(state, PULL_TMP) {
+            stale.wipe();
+        }
+        private_dir(state, PULL_TMP)?;
+        let volumes = private_dir(state, VOLUMES)?;
+        Ok(Places {
+            launches,
+            launches_path: runtime_path.join(LAUNCHES),
+            image_store: state_path.join(STORAGE),
+            store_runroot: runtime_path.join(STORE_RUNROOT),
+            store_tmp: runtime_path.join(STORE_TMP),
+            pull_tmp: state_path.join(PULL_TMP),
+            volumes,
+            volumes_path: state_path.join(VOLUMES),
+        })
+    }
+
+    pub fn host_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![
+            self.launches_path.clone(),
+            self.image_store.clone(),
+            self.store_runroot.clone(),
+            self.store_tmp.clone(),
+            self.pull_tmp.clone(),
+            self.volumes_path.clone(),
+        ];
+        dirs.extend(self.launches_path.parent().map(Path::to_path_buf));
+        dirs.extend(self.pull_tmp.parent().map(Path::to_path_buf));
+        dirs
+    }
+}
+
+pub struct Podman {
+    pub exec: Arc<dyn Exec>,
+    pub proc: Arc<dyn Proc>,
+    pub cgroup: Arc<dyn CgroupOps>,
+    pub places: Places,
+    pub baseline: Baseline,
+    pub site: LaunchFile,
+    pub drop_ins: PathBuf,
+    pub root_owner: u32,
+    pub keys_from: PathBuf,
+    #[cfg(feature = "test-support")]
+    pub switches: Switches,
+}
+
+struct Launch {
+    podman: Runner,
+    proc: Arc<dyn Proc>,
+    layout: Layout,
+    dir: PathBuf,
+    placement: Option<Placement>,
+    created: bool,
+    cgroup: Option<Box<dyn CgroupOps>>,
+    child: Option<Box<dyn ExecChild>>,
+}
+
+fn not_cut(cut: &CutHandle) -> Result<(), TargetError> {
+    match cut.now() {
+        Some(_) => Err(TargetError::Stopped),
+        None => Ok(()),
+    }
+}
+
+fn str_param<'a>(
+    signed: &'a WireObligation,
+    key: &str,
+    wrong: TargetError,
+) -> Result<Option<&'a str>, TargetError> {
+    match signed.params.get(key) {
+        None => Ok(None),
+        Some(WireAttr::Str(s)) => Ok(Some(s)),
+        Some(_) => Err(wrong),
+    }
+}
+
+fn list_param<'a>(
+    signed: &'a WireObligation,
+    key: &str,
+    wrong: TargetError,
+) -> Result<&'a [String], TargetError> {
+    match signed.params.get(key) {
+        None => Ok(&[]),
+        Some(WireAttr::List(items)) => Ok(items),
+        Some(_) => Err(wrong),
+    }
+}
+
+fn int_param(signed: &WireObligation, key: &str) -> Option<u64> {
+    match signed.params.get(key) {
+        Some(WireAttr::Int(n)) => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+fn pid_of(out: &ExecOutput) -> Result<u32, TargetError> {
+    std::str::from_utf8(&out.stdout)
+        .ok()
+        .and_then(|t| t.trim().parse::<u32>().ok())
+        .filter(|p| *p > 0)
+        .ok_or(TargetError::Runtime)
+}
+
+fn exit_of(out: &ExecOutput) -> Result<i32, TargetError> {
+    let text = std::str::from_utf8(&out.stdout).unwrap_or_default();
+    match text.split_whitespace().collect::<Vec<_>>()[..] {
+        [_, "true", _] => Err(TargetError::Runtime),
+        ["exited", "false", code] => Ok(code.parse().unwrap_or(UNKNOWN_EXIT)),
+        _ => Ok(UNKNOWN_EXIT),
+    }
+}
+
+struct Runner {
+    exec: Arc<dyn Exec>,
+    name: String,
+    dirs: SpawnDirs,
+    globals: Vec<OsString>,
+}
+
+impl Runner {
+    fn spec(&self, args: &[&str]) -> ExecSpec {
+        let mut all = self.globals.clone();
+        all.extend(args.iter().map(OsString::from));
+        ExecSpec {
+            program: Program::Podman,
+            args: all,
+            env: spawn_env(&self.dirs),
+            stdin: None,
+        }
+    }
+
+    async fn run(&self, cut: &CutHandle, spec: ExecSpec) -> Result<ExecOutput, TargetError> {
+        tokio::select! {
+            biased;
+            _ = cut.wait() => Err(TargetError::Stopped),
+            out = output_within(&*self.exec, spec, STEP_TIMEOUT) => match out {
+                Ok(out) if out.success() => Ok(out),
+                _ => Err(TargetError::Runtime),
+            },
+        }
+    }
+
+    async fn pid(&self, cut: &CutHandle) -> Result<u32, TargetError> {
+        let out = self
+            .run(
+                cut,
+                self.spec(&["inspect", "--format", "{{.State.Pid}}", &self.name]),
+            )
+            .await?;
+        pid_of(&out)
+    }
+
+    /// `stopped` is the state between the runtime's exit and conmon's exit file, whose code
+    /// Podman has not read yet.
+    async fn exit(&self) -> Result<i32, TargetError> {
+        let deadline = tokio::time::Instant::now() + EXIT_WINDOW;
+        loop {
+            let spec = self.spec(&["inspect", "--format", STATE, &self.name]);
+            let read = output_within(&*self.exec, spec, STEP_TIMEOUT);
+            let out = match tokio::time::timeout_at(deadline, read).await {
+                Ok(Ok(out)) if out.success() => out,
+                _ => return Ok(UNKNOWN_EXIT),
+            };
+            if !out.stdout.starts_with(b"stopped false ") {
+                return exit_of(&out);
+            }
+            if tokio::time::Instant::now() + EXIT_POLL >= deadline {
+                return Ok(UNKNOWN_EXIT);
+            }
+            tokio::time::sleep(EXIT_POLL).await;
+        }
+    }
+}
+
+impl Launch {
+    async fn end(&mut self) {
+        if let Some(cgroup) = &self.cgroup {
+            let _ = cgroup.signal_subtree(Signal::Term);
+            for _ in 0..GRACE_POLLS {
+                if !cgroup.populated().unwrap_or(false) {
+                    break;
+                }
+                tokio::time::sleep(POPULATED_POLL).await;
+            }
+            let _ = cgroup.kill();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait().await;
+        }
+        if self.created {
+            let p = &self.podman;
+            let rm = p.spec(&["rm", "--force", "--time=0", &p.name]);
+            let _ = output_within(&*p.exec, rm, RM_TIMEOUT).await;
+            self.created = false;
+        }
+        if let Some(placement) = self.placement.take() {
+            let _ = self.proc.end_pause(&self.dir.join(PAUSE_PID));
+            placement.wipe();
+        }
+        if let Some(cgroup) = self.cgroup.take() {
+            let _ = cgroup.remove_subtree();
+        }
+    }
+}
+
+struct Started {
+    launch: Launch,
+}
+
+impl Running for Started {
+    fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>> {
+        Box::pin(async move {
+            if let Some(mut child) = self.launch.child.take() {
+                let _ = child.wait().await;
+            }
+            let exit = self.launch.podman.exit().await;
+            self.launch.end().await;
+            exit
+        })
+    }
+
+    fn kill(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(self.launch.end())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    DropIn,
+    Place,
+    Configure,
+    Image,
+    Walk,
+    Inputs,
+    Render,
+    Volumes,
+    Create,
+    Created,
+    Enable,
+    Init,
+    Pid,
+    Start,
+}
+
+pub const STEPS: [Step; 14] = [
+    Step::DropIn,
+    Step::Place,
+    Step::Configure,
+    Step::Image,
+    Step::Walk,
+    Step::Inputs,
+    Step::Render,
+    Step::Volumes,
+    Step::Create,
+    Step::Created,
+    Step::Enable,
+    Step::Init,
+    Step::Pid,
+    Step::Start,
+];
+
+#[cfg(feature = "test-support")]
+pub use switches::Switches;
+
+#[cfg(feature = "test-support")]
+mod switches {
+    use super::Step;
+    use maknae_launch_gate::Pause;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    const PAUSE_MAX: Duration = Duration::from_secs(60);
+
+    type Hook = (Step, Sender<()>, Receiver<()>);
+    type Act = (Step, Box<dyn FnOnce() + Send>);
+
+    #[derive(Clone, Default)]
+    pub struct Switches {
+        pause: Arc<Mutex<Option<Hook>>>,
+        act: Arc<Mutex<Option<Act>>>,
+        plain_http: Arc<Mutex<Option<u16>>>,
+    }
+
+    impl Switches {
+        pub fn plain_http_registry(&self, port: u16) {
+            *self
+                .plain_http
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(port);
+        }
+
+        pub(super) fn plain_http(&self) -> Option<u16> {
+            *self
+                .plain_http
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        }
+
+        pub fn pause_at(&self, step: Step) -> Pause {
+            let (reached, at_pause) = channel();
+            let (release, released) = channel();
+            *self.pause.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((step, reached, released));
+            Pause {
+                reached: at_pause,
+                release,
+            }
+        }
+
+        pub fn on(&self, step: Step, act: impl FnOnce() + Send + 'static) {
+            *self.act.lock().unwrap_or_else(PoisonError::into_inner) = Some((step, Box::new(act)));
+        }
+
+        pub(super) async fn hold(&self, step: Step) {
+            let act = {
+                let mut held = self.act.lock().unwrap_or_else(PoisonError::into_inner);
+                match held.as_ref() {
+                    Some((at, _)) if *at == step => held.take(),
+                    _ => None,
+                }
+            };
+            if let Some((_, act)) = act {
+                act();
+            }
+            let hook = {
+                let mut held = self.pause.lock().unwrap_or_else(PoisonError::into_inner);
+                match held.as_ref() {
+                    Some((at, _, _)) if *at == step => held.take(),
+                    _ => None,
+                }
+            };
+            if let Some((_, reached, released)) = hook {
+                let _ = reached.send(());
+                let _ = tokio::task::spawn_blocking(move || released.recv_timeout(PAUSE_MAX)).await;
+            }
+        }
+    }
+}
+
+impl Podman {
+    fn launch(&self, hex: &str) -> Result<Launch, TargetError> {
+        let dir = self.places.launches_path.join(hex);
+        let roots = Roots::within(&dir);
+        let layout = Layout {
+            root: roots.root,
+            runroot: roots.runroot,
+            image_store: self.places.image_store.clone(),
+            cgroup_parent: format!(
+                "{}/{LAUNCH_CGROUP}{hex}",
+                self.cgroup.relative().trim_end_matches('/')
+            ),
+            volumes: self.places.volumes_path.clone(),
+            empty_file: dir.join(EMPTY_FILE),
+            empty_dir: dir.join(EMPTY_DIR),
+            host_dirs: self.places.host_dirs(),
+        };
+        Ok(Launch {
+            podman: Runner {
+                exec: Arc::clone(&self.exec),
+                name: format!("maknae-{hex}"),
+                dirs: SpawnDirs::within(&dir),
+                globals: global_args(&layout).map_err(|_| TargetError::Render)?,
+            },
+            proc: Arc::clone(&self.proc),
+            layout,
+            dir,
+            placement: None,
+            created: false,
+            cgroup: None,
+            child: None,
+        })
+    }
+
+    fn input_files<'r>(
+        req: &'r LaunchRequest<'_>,
+    ) -> Result<Vec<(&'r str, &'r [u8])>, TargetError> {
+        let paths = list_param(req.signed, "files.path", TargetError::Placement)?;
+        let digests = list_param(req.signed, "files.sha256", TargetError::Placement)?;
+        let mut files = Vec::new();
+        for (path, bytes) in &req.inputs.files {
+            let i = paths
+                .iter()
+                .position(|p| p == path)
+                .ok_or(TargetError::Placement)?;
+            let digest = digests.get(i).ok_or(TargetError::Placement)?;
+            files.push((digest.as_str(), bytes.as_slice()));
+        }
+        Ok(files)
+    }
+
+    fn place(&self, hex: &str, req: &LaunchRequest<'_>) -> Result<Placement, TargetError> {
+        let files = Self::input_files(req)?;
+        maknae_io::placement::check(
+            req.credentials,
+            str_param(req.signed, "credential.server", TargetError::Placement)?,
+            &files,
+        )
+        .map_err(|_| TargetError::Placement)?;
+        maknae_io::placement::create(&self.places.launches, hex).map_err(|_| TargetError::Placement)
+    }
+
+    fn fill(placement: &mut Placement, req: &LaunchRequest<'_>) -> Result<(), TargetError> {
+        placement
+            .fill(
+                req.credentials,
+                str_param(req.signed, "credential.server", TargetError::Placement)?,
+                req.inputs.stdin.as_deref().map(Vec::as_slice),
+                &Self::input_files(req)?,
+            )
+            .map_err(|_| TargetError::Placement)
+    }
+
+    async fn masks(&self, req: &LaunchRequest<'_>) -> Result<MaskSet, TargetError> {
+        let Some(root) = str_param(req.signed, "workspace.root", TargetError::Mask)? else {
+            return Ok(MaskSet::default());
+        };
+        let ws = req.workspace.ok_or(TargetError::Mask)?;
+        let globs = list_param(req.signed, "workspace.mask", TargetError::Mask)?
+            .iter()
+            .map(|p| PathGlob::parse(p))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| TargetError::Mask)?;
+        let root = PathBuf::from(root);
+        let ws = ws.try_clone().map_err(|_| TargetError::Mask)?;
+        let set = tokio::task::spawn_blocking(move || {
+            let matches = |rel: &Path| {
+                let at = root.join(rel);
+                globs
+                    .iter()
+                    .any(|g| at.to_str().is_none() || g.matches(&at, None).unwrap_or(true))
+            };
+            maknae_io::mask_walk::walk(&ws, &matches, MAX_WALK_ENTRIES)
+        })
+        .await
+        .map_err(|_| TargetError::Mask)?
+        .map_err(|_| TargetError::Mask)?;
+        let mut masked = set.dirs.iter().chain(&set.files).chain(&set.specials);
+        match masked.all(|p| p.to_str().is_some()) {
+            true => Ok(set),
+            false => Err(TargetError::Mask),
+        }
+    }
+
+    fn configure(&self, placement: &mut Placement) -> Result<(), TargetError> {
+        let dir = placement.view().dir;
+        let failed = |_| TargetError::Runtime;
+        for rel in [
+            CONFIG_DIR,
+            XDG_DIR,
+            PAUSE_DIRS[0],
+            PAUSE_DIRS[1],
+            TMP_DIR,
+            EMPTY_DIR,
+        ] {
+            placement.add_dir(Path::new(rel)).map_err(failed)?;
+        }
+        placement
+            .add_file(Path::new(EMPTY_FILE), b"")
+            .map_err(failed)?;
+        let config = Path::new(CONFIG_DIR);
+        for entry in config_tree(&Roots::within(&dir), &self.site.images.lookaside, &[]) {
+            match entry {
+                ConfigEntry::Dir(rel) => placement.add_dir(&config.join(rel)).map(drop),
+                ConfigEntry::File(rel, body) => {
+                    #[cfg(feature = "test-support")]
+                    let body = match self.switches.plain_http() {
+                        Some(port) if rel == Path::new(super::conf::REGISTRIES_CONF) => {
+                            super::conf::registries_conf_with_insecure_local(port)
+                        }
+                        _ => body,
+                    };
+                    placement
+                        .add_file(&config.join(rel), body.as_bytes())
+                        .map(drop)
+                }
+            }
+            .map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    fn keys(&self, placement: &mut Placement, checks: Checks) -> Result<Vec<SiteKey>, TargetError> {
+        if !checks.signature && !checks.sbom {
+            return Ok(Vec::new());
+        }
+        let dir = placement.view().dir;
+        let copies = key_copies(&SpawnDirs::within(&dir), &self.site.images.keys);
+        for (key, copy) in self.site.images.keys.iter().zip(&copies) {
+            let bytes =
+                site_key(key, self.root_owner, &self.keys_from).map_err(|_| TargetError::Image)?;
+            let rel = copy
+                .path
+                .strip_prefix(&dir)
+                .map_err(|_| TargetError::Image)?;
+            placement
+                .add_file(rel, &bytes)
+                .map_err(|_| TargetError::Image)?;
+        }
+        Ok(copies)
+    }
+
+    async fn image(
+        &self,
+        dir: &Path,
+        placement: &mut Placement,
+        req: &LaunchRequest<'_>,
+    ) -> Result<(), TargetError> {
+        let image_ref =
+            str_param(req.signed, "image.ref", TargetError::Render)?.ok_or(TargetError::Render)?;
+        let image_ref = image_by_digest(image_ref).map_err(|_| TargetError::Render)?;
+        let checks = required(&self.site.images, req.signed);
+        let keys = self.keys(placement, checks)?;
+        let wanted = Wanted {
+            image_ref,
+            checks,
+            keys: &keys,
+            #[cfg(feature = "test-support")]
+            plain_http: self.switches.plain_http().is_some(),
+        };
+        let config = Path::new(CONFIG_DIR);
+        for policy in policies(&wanted) {
+            placement
+                .add_file(&config.join(policy.file), policy.json.as_bytes())
+                .map_err(|_| TargetError::Image)?;
+        }
+        placement
+            .add_file(
+                &config.join(PULL_CONTAINERS_CONF),
+                pull_containers_conf(&self.places.pull_tmp).as_bytes(),
+            )
+            .map_err(|_| TargetError::Image)?;
+        let store = Store {
+            roots: Roots {
+                root: self.places.image_store.clone(),
+                runroot: self.places.store_runroot.clone(),
+            },
+            tmpdir: self.places.store_tmp.clone(),
+            pull_tmp: self.places.pull_tmp.clone(),
+        };
+        let cut = &req.admitted.cut;
+        tokio::select! {
+            biased;
+            _ = cut.wait() => Err(TargetError::Stopped),
+            done = ensure(&*self.exec, dir, &wanted, &store) => {
+                done.map_err(|_| TargetError::Image)
+            }
+        }
+    }
+
+    async fn at(&self, step: Step, cut: &CutHandle) -> Result<(), TargetError> {
+        #[cfg(feature = "test-support")]
+        self.switches.hold(step).await;
+        #[cfg(not(feature = "test-support"))]
+        let _ = step;
+        not_cut(cut)
+    }
+
+    fn volume_dirs(&self, signed: &WireObligation) -> Result<(), TargetError> {
+        for rel in volume_dirs(signed).map_err(|_| TargetError::Render)? {
+            let mut at: Option<Anchor> = None;
+            for part in rel.iter() {
+                let part = part.to_str().ok_or(TargetError::Runtime)?;
+                let parent = at.as_ref().unwrap_or(&self.places.volumes);
+                at = Some(
+                    maknae_io::placement::private_dir(parent, part)
+                        .map_err(|_| TargetError::Runtime)?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn mounts(
+        &self,
+        pid: u32,
+        signed: &WireObligation,
+        view: &PlacementView,
+        masks: &MaskSet,
+        launch: &Launch,
+    ) -> io::Result<bool> {
+        let own = std::process::id();
+        let proc = &*self.proc;
+        let id = |pid: u32, path: &Path| proc.reach(pid, path).map(|r| r.id);
+        let Ok(root) = str_param(signed, "workspace.root", TargetError::Mount) else {
+            return Ok(false);
+        };
+        if let Some(root) = root {
+            let signed_id =
+                int_param(signed, "workspace.dev").zip(int_param(signed, "workspace.ino"));
+            if Some(id(pid, Path::new(root))?) != signed_id {
+                return Ok(false);
+            }
+            let empty_file = id(own, &launch.dir.join(EMPTY_FILE))?;
+            let empty_dir = id(own, &launch.dir.join(EMPTY_DIR))?;
+            let root = Path::new(root);
+            for (rel, want) in &masks.ancestors {
+                if id(pid, &root.join(rel))? != *want {
+                    return Ok(false);
+                }
+            }
+            for (rels, want) in [
+                (&masks.dirs, empty_dir),
+                (&masks.files, empty_file),
+                (&masks.specials, empty_file),
+            ] {
+                for rel in rels {
+                    if id(pid, &root.join(rel))? != want {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        for (placed, at) in [
+            (&view.credentials, CONTAINER_CREDENTIALS),
+            (&view.netrc, CONTAINER_NETRC),
+        ] {
+            if let Some(placed) = placed {
+                if id(pid, Path::new(at))? != id(own, placed)? {
+                    return Ok(false);
+                }
+            }
+        }
+        for at in [CONTAINER_HOME, "/tmp"] {
+            if !proc.reach(pid, Path::new(at))?.tmpfs {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn steps(
+        &self,
+        launch: &mut Launch,
+        hex: &str,
+        req: &LaunchRequest<'_>,
+    ) -> Result<(), TargetError> {
+        let cut = &req.admitted.cut;
+        self.at(Step::DropIn, cut).await?;
+        let drop_ins = DropIns {
+            dir: &self.drop_ins,
+            owner: self.root_owner,
+        };
+        if registry_drop_in(&drop_ins).is_some() {
+            return Err(TargetError::Runtime);
+        }
+        self.at(Step::Place, cut).await?;
+        let placement = launch.placement.insert(self.place(hex, req)?);
+        self.at(Step::Configure, cut).await?;
+        self.configure(placement)?;
+        self.at(Step::Image, cut).await?;
+        self.image(&launch.dir, placement, req).await?;
+        self.at(Step::Walk, cut).await?;
+        let masks = self.masks(req).await?;
+        self.at(Step::Inputs, cut).await?;
+        Self::fill(placement, req)?;
+        let view = placement.view();
+        self.at(Step::Render, cut).await?;
+        let create = render(
+            req.signed,
+            &self.baseline,
+            &launch.layout,
+            &view,
+            &masks,
+            &launch.podman.name,
+        )
+        .map_err(|_| TargetError::Render)?;
+        self.at(Step::Volumes, cut).await?;
+        self.volume_dirs(req.signed)?;
+        self.at(Step::Create, cut).await?;
+        launch.created = true;
+        let spec = ExecSpec {
+            program: Program::Podman,
+            args: create,
+            env: spawn_env(&launch.podman.dirs),
+            stdin: None,
+        };
+        launch.podman.run(cut, spec).await?;
+        self.at(Step::Created, cut).await?;
+        let cgroup = launch.cgroup.insert(
+            self.cgroup
+                .child(&format!("{LAUNCH_CGROUP}{hex}"))
+                .map_err(|_| TargetError::Runtime)?,
+        );
+        self.at(Step::Enable, cut).await?;
+        cgroup
+            .enable_controllers(&CONTROLLERS)
+            .map_err(|_| TargetError::Runtime)?;
+        self.at(Step::Init, cut).await?;
+        let podman = &launch.podman;
+        podman
+            .run(cut, podman.spec(&["init", &podman.name]))
+            .await?;
+        self.at(Step::Pid, cut).await?;
+        let pid = podman.pid(cut).await?;
+        if !self
+            .mounts(pid, req.signed, &view, &masks, launch)
+            .unwrap_or(false)
+        {
+            return Err(TargetError::Mount);
+        }
+        if launch.podman.pid(cut).await? != pid {
+            return Err(TargetError::Mount);
+        }
+        self.at(Step::Start, cut).await?;
+        let podman = &launch.podman;
+        let mut start = match view.stdin {
+            Some(_) => podman.spec(&["start", "--attach", "--interactive", &podman.name]),
+            None => podman.spec(&["start", "--attach", &podman.name]),
+        };
+        start.stdin = view.stdin;
+        launch.child = Some(self.exec.spawn(start).map_err(|_| TargetError::Runtime)?);
+        Ok(())
+    }
+}
+
+impl Target for Podman {
+    fn start<'a>(
+        &'a self,
+        req: LaunchRequest<'a>,
+    ) -> BoxFuture<'a, Result<Box<dyn Running>, TargetError>> {
+        Box::pin(async move {
+            let hex = req.admitted.invocation.to_hex();
+            let mut launch = self.launch(&hex)?;
+            match self.steps(&mut launch, &hex, &req).await {
+                Ok(()) => Ok(Box::new(Started { launch }) as Box<dyn Running>),
+                Err(e) => {
+                    launch.end().await;
+                    Err(e)
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::disallowed_methods)]
+    use super::*;
+    use crate::podman::seam::RecordingExec;
+    use maknae_io::cgroup::{CgroupCall, CgroupOp, RecordingCgroup};
+    use maknae_io::credential::{CredentialSlot, LaunchCredentials, LockedCredentials};
+    use maknae_io::{AnchorRequired, MaknaeSecretBytes, RamLocks, StrategyPref, Zeroizing};
+    use maknae_launch_gate::suite::{rig, Rig};
+    use maknae_launch_gate::{Admitted, Gate, LaunchInputs};
+    use maknae_proto::{InvocationId, LaunchSeq, LauncherId};
+    use std::collections::BTreeMap;
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    const UNIT: &str = "/user.slice/maknae-launch@1000.service";
+    const PID: &str = "4242\n";
+    const LAUNCHER: LauncherId = LauncherId([9; 16]);
+    const TOKEN: &[u8] = b"sentinel-807-token";
+
+    type Overrides = Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>;
+
+    /// A launch admitted by a real gate, against a recorded runtime whose container sees each
+    /// mount `podman create` names at its host source, unless the test overrides it.
+    struct Bench {
+        rig: Rig,
+        gate: Arc<Gate>,
+        ws: PathBuf,
+        runtime: PathBuf,
+        exec: RecordingExec,
+        proc: Arc<RecordingProc>,
+        cgroup: RecordingCgroup,
+        overrides: Overrides,
+        pids: Arc<Mutex<Vec<&'static str>>>,
+        fail: Arc<Mutex<Option<&'static str>>>,
+        seen_conf: Arc<Mutex<Vec<(bool, bool)>>>,
+        placed_at_pull: Arc<Mutex<Vec<String>>>,
+        state: Arc<Mutex<&'static str>>,
+        stopped_for: Arc<Mutex<u32>>,
+        state_at: Arc<Mutex<Option<usize>>>,
+        keys: PathBuf,
+        podman: Podman,
+    }
+
+    const KEY: &[u8] = b"-----BEGIN PUBLIC KEY-----\nsentinel-807-key\n-----END PUBLIC KEY-----\n";
+
+    fn private(dir: &Path) -> Anchor {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        maknae_io::open_anchor(
+            dir,
+            AnchorRequired {
+                owner: Some(maknae_io::effective_uid()),
+                mode_mask: Some(0o077),
+            },
+            StrategyPref::Auto,
+        )
+        .unwrap()
+    }
+
+    fn verb(spec: &ExecSpec) -> String {
+        spec.args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .find(|a| !a.starts_with("--"))
+            .unwrap_or_default()
+    }
+
+    fn format_of(spec: &ExecSpec) -> String {
+        spec.args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .skip_while(|a| a != "--format")
+            .nth(1)
+            .unwrap_or_default()
+    }
+
+    fn mounts_of(create: &[OsString]) -> BTreeMap<PathBuf, PathBuf> {
+        let mut seen = BTreeMap::new();
+        for a in create {
+            let a = a.to_string_lossy();
+            if let Some(v) = a.strip_prefix("--volume=") {
+                let mut parts = v.split(':');
+                let (src, dst) = (parts.next().unwrap(), parts.next().unwrap());
+                seen.insert(PathBuf::from(dst), PathBuf::from(src));
+            }
+            if let Some(v) = a.strip_prefix("--tmpfs=") {
+                let dst = v.split(':').next().unwrap();
+                seen.insert(PathBuf::from(dst), PathBuf::from("/dev/shm"));
+            }
+        }
+        seen
+    }
+
+    fn bench() -> Bench {
+        bench_with(Duration::ZERO)
+    }
+
+    fn bench_with(delay: Duration) -> Bench {
+        let rig = rig();
+        let gate = Arc::new(rig.open_gate().unwrap());
+        let ws = rig.work_dir("ws");
+        std::fs::write(ws.join(".env"), b"sentinel-807-env").unwrap();
+        let runtime = rig.work_dir("runtime");
+        let state = rig.work_dir("state");
+        let places = Places::open(&private(&runtime), &runtime, &private(&state), &state).unwrap();
+        let keys = rig.work_dir("keys");
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(keys.join("site.pub"), KEY).unwrap();
+        std::fs::set_permissions(
+            keys.join("site.pub"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let overrides: Overrides = Arc::default();
+        let created: Arc<Mutex<Vec<OsString>>> = Arc::default();
+        let pids: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let fail: Arc<Mutex<Option<&'static str>>> = Arc::default();
+        let seen_conf: Arc<Mutex<Vec<(bool, bool)>>> = Arc::default();
+        let placed_at_pull: Arc<Mutex<Vec<String>>> = Arc::default();
+        let state: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("exited false 7\n"));
+        let state_at: Arc<Mutex<Option<usize>>> = Arc::default();
+        let stopped_for: Arc<Mutex<u32>> = Arc::default();
+        let cgroup = RecordingCgroup::new(UNIT);
+        let exec = {
+            let (created, pids, fail, seen_conf) = (
+                Arc::clone(&created),
+                Arc::clone(&pids),
+                Arc::clone(&fail),
+                Arc::clone(&seen_conf),
+            );
+            let (state, state_at, cgroup) =
+                (Arc::clone(&state), Arc::clone(&state_at), cgroup.clone());
+            let stopped_for = Arc::clone(&stopped_for);
+            let placed_at_pull = Arc::clone(&placed_at_pull);
+            RecordingExec::new(move |spec| {
+                let verb = verb(spec);
+                if verb == "pull" {
+                    let config = spec.env.iter().find(|(k, _)| *k == "HOME").unwrap();
+                    let dir = PathBuf::from(&config.1).parent().unwrap().to_path_buf();
+                    let mut placed = placed_at_pull.lock().unwrap();
+                    for name in ["env", "credentials", "netrc", "stdin", "inputs"] {
+                        if dir.join(name).exists() {
+                            placed.push(name.to_owned());
+                        }
+                    }
+                }
+                if verb == "create" {
+                    *created.lock().unwrap() = spec.args.clone();
+                    let home = spec.env.iter().find(|(k, _)| *k == "HOME").unwrap();
+                    let containers = PathBuf::from(&home.1).join("containers");
+                    seen_conf.lock().unwrap().push((
+                        containers.join("storage.conf").is_file(),
+                        containers.join("registries.conf.d").exists()
+                            || PathBuf::from(&home.1)
+                                .join(".config/containers/registries.conf.d")
+                                .exists(),
+                    ));
+                }
+                let failed = fail.lock().unwrap().is_some_and(|at| at == verb);
+                if failed && verb == "start" {
+                    return Err(io::Error::other("sentinel-807-spawn"));
+                }
+                let stdout = match format_of(spec).as_str() {
+                    "{{.State.Pid}}" => {
+                        let mut pids = pids.lock().unwrap();
+                        match pids.len() {
+                            0 => PID,
+                            _ => pids.remove(0),
+                        }
+                    }
+                    STATE => {
+                        *state_at.lock().unwrap() = Some(cgroup.calls().len());
+                        let mut stopped = stopped_for.lock().unwrap();
+                        match *stopped {
+                            0 => *state.lock().unwrap(),
+                            _ => {
+                                *stopped -= 1;
+                                "stopped false 0\n"
+                            }
+                        }
+                    }
+                    _ => "",
+                };
+                Ok(ExecOutput {
+                    code: Some(if failed { 125 } else { 0 }),
+                    stdout: stdout.as_bytes().to_vec(),
+                })
+            })
+            .delayed(delay)
+        };
+        let proc = {
+            let (overrides, created) = (Arc::clone(&overrides), Arc::clone(&created));
+            Arc::new(RecordingProc::new(move |pid, path| {
+                let own = std::process::id();
+                let host = match pid {
+                    4242 => {
+                        let over = overrides.lock().unwrap().get(path).cloned();
+                        let mounted = mounts_of(&created.lock().unwrap()).get(path).cloned();
+                        over.or(mounted).unwrap_or_else(|| path.to_path_buf())
+                    }
+                    p if p == own => path.to_path_buf(),
+                    _ => return Err(io::ErrorKind::NotFound.into()),
+                };
+                maknae_io::container::reach(own, &host)
+            }))
+        };
+        let podman = Podman {
+            exec: Arc::new(exec.clone()),
+            proc: Arc::clone(&proc) as Arc<dyn Proc>,
+            cgroup: Arc::new(cgroup.clone()),
+            places,
+            baseline: Baseline::new(1000, 1001, true),
+            site: LaunchFile {
+                allow_unencrypted_swap: false,
+                images: maknae_config::ImageChecks {
+                    keys: vec![SiteKey {
+                        path: keys.join("site.pub"),
+                        format: maknae_config::KeyFormat::Cosign,
+                    }],
+                    ..maknae_config::ImageChecks::default()
+                },
+                rootful_acknowledged: false,
+            },
+            drop_ins: rig.state_dir().join("drop-ins"),
+            root_owner: maknae_io::effective_uid(),
+            keys_from: keys.clone(),
+            #[cfg(feature = "test-support")]
+            switches: Switches::default(),
+        };
+        Bench {
+            rig,
+            gate,
+            ws,
+            runtime,
+            exec,
+            proc,
+            cgroup,
+            overrides,
+            pids,
+            fail,
+            seen_conf,
+            placed_at_pull,
+            state,
+            stopped_for,
+            state_at,
+            keys,
+            podman,
+        }
+    }
+
+    fn s(v: &str) -> WireAttr {
+        WireAttr::Str(v.into())
+    }
+
+    fn hex_of(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn l(v: &[&str]) -> WireAttr {
+        WireAttr::List(v.iter().map(|t| (*t).to_string()).collect())
+    }
+
+    struct Request {
+        signed: WireObligation,
+        credentials: LockedCredentials,
+        inputs: LaunchInputs,
+        workspace: OwnedFd,
+        admitted: Admitted,
+    }
+
+    impl Bench {
+        fn hex(&self) -> String {
+            InvocationId([1; 16]).to_hex()
+        }
+
+        fn dir(&self) -> PathBuf {
+            self.runtime.join(LAUNCHES).join(self.hex())
+        }
+
+        fn request(&self, extra: &[(&str, WireAttr)], creds: bool) -> Request {
+            self.request_with(extra, creds, Vec::new())
+        }
+
+        fn request_with(
+            &self,
+            extra: &[(&str, WireAttr)],
+            creds: bool,
+            files: Vec<(String, Zeroizing<Vec<u8>>)>,
+        ) -> Request {
+            self.request_full(extra, creds, files, true)
+        }
+
+        fn request_full(
+            &self,
+            extra: &[(&str, WireAttr)],
+            creds: bool,
+            files: Vec<(String, Zeroizing<Vec<u8>>)>,
+            stdin: bool,
+        ) -> Request {
+            let workspace = maknae_io::open_directory_for_delegation(&self.ws).unwrap();
+            let at = maknae_io::directory_identity(workspace.as_fd()).unwrap();
+            let mut ob = self.rig.unsigned(1, None);
+            let ws = self.ws.to_str().unwrap();
+            let mask = format!("{ws}/.env");
+            for (k, v) in [
+                (
+                    "image.ref",
+                    s(&format!("reg.example/rust@sha256:{}", "a".repeat(64))),
+                ),
+                ("isolation", s("container")),
+                ("network.via", s("none")),
+                ("network.sites", WireAttr::Set(Vec::new())),
+                ("workspace.mode", s("rw")),
+                ("workspace.root", s(ws)),
+                ("workspace.mask", l(&[&mask])),
+                ("workspace.dev", WireAttr::Int(at.dev as i64)),
+                ("workspace.ino", WireAttr::Int(at.ino as i64)),
+                ("program", s("cargo")),
+                ("argv", l(&["build"])),
+                ("volumes.name", l(&["cargo_target"])),
+                ("volumes.access", l(&["rw"])),
+                ("volumes.scope", l(&["task"])),
+                ("volumes.path", l(&["/var/cache/cargo-target"])),
+                ("task", s("0a1b")),
+                ("conversation", s("c0ffee")),
+                ("entry", s("rust-build")),
+                ("mode", s("open")),
+                (
+                    "stdin.sha256",
+                    s(&hex_of(&maknae_crypto::sha256(b"sentinel-807-stdin"))),
+                ),
+            ] {
+                ob.params.insert(k.into(), v);
+            }
+            let mut lc = LaunchCredentials::new([1; 16]);
+            if creds {
+                ob.params.insert(
+                    "credential.delivery".into(),
+                    WireAttr::Set(vec!["git-credential-file".into()]),
+                );
+                ob.params
+                    .insert("credential.server".into(), s("github.com"));
+                MaknaeSecretBytes::new(Zeroizing::new(TOKEN.to_vec()))
+                    .unwrap()
+                    .into_delivered()
+                    .deliver_to(&mut lc, CredentialSlot::GitCredentialHelper)
+                    .unwrap();
+            }
+            for (k, v) in extra {
+                ob.params.insert((*k).into(), v.clone());
+            }
+            if !stdin {
+                ob.params.remove("stdin.sha256");
+            }
+            let signed = self.rig.sign(ob);
+            let inputs = LaunchInputs {
+                stdin: stdin.then(|| Zeroizing::new(b"sentinel-807-stdin".to_vec())),
+                files,
+            };
+            let reg = self.gate.register(LAUNCHER, LaunchSeq(1)).unwrap();
+            let admitted = self
+                .gate
+                .admit(&reg, &signed, &lc, &inputs, Some(&workspace))
+                .unwrap();
+            let credentials = lc.lock_in_ram(&RamLocks::traced(None).0).unwrap();
+            Request {
+                signed,
+                credentials,
+                inputs,
+                workspace,
+                admitted,
+            }
+        }
+
+        async fn start(&self, r: &Request) -> Result<Box<dyn Running>, TargetError> {
+            self.podman
+                .start(LaunchRequest {
+                    admitted: &r.admitted,
+                    signed: &r.signed,
+                    credentials: &r.credentials,
+                    inputs: &r.inputs,
+                    workspace: Some(&r.workspace),
+                })
+                .await
+        }
+
+        fn verbs(&self) -> Vec<String> {
+            self.exec
+                .calls()
+                .iter()
+                .map(|c| match format_of(c).as_str() {
+                    "" => verb(c),
+                    STATE => format!("{} state", verb(c)),
+                    f => format!("{} {f}", verb(c)),
+                })
+                .collect()
+        }
+
+        fn call(&self, verb_is: &str) -> ExecSpec {
+            self.exec
+                .calls()
+                .into_iter()
+                .find(|c| verb(c) == verb_is)
+                .unwrap()
+        }
+
+        fn launch_cgroup(&self) -> String {
+            format!("{UNIT}/{LAUNCH_CGROUP}{}", self.hex())
+        }
+
+        fn assert_ended(&self) {
+            assert!(!self.dir().exists(), "the launch directory is wiped");
+            assert_eq!(self.proc.paused(), [self.dir().join(PAUSE_PID)]);
+            assert!(self.verbs().iter().any(|v| v == "rm"));
+            let rm = self
+                .exec
+                .calls()
+                .into_iter()
+                .find(|c| verb(c) == "rm")
+                .unwrap();
+            let name = format!("maknae-{}", self.hex());
+            assert!(rm.args.ends_with(&[
+                "rm".into(),
+                "--force".into(),
+                "--time=0".into(),
+                name.into()
+            ]));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_steps_run_in_order_with_the_clean_environment() {
+        let b = bench();
+        let r = b.request(&[], true);
+        let mut running = b.start(&r).await.unwrap();
+        assert_eq!(
+            b.verbs(),
+            [
+                "pull",
+                "verify-attestation",
+                "create",
+                "init",
+                "inspect {{.State.Pid}}",
+                "inspect {{.State.Pid}}",
+                "start"
+            ]
+        );
+        let dirs = SpawnDirs::within(&b.dir());
+        let roots = Roots::within(&b.dir());
+        let store = format!(
+            "--storage-opt=additionalimagestore={}",
+            b.rig.state_dir().join("state/storage").display()
+        );
+        let mut pulled = Roots {
+            root: b.rig.state_dir().join("state/storage"),
+            runroot: b.runtime.join(STORE_RUNROOT),
+        }
+        .args();
+        pulled.push(format!("--tmpdir={}", b.runtime.join(STORE_TMP).display()).into());
+        let pull_tmp = b.rig.state_dir().join("state/pull-tmp");
+        let pull_conf = dirs.config.join("containers/pull.conf");
+        let mut pull_env = spawn_env(&dirs);
+        for (k, v) in pull_env.iter_mut() {
+            match *k {
+                "TMPDIR" => *v = pull_tmp.clone().into_os_string(),
+                "CONTAINERS_CONF" => *v = pull_conf.clone().into_os_string(),
+                _ => {}
+            }
+        }
+        for call in b.exec.calls() {
+            match verb(&call).as_str() {
+                "pull" => assert_eq!(call.env, pull_env),
+                _ => assert_eq!(call.env, spawn_env(&dirs)),
+            }
+            match verb(&call).as_str() {
+                "verify-attestation" => assert_eq!(call.program, Program::Cosign),
+                "pull" => {
+                    assert_eq!(call.program, Program::Podman);
+                    assert!(call.args.starts_with(&pulled), "{:?}", call.args);
+                    assert!(!call.args.contains(&store.clone().into()));
+                }
+                _ => {
+                    assert_eq!(call.program, Program::Podman);
+                    assert!(call.args.starts_with(&roots.args()), "{:?}", call.args);
+                    assert!(call.args.contains(&store.clone().into()), "{:?}", call.args);
+                    assert!(call.args.contains(&"--cgroup-manager=cgroupfs".into()));
+                }
+            }
+        }
+        let mode = std::fs::metadata(&pull_tmp).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let conf = std::fs::read_to_string(&pull_conf).unwrap();
+        let want = format!("image_copy_tmp_dir = \"{}\"\n", pull_tmp.display());
+        assert!(conf.contains(&want), "{conf}");
+        assert_eq!(
+            conf.replace(&want, ""),
+            crate::podman::conf::containers_conf()
+        );
+        assert!(
+            b.placed_at_pull.lock().unwrap().is_empty(),
+            "nothing of the subject's is placed before the pull: {:?}",
+            b.placed_at_pull.lock().unwrap()
+        );
+        for placed in ["env", "credentials", "stdin"] {
+            assert!(b.dir().join(placed).exists(), "{placed}");
+        }
+        let copy = dirs.config.join("keys/0.cosign");
+        assert_eq!(std::fs::read(&copy).unwrap(), KEY);
+        assert!(b.dir().join(PAUSE_PID).parent().unwrap().is_dir());
+        let policy = dirs.config.join(crate::podman::conf::POLICY_COSIGN);
+        let want = format!("--signature-policy={}", policy.display());
+        assert!(b.call("pull").args.contains(&want.into()));
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&policy).unwrap()).unwrap();
+        assert_eq!(
+            written["transports"]["docker"]["reg.example/rust"][0]["keyPaths"],
+            serde_json::json!([copy])
+        );
+        assert!(b
+            .call("verify-attestation")
+            .args
+            .contains(&copy.clone().into_os_string()));
+        let start = b.exec.calls().pop().unwrap();
+        let name = format!("maknae-{}", b.hex());
+        assert!(start.args.ends_with(&[
+            "start".into(),
+            "--attach".into(),
+            "--interactive".into(),
+            name.clone().into()
+        ]));
+        let stdin = start.stdin.clone().unwrap();
+        assert!(stdin.starts_with(b.dir()));
+        assert_eq!(std::fs::read(&stdin).unwrap(), b"sentinel-807-stdin");
+        assert_eq!(*b.seen_conf.lock().unwrap(), [(true, false)]);
+        let create = &b.call("create").args;
+        assert!(create.contains(&format!("--name={name}").into()));
+        assert!(create.contains(&format!("--cgroup-parent={}", b.launch_cgroup()).into()));
+        let volume = b
+            .rig
+            .state_dir()
+            .join("state/volumes/task-0a1b/cargo_target");
+        let mode = std::fs::metadata(&volume).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "the volume exists before create");
+        let mut reached: Vec<PathBuf> = b
+            .proc
+            .reached()
+            .into_iter()
+            .filter(|(pid, _)| *pid == 4242)
+            .map(|(_, p)| p)
+            .collect();
+        reached.sort();
+        let mut want = vec![
+            PathBuf::from(CONTAINER_HOME),
+            PathBuf::from(CONTAINER_CREDENTIALS),
+            PathBuf::from("/tmp"),
+            b.ws.clone(),
+            b.ws.join(".env"),
+        ];
+        want.sort();
+        assert_eq!(reached, want);
+        assert_eq!(
+            b.cgroup.calls()[..2],
+            [
+                CgroupCall::Child(b.launch_cgroup()),
+                CgroupCall::Enable(
+                    b.launch_cgroup(),
+                    CONTROLLERS.iter().map(|c| c.to_string()).collect()
+                ),
+            ]
+        );
+        assert!(b.dir().is_dir(), "the launch directory lives while it runs");
+
+        assert_eq!(running.wait().await, Ok(7));
+        let verbs = b.verbs();
+        assert_eq!(verbs[7..], ["inspect state", "rm"]);
+        b.assert_ended();
+        assert_eq!(
+            b.cgroup.calls()[2..],
+            [
+                CgroupCall::Signal(b.launch_cgroup(), Signal::Term),
+                CgroupCall::Populated(b.launch_cgroup()),
+                CgroupCall::Kill(b.launch_cgroup()),
+                CgroupCall::RemoveSubtree(b.launch_cgroup()),
+            ]
+        );
+        running.kill().await;
+        assert_eq!(b.verbs().len(), 9, "a second end does nothing more");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kill_ends_the_launch_without_reading_an_exit() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        let before = tokio::time::Instant::now();
+        running.kill().await;
+        assert!(
+            before.elapsed() < POPULATED_POLL,
+            "an emptied cgroup is not waited on"
+        );
+        assert_eq!(b.verbs()[7..], ["rm"]);
+        assert_eq!(b.exec.kills(), 1, "the attached start is killed");
+        b.assert_ended();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_attach_takes_stdin_only_when_one_is_placed() {
+        let b = bench();
+        let r = b.request_full(&[], false, Vec::new(), false);
+        let _running = b.start(&r).await.unwrap();
+        let start = b.exec.calls().pop().unwrap();
+        let name = format!("maknae-{}", b.hex());
+        assert!(start
+            .args
+            .ends_with(&["start".into(), "--attach".into(), name.into()]));
+        assert_eq!(start.stdin, None);
+        assert!(!b.call("create").args.contains(&"--interactive".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_exit_code_is_taken_only_from_a_container_that_ran_and_exited() {
+        let cases = [
+            ("exited false 7\n", Ok(7)),
+            ("exited false 0\n", Ok(0)),
+            ("created true 0\n", Err(TargetError::Runtime)),
+            ("exited true 0\n", Err(TargetError::Runtime)),
+            ("running false 0\n", Ok(UNKNOWN_EXIT)),
+            ("stopped true 0\n", Err(TargetError::Runtime)),
+            ("exited false x\n", Ok(UNKNOWN_EXIT)),
+            ("exited false\n", Ok(UNKNOWN_EXIT)),
+            ("\n", Ok(UNKNOWN_EXIT)),
+        ];
+        for (state, want) in cases {
+            let b = bench();
+            let r = b.request(&[], false);
+            let mut running = b.start(&r).await.unwrap();
+            *b.state.lock().unwrap() = state;
+            assert_eq!(running.wait().await, want, "{state:?}");
+            b.assert_ended();
+        }
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        *b.pids.lock().unwrap() = vec![];
+        *b.fail.lock().unwrap() = Some("inspect");
+        assert_eq!(running.wait().await, Ok(UNKNOWN_EXIT));
+        b.assert_ended();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_exit_code_waits_out_the_stopped_state() {
+        let reads = (EXIT_WINDOW.as_millis() / EXIT_POLL.as_millis()) as u32;
+        for (stopped, want) in [(1, Ok(7)), (reads - 1, Ok(7)), (reads, Ok(UNKNOWN_EXIT))] {
+            let b = bench();
+            let r = b.request(&[], false);
+            let mut running = b.start(&r).await.unwrap();
+            *b.stopped_for.lock().unwrap() = stopped;
+            let before = tokio::time::Instant::now();
+            assert_eq!(running.wait().await, want, "{stopped}");
+            let took = before.elapsed();
+            assert!(took >= EXIT_POLL * stopped.min(reads - 1), "{stopped}");
+            assert!(took < EXIT_WINDOW, "{stopped}: {took:?}");
+            let asked = b
+                .exec
+                .calls()
+                .iter()
+                .filter(|c| format_of(c) == STATE)
+                .count();
+            assert_eq!(asked as u32, stopped.min(reads - 1) + 1, "{stopped}");
+            b.assert_ended();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_deadline_bounds_every_read_of_the_exit() {
+        let mut b = bench();
+        let read = Duration::from_secs(3);
+        b.podman.exec = Arc::new(b.exec.clone().delayed(read));
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        *b.stopped_for.lock().unwrap() = u32::MAX;
+        let kills = b.exec.kills();
+        assert_eq!(running.wait().await, Ok(UNKNOWN_EXIT));
+        let asked = b
+            .exec
+            .calls()
+            .iter()
+            .filter(|c| format_of(c) == STATE)
+            .count();
+        assert_eq!(
+            asked, 3,
+            "reads end at 3.1 s, 6.2 s and 9.3 s; the fourth is cut at 10 s"
+        );
+        assert_eq!(b.exec.kills(), kills + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attach_that_ends_first_reads_the_state_before_any_signal() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        *b.state.lock().unwrap() = "running false 0\n";
+        b.cgroup.set_populated(true);
+        assert_eq!(running.wait().await, Ok(UNKNOWN_EXIT));
+        assert_eq!(
+            *b.state_at.lock().unwrap(),
+            Some(2),
+            "{:?}",
+            b.cgroup.calls()
+        );
+        assert_eq!(
+            b.cgroup.calls()[2],
+            CgroupCall::Signal(b.launch_cgroup(), Signal::Term)
+        );
+        assert!(b
+            .cgroup
+            .calls()
+            .contains(&CgroupCall::Kill(b.launch_cgroup())));
+        b.assert_ended();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_still_populated_cgroup_is_killed_after_the_grace() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        b.cgroup.set_populated(true);
+        let before = tokio::time::Instant::now();
+        running.kill().await;
+        assert!(before.elapsed() >= POPULATED_POLL * GRACE_POLLS);
+        let polls = b
+            .cgroup
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, CgroupCall::Populated(_)))
+            .count();
+        assert_eq!(polls, 100);
+        assert!(before.elapsed() < POPULATED_POLL * (GRACE_POLLS + 2));
+        assert!(b
+            .cgroup
+            .calls()
+            .contains(&CgroupCall::Kill(b.launch_cgroup())));
+    }
+
+    async fn refused(b: &Bench, r: &Request) -> TargetError {
+        match b.start(r).await {
+            Ok(_) => panic!("the launch started"),
+            Err(e) => e,
+        }
+    }
+
+    fn made(step: Step) -> (bool, bool, bool) {
+        let at = |s: Step| STEPS.iter().position(|t| *t == s).unwrap();
+        let i = at(step);
+        (
+            i > at(Step::Place),
+            i > at(Step::Create),
+            i > at(Step::Created),
+        )
+    }
+
+    impl Bench {
+        fn assert_made(&self, what: &str, (placed, created, cgroup): (bool, bool, bool)) {
+            let rms = self.verbs().iter().filter(|v| *v == "rm").count();
+            assert_eq!(rms, usize::from(created), "{what}: rm {:?}", self.verbs());
+            let paused = match placed {
+                true => vec![self.dir().join(PAUSE_PID)],
+                false => vec![],
+            };
+            assert_eq!(self.proc.paused(), paused, "{what}: pause");
+            assert!(!self.dir().exists(), "{what}: the launch directory is gone");
+            let removed = self
+                .cgroup
+                .calls()
+                .contains(&CgroupCall::RemoveSubtree(self.launch_cgroup()));
+            assert_eq!(removed, cgroup, "{what}: cgroup {:?}", self.cgroup.calls());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_before_each_step_stops_without_starting() {
+        for step in STEPS {
+            let b = bench();
+            let r = b.request(&[], true);
+            let gate = Arc::clone(&b.gate);
+            b.podman.switches.on(step, move || {
+                gate.stop_all(LAUNCHER, LaunchSeq(1));
+            });
+            assert_eq!(refused(&b, &r).await, TargetError::Stopped, "{step:?}");
+            assert!(!b.verbs().iter().any(|v| v == "start"), "{step:?}");
+            b.assert_made(&format!("{step:?}"), made(step));
+        }
+        let b = bench();
+        let r = b.request(&[], false);
+        b.gate.stop_all(LAUNCHER, LaunchSeq(1));
+        assert_eq!(refused(&b, &r).await, TargetError::Stopped);
+        assert!(b.exec.calls().is_empty());
+        assert!(!b.dir().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mistyped_parameter_refuses_rather_than_reading_as_absent() {
+        let mask = format!("{}/**/*.pem", bench().ws.display());
+        let cases: [(&str, WireAttr, TargetError); 2] = [
+            ("workspace.mask", s(&mask), TargetError::Mask),
+            (
+                "credential.server",
+                l(&["github.com"]),
+                TargetError::Placement,
+            ),
+        ];
+        for (key, value, want) in cases {
+            let b = bench();
+            let r = b.request(&[(key, value)], false);
+            assert_eq!(refused(&b, &r).await, want, "{key}");
+            assert!(!b.verbs().iter().any(|v| v == "create"), "{key}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_masks_are_walked_after_the_image_is_checked() {
+        let b = bench();
+        let r = b.request(&[("workspace.mask", l(&["[unclosed"]))], true);
+        assert_eq!(refused(&b, &r).await, TargetError::Mask);
+        assert_eq!(b.verbs(), ["pull", "verify-attestation"]);
+        let at = |s: Step| STEPS.iter().position(|t| *t == s).unwrap();
+        assert_eq!(at(Step::Walk), at(Step::Image) + 1);
+        assert_eq!(at(Step::Inputs), at(Step::Walk) + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_during_a_runtime_call_kills_it() {
+        let cases: [(&str, u64, &[&str], Step); 3] = [
+            ("pull", 5, &[], Step::Image),
+            ("attestation", 15, &["pull"], Step::Image),
+            (
+                "create",
+                25,
+                &["pull", "verify-attestation", "rm"],
+                Step::Created,
+            ),
+        ];
+        for (what, at, verbs, step) in cases {
+            let b = bench_with(Duration::from_secs(10));
+            let r = b.request(&[], false);
+            let gate = Arc::clone(&b.gate);
+            let cut = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(at)).await;
+                gate.stop_all(LAUNCHER, LaunchSeq(1));
+            });
+            assert_eq!(refused(&b, &r).await, TargetError::Stopped, "{what}");
+            cut.await.unwrap();
+            assert_eq!(b.exec.kills(), 1, "the running {what} is killed");
+            assert_eq!(b.verbs(), verbs, "{what}");
+            b.assert_made(what, made(step));
+        }
+    }
+
+    type Setup = fn(&Bench) -> Request;
+
+    #[tokio::test(start_paused = true)]
+    async fn start_cleans_up_when_a_later_step_fails() {
+        let cases: [(&str, Setup, TargetError, Step); 18] = [
+            (
+                "drop-in",
+                |b| {
+                    let drop_ins = b.rig.state_dir().join("drop-ins");
+                    std::fs::create_dir(&drop_ins).unwrap();
+                    std::fs::write(
+                        drop_ins.join("50-search.conf"),
+                        "unqualified-search-registries = [\"docker.io\"]\n",
+                    )
+                    .unwrap();
+                    b.request(&[], true)
+                },
+                TargetError::Runtime,
+                Step::DropIn,
+            ),
+            (
+                "walk",
+                |b| b.request(&[("workspace.mask", l(&["[unclosed"]))], true),
+                TargetError::Mask,
+                Step::Walk,
+            ),
+            (
+                "configure",
+                |b| {
+                    let config = b.dir().join(CONFIG_DIR);
+                    b.podman.switches.on(Step::Configure, move || {
+                        std::fs::write(config, b"sentinel-807").unwrap();
+                    });
+                    b.request(&[], true)
+                },
+                TargetError::Runtime,
+                Step::Configure,
+            ),
+            (
+                "key file",
+                |b| {
+                    std::fs::remove_file(b.keys.join("site.pub")).unwrap();
+                    b.request(&[], true)
+                },
+                TargetError::Image,
+                Step::Image,
+            ),
+            (
+                "image ref",
+                |b| b.request(&[("image.ref", s("reg.example/rust:latest"))], true),
+                TargetError::Render,
+                Step::Image,
+            ),
+            (
+                "pull",
+                |b| {
+                    *b.fail.lock().unwrap() = Some("pull");
+                    b.request(&[], true)
+                },
+                TargetError::Image,
+                Step::Image,
+            ),
+            (
+                "attestation",
+                |b| {
+                    *b.fail.lock().unwrap() = Some("verify-attestation");
+                    b.request(&[], true)
+                },
+                TargetError::Image,
+                Step::Image,
+            ),
+            (
+                "inputs",
+                |b| {
+                    let stdin = b.dir().join("stdin");
+                    b.podman.switches.on(Step::Inputs, move || {
+                        std::fs::write(stdin, b"sentinel-807").unwrap();
+                    });
+                    b.request(&[], true)
+                },
+                TargetError::Placement,
+                Step::Inputs,
+            ),
+            (
+                "render",
+                |b| b.request(&[("isolation", s("vm"))], true),
+                TargetError::Render,
+                Step::Render,
+            ),
+            (
+                "volumes",
+                |b| {
+                    let volumes = b.rig.state_dir().join("state/volumes");
+                    std::fs::write(volumes.join("task-0a1b"), b"sentinel-807").unwrap();
+                    b.request(&[], true)
+                },
+                TargetError::Runtime,
+                Step::Volumes,
+            ),
+            (
+                "create",
+                |b| {
+                    *b.fail.lock().unwrap() = Some("create");
+                    b.request(&[], true)
+                },
+                TargetError::Runtime,
+                Step::Created,
+            ),
+            (
+                "cgroup child",
+                |b| {
+                    b.cgroup.fail(CgroupOp::Child);
+                    b.request(&[], true)
+                },
+                TargetError::Runtime,
+                Step::Created,
+            ),
+            (
+                "enable controllers",
+                |b| {
+                    b.cgroup.fail(CgroupOp::Enable);
+                    b.request(&[], true)
+                },
+                TargetError::Runtime,
+                Step::Enable,
+            ),
+            (
+                "init",
+                |b| {
+                    *b.fail.lock().unwrap() = Some("init");
+                    b.request(&[], true)
+                },
+                TargetError::Runtime,
+                Step::Init,
+            ),
+            (
+                "pid",
+                |b| {
+                    *b.fail.lock().unwrap() = Some("inspect");
+                    b.request(&[], true)
+                },
+                TargetError::Runtime,
+                Step::Pid,
+            ),
+            (
+                "reach",
+                |b| {
+                    b.overrides
+                        .lock()
+                        .unwrap()
+                        .insert(CONTAINER_HOME.into(), b.ws.join("absent"));
+                    b.request(&[], true)
+                },
+                TargetError::Mount,
+                Step::Pid,
+            ),
+            (
+                "pid re-read",
+                |b| {
+                    *b.pids.lock().unwrap() = vec![PID, "4243\n"];
+                    b.request(&[], true)
+                },
+                TargetError::Mount,
+                Step::Pid,
+            ),
+            (
+                "start",
+                |b| {
+                    *b.fail.lock().unwrap() = Some("start");
+                    b.request(&[], true)
+                },
+                TargetError::Runtime,
+                Step::Start,
+            ),
+        ];
+        for (what, setup, error, at) in cases {
+            let b = bench();
+            let r = setup(&b);
+            assert_eq!(refused(&b, &r).await, error, "{what}");
+            b.assert_made(what, made(at));
+        }
+    }
+
+    #[test]
+    fn places_sweep_the_pull_staging_directory() {
+        let rig = rig();
+        let runtime = rig.work_dir("runtime");
+        let state = rig.work_dir("state");
+        let stale = state.join(PULL_TMP);
+        std::fs::create_dir_all(stale.join("container_images_storage1")).unwrap();
+        std::fs::write(
+            stale.join("container_images_storage1/blob"),
+            b"sentinel-807-layer",
+        )
+        .unwrap();
+        let places = Places::open(&private(&runtime), &runtime, &private(&state), &state).unwrap();
+        assert_eq!(places.pull_tmp, stale);
+        assert_eq!(std::fs::read_dir(&stale).unwrap().count(), 0);
+        let mode = std::fs::metadata(&stale).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_spawn_that_fails_is_a_runtime_refusal() {
+        let b = bench();
+        let r = b.request(&[], false);
+        *b.pids.lock().unwrap() = vec![PID, "x\n"];
+        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        b.assert_ended();
+        let b = bench();
+        let r = b.request(&[], false);
+        *b.pids.lock().unwrap() = vec!["0\n"];
+        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_registry_drop_in_refuses_before_anything_is_placed() {
+        let b = bench();
+        let drop_ins = b.rig.state_dir().join("drop-ins");
+        std::fs::create_dir(&drop_ins).unwrap();
+        std::fs::write(
+            drop_ins.join("50-search.conf"),
+            "unqualified-search-registries = [\"docker.io\"]\n",
+        )
+        .unwrap();
+        let r = b.request(&[], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert!(b.exec.calls().is_empty());
+        assert!(!b.dir().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mount_mismatch_removes_the_container_and_refuses() {
+        type Swap = fn(&Bench) -> (PathBuf, PathBuf);
+        let cases: [(&str, Swap); 4] = [
+            ("workspace", |b| (b.ws.clone(), b.rig.work_dir("elsewhere"))),
+            ("credentials", |b| {
+                (CONTAINER_CREDENTIALS.into(), b.ws.clone())
+            }),
+            ("home", |b| (CONTAINER_HOME.into(), b.ws.clone())),
+            ("tmp", |b| ("/tmp".into(), b.ws.clone())),
+        ];
+        for (what, swap) in cases {
+            let b = bench();
+            let r = b.request(&[], true);
+            let (at, to) = swap(&b);
+            b.overrides.lock().unwrap().insert(at, to);
+            assert_eq!(refused(&b, &r).await, TargetError::Mount, "{what}");
+            assert!(!b.verbs().iter().any(|v| v == "start"), "{what}");
+            b.assert_ended();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unmasked_target_after_init_refuses() {
+        let b = bench();
+        let r = b.request(&[], false);
+        b.overrides
+            .lock()
+            .unwrap()
+            .insert(b.ws.join(".env"), b.ws.join(".env"));
+        assert_eq!(refused(&b, &r).await, TargetError::Mount);
+        b.assert_ended();
+        let b = bench();
+        let r = b.request(&[], false);
+        let dir = b.dir();
+        b.overrides
+            .lock()
+            .unwrap()
+            .insert(b.ws.join(".env"), dir.join(EMPTY_DIR));
+        assert_eq!(
+            refused(&b, &r).await,
+            TargetError::Mount,
+            "a file masked by a dir"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mask_ancestor_replaced_after_the_walk_refuses() {
+        for swapped in [true, false] {
+            let b = bench();
+            std::fs::create_dir_all(b.ws.join("a/b")).unwrap();
+            std::fs::write(b.ws.join("a/b/secret"), b"sentinel-807-secret").unwrap();
+            let mask = format!("{}/a/b/secret", b.ws.display());
+            let r = b.request(&[("workspace.mask", l(&[&mask]))], false);
+            if swapped {
+                b.overrides
+                    .lock()
+                    .unwrap()
+                    .insert(b.ws.join("a/b"), b.rig.work_dir("fresh"));
+                assert_eq!(refused(&b, &r).await, TargetError::Mount);
+                b.assert_ended();
+            } else {
+                b.start(&r).await.unwrap();
+                let reached: Vec<PathBuf> = b.proc.reached().into_iter().map(|(_, p)| p).collect();
+                for up in ["a", "a/b"] {
+                    assert!(reached.contains(&b.ws.join(up)), "{up}");
+                }
+            }
+        }
+    }
+
+    impl Bench {
+        async fn masks_of(&self, pattern: &str) -> Result<MaskSet, TargetError> {
+            let mask = format!("{}/{pattern}", self.ws.display());
+            let r = self.request(&[("workspace.mask", l(&[&mask]))], false);
+            self.podman
+                .masks(&LaunchRequest {
+                    admitted: &r.admitted,
+                    signed: &r.signed,
+                    credentials: &r.credentials,
+                    inputs: &r.inputs,
+                    workspace: Some(&r.workspace),
+                })
+                .await
+        }
+    }
+
+    fn not_utf8(name: &[u8]) -> PathBuf {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(name))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_name_that_is_not_utf8_under_a_mask_refuses() {
+        let b = bench();
+        let key = not_utf8(b"key\xff.pem");
+        std::fs::write(b.ws.join(&key), b"sentinel-807-key").unwrap();
+        std::fs::write(b.ws.join("plain.txt"), b"sentinel-807-plain").unwrap();
+        assert_eq!(b.masks_of("**/*.pem").await, Err(TargetError::Mask));
+        let b = bench();
+        std::fs::write(b.ws.join(&key), b"sentinel-807-key").unwrap();
+        assert_eq!(
+            b.masks_of("**/*.txt").await,
+            Err(TargetError::Mask),
+            "a name no pattern can be evaluated against counts as a match"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_directory_name_that_is_not_utf8_refuses_the_launch() {
+        let b = bench();
+        let dir = not_utf8(b"d\xff");
+        std::fs::create_dir_all(b.ws.join(&dir)).unwrap();
+        std::fs::write(b.ws.join(&dir).join("key.pem"), b"sentinel-807-key").unwrap();
+        let mask = format!("{}/**/*.pem", b.ws.display());
+        let r = b.request(&[("workspace.mask", l(&[&mask]))], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Mask);
+        assert!(!b.verbs().iter().any(|v| v == "create"));
+        assert!(!b.dir().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_name_that_is_not_utf8_refuses_as_a_masked_link() {
+        let b = bench();
+        std::fs::write(b.ws.join("key.pem"), b"sentinel-807-key").unwrap();
+        std::os::unix::fs::symlink("key.pem", b.ws.join(not_utf8(b"alias\xff.pem"))).unwrap();
+        let mask = format!("{}/**/*.pem", b.ws.display());
+        let r = b.request(&[("workspace.mask", l(&[&mask]))], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Mask);
+        assert!(!b.verbs().iter().any(|v| v == "create"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signed_workspace_without_its_descriptor_is_refused() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let masks = b
+            .podman
+            .masks(&LaunchRequest {
+                admitted: &r.admitted,
+                signed: &r.signed,
+                credentials: &r.credentials,
+                inputs: &r.inputs,
+                workspace: None,
+            })
+            .await;
+        assert_eq!(masks, Err(TargetError::Mask));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signed_input_file_is_placed_under_its_digest() {
+        let b = bench();
+        let body = b"sentinel-807-input";
+        let digest = hex_of(&maknae_crypto::sha256(body));
+        let r = b.request_with(
+            &[
+                ("files.path", l(&["/run/maknae/slots/body"])),
+                ("files.sha256", l(&[&digest])),
+            ],
+            false,
+            vec![(
+                "/run/maknae/slots/body".into(),
+                Zeroizing::new(body.to_vec()),
+            )],
+        );
+        let _running = b.start(&r).await.unwrap();
+        let placed = b.dir().join("inputs").join(&digest);
+        assert_eq!(std::fs::read(&placed).unwrap(), body);
+        let want = format!(
+            "--volume={}:/run/maknae/slots/body:ro,noexec,nosuid,nodev",
+            placed.display()
+        );
+        assert!(b.call("create").args.contains(&want.into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_input_file_the_obligation_does_not_name_is_never_placed() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let body = || Zeroizing::new(b"sentinel-807-input".to_vec());
+        let unnamed = LaunchInputs {
+            stdin: None,
+            files: vec![("/run/maknae/slots/other".into(), body())],
+        };
+        let mut undigested = r.signed.clone();
+        undigested
+            .params
+            .insert("files.path".into(), l(&["/run/maknae/slots/body"]));
+        let named = LaunchInputs {
+            stdin: None,
+            files: vec![("/run/maknae/slots/body".into(), body())],
+        };
+        let mut bad_digest = undigested.clone();
+        bad_digest
+            .params
+            .insert("files.sha256".into(), l(&["NOT-SHA-256"]));
+        for (signed, inputs) in [
+            (&r.signed, &unnamed),
+            (&undigested, &named),
+            (&bad_digest, &named),
+        ] {
+            let placed = b.podman.place(
+                &b.hex(),
+                &LaunchRequest {
+                    admitted: &r.admitted,
+                    signed,
+                    credentials: &r.credentials,
+                    inputs,
+                    workspace: None,
+                },
+            );
+            assert!(matches!(placed, Err(TargetError::Placement)));
+        }
+        assert!(!b.dir().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_test_pause_holds_the_launch_at_its_step_only() {
+        for (step, done) in [(Step::Image, 0), (Step::Render, 2), (Step::Created, 3)] {
+            let b = Arc::new(bench());
+            let pause = b.podman.switches.pause_at(step);
+            let started = {
+                let b = Arc::clone(&b);
+                tokio::spawn(async move {
+                    let r = b.request(&[], false);
+                    b.start(&r).await.map(drop)
+                })
+            };
+            let pause = tokio::task::spawn_blocking(move || {
+                pause.reached.recv_timeout(Duration::from_secs(5)).unwrap();
+                pause
+            })
+            .await
+            .unwrap();
+            assert_eq!(b.exec.calls().len(), done, "{step:?}");
+            pause.release.send(()).unwrap();
+            assert_eq!(started.await.unwrap(), Ok(()));
+            assert_eq!(b.verbs().len(), 7, "{step:?}: one pause, then the rest");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pid_change_during_the_check_refuses() {
+        let b = bench();
+        let r = b.request(&[], false);
+        *b.pids.lock().unwrap() = vec![PID, "4243\n"];
+        assert_eq!(refused(&b, &r).await, TargetError::Mount);
+        assert!(!b.verbs().iter().any(|v| v == "start"));
+        b.assert_ended();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_container_path_refuses() {
+        let b = bench();
+        let r = b.request(&[], false);
+        b.overrides
+            .lock()
+            .unwrap()
+            .insert(CONTAINER_HOME.into(), b.ws.join("absent"));
+        assert_eq!(refused(&b, &r).await, TargetError::Mount);
+    }
+
+    #[test]
+    fn the_helpers_directories_are_every_place_and_both_parents() {
+        let rig = rig();
+        let runtime = rig.work_dir("runtime");
+        let state = rig.work_dir("state");
+        let places = Places::open(&private(&runtime), &runtime, &private(&state), &state).unwrap();
+        assert_eq!(
+            places.host_dirs(),
+            [
+                runtime.join("launches"),
+                state.join("storage"),
+                runtime.join("store-runroot"),
+                runtime.join("store-tmp"),
+                state.join("pull-tmp"),
+                state.join("volumes"),
+                runtime.clone(),
+                state.clone(),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_workspace_over_one_of_the_helpers_directories_is_never_created() {
+        let mut b = bench();
+        b.podman.places.store_tmp = b.ws.clone();
+        let r = b.request(&[], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Render);
+        assert!(!b.verbs().iter().any(|v| v == "create"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_step_before_create_refuses_as_itself() {
+        let b = bench();
+        let r = b.request(&[("workspace.mask", l(&["[unclosed"]))], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Mask);
+        assert!(!b.verbs().iter().any(|v| v == "create"));
+        assert!(!b.dir().exists());
+        let b = bench();
+        std::os::unix::fs::symlink("/etc", b.ws.join("link")).unwrap();
+        let link = format!("{}/link", b.ws.display());
+        let r = b.request(&[("workspace.mask", l(&[&link]))], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Mask, "a masked link");
+        assert!(!b.verbs().iter().any(|v| v == "create"));
+        let b = bench();
+        let r = b.request(&[("isolation", s("vm"))], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Render);
+        assert_eq!(b.verbs(), ["pull", "verify-attestation"]);
+        assert!(!b.dir().exists());
+        let b = bench();
+        let r = b.request(&[("image.ref", s("-reg.example/rust"))], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Render);
+        assert!(b.exec.calls().is_empty(), "nothing is pulled but by digest");
+        let mut b = bench();
+        b.podman.places.image_store = b.rig.state_dir().join("a:b");
+        let r = b.request(&[], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Render);
+        assert!(b.exec.calls().is_empty());
+        assert!(!b.dir().exists());
+        let b = bench();
+        std::fs::create_dir(b.dir()).unwrap();
+        let r = b.request(&[], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Placement);
+        assert!(
+            b.dir().exists(),
+            "a directory it did not place is not wiped"
+        );
+        assert!(b.proc.paused().is_empty(), "nor is its pause process ended");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checks_on_with_no_keys_refuse_the_launch() {
+        for keys in [vec![], vec![("gpg", maknae_config::KeyFormat::Gpg)]] {
+            let mut b = bench();
+            b.podman.site.images.keys = keys
+                .iter()
+                .map(|(name, format)| SiteKey {
+                    path: b.keys.join(name),
+                    format: *format,
+                })
+                .collect();
+            if !keys.is_empty() {
+                std::fs::write(
+                    b.keys.join("gpg"),
+                    b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQACAQI=\n-----END PGP PUBLIC KEY BLOCK-----\n",
+                )
+                .unwrap();
+            }
+            let r = b.request(&[], true);
+            assert_eq!(refused(&b, &r).await, TargetError::Image, "{keys:?}");
+            assert!(b.exec.calls().is_empty(), "{keys:?}");
+            b.assert_made("no keys", made(Step::Image));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checks_follow_the_site_and_the_entry() {
+        let mut b = bench();
+        b.podman.site.images.signature = false;
+        b.podman.site.images.sbom = false;
+        std::fs::remove_file(b.keys.join("site.pub")).unwrap();
+        let r = b.request(&[], false);
+        let _running = b.start(&r).await.unwrap();
+        assert_eq!(b.verbs()[..2], ["pull", "create"]);
+        let config = SpawnDirs::within(&b.dir()).config;
+        assert!(config.join(crate::podman::conf::POLICY).is_file());
+        assert_eq!(std::fs::read_dir(config.join("keys")).unwrap().count(), 0);
+
+        let mut b = bench();
+        b.podman.site.images.signature = false;
+        b.podman.site.images.sbom = false;
+        let r = b.request(&[("image.verify.sbom", s("required"))], false);
+        let _running = b.start(&r).await.unwrap();
+        assert_eq!(b.verbs()[..3], ["pull", "verify-attestation", "create"]);
+        let pull = b.call("pull");
+        let policy = SpawnDirs::within(&b.dir())
+            .config
+            .join(crate::podman::conf::POLICY);
+        let want = format!("--signature-policy={}", policy.display());
+        assert!(pull.args.contains(&want.into()));
+        let written = std::fs::read_to_string(&policy).unwrap();
+        assert!(written.contains("insecureAcceptAnything"), "{written}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_plain_http_switch_reaches_the_launch_config_and_cosign() {
+        for (port, plain) in [(None, false), (Some(5807), true)] {
+            let b = bench();
+            if let Some(port) = port {
+                b.podman.switches.plain_http_registry(port);
+            }
+            let r = b.request(&[], false);
+            let _running = b.start(&r).await.unwrap();
+            let conf = std::fs::read_to_string(
+                SpawnDirs::within(&b.dir())
+                    .config
+                    .join(crate::podman::conf::REGISTRIES_CONF),
+            )
+            .unwrap();
+            assert_eq!(conf.contains("127.0.0.1:5807"), plain, "{conf}");
+            let config = SpawnDirs::within(&b.dir()).config;
+            for entry in config_tree(
+                &Roots::within(&b.dir()),
+                &b.podman.site.images.lookaside,
+                &[],
+            ) {
+                if let ConfigEntry::File(rel, body) = entry {
+                    if rel != Path::new(crate::podman::conf::REGISTRIES_CONF) {
+                        assert_eq!(
+                            std::fs::read_to_string(config.join(&rel)).unwrap(),
+                            body,
+                            "{rel:?}"
+                        );
+                    }
+                }
+            }
+            let cosign = b.call("verify-attestation");
+            assert_eq!(
+                cosign.args.contains(&"--allow-http-registry=true".into()),
+                plain
+            );
+        }
+    }
+}

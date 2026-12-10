@@ -280,9 +280,20 @@ enum DirSync {
 }
 
 impl Anchor {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn borrowed_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.fd.as_fd()
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The path the kernel reports for the held descriptor, which differs from the path
+    /// the anchor was opened by when that path ran through a symlink.
+    pub fn kernel_path(&self) -> Result<PathBuf, IoError> {
+        syscall::fd_path(&self.fd).map_err(|e| IoError::FdPathUnavailable {
+            kind: crate::checks::kind_of_errno(e),
+        })
     }
 
     /// What the capability probe found, once, at construction.
@@ -1080,16 +1091,17 @@ impl Anchor {
 
     /// The identity of the entry `name` names in this directory, never following
     /// a symlink; `None` when there is no such entry.
-    // The stat field types differ on macOS, where these casts are not no-ops.
-    #[allow(clippy::unnecessary_cast)]
     pub fn entry_identity(&self, name: &std::ffi::OsStr) -> Result<Option<EntryId>, IoError> {
         let name = self.one_component(name)?;
         match syscall::fstatat_nofollow(&self.fd, name) {
-            Ok(st) => Ok(Some(EntryId {
-                dev: st.st_dev as u64,
-                ino: st.st_ino as u64,
-                socket: st.st_mode & nix::libc::S_IFMT == nix::libc::S_IFSOCK,
-            })),
+            Ok(st) => {
+                let (dev, ino) = syscall::file_id(&st);
+                Ok(Some(EntryId {
+                    dev,
+                    ino,
+                    socket: st.st_mode & nix::libc::S_IFMT == nix::libc::S_IFSOCK,
+                }))
+            }
             Err(nix::errno::Errno::ENOENT) => Ok(None),
             Err(e) => Err(crate::checks::map_errno_no_disambiguation(
                 e,
@@ -1201,6 +1213,30 @@ mod tests {
     /// kernel reports for a descriptor on the real directory. This is the
     /// property the whole fix rests on: one resolver, so the home `~` binds to
     /// and the kernel-reported path cannot disagree in FORM.
+    #[test]
+    fn an_anchor_opened_through_a_symlink_reports_the_real_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let parent = super::resolve_dir(base.path()).unwrap().join("parent");
+        let real = parent.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = parent.with_file_name("link");
+        std::os::unix::fs::symlink(&parent, &link).unwrap();
+        let link = link.join("real");
+        let open = |p: &std::path::Path| {
+            super::open_anchor(
+                p,
+                crate::AnchorRequired {
+                    owner: None,
+                    mode_mask: None,
+                },
+                crate::StrategyPref::Auto,
+            )
+            .unwrap()
+        };
+        assert_eq!(open(&real).kernel_path().unwrap(), real);
+        assert_eq!(open(&link).kernel_path().unwrap(), real);
+    }
+
     #[test]
     fn resolve_dir_returns_the_kernel_form_through_a_symlink() {
         let base = std::env::temp_dir().join(format!("rd_link_{}", std::process::id()));

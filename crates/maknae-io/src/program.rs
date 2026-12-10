@@ -23,10 +23,12 @@ pub enum Program {
     Stat,
     Nft,
     Pgrep,
+    Podman,
+    Cosign,
 }
 
 impl Program {
-    pub const ALL: [Program; 19] = [
+    pub const ALL: [Program; 21] = [
         Program::SystemdCreds,
         Program::Setfacl,
         Program::Getfacl,
@@ -46,6 +48,8 @@ impl Program {
         Program::Stat,
         Program::Nft,
         Program::Pgrep,
+        Program::Podman,
+        Program::Cosign,
     ];
 
     pub fn path(self) -> &'static Path {
@@ -69,6 +73,8 @@ impl Program {
             Program::Stat => "/usr/bin/stat",
             Program::Nft => "/usr/sbin/nft",
             Program::Pgrep => "/usr/bin/pgrep",
+            Program::Podman => "/usr/bin/podman",
+            Program::Cosign => "/usr/bin/cosign",
         })
     }
 }
@@ -87,6 +93,24 @@ impl std::fmt::Display for Program {
 )]
 pub fn command(program: Program) -> std::process::Command {
     std::process::Command::new(program.path())
+}
+
+/// `command` with an emptied environment and exactly `env` set.
+pub fn command_clean(program: Program, env: &[(&str, &std::ffi::OsStr)]) -> std::process::Command {
+    let mut cmd = command(program);
+    cmd.env_clear();
+    cmd.envs(env.iter().copied());
+    cmd
+}
+
+/// A regular file at the absolute `path`, followed through symlinks as exec follows them,
+/// that this process's effective ids may execute.
+pub fn executable(path: &Path) -> bool {
+    use rustix::fs::{Access, AtFlags, FileType, CWD};
+    path.is_absolute()
+        && rustix::fs::stat(path)
+            .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::RegularFile)
+        && rustix::fs::accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
 }
 
 #[cfg(test)]
@@ -114,6 +138,8 @@ mod tests {
             Program::Stat => 16,
             Program::Nft => 17,
             Program::Pgrep => 18,
+            Program::Podman => 19,
+            Program::Cosign => 20,
         }
     }
 
@@ -127,7 +153,7 @@ mod tests {
             seen[position(p)] = true;
         }
         assert!(seen.iter().all(|s| *s));
-        assert_eq!(position(Program::Pgrep), Program::ALL.len() - 1);
+        assert_eq!(position(Program::Cosign), Program::ALL.len() - 1);
     }
 
     #[test]
@@ -187,7 +213,64 @@ mod tests {
                 (Program::Stat, "/usr/bin/stat"),
                 (Program::Nft, "/usr/sbin/nft"),
                 (Program::Pgrep, "/usr/bin/pgrep"),
+                (Program::Podman, "/usr/bin/podman"),
+                (Program::Cosign, "/usr/bin/cosign"),
             ]
         );
+    }
+
+    #[test]
+    fn the_runtime_programs_are_at_fixed_paths() {
+        assert_eq!(Program::Podman.path(), Path::new("/usr/bin/podman"));
+        assert_eq!(Program::Cosign.path(), Path::new("/usr/bin/cosign"));
+    }
+
+    #[test]
+    fn command_clean_passes_only_the_named_environment() {
+        let value = std::ffi::OsStr::new("/run/maknae-launch/1001/launches/x/config");
+        let cmd = command_clean(
+            Program::Podman,
+            &[("HOME", value), ("PATH", "/usr/bin:/usr/sbin".as_ref())],
+        );
+        assert_eq!(cmd.get_program(), Program::Podman.path().as_os_str());
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert_eq!(
+            envs,
+            vec![
+                (std::ffi::OsStr::new("HOME"), Some(value)),
+                (
+                    std::ffi::OsStr::new("PATH"),
+                    Some(std::ffi::OsStr::new("/usr/bin:/usr/sbin"))
+                ),
+            ]
+        );
+        let out = command_clean(Program::Env, &[("MAKNAE_ONLY", "sentinel-807".as_ref())])
+            .output()
+            .unwrap();
+        assert_eq!(out.stdout, b"MAKNAE_ONLY=sentinel-807\n");
+    }
+
+    #[test]
+    fn only_a_regular_file_this_process_may_execute_is_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let file = |name: &str, mode: u32| {
+            let p = d.path().join(name);
+            std::fs::write(&p, b"").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        assert!(executable(&file("owner", 0o700)));
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(d.path().join("owner"), &link).unwrap();
+        assert!(executable(&link));
+        let other_only = file("other-only", 0o001);
+        if !nix::unistd::geteuid().is_root() {
+            assert!(!executable(&other_only), "an execute bit for another uid");
+        }
+        assert!(!executable(&file("plain", 0o644)));
+        assert!(!executable(d.path()));
+        assert!(!executable(&d.path().join("absent")));
+        assert!(!executable(Path::new("owner")));
     }
 }

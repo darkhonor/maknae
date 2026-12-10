@@ -157,6 +157,7 @@ pub use forges::{
 };
 #[cfg(feature = "hermetic-test-seam")]
 pub use grammar::shipped_grammars;
+pub use grammar::SLOT_FILE_DIR;
 pub use grammar::{
     check_open_argv, load_grammars, shape_name_ok, slot_file_path, ArgvToken, CallRefusal,
     Constraint, DisabledGrammar, ForgeNeed, Grammar, GrammarError, GrammarLoadError, GrammarName,
@@ -165,7 +166,9 @@ pub use grammar::{
 };
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use grammar::{load_grammars_with_requirement, GrammarRequirement};
-pub use launch_file::{load_launch_file, parse_launch_file, LaunchFile, LAUNCH_FILE};
+pub use launch_file::{
+    load_launch_file, parse_launch_file, ImageChecks, KeyFormat, LaunchFile, SiteKey, LAUNCH_FILE,
+};
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use maknae_io::TargetRequired;
 pub use maknae_security::{ClassificationPolicy, Level};
@@ -200,12 +203,12 @@ pub use sensitive::{
 };
 pub use state::{MARKER_FILE, MIRROR_FILE, STATE_DIR, STORE_FILE};
 pub use tools::{
-    defined_names, duration_ms, grammar_uses, tool_entry_name_ok, tool_program_name_ok,
-    ClassLifetime, CommandForm, CredentialClass, CredentialKind, CredentialMinting,
-    CredentialNarrowing, CredentialRevokeOn, CredentialSource, Disabled, OutputToModel, Site,
-    SiteHost, ToolCommand, ToolEntry, ToolImage, ToolIsolation, ToolNetwork, ToolResources,
-    ToolVerify, ToolVolume, ToolVolumeAccess, ToolVolumeScope, ToolWorkspaceAccess, ToolsCatalog,
-    ToolsError, TOOLS_DROPIN_DIR, TOOLS_FILE, VENDOR_TOOLS_DIR,
+    defined_names, duration_ms, grammar_uses, image_ref_ok, tool_entry_name_ok,
+    tool_program_name_ok, ClassLifetime, CommandForm, CredentialClass, CredentialKind,
+    CredentialMinting, CredentialNarrowing, CredentialRevokeOn, CredentialSource, Disabled,
+    OutputToModel, Site, SiteHost, ToolCommand, ToolEntry, ToolImage, ToolIsolation, ToolNetwork,
+    ToolResources, ToolVerify, ToolVolume, ToolVolumeAccess, ToolVolumeScope, ToolWorkspaceAccess,
+    ToolsCatalog, ToolsError, TOOLS_DROPIN_DIR, TOOLS_FILE, VENDOR_TOOLS_DIR,
 };
 pub use transport::{
     content_write_bound, control_socket_path, transport_from_section, TransportConfig,

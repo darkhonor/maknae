@@ -1,0 +1,2088 @@
+//! A signed `tool.launch` obligation, the compiled sandbox baseline, the mask set and the
+//! placement, rendered as the argv of one `podman create` (#807).
+
+use maknae_config::SLOT_FILE_DIR;
+use maknae_io::mask_walk::MaskSet;
+use maknae_io::placement::PlacementView;
+use maknae_proto::{WireAttr, WireObligation};
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+
+pub const TMP_SIZE: &str = "256m";
+pub const PIDS_LIMIT: u32 = 1024;
+pub const CONTAINER_HOME: &str = "/home/maknae";
+pub const CONTAINER_CREDENTIALS: &str = "/run/maknae/credentials";
+pub const CONTAINER_NETRC: &str = "/home/maknae/.netrc";
+
+pub const RESERVED: [&str; 7] = [
+    "/proc",
+    "/sys",
+    "/dev",
+    "/tmp",
+    CONTAINER_HOME,
+    "/run/maknae",
+    "/var/run",
+];
+
+pub const RENDERED: [&str; 22] = [
+    "image.ref",
+    "isolation",
+    "network.via",
+    "workspace.mode",
+    "workspace.root",
+    "workspace.mask",
+    "executes_workspace",
+    "resources.cpus",
+    "resources.memory",
+    "program",
+    "argv",
+    "stdin.sha256",
+    "files.path",
+    "files.sha256",
+    "volumes.name",
+    "volumes.access",
+    "volumes.scope",
+    "volumes.path",
+    "ephemeral.path",
+    "task.partition",
+    "task",
+    "conversation",
+];
+
+pub const CHECKED: [&str; 12] = [
+    "invocation.id",
+    "deadline",
+    "issued",
+    "subject.uid",
+    "workspace.dev",
+    "workspace.ino",
+    "image.verify.signature",
+    "image.verify.sbom",
+    "credential",
+    "credential.source",
+    "credential.server",
+    "credential.delivery",
+];
+
+pub const NOT_RENDERED: [&str; 12] = [
+    "entry",
+    "mode",
+    "shape",
+    "grammar.sha256",
+    "shape.sha256",
+    "forge.base",
+    "forge.head",
+    "lifetime.max",
+    "timeout",
+    "output",
+    "output_to_model",
+    "network.sites",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Baseline {
+    pub uid: u32,
+    pub gid: u32,
+    pub rootless: bool,
+    pub tmp_size: &'static str,
+    pub pids_limit: u32,
+}
+
+impl Baseline {
+    pub fn new(uid: u32, gid: u32, rootless: bool) -> Self {
+        Self {
+            uid,
+            gid,
+            rootless,
+            tmp_size: TMP_SIZE,
+            pids_limit: PIDS_LIMIT,
+        }
+    }
+
+    pub fn for_helper(uid: u32, gid: u32) -> Self {
+        Self::new(uid, gid, uid != 0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub root: PathBuf,
+    pub runroot: PathBuf,
+    pub image_store: PathBuf,
+    pub cgroup_parent: String,
+    pub volumes: PathBuf,
+    pub empty_file: PathBuf,
+    pub empty_dir: PathBuf,
+    pub host_dirs: Vec<PathBuf>,
+}
+
+impl Layout {
+    pub fn roots(&self) -> super::conf::Roots {
+        super::conf::Roots {
+            root: self.root.clone(),
+            runroot: self.runroot.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenderRefusal {
+    Vm,
+    Relay,
+    NoDigest,
+    Unqualified,
+    UnknownKey(String),
+    Workspace,
+    WorkspaceOverlapsHelper,
+    Volume,
+    NoVolumeKey,
+    ReservedPath(String),
+    Separator(String),
+    Stdin,
+    Malformed(&'static str),
+}
+
+pub fn is_classified(key: &str) -> bool {
+    RENDERED.contains(&key) || CHECKED.contains(&key) || NOT_RENDERED.contains(&key)
+}
+
+struct Params<'a>(&'a BTreeMap<String, WireAttr>);
+
+impl<'a> Params<'a> {
+    fn str(&self, key: &'static str) -> Result<Option<&'a str>, RenderRefusal> {
+        match self.0.get(key) {
+            None => Ok(None),
+            Some(WireAttr::Str(s)) => Ok(Some(s)),
+            Some(_) => Err(RenderRefusal::Malformed(key)),
+        }
+    }
+
+    fn need(&self, key: &'static str) -> Result<&'a str, RenderRefusal> {
+        self.str(key)?.ok_or(RenderRefusal::Malformed(key))
+    }
+
+    fn list(&self, key: &'static str) -> Result<&'a [String], RenderRefusal> {
+        match self.0.get(key) {
+            None => Ok(&[]),
+            Some(WireAttr::List(items)) => Ok(items),
+            Some(_) => Err(RenderRefusal::Malformed(key)),
+        }
+    }
+
+    fn flag(&self, key: &'static str) -> Result<bool, RenderRefusal> {
+        match self.0.get(key) {
+            None => Ok(false),
+            Some(WireAttr::Bool(b)) => Ok(*b),
+            Some(_) => Err(RenderRefusal::Malformed(key)),
+        }
+    }
+}
+
+fn arg(parts: &[&OsStr]) -> OsString {
+    let mut out = OsString::new();
+    for part in parts {
+        out.push(part);
+    }
+    out
+}
+
+fn text(s: &str) -> &OsStr {
+    OsStr::new(s)
+}
+
+fn separator_free(path: &OsStr) -> Result<(), RenderRefusal> {
+    if path.as_bytes().iter().any(|b| matches!(b, b':' | b',')) {
+        return Err(RenderRefusal::Separator(
+            path.to_string_lossy().into_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn bind(src: &Path, dst: &Path, opts: &str) -> Result<OsString, RenderRefusal> {
+    separator_free(src.as_os_str())?;
+    separator_free(dst.as_os_str())?;
+    Ok(arg(&[
+        text("--volume="),
+        src.as_os_str(),
+        text(":"),
+        dst.as_os_str(),
+        text(":"),
+        text(opts),
+    ]))
+}
+
+fn plain_absolute(path: &str) -> bool {
+    path.strip_prefix('/').is_some_and(|rest| {
+        !rest.is_empty() && rest.split('/').all(|c| !matches!(c, "" | "." | ".."))
+    })
+}
+
+fn within(inner: &str, outer: &str) -> bool {
+    inner
+        .strip_prefix(outer)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn overlaps(a: &str, b: &str) -> bool {
+    within(a, b) || within(b, a)
+}
+
+fn mount_path<'a>(path: &'a str, workspace: Option<&str>) -> Result<&'a str, RenderRefusal> {
+    if !plain_absolute(path) {
+        return Err(RenderRefusal::Volume);
+    }
+    if RESERVED
+        .iter()
+        .copied()
+        .chain(workspace)
+        .any(|r| overlaps(path, r))
+    {
+        return Err(RenderRefusal::ReservedPath(path.to_string()));
+    }
+    Ok(path)
+}
+
+fn key_part(s: &str) -> Result<&str, RenderRefusal> {
+    if s.is_empty()
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(RenderRefusal::NoVolumeKey);
+    }
+    Ok(s)
+}
+
+fn tasker_key(partition: Option<&str>) -> Result<String, RenderRefusal> {
+    let (kind, id) = partition
+        .and_then(|p| p.split_once('/'))
+        .ok_or(RenderRefusal::NoVolumeKey)?;
+    match kind {
+        "users" | "agents" => Ok(format!("tasker-{kind}-{}", key_part(id)?)),
+        _ => Err(RenderRefusal::NoVolumeKey),
+    }
+}
+
+fn task_key(task: Option<&str>, conversation: Option<&str>) -> Result<String, RenderRefusal> {
+    match (task, conversation) {
+        (Some(task), _) => Ok(format!("task-{}", key_part(task)?)),
+        (None, Some(conversation)) => Ok(format!("session-{}", key_part(conversation)?)),
+        (None, None) => Err(RenderRefusal::NoVolumeKey),
+    }
+}
+
+fn volume_name(name: &str) -> Result<&str, RenderRefusal> {
+    if matches!(name, "" | "." | "..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(RenderRefusal::Volume);
+    }
+    Ok(name)
+}
+
+fn memory_bytes(value: &str) -> Result<u64, RenderRefusal> {
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    let (n, unit) = value.split_at(digits);
+    let (base, power): (u64, u32) = match unit {
+        "B" => (1, 0),
+        "K" | "KB" => (1000, 1),
+        "M" | "MB" => (1000, 2),
+        "G" | "GB" => (1000, 3),
+        "T" | "TB" => (1000, 4),
+        "Ki" | "KiB" => (1024, 1),
+        "Mi" | "MiB" => (1024, 2),
+        "Gi" | "GiB" => (1024, 3),
+        "Ti" | "TiB" => (1024, 4),
+        _ => return Err(RenderRefusal::Malformed("resources.memory")),
+    };
+    n.parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .and_then(|n| n.checked_mul(base.pow(power)))
+        .ok_or(RenderRefusal::Malformed("resources.memory"))
+}
+
+fn cpus(value: &str) -> Result<&str, RenderRefusal> {
+    let mut parts = value.split('.');
+    let whole = parts.next().unwrap_or_default();
+    let frac = parts.next();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let nonzero = value.bytes().any(|b| matches!(b, b'1'..=b'9'));
+    if digits(whole) && frac.is_none_or(digits) && parts.next().is_none() && nonzero {
+        return Ok(value);
+    }
+    Err(RenderRefusal::Malformed("resources.cpus"))
+}
+
+pub fn image_by_digest(image: &str) -> Result<&str, RenderRefusal> {
+    let digest = image
+        .rsplit_once("@sha256:")
+        .map(|(_, d)| d)
+        .ok_or(RenderRefusal::NoDigest)?;
+    if image.starts_with('-')
+        || digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(RenderRefusal::NoDigest);
+    }
+    if !maknae_config::image_ref_ok(image) {
+        return Err(RenderRefusal::Unqualified);
+    }
+    Ok(image)
+}
+
+fn relative(rel: &Path) -> Result<&Path, RenderRefusal> {
+    if rel.as_os_str().is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(RenderRefusal::Workspace);
+    }
+    Ok(rel)
+}
+
+fn workspace_root<'a>(
+    p: &Params<'a>,
+    layout: &Layout,
+) -> Result<Option<(&'a str, &'static str)>, RenderRefusal> {
+    let (root, access) = match (p.need("workspace.mode")?, p.str("workspace.root")?) {
+        ("none", None) => return Ok(None),
+        ("ro", Some(root)) => (root, "ro"),
+        ("rw", Some(root)) => (root, "rw"),
+        _ => return Err(RenderRefusal::Workspace),
+    };
+    let above_or_in = |r: &str| within(r, root) || (r != "/tmp" && within(root, r));
+    if !plain_absolute(root) || RESERVED.iter().any(|r| above_or_in(r)) {
+        return Err(RenderRefusal::Workspace);
+    }
+    let at = Path::new(root);
+    if layout
+        .host_dirs
+        .iter()
+        .any(|d| at.starts_with(d) || d.starts_with(at))
+    {
+        return Err(RenderRefusal::WorkspaceOverlapsHelper);
+    }
+    Ok(Some((root, access)))
+}
+
+fn workspace_args(
+    p: &Params,
+    layout: &Layout,
+    masks: &MaskSet,
+    args: &mut Vec<OsString>,
+) -> Result<Option<String>, RenderRefusal> {
+    let Some((root, access)) = workspace_root(p, layout)? else {
+        if masks.dirs.is_empty() && masks.files.is_empty() && masks.specials.is_empty() {
+            return Ok(None);
+        }
+        return Err(RenderRefusal::Workspace);
+    };
+    let exec = if p.flag("executes_workspace")? {
+        ""
+    } else {
+        "noexec,"
+    };
+    let opts = format!("{access},{exec}nosuid,nodev");
+    let root_path = Path::new(root);
+    args.push(bind(root_path, root_path, &opts)?);
+    for dir in &masks.dirs {
+        args.push(bind(
+            &layout.empty_dir,
+            &root_path.join(relative(dir)?),
+            "ro",
+        )?);
+    }
+    for file in masks.files.iter().chain(&masks.specials) {
+        args.push(bind(
+            &layout.empty_file,
+            &root_path.join(relative(file)?),
+            "ro",
+        )?);
+    }
+    Ok(Some(root.to_string()))
+}
+
+const READ_ONLY: &str = "ro,noexec,nosuid,nodev";
+
+fn input_path<'a>(
+    path: &'a str,
+    workspace: Option<&str>,
+    taken: &[&str],
+) -> Result<&'a str, RenderRefusal> {
+    if !plain_absolute(path) {
+        return Err(RenderRefusal::Malformed("files.path"));
+    }
+    let slot = path != SLOT_FILE_DIR && within(path, SLOT_FILE_DIR);
+    let reserved = !slot && RESERVED.iter().any(|r| overlaps(path, r));
+    let placed = [CONTAINER_CREDENTIALS, CONTAINER_NETRC]
+        .into_iter()
+        .chain(workspace)
+        .any(|r| overlaps(path, r));
+    if reserved || placed {
+        return Err(RenderRefusal::ReservedPath(path.to_string()));
+    }
+    if taken.iter().any(|t| overlaps(t, path)) {
+        return Err(RenderRefusal::Volume);
+    }
+    Ok(path)
+}
+
+fn input_args<'a>(
+    p: &Params<'a>,
+    placement: &PlacementView,
+    workspace: Option<&str>,
+    mut taken: Vec<&'a str>,
+    args: &mut Vec<OsString>,
+) -> Result<(), RenderRefusal> {
+    let paths = p.list("files.path")?;
+    let hashes = p.list("files.sha256")?;
+    if paths.len() != hashes.len() {
+        return Err(RenderRefusal::Malformed("files.sha256"));
+    }
+    for (path, hash) in paths.iter().zip(hashes) {
+        let path = input_path(path, workspace, &taken)?;
+        taken.push(path);
+        let (_, placed) = placement
+            .inputs
+            .iter()
+            .find(|(digest, _)| digest == hash)
+            .ok_or(RenderRefusal::Malformed("files.sha256"))?;
+        args.push(bind(placed, Path::new(path), READ_ONLY)?);
+    }
+    if let Some(dir) = &placement.credentials {
+        args.push(bind(dir, Path::new(CONTAINER_CREDENTIALS), READ_ONLY)?);
+    }
+    if let Some(netrc) = &placement.netrc {
+        args.push(bind(netrc, Path::new(CONTAINER_NETRC), READ_ONLY)?);
+    }
+    if let Some(env) = &placement.env {
+        args.push(arg(&[text("--env-file="), env.as_os_str()]));
+    }
+    Ok(())
+}
+
+fn mount_targets<'a>(
+    p: &Params<'a>,
+    workspace: Option<&str>,
+) -> Result<Vec<&'a str>, RenderRefusal> {
+    let names = p.list("volumes.name")?;
+    let paths = p.list("volumes.path")?;
+    if [
+        p.list("volumes.access")?.len(),
+        p.list("volumes.scope")?.len(),
+        paths.len(),
+    ] != [names.len(); 3]
+    {
+        return Err(RenderRefusal::Volume);
+    }
+    let mut taken: Vec<&str> = Vec::new();
+    for path in p.list("ephemeral.path")?.iter().chain(paths) {
+        let path = mount_path(path, workspace)?;
+        if taken.iter().any(|t| overlaps(t, path)) {
+            return Err(RenderRefusal::Volume);
+        }
+        taken.push(path);
+    }
+    Ok(taken)
+}
+
+struct Volume<'a> {
+    dir: PathBuf,
+    access: &'a str,
+    path: &'a str,
+}
+
+fn volumes<'a>(p: &Params<'a>) -> Result<Vec<Volume<'a>>, RenderRefusal> {
+    let names = p.list("volumes.name")?;
+    let access = p.list("volumes.access")?;
+    let scopes = p.list("volumes.scope")?;
+    let paths = p.list("volumes.path")?;
+    let mut out = Vec::new();
+    for (((name, access), scope), path) in names.iter().zip(access).zip(scopes).zip(paths) {
+        let access = match access.as_str() {
+            "ro" | "rw" => access.as_str(),
+            _ => return Err(RenderRefusal::Volume),
+        };
+        let key = match scope.as_str() {
+            "tasker" => tasker_key(p.str("task.partition")?)?,
+            "task" => task_key(p.str("task")?, p.str("conversation")?)?,
+            _ => return Err(RenderRefusal::Volume),
+        };
+        out.push(Volume {
+            dir: Path::new(&key).join(volume_name(name)?),
+            access,
+            path,
+        });
+    }
+    Ok(out)
+}
+
+pub fn volume_dirs(signed: &WireObligation) -> Result<Vec<PathBuf>, RenderRefusal> {
+    Ok(volumes(&Params(&signed.params))?
+        .into_iter()
+        .map(|v| v.dir)
+        .collect())
+}
+
+fn mount_args(p: &Params, layout: &Layout, args: &mut Vec<OsString>) -> Result<(), RenderRefusal> {
+    for path in p.list("ephemeral.path")? {
+        separator_free(OsStr::new(path))?;
+        args.push(arg(&[
+            text("--tmpfs="),
+            text(path),
+            text(":rw,noexec,nosuid,nodev,mode=0700,U"),
+        ]));
+    }
+    for volume in volumes(p)? {
+        args.push(bind(
+            &layout.volumes.join(&volume.dir),
+            Path::new(volume.path),
+            &format!("{},noexec,nosuid,nodev", volume.access),
+        )?);
+    }
+    Ok(())
+}
+
+pub fn global_args(layout: &Layout) -> Result<Vec<OsString>, RenderRefusal> {
+    separator_free(layout.image_store.as_os_str())?;
+    Ok(vec![
+        arg(&[text("--root="), layout.root.as_os_str()]),
+        arg(&[text("--runroot="), layout.runroot.as_os_str()]),
+        arg(&[
+            text("--storage-opt=additionalimagestore="),
+            layout.image_store.as_os_str(),
+        ]),
+        "--cgroup-manager=cgroupfs".into(),
+        "--events-backend=none".into(),
+        "--default-mounts-file=/dev/null".into(),
+    ])
+}
+
+fn baseline_args(base: &Baseline, layout: &Layout, name: &str) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "create".into(),
+        format!("--name={name}").into(),
+        "--pull=never".into(),
+        "--network=none".into(),
+    ];
+    if base.rootless {
+        args.push("--userns=keep-id".into());
+    }
+    args.extend(
+        [
+            format!("--user={}:{}", base.uid, base.gid),
+            "--read-only".into(),
+            "--read-only-tmpfs=false".into(),
+            "--cap-drop=all".into(),
+            "--security-opt=no-new-privileges".into(),
+            format!("--pids-limit={}", base.pids_limit),
+            format!("--cgroup-parent={}", layout.cgroup_parent),
+            "--log-driver=none".into(),
+            format!("--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={}", base.tmp_size),
+            format!("--tmpfs={CONTAINER_HOME}:rw,noexec,nosuid,nodev,mode=0700,U"),
+            format!("--env=HOME={CONTAINER_HOME}"),
+            "--entrypoint=".into(),
+            "--image-volume=ignore".into(),
+            "--no-healthcheck".into(),
+            "--systemd=false".into(),
+            "--no-hosts".into(),
+            "--http-proxy=false".into(),
+        ]
+        .map(OsString::from),
+    );
+    args
+}
+
+fn sandbox(p: &Params) -> Result<(), RenderRefusal> {
+    match p.need("isolation")? {
+        "container" => {}
+        "vm" => return Err(RenderRefusal::Vm),
+        _ => return Err(RenderRefusal::Malformed("isolation")),
+    }
+    match p.need("network.via")? {
+        "none" => Ok(()),
+        "maknae-proxy" => Err(RenderRefusal::Relay),
+        _ => Err(RenderRefusal::Malformed("network.via")),
+    }
+}
+
+pub fn render(
+    signed: &WireObligation,
+    base: &Baseline,
+    layout: &Layout,
+    placement: &PlacementView,
+    masks: &MaskSet,
+    name: &str,
+) -> Result<Vec<OsString>, RenderRefusal> {
+    if signed.id != "tool.launch" {
+        return Err(RenderRefusal::Malformed("id"));
+    }
+    if let Some(key) = signed.params.keys().find(|k| !is_classified(k)) {
+        return Err(RenderRefusal::UnknownKey(key.clone()));
+    }
+    if !plain_absolute(&layout.cgroup_parent) || within(&layout.cgroup_parent, "/sys") {
+        return Err(RenderRefusal::Malformed("cgroup_parent"));
+    }
+    let p = Params(&signed.params);
+    sandbox(&p)?;
+    let image = image_by_digest(p.need("image.ref")?)?;
+    let program = p.need("program")?;
+    let argv = p.list("argv")?;
+    let mut args = global_args(layout)?;
+    args.extend(baseline_args(base, layout, name));
+    match (p.str("stdin.sha256")?, &placement.stdin) {
+        (Some(_), Some(_)) => args.push("--interactive".into()),
+        (None, None) => {}
+        _ => return Err(RenderRefusal::Stdin),
+    }
+    let workspace = workspace_args(&p, layout, masks, &mut args)?;
+    let taken = mount_targets(&p, workspace.as_deref())?;
+    input_args(&p, placement, workspace.as_deref(), taken, &mut args)?;
+    mount_args(&p, layout, &mut args)?;
+    args.push(arg(&[
+        text("--workdir="),
+        text(workspace.as_deref().unwrap_or(CONTAINER_HOME)),
+    ]));
+    if let Some(value) = p.str("resources.cpus")? {
+        args.push(format!("--cpus={}", cpus(value)?).into());
+    }
+    if let Some(value) = p.str("resources.memory")? {
+        args.push(format!("--memory={}", memory_bytes(value)?).into());
+    }
+    args.push(image.into());
+    args.push(program.into());
+    args.extend(argv.iter().map(OsString::from));
+    Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::disallowed_methods)]
+    use super::*;
+    use maknae_io::anchor::{open_anchor, StrategyPref};
+    use maknae_io::checks::AnchorRequired;
+    use maknae_io::credential::{CredentialSlot, LaunchCredentials};
+    use maknae_io::{MaknaeSecretBytes, RamLocks, Zeroizing};
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const WS: &str = "/home/alice/ws";
+
+    fn image() -> String {
+        format!("reg.example/rust@sha256:{DIGEST}")
+    }
+
+    fn s(v: &str) -> WireAttr {
+        WireAttr::Str(v.to_string())
+    }
+
+    fn l(v: &[&str]) -> WireAttr {
+        WireAttr::List(v.iter().map(|t| (*t).to_string()).collect())
+    }
+
+    fn launch(pairs: &[(&str, WireAttr)]) -> WireObligation {
+        let mut params: BTreeMap<String, WireAttr> = [
+            ("image.ref", s(&image())),
+            ("isolation", s("container")),
+            ("network.via", s("none")),
+            ("network.sites", WireAttr::Set(Vec::new())),
+            ("workspace.mode", s("rw")),
+            ("workspace.root", s(WS)),
+            ("workspace.mask", l(&[])),
+            ("workspace.dev", WireAttr::Int(7)),
+            ("workspace.ino", WireAttr::Int(11)),
+            ("executes_workspace", WireAttr::Bool(false)),
+            ("program", s("cargo")),
+            ("argv", l(&["build", "--release"])),
+            ("volumes.name", l(&[])),
+            ("volumes.access", l(&[])),
+            ("volumes.scope", l(&[])),
+            ("volumes.path", l(&[])),
+            ("subject.uid", WireAttr::Int(1000)),
+            ("invocation.id", s("00112233445566778899aabbccddeeff")),
+            ("deadline", WireAttr::Int(10)),
+            ("issued", WireAttr::Int(1)),
+            ("entry", s("rust-build")),
+            ("mode", s("open")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        for (k, v) in pairs {
+            params.insert((*k).to_string(), v.clone());
+        }
+        WireObligation {
+            id: "tool.launch".into(),
+            params,
+            signature: None,
+        }
+    }
+
+    fn without(mut ob: WireObligation, keys: &[&str]) -> WireObligation {
+        for k in keys {
+            ob.params.remove(*k);
+        }
+        ob
+    }
+
+    fn layout() -> Layout {
+        Layout {
+            root: "/run/maknae-launch/1000/l-1/root".into(),
+            runroot: "/run/maknae-launch/1000/l-1/runroot".into(),
+            image_store: "/var/lib/maknae-launch/1000/storage".into(),
+            cgroup_parent: "/user.slice/maknae-launch@1000.service/launch-1".into(),
+            volumes: "/var/lib/maknae-launch/1000/volumes".into(),
+            empty_file: "/run/maknae-launch/1000/empty".into(),
+            empty_dir: "/run/maknae-launch/1000/empty.d".into(),
+            host_dirs: HOST_DIRS.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    const HOST_DIRS: [&str; 8] = [
+        "/run/maknae-launch/1000",
+        "/run/maknae-launch/1000/launches",
+        "/run/maknae-launch/1000/store-runroot",
+        "/run/maknae-launch/1000/store-tmp",
+        "/var/lib/maknae-launch/1000",
+        "/var/lib/maknae-launch/1000/storage",
+        "/var/lib/maknae-launch/1000/pull-tmp",
+        "/var/lib/maknae-launch/1000/volumes",
+    ];
+
+    #[test]
+    fn a_workspace_overlapping_the_helpers_own_directories_is_refused() {
+        for dir in HOST_DIRS {
+            for root in [dir.to_owned(), format!("{dir}/ws")] {
+                assert_eq!(
+                    go(&launch(&[("workspace.root", s(&root))])),
+                    Err(RenderRefusal::WorkspaceOverlapsHelper),
+                    "{root}"
+                );
+            }
+        }
+        for root in ["/var/lib/maknae-launch", "/var/lib"] {
+            assert_eq!(
+                go(&launch(&[("workspace.root", s(root))])),
+                Err(RenderRefusal::WorkspaceOverlapsHelper),
+                "{root}"
+            );
+        }
+        for root in [
+            "/var/lib/maknae-launch/100",
+            "/var/lib/maknae-launch/1000x",
+            "/var/lib/maknae-launch/1000-ws",
+            "/var/lib/maknae-launch-ws",
+            "/srv/ws",
+        ] {
+            assert!(
+                go(&launch(&[("workspace.root", s(root))])).is_ok(),
+                "{root}"
+            );
+        }
+    }
+
+    fn base() -> Baseline {
+        Baseline::new(1000, 1001, true)
+    }
+
+    #[test]
+    fn only_a_root_helper_is_rootful() {
+        assert_eq!(
+            Baseline::for_helper(1000, 1001),
+            Baseline::new(1000, 1001, true)
+        );
+        assert_eq!(Baseline::for_helper(0, 0), Baseline::new(0, 0, false));
+    }
+
+    #[test]
+    fn a_layouts_roots_are_its_root_and_runroot() {
+        assert_eq!(
+            layout().roots(),
+            crate::podman::conf::Roots::within(Path::new("/run/maknae-launch/1000/l-1"))
+        );
+    }
+
+    fn go(ob: &WireObligation) -> Result<Vec<String>, RenderRefusal> {
+        go_with(
+            ob,
+            &base(),
+            &layout(),
+            &PlacementView::default(),
+            &MaskSet::default(),
+        )
+    }
+
+    fn go_with(
+        ob: &WireObligation,
+        base: &Baseline,
+        layout: &Layout,
+        placement: &PlacementView,
+        masks: &MaskSet,
+    ) -> Result<Vec<String>, RenderRefusal> {
+        render(ob, base, layout, placement, masks, "maknae-l-1")
+            .map(|args| args.into_iter().map(|a| a.into_string().unwrap()).collect())
+    }
+
+    fn has(args: &[String], want: &str) -> bool {
+        args.iter().any(|a| a == want)
+    }
+
+    fn volumes(args: &[String]) -> Vec<&str> {
+        args.iter()
+            .filter_map(|a| a.strip_prefix("--volume="))
+            .collect()
+    }
+
+    fn masks() -> MaskSet {
+        MaskSet {
+            dirs: vec!["secrets".into(), "a/b".into()],
+            files: vec![".env".into(), "app/.env".into()],
+            specials: vec!["run/sock".into()],
+            ancestors: Vec::new(),
+        }
+    }
+
+    fn placed() -> PlacementView {
+        PlacementView {
+            dir: "/run/maknae-launch/1000/l-1/placed".into(),
+            env: Some("/run/maknae-launch/1000/l-1/placed/env".into()),
+            credentials: Some("/run/maknae-launch/1000/l-1/placed/credentials".into()),
+            netrc: Some("/run/maknae-launch/1000/l-1/placed/netrc".into()),
+            stdin: None,
+            inputs: vec![(
+                DIGEST.to_string(),
+                format!("/run/maknae-launch/1000/l-1/placed/inputs/{DIGEST}").into(),
+            )],
+        }
+    }
+
+    fn fed() -> PlacementView {
+        PlacementView {
+            stdin: Some("/run/maknae-launch/1000/l-1/placed/stdin".into()),
+            ..placed()
+        }
+    }
+
+    fn rust_build() -> WireObligation {
+        launch(&[
+            ("volumes.name", l(&["cargo_registry", "cargo_target"])),
+            ("volumes.access", l(&["rw", "rw"])),
+            ("volumes.scope", l(&["tasker", "task"])),
+            (
+                "volumes.path",
+                l(&["/usr/local/cargo/registry", "/var/cache/cargo-target"]),
+            ),
+            ("ephemeral.path", l(&["/root", "/var/lib/gh"])),
+            ("task.partition", s("users/1000")),
+            ("conversation", s("c0ffee-01")),
+            ("resources.cpus", s("2.5")),
+            ("resources.memory", s("1Gi")),
+        ])
+    }
+
+    fn fixtures() -> Vec<(WireObligation, Baseline, PlacementView, MaskSet)> {
+        let rootful = Baseline::new(1000, 1001, false);
+        let shaped = launch(&[
+            ("stdin.sha256", s(DIGEST)),
+            ("files.path", l(&["/run/maknae/slots/body"])),
+            ("files.sha256", l(&[DIGEST])),
+            ("workspace.mode", s("ro")),
+            ("executes_workspace", WireAttr::Bool(true)),
+        ]);
+        let none = without(
+            launch(&[("workspace.mode", s("none"))]),
+            &["workspace.root", "workspace.dev", "workspace.ino"],
+        );
+        vec![
+            (
+                launch(&[]),
+                base(),
+                PlacementView::default(),
+                MaskSet::default(),
+            ),
+            (launch(&[]), rootful.clone(), placed(), masks()),
+            (shaped.clone(), base(), fed(), masks()),
+            (shaped, rootful, fed(), MaskSet::default()),
+            (rust_build(), base(), placed(), masks()),
+            (none, base(), PlacementView::default(), MaskSet::default()),
+        ]
+    }
+
+    fn baseline_args(rootless: bool) -> Vec<String> {
+        let mut want = vec![
+            "--root=/run/maknae-launch/1000/l-1/root",
+            "--runroot=/run/maknae-launch/1000/l-1/runroot",
+            "--storage-opt=additionalimagestore=/var/lib/maknae-launch/1000/storage",
+            "--cgroup-manager=cgroupfs",
+            "--events-backend=none",
+            "--default-mounts-file=/dev/null",
+            "create",
+            "--name=maknae-l-1",
+            "--pull=never",
+            "--network=none",
+        ];
+        if rootless {
+            want.push("--userns=keep-id");
+        }
+        want.extend([
+            "--user=1000:1001",
+            "--read-only",
+            "--read-only-tmpfs=false",
+            "--cap-drop=all",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=1024",
+            "--cgroup-parent=/user.slice/maknae-launch@1000.service/launch-1",
+            "--log-driver=none",
+            "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m",
+            "--tmpfs=/home/maknae:rw,noexec,nosuid,nodev,mode=0700,U",
+            "--env=HOME=/home/maknae",
+            "--entrypoint=",
+            "--image-volume=ignore",
+            "--no-healthcheck",
+            "--systemd=false",
+            "--no-hosts",
+            "--http-proxy=false",
+        ]);
+        want.into_iter().map(String::from).collect()
+    }
+
+    #[test]
+    fn the_baseline_is_always_rendered() {
+        let mut want = baseline_args(true);
+        want.extend(
+            [
+                "--volume=/home/alice/ws:/home/alice/ws:rw,noexec,nosuid,nodev",
+                "--workdir=/home/alice/ws",
+                &image(),
+                "cargo",
+                "build",
+                "--release",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(go(&launch(&[])).unwrap(), want);
+        for (ob, base, placement, masks) in fixtures() {
+            let got = go_with(&ob, &base, &layout(), &placement, &masks).unwrap();
+            let want = baseline_args(base.rootless);
+            assert_eq!(got[..want.len()], want[..]);
+            let workdir = match ob.params.get("workspace.root") {
+                Some(WireAttr::Str(root)) => format!("--workdir={root}"),
+                _ => "--workdir=/home/maknae".to_string(),
+            };
+            let at = got.iter().position(|a| a.starts_with("--workdir")).unwrap();
+            assert_eq!(got[at], workdir);
+            assert!(!got[at + 1..].iter().any(|a| a.starts_with("--workdir")));
+            assert_eq!(
+                got.iter().filter(|a| a.starts_with("--entrypoint")).count(),
+                1
+            );
+            assert_eq!(base.tmp_size, "256m");
+            assert_eq!(base.pids_limit, 1024);
+        }
+    }
+
+    #[test]
+    fn the_whole_launch_renders_in_order() {
+        let ob = launch(&[
+            ("stdin.sha256", s(DIGEST)),
+            ("files.path", l(&["/run/maknae/slots/body"])),
+            ("files.sha256", l(&[DIGEST])),
+            ("volumes.name", l(&["cargo_registry", "cargo_target"])),
+            ("volumes.access", l(&["ro", "rw"])),
+            ("volumes.scope", l(&["tasker", "task"])),
+            (
+                "volumes.path",
+                l(&["/usr/local/cargo/registry", "/var/cache/cargo-target"]),
+            ),
+            ("ephemeral.path", l(&["/root"])),
+            ("task.partition", s("agents/hobi")),
+            ("task", s("0a1b")),
+            ("resources.cpus", s("2")),
+            ("resources.memory", s("512Mi")),
+        ]);
+        let got = go_with(&ob, &base(), &layout(), &fed(), &masks()).unwrap();
+        let mut want = baseline_args(true);
+        want.extend(
+            [
+                "--interactive",
+                "--volume=/home/alice/ws:/home/alice/ws:rw,noexec,nosuid,nodev",
+                "--volume=/run/maknae-launch/1000/empty.d:/home/alice/ws/secrets:ro",
+                "--volume=/run/maknae-launch/1000/empty.d:/home/alice/ws/a/b:ro",
+                "--volume=/run/maknae-launch/1000/empty:/home/alice/ws/.env:ro",
+                "--volume=/run/maknae-launch/1000/empty:/home/alice/ws/app/.env:ro",
+                "--volume=/run/maknae-launch/1000/empty:/home/alice/ws/run/sock:ro",
+                &format!("--volume=/run/maknae-launch/1000/l-1/placed/inputs/{DIGEST}:/run/maknae/slots/body:ro,noexec,nosuid,nodev"),
+                "--volume=/run/maknae-launch/1000/l-1/placed/credentials:/run/maknae/credentials:ro,noexec,nosuid,nodev",
+                "--volume=/run/maknae-launch/1000/l-1/placed/netrc:/home/maknae/.netrc:ro,noexec,nosuid,nodev",
+                "--env-file=/run/maknae-launch/1000/l-1/placed/env",
+                "--tmpfs=/root:rw,noexec,nosuid,nodev,mode=0700,U",
+                "--volume=/var/lib/maknae-launch/1000/volumes/tasker-agents-hobi/cargo_registry:/usr/local/cargo/registry:ro,noexec,nosuid,nodev",
+                "--volume=/var/lib/maknae-launch/1000/volumes/task-0a1b/cargo_target:/var/cache/cargo-target:rw,noexec,nosuid,nodev",
+                "--workdir=/home/alice/ws",
+                "--cpus=2",
+                "--memory=536870912",
+                &image(),
+                "cargo",
+                "build",
+                "--release",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn no_forbidden_flag_is_ever_rendered() {
+        let forbidden = [
+            "--privileged",
+            "seccomp=",
+            "--cap-add",
+            "--device",
+            "--network=host",
+            "--pid=host",
+            "--ipc=host",
+            "--userns=host",
+            "label=disable",
+            ":z",
+            ":Z",
+            "--systemd=true",
+            "--systemd=always",
+            "--health-",
+            "--image-volume=bind",
+            "--image-volume=tmpfs",
+            "--http-proxy=true",
+            "--dns",
+        ];
+        for (ob, base, placement, masks) in fixtures() {
+            let got = go_with(&ob, &base, &layout(), &placement, &masks).unwrap();
+            for arg in &got {
+                for bad in forbidden {
+                    assert!(!arg.contains(bad), "{arg} carries {bad}");
+                }
+            }
+            assert_eq!(got.iter().filter(|a| a.starts_with("--network")).count(), 1);
+            assert!(has(&got, "--network=none"));
+        }
+    }
+
+    #[test]
+    fn rootful_renders_user_without_keep_id() {
+        let rootful = Baseline::new(4242, 4343, false);
+        let got = go_with(
+            &launch(&[]),
+            &rootful,
+            &layout(),
+            &PlacementView::default(),
+            &MaskSet::default(),
+        )
+        .unwrap();
+        assert!(has(&got, "--user=4242:4343"));
+        assert!(!got.iter().any(|a| a.starts_with("--userns")));
+        let rootless = go(&launch(&[])).unwrap();
+        assert!(has(&rootless, "--userns=keep-id"));
+        assert!(has(&rootless, "--user=1000:1001"));
+    }
+
+    #[test]
+    fn the_workspace_is_noexec_unless_the_entry_executes_it() {
+        let bind = |mode: &str, exec: bool| {
+            let got = go(&launch(&[
+                ("workspace.mode", s(mode)),
+                ("executes_workspace", WireAttr::Bool(exec)),
+            ]))
+            .unwrap();
+            volumes(&got)[0].to_string()
+        };
+        assert_eq!(
+            bind("ro", false),
+            format!("{WS}:{WS}:ro,noexec,nosuid,nodev")
+        );
+        assert_eq!(
+            bind("rw", false),
+            format!("{WS}:{WS}:rw,noexec,nosuid,nodev")
+        );
+        assert_eq!(bind("ro", true), format!("{WS}:{WS}:ro,nosuid,nodev"));
+        assert_eq!(bind("rw", true), format!("{WS}:{WS}:rw,nosuid,nodev"));
+        let absent = go(&without(launch(&[]), &["executes_workspace"])).unwrap();
+        assert_eq!(
+            volumes(&absent)[0],
+            format!("{WS}:{WS}:rw,noexec,nosuid,nodev")
+        );
+        assert_eq!(
+            go(&launch(&[("executes_workspace", s("true"))])),
+            Err(RenderRefusal::Malformed("executes_workspace"))
+        );
+    }
+
+    #[test]
+    fn a_workspace_that_cannot_be_mounted_is_refused() {
+        let none = |root: Option<&str>| {
+            let ob = without(
+                launch(&[("workspace.mode", s("none"))]),
+                &["workspace.root"],
+            );
+            match root {
+                Some(r) => launch(&[("workspace.mode", s("none")), ("workspace.root", s(r))]),
+                None => ob,
+            }
+        };
+        let got = go(&none(None)).unwrap();
+        assert!(volumes(&got).is_empty());
+        assert_eq!(go(&none(Some(WS))), Err(RenderRefusal::Workspace));
+        let full = masks();
+        for one in [
+            MaskSet {
+                dirs: full.dirs.clone(),
+                ..MaskSet::default()
+            },
+            MaskSet {
+                files: full.files.clone(),
+                ..MaskSet::default()
+            },
+            MaskSet {
+                specials: full.specials.clone(),
+                ..MaskSet::default()
+            },
+            full,
+        ] {
+            assert_eq!(
+                go_with(
+                    &none(None),
+                    &base(),
+                    &layout(),
+                    &PlacementView::default(),
+                    &one
+                ),
+                Err(RenderRefusal::Workspace),
+                "{one:?}"
+            );
+        }
+        for ob in [
+            without(launch(&[]), &["workspace.root"]),
+            launch(&[("workspace.mode", s("exec"))]),
+            without(launch(&[]), &["workspace.mode"]),
+        ] {
+            assert!(matches!(
+                go(&ob),
+                Err(RenderRefusal::Workspace | RenderRefusal::Malformed("workspace.mode"))
+            ));
+        }
+        assert_eq!(
+            go(&without(launch(&[]), &["workspace.mode"])),
+            Err(RenderRefusal::Malformed("workspace.mode"))
+        );
+        for root in [
+            "/",
+            "w",
+            "/home/alice/../ws",
+            "/home//ws",
+            "/home/ws/",
+            "/home",
+            "/home/maknae",
+            "/home/maknae/ws",
+            "/run",
+            "/run/maknae/x",
+            "/proc/1",
+            "/sys",
+            "/dev/shm",
+            "/tmp",
+            "/var",
+            "/var/run/ws",
+        ] {
+            assert_eq!(
+                go(&launch(&[("workspace.root", s(root))])),
+                Err(RenderRefusal::Workspace),
+                "{root}"
+            );
+        }
+        for root in ["/tmp/ws", "/home/maknaex/ws", "/var/lib/ws", "/srv"] {
+            let got = go(&launch(&[("workspace.root", s(root))])).unwrap();
+            assert_eq!(
+                volumes(&got)[0],
+                format!("{root}:{root}:rw,noexec,nosuid,nodev")
+            );
+        }
+        let bad_mask = MaskSet {
+            dirs: vec!["../up".into()],
+            ..MaskSet::default()
+        };
+        for masks in [
+            bad_mask,
+            MaskSet {
+                files: vec!["/abs".into()],
+                ..MaskSet::default()
+            },
+            MaskSet {
+                specials: vec!["".into()],
+                ..MaskSet::default()
+            },
+            MaskSet {
+                files: vec!["./x".into()],
+                ..MaskSet::default()
+            },
+        ] {
+            assert_eq!(
+                go_with(
+                    &launch(&[]),
+                    &base(),
+                    &layout(),
+                    &PlacementView::default(),
+                    &masks
+                ),
+                Err(RenderRefusal::Workspace),
+                "{masks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vm_isolation_is_refused() {
+        assert_eq!(
+            go(&launch(&[("isolation", s("vm"))])),
+            Err(RenderRefusal::Vm)
+        );
+        assert_eq!(
+            go(&launch(&[("isolation", s("chroot"))])),
+            Err(RenderRefusal::Malformed("isolation"))
+        );
+        assert_eq!(
+            go(&without(launch(&[]), &["isolation"])),
+            Err(RenderRefusal::Malformed("isolation"))
+        );
+    }
+
+    #[test]
+    fn a_proxy_network_is_refused_until_the_relay() {
+        assert_eq!(
+            go(&launch(&[("network.via", s("maknae-proxy"))])),
+            Err(RenderRefusal::Relay)
+        );
+        assert_eq!(
+            go(&launch(&[("network.via", s("host"))])),
+            Err(RenderRefusal::Malformed("network.via"))
+        );
+        assert_eq!(
+            go(&launch(&[
+                ("isolation", s("vm")),
+                ("network.via", s("maknae-proxy"))
+            ])),
+            Err(RenderRefusal::Vm)
+        );
+    }
+
+    #[test]
+    fn an_image_without_a_digest_is_refused() {
+        for image in [
+            "reg.example/rust:latest".to_string(),
+            "reg.example/rust".to_string(),
+            format!("reg.example/rust@sha256:{}", &DIGEST[1..]),
+            format!("reg.example/rust@sha256:{DIGEST}0"),
+            format!("reg.example/rust@sha256:{}", DIGEST.to_uppercase()),
+            format!("reg.example/rust@sha256:{}g", &DIGEST[1..]),
+            format!("reg.example/rust@sha512:{DIGEST}"),
+            format!("-reg.example/rust@sha256:{DIGEST}"),
+        ] {
+            assert_eq!(
+                go(&launch(&[("image.ref", s(&image))])),
+                Err(RenderRefusal::NoDigest),
+                "{image}"
+            );
+        }
+        assert_eq!(
+            go(&without(launch(&[]), &["image.ref"])),
+            Err(RenderRefusal::Malformed("image.ref"))
+        );
+        let got = go(&launch(&[(
+            "image.ref",
+            s(&format!("reg.example:5000/a/b@sha256:{DIGEST}")),
+        )]))
+        .unwrap();
+        assert!(has(&got, &format!("reg.example:5000/a/b@sha256:{DIGEST}")));
+    }
+
+    #[test]
+    fn an_image_not_named_by_its_registry_is_refused() {
+        for image in [
+            format!("rust@sha256:{DIGEST}"),
+            format!("library/rust@sha256:{DIGEST}"),
+            format!("reg.example@sha256:{DIGEST}"),
+            format!("/rust@sha256:{DIGEST}"),
+        ] {
+            assert_eq!(
+                go(&launch(&[("image.ref", s(&image))])),
+                Err(RenderRefusal::Unqualified),
+                "{image}"
+            );
+        }
+        for image in [
+            format!("localhost/rust@sha256:{DIGEST}"),
+            format!("reg.example:5000/a/b@sha256:{DIGEST}"),
+        ] {
+            let got = go(&launch(&[("image.ref", s(&image))])).unwrap();
+            assert!(has(&got, &image), "{image}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_key_refuses_the_render() {
+        assert_eq!(
+            go(&launch(&[("sentinel-807-key", s("x"))])),
+            Err(RenderRefusal::UnknownKey("sentinel-807-key".into()))
+        );
+        let mut other = launch(&[]);
+        other.id = "workspace.mask".into();
+        assert_eq!(go(&other), Err(RenderRefusal::Malformed("id")));
+    }
+
+    #[test]
+    fn every_key_class_is_disjoint_and_complete() {
+        let all: Vec<&str> = RENDERED
+            .iter()
+            .chain(&CHECKED)
+            .chain(&NOT_RENDERED)
+            .copied()
+            .collect();
+        let mut unique = all.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), all.len());
+        for key in [
+            maknae_proto::launch::CREDENTIAL_SOURCE,
+            maknae_proto::launch::CREDENTIAL_SERVER,
+            maknae_proto::launch::CREDENTIAL_DELIVERY,
+            maknae_proto::launch::NETWORK_VIA,
+        ] {
+            assert!(is_classified(key), "{key}");
+        }
+        for key in all {
+            assert!(is_classified(key));
+        }
+        assert!(!is_classified("sentinel-807-key"));
+        for key in ["task", "conversation"] {
+            assert!(RENDERED.contains(&key), "{key}");
+        }
+        assert!(NOT_RENDERED.contains(&"network.sites"));
+        for key in fixtures()
+            .iter()
+            .flat_map(|f| f.0.params.keys().cloned().collect::<Vec<_>>())
+        {
+            assert!(is_classified(&key), "{key}");
+        }
+    }
+
+    #[test]
+    fn masks_render_as_empty_read_only_binds() {
+        let got = go_with(
+            &launch(&[]),
+            &base(),
+            &layout(),
+            &PlacementView::default(),
+            &masks(),
+        )
+        .unwrap();
+        assert_eq!(
+            volumes(&got),
+            [
+                "/home/alice/ws:/home/alice/ws:rw,noexec,nosuid,nodev",
+                "/run/maknae-launch/1000/empty.d:/home/alice/ws/secrets:ro",
+                "/run/maknae-launch/1000/empty.d:/home/alice/ws/a/b:ro",
+                "/run/maknae-launch/1000/empty:/home/alice/ws/.env:ro",
+                "/run/maknae-launch/1000/empty:/home/alice/ws/app/.env:ro",
+                "/run/maknae-launch/1000/empty:/home/alice/ws/run/sock:ro",
+            ]
+        );
+    }
+
+    fn one_volume(scope: &str, extra: &[(&str, WireAttr)]) -> WireObligation {
+        let mut pairs = vec![
+            ("volumes.name", l(&["v"])),
+            ("volumes.access", l(&["rw"])),
+            ("volumes.scope", l(&[scope])),
+            ("volumes.path", l(&["/opt/v"])),
+        ];
+        pairs.extend(extra.iter().cloned());
+        launch(&pairs)
+    }
+
+    fn volume_src(ob: &WireObligation) -> Result<String, RenderRefusal> {
+        let got = go(ob)?;
+        let v = volumes(&got);
+        let last = v.last().unwrap();
+        Ok(last.split(':').next().unwrap().to_string())
+    }
+
+    #[test]
+    fn a_tasker_volume_is_keyed_by_the_signed_partition() {
+        for (partition, key) in [
+            ("users/1000", "tasker-users-1000"),
+            ("agents/hobi", "tasker-agents-hobi"),
+            ("agents/A_b-9", "tasker-agents-A_b-9"),
+        ] {
+            let ob = one_volume(
+                "tasker",
+                &[
+                    ("task.partition", s(partition)),
+                    ("task", s("sentinel-807-task")),
+                    ("conversation", s("sentinel-807-conv")),
+                ],
+            );
+            assert_eq!(
+                volume_src(&ob).unwrap(),
+                format!("/var/lib/maknae-launch/1000/volumes/{key}/v")
+            );
+        }
+    }
+
+    #[test]
+    fn an_operators_rust_build_renders_both_volume_scopes() {
+        let got = go(&rust_build()).unwrap();
+        let v = volumes(&got);
+        assert_eq!(
+            v[v.len() - 2..],
+            [
+                "/var/lib/maknae-launch/1000/volumes/tasker-users-1000/cargo_registry:/usr/local/cargo/registry:rw,noexec,nosuid,nodev",
+                "/var/lib/maknae-launch/1000/volumes/session-c0ffee-01/cargo_target:/var/cache/cargo-target:rw,noexec,nosuid,nodev",
+            ]
+        );
+        let tmpfs: Vec<&String> = got.iter().filter(|a| a.starts_with("--tmpfs=")).collect();
+        assert_eq!(
+            tmpfs[2..],
+            [
+                "--tmpfs=/root:rw,noexec,nosuid,nodev,mode=0700,U",
+                "--tmpfs=/var/lib/gh:rw,noexec,nosuid,nodev,mode=0700,U",
+            ]
+        );
+        assert!(has(&got, "--cpus=2.5"));
+        assert!(has(&got, "--memory=1073741824"));
+        let tasked = one_volume(
+            "task",
+            &[("task", s("0a1b")), ("conversation", s("c0ffee"))],
+        );
+        assert_eq!(
+            volume_src(&tasked).unwrap(),
+            "/var/lib/maknae-launch/1000/volumes/task-0a1b/v"
+        );
+    }
+
+    #[test]
+    fn the_volume_dirs_are_the_ones_render_binds() {
+        let rel = |p: &str| PathBuf::from(p);
+        assert_eq!(
+            volume_dirs(&rust_build()).unwrap(),
+            [
+                rel("tasker-users-1000/cargo_registry"),
+                rel("session-c0ffee-01/cargo_target")
+            ]
+        );
+        assert_eq!(volume_dirs(&launch(&[])).unwrap(), Vec::<PathBuf>::new());
+        let keyless = one_volume("task", &[("task.partition", s("users/1000"))]);
+        assert_eq!(volume_dirs(&keyless), Err(RenderRefusal::NoVolumeKey));
+        let unnamed = launch(&[
+            ("volumes.name", l(&[".."])),
+            ("volumes.access", l(&["rw"])),
+            ("volumes.scope", l(&["task"])),
+            ("volumes.path", l(&["/opt/v"])),
+            ("task", s("t")),
+        ]);
+        assert_eq!(volume_dirs(&unnamed), Err(RenderRefusal::Volume));
+    }
+
+    #[test]
+    fn a_volume_with_no_key_source_is_refused() {
+        for ob in [
+            one_volume("tasker", &[("task", s("t")), ("conversation", s("c"))]),
+            one_volume("task", &[("task.partition", s("users/1000"))]),
+            one_volume("tasker", &[("task.partition", s("users"))]),
+            one_volume("tasker", &[("task.partition", s("groups/1000"))]),
+            one_volume("tasker", &[("task.partition", s("users/"))]),
+            one_volume("tasker", &[("task.partition", s("users/../x"))]),
+            one_volume("tasker", &[("task.partition", s("agents/a.b"))]),
+            one_volume("task", &[("task", s("a/b"))]),
+            one_volume("task", &[("task", s(""))]),
+            one_volume("task", &[("conversation", s("c.d"))]),
+            one_volume("task", &[("conversation", s(".."))]),
+        ] {
+            assert_eq!(go(&ob), Err(RenderRefusal::NoVolumeKey), "{:?}", ob.params);
+        }
+        assert_eq!(
+            go(&one_volume(
+                "tasker",
+                &[("task.partition", WireAttr::Int(1))]
+            )),
+            Err(RenderRefusal::Malformed("task.partition"))
+        );
+    }
+
+    #[test]
+    fn a_malformed_volume_list_is_refused() {
+        for (k, v) in [
+            ("volumes.name", l(&["v", "w"])),
+            ("volumes.access", l(&[])),
+            ("volumes.scope", l(&["task", "task"])),
+            ("volumes.path", l(&[])),
+            ("volumes.access", l(&["rx"])),
+            ("volumes.scope", l(&["global"])),
+            ("volumes.name", l(&[".."])),
+            ("volumes.name", l(&["."])),
+            ("volumes.name", l(&[""])),
+            ("volumes.name", l(&["a/b"])),
+            ("volumes.path", l(&["opt/v"])),
+            ("volumes.path", l(&["/opt/../v"])),
+            ("volumes.path", l(&["/opt/v/"])),
+        ] {
+            let ob = one_volume("task", &[("task", s("t")), (k, v.clone())]);
+            assert_eq!(go(&ob), Err(RenderRefusal::Volume), "{k} {v:?}");
+        }
+        let two = launch(&[
+            ("volumes.name", l(&["a", "b"])),
+            ("volumes.access", l(&["rw", "ro"])),
+            ("volumes.scope", l(&["task", "task"])),
+            ("volumes.path", l(&["/opt/a", "/opt/a/b"])),
+            ("task", s("t")),
+        ]);
+        assert_eq!(go(&two), Err(RenderRefusal::Volume));
+        let shadow = one_volume(
+            "task",
+            &[("task", s("t")), ("ephemeral.path", l(&["/opt"]))],
+        );
+        assert_eq!(go(&shadow), Err(RenderRefusal::Volume));
+        let twice = launch(&[("ephemeral.path", l(&["/root", "/root"]))]);
+        assert_eq!(go(&twice), Err(RenderRefusal::Volume));
+        assert_eq!(
+            go(&launch(&[("ephemeral.path", l(&["root"]))])),
+            Err(RenderRefusal::Volume)
+        );
+        assert_eq!(
+            go(&launch(&[("volumes.name", s("v"))])),
+            Err(RenderRefusal::Malformed("volumes.name"))
+        );
+    }
+
+    #[test]
+    fn a_volume_over_the_workspace_is_refused() {
+        for path in [WS, "/home/alice/ws/target", "/home/alice", "/home"] {
+            let ob = one_volume("task", &[("task", s("t")), ("volumes.path", l(&[path]))]);
+            assert_eq!(
+                go(&ob),
+                Err(RenderRefusal::ReservedPath(path.into())),
+                "{path}"
+            );
+            let eph = launch(&[("ephemeral.path", l(&[path]))]);
+            assert_eq!(
+                go(&eph),
+                Err(RenderRefusal::ReservedPath(path.into())),
+                "{path}"
+            );
+        }
+        let unmounted = without(
+            one_volume(
+                "task",
+                &[
+                    ("task", s("t")),
+                    ("workspace.mode", s("none")),
+                    ("volumes.path", l(&[WS])),
+                ],
+            ),
+            &["workspace.root"],
+        );
+        assert!(go(&unmounted).is_ok());
+        let beside = one_volume(
+            "task",
+            &[("task", s("t")), ("volumes.path", l(&["/home/alice/wsx"]))],
+        );
+        assert!(go(&beside).is_ok());
+    }
+
+    #[test]
+    fn a_volume_or_ephemeral_at_a_reserved_path_is_refused() {
+        for path in [
+            "/var/run",
+            "/var/run/gh",
+            "/var",
+            "/run/maknae",
+            "/run/maknae/credentials",
+            "/run",
+            "/home/maknae",
+            "/home/maknae/.cache",
+            "/proc",
+            "/sys/fs",
+            "/dev",
+            "/tmp",
+            "/tmp/x",
+        ] {
+            let ob = one_volume("task", &[("task", s("t")), ("volumes.path", l(&[path]))]);
+            assert_eq!(
+                go(&ob),
+                Err(RenderRefusal::ReservedPath(path.into())),
+                "{path}"
+            );
+            let eph = launch(&[("ephemeral.path", l(&[path]))]);
+            assert_eq!(
+                go(&eph),
+                Err(RenderRefusal::ReservedPath(path.into())),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            go(&launch(&[("ephemeral.path", l(&["/"]))])),
+            Err(RenderRefusal::Volume)
+        );
+        for path in ["/var/runner", "/home/maknaex", "/procs", "/opt/tmp"] {
+            assert!(
+                go(&launch(&[("ephemeral.path", l(&[path]))])).is_ok(),
+                "{path}"
+            );
+        }
+    }
+
+    fn separator(path: &str) -> Option<RenderRefusal> {
+        Some(RenderRefusal::Separator(path.to_string()))
+    }
+
+    #[test]
+    fn a_path_with_a_colon_or_comma_refuses_the_render() {
+        for root in ["/home/a:b", "/home/a,b"] {
+            assert_eq!(
+                go(&launch(&[("workspace.root", s(root))])).err(),
+                separator(root)
+            );
+        }
+        for hit in ["a:b", "c,d"] {
+            let masks = MaskSet {
+                files: vec![hit.into()],
+                ..MaskSet::default()
+            };
+            assert_eq!(
+                go_with(
+                    &launch(&[]),
+                    &base(),
+                    &layout(),
+                    &PlacementView::default(),
+                    &masks
+                )
+                .err(),
+                separator(&format!("{WS}/{hit}"))
+            );
+        }
+        let files =
+            |path: &str| launch(&[("files.path", l(&[path])), ("files.sha256", l(&[DIGEST]))]);
+        assert_eq!(
+            go_with(
+                &files("/run/maknae/slots/a:b"),
+                &base(),
+                &layout(),
+                &placed(),
+                &MaskSet::default()
+            )
+            .err(),
+            separator("/run/maknae/slots/a:b")
+        );
+        let mut colon_input = placed();
+        colon_input.inputs[0].1 = "/run/x:y".into();
+        assert_eq!(
+            go_with(
+                &files("/run/maknae/slots/b"),
+                &base(),
+                &layout(),
+                &colon_input,
+                &MaskSet::default()
+            )
+            .err(),
+            separator("/run/x:y")
+        );
+        for (scope, path) in [("task", "/opt/a:b"), ("task", "/opt/a,b")] {
+            let ob = one_volume(scope, &[("task", s("t")), ("volumes.path", l(&[path]))]);
+            assert_eq!(go(&ob).err(), separator(path));
+        }
+        let ob = launch(&[("ephemeral.path", l(&["/opt/a,b"]))]);
+        assert_eq!(go(&ob).err(), separator("/opt/a,b"));
+        let mut odd = layout();
+        odd.empty_file = "/run/e,f".into();
+        let masks = MaskSet {
+            files: vec!["x".into()],
+            ..MaskSet::default()
+        };
+        assert_eq!(
+            go_with(
+                &launch(&[]),
+                &base(),
+                &odd,
+                &PlacementView::default(),
+                &masks
+            )
+            .err(),
+            separator("/run/e,f")
+        );
+        let mut store = layout();
+        store.image_store = "/var/lib/a,b".into();
+        assert_eq!(
+            go_with(
+                &launch(&[]),
+                &base(),
+                &store,
+                &PlacementView::default(),
+                &MaskSet::default()
+            )
+            .err(),
+            separator("/var/lib/a,b")
+        );
+        let mut creds = placed();
+        creds.credentials = Some("/run/c:d".into());
+        assert_eq!(
+            go_with(
+                &launch(&[]),
+                &base(),
+                &layout(),
+                &creds,
+                &MaskSet::default()
+            )
+            .err(),
+            separator("/run/c:d")
+        );
+    }
+
+    #[test]
+    fn inputs_bind_by_their_signed_digest() {
+        let ob = launch(&[
+            (
+                "files.path",
+                l(&["/run/maknae/slots/body", "/run/maknae/slots/notes"]),
+            ),
+            ("files.sha256", l(&[DIGEST, DIGEST])),
+        ]);
+        let got = go_with(&ob, &base(), &layout(), &placed(), &MaskSet::default()).unwrap();
+        let input = format!("/run/maknae-launch/1000/l-1/placed/inputs/{DIGEST}");
+        assert_eq!(
+            volumes(&got)[1..3],
+            [
+                format!("{input}:/run/maknae/slots/body:ro,noexec,nosuid,nodev"),
+                format!("{input}:/run/maknae/slots/notes:ro,noexec,nosuid,nodev"),
+            ]
+        );
+        let other = "f".repeat(64);
+        for (ob, why) in [
+            (
+                launch(&[("files.path", l(&["/a"])), ("files.sha256", l(&[]))]),
+                "files.sha256",
+            ),
+            (
+                launch(&[("files.path", l(&["/a"])), ("files.sha256", l(&[&other]))]),
+                "files.sha256",
+            ),
+            (
+                launch(&[("files.path", l(&["a"])), ("files.sha256", l(&[DIGEST]))]),
+                "files.path",
+            ),
+            (
+                launch(&[
+                    ("files.path", l(&["/a/../b"])),
+                    ("files.sha256", l(&[DIGEST])),
+                ]),
+                "files.path",
+            ),
+        ] {
+            assert_eq!(
+                go_with(&ob, &base(), &layout(), &placed(), &MaskSet::default()),
+                Err(RenderRefusal::Malformed(why))
+            );
+        }
+        let bare = go(&launch(&[])).unwrap();
+        assert!(!bare.iter().any(|a| a.starts_with("--env-file")));
+        assert!(!bare.iter().any(|a| a.contains("/run/maknae/credentials")));
+        assert!(!bare.iter().any(|a| a.contains(".netrc")));
+        assert!(!has(&bare, "--interactive"));
+    }
+
+    #[test]
+    fn an_input_over_a_reserved_or_mounted_path_is_refused() {
+        let input = |paths: &[&str], extra: &[(&str, WireAttr)]| {
+            let hashes: Vec<&str> = paths.iter().map(|_| DIGEST).collect();
+            let mut pairs = vec![("files.path", l(paths)), ("files.sha256", l(&hashes))];
+            pairs.extend(extra.iter().cloned());
+            go_with(
+                &launch(&pairs),
+                &base(),
+                &layout(),
+                &placed(),
+                &MaskSet::default(),
+            )
+        };
+        for path in [
+            "/run/maknae/credentials",
+            "/run/maknae/credentials/token",
+            "/run/maknae",
+            "/run/maknae/other",
+            "/run/maknae/slots-x",
+            "/run/maknae/slots-x/body",
+            "/run/maknae/slots",
+            "/run",
+            "/home/maknae/.netrc",
+            "/home/maknae/body",
+            "/home/maknae",
+            "/home",
+            "/tmp/body",
+            "/var/run/body",
+            "/proc/body",
+            "/dev/body",
+            "/sys/body",
+            WS,
+            "/home/alice/ws/body",
+            "/home/alice",
+        ] {
+            assert_eq!(
+                input(&[path], &[]),
+                Err(RenderRefusal::ReservedPath(path.into())),
+                "{path}"
+            );
+        }
+        let volume = [
+            ("volumes.name", l(&["v"])),
+            ("volumes.access", l(&["rw"])),
+            ("volumes.scope", l(&["task"])),
+            ("volumes.path", l(&["/opt/v"])),
+            ("task", s("t")),
+        ];
+        for path in ["/opt/v", "/opt/v/body", "/opt"] {
+            assert_eq!(
+                input(&[path], &volume),
+                Err(RenderRefusal::Volume),
+                "{path}"
+            );
+            assert_eq!(
+                input(&[path], &[("ephemeral.path", l(&["/opt/v"]))]),
+                Err(RenderRefusal::Volume),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            input(&["/opt/a", "/opt/a"], &[]),
+            Err(RenderRefusal::Volume)
+        );
+        assert_eq!(
+            input(&["/opt/a", "/opt/a/b"], &[]),
+            Err(RenderRefusal::Volume)
+        );
+        for paths in [
+            &["/run/maknae/slots/body"][..],
+            &["/run/maknae/slots/body", "/run/maknae/slots/notes"],
+            &["/run/maknae/slots/7"],
+            &["/run/maknae/slots/a/b"],
+            &["/opt/vx"],
+        ] {
+            assert!(input(paths, &volume).is_ok(), "{paths:?}");
+        }
+    }
+
+    #[test]
+    fn a_stdin_digest_and_a_placed_stdin_go_together() {
+        let fed_ob = launch(&[("stdin.sha256", s(DIGEST))]);
+        assert_eq!(
+            go_with(&fed_ob, &base(), &layout(), &placed(), &MaskSet::default()),
+            Err(RenderRefusal::Stdin)
+        );
+        assert_eq!(
+            go_with(
+                &launch(&[]),
+                &base(),
+                &layout(),
+                &fed(),
+                &MaskSet::default()
+            ),
+            Err(RenderRefusal::Stdin)
+        );
+        let got = go_with(&fed_ob, &base(), &layout(), &fed(), &MaskSet::default()).unwrap();
+        assert!(has(&got, "--interactive"));
+        let got = go_with(
+            &launch(&[]),
+            &base(),
+            &layout(),
+            &placed(),
+            &MaskSet::default(),
+        )
+        .unwrap();
+        assert!(!has(&got, "--interactive"));
+    }
+
+    #[test]
+    fn a_credential_value_never_appears_in_argv() {
+        const SENTINEL: &[u8] = b"sentinel-807-secret";
+        let t = tempfile::tempdir().unwrap();
+        let anchor = open_anchor(
+            &t.path().canonicalize().unwrap(),
+            AnchorRequired::OS_DAC,
+            StrategyPref::Auto,
+        )
+        .unwrap();
+        let mut lc = LaunchCredentials::new([9; 16]);
+        for slot in [
+            CredentialSlot::env_var("GH_TOKEN").unwrap(),
+            CredentialSlot::file("token").unwrap(),
+            CredentialSlot::Netrc,
+            CredentialSlot::GitCredentialHelper,
+            CredentialSlot::CargoCredentialProvider,
+        ] {
+            MaknaeSecretBytes::new(Zeroizing::new(SENTINEL.to_vec()))
+                .unwrap()
+                .into_delivered()
+                .deliver_to(&mut lc, slot)
+                .unwrap();
+        }
+        let locked = lc.lock_in_ram(&RamLocks::traced(None).0).unwrap();
+        let body: &[u8] = b"sentinel-807-input";
+        let digest = DIGEST;
+        let placement = maknae_io::placement::place(
+            &anchor,
+            "l-1",
+            &locked,
+            Some("github.com"),
+            Some(SENTINEL),
+            &[(digest, body)],
+        )
+        .unwrap();
+        let view = placement.view();
+        let ob = launch(&[
+            ("stdin.sha256", s(DIGEST)),
+            ("files.path", l(&["/run/maknae/slots/body"])),
+            ("files.sha256", l(&[digest])),
+        ]);
+        let got = render(&ob, &base(), &layout(), &view, &masks(), "maknae-l-1").unwrap();
+        let needle = b"sentinel-807";
+        for arg in &got {
+            assert!(
+                !arg.as_bytes().windows(needle.len()).any(|w| w == needle),
+                "{arg:?}"
+            );
+        }
+        let text: Vec<String> = got
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(text.iter().any(|a| a.starts_with("--env-file=")));
+        assert!(text
+            .iter()
+            .any(|a| a.ends_with(":/run/maknae/credentials:ro,noexec,nosuid,nodev")));
+        assert!(text
+            .iter()
+            .any(|a| a.ends_with(":/home/maknae/.netrc:ro,noexec,nosuid,nodev")));
+        placement.wipe();
+    }
+
+    #[test]
+    fn the_cgroup_parent_is_relative() {
+        let got = go(&launch(&[])).unwrap();
+        let parent: Vec<&String> = got
+            .iter()
+            .filter(|a| a.starts_with("--cgroup-parent="))
+            .collect();
+        assert_eq!(
+            parent,
+            ["--cgroup-parent=/user.slice/maknae-launch@1000.service/launch-1"]
+        );
+        for bad in [
+            "/sys/fs/cgroup/user.slice/launch-1",
+            "/sys",
+            "user.slice/launch-1",
+            "",
+            "/user.slice/../launch-1",
+            "/user.slice//launch-1",
+        ] {
+            let mut l = layout();
+            l.cgroup_parent = bad.into();
+            assert_eq!(
+                go_with(
+                    &launch(&[]),
+                    &base(),
+                    &l,
+                    &PlacementView::default(),
+                    &MaskSet::default()
+                ),
+                Err(RenderRefusal::Malformed("cgroup_parent")),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn resources_render_in_podmans_units() {
+        for (memory, bytes) in [
+            ("7B", "7"),
+            ("3K", "3000"),
+            ("3KB", "3000"),
+            ("2M", "2000000"),
+            ("2MB", "2000000"),
+            ("1G", "1000000000"),
+            ("1GB", "1000000000"),
+            ("1T", "1000000000000"),
+            ("1TB", "1000000000000"),
+            ("3Ki", "3072"),
+            ("3KiB", "3072"),
+            ("2Mi", "2097152"),
+            ("2MiB", "2097152"),
+            ("1Gi", "1073741824"),
+            ("1GiB", "1073741824"),
+            ("1Ti", "1099511627776"),
+            ("1TiB", "1099511627776"),
+        ] {
+            let got = go(&launch(&[("resources.memory", s(memory))])).unwrap();
+            assert!(has(&got, &format!("--memory={bytes}")), "{memory}");
+        }
+        for memory in [
+            "0Mi",
+            "Mi",
+            "5",
+            "5Xi",
+            "-5Mi",
+            "99999999999999999999Ti",
+            "18014398509481984Ki",
+        ] {
+            assert_eq!(
+                go(&launch(&[("resources.memory", s(memory))])),
+                Err(RenderRefusal::Malformed("resources.memory")),
+                "{memory}"
+            );
+        }
+        for cpus in ["1", "0.5", "12.25", "10", "0.01"] {
+            let got = go(&launch(&[("resources.cpus", s(cpus))])).unwrap();
+            assert!(has(&got, &format!("--cpus={cpus}")));
+        }
+        for cpus in [
+            "", ".5", "1.", "1.2.3", "a", "-1", "1e3", "0", "0.0", "00", "0.000", "-0.5",
+        ] {
+            assert_eq!(
+                go(&launch(&[("resources.cpus", s(cpus))])),
+                Err(RenderRefusal::Malformed("resources.cpus")),
+                "{cpus}"
+            );
+        }
+        let bare = go(&launch(&[])).unwrap();
+        assert!(!bare
+            .iter()
+            .any(|a| a.starts_with("--cpus") || a.starts_with("--memory")));
+    }
+
+    #[test]
+    fn a_missing_program_or_argv_of_the_wrong_kind_is_refused() {
+        assert_eq!(
+            go(&without(launch(&[]), &["program"])),
+            Err(RenderRefusal::Malformed("program"))
+        );
+        assert_eq!(
+            go(&launch(&[("program", l(&["cargo"]))])),
+            Err(RenderRefusal::Malformed("program"))
+        );
+        assert_eq!(
+            go(&launch(&[("argv", s("build"))])),
+            Err(RenderRefusal::Malformed("argv"))
+        );
+        let bare = go(&without(launch(&[]), &["argv"])).unwrap();
+        assert_eq!(bare[bare.len() - 2..], [image(), "cargo".to_string()]);
+        assert_eq!(
+            go(&launch(&[("stdin.sha256", WireAttr::Bool(true))])),
+            Err(RenderRefusal::Malformed("stdin.sha256"))
+        );
+    }
+}
