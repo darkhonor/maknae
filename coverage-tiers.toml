@@ -311,6 +311,9 @@ files = [
   # #806: `launch.yaml`, the launch helper's site settings; a mis-parse admits an
   # unencrypted-swap host the default refuses.
   "crates/maknae-config/src/launch_file.rs",
+  # #808: the `registries` section and the one resolver the kernel and the launch
+  # helper both call; a mis-parse sends a pull, or its pull identity, to the wrong host.
+  "crates/maknae-config/src/registries.rs",
   # #240a: the deputy's decision — bounds containment and shape admission, and
   # the absence of any path by which it could chain to another call.
   "crates/maknae-deputy/src/handle.rs",

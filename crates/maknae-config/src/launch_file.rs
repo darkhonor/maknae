@@ -1,5 +1,6 @@
 //! `launch.yaml`: the site settings of the per-uid launch helper (#806).
 
+use crate::registries::{https, registries_from_value, registry_ok, Registries};
 use crate::{ConfigError, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,7 @@ use url::Url;
 
 pub const LAUNCH_FILE: &str = "launch.yaml";
 
-const TOP_KEYS: [&str; 4] = ["schema_version", "swap", "images", "runtime"];
+const TOP_KEYS: [&str; 5] = ["schema_version", "swap", "images", "runtime", "registries"];
 const SWAP_KEYS: [&str; 1] = ["allow_unencrypted"];
 const IMAGES_KEYS: [&str; 4] = ["signature", "sbom", "keys", "lookaside"];
 const KEY_KEYS: [&str; 2] = ["path", "format"];
@@ -61,13 +62,14 @@ pub struct LaunchFile {
     pub allow_unencrypted_swap: bool,
     pub images: ImageChecks,
     pub rootful_acknowledged: bool,
+    pub registries: Registries,
 }
 
-fn err(reason: impl Into<String>) -> ConfigError {
+pub(crate) fn err(reason: impl Into<String>) -> ConfigError {
     ConfigError::InvalidLaunchFile(reason.into())
 }
 
-fn find<'a>(m: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
+pub(crate) fn find<'a>(m: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
     m.iter().find(|(k, _)| k == name).map(|(_, v)| v)
 }
 
@@ -86,7 +88,7 @@ fn section<'a>(
     }
 }
 
-fn boolean(
+pub(crate) fn boolean(
     m: &[(String, Value)],
     key: &str,
     what: &str,
@@ -99,6 +101,16 @@ fn boolean(
     }
 }
 
+pub(crate) fn path_fault(p: &str) -> Option<&'static str> {
+    match p.strip_prefix('/') {
+        None => Some("is not absolute"),
+        Some(rest) if rest.split('/').any(|c| matches!(c, "" | "." | "..")) => {
+            Some("is not a plain absolute path")
+        }
+        Some(_) => None,
+    }
+}
+
 fn site_key(v: &Value) -> Result<SiteKey, ConfigError> {
     let Value::Map(m) = v else {
         return Err(err("each of 'images.keys' must be a mapping"));
@@ -106,14 +118,9 @@ fn site_key(v: &Value) -> Result<SiteKey, ConfigError> {
     crate::reject_unknown_keys(&format!("{LAUNCH_FILE}/images/keys"), m, &KEY_KEYS)?;
     let path = match find(m, "path") {
         None => return Err(err("'images.keys' path is required")),
-        Some(Value::Str(p)) => match p.strip_prefix('/') {
-            None => return Err(err(format!("'images.keys' path '{p}' is not absolute"))),
-            Some(rest) if rest.split('/').any(|c| matches!(c, "" | "." | "..")) => {
-                return Err(err(format!(
-                    "'images.keys' path '{p}' is not a plain absolute path"
-                )))
-            }
-            Some(_) => PathBuf::from(p),
+        Some(Value::Str(p)) => match path_fault(p) {
+            Some(fault) => return Err(err(format!("'images.keys' path '{p}' {fault}"))),
+            None => PathBuf::from(p),
         },
         Some(_) => return Err(err("'images.keys' path must be a string")),
     };
@@ -126,29 +133,6 @@ fn site_key(v: &Value) -> Result<SiteKey, ConfigError> {
         Some(_) => return Err(err("'images.keys' format must be a string")),
     };
     Ok(SiteKey { path, format })
-}
-
-fn registry_ok(host: &str) -> bool {
-    let (name, port) = match host.split_once(':') {
-        Some((name, port)) => (name, Some(port)),
-        None => (host, None),
-    };
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn https(text: &str) -> Option<Url> {
-    let url = Url::parse(text).ok()?;
-    let plain = url.scheme() == "https"
-        && url.host().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none();
-    plain.then_some(url)
 }
 
 fn lookaside(v: Option<&Value>) -> Result<BTreeMap<String, Url>, ConfigError> {
@@ -226,6 +210,10 @@ fn from_document(v: &Value) -> Result<LaunchFile, ConfigError> {
             "runtime.rootful_acknowledged",
             false,
         )?,
+        registries: match find(top, "registries") {
+            None => Registries::default(),
+            Some(v) => registries_from_value(v)?,
+        },
     })
 }
 

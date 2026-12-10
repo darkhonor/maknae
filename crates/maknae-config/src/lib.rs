@@ -62,6 +62,7 @@ mod principal;
 mod providers;
 mod proxy_cfg;
 mod proxy_file;
+mod registries;
 mod scalar;
 mod sensitive;
 pub mod state;
@@ -194,6 +195,9 @@ pub use proxy_cfg::{
 pub use proxy_file::{
     load_proxy_file, proxy_file_from_document, ProxyBounds, ProxyCapacity, ProxyFile,
     ProxyUpstream, PROXY_FILE,
+};
+pub use registries::{
+    registries_from_value, Endpoint, Registries, RegistryTls, Resolution, Scheme,
 };
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use sensitive::load_host_sensitive_with_requirement;
