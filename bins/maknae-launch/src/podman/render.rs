@@ -342,7 +342,7 @@ pub fn image_by_digest(image: &str) -> Result<&str, RenderRefusal> {
     {
         return Err(RenderRefusal::NoDigest);
     }
-    if !maknae_config::image_ref_ok(image) {
+    if maknae_config::validate_image_ref(image).is_err() {
         return Err(RenderRefusal::Unqualified);
     }
     Ok(image)
@@ -1442,6 +1442,8 @@ mod tests {
             format!("library/rust@sha256:{DIGEST}"),
             format!("reg.example@sha256:{DIGEST}"),
             format!("/rust@sha256:{DIGEST}"),
+            format!("localhost/rust@sha256:{DIGEST}"),
+            format!("reg.example:443/a/b@sha256:{DIGEST}"),
         ] {
             assert_eq!(
                 go(&launch(&[("image.ref", s(&image))])),
@@ -1449,13 +1451,9 @@ mod tests {
                 "{image}"
             );
         }
-        for image in [
-            format!("localhost/rust@sha256:{DIGEST}"),
-            format!("reg.example:5000/a/b@sha256:{DIGEST}"),
-        ] {
-            let got = go(&launch(&[("image.ref", s(&image))])).unwrap();
-            assert!(has(&got, &image), "{image}");
-        }
+        let image = format!("reg.example:5000/a/b@sha256:{DIGEST}");
+        let got = go(&launch(&[("image.ref", s(&image))])).unwrap();
+        assert!(has(&got, &image), "{image}");
     }
 
     #[test]

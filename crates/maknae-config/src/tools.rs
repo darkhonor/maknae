@@ -2,7 +2,7 @@
 
 use crate::argpattern::{ArgPattern, DenyArg};
 use crate::grammar::{ArgvToken, ForgeNeed, GrammarSet, Shape};
-use crate::registries::image_registry;
+use crate::registries::{image_registry, validate_image_ref};
 use crate::{ConfigError, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1189,29 +1189,6 @@ fn delivery_ok(d: &str) -> bool {
         })
 }
 
-/// `<registry>/<name>@sha256:<64 lowercase hex>`, where the registry is a host (it holds a
-/// `.` or `:`, or is `localhost`), so no short-name alias or search list can choose it.
-pub fn image_ref_ok(r: &str) -> bool {
-    let Some((name, digest)) = r.split_once("@sha256:") else {
-        return false;
-    };
-    if docker_hub_rewrite(name).is_some() {
-        return false;
-    }
-    let slash = |c: char| c == '/';
-    let first = name.split(slash).next().unwrap_or_default();
-    let last = name.rsplit(slash).next().unwrap_or_default();
-    name.contains('/')
-        && (first.contains(['.', ':']) || first == "localhost")
-        && !last.is_empty()
-        && !name.contains(char::is_whitespace)
-        && !name.contains('@')
-        && digest.len() == 64
-        && digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn docker_hub_rewrite(name: &str) -> Option<String> {
     let (registry, rest) = name.split_once('/')?;
     let library = !rest.contains('/');
@@ -1412,11 +1389,7 @@ fn parse_image(
             "image.ref `{reference}` is not the name containers/image reads it as; write `{written}@sha256:{digest}`"
         ));
     }
-    if !image_ref_ok(reference) {
-        return Err(format!(
-            "image.ref `{reference}` must be `<registry>/<name>@sha256:<64 lowercase hex>`"
-        ));
-    }
+    validate_image_ref(reference).map_err(|why| format!("image.ref: {why}"))?;
     let verify = |m: &Fields, key: &str| {
         get(m, key)
             .map(|v| choice(v, key, &ToolVerify::ALL.map(|t| (t.as_str(), t))))
@@ -1970,12 +1943,10 @@ mod tests {
             assert!(c.entry(SENTINEL).is_none(), "{bad}");
             assert!(reason(&c, SENTINEL).contains("image.ref"), "{bad}");
         }
-        for ok in [
-            format!("localhost/x@sha256:{DIGEST}"),
-            format!("reg:5000/x/y@sha256:{DIGEST}"),
-        ] {
-            assert!(image_ref_ok(&ok), "{ok}");
-        }
+        assert_eq!(
+            validate_image_ref(&format!("reg:5000/x/y@sha256:{DIGEST}")),
+            Ok(())
+        );
         let ok = format!("registry.example/x@sha256:{DIGEST}");
         let c = catalog(&doc(
             "  {}\n",
@@ -3123,16 +3094,11 @@ mod tests {
     fn image_ref_names_a_registry_host_first() {
         for bad in ["example/x", "library/rust", "a/b/c"] {
             let r = format!("{bad}@sha256:{DIGEST}");
-            assert!(!image_ref_ok(&r), "{r}");
+            assert!(validate_image_ref(&r).is_err(), "{r}");
         }
-        for good in [
-            "localhost/x",
-            "registry.example/x",
-            "reg:5000/x",
-            "ghcr.io/a/b",
-        ] {
+        for good in ["registry.example/x", "reg:5000/x", "ghcr.io/a/b"] {
             let r = format!("{good}@sha256:{DIGEST}");
-            assert!(image_ref_ok(&r), "{r}");
+            assert_eq!(validate_image_ref(&r), Ok(()), "{r}");
         }
     }
 
@@ -3140,7 +3106,7 @@ mod tests {
     fn a_one_component_docker_hub_name_is_refused_with_the_library_form() {
         for bad in ["docker.io/alpine", "index.docker.io/alpine"] {
             let r = format!("{bad}@sha256:{DIGEST}");
-            assert!(!image_ref_ok(&r), "{r}");
+            assert!(validate_image_ref(&r).is_err(), "{r}");
         }
         for good in [
             "docker.io/library/alpine",
@@ -3148,7 +3114,7 @@ mod tests {
             "quay.io/alpine",
         ] {
             let r = format!("{good}@sha256:{DIGEST}");
-            assert!(image_ref_ok(&r), "{r}");
+            assert_eq!(validate_image_ref(&r), Ok(()), "{r}");
         }
         let c = catalog(&doc(
             "  {}\n",
@@ -3170,7 +3136,7 @@ mod tests {
             ("index.docker.io/acme/tool", "docker.io/acme/tool"),
         ] {
             let r = format!("{bad}@sha256:{DIGEST}");
-            assert!(!image_ref_ok(&r), "{r}");
+            assert!(validate_image_ref(&r).is_err(), "{r}");
             let c = catalog(&doc(
                 "  {}\n",
                 &format!("  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"{r}\" }}\n    output_to_model: redacted\n    commands:\n      echo: {{ subcommands: [\"hi *\"] }}\n"),
@@ -3179,6 +3145,30 @@ mod tests {
             assert!(
                 reason(&c, SENTINEL).contains(&format!("write `{write}@sha256:{DIGEST}`")),
                 "{}",
+                reason(&c, SENTINEL)
+            );
+        }
+    }
+
+    #[test]
+    fn an_image_ref_is_read_by_the_registries_grammar() {
+        for bad in [
+            "quay.io:443/a/b",
+            "localhost:5000/a/b",
+            "127.0.0.1:5000/a/b",
+            "Quay.io/a/b",
+            "localhost/x",
+        ] {
+            let r = format!("{bad}@sha256:{DIGEST}");
+            let c = catalog(&doc(
+                "  {}\n",
+                &format!("  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"{r}\" }}\n    output_to_model: redacted\n"),
+            ));
+            assert!(c.entry(SENTINEL).is_none(), "{r}");
+            let why = crate::validate_image_ref(&r).unwrap_err();
+            assert!(
+                reason(&c, SENTINEL).contains(&why),
+                "{r}: {}",
                 reason(&c, SENTINEL)
             );
         }

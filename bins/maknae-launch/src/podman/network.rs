@@ -77,9 +77,12 @@ pub fn allocated(stdout: &[u8]) -> Option<Allocated> {
     let (subnet, prefix) = text.split_once('/')?;
     let subnet: Ipv4Addr = subnet.parse().ok()?;
     let prefix: u8 = prefix.parse().ok()?;
+    if !(8..=30).contains(&prefix) {
+        return None;
+    }
     let canonical = format!("{subnet}/{prefix}") == text;
     let network = u32::from(subnet) & (u32::MAX >> prefix) == 0;
-    if !canonical || !network || !(8..=30).contains(&prefix) {
+    if !canonical || !network {
         return None;
     }
     Some(Allocated {
@@ -211,6 +214,11 @@ mod tests {
             b"10.89.0.0/24",
             b"10.89.0.1/24\n",
             b"10.89.0.0/31\n",
+            b"10.89.0.0/32\n",
+            b"10.89.0.0/33\n",
+            b"0.0.0.0/32\n",
+            b"0.0.0.0/33\n",
+            b"0.0.0.0/255\n",
             b"10.0.0.0/7\n",
             b"10.89.0.0/024\n",
             b"010.89.0.0/24\n",

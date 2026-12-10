@@ -21,7 +21,7 @@ use super::seam::{output_within, Exec, ExecChild, ExecOutput, ExecSpec};
 use crate::boot::{CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, RM_TIMEOUT};
 use crate::relay::READY;
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
-use maknae_config::{LaunchFile, PathGlob, Resolution, SiteKey};
+use maknae_config::{ConfigError, LaunchFile, PathGlob, Resolution, SiteKey, LAUNCH_FILE};
 use maknae_io::cgroup::{CgroupOps, Signal};
 use maknae_io::container::Reached;
 use maknae_io::mask_walk::{MaskSet, MAX_WALK_ENTRIES};
@@ -244,13 +244,42 @@ impl Places {
     }
 }
 
+type LoadSite = dyn Fn() -> Result<LaunchFile, ConfigError> + Send + Sync;
+
+pub struct Site(Box<LoadSite>);
+
+impl Site {
+    pub fn file(path: PathBuf) -> Self {
+        Site(Box::new(move || maknae_config::load_launch_file(&path)))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read(
+        load: impl Fn() -> Result<LaunchFile, ConfigError> + Send + Sync + 'static,
+    ) -> Self {
+        Site(Box::new(load))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixed(site: LaunchFile) -> Self {
+        Self::read(move || Ok(site.clone()))
+    }
+
+    fn load(&self) -> Result<LaunchFile, TargetError> {
+        (self.0)().map_err(|e| {
+            eprintln!("maknae-launch: launch refused: {LAUNCH_FILE}: {e}");
+            TargetError::Image
+        })
+    }
+}
+
 pub struct Podman {
     pub exec: Arc<dyn Exec>,
     pub proc: Arc<dyn Proc>,
     pub cgroup: Arc<dyn CgroupOps>,
     pub places: Places,
     pub baseline: Baseline,
-    pub site: LaunchFile,
+    pub site: Site,
     pub drop_ins: PathBuf,
     pub root_owner: u32,
     pub keys_from: PathBuf,
@@ -704,6 +733,7 @@ impl Podman {
 
     fn configure(
         &self,
+        site: &LaunchFile,
         placement: &mut Placement,
         resolution: &Resolution,
     ) -> Result<(), TargetError> {
@@ -725,7 +755,7 @@ impl Podman {
         let config = Path::new(CONFIG_DIR);
         let tree = config_tree(
             &Roots::within(&dir),
-            &self.site.images.lookaside,
+            &site.images.lookaside,
             Some(resolution),
             &[],
         );
@@ -794,13 +824,18 @@ impl Podman {
         }
     }
 
-    fn keys(&self, placement: &mut Placement, checks: Checks) -> Result<Vec<SiteKey>, TargetError> {
+    fn keys(
+        &self,
+        site: &LaunchFile,
+        placement: &mut Placement,
+        checks: Checks,
+    ) -> Result<Vec<SiteKey>, TargetError> {
         if !checks.signature && !checks.sbom {
             return Ok(Vec::new());
         }
         let dir = placement.view().dir;
-        let copies = key_copies(&SpawnDirs::within(&dir), &self.site.images.keys);
-        for (key, copy) in self.site.images.keys.iter().zip(&copies) {
+        let copies = key_copies(&SpawnDirs::within(&dir), &site.images.keys);
+        for (key, copy) in site.images.keys.iter().zip(&copies) {
             let bytes =
                 site_key(key, self.root_owner, &self.keys_from).map_err(|_| TargetError::Image)?;
             let rel = copy
@@ -822,6 +857,7 @@ impl Podman {
 
     async fn image(
         &self,
+        site: &LaunchFile,
         dir: &Path,
         placement: &mut Placement,
         req: &LaunchRequest<'_>,
@@ -833,8 +869,8 @@ impl Podman {
         let credentials = req.credentials.credentials();
         let identity = credentials.pull_identity().ok_or(TargetError::Placement)?;
         let url = proxy_url(proxy, identity)?;
-        let checks = required(&self.site.images, req.signed);
-        let keys = self.keys(placement, checks)?;
+        let checks = required(&site.images, req.signed);
+        let keys = self.keys(site, placement, checks)?;
         let wanted = Wanted {
             image_ref,
             resolution,
@@ -1057,6 +1093,7 @@ impl Podman {
         req: &LaunchRequest<'_>,
     ) -> Result<(), TargetError> {
         let cut = &req.admitted.cut;
+        let site = self.site.load()?;
         self.at(Step::DropIn, cut).await?;
         let drop_ins = DropIns {
             dir: &self.drop_ins,
@@ -1068,14 +1105,16 @@ impl Podman {
         self.at(Step::Place, cut).await?;
         let placement = launch.placement.insert(self.place(hex, req)?);
         self.at(Step::Configure, cut).await?;
-        let resolution = self
-            .site
+        let image_ref = Self::image_ref(req.signed)?;
+        let resolution = site
             .registries
-            .resolve(Self::image_ref(req.signed)?)
+            .resolve(image_ref)
             .map_err(|_| TargetError::Image)?;
-        self.configure(placement, &resolution)?;
+        as_resolved(image_ref, &resolution)?;
+        self.configure(&site, placement, &resolution)?;
         self.at(Step::Image, cut).await?;
-        self.image(&launch.dir, placement, req, &resolution).await?;
+        self.image(&site, &launch.dir, placement, req, &resolution)
+            .await?;
         self.at(Step::Walk, cut).await?;
         let masks = self.masks(req).await?;
         self.at(Step::Network, cut).await?;
@@ -1161,6 +1200,13 @@ impl Podman {
     }
 }
 
+fn as_resolved(image_ref: &str, resolution: &Resolution) -> Result<(), TargetError> {
+    match image_ref.split_once('/') {
+        Some((registry, _)) if registry == resolution.registry => Ok(()),
+        _ => Err(TargetError::Image),
+    }
+}
+
 impl Target for Podman {
     fn start<'a>(
         &'a self,
@@ -1231,6 +1277,8 @@ mod tests {
         stopped_for: Arc<Mutex<u32>>,
         state_at: Arc<Mutex<Option<usize>>>,
         keys: PathBuf,
+        site: Arc<Mutex<LaunchFile>>,
+        id: u8,
         podman: Podman,
     }
 
@@ -1416,23 +1464,27 @@ mod tests {
                 maknae_io::container::reach(own, &host)
             }))
         };
+        let site = Arc::new(Mutex::new(LaunchFile {
+            allow_unencrypted_swap: false,
+            images: maknae_config::ImageChecks {
+                keys: vec![SiteKey {
+                    path: keys.join("site.pub"),
+                    format: maknae_config::KeyFormat::Cosign,
+                }],
+                ..maknae_config::ImageChecks::default()
+            },
+            rootful_acknowledged: false,
+            ..LaunchFile::default()
+        }));
         let podman = Podman {
             exec: Arc::new(exec.clone()),
             proc: Arc::clone(&proc) as Arc<dyn Proc>,
             cgroup: Arc::new(cgroup.clone()),
             places,
             baseline: Baseline::new(1000, 1001, true),
-            site: LaunchFile {
-                allow_unencrypted_swap: false,
-                images: maknae_config::ImageChecks {
-                    keys: vec![SiteKey {
-                        path: keys.join("site.pub"),
-                        format: maknae_config::KeyFormat::Cosign,
-                    }],
-                    ..maknae_config::ImageChecks::default()
-                },
-                rootful_acknowledged: false,
-                ..LaunchFile::default()
+            site: {
+                let site = Arc::clone(&site);
+                Site::read(move || Ok(site.lock().unwrap().clone()))
             },
             drop_ins: rig.state_dir().join("drop-ins"),
             root_owner: maknae_io::effective_uid(),
@@ -1461,6 +1513,8 @@ mod tests {
             stopped_for,
             state_at,
             keys,
+            site,
+            id: 1,
             podman,
         }
     }
@@ -1487,7 +1541,11 @@ mod tests {
 
     impl Bench {
         fn hex(&self) -> String {
-            InvocationId([1; 16]).to_hex()
+            InvocationId([self.id; 16]).to_hex()
+        }
+
+        fn site(&self) -> std::sync::MutexGuard<'_, LaunchFile> {
+            self.site.lock().unwrap()
         }
 
         fn dir(&self) -> PathBuf {
@@ -1516,7 +1574,7 @@ mod tests {
         ) -> Request {
             let workspace = maknae_io::open_directory_for_delegation(&self.ws).unwrap();
             let at = maknae_io::directory_identity(workspace.as_fd()).unwrap();
-            let mut ob = self.rig.unsigned(1, None);
+            let mut ob = self.rig.unsigned(self.id, None);
             let ws = self.ws.to_str().unwrap();
             let mask = format!("{ws}/.env");
             for (k, v) in [
@@ -1550,7 +1608,7 @@ mod tests {
             ] {
                 ob.params.insert(k.into(), v);
             }
-            let mut lc = maknae_launch_gate::suite::credentials([1; 16]);
+            let mut lc = maknae_launch_gate::suite::credentials([self.id; 16]);
             if extra.iter().any(|(k, v)| {
                 *k == tool_launch::NETWORK_VIA && *v == WireAttr::Str(VIA_PROXY.into())
             }) {
@@ -2672,7 +2730,7 @@ mod tests {
     async fn checks_on_with_no_keys_refuse_the_launch() {
         for keys in [vec![], vec![("gpg", maknae_config::KeyFormat::Gpg)]] {
             let mut b = bench();
-            b.podman.site.images.keys = keys
+            b.site().images.keys = keys
                 .iter()
                 .map(|(name, format)| SiteKey {
                     path: b.keys.join(name),
@@ -2696,8 +2754,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn checks_follow_the_site_and_the_entry() {
         let mut b = bench();
-        b.podman.site.images.signature = false;
-        b.podman.site.images.sbom = false;
+        b.site().images.signature = false;
+        b.site().images.sbom = false;
         std::fs::remove_file(b.keys.join("site.pub")).unwrap();
         let r = b.request(&[], false);
         let _running = b.start(&r).await.unwrap();
@@ -2707,8 +2765,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(config.join("keys")).unwrap().count(), 0);
 
         let mut b = bench();
-        b.podman.site.images.signature = false;
-        b.podman.site.images.sbom = false;
+        b.site().images.signature = false;
+        b.site().images.sbom = false;
         let r = b.request(&[("image.verify.sbom", s("required"))], false);
         let _running = b.start(&r).await.unwrap();
         assert_eq!(b.verbs()[..3], ["pull", "verify-attestation", "create"]);
@@ -2731,7 +2789,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_auth_files_hold_only_the_refs_registry_and_are_wiped_before_create() {
         let mut b = bench();
-        b.podman.site.registries = registries(
+        b.site().registries = registries(
             "  mirrors:\n    reg.example:\n      endpoint: [\"https://mirror.lab.example:5000\"]\n",
         );
         let config = SpawnDirs::within(&b.dir()).config;
@@ -2841,7 +2899,7 @@ mod tests {
             ))
         };
         let mut b = bench();
-        b.podman.site.registries = tls(&b, 0o640);
+        b.site().registries = tls(&b, 0o640);
         let r = b.request(&[], false);
         let mut running = b.start(&r).await.unwrap();
         let certs = SpawnDirs::within(&b.dir())
@@ -2872,7 +2930,7 @@ mod tests {
 
         for mode in [0o644, 0o604] {
             let mut b = bench();
-            b.podman.site.registries = tls(&b, mode);
+            b.site().registries = tls(&b, mode);
             let r = b.request(&[], false);
             assert_eq!(refused(&b, &r).await, TargetError::Image, "{mode:o}");
             assert!(b.exec.calls().is_empty());
@@ -2899,7 +2957,7 @@ mod tests {
             let config = SpawnDirs::within(&b.dir()).config;
             for entry in config_tree(
                 &Roots::within(&b.dir()),
-                &b.podman.site.images.lookaside,
+                &b.site().images.lookaside,
                 None,
                 &[],
             ) {
@@ -2919,6 +2977,89 @@ mod tests {
                 plain
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_launch_reads_the_site_file_as_it_is_then() {
+        let mirror = |host: &str| {
+            registries(&format!(
+                "  mirrors:\n    reg.example:\n      endpoint: [\"https://{host}:5000\"]\n"
+            ))
+        };
+        let conf = |b: &Bench| {
+            std::fs::read_to_string(
+                SpawnDirs::within(&b.dir())
+                    .config
+                    .join(crate::podman::conf::REGISTRIES_CONF),
+            )
+            .unwrap()
+        };
+        let mut b = bench();
+        let first = LaunchFile {
+            registries: mirror("first-808.lab.example"),
+            ..b.site().clone()
+        };
+        *b.site() = first;
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        assert!(conf(&b).contains("first-808.lab.example:5000"));
+        running.kill().await;
+
+        let edited = LaunchFile {
+            registries: mirror("second-808.lab.example"),
+            ..b.site().clone()
+        };
+        *b.site() = edited;
+        b.id = 2;
+        let r = b.request(&[], false);
+        let _running = b.start(&r).await.unwrap();
+        let second = conf(&b);
+        assert!(second.contains("second-808.lab.example:5000"), "{second}");
+        assert!(!second.contains("first-808"), "{second}");
+
+        let refused_site = Arc::new(Mutex::new(0));
+        let b = {
+            let mut b = bench();
+            let count = Arc::clone(&refused_site);
+            b.podman.site = Site::read(move || {
+                *count.lock().unwrap() += 1;
+                Err(ConfigError::InvalidLaunchFile(
+                    "sentinel-808-refused".into(),
+                ))
+            });
+            b
+        };
+        let r = b.request(&[], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Image);
+        assert_eq!(*refused_site.lock().unwrap(), 1);
+        assert!(b.exec.calls().is_empty());
+    }
+
+    #[test]
+    fn a_ref_not_spelled_as_its_resolution_is_refused_before_render() {
+        let pinned = |name: &str| format!("{name}@sha256:{}", "a".repeat(64));
+        let resolved = |registry: &str| Resolution {
+            registry: registry.into(),
+            repository: "a/b".into(),
+            mirrors: Vec::new(),
+            default: None,
+        };
+        for raw in [
+            "quay.io:443/a/b",
+            "Quay.io/a/b",
+            "quay.io./a/b",
+            "other.example/a/b",
+        ] {
+            assert_eq!(
+                as_resolved(&pinned(raw), &resolved("quay.io")),
+                Err(TargetError::Image),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            as_resolved(&pinned("quay.io/a/b"), &resolved("quay.io")),
+            Ok(())
+        );
     }
 
     fn proxied() -> [(&'static str, WireAttr); 1] {

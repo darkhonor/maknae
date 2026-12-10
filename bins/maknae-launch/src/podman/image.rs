@@ -7,7 +7,7 @@ use super::conf::{
 };
 use super::runtime::{keys_for, repository, Checks, ImageRefusal};
 use super::seam::{output_within, Exec, ExecSpec};
-use maknae_config::{Endpoint, KeyFormat, Resolution, SiteKey};
+use maknae_config::{Endpoint, KeyFormat, Resolution, Scheme, SiteKey};
 use maknae_io::program::Program;
 use maknae_io::Zeroizing;
 use std::ffi::OsString;
@@ -124,14 +124,14 @@ fn attestation(dirs: &SpawnDirs, wanted: &Wanted<'_>, at: &Attestation<'_>) -> E
         "--output-file=/dev/null".into(),
     ];
     #[cfg(feature = "test-support")]
-    let insecure = at.endpoint.insecure() || wanted.plain_http;
+    let plain_http = wanted.plain_http;
     #[cfg(not(feature = "test-support"))]
-    let insecure = at.endpoint.insecure();
-    if insecure {
-        args.extend([
-            "--allow-http-registry=true".into(),
-            "--allow-insecure-registry=true".into(),
-        ]);
+    let plain_http = false;
+    if at.endpoint.scheme == Scheme::Http || plain_http {
+        args.push("--allow-http-registry=true".into());
+    }
+    if at.endpoint.insecure() || plain_http {
+        args.push("--allow-insecure-registry=true".into());
     }
     let certs = dirs.config.join(CERTS_D).join(at.endpoint.host_port());
     let tls = &at.endpoint.tls;
@@ -408,21 +408,28 @@ registries:
     }
 
     #[tokio::test]
-    async fn cosign_gets_allow_http_and_allow_insecure_only_for_an_insecure_endpoint() {
+    async fn cosign_allows_http_only_for_an_http_endpoint_and_insecure_for_either() {
         let res = resolution(SITE);
         let e = exec(|a| a.iter().any(|x| x == "verify-attestation"));
         let _ = go_at(&e, checks(false, true), &keys(), &res).await;
-        let allow = [
-            "--allow-http-registry=true".to_owned(),
-            "--allow-insecure-registry=true".to_owned(),
-        ];
+        let http = "--allow-http-registry=true".to_owned();
+        let skip = "--allow-insecure-registry=true".to_owned();
         let certs = format!("{LAUNCH}/config/{CERTS_D}/mirror.lab.example:5000");
+        let mut seen = std::collections::BTreeSet::new();
         for call in &e.calls()[1..] {
             let args = text(call);
             let target = target_of(&args);
+            let host = target.split('/').next().unwrap().to_owned();
             let insecure = !target.starts_with("mirror.lab.example:5000/");
-            let allowed = args.iter().filter(|a| allow.contains(a)).count();
-            assert_eq!(allowed, if insecure { 2 } else { 0 }, "{args:?}");
+            let want: &[&String] = match host.as_str() {
+                "cache.lab.example:8080" => &[&http, &skip],
+                "reg.example" => &[&skip],
+                _ => &[],
+            };
+            let got: Vec<&String> = args.iter().filter(|a| **a == http || **a == skip).collect();
+            assert_eq!(got, want, "{args:?}");
+            let allowed = got.len();
+            seen.insert(host);
             let tls: Vec<&String> = args
                 .iter()
                 .filter(|a| a.starts_with("--registry-"))
@@ -440,6 +447,14 @@ registries:
             }
             assert_eq!(args.len(), 8 + allowed + tls.len(), "{args:?}");
         }
+        assert_eq!(
+            seen.into_iter().collect::<Vec<_>>(),
+            [
+                "cache.lab.example:8080",
+                "mirror.lab.example:5000",
+                "reg.example"
+            ]
+        );
     }
 
     #[tokio::test]

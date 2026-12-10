@@ -759,7 +759,7 @@ impl SealRefusal {
             SealRefusal::Full => "tool.invoke: the proxy identity map is full",
             SealRefusal::Unsigned => "tool.invoke: the obligation could not be signed",
             SealRefusal::Registries => {
-                "tool.invoke: the image reference has no endpoint in launch.yaml"
+                "tool.invoke: the image reference is refused or resolves to no endpoint"
             }
             SealRefusal::NoProxyAddress => "tool.invoke: proxy.address is not set",
         }
@@ -1776,13 +1776,15 @@ mod tests {
     fn a_ref_the_registries_refuse_is_refused_before_signing() {
         let signer = Recording::default();
         let site = LaunchFile::default();
-        let mut ob = launch(&[(key::TIMEOUT, "5m")]);
-        ob.params.insert(
-            key::IMAGE_REF,
-            AttrValue::Str("docker.io/alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000".into()),
-        );
-        let got = seal(vec![ob], None, None, 0, Some(&local(&site)), &signer);
-        assert_eq!(got.err(), Some(SealRefusal::Registries));
+        for name in ["docker.io/alpine", "quay.io:443/a/b"] {
+            let mut ob = launch(&[(key::TIMEOUT, "5m")]);
+            ob.params.insert(
+                key::IMAGE_REF,
+                AttrValue::Str(format!("{name}@sha256:{}", "0".repeat(64))),
+            );
+            let got = seal(vec![ob], None, None, 0, Some(&local(&site)), &signer);
+            assert_eq!(got.err(), Some(SealRefusal::Registries), "{name}");
+        }
         let unimaged = seal(
             vec![launch(&[(key::TIMEOUT, "5m")])],
             None,
@@ -1851,7 +1853,7 @@ mod tests {
         assert_eq!(SealRefusal::Registries.posture(), Posture::Unauthorized);
         assert_eq!(
             SealRefusal::Registries.audit(),
-            "tool.invoke: the image reference has no endpoint in launch.yaml"
+            "tool.invoke: the image reference is refused or resolves to no endpoint"
         );
     }
 

@@ -140,8 +140,6 @@ impl ProxyIdentities {
         self.grants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Drops every grant at or past `now` before it checks the limits, so only live grants
-    /// count against them.
     pub fn mint(
         &self,
         grant: ProxyGrant,
@@ -151,7 +149,8 @@ impl ProxyIdentities {
         minted.pop().ok_or(MintRefusal::Random)
     }
 
-    /// Mints every grant or none, under one hold of the lock.
+    /// Mints every grant or none, under one hold of the lock. Drops every grant at or past
+    /// `now` before it checks the limits, so only live grants count against them.
     pub fn mint_all(
         &self,
         grants: Vec<ProxyGrant>,

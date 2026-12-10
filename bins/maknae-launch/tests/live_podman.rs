@@ -22,7 +22,7 @@ use maknae_launch::podman::render::{Baseline, PIDS_LIMIT};
 use maknae_launch::podman::runtime::REGISTRY_DROP_INS;
 use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
 use maknae_launch::podman::target::{
-    Places, Podman, Proc, Step, Switches, PULL_TMP, STORAGE, STORE_TMP, VOLUMES,
+    Places, Podman, Proc, Site, Step, Switches, PULL_TMP, STORAGE, STORE_TMP, VOLUMES,
 };
 use maknae_launch::serve::{peer_uid, serve, ServeError};
 use maknae_launch_gate::suite::{rig, Rig, MINUTE};
@@ -746,7 +746,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         cgroup: Arc::clone(&shared.cgroup) as Arc<dyn CgroupOps>,
         places,
         baseline: Baseline::new(rig.euid(), gid, true),
-        site,
+        site: Site::fixed(site),
         drop_ins: rig.state_dir().join("drop-ins"),
         root_owner: rig.euid(),
         keys_from: shared.keys.clone(),

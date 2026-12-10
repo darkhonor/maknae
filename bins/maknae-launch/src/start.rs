@@ -10,7 +10,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     use crate::podman::exec::HostProc;
     use crate::podman::render::Baseline;
     use crate::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
-    use crate::podman::target::{Places, Podman};
+    use crate::podman::target::{Places, Podman, Site};
     use maknae_config::LAUNCH_FILE;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -107,7 +107,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         cgroup: own,
         places,
         baseline: Baseline::for_helper(uid, account.primary_gid),
-        site,
+        site: Site::file(config_dir.join(LAUNCH_FILE)),
         drop_ins: REGISTRY_DROP_INS.into(),
         root_owner: 0,
         keys_from: SITE_KEYS_FROM.into(),

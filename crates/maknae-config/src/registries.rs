@@ -201,7 +201,7 @@ impl Mirror {
         let Some(r) = self.rewrites.iter().find(|r| r.regex.is_match(repository)) else {
             return Some(repository.to_string());
         };
-        let out = r.regex.replace(repository, r.replacement.as_str());
+        let out = r.regex.replace_all(repository, r.replacement.as_str());
         repository_ok(&out).then(|| out.into_owned())
     }
 }
@@ -238,8 +238,8 @@ struct ImageRef {
     repository: String,
 }
 
-fn parse_ref(text: &str) -> Result<ImageRef, ConfigError> {
-    let bad = |why: &str| err(format!("image reference '{text}' {why}"));
+fn parse_ref(text: &str) -> Result<ImageRef, String> {
+    let bad = |why: &str| format!("image reference '{text}' {why}");
     let (name, digest) = text
         .split_once('@')
         .ok_or_else(|| bad("is not pinned by digest"))?;
@@ -251,8 +251,14 @@ fn parse_ref(text: &str) -> Result<ImageRef, ConfigError> {
         .split_once('/')
         .filter(|(r, _)| r.contains(['.', ':']))
         .ok_or_else(|| bad("does not name its registry"))?;
+    let raw = registry;
     let registry = canonical_registry(registry)
         .map_err(|fault| bad(&format!("names a registry that {fault}")))?;
+    if registry != raw {
+        return Err(bad(&format!(
+            "spells its registry '{raw}', which containers/image does not match against '{registry}'; write '{registry}'"
+        )));
+    }
     let registry = registry.as_str();
     if split_registry(registry).0 == "index.docker.io" {
         return Err(bad("names 'index.docker.io'; write 'docker.io'"));
@@ -284,8 +290,13 @@ fn parse_ref(text: &str) -> Result<ImageRef, ConfigError> {
     })
 }
 
+/// The one grammar of an image reference, for every file that names one.
+pub fn validate_image_ref(image_ref: &str) -> Result<(), String> {
+    parse_ref(image_ref).map(|_| ())
+}
+
 pub fn image_registry(image_ref: &str) -> Result<String, ConfigError> {
-    parse_ref(image_ref).map(|r| r.registry)
+    parse_ref(image_ref).map(|r| r.registry).map_err(err)
 }
 
 impl Registries {
@@ -299,7 +310,7 @@ impl Registries {
 
     /// `image_ref` is `<registry>/<repository>[:tag]@sha256:<64 hex>`; only the repository is rewritten.
     pub fn resolve(&self, image_ref: &str) -> Result<Resolution, ConfigError> {
-        let r = parse_ref(image_ref)?;
+        let r = parse_ref(image_ref).map_err(err)?;
         let mirror = self
             .mirrors
             .get(&r.registry)
@@ -1012,13 +1023,13 @@ configs:
     }
 
     #[test]
-    fn the_first_matching_rewrite_in_file_order_wins_and_replaces_once() {
+    fn the_first_matching_rewrite_in_file_order_wins_and_replaces_every_match() {
         let r = mirrored(
             "      \"^zzz/\": \"nomatch/\"\n      \"a\": \"b\"\n      \"^library/(.*)\": \"never/$1\"\n",
         )
         .resolve(&pinned("docker.io/library/alpine"))
         .unwrap();
-        assert_eq!(r.mirrors[0].repository, "librbry/alpine");
+        assert_eq!(r.mirrors[0].repository, "librbry/blpine");
         let r = mirrored("      \"^library/(.*)\": \"never/$1\"\n      \"a\": \"b\"\n")
             .resolve(&pinned("docker.io/library/alpine"))
             .unwrap();
@@ -1026,7 +1037,7 @@ configs:
         let r = mirrored("      \"a\": \"${0}${0}\"\n")
             .resolve(&pinned("docker.io/library/banana"))
             .unwrap();
-        assert_eq!(r.mirrors[0].repository, "libraary/banana");
+        assert_eq!(r.mirrors[0].repository, "libraary/baanaanaa");
     }
 
     #[test]
@@ -1233,20 +1244,20 @@ configs:
     }
 
     #[test]
-    fn an_explicit_443_on_a_ref_or_key_is_the_same_registry() {
+    fn an_explicit_443_on_a_key_is_the_same_registry() {
         let r = ok("disable_default_endpoint: true\nmirrors:\n  \"quay.io:443\": {endpoint: [\"https://q.example\"]}\nconfigs:\n  \"quay.io:443\": {tls: {ca_file: /q.pem}}\n  \"q.example\": {tls: {ca_file: /m.pem}}\n");
-        for name in ["quay.io/a/b", "quay.io:443/a/b"] {
-            let res = r.resolve(&pinned(name)).unwrap();
-            assert_eq!(res.registry, "quay.io", "{name}");
-            assert_eq!(res.mirrors.len(), 1, "{name}");
-            assert_eq!(res.default, None, "{name}");
-        }
+        let res = r.resolve(&pinned("quay.io/a/b")).unwrap();
+        assert_eq!(res.registry, "quay.io");
+        assert_eq!(res.mirrors.len(), 1);
+        assert_eq!(res.default, None);
         let plain = ok("configs:\n  \"quay.io:443\": {tls: {ca_file: /q.pem}}\n");
-        for name in ["quay.io/a/b", "quay.io:443/a/b"] {
-            let d = plain.resolve(&pinned(name)).unwrap().default.unwrap();
-            assert_eq!(d.tls.ca_file, Some("/q.pem".into()), "{name}");
-            assert_eq!(d.port, None, "{name}");
-        }
+        let d = plain
+            .resolve(&pinned("quay.io/a/b"))
+            .unwrap()
+            .default
+            .unwrap();
+        assert_eq!(d.tls.ca_file, Some("/q.pem".into()));
+        assert_eq!(d.port, None);
         let both = ok("mirrors:\n  quay.io: {endpoint: [\"https://quay.io:443\"]}\nconfigs:\n  quay.io: {tls: {ca_file: /q.pem}}\n");
         let res = both.resolve(&pinned("quay.io/a/b")).unwrap();
         assert_eq!(res.mirrors[0].host_port(), "quay.io:443");
@@ -1356,13 +1367,21 @@ configs:
         }
         let r = ok("mirrors: {\"quay.io:443\": {endpoint: [\"https://q.example\"]}}");
         assert!(r.mirrors.contains_key("quay.io"));
-        assert_eq!(
-            Registries::default()
-                .resolve(&pinned("quay.io:443/a/b"))
-                .unwrap()
-                .registry,
-            "quay.io"
-        );
+    }
+
+    #[test]
+    fn a_ref_must_spell_its_registry_canonically() {
+        let r = ok("disable_default_endpoint: true\nmirrors:\n  quay.io: {endpoint: [\"https://q.example\"]}\n");
+        for (name, write) in [
+            ("quay.io:443/a/b", "quay.io"),
+            ("h.example:443/a/b", "h.example"),
+        ] {
+            let m = reason(r.resolve(&pinned(name)).map(|_| Registries::default()));
+            assert!(m.contains(&format!("write '{write}'")), "{name}: {m}");
+            assert_eq!(validate_image_ref(&pinned(name)).unwrap_err(), m, "{name}");
+            assert!(image_registry(&pinned(name)).is_err(), "{name}");
+        }
+        assert_eq!(validate_image_ref(&pinned("quay.io:5000/a/b")), Ok(()));
     }
 
     #[test]

@@ -140,10 +140,14 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
     );
     let ctx = at("ctx");
     ok(
-        store(&["build", "--quiet", "--tag=localhost/sentinel-807-entry:1"])
-            .arg(&ctx)
-            .output()
-            .unwrap(),
+        store(&[
+            "build",
+            "--quiet",
+            "--tag=sentinel.example/sentinel-807-entry:1",
+        ])
+        .arg(&ctx)
+        .output()
+        .unwrap(),
         "build",
     );
     let digest = ok(
@@ -151,7 +155,7 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
             "image",
             "inspect",
             "--format={{.Digest}}",
-            "localhost/sentinel-807-entry:1",
+            "sentinel.example/sentinel-807-entry:1",
         ])
         .output()
         .unwrap(),
@@ -161,7 +165,10 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
     let params: BTreeMap<String, WireAttr> = [
         (
             "image.ref",
-            WireAttr::Str(format!("localhost/sentinel-807-entry@{}", digest.trim())),
+            WireAttr::Str(format!(
+                "sentinel.example/sentinel-807-entry@{}",
+                digest.trim()
+            )),
         ),
         ("isolation", WireAttr::Str("container".into())),
         ("network.via", WireAttr::Str("none".into())),

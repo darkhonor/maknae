@@ -898,10 +898,6 @@ mod tests {
         for (reference, server) in [
             (IMAGE.to_string(), "registry.example"),
             (
-                IMAGE.replace("registry.example", "registry.example:443"),
-                "registry.example",
-            ),
-            (
                 IMAGE.replace("registry.example", "harbor.example:5000"),
                 "harbor.example:5000",
             ),
@@ -916,6 +912,11 @@ mod tests {
             assert_eq!(p.str(key::IMAGE_CREDENTIAL_SERVER), Some(server));
             assert_eq!(p.get(key::IMAGE_CREDENTIAL_DELIVERY), Some(&set(&["pull"])));
         }
+        let mut e = c.entry("gh-post").unwrap().clone();
+        let image = e.image.as_mut().unwrap();
+        image.reference = IMAGE.replace("registry.example", "registry.example:443");
+        image.credential = Some("post".into());
+        assert!(launch_obligation(&on(&call, &e), &pc).is_err());
     }
 
     #[test]
