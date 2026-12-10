@@ -1476,6 +1476,31 @@ mod tests {
         assert!(ran(&g, &go(&g, 1, 6, &ob, &given).unwrap()));
     }
 
+    #[test]
+    fn an_empty_or_non_string_image_credential_class_is_refused() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        for (id, class) in [(1u8, WireAttr::Str(String::new())), (2, WireAttr::Int(1))] {
+            let mut ob = r.unsigned(id, None);
+            ob.params.insert("image.credential".into(), class.clone());
+            ob.params.insert(
+                "image.credential.delivery".into(),
+                WireAttr::Set(["pull".to_string()].into_iter().collect()),
+            );
+            let ob = r.sign(ob);
+            let mut given = bare(&ob);
+            credential(SENTINEL)
+                .deliver_to(&mut given, CredentialSlot::ImagePull)
+                .unwrap();
+            assert_eq!(
+                go(&g, 1, u64::from(id), &ob, &given).unwrap_err(),
+                Refusal::Credentials,
+                "{class:?}"
+            );
+        }
+        assert!(g.observe().launches.is_empty());
+    }
+
     fn sentinel_in_state(r: &Rig) -> Vec<String> {
         let mut found = Vec::new();
         let mut dirs = vec![r.state_dir()];
