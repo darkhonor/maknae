@@ -164,10 +164,11 @@ pub fn registries_conf() -> String {
 }
 
 #[cfg(feature = "test-support")]
-pub fn registries_conf_with_insecure_local(port: u16) -> String {
+pub fn registries_conf_with_plain_http(authority: &str) -> String {
     format!(
-        "{}\n[[registry]]\nlocation = \"127.0.0.1:{port}\"\ninsecure = true\n",
-        registries_conf()
+        "{}\n[[registry]]\nlocation = {}\ninsecure = true\n",
+        registries_conf(),
+        toml_str(authority)
     )
 }
 
@@ -240,12 +241,12 @@ pub fn certs_d(res: &Resolution) -> Vec<ConfigEntry> {
     out
 }
 
-pub fn auth_json(registry: &str, value: &[u8]) -> Zeroizing<String> {
+pub fn auth_json(registry: &str, value: &[u8]) -> Option<Zeroizing<String>> {
     use base64::Engine;
     const HEAD: &str = "{\"auths\":{\"";
     const MID: &str = "\":{\"auth\":\"";
     const TAIL: &str = "\"}}}\n";
-    let encoded = base64::encoded_len(value.len(), true).unwrap_or(0);
+    let encoded = base64::encoded_len(value.len(), true)?;
     let mut out = Zeroizing::new(String::with_capacity(
         HEAD.len() + registry.len() + MID.len() + encoded + TAIL.len(),
     ));
@@ -254,7 +255,7 @@ pub fn auth_json(registry: &str, value: &[u8]) -> Zeroizing<String> {
     out.push_str(MID);
     base64::engine::general_purpose::STANDARD.encode_string(value, &mut out);
     out.push_str(TAIL);
-    out
+    Some(out)
 }
 
 /// cosign's registry client files Docker Hub's login under the legacy index URL.
@@ -508,11 +509,11 @@ mod tests {
 
     #[cfg(feature = "test-support")]
     #[test]
-    fn the_test_registries_conf_allows_only_the_local_port() {
+    fn the_test_registries_conf_allows_only_the_named_registry() {
         assert_eq!(
-            registries_conf_with_insecure_local(5123),
+            registries_conf_with_plain_http("192.0.2.80:5123"),
             "unqualified-search-registries = []\nshort-name-mode = \"enforcing\"\n\
-             \n[[registry]]\nlocation = \"127.0.0.1:5123\"\ninsecure = true\n"
+             \n[[registry]]\nlocation = \"192.0.2.80:5123\"\ninsecure = true\n"
         );
     }
 
@@ -903,7 +904,7 @@ registries:
 
     #[test]
     fn an_auth_file_names_only_its_registry_and_never_grows() {
-        let got = auth_json("harbor.lab.example:5000", b"robot:sentinel-808-secret");
+        let got = auth_json("harbor.lab.example:5000", b"robot:sentinel-808-secret").unwrap();
         assert_eq!(
             json(&got),
             serde_json::json!({ "auths": { "harbor.lab.example:5000": {
@@ -913,7 +914,7 @@ registries:
         assert_eq!(got.capacity(), got.len());
         assert_eq!(cosign_auth_key("docker.io"), "https://index.docker.io/v1/");
         assert_eq!(cosign_auth_key("ghcr.io"), "ghcr.io");
-        let empty = auth_json("ghcr.io", b"");
+        let empty = auth_json("ghcr.io", b"").unwrap();
         assert_eq!(&*empty, "{\"auths\":{\"ghcr.io\":{\"auth\":\"\"}}}\n");
         assert_eq!(json(NO_AUTHS), serde_json::json!({ "auths": {} }));
     }

@@ -54,17 +54,28 @@ pub fn policies(wanted: &Wanted<'_>) -> Vec<Policy> {
 }
 
 /// Each resolved endpoint in the order containers/image tries it, with the digest-pinned
-/// reference cosign verifies there.
-pub fn cosign_refs<'r>(resolution: &'r Resolution, image_ref: &str) -> Vec<(&'r Endpoint, String)> {
-    let digest = image_ref
-        .split_once('@')
-        .map_or(image_ref, |(_, digest)| digest);
-    resolution
-        .mirrors
-        .iter()
-        .chain(&resolution.default)
-        .map(|e| (e, format!("{}/{}@{digest}", e.host_port(), e.repository)))
-        .collect()
+/// reference cosign verifies there; `None` when `image_ref` is not pinned by a sha256 digest.
+pub fn cosign_refs<'r>(
+    resolution: &'r Resolution,
+    image_ref: &str,
+) -> Option<Vec<(&'r Endpoint, String)>> {
+    let (_, hex) = image_ref.rsplit_once("@sha256:")?;
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    Some(
+        resolution
+            .mirrors
+            .iter()
+            .chain(&resolution.default)
+            .map(|e| {
+                (
+                    e,
+                    format!("{}/{}@sha256:{hex}", e.host_port(), e.repository),
+                )
+            })
+            .collect(),
+    )
 }
 
 fn joined(flag: &str, value: &Path) -> OsString {
@@ -149,6 +160,7 @@ pub async fn ensure(
     store: &Store,
 ) -> Result<(), ImageRefusal> {
     keys_for(wanted.checks, wanted.keys)?;
+    let refs = cosign_refs(wanted.resolution, wanted.image_ref).ok_or(ImageRefusal::Pull)?;
     let dirs = SpawnDirs::within(launch_dir);
     let mut pulled = false;
     for policy in policies(wanted) {
@@ -166,12 +178,12 @@ pub async fn ensure(
     if !wanted.checks.sbom {
         return Ok(());
     }
-    for (endpoint, target) in cosign_refs(wanted.resolution, wanted.image_ref) {
+    for (endpoint, target) in &refs {
         for key in wanted.keys.iter().filter(|k| k.format == KeyFormat::Cosign) {
             for kind in SBOM_TYPES {
                 let at = Attestation {
                     endpoint,
-                    target: &target,
+                    target,
                     key: &key.path,
                     kind,
                 };
@@ -338,6 +350,7 @@ registries:
     fn cosign_refs_follow_the_resolution_and_drop_the_tag() {
         let digest = format!("@sha256:{}", "a".repeat(64));
         let refs: Vec<String> = cosign_refs(&resolution(SITE), &image())
+            .unwrap()
             .into_iter()
             .map(|(_, r)| r)
             .collect();
@@ -353,7 +366,14 @@ registries:
             "registries:\n",
             "registries:\n  disable_default_endpoint: true\n",
         );
-        assert_eq!(cosign_refs(&resolution(&off), &image()).len(), 2);
+        assert_eq!(cosign_refs(&resolution(&off), &image()).unwrap().len(), 2);
+        let res = resolution(SITE);
+        let tagged = image().replace(&digest, ":1");
+        let short = image().replace(&digest, &digest[..digest.len() - 1]);
+        let upper = image().replace(&digest, &digest.to_uppercase().replace("SHA256", "sha256"));
+        for bad in [tagged, short, upper, "reg.example/team/tool".to_owned()] {
+            assert!(cosign_refs(&res, &bad).is_none(), "{bad}");
+        }
     }
 
     #[tokio::test]
@@ -366,12 +386,13 @@ registries:
         );
         let tried: Vec<String> = e.calls()[1..].iter().map(|c| target_of(&text(c))).collect();
         let order: Vec<String> = cosign_refs(&res, &image())
+            .unwrap()
             .into_iter()
             .flat_map(|(_, r)| std::iter::repeat_n(r, 4))
             .collect();
         assert_eq!(tried, order, "each endpoint, every cosign key and type");
         assert_eq!(e.calls().len(), 1 + 12);
-        let second = cosign_refs(&res, &image())[1].1.clone();
+        let second = cosign_refs(&res, &image()).unwrap()[1].1.clone();
         let e =
             exec(move |a| a.iter().any(|x| x == "verify-attestation") && target_of(a) != second);
         assert_eq!(go_at(&e, checks(false, true), &keys(), &res).await, Ok(()));
@@ -380,7 +401,7 @@ registries:
             1 + 4 + 1,
             "stops at the first that verifies"
         );
-        let first = cosign_refs(&res, &image())[0].1.clone();
+        let first = cosign_refs(&res, &image()).unwrap()[0].1.clone();
         let e = exec(move |a| a.iter().any(|x| x == "verify-attestation") && target_of(a) != first);
         assert_eq!(go_at(&e, checks(false, true), &keys(), &res).await, Ok(()));
         assert_eq!(e.calls().len(), 2);

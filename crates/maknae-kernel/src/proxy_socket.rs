@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use maknae_audit_append::{AuditEmit, AuditError, ConnectionAudit, ConnectionStatus, SessionIds};
 use maknae_config::{search_site, Site, SiteHost, ToolNetwork, ToolsCatalog, WebConfig};
+use maknae_io::MAKNAE_PROXY_ACCOUNT;
 use maknae_proto::{
     decode_proxy_frame, encode_proxy_reply, InvocationId, ProxyFrame, ProxyIdentityHex,
     ProxyMethod, ProxyReply, ScreenRule, PROXY_FRAME_MAX,
@@ -25,7 +26,6 @@ use crate::handler::{Stamp, CHANNEL_ACTIONS};
 use crate::proxy_identity::{GrantOrigin, GrantStamp, ProxyGrant, ProxyIdentities, WebAction};
 use crate::workspace::DecidesPinned;
 
-pub(crate) const PROXY_USER: &str = "_maknae-proxy";
 const ACTION: &str = CHANNEL_ACTIONS[0];
 const FORBIDDEN: u16 = 403;
 const UNAVAILABLE: u16 = 503;
@@ -800,7 +800,7 @@ impl<E: AuditEmit + Send + Sync> ProxyTrail<E> {
             host: &self.host,
             socket: &self.socket,
             peer_uid: self.proxy_uid,
-            peer_user: Some(PROXY_USER),
+            peer_user: Some(MAKNAE_PROXY_ACCOUNT),
             session_id: self.session_ids.next_session(),
             seq: seq.next(),
             au3_1: &self.au3_1,
@@ -917,10 +917,10 @@ where
 pub(crate) fn proxy_account(
     lookup: impl FnOnce(&str) -> Result<Option<maknae_config::ReaderAccount>, String>,
 ) -> Result<maknae_config::ReaderAccount, String> {
-    match lookup(PROXY_USER) {
+    match lookup(MAKNAE_PROXY_ACCOUNT) {
         Ok(Some(account)) => Ok(account),
         Ok(None) => Err(format!(
-            "the proxy's account '{PROXY_USER}' does not exist on this host"
+            "the proxy's account '{MAKNAE_PROXY_ACCOUNT}' does not exist on this host"
         )),
         Err(e) => Err(format!("the proxy's account could not be resolved: {e}")),
     }
@@ -2539,7 +2539,7 @@ mod tests {
     #[test]
     fn the_proxy_account_names_why_the_socket_is_not_bound() {
         let account = maknae_config::ReaderAccount {
-            name: PROXY_USER.into(),
+            name: MAKNAE_PROXY_ACCOUNT.into(),
             uid: 977,
             gid: 977,
             groups: Vec::new(),
@@ -3134,7 +3134,10 @@ mod tests {
         assert_eq!(records[1].connection.as_ref().unwrap().ticket, None);
         assert_eq!(records[0].connection.as_ref().unwrap().ticket, None);
         assert_eq!(records[0].source.uid, me);
-        assert_eq!(records[0].subject.user.as_deref(), Some(PROXY_USER));
+        assert_eq!(
+            records[0].subject.user.as_deref(),
+            Some(MAKNAE_PROXY_ACCOUNT)
+        );
     }
 
     mod web {

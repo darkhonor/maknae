@@ -446,22 +446,22 @@ mod switches {
     pub struct Switches {
         pause: Arc<Mutex<Option<Hook>>>,
         act: Arc<Mutex<Option<Act>>>,
-        plain_http: Arc<Mutex<Option<u16>>>,
+        plain_http: Arc<Mutex<Option<String>>>,
     }
 
     impl Switches {
-        pub fn plain_http_registry(&self, port: u16) {
+        pub fn plain_http_registry(&self, authority: &str) {
             *self
                 .plain_http
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(port);
+                .unwrap_or_else(PoisonError::into_inner) = Some(authority.to_owned());
         }
 
-        pub(super) fn plain_http(&self) -> Option<u16> {
-            *self
-                .plain_http
+        pub(super) fn plain_http(&self) -> Option<String> {
+            self.plain_http
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
 
         pub fn pause_at(&self, step: Step) -> Pause {
@@ -658,8 +658,8 @@ impl Podman {
                 ConfigEntry::File(rel, body) => {
                     #[cfg(feature = "test-support")]
                     let body = match self.switches.plain_http() {
-                        Some(port) if rel == Path::new(super::conf::REGISTRIES_CONF) => {
-                            super::conf::registries_conf_with_insecure_local(port)
+                        Some(authority) if rel == Path::new(super::conf::REGISTRIES_CONF) => {
+                            super::conf::registries_conf_with_plain_http(&authority)
                         }
                         _ => body,
                     };
@@ -691,13 +691,11 @@ impl Podman {
         placement
             .remove_file(&config.join(AUTH_FILE))
             .map_err(failed)?;
+        let login = auth_json(registry, value).ok_or(TargetError::Image)?;
         placement
-            .add_file(
-                &config.join(AUTH_FILE),
-                auth_json(registry, value).as_bytes(),
-            )
+            .add_file(&config.join(AUTH_FILE), login.as_bytes())
             .map_err(failed)?;
-        let cosign = auth_json(cosign_auth_key(registry), value);
+        let cosign = auth_json(cosign_auth_key(registry), value).ok_or(TargetError::Image)?;
         placement
             .add_file(&config.join(COSIGN_AUTH_FILE), cosign.as_bytes())
             .map(drop)
@@ -2555,8 +2553,7 @@ mod tests {
             false,
         );
         let _running = b.start(&r).await.unwrap();
-        let login = auth_json("reg.example", IMAGE_PULL).to_string();
-        assert!(!login.contains("mirror.lab.example"), "{login}");
+        let login = auth_json("reg.example", IMAGE_PULL).unwrap().to_string();
         let seen = b.auth_seen.lock().unwrap().clone();
         assert_eq!(seen[0], ("pull".to_owned(), login.clone()));
         assert!(seen.len() > 1);
@@ -2682,10 +2679,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_plain_http_switch_reaches_the_launch_config_and_cosign() {
-        for (port, plain) in [(None, false), (Some(5807), true)] {
+        for (authority, plain) in [(None, false), (Some("192.0.2.80:5807"), true)] {
             let b = bench();
-            if let Some(port) = port {
-                b.podman.switches.plain_http_registry(port);
+            if let Some(authority) = authority {
+                b.podman.switches.plain_http_registry(authority);
             }
             let r = b.request(&[], false);
             let _running = b.start(&r).await.unwrap();
@@ -2695,7 +2692,7 @@ mod tests {
                     .join(crate::podman::conf::REGISTRIES_CONF),
             )
             .unwrap();
-            assert_eq!(conf.contains("127.0.0.1:5807"), plain, "{conf}");
+            assert_eq!(conf.contains("192.0.2.80:5807"), plain, "{conf}");
             let config = SpawnDirs::within(&b.dir()).config;
             for entry in config_tree(
                 &Roots::within(&b.dir()),

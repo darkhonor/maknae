@@ -15145,7 +15145,7 @@ mod tests {
             host: "h",
             socket: "s",
             peer_uid: 995,
-            peer_user: Some("_maknae-proxy"),
+            peer_user: Some(maknae_io::MAKNAE_PROXY_ACCOUNT),
             session_id: 7,
             seq: 9,
             au3_1: au,
@@ -15224,7 +15224,10 @@ mod tests {
         };
         let rec = connection_record(&connection_facts(&au), &r);
         assert_eq!(rec.subject.role.as_deref(), Some("sentinel-566-role"));
-        assert_eq!(rec.subject.user.as_deref(), Some("_maknae-proxy"));
+        assert_eq!(
+            rec.subject.user.as_deref(),
+            Some(maknae_io::MAKNAE_PROXY_ACCOUNT)
+        );
         let shown = serde_json::to_string(&rec.rule).unwrap();
         assert!(shown.contains("sentinel-566-key"), "{shown}");
     }

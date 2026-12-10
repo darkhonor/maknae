@@ -1,6 +1,6 @@
 //! `launch.yaml`: the site settings of the per-uid launch helper (#806).
 
-use crate::registries::{https, registries_from_value, registry_name, Registries};
+use crate::registries::{https, loopback_host, registries_from_value, registry_name, Registries};
 use crate::{ConfigError, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -153,6 +153,11 @@ fn lookaside(v: Option<&Value>) -> Result<BTreeMap<String, Url>, ConfigError> {
                 "'images.lookaside' for '{host}' must be an https URL"
             ))
         })?;
+        if let Some(at) = loopback_host(&url) {
+            return Err(err(format!(
+                "'images.lookaside' for '{host}' names '{at}', a loopback host that is not reached through maknae-proxy"
+            )));
+        }
         if out.insert(key.clone(), url).is_some() {
             return Err(err(format!(
                 "'images.lookaside' names registry '{key}' twice (a ':443' port is the same registry)"
@@ -558,6 +563,30 @@ mod tests {
             )),
             "'images.lookaside' must be a mapping"
         );
+    }
+
+    #[test]
+    fn a_loopback_lookaside_is_refused() {
+        for (url, host) in [
+            ("https://localhost/s", "localhost"),
+            ("https://LOCALHOST:8443/s", "localhost"),
+            ("https://localhost./s", "localhost."),
+            ("https://127.0.0.1/s", "127.0.0.1"),
+            ("https://127.1/s", "127.0.0.1"),
+            ("https://127.9.9.9:8443/s", "127.9.9.9"),
+            ("https://[::1]/s", "[::1]"),
+            ("https://[::ffff:127.0.0.1]/s", "[::ffff:7f00:1]"),
+        ] {
+            let doc =
+                format!("schema_version: 1\nimages:\n  lookaside:\n    reg.example: \"{url}\"\n");
+            assert_eq!(
+                reason(parse_launch_file(&doc)),
+                format!("'images.lookaside' for 'reg.example' names '{host}', a loopback host that is not reached through maknae-proxy"),
+                "{url}"
+            );
+        }
+        let doc = "schema_version: 1\nimages:\n  lookaside:\n    localhost: https://sig.example\n";
+        assert!(reason(parse_launch_file(doc)).contains("maknae-proxy"));
     }
 
     #[test]

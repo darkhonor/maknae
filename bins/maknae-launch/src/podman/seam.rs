@@ -2,6 +2,7 @@
 //! through a recording stand-in and only `exec.rs` spawns.
 use maknae_io::program::Program;
 use std::ffi::OsString;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -10,12 +11,25 @@ use std::time::Duration;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExecSpec {
     pub program: Program,
     pub args: Vec<OsString>,
     pub env: Vec<(&'static str, OsString)>,
     pub stdin: Option<PathBuf>,
+}
+
+/// The environment carries the launch's proxy credential, so only its keys are shown.
+impl fmt::Debug for ExecSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.env.iter().map(|(k, _)| *k).collect();
+        f.debug_struct("ExecSpec")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &keys)
+            .field("stdin", &self.stdin)
+            .finish()
+    }
 }
 
 /// Standard error is never kept.
@@ -213,6 +227,26 @@ mod tests {
             env: vec![("PATH", "/usr/bin".into())],
             stdin: None,
         }
+    }
+
+    #[test]
+    fn debug_names_the_environment_keys_and_never_a_value() {
+        let mut s = spec("pull");
+        s.env.push((
+            "HTTPS_PROXY",
+            "http://maknae:sentinel-808-identity@127.0.0.1:9797".into(),
+        ));
+        let shown = format!("{s:?} {s:#?}");
+        assert!(!shown.contains("sentinel-808-identity"), "{shown}");
+        assert!(!shown.contains("/usr/bin"), "{shown}");
+        assert!(
+            shown.contains("HTTPS_PROXY") && shown.contains("PATH"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("\"pull\"") && shown.contains("Podman"),
+            "{shown}"
+        );
     }
 
     #[tokio::test]

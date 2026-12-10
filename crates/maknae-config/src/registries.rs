@@ -6,7 +6,7 @@ use crate::{ConfigError, Value};
 use regex::{Regex, RegexBuilder};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use url::Url;
+use url::{Host, Url};
 
 const SECTION: &str = "launch.yaml/registries";
 const REGISTRIES_KEYS: [&str; 3] = ["disable_default_endpoint", "mirrors", "configs"];
@@ -20,6 +20,7 @@ const DOCKER_IO: &str = "docker.io";
 const CASE_FAULT: &str = "must be lowercase and must not end in a dot";
 const HOST_FAULT: &str = "is not a host";
 const PORT_FAULT: &str = "has a port that is not 1-65535 written without leading zeros";
+const LOOPBACK_FAULT: &str = "is loopback, which is not reached through maknae-proxy";
 const NUMERIC_FAULT: &str =
     "is a numeric host that is not a dotted-quad IPv4 address without leading zeros";
 
@@ -57,6 +58,9 @@ pub(crate) fn parse_authority(text: &str) -> Result<(String, Option<u16>), &'sta
     if (last.bytes().all(|b| b.is_ascii_digit()) || last.starts_with("0x")) && !dotted_quad(host) {
         return Err(NUMERIC_FAULT);
     }
+    if host == "localhost" || (dotted_quad(host) && host.starts_with("127.")) {
+        return Err(LOOPBACK_FAULT);
+    }
     let port = match port {
         None => None,
         Some(p) => Some(
@@ -80,6 +84,16 @@ pub(crate) fn canonical_registry(text: &str) -> Result<String, &'static str> {
 
 fn canonical_key(registry: &str) -> &str {
     registry.strip_suffix(":443").unwrap_or(registry)
+}
+
+/// The host of `url` when it is one Go's `ProxyFromEnvironment` reaches directly.
+pub(crate) fn loopback_host(url: &Url) -> Option<&str> {
+    let loopback = match url.host()? {
+        Host::Domain(d) => d.trim_end_matches('.') == "localhost",
+        Host::Ipv4(a) => a.is_loopback(),
+        Host::Ipv6(a) => a.is_loopback() || a.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+    };
+    loopback.then(|| url.host_str()).flatten()
 }
 
 pub(crate) fn https(text: &str) -> Option<Url> {
@@ -1161,6 +1175,64 @@ configs:
     }
 
     #[test]
+    fn a_loopback_registry_is_refused_in_every_position() {
+        for host in [
+            "localhost:5000",
+            "127.0.0.1",
+            "127.0.0.1:5000",
+            "127.255.255.254:443",
+        ] {
+            let m = reason(
+                Registries::default()
+                    .resolve(&pinned(&format!("{host}/a/b")))
+                    .map(|_| Registries::default()),
+            );
+            assert!(
+                m.contains(host) && m.contains("maknae-proxy"),
+                "ref {host}: {m}"
+            );
+            let m = image_registry(&pinned(&format!("{host}/a/b")))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                m.contains(host) && m.contains("maknae-proxy"),
+                "image_registry {host}: {m}"
+            );
+            for section in ["mirrors", "configs"] {
+                let m = reason(reg(&format!("{section}: {{\"{host}\": {{}}}}")));
+                assert!(
+                    m.contains(host) && m.contains("maknae-proxy"),
+                    "{section} {host}: {m}"
+                );
+            }
+            for scheme in ["https", "http"] {
+                let m = reason(reg(&format!(
+                    "mirrors: {{h.example: {{endpoint: [\"{scheme}://{host}\"]}}}}"
+                )));
+                assert!(
+                    m.contains(host) && m.contains("maknae-proxy"),
+                    "endpoint {host}: {m}"
+                );
+            }
+        }
+        let m = reason(reg("mirrors: {localhost: {}}"));
+        assert!(
+            m.contains("'localhost'") && m.contains("maknae-proxy"),
+            "{m}"
+        );
+        for near in [
+            "126.255.255.255:5000",
+            "128.0.0.1",
+            "localhost1.example",
+            "a.localhost.example",
+        ] {
+            Registries::default()
+                .resolve(&pinned(&format!("{near}/a/b")))
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn an_explicit_443_on_a_ref_or_key_is_the_same_registry() {
         let r = ok("disable_default_endpoint: true\nmirrors:\n  \"quay.io:443\": {endpoint: [\"https://q.example\"]}\nconfigs:\n  \"quay.io:443\": {tls: {ca_file: /q.pem}}\n  \"q.example\": {tls: {ca_file: /m.pem}}\n");
         for name in ["quay.io/a/b", "quay.io:443/a/b"] {
@@ -1269,7 +1341,7 @@ configs:
             assert!(r.is_err(), "endpoint {s:?}");
         }
         for s in [
-            "127.0.0.1:5000",
+            "10.0.0.1:5000",
             "10.0.0.1",
             "0.0.0.0",
             "xn--bcher-kva.example",
