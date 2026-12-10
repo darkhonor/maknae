@@ -79,23 +79,27 @@ async fn the_probe_reads_the_test_host() {
     assert!(home.starts_with(&made.dirs.config) && !home.exists());
     private_dir(&home);
     fs::write(
-        home.join("50-block.conf"),
-        "[[registry]]\nlocation = \"blocked-807.example\"\nblocked = true\n",
+        home.join("50-deny.conf"),
+        "[[registry]]\nlocation = \"deny-807.example\"\nblocked = true\n",
     )
     .unwrap();
     let env = maknae_launch::podman::conf::spawn_env(&made.dirs);
     let env: Vec<(&str, &std::ffi::OsStr)> = env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
-    let pulled = maknae_io::program::command_clean(Program::Podman, &env)
-        .args(made.roots.args())
-        .args(["pull", "blocked-807.example/x:latest"])
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&pulled.stderr);
-    assert!(
-        !pulled.status.success() && said.contains("blocked"),
-        "{said}"
-    );
+    let pull = || {
+        let out = maknae_io::program::command_clean(Program::Podman, &env)
+            .args(made.roots.args())
+            .args(["pull", "deny-807.example/x:latest"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    const BLOCKED: &str = "registry deny-807.example is blocked in ";
+    let said = pull();
+    assert!(said.contains(BLOCKED), "{said}");
     fs::remove_dir_all(&home).unwrap();
+    let unblocked = pull();
+    assert!(!unblocked.contains(BLOCKED), "the control: {unblocked}");
     end_pause(&made.dirs);
     let report = made.held.wipe();
     assert!(report.failed.is_empty(), "{report:?}");
@@ -150,15 +154,25 @@ async fn the_host_exec_feeds_stdin_and_kills() {
     assert!(started.elapsed() < Duration::from_secs(10));
 
     fs::set_permissions(&input, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(output_within(&HostExec, cat.clone(), LIMIT).await.is_err());
-    assert!(HostExec.spawn(cat).is_err());
+    let insecure = "insecure permissions 100644";
+    let got = output_within(&HostExec, cat.clone(), LIMIT).await;
+    assert!(
+        matches!(&got, Err(Bounded::Io(e)) if e.to_string().contains(insecure)),
+        "{got:?}"
+    );
+    let spawned = HostExec.spawn(cat).map(|_| ()).unwrap_err();
+    assert!(spawned.to_string().contains(insecure), "{spawned}");
     let missing = ExecSpec {
         program: Program::Podman,
         args: vec!["version".into()],
         env: spawn_env(&made.dirs),
         stdin: Some(dir.join("missing")),
     };
-    assert!(output_within(&HostExec, missing, LIMIT).await.is_err());
+    let got = output_within(&HostExec, missing, LIMIT).await;
+    assert!(
+        matches!(&got, Err(Bounded::Io(e)) if e.to_string().contains("NotFound")),
+        "{got:?}"
+    );
     end_pause(&made.dirs);
     made.held.wipe();
 }
