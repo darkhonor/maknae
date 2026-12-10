@@ -223,17 +223,27 @@ fn not_cut(cut: &CutHandle) -> Result<(), TargetError> {
     }
 }
 
-fn str_param<'a>(signed: &'a WireObligation, key: &str) -> Option<&'a str> {
+fn str_param<'a>(
+    signed: &'a WireObligation,
+    key: &str,
+    wrong: TargetError,
+) -> Result<Option<&'a str>, TargetError> {
     match signed.params.get(key) {
-        Some(WireAttr::Str(s)) => Some(s),
-        _ => None,
+        None => Ok(None),
+        Some(WireAttr::Str(s)) => Ok(Some(s)),
+        Some(_) => Err(wrong),
     }
 }
 
-fn list_param<'a>(signed: &'a WireObligation, key: &str) -> &'a [String] {
+fn list_param<'a>(
+    signed: &'a WireObligation,
+    key: &str,
+    wrong: TargetError,
+) -> Result<&'a [String], TargetError> {
     match signed.params.get(key) {
-        Some(WireAttr::List(items)) => items,
-        _ => &[],
+        None => Ok(&[]),
+        Some(WireAttr::List(items)) => Ok(items),
+        Some(_) => Err(wrong),
     }
 }
 
@@ -527,8 +537,8 @@ impl Podman {
     fn input_files<'r>(
         req: &'r LaunchRequest<'_>,
     ) -> Result<Vec<(&'r str, &'r [u8])>, TargetError> {
-        let paths = list_param(req.signed, "files.path");
-        let digests = list_param(req.signed, "files.sha256");
+        let paths = list_param(req.signed, "files.path", TargetError::Placement)?;
+        let digests = list_param(req.signed, "files.sha256", TargetError::Placement)?;
         let mut files = Vec::new();
         for (path, bytes) in &req.inputs.files {
             let i = paths
@@ -546,7 +556,7 @@ impl Podman {
         let files = Self::input_files(req)?;
         maknae_io::placement::check(
             req.credentials,
-            str_param(req.signed, "credential.server"),
+            str_param(req.signed, "credential.server", TargetError::Placement)?,
             &files,
         )
         .map_err(|_| TargetError::Placement)?;
@@ -557,7 +567,7 @@ impl Podman {
         placement
             .fill(
                 req.credentials,
-                str_param(req.signed, "credential.server"),
+                str_param(req.signed, "credential.server", TargetError::Placement)?,
                 req.inputs.stdin.as_deref().map(Vec::as_slice),
                 &Self::input_files(req)?,
             )
@@ -565,11 +575,11 @@ impl Podman {
     }
 
     async fn masks(&self, req: &LaunchRequest<'_>) -> Result<MaskSet, TargetError> {
-        let Some(root) = str_param(req.signed, "workspace.root") else {
+        let Some(root) = str_param(req.signed, "workspace.root", TargetError::Mask)? else {
             return Ok(MaskSet::default());
         };
         let ws = req.workspace.ok_or(TargetError::Mask)?;
-        let globs = list_param(req.signed, "workspace.mask")
+        let globs = list_param(req.signed, "workspace.mask", TargetError::Mask)?
             .iter()
             .map(|p| PathGlob::parse(p))
             .collect::<Result<Vec<_>, _>>()
@@ -659,7 +669,7 @@ impl Podman {
         placement: &mut Placement,
         req: &LaunchRequest<'_>,
     ) -> Result<(), TargetError> {
-        let image_ref = str_param(req.signed, "image.ref").ok_or(TargetError::Render)?;
+        let image_ref = str_param(req.signed, "image.ref", TargetError::Render)?.ok_or(TargetError::Render)?;
         let image_ref = image_by_digest(image_ref).map_err(|_| TargetError::Render)?;
         let checks = required(&self.site.images, req.signed);
         let keys = self.keys(placement, checks)?;
@@ -734,7 +744,10 @@ impl Podman {
         let own = std::process::id();
         let proc = &*self.proc;
         let id = |pid: u32, path: &Path| proc.reach(pid, path).map(|r| r.id);
-        if let Some(root) = str_param(signed, "workspace.root") {
+        let Ok(root) = str_param(signed, "workspace.root", TargetError::Mount) else {
+            return Ok(false);
+        };
+        if let Some(root) = root {
             let signed_id =
                 int_param(signed, "workspace.dev").zip(int_param(signed, "workspace.ino"));
             if Some(id(pid, Path::new(root))?) != signed_id {
@@ -1681,6 +1694,21 @@ mod tests {
         assert_eq!(refused(&b, &r).await, TargetError::Stopped);
         assert!(b.exec.calls().is_empty());
         assert!(!b.dir().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mistyped_parameter_refuses_rather_than_reading_as_absent() {
+        let mask = format!("{}/**/*.pem", bench().ws.display());
+        let cases: [(&str, WireAttr, TargetError); 2] = [
+            ("workspace.mask", s(&mask), TargetError::Mask),
+            ("credential.server", l(&["github.com"]), TargetError::Placement),
+        ];
+        for (key, value, want) in cases {
+            let b = bench();
+            let r = b.request(&[(key, value)], false);
+            assert_eq!(refused(&b, &r).await, want, "{key}");
+            assert!(!b.verbs().iter().any(|v| v == "create"), "{key}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
