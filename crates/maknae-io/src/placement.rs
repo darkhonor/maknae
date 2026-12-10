@@ -34,6 +34,7 @@ pub enum PlacementError {
     Forbidden { slot: CredentialSlot },
     NoServer,
     TooLong,
+    BadProxyUrl,
     BadDigest,
     Io(IoError),
 }
@@ -46,6 +47,9 @@ impl std::fmt::Display for PlacementError {
             }
             PlacementError::NoServer => write!(f, "a credential that needs a server names none"),
             PlacementError::TooLong => write!(f, "an environment line is too long"),
+            PlacementError::BadProxyUrl => {
+                write!(f, "the proxy URL would break an environment line")
+            }
             PlacementError::BadDigest => write!(
                 f,
                 "an input's digest is not lowercase SHA-256 hex, or two inputs share one"
@@ -223,7 +227,9 @@ fn plan(
         .slots()
         .any(|s| *s == CredentialSlot::GitCredentialHelper);
     for (slot, value) in creds.credentials().placed_values() {
-        if line_breaking(value) || PROXY_ENV.contains(&slot.name()) {
+        let proxy_name =
+            matches!(slot, CredentialSlot::EnvVar(_)) && PROXY_ENV.contains(&slot.name());
+        if line_breaking(value) || proxy_name {
             return Err(forbidden(slot));
         }
         match slot {
@@ -265,7 +271,7 @@ fn plan(
     }
     if let Some(url) = proxy {
         if line_breaking(url.as_bytes()) {
-            return Err(PlacementError::TooLong);
+            return Err(PlacementError::BadProxyUrl);
         }
         for name in PROXY_ENV {
             push_env_line(&mut planned.env, name, url.as_bytes())?;
@@ -1327,6 +1333,10 @@ mod tests {
             ),
             (PlacementError::TooLong, "an environment line is too long"),
             (
+                PlacementError::BadProxyUrl,
+                "the proxy URL would break an environment line",
+            ),
+            (
                 PlacementError::BadDigest,
                 "an input's digest is not lowercase SHA-256 hex, or two inputs share one",
             ),
@@ -1481,6 +1491,32 @@ mod tests {
         let mut p = create(&a, "launch").unwrap();
         p.fill(&creds(&[]), None, None, &[], None).unwrap();
         assert_eq!(p.view().env, None, "no proxy, no credential: no env file");
+    }
+
+    #[test]
+    fn a_proxy_url_that_breaks_a_line_is_refused_as_such() {
+        for bad in [
+            "http://maknae:ab@10.89.0.1:3128\nX=1",
+            "http://m\r@10.89.0.1:3128",
+        ] {
+            let proxy = Zeroizing::new(String::from(bad));
+            let r = plan(&creds(&[]), None, Some(&proxy)).err();
+            assert!(
+                matches!(r, Some(PlacementError::BadProxyUrl)),
+                "{bad:?}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_slot_named_like_a_proxy_variable_is_placed() {
+        let proxy = Zeroizing::new(String::from("http://maknae:ab@10.89.0.1:3128"));
+        for name in ["HTTPS_PROXY", "https_proxy"] {
+            let held = creds(&[(CredentialSlot::file(name).unwrap(), SENTINEL)]);
+            let planned = plan(&held, None, Some(&proxy)).unwrap();
+            assert_eq!(planned.credentials.len(), 1, "{name}");
+            assert_eq!(planned.credentials[0].0, name);
+        }
     }
 
     #[test]

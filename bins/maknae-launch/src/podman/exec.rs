@@ -4,6 +4,7 @@ use super::seam::{
     BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited, MAX_LINE, MAX_STDOUT,
 };
 use super::target::{Proc, PAUSE_COMM};
+use maknae_io::cgroup::CgroupOps;
 use maknae_io::container::Reached;
 use maknae_io::{StrategyPref, TargetRequired, Zeroizing};
 use std::ffi::OsStr;
@@ -23,6 +24,15 @@ impl Proc for HostProc {
 
     fn end_pause(&self, pid_file: &Path) -> io::Result<bool> {
         maknae_io::container::end_named(pid_file, PAUSE_COMM)
+    }
+
+    fn adopt_named(
+        &self,
+        pid_file: &Path,
+        comms: &[&str],
+        into: &dyn CgroupOps,
+    ) -> io::Result<bool> {
+        maknae_io::container::adopt_named(pid_file, comms, |pid| into.adopt(pid))
     }
 }
 

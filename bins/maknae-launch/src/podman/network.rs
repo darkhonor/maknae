@@ -9,6 +9,10 @@ use std::time::Duration;
 pub const RELAY_PORT: u16 = 3128;
 pub const HOST_LOOPBACK_GUEST: Ipv4Addr = Ipv4Addr::new(169, 254, 1, 3);
 pub const RELAY_CGROUP: &str = "relay";
+pub const PASTA_CGROUP: &str = "pasta";
+/// Below the launch's run root.
+pub const PASTA_PID: &str = "networks/rootless-netns/rootless-netns-conn.pid";
+pub const PASTA_COMMS: [&str; 2] = ["pasta", "pasta.avx2"];
 pub const READY_WITHIN: Duration = Duration::from_secs(5);
 pub const SUBNET: &str = "{{(index .Subnets 0).Subnet}}";
 pub const GATEWAY: &str = "{{(index .Subnets 0).Gateway}}";

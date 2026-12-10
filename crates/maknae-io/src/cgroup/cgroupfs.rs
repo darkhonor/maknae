@@ -175,12 +175,12 @@ fn make_child<F: AsFd>(dir: &F, name: &str) -> io::Result<OwnedFd> {
 }
 
 fn own_cgroup() -> io::Result<String> {
-    let proc = nix::fcntl::open(
-        "/proc/self/cgroup",
-        OFlag::O_RDONLY | OFlag::O_CLOEXEC,
-        NixMode::empty(),
-    )
-    .map_err(errno)?;
+    cgroup_file("/proc/self/cgroup")
+}
+
+fn cgroup_file(path: &str) -> io::Result<String> {
+    let proc = nix::fcntl::open(path, OFlag::O_RDONLY | OFlag::O_CLOEXEC, NixMode::empty())
+        .map_err(errno)?;
     read_all(&proc)
 }
 
@@ -274,6 +274,14 @@ impl CgroupOps for Cgroupfs {
 
     fn kill(&self) -> io::Result<()> {
         write_attr(&self.dir, "cgroup.kill", b"1")
+    }
+
+    fn adopt(&self, pid: u32) -> io::Result<()> {
+        write_attr(&self.dir, "cgroup.procs", pid.to_string().as_bytes())?;
+        match own_relative(&cgroup_file(&format!("/proc/{pid}/cgroup"))?)? == self.relative {
+            true => Ok(()),
+            false => Err(io::Error::other("not in the cgroup it was moved to")),
+        }
     }
 
     fn remove_subtree(&self) -> io::Result<()> {

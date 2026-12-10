@@ -9,7 +9,7 @@ use super::conf::{
 use super::image::{ensure, policies, Store, Wanted};
 use super::network::{
     allocated, create_args, gateway_is, inspect_args, network_name, relay_args, remove_args,
-    GATEWAY, READY_WITHIN, RELAY_CGROUP, RELAY_PORT, SUBNET,
+    GATEWAY, PASTA_CGROUP, PASTA_COMMS, PASTA_PID, READY_WITHIN, RELAY_CGROUP, RELAY_PORT, SUBNET,
 };
 use super::proxy::{check_listener, proxy_url, signed_proxy};
 use super::render::{
@@ -56,6 +56,13 @@ const STATE: &str = "{{.State.Status}} {{.State.StartedAt.IsZero}} {{.State.Exit
 pub trait Proc: Send + Sync {
     fn reach(&self, pid: u32, path: &Path) -> io::Result<Reached>;
     fn end_pause(&self, pid_file: &Path) -> io::Result<bool>;
+    /// Moves the process `pid_file` names into `into`, if its `comm` is one of `comms`.
+    fn adopt_named(
+        &self,
+        pid_file: &Path,
+        comms: &[&str],
+        into: &dyn CgroupOps,
+    ) -> io::Result<bool>;
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -73,6 +80,8 @@ mod fake {
         reached: Mutex<Vec<(u32, PathBuf)>>,
         paused: Mutex<Vec<PathBuf>>,
         pause_fails: bool,
+        adopted: Mutex<Vec<PathBuf>>,
+        no_pasta: bool,
     }
 
     impl Default for RecordingProc {
@@ -90,7 +99,23 @@ mod fake {
                 reached: Mutex::default(),
                 paused: Mutex::default(),
                 pause_fails: false,
+                adopted: Mutex::default(),
+                no_pasta: false,
             }
+        }
+
+        pub fn without_pasta(self) -> Self {
+            Self {
+                no_pasta: true,
+                ..self
+            }
+        }
+
+        pub fn adopted(&self) -> Vec<PathBuf> {
+            self.adopted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
 
         pub fn failing_pause(self) -> Self {
@@ -134,7 +159,26 @@ mod fake {
                 false => Ok(true),
             }
         }
+
+        fn adopt_named(
+            &self,
+            pid_file: &Path,
+            comms: &[&str],
+            into: &dyn CgroupOps,
+        ) -> io::Result<bool> {
+            self.adopted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(pid_file.to_path_buf());
+            if self.no_pasta || !comms.contains(&"pasta") {
+                return Ok(false);
+            }
+            into.adopt(FAKE_PASTA)?;
+            Ok(true)
+        }
     }
+
+    pub const FAKE_PASTA: u32 = 4343;
 }
 
 pub const STORAGE: &str = "storage";
@@ -362,7 +406,16 @@ impl Launch {
             }
             let _ = cgroup.kill();
         }
-        for mut child in [self.relay.take(), self.child.take()].into_iter().flatten() {
+        if let Some(mut relay) = self.relay.take() {
+            if tokio::time::timeout(RM_TIMEOUT, relay.wait())
+                .await
+                .is_err()
+            {
+                let _ = relay.kill();
+                let _ = relay.wait().await;
+            }
+        }
+        if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait().await;
         }
@@ -871,6 +924,20 @@ impl Podman {
         }
     }
 
+    /// pasta starts in the cgroup of whoever ran `podman init`; moving it beneath the launch's
+    /// cgroup puts it under the launch's `cgroup.kill`.
+    fn pasta(&self, launch: &Launch) -> Result<(), TargetError> {
+        let cgroup = launch.cgroup.as_ref().ok_or(TargetError::Runtime)?;
+        let leaf = cgroup
+            .child(PASTA_CGROUP)
+            .map_err(|_| TargetError::Runtime)?;
+        let pid_file = launch.layout.runroot.join(PASTA_PID);
+        match self.proc.adopt_named(&pid_file, &PASTA_COMMS, &*leaf) {
+            Ok(true) => Ok(()),
+            _ => Err(TargetError::Runtime),
+        }
+    }
+
     /// The relay joins a leaf beneath the launch's cgroup, so the launch's `cgroup.kill` ends
     /// it; its `podman unshare` parent is reaped in `end`.
     async fn relay(
@@ -1066,7 +1133,9 @@ impl Podman {
             .await?;
         self.at(Step::Relay, cut).await?;
         if let Some(gateway) = gateway {
+            self.pasta(launch)?;
             let proxy = signed_proxy(req.signed)?;
+            check_listener(proxy, self.listener_owner, self.proxy_uid)?;
             self.relay(launch, gateway, proxy.port(), cut).await?;
         }
         self.at(Step::Pid, cut).await?;
@@ -1154,6 +1223,7 @@ mod tests {
         overrides: Overrides,
         pids: Arc<Mutex<Vec<&'static str>>>,
         fail: Arc<Mutex<Option<&'static str>>>,
+        hang: Arc<Mutex<Option<&'static str>>>,
         seen_conf: Arc<Mutex<Vec<(bool, bool)>>>,
         placed_at_pull: Arc<Mutex<Vec<String>>>,
         auth_seen: Arc<Mutex<Vec<(String, String)>>>,
@@ -1237,6 +1307,7 @@ mod tests {
         let created: Arc<Mutex<Vec<OsString>>> = Arc::default();
         let pids: Arc<Mutex<Vec<&'static str>>> = Arc::default();
         let fail: Arc<Mutex<Option<&'static str>>> = Arc::default();
+        let hang: Arc<Mutex<Option<&'static str>>> = Arc::default();
         let seen_conf: Arc<Mutex<Vec<(bool, bool)>>> = Arc::default();
         let placed_at_pull: Arc<Mutex<Vec<String>>> = Arc::default();
         let auth_seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
@@ -1251,6 +1322,7 @@ mod tests {
                 Arc::clone(&fail),
                 Arc::clone(&seen_conf),
             );
+            let hang = Arc::clone(&hang);
             let (state, state_at, cgroup) =
                 (Arc::clone(&state), Arc::clone(&state_at), cgroup.clone());
             let stopped_for = Arc::clone(&stopped_for);
@@ -1320,8 +1392,9 @@ mod tests {
                     }
                     _ => "",
                 };
+                let hung = hang.lock().unwrap().is_some_and(|at| at == verb);
                 Ok(ExecOutput {
-                    code: Some(if failed { 125 } else { 0 }),
+                    code: (!hung).then_some(if failed { 125 } else { 0 }),
                     stdout: stdout.as_bytes().to_vec(),
                 })
             })
@@ -1380,6 +1453,7 @@ mod tests {
             overrides,
             pids,
             fail,
+            hang,
             seen_conf,
             placed_at_pull,
             auth_seen,
@@ -3025,11 +3099,7 @@ mod tests {
             let relay = at(step) > at(Step::Relay);
             assert_eq!(b.network_removals(), 2 * usize::from(network), "{step:?}");
             assert_eq!(b.relay_spawned(), relay, "{step:?}");
-            assert_eq!(
-                b.exec.kills(),
-                usize::from(relay),
-                "{step:?}: the relay is reaped"
-            );
+            assert_eq!(b.exec.kills(), 0, "{step:?}: the relay exits on its own");
             b.assert_made(&format!("{step:?}"), made(step));
         }
 
@@ -3039,7 +3109,7 @@ mod tests {
         assert_eq!(running.wait().await, Ok(7));
         assert_eq!(b.verbs()[13..], ["inspect state", "rm", "network"]);
         assert_eq!(b.network_removals(), 2);
-        assert_eq!(b.exec.kills(), 1, "the relay is reaped");
+        assert_eq!(b.exec.kills(), 0, "the relay exits on its own");
         b.assert_ended();
 
         let b = bench();
@@ -3047,7 +3117,20 @@ mod tests {
         let mut running = b.start(&r).await.unwrap();
         running.kill().await;
         assert_eq!(b.verbs()[13..], ["rm", "network"]);
-        assert_eq!(b.exec.kills(), 2, "the relay and the attached start");
+        assert_eq!(b.exec.kills(), 1, "only the attached start");
+        b.assert_ended();
+
+        let b = bench();
+        *b.hang.lock().unwrap() = Some("unshare");
+        let r = b.request(&proxied(), false);
+        let mut running = b.start(&r).await.unwrap();
+        let before = tokio::time::Instant::now();
+        running.kill().await;
+        assert!(
+            before.elapsed() >= RM_TIMEOUT,
+            "the relay's parent had its time"
+        );
+        assert_eq!(b.exec.kills(), 2, "the hung relay and the attached start");
         b.assert_ended();
 
         type Fault = fn(&Bench);
@@ -3075,7 +3158,7 @@ mod tests {
             if what == "silent relay" {
                 assert!(before.elapsed() >= READY_WITHIN, "{what}");
                 assert!(before.elapsed() < READY_WITHIN * 2, "{what}");
-                assert_eq!(b.exec.kills(), 1, "{what}");
+                assert_eq!(b.exec.kills(), 0, "{what}");
                 assert_eq!(b.network_removals(), 2, "{what}");
             }
         }
@@ -3110,6 +3193,60 @@ mod tests {
         assert_eq!(refused(&b, &r).await, TargetError::Runtime);
         assert!(b.exec.calls().is_empty(), "{:?}", b.verbs());
         assert_eq!(b.network_removals(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pasta_is_moved_beneath_the_launch_before_the_relay_starts() {
+        let b = bench();
+        let r = b.request(&proxied(), false);
+        let mut running = b.start(&r).await.unwrap();
+        let leaf = format!("{UNIT}/{LAUNCH_CGROUP}{}/{PASTA_CGROUP}", b.hex());
+        let calls = b.cgroup.calls();
+        assert!(
+            calls.contains(&CgroupCall::Child(leaf.clone())),
+            "{calls:?}"
+        );
+        assert!(calls.contains(&CgroupCall::Adopt(leaf, super::fake::FAKE_PASTA)));
+        assert_eq!(
+            b.proc.adopted(),
+            [b.dir().join(crate::podman::conf::RUNROOT).join(PASTA_PID)]
+        );
+        running.kill().await;
+        b.assert_ended();
+
+        let mut b = bench();
+        b.podman.proc = Arc::new(RecordingProc::default().without_pasta());
+        let r = b.request(&proxied(), false);
+        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert!(b.verbs().iter().any(|v| v == "init"));
+        assert!(
+            !b.relay_spawned(),
+            "no relay without pasta beneath the launch"
+        );
+        assert_eq!(b.network_removals(), 2);
+
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        assert!(b.proc.adopted().is_empty());
+        running.kill().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_that_changes_owner_before_the_relay_is_refused() {
+        thread_local! {
+            static OWNER: std::cell::Cell<u32> = const { std::cell::Cell::new(PROXY_UID) };
+        }
+        let mut b = bench();
+        b.podman.listener_owner = |_| Ok(OWNER.with(std::cell::Cell::get));
+        b.podman
+            .switches
+            .on(Step::Relay, || OWNER.with(|o| o.set(PROXY_UID + 1)));
+        let r = b.request(&proxied(), false);
+        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert!(b.verbs().iter().any(|v| v == "init"));
+        assert!(!b.relay_spawned());
+        assert_eq!(b.network_removals(), 2);
     }
 
     #[tokio::test(start_paused = true)]

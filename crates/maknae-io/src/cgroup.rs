@@ -23,6 +23,8 @@ pub trait CgroupOps: Send + Sync {
     /// process gone before its signal is not counted.
     fn signal_subtree(&self, signal: Signal) -> io::Result<usize>;
     fn kill(&self) -> io::Result<()>;
+    /// Moves `pid` into this cgroup and confirms that its `/proc/<pid>/cgroup` then names it.
+    fn adopt(&self, pid: u32) -> io::Result<()>;
     /// Removes every cgroup beneath, deepest first, then this one.
     fn remove_subtree(&self) -> io::Result<()>;
     /// The path below the cgroup root, as `--cgroup-parent` takes it.
@@ -210,6 +212,7 @@ mod fake {
         Populated(String),
         Signal(String, Signal),
         Kill(String),
+        Adopt(String, u32),
         RemoveSubtree(String),
     }
 
@@ -222,6 +225,7 @@ mod fake {
         Populated,
         Signal,
         Kill,
+        Adopt,
         RemoveSubtree,
     }
 
@@ -342,6 +346,13 @@ mod fake {
             self.record(CgroupOp::Kill, CgroupCall::Kill(self.relative.clone()))?;
             self.with(|s| s.populated = false);
             Ok(())
+        }
+
+        fn adopt(&self, pid: u32) -> io::Result<()> {
+            self.record(
+                CgroupOp::Adopt,
+                CgroupCall::Adopt(self.relative.clone(), pid),
+            )
         }
 
         fn remove_subtree(&self) -> io::Result<()> {
@@ -660,6 +671,7 @@ mod tests {
             CgroupOp::Children,
             CgroupOp::Populated,
             CgroupOp::Signal,
+            CgroupOp::Adopt,
             CgroupOp::RemoveSubtree,
         ] {
             let c = RecordingCgroup::new("/c");
@@ -672,6 +684,7 @@ mod tests {
                 CgroupOp::Populated => c.populated().is_err(),
                 CgroupOp::Signal => c.signal_subtree(Signal::Kill).is_err(),
                 CgroupOp::Kill => c.kill().is_err(),
+                CgroupOp::Adopt => c.adopt(7).is_err(),
                 CgroupOp::RemoveSubtree => c.remove_subtree().is_err(),
             };
             assert!(failed, "{op:?}");

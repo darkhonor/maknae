@@ -123,8 +123,8 @@ mod fake {
     type Respond = dyn Fn(&ExecSpec) -> io::Result<ExecOutput> + Send + Sync;
 
     /// Records every spec and answers each from `respond`; a spawned child exits with the code
-    /// `respond` gives it, and a reporting one prints its stdout, or nothing ever when that is
-    /// empty. An output run lasts `delay`, and one dropped before then counts as
+    /// `respond` gives it, or only when killed if that is `None`, and a reporting one prints its
+    /// stdout, or nothing ever when that is empty. An output run lasts `delay`, and one dropped before then counts as
     /// a kill.
     #[derive(Clone)]
     pub struct RecordingExec {
@@ -186,18 +186,25 @@ mod fake {
 
     struct FakeChild {
         code: Option<i32>,
+        killed: bool,
         kills: Arc<AtomicUsize>,
         stdout: Vec<u8>,
     }
 
     impl ExecChild for FakeChild {
         fn wait(&mut self) -> BoxFuture<'_, io::Result<Option<i32>>> {
-            Box::pin(async move { Ok(self.code) })
+            Box::pin(async move {
+                if self.code.is_none() && !self.killed {
+                    std::future::pending::<()>().await;
+                }
+                Ok(self.code)
+            })
         }
 
         fn kill(&mut self) -> io::Result<()> {
             self.kills.fetch_add(1, Ordering::SeqCst);
             self.code = None;
+            self.killed = true;
             Ok(())
         }
 
@@ -234,6 +241,7 @@ mod fake {
             let out = self.answer(spec)?;
             Ok(Box::new(FakeChild {
                 code: out.code,
+                killed: false,
                 kills: Arc::clone(&self.kills),
                 stdout: Vec::new(),
             }))
@@ -243,6 +251,7 @@ mod fake {
             let out = self.answer(spec)?;
             Ok(Box::new(FakeChild {
                 code: out.code,
+                killed: false,
                 kills: Arc::clone(&self.kills),
                 stdout: out.stdout,
             }))

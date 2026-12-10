@@ -9,12 +9,15 @@ use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_io::placement::private_dir;
 use maknae_io::program::{command_clean, Program};
 use maknae_io::{AnchorRequired, MaknaeSecretBytes, RamLocks, StrategyPref, Zeroizing};
-use maknae_launch::boot::{boot, sweep, GateInputs, Host, CONTROLLERS, LAUNCHES, SOCKET};
+use maknae_launch::boot::{
+    boot, sweep, GateInputs, Host, CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, SOCKET,
+};
 use maknae_launch::podman::conf::{
     config_tree, registries_conf_with_plain_http, spawn_env, ConfigEntry, Roots, SpawnDirs, POLICY,
     POLICY_COSIGN, POLICY_GPG, REGISTRIES_CONF,
 };
 use maknae_launch::podman::exec::{HostExec, HostProc};
+use maknae_launch::podman::network::PASTA_CGROUP;
 use maknae_launch::podman::render::{Baseline, PIDS_LIMIT};
 use maknae_launch::podman::runtime::REGISTRY_DROP_INS;
 use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
@@ -1288,8 +1291,24 @@ fn relays() -> usize {
     })
 }
 
+fn is_pasta(cmdline: &[u8]) -> bool {
+    cmdline.starts_with(b"/usr/bin/pasta") || cmdline.starts_with(b"pasta")
+}
+
 fn pastas() -> usize {
-    owned_processes(|c| c.starts_with(b"/usr/bin/pasta") || c.starts_with(b"pasta"))
+    owned_processes(is_pasta)
+}
+
+fn pasta_cgroups() -> Vec<String> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            fs::metadata(e.path()).is_ok_and(|m| m.uid() == maknae_io::effective_uid())
+                && fs::read(e.path().join("cmdline")).is_ok_and(|c| is_pasta(&c))
+        })
+        .filter_map(|e| fs::read_to_string(e.path().join("cgroup")).ok())
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1317,7 +1336,7 @@ async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
         nc -w 3 169.254.1.3 {port} < /dev/null && echo open > loopback; \
         nc -w 3 \"$host\" 3129 < /dev/null && echo open > other_port; \
         nc -w 3 {registry_host} {registry_port} < /dev/null && echo open > direct; \
-        exit 0",
+        touch probed; while [ ! -e go ]; do sleep 0.1; done; exit 0",
         registry_host = registry.split(':').next().unwrap(),
         registry_port = registry.rsplit(':').next().unwrap(),
     );
@@ -1328,7 +1347,17 @@ async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
         .insert("network.via".into(), s(maknae_proto::launch::VIA_PROXY));
     launch.credentials = credentials;
     let seen_before = stand_in().seen().len();
-    assert_eq!(h.run(launch).await, LaunchExit::Code(0));
+    let (_l, launched) = h.started(launch).await;
+    h.wait_for("probed").await;
+    let leaf = format!("/{LAUNCH_CGROUP}{}/{PASTA_CGROUP}", Live::hex(67));
+    let held: Vec<String> = pasta_cgroups();
+    assert!(
+        !held.is_empty() && held.iter().all(|c| c.trim_end().ends_with(&leaf)),
+        "pasta is beneath the launch: {held:?}"
+    );
+    fs::write(h.ws.join("go"), b"").unwrap();
+    let exit = tokio::time::timeout(WAIT, launched.exit()).await.unwrap();
+    assert_eq!(exit.unwrap(), LaunchExit::Code(0));
     assert_eq!(h.out("proxy_vars").trim(), "2");
     assert!(
         h.out("relay_at").trim().ends_with(":3128"),
