@@ -380,9 +380,9 @@ impl Running for Started {
 pub enum Step {
     DropIn,
     Place,
-    Walk,
     Configure,
     Image,
+    Walk,
     Inputs,
     Render,
     Volumes,
@@ -397,9 +397,9 @@ pub enum Step {
 pub const STEPS: [Step; 14] = [
     Step::DropIn,
     Step::Place,
-    Step::Walk,
     Step::Configure,
     Step::Image,
+    Step::Walk,
     Step::Inputs,
     Step::Render,
     Step::Volumes,
@@ -795,12 +795,12 @@ impl Podman {
         }
         self.at(Step::Place, cut).await?;
         let placement = launch.placement.insert(self.place(hex, req)?);
-        self.at(Step::Walk, cut).await?;
-        let masks = self.masks(req).await?;
         self.at(Step::Configure, cut).await?;
         self.configure(placement)?;
         self.at(Step::Image, cut).await?;
         self.image(&launch.dir, placement, req).await?;
+        self.at(Step::Walk, cut).await?;
+        let masks = self.masks(req).await?;
         self.at(Step::Inputs, cut).await?;
         Self::fill(placement, req)?;
         let view = placement.view();
@@ -1684,6 +1684,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_masks_are_walked_after_the_image_is_checked() {
+        let b = bench();
+        let r = b.request(&[("workspace.mask", l(&["[unclosed"]))], true);
+        assert_eq!(refused(&b, &r).await, TargetError::Mask);
+        assert_eq!(b.verbs(), ["pull", "verify-attestation"]);
+        let at = |s: Step| STEPS.iter().position(|t| *t == s).unwrap();
+        assert_eq!(at(Step::Walk), at(Step::Image) + 1);
+        assert_eq!(at(Step::Inputs), at(Step::Walk) + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_cut_during_a_runtime_call_kills_it() {
         let cases: [(&str, u64, &[&str], Step); 3] = [
             ("pull", 5, &[], Step::Image),
@@ -2059,7 +2070,7 @@ mod tests {
         let mask = format!("{}/**/*.pem", b.ws.display());
         let r = b.request(&[("workspace.mask", l(&[&mask]))], false);
         assert_eq!(refused(&b, &r).await, TargetError::Mask);
-        assert!(b.exec.calls().is_empty());
+        assert!(!b.verbs().iter().any(|v| v == "create"));
         assert!(!b.dir().exists());
     }
 
@@ -2071,7 +2082,7 @@ mod tests {
         let mask = format!("{}/**/*.pem", b.ws.display());
         let r = b.request(&[("workspace.mask", l(&[&mask]))], false);
         assert_eq!(refused(&b, &r).await, TargetError::Mask);
-        assert!(b.exec.calls().is_empty());
+        assert!(!b.verbs().iter().any(|v| v == "create"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2209,14 +2220,14 @@ mod tests {
         let b = bench();
         let r = b.request(&[("workspace.mask", l(&["[unclosed"]))], false);
         assert_eq!(refused(&b, &r).await, TargetError::Mask);
-        assert!(b.exec.calls().is_empty());
+        assert!(!b.verbs().iter().any(|v| v == "create"));
         assert!(!b.dir().exists());
         let b = bench();
         std::os::unix::fs::symlink("/etc", b.ws.join("link")).unwrap();
         let link = format!("{}/link", b.ws.display());
         let r = b.request(&[("workspace.mask", l(&[&link]))], false);
         assert_eq!(refused(&b, &r).await, TargetError::Mask, "a masked link");
-        assert!(b.exec.calls().is_empty());
+        assert!(!b.verbs().iter().any(|v| v == "create"));
         let b = bench();
         let r = b.request(&[("isolation", s("vm"))], false);
         assert_eq!(refused(&b, &r).await, TargetError::Render);
