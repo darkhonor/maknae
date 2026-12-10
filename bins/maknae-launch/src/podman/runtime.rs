@@ -68,6 +68,7 @@ pub enum RuntimeRefusal {
     RuntimeTooOld(Version, bool),
     Rootful,
     NoSubordinateIds,
+    NoCatatonit,
     CgroupV1,
     RegistryDropIns(PathBuf, String),
     NoCosign(Option<Version>),
@@ -134,6 +135,10 @@ impl std::fmt::Display for RuntimeRefusal {
                 f,
                 "rootless Podman maps no subordinate ids for this uid; give it ranges in /etc/subuid and /etc/subgid, and install newuidmap and newgidmap"
             ),
+            RuntimeRefusal::NoCatatonit => write!(
+                f,
+                "rootless Podman's pause process needs catatonit at /usr/libexec/podman/catatonit or /usr/bin/catatonit, and without it a launch's pause process cannot be ended; install catatonit"
+            ),
             RuntimeRefusal::CgroupV1 => write!(
                 f,
                 "the host uses cgroup v1; boot it with the unified cgroup v2 hierarchy"
@@ -161,6 +166,23 @@ impl std::fmt::Display for RuntimeRefusal {
                 write!(f, "the container runtime could not be probed: {why}")
             }
         }
+    }
+}
+
+pub const CATATONIT: [&str; 2] = ["/usr/libexec/podman/catatonit", "/usr/bin/catatonit"];
+
+/// Podman execs the first of `CATATONIT` it can; without one its pause process is named
+/// `podman pause`, which `end_named` would never end.
+pub fn pause_binary(rootless: bool, paths: &[PathBuf]) -> Result<(), RuntimeRefusal> {
+    let executable = |p: &PathBuf| {
+        rustix::fs::stat(p).is_ok_and(|st| {
+            rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::RegularFile
+                && st.st_mode & 0o111 != 0
+        })
+    };
+    match !rootless || paths.iter().any(executable) {
+        true => Ok(()),
+        false => Err(RuntimeRefusal::NoCatatonit),
     }
 }
 
@@ -1119,6 +1141,43 @@ mod tests {
         for fix in ["/etc/subuid", "/etc/subgid", "newuidmap", "newgidmap"] {
             assert!(text.contains(fix), "{text}");
         }
+    }
+
+    #[test]
+    fn rootless_podman_needs_catatonit_to_end_its_pause_process() {
+        let t = tempfile::tempdir().unwrap();
+        let at = |name: &str, mode: u32| {
+            let path = t.path().join(name);
+            std::fs::write(&path, b"#!/bin/true\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let exec = at("catatonit", 0o755);
+        let plain = at("plain", 0o644);
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&exec, &link).unwrap();
+        let absent = t.path().join("absent");
+        let dir = t.path().to_path_buf();
+        for paths in [
+            vec![exec.clone()],
+            vec![absent.clone(), exec],
+            vec![link],
+        ] {
+            assert_eq!(pause_binary(true, &paths), Ok(()), "{paths:?}");
+        }
+        for paths in [vec![], vec![absent.clone()], vec![plain], vec![dir]] {
+            assert_eq!(
+                pause_binary(true, &paths),
+                Err(RuntimeRefusal::NoCatatonit),
+                "{paths:?}"
+            );
+        }
+        assert_eq!(pause_binary(false, &[absent]), Ok(()), "rootful has no pause process");
+        assert_eq!(
+            CATATONIT,
+            ["/usr/libexec/podman/catatonit", "/usr/bin/catatonit"]
+        );
+        assert!(RuntimeRefusal::NoCatatonit.to_string().contains("install catatonit"));
     }
 
     #[test]

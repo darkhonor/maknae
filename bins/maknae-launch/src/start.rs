@@ -9,11 +9,11 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     use crate::podman::exec::HostExec;
     use crate::podman::exec::HostProc;
     use crate::podman::render::Baseline;
-    use crate::podman::runtime::{REGISTRY_DROP_INS, SITE_KEYS_FROM};
+    use crate::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
     use crate::podman::target::{Places, Podman};
     use maknae_config::LAUNCH_FILE;
     use maknae_io::{AnchorRequired, StrategyPref};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
@@ -95,6 +95,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         keys_from: Path::new(SITE_KEYS_FROM),
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &places.image_store,
+        pause: &CATATONIT.map(PathBuf::from),
     };
     warn(
         &runtime

@@ -287,6 +287,7 @@ pub struct Host<'a> {
     pub keys_from: &'a Path,
     pub drop_ins: &'a Path,
     pub image_store: &'a Path,
+    pub pause: &'a [PathBuf],
 }
 
 pub async fn prepare(
@@ -316,6 +317,7 @@ pub async fn prepare(
         .iter()
         .map(ToString::to_string)
         .collect();
+    runtime::pause_binary(facts.rootless, host.pause).map_err(BootError::Runtime)?;
     runtime::site_keys(&site.images.keys, host.root_owner, host.keys_from)
         .map_err(BootError::Runtime)?;
     warnings.extend(sweep(&host, runtime_path, &made.dirs).await?);
@@ -895,6 +897,7 @@ mod tests {
             keys_from: Path::new("/"),
             drop_ins: Path::new("/nonexistent"),
             image_store: Path::new(STORE),
+            pause: pause(),
         }
     }
 
@@ -1343,7 +1346,12 @@ mod tests {
             keys_from,
             drop_ins,
             image_store: Path::new(STORE),
+            pause: pause(),
         }
+    }
+
+    fn pause() -> &'static [PathBuf] {
+        Box::leak(Box::new([std::env::current_exe().unwrap()]))
     }
 
     #[tokio::test]
@@ -1475,6 +1483,27 @@ mod tests {
             "{refused}"
         );
         assert!(unmapped
+            .calls()
+            .iter()
+            .all(|c| !c.args.iter().any(|a| a == "rm")));
+
+        let paused = runtime_answer(VERSION);
+        let refused = prepare(
+            &launch_site(false),
+            &dir,
+            &anchor,
+            Host {
+                pause: &[],
+                ..host(&paused, &own, &dir, absent)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(refused, BootError::Runtime(RuntimeRefusal::NoCatatonit)),
+            "{refused}"
+        );
+        assert!(paused
             .calls()
             .iter()
             .all(|c| !c.args.iter().any(|a| a == "rm")));

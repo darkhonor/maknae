@@ -1482,6 +1482,7 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
         keys_from: Path::new("/"),
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &shared.store,
+        pause: &maknae_launch::podman::runtime::CATATONIT.map(PathBuf::from),
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");

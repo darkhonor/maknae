@@ -214,6 +214,7 @@ async fn a_dead_helpers_container_is_swept_from_the_test_host() {
         keys_from: Path::new("/"),
         drop_ins: Path::new("/nonexistent"),
         image_store: &dir.join("storage"),
+        pause: &maknae_launch::podman::runtime::CATATONIT.map(std::path::PathBuf::from),
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
