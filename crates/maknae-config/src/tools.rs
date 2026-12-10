@@ -71,6 +71,16 @@ pub enum CredentialSource {
     Stored,
 }
 
+impl CredentialSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CredentialSource::MintedPerTask => "minted-per-task",
+            CredentialSource::MintedPerInvocation => "minted-per-invocation",
+            CredentialSource::Stored => "stored",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialNarrowing {
     Provider,

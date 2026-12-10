@@ -51,6 +51,7 @@ pub(crate) struct PerCall<'a> {
     pub(crate) server: Option<&'a str>,
     pub(crate) site: &'a ForgeSet,
     pub(crate) class: Option<&'a CredentialClass>,
+    pub(crate) image_class: Option<&'a CredentialClass>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +111,6 @@ fn fixed(launch: &Launch) -> Result<Attributes, NoImage> {
     if let Some(class) = &image.credential {
         let server = maknae_config::image_registry(&image.reference).map_err(|_| NoImage)?;
         p.insert(key::IMAGE_CREDENTIAL, text(class));
-        p.insert(key::IMAGE_CREDENTIAL_SOURCE, text(key::PULL));
         p.insert(key::IMAGE_CREDENTIAL_SERVER, text(server));
     }
     p.insert(key::ISOLATION, text(entry.isolation.as_str()));
@@ -348,6 +348,22 @@ pub(crate) fn launch_obligation(
         key::SUBJECT_UID,
         AttrValue::Int(i64::from(per_call.subject_uid)),
     );
+    if let (Some(_), Some(class)) = (
+        launch
+            .entry
+            .image
+            .as_ref()
+            .and_then(|i| i.credential.as_ref()),
+        per_call.image_class,
+    ) {
+        if let Some(source) = class.source {
+            p.insert(key::IMAGE_CREDENTIAL_SOURCE, text(source.as_str()));
+        }
+        p.insert(
+            key::IMAGE_CREDENTIAL_DELIVERY,
+            AttrValue::Set([key::PULL.to_string()].into()),
+        );
+    }
     let own = own_credential(
         launch.entry,
         per_call.class,
@@ -509,6 +525,7 @@ mod tests {
             server: None,
             site: &NO_FORGES,
             class: None,
+            image_class: None,
         }
     }
 
@@ -859,7 +876,10 @@ mod tests {
     fn fixed_signs_the_image_credential_with_the_refs_registry_as_server() {
         let c = catalog();
         let call = comment(&c, "b", "1");
-        let pc = per_call("/w", None, 1);
+        let mut class = c.class("post").unwrap().clone();
+        class.source = Some(maknae_config::CredentialSource::Stored);
+        let mut pc = per_call("/w", None, 1);
+        pc.image_class = Some(&class);
         for (reference, server) in [
             (IMAGE.to_string(), "registry.example"),
             (
@@ -874,11 +894,12 @@ mod tests {
             let mut e = c.entry("gh-post").unwrap().clone();
             let image = e.image.as_mut().unwrap();
             image.reference = reference;
-            image.credential = Some("harbor-pull".into());
+            image.credential = Some("post".into());
             let p = launch_obligation(&on(&call, &e), &pc).unwrap().params;
-            assert_eq!(p.str(key::IMAGE_CREDENTIAL), Some("harbor-pull"));
-            assert_eq!(p.str(key::IMAGE_CREDENTIAL_SOURCE), Some("pull"));
+            assert_eq!(p.str(key::IMAGE_CREDENTIAL), Some("post"));
+            assert_eq!(p.str(key::IMAGE_CREDENTIAL_SOURCE), Some("stored"));
             assert_eq!(p.str(key::IMAGE_CREDENTIAL_SERVER), Some(server));
+            assert_eq!(p.get(key::IMAGE_CREDENTIAL_DELIVERY), Some(&set(&["pull"])));
         }
     }
 
@@ -893,6 +914,7 @@ mod tests {
             key::IMAGE_CREDENTIAL,
             key::IMAGE_CREDENTIAL_SOURCE,
             key::IMAGE_CREDENTIAL_SERVER,
+            key::IMAGE_CREDENTIAL_DELIVERY,
         ] {
             assert_eq!(p.get(k), None, "{k}");
         }

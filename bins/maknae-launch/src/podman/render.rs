@@ -66,7 +66,7 @@ pub const CHECKED: [&str; 12] = [
     "credential.delivery",
 ];
 
-pub const NOT_RENDERED: [&str; 15] = [
+pub const NOT_RENDERED: [&str; 16] = [
     "entry",
     "mode",
     "shape",
@@ -82,6 +82,7 @@ pub const NOT_RENDERED: [&str; 15] = [
     "image.credential",
     "image.credential.source",
     "image.credential.server",
+    "image.credential.delivery",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

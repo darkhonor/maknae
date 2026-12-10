@@ -15,6 +15,7 @@ const SHAPED: &str = r#"schema_version: 1
 credential_classes:
   harbor-pull:
     kind: github-machine-user
+    source: stored
 tools:
   sentinel-807-shaped:
     image: { ref: "ghcr.io/example/maknae-rust-build@sha256:0000000000000000000000000000000000000000000000000000000000000000", credential: harbor-pull }
@@ -212,7 +213,11 @@ fn every_key_of_a_sealed_obligation_is_classified() {
     }
     let shaped = &fixtures()[4];
     assert_eq!(text(shaped, "image.credential"), "harbor-pull");
-    assert_eq!(text(shaped, "image.credential.source"), "pull");
+    assert_eq!(text(shaped, "image.credential.source"), "stored");
+    assert_eq!(
+        shaped.params.get("image.credential.delivery"),
+        Some(&WireAttr::Set(vec!["pull".to_string()]))
+    );
     assert_eq!(text(shaped, "image.credential.server"), "ghcr.io");
     let forge_only = [
         "credential.source",

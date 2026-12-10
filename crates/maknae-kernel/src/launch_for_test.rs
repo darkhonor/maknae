@@ -135,6 +135,12 @@ pub fn sealed_launch_for_test(l: &LaunchForTest) -> WireObligation {
         server: None,
         site: &site,
         class: None,
+        image_class: l
+            .catalog
+            .entry(l.entry)
+            .and_then(|e| e.image.as_ref())
+            .and_then(|i| i.credential.as_deref())
+            .and_then(|n| l.catalog.class(n)),
     };
     let ob = launch_obligation(&launch, &per_call).expect("the kernel builds the launch");
     let mut obligations = Vec::new();
