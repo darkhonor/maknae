@@ -979,12 +979,26 @@ async fn a_pull_stages_its_layers_off_the_runtime_tmpfs() {
 #[ignore = "needs rootless podman (.58)"]
 async fn the_baseline_holds_in_the_running_container() {
     let h = live();
-    fs::copy("/usr/bin/true", h.ws.join("tool")).unwrap();
+    let exec = h
+        .run(h.launch(
+            66,
+            "cp /bin/busybox busybox && ./busybox true && echo yes > ws_exec",
+            &[("executes_workspace", WireAttr::Bool(true))],
+        ))
+        .await;
+    assert_eq!(exec, LaunchExit::Code(0));
+    assert_eq!(
+        h.out("ws_exec"),
+        "yes\n",
+        "the image's busybox runs from an exec workspace"
+    );
+    h.assert_clean(66);
+    fs::remove_file(h.ws.join("ws_exec")).unwrap();
     let script = "grep -E '^(CapEff|NoNewPrivs|Seccomp):' /proc/self/status > status; \
         id -u > uid; \
-        touch /rooted 2>/dev/null && echo yes > root_writable; \
-        cp /bin/true /tmp/t && /tmp/t 2>/dev/null && echo yes > tmp_exec; \
-        ./tool 2>/dev/null && echo yes > ws_exec; \
+        touch /rooted 2> root_err && echo yes > root_writable; \
+        cp /bin/busybox /tmp/busybox && /tmp/busybox true 2> tmp_err && echo yes > tmp_exec; \
+        ./busybox true 2> ws_err && echo yes > ws_exec; \
         touch \"$HOME/h\" && echo yes > home_writable; \
         cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); \
         cat $cg/memory.max $cg/pids.max $cg/cpu.max > limits";
@@ -1004,8 +1018,13 @@ async fn the_baseline_holds_in_the_running_container() {
     assert!(status.contains("NoNewPrivs:\t1"), "{status}");
     assert!(status.contains("Seccomp:\t2"), "{status}");
     assert_eq!(h.out("uid").trim(), h.rig.euid().to_string());
-    for refused in ["root_writable", "tmp_exec", "ws_exec"] {
+    for (refused, err, why) in [
+        ("root_writable", "root_err", "Read-only file system"),
+        ("tmp_exec", "tmp_err", "Permission denied"),
+        ("ws_exec", "ws_err", "Permission denied"),
+    ] {
         assert_eq!(h.out(refused), "", "{refused}");
+        assert!(h.out(err).contains(why), "{err}: {}", h.out(err));
     }
     assert_eq!(h.out("home_writable"), "yes\n");
     let limits: Vec<String> = h.out("limits").lines().map(str::to_owned).collect();
