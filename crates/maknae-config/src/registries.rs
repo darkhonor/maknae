@@ -1112,6 +1112,16 @@ mod tests {
             .unwrap();
         assert_eq!(r.mirrors.len(), 1);
         assert_eq!(r.mirrors[0].host_port(), "quay.io:5000");
+        let r = ok("mirrors:\n  docker.io: {endpoint: [\"https://m.example\"]}\n")
+            .resolve(&pinned("docker.io/library/x"))
+            .unwrap();
+        assert_eq!(r.mirrors.len(), 1);
+        assert_eq!(r.mirrors[0].host_port(), "m.example");
+        let r = ok("mirrors:\n  quay.io: {endpoint: [\"https://index.docker.io\"]}\n")
+            .resolve(&pinned("quay.io/a/b"))
+            .unwrap();
+        assert_eq!(r.mirrors.len(), 1);
+        assert_eq!(r.mirrors[0].host_port(), "index.docker.io");
         let r = ok("mirrors:\n  quay.io: {endpoint: [\"http://quay.io\"]}\n")
             .resolve(&pinned("quay.io/a/b"))
             .unwrap();
