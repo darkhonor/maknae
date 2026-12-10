@@ -316,7 +316,6 @@ pub struct ConnectionAudit {
     /// The run-as uid of the grant the connection was decided for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
-    /// What the grant was minted for: `tool`, `pull`, `web.fetch` or `web.search`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     pub host: String,

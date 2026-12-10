@@ -42,11 +42,7 @@ impl WebAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GrantOrigin {
     Tool(String),
-    /// The helper's image pull for a launch of `entry`, good while it still names `image_ref`.
-    Pull {
-        entry: String,
-        image_ref: String,
-    },
+    Pull { entry: String, image_ref: String },
     Web(WebAction),
 }
 
@@ -59,7 +55,6 @@ impl GrantOrigin {
         }
     }
 
-    /// The origin's name in the connection record.
     pub fn label(&self) -> &'static str {
         match self {
             GrantOrigin::Tool(_) => "tool",
@@ -119,6 +114,19 @@ fn digest_of_hex(text: &str) -> Option<[u8; 32]> {
     Some(maknae_crypto::sha256(raw.as_slice()))
 }
 
+fn draw() -> Result<([u8; 32], ProxyIdentityHex), MintRefusal> {
+    let mut raw = Zeroizing::new([0u8; RAW_LEN]);
+    maknae_crypto::random::fill(raw.as_mut_slice()).map_err(|_| MintRefusal::Random)?;
+    let mut hex = Zeroizing::new(String::with_capacity(2 * RAW_LEN));
+    for b in raw.iter() {
+        hex.push(char::from(LOWER_HEX[usize::from(b >> 4)]));
+        hex.push(char::from(LOWER_HEX[usize::from(b & 0x0f)]));
+    }
+    let digest = maknae_crypto::sha256(raw.as_slice());
+    let identity = ProxyIdentityHex::new(hex).map_err(|_| MintRefusal::Random)?;
+    Ok((digest, identity))
+}
+
 impl ProxyIdentities {
     pub fn new(max_total: usize, max_per_subject: usize) -> Self {
         ProxyIdentities {
@@ -139,26 +147,38 @@ impl ProxyIdentities {
         grant: ProxyGrant,
         now: SystemTime,
     ) -> Result<ProxyIdentityHex, MintRefusal> {
-        let mut raw = Zeroizing::new([0u8; RAW_LEN]);
-        maknae_crypto::random::fill(raw.as_mut_slice()).map_err(|_| MintRefusal::Random)?;
-        let mut hex = Zeroizing::new(String::with_capacity(2 * RAW_LEN));
-        for b in raw.iter() {
-            hex.push(char::from(LOWER_HEX[usize::from(b >> 4)]));
-            hex.push(char::from(LOWER_HEX[usize::from(b & 0x0f)]));
+        let mut minted = self.mint_all(vec![grant], now)?;
+        minted.pop().ok_or(MintRefusal::Random)
+    }
+
+    /// Mints every grant or none, under one hold of the lock.
+    pub fn mint_all(
+        &self,
+        grants: Vec<ProxyGrant>,
+        now: SystemTime,
+    ) -> Result<Vec<ProxyIdentityHex>, MintRefusal> {
+        let mut drawn = Vec::with_capacity(grants.len());
+        for _ in &grants {
+            drawn.push(draw()?);
         }
-        let digest = maknae_crypto::sha256(raw.as_slice());
-        let identity = ProxyIdentityHex::new(hex).map_err(|_| MintRefusal::Random)?;
-        let mut grants = self.locked();
-        grants.retain(|_, g| g.expires_at > now);
-        let held = grants
-            .values()
-            .filter(|g| g.subject == grant.subject)
-            .count();
-        if grants.len() >= self.max_total || held >= self.max_per_subject {
+        let mut held = self.locked();
+        held.retain(|_, g| g.expires_at > now);
+        if held.len() + grants.len() > self.max_total {
             return Err(MintRefusal::Full);
         }
-        grants.insert(digest, grant);
-        Ok(identity)
+        for grant in &grants {
+            let asked = grants.iter().filter(|g| g.subject == grant.subject).count();
+            let holds = held.values().filter(|g| g.subject == grant.subject).count();
+            if holds + asked > self.max_per_subject {
+                return Err(MintRefusal::Full);
+            }
+        }
+        let mut minted = Vec::with_capacity(grants.len());
+        for ((digest, identity), grant) in drawn.into_iter().zip(grants) {
+            held.insert(digest, grant);
+            minted.push(identity);
+        }
+        Ok(minted)
     }
 
     pub fn resolve(&self, id: &ProxyIdentityHex, now: SystemTime) -> Option<ProxyGrant> {
@@ -213,6 +233,50 @@ mod tests {
             .chunks(2)
             .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn mint_all_mints_every_grant_or_none() {
+        let same_subject = |tag: u8| ProxyGrant {
+            subject: "subject-1".into(),
+            ..grant(tag, 100)
+        };
+        let ids = ProxyIdentities::new(3, 3);
+        ids.mint(grant(9, 100), at(1)).unwrap();
+        assert_eq!(
+            ids.mint_all(
+                vec![same_subject(1), same_subject(2), same_subject(3)],
+                at(1)
+            )
+            .err(),
+            Some(MintRefusal::Full)
+        );
+        assert_eq!(ids.len(), 1);
+        let pair = ids
+            .mint_all(vec![same_subject(1), same_subject(2)], at(1))
+            .unwrap();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(ids.len(), 3);
+        assert_eq!(
+            ids.resolve(&pair[1], at(1)).unwrap().invocation,
+            InvocationId([2; 16])
+        );
+
+        let per_subject = ProxyIdentities::new(64, 2);
+        per_subject.mint(same_subject(7), at(1)).unwrap();
+        assert_eq!(
+            per_subject
+                .mint_all(vec![same_subject(1), same_subject(2)], at(1))
+                .err(),
+            Some(MintRefusal::Full)
+        );
+        assert_eq!(per_subject.len(), 1);
+        assert_eq!(
+            per_subject
+                .mint_all(vec![same_subject(1), grant(2, 100)], at(1))
+                .map(|ids| ids.len()),
+            Ok(2)
+        );
     }
 
     #[test]

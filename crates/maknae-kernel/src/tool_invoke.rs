@@ -218,8 +218,6 @@ enum Outcome {
     },
 }
 
-/// The identities a permit carries: none off the local lane, else the pull identity and, for a
-/// proxy entry, the tool's.
 enum Bearers {
     Remote,
     Local {
@@ -241,7 +239,6 @@ impl Bearers {
     }
 }
 
-/// What a local-lane launch is sealed against: the site's `launch.yaml` and the proxy address.
 pub(crate) struct LocalSite<'a> {
     pub(crate) launch: &'a LaunchFile,
     pub(crate) proxy: Option<std::net::SocketAddr>,
@@ -537,7 +534,6 @@ pub(crate) struct Sealed {
     pub(crate) pull: Option<Box<PullReach>>,
 }
 
-/// What a local-lane launch's image pull may reach, and until when.
 pub(crate) struct PullReach {
     pub(crate) entry: String,
     pub(crate) image_ref: String,
@@ -611,31 +607,34 @@ fn minted(
         sites,
         deadline_ms,
     } = *pull;
-    let pulled = proxies.mint(
-        grant(GrantOrigin::Pull { entry, image_ref }, sites, deadline_ms),
-        now,
-    );
-    let tooled = match (&pulled, reach) {
-        (Ok(_), Some(reach)) => {
-            let ProxyReach {
-                entry,
-                sites,
-                deadline_ms,
-            } = *reach;
-            proxies
-                .mint(grant(GrantOrigin::Tool(entry), sites, deadline_ms), now)
-                .map(Some)
+    let mut grants = vec![grant(
+        GrantOrigin::Pull { entry, image_ref },
+        sites,
+        deadline_ms,
+    )];
+    if let Some(reach) = reach {
+        let ProxyReach {
+            entry,
+            sites,
+            deadline_ms,
+        } = *reach;
+        grants.push(grant(GrantOrigin::Tool(entry), sites, deadline_ms));
+    }
+    match proxies.mint_all(grants, now) {
+        Ok(mut minted) if !minted.is_empty() => {
+            let pull = minted.remove(0);
+            Outcome::Sealed {
+                sealed,
+                cited,
+                mount,
+                bearers: Bearers::Local {
+                    pull,
+                    tool: minted.pop(),
+                },
+            }
         }
-        _ => Ok(None),
-    };
-    match (pulled, tooled) {
-        (Ok(pull), Ok(tool)) => Outcome::Sealed {
-            sealed,
-            cited,
-            mount,
-            bearers: Bearers::Local { pull, tool },
-        },
-        (Err(refusal), _) | (_, Err(refusal)) => {
+        Ok(_) => refuse(SealRefusal::Random, cited),
+        Err(refusal) => {
             let refusal = match refusal {
                 MintRefusal::Random => SealRefusal::Random,
                 MintRefusal::Full => SealRefusal::Full,
@@ -645,8 +644,6 @@ fn minted(
     }
 }
 
-/// `*` and, for each endpoint the ref resolves to and the registry's lookaside, its `host:port`
-/// when the port is neither 443 nor 80.
 pub(crate) fn pull_sites(
     registries: &Registries,
     image_ref: &str,
@@ -1722,6 +1719,7 @@ mod tests {
             };
             assert_eq!(audit, SealRefusal::Full.audit());
             assert_eq!(posture, Posture::Unavailable);
+            assert_eq!(proxies.len(), 0);
         }
     }
 

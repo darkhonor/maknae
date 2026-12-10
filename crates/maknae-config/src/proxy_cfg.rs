@@ -41,7 +41,6 @@ fn invalid(reason: &str) -> ConfigError {
     ConfigError::InvalidProxy(reason.to_string())
 }
 
-/// `key`'s value as a loopback `ip:port` with a non-zero port; `ipv4_only` refuses IPv6.
 pub(crate) fn loopback_proxy_addr(
     v: &Value,
     key: &str,

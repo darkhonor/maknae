@@ -263,7 +263,7 @@ impl std::fmt::Display for LaunchFileRefused {
     }
 }
 
-/// `launch.yaml`, read by the parser the launch helper uses; a missing file is the default.
+/// A missing file is the default.
 pub fn launch_boot_gate(
     config_dir: &std::path::Path,
     load: fn(&std::path::Path) -> Result<maknae_config::LaunchFile, maknae_config::ConfigError>,

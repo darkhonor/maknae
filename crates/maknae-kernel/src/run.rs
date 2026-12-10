@@ -6436,10 +6436,8 @@ pub struct AgentAdmission {
 /// The operator's banner: loaded at start, replaced by each applied reload.
 pub type Banner = Arc<std::sync::RwLock<Option<maknae_proto::BannerSpec>>>;
 
-/// The site's `launch.yaml`: loaded at start, replaced by each applied reload.
 pub type LaunchSite = Arc<std::sync::RwLock<Arc<maknae_config::LaunchFile>>>;
 
-/// What a local-lane launch's pull identity is minted against.
 #[derive(Clone, Default)]
 pub struct Pulls {
     pub launch: LaunchSite,
@@ -18789,7 +18787,6 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         }
     }
 
-    /// Reads `launch.yaml` from a directory the test owns.
     pub(super) fn owned_launch(
         path: &Path,
     ) -> Result<maknae_config::LaunchFile, maknae_config::ConfigError> {
