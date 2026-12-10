@@ -914,7 +914,7 @@ mod tests {
     use super::*;
     use crate::podman::seam::RecordingExec;
     use maknae_io::cgroup::{CgroupCall, CgroupOp, RecordingCgroup};
-    use maknae_io::credential::{CredentialSlot, LaunchCredentials, LockedCredentials};
+    use maknae_io::credential::{CredentialSlot, LockedCredentials};
     use maknae_io::{AnchorRequired, MaknaeSecretBytes, RamLocks, StrategyPref, Zeroizing};
     use maknae_launch_gate::suite::{rig, Rig};
     use maknae_launch_gate::{Admitted, Gate, LaunchInputs};
@@ -1244,7 +1244,7 @@ mod tests {
             ] {
                 ob.params.insert(k.into(), v);
             }
-            let mut lc = LaunchCredentials::new([1; 16]);
+            let mut lc = maknae_launch_gate::suite::credentials([1; 16]);
             if creds {
                 ob.params.insert(
                     "credential.delivery".into(),
