@@ -1896,19 +1896,45 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
     assert_eq!(exit.unwrap(), LaunchExit::Stopped, "dead-man");
     after(42);
 
+    let pause = h.switches.pause_at(Step::Image);
+    let (l, launched) = h
+        .started(with_sentinel(
+            43,
+            "touch ran-43",
+            &[("image.ref", s(&shared().unsigned))],
+        ))
+        .await;
+    let pause = tokio::task::spawn_blocking(move || {
+        pause.reached.recv_timeout(WAIT).unwrap();
+        pause
+    })
+    .await
+    .unwrap();
+    assert!(
+        found(&everywhere).is_empty(),
+        "nothing is placed before the image: {:?}",
+        found(&everywhere)
+    );
+    pause.release.send(()).unwrap();
+    let exit = tokio::time::timeout(WAIT, launched.exit()).await.unwrap();
+    drop(l);
+    assert_eq!(exit.unwrap(), not_started_image(), "the image is refused");
+    assert!(!h.ws.join("ran-43").exists());
+    after(43);
+
     let exit = held_at(
-        Step::Image,
-        43,
-        with_sentinel(43, "touch ran-43", &[("image.ref", s(&shared().unsigned))]),
+        Step::Render,
+        45,
+        with_sentinel(45, "touch ran-45", &[("image.ref", s(&shared().alias))]),
     )
     .await;
     assert_eq!(
         exit,
-        not_started_image(),
+        LaunchExit::NotStarted(LaunchRefusalCode::Mount),
         "a runtime refusal after placement"
     );
-    assert!(!h.ws.join("ran-43").exists());
-    after(43);
+    assert!(!h.ws.join("ran-45").exists());
+    after(45);
 
     let (_l, launched) = h
         .started(with_sentinel(44, "touch running-44; sleep 600", &[]))
