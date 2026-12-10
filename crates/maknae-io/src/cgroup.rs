@@ -77,8 +77,7 @@ pub(crate) fn own_relative(proc_self_cgroup: &str) -> io::Result<&str> {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn join_relative(relative: &str) -> io::Result<&str> {
-    let ok = relative.len() > 1
-        && relative.starts_with('/')
+    let ok = relative.starts_with('/')
         && !relative.contains('\0')
         && relative
             .split('/')

@@ -823,7 +823,7 @@ mod tests {
         let bytes = sent.encode();
         assert_eq!(bytes.capacity(), bytes.len());
         let back = LaunchCredentials::decode(&bytes).unwrap();
-        assert_eq!(back.proxy_identity.as_ref().unwrap().expose(), IDENT);
+        assert_eq!(back.proxy_identity(), Some(IDENT));
         assert_eq!(back.invocation(), sent.invocation());
         let values = |l: &LaunchCredentials| {
             l.entries
@@ -925,7 +925,7 @@ mod tests {
         assert_eq!(bytes.capacity(), bytes.len());
         let back = LaunchCredentials::decode(&bytes).unwrap();
         assert_eq!(back.pull_identity(), Some(PULL));
-        assert_eq!(back.proxy_identity.as_ref().unwrap().expose(), IDENT);
+        assert_eq!(back.proxy_identity(), Some(IDENT));
         assert_eq!(
             back.image_pull_credential(),
             Some(b"registry-secret".as_slice())
@@ -1000,6 +1000,16 @@ mod tests {
         assert!(with.proxy_identity_is(|id| id == IDENT));
         assert!(!with.proxy_identity_is(|id| id != IDENT));
         assert!(!sample().proxy_identity_is(|_| true));
+        assert_eq!(sample().proxy_identity(), None);
+    }
+
+    #[test]
+    fn the_pull_identity_is_shown_only_to_its_shape_check() {
+        let mut with = sample();
+        secret(PULL).deliver_as_pull_identity(&mut with);
+        assert!(with.pull_identity_is(|id| id == PULL));
+        assert!(!with.pull_identity_is(|id| id != PULL));
+        assert!(!sample().pull_identity_is(|_| true));
     }
 
     #[test]
