@@ -621,19 +621,21 @@ fn minted(
         grants.push(grant(GrantOrigin::Tool(entry), sites, deadline_ms));
     }
     match proxies.mint_all(grants, now) {
-        Ok(mut minted) if !minted.is_empty() => {
-            let pull = minted.remove(0);
-            Outcome::Sealed {
-                sealed,
-                cited,
-                mount,
-                bearers: Bearers::Local {
-                    pull,
-                    tool: minted.pop(),
+        Ok(minted) => {
+            let mut minted = minted.into_iter();
+            match minted.next() {
+                Some(pull) => Outcome::Sealed {
+                    sealed,
+                    cited,
+                    mount,
+                    bearers: Bearers::Local {
+                        pull,
+                        tool: minted.next(),
+                    },
                 },
+                None => refuse(SealRefusal::Random, cited),
             }
         }
-        Ok(_) => refuse(SealRefusal::Random, cited),
         Err(refusal) => {
             let refusal = match refusal {
                 MintRefusal::Random => SealRefusal::Random,
