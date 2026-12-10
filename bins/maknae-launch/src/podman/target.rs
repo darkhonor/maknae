@@ -2247,6 +2247,15 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_workspace_over_one_of_the_helpers_directories_is_never_created() {
+        let mut b = bench();
+        b.podman.places.store_tmp = b.ws.clone();
+        let r = b.request(&[], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Render);
+        assert!(!b.verbs().iter().any(|v| v == "create"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_refused_step_before_create_refuses_as_itself() {
         let b = bench();
         let r = b.request(&[("workspace.mask", l(&["[unclosed"]))], false);
