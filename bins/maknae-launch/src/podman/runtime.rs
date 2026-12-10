@@ -60,6 +60,7 @@ pub enum Warning {
     Rootful,
     CheckOff(&'static str),
     SwapOverride,
+    InsecureRegistry(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +109,10 @@ impl std::fmt::Display for Warning {
             Warning::SwapOverride => write!(
                 f,
                 "launch.yaml swap.allow_unencrypted is set; a placed credential may reach unencrypted swap"
+            ),
+            Warning::InsecureRegistry(entry) => write!(
+                f,
+                "launch.yaml registries: {entry} is pulled from without TLS verification"
             ),
         }
     }
@@ -224,6 +229,12 @@ pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, Ru
     if site.allow_unencrypted_swap {
         warnings.push(Warning::SwapOverride);
     }
+    warnings.extend(
+        site.registries
+            .insecure_entries()
+            .into_iter()
+            .map(Warning::InsecureRegistry),
+    );
     Ok(warnings)
 }
 
@@ -617,8 +628,34 @@ pub fn site_key(
     key_file(key, owner, from).map_err(|why| RuntimeRefusal::KeyFile(key.path.clone(), why))
 }
 
+/// A site TLS file for `certs.d`; a `secret` one (a client key) must not be readable by other
+/// users either.
+pub fn registry_file(
+    path: &Path,
+    secret: bool,
+    owner: u32,
+    from: &Path,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mask = match secret {
+        true => 0o027,
+        false => 0o022,
+    };
+    owned_file(path, owner, from, mask)
+}
+
 fn key_file(key: &SiteKey, owner: u32, from: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
-    let (Some(dir), Some(name)) = (key.path.parent(), key.path.file_name()) else {
+    let bytes = owned_file(&key.path, owner, from, 0o022)?;
+    key_format(key.format, &bytes).map_err(str::to_owned)?;
+    Ok(bytes)
+}
+
+fn owned_file(
+    path: &Path,
+    owner: u32,
+    from: &Path,
+    mode_mask: u32,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err("it is not a file path".into());
     };
     let below = dir
@@ -639,22 +676,20 @@ fn key_file(key: &SiteKey, owner: u32, from: &Path) -> Result<Zeroizing<Vec<u8>>
         anchor = maknae_io::open_anchor(&at, owned.clone(), StrategyPref::Auto)
             .map_err(|e| e.to_string())?;
     }
-    let bytes = anchor
+    Ok(anchor
         .read(
             Path::new(name),
             None,
             TargetRequired {
                 owner: Some(owner),
-                mode_mask: Some(0o022),
+                mode_mask: Some(mode_mask),
                 nlink_exactly_one: false,
                 regular_file: true,
                 max_bytes: Some(MAX_KEY_BYTES),
             },
         )
         .map_err(|e| e.to_string())?
-        .value;
-    key_format(key.format, &bytes).map_err(str::to_owned)?;
-    Ok(bytes)
+        .value)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1543,6 +1578,85 @@ mod tests {
                 "it is not a plain path".into()
             ))
         );
+    }
+
+    #[test]
+    fn boot_warns_once_per_insecure_registry() {
+        let insecure = maknae_config::parse_launch_file(
+            r#"
+schema_version: 1
+registries:
+  mirrors:
+    docker.io:
+      endpoint: ["http://cache.lab.example:8080", "https://harbor.lab.example"]
+    ghcr.io:
+      endpoint: ["http://cache.lab.example:8080"]
+  configs:
+    "harbor.lab.example":
+      tls:
+        insecure_skip_verify: true
+    "quay.io":
+      tls:
+        ca_file: /etc/maknae/registries/quay.pem
+"#,
+        )
+        .unwrap();
+        let want = vec![
+            Warning::InsecureRegistry("harbor.lab.example".into()),
+            Warning::InsecureRegistry("http://cache.lab.example:8080".into()),
+        ];
+        assert_eq!(check(&facts(), &insecure), Ok(want));
+        assert_eq!(check(&facts(), &site()), Ok(vec![]));
+        assert_eq!(
+            Warning::InsecureRegistry("http://cache.lab.example:8080".into()).to_string(),
+            "launch.yaml registries: http://cache.lab.example:8080 is pulled from without TLS verification"
+        );
+    }
+
+    #[test]
+    fn a_registry_client_key_must_be_owned_and_unreadable_by_other_users() {
+        let me = maknae_io::effective_uid();
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = |name: &str, mode: u32| {
+            let path = dir.join(name);
+            std::fs::write(&path, b"sentinel-808-tls").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        for (mode, secret, ok) in [
+            (0o640, true, true),
+            (0o600, true, true),
+            (0o644, true, false),
+            (0o604, true, false),
+            (0o660, true, false),
+            (0o644, false, true),
+            (0o664, false, false),
+            (0o646, false, false),
+        ] {
+            let path = file(&format!("f{mode:o}{secret}"), mode);
+            let got = registry_file(&path, secret, me, &dir);
+            match ok {
+                true => assert_eq!(
+                    got.as_ref().map(|b| b.as_slice()),
+                    Ok(&b"sentinel-808-tls"[..]),
+                    "{mode:o} {secret}"
+                ),
+                false => assert!(
+                    got.as_ref()
+                        .is_err_and(|why| why.starts_with("insecure permissions")),
+                    "{mode:o} {secret}: {got:?}"
+                ),
+            }
+        }
+        let good = file("client.key", 0o640);
+        assert!(registry_file(&good, true, me.wrapping_add(1), &dir).is_err());
+        assert!(registry_file(&dir.join("missing"), false, me, &dir).is_err());
+        assert!(registry_file(&dir.join("../x"), false, me, &dir).is_err());
+        assert!(registry_file(Path::new("/"), false, me, &dir).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(registry_file(&good, true, me, &dir).is_err());
     }
 
     #[test]

@@ -1,10 +1,15 @@
 //! The launch's image: pulled into the helper's store under the launch's own signature policy
-//! on every launch, then its SBOM attestation verified with the site's cosign keys (#807).
-use super::conf::{policy_json, pull_env, spawn_env, Policy, Roots, SpawnDirs};
+//! on every launch, through maknae-proxy under the launch's pull identity, then its SBOM
+//! attestation verified with the site's cosign keys at each resolved endpoint (#807, #808).
+use super::conf::{
+    cosign_env, policy_json, pull_env, Policy, Roots, SpawnDirs, CA_CERT, CERTS_D, CLIENT_CERT,
+    CLIENT_KEY,
+};
 use super::runtime::{keys_for, repository, Checks, ImageRefusal};
 use super::seam::{output_within, Exec, ExecSpec};
-use maknae_config::{KeyFormat, SiteKey};
+use maknae_config::{Endpoint, KeyFormat, Resolution, SiteKey};
 use maknae_io::program::Program;
+use maknae_io::Zeroizing;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -29,9 +34,11 @@ impl Store {
     }
 }
 
-/// `keys` are the launch's own copies of the site keys.
+/// `keys` are the launch's own copies of the site keys; `proxy` is the pull identity's URL.
 pub struct Wanted<'a> {
     pub image_ref: &'a str,
+    pub resolution: &'a Resolution,
+    pub proxy: &'a Zeroizing<String>,
     pub checks: Checks,
     pub keys: &'a [SiteKey],
     #[cfg(feature = "test-support")]
@@ -46,6 +53,20 @@ pub fn policies(wanted: &Wanted<'_>) -> Vec<Policy> {
     )
 }
 
+/// Each resolved endpoint in the order containers/image tries it, with the digest-pinned
+/// reference cosign verifies there.
+pub fn cosign_refs<'r>(resolution: &'r Resolution, image_ref: &str) -> Vec<(&'r Endpoint, String)> {
+    let digest = image_ref
+        .split_once('@')
+        .map_or(image_ref, |(_, digest)| digest);
+    resolution
+        .mirrors
+        .iter()
+        .chain(&resolution.default)
+        .map(|e| (e, format!("{}/{}@{digest}", e.host_port(), e.repository)))
+        .collect()
+}
+
 fn joined(flag: &str, value: &Path) -> OsString {
     let mut arg = OsString::from(flag);
     arg.push(value);
@@ -56,7 +77,7 @@ async fn ran(exec: &dyn Exec, spec: ExecSpec, limit: Duration) -> bool {
     matches!(output_within(exec, spec, limit).await, Ok(out) if out.success())
 }
 
-fn pull(dirs: &SpawnDirs, store: &Store, policy: &Policy, image_ref: &str) -> ExecSpec {
+fn pull(dirs: &SpawnDirs, store: &Store, policy: &Policy, wanted: &Wanted<'_>) -> ExecSpec {
     let mut args = store.args();
     args.extend([
         "--cgroup-manager=cgroupfs".into(),
@@ -64,38 +85,59 @@ fn pull(dirs: &SpawnDirs, store: &Store, policy: &Policy, image_ref: &str) -> Ex
         "pull".into(),
         "--quiet".into(),
         joined("--signature-policy=", &dirs.config.join(policy.file)),
-        image_ref.into(),
+        wanted.image_ref.into(),
     ]);
     ExecSpec {
         program: Program::Podman,
         args,
-        env: pull_env(dirs, &store.pull_tmp),
+        env: pull_env(dirs, &store.pull_tmp, wanted.proxy),
         stdin: None,
     }
 }
 
-fn attestation(dirs: &SpawnDirs, wanted: &Wanted<'_>, key: &Path, kind: &str) -> ExecSpec {
+struct Attestation<'a> {
+    endpoint: &'a Endpoint,
+    target: &'a str,
+    key: &'a Path,
+    kind: &'a str,
+}
+
+fn attestation(dirs: &SpawnDirs, wanted: &Wanted<'_>, at: &Attestation<'_>) -> ExecSpec {
     let mut args: Vec<OsString> = vec![
         "verify-attestation".into(),
         "--key".into(),
-        key.into(),
+        at.key.into(),
         "--insecure-ignore-tlog=true".into(),
         "--type".into(),
-        kind.into(),
+        at.kind.into(),
         "--output-file=/dev/null".into(),
     ];
     #[cfg(feature = "test-support")]
-    if wanted.plain_http {
+    let insecure = at.endpoint.insecure() || wanted.plain_http;
+    #[cfg(not(feature = "test-support"))]
+    let insecure = at.endpoint.insecure();
+    if insecure {
         args.extend([
             "--allow-http-registry=true".into(),
             "--allow-insecure-registry=true".into(),
         ]);
     }
-    args.push(wanted.image_ref.into());
+    let certs = dirs.config.join(CERTS_D).join(at.endpoint.host_port());
+    let tls = &at.endpoint.tls;
+    for (flag, file, given) in [
+        ("--registry-cacert=", CA_CERT, &tls.ca_file),
+        ("--registry-client-cert=", CLIENT_CERT, &tls.cert_file),
+        ("--registry-client-key=", CLIENT_KEY, &tls.key_file),
+    ] {
+        if given.is_some() {
+            args.push(joined(flag, &certs.join(file)));
+        }
+    }
+    args.push(at.target.into());
     ExecSpec {
         program: Program::Cosign,
         args,
-        env: spawn_env(dirs),
+        env: cosign_env(dirs, wanted.proxy),
         stdin: None,
     }
 }
@@ -110,13 +152,7 @@ pub async fn ensure(
     let dirs = SpawnDirs::within(launch_dir);
     let mut pulled = false;
     for policy in policies(wanted) {
-        if ran(
-            exec,
-            pull(&dirs, store, &policy, wanted.image_ref),
-            PULL_TIMEOUT,
-        )
-        .await
-        {
+        if ran(exec, pull(&dirs, store, &policy, wanted), PULL_TIMEOUT).await {
             pulled = true;
             break;
         }
@@ -130,16 +166,18 @@ pub async fn ensure(
     if !wanted.checks.sbom {
         return Ok(());
     }
-    for key in wanted.keys.iter().filter(|k| k.format == KeyFormat::Cosign) {
-        for kind in SBOM_TYPES {
-            if ran(
-                exec,
-                attestation(&dirs, wanted, &key.path, kind),
-                VERIFY_TIMEOUT,
-            )
-            .await
-            {
-                return Ok(());
+    for (endpoint, target) in cosign_refs(wanted.resolution, wanted.image_ref) {
+        for key in wanted.keys.iter().filter(|k| k.format == KeyFormat::Cosign) {
+            for kind in SBOM_TYPES {
+                let at = Attestation {
+                    endpoint,
+                    target: &target,
+                    key: &key.path,
+                    kind,
+                };
+                if ran(exec, attestation(&dirs, wanted, &at), VERIFY_TIMEOUT).await {
+                    return Ok(());
+                }
             }
         }
     }
@@ -149,7 +187,7 @@ pub async fn ensure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::podman::conf::{POLICY, POLICY_COSIGN, POLICY_GPG};
+    use crate::podman::conf::{spawn_env, POLICY, POLICY_COSIGN, POLICY_GPG};
     use crate::podman::seam::{ExecOutput, RecordingExec};
     use std::io;
     use std::path::PathBuf;
@@ -162,6 +200,47 @@ mod tests {
 
     fn image() -> String {
         format!("reg.example/team/tool:1@sha256:{}", "a".repeat(64))
+    }
+
+    fn cosign_ref() -> String {
+        format!("reg.example/team/tool@sha256:{}", "a".repeat(64))
+    }
+
+    fn proxy() -> Zeroizing<String> {
+        Zeroizing::new("http://maknae:sentinel-808-pull@127.0.0.1:9797".to_owned())
+    }
+
+    const SITE: &str = r#"
+schema_version: 1
+registries:
+  mirrors:
+    reg.example:
+      endpoint:
+        - "https://mirror.lab.example:5000"
+        - "http://cache.lab.example:8080"
+      rewrite:
+        "^team/(.*)": "proxied/team/$1"
+  configs:
+    "mirror.lab.example:5000":
+      tls:
+        ca_file: /etc/maknae/registries/ca.pem
+        cert_file: /etc/maknae/registries/client.pem
+        key_file: /etc/maknae/registries/client.key
+    "reg.example":
+      tls:
+        insecure_skip_verify: true
+"#;
+
+    fn resolution(site: &str) -> Resolution {
+        maknae_config::parse_launch_file(site)
+            .unwrap()
+            .registries
+            .resolve(&image())
+            .unwrap()
+    }
+
+    fn plain() -> Resolution {
+        resolution("schema_version: 1\n")
     }
 
     fn store() -> Store {
@@ -214,9 +293,20 @@ mod tests {
     }
 
     async fn go(exec: &RecordingExec, c: Checks, keys: &[SiteKey]) -> Result<(), ImageRefusal> {
+        go_at(exec, c, keys, &plain()).await
+    }
+
+    async fn go_at(
+        exec: &RecordingExec,
+        c: Checks,
+        keys: &[SiteKey],
+        resolution: &Resolution,
+    ) -> Result<(), ImageRefusal> {
         let image = image();
         let wanted = Wanted {
             image_ref: &image,
+            resolution,
+            proxy: &proxy(),
             checks: c,
             keys,
             #[cfg(feature = "test-support")]
@@ -240,6 +330,120 @@ mod tests {
         at("--key").zip(at("--type"))
     }
 
+    fn target_of(args: &[String]) -> String {
+        args.last().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn cosign_refs_follow_the_resolution_and_drop_the_tag() {
+        let digest = format!("@sha256:{}", "a".repeat(64));
+        let refs: Vec<String> = cosign_refs(&resolution(SITE), &image())
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
+        assert_eq!(
+            refs,
+            [
+                format!("mirror.lab.example:5000/proxied/team/tool{digest}"),
+                format!("cache.lab.example:8080/proxied/team/tool{digest}"),
+                format!("reg.example/team/tool{digest}"),
+            ]
+        );
+        let off = SITE.replace(
+            "registries:\n",
+            "registries:\n  disable_default_endpoint: true\n",
+        );
+        assert_eq!(cosign_refs(&resolution(&off), &image()).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cosign_tries_the_resolved_endpoints_in_order_and_stops_at_the_first_that_verifies() {
+        let res = resolution(SITE);
+        let e = exec(|a| a.iter().any(|x| x == "verify-attestation"));
+        assert_eq!(
+            go_at(&e, checks(false, true), &keys(), &res).await,
+            Err(ImageRefusal::Sbom)
+        );
+        let tried: Vec<String> = e.calls()[1..].iter().map(|c| target_of(&text(c))).collect();
+        let order: Vec<String> = cosign_refs(&res, &image())
+            .into_iter()
+            .flat_map(|(_, r)| std::iter::repeat_n(r, 4))
+            .collect();
+        assert_eq!(tried, order, "each endpoint, every cosign key and type");
+        assert_eq!(e.calls().len(), 1 + 12);
+        let second = cosign_refs(&res, &image())[1].1.clone();
+        let e =
+            exec(move |a| a.iter().any(|x| x == "verify-attestation") && target_of(a) != second);
+        assert_eq!(go_at(&e, checks(false, true), &keys(), &res).await, Ok(()));
+        assert_eq!(
+            e.calls().len(),
+            1 + 4 + 1,
+            "stops at the first that verifies"
+        );
+        let first = cosign_refs(&res, &image())[0].1.clone();
+        let e = exec(move |a| a.iter().any(|x| x == "verify-attestation") && target_of(a) != first);
+        assert_eq!(go_at(&e, checks(false, true), &keys(), &res).await, Ok(()));
+        assert_eq!(e.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cosign_gets_allow_http_and_allow_insecure_only_for_an_insecure_endpoint() {
+        let res = resolution(SITE);
+        let e = exec(|a| a.iter().any(|x| x == "verify-attestation"));
+        let _ = go_at(&e, checks(false, true), &keys(), &res).await;
+        let allow = [
+            "--allow-http-registry=true".to_owned(),
+            "--allow-insecure-registry=true".to_owned(),
+        ];
+        let certs = format!("{LAUNCH}/config/{CERTS_D}/mirror.lab.example:5000");
+        for call in &e.calls()[1..] {
+            let args = text(call);
+            let target = target_of(&args);
+            let insecure = !target.starts_with("mirror.lab.example:5000/");
+            let allowed = args.iter().filter(|a| allow.contains(a)).count();
+            assert_eq!(allowed, if insecure { 2 } else { 0 }, "{args:?}");
+            let tls: Vec<&String> = args
+                .iter()
+                .filter(|a| a.starts_with("--registry-"))
+                .collect();
+            match insecure {
+                true => assert!(tls.is_empty(), "{args:?}"),
+                false => assert_eq!(
+                    tls,
+                    [
+                        &format!("--registry-cacert={certs}/{CA_CERT}"),
+                        &format!("--registry-client-cert={certs}/{CLIENT_CERT}"),
+                        &format!("--registry-client-key={certs}/{CLIENT_KEY}"),
+                    ]
+                ),
+            }
+            assert_eq!(args.len(), 8 + allowed + tls.len(), "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_refused_at_the_proxy_is_image_refusal_pull() {
+        let res = resolution(SITE);
+        assert!(res.mirrors.iter().any(|m| m.port == Some(5000)));
+        let refused = |a: &[String]| a.iter().any(|x| x == "pull");
+        let e = exec(refused);
+        assert_eq!(
+            go_at(&e, checks(false, false), &[], &res).await,
+            Err(ImageRefusal::Pull)
+        );
+        assert_eq!(e.calls().len(), 1);
+        assert!(e.calls()[0]
+            .env
+            .iter()
+            .any(|(k, v)| *k == "HTTPS_PROXY" && *v == *proxy().as_str()));
+        let e = exec(refused);
+        assert_eq!(
+            go_at(&e, checks(true, false), &keys(), &res).await,
+            Err(ImageRefusal::Signature)
+        );
+        assert!(e.calls().iter().all(|c| c.program == Program::Podman));
+    }
+
     #[tokio::test]
     async fn the_policy_is_per_launch() {
         let e = exec(|_| false);
@@ -254,7 +458,11 @@ mod tests {
         assert_eq!(pull.program, Program::Podman);
         assert_eq!(
             pull.env,
-            pull_env(&SpawnDirs::within(Path::new(LAUNCH)), Path::new(PULL_TMP))
+            pull_env(
+                &SpawnDirs::within(Path::new(LAUNCH)),
+                Path::new(PULL_TMP),
+                &proxy()
+            )
         );
         assert_eq!(pull.stdin, None);
         let want: Vec<String> = [
@@ -274,6 +482,8 @@ mod tests {
         let other = "/run/maknae-launch/1000/launches/0c0d";
         let wanted = Wanted {
             image_ref: &image(),
+            resolution: &plain(),
+            proxy: &proxy(),
             checks: checks(false, false),
             keys: &[],
             #[cfg(feature = "test-support")]
@@ -288,7 +498,11 @@ mod tests {
         assert_eq!(policy_of(&args), Some(format!("{other}/config/{POLICY}")));
         assert_eq!(
             e.calls()[0].env,
-            pull_env(&SpawnDirs::within(Path::new(other)), Path::new(PULL_TMP))
+            pull_env(
+                &SpawnDirs::within(Path::new(other)),
+                Path::new(PULL_TMP),
+                &proxy()
+            )
         );
     }
 
@@ -341,11 +555,15 @@ mod tests {
         for call in &calls[1..] {
             let args = text(call);
             assert_eq!(call.program, Program::Cosign);
-            assert_eq!(call.env, spawn_env(&SpawnDirs::within(Path::new(LAUNCH))));
+            assert_eq!(
+                call.env,
+                cosign_env(&SpawnDirs::within(Path::new(LAUNCH)), &proxy())
+            );
+            assert_ne!(call.env, spawn_env(&SpawnDirs::within(Path::new(LAUNCH))));
             assert_eq!(args[0], "verify-attestation");
             assert!(args.contains(&"--insecure-ignore-tlog=true".to_owned()));
             assert!(args.contains(&"--output-file=/dev/null".to_owned()));
-            assert_eq!(args.last(), Some(&image()));
+            assert_eq!(args.last(), Some(&cosign_ref()));
             assert!(
                 !args.iter().any(|a| a.starts_with("--certificate")
                     || a.contains("rekor")
@@ -437,6 +655,8 @@ mod tests {
         let keys = keys();
         let wanted = Wanted {
             image_ref: &image,
+            resolution: &plain(),
+            proxy: &proxy(),
             checks: checks(false, true),
             keys: &keys,
             plain_http: true,
@@ -452,7 +672,7 @@ mod tests {
             [
                 "--allow-http-registry=true".to_owned(),
                 "--allow-insecure-registry=true".to_owned(),
-                image
+                cosign_ref()
             ]
         );
     }

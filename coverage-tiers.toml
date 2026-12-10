@@ -599,6 +599,9 @@ files = [
   # #807: the image store and image checks. A defect runs an image whose signature or SBOM
   # the site or the entry requires unverified, or verifies against a key the site did not name.
   "bins/maknae-launch/src/podman/image.rs",
+  # #808: the proxy check before a pull. A defect sends a launch's identities to a listener
+  # that is not maknae-proxy's, or to an address the kernel did not sign.
+  "bins/maknae-launch/src/podman/proxy.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -1435,11 +1438,6 @@ env_bound = "target_os:linux"
 why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
-path = "bins/maknae-launch/src/target.rs"
-env_bound = "target_os:linux"
-why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
-
-[[env_bound_override]]
 path = "bins/maknae-launch/src/podman/probe.rs"
 env_bound = "target_os:linux"
 why = "#807: the probe is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
@@ -1448,11 +1446,6 @@ why = "#807: the probe is part of the launch helper, which is built only on Linu
 path = "bins/maknae-launch/src/podman/target.rs"
 env_bound = "target_os:linux"
 why = "#807: the Podman target is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
-
-[[env_bound_override]]
-path = "bins/maknae-launch/src/podman/image.rs"
-env_bound = "target_os:linux"
-why = "#807: the image checks are part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for them. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-io/src/container.rs"

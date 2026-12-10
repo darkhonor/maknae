@@ -19,6 +19,21 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     let config_dir = Path::new("/etc/maknae");
     let site = maknae_config::load_launch_file(&config_dir.join(LAUNCH_FILE))
         .map_err(|e| e.to_string())?;
+    let proxy_uid = match maknae_io::user_by_name(maknae_io::MAKNAE_PROXY_ACCOUNT) {
+        Ok(Some(user)) => user.uid.as_raw(),
+        Ok(None) => {
+            return Err(format!(
+                "the account {} does not exist; every launch pulls through maknae-proxy",
+                maknae_io::MAKNAE_PROXY_ACCOUNT
+            ))
+        }
+        Err(e) => {
+            return Err(format!(
+                "the account {} could not be looked up: {e}",
+                maknae_io::MAKNAE_PROXY_ACCOUNT
+            ))
+        }
+    };
     let uid = maknae_io::effective_uid();
     let account = maknae_io::host_account(uid)
         .map_err(|e| e.to_string())?
@@ -96,6 +111,8 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         drop_ins: REGISTRY_DROP_INS.into(),
         root_owner: 0,
         keys_from: SITE_KEYS_FROM.into(),
+        proxy_uid,
+        listener_owner: maknae_io::tcp_owner::listener_owner_uid,
         #[cfg(feature = "test-support")]
         switches: Default::default(),
     });

@@ -206,10 +206,11 @@ fn shared() -> &'static Shared {
         fs::set_permissions(at("keys"), fs::Permissions::from_mode(0o755)).unwrap();
         let port = free_port();
         let config = at("config");
-        for entry in config_tree(&Roots::within(&base), &BTreeMap::new(), &[]) {
+        for entry in config_tree(&Roots::within(&base), &BTreeMap::new(), None, &[]) {
             match entry {
                 ConfigEntry::Dir(rel) => fs::create_dir_all(config.join(rel)).unwrap(),
                 ConfigEntry::File(rel, body) => fs::write(config.join(rel), body).unwrap(),
+                ConfigEntry::Copy { .. } => panic!("no copies without a resolution"),
             }
         }
         fs::write(
@@ -517,6 +518,8 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         drop_ins: rig.state_dir().join("drop-ins"),
         root_owner: rig.euid(),
         keys_from: shared.keys.clone(),
+        proxy_uid: rig.euid(),
+        listener_owner: |_| Ok(maknae_io::effective_uid()),
         switches: switches.clone(),
     });
     booted.listener.set_nonblocking(true).unwrap();
@@ -577,6 +580,7 @@ impl Live {
             ("volumes.path", l(&[])),
             ("entry", s("sentinel-807-live")),
             ("mode", s("open")),
+            ("proxy.address", s("127.0.0.1:9797")),
         ] {
             ob.params.insert(k.into(), v);
         }
@@ -1463,10 +1467,11 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
     fs::set_permissions(launch.join("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(launch.join("env"), b"GH_TOKEN=sentinel-807").unwrap();
     let theirs = SpawnDirs::within(&launch);
-    for entry in config_tree(&Roots::within(&launch), &BTreeMap::new(), &[]) {
+    for entry in config_tree(&Roots::within(&launch), &BTreeMap::new(), None, &[]) {
         match entry {
             ConfigEntry::Dir(rel) => fs::create_dir_all(theirs.config.join(rel)).unwrap(),
             ConfigEntry::File(rel, body) => fs::write(theirs.config.join(rel), body).unwrap(),
+            ConfigEntry::Copy { .. } => panic!("no copies without a resolution"),
         }
     }
     let env = spawn_env(&theirs);

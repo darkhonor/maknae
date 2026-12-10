@@ -2,10 +2,10 @@
 pub mod conf;
 #[cfg(target_os = "linux")]
 pub mod exec;
-#[cfg(target_os = "linux")]
 pub mod image;
 #[cfg(target_os = "linux")]
 pub mod probe;
+pub mod proxy;
 pub mod render;
 pub mod runtime;
 pub mod seam;

@@ -470,6 +470,16 @@ impl Placement {
         self.add(rel, |parent, name, at| write_file(parent, name, bytes, at))
     }
 
+    /// Zeroes the regular file `rel` beneath to its length, syncs and unlinks it.
+    pub fn remove_file(&mut self, rel: &Path) -> Result<(), PlacementError> {
+        self.add(rel, |parent, name, at| {
+            let name = OsStr::new(name);
+            zero_file(parent, name, at, &mut None).map_err(errno_at(at))?;
+            unlink(parent, name, UnlinkatFlags::NoRemoveDir).map_err(errno_at(at))
+        })
+        .map(drop)
+    }
+
     fn add(
         &mut self,
         rel: &Path,
@@ -1333,6 +1343,28 @@ mod tests {
         assert_eq!(report.files, 1, "{report:?}");
         assert_eq!(report.dirs, 3, "{report:?}");
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_removed_file_is_zeroed_and_unlinked_and_may_be_added_again() {
+        let (_t, a) = fixture();
+        let mut p = create(&a, "probe").unwrap();
+        let root = p.view().dir;
+        p.add_dir(Path::new("config")).unwrap();
+        let rel = Path::new("config/auth.json");
+        let file = p.add_file(rel, SENTINEL).unwrap();
+        let held = std::fs::File::open(&file).unwrap();
+        p.remove_file(rel).unwrap();
+        assert!(!file.exists());
+        let mut left = Vec::new();
+        std::io::Read::read_to_end(&mut &held, &mut left).unwrap();
+        assert_eq!(left, vec![0; SENTINEL.len()]);
+        assert!(p.remove_file(rel).is_err());
+        p.add_file(rel, b"{}").unwrap();
+        assert_eq!(read(&file), b"{}");
+        assert!(p.remove_file(Path::new("config")).is_err());
+        assert!(root.join("config").is_dir());
+        assert!(p.remove_file(Path::new("../escape")).is_err());
     }
 
     fn cloexec(fd: &OwnedFd) -> bool {

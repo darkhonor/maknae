@@ -19,7 +19,7 @@ use crate::audit::{Journal, Outcome, Reporter};
 use crate::kernel::{Kernel, UNAVAILABLE};
 use crate::tickets::Tickets;
 
-pub(crate) const USER: &str = "maknae";
+pub(crate) const USER: &str = maknae_io::credential::PROXY_USER;
 pub(crate) const REALM: &str = "maknae";
 pub(crate) const UNIDENTIFIED: &str = "the connecting process could not be identified";
 pub(crate) const ABANDONED: &str = "abandoned: the decision timed out";

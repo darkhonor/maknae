@@ -109,10 +109,11 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
         runtime: at("xdg"),
         tmp: at("tmp"),
     };
-    for entry in config_tree(&layout.roots(), &BTreeMap::new(), &[]) {
+    for entry in config_tree(&layout.roots(), &BTreeMap::new(), None, &[]) {
         match entry {
             ConfigEntry::Dir(rel) => fs::create_dir_all(dirs.config.join(rel)).unwrap(),
             ConfigEntry::File(rel, body) => fs::write(dirs.config.join(rel), body).unwrap(),
+            ConfigEntry::Copy { .. } => panic!("no copies without a resolution"),
         }
     }
     let mut scratch = Scratch {

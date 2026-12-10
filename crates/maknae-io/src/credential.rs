@@ -91,12 +91,13 @@ impl fmt::Debug for DeliveredCredential {
 
 const PROXY_IDENTITY_LABEL: &str = "proxy-identity";
 const PROXY_BASIC_LABEL: &str = "proxy-basic";
-const PROXY_BASIC_USER: &[u8] = b"maknae:";
+pub const PROXY_USER: &str = "maknae";
 
 fn proxy_basic(identity: &[u8]) -> Zeroizing<Vec<u8>> {
     use base64::Engine;
-    let mut plain = Zeroizing::new(Vec::with_capacity(PROXY_BASIC_USER.len() + identity.len()));
-    plain.extend_from_slice(PROXY_BASIC_USER);
+    let mut plain = Zeroizing::new(Vec::with_capacity(PROXY_USER.len() + 1 + identity.len()));
+    plain.extend_from_slice(PROXY_USER.as_bytes());
+    plain.push(b':');
     plain.extend_from_slice(identity);
     let mut out = Zeroizing::new(vec![0u8; plain.len().div_ceil(3) * 4]);
     let n = base64::engine::general_purpose::STANDARD

@@ -91,7 +91,7 @@ pub use account::{
 };
 pub use account_facts::{
     AccountLookupError, DaemonFacts, HostAccount, MAKNAE_AGENTS_GROUP, MAKNAE_DAEMON_ACCOUNTS,
-    MAKNAE_GROUP,
+    MAKNAE_GROUP, MAKNAE_PROXY_ACCOUNT,
 };
 pub use anchor::{
     open_anchor, open_anchor_resolved, read_absolute, read_kernel_attribute, resolve_dir, Anchor,

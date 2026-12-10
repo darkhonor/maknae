@@ -6,5 +6,4 @@ pub mod podman;
 pub mod serve;
 #[cfg(target_os = "linux")]
 pub mod start;
-#[cfg(target_os = "linux")]
 pub mod target;

@@ -1,9 +1,10 @@
 //! Every Podman configuration file a launch generates, and the exact environment each runtime
 //! spawn gets, so nothing of the subject's reaches Podman or cosign (#807).
 
-use maknae_config::{KeyFormat, SiteKey};
+use maknae_config::{Endpoint, KeyFormat, Resolution, SiteKey};
+use maknae_io::Zeroizing;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -19,7 +20,17 @@ pub const STORAGE_CONF: &str = "containers/storage.conf";
 pub const REGISTRIES_CONF: &str = "containers/registries.conf";
 pub const REGISTRIES_D: &str = ".config/containers/registries.d/default.yaml";
 pub const AUTH_FILE: &str = "auth.json";
+pub const NO_AUTHS: &str = "{\"auths\":{}}\n";
 pub const DOCKER_CONFIG: &str = "docker";
+pub const COSIGN_AUTH_FILE: &str = "docker/config.json";
+pub const CERTS_D: &str = ".config/containers/certs.d";
+pub const CA_CERT: &str = "ca.crt";
+pub const CLIENT_CERT: &str = "client.cert";
+pub const CLIENT_KEY: &str = "client.key";
+pub const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"];
+pub const NO_PROXY_VARS: [&str; 2] = ["NO_PROXY", "no_proxy"];
+const DOCKER_HUB: &str = "docker.io";
+const DOCKER_HUB_AUTH_KEY: &str = "https://index.docker.io/v1/";
 pub const KEYS: &str = "keys";
 pub const POLICY: &str = "policy.json";
 pub const POLICY_COSIGN: &str = "policy-cosign.json";
@@ -81,10 +92,16 @@ pub struct Policy {
     pub json: String,
 }
 
+/// `Copy` is a site TLS file read at launch; `secret` marks a client key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigEntry {
     Dir(PathBuf),
     File(PathBuf, String),
+    Copy {
+        rel: PathBuf,
+        from: PathBuf,
+        secret: bool,
+    },
 }
 
 fn toml_str(s: &str) -> String {
@@ -152,6 +169,100 @@ pub fn registries_conf_with_insecure_local(port: u16) -> String {
         "{}\n[[registry]]\nlocation = \"127.0.0.1:{port}\"\ninsecure = true\n",
         registries_conf()
     )
+}
+
+fn location(e: &Endpoint) -> String {
+    toml_str(&format!("{}/{}", e.host_port(), e.repository))
+}
+
+fn insecure(e: &Endpoint) -> &'static str {
+    match e.insecure() {
+        true => "insecure = true\n",
+        false => "",
+    }
+}
+
+/// With the default endpoint disabled the registry's own entry is `blocked`, which
+/// containers/image honours after its mirrors (probed live on Podman 5.8.2, #808).
+pub fn registries_conf_for(res: &Resolution) -> String {
+    let mut out = registries_conf();
+    if res.mirrors.is_empty() && res.default.as_ref().is_none_or(|d| !d.insecure()) {
+        return out;
+    }
+    let upstream = match &res.default {
+        Some(default) => format!("location = {}\n{}", location(default), insecure(default)),
+        None => format!(
+            "location = {}\nblocked = true\n",
+            toml_str(&format!("{}/{}", res.registry, res.repository))
+        ),
+    };
+    out.push_str(&format!(
+        "\n[[registry]]\nprefix = {}\n{upstream}",
+        toml_str(&format!("{}/{}", res.registry, res.repository)),
+    ));
+    for m in &res.mirrors {
+        out.push_str(&format!(
+            "\n[[registry.mirror]]\nlocation = {}\n{}",
+            location(m),
+            insecure(m)
+        ));
+    }
+    out
+}
+
+pub fn certs_d(res: &Resolution) -> Vec<ConfigEntry> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for e in res.mirrors.iter().chain(&res.default) {
+        let files = [
+            (CA_CERT, &e.tls.ca_file, false),
+            (CLIENT_CERT, &e.tls.cert_file, false),
+            (CLIENT_KEY, &e.tls.key_file, true),
+        ];
+        if files.iter().all(|(_, from, _)| from.is_none()) || !seen.insert(e.host_port()) {
+            continue;
+        }
+        if out.is_empty() {
+            out.push(ConfigEntry::Dir(PathBuf::from(CERTS_D)));
+        }
+        let dir = Path::new(CERTS_D).join(e.host_port());
+        out.push(ConfigEntry::Dir(dir.clone()));
+        for (name, from, secret) in files {
+            if let Some(from) = from {
+                out.push(ConfigEntry::Copy {
+                    rel: dir.join(name),
+                    from: from.clone(),
+                    secret,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn auth_json(registry: &str, value: &[u8]) -> Zeroizing<String> {
+    use base64::Engine;
+    const HEAD: &str = "{\"auths\":{\"";
+    const MID: &str = "\":{\"auth\":\"";
+    const TAIL: &str = "\"}}}\n";
+    let encoded = base64::encoded_len(value.len(), true).unwrap_or(0);
+    let mut out = Zeroizing::new(String::with_capacity(
+        HEAD.len() + registry.len() + MID.len() + encoded + TAIL.len(),
+    ));
+    out.push_str(HEAD);
+    out.push_str(registry);
+    out.push_str(MID);
+    base64::engine::general_purpose::STANDARD.encode_string(value, &mut out);
+    out.push_str(TAIL);
+    out
+}
+
+/// cosign's registry client files Docker Hub's login under the legacy index URL.
+pub fn cosign_auth_key(registry: &str) -> &str {
+    match registry {
+        DOCKER_HUB => DOCKER_HUB_AUTH_KEY,
+        other => other,
+    }
 }
 
 pub fn registries_d(lookaside: &BTreeMap<String, Url>) -> String {
@@ -240,6 +351,7 @@ pub fn key_copies(dirs: &SpawnDirs, keys: &[SiteKey]) -> Vec<SiteKey> {
 pub fn config_tree(
     roots: &Roots,
     lookaside: &BTreeMap<String, Url>,
+    resolution: Option<&Resolution>,
     policies: &[Policy],
 ) -> Vec<ConfigEntry> {
     let file = |rel: &str, body: String| ConfigEntry::File(PathBuf::from(rel), body);
@@ -252,15 +364,23 @@ pub fn config_tree(
         ConfigEntry::Dir(PathBuf::from(KEYS)),
         file(CONTAINERS_CONF, containers_conf()),
         file(STORAGE_CONF, storage_conf(roots)),
-        file(REGISTRIES_CONF, registries_conf()),
+        file(
+            REGISTRIES_CONF,
+            resolution.map_or_else(registries_conf, registries_conf_for),
+        ),
         file(REGISTRIES_D, registries_d(lookaside)),
-        file(AUTH_FILE, "{\"auths\":{}}\n".to_owned()),
+        file(AUTH_FILE, NO_AUTHS.to_owned()),
     ];
     tree.extend(policies.iter().map(|p| file(p.file, p.json.clone())));
+    tree.extend(resolution.map(certs_d).unwrap_or_default());
     tree
 }
 
-pub fn pull_env(dirs: &SpawnDirs, pull_tmp: &Path) -> Vec<(&'static str, OsString)> {
+pub fn pull_env(
+    dirs: &SpawnDirs,
+    pull_tmp: &Path,
+    proxy: &Zeroizing<String>,
+) -> Vec<(&'static str, OsString)> {
     let mut env = spawn_env(dirs);
     for (name, value) in env.iter_mut() {
         match *name {
@@ -269,6 +389,20 @@ pub fn pull_env(dirs: &SpawnDirs, pull_tmp: &Path) -> Vec<(&'static str, OsStrin
             _ => {}
         }
     }
+    proxied(env, proxy)
+}
+
+pub fn cosign_env(dirs: &SpawnDirs, proxy: &Zeroizing<String>) -> Vec<(&'static str, OsString)> {
+    proxied(spawn_env(dirs), proxy)
+}
+
+/// The `OsString` copies are ADR-0026 rows: `Command`'s env takes owned, non-zeroizing strings.
+fn proxied(
+    mut env: Vec<(&'static str, OsString)>,
+    proxy: &Zeroizing<String>,
+) -> Vec<(&'static str, OsString)> {
+    env.extend(PROXY_VARS.map(|name| (name, OsString::from(proxy.as_str()))));
+    env.extend(NO_PROXY_VARS.map(|name| (name, OsString::new())));
     env
 }
 
@@ -545,8 +679,10 @@ mod tests {
             format: KeyFormat::Cosign,
         }];
         for policies in [vec![], policy_json("reg.example/x", true, &keys)] {
-            for entry in config_tree(&roots, &BTreeMap::new(), &policies) {
-                let (ConfigEntry::Dir(rel) | ConfigEntry::File(rel, _)) = entry;
+            for entry in config_tree(&roots, &BTreeMap::new(), None, &policies) {
+                let (ConfigEntry::Dir(rel)
+                | ConfigEntry::File(rel, _)
+                | ConfigEntry::Copy { rel, .. }) = entry;
                 for drop_ins in [
                     ".config/containers/registries.conf.d",
                     "containers/registries.conf.d",
@@ -555,6 +691,231 @@ mod tests {
                 }
             }
         }
+    }
+
+    const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SITE: &str = r#"
+schema_version: 1
+registries:
+  mirrors:
+    docker.io:
+      endpoint:
+        - "https://harbor.lab.example:5000"
+        - "http://cache.lab.example:8080"
+      rewrite:
+        "^library/(.*)": "dockerhub/library/$1"
+  configs:
+    "harbor.lab.example:5000":
+      tls:
+        ca_file: /etc/maknae/registries/harbor-ca.pem
+        cert_file: /etc/maknae/registries/client.pem
+        key_file: /etc/maknae/registries/client.key
+    "reg.example":
+      tls:
+        ca_file: /etc/maknae/registries/reg-ca.pem
+        insecure_skip_verify: true
+"#;
+
+    fn resolved(site: &str, image: &str) -> Resolution {
+        maknae_config::parse_launch_file(site)
+            .unwrap()
+            .registries
+            .resolve(&format!("{image}@{DIGEST}"))
+            .unwrap()
+    }
+
+    fn proxy() -> Zeroizing<String> {
+        Zeroizing::new("http://maknae:sentinel-808-pull@127.0.0.1:9797".to_owned())
+    }
+
+    const FIXED: &str = "unqualified-search-registries = []\nshort-name-mode = \"enforcing\"\n";
+
+    #[test]
+    fn registries_conf_for_an_unmirrored_ref_has_no_mirror_tables() {
+        let res = resolved(SITE, "ghcr.io/example/tool:1");
+        assert_eq!(registries_conf_for(&res), FIXED);
+        assert_eq!(registries_conf_for(&res), registries_conf());
+    }
+
+    #[test]
+    fn registries_conf_for_a_mirrored_ref_lists_rewritten_mirrors_in_order() {
+        let res = resolved(SITE, "docker.io/library/alpine:3");
+        assert_eq!(
+            registries_conf_for(&res),
+            format!(
+                "{FIXED}\n[[registry]]\n\
+                 prefix = \"docker.io/library/alpine\"\n\
+                 location = \"docker.io/library/alpine\"\n\
+                 \n[[registry.mirror]]\n\
+                 location = \"harbor.lab.example:5000/dockerhub/library/alpine\"\n\
+                 \n[[registry.mirror]]\n\
+                 location = \"cache.lab.example:8080/dockerhub/library/alpine\"\n\
+                 insecure = true\n"
+            )
+        );
+        let unrewritten = resolved(SITE, "docker.io/team/tool:3");
+        assert!(registries_conf_for(&unrewritten)
+            .contains("location = \"harbor.lab.example:5000/team/tool\"\n"));
+    }
+
+    #[test]
+    fn an_insecure_endpoint_renders_insecure_true() {
+        let res = resolved(SITE, "reg.example/team/tool");
+        assert_eq!(
+            registries_conf_for(&res),
+            format!(
+                "{FIXED}\n[[registry]]\n\
+                 prefix = \"reg.example/team/tool\"\n\
+                 location = \"reg.example/team/tool\"\n\
+                 insecure = true\n"
+            )
+        );
+        let res = resolved(SITE, "docker.io/library/alpine");
+        let conf = registries_conf_for(&res);
+        assert_eq!(conf.matches("insecure = true").count(), 1, "{conf}");
+        assert!(conf.ends_with(
+            "location = \"cache.lab.example:8080/dockerhub/library/alpine\"\ninsecure = true\n"
+        ));
+    }
+
+    #[test]
+    fn the_disabled_default_endpoint_is_never_tried() {
+        let site = SITE.replace(
+            "registries:\n",
+            "registries:\n  disable_default_endpoint: true\n",
+        );
+        let res = resolved(&site, "docker.io/library/alpine:3");
+        assert_eq!(res.default, None);
+        let conf = registries_conf_for(&res);
+        assert_eq!(
+            conf,
+            format!(
+                "{FIXED}\n[[registry]]\n\
+                 prefix = \"docker.io/library/alpine\"\n\
+                 location = \"docker.io/library/alpine\"\n\
+                 blocked = true\n\
+                 \n[[registry.mirror]]\n\
+                 location = \"harbor.lab.example:5000/dockerhub/library/alpine\"\n\
+                 \n[[registry.mirror]]\n\
+                 location = \"cache.lab.example:8080/dockerhub/library/alpine\"\n\
+                 insecure = true\n"
+            )
+        );
+        let enabled = registries_conf_for(&resolved(SITE, "docker.io/library/alpine:3"));
+        assert!(!enabled.contains("blocked"), "{enabled}");
+    }
+
+    #[test]
+    fn certs_d_copies_ca_client_cert_and_key_per_host_port() {
+        let dir = |p: &str| ConfigEntry::Dir(PathBuf::from(p));
+        let copy = |rel: &str, from: &str, secret: bool| ConfigEntry::Copy {
+            rel: rel.into(),
+            from: from.into(),
+            secret,
+        };
+        assert_eq!(
+            certs_d(&resolved(SITE, "docker.io/library/alpine")),
+            [
+                dir(".config/containers/certs.d"),
+                dir(".config/containers/certs.d/harbor.lab.example:5000"),
+                copy(
+                    ".config/containers/certs.d/harbor.lab.example:5000/ca.crt",
+                    "/etc/maknae/registries/harbor-ca.pem",
+                    false
+                ),
+                copy(
+                    ".config/containers/certs.d/harbor.lab.example:5000/client.cert",
+                    "/etc/maknae/registries/client.pem",
+                    false
+                ),
+                copy(
+                    ".config/containers/certs.d/harbor.lab.example:5000/client.key",
+                    "/etc/maknae/registries/client.key",
+                    true
+                ),
+            ]
+        );
+        assert_eq!(
+            certs_d(&resolved(SITE, "reg.example/team/tool")),
+            [
+                dir(".config/containers/certs.d"),
+                dir(".config/containers/certs.d/reg.example"),
+                copy(
+                    ".config/containers/certs.d/reg.example/ca.crt",
+                    "/etc/maknae/registries/reg-ca.pem",
+                    false
+                ),
+            ]
+        );
+        assert_eq!(certs_d(&resolved(SITE, "ghcr.io/example/tool")), []);
+        let roots = layout();
+        let res = resolved(SITE, "docker.io/library/alpine");
+        let tree = config_tree(&roots, &BTreeMap::new(), Some(&res), &[]);
+        assert!(tree.ends_with(&certs_d(&res)));
+        assert!(tree.contains(&ConfigEntry::File(
+            REGISTRIES_CONF.into(),
+            registries_conf_for(&res)
+        )));
+        assert!(tree.contains(&ConfigEntry::File(AUTH_FILE.into(), NO_AUTHS.into())));
+        assert_eq!(
+            config_tree(&roots, &BTreeMap::new(), None, &[]),
+            tree[..tree.len() - certs_d(&res).len()]
+                .iter()
+                .map(|e| match e {
+                    ConfigEntry::File(rel, _) if rel == Path::new(REGISTRIES_CONF) =>
+                        ConfigEntry::File(rel.clone(), registries_conf()),
+                    other => other.clone(),
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_pull_env_carries_the_proxy_and_an_empty_no_proxy() {
+        let tmp = Path::new("/var/lib/maknae-launch/1000/pull-tmp");
+        let pull = pull_env(&dirs(), tmp, &proxy());
+        let cosign = cosign_env(&dirs(), &proxy());
+        let url = OsString::from("http://maknae:sentinel-808-pull@127.0.0.1:9797");
+        let tail: Vec<(&str, OsString)> = vec![
+            ("HTTPS_PROXY", url.clone()),
+            ("HTTP_PROXY", url.clone()),
+            ("https_proxy", url.clone()),
+            ("http_proxy", url),
+            ("NO_PROXY", OsString::new()),
+            ("no_proxy", OsString::new()),
+        ];
+        let spawn = spawn_env(&dirs());
+        assert_eq!(pull[spawn.len()..], tail[..]);
+        assert_eq!(cosign[..spawn.len()], spawn[..]);
+        assert_eq!(cosign[spawn.len()..], tail[..]);
+    }
+
+    #[test]
+    fn the_spawn_env_carries_no_proxy() {
+        for (name, _) in spawn_env(&dirs()) {
+            assert!(
+                !PROXY_VARS.contains(&name) && !NO_PROXY_VARS.contains(&name),
+                "{name}"
+            );
+            assert!(!name.to_ascii_lowercase().contains("proxy"), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_auth_file_names_only_its_registry_and_never_grows() {
+        let got = auth_json("harbor.lab.example:5000", b"robot:sentinel-808-secret");
+        assert_eq!(
+            json(&got),
+            serde_json::json!({ "auths": { "harbor.lab.example:5000": {
+                "auth": "cm9ib3Q6c2VudGluZWwtODA4LXNlY3JldA==" } } })
+        );
+        assert!(got.ends_with('\n'));
+        assert_eq!(got.capacity(), got.len());
+        assert_eq!(cosign_auth_key("docker.io"), "https://index.docker.io/v1/");
+        assert_eq!(cosign_auth_key("ghcr.io"), "ghcr.io");
+        let empty = auth_json("ghcr.io", b"");
+        assert_eq!(&*empty, "{\"auths\":{\"ghcr.io\":{\"auth\":\"\"}}}\n");
+        assert_eq!(json(NO_AUTHS), serde_json::json!({ "auths": {} }));
     }
 
     #[test]
@@ -597,7 +958,7 @@ mod tests {
         assert_eq!(conf.replace(line, ""), containers_conf());
         assert!(conf.contains(&format!("hooks_dir = []\n{line}image_volume_mode")));
         let c = "/run/maknae-launch/1000/l-1/config";
-        let pull: Vec<(&str, OsString)> = pull_env(&dirs(), tmp);
+        let pull: Vec<(&str, OsString)> = pull_env(&dirs(), tmp, &proxy());
         let mut want = spawn_env(&dirs());
         for (k, v) in want.iter_mut() {
             match *k {
@@ -606,7 +967,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(pull, want);
+        assert_eq!(pull[..want.len()], want[..]);
         assert_ne!(pull, spawn_env(&dirs()));
     }
 
@@ -656,7 +1017,7 @@ mod tests {
                 key("/k/1.gpg", KeyFormat::Gpg),
             ],
         );
-        let tree = config_tree(&layout(), &lookaside, &policies);
+        let tree = config_tree(&layout(), &lookaside, None, &policies);
         let dir = |p: &str| ConfigEntry::Dir(PathBuf::from(p));
         let file = |p: &str, body: String| ConfigEntry::File(PathBuf::from(p), body);
         assert_eq!(
@@ -691,7 +1052,9 @@ mod tests {
         ] {
             assert_eq!(PathBuf::from(&env[var]), config.join(rel));
             assert!(tree.iter().any(|e| match e {
-                ConfigEntry::Dir(p) | ConfigEntry::File(p, _) => p == Path::new(rel),
+                ConfigEntry::Dir(p)
+                | ConfigEntry::File(p, _)
+                | ConfigEntry::Copy { rel: p, .. } => p == Path::new(rel),
             }));
         }
         assert_eq!(

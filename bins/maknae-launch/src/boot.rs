@@ -212,12 +212,13 @@ pub fn probe_dir(runtime: &Anchor) -> Result<ProbeDir, BootError> {
         held.add_dir(Path::new(dir)).map_err(BootError::ProbeDir)?;
     }
     let config = Path::new(CONFIG_DIR);
-    for entry in config_tree(&roots, &BTreeMap::new(), &[]) {
+    for entry in config_tree(&roots, &BTreeMap::new(), None, &[]) {
         match entry {
             crate::podman::conf::ConfigEntry::Dir(rel) => held.add_dir(&config.join(rel)),
             crate::podman::conf::ConfigEntry::File(rel, body) => {
                 held.add_file(&config.join(rel), body.as_bytes())
             }
+            crate::podman::conf::ConfigEntry::Copy { .. } => continue,
         }
         .map_err(BootError::ProbeDir)?;
     }
