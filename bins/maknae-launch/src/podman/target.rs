@@ -108,11 +108,9 @@ mod fake {
             }
         }
 
-        pub fn without_pasta(self) -> Self {
-            Self {
-                no_pasta: true,
-                ..self
-            }
+        pub fn without_pasta(mut self) -> Self {
+            self.no_pasta = true;
+            self
         }
 
         pub fn adopted(&self) -> Vec<PathBuf> {
