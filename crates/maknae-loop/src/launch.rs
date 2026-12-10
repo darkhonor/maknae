@@ -166,6 +166,11 @@ async fn own_credentials<O: OwnCredentials>(
     signed: &WireObligation,
     id: InvocationId,
 ) -> Result<LaunchCredentials, String> {
+    if let Some(WireAttr::Str(class)) = signed.params.get(key::IMAGE_CREDENTIAL) {
+        return Err(format!(
+            "maknae: image credential {class} has no value to deliver"
+        ));
+    }
     let mut credentials = LaunchCredentials::new(id.0);
     let unplaceable = |why: &str| format!("maknae: the permitted launch's credential {why}");
     match signed.params.get(key::CREDENTIAL_SOURCE) {
@@ -785,6 +790,33 @@ mod tests {
 
     fn gh_token() -> CredentialSlot {
         CredentialSlot::env_var("GH_TOKEN").unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_image_credential_with_no_value_refuses_before_the_frame_naming_its_class() {
+        let mut fake = exits();
+        let mut signed = permitted(INVOCATION);
+        signed.params.insert(
+            "image.credential".into(),
+            WireAttr::Str("harbor-pull".into()),
+        );
+        signed.params.insert(
+            "image.credential.delivery".into(),
+            WireAttr::Set(["pull".to_string()].into()),
+        );
+        let (got, diagnostics) = run_own(
+            &mut fake,
+            &mut NoOwnCredentials,
+            signed,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert_eq!(got, ConfiguredOutcome::NotAvailable);
+        assert!(fake.launched.is_empty());
+        assert_eq!(
+            diagnostics,
+            ["maknae: image credential harbor-pull has no value to deliver"]
+        );
     }
 
     #[tokio::test]

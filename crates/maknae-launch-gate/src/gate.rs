@@ -9,7 +9,9 @@ use maknae_config::AgentId;
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_io::IoError;
 use maknae_proto::launch::{
-    CREDENTIAL_DELIVERY, IMAGE_CREDENTIAL, IMAGE_CREDENTIAL_DELIVERY, NETWORK_VIA, PULL, VIA_PROXY,
+    CREDENTIAL_DELIVERY, DEADLINE, FILES_PATH, IMAGE_CREDENTIAL, IMAGE_CREDENTIAL_DELIVERY,
+    INVOCATION_ID, ISSUED, NETWORK_VIA, PULL, SUBJECT_UID, TASK, VIA_PROXY, WORKSPACE_DEV,
+    WORKSPACE_INO, WORKSPACE_ROOT,
 };
 use maknae_proto::{
     is_identity_hex, HelperNotice, InvocationId, LaunchSeq, LauncherId, Notice, StopScope, TaskId,
@@ -346,11 +348,11 @@ impl Gate {
         if !credentials_match(signed, credentials) {
             return Err(Refusal::Credentials);
         }
-        let deadline = signed_int(signed, "deadline")
+        let deadline = signed_int(signed, DEADLINE)
             .and_then(|d| u64::try_from(d).ok())
             .filter(|d| *d > now)
             .ok_or(Refusal::Expired)?;
-        let issued = signed_int(signed, "issued")
+        let issued = signed_int(signed, ISSUED)
             .and_then(|i| u64::try_from(i).ok())
             .filter(|i| {
                 deadline
@@ -358,7 +360,7 @@ impl Gate {
                     .is_some_and(|span| span <= records::span_ms())
             })
             .ok_or(Refusal::Issued)?;
-        let task = match signed.params.get("task") {
+        let task = match signed.params.get(TASK) {
             Some(WireAttr::Str(t)) => t.parse().ok(),
             _ => None,
         };
@@ -370,10 +372,10 @@ impl Gate {
             return Err(Refusal::Replayed);
         }
         let uid = i64::from(self.uid);
-        if signed_int(signed, "subject.uid") != Some(uid) {
+        if signed_int(signed, SUBJECT_UID) != Some(uid) {
             return Err(Refusal::NotMine);
         }
-        if signed.params.contains_key("workspace.root") && !same_directory(signed, workspace) {
+        if signed.params.contains_key(WORKSPACE_ROOT) && !same_directory(signed, workspace) {
             return Err(Refusal::WorkspaceMismatch);
         }
         if !inputs_match(signed, inputs) {
@@ -760,7 +762,7 @@ fn credentials_match(signed: &WireObligation, credentials: &LaunchCredentials) -
 }
 
 pub fn invocation_of(signed: &WireObligation) -> Option<InvocationId> {
-    match signed.params.get("invocation.id")? {
+    match signed.params.get(INVOCATION_ID)? {
         WireAttr::Str(hex) => InvocationId::parse_hex(hex),
         WireAttr::Int(_) | WireAttr::Bool(_) | WireAttr::Set(_) | WireAttr::List(_) => None,
     }
@@ -784,8 +786,7 @@ fn same_directory(signed: &WireObligation, workspace: Option<&OwnedFd>) -> bool 
     let (Ok(dev), Ok(ino)) = (i64::try_from(id.dev), i64::try_from(id.ino)) else {
         return false;
     };
-    signed_int(signed, "workspace.dev") == Some(dev)
-        && signed_int(signed, "workspace.ino") == Some(ino)
+    signed_int(signed, WORKSPACE_DEV) == Some(dev) && signed_int(signed, WORKSPACE_INO) == Some(ino)
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -810,7 +811,7 @@ fn inputs_match(signed: &WireObligation, inputs: &LaunchInputs) -> bool {
         _ => false,
     };
     let (Some(paths), Some(hashes)) = (
-        signed_list(signed, "files.path"),
+        signed_list(signed, FILES_PATH),
         signed_list(signed, "files.sha256"),
     ) else {
         return false;

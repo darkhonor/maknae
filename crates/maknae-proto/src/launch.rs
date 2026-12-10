@@ -17,6 +17,15 @@ pub const IMAGE_CREDENTIAL_DELIVERY: &str = "image.credential.delivery";
 pub const PULL: &str = "pull";
 pub const NETWORK_VIA: &str = "network.via";
 pub const VIA_PROXY: &str = "maknae-proxy";
+pub const INVOCATION_ID: &str = "invocation.id";
+pub const DEADLINE: &str = "deadline";
+pub const ISSUED: &str = "issued";
+pub const TASK: &str = "task";
+pub const SUBJECT_UID: &str = "subject.uid";
+pub const WORKSPACE_ROOT: &str = "workspace.root";
+pub const WORKSPACE_DEV: &str = "workspace.dev";
+pub const WORKSPACE_INO: &str = "workspace.ino";
+pub const FILES_PATH: &str = "files.path";
 
 /// A front end's control connection to its launch helper, chosen at random by the front end.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

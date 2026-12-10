@@ -360,3 +360,33 @@ fn podman_render_refuses_what_it_cannot_launch() {
     assert!(text(&fixtures[2], "image.ref").ends_with(DIGEST));
     assert_eq!(list(post, "workspace.mask"), ["/**/.env".to_string()]);
 }
+
+#[test]
+fn the_launch_keys_the_gate_checks_are_the_keys_the_kernel_signs() {
+    use maknae_proto::launch as proto;
+    use maknae_security::tool_launch as signed;
+    for (gate, kernel) in [
+        (proto::CREDENTIAL_SOURCE, signed::CREDENTIAL_SOURCE),
+        (proto::CREDENTIAL_SERVER, signed::CREDENTIAL_SERVER),
+        (proto::CREDENTIAL_DELIVERY, signed::CREDENTIAL_DELIVERY),
+        (proto::OWN_FORGE, signed::OWN_FORGE),
+        (proto::IMAGE_CREDENTIAL, signed::IMAGE_CREDENTIAL),
+        (
+            proto::IMAGE_CREDENTIAL_DELIVERY,
+            signed::IMAGE_CREDENTIAL_DELIVERY,
+        ),
+        (proto::PULL, signed::PULL),
+        (proto::NETWORK_VIA, signed::NETWORK_VIA),
+        (proto::INVOCATION_ID, signed::INVOCATION_ID),
+        (proto::DEADLINE, signed::DEADLINE),
+        (proto::ISSUED, signed::ISSUED),
+        (proto::TASK, signed::TASK),
+        (proto::SUBJECT_UID, signed::SUBJECT_UID),
+        (proto::WORKSPACE_ROOT, signed::WORKSPACE_ROOT),
+        (proto::WORKSPACE_DEV, signed::WORKSPACE_DEV),
+        (proto::WORKSPACE_INO, signed::WORKSPACE_INO),
+        (proto::FILES_PATH, signed::FILES_PATH),
+    ] {
+        assert_eq!(gate, kernel);
+    }
+}
