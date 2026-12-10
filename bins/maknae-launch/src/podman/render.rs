@@ -1,7 +1,9 @@
 //! A signed `tool.launch` obligation, the compiled sandbox baseline, the mask set and the
 //! placement, rendered as the argv of one `podman create` (#807).
 
-use maknae_config::SLOT_FILE_DIR;
+use maknae_config::{
+    ToolIsolation, ToolVolumeAccess, ToolVolumeScope, ToolWorkspaceAccess, SLOT_FILE_DIR,
+};
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
@@ -54,38 +56,38 @@ pub const RENDERED: [&str; 22] = [
 ];
 
 pub const CHECKED: [&str; 13] = [
-    "invocation.id",
-    "deadline",
-    "issued",
-    "subject.uid",
-    "workspace.dev",
-    "workspace.ino",
-    "image.verify.signature",
-    "image.verify.sbom",
-    "credential",
-    "credential.source",
-    "credential.server",
-    "credential.delivery",
-    "proxy.address",
+    tool_launch::INVOCATION_ID,
+    tool_launch::DEADLINE,
+    tool_launch::ISSUED,
+    tool_launch::SUBJECT_UID,
+    tool_launch::WORKSPACE_DEV,
+    tool_launch::WORKSPACE_INO,
+    tool_launch::IMAGE_VERIFY_SIGNATURE,
+    tool_launch::IMAGE_VERIFY_SBOM,
+    tool_launch::CREDENTIAL,
+    tool_launch::CREDENTIAL_SOURCE,
+    tool_launch::CREDENTIAL_SERVER,
+    tool_launch::CREDENTIAL_DELIVERY,
+    tool_launch::PROXY_ADDRESS,
 ];
 
 pub const NOT_RENDERED: [&str; 16] = [
-    "entry",
-    "mode",
-    "shape",
-    "grammar.sha256",
-    "shape.sha256",
-    "forge.base",
-    "forge.head",
-    "lifetime.max",
-    "timeout",
-    "output",
-    "output_to_model",
-    "network.sites",
-    "image.credential",
-    "image.credential.source",
-    "image.credential.server",
-    "image.credential.delivery",
+    tool_launch::ENTRY,
+    tool_launch::MODE,
+    tool_launch::SHAPE,
+    tool_launch::GRAMMAR_SHA256,
+    tool_launch::SHAPE_SHA256,
+    tool_launch::FORGE_BASE,
+    tool_launch::FORGE_HEAD,
+    tool_launch::LIFETIME_MAX,
+    tool_launch::TIMEOUT,
+    tool_launch::OUTPUT,
+    tool_launch::OUTPUT_TO_MODEL,
+    tool_launch::NETWORK_SITES,
+    tool_launch::IMAGE_CREDENTIAL,
+    tool_launch::IMAGE_CREDENTIAL_SOURCE,
+    tool_launch::IMAGE_CREDENTIAL_SERVER,
+    tool_launch::IMAGE_CREDENTIAL_DELIVERY,
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -357,12 +359,13 @@ fn workspace_root<'a>(
     layout: &Layout,
 ) -> Result<Option<(&'a str, &'static str)>, RenderRefusal> {
     let (root, access) = match (
-        p.need(tool_launch::WORKSPACE_MODE)?,
+        ToolWorkspaceAccess::parse(p.need(tool_launch::WORKSPACE_MODE)?),
         p.str(tool_launch::WORKSPACE_ROOT)?,
     ) {
-        ("none", None) => return Ok(None),
-        ("ro", Some(root)) => (root, "ro"),
-        ("rw", Some(root)) => (root, "rw"),
+        (Some(ToolWorkspaceAccess::None), None) => return Ok(None),
+        (Some(mode @ (ToolWorkspaceAccess::Ro | ToolWorkspaceAccess::Rw)), Some(root)) => {
+            (root, mode.as_str())
+        }
         _ => return Err(RenderRefusal::Workspace),
     };
     let above_or_in = |r: &str| within(r, root) || (r != "/tmp" && within(root, r));
@@ -514,14 +517,14 @@ fn volumes<'a>(p: &Params<'a>) -> Result<Vec<Volume<'a>>, RenderRefusal> {
     let paths = p.list(tool_launch::VOLUMES_PATH)?;
     let mut out = Vec::new();
     for (((name, access), scope), path) in names.iter().zip(access).zip(scopes).zip(paths) {
-        let access = match access.as_str() {
-            "ro" | "rw" => access.as_str(),
-            _ => return Err(RenderRefusal::Volume),
-        };
-        let key = match scope.as_str() {
-            "tasker" => tasker_key(p.str(tool_launch::TASK_PARTITION)?)?,
-            "task" => task_key(p.str(tool_launch::TASK)?, p.str(tool_launch::CONVERSATION)?)?,
-            _ => return Err(RenderRefusal::Volume),
+        let access = ToolVolumeAccess::parse(access)
+            .ok_or(RenderRefusal::Volume)?
+            .as_str();
+        let key = match ToolVolumeScope::parse(scope).ok_or(RenderRefusal::Volume)? {
+            ToolVolumeScope::Tasker => tasker_key(p.str(tool_launch::TASK_PARTITION)?)?,
+            ToolVolumeScope::Task => {
+                task_key(p.str(tool_launch::TASK)?, p.str(tool_launch::CONVERSATION)?)?
+            }
         };
         out.push(Volume {
             dir: Path::new(&key).join(volume_name(name)?),
@@ -609,10 +612,10 @@ fn baseline_args(base: &Baseline, layout: &Layout, name: &str) -> Vec<OsString> 
 }
 
 fn sandbox(p: &Params) -> Result<(), RenderRefusal> {
-    match p.need(tool_launch::ISOLATION)? {
-        "container" => {}
-        "vm" => return Err(RenderRefusal::Vm),
-        _ => return Err(RenderRefusal::Malformed(tool_launch::ISOLATION)),
+    match ToolIsolation::parse(p.need(tool_launch::ISOLATION)?) {
+        Some(ToolIsolation::Container) => {}
+        Some(ToolIsolation::Vm) => return Err(RenderRefusal::Vm),
+        None => return Err(RenderRefusal::Malformed(tool_launch::ISOLATION)),
     }
     match p.need(tool_launch::NETWORK_VIA)? {
         VIA_NONE => Ok(()),

@@ -1177,9 +1177,12 @@ fn parse_class(name: &str, v: &Value) -> Result<CredentialClass, String> {
     })
 }
 
+pub const DELIVERY_GIT_CREDENTIAL_FILE: &str = "git-credential-file";
+pub const DELIVERY_ENV_PREFIX: &str = "env:";
+
 fn delivery_ok(d: &str) -> bool {
-    d == "git-credential-file"
-        || d.strip_prefix("env:").is_some_and(|n| {
+    d == DELIVERY_GIT_CREDENTIAL_FILE
+        || d.strip_prefix(DELIVERY_ENV_PREFIX).is_some_and(|n| {
             !n.is_empty()
                 && n.bytes()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')

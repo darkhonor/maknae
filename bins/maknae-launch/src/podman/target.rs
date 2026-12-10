@@ -559,7 +559,11 @@ impl Podman {
         let files = Self::input_files(req)?;
         maknae_io::placement::check(
             req.credentials,
-            str_param(req.signed, "credential.server", TargetError::Placement)?,
+            str_param(
+                req.signed,
+                tool_launch::CREDENTIAL_SERVER,
+                TargetError::Placement,
+            )?,
             &files,
         )
         .map_err(|_| TargetError::Placement)?;
@@ -570,7 +574,11 @@ impl Podman {
         placement
             .fill(
                 req.credentials,
-                str_param(req.signed, "credential.server", TargetError::Placement)?,
+                str_param(
+                    req.signed,
+                    tool_launch::CREDENTIAL_SERVER,
+                    TargetError::Placement,
+                )?,
                 req.inputs.stdin.as_deref().map(Vec::as_slice),
                 &Self::input_files(req)?,
             )
@@ -578,7 +586,8 @@ impl Podman {
     }
 
     async fn masks(&self, req: &LaunchRequest<'_>) -> Result<MaskSet, TargetError> {
-        let Some(root) = str_param(req.signed, "workspace.root", TargetError::Mask)? else {
+        let Some(root) = str_param(req.signed, tool_launch::WORKSPACE_ROOT, TargetError::Mask)?
+        else {
             return Ok(MaskSet::default());
         };
         let ws = req.workspace.ok_or(TargetError::Mask)?;
@@ -672,8 +681,8 @@ impl Podman {
         placement: &mut Placement,
         req: &LaunchRequest<'_>,
     ) -> Result<(), TargetError> {
-        let image_ref =
-            str_param(req.signed, "image.ref", TargetError::Render)?.ok_or(TargetError::Render)?;
+        let image_ref = str_param(req.signed, tool_launch::IMAGE_REF, TargetError::Render)?
+            .ok_or(TargetError::Render)?;
         let image_ref = image_by_digest(image_ref).map_err(|_| TargetError::Render)?;
         let checks = required(&self.site.images, req.signed);
         let keys = self.keys(placement, checks)?;
@@ -748,12 +757,12 @@ impl Podman {
         let own = std::process::id();
         let proc = &*self.proc;
         let id = |pid: u32, path: &Path| proc.reach(pid, path).map(|r| r.id);
-        let Ok(root) = str_param(signed, "workspace.root", TargetError::Mount) else {
+        let Ok(root) = str_param(signed, tool_launch::WORKSPACE_ROOT, TargetError::Mount) else {
             return Ok(false);
         };
         if let Some(root) = root {
-            let signed_id =
-                int_param(signed, "workspace.dev").zip(int_param(signed, "workspace.ino"));
+            let signed_id = int_param(signed, tool_launch::WORKSPACE_DEV)
+                .zip(int_param(signed, tool_launch::WORKSPACE_INO));
             if Some(id(pid, Path::new(root))?) != signed_id {
                 return Ok(false);
             }

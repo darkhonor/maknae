@@ -108,9 +108,10 @@ pub trait Launcher: Send {
 
 /// The slot a signed `credential.delivery` entry names: `env:<NAME>` or `git-credential-file`.
 pub fn delivery_slot(delivery: &str) -> Option<CredentialSlot> {
-    match delivery.strip_prefix("env:") {
+    match delivery.strip_prefix(maknae_config::DELIVERY_ENV_PREFIX) {
         Some(name) => CredentialSlot::env_var(name).ok(),
-        None => (delivery == "git-credential-file").then_some(CredentialSlot::GitCredentialHelper),
+        None => (delivery == maknae_config::DELIVERY_GIT_CREDENTIAL_FILE)
+            .then_some(CredentialSlot::GitCredentialHelper),
     }
 }
 
