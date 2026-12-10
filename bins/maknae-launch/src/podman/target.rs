@@ -2246,6 +2246,27 @@ mod tests {
         assert_eq!(refused(&b, &r).await, TargetError::Mount);
     }
 
+    #[test]
+    fn the_helpers_directories_are_every_place_and_both_parents() {
+        let rig = rig();
+        let runtime = rig.work_dir("runtime");
+        let state = rig.work_dir("state");
+        let places = Places::open(&private(&runtime), &runtime, &private(&state), &state).unwrap();
+        assert_eq!(
+            places.host_dirs(),
+            [
+                runtime.join("launches"),
+                state.join("storage"),
+                runtime.join("store-runroot"),
+                runtime.join("store-tmp"),
+                state.join("pull-tmp"),
+                state.join("volumes"),
+                runtime.clone(),
+                state.clone(),
+            ]
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_workspace_over_one_of_the_helpers_directories_is_never_created() {
         let mut b = bench();
