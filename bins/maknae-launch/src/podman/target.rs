@@ -134,8 +134,7 @@ pub const PULL_TMP: &str = "pull-tmp";
 pub const VOLUMES: &str = "volumes";
 
 /// `store_runroot` and `store_tmp` are the one run root and tmp dir every pull into
-/// `image_store` uses: libpod records both in the store. `pull_tmp` is on persistent storage
-/// because a pull stages each layer there.
+/// `image_store` uses: libpod records both in the store.
 pub struct Places {
     pub launches: Anchor,
     pub launches_path: PathBuf,
@@ -551,7 +550,6 @@ impl Podman {
         Ok(files)
     }
 
-    /// Makes the launch's directory, refusing first what `fill` would refuse.
     fn place(&self, hex: &str, req: &LaunchRequest<'_>) -> Result<Placement, TargetError> {
         let files = Self::input_files(req)?;
         maknae_io::placement::check(
