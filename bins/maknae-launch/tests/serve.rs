@@ -479,6 +479,7 @@ mod linux {
         h.scripted.set(Behaviour::Run);
         let c = hello(&h, 1);
         let mut l = accepted(&h, 1, 1, &h.rig.signed(1, None));
+        until("the target started", || h.scripted.starts() == 1);
         drop(c);
         assert_eq!(exit(&mut l), WireExit::Stopped);
         assert_eq!(h.scripted.kills(), 1);
@@ -560,6 +561,7 @@ mod linux {
         let mut from_b = accepted(&h, 2, 1, &h.rig.signed(2, Some(task(5))));
         let other = h.rig.signed(3, Some(task(6)));
         let _other = accepted(&h, 1, 2, &other);
+        until("the targets started", || h.scripted.starts() == 3);
         stop_task(&mut a, task(5), 2);
         assert_eq!(exit(&mut from_a), WireExit::Stopped);
         assert_eq!(exit(&mut from_b), WireExit::Stopped);
@@ -608,7 +610,7 @@ mod linux {
         let mut l = open_only(&h, 1, 17);
         assert_eq!(answer(&mut l), refused(LaunchRefusalCode::Busy));
         assert!(closed(&mut l));
-        assert_eq!(h.scripted.starts(), 16);
+        until("every target started", || h.scripted.starts() == 16);
         drop(running);
     }
 
@@ -619,6 +621,7 @@ mod linux {
         let _c = hello(&h, 1);
         let ob = h.rig.signed(1, None);
         let mut l = accepted(&h, 1, 1, &ob);
+        until("the target started", || h.scripted.starts() == 1);
         h.rig.advance(2 * MINUTE);
         assert_eq!(exit(&mut l), WireExit::Stopped);
         assert_eq!(h.scripted.kills(), 1);
