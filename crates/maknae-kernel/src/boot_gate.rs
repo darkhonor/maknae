@@ -246,6 +246,35 @@ pub fn banner_boot_gate(
     })
 }
 
+#[derive(Debug)]
+pub struct LaunchFileRefused {
+    pub path: std::path::PathBuf,
+    pub cause: String,
+}
+
+impl std::fmt::Display for LaunchFileRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the launch file {} was refused: {}",
+            self.path.display(),
+            self.cause
+        )
+    }
+}
+
+/// `launch.yaml`, read by the parser the launch helper uses; a missing file is the default.
+pub fn launch_boot_gate(
+    config_dir: &std::path::Path,
+    load: fn(&std::path::Path) -> Result<maknae_config::LaunchFile, maknae_config::ConfigError>,
+) -> Result<maknae_config::LaunchFile, LaunchFileRefused> {
+    let path = config_dir.join(maknae_config::LAUNCH_FILE);
+    load(&path).map_err(|e| LaunchFileRefused {
+        cause: e.to_string(),
+        path,
+    })
+}
+
 /// Fail closed when the config promises offload the daemon cannot perform.
 ///
 /// **Pure predicate, deliberately here and not in `run.rs`.** `run.rs` is T3 and

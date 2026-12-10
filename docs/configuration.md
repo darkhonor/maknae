@@ -149,7 +149,7 @@ The host side, `<config-dir>` (`/etc/maknae` when packaged):
 ├── tools.d/              # 0750 root:_maknae, created by the package: tool drop-ins, read after tools.yaml (§2.8)
 ├── banner.yaml           # the operator's banner for the agent session — a SEPARATE document (§2.7)
 ├── proxy.yaml            # maknae-proxy's own bounds and listen addresses — a SEPARATE document read by the proxy alone (§2.10); 0640 root:_maknae-proxy
-├── launch.yaml           # the launch helper's site settings — a SEPARATE document read by maknae-launch alone (§2.11); root:root 0644
+├── launch.yaml           # the launch helper's site settings — a SEPARATE document read by maknae-launch and maknaed (§2.11); root:root 0644
 ├── egress-bounds.yaml    # required WHEN any provider is authorized, read when a GitHub forge is configured (§6.1.3); written by `maknae enroll`, 0644 root:root
 ├── egress/               # 0750 root:_maknae-egress, created by the package; files written by `maknae enroll`
 │   ├── vault-ca.crt      # 0640 root:_maknae-egress — the deputy's Vault TLS anchor
@@ -683,7 +683,7 @@ proc_net_max_bytes: 4194304
 
 ### 2.11 `launch.yaml` (#806)
 
-`<config-dir>/launch.yaml` holds the site settings of the launch helper, `maknae-launch`, the per-uid process that starts tool containers as rootless Podman containers (its package and unit are #809's, and no front end calls it yet). It is read by the helper alone, at each start (`/etc/maknae/launch.yaml`, a path compiled into the helper). `maknaed` does not read it. It is a standalone document: it must be a regular file owned by root and not writable by group or other, and the helper's uid must be able to read it, `/etc/maknae` included. It holds no secret, so install it `root:root 0644`. A missing file is the default; a file the helper cannot read, or one that does not parse, refuses the start.
+`<config-dir>/launch.yaml` holds the site settings of the launch helper, `maknae-launch`, the per-uid process that starts tool containers as rootless Podman containers (its package and unit are #809's, and no front end calls it yet). It is read by the helper at each start (`/etc/maknae/launch.yaml`, a path compiled into the helper). `maknaed` reads it too, with the same parser, at start and on each `SIGHUP` reload, for the endpoints a launch's pull identity may reach (§6.8): a file it refuses stops `maknaed` from starting, or refuses the reload and keeps the previous file's settings. It is a standalone document: it must be a regular file owned by root and not writable by group or other, and the helper's uid must be able to read it, `/etc/maknae` included. It holds no secret, so install it `root:root 0644`. A missing file is the default; a file the helper cannot read, or one that does not parse, refuses the start.
 
 ```yaml
 schema_version: 1
@@ -751,7 +751,7 @@ The helper's trust inputs are not in this file. An agent's helper reads the agen
 > | `egress` | `socket_path`, `deadline_ms` (§6.2) |
 > | `deployment` | `mode`, `account_source` (§6.5) |
 > | `board` | `enabled` (§6.7) |
-> | `proxy` | `socket_path`, `max_identities`, `max_identities_per_subject` (§6.8) |
+> | `proxy` | `socket_path`, `address`, `max_identities`, `max_identities_per_subject` (§6.8) |
 > | `web` | `proxy`, `sites`, `max_bytes`, `timeout_ms`, `search` (§6.9) |
 > | `web.search` | `engine`, `url` (§6.9) |
 >
@@ -1564,20 +1564,22 @@ board:
 
 ### 6.8 The `proxy` section (#566)
 
-Where `maknaed` binds the socket `maknae-proxy` asks, and the bounds on its proxy identity map (#784). The section is required: without it `maknaed` refuses to start (`required config section 'proxy' is missing`).
+Where `maknaed` binds the socket `maknae-proxy` asks, the bounds on its proxy identity map (#784), and the address tool launches pull their images through (#808). The section is required: without it `maknaed` refuses to start (`required config section 'proxy' is missing`).
 
 ```yaml
 proxy:
   socket_path: /run/maknae/proxy.sock   # optional; the default on Linux
+  address: "127.0.0.1:9797"             # required for a tool launch on this host
   max_identities: 4096
   max_identities_per_subject: 256
 ```
 
 - **`max_identities`** (required) is the most proxy identities `maknaed` holds at once, and **`max_identities_per_subject`** (required) the most one subject holds: one person, by username, or one agent, by its account. Each is an integer of at least 1, with no default. `maknaed` mints an identity for each permitted `tool.invoke` of an entry routed through `maknae-proxy` and for each permitted `web.fetch` or `web.search`, and holds it until its deadline. Before it mints one it drops the identities whose deadline has passed, so only live ones count. When the map is at either bound, the call is refused with posture `unavailable`, and the caller is answered `not authorized` and recorded once, with the reason `tool.invoke: the proxy identity map is full` or `web: the proxy identity map is full`. The shipped values, which `maknae enroll` also writes, are starting points that **have not been measured**. A missing bound, a value below 1 and a non-integer refuse boot (`invalid proxy config: proxy.max_identities: required`, `... must be at least 1`, `... not an integer`).
 - **`socket_path`** is optional, an absolute path. The default is `/run/maknae/proxy.sock` on Linux and `/usr/local/var/run/maknae-proxy/proxy.sock` on macOS. `maknaed` creates the socket `_maknae:_maknae-proxy 0660`, answers only the `_maknae-proxy` uid, and reads the peer uid before the first byte. A relative path, a non-string value, a non-map `proxy` and any other key under `proxy` refuse boot (`invalid proxy config: proxy.socket_path: not absolute`). Keep it equal to `proxy.yaml`'s `kernel_socket` (§2.10).
+- **`address`** is the `127.0.0.1:<port>` the launch helper pulls images through. It must equal one of `proxy.yaml`'s `listen` entries (§2.10); the helper checks that the listener there belongs to `_maknae-proxy` before it uses either identity, so a mismatch refuses every launch at that check. `maknaed` signs it into every local-lane launch as `proxy.address`, beside a pull identity it mints for that launch, so each launch on this host takes two identities from the map. It is optional for boot, but while it is unset every local tool launch is refused with posture `unavailable` and the reason `tool.invoke: proxy.address is not set`. Only `127.0.0.1` with a non-zero port is accepted, because the launch's relay reaches the host's IPv4 loopback only: `[::1]`, another loopback address, a non-loopback address, port 0 and a non-string value refuse boot (`invalid proxy config: proxy.address: not an IPv4 address`, `... not 127.0.0.1`, `... not a loopback address`, `... port is zero`, `... not an ip:port`, `... not a string`).
 - A mode with no client listener leaves the socket unbound, and `maknaed` says so in the journal (`maknaed: <path> is not bound: <why>`).
 - The proxy's own bounds are not here; they are `proxy.yaml` (§2.10).
-- An edit applies by `maknae baseline-accept` and a restart (§3.2), never by `SIGHUP`. `maknae config-show` discloses all three keys.
+- An edit applies by `maknae baseline-accept` and a restart (§3.2), never by `SIGHUP`. `maknae config-show` discloses all four keys.
 
 ### 6.9 The `web` section (#566)
 
@@ -1686,9 +1688,9 @@ boot gate (`crates/maknae-kernel/src/boot_gate.rs`).
 | `audit.readers` not a list of strings, an entry outside `^[a-z_][a-z0-9_-]{0,30}[$]?$`, or a name listed twice (§6.3) | `InvalidAudit` |
 | The `deployment` section (§6.5) absent or not a map, `mode` missing, not a string or not one of the three: `invalid deployment config: deployment.mode: <what was found>; it must be one of linux-host, macos-host, container`. An `account_source` other than `userdb` or `none`, `userdb` on `macos-host`, or any `account_source` on `container`: `invalid deployment config: deployment.account_source: <reason>` | `InvalidDeployment` |
 | The `board` section (§6.7) not a map, or `board.enabled` not a boolean: `invalid board config: board: not a map` or `invalid board config: board.enabled: not a boolean` | `InvalidBoard` |
-| The `proxy` section (§6.8) not a map; `socket_path` not an absolute path or not a string; `max_identities` or `max_identities_per_subject` missing, not an integer or below 1: `invalid proxy config: proxy.<key>: <reason>`, for example `invalid proxy config: proxy.max_identities: required` | `InvalidProxy` |
+| The `proxy` section (§6.8) not a map; `socket_path` not an absolute path or not a string; `address` not `127.0.0.1:<port>` with a non-zero port; `max_identities` or `max_identities_per_subject` missing, not an integer or below 1: `invalid proxy config: proxy.<key>: <reason>`, for example `invalid proxy config: proxy.max_identities: required` | `InvalidProxy` |
 | The `web` section (§6.9) not a map; `proxy` missing, not a loopback `ip:port` or port 0; `sites` missing, empty or holding an entry that is not a site; `max_bytes` or `timeout_ms` missing, not an integer or not positive; `search` not a map, `engine` missing or not `searxng` or `duckduckgo`, a `searxng` engine without an `http` or `https` `url` with a host and no userinfo, query or fragment, or a `duckduckgo` engine with a `url`: `invalid web config: web.<key>: <reason>`, for example `invalid web config: web.sites: empty` | `InvalidWeb` |
-| `launch.yaml` (§2.11), read by `maknae-launch` at start: not a mapping, `schema_version` missing or not the integer `1`, `swap` not a mapping, or `swap.allow_unencrypted` not a boolean. Reads `launch.yaml: <reason>`; a key the parser does not read is `UnknownKey` | `InvalidLaunchFile` |
+| `launch.yaml` (§2.11), read by `maknae-launch` at start and by `maknaed` at start and reload: not a mapping, `schema_version` missing or not the integer `1`, `swap` not a mapping, or `swap.allow_unencrypted` not a boolean. Reads `launch.yaml: <reason>`; a key the parser does not read is `UnknownKey` | `InvalidLaunchFile` |
 | At an accept or in `sudo maknae audit-readers`: an `audit.readers` account that is missing or refused (§6.3): `audit.readers <name>: <why>` | `InvalidAudit` |
 
 The baseline (§3.2) adds refusals of its own. At a start over an accepted baseline, a file that fails any row above is not a refusal: the daemon keeps the accepted baseline and records the files as an invalid change. A trail move (§6.3) to a file outside the current trail's directory is `the audit trail may move only within <directory>`, and to a file root has not prepared, the open's own refusal, for example `<path> is not append-only; prepare it with chattr +a (Linux) or chflags sappnd (macOS) as root`; at a start either leaves the current trail in use. Once an accepted baseline exists, a missing trail refuses to start (exit 1): `the audit trail <path> is missing; prepare it as the runbook's "Move the audit trail" step does, then start`. An accepted baseline that no longer validates refuses to start with `accepted baseline cannot start: <cause>` in the journal, at the exit code of the row that failed; the trail records `accepted baseline cannot start (cause in the journal)`.

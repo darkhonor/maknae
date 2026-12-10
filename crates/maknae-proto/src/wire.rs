@@ -908,11 +908,15 @@ pub enum Payload {
     /// The caller's own seen mark was set.
     BoardSeen,
     /// A configured tool call was permitted; its signed launch is the response's one obligation.
-    ToolPermitted,
+    /// `pull` is the helper's pull bearer, `None` only off the local lane.
+    ToolPermitted {
+        pull: Option<crate::ProxyIdentityHex>,
+    },
     /// [`Payload::ToolPermitted`] for a launch whose entry reaches the network through the
     /// proxy; `identity` is the bearer the front end hands the tool, never part of the obligation.
     ToolPermittedProxy {
         identity: crate::ProxyIdentityHex,
+        pull: crate::ProxyIdentityHex,
     },
     /// A permitted `web.fetch` or `web.search`; for a search, `url` is the backend request
     /// `maknaed` built.
@@ -5379,7 +5383,7 @@ mod tests {
             obligations: Some(vec![signed_launch(7)]),
             ..Response::new(
                 PROTOCOL_VERSION,
-                RespResult::Ok(Payload::ToolPermitted),
+                RespResult::Ok(Payload::ToolPermitted { pull: None }),
                 None,
             )
         };
@@ -5407,18 +5411,37 @@ mod tests {
     }
 
     #[test]
-    fn tool_permitted_proxy_carries_the_identity_and_prints_none_of_it() {
-        let hex = "5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe0001";
-        let identity = crate::ProxyIdentityHex::new(zeroize::Zeroizing::new(hex.into())).unwrap();
-        let payload = Payload::ToolPermittedProxy { identity };
-        let response = Response {
-            obligations: Some(vec![signed_launch(7)]),
-            ..Response::new(PROTOCOL_VERSION, RespResult::Ok(payload.clone()), None)
+    fn tool_permitted_carries_the_pull_identity_and_debug_hides_it() {
+        let id = |tail: &str| {
+            let hex = format!("5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe{tail}");
+            crate::ProxyIdentityHex::new(zeroize::Zeroizing::new(hex)).unwrap()
         };
-        let bytes = encode_response(&response).unwrap();
-        assert_eq!(decode_response(&bytes).unwrap(), response);
-        assert_ne!(payload, Payload::ToolPermitted);
-        assert!(!format!("{response:?}").contains("5e17e1d0"));
+        let proxied = Payload::ToolPermittedProxy {
+            identity: id("0001"),
+            pull: id("9002"),
+        };
+        let unproxied = Payload::ToolPermitted {
+            pull: Some(id("9003")),
+        };
+        for payload in [
+            proxied.clone(),
+            unproxied.clone(),
+            Payload::ToolPermitted { pull: None },
+        ] {
+            let response = Response {
+                obligations: Some(vec![signed_launch(7)]),
+                ..Response::new(PROTOCOL_VERSION, RespResult::Ok(payload.clone()), None)
+            };
+            let bytes = encode_response(&response).unwrap();
+            assert_eq!(decode_response(&bytes).unwrap(), response);
+            assert!(!format!("{response:?}").contains("5e17e1d0"));
+        }
+        let Payload::ToolPermittedProxy { identity, pull } = &proxied else {
+            unreachable!()
+        };
+        assert!(identity.as_str().ends_with("0001") && pull.as_str().ends_with("9002"));
+        assert_ne!(proxied, unproxied);
+        assert_ne!(unproxied, Payload::ToolPermitted { pull: None });
     }
 
     #[test]
@@ -5501,12 +5524,12 @@ mod tests {
     fn tool_permitted_is_its_own_payload() {
         let response = Response::new(
             PROTOCOL_VERSION,
-            RespResult::Ok(Payload::ToolPermitted),
+            RespResult::Ok(Payload::ToolPermitted { pull: None }),
             None,
         );
         let bytes = encode_response(&response).unwrap();
         assert_eq!(decode_response(&bytes).unwrap(), response);
-        assert_ne!(Payload::ToolPermitted, Payload::BoardSeen);
-        assert_ne!(Payload::ToolPermitted, Payload::TaskIdle);
+        assert_ne!(Payload::ToolPermitted { pull: None }, Payload::BoardSeen);
+        assert_ne!(Payload::ToolPermitted { pull: None }, Payload::TaskIdle);
     }
 }

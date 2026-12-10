@@ -789,11 +789,13 @@ fn permitted_launch(answer: &Response, recs: &[AuditRecord]) -> WireObligation {
     assert!(
         matches!(
             (&answer.result, via),
-            (RespResult::Ok(Payload::ToolPermitted), "none")
-                | (
-                    RespResult::Ok(Payload::ToolPermittedProxy { .. }),
-                    "maknae-proxy"
-                )
+            (
+                RespResult::Ok(Payload::ToolPermitted { pull: Some(_) }),
+                "none"
+            ) | (
+                RespResult::Ok(Payload::ToolPermittedProxy { .. }),
+                "maknae-proxy"
+            )
         ),
         "{via}: {answer:?} {recs:?}"
     );
@@ -2281,7 +2283,15 @@ async fn a_non_credential_positional_call_with_two_bindings_is_unchanged() {
 
 fn proxy_identity(answer: &Response) -> Option<maknae_proto::ProxyIdentityHex> {
     match &answer.result {
-        RespResult::Ok(Payload::ToolPermittedProxy { identity }) => Some(identity.clone()),
+        RespResult::Ok(Payload::ToolPermittedProxy { identity, .. }) => Some(identity.clone()),
+        _ => None,
+    }
+}
+
+fn pull_identity(answer: &Response) -> Option<maknae_proto::ProxyIdentityHex> {
+    match &answer.result {
+        RespResult::Ok(Payload::ToolPermittedProxy { pull, .. }) => Some(pull.clone()),
+        RespResult::Ok(Payload::ToolPermitted { pull }) => pull.clone(),
         _ => None,
     }
 }
@@ -2337,7 +2347,7 @@ async fn a_full_identity_map_refuses_tool_invoke_unavailable_and_records_the_ful
     let (_ca, signer) = ca_signer();
     let fx = bound_fixture("ti784-full")
         .with_signer(signer)
-        .with_proxy_caps(1, 1);
+        .with_proxy_caps(2, 2);
     let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
     let (bytes, recs) = answer_768(&fx, citing(view_768("sentinel-768-gh"), &conv)).await;
     let answer = decoded(&bytes).await;
@@ -2359,16 +2369,65 @@ async fn a_full_identity_map_refuses_tool_invoke_unavailable_and_records_the_ful
         )
     );
     assert_eq!(recs[0].outcome.posture, "unavailable");
-    assert_eq!(fx.proxies().len(), 1);
+    assert_eq!(fx.proxies().len(), 2);
 }
 
 #[tokio::test]
-async fn a_none_network_entry_mints_nothing() {
+async fn a_none_network_entry_mints_only_its_pull_identity() {
     let (_ca, signer) = ca_signer();
     let fx = bound_fixture("ti566-none").with_signer(signer);
     let (bytes, recs) = raw_answer(&fx, argv_call("sentinel-771-open", &["build", "--x"])).await;
     let answer = decoded(&bytes).await;
     permitted_launch(&answer, &recs);
     assert!(proxy_identity(&answer).is_none());
-    assert!(fx.proxies().is_empty());
+    assert!(pull_identity(&answer).is_some());
+    assert_eq!(fx.proxies().len(), 1);
+}
+
+#[tokio::test]
+async fn every_local_permit_carries_a_pull_identity_for_its_image() {
+    let (_ca, signer) = ca_signer();
+    let fx = bound_fixture("ti808-pull").with_signer(signer);
+    let conv = open_bound(&fx, &[(FORGE_768, BASE_768)]).await;
+    let (bytes, recs) = answer_768(&fx, citing(view_768("sentinel-768-gh"), &conv)).await;
+    let answer = decoded(&bytes).await;
+    let ob = permitted_launch(&answer, &recs);
+    assert_eq!(param_str(&ob, "proxy.address"), "127.0.0.1:3128");
+    let (tool, pull) = (
+        proxy_identity(&answer).expect("a tool identity"),
+        pull_identity(&answer).expect("a pull identity"),
+    );
+    assert_ne!(tool.as_str(), pull.as_str());
+    let now = std::time::SystemTime::now();
+    let (tool, pull) = (
+        fx.proxies().resolve(&tool, now).unwrap(),
+        fx.proxies().resolve(&pull, now).unwrap(),
+    );
+    assert_eq!(
+        pull.origin,
+        maknae_kernel::GrantOrigin::Pull {
+            entry: "sentinel-768-gh".into(),
+            image_ref: param_str(&ob, "image.ref").into(),
+        }
+    );
+    assert_eq!(
+        pull.sites.iter().map(|s| s.canonical()).collect::<Vec<_>>(),
+        ["*"]
+    );
+    assert_eq!(
+        (
+            pull.invocation,
+            pull.run_as_uid,
+            pull.expires_at,
+            &pull.subject
+        ),
+        (
+            tool.invocation,
+            tool.run_as_uid,
+            tool.expires_at,
+            &tool.subject
+        )
+    );
+    let spread = format!("{ob:?} {recs:?}");
+    assert!(!spread.contains(pull_identity(&answer).unwrap().as_str()));
 }

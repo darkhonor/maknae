@@ -42,6 +42,11 @@ impl WebAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GrantOrigin {
     Tool(String),
+    /// The helper's image pull for a launch of `entry`, good while it still names `image_ref`.
+    Pull {
+        entry: String,
+        image_ref: String,
+    },
     Web(WebAction),
 }
 
@@ -49,7 +54,16 @@ impl GrantOrigin {
     /// The action the grant was minted for, which `net.connect` rides.
     pub fn action(&self) -> &'static str {
         match self {
-            GrantOrigin::Tool(_) => "tool.invoke",
+            GrantOrigin::Tool(_) | GrantOrigin::Pull { .. } => "tool.invoke",
+            GrantOrigin::Web(web) => web.action(),
+        }
+    }
+
+    /// The origin's name in the connection record.
+    pub fn label(&self) -> &'static str {
+        match self {
+            GrantOrigin::Tool(_) => "tool",
+            GrantOrigin::Pull { .. } => "pull",
             GrantOrigin::Web(web) => web.action(),
         }
     }

@@ -923,6 +923,7 @@ fn deployment_yaml(macos: bool, userdb_available: bool) -> Yaml {
     artifact_write::yaml_map(pairs)
 }
 
+const PROXY_ADDRESS: &str = "127.0.0.1:9797";
 const PROXY_MAX_IDENTITIES: i64 = 4096;
 const PROXY_MAX_IDENTITIES_PER_SUBJECT: i64 = 256;
 
@@ -978,6 +979,7 @@ fn build_daemon_yaml(
         (
             "proxy",
             artifact_write::yaml_map(vec![
+                ("address", Yaml::String(PROXY_ADDRESS.to_string())),
                 ("max_identities", Yaml::Integer(PROXY_MAX_IDENTITIES)),
                 (
                     "max_identities_per_subject",
@@ -4102,7 +4104,7 @@ mod tests {
         let caps = |text: &str| {
             let v = maknae_config::load_str(text).unwrap();
             let p = maknae_config::proxy_from_section(section(&v, "proxy")).unwrap();
-            (p.max_identities, p.max_identities_per_subject)
+            (p.address, p.max_identities, p.max_identities_per_subject)
         };
         let shipped = caps(include_str!("../../../../packaging/common/maknae.yaml"));
         for macos in [false, true] {

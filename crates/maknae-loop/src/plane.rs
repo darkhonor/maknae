@@ -2186,7 +2186,7 @@ mod tests {
         fn permitted(invocation: &str) -> fake::Scripted {
             let mut r = Response::new(
                 maknae_proto::PROTOCOL_VERSION,
-                RespResult::Ok(Payload::ToolPermitted),
+                RespResult::Ok(Payload::ToolPermitted { pull: None }),
                 None,
             );
             r.obligations = Some(vec![WireObligation {

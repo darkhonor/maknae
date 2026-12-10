@@ -707,6 +707,7 @@ mod tests {
             None,
             Some(identity),
             1_000,
+            None,
             &crate::task::UnverifiedSigner,
         )
         .unwrap();
@@ -732,9 +733,15 @@ mod tests {
         let open = open_call(scratch, "cargo", &[]);
         let mut timed = launch_obligation(&open, &per_call("/w", None, 1)).unwrap();
         timed.params.insert(key::TIMEOUT, str_("5m"));
-        let sealed =
-            crate::tool_invoke::seal(vec![timed], None, None, 0, &crate::task::UnverifiedSigner)
-                .unwrap();
+        let sealed = crate::tool_invoke::seal(
+            vec![timed],
+            None,
+            None,
+            0,
+            None,
+            &crate::task::UnverifiedSigner,
+        )
+        .unwrap();
         let p = &sealed.obligation.params;
         assert_eq!(p.get(key::VOLUMES_PATH), Some(&list(&[])));
         for absent in [key::EPHEMERAL_PATH, key::TASK_PARTITION] {

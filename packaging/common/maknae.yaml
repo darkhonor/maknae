@@ -37,6 +37,7 @@ deployment:
   mode: linux-host
 
 proxy:
+  address: "127.0.0.1:9797"   # must equal one of proxy.yaml's listen addresses
   # Starting values, not measured: size them for this host.
   max_identities: 4096
   max_identities_per_subject: 256

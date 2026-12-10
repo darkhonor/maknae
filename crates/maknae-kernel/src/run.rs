@@ -1405,6 +1405,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 timeout: authz_decide_timeout,
                 forges: Arc::clone(live.forges()),
                 proxies: Arc::clone(&agents.proxies),
+                pulls: agents.pulls.clone(),
             };
             crate::tool_invoke::serve_tool_invoke(
                 &mut stream,
@@ -6429,10 +6430,32 @@ pub struct AgentAdmission {
     pub mutations: crate::mutation::Mutations,
     pub proxies: Arc<crate::proxy_identity::ProxyIdentities>,
     pub web: Option<Arc<maknae_config::WebConfig>>,
+    pub pulls: Pulls,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
 pub type Banner = Arc<std::sync::RwLock<Option<maknae_proto::BannerSpec>>>;
+
+/// The site's `launch.yaml`: loaded at start, replaced by each applied reload.
+pub type LaunchSite = Arc<std::sync::RwLock<Arc<maknae_config::LaunchFile>>>;
+
+/// What a local-lane launch's pull identity is minted against.
+#[derive(Clone, Default)]
+pub struct Pulls {
+    pub launch: LaunchSite,
+    pub proxy: Option<std::net::SocketAddr>,
+}
+
+impl Pulls {
+    pub(crate) fn launch_file(&self) -> Arc<maknae_config::LaunchFile> {
+        Arc::clone(
+            &self
+                .launch
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
 
 impl AgentAdmission {
     #[cfg(any(test, feature = "hermetic-test-seam"))]
@@ -6451,6 +6474,10 @@ impl AgentAdmission {
             mutations: Default::default(),
             proxies: Arc::new(crate::proxy_identity::ProxyIdentities::new(64, 64)),
             web: None,
+            pulls: Pulls {
+                launch: LaunchSite::default(),
+                proxy: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 3128))),
+            },
         }
     }
 }
@@ -7195,6 +7222,7 @@ pub fn run(config_dir: &Path) -> ExitCode {
         tasks_open: production_tasks,
         board_open: production_board,
         banner_load: maknae_config::load_banner,
+        launch_load: maknae_config::load_launch_file,
     };
     let code = runtime.block_on(async move {
         match run_inner(
@@ -8243,6 +8271,8 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     count_breaker: Arc<tokio::sync::Mutex<BlockingBreaker>>,
     banner: Banner,
     banner_load: BannerLoader,
+    launch: LaunchSite,
+    launch_load: LaunchLoader,
     #[cfg(test)]
     load_gate: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>>,
     #[cfg(test)]
@@ -8281,6 +8311,7 @@ struct ReloadCandidate {
     counts: crate::sync::SyncCounts,
     lost: Option<String>,
     banner: Option<maknae_proto::BannerSpec>,
+    launch: Arc<maknae_config::LaunchFile>,
 }
 
 impl<B, E> Reloader<B, E>
@@ -8382,6 +8413,10 @@ where
                 proxy.max_identities_per_subject,
             )),
             web: self.web.clone(),
+            pulls: Pulls {
+                launch: Arc::clone(&self.launch),
+                proxy: proxy.address,
+            },
         }
     }
 
@@ -9987,6 +10022,8 @@ fn load_candidate<B: maknae_authz_basic::Baseline, E>(
         .map_err(|e| Refusal::Load(e.to_string()))?;
     let banner = crate::boot_gate::banner_boot_gate(&reloader.config_dir, reloader.banner_load)
         .map_err(|e| Refusal::Load(e.to_string()))?;
+    let launch = crate::boot_gate::launch_boot_gate(&reloader.config_dir, reloader.launch_load)
+        .map_err(|e| Refusal::Load(e.to_string()))?;
     let merged = crate::sync::merge_source(file, persisted.sync.as_ref()).map_err(|e| match e {
         crate::sync::MergeError::Stored(m) => Refusal::Compile(m),
         crate::sync::MergeError::Policy(m) => Refusal::Load(m),
@@ -10054,6 +10091,7 @@ fn load_candidate<B: maknae_authz_basic::Baseline, E>(
             lost: merged.lost,
             source: Arc::new(merged.source),
             banner,
+            launch: Arc::new(launch),
         },
     ))
 }
@@ -10174,6 +10212,11 @@ where
             .banner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = candidate.banner;
+        *self
+            .reloader
+            .launch
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = candidate.launch;
         *self
             .reloader
             .applied_source
@@ -10487,10 +10530,13 @@ struct BootSeams {
     tasks_open: TasksOpener,
     board_open: BoardOpener,
     banner_load: BannerLoader,
+    launch_load: LaunchLoader,
 }
 
 type BannerLoader =
     fn(&Path) -> Result<Option<maknae_proto::BannerSpec>, maknae_config::ConfigError>;
+
+type LaunchLoader = fn(&Path) -> Result<maknae_config::LaunchFile, maknae_config::ConfigError>;
 
 type ConversationsOpener =
     fn(&Path, u32, WrappingKey) -> Result<Arc<dyn ConversationStore>, ConversationError>;
@@ -11889,6 +11935,8 @@ async fn boot_after_sink(
         crate::egress_socket::production_reach_with(&egress_cfg, |_| seams.env.egress_account());
     let banner = crate::boot_gate::banner_boot_gate(config_dir, seams.banner_load)
         .map_err(|e| RunError::Other(e.to_string()))?;
+    let launch = crate::boot_gate::launch_boot_gate(config_dir, seams.launch_load)
+        .map_err(|e| RunError::Other(e.to_string()))?;
 
     // --- AUTHZ GATE (#77, spec D1): the daemon constructs its PDP at boot or
     // refuses to start, after the validator passed the principal. Any PDP
@@ -12239,6 +12287,8 @@ async fn boot_after_sink(
         count_breaker: Arc::default(),
         banner: Arc::new(std::sync::RwLock::new(banner)),
         banner_load: seams.banner_load,
+        launch: Arc::new(std::sync::RwLock::new(Arc::new(launch))),
+        launch_load: seams.launch_load,
         #[cfg(test)]
         load_gate: None,
         #[cfg(test)]
@@ -15109,6 +15159,7 @@ mod tests {
             invocation: Some("inv-1".into()),
             ticket: None,
             uid: Some(1001),
+            origin: Some("tool".into()),
             host: "example.com".into(),
             port: 443,
             stage: Some("peer".into()),
@@ -18734,6 +18785,20 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             tasks_open: memory_tasks,
             board_open: memory_board,
             banner_load: owned_banner,
+            launch_load: owned_launch,
+        }
+    }
+
+    /// Reads `launch.yaml` from a directory the test owns.
+    pub(super) fn owned_launch(
+        path: &Path,
+    ) -> Result<maknae_config::LaunchFile, maknae_config::ConfigError> {
+        match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(maknae_config::LaunchFile::default())
+            }
+            Err(e) => Err(maknae_config::ConfigError::Io(e.to_string())),
+            Ok(text) => maknae_config::parse_launch_file(&text),
         }
     }
 
@@ -20412,6 +20477,34 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             assert_eq!(recs.last().unwrap().action, GRAPH_LOAD_ACTION, "{tag}");
             assert_eq!(revision_of_store(&d), revision, "{tag}");
         }
+    }
+
+    #[test]
+    fn maknaed_refuses_to_start_on_a_launch_yaml_the_parser_refuses() {
+        let _g = env_lock();
+        let d = fixture("launch-refused");
+        put(
+            &d.0,
+            maknae_config::LAUNCH_FILE,
+            "schema_version: 2\n",
+            0o644,
+        );
+        let r = boot(&d);
+        let Err(e @ RunError::Other(m)) = &r else {
+            panic!("expected the start refusal, got {r:?}");
+        };
+        assert!(
+            m.contains(&d.0.join(maknae_config::LAUNCH_FILE).display().to_string())
+                && m.contains("'schema_version' 2 is not 1"),
+            "{m}"
+        );
+        assert_eq!(refusal_exit_code(e), 1);
+        let recs = trail_of(&d, "audit.jsonl");
+        let last = recs.last().expect("the refusal is recorded");
+        assert_eq!(
+            (last.action.as_str(), last.outcome.result.as_str()),
+            ("start", "deny")
+        );
     }
 
     #[test]
@@ -22863,6 +22956,8 @@ mod reload_fixture {
             count_breaker: Arc::default(),
             banner: Banner::default(),
             banner_load: super::boot_gate_tests::owned_banner,
+            launch: LaunchSite::default(),
+            launch_load: super::boot_gate_tests::owned_launch,
             load_gate: opts.load_gate.map(|g| Arc::new(std::sync::Mutex::new(g))),
             load_entered: std::sync::Mutex::new(None),
             release_resolved: std::sync::Mutex::new(None),
@@ -25424,6 +25519,58 @@ mod reload_tests {
         std::fs::remove_file(fx.dir.join(maknae_config::TOOLS_FILE)).unwrap();
         bounded(fx.reloader.run()).await.unwrap();
         assert!(fx.baseline().snapshot().tools().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_the_previous_registries_on_a_bad_launch_yaml() {
+        let fx = fixture("launch_bad", AUTHZ, Some(ROOT_ADMIN)).await;
+        let path = fx.dir.join(maknae_config::LAUNCH_FILE);
+        let image = "registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let mirrors = || -> Vec<String> {
+            let served = Arc::clone(&fx.reloader.launch.read().unwrap());
+            served
+                .registries
+                .resolve(image)
+                .unwrap()
+                .mirrors
+                .iter()
+                .map(maknae_config::Endpoint::host_port)
+                .collect()
+        };
+        assert!(mirrors().is_empty());
+        std::fs::write(
+            &path,
+            "schema_version: 1\nregistries:\n  mirrors:\n    registry.example: {endpoint: [\"https://sentinel-808.lab:5000\"]}\n",
+        )
+        .unwrap();
+        bounded(fx.reloader.run()).await.unwrap();
+        assert_eq!(mirrors(), ["sentinel-808.lab:5000"]);
+        let store = fx.store_bytes();
+        for body in [
+            "schema_version: 1\nregistries: [\n",
+            "schema_version: 2\n",
+            "schema_version: 1\nregistries:\n  configs:\n    registry.example: {auth: {username: u}}\n",
+        ] {
+            std::fs::write(&path, body).unwrap();
+            let got = bounded(fx.reloader.run()).await;
+            assert!(
+                matches!(&got, Err(crate::reload::Refusal::Load(m)) if m.contains(maknae_config::LAUNCH_FILE)),
+                "{body:?}: {got:?}"
+            );
+            assert_eq!(mirrors(), ["sentinel-808.lab:5000"], "{body:?}");
+            assert_eq!(fx.store_bytes(), store);
+            let last = outcomes(&fx.reload_records()).pop().unwrap();
+            assert_eq!((last.0.as_str(), last.1.as_str()), ("graph.reload", "deny"));
+            assert!(
+                last.2.starts_with("reload refused: policy load:")
+                    && last.2.contains(maknae_config::LAUNCH_FILE),
+                "{}",
+                last.2
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+        bounded(fx.reloader.run()).await.unwrap();
+        assert!(mirrors().is_empty(), "a removed file is the default");
     }
 
     #[tokio::test]
@@ -30153,6 +30300,7 @@ mod agent_listener_tests {
             crate::egress_socket::no_reach("no egress socket in this test"),
             &maknae_config::ProxyConfig {
                 socket_path: maknae_config::default_proxy_socket_path(),
+                address: None,
                 max_identities: 64,
                 max_identities_per_subject: 64,
             },
@@ -30929,6 +31077,7 @@ mod agent_listener_tests {
             crate::egress_socket::no_reach("no egress socket in this test"),
             &maknae_config::ProxyConfig {
                 socket_path: maknae_config::default_proxy_socket_path(),
+                address: None,
                 max_identities: 64,
                 max_identities_per_subject: 64,
             },

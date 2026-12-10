@@ -51,7 +51,7 @@ pub const RENDERED: [&str; 22] = [
     "conversation",
 ];
 
-pub const CHECKED: [&str; 12] = [
+pub const CHECKED: [&str; 13] = [
     "invocation.id",
     "deadline",
     "issued",
@@ -64,6 +64,7 @@ pub const CHECKED: [&str; 12] = [
     "credential.source",
     "credential.server",
     "credential.delivery",
+    "proxy.address",
 ];
 
 pub const NOT_RENDERED: [&str; 16] = [

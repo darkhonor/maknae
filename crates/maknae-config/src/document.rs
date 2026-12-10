@@ -354,6 +354,7 @@ const DISCLOSABLE: &[&str] = &[
     // The `proxy` section (#566, #784): where the daemon binds the socket the proxy asks,
     // and the bounds on the proxy identity map.
     "proxy.socket_path",
+    "proxy.address",
     "proxy.max_identities",
     "proxy.max_identities_per_subject",
     "transport.socket_path",
@@ -858,6 +859,7 @@ pub fn effective_view(
                 "socket_path",
                 Some(r.proxy.socket_path.display().to_string()),
             ),
+            ("address", r.proxy.address.map(|a| a.to_string())),
             ("max_identities", Some(r.proxy.max_identities.to_string())),
             (
                 "max_identities_per_subject",
@@ -901,6 +903,7 @@ mod tests {
     fn proxy_cfg() -> crate::ProxyConfig {
         crate::ProxyConfig {
             socket_path: crate::default_proxy_socket_path(),
+            address: None,
             max_identities: 32,
             max_identities_per_subject: 4,
         }

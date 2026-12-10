@@ -488,8 +488,8 @@ pub enum ConfiguredReply {
 
 fn configured_reply(response: maknae_proto::Response) -> Result<ConfiguredReply, String> {
     let (permitted, identity) = match response.result {
-        RespResult::Ok(Payload::ToolPermitted) => (true, None),
-        RespResult::Ok(Payload::ToolPermittedProxy { identity }) => (true, Some(identity)),
+        RespResult::Ok(Payload::ToolPermitted { pull: _ }) => (true, None),
+        RespResult::Ok(Payload::ToolPermittedProxy { identity, pull: _ }) => (true, Some(identity)),
         RespResult::Ok(payload) => {
             return Err(format!(
                 "protocol error: unexpected reply to a tool call: {payload:?}"
@@ -1002,7 +1002,7 @@ mod tests {
     ) -> crate::plane::fake::Scripted {
         let mut response = maknae_proto::Response::new(
             PROTOCOL_VERSION,
-            RespResult::Ok(Payload::ToolPermitted),
+            RespResult::Ok(Payload::ToolPermitted { pull: None }),
             None,
         );
         response.obligations = obligations;
@@ -1022,6 +1022,7 @@ mod tests {
         let got = reply(
             Payload::ToolPermittedProxy {
                 identity: identity.clone(),
+                pull: identity.clone(),
             },
             Some(vec![launch(true)]),
         );
@@ -1030,7 +1031,10 @@ mod tests {
                 if *ob == launch(true) && *id == identity),
             "{got:?}"
         );
-        let got = reply(Payload::ToolPermitted, Some(vec![launch(true)]));
+        let got = reply(
+            Payload::ToolPermitted { pull: None },
+            Some(vec![launch(true)]),
+        );
         assert!(
             matches!(got, Ok(ConfiguredReply::Permitted(_, None))),
             "{got:?}"
@@ -1039,6 +1043,7 @@ mod tests {
             let got = reply(
                 Payload::ToolPermittedProxy {
                     identity: identity.clone(),
+                    pull: identity.clone(),
                 },
                 obligations,
             );
@@ -1046,7 +1051,13 @@ mod tests {
         }
         assert!(format!(
             "{:?}",
-            reply(Payload::ToolPermittedProxy { identity }, None)
+            reply(
+                Payload::ToolPermittedProxy {
+                    identity: identity.clone(),
+                    pull: identity
+                },
+                None
+            )
         )
         .find(&"a".repeat(64))
         .is_none());

@@ -94,6 +94,7 @@ pub mod tool_launch {
     pub const WORKSPACE_MASK: &str = "workspace.mask";
     pub const WORKSPACE_DEV: &str = "workspace.dev";
     pub const WORKSPACE_INO: &str = "workspace.ino";
+    pub const PROXY_ADDRESS: &str = "proxy.address";
     pub const EXECUTES_WORKSPACE: &str = "executes_workspace";
 }
 

@@ -1748,7 +1748,7 @@ mod tests {
             obligations: Some(vec![ob]),
             ..Response::new(
                 PROTOCOL_VERSION,
-                RespResult::Ok(Payload::ToolPermitted),
+                RespResult::Ok(Payload::ToolPermitted { pull: None }),
                 None,
             )
         };
