@@ -1180,7 +1180,7 @@ pub fn image_ref_ok(r: &str) -> bool {
     let Some((name, digest)) = r.split_once("@sha256:") else {
         return false;
     };
-    if docker_hub_short(name).is_some() {
+    if docker_hub_rewrite(name).is_some() {
         return false;
     }
     let slash = |c: char| c == '/';
@@ -1197,11 +1197,15 @@ pub fn image_ref_ok(r: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// containers/image looks a one-component Docker Hub name up as `docker.io/library/<name>`,
-/// so a policy scoped to the name as written never matches it.
-fn docker_hub_short(name: &str) -> Option<&str> {
+fn docker_hub_rewrite(name: &str) -> Option<String> {
     let (registry, rest) = name.split_once('/')?;
-    (matches!(registry, "docker.io" | "index.docker.io") && !rest.contains('/')).then_some(rest)
+    let library = !rest.contains('/');
+    match registry {
+        "docker.io" if library => Some(format!("docker.io/library/{rest}")),
+        "index.docker.io" if library => Some(format!("docker.io/library/{rest}")),
+        "index.docker.io" => Some(format!("docker.io/{rest}")),
+        _ => None,
+    }
 }
 
 fn name_labels_ok(name: &str) -> bool {
@@ -1374,12 +1378,12 @@ fn parse_entry(
 fn parse_image(v: &Value) -> Result<ToolImage, String> {
     let m = fields(v, "image", &["ref", "verify"])?;
     let reference = text(get(m, "ref").ok_or("image.ref is required")?, "image.ref")?;
-    if let Some((short, digest)) = reference
+    if let Some((written, digest)) = reference
         .split_once("@sha256:")
-        .and_then(|(name, digest)| Some((docker_hub_short(name)?, digest)))
+        .and_then(|(name, digest)| Some((docker_hub_rewrite(name)?, digest)))
     {
         return Err(format!(
-            "image.ref `{reference}` names a Docker Hub image without its namespace; write `docker.io/library/{short}@sha256:{digest}`"
+            "image.ref `{reference}` is not the name containers/image reads it as; write `{written}@sha256:{digest}`"
         ));
     }
     if !image_ref_ok(reference) {
@@ -3078,6 +3082,28 @@ mod tests {
             "{}",
             reason(&c, SENTINEL)
         );
+    }
+
+    #[test]
+    fn an_index_docker_io_name_is_refused_with_the_docker_io_form() {
+        for (bad, write) in [
+            ("index.docker.io/alpine", "docker.io/library/alpine"),
+            ("index.docker.io/library/alpine", "docker.io/library/alpine"),
+            ("index.docker.io/acme/tool", "docker.io/acme/tool"),
+        ] {
+            let r = format!("{bad}@sha256:{DIGEST}");
+            assert!(!image_ref_ok(&r), "{r}");
+            let c = catalog(&doc(
+                "  {}\n",
+                &format!("  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"{r}\" }}\n    output_to_model: redacted\n    commands:\n      echo: {{ subcommands: [\"hi *\"] }}\n"),
+            ));
+            assert!(c.entry(SENTINEL).is_none(), "{r}");
+            assert!(
+                reason(&c, SENTINEL).contains(&format!("write `{write}@sha256:{DIGEST}`")),
+                "{}",
+                reason(&c, SENTINEL)
+            );
+        }
     }
 
     fn post_bound() -> crate::Bound {

@@ -165,6 +165,11 @@ fn lookaside(v: Option<&Value>) -> Result<BTreeMap<String, Url>, ConfigError> {
                     "'images.lookaside' registry '{host}' is not a host"
                 )));
             }
+            if host == "index.docker.io" {
+                return Err(err(format!(
+                    "'images.lookaside' registry '{host}' is read as 'docker.io'; write 'docker.io'"
+                )));
+            }
             match url {
                 Value::Str(u) => https(u),
                 _ => None,
@@ -557,6 +562,12 @@ mod tests {
                 "{host}"
             );
         }
+        assert_eq!(
+            reason(parse_launch_file(
+                "schema_version: 1\nimages:\n  lookaside:\n    index.docker.io: https://sig.example\n"
+            )),
+            "'images.lookaside' registry 'index.docker.io' is read as 'docker.io'; write 'docker.io'"
+        );
         assert_eq!(
             reason(parse_launch_file(
                 "schema_version: 1\nimages: { lookaside: [] }\n"
