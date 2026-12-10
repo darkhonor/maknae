@@ -45,8 +45,8 @@ SURFACE=(
   "crates/maknae-config/src/transport.rs|TransportConfig|transport|6|config"
   # The `egress` section (#240): the deputy's socket, the provider deadline and the reach deadline (#168).
   "crates/maknae-config/src/egress_cfg.rs|EgressConfig|egress|3|config"
-  # The `proxy` section (#566): the socket maknae-proxy asks.
-  "crates/maknae-config/src/proxy_cfg.rs|ProxyConfig|proxy|3|config"
+  # The `proxy` section (#566): the socket maknae-proxy asks, and the listener a pull is sent to (#808).
+  "crates/maknae-config/src/proxy_cfg.rs|ProxyConfig|proxy|4|config"
   "crates/maknae-config/src/audit_cfg.rs|AuditConfig|audit|4|config"
   "crates/maknae-config/src/principal.rs|Principal|principal|2|config"
   "crates/maknae-config/src/deployment.rs|Deployment|deployment|2|config"
@@ -452,8 +452,8 @@ PAYLOAD_DISPOSITIONS=(
   "BoardCleared|struct:BoardCleared"   # #698: what the caller's own clear removed, on its board.manage Permit
   "BoardListing|bytes"   # #714: the caller's own board's posts, each released only on its own board.read Permit, with their sequences and holds
   "BoardSeen|unit"   # #715: the caller's own seen mark was set; carries nothing
-  "ToolPermitted|unit"   # #771: a tool.invoke Permit; the signed launch obligation rides Response.obligations
-  "ToolPermittedProxy|bytes"   # #566: the invocation's own proxy identity, released only on the tool.invoke Permit that minted it
+  "ToolPermitted|bytes"   # #771, #808: a tool.invoke Permit; the launch's own pull identity, released only on the Permit that minted it; the signed launch obligation rides Response.obligations
+  "ToolPermittedProxy|bytes"   # #566, #808: the invocation's own proxy identity and pull identity, released only on the tool.invoke Permit that minted them
   "WebPermitted|bytes"   # #566: the call's own proxy identity, url and bounds, released only on the web.fetch or web.search Permit that minted the identity
 )
 payload_variants="$(awk '
