@@ -251,7 +251,7 @@ It transfers real descriptors between the subject and service, checks that the d
 
 ### Launch helper live tests
 
-The launch helper's Podman target is exercised end to end by ignored tests in `bins/maknae-launch/tests/` (`live_podman.rs`, `podman_live.rs`, `runtime_live.rs`). They run only on a Linux host with rootless Podman in the tested range (`5.8.0` up to, not including, `5.9.0`), `cosign` 3 at `/usr/bin/cosign`, `chcon`, passwordless `sudo` for `nsenter` (`a_system_oci_hook_never_runs` plants a hook in `/usr/share/containers/oci/hooks.d` and removes it), Red Hat's and Rocky's GPG keys under `/etc/pki/rpm-gpg/`, and network access to pull their base images by digest. On an SELinux-enforcing host they label their own test directories `container_file_t` with `chcon`; the helper itself never relabels.
+The launch helper's Podman target is exercised end to end by ignored tests in `bins/maknae-launch/tests/` (`live_podman.rs`, `podman_live.rs`, `runtime_live.rs`). They run only on a Linux host with rootless Podman in the tested range (`5.8.0` up to, not including, `5.9.0`), `cosign` 3 at `/usr/bin/cosign`, `chcon`, passwordless `sudo` for `nsenter` (`a_system_oci_hook_never_runs` plants a hook in `/usr/share/containers/oci/hooks.d` and removes it), Red Hat's and Rocky's GPG keys under `/etc/pki/rpm-gpg/`, and a CONNECT proxy listening on `127.0.0.1:9797` that reaches the internet, because every pull goes through it (`maknae-proxy`, or any CONNECT proxy that accepts the test's `Proxy-Authorization`; those tests sign the listener's owner as their own uid). On an SELinux-enforcing host they label their own test directories `container_file_t` with `chcon`; the helper itself never relabels.
 
 Run them as an unprivileged test account in a transient system service with `Delegate=yes`, because the helper divides its unit's cgroup, and pass `--ignored --test-threads=1 --nocapture`:
 
@@ -260,3 +260,18 @@ cargo test -p maknae-launch --features test-support --test live_podman --test po
 ```
 
 `--nocapture` is required: the sentinel case reads the helper's standard error from the process's own file descriptor, which libtest's capture would hide, and it fails by design without the flag. `the_subjects_container_config_changes_nothing` also needs `HOME`, `XDG_CONFIG_HOME` and `DOCKER_CONFIG` set to scratch paths under `/tmp/` that do not exist yet, and `CONTAINER_HOST` set to any value; it plants hostile configuration there and panics with the variable names when they are missing.
+
+`relay_live.rs` runs the relay and the pulls against the real kernel and proxy: a real `tool.invoke` to `maknaed` mints the signed launch and both identities, and `maknae-proxy` carries every connection. Besides the prerequisites above, the host needs:
+
+- the branch's package installed (`maknaed`, `maknae-proxy`, the `_maknae-proxy` account) and enrolled (`sudo maknae enroll ...`), with `maknaed` and `maknae-proxy` running, `proxy.address` and `proxy.yaml`'s `listen` both `127.0.0.1:9797`, and the test account logged in (`maknae login`; `maknae ping` answers);
+- the branch's `maknae-launch` at `/usr/bin/maknae-launch`, where the relay is started from;
+- the test's catalog installed: `TOOLS_YAML` as `/etc/maknae/tools.yaml` (`root:_maknae 0640`), `GRAMMAR_YAML` as `/etc/maknae/grammars/sh.yaml`, `LAUNCH_YAML` as `/etc/maknae/launch.yaml` (`root:root 0644`), each with `@LAN@` replaced by the host's LAN IPv4 address (the source address of its default route, which the test finds the same way), and `Tool(relay-live-proxied, sh)`, `Tool(relay-live-alpine, sh)`, `Tool(relay-live-private, sh)` and `Tool(relay-live-login, sh)` granted to the account's role in `authz.yaml`, then a `maknaed` reload;
+- ports 5443 and 5444 free on that address (the test runs its own TLS registries there, under a CA it makes), and `openssl`, `curl` and `/usr/bin/python3`;
+- passwordless `sudo -n` for reading `/var/log/maknae/audit.jsonl` and for running `curl` as `nobody` (the peer-uid case);
+- access to Docker Hub and `example.com` through the proxy.
+
+```bash
+cargo test -p maknae-launch --features test-support --test relay_live -- --ignored --test-threads=1 --nocapture
+```
+
+Run it in the same kind of transient unit, with `PrivateTmp=yes`. The test copies the pulled image into its registries by digest and signs it there with a key it generates; the anonymous Docker Hub case expects the checked pull to be refused `Image` after going through the proxy, because the public image carries no signature by that key.

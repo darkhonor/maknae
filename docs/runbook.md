@@ -1150,7 +1150,7 @@ With enroll's defaults and the subpath `openai`, the path is `maknae-kv/metadata
 
 ## Chapter 5 — The forward proxy (`maknae-proxy`, #566)
 
-`maknae-proxy` is the one path for web access from tools: a tool whose `tools.yaml` entry sets `network: { via: maknae-proxy, sites: [...] }` reaches exactly those sites, and the model's `web_fetch` and `web_search` reach the sites in `maknae.yaml`'s `web:` section, each connection decided by `maknaed`, recorded, and bounded. It listens on loopback only. Until the launch helper and its relay exist (#755), no launched tool reaches it in production; the web tools do ([Enable the web tools](#enable-the-web-tools)). This chapter installs it and checks that it is up and refusing what it should. Its configuration is `proxy.yaml` (configuration reference §2.10) and the `proxy` section of `maknae.yaml` (§6.8).
+`maknae-proxy` is the one path for web access from tools: a tool whose `tools.yaml` entry sets `network: { via: maknae-proxy, sites: [...] }` reaches exactly those sites, and the model's `web_fetch` and `web_search` reach the sites in `maknae.yaml`'s `web:` section, each connection decided by `maknaed`, recorded, and bounded. It listens on loopback only. Until a front end calls the launch helper (#755), no launched tool reaches it in production; the web tools do ([Enable the web tools](#enable-the-web-tools)). This chapter installs it and checks that it is up and refusing what it should. Its configuration is `proxy.yaml` (configuration reference §2.10) and the `proxy` section of `maknae.yaml` (§6.8).
 
 ### 1. Install and start
 
@@ -1270,7 +1270,7 @@ sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove 9797 proxy
 
 ## Chapter 6 — Prepare a host for the launch helper (#806)
 
-The launch helper, `maknae-launch`, is the per-uid process that starts tool containers, as rootless Podman containers, for `maknae` and `maknae-agentd`. It holds the credentials a tool needs in memory only, and at every start it refuses to run on a host that could write them to disk or that cannot run its containers. This chapter prepares a Linux host for those checks. The helper's package and its systemd unit are #809's, and the relay that gives a tool a route to `maknae-proxy` is #808's. No package installs the helper yet and no front end calls it, so every tool launch is still refused. On macOS the helper refuses to start (`tool execution is not built on macOS (#478)`). Its site settings are `launch.yaml` (configuration reference §2.11).
+The launch helper, `maknae-launch`, is the per-uid process that starts tool containers, as rootless Podman containers, for `maknae` and `maknae-agentd`. It holds the credentials a tool needs in memory only, and at every start it refuses to run on a host that could write them to disk or that cannot run its containers. This chapter prepares a Linux host for those checks. The helper's package and its systemd unit are #809's. No package installs the helper yet and no front end calls it, so every tool launch is still refused. Every launch's pull, and every request of a tool whose entry routes through `maknae-proxy`, goes through `maknae-proxy` (chapter 5), so the host needs it running, with the `_maknae-proxy` account the package creates. On macOS the helper refuses to start (`tool execution is not built on macOS (#478)`). Its site settings are `launch.yaml` (configuration reference §2.11).
 
 ### 1. The runtime directory on tmpfs
 
@@ -1411,6 +1411,7 @@ Each refusal is one line on standard error, `maknae-launch: refusing to start: <
 | `the container runtime could not be probed: …` | A `podman` or `cosign` run failed, printed more than 1 MiB, or took more than 30 seconds. Run `podman version --format json` as the helper's uid. |
 | `core dumps cannot be denied: …` | The helper makes itself non-dumpable before anything else. Check that no policy forbids `prctl(PR_SET_DUMPABLE)` or lowering `RLIMIT_CORE`. |
 | `cannot listen on launch.sock: …` | The socket could not be created in the runtime directory: check free space and the directory's owner. |
+| `the account _maknae-proxy does not exist; every launch pulls through maknae-proxy` | Install the package, which creates the account, and start `maknae-proxy`. |
 | `tool execution is not built on macOS (#478)` | The helper runs on Linux only. |
 
 ### 7. The container runtime
@@ -1435,9 +1436,36 @@ sudo install -o root -g root -m 0644 site.pub /etc/maknae/keys/site.pub
 
 Images must be signed in the format Podman reads, which cosign 3 does not write by default. Sign them as configuration reference §2.11 shows, with `--use-signing-config=false --tlog-upload=false --new-bundle-format=false`.
 
-The helper's image store is under its state directory (`storage/`), and so is `pull-tmp/`, where a pull stages each layer before it is stored: give the state directory room for the largest image's compressed layers, beside the store. A pull goes out on the host's own network until the relay (#808). On a host with SELinux enforcing, a container cannot read the workspace, a volume or the placed credentials until #809 labels them, and a launch fails closed.
+The helper's image store is under its state directory (`storage/`), and so is `pull-tmp/`, where a pull stages each layer before it is stored: give the state directory room for the largest image's compressed layers, beside the store. A pull goes through `maknae-proxy` at `proxy.address` (configuration reference §6.8), which must equal one of `proxy.yaml`'s `listen` entries; the shipped value of both is `127.0.0.1:9797`. A launch whose listener there is not owned by `_maknae-proxy` is refused `Runtime` before anything is pulled. Each pull `CONNECT` is a `proxy.connection.*` record with `origin: pull` in the audit trail. On a host with SELinux enforcing, a container cannot read the workspace, a volume or the placed credentials until #809 labels them, and a launch fails closed.
 
 ---
+
+### 8. Registry mirrors
+
+A site that serves its images from its own registry sets `registries` in `launch.yaml` (configuration reference §2.11). For example, to serve every `docker.io` image from a Harbor on the LAN and never reach Docker Hub:
+
+```yaml
+registries:
+  disable_default_endpoint: true
+  mirrors:
+    docker.io:
+      endpoint: ["https://harbor.lab.example:5000"]
+      rewrite:
+        "^library/(.*)": "dockerhub/library/$1"
+  configs:
+    "harbor.lab.example:5000":
+      tls:
+        ca_file: /etc/maknae/registries/harbor-ca.pem
+```
+
+- **The mirror's port is reached through `maknae-proxy`.** `maknaed` adds `host:port` of each endpoint on a port other than 443 or 80 to the pull identity's sites, so no `proxy.yaml` change is needed. A registry on loopback is refused (`launch.yaml` refuses it by name), because Podman and cosign would reach it without the proxy.
+- **Copy the attachments, not only the image.** The signature and SBOM checks read `sha256-<digest>.sig` and `sha256-<digest>.att` from the endpoint that serves the image. A pull-through cache that does not fetch them fails both checks: replicate them, for example with `cosign copy`, or sign the mirror's copy with the upstream name (`cosign sign --sign-container-identity docker.io/library/alpine ...`), because the signature policy stays keyed to the ref's own name.
+- **Keep the default disabled when the mirror is the only source you trust.** With `disable_default_endpoint: true`, a pull whose mirrors all fail is refused; it never falls back to Docker Hub.
+- **A login is sent to the ref's own registry only.** An entry's `image.credential` is never sent to a mirror, so a mirror that requires a login cannot be used until #765.
+- **Insecure endpoints are warned once per start.** An `http://` endpoint or `insecure_skip_verify: true` starts the helper with `maknae-launch: warning: launch.yaml registries: <entry> is pulled from without TLS verification`. Prefer a CA in `ca_file`.
+- Host trust in `/etc/containers/certs.d` and `/etc/docker/certs.d` still applies to the helper's Podman.
+
+To check, launch a tool whose image is mirrored and read the trail: the pull's records carry `origin: pull` and name the mirror's host and port, and no record names the registry the mirror stands in for.
 
 ## Reload the policy
 
