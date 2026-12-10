@@ -175,6 +175,20 @@ impl Places {
             volumes_path: state_path.join(VOLUMES),
         })
     }
+
+    pub fn host_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![
+            self.launches_path.clone(),
+            self.image_store.clone(),
+            self.store_runroot.clone(),
+            self.store_tmp.clone(),
+            self.pull_tmp.clone(),
+            self.volumes_path.clone(),
+        ];
+        dirs.extend(self.launches_path.parent().map(Path::to_path_buf));
+        dirs.extend(self.pull_tmp.parent().map(Path::to_path_buf));
+        dirs
+    }
 }
 
 pub struct Podman {
@@ -491,6 +505,7 @@ impl Podman {
             volumes: self.places.volumes_path.clone(),
             empty_file: dir.join(EMPTY_FILE),
             empty_dir: dir.join(EMPTY_DIR),
+            host_dirs: self.places.host_dirs(),
         };
         Ok(Launch {
             podman: Runner {

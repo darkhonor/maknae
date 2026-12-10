@@ -115,6 +115,7 @@ pub struct Layout {
     pub volumes: PathBuf,
     pub empty_file: PathBuf,
     pub empty_dir: PathBuf,
+    pub host_dirs: Vec<PathBuf>,
 }
 
 impl Layout {
@@ -134,6 +135,7 @@ pub enum RenderRefusal {
     Unqualified,
     UnknownKey(String),
     Workspace,
+    WorkspaceOverlapsHelper,
     Volume,
     NoVolumeKey,
     ReservedPath(String),
@@ -343,7 +345,10 @@ fn relative(rel: &Path) -> Result<&Path, RenderRefusal> {
     Ok(rel)
 }
 
-fn workspace_root<'a>(p: &Params<'a>) -> Result<Option<(&'a str, &'static str)>, RenderRefusal> {
+fn workspace_root<'a>(
+    p: &Params<'a>,
+    layout: &Layout,
+) -> Result<Option<(&'a str, &'static str)>, RenderRefusal> {
     let (root, access) = match (p.need("workspace.mode")?, p.str("workspace.root")?) {
         ("none", None) => return Ok(None),
         ("ro", Some(root)) => (root, "ro"),
@@ -354,6 +359,14 @@ fn workspace_root<'a>(p: &Params<'a>) -> Result<Option<(&'a str, &'static str)>,
     if !plain_absolute(root) || RESERVED.iter().any(|r| above_or_in(r)) {
         return Err(RenderRefusal::Workspace);
     }
+    let at = Path::new(root);
+    if layout
+        .host_dirs
+        .iter()
+        .any(|d| at.starts_with(d) || d.starts_with(at))
+    {
+        return Err(RenderRefusal::WorkspaceOverlapsHelper);
+    }
     Ok(Some((root, access)))
 }
 
@@ -363,7 +376,7 @@ fn workspace_args(
     masks: &MaskSet,
     args: &mut Vec<OsString>,
 ) -> Result<Option<String>, RenderRefusal> {
-    let Some((root, access)) = workspace_root(p)? else {
+    let Some((root, access)) = workspace_root(p, layout)? else {
         if masks.dirs.is_empty() && masks.files.is_empty() && masks.specials.is_empty() {
             return Ok(None);
         }
@@ -725,6 +738,47 @@ mod tests {
             volumes: "/var/lib/maknae-launch/1000/volumes".into(),
             empty_file: "/run/maknae-launch/1000/empty".into(),
             empty_dir: "/run/maknae-launch/1000/empty.d".into(),
+            host_dirs: HOST_DIRS.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    const HOST_DIRS: [&str; 8] = [
+        "/run/maknae-launch/1000",
+        "/run/maknae-launch/1000/launches",
+        "/run/maknae-launch/1000/store-runroot",
+        "/run/maknae-launch/1000/store-tmp",
+        "/var/lib/maknae-launch/1000",
+        "/var/lib/maknae-launch/1000/storage",
+        "/var/lib/maknae-launch/1000/pull-tmp",
+        "/var/lib/maknae-launch/1000/volumes",
+    ];
+
+    #[test]
+    fn a_workspace_overlapping_the_helpers_own_directories_is_refused() {
+        for dir in HOST_DIRS {
+            for root in [dir.to_owned(), format!("{dir}/ws")] {
+                assert_eq!(
+                    go(&launch(&[("workspace.root", s(&root))])),
+                    Err(RenderRefusal::WorkspaceOverlapsHelper),
+                    "{root}"
+                );
+            }
+        }
+        for root in ["/var/lib/maknae-launch", "/var/lib"] {
+            assert_eq!(
+                go(&launch(&[("workspace.root", s(root))])),
+                Err(RenderRefusal::WorkspaceOverlapsHelper),
+                "{root}"
+            );
+        }
+        for root in [
+            "/var/lib/maknae-launch/100",
+            "/var/lib/maknae-launch/1000x",
+            "/var/lib/maknae-launch/1000-ws",
+            "/var/lib/maknae-launch-ws",
+            "/srv/ws",
+        ] {
+            assert!(go(&launch(&[("workspace.root", s(root))])).is_ok(), "{root}");
         }
     }
 

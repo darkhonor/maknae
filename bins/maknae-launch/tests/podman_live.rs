@@ -102,6 +102,7 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
         volumes: at("volumes"),
         empty_file: at("empty"),
         empty_dir: at("empty.d"),
+        host_dirs: vec![at("root"), at("runroot"), at("store"), at("volumes")],
     };
     let dirs = SpawnDirs {
         config: at("config"),
