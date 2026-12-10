@@ -1284,6 +1284,7 @@ mod tests {
             allow_unencrypted_swap: swap,
             images: maknae_config::ImageChecks::default(),
             rootful_acknowledged: false,
+            ..LaunchFile::default()
         }
     }
 

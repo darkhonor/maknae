@@ -729,6 +729,7 @@ mod tests {
             allow_unencrypted_swap: false,
             images: ImageChecks::default(),
             rootful_acknowledged: false,
+            ..LaunchFile::default()
         }
     }
 
@@ -1074,6 +1075,7 @@ mod tests {
                 ..ImageChecks::default()
             },
             rootful_acknowledged: false,
+            ..LaunchFile::default()
         };
         let want = vec![
             Warning::CheckOff("signature"),

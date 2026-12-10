@@ -1117,6 +1117,7 @@ mod tests {
                     ..maknae_config::ImageChecks::default()
                 },
                 rootful_acknowledged: false,
+                ..LaunchFile::default()
             },
             drop_ins: rig.state_dir().join("drop-ins"),
             root_owner: maknae_io::effective_uid(),

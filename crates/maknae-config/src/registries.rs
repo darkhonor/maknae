@@ -23,10 +23,20 @@ pub(crate) fn registry_ok(host: &str) -> bool {
         None => (host, None),
     };
     !name.is_empty()
+        && !non_canonical(name)
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
         && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn non_canonical(registry: &str) -> bool {
+    let host = registry.split_once(':').map_or(registry, |(h, _)| h);
+    host.ends_with('.') || host.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn canonical_key(registry: &str) -> &str {
+    registry.strip_suffix(":443").unwrap_or(registry)
 }
 
 pub(crate) fn https(text: &str) -> Option<Url> {
@@ -188,9 +198,15 @@ fn parse_ref(text: &str) -> Result<ImageRef, ConfigError> {
         .split_once('/')
         .filter(|(r, _)| r.contains(['.', ':']))
         .ok_or_else(|| bad("does not name its registry"))?;
+    if non_canonical(registry) {
+        return Err(bad(
+            "names a registry that is not lowercase or ends in a dot",
+        ));
+    }
     if !registry_ok(registry) || !port_ok(registry) {
         return Err(bad("names an invalid registry"));
     }
+    let registry = canonical_key(registry);
     if split_registry(registry).0 == "index.docker.io" {
         return Err(bad("names 'index.docker.io'; write 'docker.io'"));
     }
@@ -224,7 +240,7 @@ fn parse_ref(text: &str) -> Result<ImageRef, ConfigError> {
 impl Registries {
     fn tls_for(&self, key: &str) -> RegistryTls {
         self.configs
-            .get(key)
+            .get(canonical_key(key))
             .or_else(|| self.configs.get(WILDCARD))
             .cloned()
             .unwrap_or_default()
@@ -261,6 +277,12 @@ impl Registries {
                 tls: self.tls_for(&r.registry),
             }
         });
+        if mirrors.is_empty() && default.is_none() {
+            return Err(err(format!(
+                "image reference '{image_ref}' has no endpoint to pull from: '{}' is mirrored with no usable endpoint and 'registries.disable_default_endpoint' is set",
+                r.registry
+            )));
+        }
         Ok(Resolution {
             registry: r.registry,
             repository: r.repository,
@@ -269,14 +291,14 @@ impl Registries {
         })
     }
 
-    /// Every `host[:port]` the file configures without TLS verification, sorted.
-    pub fn insecure_hosts(&self) -> Vec<String> {
-        let mut hosts: Vec<String> = self
+    /// For a human-facing warning only; `resolve` and `Endpoint::insecure` decide.
+    pub fn insecure_entries(&self) -> Vec<String> {
+        let mut entries: Vec<String> = self
             .mirrors
             .values()
             .flat_map(|m| &m.endpoints)
             .filter(|e| e.scheme == Scheme::Http)
-            .map(MirrorEndpoint::host_port)
+            .map(|e| format!("http://{}", e.host_port()))
             .chain(
                 self.configs
                     .iter()
@@ -284,15 +306,20 @@ impl Registries {
                     .map(|(k, _)| k.clone()),
             )
             .collect();
-        hosts.sort();
-        hosts.dedup();
-        hosts
+        entries.sort();
+        entries.dedup();
+        entries
     }
 }
 
-fn registry_key(key: &str, what: &str) -> Result<(), ConfigError> {
+fn registry_key(key: &str, what: &str) -> Result<String, ConfigError> {
     if key == WILDCARD {
-        return Ok(());
+        return Ok(key.to_string());
+    }
+    if non_canonical(key) {
+        return Err(err(format!(
+            "'{what}' registry '{key}' must be lowercase and must not end in a dot"
+        )));
     }
     if !registry_ok(key) || !port_ok(key) {
         return Err(err(format!("'{what}' registry '{key}' is not a host")));
@@ -302,7 +329,24 @@ fn registry_key(key: &str, what: &str) -> Result<(), ConfigError> {
             "'{what}' registry '{key}' is read as 'docker.io'; write 'docker.io'"
         )));
     }
-    Ok(())
+    Ok(canonical_key(key).to_string())
+}
+
+fn keyed<T>(
+    items: &[(String, Value)],
+    what: &str,
+    one: impl Fn(&str, &Value) -> Result<(String, T), ConfigError>,
+) -> Result<BTreeMap<String, T>, ConfigError> {
+    let mut out = BTreeMap::new();
+    for (k, v) in items {
+        let (key, value) = one(k, v)?;
+        if out.insert(key.clone(), value).is_some() {
+            return Err(err(format!(
+                "'{what}' names registry '{key}' twice (a ':443' port is the same registry)"
+            )));
+        }
+    }
+    Ok(out)
 }
 
 fn endpoint(text: &str, key: &str) -> Result<MirrorEndpoint, ConfigError> {
@@ -318,6 +362,11 @@ fn endpoint(text: &str, key: &str) -> Result<MirrorEndpoint, ConfigError> {
     } else {
         return Err(bad());
     };
+    if non_canonical(rest.split('/').next().unwrap_or(rest)) {
+        return Err(err(format!(
+            "'registries.mirrors' endpoint '{text}' for '{key}' must be lowercase and must not end in a dot"
+        )));
+    }
     if rest.contains(['@', '?', '#']) || rest.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(bad());
     }
@@ -418,8 +467,8 @@ fn rewrites(v: Option<&Value>, key: &str) -> Result<Vec<Rewrite>, ConfigError> {
         .collect()
 }
 
-fn mirror(key: &str, v: &Value) -> Result<Mirror, ConfigError> {
-    registry_key(key, "registries.mirrors")?;
+fn mirror(key: &str, v: &Value) -> Result<(String, Mirror), ConfigError> {
+    let canonical = registry_key(key, "registries.mirrors")?;
     let Value::Map(m) = v else {
         return Err(err(format!(
             "'registries.mirrors' entry for '{key}' must be a mapping"
@@ -443,10 +492,13 @@ fn mirror(key: &str, v: &Value) -> Result<Mirror, ConfigError> {
             )))
         }
     };
-    Ok(Mirror {
-        endpoints,
-        rewrites: rewrites(find(m, "rewrite"), key)?,
-    })
+    Ok((
+        canonical,
+        Mirror {
+            endpoints,
+            rewrites: rewrites(find(m, "rewrite"), key)?,
+        },
+    ))
 }
 
 fn tls_path(m: &[(String, Value)], name: &str, key: &str) -> Result<Option<PathBuf>, ConfigError> {
@@ -464,8 +516,12 @@ fn tls_path(m: &[(String, Value)], name: &str, key: &str) -> Result<Option<PathB
     }
 }
 
-fn config(key: &str, v: &Value) -> Result<RegistryTls, ConfigError> {
-    registry_key(key, "registries.configs")?;
+fn config(key: &str, v: &Value) -> Result<(String, RegistryTls), ConfigError> {
+    let canonical = registry_key(key, "registries.configs")?;
+    config_tls(key, v).map(|t| (canonical, t))
+}
+
+fn config_tls(key: &str, v: &Value) -> Result<RegistryTls, ConfigError> {
     let m = match v {
         Value::Null => return Ok(RegistryTls::default()),
         Value::Map(m) => m,
@@ -527,14 +583,8 @@ pub fn registries_from_value(v: &Value) -> Result<Registries, ConfigError> {
             "registries.disable_default_endpoint",
             false,
         )?,
-        mirrors: section("mirrors")?
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), mirror(k, v)?)))
-            .collect::<Result<_, ConfigError>>()?,
-        configs: section("configs")?
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), config(k, v)?)))
-            .collect::<Result<_, ConfigError>>()?,
+        mirrors: keyed(section("mirrors")?, "registries.mirrors", mirror)?,
+        configs: keyed(section("configs")?, "registries.configs", config)?,
     })
 }
 
@@ -1035,11 +1085,95 @@ configs:
     }
 
     #[test]
-    fn insecure_hosts_name_plain_http_and_skipped_verification() {
-        assert!(ok(SPEC).insecure_hosts().is_empty());
+    fn insecure_entries_name_configured_keys_and_http_endpoint_urls() {
+        assert!(ok(SPEC).insecure_entries().is_empty());
         let r = ok(
-            "mirrors:\n  a.io: {endpoint: [\"http://p.example:5000\", \"http://p.example:5000\", \"https://s.example\"]}\nconfigs:\n  \"v.example\": {tls: {insecure_skip_verify: true}}\n  \"ok.example\": {tls: {insecure_skip_verify: false}}\n",
+            "mirrors:\n  a.io: {endpoint: [\"http://p.example:5000\", \"http://p.example:5000\", \"https://s.example\", \"http://q.example\"]}\nconfigs:\n  \"v.example\": {tls: {insecure_skip_verify: true}}\n  \"ok.example\": {tls: {insecure_skip_verify: false}}\n",
         );
-        assert_eq!(r.insecure_hosts(), ["p.example:5000", "v.example"]);
+        assert_eq!(
+            r.insecure_entries(),
+            ["http://p.example:5000", "http://q.example", "v.example"]
+        );
+        let star = ok("configs:\n  \"*\": {tls: {insecure_skip_verify: true}}\n");
+        assert_eq!(star.insecure_entries(), ["*"]);
+    }
+
+    #[test]
+    fn non_canonical_registry_names_are_refused_in_every_position() {
+        let r = ok("disable_default_endpoint: true\nmirrors:\n  quay.io: {endpoint: [\"https://q.example\"]}\n");
+        for name in [
+            "INDEX.DOCKER.IO/library/alpine",
+            "Index.docker.io/x/y",
+            "Docker.io/alpine",
+            "Docker.io/library/alpine",
+            "QUAY.io/a/b",
+            "quay.io./a/b",
+            "docker.io./library/alpine",
+            "quay.io.:443/a/b",
+        ] {
+            let m = reason(r.resolve(&pinned(name)).map(|_| Registries::default()));
+            assert!(m.contains("lowercase") && m.contains("dot"), "{name}: {m}");
+        }
+        for key in ["QUAY.io", "quay.io.", "Index.docker.io"] {
+            for (section, entry) in [("mirrors", "{}"), ("configs", "{}")] {
+                let m = reason(reg(&format!("{section}: {{\"{key}\": {entry}}}")));
+                assert!(
+                    m.contains("lowercase") && m.contains("dot"),
+                    "{section} {key}: {m}"
+                );
+            }
+        }
+        for url in [
+            "https://QUAY.io",
+            "https://quay.io.",
+            "http://q.example.:5000/v2",
+        ] {
+            let m = reason(reg(&format!("mirrors: {{h: {{endpoint: [\"{url}\"]}}}}")));
+            assert!(m.contains("lowercase") && m.contains("dot"), "{url}: {m}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_443_on_a_ref_or_key_is_the_same_registry() {
+        let r = ok("disable_default_endpoint: true\nmirrors:\n  \"quay.io:443\": {endpoint: [\"https://q.example\"]}\nconfigs:\n  \"quay.io:443\": {tls: {ca_file: /q.pem}}\n  \"q.example\": {tls: {ca_file: /m.pem}}\n");
+        for name in ["quay.io/a/b", "quay.io:443/a/b"] {
+            let res = r.resolve(&pinned(name)).unwrap();
+            assert_eq!(res.registry, "quay.io", "{name}");
+            assert_eq!(res.mirrors.len(), 1, "{name}");
+            assert_eq!(res.default, None, "{name}");
+        }
+        let plain = ok("configs:\n  \"quay.io:443\": {tls: {ca_file: /q.pem}}\n");
+        for name in ["quay.io/a/b", "quay.io:443/a/b"] {
+            let d = plain.resolve(&pinned(name)).unwrap().default.unwrap();
+            assert_eq!(d.tls.ca_file, Some("/q.pem".into()), "{name}");
+            assert_eq!(d.port, None, "{name}");
+        }
+        let both = ok("mirrors:\n  quay.io: {endpoint: [\"https://quay.io:443\"]}\nconfigs:\n  quay.io: {tls: {ca_file: /q.pem}}\n");
+        let res = both.resolve(&pinned("quay.io/a/b")).unwrap();
+        assert_eq!(res.mirrors[0].host_port(), "quay.io:443");
+        assert_eq!(res.mirrors[0].tls.ca_file, Some("/q.pem".into()));
+        for text in [
+            "mirrors: {\"quay.io\": {}, \"quay.io:443\": {}}",
+            "configs: {\"quay.io\": {}, \"quay.io:443\": {}}",
+        ] {
+            let m = reason(reg(text));
+            assert!(m.contains("twice"), "{text}: {m}");
+        }
+    }
+
+    #[test]
+    fn an_empty_resolution_is_refused() {
+        for text in [
+            "disable_default_endpoint: true\nmirrors:\n  quay.io: {}\n",
+            "disable_default_endpoint: true\nmirrors:\n  quay.io: {endpoint: [\"https://quay.io\"]}\n",
+            "disable_default_endpoint: true\nmirrors:\n  quay.io:\n    endpoint: [\"https://q.example\"]\n    rewrite: {\"^a/\": \"/\"}\n",
+        ] {
+            let m = reason(
+                ok(text)
+                    .resolve(&pinned("quay.io/a/b"))
+                    .map(|_| Registries::default()),
+            );
+            assert!(m.contains("no endpoint to pull from"), "{text}: {m}");
+        }
     }
 }

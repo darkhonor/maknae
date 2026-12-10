@@ -541,6 +541,8 @@ mod tests {
             "\"reg.example:\"",
             "\"reg.example:x\"",
             "\"a/b\"",
+            "\"REG.example\"",
+            "\"reg.example.\"",
         ] {
             let doc = format!(
                 "schema_version: 1\nimages:\n  lookaside:\n    {host}: https://sig.example\n"
