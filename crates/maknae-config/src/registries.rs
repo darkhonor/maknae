@@ -373,14 +373,15 @@ impl Registries {
             self.disable_default_endpoint
                 && (self.mirrors.contains_key(registry) || self.mirrors.contains_key(WILDCARD))
         };
-        match key {
-            WILDCARD if !defaults_off(WILDCARD) => Some(
-                "the default https endpoint of every registry without an entry of its own".into(),
-            ),
-            WILDCARD => None,
-            _ if !defaults_off(key) => Some(format!("the default endpoint 'https://{key}'")),
-            _ => None,
+        if defaults_off(key) {
+            return None;
         }
+        Some(match key {
+            WILDCARD => {
+                "the default https endpoint of every registry without an entry of its own".into()
+            }
+            _ => format!("the default endpoint 'https://{key}'"),
+        })
     }
 
     /// For a human-facing warning only; `resolve` decides.
@@ -465,30 +466,19 @@ fn endpoint(text: &str, key: &str) -> Result<MirrorEndpoint, ConfigError> {
 }
 
 fn replacement_ok(rep: &str, groups: usize) -> Result<(), String> {
-    let b = rep.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] != b'$' {
-            i += 1;
+    let mut rest = rep;
+    while let Some((_, after)) = rest.split_once('$') {
+        if let Some(after) = after.strip_prefix('$') {
+            rest = after;
             continue;
         }
-        i += 1;
-        let (name, next) = match b.get(i) {
-            Some(b'$') => {
-                i += 1;
-                continue;
-            }
-            Some(b'{') => {
-                let close = rep[i..].find('}').ok_or("has an unclosed '${'")?;
-                (&rep[i + 1..i + close], i + close + 1)
-            }
-            _ => {
-                let end = b[i..]
-                    .iter()
-                    .position(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
-                    .map_or(b.len(), |p| i + p);
-                (&rep[i..end], end)
-            }
+        let (name, after) = match after.strip_prefix('{') {
+            Some(braced) => braced.split_once('}').ok_or("has an unclosed '${'")?,
+            None => after.split_at(
+                after
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after.len()),
+            ),
         };
         let n: usize = name
             .parse()
@@ -498,7 +488,7 @@ fn replacement_ok(rep: &str, groups: usize) -> Result<(), String> {
         if n >= groups {
             return Err(format!("references group {n}, which the pattern lacks"));
         }
-        i = next;
+        rest = after;
     }
     Ok(())
 }
@@ -865,6 +855,10 @@ mod tests {
             let m = reason(reg(&format!("mirrors: {{h: {{endpoint: [\"{url}\"]}}}}")));
             assert!(m.contains("endpoint"), "{url}: {m}");
         }
+        for url in ["https://u@h", "https://h?x", "https://h#f"] {
+            let m = reason(reg(&format!("mirrors: {{h: {{endpoint: [\"{url}\"]}}}}")));
+            assert!(m.contains("must be http:// or https://"), "{url}: {m}");
+        }
         for url in [
             "https://h",
             "http://h:80",
@@ -917,7 +911,7 @@ mod tests {
     #[test]
     fn replacement_references_are_unambiguous_group_numbers() {
         for rep in [
-            "$1x", "${1}x", "$name", "${name}", "${1", "$", "$2", "${9}", "a$",
+            "$1x", "${1}x", "$name", "${name}", "${1", "$", "$2", "${9}", "a$", "$1_",
         ] {
             let r = reg(&format!(
                 "mirrors: {{h: {{rewrite: {{\"^(.*)\": \"{rep}\"}}}}}}"
@@ -1113,6 +1107,11 @@ mod tests {
         assert_eq!(r.mirrors.len(), 1);
         assert_eq!(r.mirrors[0].host_port(), "quay.io:443");
         assert_eq!(r.mirrors[0].repository, "z/b");
+        let r = ok("mirrors:\n  quay.io: {endpoint: [\"https://quay.io:5000\"]}\n")
+            .resolve(&pinned("quay.io/a/b"))
+            .unwrap();
+        assert_eq!(r.mirrors.len(), 1);
+        assert_eq!(r.mirrors[0].host_port(), "quay.io:5000");
         let r = ok("mirrors:\n  quay.io: {endpoint: [\"http://quay.io\"]}\n")
             .resolve(&pinned("quay.io/a/b"))
             .unwrap();
@@ -1436,6 +1435,25 @@ mod tests {
         }
         let r = ok("mirrors: {\"quay.io:443\": {endpoint: [\"https://q.example\"]}}");
         assert!(r.mirrors.contains_key("quay.io"));
+    }
+
+    #[test]
+    fn a_colon_inside_the_repository_path_is_not_a_tag() {
+        assert_eq!(
+            validate_image_ref(&pinned("quay.io/a:b/c")),
+            Err(format!(
+                "image reference '{}' has an invalid repository",
+                pinned("quay.io/a:b/c")
+            ))
+        );
+    }
+
+    #[test]
+    fn registries_differing_only_in_a_rewrite_are_unequal() {
+        let base = mirrored("      \"^a/(.*)\": \"b/$1\"\n");
+        assert_eq!(base, mirrored("      \"^a/(.*)\": \"b/$1\"\n"));
+        assert_ne!(base, mirrored("      \"^z/(.*)\": \"b/$1\"\n"));
+        assert_ne!(base, mirrored("      \"^a/(.*)\": \"c/$1\"\n"));
     }
 
     #[test]

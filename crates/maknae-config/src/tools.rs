@@ -1048,13 +1048,11 @@ fn parse_class(name: &str, v: &Value) -> Result<CredentialClass, String> {
                 v,
                 "source",
                 &[
-                    ("minted-per-task", CredentialSource::MintedPerTask),
-                    (
-                        "minted-per-invocation",
-                        CredentialSource::MintedPerInvocation,
-                    ),
-                    ("stored", CredentialSource::Stored),
-                ],
+                    CredentialSource::MintedPerTask,
+                    CredentialSource::MintedPerInvocation,
+                    CredentialSource::Stored,
+                ]
+                .map(|s| (s.as_str(), s)),
             )
         })
         .transpose()?;
