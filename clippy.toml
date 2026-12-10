@@ -22,6 +22,8 @@ disallowed-methods = [
   { path = "nix::unistd::dup2", reason = "the copy has no FD_CLOEXEC and leaks into every spawned child (#807)" },
   { path = "rustix::io::dup", reason = "the copy has no FD_CLOEXEC and leaks into every spawned child; use BorrowedFd::try_clone_to_owned (#807)" },
   { path = "rustix::io::dup2", reason = "the copy has no FD_CLOEXEC and leaks into every spawned child (#807)" },
+  { path = "nix::unistd::dup3", reason = "the flags can omit O_CLOEXEC; use BorrowedFd::try_clone_to_owned (#807)", allow-invalid = true },
+  { path = "rustix::io::dup3", reason = "the flags can omit DupFlags::CLOEXEC; use BorrowedFd::try_clone_to_owned (#807)", allow-invalid = true },
   { path = "nix::unistd::execv", reason = "spawn through maknae_io::program::command (#327)" },
   { path = "nix::unistd::execve", reason = "spawn through maknae_io::program::command (#327)" },
   { path = "nix::unistd::execvp", reason = "spawn through maknae_io::program::command (#327)" },
