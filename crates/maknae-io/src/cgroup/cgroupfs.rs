@@ -102,10 +102,18 @@ fn gone<T>(r: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+fn in_cgroup(proc_pid_cgroup: &str, node: &Path) -> bool {
+    own_relative(proc_pid_cgroup).is_ok_and(|named| {
+        node.strip_prefix(ROOT)
+            .is_ok_and(|below| Path::new("/").join(below) == Path::new(named))
+    })
+}
+
 struct Live;
 
 impl Tree for Live {
     type Node = OwnedFd;
+    type Pinned = OwnedFd;
 
     fn procs(&self, node: &OwnedFd) -> io::Result<Option<Vec<i32>>> {
         gone(read_attr(node, "cgroup.procs"))?
@@ -126,13 +134,32 @@ impl Tree for Live {
         Ok(Some(out))
     }
 
-    fn signal(&self, pid: i32, signal: Signal) -> io::Result<()> {
+    fn pin(&self, pid: i32) -> io::Result<OwnedFd> {
         let pid = rustix::process::Pid::from_raw(pid).ok_or_else(|| io::Error::other("pid"))?;
+        rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).map_err(Into::into)
+    }
+
+    fn member(&self, node: &OwnedFd, pid: i32) -> io::Result<bool> {
+        let path = format!("/proc/{pid}/cgroup");
+        let text = match nix::fcntl::open(
+            path.as_str(),
+            OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+            NixMode::empty(),
+        ) {
+            Ok(fd) => read_all(&fd)?,
+            Err(nix::errno::Errno::ENOENT | nix::errno::Errno::ESRCH) => return Ok(false),
+            Err(e) => return Err(errno(e)),
+        };
+        let at = crate::syscall::fd_path(node).map_err(errno)?;
+        Ok(in_cgroup(&text, &at))
+    }
+
+    fn signal(&self, pinned: &OwnedFd, signal: Signal) -> io::Result<()> {
         let signal = match signal {
             Signal::Term => rustix::process::Signal::TERM,
             Signal::Kill => rustix::process::Signal::KILL,
         };
-        rustix::process::kill_process(pid, signal).map_err(Into::into)
+        rustix::process::pidfd_send_signal(pinned, signal).map_err(Into::into)
     }
 
     fn remove(&self, parent: &OwnedFd, name: &str) -> io::Result<()> {
@@ -252,6 +279,42 @@ mod tests {
     fn cloexec(fd: &OwnedFd) -> bool {
         let flags = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD).unwrap();
         nix::fcntl::FdFlag::from_bits_truncate(flags).contains(nix::fcntl::FdFlag::FD_CLOEXEC)
+    }
+
+    #[test]
+    fn a_process_is_in_the_cgroup_its_proc_entry_names() {
+        let node = Path::new("/sys/fs/cgroup/system.slice/u.service/launch-1");
+        assert!(in_cgroup("0::/system.slice/u.service/launch-1\n", node));
+        assert!(in_cgroup("0::/\n", Path::new("/sys/fs/cgroup")));
+        for other in [
+            "0::/system.slice/u.service/launch-2\n",
+            "0::/system.slice/u.service/launch-1/inner\n",
+            "0::/system.slice/u.service\n",
+            "0::/system.slice/u.service/launch-1 (deleted)\n",
+            "1:name=systemd:/system.slice/u.service/launch-1\n",
+            "",
+        ] {
+            assert!(!in_cgroup(other, node), "{other:?}");
+        }
+        assert!(!in_cgroup(
+            "0::/system.slice/u.service/launch-1\n",
+            Path::new("/elsewhere/system.slice/u.service/launch-1")
+        ));
+    }
+
+    #[test]
+    fn a_live_membership_check_reads_the_processs_own_cgroup() {
+        let own = Cgroupfs::own().unwrap();
+        let me = i32::try_from(std::process::id()).unwrap();
+        Live.pin(me).unwrap();
+        assert!(Live.member(&own.dir, me).unwrap());
+        if let Some((parent, _)) = &own.parent {
+            assert!(!Live.member(parent, me).unwrap());
+        }
+        let mut gone = std::process::Command::new("/bin/true").spawn().unwrap();
+        let pid = i32::try_from(gone.id()).unwrap();
+        gone.wait().unwrap();
+        assert!(!Live.member(&own.dir, pid).unwrap());
     }
 
     #[test]

@@ -121,9 +121,12 @@ pub(crate) type Children<N> = Option<Vec<(String, N)>>;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) trait Tree {
     type Node;
+    type Pinned;
     fn procs(&self, node: &Self::Node) -> io::Result<Option<Vec<i32>>>;
     fn children(&self, node: &Self::Node) -> io::Result<Children<Self::Node>>;
-    fn signal(&self, pid: i32, signal: Signal) -> io::Result<()>;
+    fn pin(&self, pid: i32) -> io::Result<Self::Pinned>;
+    fn member(&self, node: &Self::Node, pid: i32) -> io::Result<bool>;
+    fn signal(&self, pinned: &Self::Pinned, signal: Signal) -> io::Result<()>;
     fn remove(&self, parent: &Self::Node, name: &str) -> io::Result<()>;
 }
 
@@ -145,8 +148,15 @@ pub(crate) fn signal_walk<T: Tree>(
     too_deep(depth)?;
     let mut sent = 0;
     for pid in tree.procs(node)?.unwrap_or_default() {
-        match tree.signal(pid, signal) {
-            Ok(()) => sent += 1,
+        let signalled = tree
+            .pin(pid)
+            .and_then(|pinned| match tree.member(node, pid)? {
+                true => tree.signal(&pinned, signal).map(|()| true),
+                false => Ok(false),
+            });
+        match signalled {
+            Ok(true) => sent += 1,
+            Ok(false) => {}
             Err(e) if matches!(e.raw_os_error(), Some(nix::libc::ESRCH | nix::libc::EPERM)) => {}
             Err(e) => return Err(e),
         }
@@ -413,13 +423,17 @@ mod tests {
         procs: std::collections::HashMap<&'static str, Option<Vec<i32>>>,
         children: std::collections::HashMap<&'static str, Option<Vec<&'static str>>>,
         refuse: Vec<(i32, i32)>,
+        unpinnable: Vec<(i32, i32)>,
+        moved: Vec<i32>,
         unremovable: Vec<(&'static str, i32)>,
         signalled: std::sync::Mutex<Vec<i32>>,
+        steps: std::sync::Mutex<Vec<(&'static str, i32)>>,
         removed: std::sync::Mutex<Vec<String>>,
     }
 
     impl Tree for FakeTree {
         type Node = &'static str;
+        type Pinned = i32;
 
         fn procs(&self, node: &&'static str) -> io::Result<Option<Vec<i32>>> {
             Ok(self.procs.get(node).cloned().unwrap_or(Some(vec![])))
@@ -434,7 +448,22 @@ mod tests {
                 .map(|c| c.into_iter().map(|n| (n.to_owned(), n)).collect()))
         }
 
-        fn signal(&self, pid: i32, _signal: Signal) -> io::Result<()> {
+        fn pin(&self, pid: i32) -> io::Result<i32> {
+            self.steps.lock().unwrap().push(("pin", pid));
+            if let Some((_, errno)) = self.unpinnable.iter().find(|(p, _)| *p == pid) {
+                return Err(io::Error::from_raw_os_error(*errno));
+            }
+            Ok(pid)
+        }
+
+        fn member(&self, _node: &&'static str, pid: i32) -> io::Result<bool> {
+            self.steps.lock().unwrap().push(("member", pid));
+            Ok(!self.moved.contains(&pid))
+        }
+
+        fn signal(&self, pinned: &i32, _signal: Signal) -> io::Result<()> {
+            let pid = *pinned;
+            self.steps.lock().unwrap().push(("signal", pid));
             if let Some((_, errno)) = self.refuse.iter().find(|(p, _)| *p == pid) {
                 return Err(io::Error::from_raw_os_error(*errno));
             }
@@ -467,8 +496,11 @@ mod tests {
             ]
             .into(),
             refuse: vec![(3, nix::libc::EPERM), (6, nix::libc::ESRCH)],
+            unpinnable: vec![],
+            moved: vec![],
             unremovable: vec![("gone", nix::libc::ENOENT)],
             signalled: Default::default(),
+            steps: Default::default(),
             removed: Default::default(),
         }
     }
@@ -480,6 +512,29 @@ mod tests {
         assert_eq!(*t.signalled.lock().unwrap(), vec![1, 2, 4, 5]);
         remove_walk(&t, &"launch", 0).unwrap();
         assert_eq!(*t.removed.lock().unwrap(), vec!["a1", "a", "b"]);
+    }
+
+    #[test]
+    fn a_pid_no_longer_in_the_cgroup_is_never_signalled() {
+        let mut t = tree();
+        t.moved = vec![2];
+        t.unpinnable = vec![(4, nix::libc::ESRCH)];
+        assert_eq!(signal_walk(&t, &"launch", Signal::Term, 0).unwrap(), 2);
+        assert_eq!(*t.signalled.lock().unwrap(), vec![1, 5]);
+        let steps = t.steps.lock().unwrap();
+        assert_eq!(
+            steps.iter().filter(|(_, p)| *p == 1).collect::<Vec<_>>(),
+            [&("pin", 1), &("member", 1), &("signal", 1)],
+            "the pid is pinned before its membership is read"
+        );
+        assert_eq!(
+            steps.iter().filter(|(_, p)| *p == 2).collect::<Vec<_>>(),
+            [&("pin", 2), &("member", 2)]
+        );
+        assert_eq!(
+            steps.iter().filter(|(_, p)| *p == 4).collect::<Vec<_>>(),
+            [&("pin", 4)]
+        );
     }
 
     #[test]
