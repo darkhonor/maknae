@@ -695,9 +695,9 @@ frp_fixture() {
   cat > "$root/Cargo.toml" <<'EOF_G'
 [workspace]
 resolver = "3"
-members = ["crates/maknae-config", "crates/maknae-vault", "crates/maknae-crypto", "crates/maknae-loop", "crates/maknae-audit-append", "bins/maknaed", "bins/maknae", "bins/maknae-agentd", "bins/maknae-egress", "bins/maknae-proxy", "bins/maknae-spifc"]
+members = ["crates/maknae-config", "crates/maknae-vault", "crates/maknae-crypto", "crates/maknae-loop", "crates/maknae-audit-append", "crates/maknae-io", "crates/maknae-kernel", "crates/maknae-launch-gate", "bins/maknaed", "bins/maknae", "bins/maknae-agentd", "bins/maknae-egress", "bins/maknae-proxy", "bins/maknae-spifc", "bins/maknae-launch"]
 EOF_G
-  for crate in maknae-config maknae-vault maknae-crypto maknae-loop maknae-audit-append; do
+  for crate in maknae-config maknae-vault maknae-crypto maknae-loop maknae-audit-append maknae-io maknae-kernel maknae-launch-gate; do
     mkdir -p "$root/crates/$crate/src"
     echo '' > "$root/crates/$crate/src/lib.rs"
     cat > "$root/crates/$crate/Cargo.toml" <<EOF_G
@@ -710,12 +710,12 @@ hermetic-test-seam = []
 test-support = []
 EOF_G
   done
-  for bin in maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc; do
+  for bin in maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc maknae-launch; do
     mkdir -p "$root/bins/$bin/src"
     echo 'fn main() {}' > "$root/bins/$bin/src/main.rs"
     {
       printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2021"\n[dependencies]\n' "$bin"
-      for crate in maknae-config maknae-vault maknae-crypto maknae-loop maknae-audit-append; do
+      for crate in maknae-config maknae-vault maknae-crypto maknae-loop maknae-audit-append maknae-io maknae-kernel maknae-launch-gate; do
         if [ "$bin" = "$1" ] && [ "$crate" = "$2" ]; then
           printf '%s = { path = "../../crates/%s", features = ["%s"] }\n' "$crate" "$crate" "$3"
         else
@@ -740,6 +740,14 @@ expect_reject_because "feature-resolution-pin/agentd-enables-vault-test-support"
   "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-agentd maknae-vault test-support)"
 expect_reject_because "feature-resolution-pin/proxy-enables-config-seam" "maknae-proxy's normal resolution enables hermetic-test-seam" \
   "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-proxy maknae-config hermetic-test-seam)"
+expect_reject_because "feature-resolution-pin/normal-dep-enables-io-test-support" "enables maknae-io/test-support" \
+  "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-launch maknae-io test-support)"
+expect_reject_because "feature-resolution-pin/normal-dep-enables-kernel-test-support" "enables maknae-kernel/test-support" \
+  "$here/feature-resolution-pin.sh" "$(frp_fixture maknaed maknae-kernel test-support)"
+expect_reject_because "feature-resolution-pin/normal-dep-enables-kernel-seam" "enables hermetic-test-seam" \
+  "$here/feature-resolution-pin.sh" "$(frp_fixture maknaed maknae-kernel hermetic-test-seam)"
+expect_reject_because "feature-resolution-pin/normal-dep-enables-launch-gate-test-support" "enables maknae-launch-gate/test-support" \
+  "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-launch maknae-launch-gate test-support)"
 expect_accept "feature-resolution-pin/clean" "feature-resolution-pin: ok" \
   "$here/feature-resolution-pin.sh" "$(frp_fixture "" "" "")"
 
