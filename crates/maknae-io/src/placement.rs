@@ -323,7 +323,7 @@ fn held_at(dir: &Anchor, name: &str) -> Result<(PathBuf, OwnedFd), PlacementErro
         }));
     }
     let root = dir.path().join(name);
-    let parent = nix::unistd::dup(dir.borrowed_fd()).map_err(errno_at(&root))?;
+    let parent = crate::syscall::dup_cloexec(&dir.borrowed_fd()).map_err(errno_at(&root))?;
     Ok((root, parent))
 }
 
@@ -1332,6 +1332,29 @@ mod tests {
         assert_eq!(report.files, 1, "{report:?}");
         assert_eq!(report.dirs, 3, "{report:?}");
         assert!(!root.exists());
+    }
+
+    fn cloexec(fd: &OwnedFd) -> bool {
+        let flags = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+        nix::fcntl::FdFlag::from_bits_truncate(flags).contains(nix::fcntl::FdFlag::FD_CLOEXEC)
+    }
+
+    #[test]
+    fn no_held_descriptor_survives_an_exec() {
+        let (_t, a) = fixture();
+        let made = create(&a, "made").unwrap();
+        std::fs::create_dir(a.path().join("kept")).unwrap();
+        std::fs::set_permissions(
+            a.path().join("kept"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let adopted = adopt(&a, "kept").unwrap();
+        for p in [&made, &adopted] {
+            let held = p.held.as_ref().unwrap();
+            assert!(cloexec(&held.parent), "parent");
+            assert!(cloexec(&held.dir), "dir");
+        }
     }
 
     #[test]

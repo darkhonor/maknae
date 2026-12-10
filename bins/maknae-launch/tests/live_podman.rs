@@ -796,6 +796,79 @@ async fn a_system_oci_hook_never_runs() {
     h.assert_clean(63);
 }
 
+fn held_by_others(targets: &[PathBuf]) -> Vec<String> {
+    let me = std::process::id().to_string();
+    let mut held = Vec::new();
+    for entry in fs::read_dir("/proc").unwrap().filter_map(Result::ok) {
+        let pid = entry.file_name().to_string_lossy().into_owned();
+        let owned = fs::metadata(entry.path()).is_ok_and(|m| m.uid() == maknae_io::effective_uid());
+        if pid == me || !owned || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.filter_map(Result::ok) {
+            if let Ok(to) = fs::read_link(fd.path()) {
+                if targets.contains(&to) {
+                    let comm = fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+                    held.push(format!("{pid} {} -> {}", comm.trim(), to.display()));
+                }
+            }
+        }
+    }
+    held
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn no_launch_process_inherits_the_helpers_directories() {
+    let h = live();
+    let mut holding = h.launch(
+        64,
+        "touch running-64; sleep 600",
+        &[
+            (
+                "credential.delivery",
+                WireAttr::Set(vec!["git-credential-file".into()]),
+            ),
+            ("credential.server", s("github.com")),
+        ],
+    );
+    MaknaeSecretBytes::new(Zeroizing::new(TOKEN.to_vec()))
+        .unwrap()
+        .into_delivered()
+        .deliver_to(
+            &mut holding.credentials,
+            CredentialSlot::GitCredentialHelper,
+        )
+        .unwrap();
+    let (mut first, held) = h.started(holding).await;
+    h.wait_for("running-64").await;
+    let (mut second, listed) = h
+        .started(h.launch(
+            65,
+            "ls -1 /proc/self/fd > fds-65; touch running-65; sleep 600",
+            &[],
+        ))
+        .await;
+    h.wait_for("running-65").await;
+    let tool: Vec<String> = h.out("fds-65").lines().map(str::to_owned).collect();
+    let targets = [
+        h.runtime.path().canonicalize().unwrap().join(LAUNCHES),
+        Path::new("/sys/fs/cgroup").join(shared().cgroup.relative().trim_start_matches('/')),
+    ];
+    let others = held_by_others(&targets);
+    first.stop_all().await;
+    second.stop_all().await;
+    assert_eq!(held.exit().await.unwrap(), LaunchExit::Stopped);
+    assert_eq!(listed.exit().await.unwrap(), LaunchExit::Stopped);
+    assert_eq!(tool, ["0", "1", "2", "3"], "the tool's descriptors");
+    assert!(others.is_empty(), "{others:?}");
+    h.assert_clean(64);
+    h.assert_clean(65);
+}
+
 fn bytes_under(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;

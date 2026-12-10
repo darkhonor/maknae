@@ -173,6 +173,21 @@ impl Cgroupfs {
     }
 }
 
+impl Cgroupfs {
+    fn child_of(&self, name: &str) -> io::Result<Self> {
+        let name = checked_name(name)?;
+        let dir = make_child(&self.dir, name)?;
+        Ok(Self {
+            dir,
+            parent: Some((
+                crate::syscall::dup_cloexec(&self.dir).map_err(errno)?,
+                name.to_owned(),
+            )),
+            relative: child_relative(&self.relative, name),
+        })
+    }
+}
+
 impl CgroupOps for Cgroupfs {
     fn enter_leaf(&self, name: &str) -> io::Result<()> {
         let leaf = make_child(&self.dir, checked_name(name)?)?;
@@ -184,13 +199,7 @@ impl CgroupOps for Cgroupfs {
     }
 
     fn child(&self, name: &str) -> io::Result<Box<dyn CgroupOps>> {
-        let name = checked_name(name)?;
-        let dir = make_child(&self.dir, name)?;
-        Ok(Box::new(Self {
-            dir,
-            parent: Some((nix::unistd::dup(&self.dir).map_err(errno)?, name.to_owned())),
-            relative: child_relative(&self.relative, name),
-        }))
+        Ok(Box::new(self.child_of(name)?))
     }
 
     fn enable_controllers(&self, controllers: &[&str]) -> io::Result<()> {
@@ -239,6 +248,24 @@ mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
     use std::time::{Duration, Instant};
+
+    fn cloexec(fd: &OwnedFd) -> bool {
+        let flags = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+        nix::fcntl::FdFlag::from_bits_truncate(flags).contains(nix::fcntl::FdFlag::FD_CLOEXEC)
+    }
+
+    #[test]
+    fn no_held_descriptor_survives_an_exec() {
+        let t = tempfile::tempdir().unwrap();
+        let top = Cgroupfs {
+            dir: crate::syscall::open_parent_by_path(t.path()).unwrap(),
+            parent: None,
+            relative: "/top".into(),
+        };
+        let child = top.child_of("launch-1").unwrap();
+        assert!(cloexec(&child.dir), "dir");
+        assert!(cloexec(&child.parent.as_ref().unwrap().0), "parent");
+    }
 
     fn sleeper_in(cg: &dyn CgroupOps) -> std::process::Child {
         let child = std::process::Command::new("/usr/bin/sleep")
