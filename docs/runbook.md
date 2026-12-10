@@ -1463,6 +1463,9 @@ registries:
 - **Keep the default disabled when the mirror is the only source you trust.** With `disable_default_endpoint: true`, a pull whose mirrors all fail is refused; it never falls back to Docker Hub.
 - **A login is sent to the ref's own registry only.** An entry's `image.credential` is never sent to a mirror, so a mirror that requires a login cannot be used until #765.
 - **Insecure endpoints are warned once per start.** An `http://` endpoint or `insecure_skip_verify: true` starts the helper with `maknae-launch: warning: launch.yaml registries: <entry> is pulled from without TLS verification`. Prefer a CA in `ca_file`.
+- **A client key is readable by every subject who launches.** The helper runs as each launching uid and reads `key_file` itself, so install the key `root:<group> 0640` with a group that holds every account that launches (agent accounts are in `maknae-agents`; add each person who launches); the CA and certificate may be `root:root 0644`. Any of those subjects can read the key and present the site's mTLS identity to the mirror: give the mirror's client certificate pull-only rights.
+- **An edit applies from the next launch.** The helper reads `launch.yaml` again at each launch, and `maknaed` at its next reload; a file the helper refuses refuses each launch until it is fixed.
+- **Write each `image.ref` in the registry's canonical form.** `quay.io:443/a/b` is refused with `write 'quay.io'`, because Podman matches the mirror configuration by the registry's literal spelling.
 - Host trust in `/etc/containers/certs.d` and `/etc/docker/certs.d` still applies to the helper's Podman.
 
 To check, launch a tool whose image is mirrored and read the trail: the pull's records carry `origin: pull` and name the mirror's host and port, and no record names the registry the mirror stands in for.

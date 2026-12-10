@@ -20,7 +20,8 @@ use maknae_launch::boot::{self, boot, GateInputs, CONTROLLERS, LAUNCHES, SOCKET}
 use maknae_launch::podman::conf::{config_tree, spawn_env, ConfigEntry, Roots, SpawnDirs};
 use maknae_launch::podman::exec::{HostExec, HostProc};
 use maknae_launch::podman::render::Baseline;
-use maknae_launch::podman::target::{Places, Podman, Switches};
+use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
+use maknae_launch::podman::target::{Places, Podman, Site as LaunchSite, Switches};
 use maknae_launch::serve::{peer_uid, serve, ServeError};
 use maknae_launch_gate::{invocation_of, LaunchExit, LaunchInputs, Launcher};
 use maknae_loop::helper::HelperLauncher;
@@ -39,12 +40,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
-/// Docker Hub's `alpine` for amd64, a single-image manifest: the same digest on Docker Hub
-/// and, copied byte for byte, in the run's registries.
 const ALPINE: &str = "sha256:eafc1edb577d2e9b458664a15f23ea1c370214193226069eb22921169fc7e43f";
 const REGISTRY_IMAGE: &str =
     "docker.io/library/registry@sha256:46faa9a1ae6813194b53921a370f2f4f8c5e1aae228a89bceafef5847a6a3278";
@@ -609,7 +608,6 @@ fn podman_in(base: &Path, args: &[&str]) {
 
 const SPDX: &str = "{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":\"sentinel-808\",\"documentNamespace\":\"https://example.invalid/sentinel-808\",\"creationInfo\":{\"created\":\"2026-12-11T00:00:00Z\",\"creators\":[\"Tool: sentinel-808\"]},\"packages\":[]}\n";
 
-/// What `maknaed` answered a permitted call: its signed launch and the identities it minted.
 struct Permit {
     signed: WireObligation,
     identity: Option<ProxyIdentityHex>,
@@ -704,7 +702,6 @@ async fn invoke(entry: &str, script: &str) -> Permit {
     }
 }
 
-/// The helper, in this process, trusting what the operator's own client trusts.
 struct Helper {
     socket: PathBuf,
     served: JoinHandle<Result<(), ServeError>>,
@@ -767,6 +764,64 @@ registries:
 ";
 
 fn helper(file: LaunchFile) -> Helper {
+    helper_with(file, Arc::new(HostExec))
+}
+
+#[derive(Default)]
+struct Pulls(Mutex<Vec<(String, Option<i32>)>>, Mutex<usize>);
+
+impl Pulls {
+    fn pulls(&self) -> Vec<(String, Option<i32>)> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn cosigns(&self) -> usize {
+        *self.1.lock().unwrap()
+    }
+}
+
+/// Each pull's signature policy is read when the pull starts, before the launch wipes it.
+impl Exec for Pulls {
+    fn output(
+        &self,
+        spec: ExecSpec,
+        limited: Limited,
+    ) -> BoxFuture<'_, std::io::Result<ExecOutput>> {
+        if spec.program == Program::Cosign {
+            *self.1.lock().unwrap() += 1;
+        }
+        let policy = spec
+            .args
+            .iter()
+            .any(|a| a == "pull")
+            .then(|| {
+                spec.args.iter().find_map(|a| {
+                    a.to_str()?
+                        .strip_prefix("--signature-policy=")
+                        .map(|p| fs::read_to_string(p).unwrap())
+                })
+            })
+            .flatten();
+        Box::pin(async move {
+            let out = HostExec.output(spec, limited).await;
+            if let Some(policy) = policy {
+                let code = out.as_ref().ok().and_then(|o| o.code);
+                self.0.lock().unwrap().push((policy, code));
+            }
+            out
+        })
+    }
+
+    fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
+        HostExec.spawn(spec)
+    }
+
+    fn spawn_reporting(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
+        HostExec.spawn_reporting(spec)
+    }
+}
+
+fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
     let site = site();
     let uid = maknae_io::effective_uid();
     let source =
@@ -816,12 +871,12 @@ fn helper(file: LaunchFile) -> Helper {
         .uid
         .as_raw();
     let target = Arc::new(Podman {
-        exec: Arc::new(HostExec),
+        exec,
         proc: Arc::new(HostProc),
         cgroup: Arc::clone(&site.cgroup) as Arc<dyn CgroupOps>,
         places,
         baseline: Baseline::for_helper(uid, account.primary_gid),
-        site: file,
+        site: LaunchSite::fixed(file),
         drop_ins: state_path.join("drop-ins"),
         root_owner: uid,
         keys_from: site.keys.clone(),
@@ -1198,7 +1253,8 @@ fn pull_hosts(records: &[Connection]) -> Vec<String> {
 async fn an_anonymous_docker_hub_pull_goes_through_the_pull_identity() {
     let me = maknae_io::effective_uid() as u64;
     {
-        let h = helper(site_file(CHECKED));
+        let recorded = Arc::new(Pulls::default());
+        let h = helper_with(site_file(CHECKED), Arc::clone(&recorded) as Arc<dyn Exec>);
         let offset = trail_len();
         let permit = invoke(HUB, PULLED).await;
         let exit = h.run(&permit, None).await;
@@ -1207,6 +1263,16 @@ async fn an_anonymous_docker_hub_pull_goes_through_the_pull_identity() {
             LaunchExit::NotStarted(LaunchRefusalCode::Image),
             "Docker Hub's image carries no signature by the site's key"
         );
+        let pulls = recorded.pulls();
+        assert!(!pulls.is_empty(), "the image step pulled");
+        for (policy, code) in &pulls {
+            assert_ne!(*code, Some(0), "{policy}");
+            assert!(
+                policy.contains("sigstoreSigned") && !policy.contains("insecureAcceptAnything"),
+                "every pull requires the site key: {policy}"
+            );
+        }
+        assert_eq!(recorded.cosigns(), 0, "the refusal precedes the SBOM check");
         let (trail, records) = trail_after(offset, &permit.invocation(), |r| {
             pull_hosts(r)
                 .iter()
@@ -1220,6 +1286,12 @@ async fn an_anonymous_docker_hub_pull_goes_through_the_pull_identity() {
         );
         assert!(admitted(&records, "tool").is_empty(), "{records:#?}");
         assert!(admitted(&records, "pull").iter().all(|c| c.uid == Some(me)));
+        assert!(
+            records
+                .iter()
+                .all(|c| c.action != "proxy.connection.refused"),
+            "the proxy refused none of the pull's connections: {records:#?}"
+        );
         assert_identities_absent(&trail, &permit);
     }
     let h = helper(site_file(CHECKS_OFF));
