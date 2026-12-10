@@ -174,13 +174,7 @@ pub const CATATONIT: [&str; 2] = ["/usr/libexec/podman/catatonit", "/usr/bin/cat
 /// Podman execs the first of `CATATONIT` it can; without one its pause process is named
 /// `podman pause`, which `end_named` would never end.
 pub fn pause_binary(rootless: bool, paths: &[PathBuf]) -> Result<(), RuntimeRefusal> {
-    let executable = |p: &PathBuf| {
-        rustix::fs::stat(p).is_ok_and(|st| {
-            rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::RegularFile
-                && st.st_mode & 0o111 != 0
-        })
-    };
-    match !rootless || paths.iter().any(executable) {
+    match !rootless || paths.iter().any(|p| maknae_io::program::executable(p)) {
         true => Ok(()),
         false => Err(RuntimeRefusal::NoCatatonit),
     }
@@ -1154,6 +1148,7 @@ mod tests {
         };
         let exec = at("catatonit", 0o755);
         let plain = at("plain", 0o644);
+        let others = at("others", 0o001);
         let link = t.path().join("link");
         std::os::unix::fs::symlink(&exec, &link).unwrap();
         let absent = t.path().join("absent");
@@ -1161,7 +1156,13 @@ mod tests {
         for paths in [vec![exec.clone()], vec![absent.clone(), exec], vec![link]] {
             assert_eq!(pause_binary(true, &paths), Ok(()), "{paths:?}");
         }
-        for paths in [vec![], vec![absent.clone()], vec![plain], vec![dir]] {
+        for paths in [
+            vec![],
+            vec![absent.clone()],
+            vec![plain],
+            vec![dir],
+            vec![others],
+        ] {
             assert_eq!(
                 pause_binary(true, &paths),
                 Err(RuntimeRefusal::NoCatatonit),

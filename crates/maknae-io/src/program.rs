@@ -103,6 +103,16 @@ pub fn command_clean(program: Program, env: &[(&str, &std::ffi::OsStr)]) -> std:
     cmd
 }
 
+/// A regular file at the absolute `path`, followed through symlinks as exec follows them,
+/// that this process's effective ids may execute.
+pub fn executable(path: &Path) -> bool {
+    use rustix::fs::{Access, AtFlags, FileType, CWD};
+    path.is_absolute()
+        && rustix::fs::stat(path)
+            .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::RegularFile)
+        && rustix::fs::accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +248,29 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(out.stdout, b"MAKNAE_ONLY=sentinel-807\n");
+    }
+
+    #[test]
+    fn only_a_regular_file_this_process_may_execute_is_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let file = |name: &str, mode: u32| {
+            let p = d.path().join(name);
+            std::fs::write(&p, b"").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        assert!(executable(&file("owner", 0o700)));
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(d.path().join("owner"), &link).unwrap();
+        assert!(executable(&link));
+        let other_only = file("other-only", 0o001);
+        if !nix::unistd::geteuid().is_root() {
+            assert!(!executable(&other_only), "an execute bit for another uid");
+        }
+        assert!(!executable(&file("plain", 0o644)));
+        assert!(!executable(d.path()));
+        assert!(!executable(&d.path().join("absent")));
+        assert!(!executable(Path::new("owner")));
     }
 }
