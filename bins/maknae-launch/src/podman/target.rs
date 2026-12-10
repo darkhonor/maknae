@@ -120,11 +120,9 @@ mod fake {
                 .clone()
         }
 
-        pub fn failing_pause(self) -> Self {
-            Self {
-                pause_fails: true,
-                ..self
-            }
+        pub fn failing_pause(mut self) -> Self {
+            self.pause_fails = true;
+            self
         }
 
         pub fn reached(&self) -> Vec<(u32, PathBuf)> {
