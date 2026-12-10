@@ -2,6 +2,7 @@
 
 use crate::argpattern::{ArgPattern, DenyArg};
 use crate::grammar::{ArgvToken, ForgeNeed, GrammarSet, Shape};
+use crate::registries::image_registry;
 use crate::{ConfigError, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -130,6 +131,7 @@ pub struct ToolImage {
     pub reference: String,
     pub signature: Option<ToolVerify>,
     pub sbom: Option<ToolVerify>,
+    pub credential: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1276,7 +1278,9 @@ fn parse_entry(
     let description = get(map, "description")
         .map(|v| text(v, "description").map(str::to_string))
         .transpose()?;
-    let image = get(map, "image").map(parse_image).transpose()?;
+    let image = get(map, "image")
+        .map(|v| parse_image(v, classes))
+        .transpose()?;
     let isolation = get(map, "isolation").map_or(Ok(ToolIsolation::Container), |v| {
         choice(v, "isolation", &ToolIsolation::ALL.map(|t| (t.as_str(), t)))
     })?;
@@ -1295,19 +1299,10 @@ fn parse_entry(
     let volumes = get(map, "volumes").map_or(Ok(BTreeMap::new()), parse_volumes)?;
     let ephemeral = get(map, "ephemeral").map_or(Ok(Vec::new()), parse_ephemeral)?;
     separate_mounts(&volumes, &ephemeral)?;
-    let credential = match get(map, "credential") {
-        None => None,
-        Some(v) => match text(v, "credential")? {
-            "none" => None,
-            class => match classes.get(class) {
-                None => return Err(format!("credential class `{class}` is not defined")),
-                Some(Err(why)) => {
-                    return Err(format!("credential class `{class}` is disabled: {why}"))
-                }
-                Some(Ok(_)) => Some(class.to_string()),
-            },
-        },
-    };
+    let credential = get(map, "credential")
+        .map(|v| credential_class(v, "credential", classes))
+        .transpose()?
+        .flatten();
     let output_to_model = choice(
         get(map, "output_to_model").ok_or("output_to_model is required")?,
         "output_to_model",
@@ -1375,8 +1370,26 @@ fn parse_entry(
     ))
 }
 
-fn parse_image(v: &Value) -> Result<ToolImage, String> {
-    let m = fields(v, "image", &["ref", "verify"])?;
+fn credential_class(
+    v: &Value,
+    what: &str,
+    classes: &BTreeMap<&str, Result<CredentialClass, String>>,
+) -> Result<Option<String>, String> {
+    match text(v, what)? {
+        "none" => Ok(None),
+        class => match classes.get(class) {
+            None => Err(format!("credential class `{class}` is not defined")),
+            Some(Err(why)) => Err(format!("credential class `{class}` is disabled: {why}")),
+            Some(Ok(_)) => Ok(Some(class.to_string())),
+        },
+    }
+}
+
+fn parse_image(
+    v: &Value,
+    classes: &BTreeMap<&str, Result<CredentialClass, String>>,
+) -> Result<ToolImage, String> {
+    let m = fields(v, "image", &["ref", "verify", "credential"])?;
     let reference = text(get(m, "ref").ok_or("image.ref is required")?, "image.ref")?;
     if let Some((written, digest)) = reference
         .split_once("@sha256:")
@@ -1403,10 +1416,18 @@ fn parse_image(v: &Value) -> Result<ToolImage, String> {
             (verify(vm, "signature")?, verify(vm, "sbom")?)
         }
     };
+    let credential = get(m, "credential")
+        .map(|v| credential_class(v, "image.credential", classes))
+        .transpose()?
+        .flatten();
+    if credential.is_some() {
+        image_registry(reference).map_err(|e| format!("image.credential: {e}"))?;
+    }
     Ok(ToolImage {
         reference: reference.to_string(),
         signature,
         sbom,
+        credential,
     })
 }
 
@@ -1967,6 +1988,50 @@ mod tests {
             ),
         ));
         assert_eq!(c.entry("explicit-none").unwrap().credential, None);
+    }
+
+    #[test]
+    fn an_image_credential_parses() {
+        let classes = "  harbor-pull:\n    kind: github-machine-user\n";
+        let c = catalog(&doc(
+            classes,
+            &format!(
+                "  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"{IMAGE}\", credential: harbor-pull }}\n    output_to_model: redacted\n"
+            ),
+        ));
+        let image = c.entry(SENTINEL).unwrap().image.as_ref().unwrap();
+        assert_eq!(image.credential.as_deref(), Some("harbor-pull"));
+        assert_eq!(
+            c.entry("good").unwrap().image.as_ref().unwrap().credential,
+            None
+        );
+    }
+
+    #[test]
+    fn an_unknown_image_credential_class_is_refused() {
+        let c = catalog(&doc(
+            "  {}\n",
+            &format!(
+                "  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"{IMAGE}\", credential: missing-class }}\n    output_to_model: redacted\n"
+            ),
+        ));
+        assert!(c.entry(SENTINEL).is_none());
+        assert!(reason(&c, SENTINEL).contains("missing-class"));
+        let c = catalog(&doc(
+            "  {}\n",
+            &format!(
+                "  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"{IMAGE}\", credential: none }}\n    output_to_model: redacted\n"
+            ),
+        ));
+        assert_eq!(
+            c.entry(SENTINEL)
+                .unwrap()
+                .image
+                .as_ref()
+                .unwrap()
+                .credential,
+            None
+        );
     }
 
     #[test]

@@ -197,7 +197,7 @@ pub use proxy_file::{
     ProxyUpstream, PROXY_FILE,
 };
 pub use registries::{
-    registries_from_value, Endpoint, Registries, RegistryTls, Resolution, Scheme,
+    image_registry, registries_from_value, Endpoint, Registries, RegistryTls, Resolution, Scheme,
 };
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use sensitive::load_host_sensitive_with_requirement;

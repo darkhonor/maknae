@@ -107,6 +107,12 @@ fn fixed(launch: &Launch) -> Result<Attributes, NoImage> {
             p.insert(key, text(verify.as_str()));
         }
     }
+    if let Some(class) = &image.credential {
+        let server = maknae_config::image_registry(&image.reference).map_err(|_| NoImage)?;
+        p.insert(key::IMAGE_CREDENTIAL, text(class));
+        p.insert(key::IMAGE_CREDENTIAL_SOURCE, text(key::PULL));
+        p.insert(key::IMAGE_CREDENTIAL_SERVER, text(server));
+    }
     p.insert(key::ISOLATION, text(entry.isolation.as_str()));
     p.insert(
         key::EXECUTES_WORKSPACE,
@@ -846,6 +852,49 @@ mod tests {
             assert_eq!(shape_sha256(&on(&call, &e)).unwrap(), digest);
             assert!(!seen.contains(&digest), "{k} {want}");
             seen.push(digest);
+        }
+    }
+
+    #[test]
+    fn fixed_signs_the_image_credential_with_the_refs_registry_as_server() {
+        let c = catalog();
+        let call = comment(&c, "b", "1");
+        let pc = per_call("/w", None, 1);
+        for (reference, server) in [
+            (IMAGE.to_string(), "registry.example"),
+            (
+                IMAGE.replace("registry.example", "registry.example:443"),
+                "registry.example",
+            ),
+            (
+                IMAGE.replace("registry.example", "harbor.example:5000"),
+                "harbor.example:5000",
+            ),
+        ] {
+            let mut e = c.entry("gh-post").unwrap().clone();
+            let image = e.image.as_mut().unwrap();
+            image.reference = reference;
+            image.credential = Some("harbor-pull".into());
+            let p = launch_obligation(&on(&call, &e), &pc).unwrap().params;
+            assert_eq!(p.str(key::IMAGE_CREDENTIAL), Some("harbor-pull"));
+            assert_eq!(p.str(key::IMAGE_CREDENTIAL_SOURCE), Some("pull"));
+            assert_eq!(p.str(key::IMAGE_CREDENTIAL_SERVER), Some(server));
+        }
+    }
+
+    #[test]
+    fn an_entry_without_one_signs_no_image_credential_keys() {
+        let c = catalog();
+        let call = comment(&c, "b", "1");
+        let p = launch_obligation(&call, &per_call("/w", None, 1))
+            .unwrap()
+            .params;
+        for k in [
+            key::IMAGE_CREDENTIAL,
+            key::IMAGE_CREDENTIAL_SOURCE,
+            key::IMAGE_CREDENTIAL_SERVER,
+        ] {
+            assert_eq!(p.get(k), None, "{k}");
         }
     }
 

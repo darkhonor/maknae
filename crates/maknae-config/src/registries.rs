@@ -270,6 +270,10 @@ fn parse_ref(text: &str) -> Result<ImageRef, ConfigError> {
     })
 }
 
+pub fn image_registry(image_ref: &str) -> Result<String, ConfigError> {
+    parse_ref(image_ref).map(|r| r.registry)
+}
+
 impl Registries {
     fn tls_for(&self, key: &str) -> RegistryTls {
         self.configs
