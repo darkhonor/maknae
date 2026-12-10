@@ -58,10 +58,10 @@ pub trait Running: Send {
     fn kill(&mut self) -> BoxFuture<'_, ()>;
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", target_os = "linux"))]
 pub use scripted::ScriptedTarget;
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", target_os = "linux"))]
 mod scripted {
     use super::*;
     use maknae_launch_gate::suite::Behaviour;
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(TargetError::Stopped.exit(), LaunchExit::Stopped);
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
     #[test]
     fn a_scripted_refusal_ends_as_its_own_code() {
         for code in [
@@ -227,7 +227,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
     #[test]
     #[should_panic(expected = "is the gate's")]
     fn a_gate_code_is_never_a_scripted_refusal() {

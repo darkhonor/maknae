@@ -62,8 +62,7 @@ pub fn run(args: RelayArgs, join: impl FnOnce(&str) -> io::Result<()>) -> Result
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| e.to_string())?
-        .block_on(serve_relay(args.listen, args.upstream))
+        .and_then(|rt| rt.block_on(serve_relay(args.listen, args.upstream)))
         .map_err(|e| e.to_string())
 }
 
@@ -295,6 +294,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_relay_that_cannot_bind_reports_it() {
+        let taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let args = RelayArgs {
+            listen: v4(taken.local_addr().unwrap()),
+            upstream: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9),
+            cgroup: "/maknae-808/relay".into(),
+        };
+        assert!(run(args, |_| Ok(())).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_client_is_closed_when_the_upstream_refuses() {
+        let free = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let gone = v4(free.local_addr().unwrap());
+        drop(free);
+        let r = relayed(gone, 1).await;
+        for _ in 0..2 {
+            let mut c = TcpStream::connect(r.at).await.unwrap();
+            let mut back = Vec::new();
+            tokio::time::timeout(WAIT, c.read_to_end(&mut back))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(back.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relay_at_its_cap_still_stops() {
+        let (up, accepted) = reverser().await;
+        let mut r = relayed(up, 1).await;
+        let mut held = TcpStream::connect(r.at).await.unwrap();
+        held.write_all(b"x").await.unwrap();
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while accepted.load(Ordering::SeqCst) < 1 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        r.stop.take().unwrap().send(()).unwrap();
+        tokio::time::timeout(WAIT, r.done)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn the_relay_caps_concurrent_connections() {
         let (up, accepted) = reverser().await;
@@ -360,6 +406,14 @@ mod tests {
                 "[::1]:3128",
                 "--upstream",
                 "169.254.1.3:9797",
+                "--cgroup",
+                "/x",
+            ],
+            &[
+                "--listen",
+                "10.89.0.1:3128",
+                "--upstream",
+                "169.254.1.3",
                 "--cgroup",
                 "/x",
             ],
