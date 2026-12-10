@@ -288,6 +288,14 @@ impl Anchor {
         &self.path
     }
 
+    /// The path the kernel reports for the held descriptor, which differs from the path
+    /// the anchor was opened by when that path ran through a symlink.
+    pub fn kernel_path(&self) -> Result<PathBuf, IoError> {
+        syscall::fd_path(&self.fd).map_err(|e| IoError::FdPathUnavailable {
+            kind: crate::checks::kind_of_errno(e),
+        })
+    }
+
     /// What the capability probe found, once, at construction.
     ///
     /// `Openat2` only where the syscall is actually usable — the probe issues a real
@@ -1205,6 +1213,30 @@ mod tests {
     /// kernel reports for a descriptor on the real directory. This is the
     /// property the whole fix rests on: one resolver, so the home `~` binds to
     /// and the kernel-reported path cannot disagree in FORM.
+    #[test]
+    fn an_anchor_opened_through_a_symlink_reports_the_real_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let parent = super::resolve_dir(base.path()).unwrap().join("parent");
+        let real = parent.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = parent.with_file_name("link");
+        std::os::unix::fs::symlink(&parent, &link).unwrap();
+        let link = link.join("real");
+        let open = |p: &std::path::Path| {
+            super::open_anchor(
+                p,
+                crate::AnchorRequired {
+                    owner: None,
+                    mode_mask: None,
+                },
+                crate::StrategyPref::Auto,
+            )
+            .unwrap()
+        };
+        assert_eq!(open(&real).kernel_path().unwrap(), real);
+        assert_eq!(open(&link).kernel_path().unwrap(), real);
+    }
+
     #[test]
     fn resolve_dir_returns_the_kernel_form_through_a_symlink() {
         let base = std::env::temp_dir().join(format!("rd_link_{}", std::process::id()));

@@ -53,6 +53,8 @@ pub enum BootError {
     Cgroup(io::Error),
     ProbeDir(PlacementError),
     Sweep(IoError),
+    Dir(&'static str, IoError),
+    NotCanonical(&'static str, PathBuf, PathBuf),
 }
 
 impl std::fmt::Display for BootError {
@@ -120,6 +122,16 @@ impl std::fmt::Display for BootError {
             BootError::Sweep(e) => write!(
                 f,
                 "the runtime directory's {LAUNCHES} cannot be swept ({e}); it must be owned by this uid and private to it"
+            ),
+            BootError::Dir(flag, e) => write!(
+                f,
+                "the {flag} directory cannot be used ({e}); it must be owned by this uid and private to it"
+            ),
+            BootError::NotCanonical(flag, given, real) => write!(
+                f,
+                "{flag} {} is not the directory's real path; give {}",
+                given.display(),
+                real.display()
             ),
         }
     }
@@ -533,6 +545,23 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
     Ok(UnixListener::from(fd))
 }
 
+pub fn open_dir(flag: &'static str, given: &Path, uid: u32) -> Result<Anchor, BootError> {
+    let dir = maknae_io::open_anchor(
+        given,
+        AnchorRequired {
+            owner: Some(uid),
+            mode_mask: Some(0o077),
+        },
+        StrategyPref::Auto,
+    )
+    .map_err(|e| BootError::Dir(flag, e))?;
+    let real = dir.kernel_path().map_err(|e| BootError::Dir(flag, e))?;
+    match real == given {
+        true => Ok(dir),
+        false => Err(BootError::NotCanonical(flag, given.to_path_buf(), real)),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Dirs {
     pub runtime: PathBuf,
@@ -816,6 +845,30 @@ mod tests {
         )
         .unwrap();
         (t, dir, anchor)
+    }
+
+    #[test]
+    fn a_directory_given_through_a_symlink_is_refused_with_its_real_path() {
+        let uid = maknae_io::effective_uid();
+        for flag in ["--runtime-dir", "--state-dir"] {
+            let (_t, base, _) = runtime();
+            let real = base.join("parent/real");
+            private_dir(&real);
+            let link = base.join("link");
+            std::os::unix::fs::symlink(base.join("parent"), &link).unwrap();
+            let link = link.join("real");
+            assert!(open_dir(flag, &real, uid).is_ok(), "{flag}");
+            let refused = open_dir(flag, &link, uid).map(|_| ()).unwrap_err();
+            assert!(
+                matches!(&refused, BootError::NotCanonical(f, given, canon) if *f == flag && *given == link && *canon == real),
+                "{flag}: {refused}"
+            );
+            let (_t, other, _) = runtime();
+            assert!(matches!(
+                open_dir(flag, &other.join("absent"), uid),
+                Err(BootError::Dir(f, _)) if f == flag
+            ));
+        }
     }
 
     #[test]
@@ -1555,6 +1608,14 @@ mod tests {
             (
                 BootError::RuntimeDir(root()),
                 "the runtime directory cannot be used",
+            ),
+            (
+                BootError::Dir("--state-dir", root()),
+                "the --state-dir directory cannot be used",
+            ),
+            (
+                BootError::NotCanonical("--state-dir", "/a/link".into(), "/b/real".into()),
+                "--state-dir /a/link is not the directory's real path; give /b/real",
             ),
             (
                 BootError::Live("/run/x/launch.sock".into()),
