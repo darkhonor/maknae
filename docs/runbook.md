@@ -1274,7 +1274,7 @@ The launch helper, `maknae-launch`, is the per-uid process that starts tool cont
 
 ### 1. The runtime directory on tmpfs
 
-The helper is started as `maknae-launch --runtime-dir <dir> --state-dir <dir>`. The runtime directory (production `/run/maknae-launch/<uid>/`) must be on tmpfs, owned by the helper's uid, with no group or other permission (`0700`). On a systemd host `/run` is tmpfs:
+The helper is started as `maknae-launch --runtime-dir <dir> --state-dir <dir>`. Give both as canonical absolute paths with no symbolic link on the way: the helper checks each mount by its real path, so a symlinked directory makes every launch with a mask or a credential end `Mount`. The runtime directory (production `/run/maknae-launch/<uid>/`) must be on tmpfs, owned by the helper's uid, with no group or other permission (`0700`). On a systemd host `/run` is tmpfs:
 
 ```bash
 findmnt -no FSTYPE -T /run      # tmpfs
@@ -1403,6 +1403,7 @@ Each refusal is one line on standard error, `maknae-launch: refusing to start: <
 | `the host uses cgroup v1; boot it with the unified cgroup v2 hierarchy`, or `the helper's cgroup cannot be set up (…); run it as a systemd service with Delegate=yes on a cgroup v2 host` | Step 7. |
 | `the registry drop-in <file> cannot be admitted (…); …` | Step 7. |
 | `rootless Podman maps no subordinate ids for this uid; give it ranges in /etc/subuid and /etc/subgid, and install newuidmap and newgidmap` | Step 7. |
+| `rootless Podman's pause process needs catatonit at /usr/libexec/podman/catatonit or /usr/bin/catatonit, …; install catatonit` | Step 7. |
 | `the SBOM check is on but /usr/bin/cosign is not installed; install cosign 3, or set images.sbom: false in /etc/maknae/launch.yaml`, or `the SBOM check, which launch.yaml or a tool entry with a cosign key turns on, needs cosign 3 but /usr/bin/cosign is <version>; …` | Step 7. |
 | `the image key <file> cannot be used (…); it must be a public key in a root-owned file and directory that no group or other user can write` | Step 7. |
 | `the container runtime could not be probed: …` | A `podman` or `cosign` run failed, printed more than 1 MiB, or took more than 30 seconds. Run `podman version --format json` as the helper's uid. |
@@ -1415,6 +1416,7 @@ Each refusal is one line on standard error, `maknae-launch: refusing to start: <
 At every start the helper runs `podman version`, `podman info` and, when the SBOM check is on or a site key is in `cosign` format, `cosign version`, each for at most 30 seconds, and refuses to start unless the host meets all of these.
 
 - **Rootless Podman, `5.8.0` up to but not including `5.9.0`**, at `/usr/bin/podman`, with `crun`, `conmon` and the helper binaries at the paths Podman's package installs (`/usr/bin/crun`, `/usr/bin/conmon`, `/usr/libexec/podman`). Docker and containerd are not supported. Older than `5.8.0`, and any pre-release of `5.8.0`, refuse. `5.9.0` or later, or another pre-release, starts with a warning at every start that the release is untested. `podman info` must report `rootless: true`.
+- **catatonit**, at `/usr/libexec/podman/catatonit` or `/usr/bin/catatonit` (the `catatonit` package on Enterprise Linux, Debian and Ubuntu). Rootless Podman runs it as each launch's pause process, and the helper ends that process by its name when the launch ends; Podman's own fallback pause process has another name, so without catatonit start is refused.
 - **Subordinate ids for the helper's uid.** Rootless Podman maps the container's users through ranges in `/etc/subuid` and `/etc/subgid`, using the setuid `newuidmap` and `newgidmap` (the `shadow-utils` package on Enterprise Linux, `uidmap` on Debian and Ubuntu). Give the helper's account a range in both files, for example `sudo usermod --add-subuids 165536-231071 --add-subgids 165536-231071 <account>`, and check that `podman info` as that account lists more than one id under `idMappings`. Without them start is refused.
 - **cgroup v2 with a delegated subtree.** The helper's unit needs `Delegate=yes`. At start the helper moves itself into a `helper` leaf of its unit's cgroup and enables the `cpu`, `memory` and `pids` controllers on the unit's cgroup, and each launch gets its own `launch-<id>` cgroup beneath it. A host on cgroup v1, or a unit without delegation, refuses start.
 - **`cosign` 3 at `/usr/bin/cosign`**, while the SBOM check is on (`images.sbom: true`, the default). Install it from your distribution's package or from the upstream release, verifying it as cosign's own release documentation describes. With the SBOM check off, a tool entry with `image.verify.sbom: required` still turns it on for its own launches, so the helper also probes `cosign` whenever `images.keys` holds a `cosign` key: a cosign of another major version refuses start, and with none installed such an entry's launches are refused `Image`. With the SBOM check off and no `cosign` key, `cosign` is never run.
