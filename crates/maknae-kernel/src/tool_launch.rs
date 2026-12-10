@@ -10,7 +10,7 @@ use maknae_config::{
     Rendered, Shape, Site, ToolCommand, ToolEntry, ToolNetwork, ToolWorkspaceAccess, Value,
 };
 use maknae_forge::CredentialForge;
-use maknae_proto::launch::VIA_PROXY;
+use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_proto::{ForgeOp, ForgeOps, WireAttr, WireObligation};
 use maknae_security::{
     tool_launch as key, AttrValue, Attributes, Obligation, TOOL_MODE_OPEN, TOOL_MODE_POSITIONAL,
@@ -119,7 +119,7 @@ fn fixed(launch: &Launch) -> Result<Attributes, NoImage> {
         AttrValue::Bool(entry.executes_workspace),
     );
     let (via, sites) = match &entry.network {
-        ToolNetwork::None => ("none", Default::default()),
+        ToolNetwork::None => (VIA_NONE, Default::default()),
         ToolNetwork::Proxy { sites } => (VIA_PROXY, sites.iter().map(Site::canonical).collect()),
     };
     p.insert(key::NETWORK_VIA, text(via));

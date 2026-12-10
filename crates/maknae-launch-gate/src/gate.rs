@@ -9,9 +9,9 @@ use maknae_config::AgentId;
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_io::IoError;
 use maknae_proto::launch::{
-    CREDENTIAL_DELIVERY, DEADLINE, FILES_PATH, IMAGE_CREDENTIAL, IMAGE_CREDENTIAL_DELIVERY,
-    INVOCATION_ID, ISSUED, NETWORK_VIA, PULL, SUBJECT_UID, TASK, VIA_PROXY, WORKSPACE_DEV,
-    WORKSPACE_INO, WORKSPACE_ROOT,
+    CREDENTIAL_DELIVERY, DEADLINE, FILES_PATH, FILES_SHA256, IMAGE_CREDENTIAL,
+    IMAGE_CREDENTIAL_DELIVERY, INVOCATION_ID, ISSUED, NETWORK_VIA, PULL, STDIN_SHA256, SUBJECT_UID,
+    TASK, VIA_PROXY, WORKSPACE_DEV, WORKSPACE_INO, WORKSPACE_ROOT,
 };
 use maknae_proto::{
     is_identity_hex, HelperNotice, InvocationId, LaunchSeq, LauncherId, Notice, StopScope, TaskId,
@@ -805,14 +805,14 @@ fn signed_list<'a>(signed: &'a WireObligation, key: &str) -> Option<&'a [String]
 }
 
 fn inputs_match(signed: &WireObligation, inputs: &LaunchInputs) -> bool {
-    let stdin = match (signed.params.get("stdin.sha256"), &inputs.stdin) {
+    let stdin = match (signed.params.get(STDIN_SHA256), &inputs.stdin) {
         (None, None) => true,
         (Some(WireAttr::Str(want)), Some(got)) => *want == sha256_hex(got),
         _ => false,
     };
     let (Some(paths), Some(hashes)) = (
         signed_list(signed, FILES_PATH),
-        signed_list(signed, "files.sha256"),
+        signed_list(signed, FILES_SHA256),
     ) else {
         return false;
     };

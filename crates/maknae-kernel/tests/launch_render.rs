@@ -386,6 +386,8 @@ fn the_launch_keys_the_gate_checks_are_the_keys_the_kernel_signs() {
         (proto::WORKSPACE_DEV, signed::WORKSPACE_DEV),
         (proto::WORKSPACE_INO, signed::WORKSPACE_INO),
         (proto::FILES_PATH, signed::FILES_PATH),
+        (proto::STDIN_SHA256, signed::STDIN_SHA256),
+        (proto::FILES_SHA256, signed::FILES_SHA256),
     ] {
         assert_eq!(gate, kernel);
     }

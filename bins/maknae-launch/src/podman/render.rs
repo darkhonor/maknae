@@ -4,7 +4,9 @@
 use maknae_config::SLOT_FILE_DIR;
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
+use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_proto::{WireAttr, WireObligation};
+use maknae_security::tool_launch;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -27,28 +29,28 @@ pub const RESERVED: [&str; 7] = [
 ];
 
 pub const RENDERED: [&str; 22] = [
-    "image.ref",
-    "isolation",
-    "network.via",
-    "workspace.mode",
-    "workspace.root",
-    "workspace.mask",
-    "executes_workspace",
-    "resources.cpus",
-    "resources.memory",
-    "program",
-    "argv",
-    "stdin.sha256",
-    "files.path",
-    "files.sha256",
-    "volumes.name",
-    "volumes.access",
-    "volumes.scope",
-    "volumes.path",
-    "ephemeral.path",
-    "task.partition",
-    "task",
-    "conversation",
+    tool_launch::IMAGE_REF,
+    tool_launch::ISOLATION,
+    tool_launch::NETWORK_VIA,
+    tool_launch::WORKSPACE_MODE,
+    tool_launch::WORKSPACE_ROOT,
+    tool_launch::WORKSPACE_MASK,
+    tool_launch::EXECUTES_WORKSPACE,
+    tool_launch::RESOURCES_CPUS,
+    tool_launch::RESOURCES_MEMORY,
+    tool_launch::PROGRAM,
+    tool_launch::ARGV,
+    tool_launch::STDIN_SHA256,
+    tool_launch::FILES_PATH,
+    tool_launch::FILES_SHA256,
+    tool_launch::VOLUMES_NAME,
+    tool_launch::VOLUMES_ACCESS,
+    tool_launch::VOLUMES_SCOPE,
+    tool_launch::VOLUMES_PATH,
+    tool_launch::EPHEMERAL_PATH,
+    tool_launch::TASK_PARTITION,
+    tool_launch::TASK,
+    tool_launch::CONVERSATION,
 ];
 
 pub const CHECKED: [&str; 13] = [
@@ -303,13 +305,13 @@ fn memory_bytes(value: &str) -> Result<u64, RenderRefusal> {
         "Mi" | "MiB" => (1024, 2),
         "Gi" | "GiB" => (1024, 3),
         "Ti" | "TiB" => (1024, 4),
-        _ => return Err(RenderRefusal::Malformed("resources.memory")),
+        _ => return Err(RenderRefusal::Malformed(tool_launch::RESOURCES_MEMORY)),
     };
     n.parse::<u64>()
         .ok()
         .filter(|n| *n > 0)
         .and_then(|n| n.checked_mul(base.pow(power)))
-        .ok_or(RenderRefusal::Malformed("resources.memory"))
+        .ok_or(RenderRefusal::Malformed(tool_launch::RESOURCES_MEMORY))
 }
 
 fn cpus(value: &str) -> Result<&str, RenderRefusal> {
@@ -321,7 +323,7 @@ fn cpus(value: &str) -> Result<&str, RenderRefusal> {
     if digits(whole) && frac.is_none_or(digits) && parts.next().is_none() && nonzero {
         return Ok(value);
     }
-    Err(RenderRefusal::Malformed("resources.cpus"))
+    Err(RenderRefusal::Malformed(tool_launch::RESOURCES_CPUS))
 }
 
 pub fn image_by_digest(image: &str) -> Result<&str, RenderRefusal> {
@@ -354,7 +356,10 @@ fn workspace_root<'a>(
     p: &Params<'a>,
     layout: &Layout,
 ) -> Result<Option<(&'a str, &'static str)>, RenderRefusal> {
-    let (root, access) = match (p.need("workspace.mode")?, p.str("workspace.root")?) {
+    let (root, access) = match (
+        p.need(tool_launch::WORKSPACE_MODE)?,
+        p.str(tool_launch::WORKSPACE_ROOT)?,
+    ) {
         ("none", None) => return Ok(None),
         ("ro", Some(root)) => (root, "ro"),
         ("rw", Some(root)) => (root, "rw"),
@@ -420,7 +425,7 @@ fn input_path<'a>(
     taken: &[&str],
 ) -> Result<&'a str, RenderRefusal> {
     if !plain_absolute(path) {
-        return Err(RenderRefusal::Malformed("files.path"));
+        return Err(RenderRefusal::Malformed(tool_launch::FILES_PATH));
     }
     let slot = path != SLOT_FILE_DIR && within(path, SLOT_FILE_DIR);
     let reserved = !slot && RESERVED.iter().any(|r| overlaps(path, r));
@@ -444,10 +449,10 @@ fn input_args<'a>(
     mut taken: Vec<&'a str>,
     args: &mut Vec<OsString>,
 ) -> Result<(), RenderRefusal> {
-    let paths = p.list("files.path")?;
-    let hashes = p.list("files.sha256")?;
+    let paths = p.list(tool_launch::FILES_PATH)?;
+    let hashes = p.list(tool_launch::FILES_SHA256)?;
     if paths.len() != hashes.len() {
-        return Err(RenderRefusal::Malformed("files.sha256"));
+        return Err(RenderRefusal::Malformed(tool_launch::FILES_SHA256));
     }
     for (path, hash) in paths.iter().zip(hashes) {
         let path = input_path(path, workspace, &taken)?;
@@ -456,7 +461,7 @@ fn input_args<'a>(
             .inputs
             .iter()
             .find(|(digest, _)| digest == hash)
-            .ok_or(RenderRefusal::Malformed("files.sha256"))?;
+            .ok_or(RenderRefusal::Malformed(tool_launch::FILES_SHA256))?;
         args.push(bind(placed, Path::new(path), READ_ONLY)?);
     }
     if let Some(dir) = &placement.credentials {
@@ -475,18 +480,18 @@ fn mount_targets<'a>(
     p: &Params<'a>,
     workspace: Option<&str>,
 ) -> Result<Vec<&'a str>, RenderRefusal> {
-    let names = p.list("volumes.name")?;
-    let paths = p.list("volumes.path")?;
+    let names = p.list(tool_launch::VOLUMES_NAME)?;
+    let paths = p.list(tool_launch::VOLUMES_PATH)?;
     if [
-        p.list("volumes.access")?.len(),
-        p.list("volumes.scope")?.len(),
+        p.list(tool_launch::VOLUMES_ACCESS)?.len(),
+        p.list(tool_launch::VOLUMES_SCOPE)?.len(),
         paths.len(),
     ] != [names.len(); 3]
     {
         return Err(RenderRefusal::Volume);
     }
     let mut taken: Vec<&str> = Vec::new();
-    for path in p.list("ephemeral.path")?.iter().chain(paths) {
+    for path in p.list(tool_launch::EPHEMERAL_PATH)?.iter().chain(paths) {
         let path = mount_path(path, workspace)?;
         if taken.iter().any(|t| overlaps(t, path)) {
             return Err(RenderRefusal::Volume);
@@ -503,10 +508,10 @@ struct Volume<'a> {
 }
 
 fn volumes<'a>(p: &Params<'a>) -> Result<Vec<Volume<'a>>, RenderRefusal> {
-    let names = p.list("volumes.name")?;
-    let access = p.list("volumes.access")?;
-    let scopes = p.list("volumes.scope")?;
-    let paths = p.list("volumes.path")?;
+    let names = p.list(tool_launch::VOLUMES_NAME)?;
+    let access = p.list(tool_launch::VOLUMES_ACCESS)?;
+    let scopes = p.list(tool_launch::VOLUMES_SCOPE)?;
+    let paths = p.list(tool_launch::VOLUMES_PATH)?;
     let mut out = Vec::new();
     for (((name, access), scope), path) in names.iter().zip(access).zip(scopes).zip(paths) {
         let access = match access.as_str() {
@@ -514,8 +519,8 @@ fn volumes<'a>(p: &Params<'a>) -> Result<Vec<Volume<'a>>, RenderRefusal> {
             _ => return Err(RenderRefusal::Volume),
         };
         let key = match scope.as_str() {
-            "tasker" => tasker_key(p.str("task.partition")?)?,
-            "task" => task_key(p.str("task")?, p.str("conversation")?)?,
+            "tasker" => tasker_key(p.str(tool_launch::TASK_PARTITION)?)?,
+            "task" => task_key(p.str(tool_launch::TASK)?, p.str(tool_launch::CONVERSATION)?)?,
             _ => return Err(RenderRefusal::Volume),
         };
         out.push(Volume {
@@ -535,7 +540,7 @@ pub fn volume_dirs(signed: &WireObligation) -> Result<Vec<PathBuf>, RenderRefusa
 }
 
 fn mount_args(p: &Params, layout: &Layout, args: &mut Vec<OsString>) -> Result<(), RenderRefusal> {
-    for path in p.list("ephemeral.path")? {
+    for path in p.list(tool_launch::EPHEMERAL_PATH)? {
         separator_free(OsStr::new(path))?;
         args.push(arg(&[
             text("--tmpfs="),
@@ -604,15 +609,15 @@ fn baseline_args(base: &Baseline, layout: &Layout, name: &str) -> Vec<OsString> 
 }
 
 fn sandbox(p: &Params) -> Result<(), RenderRefusal> {
-    match p.need("isolation")? {
+    match p.need(tool_launch::ISOLATION)? {
         "container" => {}
         "vm" => return Err(RenderRefusal::Vm),
-        _ => return Err(RenderRefusal::Malformed("isolation")),
+        _ => return Err(RenderRefusal::Malformed(tool_launch::ISOLATION)),
     }
-    match p.need("network.via")? {
-        "none" => Ok(()),
-        "maknae-proxy" => Err(RenderRefusal::Relay),
-        _ => Err(RenderRefusal::Malformed("network.via")),
+    match p.need(tool_launch::NETWORK_VIA)? {
+        VIA_NONE => Ok(()),
+        VIA_PROXY => Err(RenderRefusal::Relay),
+        _ => Err(RenderRefusal::Malformed(tool_launch::NETWORK_VIA)),
     }
 }
 
@@ -624,7 +629,7 @@ pub fn render(
     masks: &MaskSet,
     name: &str,
 ) -> Result<Vec<OsString>, RenderRefusal> {
-    if signed.id != "tool.launch" {
+    if signed.id != tool_launch::ID {
         return Err(RenderRefusal::Malformed("id"));
     }
     if let Some(key) = signed.params.keys().find(|k| !is_classified(k)) {
@@ -635,12 +640,12 @@ pub fn render(
     }
     let p = Params(&signed.params);
     sandbox(&p)?;
-    let image = image_by_digest(p.need("image.ref")?)?;
-    let program = p.need("program")?;
-    let argv = p.list("argv")?;
+    let image = image_by_digest(p.need(tool_launch::IMAGE_REF)?)?;
+    let program = p.need(tool_launch::PROGRAM)?;
+    let argv = p.list(tool_launch::ARGV)?;
     let mut args = global_args(layout)?;
     args.extend(baseline_args(base, layout, name));
-    match (p.str("stdin.sha256")?, &placement.stdin) {
+    match (p.str(tool_launch::STDIN_SHA256)?, &placement.stdin) {
         (Some(_), Some(_)) => args.push("--interactive".into()),
         (None, None) => {}
         _ => return Err(RenderRefusal::Stdin),
@@ -653,10 +658,10 @@ pub fn render(
         text("--workdir="),
         text(workspace.as_deref().unwrap_or(CONTAINER_HOME)),
     ]));
-    if let Some(value) = p.str("resources.cpus")? {
+    if let Some(value) = p.str(tool_launch::RESOURCES_CPUS)? {
         args.push(format!("--cpus={}", cpus(value)?).into());
     }
-    if let Some(value) = p.str("resources.memory")? {
+    if let Some(value) = p.str(tool_launch::RESOURCES_MEMORY)? {
         args.push(format!("--memory={}", memory_bytes(value)?).into());
     }
     args.push(image.into());

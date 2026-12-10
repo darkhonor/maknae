@@ -23,6 +23,7 @@ use maknae_io::program::Program;
 use maknae_io::Anchor;
 use maknae_launch_gate::CutHandle;
 use maknae_proto::{WireAttr, WireObligation};
+use maknae_security::tool_launch;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -536,8 +537,12 @@ impl Podman {
     fn input_files<'r>(
         req: &'r LaunchRequest<'_>,
     ) -> Result<Vec<(&'r str, &'r [u8])>, TargetError> {
-        let paths = list_param(req.signed, "files.path", TargetError::Placement)?;
-        let digests = list_param(req.signed, "files.sha256", TargetError::Placement)?;
+        let paths = list_param(req.signed, tool_launch::FILES_PATH, TargetError::Placement)?;
+        let digests = list_param(
+            req.signed,
+            tool_launch::FILES_SHA256,
+            TargetError::Placement,
+        )?;
         let mut files = Vec::new();
         for (path, bytes) in &req.inputs.files {
             let i = paths
@@ -577,7 +582,7 @@ impl Podman {
             return Ok(MaskSet::default());
         };
         let ws = req.workspace.ok_or(TargetError::Mask)?;
-        let globs = list_param(req.signed, "workspace.mask", TargetError::Mask)?
+        let globs = list_param(req.signed, tool_launch::WORKSPACE_MASK, TargetError::Mask)?
             .iter()
             .map(|p| PathGlob::parse(p))
             .collect::<Result<Vec<_>, _>>()
