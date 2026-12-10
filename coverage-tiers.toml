@@ -1748,6 +1748,11 @@ anchor = "Ok(()) => ExitCode::SUCCESS,"
 why = "run returns Ok only when the helper has served and gone idle, which needs the root-owned /etc/maknae a test cannot create; every check run makes before that is reached through boot.rs and serve.rs, which are T1 and tested"
 
 [[exception]]
+path = "bins/maknae-launch/src/relay.rs"
+anchor = "maknae_io::deny_core_dumps().map_err("
+why = "the relay subcommand's deny_core_dumps fails only when the kernel refuses this process's own setrlimit or prctl; its error mapping is a message. deny_core_dumps itself is tested in maknae-io"
+
+[[exception]]
 path = "bins/maknae-launch/src/start.rs"
 anchor = "maknae_io::deny_core_dumps().map_err("
 why = "deny_core_dumps fails only when the kernel refuses this process's own setrlimit or prctl; its error mapping is a message. deny_core_dumps itself is tested in maknae-io"

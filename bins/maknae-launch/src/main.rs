@@ -7,7 +7,9 @@ fn main() -> ExitCode {
     let started: Result<(), String> = Err("tool execution is not built on macOS (#478)".into());
     #[cfg(target_os = "linux")]
     let started = match std::env::args().nth(1).as_deref() {
-        Some(maknae_launch::relay::SUBCOMMAND) => relay(),
+        Some(maknae_launch::relay::SUBCOMMAND) => {
+            maknae_launch::relay::start(std::env::args().skip(2), maknae_io::cgroup::join)
+        }
         _ => maknae_launch::start::run(),
     };
     match started {
@@ -17,12 +19,4 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn relay() -> Result<(), String> {
-    use maknae_launch::relay;
-    maknae_io::deny_core_dumps().map_err(|e| format!("core dumps cannot be denied: {e}"))?;
-    let args = relay::parse_args(std::env::args().skip(2))?;
-    relay::run(args, maknae_io::cgroup::join)
 }

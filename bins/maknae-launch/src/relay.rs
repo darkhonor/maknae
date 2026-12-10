@@ -56,6 +56,14 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<RelayArgs, S
     }
 }
 
+pub fn start(
+    args: impl IntoIterator<Item = String>,
+    join: impl FnOnce(&str) -> io::Result<()>,
+) -> Result<(), String> {
+    maknae_io::deny_core_dumps().map_err(|e| format!("core dumps cannot be denied: {e}"))?;
+    run(parse_args(args)?, join)
+}
+
 /// Joins its cgroup before anything else, so the launch's end kills it.
 pub fn run(args: RelayArgs, join: impl FnOnce(&str) -> io::Result<()>) -> Result<(), String> {
     join(&args.cgroup).map_err(|e| format!("cannot join {}: {e}", args.cgroup))?;

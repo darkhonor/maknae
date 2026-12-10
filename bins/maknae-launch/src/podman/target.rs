@@ -3144,6 +3144,78 @@ mod tests {
     }
 
     #[test]
+    fn a_fixed_site_loads_what_it_was_given_at_every_launch() {
+        let given = LaunchFile {
+            allow_unencrypted_swap: true,
+            ..LaunchFile::default()
+        };
+        let site = Site::fixed(given.clone());
+        assert_eq!(site.load(), Ok(given.clone()));
+        assert_eq!(site.load(), Ok(given));
+    }
+
+    #[test]
+    fn a_launch_file_is_read_only_through_the_root_file_loader() {
+        use std::os::unix::fs::MetadataExt;
+        let at = std::env::temp_dir().join(format!("maknae_808_site_{}", std::process::id()));
+        std::fs::write(&at, "schema_version: 1\n").unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let root = std::fs::metadata(&at).unwrap().uid() == 0;
+        let loaded = Site::file(at.clone(), true).load();
+        std::fs::remove_file(&at).unwrap();
+        match root {
+            true => assert_eq!(loaded, Ok(LaunchFile::default())),
+            false => assert_eq!(loaded, Err(TargetError::Image)),
+        }
+    }
+
+    fn obligation(rig: &Rig, params: &[(&str, Option<WireAttr>)]) -> WireObligation {
+        let mut ob = rig.unsigned(1, None);
+        for (k, v) in params {
+            match v {
+                Some(v) => ob.params.insert((*k).into(), v.clone()),
+                None => ob.params.remove(*k),
+            };
+        }
+        ob
+    }
+
+    #[test]
+    fn the_network_route_is_proxy_or_none_and_nothing_else() {
+        let rig = rig();
+        for (via, want) in [
+            (Some(s(VIA_PROXY)), Ok(true)),
+            (Some(s(VIA_NONE)), Ok(false)),
+            (None, Err(TargetError::Render)),
+            (Some(s("direct")), Err(TargetError::Render)),
+            (Some(l(&[VIA_PROXY])), Err(TargetError::Render)),
+        ] {
+            let ob = obligation(&rig, &[(tool_launch::NETWORK_VIA, via.clone())]);
+            assert_eq!(Podman::proxied(&ob), want, "{via:?}");
+        }
+    }
+
+    #[test]
+    fn the_signed_image_must_be_a_string_pinned_by_digest() {
+        let rig = rig();
+        let pinned = format!("reg.example/rust@sha256:{}", "a".repeat(64));
+        let ob = obligation(&rig, &[(tool_launch::IMAGE_REF, Some(s(&pinned)))]);
+        assert_eq!(Podman::image_ref(&ob), Ok(pinned.as_str()));
+        for image in [
+            None,
+            Some(s("reg.example/rust:latest")),
+            Some(l(&[&pinned])),
+        ] {
+            let ob = obligation(&rig, &[(tool_launch::IMAGE_REF, image.clone())]);
+            assert_eq!(
+                Podman::image_ref(&ob),
+                Err(TargetError::Render),
+                "{image:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_ref_not_spelled_as_its_resolution_is_refused_before_render() {
         let pinned = |name: &str| format!("{name}@sha256:{}", "a".repeat(64));
         let resolved = |registry: &str| Resolution {
