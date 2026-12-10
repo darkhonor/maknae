@@ -194,7 +194,7 @@ mod fake {
     impl ExecChild for FakeChild {
         fn wait(&mut self) -> BoxFuture<'_, io::Result<Option<i32>>> {
             Box::pin(async move {
-                if self.code.is_none() && !self.killed {
+                if let (None, false) = (self.code, self.killed) {
                     std::future::pending::<()>().await;
                 }
                 Ok(self.code)
@@ -210,15 +210,10 @@ mod fake {
 
         fn line(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>> {
             Box::pin(async move {
-                if self.stdout.is_empty() {
-                    std::future::pending::<()>().await;
-                }
-                let end = self
-                    .stdout
-                    .iter()
-                    .position(|b| *b == b'\n')
-                    .map_or(self.stdout.len(), |at| at + 1)
-                    .min(MAX_LINE);
+                let Some(first) = self.stdout.split_inclusive(|b| *b == b'\n').next() else {
+                    return std::future::pending().await;
+                };
+                let end = first.len().min(MAX_LINE);
                 Ok(self.stdout.drain(..end).collect())
             })
         }

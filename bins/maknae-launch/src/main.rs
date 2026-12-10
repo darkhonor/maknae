@@ -6,12 +6,7 @@ fn main() -> ExitCode {
     #[cfg(not(target_os = "linux"))]
     let started: Result<(), String> = Err("tool execution is not built on macOS (#478)".into());
     #[cfg(target_os = "linux")]
-    let started = match std::env::args().nth(1).as_deref() {
-        Some(maknae_launch::relay::SUBCOMMAND) => {
-            maknae_launch::relay::start(std::env::args().skip(2), maknae_io::cgroup::join)
-        }
-        _ => maknae_launch::start::run(),
-    };
+    let started = maknae_launch::start::dispatch(std::env::args());
     match started {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

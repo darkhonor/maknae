@@ -1,3 +1,10 @@
+pub fn dispatch(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    match args.nth(1).as_deref() {
+        Some(crate::relay::SUBCOMMAND) => crate::relay::start(args, maknae_io::cgroup::join),
+        _ => run(),
+    }
+}
+
 pub fn run() -> Result<(), String> {
     maknae_io::deny_core_dumps().map_err(|e| format!("core dumps cannot be denied: {e}"))?;
     let dirs = crate::boot::parse_args(std::env::args().skip(1))?;
