@@ -657,8 +657,19 @@ impl Recorder {
     fn cosigns(&self) -> Vec<ExecSpec> {
         self.calls()
             .into_iter()
-            .filter(|c| c.program == Program::Cosign)
+            .filter(|c| {
+                c.program == Program::Cosign && c.args.first().is_some_and(|a| a != "version")
+            })
             .collect()
+    }
+
+    fn cosign_probes(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|c| {
+                c.program == Program::Cosign && c.args.first().is_some_and(|a| a == "version")
+            })
+            .count()
     }
 }
 
@@ -1917,6 +1928,11 @@ async fn a_signed_image_passes_the_signature_check() {
     let (recorder, h) = recorded(site(true, false, &["site.pub"]));
     let exit = h.run(h.launch(20, "touch ran", &[])).await;
     assert_eq!(exit, LaunchExit::Code(0));
+    assert_eq!(
+        recorder.cosign_probes(),
+        1,
+        "a cosign key runs the version gate"
+    );
     assert!(h.ws.join("ran").exists());
     let pulls = recorder.pulls();
     assert_eq!(pulls.len(), 1);

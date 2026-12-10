@@ -787,7 +787,7 @@ impl Exec for Pulls {
         spec: ExecSpec,
         limited: Limited,
     ) -> BoxFuture<'_, std::io::Result<ExecOutput>> {
-        if spec.program == Program::Cosign {
+        if spec.program == Program::Cosign && spec.args.first().is_some_and(|a| a != "version") {
             *self.1.lock().unwrap() += 1;
         }
         let policy = spec
