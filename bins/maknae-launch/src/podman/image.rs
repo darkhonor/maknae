@@ -129,8 +129,6 @@ fn attestation(dirs: &SpawnDirs, wanted: &Wanted<'_>, at: &Attestation<'_>) -> E
     let plain_http = false;
     if at.endpoint.scheme == Scheme::Http || plain_http {
         args.push("--allow-http-registry=true".into());
-    }
-    if at.endpoint.insecure() || plain_http {
         args.push("--allow-insecure-registry=true".into());
     }
     let certs = dirs.config.join(CERTS_D).join(at.endpoint.host_port());
@@ -238,9 +236,6 @@ registries:
         ca_file: /etc/maknae/registries/ca.pem
         cert_file: /etc/maknae/registries/client.pem
         key_file: /etc/maknae/registries/client.key
-    "reg.example":
-      tls:
-        insecure_skip_verify: true
 "#;
 
     fn resolution(site: &str) -> Resolution {
@@ -408,7 +403,7 @@ registries:
     }
 
     #[tokio::test]
-    async fn cosign_allows_http_only_for_an_http_endpoint_and_insecure_for_either() {
+    async fn cosign_allows_http_and_insecure_only_for_an_http_endpoint() {
         let res = resolution(SITE);
         let e = exec(|a| a.iter().any(|x| x == "verify-attestation"));
         let _ = go_at(&e, checks(false, true), &keys(), &res).await;
@@ -423,7 +418,6 @@ registries:
             let insecure = !target.starts_with("mirror.lab.example:5000/");
             let want: &[&String] = match host.as_str() {
                 "cache.lab.example:8080" => &[&http, &skip],
-                "reg.example" => &[&skip],
                 _ => &[],
             };
             let got: Vec<&String> = args.iter().filter(|a| **a == http || **a == skip).collect();

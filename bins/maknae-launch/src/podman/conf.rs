@@ -2,7 +2,7 @@
 //! spawn gets, so nothing of the subject's reaches Podman or cosign (#807).
 
 use super::network::HOST_LOOPBACK_GUEST;
-use maknae_config::{Endpoint, KeyFormat, Resolution, SiteKey};
+use maknae_config::{Endpoint, KeyFormat, Resolution, Scheme, SiteKey};
 use maknae_io::Zeroizing;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -184,9 +184,9 @@ fn location(e: &Endpoint) -> String {
 }
 
 fn insecure(e: &Endpoint) -> &'static str {
-    match e.insecure() {
-        true => "insecure = true\n",
-        false => "",
+    match e.scheme {
+        Scheme::Http => "insecure = true\n",
+        Scheme::Https => "",
     }
 }
 
@@ -194,11 +194,11 @@ fn insecure(e: &Endpoint) -> &'static str {
 /// containers/image honours after its mirrors (probed live on Podman 5.8.2, #808).
 pub fn registries_conf_for(res: &Resolution) -> String {
     let mut out = registries_conf();
-    if res.mirrors.is_empty() && res.default.as_ref().is_none_or(|d| !d.insecure()) {
+    if res.mirrors.is_empty() {
         return out;
     }
     let upstream = match &res.default {
-        Some(default) => format!("location = {}\n{}", location(default), insecure(default)),
+        Some(default) => format!("location = {}\n", location(default)),
         None => format!(
             "location = {}\nblocked = true\n",
             toml_str(&format!("{}/{}", res.registry, res.repository))
@@ -741,7 +741,6 @@ registries:
     "reg.example":
       tls:
         ca_file: /etc/maknae/registries/reg-ca.pem
-        insecure_skip_verify: true
 "#;
 
     fn resolved(site: &str, image: &str) -> Resolution {
@@ -787,16 +786,10 @@ registries:
     }
 
     #[test]
-    fn an_insecure_endpoint_renders_insecure_true() {
-        let res = resolved(SITE, "reg.example/team/tool");
+    fn only_an_http_endpoint_renders_insecure_true() {
         assert_eq!(
-            registries_conf_for(&res),
-            format!(
-                "{FIXED}\n[[registry]]\n\
-                 prefix = \"reg.example/team/tool\"\n\
-                 location = \"reg.example/team/tool\"\n\
-                 insecure = true\n"
-            )
+            registries_conf_for(&resolved(SITE, "reg.example/team/tool")),
+            FIXED
         );
         let res = resolved(SITE, "docker.io/library/alpine");
         let conf = registries_conf_for(&res);

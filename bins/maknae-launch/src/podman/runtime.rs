@@ -1595,11 +1595,8 @@ registries:
     docker.io:
       endpoint: ["http://cache.lab.example:8080", "https://harbor.lab.example"]
     ghcr.io:
-      endpoint: ["http://cache.lab.example:8080"]
+      endpoint: ["http://cache.lab.example:8080", "http://plain.lab.example"]
   configs:
-    "harbor.lab.example":
-      tls:
-        insecure_skip_verify: true
     "quay.io":
       tls:
         ca_file: /etc/maknae/registries/quay.pem
@@ -1607,8 +1604,8 @@ registries:
         )
         .unwrap();
         let want = vec![
-            Warning::InsecureRegistry("harbor.lab.example".into()),
             Warning::InsecureRegistry("http://cache.lab.example:8080".into()),
+            Warning::InsecureRegistry("http://plain.lab.example".into()),
         ];
         assert_eq!(check(&facts(), &insecure), Ok(want));
         assert_eq!(check(&facts(), &site()), Ok(vec![]));

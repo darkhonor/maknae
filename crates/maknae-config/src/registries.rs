@@ -137,10 +137,6 @@ impl Endpoint {
             None => self.host.clone(),
         }
     }
-
-    pub fn insecure(&self) -> bool {
-        self.scheme == Scheme::Http || self.tls.insecure_skip_verify
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -357,7 +353,37 @@ impl Registries {
         })
     }
 
-    /// For a human-facing warning only; `resolve` and `Endpoint::insecure` decide.
+    /// An `https://` endpoint whose TLS `resolve` takes from the `configs` entry `key`.
+    fn https_reached_by(&self, key: &str) -> Option<String> {
+        let applies = |host_port: &str| {
+            let k = canonical_key(host_port);
+            k == key || (key == WILDCARD && !self.configs.contains_key(k))
+        };
+        let mirrored = self.mirrors.iter().flat_map(|(registry, m)| {
+            m.endpoints
+                .iter()
+                .filter(move |e| !e.is_default_of(registry))
+        });
+        for e in mirrored {
+            if e.scheme == Scheme::Https && applies(&e.host_port()) {
+                return Some(format!("endpoint 'https://{}'", e.host_port()));
+            }
+        }
+        let defaults_off = |registry: &str| {
+            self.disable_default_endpoint
+                && (self.mirrors.contains_key(registry) || self.mirrors.contains_key(WILDCARD))
+        };
+        match key {
+            WILDCARD if !defaults_off(WILDCARD) => Some(
+                "the default https endpoint of every registry without an entry of its own".into(),
+            ),
+            WILDCARD => None,
+            _ if !defaults_off(key) => Some(format!("the default endpoint 'https://{key}'")),
+            _ => None,
+        }
+    }
+
+    /// For a human-facing warning only; `resolve` decides.
     pub fn insecure_entries(&self) -> Vec<String> {
         let mut entries: Vec<String> = self
             .mirrors
@@ -365,12 +391,6 @@ impl Registries {
             .flat_map(|m| &m.endpoints)
             .filter(|e| e.scheme == Scheme::Http)
             .map(|e| format!("http://{}", e.host_port()))
-            .chain(
-                self.configs
-                    .iter()
-                    .filter(|(_, t)| t.insecure_skip_verify)
-                    .map(|(k, _)| k.clone()),
-            )
             .collect();
         entries.sort();
         entries.dedup();
@@ -632,7 +652,7 @@ pub fn registries_from_value(v: &Value) -> Result<Registries, ConfigError> {
         Some(Value::Map(items)) => Ok(items.as_slice()),
         Some(_) => Err(err(format!("'registries.{name}' must be a mapping"))),
     };
-    Ok(Registries {
+    let out = Registries {
         disable_default_endpoint: boolean(
             m,
             "disable_default_endpoint",
@@ -641,7 +661,15 @@ pub fn registries_from_value(v: &Value) -> Result<Registries, ConfigError> {
         )?,
         mirrors: keyed(section("mirrors")?, "registries.mirrors", mirror)?,
         configs: keyed(section("configs")?, "registries.configs", config)?,
-    })
+    };
+    for (key, _) in out.configs.iter().filter(|(_, t)| t.insecure_skip_verify) {
+        if let Some(what) = out.https_reached_by(key) {
+            return Err(err(format!(
+                "'registries.configs' tls insecure_skip_verify for '{key}' reaches {what}, which Podman would then also pull from over plaintext HTTP; supply the registry's CA with tls.ca_file instead, or name the endpoint http:// (warned at every launch)"
+            )));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -810,9 +838,9 @@ configs:
 
     #[test]
     fn a_null_config_entry_is_empty() {
-        let r = ok("configs:\n  docker.io:\n  \"*\":\n    tls: {insecure_skip_verify: true}\n");
+        let r = ok("configs:\n  docker.io:\n  \"*\":\n    tls: {ca_file: /star.pem}\n");
         assert_eq!(r.configs["docker.io"], RegistryTls::default());
-        assert!(r.configs["*"].insecure_skip_verify);
+        assert_eq!(r.configs["*"].ca_file, Some("/star.pem".into()));
     }
 
     #[test]
@@ -931,7 +959,6 @@ configs:
         let d = r.default.unwrap();
         assert_eq!(d.host_port(), "harbor.lab:5000");
         assert_eq!((d.scheme, d.repository.as_str()), (Scheme::Https, "t/x"));
-        assert!(!d.insecure());
     }
 
     #[test]
@@ -1089,7 +1116,7 @@ configs:
             .resolve(&pinned("quay.io/a/b"))
             .unwrap();
         assert_eq!(r.mirrors.len(), 1);
-        assert!(r.mirrors[0].insecure());
+        assert_eq!(r.mirrors[0].scheme, Scheme::Http);
         let r = ok("mirrors:\n  docker.io: {endpoint: [\"https://index.docker.io\", \"https://docker.io\"]}\n")
             .resolve(&pinned("docker.io/library/x"))
             .unwrap();
@@ -1099,14 +1126,12 @@ configs:
     #[test]
     fn tls_comes_from_the_host_port_entry_then_star() {
         let r = ok(
-            "mirrors:\n  quay.io: {endpoint: [\"https://a.example:5000\", \"https://b.example\"]}\nconfigs:\n  \"a.example:5000\": {tls: {ca_file: /a.pem}}\n  \"*\": {tls: {insecure_skip_verify: true}}\n  quay.io: {tls: {ca_file: /q.pem}}\n",
+            "mirrors:\n  quay.io: {endpoint: [\"https://a.example:5000\", \"https://b.example\"]}\nconfigs:\n  \"a.example:5000\": {tls: {ca_file: /a.pem}}\n  \"*\": {tls: {ca_file: /star.pem}}\n  quay.io: {tls: {ca_file: /q.pem}}\n",
         )
         .resolve(&pinned("quay.io/a/b"))
         .unwrap();
         assert_eq!(r.mirrors[0].tls.ca_file, Some("/a.pem".into()));
-        assert!(!r.mirrors[0].tls.insecure_skip_verify);
-        assert_eq!(r.mirrors[1].tls.ca_file, None);
-        assert!(r.mirrors[1].tls.insecure_skip_verify && r.mirrors[1].insecure());
+        assert_eq!(r.mirrors[1].tls.ca_file, Some("/star.pem".into()));
         let d = r.default.unwrap();
         assert_eq!(d.tls.ca_file, Some("/q.pem".into()));
         let r = Registries::default()
@@ -1153,17 +1178,44 @@ configs:
     }
 
     #[test]
-    fn insecure_entries_name_configured_keys_and_http_endpoint_urls() {
+    fn insecure_entries_name_http_endpoint_urls() {
         assert!(ok(SPEC).insecure_entries().is_empty());
         let r = ok(
-            "mirrors:\n  a.io: {endpoint: [\"http://p.example:5000\", \"http://p.example:5000\", \"https://s.example\", \"http://q.example\"]}\nconfigs:\n  \"v.example\": {tls: {insecure_skip_verify: true}}\n  \"ok.example\": {tls: {insecure_skip_verify: false}}\n",
+            "disable_default_endpoint: true\nmirrors:\n  a.io: {endpoint: [\"http://p.example:5000\", \"http://p.example:5000\", \"https://s.example\", \"http://q.example\"]}\n  q.example: {endpoint: [\"http://q.example\"]}\nconfigs:\n  \"q.example\": {tls: {insecure_skip_verify: true}}\n  \"ok.example\": {tls: {insecure_skip_verify: false}}\n",
         );
         assert_eq!(
             r.insecure_entries(),
-            ["http://p.example:5000", "http://q.example", "v.example"]
+            ["http://p.example:5000", "http://q.example"]
         );
-        let star = ok("configs:\n  \"*\": {tls: {insecure_skip_verify: true}}\n");
-        assert_eq!(star.insecure_entries(), ["*"]);
+    }
+
+    #[test]
+    fn insecure_skip_verify_is_refused_where_it_reaches_an_https_endpoint() {
+        let refused = [
+            ("configs: {\"*\": {tls: {insecure_skip_verify: true}}}\n", "*", "the default https endpoint of every registry without an entry of its own".to_string()),
+            ("configs: {v.example: {tls: {insecure_skip_verify: true}}}\n", "v.example", "the default endpoint 'https://v.example'".to_string()),
+            ("disable_default_endpoint: true\nmirrors:\n  quay.io: {endpoint: [\"https://m.example:443\"]}\n  m.example: {endpoint: [\"http://c.example\"]}\nconfigs: {m.example: {tls: {insecure_skip_verify: true}}}\n", "m.example", "endpoint 'https://m.example:443'".to_string()),
+            ("disable_default_endpoint: true\nmirrors:\n  \"*\": {endpoint: [\"http://c.example\", \"https://s.example\"]}\nconfigs: {\"*\": {tls: {insecure_skip_verify: true}}}\n", "*", "endpoint 'https://s.example'".to_string()),
+            ("mirrors:\n  c.example: {endpoint: [\"http://c.example\"]}\nconfigs: {c.example: {tls: {insecure_skip_verify: true}}}\n", "c.example", "the default endpoint 'https://c.example'".to_string()),
+        ];
+        for (text, key, what) in refused {
+            assert_eq!(
+                reason(reg(text)),
+                format!(
+                    "'registries.configs' tls insecure_skip_verify for '{key}' reaches {what}, which Podman would then also pull from over plaintext HTTP; supply the registry's CA with tls.ca_file instead, or name the endpoint http:// (warned at every launch)"
+                ),
+                "{text}"
+            );
+        }
+        for text in [
+            "disable_default_endpoint: true\nmirrors:\n  \"*\": {endpoint: [\"http://c.example:8080\"]}\nconfigs: {\"*\": {tls: {insecure_skip_verify: true}}}\n",
+            "disable_default_endpoint: true\nmirrors:\n  c.example:8080: {endpoint: [\"http://c.example:8080\"]}\nconfigs: {\"c.example:8080\": {tls: {insecure_skip_verify: true}}}\n",
+            "disable_default_endpoint: true\nmirrors:\n  \"*\": {endpoint: [\"http://c.example\", \"https://s.example\"]}\nconfigs:\n  s.example: {tls: {ca_file: /s.pem}}\n  \"*\": {tls: {insecure_skip_verify: true}}\n",
+            "configs: {v.example: {tls: {insecure_skip_verify: false}}}\n",
+            "disable_default_endpoint: true\nmirrors:\n  v.example: {endpoint: [\"https://v.example\", \"http://c.example\"]}\nconfigs: {v.example: {tls: {insecure_skip_verify: true}}}\n",
+        ] {
+            assert!(reg(text).is_ok(), "{text}");
+        }
     }
 
     #[test]
