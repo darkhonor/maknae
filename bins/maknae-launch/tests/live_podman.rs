@@ -340,6 +340,7 @@ struct Live {
     switches: Switches,
     served: JoinHandle<Result<(), ServeError>>,
     runtime: tempfile::TempDir,
+    _workspace: tempfile::TempDir,
     ws: PathBuf,
 }
 
@@ -499,7 +500,9 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
             volumes_path: state.join(VOLUMES),
         },
     };
-    let ws = rig.work_dir("ws");
+    let workspace = private();
+    let ws = workspace.path().canonicalize().unwrap().join("ws");
+    fs::create_dir(&ws).unwrap();
     label(&ws);
     let gid = fs::metadata(&ws).unwrap().gid();
     let switches = Switches::default();
@@ -532,6 +535,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         switches,
         served,
         runtime,
+        _workspace: workspace,
         ws,
     }
 }
@@ -1866,8 +1870,13 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
         h.rig.state_dir().join(VOLUMES),
     ];
     let launches = h.runtime.path().canonicalize().unwrap().join(LAUNCHES);
+    let runtime = vec![
+        h.runtime.path().canonicalize().unwrap(),
+        shared().store_runroot.clone(),
+        shared().store_tmp.clone(),
+    ];
     let mut everywhere = persistent.clone();
-    everywhere.push(launches.clone());
+    everywhere.extend(runtime.iter().cloned());
     let with_sentinel = |id: u8, script: &str, extra: &[(&str, WireAttr)]| {
         let mut launch = h.launch(
             id,
@@ -1903,7 +1912,7 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
             found(&persistent)
         );
         let own = launches.join(Live::hex(id));
-        let hits = found(std::slice::from_ref(&launches));
+        let hits = found(&runtime);
         assert!(
             !hits.is_empty(),
             "{id}: the placed credential is in the launch's tmpfs"
