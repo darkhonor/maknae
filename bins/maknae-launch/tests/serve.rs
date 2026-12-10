@@ -611,7 +611,8 @@ mod linux {
         assert_eq!(answer(&mut l), refused(LaunchRefusalCode::Busy));
         assert!(closed(&mut l));
         until("every target started", || h.scripted.starts() == 16);
-        assert_eq!(h.scripted.starts(), 16);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(h.scripted.starts(), 16, "never a 17th start");
         drop(running);
     }
 
