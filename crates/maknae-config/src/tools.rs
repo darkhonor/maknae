@@ -1180,6 +1180,9 @@ pub fn image_ref_ok(r: &str) -> bool {
     let Some((name, digest)) = r.split_once("@sha256:") else {
         return false;
     };
+    if docker_hub_short(name).is_some() {
+        return false;
+    }
     let slash = |c: char| c == '/';
     let first = name.split(slash).next().unwrap_or_default();
     let last = name.rsplit(slash).next().unwrap_or_default();
@@ -1192,6 +1195,13 @@ pub fn image_ref_ok(r: &str) -> bool {
         && digest
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// containers/image looks a one-component Docker Hub name up as `docker.io/library/<name>`,
+/// so a policy scoped to the name as written never matches it.
+fn docker_hub_short(name: &str) -> Option<&str> {
+    let (registry, rest) = name.split_once('/')?;
+    (matches!(registry, "docker.io" | "index.docker.io") && !rest.contains('/')).then_some(rest)
 }
 
 fn name_labels_ok(name: &str) -> bool {
@@ -1364,6 +1374,14 @@ fn parse_entry(
 fn parse_image(v: &Value) -> Result<ToolImage, String> {
     let m = fields(v, "image", &["ref", "verify"])?;
     let reference = text(get(m, "ref").ok_or("image.ref is required")?, "image.ref")?;
+    if let Some((short, digest)) = reference
+        .split_once("@sha256:")
+        .and_then(|(name, digest)| Some((docker_hub_short(name)?, digest)))
+    {
+        return Err(format!(
+            "image.ref `{reference}` names a Docker Hub image without its namespace; write `docker.io/library/{short}@sha256:{digest}`"
+        ));
+    }
     if !image_ref_ok(reference) {
         return Err(format!(
             "image.ref `{reference}` must be `<registry>/<name>@sha256:<64 lowercase hex>`"
@@ -3034,6 +3052,28 @@ mod tests {
             let r = format!("{good}@sha256:{DIGEST}");
             assert!(image_ref_ok(&r), "{r}");
         }
+    }
+
+    #[test]
+    fn a_one_component_docker_hub_name_is_refused_with_the_library_form() {
+        for bad in ["docker.io/alpine", "index.docker.io/alpine"] {
+            let r = format!("{bad}@sha256:{DIGEST}");
+            assert!(!image_ref_ok(&r), "{r}");
+        }
+        for good in ["docker.io/library/alpine", "docker.io/acme/tool", "quay.io/alpine"] {
+            let r = format!("{good}@sha256:{DIGEST}");
+            assert!(image_ref_ok(&r), "{r}");
+        }
+        let c = catalog(&doc(
+            "  {}\n",
+            &format!("  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"docker.io/alpine@sha256:{DIGEST}\" }}\n    output_to_model: redacted\n    commands:\n      echo: {{ subcommands: [\"hi *\"] }}\n"),
+        ));
+        assert!(c.entry(SENTINEL).is_none());
+        assert!(
+            reason(&c, SENTINEL).contains("write `docker.io/library/alpine@sha256:"),
+            "{}",
+            reason(&c, SENTINEL)
+        );
     }
 
     fn post_bound() -> crate::Bound {
