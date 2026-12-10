@@ -1322,4 +1322,44 @@ mod linux {
             "maknae-launch: refusing to start: usage: maknae-launch --runtime-dir <dir> --state-dir <dir>\n"
         );
     }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn the_relay_refuses_bad_arguments_and_a_cgroup_it_cannot_join() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen = free.local_addr().unwrap().to_string();
+        drop(free);
+        let run = |args: &[&str]| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_maknae-launch"))
+                .arg("relay")
+                .args(args)
+                .output()
+                .expect("the binary runs")
+        };
+        let bad = run(&["--listen", &listen]);
+        assert_eq!(bad.status.code(), Some(1));
+        let said = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            said.starts_with("maknae-launch: refusing to start: "),
+            "{said}"
+        );
+        let outside = run(&[
+            "--listen",
+            &listen,
+            "--upstream",
+            "127.0.0.1:9",
+            "--cgroup",
+            "/maknae-808-absent/relay",
+        ]);
+        assert_eq!(outside.status.code(), Some(1));
+        assert!(outside.stdout.is_empty(), "it never said ready");
+        let said = String::from_utf8_lossy(&outside.stderr);
+        assert!(
+            said.starts_with(
+                "maknae-launch: refusing to start: cannot join /maknae-808-absent/relay"
+            ),
+            "{said}"
+        );
+        assert!(std::net::TcpStream::connect(&listen).is_err());
+    }
 }

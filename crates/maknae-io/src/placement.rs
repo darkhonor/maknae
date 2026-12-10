@@ -26,6 +26,7 @@ const GIT_ENV: [&[u8]; 3] = [
 const CARGO_TOKEN: &str = "CARGO_REGISTRY_TOKEN";
 const CARGO_PROVIDER: &[u8] = b"CARGO_REGISTRY_CREDENTIAL_PROVIDER=cargo:token";
 const ZEROS: [u8; 8192] = [0; 8192];
+const PROXY_ENV: [&str; 2] = ["HTTPS_PROXY", "https_proxy"];
 const MAX_WIPE_DEPTH: usize = 64;
 
 #[derive(Debug)]
@@ -185,24 +186,35 @@ fn netrc(value: &[u8], server: &str) -> Zeroizing<Vec<u8>> {
     out
 }
 
-fn env_capacity(creds: &LockedCredentials) -> usize {
-    creds
-        .credentials()
-        .placed_values()
-        .map(|(slot, value)| match slot {
-            CredentialSlot::EnvVar(_) => slot.name().len() + value.len() + 2,
-            CredentialSlot::CargoCredentialProvider => {
-                CARGO_TOKEN.len() + value.len() + CARGO_PROVIDER.len() + 3
-            }
-            CredentialSlot::GitCredentialHelper => GIT_ENV.iter().map(|l| l.len() + 1).sum(),
-            CredentialSlot::Netrc | CredentialSlot::File(_) | CredentialSlot::ImagePull => 0,
-        })
-        .sum()
+fn env_capacity(creds: &LockedCredentials, proxy: Option<&Zeroizing<String>>) -> usize {
+    let proxy_lines = proxy.map_or(0, |url| {
+        PROXY_ENV
+            .iter()
+            .map(|name| name.len() + url.len() + 2)
+            .sum::<usize>()
+    });
+    proxy_lines
+        + creds
+            .credentials()
+            .placed_values()
+            .map(|(slot, value)| match slot {
+                CredentialSlot::EnvVar(_) => slot.name().len() + value.len() + 2,
+                CredentialSlot::CargoCredentialProvider => {
+                    CARGO_TOKEN.len() + value.len() + CARGO_PROVIDER.len() + 3
+                }
+                CredentialSlot::GitCredentialHelper => GIT_ENV.iter().map(|l| l.len() + 1).sum(),
+                CredentialSlot::Netrc | CredentialSlot::File(_) | CredentialSlot::ImagePull => 0,
+            })
+            .sum::<usize>()
 }
 
-fn plan(creds: &LockedCredentials, server: Option<&str>) -> Result<Planned, PlacementError> {
+fn plan(
+    creds: &LockedCredentials,
+    server: Option<&str>,
+    proxy: Option<&Zeroizing<String>>,
+) -> Result<Planned, PlacementError> {
     let mut planned = Planned {
-        env: Zeroizing::new(Vec::with_capacity(env_capacity(creds))),
+        env: Zeroizing::new(Vec::with_capacity(env_capacity(creds, proxy))),
         credentials: Vec::new(),
         netrc: None,
     };
@@ -211,7 +223,7 @@ fn plan(creds: &LockedCredentials, server: Option<&str>) -> Result<Planned, Plac
         .slots()
         .any(|s| *s == CredentialSlot::GitCredentialHelper);
     for (slot, value) in creds.credentials().placed_values() {
-        if line_breaking(value) {
+        if line_breaking(value) || PROXY_ENV.contains(&slot.name()) {
             return Err(forbidden(slot));
         }
         match slot {
@@ -249,6 +261,14 @@ fn plan(creds: &LockedCredentials, server: Option<&str>) -> Result<Planned, Plac
                     .credentials
                     .push((name.to_owned(), Zeroizing::new(value.to_vec())));
             }
+        }
+    }
+    if let Some(url) = proxy {
+        if line_breaking(url.as_bytes()) {
+            return Err(PlacementError::TooLong);
+        }
+        for name in PROXY_ENV {
+            push_env_line(&mut planned.env, name, url.as_bytes())?;
         }
     }
     Ok(planned)
@@ -290,18 +310,19 @@ pub fn check(
     server: Option<&str>,
     files: &[(&str, &[u8])],
 ) -> Result<(), PlacementError> {
-    planned(creds, server, files).map(drop)
+    planned(creds, server, files, None).map(drop)
 }
 
 fn planned(
     creds: &LockedCredentials,
     server: Option<&str>,
     files: &[(&str, &[u8])],
+    proxy: Option<&Zeroizing<String>>,
 ) -> Result<Planned, PlacementError> {
     if files.iter().any(|(digest, _)| !is_digest(digest)) {
         return Err(PlacementError::BadDigest);
     }
-    plan(creds, server)
+    plan(creds, server, proxy)
 }
 
 pub fn place(
@@ -313,7 +334,7 @@ pub fn place(
     files: &[(&str, &[u8])],
 ) -> Result<Placement, PlacementError> {
     let mut placement = create(dir, name)?;
-    placement.fill(creds, server, stdin, files)?;
+    placement.fill(creds, server, stdin, files, None)?;
     Ok(placement)
 }
 
@@ -449,8 +470,9 @@ impl Placement {
         server: Option<&str>,
         stdin: Option<&[u8]>,
         files: &[(&str, &[u8])],
+        proxy: Option<&Zeroizing<String>>,
     ) -> Result<(), PlacementError> {
-        let planned = planned(creds, server, files)?;
+        let planned = planned(creds, server, files, proxy)?;
         let held = self
             .held
             .as_mut()
@@ -986,7 +1008,8 @@ mod tests {
             (CredentialSlot::Netrc, b"n"),
             (CredentialSlot::file("t").unwrap(), b"f"),
         ]);
-        let planned = plan(&locked, Some("host")).unwrap();
+        let proxy = Zeroizing::new(String::from("http://maknae:ab@10.89.0.1:3128"));
+        let planned = plan(&locked, Some("host"), Some(&proxy)).unwrap();
         assert_eq!(planned.env.capacity(), planned.env.len());
         let netrc = planned.netrc.unwrap();
         assert_eq!(netrc.capacity(), netrc.len());
@@ -1402,7 +1425,7 @@ mod tests {
             "only what was added"
         );
         let held = creds(&[(env("GH_TOKEN"), SENTINEL)]);
-        p.fill(&held, None, Some(b"stdin-807"), &[(DIGEST, b"test")])
+        p.fill(&held, None, Some(b"stdin-807"), &[(DIGEST, b"test")], None)
             .unwrap();
         let v = p.view();
         assert_eq!(
@@ -1412,7 +1435,7 @@ mod tests {
         assert_eq!(read(v.stdin.as_ref().unwrap()), b"stdin-807");
         assert_eq!(read(&root.join("inputs").join(DIGEST)), b"test");
         assert_eq!(mode(v.env.as_ref().unwrap()), 0o600);
-        assert!(p.fill(&held, None, None, &[]).is_err(), "filled once");
+        assert!(p.fill(&held, None, None, &[], None).is_err(), "filled once");
         assert_eq!(
             read(v.env.as_ref().unwrap()),
             b"GH_TOKEN=sentinel-807-value\n"
@@ -1422,9 +1445,66 @@ mod tests {
         assert!(!root.exists());
         let mut empty = Placement { held: None };
         assert!(matches!(
-            empty.fill(&held, None, None, &[]),
+            empty.fill(&held, None, None, &[], None),
             Err(PlacementError::Io(IoError::EmptyRemainder))
         ));
+    }
+
+    #[test]
+    fn fill_with_a_proxy_writes_both_proxy_lines_into_the_env_file() {
+        let proxy = Zeroizing::new(String::from(
+            "http://maknae:sentinel-808-identity@10.89.0.1:3128",
+        ));
+        for (held, before) in [
+            (
+                creds(&[(env("GH_TOKEN"), SENTINEL)]),
+                &b"GH_TOKEN=sentinel-807-value\n"[..],
+            ),
+            (creds(&[]), b""),
+        ] {
+            let (_t, a) = fixture();
+            let mut p = create(&a, "launch").unwrap();
+            p.fill(&held, None, None, &[], Some(&proxy)).unwrap();
+            let mut want = before.to_vec();
+            want.extend_from_slice(
+                b"HTTPS_PROXY=http://maknae:sentinel-808-identity@10.89.0.1:3128\n\
+                  https_proxy=http://maknae:sentinel-808-identity@10.89.0.1:3128\n",
+            );
+            let v = p.view();
+            assert_eq!(read(v.env.as_ref().unwrap()), want);
+            assert_eq!(mode(v.env.as_ref().unwrap()), 0o600);
+            assert_eq!(v.credentials, None);
+            let planned = plan(&held, None, Some(&proxy)).unwrap();
+            assert_eq!(planned.env.capacity(), planned.env.len());
+        }
+        let (_t, a) = fixture();
+        let mut p = create(&a, "launch").unwrap();
+        p.fill(&creds(&[]), None, None, &[], None).unwrap();
+        assert_eq!(p.view().env, None, "no proxy, no credential: no env file");
+    }
+
+    #[test]
+    fn a_slot_named_https_proxy_still_hijacks_and_is_refused() {
+        assert_eq!(
+            CredentialSlot::env_var("HTTPS_PROXY"),
+            Err(crate::credential::SlotError::Refused)
+        );
+        assert_eq!(
+            CredentialSlot::env_var("https_proxy"),
+            Err(crate::credential::SlotError::InvalidName)
+        );
+        let proxy = Zeroizing::new(String::from("http://maknae:ab@10.89.0.1:3128"));
+        for name in ["HTTPS_PROXY", "https_proxy"] {
+            let slot = CredentialSlot::env_var_unchecked(name);
+            let held = creds(&[(slot.clone(), SENTINEL)]);
+            for proxy in [Some(&proxy), None] {
+                assert!(
+                    matches!(plan(&held, None, proxy), Err(PlacementError::Forbidden { slot: s }) if s == slot),
+                    "{name}"
+                );
+            }
+            assert!(check(&held, None, &[]).is_err(), "{name}");
+        }
     }
 
     #[test]
@@ -1442,11 +1522,11 @@ mod tests {
         ));
         let mut p = create(&a, "launch").unwrap();
         assert!(matches!(
-            p.fill(&git, None, None, &[]),
+            p.fill(&git, None, None, &[], None),
             Err(PlacementError::NoServer)
         ));
         assert!(matches!(
-            p.fill(&creds(&[]), None, None, &[("NOT-SHA-256", b"x")]),
+            p.fill(&creds(&[]), None, None, &[("NOT-SHA-256", b"x")], None),
             Err(PlacementError::BadDigest)
         ));
         assert_eq!(std::fs::read_dir(p.view().dir).unwrap().count(), 0);

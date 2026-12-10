@@ -1,6 +1,8 @@
 //! The real `Exec`: each spec is spawned by `command_clean`, so the child gets exactly the
 //! spec's environment. Standard error is never read.
-use super::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited, MAX_STDOUT};
+use super::seam::{
+    BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited, MAX_LINE, MAX_STDOUT,
+};
 use super::target::{Proc, PAUSE_COMM};
 use maknae_io::container::Reached;
 use maknae_io::{StrategyPref, TargetRequired, Zeroizing};
@@ -78,6 +80,23 @@ impl ExecChild for HostChild {
     fn kill(&mut self) -> io::Result<()> {
         self.0.start_kill()
     }
+
+    fn line(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>> {
+        Box::pin(async move {
+            let mut line = Vec::new();
+            let Some(stdout) = self.0.stdout.as_mut() else {
+                return Ok(line);
+            };
+            let mut byte = [0u8; 1];
+            while line.len() < MAX_LINE && line.last() != Some(&b'\n') {
+                match stdout.read(&mut byte).await? {
+                    0 => break,
+                    _ => line.push(byte[0]),
+                }
+            }
+            Ok(line)
+        })
+    }
 }
 
 impl Exec for HostExec {
@@ -106,5 +125,12 @@ impl Exec for HostExec {
     fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
         let stdin = stdin_bytes(&spec)?;
         Ok(Box::new(HostChild(start(command(&spec), stdin)?)))
+    }
+
+    fn spawn_reporting(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
+        let stdin = stdin_bytes(&spec)?;
+        let mut cmd = command(&spec);
+        cmd.stdout(Stdio::piped());
+        Ok(Box::new(HostChild(start(cmd, stdin)?)))
     }
 }

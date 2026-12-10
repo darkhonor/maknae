@@ -188,6 +188,7 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
         &PlacementView::default(),
         &MaskSet::default(),
         NAME,
+        None,
     )
     .unwrap();
     let create = argv.iter().position(|a| a == "create").unwrap();

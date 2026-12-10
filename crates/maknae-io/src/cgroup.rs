@@ -5,7 +5,7 @@ use std::io;
 #[cfg(target_os = "linux")]
 mod cgroupfs;
 #[cfg(target_os = "linux")]
-pub use cgroupfs::Cgroupfs;
+pub use cgroupfs::{join, Cgroupfs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
@@ -70,6 +70,22 @@ pub(crate) fn own_relative(proc_self_cgroup: &str) -> io::Result<&str> {
         Ok(path)
     } else {
         Err(invalid("not an absolute cgroup path"))
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn join_relative(relative: &str) -> io::Result<&str> {
+    let ok = relative.len() > 1
+        && relative.starts_with('/')
+        && !relative.contains('\0')
+        && relative
+            .split('/')
+            .skip(1)
+            .all(|c| !matches!(c, "" | "." | ".."));
+    if ok {
+        Ok(relative)
+    } else {
+        Err(invalid("not a cgroup below the root"))
     }
 }
 
@@ -366,6 +382,25 @@ mod tests {
         ] {
             assert_eq!(
                 own_relative(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cgroup_to_join_is_an_absolute_path_below_the_root() {
+        for good in [
+            "/user.slice/user-1001.slice/user@1001.service/maknae-l-01/relay",
+            "/relay",
+        ] {
+            assert_eq!(join_relative(good).unwrap(), good);
+        }
+        for bad in [
+            "", "/", "relay", "/a/../b", "/a/./b", "/a//b", "/a/b/", "/a/\0b",
+        ] {
+            assert_eq!(
+                join_relative(bad).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput,
                 "{bad:?}"
             );

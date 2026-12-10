@@ -7,6 +7,10 @@ use super::conf::{
     PULL_CONTAINERS_CONF, TMP_DIR, XDG_DIR,
 };
 use super::image::{ensure, policies, Store, Wanted};
+use super::network::{
+    allocated, create_args, gateway_is, inspect_args, network_name, relay_args, remove_args,
+    GATEWAY, READY_WITHIN, RELAY_CGROUP, RELAY_PORT, SUBNET,
+};
 use super::proxy::{check_listener, proxy_url, signed_proxy};
 use super::render::{
     global_args, image_by_digest, render, volume_dirs, Baseline, Layout, CONTAINER_CREDENTIALS,
@@ -15,6 +19,7 @@ use super::render::{
 use super::runtime::{registry_drop_in, registry_file, required, site_key, Checks, DropIns};
 use super::seam::{output_within, Exec, ExecChild, ExecOutput, ExecSpec};
 use crate::boot::{CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, RM_TIMEOUT};
+use crate::relay::READY;
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
 use maknae_config::{LaunchFile, PathGlob, Resolution, SiteKey};
 use maknae_io::cgroup::{CgroupOps, Signal};
@@ -22,13 +27,14 @@ use maknae_io::container::Reached;
 use maknae_io::mask_walk::{MaskSet, MAX_WALK_ENTRIES};
 use maknae_io::placement::{Placement, PlacementView};
 use maknae_io::program::Program;
-use maknae_io::Anchor;
+use maknae_io::{Anchor, Zeroizing};
 use maknae_launch_gate::CutHandle;
+use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_proto::{WireAttr, WireObligation};
 use maknae_security::tool_launch;
 use std::ffi::OsString;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -219,6 +225,8 @@ struct Launch {
     created: bool,
     cgroup: Option<Box<dyn CgroupOps>>,
     child: Option<Box<dyn ExecChild>>,
+    network: Option<String>,
+    relay: Option<Box<dyn ExecChild>>,
 }
 
 fn not_cut(cut: &CutHandle) -> Result<(), TargetError> {
@@ -285,8 +293,12 @@ struct Runner {
 
 impl Runner {
     fn spec(&self, args: &[&str]) -> ExecSpec {
+        self.spec_of(args.iter().map(OsString::from))
+    }
+
+    fn spec_of(&self, args: impl IntoIterator<Item = impl Into<OsString>>) -> ExecSpec {
         let mut all = self.globals.clone();
-        all.extend(args.iter().map(OsString::from));
+        all.extend(args.into_iter().map(Into::into));
         ExecSpec {
             program: Program::Podman,
             args: all,
@@ -350,15 +362,19 @@ impl Launch {
             }
             let _ = cgroup.kill();
         }
-        if let Some(mut child) = self.child.take() {
+        for mut child in [self.relay.take(), self.child.take()].into_iter().flatten() {
             let _ = child.kill();
             let _ = child.wait().await;
         }
+        let p = &self.podman;
         if self.created {
-            let p = &self.podman;
             let rm = p.spec(&["rm", "--force", "--time=0", &p.name]);
             let _ = output_within(&*p.exec, rm, RM_TIMEOUT).await;
             self.created = false;
+        }
+        if let Some(network) = self.network.take() {
+            let rm = p.spec_of(remove_args(&network));
+            let _ = output_within(&*p.exec, rm, RM_TIMEOUT).await;
         }
         if let Some(placement) = self.placement.take() {
             let _ = self.proc.end_pause(&self.dir.join(PAUSE_PID));
@@ -398,6 +414,7 @@ pub enum Step {
     Configure,
     Image,
     Walk,
+    Network,
     Inputs,
     Render,
     Volumes,
@@ -405,16 +422,18 @@ pub enum Step {
     Created,
     Enable,
     Init,
+    Relay,
     Pid,
     Start,
 }
 
-pub const STEPS: [Step; 14] = [
+pub const STEPS: [Step; 16] = [
     Step::DropIn,
     Step::Place,
     Step::Configure,
     Step::Image,
     Step::Walk,
+    Step::Network,
     Step::Inputs,
     Step::Render,
     Step::Volumes,
@@ -422,6 +441,7 @@ pub const STEPS: [Step; 14] = [
     Step::Created,
     Step::Enable,
     Step::Init,
+    Step::Relay,
     Step::Pid,
     Step::Start,
 ];
@@ -536,6 +556,8 @@ impl Podman {
             created: false,
             cgroup: None,
             child: None,
+            network: None,
+            relay: None,
         })
     }
 
@@ -575,7 +597,11 @@ impl Podman {
         maknae_io::placement::create(&self.places.launches, hex).map_err(|_| TargetError::Placement)
     }
 
-    fn fill(placement: &mut Placement, req: &LaunchRequest<'_>) -> Result<(), TargetError> {
+    fn fill(
+        placement: &mut Placement,
+        req: &LaunchRequest<'_>,
+        proxy: Option<&Zeroizing<String>>,
+    ) -> Result<(), TargetError> {
         placement
             .fill(
                 req.credentials,
@@ -586,6 +612,7 @@ impl Podman {
                 )?,
                 req.inputs.stdin.as_deref().map(Vec::as_slice),
                 &Self::input_files(req)?,
+                proxy,
             )
             .map_err(|_| TargetError::Placement)
     }
@@ -807,6 +834,74 @@ impl Podman {
         done.and(cleared)
     }
 
+    fn proxied(signed: &WireObligation) -> Result<bool, TargetError> {
+        match str_param(signed, tool_launch::NETWORK_VIA, TargetError::Render)? {
+            Some(VIA_PROXY) => Ok(true),
+            Some(VIA_NONE) => Ok(false),
+            _ => Err(TargetError::Render),
+        }
+    }
+
+    /// The network is named on the launch before it is created, so `end` removes it whatever
+    /// a create did.
+    async fn network(
+        podman: &Runner,
+        held: &mut Option<String>,
+        hex: &str,
+        cut: &CutHandle,
+    ) -> Result<Ipv4Addr, TargetError> {
+        let name = held.insert(network_name(hex)).as_str();
+        podman
+            .run(cut, podman.spec_of(create_args(name, None)))
+            .await?;
+        let chosen = podman
+            .run(cut, podman.spec_of(inspect_args(name, SUBNET)))
+            .await?;
+        let chosen = allocated(&chosen.stdout).ok_or(TargetError::Runtime)?;
+        podman.run(cut, podman.spec_of(remove_args(name))).await?;
+        podman
+            .run(cut, podman.spec_of(create_args(name, Some(&chosen))))
+            .await?;
+        let gateway = podman
+            .run(cut, podman.spec_of(inspect_args(name, GATEWAY)))
+            .await?;
+        match gateway_is(&gateway.stdout, chosen.gateway) {
+            true => Ok(chosen.gateway),
+            false => Err(TargetError::Runtime),
+        }
+    }
+
+    /// The relay joins a leaf beneath the launch's cgroup, so the launch's `cgroup.kill` ends
+    /// it; its `podman unshare` parent is reaped in `end`.
+    async fn relay(
+        &self,
+        launch: &mut Launch,
+        gateway: Ipv4Addr,
+        proxy_port: u16,
+        cut: &CutHandle,
+    ) -> Result<(), TargetError> {
+        let cgroup = launch.cgroup.as_ref().ok_or(TargetError::Runtime)?;
+        let leaf = cgroup
+            .child(RELAY_CGROUP)
+            .map_err(|_| TargetError::Runtime)?;
+        let spec = launch
+            .podman
+            .spec_of(relay_args(gateway, proxy_port, leaf.relative()));
+        let relay = launch.relay.insert(
+            self.exec
+                .spawn_reporting(spec)
+                .map_err(|_| TargetError::Runtime)?,
+        );
+        tokio::select! {
+            biased;
+            _ = cut.wait() => Err(TargetError::Stopped),
+            line = tokio::time::timeout(READY_WITHIN, relay.line()) => match line {
+                Ok(Ok(line)) if line == READY => Ok(()),
+                _ => Err(TargetError::Runtime),
+            },
+        }
+    }
+
     async fn at(&self, step: Step, cut: &CutHandle) -> Result<(), TargetError> {
         #[cfg(feature = "test-support")]
         self.switches.hold(step).await;
@@ -916,8 +1011,21 @@ impl Podman {
         self.image(&launch.dir, placement, req, &resolution).await?;
         self.at(Step::Walk, cut).await?;
         let masks = self.masks(req).await?;
+        self.at(Step::Network, cut).await?;
+        let credentials = req.credentials.credentials();
+        let identity = match Self::proxied(req.signed)? {
+            true => Some(credentials.proxy_identity().ok_or(TargetError::Placement)?),
+            false => None,
+        };
+        let mut gateway = None;
+        let mut tool_proxy = None;
+        if let Some(identity) = identity {
+            let at = Self::network(&launch.podman, &mut launch.network, hex, cut).await?;
+            tool_proxy = Some(proxy_url(SocketAddrV4::new(at, RELAY_PORT), identity)?);
+            gateway = Some(at);
+        }
         self.at(Step::Inputs, cut).await?;
-        Self::fill(placement, req)?;
+        Self::fill(placement, req, tool_proxy.as_ref())?;
         let view = placement.view();
         self.at(Step::Render, cut).await?;
         let create = render(
@@ -927,6 +1035,7 @@ impl Podman {
             &view,
             &masks,
             &launch.podman.name,
+            launch.network.as_deref(),
         )
         .map_err(|_| TargetError::Render)?;
         self.at(Step::Volumes, cut).await?;
@@ -955,8 +1064,13 @@ impl Podman {
         podman
             .run(cut, podman.spec(&["init", &podman.name]))
             .await?;
+        self.at(Step::Relay, cut).await?;
+        if let Some(gateway) = gateway {
+            let proxy = signed_proxy(req.signed)?;
+            self.relay(launch, gateway, proxy.port(), cut).await?;
+        }
         self.at(Step::Pid, cut).await?;
-        let pid = podman.pid(cut).await?;
+        let pid = launch.podman.pid(cut).await?;
         if !self
             .mounts(pid, req.signed, &view, &masks, launch)
             .unwrap_or(false)
@@ -1001,12 +1115,14 @@ impl Target for Podman {
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
+    use crate::podman::network::{network_name, GATEWAY, READY_WITHIN, SUBNET};
     use crate::podman::seam::RecordingExec;
     use maknae_io::cgroup::{CgroupCall, CgroupOp, RecordingCgroup};
     use maknae_io::credential::{CredentialSlot, LockedCredentials};
     use maknae_io::{AnchorRequired, MaknaeSecretBytes, RamLocks, StrategyPref, Zeroizing};
     use maknae_launch_gate::suite::{rig, Rig};
     use maknae_launch_gate::{Admitted, Gate, LaunchInputs};
+    use maknae_proto::launch::VIA_PROXY;
     use maknae_proto::{InvocationId, LaunchSeq, LauncherId};
     use std::collections::BTreeMap;
     use std::os::fd::{AsFd, OwnedFd};
@@ -1020,6 +1136,8 @@ mod tests {
     const PROXY_UID: u32 = 977;
     const PROXY: &str = "127.0.0.1:9797";
     const IMAGE_PULL: &[u8] = b"robot:sentinel-808-image";
+    const TOOL_IDENTITY: &[u8] =
+        b"7001abcd7001abcd7001abcd7001abcd7001abcd7001abcd7001abcd70010001";
 
     type Overrides = Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>;
 
@@ -1179,6 +1297,9 @@ mod tests {
                     return Err(io::Error::other("sentinel-807-spawn"));
                 }
                 let stdout = match format_of(spec).as_str() {
+                    _ if verb == "unshare" && !failed => "ready\n",
+                    crate::podman::network::SUBNET => "10.89.0.0/24\n",
+                    crate::podman::network::GATEWAY => "10.89.0.1\n",
                     "{{.State.Pid}}" => {
                         let mut pids = pids.lock().unwrap();
                         match pids.len() {
@@ -1356,6 +1477,14 @@ mod tests {
                 ob.params.insert(k.into(), v);
             }
             let mut lc = maknae_launch_gate::suite::credentials([1; 16]);
+            if extra.iter().any(|(k, v)| {
+                *k == tool_launch::NETWORK_VIA && *v == WireAttr::Str(VIA_PROXY.into())
+            }) {
+                MaknaeSecretBytes::new(Zeroizing::new(TOOL_IDENTITY.to_vec()))
+                    .unwrap()
+                    .into_delivered()
+                    .deliver_as_proxy_identity(&mut lc);
+            }
             if extra
                 .iter()
                 .any(|(k, _)| *k == tool_launch::IMAGE_CREDENTIAL)
@@ -1872,7 +2001,7 @@ mod tests {
         assert_eq!(b.verbs(), ["pull", "verify-attestation"]);
         let at = |s: Step| STEPS.iter().position(|t| *t == s).unwrap();
         assert_eq!(at(Step::Walk), at(Step::Image) + 1);
-        assert_eq!(at(Step::Inputs), at(Step::Walk) + 1);
+        assert_eq!(at(Step::Network), at(Step::Walk) + 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2716,5 +2845,294 @@ mod tests {
                 plain
             );
         }
+    }
+
+    fn proxied() -> [(&'static str, WireAttr); 1] {
+        [(tool_launch::NETWORK_VIA, s(VIA_PROXY))]
+    }
+
+    fn tail(spec: &ExecSpec) -> Vec<String> {
+        spec.args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .skip_while(|a| a.starts_with("--"))
+            .collect()
+    }
+
+    impl Bench {
+        fn network(&self) -> String {
+            network_name(&self.hex())
+        }
+
+        fn network_removals(&self) -> usize {
+            let want = ["network", "rm", "--force", &self.network()].map(String::from);
+            self.exec.calls().iter().filter(|c| tail(c) == want).count()
+        }
+
+        fn relay_spawned(&self) -> bool {
+            self.verbs().iter().any(|v| v == "unshare")
+        }
+    }
+
+    const PROXIED_VERBS: [&str; 13] = [
+        "pull",
+        "verify-attestation",
+        "network",
+        "network {{(index .Subnets 0).Subnet}}",
+        "network",
+        "network",
+        "network {{(index .Subnets 0).Gateway}}",
+        "create",
+        "init",
+        "unshare",
+        "inspect {{.State.Pid}}",
+        "inspect {{.State.Pid}}",
+        "start",
+    ];
+
+    #[tokio::test(start_paused = true)]
+    async fn the_network_exists_before_inputs_and_the_relay_starts_after_init() {
+        let at = |s: Step| STEPS.iter().position(|t| *t == s).unwrap();
+        assert_eq!(at(Step::Network), at(Step::Walk) + 1);
+        assert_eq!(at(Step::Inputs), at(Step::Network) + 1);
+        assert_eq!(at(Step::Relay), at(Step::Init) + 1);
+        assert_eq!(at(Step::Pid), at(Step::Relay) + 1);
+        for (step, done) in [(Step::Inputs, 7), (Step::Relay, 9), (Step::Pid, 10)] {
+            let b = bench();
+            let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+            {
+                let (seen, exec) = (Arc::clone(&seen), b.exec.clone());
+                b.podman.switches.on(step, move || {
+                    *seen.lock().unwrap() = exec
+                        .calls()
+                        .iter()
+                        .map(|c| match format_of(c).as_str() {
+                            "" => verb(c),
+                            f => format!("{} {f}", verb(c)),
+                        })
+                        .collect();
+                });
+            }
+            let r = b.request(&proxied(), false);
+            let _running = b.start(&r).await.unwrap();
+            assert_eq!(b.verbs(), PROXIED_VERBS, "{step:?}");
+            assert_eq!(*seen.lock().unwrap(), PROXIED_VERBS[..done], "{step:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn network_and_relay_commands_use_the_launchs_runner_env() {
+        let b = bench();
+        let r = b.request(&proxied(), false);
+        let _running = b.start(&r).await.unwrap();
+        let dirs = SpawnDirs::within(&b.dir());
+        let roots = Roots::within(&b.dir());
+        let name = b.network();
+        let ours: Vec<ExecSpec> = b
+            .exec
+            .calls()
+            .into_iter()
+            .filter(|c| matches!(verb(c).as_str(), "network" | "unshare"))
+            .collect();
+        assert_eq!(ours.len(), 6);
+        for call in &ours {
+            assert_eq!(call.program, Program::Podman);
+            assert_eq!(call.env, spawn_env(&dirs));
+            assert!(call.args.starts_with(&roots.args()), "{:?}", call.args);
+            assert!(call.args.contains(&"--cgroup-manager=cgroupfs".into()));
+            assert_eq!(call.stdin, None);
+        }
+        let tails: Vec<Vec<String>> = ours.iter().map(tail).collect();
+        let want: [Vec<String>; 6] = [
+            vec![
+                "network",
+                "create",
+                "--internal",
+                "--disable-dns",
+                "--ipv6=false",
+                &name,
+            ],
+            vec!["network", "inspect", "--format", SUBNET, &name],
+            vec!["network", "rm", "--force", &name],
+            vec![
+                "network",
+                "create",
+                "--internal",
+                "--disable-dns",
+                "--ipv6=false",
+                "--subnet=10.89.0.0/24",
+                "--gateway=10.89.0.1",
+                &name,
+            ],
+            vec!["network", "inspect", "--format", GATEWAY, &name],
+            vec![
+                "unshare",
+                "--rootless-netns",
+                "/usr/bin/maknae-launch",
+                "relay",
+                "--listen",
+                "10.89.0.1:3128",
+                "--upstream",
+                "169.254.1.3:9797",
+                "--cgroup",
+                &format!("{}/relay", b.launch_cgroup()),
+            ],
+        ]
+        .map(|v| v.into_iter().map(String::from).collect());
+        assert_eq!(tails, want);
+        assert!(b
+            .cgroup
+            .calls()
+            .contains(&CgroupCall::Child(format!("{}/relay", b.launch_cgroup()))));
+        let create = &b.call("create").args;
+        assert!(create.contains(&format!("--network={name}").into()));
+        assert!(!create.contains(&"--network=none".into()));
+        assert!(create.contains(&"--http-proxy=false".into()));
+        let tool = std::str::from_utf8(TOOL_IDENTITY).unwrap();
+        let env = std::fs::read_to_string(b.dir().join("env")).unwrap();
+        assert_eq!(
+            env,
+            format!(
+                "HTTPS_PROXY=http://maknae:{tool}@10.89.0.1:3128\n\
+                 https_proxy=http://maknae:{tool}@10.89.0.1:3128\n"
+            )
+        );
+        for call in b.exec.calls() {
+            let shown = call
+                .args
+                .iter()
+                .chain(call.env.iter().map(|(_, v)| v))
+                .any(|a| a.to_string_lossy().contains(tool));
+            assert!(
+                !shown,
+                "the tool identity reaches only the env file: {call:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_removes_the_relay_and_network_on_every_path() {
+        let at = |s: Step| STEPS.iter().position(|t| *t == s).unwrap();
+        for step in STEPS {
+            let b = bench();
+            let r = b.request(&proxied(), false);
+            let gate = Arc::clone(&b.gate);
+            b.podman.switches.on(step, move || {
+                gate.stop_all(LAUNCHER, LaunchSeq(1));
+            });
+            assert_eq!(refused(&b, &r).await, TargetError::Stopped, "{step:?}");
+            let network = at(step) > at(Step::Network);
+            let relay = at(step) > at(Step::Relay);
+            assert_eq!(b.network_removals(), 2 * usize::from(network), "{step:?}");
+            assert_eq!(b.relay_spawned(), relay, "{step:?}");
+            assert_eq!(
+                b.exec.kills(),
+                usize::from(relay),
+                "{step:?}: the relay is reaped"
+            );
+            b.assert_made(&format!("{step:?}"), made(step));
+        }
+
+        let b = bench();
+        let r = b.request(&proxied(), false);
+        let mut running = b.start(&r).await.unwrap();
+        assert_eq!(running.wait().await, Ok(7));
+        assert_eq!(b.verbs()[13..], ["inspect state", "rm", "network"]);
+        assert_eq!(b.network_removals(), 2);
+        assert_eq!(b.exec.kills(), 1, "the relay is reaped");
+        b.assert_ended();
+
+        let b = bench();
+        let r = b.request(&proxied(), false);
+        let mut running = b.start(&r).await.unwrap();
+        running.kill().await;
+        assert_eq!(b.verbs()[13..], ["rm", "network"]);
+        assert_eq!(b.exec.kills(), 2, "the relay and the attached start");
+        b.assert_ended();
+
+        type Fault = fn(&Bench);
+        let faults: [(&str, Fault, Step); 2] = [
+            (
+                "silent relay",
+                |b| *b.fail.lock().unwrap() = Some("unshare"),
+                Step::Relay,
+            ),
+            (
+                "network",
+                |b| *b.fail.lock().unwrap() = Some("network"),
+                Step::Network,
+            ),
+        ];
+        for (what, fault, step) in faults {
+            let b = bench();
+            fault(&b);
+            let r = b.request(&proxied(), false);
+            let before = tokio::time::Instant::now();
+            assert_eq!(refused(&b, &r).await, TargetError::Runtime, "{what}");
+            assert!(!b.verbs().iter().any(|v| v == "start"), "{what}");
+            assert!(b.network_removals() >= 1, "{what}");
+            b.assert_made(what, made(step));
+            if what == "silent relay" {
+                assert!(before.elapsed() >= READY_WITHIN, "{what}");
+                assert!(before.elapsed() < READY_WITHIN * 2, "{what}");
+                assert_eq!(b.exec.kills(), 1, "{what}");
+                assert_eq!(b.network_removals(), 2, "{what}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_none_launch_creates_no_network_or_relay() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        assert!(!b
+            .verbs()
+            .iter()
+            .any(|v| v.starts_with("network") || v == "unshare"));
+        assert!(b.call("create").args.contains(&"--network=none".into()));
+        assert!(!b.dir().join("env").exists(), "no proxy line is placed");
+        assert!(!b
+            .cgroup
+            .calls()
+            .iter()
+            .any(|c| matches!(c, CgroupCall::Child(n) if n.ends_with("/relay"))));
+        running.kill().await;
+        assert_eq!(b.network_removals(), 0);
+        assert_eq!(b.exec.kills(), 1, "only the attached start");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_owned_by_another_uid_refuses_before_the_network() {
+        let mut b = bench();
+        b.podman.listener_owner = |_| Ok(1000);
+        let r = b.request(&proxied(), false);
+        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert!(b.exec.calls().is_empty(), "{:?}", b.verbs());
+        assert_eq!(b.network_removals(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proxied_launch_without_a_tool_identity_is_refused_before_the_network() {
+        let b = bench();
+        let r = b.request(&proxied(), false);
+        let lc = maknae_launch_gate::suite::credentials([1; 16]);
+        let credentials = lc.lock_in_ram(&RamLocks::traced(None).0).unwrap();
+        let refused = b
+            .podman
+            .start(LaunchRequest {
+                admitted: &r.admitted,
+                signed: &r.signed,
+                credentials: &credentials,
+                inputs: &r.inputs,
+                workspace: Some(&r.workspace),
+            })
+            .await;
+        assert!(matches!(refused, Err(TargetError::Placement)));
+        assert!(
+            !b.verbs().iter().any(|v| v.starts_with("network")),
+            "{:?}",
+            b.verbs()
+        );
     }
 }

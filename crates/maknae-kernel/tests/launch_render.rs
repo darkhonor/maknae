@@ -174,7 +174,13 @@ fn layout() -> Layout {
     }
 }
 
-fn go(ob: &WireObligation, placement: &PlacementView) -> Result<Vec<String>, RenderRefusal> {
+const NETWORK: &str = "maknae-00112233445566778899aabbccddeeff";
+
+fn go_on(
+    ob: &WireObligation,
+    placement: &PlacementView,
+    network: Option<&str>,
+) -> Result<Vec<String>, RenderRefusal> {
     render(
         ob,
         &Baseline::new(2001, 2001, true),
@@ -182,8 +188,14 @@ fn go(ob: &WireObligation, placement: &PlacementView) -> Result<Vec<String>, Ren
         placement,
         &MaskSet::default(),
         "maknae-l-1",
+        network,
     )
     .map(|args| args.into_iter().map(|a| a.into_string().unwrap()).collect())
+}
+
+fn go(ob: &WireObligation, placement: &PlacementView) -> Result<Vec<String>, RenderRefusal> {
+    let proxied = text(ob, "network.via") == maknae_proto::launch::VIA_PROXY;
+    go_on(ob, placement, proxied.then_some(NETWORK))
 }
 
 fn text<'a>(ob: &'a WireObligation, key: &str) -> &'a str {
@@ -278,10 +290,9 @@ fn podman_render_matches_the_obligation() {
     assert_eq!(got[got.len() - argv.len() - 1], "gh");
 
     let issues = &fixtures[3];
-    assert_eq!(
-        go(issues, &PlacementView::default()),
-        Err(RenderRefusal::Relay)
-    );
+    let got = go(issues, &PlacementView::default()).unwrap();
+    assert!(got.contains(&format!("--network={NETWORK}")), "{got:?}");
+    assert!(got.contains(&"--http-proxy=false".to_string()));
 }
 
 #[test]
@@ -341,8 +352,8 @@ fn podman_render_refuses_what_it_cannot_launch() {
     let post = &fixtures[0];
     assert_eq!(text(post, "network.via"), "maknae-proxy");
     assert_eq!(
-        go(post, &PlacementView::default()),
-        Err(RenderRefusal::Relay)
+        go_on(post, &PlacementView::default(), None),
+        Err(RenderRefusal::Malformed("network.via"))
     );
     let mut vm = fixtures[2].clone();
     vm.params

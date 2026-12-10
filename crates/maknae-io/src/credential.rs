@@ -206,6 +206,11 @@ impl CredentialSlot {
         Ok(Self::EnvVar(EnvVarName(name.to_owned())))
     }
 
+    #[cfg(test)]
+    pub(crate) fn env_var_unchecked(name: &str) -> Self {
+        Self::EnvVar(EnvVarName(name.to_owned()))
+    }
+
     pub fn file(name: &str) -> Result<Self, SlotError> {
         let charset = name
             .bytes()
@@ -424,6 +429,12 @@ impl LaunchCredentials {
         self.pull_identity
             .as_ref()
             .is_some_and(|id| shape(id.expose()))
+    }
+
+    pub fn proxy_identity(&self) -> Option<&[u8]> {
+        self.proxy_identity
+            .as_ref()
+            .map(DeliveredCredential::expose)
     }
 
     pub fn pull_identity(&self) -> Option<&[u8]> {

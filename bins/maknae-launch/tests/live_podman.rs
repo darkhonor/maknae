@@ -72,8 +72,12 @@ struct Shared {
 }
 
 fn label(path: &Path) {
+    label_as(path, "container_file_t");
+}
+
+fn label_as(path: &Path, label: &str) {
     let out = std::process::Command::new("/usr/bin/chcon")
-        .args(["-R", "-t", "container_file_t"])
+        .args(["-R", "-t", label])
         .arg(path)
         .output()
         .unwrap();
@@ -114,6 +118,7 @@ const SETUP: &str = "sentinel-808-setup";
 struct Seen {
     authority: String,
     login: Option<(String, String)>,
+    peer_uid: Option<u32>,
 }
 
 /// maknae-proxy's stand-in on loopback. The run's registry is named by a LAN address on which
@@ -221,6 +226,10 @@ fn proxied(
     log: &Mutex<Vec<Seen>>,
 ) {
     use std::io::{Read, Write};
+    let peer_uid = match (client.peer_addr(), client.local_addr()) {
+        (Ok(peer), Ok(local)) => maknae_io::tcp_owner::tcp_owner_uid(peer, local, 1 << 20).ok(),
+        _ => None,
+    };
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let end = loop {
@@ -263,6 +272,7 @@ fn proxied(
     log.lock().unwrap().push(Seen {
         authority: authority.clone(),
         login: login.clone(),
+        peer_uid,
     });
     if login.is_none() {
         let _ = client.write_all(
@@ -662,6 +672,11 @@ impl Exec for Recorder {
     fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
         self.0.lock().unwrap().push(spec.clone());
         HOST.spawn(spec)
+    }
+
+    fn spawn_reporting(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
+        self.0.lock().unwrap().push(spec.clone());
+        HOST.spawn_reporting(spec)
     }
 }
 
@@ -1251,6 +1266,107 @@ async fn the_baseline_holds_in_the_running_container() {
     assert_eq!(limits[1], PIDS_LIMIT.to_string(), "{limits:?}");
     assert!(limits[2].starts_with("150000 100000"), "{limits:?}");
     h.assert_clean(2);
+}
+
+fn owned_processes(matching: impl Fn(&[u8]) -> bool) -> usize {
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            fs::metadata(e.path()).is_ok_and(|m| m.uid() == maknae_io::effective_uid())
+                && fs::read(e.path().join("cmdline")).is_ok_and(|c| matching(&c))
+        })
+        .count()
+}
+
+const TOOL_IDENTITY: &str = "7001abcd7001abcd7001abcd7001abcd7001abcd7001abcd7001abcd70010067";
+
+fn relays() -> usize {
+    owned_processes(|c| {
+        let mut args = c.split(|b| *b == 0);
+        args.next().is_some_and(|a| a.ends_with(b"maknae-launch")) && args.next() == Some(b"relay")
+    })
+}
+
+fn pastas() -> usize {
+    owned_processes(|c| c.starts_with(b"/usr/bin/pasta") || c.starts_with(b"pasta"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman and /usr/bin/maknae-launch from this tree (.58)"]
+async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
+    let h = live();
+    // pasta_t cannot search container_file_t, and from unconfined_service_t its rootless-netns
+    // directory gets no ifconfig_var_run_t transition (#809).
+    label_as(h.runtime.path(), "user_tmp_t");
+    let (relays_before, pastas_before) = (relays(), pastas());
+    let mut credentials = maknae_launch_gate::suite::credentials([67; 16]);
+    MaknaeSecretBytes::new(Zeroizing::new(TOOL_IDENTITY.as_bytes().to_vec()))
+        .unwrap()
+        .into_delivered()
+        .deliver_as_proxy_identity(&mut credentials);
+    let registry = &stand_in().registry;
+    let port = stand_in().addr.port();
+    let script = format!(
+        "env | grep -c -E '^(HTTPS_PROXY|https_proxy)=' > proxy_vars; \
+        login=${{HTTPS_PROXY#http://}}; login=${{login%@*}}; gw=${{HTTPS_PROXY##*@}}; \
+        echo \"$gw\" > relay_at; host=${{gw%:*}}; \
+        auth=$(printf '%s' \"$login\" | base64 | tr -d '\\n'); \
+        {{ printf 'CONNECT {registry} HTTP/1.1\\r\\nHost: {registry}\\r\\nProxy-Authorization: Basic %s\\r\\n\\r\\nGET /v2/ HTTP/1.1\\r\\nHost: {registry}\\r\\nConnection: close\\r\\n\\r\\n' \"$auth\"; sleep 5; }} \
+          | nc -w 10 \"$host\" 3128 > through; \
+        nc -w 3 169.254.1.3 {port} < /dev/null && echo open > loopback; \
+        nc -w 3 \"$host\" 3129 < /dev/null && echo open > other_port; \
+        nc -w 3 {registry_host} {registry_port} < /dev/null && echo open > direct; \
+        exit 0",
+        registry_host = registry.split(':').next().unwrap(),
+        registry_port = registry.rsplit(':').next().unwrap(),
+    );
+    let mut launch = h.launch(67, &script, &[]);
+    launch
+        .signed
+        .params
+        .insert("network.via".into(), s(maknae_proto::launch::VIA_PROXY));
+    launch.credentials = credentials;
+    let seen_before = stand_in().seen().len();
+    assert_eq!(h.run(launch).await, LaunchExit::Code(0));
+    assert_eq!(h.out("proxy_vars").trim(), "2");
+    assert!(
+        h.out("relay_at").trim().ends_with(":3128"),
+        "{}",
+        h.out("relay_at")
+    );
+    let through = h.out("through");
+    assert!(
+        through.starts_with("HTTP/1.1 200 Connection Established"),
+        "{through}"
+    );
+    assert!(through.contains("HTTP/1.1 200 OK"), "{through}");
+    let tool = Some((
+        maknae_io::credential::PROXY_USER.to_owned(),
+        TOOL_IDENTITY.to_owned(),
+    ));
+    let seen: Vec<Seen> = stand_in().seen()[seen_before..]
+        .iter()
+        .filter(|s| s.login == tool)
+        .cloned()
+        .collect();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(&seen[0].authority, registry);
+    assert_eq!(
+        seen[0].peer_uid,
+        Some(h.rig.euid()),
+        "the peer check reads the subject's uid through the relay"
+    );
+    for refused in ["loopback", "other_port", "direct"] {
+        assert_eq!(
+            h.out(refused),
+            "",
+            "{refused} is reachable from the container"
+        );
+    }
+    h.assert_clean(67);
+    assert_eq!(relays(), relays_before, "the relay is gone");
+    assert_eq!(pastas(), pastas_before, "pasta is gone");
 }
 
 #[tokio::test(flavor = "multi_thread")]

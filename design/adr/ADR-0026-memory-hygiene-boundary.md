@@ -62,6 +62,8 @@ Each is converted by the change that next touches it, or filed as its own issue 
 
 **Amended 2026-10-02 (#153 PR 4):** the vaultrs `kv2::read` row is removed (nothing reads KV through vaultrs); the seal private key, wrapping-token, wrapped-read and CLI user-token rows are added.
 
+**Amended 2026-12-11 (#808):** the relay row. A proxied tool reaches maknae-proxy through `maknae-launch relay`, a byte copier on its launch network's gateway, and pasta behind it; the tool's own `CONNECT` carries its identity through both.
+
 **Amended 2026-12-08 (#806):** the ciborium row gains `maknae_proto::launch_wire::decode_frame::<LaunchInputsWire>`, the launch helper's decode of a launch's stdin and file contents. Those bytes are secret-class, up to `LAUNCH_FRAME_MAX` (1 MiB). ciborium's growth copies and its error-path buffer are the residual. The read scratch is Maknae's own zeroizing 4 KiB buffer (`from_reader_with_buffer`), so decision 1 has no row for it.
 
 | where | what stays unwiped |
@@ -78,6 +80,7 @@ Each is converted by the change that next touches it, or filed as its own issue 
 | reqwest `HeaderValue`, hyper / rustls write buffers on the lookup and unwrap legs (`crates/maknae-vault/src/api_request.rs` `lookup_request`, `unwrap_request`) | the opened wrapping token in the transport's write buffers for the lookup body, and in a plain `X-Vault-Token` `HeaderValue` for the unwrap request's lifetime (`set_sensitive` does not zeroize). The lookup body is Maknae's zeroizing buffer until reqwest takes it |
 | rustls / hyper / reqwest `chunk()` and serde_json on the wrapped-read leg in `maknae agent` (`crates/maknae-vault/src/vault_api.rs` `read_wrapped`) | the wrapping token in the transport's read buffers and the parser's scratch before the CLI seals it |
 | vaultrs `VaultClient::set_token` on the CLI's user-token plane client (`crates/maknae-vault/src/client.rs` `mint`, every `maknae` verb) | the user's Vault token as a plain `String` in vaultrs's client settings for the client's lifetime, and in the `X-Vault-Token` header of the sign request; the same residual the kernel's AppRole client token already has |
+| tokio `copy_bidirectional` in `maknae-launch relay` (`bins/maknae-launch/src/relay.rs`), and pasta, which carries the relay's upstream connection to the host | a proxied tool's tool identity, inside the `Proxy-Authorization` header of the tool's own `CONNECT`, in tokio's per-direction copy buffer for the connection's lifetime and in pasta's socket buffers. The relay parses nothing, so it cannot tell those bytes from the rest of the stream. Both run as the subject's uid, beside the tool that already holds the identity in its environment (ADR-0036 decision 9) |
 
 A new third-party path that carries secret-class bytes is added here in the change that introduces it. **Option A** of #342: accept the boundary; no new dependency, no fork.
 

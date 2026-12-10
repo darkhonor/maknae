@@ -1,6 +1,7 @@
 //! Every Podman configuration file a launch generates, and the exact environment each runtime
 //! spawn gets, so nothing of the subject's reaches Podman or cosign (#807).
 
+use super::network::HOST_LOOPBACK_GUEST;
 use maknae_config::{Endpoint, KeyFormat, Resolution, SiteKey};
 use maknae_io::Zeroizing;
 use serde_json::{json, Value};
@@ -13,6 +14,7 @@ pub const CONMON: &str = "/usr/bin/conmon";
 pub const CRUN: &str = "/usr/bin/crun";
 pub const HELPER_BINARIES: &str = "/usr/libexec/podman";
 pub const SPAWN_PATH: &str = "/usr/bin:/usr/sbin";
+pub const MAP_HOST_LOOPBACK: &str = "--map-host-loopback";
 
 pub const CONTAINERS_CONF: &str = "containers/containers.conf";
 pub const PULL_CONTAINERS_CONF: &str = "containers/pull.conf";
@@ -144,10 +146,15 @@ fn engine_conf(image_copy_tmp_dir: &str) -> String {
          runtime = \"crun\"\n\
          \n\
          [engine.runtimes]\n\
-         crun = [{crun}]\n",
+         crun = [{crun}]\n\
+         \n\
+         [network]\n\
+         pasta_options = [{map}, {guest}]\n",
         conmon = toml_str(CONMON),
         helpers = toml_str(HELPER_BINARIES),
         crun = toml_str(CRUN),
+        map = toml_str(MAP_HOST_LOOPBACK),
+        guest = toml_str(&HOST_LOOPBACK_GUEST.to_string()),
     )
 }
 
@@ -476,7 +483,27 @@ mod tests {
              runtime = \"crun\"\n\
              \n\
              [engine.runtimes]\n\
-             crun = [\"/usr/bin/crun\"]\n"
+             crun = [\"/usr/bin/crun\"]\n\
+             \n\
+             [network]\n\
+             pasta_options = [\"--map-host-loopback\", \"169.254.1.3\"]\n"
+        );
+    }
+
+    #[test]
+    fn engine_conf_maps_169_254_1_3_to_host_loopback() {
+        let mapping = "\n[network]\npasta_options = [\"--map-host-loopback\", \"169.254.1.3\"]\n";
+        for conf in [
+            containers_conf(),
+            pull_containers_conf(Path::new("/var/lib/maknae-launch/1000/pull-tmp")),
+        ] {
+            assert!(conf.ends_with(mapping), "{conf}");
+            assert_eq!(conf.matches("pasta_options").count(), 1);
+            assert!(!conf.contains("169.254.1.2"), "{conf}");
+        }
+        assert_eq!(
+            crate::podman::network::HOST_LOOPBACK_GUEST,
+            std::net::Ipv4Addr::new(169, 254, 1, 3)
         );
     }
 

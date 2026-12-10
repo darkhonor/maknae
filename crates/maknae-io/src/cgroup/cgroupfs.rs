@@ -8,8 +8,8 @@ use nix::sys::stat::Mode as NixMode;
 use nix::unistd::UnlinkatFlags;
 
 use super::{
-    checked_name, child_relative, own_relative, pids_in, populated_in, remove_walk, signal_walk,
-    subtree_control, CgroupOps, Children, Signal, Tree,
+    checked_name, child_relative, join_relative, own_relative, pids_in, populated_in, remove_walk,
+    signal_walk, subtree_control, CgroupOps, Children, Signal, Tree,
 };
 use crate::anchor::Kind;
 
@@ -174,15 +174,38 @@ fn make_child<F: AsFd>(dir: &F, name: &str) -> io::Result<OwnedFd> {
     }
 }
 
+fn own_cgroup() -> io::Result<String> {
+    let proc = nix::fcntl::open(
+        "/proc/self/cgroup",
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+        NixMode::empty(),
+    )
+    .map_err(errno)?;
+    read_all(&proc)
+}
+
+/// Moves this process into the cgroup at `relative`, below the root, and confirms that
+/// `/proc/self/cgroup` then names it.
+pub fn join(relative: &str) -> io::Result<()> {
+    let relative = join_relative(relative)?;
+    let mut dir = crate::syscall::open_parent_by_path(Path::new(ROOT)).map_err(errno)?;
+    for component in relative.split('/').skip(1) {
+        dir = open_dir(&dir, component)?;
+    }
+    write_attr(
+        &dir,
+        "cgroup.procs",
+        std::process::id().to_string().as_bytes(),
+    )?;
+    match own_relative(&own_cgroup()?)? == relative {
+        true => Ok(()),
+        false => Err(io::Error::other("not in the cgroup it joined")),
+    }
+}
+
 impl Cgroupfs {
     pub fn own() -> io::Result<Self> {
-        let proc = nix::fcntl::open(
-            "/proc/self/cgroup",
-            OFlag::O_RDONLY | OFlag::O_CLOEXEC,
-            NixMode::empty(),
-        )
-        .map_err(errno)?;
-        let text = read_all(&proc)?;
+        let text = own_cgroup()?;
         let relative = own_relative(&text)?.to_owned();
         let root = crate::syscall::open_parent_by_path(Path::new(ROOT)).map_err(errno)?;
         let mut parent = None;
@@ -279,6 +302,18 @@ mod tests {
     fn cloexec(fd: &OwnedFd) -> bool {
         let flags = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD).unwrap();
         nix::fcntl::FdFlag::from_bits_truncate(flags).contains(nix::fcntl::FdFlag::FD_CLOEXEC)
+    }
+
+    #[test]
+    fn joining_a_cgroup_that_is_not_there_or_not_a_path_refuses() {
+        assert_eq!(
+            join("/maknae-808-absent/relay").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            join("relay").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

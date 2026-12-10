@@ -1,6 +1,7 @@
 //! A signed `tool.launch` obligation, the compiled sandbox baseline, the mask set and the
 //! placement, rendered as the argv of one `podman create` (#807).
 
+use super::network::is_network_name;
 use maknae_config::{
     ToolIsolation, ToolVolumeAccess, ToolVolumeScope, ToolWorkspaceAccess, SLOT_FILE_DIR,
 };
@@ -19,6 +20,7 @@ pub const PIDS_LIMIT: u32 = 1024;
 pub const CONTAINER_HOME: &str = "/home/maknae";
 pub const CONTAINER_CREDENTIALS: &str = "/run/maknae/credentials";
 pub const CONTAINER_NETRC: &str = "/home/maknae/.netrc";
+const NO_NETWORK: &str = "none";
 
 pub const RESERVED: [&str; 7] = [
     "/proc",
@@ -139,7 +141,6 @@ impl Layout {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderRefusal {
     Vm,
-    Relay,
     NoDigest,
     Unqualified,
     UnknownKey(String),
@@ -576,12 +577,12 @@ pub fn global_args(layout: &Layout) -> Result<Vec<OsString>, RenderRefusal> {
     ])
 }
 
-fn baseline_args(base: &Baseline, layout: &Layout, name: &str) -> Vec<OsString> {
+fn baseline_args(base: &Baseline, layout: &Layout, name: &str, network: &str) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "create".into(),
         format!("--name={name}").into(),
         "--pull=never".into(),
-        "--network=none".into(),
+        format!("--network={network}").into(),
     ];
     if base.rootless {
         args.push("--userns=keep-id".into());
@@ -611,15 +612,16 @@ fn baseline_args(base: &Baseline, layout: &Layout, name: &str) -> Vec<OsString> 
     args
 }
 
-fn sandbox(p: &Params) -> Result<(), RenderRefusal> {
+/// The `--network` value: none, or the launch's own internal network for a proxied tool.
+fn sandbox<'a>(p: &Params, network: Option<&'a str>) -> Result<&'a str, RenderRefusal> {
     match ToolIsolation::parse(p.need(tool_launch::ISOLATION)?) {
         Some(ToolIsolation::Container) => {}
         Some(ToolIsolation::Vm) => return Err(RenderRefusal::Vm),
         None => return Err(RenderRefusal::Malformed(tool_launch::ISOLATION)),
     }
-    match p.need(tool_launch::NETWORK_VIA)? {
-        VIA_NONE => Ok(()),
-        VIA_PROXY => Err(RenderRefusal::Relay),
+    match (p.need(tool_launch::NETWORK_VIA)?, network) {
+        (VIA_NONE, None) => Ok(NO_NETWORK),
+        (VIA_PROXY, Some(name)) if is_network_name(name) => Ok(name),
         _ => Err(RenderRefusal::Malformed(tool_launch::NETWORK_VIA)),
     }
 }
@@ -631,6 +633,7 @@ pub fn render(
     placement: &PlacementView,
     masks: &MaskSet,
     name: &str,
+    network: Option<&str>,
 ) -> Result<Vec<OsString>, RenderRefusal> {
     if signed.id != tool_launch::ID {
         return Err(RenderRefusal::Malformed("id"));
@@ -642,12 +645,12 @@ pub fn render(
         return Err(RenderRefusal::Malformed("cgroup_parent"));
     }
     let p = Params(&signed.params);
-    sandbox(&p)?;
+    let network = sandbox(&p, network)?;
     let image = image_by_digest(p.need(tool_launch::IMAGE_REF)?)?;
     let program = p.need(tool_launch::PROGRAM)?;
     let argv = p.list(tool_launch::ARGV)?;
     let mut args = global_args(layout)?;
-    args.extend(baseline_args(base, layout, name));
+    args.extend(baseline_args(base, layout, name, network));
     match (p.str(tool_launch::STDIN_SHA256)?, &placement.stdin) {
         (Some(_), Some(_)) => args.push("--interactive".into()),
         (None, None) => {}
@@ -836,7 +839,7 @@ mod tests {
         placement: &PlacementView,
         masks: &MaskSet,
     ) -> Result<Vec<String>, RenderRefusal> {
-        render(ob, base, layout, placement, masks, "maknae-l-1")
+        render(ob, base, layout, placement, masks, "maknae-l-1", None)
             .map(|args| args.into_iter().map(|a| a.into_string().unwrap()).collect())
     }
 
@@ -1268,12 +1271,52 @@ mod tests {
         );
     }
 
+    fn proxied(network: Option<&str>) -> Result<Vec<String>, RenderRefusal> {
+        render(
+            &launch(&[("network.via", s("maknae-proxy"))]),
+            &base(),
+            &layout(),
+            &PlacementView::default(),
+            &MaskSet::default(),
+            "maknae-l-1",
+            network,
+        )
+        .map(|args| args.into_iter().map(|a| a.into_string().unwrap()).collect())
+    }
+
     #[test]
-    fn a_proxy_network_is_refused_until_the_relay() {
+    fn a_proxied_launch_joins_its_network() {
+        let got = proxied(Some("maknae-00112233445566778899aabbccddeeff")).unwrap();
+        let networks: Vec<&String> = got.iter().filter(|a| a.starts_with("--network")).collect();
         assert_eq!(
-            go(&launch(&[("network.via", s("maknae-proxy"))])),
-            Err(RenderRefusal::Relay)
+            networks,
+            ["--network=maknae-00112233445566778899aabbccddeeff"]
         );
+        assert!(has(&got, "--http-proxy=false"));
+        assert_eq!(got.iter().filter(|a| *a == "--http-proxy=false").count(), 1);
+        let none = go(&launch(&[])).unwrap();
+        let mut expected = none.clone();
+        let at = expected.iter().position(|a| a == "--network=none").unwrap();
+        expected[at] = "--network=maknae-00112233445566778899aabbccddeeff".into();
+        assert_eq!(got, expected, "only the network differs");
+        for bad in [
+            None,
+            Some(""),
+            Some("maknae-"),
+            Some("maknae-l-1,other"),
+            Some("maknae:l"),
+            Some("host"),
+            Some("none"),
+            Some("pasta"),
+            Some("container:maknae-01"),
+            Some("maknae-01/other"),
+        ] {
+            assert_eq!(
+                proxied(bad),
+                Err(RenderRefusal::Malformed("network.via")),
+                "{bad:?}"
+            );
+        }
         assert_eq!(
             go(&launch(&[("network.via", s("host"))])),
             Err(RenderRefusal::Malformed("network.via"))
@@ -1285,6 +1328,81 @@ mod tests {
             ])),
             Err(RenderRefusal::Vm)
         );
+    }
+
+    #[test]
+    fn a_none_launch_is_unchanged() {
+        let got = go(&launch(&[])).unwrap();
+        let networks: Vec<&String> = got.iter().filter(|a| a.starts_with("--network")).collect();
+        assert_eq!(networks, ["--network=none"]);
+        assert!(has(&got, "--http-proxy=false"));
+        assert_eq!(
+            render(
+                &launch(&[]),
+                &base(),
+                &layout(),
+                &PlacementView::default(),
+                &MaskSet::default(),
+                "maknae-l-1",
+                Some("maknae-00112233445566778899aabbccddeeff"),
+            ),
+            Err(RenderRefusal::Malformed("network.via")),
+            "a network for a launch with none"
+        );
+    }
+
+    #[test]
+    fn the_identity_is_only_in_the_env_file_never_in_argv() {
+        const IDENTITY: &str = "5e7e1e1808abcd0808abcd0808abcd0808abcd0808abcd0808abcd0808abcd08";
+        let t = tempfile::tempdir().unwrap();
+        let anchor = open_anchor(
+            &t.path().canonicalize().unwrap(),
+            AnchorRequired::OS_DAC,
+            StrategyPref::Auto,
+        )
+        .unwrap();
+        let mut lc = LaunchCredentials::new([9; 16]);
+        MaknaeSecretBytes::new(Zeroizing::new(IDENTITY.as_bytes().to_vec()))
+            .unwrap()
+            .into_delivered()
+            .deliver_as_proxy_identity(&mut lc);
+        let locked = lc.lock_in_ram(&RamLocks::traced(None).0).unwrap();
+        let identity = locked.credentials().proxy_identity().unwrap();
+        let url =
+            crate::podman::proxy::proxy_url("10.89.0.1:3128".parse().unwrap(), identity).unwrap();
+        let mut placement = maknae_io::placement::create(&anchor, "l-1").unwrap();
+        placement
+            .fill(&locked, None, None, &[], Some(&url))
+            .unwrap();
+        let view = placement.view();
+        let ob = launch(&[("network.via", s("maknae-proxy"))]);
+        let got = render(
+            &ob,
+            &base(),
+            &layout(),
+            &view,
+            &MaskSet::default(),
+            "maknae-l-1",
+            Some("maknae-00112233445566778899aabbccddeeff"),
+        )
+        .unwrap();
+        for arg in &got {
+            let arg = arg.to_string_lossy();
+            assert!(!arg.contains(IDENTITY), "{arg}");
+            assert!(!arg.contains("HTTPS_PROXY"), "{arg}");
+        }
+        let env = view.env.clone().unwrap();
+        let flag = format!("--env-file={}", env.display());
+        assert!(got.contains(&flag.into()));
+        let placed = std::fs::read_to_string(&env).unwrap();
+        assert_eq!(
+            placed,
+            format!(
+                "HTTPS_PROXY=http://maknae:{IDENTITY}@10.89.0.1:3128\n\
+                 https_proxy=http://maknae:{IDENTITY}@10.89.0.1:3128\n"
+            )
+        );
+        placement.wipe();
     }
 
     #[test]
@@ -1962,7 +2080,7 @@ mod tests {
             ("files.path", l(&["/run/maknae/slots/body"])),
             ("files.sha256", l(&[digest])),
         ]);
-        let got = render(&ob, &base(), &layout(), &view, &masks(), "maknae-l-1").unwrap();
+        let got = render(&ob, &base(), &layout(), &view, &masks(), "maknae-l-1", None).unwrap();
         let needle = b"sentinel-807";
         for arg in &got {
             assert!(

@@ -602,6 +602,11 @@ files = [
   # #808: the proxy check before a pull. A defect sends a launch's identities to a listener
   # that is not maknae-proxy's, or to an address the kernel did not sign.
   "bins/maknae-launch/src/podman/proxy.rs",
+  # #808: the relay and the per-launch network. A defect gives a proxied tool a route other
+  # than the relay to maknae-proxy, leaves the relay or the network behind, or lets the relay
+  # outlive its launch's cgroup.
+  "bins/maknae-launch/src/relay.rs",
+  "bins/maknae-launch/src/podman/network.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,

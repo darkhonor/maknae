@@ -3,6 +3,7 @@ pub mod conf;
 #[cfg(target_os = "linux")]
 pub mod exec;
 pub mod image;
+pub mod network;
 #[cfg(target_os = "linux")]
 pub mod probe;
 pub mod proxy;

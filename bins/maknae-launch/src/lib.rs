@@ -2,6 +2,7 @@
 #[cfg(target_os = "linux")]
 pub mod boot;
 pub mod podman;
+pub mod relay;
 #[cfg(target_os = "linux")]
 pub mod serve;
 #[cfg(target_os = "linux")]
