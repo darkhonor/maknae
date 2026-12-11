@@ -5,6 +5,7 @@ use crate::anchor::Kind;
 use crate::dir::kind_of_mode;
 use crate::error::{IoError, IoKind};
 use crate::syscall::{self, mode_bits};
+use nix::sys::stat::FileStat;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -32,7 +33,7 @@ pub fn root_owned_target_from(
 ) -> Result<PathBuf, IoError> {
     let mut rest = beneath(from, path)?;
     let mut at = from.to_path_buf();
-    let mut found = trusted(&at, owner)?;
+    let mut found = trusted(&at, &stat(&at)?, owner)?;
     let mut links = 0;
     while let Some(part) = rest.pop_front() {
         let name = match part {
@@ -52,19 +53,13 @@ pub fn root_owned_target_from(
             });
         }
         let next = at.join(&name);
-        let st = syscall::lstat_path(&next).map_err(|e| syscall::map_open_errno(e, &next))?;
+        let st = stat(&next)?;
         if kind_of_mode(mode_bits(st.st_mode)) != Kind::Symlink {
-            found = trusted(&next, owner)?;
+            found = trusted(&next, &st, owner)?;
             at = next;
             continue;
         }
-        if st.st_uid != owner {
-            return Err(IoError::NotOwned {
-                path: next,
-                uid: st.st_uid,
-                want: owner,
-            });
-        }
+        owned(&next, &st, owner)?;
         links += 1;
         if links > MAX_LINKS {
             return Err(IoError::TooManyLinks {
@@ -72,10 +67,9 @@ pub fn root_owned_target_from(
                 limit: MAX_LINKS,
             });
         }
-        let parent =
-            syscall::open_parent_by_path(&at).map_err(|e| syscall::map_open_errno(e, &at))?;
         let target = PathBuf::from(
-            syscall::readlinkat_bounded(&parent, name.as_os_str())
+            syscall::open_parent_by_path(&at)
+                .and_then(|parent| syscall::readlinkat_bounded(&parent, name.as_os_str()))
                 .map_err(|e| syscall::map_open_errno(e, &next))?,
         );
         let parts = match target.is_absolute() {
@@ -124,8 +118,11 @@ fn parts(path: &Path) -> VecDeque<Part> {
         .collect()
 }
 
-fn trusted(path: &Path, owner: u32) -> Result<Kind, IoError> {
-    let st = syscall::lstat_path(path).map_err(|e| syscall::map_open_errno(e, path))?;
+fn stat(path: &Path) -> Result<FileStat, IoError> {
+    syscall::lstat_path(path).map_err(|e| syscall::map_open_errno(e, path))
+}
+
+fn trusted(path: &Path, st: &FileStat, owner: u32) -> Result<Kind, IoError> {
     let mode = mode_bits(st.st_mode);
     if mode & WRITABLE_BY_OTHERS != 0 {
         return Err(IoError::InsecurePermissions {
@@ -133,14 +130,19 @@ fn trusted(path: &Path, owner: u32) -> Result<Kind, IoError> {
             mode: mode & 0o7777,
         });
     }
-    if st.st_uid != owner {
-        return Err(IoError::NotOwned {
+    owned(path, st, owner)?;
+    Ok(kind_of_mode(mode))
+}
+
+fn owned(path: &Path, st: &FileStat, owner: u32) -> Result<(), IoError> {
+    match st.st_uid == owner {
+        true => Ok(()),
+        false => Err(IoError::NotOwned {
             path: path.to_path_buf(),
             uid: st.st_uid,
             want: owner,
-        });
+        }),
     }
-    Ok(kind_of_mode(mode))
 }
 
 #[cfg(test)]
@@ -391,6 +393,43 @@ mod tests {
                 path: r.clone(),
                 mode: 0o775
             })
+        );
+    }
+
+    #[test]
+    fn a_missing_root_is_named() {
+        let (_t, r) = root();
+        let gone = r.join("gone");
+        assert_eq!(
+            resolve(&gone, &gone.join("f"), Kind::File),
+            Err(IoError::Io {
+                path: gone,
+                kind: IoKind::NotFound
+            })
+        );
+    }
+
+    #[test]
+    fn a_link_whose_directory_cannot_be_read_is_refused_naming_the_link() {
+        crate::testutil::unprivileged(
+            "trusted_path::tests::a_link_whose_directory_cannot_be_read_is_refused_naming_the_link",
+            || {
+                let (_t, r) = root();
+                let target = file(&r.join("target"), 0o755);
+                let search_only = dir(&r.join("search-only"), 0o755);
+                let link = search_only.join("link");
+                symlink(&target, &link).expect("symlink");
+                chmod(&search_only, 0o311);
+                let got = resolve(&r, &link, Kind::File);
+                chmod(&search_only, 0o755);
+                assert_eq!(
+                    got,
+                    Err(IoError::Io {
+                        path: link,
+                        kind: IoKind::PermissionDenied
+                    })
+                );
+            },
         );
     }
 
