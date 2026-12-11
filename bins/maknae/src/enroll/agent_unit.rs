@@ -1049,6 +1049,11 @@ mod tests {
             r.log.borrow().last().map(String::as_str),
             Some("/usr/bin/systemctl restart maknae-agent@hobi.service")
         );
+        assert!(
+            !r.log.borrow().iter().any(|l| l.contains(" stop")),
+            "{:?}",
+            r.log.borrow()
+        );
     }
 
     #[test]
