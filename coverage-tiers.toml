@@ -1444,6 +1444,11 @@ env_bound = "target_os:linux"
 why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
+path = "bins/maknae-launch/src/target/scripted.rs"
+env_bound = "target_os:linux"
+why = "#808: the scripted test target is compiled only on Linux with test-support, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
 path = "bins/maknae-launch/src/podman/probe.rs"
 env_bound = "target_os:linux"
 why = "#807: the probe is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
