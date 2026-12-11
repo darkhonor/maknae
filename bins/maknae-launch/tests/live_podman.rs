@@ -817,7 +817,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         keys_from: shared.keys.clone(),
         proxy_uid: maknae_io::effective_uid(),
         listener_owner: maknae_io::tcp_owner::listener_owner_uid,
-        say: maknae_launch::podman::target::to_stderr,
+        say: |line| eprintln!("{line}"),
         switches: switches.clone(),
     });
     booted.listener.set_nonblocking(true).unwrap();

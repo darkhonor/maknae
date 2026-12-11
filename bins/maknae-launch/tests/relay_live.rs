@@ -1047,7 +1047,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         keys_from: site.keys.clone(),
         proxy_uid,
         listener_owner: maknae_io::tcp_owner::listener_owner_uid,
-        say: maknae_launch::podman::target::to_stderr,
+        say: |line| eprintln!("{line}"),
         switches: Switches::default(),
     });
     booted.listener.set_nonblocking(true).unwrap();

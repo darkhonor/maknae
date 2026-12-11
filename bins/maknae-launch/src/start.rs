@@ -127,7 +127,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         keys_from: SITE_KEYS_FROM.into(),
         proxy_uid,
         listener_owner: maknae_io::tcp_owner::listener_owner_uid,
-        say: crate::podman::target::to_stderr,
+        say: |line| eprintln!("{line}"),
         #[cfg(feature = "test-support")]
         switches: Default::default(),
     });

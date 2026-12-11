@@ -1137,7 +1137,7 @@ mod tests {
         launches
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_sweep_removes_a_dead_helpers_launches() {
         let (_t, dir, _anchor) = runtime();
         let launches = dead_helper(&dir);
@@ -1219,7 +1219,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_sweep_that_cannot_finish_warns_and_carries_on() {
         let (_t, dir, _anchor) = runtime();
         let launches = dead_helper(&dir);

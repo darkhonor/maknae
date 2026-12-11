@@ -264,10 +264,6 @@ pub async fn remove_killed(
     }
 }
 
-pub fn to_stderr(line: &str) {
-    eprintln!("{line}");
-}
-
 fn left_behind_said(dir: &Path, left: &[PathBuf]) -> Option<String> {
     if left.is_empty() {
         return None;
