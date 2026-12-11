@@ -18,7 +18,7 @@ use super::render::{
     CONTAINER_HOME, CONTAINER_NETRC,
 };
 use super::runtime::{
-    cosign_gate, cosign_probed, launch_warnings, registry_drop_in, registry_file, required,
+    cosign_check, cosign_probed, launch_warnings, registry_drop_in, registry_file, required,
     site_key, Checks, CosignFound, DropIns, RuntimeRefusal, SITE_FILE,
 };
 use super::seam::{output_within, Exec, ExecChild, ExecOutput, ExecSpec};
@@ -906,10 +906,13 @@ impl Podman {
                 .cosign
                 .get(&*self.exec, &SpawnDirs::within(dir))
                 .await?;
-            cosign_gate(&site.images, version).map_err(|refusal| {
+            let warned = cosign_check(&site.images, version).map_err(|refusal| {
                 eprintln!("maknae-launch: launch refused: {refusal}");
                 TargetError::Image
             })?;
+            if let Some(warning) = warned {
+                eprintln!("maknae-launch: warning: {warning}");
+            }
         }
         let checks = required(&site.images, req.signed);
         let keys = self.keys(site, placement, checks)?;
@@ -3137,6 +3140,20 @@ mod tests {
         let r = b.request(&[], false);
         let _running = b.start(&r).await.unwrap();
         assert_eq!(b.verbs().iter().filter(|v| *v == "version").count(), 1);
+        let mut b = bench();
+        b.podman.cosign = CosignVersion::default();
+        *b.cosign_out.lock().unwrap() = r#"{"gitVersion":"devel"}"#;
+        let r = b.request(&[], false);
+        let _running = b.start(&r).await.unwrap();
+        assert_eq!(b.verbs().iter().filter(|v| *v == "version").count(), 1);
+        assert_eq!(
+            *b.podman.cosign.0.lock().unwrap(),
+            Some(CosignFound::Unreadable)
+        );
+        assert_eq!(
+            cosign_check(&b.site().images, CosignFound::Unreadable),
+            Ok(Some(crate::podman::runtime::Warning::CosignUnreadable))
+        );
     }
 
     #[test]

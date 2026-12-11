@@ -83,6 +83,7 @@ pub enum RuntimeRefusal {
     NoCosign(Option<Version>),
     KeyFile(PathBuf, String),
     RuntimePath(PathBuf, String),
+    Catatonit(PathBuf, String),
     Probe(String),
 }
 
@@ -178,7 +179,12 @@ impl std::fmt::Display for RuntimeRefusal {
             ),
             RuntimeRefusal::RuntimePath(path, why) => write!(
                 f,
-                "the runtime path {} cannot be trusted ({why}); Podman runs it, so it, each link on the way to it and every directory above them must be root-owned and writable by no group or other user; fix it, or name another in the runtime section of {SITE_FILE}",
+                "the runtime path {} cannot be trusted ({why}); Podman runs the program, or searches the directory, at that path, so it, each link on the way to it and every directory above them must be root-owned and writable by no group or other user; fix its owner or mode, or name another in the runtime section of {SITE_FILE}",
+                path.display()
+            ),
+            RuntimeRefusal::Catatonit(path, why) => write!(
+                f,
+                "the catatonit Podman runs, {}, cannot be trusted ({why}); it, each link on the way to it and every directory above them must be root-owned and writable by no group or other user; fix its owner or mode, or reinstall catatonit",
                 path.display()
             ),
             RuntimeRefusal::Probe(why) => {
@@ -199,9 +205,8 @@ fn cosign_wanted() -> String {
     )
 }
 
-fn trusted(path: &Path, owner: u32, from: &Path, kind: Kind) -> Result<PathBuf, RuntimeRefusal> {
-    maknae_io::root_owned_target_from(from, path, owner, kind)
-        .map_err(|e| RuntimeRefusal::RuntimePath(path.to_path_buf(), e.to_string()))
+fn trusted(path: &Path, owner: u32, from: &Path, kind: Kind) -> Result<PathBuf, String> {
+    maknae_io::root_owned_target_from(from, path, owner, kind).map_err(|e| e.to_string())
 }
 
 /// Podman execs the first of `CATATONIT` that exists; without one its pause process is named
@@ -219,9 +224,10 @@ pub fn pause_binary(
         match maknae_io::presence(path) {
             Ok(false) => continue,
             Ok(true) => {}
-            Err(e) => return Err(RuntimeRefusal::RuntimePath(path.clone(), e.to_string())),
+            Err(e) => return Err(RuntimeRefusal::Catatonit(path.clone(), e.to_string())),
         }
-        let target = trusted(path, owner, from, Kind::File)?;
+        let target = trusted(path, owner, from, Kind::File)
+            .map_err(|why| RuntimeRefusal::Catatonit(path.clone(), why))?;
         return match maknae_io::program::executable(&target) {
             true => Ok(()),
             false => Err(RuntimeRefusal::NoCatatonit),
@@ -231,9 +237,14 @@ pub fn pause_binary(
 }
 
 pub fn runtime_paths(paths: &RuntimePaths, owner: u32, from: &Path) -> Result<(), RuntimeRefusal> {
-    trusted(&paths.oci_runtime_path, owner, from, Kind::File)?;
-    trusted(&paths.conmon, owner, from, Kind::File)?;
-    trusted(&paths.helper_binaries, owner, from, Kind::Dir)?;
+    for (path, kind) in [
+        (&paths.oci_runtime_path, Kind::File),
+        (&paths.conmon, Kind::File),
+        (&paths.helper_binaries, Kind::Dir),
+    ] {
+        trusted(path, owner, from, kind)
+            .map_err(|why| RuntimeRefusal::RuntimePath(path.clone(), why))?;
+    }
     Ok(())
 }
 
@@ -260,10 +271,7 @@ pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, Ru
     if let Some((file, why)) = &facts.registry_drop_in {
         return Err(RuntimeRefusal::RegistryDropIns(file.clone(), why.clone()));
     }
-    cosign_gate(&site.images, facts.cosign)?;
-    if facts.cosign == CosignFound::Unreadable {
-        warnings.push(Warning::CosignUnreadable);
-    }
+    warnings.extend(cosign_check(&site.images, facts.cosign)?);
     for (on, name) in [
         (site.images.signature, "signature"),
         (site.images.sbom, "sbom"),
@@ -320,6 +328,14 @@ pub fn cosign_gate(images: &ImageChecks, cosign: CosignFound) -> Result<(), Runt
         }
         _ => Ok(()),
     }
+}
+
+pub fn cosign_check(
+    images: &ImageChecks,
+    cosign: CosignFound,
+) -> Result<Option<Warning>, RuntimeRefusal> {
+    cosign_gate(images, cosign)?;
+    Ok((cosign == CosignFound::Unreadable).then_some(Warning::CosignUnreadable))
 }
 
 pub fn launch_warnings(site: &LaunchFile) -> Vec<Warning> {
@@ -1205,6 +1221,7 @@ mod tests {
             RuntimeRefusal::NoCosign(Some((1, 0, 0))),
             RuntimeRefusal::KeyFile("/x".into(), "y".into()),
             RuntimeRefusal::RuntimePath("/x".into(), "y".into()),
+            RuntimeRefusal::Catatonit("/x".into(), "y".into()),
             RuntimeRefusal::Probe("y".into()),
         ]
         .map(|r| r.to_string());
@@ -1306,6 +1323,31 @@ mod tests {
             "{said}"
         );
         assert!(said.contains(SITE_FILE), "{said}");
+        assert!(
+            said.contains("Podman runs the program, or searches the directory, at that path"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn only_an_unreadable_cosign_warns_at_a_launch() {
+        let sbom = ImageChecks::default();
+        assert_eq!(
+            cosign_check(&sbom, CosignFound::Unreadable),
+            Ok(Some(Warning::CosignUnreadable))
+        );
+        assert_eq!(
+            cosign_check(&sbom, CosignFound::Version((2, 5, 0))),
+            Ok(None)
+        );
+        assert_eq!(
+            cosign_check(&sbom, CosignFound::Version((2, 4, 9))),
+            Err(RuntimeRefusal::NoCosign(Some((2, 4, 9))))
+        );
+        assert_eq!(
+            cosign_check(&sbom, CosignFound::Absent),
+            Err(RuntimeRefusal::NoCosign(None))
+        );
     }
 
     #[test]
@@ -1426,13 +1468,13 @@ mod tests {
             (vec![absent.clone(), dir.clone()], &dir),
         ] {
             match pause(&paths) {
-                Err(RuntimeRefusal::RuntimePath(path, _)) => assert_eq!(&path, named),
+                Err(RuntimeRefusal::Catatonit(path, _)) => assert_eq!(&path, named),
                 other => panic!("{paths:?}: {other:?}"),
             }
         }
         assert_eq!(
             pause_binary(true, &[exec], me.wrapping_add(1), &from)
-                .map_err(|e| matches!(e, RuntimeRefusal::RuntimePath(..))),
+                .map_err(|e| matches!(e, RuntimeRefusal::Catatonit(..))),
             Err(true)
         );
         assert_eq!(
@@ -1447,6 +1489,13 @@ mod tests {
         assert!(RuntimeRefusal::NoCatatonit
             .to_string()
             .contains("install catatonit"));
+        let said = RuntimeRefusal::Catatonit("/usr/bin/catatonit".into(), "sentinel-809".into())
+            .to_string();
+        assert_eq!(
+            said,
+            "the catatonit Podman runs, /usr/bin/catatonit, cannot be trusted (sentinel-809); it, each link on the way to it and every directory above them must be root-owned and writable by no group or other user; fix its owner or mode, or reinstall catatonit"
+        );
+        assert!(!said.contains("launch.yaml") && !said.contains("runtime section"));
     }
 
     #[test]

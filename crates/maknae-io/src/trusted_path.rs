@@ -22,10 +22,7 @@ pub fn root_owned_target(path: &Path, owner: u32, kind: Kind) -> Result<PathBuf,
     root_owned_target_from(Path::new("/"), path, owner, kind)
 }
 
-/// The path `path` reaches beneath `from`, following at most [`MAX_LINKS`] symlinks. Every
-/// directory from `from` down to each link and to the target, and the target itself, is owned
-/// by `owner` and writable by no group or other user; each link is owned by `owner`, its own
-/// mode unread because Linux reports `0777` for every symlink. The target is of `kind`.
+/// A link's own mode is never read, because Linux lstat reports `0777` for every symlink.
 /// `..` at `from` stays at `from`.
 pub fn root_owned_target_from(
     from: &Path,
