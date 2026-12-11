@@ -63,6 +63,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         boot::open_dir("--runtime-dir", &dirs.runtime, uid).map_err(|e| e.to_string())?;
     let state_dir = boot::open_dir("--state-dir", &dirs.state, uid).map_err(|e| e.to_string())?;
     let tmpfs = maknae_io::is_tmpfs(&runtime_dir).map_err(|e| e.to_string())?;
+    let selinux = boot::selinux(Path::new(boot::SELINUX_ENFORCE)).map_err(|e| e.to_string())?;
     let swaps = maknae_io::active_swaps().map_err(|e| e.to_string())?;
     let booted = boot::boot(
         &dirs.runtime,
@@ -115,7 +116,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         proc: Arc::new(HostProc),
         cgroup: own,
         places,
-        baseline: Baseline::for_helper(uid, account.primary_gid),
+        baseline: Baseline::for_helper(uid, account.primary_gid, selinux),
         runtime: site.runtime.clone(),
         site: Site::file(site_file, existed),
         cosign: Default::default(),
@@ -127,6 +128,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         #[cfg(feature = "test-support")]
         switches: Default::default(),
     });
+    let idle = dirs.idle;
     let served = runtime.block_on(async move {
         use crate::serve;
 
@@ -137,6 +139,8 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         let listener =
             tokio::net::UnixListener::from_std(booted.listener).map_err(|e| e.to_string())?;
         let locks = Arc::new(maknae_io::RamLocks::process().clone());
+        crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
+            .map_err(|e| format!("systemd cannot be told the helper is ready: {e}"))?;
         Ok::<_, String>(
             serve::serve(
                 listener,
@@ -144,7 +148,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
                 target,
                 locks,
                 serve::peer_uid(),
-                serve::IDLE_EXIT,
+                idle,
             )
             .await,
         )

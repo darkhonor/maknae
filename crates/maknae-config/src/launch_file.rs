@@ -8,7 +8,6 @@ use url::Url;
 
 pub const LAUNCH_FILE: &str = "launch.yaml";
 pub const LAUNCH_DIR: &str = "/etc/maknae-launch";
-pub const LAUNCH_TLS_DIR: &str = "/etc/maknae-launch/tls";
 pub const LAUNCH_KEYS_DIR: &str = "/etc/maknae-launch/keys";
 pub const OLD_LAUNCH_FILE: &str = "/etc/maknae/launch.yaml";
 
@@ -492,7 +491,7 @@ mod tests {
                 .join("\n");
             let doc = format!("schema_version: 1\n{registries}\n");
             assert!(parse_launch_file(&doc).is_ok(), "{doc}");
-            assert!(doc.contains("/etc/maknae-launch/tls/"), "{doc}");
+            assert!(doc.contains("mirrors:") && !doc.contains("tls"), "{doc}");
         }
     }
 
@@ -626,17 +625,17 @@ mod tests {
     #[test]
     fn a_path_is_directly_under_a_dir_only_as_one_plain_component() {
         for (p, want) in [
-            ("/etc/maknae-launch/tls/a", true),
-            ("/etc/maknae-launch/tls/a.b", true),
-            ("/etc/maknae-launch/tls/", false),
-            ("/etc/maknae-launch/tls", false),
-            ("/etc/maknae-launch/tls/.", false),
-            ("/etc/maknae-launch/tls/..", false),
-            ("/etc/maknae-launch/tls/a/b", false),
-            ("/etc/maknae-launch/tlsa", false),
-            ("/etc/maknae-launch/tlsa/b", false),
+            ("/etc/maknae-launch/keys/a", true),
+            ("/etc/maknae-launch/keys/a.b", true),
+            ("/etc/maknae-launch/keys/", false),
+            ("/etc/maknae-launch/keys", false),
+            ("/etc/maknae-launch/keys/.", false),
+            ("/etc/maknae-launch/keys/..", false),
+            ("/etc/maknae-launch/keys/a/b", false),
+            ("/etc/maknae-launch/keysa", false),
+            ("/etc/maknae-launch/keysa/b", false),
         ] {
-            assert_eq!(directly_under(LAUNCH_TLS_DIR, p), want, "{p}");
+            assert_eq!(directly_under(LAUNCH_KEYS_DIR, p), want, "{p}");
         }
     }
 

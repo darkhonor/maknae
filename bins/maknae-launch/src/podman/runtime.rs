@@ -709,33 +709,13 @@ pub fn site_key(
     key_file(key, owner, from).map_err(|why| RuntimeRefusal::KeyFile(key.path.clone(), why))
 }
 
-/// A site TLS file for `certs.d`; a `secret` one (a client key) must not be readable by other
-/// users either.
-pub fn registry_file(
-    path: &Path,
-    secret: bool,
-    owner: u32,
-    from: &Path,
-) -> Result<Zeroizing<Vec<u8>>, String> {
-    let mask = match secret {
-        true => 0o027,
-        false => 0o022,
-    };
-    owned_file(path, owner, from, mask)
-}
-
 fn key_file(key: &SiteKey, owner: u32, from: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
-    let bytes = owned_file(&key.path, owner, from, 0o022)?;
+    let bytes = owned_file(&key.path, owner, from)?;
     key_format(key.format, &bytes).map_err(str::to_owned)?;
     Ok(bytes)
 }
 
-fn owned_file(
-    path: &Path,
-    owner: u32,
-    from: &Path,
-    mode_mask: u32,
-) -> Result<Zeroizing<Vec<u8>>, String> {
+fn owned_file(path: &Path, owner: u32, from: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err("it is not a file path".into());
     };
@@ -763,7 +743,7 @@ fn owned_file(
             None,
             TargetRequired {
                 owner: Some(owner),
-                mode_mask: Some(mode_mask),
+                mode_mask: Some(0o022),
                 nlink_exactly_one: false,
                 regular_file: true,
                 max_bytes: Some(MAX_KEY_BYTES),
@@ -1878,7 +1858,7 @@ mod tests {
             "  configs:\n",
             "    \"quay.io\":\n",
             "      tls:\n",
-            "        ca_file: /etc/maknae-launch/tls/quay.pem\n",
+            "        insecure_skip_verify: false\n",
         ))
         .unwrap();
         let want = vec![
@@ -1891,52 +1871,6 @@ mod tests {
             Warning::InsecureRegistry("http://cache.lab.example:8080".into()).to_string(),
             "/etc/maknae-launch/launch.yaml registries: http://cache.lab.example:8080 is pulled from without TLS verification"
         );
-    }
-
-    #[test]
-    fn a_registry_client_key_must_be_owned_and_unreadable_by_other_users() {
-        let me = maknae_io::effective_uid();
-        let t = tempfile::tempdir().unwrap();
-        let dir = t.path().canonicalize().unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let file = |name: &str, mode: u32| {
-            let path = dir.join(name);
-            std::fs::write(&path, b"sentinel-808-tls").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-            path
-        };
-        for (mode, secret, ok) in [
-            (0o640, true, true),
-            (0o600, true, true),
-            (0o644, true, false),
-            (0o604, true, false),
-            (0o660, true, false),
-            (0o644, false, true),
-            (0o664, false, false),
-            (0o646, false, false),
-        ] {
-            let path = file(&format!("f{mode:o}{secret}"), mode);
-            let got = registry_file(&path, secret, me, &dir);
-            match ok {
-                true => assert_eq!(
-                    got.as_ref().map(|b| b.as_slice()),
-                    Ok(&b"sentinel-808-tls"[..]),
-                    "{mode:o} {secret}"
-                ),
-                false => assert!(
-                    got.as_ref()
-                        .is_err_and(|why| why.starts_with("insecure permissions")),
-                    "{mode:o} {secret}: {got:?}"
-                ),
-            }
-        }
-        let good = file("client.key", 0o640);
-        assert!(registry_file(&good, true, me.wrapping_add(1), &dir).is_err());
-        assert!(registry_file(&dir.join("missing"), false, me, &dir).is_err());
-        assert!(registry_file(&dir.join("../x"), false, me, &dir).is_err());
-        assert!(registry_file(Path::new("/"), false, me, &dir).is_err());
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
-        assert!(registry_file(&good, true, me, &dir).is_err());
     }
 
     #[test]

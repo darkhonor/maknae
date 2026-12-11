@@ -444,7 +444,6 @@ fn shared() -> &'static Shared {
             match entry {
                 ConfigEntry::Dir(rel) => fs::create_dir_all(config.join(rel)).unwrap(),
                 ConfigEntry::File(rel, body) => fs::write(config.join(rel), body).unwrap(),
-                ConfigEntry::Copy { .. } => panic!("no copies without a resolution"),
             }
         }
         fs::write(
@@ -781,7 +780,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         target,
         Arc::new(RamLocks::process().clone()),
         peer_uid(),
-        LONG,
+        Some(LONG),
     ));
     Live {
         socket: runtime.path().join(SOCKET),
@@ -1351,7 +1350,7 @@ async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
         echo \"$gw\" > relay_at; host=${{gw%:*}}; \
         auth=$(printf '%s' \"$login\" | base64 | tr -d '\\n'); \
         {{ printf 'CONNECT {registry} HTTP/1.1\\r\\nHost: {registry}\\r\\nProxy-Authorization: Basic %s\\r\\n\\r\\nGET /v2/ HTTP/1.1\\r\\nHost: {registry}\\r\\nConnection: close\\r\\n\\r\\n' \"$auth\"; sleep 5; }} \
-          | nc -w 10 \"$host\" 3128 > through; \
+          | nc -w 10 \"$host\" 9798 > through; \
         nc -w 3 169.254.1.3 {port} < /dev/null && echo open > loopback; \
         nc -w 3 \"$host\" 3129 < /dev/null && echo open > other_port; \
         nc -w 3 {registry_host} {registry_port} < /dev/null && echo open > direct; \
@@ -1379,7 +1378,7 @@ async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
     assert_eq!(exit.unwrap(), LaunchExit::Code(0));
     assert_eq!(h.out("proxy_vars").trim(), "2");
     assert!(
-        h.out("relay_at").trim().ends_with(":3128"),
+        h.out("relay_at").trim().ends_with(":9798"),
         "{}",
         h.out("relay_at")
     );
@@ -1856,7 +1855,6 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
         match entry {
             ConfigEntry::Dir(rel) => fs::create_dir_all(theirs.config.join(rel)).unwrap(),
             ConfigEntry::File(rel, body) => fs::write(theirs.config.join(rel), body).unwrap(),
-            ConfigEntry::Copy { .. } => panic!("no copies without a resolution"),
         }
     }
     let env = spawn_env(&theirs);

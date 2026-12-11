@@ -19,8 +19,10 @@ use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub const SOCKET: &str = "launch.sock";
+pub const SELINUX_ENFORCE: &str = "/sys/fs/selinux/enforce";
 const BACKLOG: i32 = 64;
 
 pub struct GateInputs {
@@ -57,6 +59,7 @@ pub enum BootError {
     Sweep(IoError),
     Dir(&'static str, IoError),
     NotCanonical(&'static str, PathBuf, PathBuf),
+    Selinux(PathBuf, IoError),
 }
 
 impl std::fmt::Display for BootError {
@@ -135,7 +138,24 @@ impl std::fmt::Display for BootError {
                 given.display(),
                 real.display()
             ),
+            BootError::Selinux(path, e) => write!(
+                f,
+                "whether SELinux is on cannot be read from {} ({e})",
+                path.display()
+            ),
         }
+    }
+}
+
+/// SELinux is on when `enforce` exists, in enforcing or permissive mode alike.
+pub fn selinux(enforce: &Path) -> Result<bool, BootError> {
+    match maknae_io::read_kernel_attribute(enforce, maknae_io::TargetRequired::OS_DAC_REGULAR, 16) {
+        Ok(_) => Ok(true),
+        Err(IoError::Io {
+            kind: maknae_io::IoKind::NotFound,
+            ..
+        }) => Ok(false),
+        Err(e) => Err(BootError::Selinux(enforce.to_path_buf(), e)),
     }
 }
 
@@ -220,7 +240,6 @@ pub fn probe_dir(runtime: &Anchor, paths: &RuntimePaths) -> Result<ProbeDir, Boo
             crate::podman::conf::ConfigEntry::File(rel, body) => {
                 held.add_file(&config.join(rel), body.as_bytes())
             }
-            crate::podman::conf::ConfigEntry::Copy { .. } => continue,
         }
         .map_err(BootError::ProbeDir)?;
     }
@@ -572,14 +591,20 @@ pub fn open_dir(flag: &'static str, given: &Path, uid: u32) -> Result<Anchor, Bo
 pub struct Dirs {
     pub runtime: PathBuf,
     pub state: PathBuf,
+    pub idle: Option<Duration>,
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Dirs, String> {
     let mut runtime = None;
     let mut state = None;
+    let mut idle = Some(crate::serve::IDLE_EXIT);
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let slot = match flag.as_str() {
+            "--no-idle-exit" => {
+                idle = None;
+                continue;
+            }
             "--runtime-dir" => &mut runtime,
             "--state-dir" => &mut state,
             _ => return Err(format!("unknown argument '{flag}'; {USAGE}")),
@@ -588,12 +613,16 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Dirs, String
         *slot = Some(PathBuf::from(value));
     }
     match (runtime, state) {
-        (Some(runtime), Some(state)) => Ok(Dirs { runtime, state }),
+        (Some(runtime), Some(state)) => Ok(Dirs {
+            runtime,
+            state,
+            idle,
+        }),
         _ => Err(USAGE.to_owned()),
     }
 }
 
-const USAGE: &str = "usage: maknae-launch --runtime-dir <dir> --state-dir <dir>";
+const USAGE: &str = "usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--no-idle-exit]";
 
 /// A uid is an agent's when its account is in `maknae-agents`; a host with no such group has
 /// no agents.
@@ -631,7 +660,8 @@ mod tests {
             parse_args(args(&["--state-dir", "/s", "--runtime-dir", "/r"])),
             Ok(Dirs {
                 runtime: "/r".into(),
-                state: "/s".into()
+                state: "/s".into(),
+                idle: Some(crate::serve::IDLE_EXIT),
             })
         );
         assert_eq!(
@@ -647,6 +677,65 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--config", "/c"])),
             Err(format!("unknown argument '--config'; {USAGE}"))
+        );
+    }
+
+    #[test]
+    fn no_idle_exit_keeps_the_helper_up_without_a_value() {
+        for given in [
+            &["--no-idle-exit", "--runtime-dir", "/r", "--state-dir", "/s"][..],
+            &["--runtime-dir", "/r", "--no-idle-exit", "--state-dir", "/s"],
+            &["--runtime-dir", "/r", "--state-dir", "/s", "--no-idle-exit"],
+        ] {
+            assert_eq!(
+                parse_args(args(given)),
+                Ok(Dirs {
+                    runtime: "/r".into(),
+                    state: "/s".into(),
+                    idle: None,
+                }),
+                "{given:?}"
+            );
+        }
+        assert_eq!(
+            parse_args(args(&["--no-idle-exit", "--runtime-dir", "/r"])),
+            Err(USAGE.into())
+        );
+        assert_eq!(
+            USAGE,
+            "usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--no-idle-exit]"
+        );
+    }
+
+    #[test]
+    fn selinux_is_on_where_its_enforce_file_exists() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let enforce = dir.join("enforce");
+        assert!(!selinux(&enforce).unwrap());
+        assert!(!selinux(&dir.join("absent/enforce")).unwrap());
+        std::fs::write(&enforce, b"1").unwrap();
+        assert!(selinux(&enforce).unwrap());
+        std::fs::write(&enforce, b"0").unwrap();
+        assert!(selinux(&enforce).unwrap());
+        std::fs::remove_file(&enforce).unwrap();
+        std::fs::create_dir(&enforce).unwrap();
+        let e = selinux(&enforce).unwrap_err();
+        assert!(
+            matches!(&e, BootError::Selinux(p, _) if *p == enforce),
+            "{e:?}"
+        );
+        assert!(
+            e.to_string().starts_with(&format!(
+                "whether SELinux is on cannot be read from {} (",
+                enforce.display()
+            )),
+            "{e}"
+        );
+        assert_eq!(SELINUX_ENFORCE, "/sys/fs/selinux/enforce");
+        assert_eq!(
+            selinux(Path::new(SELINUX_ENFORCE)).unwrap(),
+            Path::new(SELINUX_ENFORCE).exists()
         );
     }
 

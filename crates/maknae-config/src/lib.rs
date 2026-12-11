@@ -169,8 +169,7 @@ pub use grammar::{
 pub use grammar::{load_grammars_with_requirement, GrammarRequirement};
 pub use launch_file::{
     load_launch_file, load_launch_file_if_present, parse_launch_file, ImageChecks, KeyFormat,
-    LaunchFile, RuntimePaths, SiteKey, LAUNCH_DIR, LAUNCH_FILE, LAUNCH_KEYS_DIR, LAUNCH_TLS_DIR,
-    OLD_LAUNCH_FILE,
+    LaunchFile, RuntimePaths, SiteKey, LAUNCH_DIR, LAUNCH_FILE, LAUNCH_KEYS_DIR, OLD_LAUNCH_FILE,
 };
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use maknae_io::TargetRequired;

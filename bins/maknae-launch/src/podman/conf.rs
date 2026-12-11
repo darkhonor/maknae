@@ -5,7 +5,7 @@ use super::network::HOST_LOOPBACK_GUEST;
 use maknae_config::{Endpoint, KeyFormat, Resolution, RuntimePaths, Scheme, SiteKey};
 use maknae_io::Zeroizing;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -22,10 +22,6 @@ pub const AUTH_FILE: &str = "auth.json";
 pub const NO_AUTHS: &str = "{\"auths\":{}}\n";
 pub const DOCKER_CONFIG: &str = "docker";
 pub const COSIGN_AUTH_FILE: &str = "docker/config.json";
-pub const CERTS_D: &str = ".config/containers/certs.d";
-pub const CA_CERT: &str = "ca.crt";
-pub const CLIENT_CERT: &str = "client.cert";
-pub const CLIENT_KEY: &str = "client.key";
 pub const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"];
 pub const NO_PROXY_VARS: [&str; 2] = ["NO_PROXY", "no_proxy"];
 const DOCKER_HUB: &str = "docker.io";
@@ -91,16 +87,10 @@ pub struct Policy {
     pub json: String,
 }
 
-/// `Copy` is a site TLS file read at launch; `secret` marks a client key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigEntry {
     Dir(PathBuf),
     File(PathBuf, String),
-    Copy {
-        rel: PathBuf,
-        from: PathBuf,
-        secret: bool,
-    },
 }
 
 fn toml_str(s: &str) -> String {
@@ -216,36 +206,6 @@ pub fn registries_conf_for(res: &Resolution) -> String {
             location(m),
             insecure(m)
         ));
-    }
-    out
-}
-
-pub fn certs_d(res: &Resolution) -> Vec<ConfigEntry> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for e in res.mirrors.iter().chain(&res.default) {
-        let files = [
-            (CA_CERT, &e.tls.ca_file, false),
-            (CLIENT_CERT, &e.tls.cert_file, false),
-            (CLIENT_KEY, &e.tls.key_file, true),
-        ];
-        if files.iter().all(|(_, from, _)| from.is_none()) || !seen.insert(e.host_port()) {
-            continue;
-        }
-        if out.is_empty() {
-            out.push(ConfigEntry::Dir(PathBuf::from(CERTS_D)));
-        }
-        let dir = Path::new(CERTS_D).join(e.host_port());
-        out.push(ConfigEntry::Dir(dir.clone()));
-        for (name, from, secret) in files {
-            if let Some(from) = from {
-                out.push(ConfigEntry::Copy {
-                    rel: dir.join(name),
-                    from: from.clone(),
-                    secret,
-                });
-            }
-        }
     }
     out
 }
@@ -383,7 +343,6 @@ pub fn config_tree(
         file(AUTH_FILE, NO_AUTHS.to_owned()),
     ];
     tree.extend(policies.iter().map(|p| file(p.file, p.json.clone())));
-    tree.extend(resolution.map(certs_d).unwrap_or_default());
     tree
 }
 
@@ -749,9 +708,7 @@ mod tests {
                 None,
                 &policies,
             ) {
-                let (ConfigEntry::Dir(rel)
-                | ConfigEntry::File(rel, _)
-                | ConfigEntry::Copy { rel, .. }) = entry;
+                let (ConfigEntry::Dir(rel) | ConfigEntry::File(rel, _)) = entry;
                 for drop_ins in [
                     ".config/containers/registries.conf.d",
                     "containers/registries.conf.d",
@@ -774,15 +731,6 @@ mod tests {
         "        - \"http://cache.lab.example:8080\"\n",
         "      rewrite:\n",
         "        \"^library/(.*)\": \"dockerhub/library/$1\"\n",
-        "  configs:\n",
-        "    \"harbor.lab.example:5000\":\n",
-        "      tls:\n",
-        "        ca_file: /etc/maknae-launch/tls/harbor-ca.pem\n",
-        "        cert_file: /etc/maknae-launch/tls/client.pem\n",
-        "        key_file: /etc/maknae-launch/tls/client.key\n",
-        "    \"reg.example\":\n",
-        "      tls:\n",
-        "        ca_file: /etc/maknae-launch/tls/reg-ca.pem\n",
     );
 
     fn resolved(site: &str, image: &str) -> Resolution {
@@ -869,50 +817,23 @@ mod tests {
     }
 
     #[test]
-    fn certs_d_copies_ca_client_cert_and_key_per_host_port() {
-        let dir = |p: &str| ConfigEntry::Dir(PathBuf::from(p));
-        let copy = |rel: &str, from: &str, secret: bool| ConfigEntry::Copy {
-            rel: rel.into(),
-            from: from.into(),
-            secret,
-        };
-        assert_eq!(
-            certs_d(&resolved(SITE, "docker.io/library/alpine")),
-            [
-                dir(".config/containers/certs.d"),
-                dir(".config/containers/certs.d/harbor.lab.example:5000"),
-                copy(
-                    ".config/containers/certs.d/harbor.lab.example:5000/ca.crt",
-                    "/etc/maknae-launch/tls/harbor-ca.pem",
-                    false
-                ),
-                copy(
-                    ".config/containers/certs.d/harbor.lab.example:5000/client.cert",
-                    "/etc/maknae-launch/tls/client.pem",
-                    false
-                ),
-                copy(
-                    ".config/containers/certs.d/harbor.lab.example:5000/client.key",
-                    "/etc/maknae-launch/tls/client.key",
-                    true
-                ),
-            ]
+    fn a_launch_writes_no_certs_d() {
+        let site = concat!(
+            "\n",
+            "schema_version: 1\n",
+            "registries:\n",
+            "  disable_default_endpoint: true\n",
+            "  mirrors:\n",
+            "    \"*\":\n",
+            "      endpoint: [\"http://cache.lab.example:8080\"]\n",
+            "  configs:\n",
+            "    \"cache.lab.example:8080\":\n",
+            "      tls:\n",
+            "        insecure_skip_verify: true\n",
         );
-        assert_eq!(
-            certs_d(&resolved(SITE, "reg.example/team/tool")),
-            [
-                dir(".config/containers/certs.d"),
-                dir(".config/containers/certs.d/reg.example"),
-                copy(
-                    ".config/containers/certs.d/reg.example/ca.crt",
-                    "/etc/maknae-launch/tls/reg-ca.pem",
-                    false
-                ),
-            ]
-        );
-        assert_eq!(certs_d(&resolved(SITE, "ghcr.io/example/tool")), []);
+        let res = resolved(site, "docker.io/library/alpine");
+        assert!(res.mirrors[0].tls.insecure_skip_verify);
         let roots = layout();
-        let res = resolved(SITE, "docker.io/library/alpine");
         let tree = config_tree(
             &RuntimePaths::default(),
             &roots,
@@ -920,7 +841,6 @@ mod tests {
             Some(&res),
             &[],
         );
-        assert!(tree.ends_with(&certs_d(&res)));
         assert!(tree.contains(&ConfigEntry::File(
             REGISTRIES_CONF.into(),
             registries_conf_for(&res)
@@ -934,8 +854,7 @@ mod tests {
                 None,
                 &[]
             ),
-            tree[..tree.len() - certs_d(&res).len()]
-                .iter()
+            tree.iter()
                 .map(|e| match e {
                     ConfigEntry::File(rel, _) if rel == Path::new(REGISTRIES_CONF) =>
                         ConfigEntry::File(rel.clone(), registries_conf()),
@@ -943,6 +862,14 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         );
+        for entry in &tree {
+            let (ConfigEntry::Dir(rel) | ConfigEntry::File(rel, _)) = entry;
+            assert!(
+                !rel.starts_with(".config/containers/certs.d"),
+                "{}",
+                rel.display()
+            );
+        }
     }
 
     #[test]
@@ -1137,9 +1064,7 @@ mod tests {
         ] {
             assert_eq!(PathBuf::from(&env[var]), config.join(rel));
             assert!(tree.iter().any(|e| match e {
-                ConfigEntry::Dir(p)
-                | ConfigEntry::File(p, _)
-                | ConfigEntry::Copy { rel: p, .. } => p == Path::new(rel),
+                ConfigEntry::Dir(p) | ConfigEntry::File(p, _) => p == Path::new(rel),
             }));
         }
         assert_eq!(

@@ -18,8 +18,8 @@ use super::render::{
     CONTAINER_HOME, CONTAINER_NETRC,
 };
 use super::runtime::{
-    cosign_check, cosign_probed, launch_warnings, registry_drop_in, registry_file, required,
-    site_key, Checks, CosignFound, DropIns, RuntimeRefusal, SITE_FILE,
+    cosign_check, cosign_probed, launch_warnings, registry_drop_in, required, site_key, Checks,
+    CosignFound, DropIns, RuntimeRefusal, SITE_FILE,
 };
 use super::seam::{output_within, Exec, ExecChild, ExecOutput, ExecSpec};
 use crate::boot::{CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, RM_TIMEOUT};
@@ -809,14 +809,6 @@ impl Podman {
                         .add_file(&config.join(rel), body.as_bytes())
                         .map(drop)
                         .map_err(failed)?
-                }
-                ConfigEntry::Copy { rel, from, secret } => {
-                    let bytes = registry_file(&from, secret, self.root_owner, &self.keys_from)
-                        .map_err(|_| TargetError::Image)?;
-                    placement
-                        .add_file(&config.join(rel), &bytes)
-                        .map(drop)
-                        .map_err(|_| TargetError::Image)?
                 }
             }
         }
@@ -2946,64 +2938,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[ignore = "#809: launch.yaml admits TLS files only under /etc/maknae-launch/tls; task 3 reads them from the helper's credentials"]
-    async fn client_keys_are_read_root_owned_into_zeroizing_buffers_and_wiped_at_end() {
-        let tls = |b: &Bench, key_mode: u32| {
-            for (name, body, mode) in [
-                ("ca.pem", &b"sentinel-808-ca"[..], 0o644),
-                ("client.pem", b"sentinel-808-cert", 0o644),
-                ("client.key", b"sentinel-808-key", key_mode),
-            ] {
-                let at = b.keys.join(name);
-                std::fs::write(&at, body).unwrap();
-                std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
-            }
-            let k = b.keys.display();
-            registries(&format!(
-                "  configs:\n    reg.example:\n      tls:\n        ca_file: {k}/ca.pem\n        cert_file: {k}/client.pem\n        key_file: {k}/client.key\n"
-            ))
-        };
-        let b = bench();
-        b.site().registries = tls(&b, 0o640);
-        let r = b.request(&[], false);
-        let mut running = b.start(&r).await.unwrap();
-        let certs = SpawnDirs::within(&b.dir())
-            .config
-            .join(crate::podman::conf::CERTS_D)
-            .join("reg.example");
-        for (name, body) in [
-            ("ca.crt", &b"sentinel-808-ca"[..]),
-            ("client.cert", b"sentinel-808-cert"),
-            ("client.key", b"sentinel-808-key"),
-        ] {
-            assert_eq!(std::fs::read(certs.join(name)).unwrap(), body, "{name}");
-            let mode = std::fs::metadata(certs.join(name))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600, "{name}");
-        }
-        let cosign = b.call("verify-attestation");
-        let flag = format!(
-            "--registry-client-key={}",
-            certs.join("client.key").display()
-        );
-        assert!(cosign.args.contains(&flag.into()), "{:?}", cosign.args);
-        running.kill().await;
-        assert!(!certs.exists());
-        b.assert_ended();
-
-        for mode in [0o644, 0o604] {
-            let b = bench();
-            b.site().registries = tls(&b, mode);
-            let r = b.request(&[], false);
-            assert_eq!(refused(&b, &r).await, TargetError::Image, "{mode:o}");
-            assert!(b.exec.calls().is_empty());
-            b.assert_made("key", made(Step::Configure));
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn the_plain_http_switch_reaches_the_launch_config_and_cosign() {
         for (authority, plain) in [(None, false), (Some("192.0.2.80:5807"), true)] {
             let b = bench();
@@ -3390,7 +3324,7 @@ mod tests {
                 "/usr/bin/maknae-launch",
                 "relay",
                 "--listen",
-                "10.89.0.1:3128",
+                "10.89.0.1:9798",
                 "--upstream",
                 "169.254.1.3:9797",
                 "--cgroup",
@@ -3412,8 +3346,8 @@ mod tests {
         assert_eq!(
             env,
             format!(
-                "HTTPS_PROXY=http://maknae:{tool}@10.89.0.1:3128\n\
-                 https_proxy=http://maknae:{tool}@10.89.0.1:3128\n"
+                "HTTPS_PROXY=http://maknae:{tool}@10.89.0.1:9798\n\
+                 https_proxy=http://maknae:{tool}@10.89.0.1:9798\n"
             )
         );
         for call in b.exec.calls() {

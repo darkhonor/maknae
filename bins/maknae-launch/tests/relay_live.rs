@@ -439,7 +439,6 @@ fn site() -> &'static Site {
             match entry {
                 ConfigEntry::Dir(rel) => fs::create_dir_all(at("config").join(rel)).unwrap(),
                 ConfigEntry::File(rel, body) => fs::write(at("config").join(rel), body).unwrap(),
-                ConfigEntry::Copy { .. } => panic!("no copies without a resolution"),
             }
         }
         let lan = lan_ip();
@@ -881,7 +880,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         proc: Arc::new(HostProc),
         cgroup: Arc::clone(&site.cgroup) as Arc<dyn CgroupOps>,
         places,
-        baseline: Baseline::for_helper(uid, account.primary_gid),
+        baseline: Baseline::for_helper(uid, account.primary_gid, false),
         site: LaunchSite::fixed(file),
         runtime: maknae_config::RuntimePaths::default(),
         cosign: Default::default(),
@@ -900,7 +899,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         target,
         Arc::new(RamLocks::process().clone()),
         peer_uid(),
-        LONG,
+        Some(LONG),
     ));
     Helper {
         socket: runtime.path().join(SOCKET),
@@ -1053,7 +1052,7 @@ fn explain(exit: &LaunchExit, codes: &[(i32, &str)]) -> String {
 /// HTTP client does, and speaks `CONNECT` by hand.
 const TUNNEL: &str = r#"p=${HTTPS_PROXY#http://}; login=${p%@*}; gw=${p##*@}; host=${gw%:*}
 auth=$(printf %s "$login" | base64 | tr -d '\n')
-tunnel() { { printf 'CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n' "$1" "$1" "$auth"; printf "$2"; sleep 3; } | nc -w 10 "$host" 3128; }
+tunnel() { { printf 'CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n' "$1" "$1" "$auth"; printf "$2"; sleep 3; } | nc -w 10 "$host" 9798; }
 "#;
 
 const PAGE: &str = r"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
@@ -1512,7 +1511,7 @@ async fn the_container_cannot_reach_host_loopback_or_other_gateway_ports() {
     let lan = site.lan;
     let script = format!(
         "{{\np=${{HTTPS_PROXY##*@}}; gw=${{p%:*}}\n\
-        nc -w 3 \"$gw\" 3128 </dev/null || exit 80\n\
+        nc -w 3 \"$gw\" 9798 </dev/null || exit 80\n\
         for port in 22 53 80 443 3129 8200 9797; do nc -w 3 \"$gw\" $port </dev/null && exit 81; done\n\
         for a in 169.254.1.1 169.254.1.2 169.254.1.3; do for port in 22 53 8200 9797; do nc -w 3 $a $port </dev/null && exit 82; done; done\n\
         for port in 22 {MIRROR_PORT} {LOGIN_PORT}; do nc -w 3 {lan} $port </dev/null && exit 83; done\n\
@@ -1528,7 +1527,7 @@ async fn the_container_cannot_reach_host_loopback_or_other_gateway_ports() {
         explain(
             &exit,
             &[
-                (80, "the relay does not answer on the gateway's port 3128"),
+                (80, "the relay does not answer on the gateway's port 9798"),
                 (81, "another gateway port answers"),
                 (82, "a host-mapped link-local address answers"),
                 (83, "the host's LAN address answers"),

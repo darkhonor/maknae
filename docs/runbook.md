@@ -1274,7 +1274,7 @@ The launch helper, `maknae-launch`, is the per-uid process that starts tool cont
 
 ### 1. The runtime directory on tmpfs
 
-The helper is started as `maknae-launch --runtime-dir <dir> --state-dir <dir>`. Give both as canonical absolute paths with no symbolic link, `.`, `..` or repeated `/` on the way: the helper compares each with the path the kernel reports for the directory it opened, and refuses to start when they differ, naming the real path to give instead. The runtime directory (production `/run/maknae-launch/<uid>/`) must be on tmpfs, owned by the helper's uid, with no group or other permission (`0700`). On a systemd host `/run` is tmpfs:
+The helper is started as `maknae-launch --runtime-dir <dir> --state-dir <dir> [--no-idle-exit]`. It exits after five minutes with no connection and no running launch; `--no-idle-exit` keeps it up, as an agent's helper runs. Give both directories as canonical absolute paths with no symbolic link, `.`, `..` or repeated `/` on the way: the helper compares each with the path the kernel reports for the directory it opened, and refuses to start when they differ, naming the real path to give instead. The runtime directory (production `/run/maknae-launch/<uid>/`) must be on tmpfs, owned by the helper's uid, with no group or other permission (`0700`). On a systemd host `/run` is tmpfs:
 
 ```bash
 findmnt -no FSTYPE -T /run      # tmpfs
@@ -1380,9 +1380,9 @@ Each refusal is one line on standard error, `maknae-launch: refusing to start: <
 
 | Reason | Fix |
 |---|---|
-| `unknown argument '<flag>'; usage: maknae-launch --runtime-dir <dir> --state-dir <dir>` | Start the helper with `--runtime-dir` and `--state-dir` only (step 1). |
+| `unknown argument '<flag>'; usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--no-idle-exit]` | Start the helper with `--runtime-dir`, `--state-dir` and optionally `--no-idle-exit` only (step 1). |
 | `<flag> needs a value` | Give the flag its directory. |
-| `usage: maknae-launch --runtime-dir <dir> --state-dir <dir>` | Both directories are required. |
+| `usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--no-idle-exit]` | Both directories are required. |
 | `<dir> is not on tmpfs; credentials may only be held in memory, so mount the runtime directory as tmpfs` | Step 1. |
 | `swap <devices> is not encrypted; use zram or dm-crypt swap, or set swap.allow_unencrypted in /etc/maknae/launch.yaml` | Step 2, or the override in step 4. |
 | `launch.yaml: <reason>`, or an owner, mode or read error for `/etc/maknae/launch.yaml` | Step 4 and configuration reference §2.11. |
@@ -1452,18 +1452,14 @@ registries:
       endpoint: ["https://harbor.lab.example:5000"]
       rewrite:
         "^library/(.*)": "dockerhub/library/$1"
-  configs:
-    "harbor.lab.example:5000":
-      tls:
-        ca_file: /etc/maknae/registries/harbor-ca.pem
 ```
 
 - **The mirror's port is reached through `maknae-proxy`.** `maknaed` adds `host:port` of each endpoint on a port other than 443 or 80 to the pull identity's sites, so no `proxy.yaml` change is needed. A registry on loopback is refused (`launch.yaml` refuses it by name), because Podman and cosign would reach it without the proxy.
 - **Copy the attachments, not only the image.** The signature and SBOM checks read `sha256-<digest>.sig` and `sha256-<digest>.att` from the endpoint that serves the image. A pull-through cache that does not fetch them fails both checks: replicate them, for example with `cosign copy`, or sign the mirror's copy with the upstream name (`cosign sign --sign-container-identity docker.io/library/alpine ...`), because the signature policy stays keyed to the ref's own name.
 - **Keep the default disabled when the mirror is the only source you trust.** With `disable_default_endpoint: true`, a pull whose mirrors all fail is refused; it never falls back to Docker Hub.
 - **A login is sent to the ref's own registry only.** An entry's `image.credential` is never sent to a mirror, so a mirror that requires a login cannot be used until #765.
-- **Insecure endpoints are warned at each start and each launch.** An `http://` endpoint starts the helper, and each launch, with `maknae-launch: warning: launch.yaml registries: <entry> is pulled from without TLS verification`. Prefer a CA in `ca_file`. `insecure_skip_verify: true` is refused for an entry that applies to an `https://` endpoint (a registry's own default included), because Podman would also fall back to plaintext HTTP there; unlike RKE2, it cannot skip verification of an `https://` registry.
-- **A client key is readable by every subject who launches.** The helper runs as each launching uid and reads `key_file` itself, so install the key `root:<group> 0640` with a group that holds every account that launches (agent accounts are in `maknae-agents`; add each person who launches); the CA and certificate may be `root:root 0644`. Any of those subjects can read the key and present the site's mTLS identity to the mirror: give the mirror's client certificate pull-only rights.
+- **Insecure endpoints are warned at each start and each launch.** An `http://` endpoint starts the helper, and each launch, with `maknae-launch: warning: launch.yaml registries: <entry> is pulled from without TLS verification`. Prefer installing the registry's CA in the host's system trust store. `insecure_skip_verify: true` is refused for an entry that applies to an `https://` endpoint (a registry's own default included), because Podman would also fall back to plaintext HTTP there; unlike RKE2, it cannot skip verification of an `https://` registry.
+- **A private registry's CA goes in the host's system trust store.** `launch.yaml` names no TLS file: `ca_file`, `cert_file` and `key_file` are refused with `... is not a site setting`. The helper writes no `certs.d`, so Podman and cosign verify the registry against the host's CA store. A registry client certificate is the person's or agent's own credential (#765), never a site setting.
 - **A `registries` or `images` edit applies from the next launch.** The helper reads `launch.yaml` again at each launch; `swap` and `runtime.rootful_acknowledged` take effect only when the helper restarts. A file the helper refuses, or one deleted after the helper started, refuses each launch until it is fixed. An edit that adds an endpoint on a port other than 443 or 80 also needs `sudo systemctl reload maknaed`, because `maknaed` mints the pull identity's sites from its own read of the file.
 - **Write each `image.ref` in the registry's canonical form.** `quay.io:443/a/b` is refused with `write 'quay.io'`, because Podman matches the mirror configuration by the registry's literal spelling.
 - Host trust in `/etc/containers/certs.d` and `/etc/docker/certs.d` still applies to the helper's Podman.

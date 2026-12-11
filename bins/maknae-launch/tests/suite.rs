@@ -76,7 +76,7 @@ mod linux {
             Arc::clone(&scripted) as Arc<dyn Target>,
             Arc::new(RamLocks::process().clone()),
             peer_uid(),
-            LONG,
+            Some(LONG),
             switches.clone(),
         ));
         Helper {

@@ -99,6 +99,7 @@ pub struct Baseline {
     pub rootless: bool,
     pub tmp_size: &'static str,
     pub pids_limit: u32,
+    pub selinux: bool,
 }
 
 impl Baseline {
@@ -109,11 +110,15 @@ impl Baseline {
             rootless,
             tmp_size: TMP_SIZE,
             pids_limit: PIDS_LIMIT,
+            selinux: false,
         }
     }
 
-    pub fn for_helper(uid: u32, gid: u32) -> Self {
-        Self::new(uid, gid, uid != 0)
+    pub fn for_helper(uid: u32, gid: u32, selinux: bool) -> Self {
+        Self {
+            selinux,
+            ..Self::new(uid, gid, uid != 0)
+        }
     }
 }
 
@@ -577,6 +582,8 @@ pub fn global_args(layout: &Layout) -> Result<Vec<OsString>, RenderRefusal> {
     ])
 }
 
+pub const TOOL_LABEL: &str = "--security-opt=label=type:maknae_tool_t";
+
 fn baseline_args(base: &Baseline, layout: &Layout, name: &str, network: &str) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "create".into(),
@@ -609,6 +616,9 @@ fn baseline_args(base: &Baseline, layout: &Layout, name: &str, network: &str) ->
         ]
         .map(OsString::from),
     );
+    if base.selinux {
+        args.push(TOOL_LABEL.into());
+    }
     args
 }
 
@@ -808,10 +818,21 @@ mod tests {
     #[test]
     fn only_a_root_helper_is_rootful() {
         assert_eq!(
-            Baseline::for_helper(1000, 1001),
+            Baseline::for_helper(1000, 1001, false),
             Baseline::new(1000, 1001, true)
         );
-        assert_eq!(Baseline::for_helper(0, 0), Baseline::new(0, 0, false));
+        assert_eq!(
+            Baseline::for_helper(0, 0, false),
+            Baseline::new(0, 0, false)
+        );
+        assert_eq!(
+            Baseline::for_helper(1000, 1001, true),
+            Baseline {
+                selinux: true,
+                ..Baseline::new(1000, 1001, true)
+            }
+        );
+        assert!(!Baseline::new(1000, 1001, true).selinux);
     }
 
     #[test]
@@ -1082,6 +1103,48 @@ mod tests {
             }
             assert_eq!(got.iter().filter(|a| a.starts_with("--network")).count(), 1);
             assert!(has(&got, "--network=none"));
+        }
+    }
+
+    #[test]
+    fn an_selinux_host_labels_every_container_maknae_tool_t() {
+        const LABEL: &str = "--security-opt=label=type:maknae_tool_t";
+        for (ob, base, placement, masks) in fixtures() {
+            for selinux in [true, false] {
+                let base = Baseline {
+                    selinux,
+                    ..base.clone()
+                };
+                let got = go_with(&ob, &base, &layout(), &placement, &masks).unwrap();
+                assert_eq!(
+                    got.iter()
+                        .filter(|a| a.contains("label="))
+                        .collect::<Vec<_>>(),
+                    match selinux {
+                        true => vec![LABEL],
+                        false => Vec::<&str>::new(),
+                    },
+                    "{got:?}"
+                );
+                assert!(!got.iter().any(|a| a.contains("label=disable")));
+            }
+        }
+        let labelled = Baseline {
+            selinux: true,
+            ..base()
+        };
+        for key in ["label", "security_opt", "security.label", "selinux.type"] {
+            assert_eq!(
+                go_with(
+                    &launch(&[(key, s("type:spc_t"))]),
+                    &labelled,
+                    &layout(),
+                    &PlacementView::default(),
+                    &MaskSet::default(),
+                ),
+                Err(RenderRefusal::UnknownKey(key.into())),
+                "{key}"
+            );
         }
     }
 
@@ -1369,7 +1432,7 @@ mod tests {
         let locked = lc.lock_in_ram(&RamLocks::traced(None).0).unwrap();
         let identity = locked.credentials().proxy_identity().unwrap();
         let url =
-            crate::podman::proxy::proxy_url("10.89.0.1:3128".parse().unwrap(), identity).unwrap();
+            crate::podman::proxy::proxy_url("10.89.0.1:9798".parse().unwrap(), identity).unwrap();
         let mut placement = maknae_io::placement::create(&anchor, "l-1").unwrap();
         placement
             .fill(&locked, None, None, &[], Some(&url))
@@ -1398,8 +1461,8 @@ mod tests {
         assert_eq!(
             placed,
             format!(
-                "HTTPS_PROXY=http://maknae:{IDENTITY}@10.89.0.1:3128\n\
-                 https_proxy=http://maknae:{IDENTITY}@10.89.0.1:3128\n"
+                "HTTPS_PROXY=http://maknae:{IDENTITY}@10.89.0.1:9798\n\
+                 https_proxy=http://maknae:{IDENTITY}@10.89.0.1:9798\n"
             )
         );
         placement.wipe();

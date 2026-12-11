@@ -1,11 +1,10 @@
 //! `registries` in `launch.yaml`: RKE2's registry mirrors, rewrites and TLS, resolved once for
 //! every reader (#808).
 
-use crate::launch_file::{boolean, directly_under, err, find, path_fault, LAUNCH_TLS_DIR};
+use crate::launch_file::{boolean, err, find};
 use crate::{ConfigError, Value};
 use regex::{Regex, RegexBuilder};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use url::{Host, Url};
 
 const SECTION: &str = "launch.yaml/registries";
@@ -13,6 +12,7 @@ const REGISTRIES_KEYS: [&str; 3] = ["disable_default_endpoint", "mirrors", "conf
 const MIRROR_KEYS: [&str; 2] = ["endpoint", "rewrite"];
 const CONFIG_KEYS: [&str; 1] = ["tls"];
 const TLS_KEYS: [&str; 4] = ["ca_file", "cert_file", "key_file", "insecure_skip_verify"];
+const NOT_SITE_TLS: [&str; 3] = ["ca_file", "cert_file", "key_file"];
 const REWRITE_SIZE_LIMIT: usize = 64 * 1024;
 const WILDCARD: &str = "*";
 const DOCKER_IO: &str = "docker.io";
@@ -115,9 +115,6 @@ pub enum Scheme {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RegistryTls {
-    pub ca_file: Option<PathBuf>,
-    pub cert_file: Option<PathBuf>,
-    pub key_file: Option<PathBuf>,
     pub insecure_skip_verify: bool,
 }
 
@@ -567,24 +564,6 @@ fn mirror(key: &str, v: &Value) -> Result<(String, Mirror), ConfigError> {
     ))
 }
 
-fn tls_path(m: &[(String, Value)], name: &str, key: &str) -> Result<Option<PathBuf>, ConfigError> {
-    match find(m, name) {
-        None => Ok(None),
-        Some(Value::Str(p)) => match path_fault(p) {
-            None if directly_under(LAUNCH_TLS_DIR, p) => Ok(Some(PathBuf::from(p))),
-            None => Err(err(format!(
-                "'registries.configs' tls {name} '{p}' for '{key}' is not a file directly under {LAUNCH_TLS_DIR}/"
-            ))),
-            Some(fault) => Err(err(format!(
-                "'registries.configs' tls {name} '{p}' for '{key}' {fault}"
-            ))),
-        },
-        Some(_) => Err(err(format!(
-            "'registries.configs' tls {name} for '{key}' must be a string"
-        ))),
-    }
-}
-
 fn config(key: &str, v: &Value) -> Result<(String, RegistryTls), ConfigError> {
     let canonical = registry_key(key, "registries.configs")?;
     config_tls(key, v).map(|t| (canonical, t))
@@ -616,23 +595,19 @@ fn config_tls(key: &str, v: &Value) -> Result<RegistryTls, ConfigError> {
         }
     };
     crate::reject_unknown_keys(&format!("{SECTION}/configs/{key}/tls"), tls, &TLS_KEYS)?;
-    let out = RegistryTls {
-        ca_file: tls_path(tls, "ca_file", key)?,
-        cert_file: tls_path(tls, "cert_file", key)?,
-        key_file: tls_path(tls, "key_file", key)?,
+    if let Some(name) = NOT_SITE_TLS.into_iter().find(|n| find(tls, n).is_some()) {
+        return Err(err(format!(
+            "'registries.configs' tls for '{key}': {name} is not a site setting; install a registry CA in the host trust store, and a client certificate is the person's or agent's own credential (#765)"
+        )));
+    }
+    Ok(RegistryTls {
         insecure_skip_verify: boolean(
             tls,
             "insecure_skip_verify",
             "registries.configs tls insecure_skip_verify",
             false,
         )?,
-    };
-    if out.cert_file.is_some() != out.key_file.is_some() {
-        return Err(err(format!(
-            "'registries.configs' tls for '{key}' needs cert_file and key_file together"
-        )));
-    }
-    Ok(out)
+    })
 }
 
 pub fn registries_from_value(v: &Value) -> Result<Registries, ConfigError> {
@@ -658,7 +633,7 @@ pub fn registries_from_value(v: &Value) -> Result<Registries, ConfigError> {
     for (key, _) in out.configs.iter().filter(|(_, t)| t.insecure_skip_verify) {
         if let Some(what) = out.https_reached_by(key) {
             return Err(err(format!(
-                "'registries.configs' tls insecure_skip_verify for '{key}' reaches {what}, which Podman would then also pull from over plaintext HTTP; supply the registry's CA with tls.ca_file instead, or name the endpoint http:// (warned at every launch)"
+                "'registries.configs' tls insecure_skip_verify for '{key}' reaches {what}, which Podman would then also pull from over plaintext HTTP; install the registry's CA in the host trust store instead, or name the endpoint http:// (warned at every launch)"
             )));
         }
     }
@@ -668,7 +643,6 @@ pub fn registries_from_value(v: &Value) -> Result<Registries, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     const HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SPEC: &str = concat!(
@@ -686,9 +660,6 @@ mod tests {
         "configs:\n",
         "  \"harbor.lab.example:5000\":\n",
         "    tls:\n",
-        "      ca_file: /etc/maknae-launch/tls/harbor-ca.pem\n",
-        "      cert_file: /etc/maknae-launch/tls/client.pem\n",
-        "      key_file: /etc/maknae-launch/tls/client.key\n",
         "      insecure_skip_verify: false\n",
     );
 
@@ -733,22 +704,26 @@ mod tests {
         assert_eq!(m.rewrites.len(), 1);
         assert_eq!(m.rewrites[0].pattern, "^library/(.*)");
         assert_eq!(r.mirrors["*"].endpoints[0].port, None);
-        let tls = &r.configs["harbor.lab.example:5000"];
-        assert_eq!(
-            tls.ca_file,
-            Some("/etc/maknae-launch/tls/harbor-ca.pem".into())
-        );
-        assert_eq!(
-            tls.key_file,
-            Some("/etc/maknae-launch/tls/client.key".into())
-        );
-        assert!(!tls.insecure_skip_verify);
+        assert_eq!(r.configs["harbor.lab.example:5000"], RegistryTls::default());
         let doc = format!(
             "schema_version: 1\nregistries:\n{}",
             SPEC.replace('\n', "\n  ")
         );
         assert_eq!(crate::parse_launch_file(&doc).unwrap().registries, r);
         assert_eq!(Registries::default(), ok("{}"));
+    }
+
+    #[test]
+    fn a_site_tls_file_is_refused() {
+        for k in ["ca_file", "cert_file", "key_file"] {
+            let e = crate::parse_launch_file(&format!("schema_version: 1\nregistries:\n  configs:\n    \"r.example:5000\":\n      tls:\n        {k}: /etc/maknae-launch/tls/c\n")).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                ConfigError::InvalidLaunchFile(format!("'registries.configs' tls for 'r.example:5000': {k} is not a site setting; install a registry CA in the host trust store, and a client certificate is the person's or agent's own credential (#765)")).to_string(),
+                "{k}"
+            );
+            assert!(e.to_string().contains("host trust store"), "{k}");
+        }
     }
 
     #[test]
@@ -833,12 +808,9 @@ mod tests {
 
     #[test]
     fn a_null_config_entry_is_empty() {
-        let r = ok("configs:\n  docker.io:\n  \"*\":\n    tls: {ca_file: /etc/maknae-launch/tls/star.pem}\n");
+        let r = ok("disable_default_endpoint: true\nmirrors:\n  \"*\": {endpoint: [\"http://c.example\"]}\nconfigs:\n  docker.io:\n  \"*\":\n    tls: {insecure_skip_verify: true}\n");
         assert_eq!(r.configs["docker.io"], RegistryTls::default());
-        assert_eq!(
-            r.configs["*"].ca_file,
-            Some("/etc/maknae-launch/tls/star.pem".into())
-        );
+        assert!(r.configs["*"].insecure_skip_verify);
     }
 
     #[test]
@@ -874,79 +846,6 @@ mod tests {
             "https://h:5000/v2/",
         ] {
             ok(&format!("mirrors: {{h: {{endpoint: [\"{url}\"]}}}}"));
-        }
-    }
-
-    #[test]
-    fn relative_tls_paths_are_refused() {
-        for name in ["ca_file", "cert_file", "key_file"] {
-            for path in ["rel.pem", "./a.pem", "/etc/../a.pem", "/etc//a.pem", "/"] {
-                let m = reason(reg(&format!(
-                    "configs: {{h: {{tls: {{{name}: \"{path}\"}}}}}}"
-                )));
-                assert!(
-                    m.contains(name) && m.contains("absolute"),
-                    "{name} {path}: {m}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn registry_tls_files_must_live_directly_under_the_launch_tls_dir() {
-        for name in ["ca_file", "cert_file", "key_file"] {
-            let pair = match name {
-                "cert_file" => ", key_file: /etc/maknae-launch/tls/k.key",
-                "key_file" => ", cert_file: /etc/maknae-launch/tls/c.pem",
-                _ => "",
-            };
-            let r = ok(&format!(
-                "configs: {{h: {{tls: {{{name}: /etc/maknae-launch/tls/harbor.key{pair}}}}}}}"
-            ));
-            let tls = &r.configs["h"];
-            let got = match name {
-                "ca_file" => &tls.ca_file,
-                "cert_file" => &tls.cert_file,
-                _ => &tls.key_file,
-            };
-            assert_eq!(
-                got.as_deref(),
-                Some(Path::new("/etc/maknae-launch/tls/harbor.key"))
-            );
-            for path in [
-                "/etc/maknae/registries/x.key",
-                "/etc/maknae-launch/tls/sub/x.key",
-                "/etc/maknae-launch/x.key",
-                "/etc/maknae-launch/keys/x.key",
-            ] {
-                assert_eq!(
-                    reason(reg(&format!(
-                        "configs: {{h: {{tls: {{{name}: \"{path}\"}}}}}}"
-                    ))),
-                    format!("'registries.configs' tls {name} '{path}' for 'h' is not a file directly under /etc/maknae-launch/tls/"),
-                );
-            }
-            for path in [
-                "/etc/maknae-launch/tls/../launch.yaml",
-                "x.key",
-                "tls/x.key",
-            ] {
-                let m = reason(reg(&format!(
-                    "configs: {{h: {{tls: {{{name}: \"{path}\"}}}}}}"
-                )));
-                assert!(m.contains(name) && m.contains("absolute"), "{path}: {m}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_client_certificate_needs_its_key() {
-        for tls in [
-            "cert_file: /etc/maknae-launch/tls/c.pem",
-            "key_file: /etc/maknae-launch/tls/k.pem",
-        ] {
-            let m = reason(reg(&format!("configs: {{h: {{tls: {{{tls}}}}}}}")));
-            assert!(m.contains("together"), "{m}");
         }
     }
 
@@ -1021,10 +920,7 @@ mod tests {
         assert_eq!(r.mirrors.len(), 1);
         assert_eq!(r.mirrors[0].repository, "dockerhub/library/alpine");
         assert_eq!(r.mirrors[0].host_port(), "harbor.lab.example:5000");
-        assert_eq!(
-            r.mirrors[0].tls.ca_file,
-            Some("/etc/maknae-launch/tls/harbor-ca.pem".into())
-        );
+        assert_eq!(r.mirrors[0].tls, RegistryTls::default());
         let d = r.default.unwrap();
         assert_eq!(d.repository, "library/alpine");
         assert_eq!(d.tls, RegistryTls::default());
@@ -1193,20 +1089,22 @@ mod tests {
     #[test]
     fn tls_comes_from_the_host_port_entry_then_star() {
         let r = ok(
-            "mirrors:\n  quay.io: {endpoint: [\"https://a.example:5000\", \"https://b.example\"]}\nconfigs:\n  \"a.example:5000\": {tls: {ca_file: /etc/maknae-launch/tls/a.pem}}\n  \"*\": {tls: {ca_file: /etc/maknae-launch/tls/star.pem}}\n  quay.io: {tls: {ca_file: /etc/maknae-launch/tls/q.pem}}\n",
+            "disable_default_endpoint: true\nmirrors:\n  \"*\": {endpoint: [\"http://a.example:5000\", \"http://b.example\", \"http://c.example\"]}\nconfigs:\n  \"a.example:5000\": {tls: {insecure_skip_verify: true}}\n  \"*\": {tls: {insecure_skip_verify: true}}\n  c.example: {tls: {insecure_skip_verify: false}}\n",
         )
         .resolve(&pinned("quay.io/a/b"))
         .unwrap();
-        assert_eq!(
-            r.mirrors[0].tls.ca_file,
-            Some("/etc/maknae-launch/tls/a.pem".into())
-        );
-        assert_eq!(
-            r.mirrors[1].tls.ca_file,
-            Some("/etc/maknae-launch/tls/star.pem".into())
-        );
-        let d = r.default.unwrap();
-        assert_eq!(d.tls.ca_file, Some("/etc/maknae-launch/tls/q.pem".into()));
+        let skip: Vec<bool> = r
+            .mirrors
+            .iter()
+            .map(|m| m.tls.insecure_skip_verify)
+            .collect();
+        assert_eq!(skip, [true, true, false]);
+        assert_eq!(r.default, None);
+        let r = ok("disable_default_endpoint: true\nmirrors:\n  quay.io: {endpoint: [\"http://a.example:5000\", \"http://b.example\"]}\n  a.example:5000: {}\nconfigs:\n  \"a.example:5000\": {tls: {insecure_skip_verify: true}}\n")
+            .resolve(&pinned("quay.io/a/b"))
+            .unwrap();
+        assert!(r.mirrors[0].tls.insecure_skip_verify);
+        assert_eq!(r.mirrors[1].tls, RegistryTls::default());
         let r = Registries::default()
             .resolve(&pinned("ghcr.io/a/b"))
             .unwrap();
@@ -1275,7 +1173,7 @@ mod tests {
             assert_eq!(
                 reason(reg(text)),
                 format!(
-                    "'registries.configs' tls insecure_skip_verify for '{key}' reaches {what}, which Podman would then also pull from over plaintext HTTP; supply the registry's CA with tls.ca_file instead, or name the endpoint http:// (warned at every launch)"
+                    "'registries.configs' tls insecure_skip_verify for '{key}' reaches {what}, which Podman would then also pull from over plaintext HTTP; install the registry's CA in the host trust store instead, or name the endpoint http:// (warned at every launch)"
                 ),
                 "{text}"
             );
@@ -1283,7 +1181,7 @@ mod tests {
         for text in [
             "disable_default_endpoint: true\nmirrors:\n  \"*\": {endpoint: [\"http://c.example:8080\"]}\nconfigs: {\"*\": {tls: {insecure_skip_verify: true}}}\n",
             "disable_default_endpoint: true\nmirrors:\n  c.example:8080: {endpoint: [\"http://c.example:8080\"]}\nconfigs: {\"c.example:8080\": {tls: {insecure_skip_verify: true}}}\n",
-            "disable_default_endpoint: true\nmirrors:\n  \"*\": {endpoint: [\"http://c.example\", \"https://s.example\"]}\nconfigs:\n  s.example: {tls: {ca_file: /etc/maknae-launch/tls/s.pem}}\n  \"*\": {tls: {insecure_skip_verify: true}}\n",
+            "disable_default_endpoint: true\nmirrors:\n  \"*\": {endpoint: [\"http://c.example\", \"https://s.example\"]}\nconfigs:\n  s.example: {tls: {insecure_skip_verify: false}}\n  \"*\": {tls: {insecure_skip_verify: true}}\n",
             "configs: {v.example: {tls: {insecure_skip_verify: false}}}\n",
             "disable_default_endpoint: true\nmirrors:\n  v.example: {endpoint: [\"https://v.example\", \"http://c.example\"]}\nconfigs: {v.example: {tls: {insecure_skip_verify: true}}}\n",
         ] {
@@ -1386,27 +1284,23 @@ mod tests {
 
     #[test]
     fn an_explicit_443_on_a_key_is_the_same_registry() {
-        let r = ok("disable_default_endpoint: true\nmirrors:\n  \"quay.io:443\": {endpoint: [\"https://q.example\"]}\nconfigs:\n  \"quay.io:443\": {tls: {ca_file: /etc/maknae-launch/tls/q.pem}}\n  \"q.example\": {tls: {ca_file: /etc/maknae-launch/tls/m.pem}}\n");
+        let r = ok("disable_default_endpoint: true\nmirrors:\n  \"quay.io:443\": {endpoint: [\"http://quay.io\"]}\nconfigs:\n  \"quay.io:443\": {tls: {insecure_skip_verify: true}}\n");
         let res = r.resolve(&pinned("quay.io/a/b")).unwrap();
         assert_eq!(res.registry, "quay.io");
         assert_eq!(res.mirrors.len(), 1);
         assert_eq!(res.default, None);
-        let plain =
-            ok("configs:\n  \"quay.io:443\": {tls: {ca_file: /etc/maknae-launch/tls/q.pem}}\n");
+        assert!(res.mirrors[0].tls.insecure_skip_verify);
+        let plain = ok("configs:\n  \"quay.io:443\": {tls: {insecure_skip_verify: false}}\n");
         let d = plain
             .resolve(&pinned("quay.io/a/b"))
             .unwrap()
             .default
             .unwrap();
-        assert_eq!(d.tls.ca_file, Some("/etc/maknae-launch/tls/q.pem".into()));
         assert_eq!(d.port, None);
-        let both = ok("mirrors:\n  quay.io: {endpoint: [\"https://quay.io:443\"]}\nconfigs:\n  quay.io: {tls: {ca_file: /etc/maknae-launch/tls/q.pem}}\n");
+        let both = ok("disable_default_endpoint: true\nmirrors:\n  quay.io: {endpoint: [\"http://quay.io:443\"]}\nconfigs:\n  quay.io: {tls: {insecure_skip_verify: true}}\n");
         let res = both.resolve(&pinned("quay.io/a/b")).unwrap();
         assert_eq!(res.mirrors[0].host_port(), "quay.io:443");
-        assert_eq!(
-            res.mirrors[0].tls.ca_file,
-            Some("/etc/maknae-launch/tls/q.pem".into())
-        );
+        assert!(res.mirrors[0].tls.insecure_skip_verify);
         for text in [
             "mirrors: {\"quay.io\": {}, \"quay.io:443\": {}}",
             "configs: {\"quay.io\": {}, \"quay.io:443\": {}}",
@@ -1552,11 +1446,8 @@ mod tests {
     fn a_leading_zero_port_cannot_reach_a_default_or_miss_a_key() {
         let r = ok("disable_default_endpoint: true\nmirrors:\n  quay.io: {endpoint: [\"https://q.example\"]}\n");
         assert!(r.resolve(&pinned("quay.io:0443/a/b")).is_err());
-        let r = ok("mirrors:\n  quay.io: {endpoint: [\"https://q.example:5000\"]}\nconfigs:\n  \"q.example:5000\": {tls: {ca_file: /etc/maknae-launch/tls/q.pem}}\n");
+        let r = ok("disable_default_endpoint: true\nmirrors:\n  quay.io: {endpoint: [\"http://q.example:5000\"]}\n  q.example:5000: {}\nconfigs:\n  \"q.example:5000\": {tls: {insecure_skip_verify: true}}\n");
         let res = r.resolve(&pinned("quay.io/a/b")).unwrap();
-        assert_eq!(
-            res.mirrors[0].tls.ca_file,
-            Some("/etc/maknae-launch/tls/q.pem".into())
-        );
+        assert!(res.mirrors[0].tls.insecure_skip_verify);
     }
 }

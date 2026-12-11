@@ -20,7 +20,8 @@ mod linux {
     use maknae_io::{MaknaeSecretBytes, RamLocks, SwapDevice, SwapKind, Zeroizing};
     use maknae_launch::boot::{boot, BootError, Booted, GateInputs, SOCKET};
     use maknae_launch::serve::{
-        peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches, MAX_LIVE_LAUNCHERS,
+        peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches, IDLE_EXIT,
+        MAX_LIVE_LAUNCHERS,
     };
     use maknae_launch::target::{ScriptedTarget, Target};
     use maknae_launch_gate::suite::{notice, rig, task, Behaviour, Rig, MINUTE};
@@ -91,7 +92,13 @@ mod linux {
         _runtime: tempfile::TempDir,
     }
 
-    fn start_on(peer: PeerUid, served: Served, locks: RamLocks, idle: Duration) -> Helper {
+    fn start_on(
+        peer: PeerUid,
+        served: Served,
+        locks: RamLocks,
+        idle: impl Into<Option<Duration>>,
+    ) -> Helper {
+        let idle = idle.into();
         let r = rig();
         let runtime = private_dir();
         let b = booted(&r, runtime.path());
@@ -889,6 +896,25 @@ mod linux {
         assert!(matches!(ended, Ok(Ok(Ok(())))), "{ended:?}");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn no_idle_exit_keeps_an_unconnected_helper_up() {
+        for served in [Served::Production, Served::Scripted] {
+            let h = start_on(peer_uid(), served, RamLocks::process().clone(), None);
+            tokio::time::sleep(IDLE_EXIT * 3).await;
+            assert!(!h.served.is_finished(), "no idle exit keeps it");
+        }
+        let h = start_on(
+            peer_uid(),
+            Served::Production,
+            RamLocks::process().clone(),
+            IDLE_EXIT,
+        );
+        tokio::time::sleep(IDLE_EXIT / 2).await;
+        assert!(!h.served.is_finished(), "it is not yet idle for IDLE_EXIT");
+        let ended = tokio::time::timeout(IDLE_EXIT, h.served).await;
+        assert!(matches!(ended, Ok(Ok(Ok(())))), "{ended:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_failed_accept_retries_or_ends_by_its_cause() {
         let h = start();
@@ -1319,7 +1345,7 @@ mod linux {
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
-            "maknae-launch: refusing to start: usage: maknae-launch --runtime-dir <dir> --state-dir <dir>\n"
+            "maknae-launch: refusing to start: usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--no-idle-exit]\n"
         );
     }
 

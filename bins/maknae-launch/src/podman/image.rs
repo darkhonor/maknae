@@ -1,10 +1,7 @@
 //! The launch's image: pulled into the helper's store under the launch's own signature policy
 //! on every launch, through maknae-proxy under the launch's pull identity, then its SBOM
 //! attestation verified with the site's cosign keys at each resolved endpoint (#807, #808).
-use super::conf::{
-    cosign_env, policy_json, pull_env, Policy, Roots, SpawnDirs, CA_CERT, CERTS_D, CLIENT_CERT,
-    CLIENT_KEY,
-};
+use super::conf::{cosign_env, policy_json, pull_env, Policy, Roots, SpawnDirs};
 use super::runtime::{keys_for, repository, Checks, ImageRefusal};
 use super::seam::{output_within, Exec, ExecSpec};
 use maknae_config::{Endpoint, KeyFormat, Resolution, Scheme, SiteKey};
@@ -131,17 +128,6 @@ fn attestation(dirs: &SpawnDirs, wanted: &Wanted<'_>, at: &Attestation<'_>) -> E
         args.push("--allow-http-registry=true".into());
         args.push("--allow-insecure-registry=true".into());
     }
-    let certs = dirs.config.join(CERTS_D).join(at.endpoint.host_port());
-    let tls = &at.endpoint.tls;
-    for (flag, file, given) in [
-        ("--registry-cacert=", CA_CERT, &tls.ca_file),
-        ("--registry-client-cert=", CLIENT_CERT, &tls.cert_file),
-        ("--registry-client-key=", CLIENT_KEY, &tls.key_file),
-    ] {
-        if given.is_some() {
-            args.push(joined(flag, &certs.join(file)));
-        }
-    }
     args.push(at.target.into());
     ExecSpec {
         program: Program::Cosign,
@@ -231,12 +217,6 @@ mod tests {
         "        - \"http://cache.lab.example:8080\"\n",
         "      rewrite:\n",
         "        \"^team/(.*)\": \"proxied/team/$1\"\n",
-        "  configs:\n",
-        "    \"mirror.lab.example:5000\":\n",
-        "      tls:\n",
-        "        ca_file: /etc/maknae-launch/tls/ca.pem\n",
-        "        cert_file: /etc/maknae-launch/tls/client.pem\n",
-        "        key_file: /etc/maknae-launch/tls/client.key\n",
     );
 
     fn resolution(site: &str) -> Resolution {
@@ -410,13 +390,11 @@ mod tests {
         let _ = go_at(&e, checks(false, true), &keys(), &res).await;
         let http = "--allow-http-registry=true".to_owned();
         let skip = "--allow-insecure-registry=true".to_owned();
-        let certs = format!("{LAUNCH}/config/{CERTS_D}/mirror.lab.example:5000");
         let mut seen = std::collections::BTreeSet::new();
         for call in &e.calls()[1..] {
             let args = text(call);
             let target = target_of(&args);
             let host = target.split('/').next().unwrap().to_owned();
-            let insecure = !target.starts_with("mirror.lab.example:5000/");
             let want: &[&String] = match host.as_str() {
                 "cache.lab.example:8080" => &[&http, &skip],
                 _ => &[],
@@ -425,22 +403,11 @@ mod tests {
             assert_eq!(got, want, "{args:?}");
             let allowed = got.len();
             seen.insert(host);
-            let tls: Vec<&String> = args
-                .iter()
-                .filter(|a| a.starts_with("--registry-"))
-                .collect();
-            match insecure {
-                true => assert!(tls.is_empty(), "{args:?}"),
-                false => assert_eq!(
-                    tls,
-                    [
-                        &format!("--registry-cacert={certs}/{CA_CERT}"),
-                        &format!("--registry-client-cert={certs}/{CLIENT_CERT}"),
-                        &format!("--registry-client-key={certs}/{CLIENT_KEY}"),
-                    ]
-                ),
-            }
-            assert_eq!(args.len(), 8 + allowed + tls.len(), "{args:?}");
+            assert!(
+                !args.iter().any(|a| a.starts_with("--registry-")),
+                "{args:?}"
+            );
+            assert_eq!(args.len(), 8 + allowed, "{args:?}");
         }
         assert_eq!(
             seen.into_iter().collect::<Vec<_>>(),
