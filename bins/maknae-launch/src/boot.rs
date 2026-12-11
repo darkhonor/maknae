@@ -2,10 +2,12 @@
 //! gate over the state directory, and the socket. Process hardening and the reading of host facts
 //! stay in `main`, so each check here is reached by the test that names it.
 use crate::podman::conf::{config_tree, Roots, SpawnDirs, CONFIG_DIR, TMP_DIR, XDG_DIR};
-use crate::podman::runtime::RuntimeRefusal;
+use crate::podman::runtime::{RuntimeRefusal, SITE_FILE};
 use crate::podman::seam::{output_within, Bounded, Exec};
 use crate::podman::target::{Proc, PAUSE_PID};
-use maknae_config::{AgentClientConfig, AgentId, AgentsLoad, ConfigError, LaunchFile, SectionSpec};
+use maknae_config::{
+    AgentClientConfig, AgentId, AgentsLoad, ConfigError, LaunchFile, RuntimePaths, SectionSpec,
+};
 use maknae_io::cgroup::CgroupOps;
 use maknae_io::placement::{Placement, PlacementError};
 use maknae_io::{Anchor, AnchorRequired, HostAccount, IoError, StrategyPref, SwapDevice, SwapKind};
@@ -67,7 +69,7 @@ impl std::fmt::Display for BootError {
             ),
             BootError::UnencryptedSwap(devices) => write!(
                 f,
-                "swap {} is not encrypted; use zram or dm-crypt swap, or set swap.allow_unencrypted in /etc/maknae/launch.yaml",
+                "swap {} is not encrypted; use zram or dm-crypt swap, or set swap.allow_unencrypted in {SITE_FILE}",
                 devices.join(", ")
             ),
             BootError::Agents(e) => write!(
@@ -159,7 +161,7 @@ pub fn boot(
     let warnings = exposed
         .iter()
         .map(|name| {
-            format!("swap {name} is not encrypted; launch.yaml swap.allow_unencrypted admits it")
+            format!("swap {name} is not encrypted; {SITE_FILE} swap.allow_unencrypted admits it")
         })
         .collect();
     let agents = agents_for(gate.is_agent, gate.uid, gate.agents)?;
@@ -201,7 +203,7 @@ pub struct ProbeDir {
     pub roots: Roots,
 }
 
-pub fn probe_dir(runtime: &Anchor) -> Result<ProbeDir, BootError> {
+pub fn probe_dir(runtime: &Anchor, paths: &RuntimePaths) -> Result<ProbeDir, BootError> {
     if let Ok(stale) = maknae_io::placement::adopt(runtime, PROBE) {
         stale.wipe();
     }
@@ -212,7 +214,7 @@ pub fn probe_dir(runtime: &Anchor) -> Result<ProbeDir, BootError> {
         held.add_dir(Path::new(dir)).map_err(BootError::ProbeDir)?;
     }
     let config = Path::new(CONFIG_DIR);
-    for entry in config_tree(&roots, &BTreeMap::new(), None, &[]) {
+    for entry in config_tree(paths, &roots, &BTreeMap::new(), None, &[]) {
         match entry {
             crate::podman::conf::ConfigEntry::Dir(rel) => held.add_dir(&config.join(rel)),
             crate::podman::conf::ConfigEntry::File(rel, body) => {
@@ -290,8 +292,8 @@ pub async fn sweep(
     Ok(warnings)
 }
 
-/// `root_owner` must own the site keys and the registry drop-ins, and every directory from
-/// `keys_from` down to each key.
+/// `root_owner` must own the site keys, the registry drop-ins and the runtime paths, and every
+/// directory from `keys_from` down to each key and runtime path.
 pub struct Host<'a> {
     pub exec: &'a dyn Exec,
     pub proc: &'a dyn Proc,
@@ -310,8 +312,10 @@ pub async fn prepare(
     host: Host<'_>,
 ) -> Result<Vec<String>, BootError> {
     use crate::podman::{probe, runtime};
+    runtime::runtime_paths(&site.runtime, host.root_owner, host.keys_from)
+        .map_err(BootError::Runtime)?;
     cgroups(host.own)?;
-    let made = probe_dir(runtime_dir)?;
+    let made = probe_dir(runtime_dir, &site.runtime)?;
     let drop_ins = runtime::DropIns {
         dir: host.drop_ins,
         owner: host.root_owner,
@@ -330,7 +334,8 @@ pub async fn prepare(
         .iter()
         .map(ToString::to_string)
         .collect();
-    runtime::pause_binary(facts.rootless, host.pause).map_err(BootError::Runtime)?;
+    runtime::pause_binary(facts.rootless, host.pause, host.root_owner, host.keys_from)
+        .map_err(BootError::Runtime)?;
     runtime::site_keys(&site.images.keys, host.root_owner, host.keys_from)
         .map_err(BootError::Runtime)?;
     warnings.extend(sweep(&host, runtime_path, &made.dirs).await?);
@@ -879,7 +884,7 @@ mod tests {
         private_dir(&probe.join("root/overlay"));
         std::fs::write(probe.join("root/overlay/stale"), b"sentinel-807").unwrap();
 
-        let made = probe_dir(&anchor).unwrap();
+        let made = probe_dir(&anchor, &RuntimePaths::default()).unwrap();
         assert!(!probe.join("root").exists());
         assert_eq!(made.roots, Roots::within(&probe));
         assert_eq!(
@@ -919,7 +924,9 @@ mod tests {
         made.held.wipe();
         assert!(!probe.exists());
         std::os::unix::fs::symlink(dir.join("elsewhere"), &probe).unwrap();
-        let refused = probe_dir(&anchor).map(drop).unwrap_err();
+        let refused = probe_dir(&anchor, &RuntimePaths::default())
+            .map(drop)
+            .unwrap_err();
         assert!(matches!(refused, BootError::ProbeDir(_)));
         assert!(
             refused.to_string().contains("probe cannot be made"),
@@ -1280,12 +1287,35 @@ mod tests {
         })
     }
 
-    fn launch_site(swap: bool) -> LaunchFile {
+    fn launch_site(swap: bool, dir: &Path) -> LaunchFile {
         LaunchFile {
             allow_unencrypted_swap: swap,
             images: maknae_config::ImageChecks::default(),
             rootful_acknowledged: false,
+            runtime: planted(dir),
             ..LaunchFile::default()
+        }
+    }
+
+    fn planted(dir: &Path) -> RuntimePaths {
+        let at = dir.join("rt");
+        let helpers = at.join("podman");
+        std::fs::create_dir_all(&helpers).unwrap();
+        for d in [&at, &helpers] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let exe = |name: &str| {
+            let path = at.join(name);
+            std::fs::write(&path, b"#!/bin/true\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        exe("catatonit");
+        RuntimePaths {
+            oci_runtime: "crun".into(),
+            oci_runtime_path: exe("crun"),
+            conmon: exe("conmon"),
+            helper_binaries: helpers,
         }
     }
 
@@ -1306,7 +1336,7 @@ mod tests {
         )
         .unwrap();
         let warnings = prepare(
-            &launch_site(true),
+            &launch_site(true, &dir),
             &dir,
             &anchor,
             host(&exec, &own, &dir, &shortnames),
@@ -1358,7 +1388,7 @@ mod tests {
                 sbom: false,
                 ..maknae_config::ImageChecks::default()
             },
-            ..launch_site(false)
+            ..launch_site(false, &dir)
         };
         let exec = runtime_answer(VERSION);
         let failing = RecordingProc::default().failing_pause();
@@ -1401,7 +1431,9 @@ mod tests {
             keys_from,
             drop_ins,
             image_store: Path::new(STORE),
-            pause: pause(),
+            pause: Box::leak(Box::new([planted(keys_from)
+                .oci_runtime_path
+                .with_file_name("catatonit")])),
         }
     }
 
@@ -1415,9 +1447,9 @@ mod tests {
         let launches = dead_helper(&dir);
         let absent = Path::new("/nonexistent-807");
         let own = RecordingCgroup::new(UNIT);
-        let old = runtime_answer(br#"{"Client":{"Version":"5.7.9"}}"#);
+        let old = runtime_answer(br#"{"Client":{"Version":"5.3.9"}}"#);
         let refused = prepare(
-            &launch_site(false),
+            &launch_site(false, &dir),
             &dir,
             &anchor,
             host(&old, &own, &dir, absent),
@@ -1426,16 +1458,16 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             refused,
-            BootError::Runtime(RuntimeRefusal::RuntimeTooOld((5, 7, 9), false))
+            BootError::Runtime(RuntimeRefusal::RuntimeTooOld((5, 3, 9), false))
         ));
         assert_eq!(
             refused.to_string(),
-            RuntimeRefusal::RuntimeTooOld((5, 7, 9), false).to_string()
+            RuntimeRefusal::RuntimeTooOld((5, 3, 9), false).to_string()
         );
 
         let none = RecordingExec::new(|_| Err(io::Error::from(io::ErrorKind::NotFound)));
         let refused = prepare(
-            &launch_site(false),
+            &launch_site(false, &dir),
             &dir,
             &anchor,
             host(&none, &own, &dir, absent),
@@ -1447,6 +1479,41 @@ mod tests {
             BootError::Runtime(RuntimeRefusal::NoRuntime)
         ));
 
+        let untrusted = runtime_answer(VERSION);
+        let site = launch_site(false, &dir);
+        let planted_host = host(&untrusted, &own, &dir, absent);
+        let loose = dir.join("rt/podman");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let refused = prepare(&site, &dir, &anchor, planted_host)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                BootError::Runtime(RuntimeRefusal::RuntimePath(path, _)) if *path == loose
+            ),
+            "{refused}"
+        );
+        assert!(untrusted.calls().is_empty(), "{:?}", untrusted.calls());
+        let conmon = LaunchFile {
+            runtime: RuntimePaths {
+                conmon: dir.join("absent-conmon"),
+                ..planted(&dir)
+            },
+            ..launch_site(false, &dir)
+        };
+        let refused = prepare(&conmon, &dir, &anchor, host(&untrusted, &own, &dir, absent))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                BootError::Runtime(RuntimeRefusal::RuntimePath(path, _)) if *path == dir.join("absent-conmon")
+            ),
+            "{refused}"
+        );
+        assert!(untrusted.calls().is_empty(), "{:?}", untrusted.calls());
+
         let good = runtime_answer(VERSION);
         let keyed = LaunchFile {
             images: maknae_config::ImageChecks {
@@ -1456,7 +1523,7 @@ mod tests {
                 }],
                 ..maknae_config::ImageChecks::default()
             },
-            ..launch_site(false)
+            ..launch_site(false, &dir)
         };
         let refused = prepare(&keyed, &dir, &anchor, host(&good, &own, &dir, absent))
             .await
@@ -1471,7 +1538,7 @@ mod tests {
         std::fs::write(shortnames.join("000-shortnames.conf"), "[aliases]\n").unwrap();
         std::fs::write(shortnames.join("50-mirror.conf"), "[[registry]]\n").unwrap();
         let refused = prepare(
-            &launch_site(false),
+            &launch_site(false, &dir),
             &dir,
             &anchor,
             host(&good, &own, &dir, &shortnames),
@@ -1485,7 +1552,7 @@ mod tests {
 
         let old_cosign = RecordingExec::new(|s| {
             let stdout: &[u8] = match (s.program, s.args.iter().any(|a| a == "info")) {
-                (Program::Cosign, _) => br#"{"gitVersion":"v2.6.0"}"#,
+                (Program::Cosign, _) => br#"{"gitVersion":"v2.4.9"}"#,
                 (_, true) => INFO,
                 _ => VERSION,
             };
@@ -1503,7 +1570,7 @@ mod tests {
                 }],
                 ..maknae_config::ImageChecks::default()
             },
-            ..launch_site(false)
+            ..launch_site(false, &dir)
         };
         let refused = prepare(
             &sbom_off_with_a_cosign_key,
@@ -1516,14 +1583,14 @@ mod tests {
         assert!(
             matches!(
                 refused,
-                BootError::Runtime(RuntimeRefusal::NoCosign(Some((2, 6, 0))))
+                BootError::Runtime(RuntimeRefusal::NoCosign(Some((2, 4, 9))))
             ),
             "{refused}"
         );
 
         let unmapped = runtime_answer_with(VERSION, INFO_NO_SUBIDS);
         let refused = prepare(
-            &launch_site(false),
+            &launch_site(false, &dir),
             &dir,
             &anchor,
             host(&unmapped, &own, &dir, absent),
@@ -1544,7 +1611,7 @@ mod tests {
 
         let paused = runtime_answer(VERSION);
         let refused = prepare(
-            &launch_site(false),
+            &launch_site(false, &dir),
             &dir,
             &anchor,
             Host {
@@ -1566,7 +1633,7 @@ mod tests {
         let broken = RecordingCgroup::new(UNIT);
         broken.fail(CgroupOp::Enable);
         let refused = prepare(
-            &launch_site(false),
+            &launch_site(false, &dir),
             &dir,
             &anchor,
             host(&good, &broken, &dir, absent),
@@ -1648,5 +1715,10 @@ mod tests {
         for (e, want) in cases {
             assert!(e.to_string().contains(want), "{e}");
         }
+        let swap = BootError::UnencryptedSwap(vec!["/dev/a".into()]).to_string();
+        assert!(
+            swap.ends_with("in /etc/maknae-launch/launch.yaml"),
+            "{swap}"
+        );
     }
 }

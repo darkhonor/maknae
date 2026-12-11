@@ -429,7 +429,13 @@ fn site() -> &'static Site {
         }
         fs::set_permissions(at("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(at("keys"), fs::Permissions::from_mode(0o755)).unwrap();
-        for entry in config_tree(&Roots::within(&base), &BTreeMap::new(), None, &[]) {
+        for entry in config_tree(
+            &maknae_config::RuntimePaths::default(),
+            &Roots::within(&base),
+            &BTreeMap::new(),
+            None,
+            &[],
+        ) {
             match entry {
                 ConfigEntry::Dir(rel) => fs::create_dir_all(at("config").join(rel)).unwrap(),
                 ConfigEntry::File(rel, body) => fs::write(at("config").join(rel), body).unwrap(),
@@ -877,6 +883,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         places,
         baseline: Baseline::for_helper(uid, account.primary_gid),
         site: LaunchSite::fixed(file),
+        runtime: maknae_config::RuntimePaths::default(),
         cosign: Default::default(),
         drop_ins: state_path.join("drop-ins"),
         root_owner: uid,

@@ -150,6 +150,8 @@ files = [
   "crates/maknae-io/src/host_facts.rs",
   # #566: the subordinate uid ranges and resolvers the agent uid fence admits; a wrong parse or owner check fences the wrong uids or admits a forged resolver.
   "crates/maknae-io/src/host_net.rs",
+  # #809: a runtime path Podman runs, followed through its links; a wrong arm trusts a binary a non-root user can replace.
+  "crates/maknae-io/src/trusted_path.rs",
   "crates/maknae-io/src/checks.rs",
   # ADR-0009 confinement: every line is a refusal path, and the failure mode is
   # exact — a wrong branch hands a subject an object outside its home,

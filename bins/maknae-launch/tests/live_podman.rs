@@ -434,7 +434,13 @@ fn shared() -> &'static Shared {
         let local = stand_in().registry_local;
         let registry = stand_in().registry.clone();
         let config = at("config");
-        for entry in config_tree(&Roots::within(&base), &BTreeMap::new(), None, &[]) {
+        for entry in config_tree(
+            &maknae_config::RuntimePaths::default(),
+            &Roots::within(&base),
+            &BTreeMap::new(),
+            None,
+            &[],
+        ) {
             match entry {
                 ConfigEntry::Dir(rel) => fs::create_dir_all(config.join(rel)).unwrap(),
                 ConfigEntry::File(rel, body) => fs::write(config.join(rel), body).unwrap(),
@@ -758,6 +764,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         places,
         baseline: Baseline::new(rig.euid(), gid, true),
         site: Site::fixed(site),
+        runtime: maknae_config::RuntimePaths::default(),
         cosign: Default::default(),
         drop_ins: rig.state_dir().join("drop-ins"),
         root_owner: rig.euid(),
@@ -1839,7 +1846,13 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
     fs::set_permissions(launch.join("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(launch.join("env"), b"GH_TOKEN=sentinel-807").unwrap();
     let theirs = SpawnDirs::within(&launch);
-    for entry in config_tree(&Roots::within(&launch), &BTreeMap::new(), None, &[]) {
+    for entry in config_tree(
+        &maknae_config::RuntimePaths::default(),
+        &Roots::within(&launch),
+        &BTreeMap::new(),
+        None,
+        &[],
+    ) {
         match entry {
             ConfigEntry::Dir(rel) => fs::create_dir_all(theirs.config.join(rel)).unwrap(),
             ConfigEntry::File(rel, body) => fs::write(theirs.config.join(rel), body).unwrap(),
@@ -1869,7 +1882,11 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
     );
     assert!(launch.join("xdg/libpod/tmp/pause.pid").exists());
     let probe = private();
-    let made = maknae_launch::boot::probe_dir(&anchor(probe.path())).unwrap();
+    let made = maknae_launch::boot::probe_dir(
+        &anchor(probe.path()),
+        &maknae_config::RuntimePaths::default(),
+    )
+    .unwrap();
     let host = Host {
         exec: &HostExec,
         proc: &HostProc,

@@ -18,14 +18,14 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     use crate::podman::render::Baseline;
     use crate::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
     use crate::podman::target::{Places, Podman, Site};
-    use maknae_config::LAUNCH_FILE;
+    use maknae_config::{LAUNCH_DIR, LAUNCH_FILE};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
     let config_dir = Path::new("/etc/maknae");
-    let site = maknae_config::load_launch_file_if_present(&config_dir.join(LAUNCH_FILE))
-        .map_err(|e| e.to_string())?;
+    let site_file = Path::new(LAUNCH_DIR).join(LAUNCH_FILE);
+    let site = maknae_config::load_launch_file_if_present(&site_file).map_err(|e| e.to_string())?;
     let existed = site.is_some();
     let site = site.unwrap_or_default();
     let proxy_uid = match maknae_io::user_by_name(maknae_io::MAKNAE_PROXY_ACCOUNT) {
@@ -116,7 +116,8 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         cgroup: own,
         places,
         baseline: Baseline::for_helper(uid, account.primary_gid),
-        site: Site::file(config_dir.join(LAUNCH_FILE), existed),
+        runtime: site.runtime.clone(),
+        site: Site::file(site_file, existed),
         cosign: Default::default(),
         drop_ins: REGISTRY_DROP_INS.into(),
         root_owner: 0,

@@ -190,6 +190,11 @@ pub enum IoError {
         path: PathBuf,
         kind: IoKind,
     },
+    /// Resolving the path would follow more than `limit` symlinks.
+    TooManyLinks {
+        path: PathBuf,
+        limit: usize,
+    },
     /// A line of a host table that names the caller's account cannot be used.
     Unusable {
         path: PathBuf,
@@ -304,6 +309,13 @@ impl std::fmt::Display for IoError {
                 "removed, but the directory sync failed ({kind:?}): {}",
                 path.display()
             ),
+            Self::TooManyLinks { path, limit } => {
+                write!(
+                    f,
+                    "more than {limit} symlinks to follow: {}",
+                    path.display()
+                )
+            }
             Self::Unusable { path, line } => {
                 write!(f, "unusable entry at line {line}: {}", path.display())
             }

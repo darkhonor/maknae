@@ -82,6 +82,7 @@ mod strategy;
 mod syscall;
 pub mod tcp_owner;
 mod term;
+mod trusted_path;
 mod walk;
 mod write;
 
@@ -127,6 +128,7 @@ pub use mutation::{
 pub use normalize::normalize;
 pub use page::{read_page, Page, PageNext, PageWindow};
 pub use term::{terminal_size, TerminalSize};
+pub use trusted_path::{root_owned_target, root_owned_target_from, MAX_LINKS};
 /// Re-exported as a convenience so consumers need no `zeroize` pin of their own.
 pub use zeroize::Zeroizing;
 

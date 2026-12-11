@@ -1,6 +1,6 @@
 //! The start-up rules over the host's container runtime and the site's image checks (#807).
-use maknae_config::{ImageChecks, KeyFormat, LaunchFile, SiteKey, ToolVerify};
-use maknae_io::{AnchorRequired, IoError, IoKind, StrategyPref, TargetRequired, Zeroizing};
+use maknae_config::{ImageChecks, KeyFormat, LaunchFile, RuntimePaths, SiteKey, ToolVerify};
+use maknae_io::{AnchorRequired, IoError, IoKind, Kind, StrategyPref, TargetRequired, Zeroizing};
 use maknae_proto::{WireAttr, WireObligation};
 pub use maknae_security::tool_launch::{
     IMAGE_VERIFY_SBOM as VERIFY_SBOM, IMAGE_VERIFY_SIGNATURE as VERIFY_SIGNATURE,
@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 
 pub type Version = (u32, u32, u32);
 
-pub const TESTED_FROM: Version = (5, 8, 0);
-pub const TESTED_BELOW: Version = (5, 9, 0);
-pub const COSIGN_MAJOR: u32 = 3;
+pub const TESTED_FROM: Version = (5, 4, 0);
+pub const COSIGN_FROM: Version = (2, 5, 0);
+pub const COSIGN_MAJORS: [u32; 2] = [2, 3];
+pub const SITE_FILE: &str = "/etc/maknae-launch/launch.yaml";
 pub const REGISTRY_DROP_INS: &str = "/etc/containers/registries.conf.d";
 pub const SITE_KEYS_FROM: &str = "/";
 const MAX_KEY_BYTES: u64 = 1 << 20;
@@ -37,8 +38,15 @@ pub struct RuntimeFacts {
     pub euid: u32,
     pub cgroup_v2: bool,
     pub subordinate_ids: bool,
-    pub cosign: Option<Version>,
+    pub cosign: CosignFound,
     pub registry_drop_in: Option<(PathBuf, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CosignFound {
+    Absent,
+    Unreadable,
+    Version(Version),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,11 +64,11 @@ pub struct DropIns<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Warning {
-    UntestedRuntime(Version, bool),
     Rootful,
     CheckOff(&'static str),
     SwapOverride,
     InsecureRegistry(String),
+    CosignUnreadable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +82,7 @@ pub enum RuntimeRefusal {
     RegistryDropIns(PathBuf, String),
     NoCosign(Option<Version>),
     KeyFile(PathBuf, String),
+    RuntimePath(PathBuf, String),
     Probe(String),
 }
 
@@ -91,28 +100,26 @@ fn named(v: Version, prerelease: bool) -> String {
 impl std::fmt::Display for Warning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Warning::UntestedRuntime(v, pre) => write!(
-                f,
-                "Podman {} is outside the tested releases ({} up to {}); launches run but are untested",
-                named(*v, *pre),
-                dotted(TESTED_FROM),
-                dotted(TESTED_BELOW)
-            ),
             Warning::Rootful => write!(
                 f,
-                "Podman runs rootful; launch.yaml runtime.rootful_acknowledged admits it"
+                "Podman runs rootful; runtime.rootful_acknowledged in {SITE_FILE} admits it"
             ),
             Warning::CheckOff(check) => write!(
                 f,
-                "the image {check} check is off in launch.yaml images.{check}; images run unchecked"
+                "the image {check} check is off in {SITE_FILE} images.{check}; images run unchecked"
             ),
             Warning::SwapOverride => write!(
                 f,
-                "launch.yaml swap.allow_unencrypted is set; a placed credential may reach unencrypted swap"
+                "{SITE_FILE} swap.allow_unencrypted is set; a placed credential may reach unencrypted swap"
             ),
             Warning::InsecureRegistry(entry) => write!(
                 f,
-                "launch.yaml registries: {entry} is pulled from without TLS verification"
+                "{SITE_FILE} registries: {entry} is pulled from without TLS verification"
+            ),
+            Warning::CosignUnreadable => write!(
+                f,
+                "/usr/bin/cosign does not report a release version (a development build reports devel), so the SBOM check runs with a cosign of unknown version; install a released cosign {} or later",
+                dotted(COSIGN_FROM)
             ),
         }
     }
@@ -134,7 +141,7 @@ impl std::fmt::Display for RuntimeRefusal {
             ),
             RuntimeRefusal::Rootful => write!(
                 f,
-                "Podman runs rootful or the helper runs as root; run the helper as its own uid with rootless Podman, or set runtime.rootful_acknowledged in /etc/maknae/launch.yaml"
+                "Podman runs rootful or the helper runs as root; run the helper as its own uid with rootless Podman, or set runtime.rootful_acknowledged in {SITE_FILE}"
             ),
             RuntimeRefusal::NoSubordinateIds => write!(
                 f,
@@ -155,16 +162,23 @@ impl std::fmt::Display for RuntimeRefusal {
             ),
             RuntimeRefusal::NoCosign(None) => write!(
                 f,
-                "the SBOM check is on but /usr/bin/cosign is not installed; install cosign {COSIGN_MAJOR}, or set images.sbom: false in /etc/maknae/launch.yaml"
+                "the SBOM check is on but /usr/bin/cosign is not installed; install {}, or set images.sbom: false in {SITE_FILE}",
+                cosign_wanted()
             ),
             RuntimeRefusal::NoCosign(Some(v)) => write!(
                 f,
-                "the SBOM check, which launch.yaml or a tool entry with a cosign key turns on, needs cosign {COSIGN_MAJOR} but /usr/bin/cosign is {}; install cosign {COSIGN_MAJOR}, or set images.sbom: false and list no cosign key in images.keys in /etc/maknae/launch.yaml",
+                "the SBOM check, which images.sbom or a cosign key in images.keys turns on, needs {} but /usr/bin/cosign is {}; install it, or set images.sbom: false and list no cosign key in images.keys in {SITE_FILE}",
+                cosign_wanted(),
                 dotted(*v)
             ),
             RuntimeRefusal::KeyFile(path, why) => write!(
                 f,
                 "the image key {} cannot be used ({why}); it must be a public key in a root-owned file and directory that no group or other user can write",
+                path.display()
+            ),
+            RuntimeRefusal::RuntimePath(path, why) => write!(
+                f,
+                "the runtime path {} cannot be trusted ({why}); Podman runs it, so it, each link on the way to it and every directory above them must be root-owned and writable by no group or other user; fix it, or name another in the runtime section of {SITE_FILE}",
                 path.display()
             ),
             RuntimeRefusal::Probe(why) => {
@@ -176,13 +190,51 @@ impl std::fmt::Display for RuntimeRefusal {
 
 pub const CATATONIT: [&str; 2] = ["/usr/libexec/podman/catatonit", "/usr/bin/catatonit"];
 
-/// Podman execs the first of `CATATONIT` it can; without one its pause process is named
+fn cosign_wanted() -> String {
+    format!(
+        "cosign {} or later in major {} or {}",
+        dotted(COSIGN_FROM),
+        COSIGN_MAJORS[0],
+        COSIGN_MAJORS[1]
+    )
+}
+
+fn trusted(path: &Path, owner: u32, from: &Path, kind: Kind) -> Result<PathBuf, RuntimeRefusal> {
+    maknae_io::root_owned_target_from(from, path, owner, kind)
+        .map_err(|e| RuntimeRefusal::RuntimePath(path.to_path_buf(), e.to_string()))
+}
+
+/// Podman execs the first of `CATATONIT` that exists; without one its pause process is named
 /// `podman pause`, which `end_named` would never end.
-pub fn pause_binary(rootless: bool, paths: &[PathBuf]) -> Result<(), RuntimeRefusal> {
-    match !rootless || paths.iter().any(|p| maknae_io::program::executable(p)) {
-        true => Ok(()),
-        false => Err(RuntimeRefusal::NoCatatonit),
+pub fn pause_binary(
+    rootless: bool,
+    paths: &[PathBuf],
+    owner: u32,
+    from: &Path,
+) -> Result<(), RuntimeRefusal> {
+    if !rootless {
+        return Ok(());
     }
+    for path in paths {
+        match maknae_io::presence(path) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(e) => return Err(RuntimeRefusal::RuntimePath(path.clone(), e.to_string())),
+        }
+        let target = trusted(path, owner, from, Kind::File)?;
+        return match maknae_io::program::executable(&target) {
+            true => Ok(()),
+            false => Err(RuntimeRefusal::NoCatatonit),
+        };
+    }
+    Err(RuntimeRefusal::NoCatatonit)
+}
+
+pub fn runtime_paths(paths: &RuntimePaths, owner: u32, from: &Path) -> Result<(), RuntimeRefusal> {
+    trusted(&paths.oci_runtime_path, owner, from, Kind::File)?;
+    trusted(&paths.conmon, owner, from, Kind::File)?;
+    trusted(&paths.helper_binaries, owner, from, Kind::Dir)?;
+    Ok(())
 }
 
 pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, RuntimeRefusal> {
@@ -192,9 +244,6 @@ pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, Ru
             facts.version,
             facts.prerelease,
         ));
-    }
-    if facts.version >= TESTED_BELOW || facts.prerelease {
-        warnings.push(Warning::UntestedRuntime(facts.version, facts.prerelease));
     }
     if !facts.rootless || facts.euid == 0 {
         if !site.rootful_acknowledged {
@@ -212,6 +261,9 @@ pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, Ru
         return Err(RuntimeRefusal::RegistryDropIns(file.clone(), why.clone()));
     }
     cosign_gate(&site.images, facts.cosign)?;
+    if facts.cosign == CosignFound::Unreadable {
+        warnings.push(Warning::CosignUnreadable);
+    }
     for (on, name) in [
         (site.images.signature, "signature"),
         (site.images.sbom, "sbom"),
@@ -258,11 +310,15 @@ pub fn podman_version(stdout: &[u8]) -> Option<(Version, bool)> {
     parse_version(json(stdout)?.get("Client")?.get("Version")?.as_str()?)
 }
 
-pub fn cosign_gate(images: &ImageChecks, cosign: Option<Version>) -> Result<(), RuntimeRefusal> {
-    let other_major = cosign.is_some_and(|(major, _, _)| major != COSIGN_MAJOR);
-    match (images.sbom && cosign.is_none()) || (cosign_probed(images) && other_major) {
-        true => Err(RuntimeRefusal::NoCosign(cosign)),
-        false => Ok(()),
+pub fn cosign_gate(images: &ImageChecks, cosign: CosignFound) -> Result<(), RuntimeRefusal> {
+    match cosign {
+        CosignFound::Absent if images.sbom => Err(RuntimeRefusal::NoCosign(None)),
+        CosignFound::Version(v)
+            if cosign_probed(images) && (v < COSIGN_FROM || !COSIGN_MAJORS.contains(&v.0)) =>
+        {
+            Err(RuntimeRefusal::NoCosign(Some(v)))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -303,8 +359,12 @@ pub fn podman_info(stdout: &[u8]) -> Option<PodmanInfo> {
     })
 }
 
-pub fn cosign_version(stdout: &[u8]) -> Option<Version> {
-    parse_version(json(stdout)?.get("gitVersion")?.as_str()?).map(|(v, _)| v)
+pub fn cosign_version(stdout: &[u8]) -> CosignFound {
+    let version = || parse_version(json(stdout)?.get("gitVersion")?.as_str()?);
+    match version() {
+        Some((v, _)) => CosignFound::Version(v),
+        None => CosignFound::Unreadable,
+    }
 }
 
 /// The first registry drop-in Podman would read that is not an `[aliases]`-only file in a
@@ -759,7 +819,7 @@ mod tests {
             euid: 1001,
             cgroup_v2: true,
             subordinate_ids: true,
-            cosign: Some((3, 1, 6)),
+            cosign: CosignFound::Version((3, 1, 6)),
             registry_drop_in: None,
         }
     }
@@ -781,74 +841,54 @@ mod tests {
 
     #[test]
     fn the_tested_range_is_pinned() {
-        assert_eq!(TESTED_FROM, (5, 8, 0));
-        assert_eq!(TESTED_BELOW, (5, 9, 0));
-        assert_eq!(COSIGN_MAJOR, 3);
+        assert_eq!(TESTED_FROM, (5, 4, 0));
+        assert_eq!(COSIGN_FROM, (2, 5, 0));
+        assert_eq!(COSIGN_MAJORS, [2, 3]);
         assert_eq!(REGISTRY_DROP_INS, "/etc/containers/registries.conf.d");
+        assert_eq!(
+            Path::new(SITE_FILE),
+            Path::new(maknae_config::LAUNCH_DIR).join(maknae_config::LAUNCH_FILE)
+        );
         assert_eq!(check(&facts(), &site()), Ok(vec![]));
-        for v in [(5, 8, 0), (5, 8, 99)] {
+    }
+
+    #[test]
+    fn podman_5_4_0_is_the_floor_and_there_is_no_ceiling() {
+        for v in [(5, 3, 9), (4, 9, 4), (0, 0, 0)] {
+            let got = check(&with(|f| f.version = v), &site());
+            assert_eq!(got, Err(RuntimeRefusal::RuntimeTooOld(v, false)), "{v:?}");
+        }
+        assert_eq!(
+            RuntimeRefusal::RuntimeTooOld((5, 3, 9), false).to_string(),
+            "Podman 5.3.9 is older than 5.4.0; install Podman 5.4.0"
+        );
+        for v in [(5, 4, 0), (5, 8, 2), (5, 9, 0), (6, 0, 0)] {
             assert_eq!(
                 check(&with(|f| f.version = v), &site()),
                 Ok(vec![]),
                 "{v:?}"
             );
         }
-    }
-
-    #[test]
-    fn an_old_podman_is_refused() {
-        for v in [(5, 7, 99), (4, 9, 4), (0, 0, 0)] {
-            let got = check(&with(|f| f.version = v), &site());
-            assert_eq!(got, Err(RuntimeRefusal::RuntimeTooOld(v, false)), "{v:?}");
-        }
-        let said = RuntimeRefusal::RuntimeTooOld((5, 7, 1), false).to_string();
-        assert_eq!(
-            said,
-            "Podman 5.7.1 is older than 5.8.0; install Podman 5.8.0"
-        );
-    }
-
-    #[test]
-    fn a_pre_release_of_the_floor_is_refused_and_any_other_warns() {
         let pre = |v| {
             with(|f| {
                 f.version = v;
                 f.prerelease = true;
             })
         };
-        assert_eq!(
-            check(&pre((5, 8, 0)), &site()),
-            Err(RuntimeRefusal::RuntimeTooOld((5, 8, 0), true))
-        );
-        assert_eq!(
-            check(&pre((5, 7, 9)), &site()),
-            Err(RuntimeRefusal::RuntimeTooOld((5, 7, 9), true))
-        );
-        for v in [(5, 8, 1), (5, 8, 2), (5, 9, 0), (6, 0, 0)] {
+        for v in [(5, 4, 0), (5, 3, 9)] {
             assert_eq!(
                 check(&pre(v), &site()),
-                Ok(vec![Warning::UntestedRuntime(v, true)]),
+                Err(RuntimeRefusal::RuntimeTooOld(v, true)),
                 "{v:?}"
             );
         }
-        assert_eq!(
-            RuntimeRefusal::RuntimeTooOld((5, 8, 0), true).to_string(),
-            "Podman 5.8.0 (a pre-release) is older than 5.8.0; install Podman 5.8.0"
-        );
-        assert!(Warning::UntestedRuntime((5, 8, 2), true)
-            .to_string()
-            .starts_with("Podman 5.8.2 (a pre-release) is outside the tested releases"));
-    }
-
-    #[test]
-    fn a_newer_podman_starts_with_a_warning() {
-        for v in [(5, 9, 0), (6, 0, 0)] {
-            let got = check(&with(|f| f.version = v), &site());
-            assert_eq!(got, Ok(vec![Warning::UntestedRuntime(v, false)]), "{v:?}");
+        for v in [(5, 4, 1), (6, 0, 0)] {
+            assert_eq!(check(&pre(v), &site()), Ok(vec![]), "{v:?}");
         }
-        assert!(Warning::UntestedRuntime((5, 9, 1), false)
-            .to_string()
-            .starts_with("Podman 5.9.1 is outside the tested releases (5.8.0 up to 5.9.0)"));
+        assert_eq!(
+            RuntimeRefusal::RuntimeTooOld((5, 4, 0), true).to_string(),
+            "Podman 5.4.0 (a pre-release) is older than 5.4.0; install Podman 5.4.0"
+        );
     }
 
     #[test]
@@ -1039,20 +1079,56 @@ mod tests {
     }
 
     #[test]
-    fn the_sbom_check_without_cosign_is_refused() {
-        for (cosign, refused) in [
-            (None, true),
-            (Some((2, 6, 0)), true),
-            (Some((4, 0, 0)), true),
-            (Some((3, 0, 0)), false),
+    fn cosign_2_5_and_3_pass_and_devel_warns() {
+        assert_eq!(
+            cosign_version(br#"{"gitVersion":"devel"}"#),
+            CosignFound::Unreadable
+        );
+        assert_eq!(
+            cosign_version(br#"{"gitVersion":"v2.5.0"}"#),
+            CosignFound::Version((2, 5, 0))
+        );
+        let sbom = ImageChecks::default();
+        for (cosign, ok) in [
+            (CosignFound::Version((2, 5, 0)), true),
+            (CosignFound::Version((2, 6, 1)), true),
+            (CosignFound::Version((3, 0, 0)), true),
+            (CosignFound::Version((3, 1, 6)), true),
+            (CosignFound::Unreadable, true),
+            (CosignFound::Version((2, 4, 9)), false),
+            (CosignFound::Version((1, 13, 0)), false),
+            (CosignFound::Version((4, 0, 0)), false),
+            (CosignFound::Absent, false),
         ] {
-            let got = check(&with(|f| f.cosign = cosign), &site());
-            let want = match refused {
-                true => Err(RuntimeRefusal::NoCosign(cosign)),
-                false => Ok(vec![]),
+            let want = match (ok, cosign) {
+                (true, _) => Ok(()),
+                (false, CosignFound::Version(v)) => Err(RuntimeRefusal::NoCosign(Some(v))),
+                (false, _) => Err(RuntimeRefusal::NoCosign(None)),
             };
-            assert_eq!(got, want, "{cosign:?}");
+            assert_eq!(cosign_gate(&sbom, cosign), want, "{cosign:?}");
         }
+        assert_eq!(
+            check(&with(|f| f.cosign = CosignFound::Unreadable), &site()),
+            Ok(vec![Warning::CosignUnreadable])
+        );
+        assert_eq!(
+            check(
+                &with(|f| f.cosign = CosignFound::Version((2, 4, 9))),
+                &site()
+            ),
+            Err(RuntimeRefusal::NoCosign(Some((2, 4, 9))))
+        );
+        assert_eq!(
+            check(&with(|f| f.cosign = CosignFound::Absent), &site()),
+            Err(RuntimeRefusal::NoCosign(None))
+        );
+        assert!(Warning::CosignUnreadable
+            .to_string()
+            .starts_with("/usr/bin/cosign does not report a release version"));
+    }
+
+    #[test]
+    fn the_sbom_check_without_cosign_is_refused() {
         let no_sbom = LaunchFile {
             images: ImageChecks {
                 sbom: false,
@@ -1060,10 +1136,10 @@ mod tests {
             },
             ..site()
         };
-        let got = check(&with(|f| f.cosign = None), &no_sbom);
+        let got = check(&with(|f| f.cosign = CosignFound::Absent), &no_sbom);
         assert_eq!(got, Ok(vec![Warning::CheckOff("sbom")]));
         let cosign_key = SiteKey {
-            path: "/etc/maknae/keys/site.pub".into(),
+            path: "/etc/maknae-launch/keys/site.pub".into(),
             format: KeyFormat::Cosign,
         };
         let keyed = |keys: Vec<SiteKey>| LaunchFile {
@@ -1075,18 +1151,28 @@ mod tests {
             ..site()
         };
         for (keys, cosign, refused) in [
-            (vec![cosign_key.clone()], Some((2, 6, 0)), true),
-            (vec![cosign_key.clone()], Some((3, 0, 0)), false),
-            (vec![cosign_key.clone()], None, false),
-            (vec![], Some((2, 6, 0)), false),
+            (vec![cosign_key.clone()], (2, 4, 0), true),
+            (vec![cosign_key.clone()], (4, 1, 0), true),
+            (vec![cosign_key.clone()], (2, 5, 0), false),
+            (vec![], (2, 4, 0), false),
         ] {
-            let got = check(&with(|f| f.cosign = cosign), &keyed(keys.clone()));
+            let got = check(
+                &with(|f| f.cosign = CosignFound::Version(cosign)),
+                &keyed(keys.clone()),
+            );
             let want = match refused {
-                true => Err(RuntimeRefusal::NoCosign(cosign)),
+                true => Err(RuntimeRefusal::NoCosign(Some(cosign))),
                 false => Ok(vec![Warning::CheckOff("sbom")]),
             };
             assert_eq!(got, want, "{keys:?} {cosign:?}");
         }
+        assert_eq!(
+            check(
+                &with(|f| f.cosign = CosignFound::Absent),
+                &keyed(vec![cosign_key.clone()])
+            ),
+            Ok(vec![Warning::CheckOff("sbom")])
+        );
         assert!(cosign_probed(&keyed(vec![cosign_key.clone()]).images));
         assert!(!cosign_probed(&keyed(vec![]).images));
         assert!(!cosign_probed(
@@ -1097,12 +1183,129 @@ mod tests {
             .images
         ));
         assert!(cosign_probed(&site().images));
-        assert!(RuntimeRefusal::NoCosign(None)
-            .to_string()
-            .contains("/usr/bin/cosign is not installed; install cosign 3"));
+        assert!(RuntimeRefusal::NoCosign(None).to_string().contains(
+            "/usr/bin/cosign is not installed; install cosign 2.5.0 or later in major 2 or 3"
+        ));
         assert!(RuntimeRefusal::NoCosign(Some((2, 1, 0)))
             .to_string()
             .contains("/usr/bin/cosign is 2.1.0"));
+    }
+
+    #[test]
+    fn refusals_name_the_new_launch_yaml_path() {
+        let refusals = [
+            RuntimeRefusal::NoRuntime,
+            RuntimeRefusal::RuntimeTooOld((5, 0, 0), false),
+            RuntimeRefusal::Rootful,
+            RuntimeRefusal::NoSubordinateIds,
+            RuntimeRefusal::NoCatatonit,
+            RuntimeRefusal::CgroupV1,
+            RuntimeRefusal::RegistryDropIns("/x".into(), "y".into()),
+            RuntimeRefusal::NoCosign(None),
+            RuntimeRefusal::NoCosign(Some((1, 0, 0))),
+            RuntimeRefusal::KeyFile("/x".into(), "y".into()),
+            RuntimeRefusal::RuntimePath("/x".into(), "y".into()),
+            RuntimeRefusal::Probe("y".into()),
+        ]
+        .map(|r| r.to_string());
+        let warnings = [
+            Warning::Rootful,
+            Warning::CheckOff("sbom"),
+            Warning::SwapOverride,
+            Warning::InsecureRegistry("r".into()),
+            Warning::CosignUnreadable,
+        ]
+        .map(|w| w.to_string());
+        let named: Vec<&String> = refusals
+            .iter()
+            .chain(&warnings)
+            .filter(|m| m.contains("launch.yaml"))
+            .collect();
+        assert_eq!(named.len(), 8, "{named:?}");
+        for message in named {
+            assert!(
+                message.contains("/etc/maknae-launch/launch.yaml"),
+                "{message}"
+            );
+            assert!(!message.contains("/etc/maknae/launch.yaml"), "{message}");
+            assert_eq!(
+                message.matches("launch.yaml").count(),
+                message.matches("/etc/maknae-launch/launch.yaml").count(),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_runtime_path_must_be_root_owned_all_the_way_down() {
+        let t = tempfile::tempdir().unwrap();
+        let from = t.path().canonicalize().unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let me = maknae_io::effective_uid();
+        let bin = from.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let exe = |name: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, b"#!/bin/true\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let helpers = from.join("podman");
+        std::fs::create_dir(&helpers).unwrap();
+        let paths = RuntimePaths {
+            oci_runtime: "runc".into(),
+            oci_runtime_path: exe("runc"),
+            conmon: exe("conmon"),
+            helper_binaries: helpers.clone(),
+        };
+        let link = from.join("runc");
+        std::os::unix::fs::symlink(&paths.oci_runtime_path, &link).unwrap();
+        let linked = RuntimePaths {
+            oci_runtime_path: link.clone(),
+            ..paths.clone()
+        };
+        assert_eq!(runtime_paths(&paths, me, &from), Ok(()));
+        assert_eq!(runtime_paths(&linked, me, &from), Ok(()));
+        let named = |p: RuntimePaths, at: &Path| match runtime_paths(&p, me, &from) {
+            Err(RuntimeRefusal::RuntimePath(path, _)) => assert_eq!(path, at),
+            other => panic!("{other:?}"),
+        };
+        named(
+            RuntimePaths {
+                oci_runtime_path: from.join("absent"),
+                ..paths.clone()
+            },
+            &from.join("absent"),
+        );
+        named(
+            RuntimePaths {
+                conmon: helpers.clone(),
+                ..paths.clone()
+            },
+            &helpers,
+        );
+        named(
+            RuntimePaths {
+                helper_binaries: paths.conmon.clone(),
+                ..paths.clone()
+            },
+            &paths.conmon,
+        );
+        std::fs::set_permissions(
+            &paths.oci_runtime_path,
+            std::fs::Permissions::from_mode(0o775),
+        )
+        .unwrap();
+        named(linked, &link);
+        let said = RuntimeRefusal::RuntimePath(link.clone(), "sentinel-809".into()).to_string();
+        assert!(
+            said.starts_with(&format!(
+                "the runtime path {} cannot be trusted (sentinel-809)",
+                link.display()
+            )),
+            "{said}"
+        );
+        assert!(said.contains(SITE_FILE), "{said}");
     }
 
     #[test]
@@ -1138,7 +1341,7 @@ mod tests {
         );
         assert_eq!(
             Warning::CheckOff("sbom").to_string(),
-            "the image sbom check is off in launch.yaml images.sbom; images run unchecked"
+            "the image sbom check is off in /etc/maknae-launch/launch.yaml images.sbom; images run unchecked"
         );
         assert!(Warning::SwapOverride
             .to_string()
@@ -1182,8 +1385,11 @@ mod tests {
     #[test]
     fn rootless_podman_needs_catatonit_to_end_its_pause_process() {
         let t = tempfile::tempdir().unwrap();
+        let from = t.path().canonicalize().unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let me = maknae_io::effective_uid();
         let at = |name: &str, mode: u32| {
-            let path = t.path().join(name);
+            let path = from.join(name);
             std::fs::write(&path, b"#!/bin/true\n").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             path
@@ -1191,28 +1397,46 @@ mod tests {
         let exec = at("catatonit", 0o755);
         let plain = at("plain", 0o644);
         let others = at("others", 0o001);
-        let link = t.path().join("link");
+        let loose = at("loose", 0o775);
+        let link = from.join("link");
         std::os::unix::fs::symlink(&exec, &link).unwrap();
-        let absent = t.path().join("absent");
-        let dir = t.path().to_path_buf();
-        for paths in [vec![exec.clone()], vec![absent.clone(), exec], vec![link]] {
-            assert_eq!(pause_binary(true, &paths), Ok(()), "{paths:?}");
+        let absent = from.join("absent");
+        let dir = from.join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let pause = |paths: &[PathBuf]| pause_binary(true, paths, me, &from);
+        for paths in [
+            vec![exec.clone()],
+            vec![absent.clone(), exec.clone()],
+            vec![link.clone()],
+            vec![exec.clone(), loose.clone()],
+        ] {
+            assert_eq!(pause(&paths), Ok(()), "{paths:?}");
         }
         for paths in [
             vec![],
             vec![absent.clone()],
-            vec![plain],
-            vec![dir],
+            vec![plain.clone()],
             vec![others],
+            vec![plain, exec.clone()],
         ] {
-            assert_eq!(
-                pause_binary(true, &paths),
-                Err(RuntimeRefusal::NoCatatonit),
-                "{paths:?}"
-            );
+            assert_eq!(pause(&paths), Err(RuntimeRefusal::NoCatatonit), "{paths:?}");
+        }
+        for (paths, named) in [
+            (vec![loose.clone(), exec.clone()], &loose),
+            (vec![absent.clone(), dir.clone()], &dir),
+        ] {
+            match pause(&paths) {
+                Err(RuntimeRefusal::RuntimePath(path, _)) => assert_eq!(&path, named),
+                other => panic!("{paths:?}: {other:?}"),
+            }
         }
         assert_eq!(
-            pause_binary(false, &[absent]),
+            pause_binary(true, &[exec], me.wrapping_add(1), &from)
+                .map_err(|e| matches!(e, RuntimeRefusal::RuntimePath(..))),
+            Err(true)
+        );
+        assert_eq!(
+            pause_binary(false, &[absent], me, &from),
             Ok(()),
             "rootful has no pause process"
         );
@@ -1323,13 +1547,19 @@ mod tests {
             assert_eq!(podman_info(bad.as_bytes()), None, "{bad}");
         }
         let cosign = br#"{"gitVersion":"v3.1.6","gitCommit":"x"}"#;
-        assert_eq!(cosign_version(cosign), Some((3, 1, 6)));
+        assert_eq!(cosign_version(cosign), CosignFound::Version((3, 1, 6)));
         assert_eq!(
             cosign_version(br#"{"gitVersion":"v3.0.0-rc1"}"#),
-            Some((3, 0, 0))
+            CosignFound::Version((3, 0, 0))
         );
-        assert_eq!(cosign_version(br#"{"gitVersion":"devel"}"#), None);
-        assert_eq!(cosign_version(b"{}"), None);
+        for unreadable in [
+            &br#"{"gitVersion":"devel"}"#[..],
+            b"{}",
+            b"not json",
+            br#"{"gitVersion":3}"#,
+        ] {
+            assert_eq!(cosign_version(unreadable), CosignFound::Unreadable);
+        }
     }
 
     const COSIGN_PUB: &str = "-----BEGIN PUBLIC KEY-----\nMFkw\n-----END PUBLIC KEY-----\n";
@@ -1610,7 +1840,7 @@ mod tests {
         assert_eq!(check(&facts(), &site()), Ok(vec![]));
         assert_eq!(
             Warning::InsecureRegistry("http://cache.lab.example:8080".into()).to_string(),
-            "launch.yaml registries: http://cache.lab.example:8080 is pulled from without TLS verification"
+            "/etc/maknae-launch/launch.yaml registries: http://cache.lab.example:8080 is pulled from without TLS verification"
         );
     }
 

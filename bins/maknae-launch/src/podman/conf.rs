@@ -2,7 +2,7 @@
 //! spawn gets, so nothing of the subject's reaches Podman or cosign (#807).
 
 use super::network::HOST_LOOPBACK_GUEST;
-use maknae_config::{Endpoint, KeyFormat, Resolution, Scheme, SiteKey};
+use maknae_config::{Endpoint, KeyFormat, Resolution, RuntimePaths, Scheme, SiteKey};
 use maknae_io::Zeroizing;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,9 +10,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use url::Url;
 
-pub const CONMON: &str = "/usr/bin/conmon";
-pub const CRUN: &str = "/usr/bin/crun";
-pub const HELPER_BINARIES: &str = "/usr/libexec/podman";
 pub const SPAWN_PATH: &str = "/usr/bin:/usr/sbin";
 pub const MAP_HOST_LOOPBACK: &str = "--map-host-loopback";
 
@@ -114,15 +111,18 @@ fn path_str(p: &Path) -> String {
     toml_str(&p.to_string_lossy())
 }
 
-pub fn containers_conf() -> String {
-    engine_conf("")
+pub fn containers_conf(paths: &RuntimePaths) -> String {
+    engine_conf(paths, "")
 }
 
-pub fn pull_containers_conf(pull_tmp: &Path) -> String {
-    engine_conf(&format!("image_copy_tmp_dir = {}\n", path_str(pull_tmp)))
+pub fn pull_containers_conf(paths: &RuntimePaths, pull_tmp: &Path) -> String {
+    engine_conf(
+        paths,
+        &format!("image_copy_tmp_dir = {}\n", path_str(pull_tmp)),
+    )
 }
 
-fn engine_conf(image_copy_tmp_dir: &str) -> String {
+fn engine_conf(paths: &RuntimePaths, image_copy_tmp_dir: &str) -> String {
     format!(
         "[containers]\n\
          annotations = []\n\
@@ -143,16 +143,18 @@ fn engine_conf(image_copy_tmp_dir: &str) -> String {
          {image_copy_tmp_dir}\
          image_volume_mode = \"ignore\"\n\
          remote = false\n\
-         runtime = \"crun\"\n\
+         runtime = {quoted}\n\
          \n\
          [engine.runtimes]\n\
-         crun = [{crun}]\n\
+         {name} = [{runtime}]\n\
          \n\
          [network]\n\
          pasta_options = [{map}, {guest}]\n",
-        conmon = toml_str(CONMON),
-        helpers = toml_str(HELPER_BINARIES),
-        crun = toml_str(CRUN),
+        conmon = path_str(&paths.conmon),
+        helpers = path_str(&paths.helper_binaries),
+        name = paths.oci_runtime,
+        quoted = toml_str(&paths.oci_runtime),
+        runtime = path_str(&paths.oci_runtime_path),
         map = toml_str(MAP_HOST_LOOPBACK),
         guest = toml_str(&HOST_LOOPBACK_GUEST.to_string()),
     )
@@ -357,6 +359,7 @@ pub fn key_copies(dirs: &SpawnDirs, keys: &[SiteKey]) -> Vec<SiteKey> {
 }
 
 pub fn config_tree(
+    runtime: &RuntimePaths,
     roots: &Roots,
     lookaside: &BTreeMap<String, Url>,
     resolution: Option<&Resolution>,
@@ -370,7 +373,7 @@ pub fn config_tree(
         ConfigEntry::Dir(PathBuf::from(".config/containers/registries.d")),
         ConfigEntry::Dir(PathBuf::from(DOCKER_CONFIG)),
         ConfigEntry::Dir(PathBuf::from(KEYS)),
-        file(CONTAINERS_CONF, containers_conf()),
+        file(CONTAINERS_CONF, containers_conf(runtime)),
         file(STORAGE_CONF, storage_conf(roots)),
         file(
             REGISTRIES_CONF,
@@ -459,9 +462,40 @@ mod tests {
     }
 
     #[test]
+    fn containers_conf_names_the_sites_runtime_and_paths() {
+        let p = RuntimePaths {
+            oci_runtime: "runc".into(),
+            oci_runtime_path: "/usr/sbin/runc".into(),
+            conmon: "/usr/bin/conmon".into(),
+            helper_binaries: "/usr/lib/podman".into(),
+        };
+        let conf = containers_conf(&p);
+        assert!(conf.contains("runtime = \"runc\""));
+        assert!(conf.contains("runc = [\"/usr/sbin/runc\"]"));
+        assert!(conf.contains("helper_binaries_dir = [\"/usr/lib/podman\"]"));
+        assert!(!conf.contains("crun"));
+        let site = RuntimePaths {
+            conmon: "/opt/conmon".into(),
+            ..p.clone()
+        };
+        assert!(containers_conf(&site).contains("conmon_path = [\"/opt/conmon\"]"));
+        let tmp = Path::new("/var/lib/maknae-launch/1000/pull-tmp");
+        let line = "image_copy_tmp_dir = \"/var/lib/maknae-launch/1000/pull-tmp\"\n";
+        assert_eq!(
+            pull_containers_conf(&p, tmp).replace(line, ""),
+            containers_conf(&p)
+        );
+        let tree = config_tree(&p, &layout(), &BTreeMap::new(), None, &[]);
+        assert!(tree.contains(&ConfigEntry::File(
+            PathBuf::from(CONTAINERS_CONF),
+            containers_conf(&p)
+        )));
+    }
+
+    #[test]
     fn containers_conf_names_every_binary_and_no_defaults() {
         assert_eq!(
-            containers_conf(),
+            containers_conf(&RuntimePaths::default()),
             "[containers]\n\
              annotations = []\n\
              default_capabilities = []\n\
@@ -493,9 +527,10 @@ mod tests {
     #[test]
     fn engine_conf_maps_169_254_1_3_to_host_loopback() {
         let mapping = "\n[network]\npasta_options = [\"--map-host-loopback\", \"169.254.1.3\"]\n";
+        let runtime = RuntimePaths::default();
         for conf in [
-            containers_conf(),
-            pull_containers_conf(Path::new("/var/lib/maknae-launch/1000/pull-tmp")),
+            containers_conf(&runtime),
+            pull_containers_conf(&runtime, Path::new("/var/lib/maknae-launch/1000/pull-tmp")),
         ] {
             assert!(conf.ends_with(mapping), "{conf}");
             assert_eq!(conf.matches("pasta_options").count(), 1);
@@ -707,7 +742,13 @@ mod tests {
             format: KeyFormat::Cosign,
         }];
         for policies in [vec![], policy_json("reg.example/x", true, &keys)] {
-            for entry in config_tree(&roots, &BTreeMap::new(), None, &policies) {
+            for entry in config_tree(
+                &RuntimePaths::default(),
+                &roots,
+                &BTreeMap::new(),
+                None,
+                &policies,
+            ) {
                 let (ConfigEntry::Dir(rel)
                 | ConfigEntry::File(rel, _)
                 | ConfigEntry::Copy { rel, .. }) = entry;
@@ -872,7 +913,13 @@ mod tests {
         assert_eq!(certs_d(&resolved(SITE, "ghcr.io/example/tool")), []);
         let roots = layout();
         let res = resolved(SITE, "docker.io/library/alpine");
-        let tree = config_tree(&roots, &BTreeMap::new(), Some(&res), &[]);
+        let tree = config_tree(
+            &RuntimePaths::default(),
+            &roots,
+            &BTreeMap::new(),
+            Some(&res),
+            &[],
+        );
         assert!(tree.ends_with(&certs_d(&res)));
         assert!(tree.contains(&ConfigEntry::File(
             REGISTRIES_CONF.into(),
@@ -880,7 +927,13 @@ mod tests {
         )));
         assert!(tree.contains(&ConfigEntry::File(AUTH_FILE.into(), NO_AUTHS.into())));
         assert_eq!(
-            config_tree(&roots, &BTreeMap::new(), None, &[]),
+            config_tree(
+                &RuntimePaths::default(),
+                &roots,
+                &BTreeMap::new(),
+                None,
+                &[]
+            ),
             tree[..tree.len() - certs_d(&res).len()]
                 .iter()
                 .map(|e| match e {
@@ -975,9 +1028,10 @@ mod tests {
     #[test]
     fn a_pull_alone_stages_its_layers_in_the_pull_directory() {
         let tmp = Path::new("/var/lib/maknae-launch/1000/pull-tmp");
-        let conf = pull_containers_conf(tmp);
+        let runtime = RuntimePaths::default();
+        let conf = pull_containers_conf(&runtime, tmp);
         let line = "image_copy_tmp_dir = \"/var/lib/maknae-launch/1000/pull-tmp\"\n";
-        assert_eq!(conf.replace(line, ""), containers_conf());
+        assert_eq!(conf.replace(line, ""), containers_conf(&runtime));
         assert!(conf.contains(&format!("hooks_dir = []\n{line}image_volume_mode")));
         let c = "/run/maknae-launch/1000/l-1/config";
         let pull: Vec<(&str, OsString)> = pull_env(&dirs(), tmp, &proxy());
@@ -1039,7 +1093,13 @@ mod tests {
                 key("/k/1.gpg", KeyFormat::Gpg),
             ],
         );
-        let tree = config_tree(&layout(), &lookaside, None, &policies);
+        let tree = config_tree(
+            &RuntimePaths::default(),
+            &layout(),
+            &lookaside,
+            None,
+            &policies,
+        );
         let dir = |p: &str| ConfigEntry::Dir(PathBuf::from(p));
         let file = |p: &str, body: String| ConfigEntry::File(PathBuf::from(p), body);
         assert_eq!(
@@ -1051,7 +1111,10 @@ mod tests {
                 dir(".config/containers/registries.d"),
                 dir("docker"),
                 dir("keys"),
-                file("containers/containers.conf", containers_conf()),
+                file(
+                    "containers/containers.conf",
+                    containers_conf(&RuntimePaths::default())
+                ),
                 file("containers/storage.conf", storage_conf(&layout())),
                 file("containers/registries.conf", registries_conf()),
                 file(

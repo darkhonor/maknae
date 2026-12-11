@@ -19,13 +19,13 @@ use super::render::{
 };
 use super::runtime::{
     cosign_gate, cosign_probed, launch_warnings, registry_drop_in, registry_file, required,
-    site_key, Checks, DropIns, RuntimeRefusal, Version,
+    site_key, Checks, CosignFound, DropIns, RuntimeRefusal, SITE_FILE,
 };
 use super::seam::{output_within, Exec, ExecChild, ExecOutput, ExecSpec};
 use crate::boot::{CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, RM_TIMEOUT};
 use crate::relay::READY;
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
-use maknae_config::{LaunchFile, PathGlob, Resolution, SiteKey, LAUNCH_FILE};
+use maknae_config::{LaunchFile, PathGlob, Resolution, RuntimePaths, SiteKey};
 use maknae_io::cgroup::{CgroupOps, Signal};
 use maknae_io::container::Reached;
 use maknae_io::mask_walk::{MaskSet, MAX_WALK_ENTRIES};
@@ -273,7 +273,7 @@ impl Site {
 
     fn load(&self) -> Result<LaunchFile, TargetError> {
         (self.0)().map_err(|e| {
-            eprintln!("maknae-launch: launch refused: {LAUNCH_FILE}: {e}");
+            eprintln!("maknae-launch: launch refused: {SITE_FILE}: {e}");
             TargetError::Image
         })
     }
@@ -281,15 +281,15 @@ impl Site {
 
 /// cosign's version, probed once per helper process by the first launch that needs it.
 #[derive(Default)]
-pub struct CosignVersion(Mutex<Option<Option<Version>>>);
+pub struct CosignVersion(Mutex<Option<CosignFound>>);
 
 impl CosignVersion {
     #[cfg(any(test, feature = "test-support"))]
-    pub fn probed(version: Option<Version>) -> Self {
+    pub fn probed(version: CosignFound) -> Self {
         CosignVersion(Mutex::new(Some(version)))
     }
 
-    async fn get(&self, exec: &dyn Exec, dirs: &SpawnDirs) -> Result<Option<Version>, TargetError> {
+    async fn get(&self, exec: &dyn Exec, dirs: &SpawnDirs) -> Result<CosignFound, TargetError> {
         if let Some(known) = *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
             return Ok(known);
         }
@@ -309,6 +309,7 @@ pub struct Podman {
     pub places: Places,
     pub baseline: Baseline,
     pub site: Site,
+    pub runtime: RuntimePaths,
     pub cosign: CosignVersion,
     pub drop_ins: PathBuf,
     pub root_owner: u32,
@@ -784,6 +785,7 @@ impl Podman {
             .map_err(failed)?;
         let config = Path::new(CONFIG_DIR);
         let tree = config_tree(
+            &self.runtime,
             &Roots::within(&dir),
             &site.images.lookaside,
             Some(resolution),
@@ -929,7 +931,7 @@ impl Podman {
         placement
             .add_file(
                 &config.join(PULL_CONTAINERS_CONF),
-                pull_containers_conf(&self.places.pull_tmp).as_bytes(),
+                pull_containers_conf(&self.runtime, &self.places.pull_tmp).as_bytes(),
             )
             .map_err(|_| TargetError::Image)?;
         let store = Store {
@@ -1536,7 +1538,13 @@ mod tests {
                 let site = Arc::clone(&site);
                 Site::read(move || Ok(site.lock().unwrap().clone()))
             },
-            cosign: CosignVersion::probed(Some((3, 1, 6))),
+            runtime: RuntimePaths {
+                oci_runtime: "runc".into(),
+                oci_runtime_path: "/usr/sbin/runc".into(),
+                conmon: "/usr/lib/podman/conmon".into(),
+                helper_binaries: "/usr/lib/podman".into(),
+            },
+            cosign: CosignVersion::probed(CosignFound::Version((3, 1, 6))),
             drop_ins: rig.state_dir().join("drop-ins"),
             root_owner: maknae_io::effective_uid(),
             keys_from: keys.clone(),
@@ -1854,8 +1862,9 @@ mod tests {
         assert!(conf.contains(&want), "{conf}");
         assert_eq!(
             conf.replace(&want, ""),
-            crate::podman::conf::containers_conf()
+            crate::podman::conf::containers_conf(&b.podman.runtime)
         );
+        assert!(conf.contains("runc = [\"/usr/sbin/runc\"]"), "{conf}");
         assert!(
             b.placed_at_pull.lock().unwrap().is_empty(),
             "nothing of the subject's is placed before the pull: {:?}",
@@ -3009,6 +3018,7 @@ mod tests {
             assert_eq!(conf.contains("192.0.2.80:5807"), plain, "{conf}");
             let config = SpawnDirs::within(&b.dir()).config;
             for entry in config_tree(
+                &b.podman.runtime,
                 &Roots::within(&b.dir()),
                 &b.site().images.lookaside,
                 None,
@@ -3090,7 +3100,7 @@ mod tests {
     async fn a_launch_file_that_turns_cosign_on_runs_the_cosign_gate_at_that_launch() {
         let mut b = bench();
         b.podman.cosign = CosignVersion::default();
-        *b.cosign_out.lock().unwrap() = r#"{"gitVersion":"v2.6.0"}"#;
+        *b.cosign_out.lock().unwrap() = r#"{"gitVersion":"v2.4.9"}"#;
         {
             let mut site = b.site();
             site.images.signature = false;

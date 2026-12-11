@@ -9,9 +9,7 @@ use maknae_launch::podman::conf::{spawn_env, Roots, SpawnDirs};
 use maknae_launch::podman::exec::HostExec;
 use maknae_launch::podman::exec::HostProc;
 use maknae_launch::podman::probe::{podman, probe};
-use maknae_launch::podman::runtime::{
-    DropIns, COSIGN_MAJOR, REGISTRY_DROP_INS, TESTED_BELOW, TESTED_FROM,
-};
+use maknae_launch::podman::runtime::{cosign_gate, DropIns, REGISTRY_DROP_INS, TESTED_FROM};
 use maknae_launch::podman::seam::{output_within, Bounded, Exec, ExecSpec};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -50,7 +48,7 @@ fn runtime() -> (tempfile::TempDir, PathBuf, Anchor) {
 #[ignore = "needs rootless podman (.58)"]
 async fn the_probe_reads_the_test_host() {
     let (_t, _dir, anchor) = runtime();
-    let made = probe_dir(&anchor).unwrap();
+    let made = probe_dir(&anchor, &maknae_config::RuntimePaths::default()).unwrap();
     let drop_ins = DropIns {
         dir: Path::new(REGISTRY_DROP_INS),
         owner: 0,
@@ -61,16 +59,17 @@ async fn the_probe_reads_the_test_host() {
     let facts = probe(&HostExec, &made.dirs, &made.roots, &drop_ins, true)
         .await
         .unwrap();
-    assert!(
-        TESTED_FROM <= facts.version && facts.version < TESTED_BELOW,
-        "{facts:?}"
-    );
+    assert!(TESTED_FROM <= facts.version, "{facts:?}");
     assert!(
         facts.rootless && facts.cgroup_v2 && facts.subordinate_ids,
         "{facts:?}"
     );
     assert_eq!(facts.euid, maknae_io::effective_uid());
-    assert_eq!(facts.cosign.map(|(major, _, _)| major), Some(COSIGN_MAJOR));
+    assert_eq!(
+        cosign_gate(&maknae_config::ImageChecks::default(), facts.cosign),
+        Ok(()),
+        "{facts:?}"
+    );
     assert_eq!(facts.registry_drop_in, None);
     let home = made
         .dirs
@@ -109,7 +108,7 @@ async fn the_probe_reads_the_test_host() {
 #[ignore = "needs rootless podman (.58)"]
 async fn the_host_exec_feeds_stdin_and_kills() {
     let (_t, dir, anchor) = runtime();
-    let made = probe_dir(&anchor).unwrap();
+    let made = probe_dir(&anchor, &maknae_config::RuntimePaths::default()).unwrap();
     let input = dir.join("stdin");
     fs::write(&input, b"sentinel-807-stdin\n").unwrap();
     fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
@@ -181,7 +180,7 @@ async fn the_host_exec_feeds_stdin_and_kills() {
 #[ignore = "needs rootless podman (.58)"]
 async fn a_dead_helpers_container_is_swept_from_the_test_host() {
     let (_t, dir, anchor) = runtime();
-    let made = probe_dir(&anchor).unwrap();
+    let made = probe_dir(&anchor, &maknae_config::RuntimePaths::default()).unwrap();
     let launch = dir.join(LAUNCHES).join("0a1b");
     private_dir(&dir.join(LAUNCHES));
     private_dir(&launch.join("xdg"));
