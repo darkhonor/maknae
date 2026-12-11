@@ -7221,11 +7221,9 @@ pub fn run(config_dir: &Path) -> ExitCode {
         board_open: production_board,
         banner_load: maknae_config::load_banner,
         launch: LaunchSeam {
-            paths: |_| {
-                (
-                    PathBuf::from(maknae_config::LAUNCH_DIR),
-                    PathBuf::from(maknae_config::OLD_LAUNCH_FILE),
-                )
+            paths: |_| LaunchPaths {
+                dir: PathBuf::from(maknae_config::LAUNCH_DIR),
+                old_file: PathBuf::from(maknae_config::OLD_LAUNCH_FILE),
             },
             load: maknae_config::load_launch_file,
         },
@@ -10546,10 +10544,15 @@ type BannerLoader =
 
 type LaunchLoader = fn(&Path) -> Result<maknae_config::LaunchFile, maknae_config::ConfigError>;
 
+struct LaunchPaths {
+    dir: PathBuf,
+    old_file: PathBuf,
+}
+
 /// `paths` maps the config dir to the launch dir and the old `launch.yaml`.
 #[derive(Clone, Copy)]
 struct LaunchSeam {
-    paths: fn(&Path) -> (PathBuf, PathBuf),
+    paths: fn(&Path) -> LaunchPaths,
     load: LaunchLoader,
 }
 
@@ -10558,8 +10561,8 @@ impl LaunchSeam {
         &self,
         config_dir: &Path,
     ) -> Result<maknae_config::LaunchFile, crate::boot_gate::LaunchFileRefused> {
-        let (dir, old) = (self.paths)(config_dir);
-        crate::boot_gate::launch_boot_gate(&dir, &old, self.load)
+        let at = (self.paths)(config_dir);
+        crate::boot_gate::launch_boot_gate(&at.dir, &at.old_file, self.load)
     }
 }
 
@@ -18822,11 +18825,11 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
         }
     }
 
-    pub(super) fn test_launch_paths(config_dir: &Path) -> (PathBuf, PathBuf) {
-        (
-            config_dir.join("launch"),
-            config_dir.join(maknae_config::LAUNCH_FILE),
-        )
+    pub(super) fn test_launch_paths(config_dir: &Path) -> LaunchPaths {
+        LaunchPaths {
+            dir: config_dir.join("launch"),
+            old_file: config_dir.join(maknae_config::LAUNCH_FILE),
+        }
     }
 
     pub(super) fn owned_launch(
@@ -20522,7 +20525,10 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn maknaed_refuses_to_start_while_the_old_launch_yaml_remains() {
         let _g = env_lock();
         let d = fixture("launch-old");
-        let (launch_dir, old) = test_launch_paths(&d.0);
+        let LaunchPaths {
+            dir: launch_dir,
+            old_file: old,
+        } = test_launch_paths(&d.0);
         put(
             &launch_dir,
             maknae_config::LAUNCH_FILE,
@@ -20556,7 +20562,7 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     fn maknaed_refuses_to_start_on_a_launch_yaml_the_parser_refuses() {
         let _g = env_lock();
         let d = fixture("launch-refused");
-        let (launch_dir, _) = test_launch_paths(&d.0);
+        let launch_dir = test_launch_paths(&d.0).dir;
         put(
             &launch_dir,
             maknae_config::LAUNCH_FILE,
@@ -25605,7 +25611,10 @@ mod reload_tests {
     #[tokio::test]
     async fn reload_keeps_the_previous_registries_on_a_bad_launch_yaml() {
         let fx = fixture("launch_bad", AUTHZ, Some(ROOT_ADMIN)).await;
-        let (launch_dir, old) = super::boot_gate_tests::test_launch_paths(&fx.dir);
+        let super::LaunchPaths {
+            dir: launch_dir,
+            old_file: old,
+        } = super::boot_gate_tests::test_launch_paths(&fx.dir);
         std::fs::create_dir_all(&launch_dir).unwrap();
         let path = launch_dir.join(maknae_config::LAUNCH_FILE);
         let image = "registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000";

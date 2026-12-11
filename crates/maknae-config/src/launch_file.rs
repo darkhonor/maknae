@@ -253,7 +253,7 @@ fn runtime_paths(m: &[(String, Value)]) -> Result<RuntimePaths, ConfigError> {
         Some(Value::Str(n)) if runtime_name(n) => n.clone(),
         Some(Value::Str(n)) => {
             return Err(err(format!(
-                "'runtime.oci_runtime' '{}' is not a runtime name (a-z, 0-9, '_' and '-', at most 32, starting with a letter or digit)",
+                "'runtime.oci_runtime' '{}' is not a runtime name (a-z, 0-9, '_' and '-', at most 32, starting with a lowercase letter or digit)",
                 n.escape_debug()
             )))
         }
@@ -560,6 +560,12 @@ mod tests {
                 "{name}"
             );
         }
+        assert_eq!(
+            reason(parse_launch_file(
+                "schema_version: 1\nruntime: { oci_runtime: Crun }\n"
+            )),
+            "'runtime.oci_runtime' 'Crun' is not a runtime name (a-z, 0-9, '_' and '-', at most 32, starting with a lowercase letter or digit)"
+        );
         assert_eq!(
             reason(parse_launch_file(
                 "schema_version: 1\nruntime: { oci_runtime: 7 }\n"
