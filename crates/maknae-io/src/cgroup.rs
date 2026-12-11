@@ -709,4 +709,17 @@ mod tests {
             assert_eq!(c.calls().len(), 1, "{op:?}");
         }
     }
+
+    #[test]
+    fn the_recording_cgroup_empties_a_set_number_of_reads_after_the_kill() {
+        let c = RecordingCgroup::new("/c");
+        c.set_populated(true);
+        c.set_populated_after_kill(2);
+        for _ in 0..3 {
+            assert!(c.populated().unwrap(), "only a kill starts the count");
+        }
+        c.kill().unwrap();
+        let reads: Vec<bool> = (0..4).map(|_| c.populated().unwrap()).collect();
+        assert_eq!(reads, [true, true, false, false]);
+    }
 }

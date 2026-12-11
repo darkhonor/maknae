@@ -225,6 +225,16 @@ pub fn wiped(placement: Placement, parent: &Anchor, name: &str) -> Vec<PathBuf> 
     }
 }
 
+fn left_behind_said(dir: &Path, left: &[PathBuf]) -> Option<String> {
+    if left.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "maknae-launch: error: {dir:?} was not wholly removed and is left to the next start's sweep; left: {}",
+        crate::boot::listed(left)
+    ))
+}
+
 pub fn left_behind(dir: PathBuf) -> PlacementError {
     PlacementError::Io(IoError::Io {
         path: dir,
@@ -541,12 +551,8 @@ impl Launch {
         if let Some(placement) = self.placement.take() {
             let _ = self.proc.end_pause(&self.dir.join(PAUSE_PID));
             let left = wiped(placement, &self.launches, &self.hex);
-            if !left.is_empty() {
-                eprintln!(
-                    "maknae-launch: error: {:?} was not wholly removed and is left to the next start's sweep; left: {}",
-                    self.dir,
-                    crate::boot::listed(&left)
-                );
+            if let Some(said) = left_behind_said(&self.dir, &left) {
+                eprintln!("{said}");
             }
         }
         if let Some(cgroup) = self.cgroup.take() {
@@ -3643,6 +3649,20 @@ mod tests {
         assert!(b.verbs().iter().any(|v| v == "init"));
         assert!(!b.verbs().iter().any(|v| v == "start"));
         assert!(!b.dir().exists());
+    }
+
+    #[test]
+    fn a_launch_left_behind_is_said_on_one_line() {
+        let dir = Path::new("/run/l/0a");
+        assert_eq!(left_behind_said(dir, &[]), None);
+        let said = left_behind_said(dir, &[PathBuf::from("root/x\nmaknae-launch: forged")]);
+        assert_eq!(
+            said.as_deref(),
+            Some(concat!(
+                r#"maknae-launch: error: "/run/l/0a" was not wholly removed and is left to the next start's sweep; left: "#,
+                r#""root/x\nmaknae-launch: forged""#
+            ))
+        );
     }
 
     #[tokio::test(start_paused = true)]

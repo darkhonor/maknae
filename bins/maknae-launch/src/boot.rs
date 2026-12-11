@@ -1049,7 +1049,10 @@ mod tests {
             said,
             r#""f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7" and 12 more"#
         );
-        assert_eq!(listed(&many[..8]).matches(", ").count(), 7);
+        assert_eq!(
+            listed(&many[..8]),
+            r#""f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7""#
+        );
     }
 
     #[test]
