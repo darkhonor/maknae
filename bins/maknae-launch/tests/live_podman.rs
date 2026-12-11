@@ -783,7 +783,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         )
         .unwrap(),
         false => Places {
-            launches: private_dir(&anchor(&runtime_path), LAUNCHES).unwrap(),
+            launches: Arc::new(private_dir(&anchor(&runtime_path), LAUNCHES).unwrap()),
             launches_path: runtime_path.join(LAUNCHES),
             image_store: shared.store.clone(),
             store_runroot: shared.store_runroot.clone(),

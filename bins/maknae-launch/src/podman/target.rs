@@ -29,9 +29,9 @@ use maknae_config::{LaunchFile, PathGlob, Resolution, RuntimePaths, SiteKey};
 use maknae_io::cgroup::{CgroupOps, Signal};
 use maknae_io::container::Reached;
 use maknae_io::mask_walk::{MaskSet, MAX_WALK_ENTRIES};
-use maknae_io::placement::{Placement, PlacementView};
+use maknae_io::placement::{Placement, PlacementError, PlacementView};
 use maknae_io::program::Program;
-use maknae_io::{Anchor, Zeroizing};
+use maknae_io::{Anchor, IoError, IoKind, Zeroizing};
 use maknae_launch_gate::CutHandle;
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_proto::{WireAttr, WireObligation};
@@ -55,6 +55,9 @@ pub const PAUSE_PID: &str = "xdg/libpod/tmp/pause.pid";
 /// With `--tmpdir` set, Podman writes `PAUSE_PID` but no longer creates its directory.
 const PAUSE_DIRS: [&str; 2] = ["xdg/libpod", "xdg/libpod/tmp"];
 pub const PAUSE_COMM: &str = "catatonit";
+pub const CONMON_PID: &str = "conmon.pid";
+pub const CONMON_CGROUP: &str = "conmon";
+pub const CONMON_COMMS: [&str; 1] = ["conmon"];
 const STATE: &str = "{{.State.Status}} {{.State.StartedAt.IsZero}} {{.State.ExitCode}}";
 
 pub trait Proc: Send + Sync {
@@ -86,6 +89,7 @@ mod fake {
         pause_fails: bool,
         adopted: Mutex<Vec<PathBuf>>,
         no_pasta: bool,
+        no_conmon: bool,
     }
 
     impl Default for RecordingProc {
@@ -105,11 +109,17 @@ mod fake {
                 pause_fails: false,
                 adopted: Mutex::default(),
                 no_pasta: false,
+                no_conmon: false,
             }
         }
 
         pub fn without_pasta(mut self) -> Self {
             self.no_pasta = true;
+            self
+        }
+
+        pub fn without_conmon(mut self) -> Self {
+            self.no_conmon = true;
             self
         }
 
@@ -170,15 +180,18 @@ mod fake {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(pid_file.to_path_buf());
-            if self.no_pasta || !comms.contains(&"pasta") {
-                return Ok(false);
-            }
-            into.adopt(FAKE_PASTA)?;
+            let pid = match comms {
+                c if c.contains(&"pasta") && !self.no_pasta => FAKE_PASTA,
+                c if c.contains(&"conmon") && !self.no_conmon => FAKE_CONMON,
+                _ => return Ok(false),
+            };
+            into.adopt(pid)?;
             Ok(true)
         }
     }
 
     pub const FAKE_PASTA: u32 = 4343;
+    pub const FAKE_CONMON: u32 = 4444;
 }
 
 pub const STORAGE: &str = "storage";
@@ -190,7 +203,7 @@ pub const VOLUMES: &str = "volumes";
 /// `store_runroot` and `store_tmp` are the one run root and tmp dir every pull into
 /// `image_store` uses: libpod records both in the store.
 pub struct Places {
-    pub launches: Anchor,
+    pub launches: Arc<Anchor>,
     pub launches_path: PathBuf,
     pub image_store: PathBuf,
     pub store_runroot: PathBuf,
@@ -200,25 +213,46 @@ pub struct Places {
     pub volumes_path: PathBuf,
 }
 
+/// What wiping `placement`, the directory `name` under `parent`, left after a second try.
+pub fn wiped(placement: Placement, parent: &Anchor, name: &str) -> Vec<PathBuf> {
+    let left = placement.wipe().failed;
+    if left.is_empty() {
+        return left;
+    }
+    match maknae_io::placement::adopt(parent, name) {
+        Ok(again) => again.wipe().failed,
+        Err(_) => left,
+    }
+}
+
+pub fn left_behind(dir: PathBuf) -> PlacementError {
+    PlacementError::Io(IoError::Io {
+        path: dir,
+        kind: IoKind::DirectoryNotEmpty,
+    })
+}
+
 impl Places {
     pub fn open(
         runtime: &Anchor,
         runtime_path: &Path,
         state: &Anchor,
         state_path: &Path,
-    ) -> Result<Places, maknae_io::placement::PlacementError> {
+    ) -> Result<Places, PlacementError> {
         use maknae_io::placement::{adopt, private_dir};
         let launches = private_dir(runtime, LAUNCHES)?;
         private_dir(runtime, STORE_RUNROOT)?;
         private_dir(runtime, STORE_TMP)?;
         private_dir(state, STORAGE)?;
         if let Ok(stale) = adopt(state, PULL_TMP) {
-            stale.wipe();
+            if !wiped(stale, state, PULL_TMP).is_empty() {
+                return Err(left_behind(state_path.join(PULL_TMP)));
+            }
         }
         private_dir(state, PULL_TMP)?;
         let volumes = private_dir(state, VOLUMES)?;
         Ok(Places {
-            launches,
+            launches: Arc::new(launches),
             launches_path: runtime_path.join(LAUNCHES),
             image_store: state_path.join(STORAGE),
             store_runroot: runtime_path.join(STORE_RUNROOT),
@@ -324,6 +358,8 @@ struct Launch {
     podman: Runner,
     proc: Arc<dyn Proc>,
     layout: Layout,
+    launches: Arc<Anchor>,
+    hex: String,
     dir: PathBuf,
     placement: Option<Placement>,
     created: bool,
@@ -465,6 +501,12 @@ impl Launch {
                 tokio::time::sleep(POPULATED_POLL).await;
             }
             let _ = cgroup.kill();
+            for _ in 0..GRACE_POLLS {
+                if !cgroup.populated().unwrap_or(false) {
+                    break;
+                }
+                tokio::time::sleep(POPULATED_POLL).await;
+            }
         }
         if let Some(mut relay) = self.relay.take() {
             if tokio::time::timeout(RM_TIMEOUT, relay.wait())
@@ -491,7 +533,17 @@ impl Launch {
         }
         if let Some(placement) = self.placement.take() {
             let _ = self.proc.end_pause(&self.dir.join(PAUSE_PID));
-            placement.wipe();
+            let left = wiped(placement, &self.launches, &self.hex);
+            if !left.is_empty() {
+                eprintln!(
+                    "maknae-launch: error: {} was not wholly removed and is left to the next start's sweep; left: {}",
+                    self.dir.display(),
+                    left.iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
         }
         if let Some(cgroup) = self.cgroup.take() {
             let _ = cgroup.remove_subtree();
@@ -653,6 +705,7 @@ impl Podman {
             volumes: self.places.volumes_path.clone(),
             empty_file: dir.join(EMPTY_FILE),
             empty_dir: dir.join(EMPTY_DIR),
+            conmon_pid: dir.join(CONMON_PID),
             host_dirs: self.places.host_dirs(),
         };
         Ok(Launch {
@@ -664,6 +717,8 @@ impl Podman {
             },
             proc: Arc::clone(&self.proc),
             layout,
+            launches: Arc::clone(&self.places.launches),
+            hex: hex.to_owned(),
             dir,
             placement: None,
             created: false,
@@ -997,6 +1052,22 @@ impl Podman {
         }
     }
 
+    /// conmon starts in the helper's cgroup and runs `podman container cleanup` when the
+    /// container exits; beneath the launch's cgroup, `end` waits for both before the wipe.
+    fn conmon(&self, launch: &Launch) -> Result<(), TargetError> {
+        let cgroup = launch.cgroup.as_ref().ok_or(TargetError::Runtime)?;
+        let leaf = cgroup
+            .child(CONMON_CGROUP)
+            .map_err(|_| TargetError::Runtime)?;
+        match self
+            .proc
+            .adopt_named(&launch.layout.conmon_pid, &CONMON_COMMS, &*leaf)
+        {
+            Ok(true) => Ok(()),
+            _ => Err(TargetError::Runtime),
+        }
+    }
+
     /// pasta starts in the cgroup of whoever ran `podman init`; moving it beneath the launch's
     /// cgroup puts it under the launch's `cgroup.kill`.
     fn pasta(&self, launch: &Launch) -> Result<(), TargetError> {
@@ -1210,6 +1281,7 @@ impl Podman {
         podman
             .run(cut, podman.spec(&["init", &podman.name]))
             .await?;
+        self.conmon(launch)?;
         self.at(Step::Relay, cut).await?;
         if let Some(gateway) = gateway {
             self.pasta(launch)?;
@@ -1938,12 +2010,16 @@ mod tests {
         let verbs = b.verbs();
         assert_eq!(verbs[7..], ["inspect state", "rm"]);
         b.assert_ended();
+        let conmon = format!("{}/{CONMON_CGROUP}", b.launch_cgroup());
         assert_eq!(
             b.cgroup.calls()[2..],
             [
+                CgroupCall::Child(conmon.clone()),
+                CgroupCall::Adopt(conmon, super::fake::FAKE_CONMON),
                 CgroupCall::Signal(b.launch_cgroup(), Signal::Term),
                 CgroupCall::Populated(b.launch_cgroup()),
                 CgroupCall::Kill(b.launch_cgroup()),
+                CgroupCall::Populated(b.launch_cgroup()),
                 CgroupCall::RemoveSubtree(b.launch_cgroup()),
             ]
         );
@@ -2068,12 +2144,12 @@ mod tests {
         assert_eq!(running.wait().await, Ok(UNKNOWN_EXIT));
         assert_eq!(
             *b.state_at.lock().unwrap(),
-            Some(2),
+            Some(4),
             "{:?}",
             b.cgroup.calls()
         );
         assert_eq!(
-            b.cgroup.calls()[2],
+            b.cgroup.calls()[4],
             CgroupCall::Signal(b.launch_cgroup(), Signal::Term)
         );
         assert!(b
@@ -2098,7 +2174,7 @@ mod tests {
             .iter()
             .filter(|c| matches!(c, CgroupCall::Populated(_)))
             .count();
-        assert_eq!(polls, 100);
+        assert_eq!(polls, 100 + 1, "the grace, then one read after the kill");
         assert!(before.elapsed() < POPULATED_POLL * (GRACE_POLLS + 2));
         assert!(b
             .cgroup
@@ -2420,6 +2496,29 @@ mod tests {
         assert_eq!(std::fs::read_dir(&stale).unwrap().count(), 0);
         let mode = std::fs::metadata(&stale).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_pull_staging_directory_that_cannot_be_wiped_refuses_the_start() {
+        let rig = rig();
+        let runtime = rig.work_dir("runtime");
+        let state = rig.work_dir("state");
+        let locked = state.join(PULL_TMP).join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("blob"), b"sentinel-807-layer").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let opened = Places::open(&private(&runtime), &runtime, &private(&state), &state);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(
+                &opened,
+                Err(PlacementError::Io(IoError::Io { path, kind: IoKind::DirectoryNotEmpty }))
+                    if *path == state.join(PULL_TMP)
+            ),
+            "{:?}",
+            opened.map(drop)
+        );
+        assert!(locked.join("blob").exists());
     }
 
     #[tokio::test(start_paused = true)]
@@ -3488,7 +3587,10 @@ mod tests {
         assert!(calls.contains(&CgroupCall::Adopt(leaf, super::fake::FAKE_PASTA)));
         assert_eq!(
             b.proc.adopted(),
-            [b.dir().join(crate::podman::conf::RUNROOT).join(PASTA_PID)]
+            [
+                b.dir().join(CONMON_PID),
+                b.dir().join(crate::podman::conf::RUNROOT).join(PASTA_PID)
+            ]
         );
         running.kill().await;
         b.assert_ended();
@@ -3507,8 +3609,57 @@ mod tests {
         let b = bench();
         let r = b.request(&[], false);
         let mut running = b.start(&r).await.unwrap();
-        assert!(b.proc.adopted().is_empty());
+        assert_eq!(b.proc.adopted(), [b.dir().join(CONMON_PID)]);
         running.kill().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conmon_is_moved_beneath_the_launch_at_init() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        let pid_file = b.dir().join(CONMON_PID);
+        let mut pidfile_arg = std::ffi::OsString::from("--conmon-pidfile=");
+        pidfile_arg.push(&pid_file);
+        assert!(b.call("create").args.contains(&pidfile_arg));
+        let leaf = format!("{}/{CONMON_CGROUP}", b.launch_cgroup());
+        let calls = b.cgroup.calls();
+        assert!(
+            calls.contains(&CgroupCall::Adopt(leaf, super::fake::FAKE_CONMON)),
+            "{calls:?}"
+        );
+        assert_eq!(b.proc.adopted(), [pid_file]);
+        running.kill().await;
+        b.assert_ended();
+
+        let mut b = bench();
+        b.podman.proc = Arc::new(RecordingProc::default().without_conmon());
+        let r = b.request(&[], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert!(b.verbs().iter().any(|v| v == "init"));
+        assert!(!b.verbs().iter().any(|v| v == "start"));
+        assert!(!b.dir().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wipe_waits_until_the_killed_launch_is_empty() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        b.cgroup.set_populated(true);
+        b.cgroup.set_populated_after_kill(5);
+        running.kill().await;
+        let calls = b.cgroup.calls();
+        let kill = calls
+            .iter()
+            .position(|c| *c == CgroupCall::Kill(b.launch_cgroup()))
+            .unwrap();
+        let after = calls[kill..]
+            .iter()
+            .filter(|c| **c == CgroupCall::Populated(b.launch_cgroup()))
+            .count();
+        assert_eq!(after, 6, "{calls:?}");
+        b.assert_ended();
     }
 
     #[tokio::test(start_paused = true)]

@@ -131,6 +131,7 @@ pub struct Layout {
     pub volumes: PathBuf,
     pub empty_file: PathBuf,
     pub empty_dir: PathBuf,
+    pub conmon_pid: PathBuf,
     pub host_dirs: Vec<PathBuf>,
 }
 
@@ -616,6 +617,10 @@ fn baseline_args(base: &Baseline, layout: &Layout, name: &str, network: &str) ->
         ]
         .map(OsString::from),
     );
+    args.push(arg(&[
+        text("--conmon-pidfile="),
+        layout.conmon_pid.as_os_str(),
+    ]));
     if base.selinux {
         args.push(TOOL_LABEL.into());
     }
@@ -764,6 +769,7 @@ mod tests {
             volumes: "/var/lib/maknae-launch/1000/volumes".into(),
             empty_file: "/run/maknae-launch/1000/empty".into(),
             empty_dir: "/run/maknae-launch/1000/empty.d".into(),
+            conmon_pid: "/run/maknae-launch/1000/l-1/conmon.pid".into(),
             host_dirs: HOST_DIRS.iter().map(PathBuf::from).collect(),
         }
     }
@@ -983,6 +989,7 @@ mod tests {
             "--systemd=false",
             "--no-hosts",
             "--http-proxy=false",
+            "--conmon-pidfile=/run/maknae-launch/1000/l-1/conmon.pid",
         ]);
         want.into_iter().map(String::from).collect()
     }

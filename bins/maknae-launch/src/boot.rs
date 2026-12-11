@@ -223,7 +223,11 @@ pub struct ProbeDir {
 
 pub fn probe_dir(runtime: &Anchor, paths: &RuntimePaths) -> Result<ProbeDir, BootError> {
     if let Ok(stale) = maknae_io::placement::adopt(runtime, PROBE) {
-        stale.wipe();
+        if !crate::podman::target::wiped(stale, runtime, PROBE).is_empty() {
+            return Err(BootError::ProbeDir(crate::podman::target::left_behind(
+                PROBE.into(),
+            )));
+        }
     }
     let mut held = maknae_io::placement::create(runtime, PROBE).map_err(BootError::ProbeDir)?;
     let base = held.view().dir;
@@ -1031,6 +1035,27 @@ mod tests {
             "{refused}"
         );
         assert!(!dir.join("elsewhere").exists());
+    }
+
+    #[test]
+    fn a_stale_probe_that_cannot_be_wiped_refuses_the_start() {
+        let (_t, dir, anchor) = runtime();
+        let locked = dir.join(PROBE).join("root/overlay");
+        private_dir(&locked);
+        std::fs::write(locked.join("stale"), b"sentinel-807").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = probe_dir(&anchor, &RuntimePaths::default()).map(drop);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(
+                &refused,
+                Err(BootError::ProbeDir(PlacementError::Io(IoError::Io {
+                    kind: maknae_io::IoKind::DirectoryNotEmpty,
+                    ..
+                })))
+            ),
+            "{refused:?}"
+        );
     }
 
     fn dirs() -> SpawnDirs {

@@ -233,6 +233,8 @@ mod fake {
         calls: Vec<CgroupCall>,
         children: Vec<String>,
         populated: bool,
+        populated_after_kill: usize,
+        killed: bool,
         signalled: usize,
         failing: Vec<CgroupOp>,
     }
@@ -262,6 +264,11 @@ mod fake {
 
         pub fn set_populated(&self, populated: bool) {
             self.with(|s| s.populated = populated);
+        }
+
+        /// After `kill`, `populated` stays true for this many more reads.
+        pub fn set_populated_after_kill(&self, reads: usize) {
+            self.with(|s| s.populated_after_kill = reads);
         }
 
         pub fn set_signalled(&self, signalled: usize) {
@@ -330,7 +337,16 @@ mod fake {
                 CgroupOp::Populated,
                 CgroupCall::Populated(self.relative.clone()),
             )?;
-            Ok(self.with(|s| s.populated))
+            Ok(self.with(|s| {
+                let populated = s.populated;
+                if s.killed && s.populated_after_kill > 0 {
+                    s.populated_after_kill -= 1;
+                    if s.populated_after_kill == 0 {
+                        s.populated = false;
+                    }
+                }
+                populated
+            }))
         }
 
         fn signal_subtree(&self, signal: Signal) -> io::Result<usize> {
@@ -343,7 +359,10 @@ mod fake {
 
         fn kill(&self) -> io::Result<()> {
             self.record(CgroupOp::Kill, CgroupCall::Kill(self.relative.clone()))?;
-            self.with(|s| s.populated = false);
+            self.with(|s| {
+                s.killed = true;
+                s.populated &= s.populated_after_kill > 0;
+            });
             Ok(())
         }
 
