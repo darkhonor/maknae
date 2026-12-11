@@ -275,3 +275,9 @@ cargo test -p maknae-launch --features test-support --test relay_live -- --ignor
 ```
 
 Run it in the same kind of transient unit, with `PrivateTmp=yes`. The test copies the pulled image into its registries by digest and signs it there with a key it generates; the anonymous Docker Hub case expects the checked pull to be refused `Image` after going through the proxy, because the public image carries no signature by that key.
+
+The `maknae_launch` SELinux module has its own policy test, `ci/gates/tests/selinux-launch-policy/run.sh`. It is not in CI. It needs root on an SELinux Enterprise Linux host with `selinux-policy-devel`, `setools-console` and `policycoreutils` installed. It builds `maknae.pp` and `maknae_launch.pp` and installs them into a scratch copy of the host's policy store (`semodule -p`), never the live one. It then checks the module's types, file contexts, allow rules and neverallows over the whole policy, and proves that each neverallow trips on a violating rule. Run it on both approved Rocky hosts before pushing a change to `packaging/launch/maknae_launch.*`:
+
+```bash
+sudo bash ci/gates/tests/selinux-launch-policy/run.sh
+```

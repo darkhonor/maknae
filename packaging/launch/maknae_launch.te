@@ -4,6 +4,7 @@ gen_require(`
     type init_t;
     type security_t;
     type auth_port_t;
+    type abrt_helper_t;
     type maknae_tool_t;
     type maknaed_t;
     type maknae_agentd_t;
@@ -11,6 +12,7 @@ gen_require(`
     type maknae_etc_t;
     type maknae_agent_etc_t;
     type maknae_tls_t;
+    type maknae_agent_home_t;
 ')
 
 type maknae_launch_t;
@@ -19,6 +21,8 @@ init_daemon_domain(maknae_launch_t, maknae_launch_exec_t)
 
 type maknae_launch_runtime_t;
 files_pid_file(maknae_launch_runtime_t)
+type maknae_launch_sock_t;
+files_type(maknae_launch_sock_t)
 type maknae_launch_state_t;
 files_type(maknae_launch_state_t)
 type maknae_launch_etc_t;
@@ -29,6 +33,7 @@ corenet_port(maknae_relay_port_t)
 
 files_pid_filetrans(init_t, maknae_launch_runtime_t, dir, "maknae-launch")
 files_var_lib_filetrans(init_t, maknae_launch_state_t, dir, "maknae-launch")
+type_transition maknae_launch_t maknae_launch_runtime_t:sock_file maknae_launch_sock_t "launch.sock";
 
 allow maknae_launch_t maknae_launch_exec_t:file { read execute execute_no_trans open getattr map };
 
@@ -37,11 +42,15 @@ allow maknae_launch_t { maknae_agent_etc_t maknae_tls_t maknae_launch_etc_t }:fi
 allow maknae_launch_t maknae_launch_etc_t:lnk_file { read getattr };
 userdom_search_user_home_dirs(maknae_launch_t)
 userdom_read_user_home_content_files(maknae_launch_t)
+allow maknae_launch_t maknae_agentd_t:fd use;
+list_dirs_pattern(maknae_launch_t, maknae_agent_home_t, maknae_agent_home_t)
+allow maknae_launch_t maknae_agent_home_t:{ file lnk_file sock_file fifo_file } getattr;
 
 manage_dirs_pattern(maknae_launch_t, maknae_launch_runtime_t, maknae_launch_runtime_t)
 manage_files_pattern(maknae_launch_t, maknae_launch_runtime_t, maknae_launch_runtime_t)
 manage_lnk_files_pattern(maknae_launch_t, maknae_launch_runtime_t, maknae_launch_runtime_t)
 manage_sock_files_pattern(maknae_launch_t, maknae_launch_runtime_t, maknae_launch_runtime_t)
+manage_sock_files_pattern(maknae_launch_t, maknae_launch_runtime_t, maknae_launch_sock_t)
 files_search_pids(maknae_launch_t)
 files_search_var_lib(maknae_launch_t)
 manage_dirs_pattern(maknae_launch_t, maknae_launch_state_t, maknae_launch_state_t)
@@ -62,9 +71,11 @@ corenet_tcp_sendrecv_generic_node(maknae_launch_t)
 
 allow maknae_launch_t self:process { signal sigchld };
 files_read_etc_files(maknae_launch_t)
-optional_policy(`
-    sssd_stream_connect(maknae_launch_t)
-')
+auth_read_passwd(maknae_launch_t)
+allow maknae_launch_t self:unix_dgram_socket { create write };
+init_search_pid_dirs(maknae_launch_t)
+init_write_pid_socket(maknae_launch_t)
+init_dgram_send(maknae_launch_t)
 dev_read_urand(maknae_launch_t)
 miscfiles_read_localization(maknae_launch_t)
 kernel_read_system_state(maknae_launch_t)
@@ -72,17 +83,19 @@ kernel_read_system_state(maknae_launch_t)
 allow maknae_tool_t self:tcp_socket { create connect setopt getopt read write getattr shutdown };
 allow maknae_tool_t maknae_relay_port_t:tcp_socket name_connect;
 
-allow maknaed_t maknae_launch_etc_t:dir search;
+allow maknaed_t maknae_launch_etc_t:dir { open read search getattr };
 allow maknaed_t maknae_launch_etc_t:file { read open getattr };
 
 allow maknae_agentd_t maknae_launch_runtime_t:dir search;
-allow maknae_agentd_t maknae_launch_runtime_t:sock_file write;
+allow maknae_agentd_t maknae_launch_sock_t:sock_file write;
 allow maknae_agentd_t maknae_launch_t:unix_stream_socket connectto;
 
 neverallow maknae_agentd_t maknae_launch_t:process { ptrace signal sigkill sigstop sigchld transition dyntransition setexec };
-neverallow maknae_agentd_t { maknae_launch_runtime_t maknae_launch_state_t maknae_launch_etc_t maknae_launch_exec_t }:{ file lnk_file } { create write append unlink rename setattr link };
-neverallow maknae_agentd_t maknae_launch_runtime_t:sock_file { create append unlink rename setattr link };
-neverallow maknae_agentd_t { maknae_launch_state_t maknae_launch_etc_t maknae_launch_exec_t }:sock_file { create write append unlink rename setattr link };
+neverallow maknae_agentd_t { maknae_launch_runtime_t maknae_launch_state_t maknae_launch_etc_t maknae_launch_exec_t }:{ file lnk_file sock_file } { create write append unlink rename setattr link };
+neverallow maknae_agentd_t maknae_launch_sock_t:{ file lnk_file } { create write append unlink rename setattr link };
+neverallow maknae_agentd_t maknae_launch_sock_t:sock_file { create append unlink rename setattr link };
+neverallow maknae_agentd_t { maknae_launch_runtime_t maknae_launch_state_t }:{ file lnk_file } { read open };
 neverallow maknae_agentd_t { maknae_launch_runtime_t maknae_launch_state_t maknae_launch_etc_t }:dir { add_name remove_name write reparent rmdir };
 neverallow maknae_launch_t ~{ maknae_proxy_port_t auth_port_t }:tcp_socket name_connect;
 neverallow maknae_tool_t ~maknae_relay_port_t:tcp_socket name_connect;
+neverallow maknae_launch_t ~{ maknae_launch_t maknae_tool_t abrt_helper_t }:process { transition dyntransition };

@@ -2,4 +2,6 @@
 /etc/maknae-launch(/.*)?        gen_context(system_u:object_r:maknae_launch_etc_t,s0)
 /run/maknae-launch(/.*)?        gen_context(system_u:object_r:maknae_launch_runtime_t,s0)
 /var/run/maknae-launch(/.*)?    gen_context(system_u:object_r:maknae_launch_runtime_t,s0)
+/run/maknae-launch/[^/]+/launch\.sock      -s  gen_context(system_u:object_r:maknae_launch_sock_t,s0)
+/var/run/maknae-launch/[^/]+/launch\.sock  -s  gen_context(system_u:object_r:maknae_launch_sock_t,s0)
 /var/lib/maknae-launch(/.*)?    gen_context(system_u:object_r:maknae_launch_state_t,s0)
