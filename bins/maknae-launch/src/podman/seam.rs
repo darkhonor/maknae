@@ -2,6 +2,7 @@
 //! through a recording stand-in and only `exec.rs` spawns.
 use maknae_io::program::Program;
 use std::ffi::OsString;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -10,12 +11,25 @@ use std::time::Duration;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExecSpec {
     pub program: Program,
     pub args: Vec<OsString>,
     pub env: Vec<(&'static str, OsString)>,
     pub stdin: Option<PathBuf>,
+}
+
+/// The environment carries the launch's proxy credential, so only its keys are shown.
+impl fmt::Debug for ExecSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.env.iter().map(|(k, _)| *k).collect();
+        f.debug_struct("ExecSpec")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &keys)
+            .field("stdin", &self.stdin)
+            .finish()
+    }
 }
 
 /// Standard error is never kept.
@@ -34,7 +48,12 @@ impl ExecOutput {
 pub trait ExecChild: Send {
     fn wait(&mut self) -> BoxFuture<'_, io::Result<Option<i32>>>;
     fn kill(&mut self) -> io::Result<()>;
+    /// Standard output up to and including its first newline, at most [`MAX_LINE`] bytes;
+    /// empty for a child spawned by [`Exec::spawn`].
+    fn line(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>>;
 }
+
+pub const MAX_LINE: usize = 64;
 
 /// Only [`output_within`] can make one, so every run of [`Exec::output`] is bounded.
 ///
@@ -53,6 +72,8 @@ pub struct Limited(());
 pub trait Exec: Send + Sync {
     fn output(&self, spec: ExecSpec, limited: Limited) -> BoxFuture<'_, io::Result<ExecOutput>>;
     fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>>;
+    /// `spawn`, with standard output kept for [`ExecChild::line`].
+    fn spawn_reporting(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>>;
 }
 
 pub const MAX_STDOUT: usize = 1 << 20;
@@ -102,7 +123,8 @@ mod fake {
     type Respond = dyn Fn(&ExecSpec) -> io::Result<ExecOutput> + Send + Sync;
 
     /// Records every spec and answers each from `respond`; a spawned child exits with the code
-    /// `respond` gives it. An output run lasts `delay`, and one dropped before then counts as
+    /// `respond` gives it, or only when killed if that is `None`, and a reporting one prints its
+    /// stdout, or nothing ever when that is empty. An output run lasts `delay`, and one dropped before then counts as
     /// a kill.
     #[derive(Clone)]
     pub struct RecordingExec {
@@ -164,18 +186,36 @@ mod fake {
 
     struct FakeChild {
         code: Option<i32>,
+        killed: bool,
         kills: Arc<AtomicUsize>,
+        stdout: Vec<u8>,
     }
 
     impl ExecChild for FakeChild {
         fn wait(&mut self) -> BoxFuture<'_, io::Result<Option<i32>>> {
-            Box::pin(async move { Ok(self.code) })
+            Box::pin(async move {
+                if let (None, false) = (self.code, self.killed) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(self.code)
+            })
         }
 
         fn kill(&mut self) -> io::Result<()> {
             self.kills.fetch_add(1, Ordering::SeqCst);
             self.code = None;
+            self.killed = true;
             Ok(())
+        }
+
+        fn line(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>> {
+            Box::pin(async move {
+                let Some(first) = self.stdout.split_inclusive(|b| *b == b'\n').next() else {
+                    return std::future::pending().await;
+                };
+                let end = first.len().min(MAX_LINE);
+                Ok(self.stdout.drain(..end).collect())
+            })
         }
     }
 
@@ -196,7 +236,19 @@ mod fake {
             let out = self.answer(spec)?;
             Ok(Box::new(FakeChild {
                 code: out.code,
+                killed: false,
                 kills: Arc::clone(&self.kills),
+                stdout: Vec::new(),
+            }))
+        }
+
+        fn spawn_reporting(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
+            let out = self.answer(spec)?;
+            Ok(Box::new(FakeChild {
+                code: out.code,
+                killed: false,
+                kills: Arc::clone(&self.kills),
+                stdout: out.stdout,
             }))
         }
     }
@@ -213,6 +265,26 @@ mod tests {
             env: vec![("PATH", "/usr/bin".into())],
             stdin: None,
         }
+    }
+
+    #[test]
+    fn debug_names_the_environment_keys_and_never_a_value() {
+        let mut s = spec("pull");
+        s.env.push((
+            "HTTPS_PROXY",
+            "http://maknae:sentinel-808-identity@127.0.0.1:9797".into(),
+        ));
+        let shown = format!("{s:?} {s:#?}");
+        assert!(!shown.contains("sentinel-808-identity"), "{shown}");
+        assert!(!shown.contains("/usr/bin"), "{shown}");
+        assert!(
+            shown.contains("HTTPS_PROXY") && shown.contains("PATH"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("\"pull\"") && shown.contains("Podman"),
+            "{shown}"
+        );
     }
 
     #[tokio::test]
@@ -251,12 +323,15 @@ mod tests {
         assert_eq!(child.wait().await.unwrap(), None);
         assert_eq!(exec.kills(), 1);
         assert!(exec.spawn(spec("gone")).is_err());
+        let mut reporting = exec.spawn_reporting(spec("ok")).unwrap();
+        assert_eq!(reporting.line().await.unwrap(), b"sentinel-807");
+        assert!(exec.spawn_reporting(spec("gone")).is_err());
         let args: Vec<_> = exec
             .calls()
             .into_iter()
             .map(|s| s.args[0].clone())
             .collect();
-        assert_eq!(args, ["ok", "seven", "gone", "seven", "gone"]);
+        assert_eq!(args, ["ok", "seven", "gone", "seven", "gone", "ok", "gone"]);
         assert_eq!(exec.calls()[0], spec("ok"));
     }
 

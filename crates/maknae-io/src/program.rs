@@ -25,10 +25,11 @@ pub enum Program {
     Pgrep,
     Podman,
     Cosign,
+    MaknaeLaunch,
 }
 
 impl Program {
-    pub const ALL: [Program; 21] = [
+    pub const ALL: [Program; 22] = [
         Program::SystemdCreds,
         Program::Setfacl,
         Program::Getfacl,
@@ -50,6 +51,7 @@ impl Program {
         Program::Pgrep,
         Program::Podman,
         Program::Cosign,
+        Program::MaknaeLaunch,
     ];
 
     pub fn path(self) -> &'static Path {
@@ -75,6 +77,7 @@ impl Program {
             Program::Pgrep => "/usr/bin/pgrep",
             Program::Podman => "/usr/bin/podman",
             Program::Cosign => "/usr/bin/cosign",
+            Program::MaknaeLaunch => "/usr/bin/maknae-launch",
         })
     }
 }
@@ -140,6 +143,7 @@ mod tests {
             Program::Pgrep => 18,
             Program::Podman => 19,
             Program::Cosign => 20,
+            Program::MaknaeLaunch => 21,
         }
     }
 
@@ -153,7 +157,7 @@ mod tests {
             seen[position(p)] = true;
         }
         assert!(seen.iter().all(|s| *s));
-        assert_eq!(position(Program::Cosign), Program::ALL.len() - 1);
+        assert_eq!(position(Program::MaknaeLaunch), Program::ALL.len() - 1);
     }
 
     #[test]
@@ -215,6 +219,7 @@ mod tests {
                 (Program::Pgrep, "/usr/bin/pgrep"),
                 (Program::Podman, "/usr/bin/podman"),
                 (Program::Cosign, "/usr/bin/cosign"),
+                (Program::MaknaeLaunch, "/usr/bin/maknae-launch"),
             ]
         );
     }
@@ -223,6 +228,10 @@ mod tests {
     fn the_runtime_programs_are_at_fixed_paths() {
         assert_eq!(Program::Podman.path(), Path::new("/usr/bin/podman"));
         assert_eq!(Program::Cosign.path(), Path::new("/usr/bin/cosign"));
+        assert_eq!(
+            Program::MaknaeLaunch.path(),
+            Path::new("/usr/bin/maknae-launch")
+        );
     }
 
     #[test]

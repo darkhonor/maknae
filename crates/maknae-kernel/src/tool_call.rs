@@ -450,6 +450,12 @@ fn decide_pinned(
             .credential
             .as_deref()
             .and_then(|name| pinned.tools().class(name)),
+        image_class: launch
+            .entry
+            .image
+            .as_ref()
+            .and_then(|i| i.credential.as_deref())
+            .and_then(|name| pinned.tools().class(name)),
     };
     let launch = assemble_launch(&launch, &per_call, &cited_rule)?;
     let all: Vec<Obligation> = permit.into_iter().chain(mask).chain([launch]).collect();
@@ -1565,6 +1571,7 @@ mod tests {
             server: None,
             site: &site,
             class: None,
+            image_class: None,
         };
         let cited = Citation {
             role: Some("sentinel-674-role"),

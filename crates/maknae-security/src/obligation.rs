@@ -50,6 +50,11 @@ pub mod tool_launch {
     pub const IMAGE_REF: &str = "image.ref";
     pub const IMAGE_VERIFY_SIGNATURE: &str = "image.verify.signature";
     pub const IMAGE_VERIFY_SBOM: &str = "image.verify.sbom";
+    pub const IMAGE_CREDENTIAL: &str = "image.credential";
+    pub const IMAGE_CREDENTIAL_SOURCE: &str = "image.credential.source";
+    pub const IMAGE_CREDENTIAL_SERVER: &str = "image.credential.server";
+    pub const IMAGE_CREDENTIAL_DELIVERY: &str = "image.credential.delivery";
+    pub const PULL: &str = "pull";
     pub const ISOLATION: &str = "isolation";
     pub const NETWORK_VIA: &str = "network.via";
     pub const NETWORK_SITES: &str = "network.sites";
@@ -89,6 +94,7 @@ pub mod tool_launch {
     pub const WORKSPACE_MASK: &str = "workspace.mask";
     pub const WORKSPACE_DEV: &str = "workspace.dev";
     pub const WORKSPACE_INO: &str = "workspace.ino";
+    pub const PROXY_ADDRESS: &str = "proxy.address";
     pub const EXECUTES_WORKSPACE: &str = "executes_workspace";
 }
 

@@ -1,14 +1,17 @@
 //! The `proxy` section (#566): where `maknaed` binds the socket `maknae-proxy` asks, and the
-//! bounds on the proxy identity map (#784). Required; an unknown key, a non-map section, a
-//! relative path or a missing or non-positive bound is refused.
+//! bounds on the proxy identity map (#784), and the address a launch's pulls reach the proxy at
+//! (#808). Required; an unknown key, a non-map section, a relative path, a missing or
+//! non-positive bound, or an address other than `127.0.0.1:<port>` is refused.
 
 use crate::{ConfigError, Value};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 pub const PROXY_SECTION: &str = "proxy";
 
-pub(crate) const PROXY_KEYS: [&str; 3] = [
+pub(crate) const PROXY_KEYS: [&str; 4] = [
     "socket_path",
+    "address",
     "max_identities",
     "max_identities_per_subject",
 ];
@@ -24,6 +27,7 @@ const DEFAULT_SOCKET_PATH: &str = if cfg!(target_os = "macos") {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyConfig {
     pub socket_path: PathBuf,
+    pub address: Option<SocketAddr>,
     pub max_identities: usize,
     pub max_identities_per_subject: usize,
 }
@@ -35,6 +39,41 @@ pub fn default_proxy_socket_path() -> PathBuf {
 
 fn invalid(reason: &str) -> ConfigError {
     ConfigError::InvalidProxy(reason.to_string())
+}
+
+pub(crate) fn loopback_proxy_addr(
+    v: &Value,
+    key: &str,
+    ipv4_only: bool,
+    refuse: fn(String) -> ConfigError,
+) -> Result<SocketAddr, ConfigError> {
+    let Value::Str(text) = v else {
+        return Err(refuse(format!("{key}: not a string")));
+    };
+    let addr: SocketAddr = text
+        .parse()
+        .map_err(|_| refuse(format!("{key}: not an ip:port")))?;
+    if ipv4_only && !addr.is_ipv4() {
+        return Err(refuse(format!("{key}: not an IPv4 address")));
+    }
+    if !addr.ip().is_loopback() {
+        return Err(refuse(format!("{key}: not a loopback address")));
+    }
+    if addr.port() == 0 {
+        return Err(refuse(format!("{key}: port is zero")));
+    }
+    Ok(addr)
+}
+
+fn address(entries: &[(String, Value)]) -> Result<Option<SocketAddr>, ConfigError> {
+    let Some((_, v)) = entries.iter().find(|(k, _)| k == "address") else {
+        return Ok(None);
+    };
+    let addr = loopback_proxy_addr(v, "proxy.address", true, ConfigError::InvalidProxy)?;
+    if addr.ip() != std::net::Ipv4Addr::LOCALHOST {
+        return Err(invalid("proxy.address: not 127.0.0.1"));
+    }
+    Ok(Some(addr))
 }
 
 fn cap(entries: &[(String, Value)], key: &str) -> Result<usize, ConfigError> {
@@ -67,6 +106,7 @@ pub fn proxy_from_section(v: Option<&Value>) -> Result<ProxyConfig, ConfigError>
     };
     Ok(ProxyConfig {
         socket_path,
+        address: address(entries)?,
         max_identities: cap(entries, "max_identities")?,
         max_identities_per_subject: cap(entries, "max_identities_per_subject")?,
     })
@@ -104,6 +144,7 @@ mod tests {
             proxy_from_section(Some(&with_caps(vec![]))),
             Ok(ProxyConfig {
                 socket_path: PathBuf::from(packaged),
+                address: None,
                 max_identities: 8,
                 max_identities_per_subject: 2,
             })
@@ -190,6 +231,43 @@ mod tests {
                 Value::Int(1)
             )])))),
             "proxy.socket_path: not a string"
+        );
+    }
+
+    #[test]
+    fn proxy_address_requires_127_0_0_1() {
+        let with_address = |v: Value| with_caps(vec![("address", v)]);
+        let got = proxy_from_section(Some(&with_address(Value::Str("127.0.0.1:3128".into()))));
+        assert_eq!(
+            got.unwrap().address,
+            Some("127.0.0.1:3128".parse().unwrap())
+        );
+        assert_eq!(
+            proxy_from_section(Some(&with_caps(vec![])))
+                .unwrap()
+                .address,
+            None
+        );
+        for (bad, why) in [
+            ("[::1]:3128", "proxy.address: not an IPv4 address"),
+            ("127.0.0.2:3128", "proxy.address: not 127.0.0.1"),
+            ("10.0.0.5:3128", "proxy.address: not a loopback address"),
+            ("0.0.0.0:3128", "proxy.address: not a loopback address"),
+            ("127.0.0.1:0", "proxy.address: port is zero"),
+            ("127.0.0.1", "proxy.address: not an ip:port"),
+            ("localhost:3128", "proxy.address: not an ip:port"),
+        ] {
+            assert_eq!(
+                refusal(proxy_from_section(Some(&with_address(Value::Str(
+                    bad.into()
+                ))))),
+                why,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            refusal(proxy_from_section(Some(&with_address(Value::Int(3128))))),
+            "proxy.address: not a string"
         );
     }
 

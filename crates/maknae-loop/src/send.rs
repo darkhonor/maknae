@@ -479,29 +479,40 @@ pub(crate) fn web_permitted(
 /// What the kernel answered a configured tool call.
 #[derive(Debug)]
 pub enum ConfiguredReply {
-    Permitted(
-        maknae_proto::WireObligation,
-        Option<maknae_proto::ProxyIdentityHex>,
-    ),
+    Permitted(maknae_proto::WireObligation, Identities),
     Refused,
 }
 
+/// The bearers the kernel minted for a permitted launch: the tool's, and the helper's own for
+/// its pull.
+#[derive(Debug, Default)]
+pub struct Identities {
+    pub proxy: Option<maknae_proto::ProxyIdentityHex>,
+    pub pull: Option<maknae_proto::ProxyIdentityHex>,
+}
+
 fn configured_reply(response: maknae_proto::Response) -> Result<ConfiguredReply, String> {
-    let (permitted, identity) = match response.result {
-        RespResult::Ok(Payload::ToolPermitted) => (true, None),
-        RespResult::Ok(Payload::ToolPermittedProxy { identity }) => (true, Some(identity)),
+    let (permitted, identities) = match response.result {
+        RespResult::Ok(Payload::ToolPermitted { pull }) => (true, Identities { proxy: None, pull }),
+        RespResult::Ok(Payload::ToolPermittedProxy { identity, pull }) => (
+            true,
+            Identities {
+                proxy: Some(identity),
+                pull: Some(pull),
+            },
+        ),
         RespResult::Ok(payload) => {
             return Err(format!(
                 "protocol error: unexpected reply to a tool call: {payload:?}"
             ))
         }
-        RespResult::Err(_) => (false, None),
+        RespResult::Err(_) => (false, Identities::default()),
     };
     if !permitted {
         return Ok(ConfiguredReply::Refused);
     }
     match <[maknae_proto::WireObligation; 1]>::try_from(response.obligations.unwrap_or_default()) {
-        Ok([ob]) if ob.signature.is_some() => Ok(ConfiguredReply::Permitted(ob, identity)),
+        Ok([ob]) if ob.signature.is_some() => Ok(ConfiguredReply::Permitted(ob, identities)),
         _ => Err("protocol error: a permitted tool call carries one signed obligation".into()),
     }
 }
@@ -1002,7 +1013,7 @@ mod tests {
     ) -> crate::plane::fake::Scripted {
         let mut response = maknae_proto::Response::new(
             PROTOCOL_VERSION,
-            RespResult::Ok(Payload::ToolPermitted),
+            RespResult::Ok(Payload::ToolPermitted { pull: None }),
             None,
         );
         response.obligations = obligations;
@@ -1022,23 +1033,37 @@ mod tests {
         let got = reply(
             Payload::ToolPermittedProxy {
                 identity: identity.clone(),
+                pull: identity.clone(),
             },
             Some(vec![launch(true)]),
         );
         assert!(
-            matches!(&got, Ok(ConfiguredReply::Permitted(ob, Some(id)))
-                if *ob == launch(true) && *id == identity),
+            matches!(&got, Ok(ConfiguredReply::Permitted(ob, Identities { proxy: Some(id), pull: Some(pull) }))
+                if *ob == launch(true) && *id == identity && *pull == identity),
             "{got:?}"
         );
-        let got = reply(Payload::ToolPermitted, Some(vec![launch(true)]));
+        let got = reply(
+            Payload::ToolPermitted { pull: None },
+            Some(vec![launch(true)]),
+        );
         assert!(
-            matches!(got, Ok(ConfiguredReply::Permitted(_, None))),
+            matches!(
+                got,
+                Ok(ConfiguredReply::Permitted(
+                    _,
+                    Identities {
+                        proxy: None,
+                        pull: None
+                    }
+                ))
+            ),
             "{got:?}"
         );
         for obligations in [None, Some(vec![]), Some(vec![launch(false)])] {
             let got = reply(
                 Payload::ToolPermittedProxy {
                     identity: identity.clone(),
+                    pull: identity.clone(),
                 },
                 obligations,
             );
@@ -1046,7 +1071,13 @@ mod tests {
         }
         assert!(format!(
             "{:?}",
-            reply(Payload::ToolPermittedProxy { identity }, None)
+            reply(
+                Payload::ToolPermittedProxy {
+                    identity: identity.clone(),
+                    pull: identity
+                },
+                None
+            )
         )
         .find(&"a".repeat(64))
         .is_none());
@@ -1089,7 +1120,7 @@ mod tests {
         let fd = std::fs::File::open(dir.path()).unwrap().into();
         let got = send(Some(fd)).await;
         assert!(
-            matches!(&got, Ok(ConfiguredReply::Permitted(ob, None)) if *ob == launch(true)),
+            matches!(&got, Ok(ConfiguredReply::Permitted(ob, Identities { proxy: None, pull: None })) if *ob == launch(true)),
             "{got:?}"
         );
         assert_eq!(armed.load(std::sync::atomic::Ordering::SeqCst), 1);

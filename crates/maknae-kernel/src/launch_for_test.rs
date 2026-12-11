@@ -135,6 +135,12 @@ pub fn sealed_launch_for_test(l: &LaunchForTest) -> WireObligation {
         server: None,
         site: &site,
         class: None,
+        image_class: l
+            .catalog
+            .entry(l.entry)
+            .and_then(|e| e.image.as_ref())
+            .and_then(|i| i.credential.as_deref())
+            .and_then(|n| l.catalog.class(n)),
     };
     let ob = launch_obligation(&launch, &per_call).expect("the kernel builds the launch");
     let mut obligations = Vec::new();
@@ -147,11 +153,17 @@ pub fn sealed_launch_for_test(l: &LaunchForTest) -> WireObligation {
         });
     }
     obligations.push(ob);
+    let site = maknae_config::LaunchFile::default();
+    let local = crate::tool_invoke::LocalSite {
+        launch: &site,
+        proxy: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 3128))),
+    };
     crate::tool_invoke::seal(
         obligations,
         conversation,
         Some(DirectoryIdentity { dev: 7, ino: 11 }),
         1_000,
+        Some(&local),
         &UnverifiedSigner,
     )
     .expect("the kernel seals the launch")

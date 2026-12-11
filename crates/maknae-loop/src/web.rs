@@ -1,14 +1,13 @@
 //! A permitted web call, carried through maknae-proxy under the identity the kernel minted.
 use maknae_agent::web::{self, Fetched};
 use maknae_io::credential::LaunchCredentials;
-use maknae_io::{MaknaeSecret, ValueFilter};
+use maknae_io::{MaknaeSecret, ValueFilter, MAKNAE_PROXY_ACCOUNT};
 use maknae_proto::{ProxyIdentityHex, SecretText};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-pub const PROXY_ACCOUNT: &str = "_maknae-proxy";
 const STOP_POLL: Duration = Duration::from_millis(50);
 
 /// `Payload::WebPermitted`'s fields.
@@ -52,11 +51,11 @@ pub struct ListenerCheck {
 }
 
 pub fn proxy_uid() -> Result<u32, String> {
-    match maknae_io::user_by_name(PROXY_ACCOUNT) {
+    match maknae_io::user_by_name(MAKNAE_PROXY_ACCOUNT) {
         Ok(Some(user)) => Ok(user.uid.as_raw()),
-        Ok(None) => Err(format!("the account {PROXY_ACCOUNT} does not exist")),
+        Ok(None) => Err(format!("the account {MAKNAE_PROXY_ACCOUNT} does not exist")),
         Err(e) => Err(format!(
-            "the account {PROXY_ACCOUNT} could not be looked up: {e}"
+            "the account {MAKNAE_PROXY_ACCOUNT} could not be looked up: {e}"
         )),
     }
 }
@@ -77,7 +76,7 @@ impl ListenerCheck {
             .map_err(|e| format!("the proxy listener at {proxy} could not be attributed: {e}"))?;
         if owner != expected {
             return Err(format!(
-                "the proxy listener at {proxy} is uid {owner}'s, not {PROXY_ACCOUNT}'s"
+                "the proxy listener at {proxy} is uid {owner}'s, not {MAKNAE_PROXY_ACCOUNT}'s"
             ));
         }
         Ok(())

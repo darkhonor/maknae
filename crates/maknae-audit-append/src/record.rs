@@ -316,6 +316,8 @@ pub struct ConnectionAudit {
     /// The run-as uid of the grant the connection was decided for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     pub host: String,
     pub port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -989,6 +991,7 @@ mod tests {
             invocation: None,
             ticket: None,
             uid: None,
+            origin: None,
             host: "example.com".into(),
             port: 443,
             stage: None,
@@ -1009,9 +1012,10 @@ mod tests {
         full.reason = Some("uid mismatch".into());
         full.ticket = Some("t-1".into());
         full.uid = Some(1001);
-        assert!(serde_json::to_string(&full)
-            .unwrap()
-            .starts_with(r#"{"invocation":"inv-1","ticket":"t-1","uid":1001,"host""#));
+        full.origin = Some("pull".into());
+        assert!(serde_json::to_string(&full).unwrap().starts_with(
+            r#"{"invocation":"inv-1","ticket":"t-1","uid":1001,"origin":"pull","host""#
+        ));
         let back: ConnectionAudit =
             serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
         assert_eq!(back, full);

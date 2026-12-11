@@ -62,6 +62,7 @@ mod principal;
 mod providers;
 mod proxy_cfg;
 mod proxy_file;
+mod registries;
 mod scalar;
 mod sensitive;
 pub mod state;
@@ -167,7 +168,8 @@ pub use grammar::{
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use grammar::{load_grammars_with_requirement, GrammarRequirement};
 pub use launch_file::{
-    load_launch_file, parse_launch_file, ImageChecks, KeyFormat, LaunchFile, SiteKey, LAUNCH_FILE,
+    load_launch_file, load_launch_file_if_present, parse_launch_file, ImageChecks, KeyFormat,
+    LaunchFile, SiteKey, LAUNCH_FILE,
 };
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use maknae_io::TargetRequired;
@@ -195,6 +197,10 @@ pub use proxy_file::{
     load_proxy_file, proxy_file_from_document, ProxyBounds, ProxyCapacity, ProxyFile,
     ProxyUpstream, PROXY_FILE,
 };
+pub use registries::{
+    image_registry, registries_from_value, validate_image_ref, Endpoint, Registries, RegistryTls,
+    Resolution, Scheme,
+};
 #[cfg(all(unix, feature = "hermetic-test-seam"))]
 pub use sensitive::load_host_sensitive_with_requirement;
 pub use sensitive::{
@@ -203,12 +209,13 @@ pub use sensitive::{
 };
 pub use state::{MARKER_FILE, MIRROR_FILE, STATE_DIR, STORE_FILE};
 pub use tools::{
-    defined_names, duration_ms, grammar_uses, image_ref_ok, tool_entry_name_ok,
-    tool_program_name_ok, ClassLifetime, CommandForm, CredentialClass, CredentialKind,
-    CredentialMinting, CredentialNarrowing, CredentialRevokeOn, CredentialSource, Disabled,
-    OutputToModel, Site, SiteHost, ToolCommand, ToolEntry, ToolImage, ToolIsolation, ToolNetwork,
-    ToolResources, ToolVerify, ToolVolume, ToolVolumeAccess, ToolVolumeScope, ToolWorkspaceAccess,
-    ToolsCatalog, ToolsError, TOOLS_DROPIN_DIR, TOOLS_FILE, VENDOR_TOOLS_DIR,
+    defined_names, duration_ms, grammar_uses, tool_entry_name_ok, tool_program_name_ok,
+    ClassLifetime, CommandForm, CredentialClass, CredentialKind, CredentialMinting,
+    CredentialNarrowing, CredentialRevokeOn, CredentialSource, Disabled, OutputToModel, Site,
+    SiteHost, ToolCommand, ToolEntry, ToolImage, ToolIsolation, ToolNetwork, ToolResources,
+    ToolVerify, ToolVolume, ToolVolumeAccess, ToolVolumeScope, ToolWorkspaceAccess, ToolsCatalog,
+    ToolsError, DELIVERY_ENV_PREFIX, DELIVERY_GIT_CREDENTIAL_FILE, TOOLS_DROPIN_DIR, TOOLS_FILE,
+    VENDOR_TOOLS_DIR,
 };
 pub use transport::{
     content_write_bound, control_socket_path, transport_from_section, TransportConfig,

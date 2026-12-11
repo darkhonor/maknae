@@ -1150,7 +1150,7 @@ With enroll's defaults and the subpath `openai`, the path is `maknae-kv/metadata
 
 ## Chapter 5 — The forward proxy (`maknae-proxy`, #566)
 
-`maknae-proxy` is the one path for web access from tools: a tool whose `tools.yaml` entry sets `network: { via: maknae-proxy, sites: [...] }` reaches exactly those sites, and the model's `web_fetch` and `web_search` reach the sites in `maknae.yaml`'s `web:` section, each connection decided by `maknaed`, recorded, and bounded. It listens on loopback only. Until the launch helper and its relay exist (#755), no launched tool reaches it in production; the web tools do ([Enable the web tools](#enable-the-web-tools)). This chapter installs it and checks that it is up and refusing what it should. Its configuration is `proxy.yaml` (configuration reference §2.10) and the `proxy` section of `maknae.yaml` (§6.8).
+`maknae-proxy` is the one path for web access from tools: a tool whose `tools.yaml` entry sets `network: { via: maknae-proxy, sites: [...] }` reaches exactly those sites, and the model's `web_fetch` and `web_search` reach the sites in `maknae.yaml`'s `web:` section, each connection decided by `maknaed`, recorded, and bounded. It listens on loopback only. Until a front end calls the launch helper (#755), no launched tool reaches it in production; the web tools do ([Enable the web tools](#enable-the-web-tools)). This chapter installs it and checks that it is up and refusing what it should. Its configuration is `proxy.yaml` (configuration reference §2.10) and the `proxy` section of `maknae.yaml` (§6.8).
 
 ### 1. Install and start
 
@@ -1270,7 +1270,7 @@ sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove 9797 proxy
 
 ## Chapter 6 — Prepare a host for the launch helper (#806)
 
-The launch helper, `maknae-launch`, is the per-uid process that starts tool containers, as rootless Podman containers, for `maknae` and `maknae-agentd`. It holds the credentials a tool needs in memory only, and at every start it refuses to run on a host that could write them to disk or that cannot run its containers. This chapter prepares a Linux host for those checks. The helper's package and its systemd unit are #809's, and the relay that gives a tool a route to `maknae-proxy` is #808's. No package installs the helper yet and no front end calls it, so every tool launch is still refused. On macOS the helper refuses to start (`tool execution is not built on macOS (#478)`). Its site settings are `launch.yaml` (configuration reference §2.11).
+The launch helper, `maknae-launch`, is the per-uid process that starts tool containers, as rootless Podman containers, for `maknae` and `maknae-agentd`. It holds the credentials a tool needs in memory only, and at every start it refuses to run on a host that could write them to disk or that cannot run its containers. This chapter prepares a Linux host for those checks. The helper's package and its systemd unit are #809's. No package installs the helper yet and no front end calls it, so every tool launch is still refused. Every launch's pull, and every request of a tool whose entry routes through `maknae-proxy`, goes through `maknae-proxy` (chapter 5), so the host needs it running, with the `_maknae-proxy` account the package creates. On macOS the helper refuses to start (`tool execution is not built on macOS (#478)`). Its site settings are `launch.yaml` (configuration reference §2.11).
 
 ### 1. The runtime directory on tmpfs
 
@@ -1372,7 +1372,7 @@ maknae-launch: warning: swap /dev/sda3 is not encrypted; launch.yaml swap.allow_
 
 ### 5. Locked memory
 
-Each launch locks the memory pages that hold its credentials. A launch whose credentials cannot be locked under the helper uid's `RLIMIT_MEMLOCK` is refused, and nothing is launched. The worst case comes from three constants: `MAX_CONCURRENT_LAUNCHES` (16 launches at once), `MAX_CREDENTIALS` (16 slots, plus one proxy identity, so 17 values) and `MAX_SECRET_BYTES` (65,536 bytes a value). That is 16 × 17 × 65,536 = 17,825,792 bytes (17 MiB). A value that does not start on a page boundary spans one more page: with 4 KiB pages, 17 pages (69,632 bytes) each, so 16 × 17 × 69,632 = 18,939,904 bytes (18,496 KiB). Set the limit to at least 18,496 KiB (`ulimit -l` reports KiB). With 64 KiB pages a value spans up to two pages, so allow 34 MiB (34,816 KiB). Real credentials are far smaller, and the limit only needs to cover what is in flight at once.
+Each launch locks the memory pages that hold its credentials. A launch whose credentials cannot be locked under the helper uid's `RLIMIT_MEMLOCK` is refused, and nothing is launched. The worst case comes from three constants: `MAX_CONCURRENT_LAUNCHES` (16 launches at once), `MAX_CREDENTIALS` (16 slots, plus the proxy identity and the pull identity, so 18 values) and `MAX_SECRET_BYTES` (65,536 bytes a value). That is 16 × 18 × 65,536 = 18,874,368 bytes (18 MiB). A value that does not start on a page boundary spans one more page: with 4 KiB pages, 17 pages (69,632 bytes) each, so 16 × 18 × 69,632 = 20,054,016 bytes (19,584 KiB). Set the limit to at least 19,584 KiB (`ulimit -l` reports KiB). With 64 KiB pages a value spans up to two pages, so allow 36 MiB (36,864 KiB). Real credentials are far smaller, and the limit only needs to cover what is in flight at once.
 
 ### 6. What a refusal says
 
@@ -1411,6 +1411,7 @@ Each refusal is one line on standard error, `maknae-launch: refusing to start: <
 | `the container runtime could not be probed: …` | A `podman` or `cosign` run failed, printed more than 1 MiB, or took more than 30 seconds. Run `podman version --format json` as the helper's uid. |
 | `core dumps cannot be denied: …` | The helper makes itself non-dumpable before anything else. Check that no policy forbids `prctl(PR_SET_DUMPABLE)` or lowering `RLIMIT_CORE`. |
 | `cannot listen on launch.sock: …` | The socket could not be created in the runtime directory: check free space and the directory's owner. |
+| `the account _maknae-proxy does not exist; every launch pulls through maknae-proxy` | Install the package, which creates the account, and start `maknae-proxy`. |
 | `tool execution is not built on macOS (#478)` | The helper runs on Linux only. |
 
 ### 7. The container runtime
@@ -1421,7 +1422,7 @@ At every start the helper runs `podman version`, `podman info` and, when the SBO
 - **catatonit**, at `/usr/libexec/podman/catatonit` or `/usr/bin/catatonit` (the `catatonit` package on Enterprise Linux, Debian and Ubuntu). Rootless Podman runs it as each launch's pause process, and the helper ends that process by its name when the launch ends; Podman's own fallback pause process has another name, so without catatonit start is refused. Podman 5.8 looks for it at these two paths only, compiled into its rootless startup code: `helper_binaries_dir` and `init_path` in `containers.conf` do not change where the pause process is looked for. The file must be one the helper's uid may execute.
 - **Subordinate ids for the helper's uid.** Rootless Podman maps the container's users through ranges in `/etc/subuid` and `/etc/subgid`, using the setuid `newuidmap` and `newgidmap` (the `shadow-utils` package on Enterprise Linux, `uidmap` on Debian and Ubuntu). Give the helper's account a range in both files, for example `sudo usermod --add-subuids 165536-231071 --add-subgids 165536-231071 <account>`, and check that `podman info` as that account lists more than one id under `idMappings`. Without them start is refused.
 - **cgroup v2 with a delegated subtree.** The helper's unit needs `Delegate=yes`. At start the helper moves itself into a `helper` leaf of its unit's cgroup and enables the `cpu`, `memory` and `pids` controllers on the unit's cgroup, and each launch gets its own `launch-<id>` cgroup beneath it. A host on cgroup v1, or a unit without delegation, refuses start.
-- **`cosign` 3 at `/usr/bin/cosign`**, while the SBOM check is on (`images.sbom: true`, the default). Install it from your distribution's package or from the upstream release, verifying it as cosign's own release documentation describes. With the SBOM check off, a tool entry with `image.verify.sbom: required` still turns it on for its own launches, so the helper also probes `cosign` whenever `images.keys` holds a `cosign` key: a cosign of another major version refuses start, and with none installed such an entry's launches are refused `Image`. With the SBOM check off and no `cosign` key, `cosign` is never run.
+- **`cosign` 3 at `/usr/bin/cosign`**, while the SBOM check is on (`images.sbom: true`, the default). Install it from your distribution's package or from the upstream release, verifying it as cosign's own release documentation describes. With the SBOM check off, a tool entry with `image.verify.sbom: required` still turns it on for its own launches, so the helper also probes `cosign` whenever `images.keys` holds a `cosign` key: a cosign of another major version refuses start, and with none installed such an entry's launches are refused `Image`. The same check runs again at the first launch whose `launch.yaml` needs cosign, and the version it finds is kept for the helper's lifetime: a launch that needs cosign is refused `Image` when cosign is missing (with the SBOM check on) or of another major version. With the SBOM check off and no `cosign` key, `cosign` is never run.
 - **No registry configuration of its own.** The helper's Podman reads `/etc/containers/registries.conf.d`, so a drop-in there can redirect a registry. The helper admits only a drop-in that holds an `[aliases]` table, as the stock `000-shortnames.conf` does. It must be in a root-owned file and directory that no group or other user can write, and it must be plain TOML: blank lines, comments, an `[aliases]` header, and key/value pairs whose values are plain double-quoted strings. Anything else refuses start and names the file and what it holds. A drop-in added after start is caught at the next launch.
 - **Keys for the image checks.** Both image checks are on by default, so put at least one key in `images.keys` (configuration reference §2.11):
   - a `cosign` public key checks signatures and SBOM attestations;
@@ -1435,9 +1436,39 @@ sudo install -o root -g root -m 0644 site.pub /etc/maknae/keys/site.pub
 
 Images must be signed in the format Podman reads, which cosign 3 does not write by default. Sign them as configuration reference §2.11 shows, with `--use-signing-config=false --tlog-upload=false --new-bundle-format=false`.
 
-The helper's image store is under its state directory (`storage/`), and so is `pull-tmp/`, where a pull stages each layer before it is stored: give the state directory room for the largest image's compressed layers, beside the store. A pull goes out on the host's own network until the relay (#808). On a host with SELinux enforcing, a container cannot read the workspace, a volume or the placed credentials until #809 labels them, and a launch fails closed.
+The helper's image store is under its state directory (`storage/`), and so is `pull-tmp/`, where a pull stages each layer before it is stored: give the state directory room for the largest image's compressed layers, beside the store. A pull goes through `maknae-proxy` at `proxy.address` (configuration reference §6.8), which must equal one of `proxy.yaml`'s `listen` entries; the shipped value of both is `127.0.0.1:9797`. A launch whose listener there is not owned by `_maknae-proxy` is refused `Runtime` before anything is pulled. Each pull `CONNECT` is a `proxy.connection.*` record with `origin: pull` in the audit trail. On a host with SELinux enforcing, a container cannot read the workspace, a volume or the placed credentials until #809 labels them, and a launch fails closed.
 
 ---
+
+### 8. Registry mirrors
+
+A site that serves its images from its own registry sets `registries` in `launch.yaml` (configuration reference §2.11). For example, to serve every `docker.io` image from a Harbor on the LAN and never reach Docker Hub:
+
+```yaml
+registries:
+  disable_default_endpoint: true
+  mirrors:
+    docker.io:
+      endpoint: ["https://harbor.lab.example:5000"]
+      rewrite:
+        "^library/(.*)": "dockerhub/library/$1"
+  configs:
+    "harbor.lab.example:5000":
+      tls:
+        ca_file: /etc/maknae/registries/harbor-ca.pem
+```
+
+- **The mirror's port is reached through `maknae-proxy`.** `maknaed` adds `host:port` of each endpoint on a port other than 443 or 80 to the pull identity's sites, so no `proxy.yaml` change is needed. A registry on loopback is refused (`launch.yaml` refuses it by name), because Podman and cosign would reach it without the proxy.
+- **Copy the attachments, not only the image.** The signature and SBOM checks read `sha256-<digest>.sig` and `sha256-<digest>.att` from the endpoint that serves the image. A pull-through cache that does not fetch them fails both checks: replicate them, for example with `cosign copy`, or sign the mirror's copy with the upstream name (`cosign sign --sign-container-identity docker.io/library/alpine ...`), because the signature policy stays keyed to the ref's own name.
+- **Keep the default disabled when the mirror is the only source you trust.** With `disable_default_endpoint: true`, a pull whose mirrors all fail is refused; it never falls back to Docker Hub.
+- **A login is sent to the ref's own registry only.** An entry's `image.credential` is never sent to a mirror, so a mirror that requires a login cannot be used until #765.
+- **Insecure endpoints are warned at each start and each launch.** An `http://` endpoint starts the helper, and each launch, with `maknae-launch: warning: launch.yaml registries: <entry> is pulled from without TLS verification`. Prefer a CA in `ca_file`. `insecure_skip_verify: true` is refused for an entry that applies to an `https://` endpoint (a registry's own default included), because Podman would also fall back to plaintext HTTP there; unlike RKE2, it cannot skip verification of an `https://` registry.
+- **A client key is readable by every subject who launches.** The helper runs as each launching uid and reads `key_file` itself, so install the key `root:<group> 0640` with a group that holds every account that launches (agent accounts are in `maknae-agents`; add each person who launches); the CA and certificate may be `root:root 0644`. Any of those subjects can read the key and present the site's mTLS identity to the mirror: give the mirror's client certificate pull-only rights.
+- **A `registries` or `images` edit applies from the next launch.** The helper reads `launch.yaml` again at each launch; `swap` and `runtime.rootful_acknowledged` take effect only when the helper restarts. A file the helper refuses, or one deleted after the helper started, refuses each launch until it is fixed. An edit that adds an endpoint on a port other than 443 or 80 also needs `sudo systemctl reload maknaed`, because `maknaed` mints the pull identity's sites from its own read of the file.
+- **Write each `image.ref` in the registry's canonical form.** `quay.io:443/a/b` is refused with `write 'quay.io'`, because Podman matches the mirror configuration by the registry's literal spelling.
+- Host trust in `/etc/containers/certs.d` and `/etc/docker/certs.d` still applies to the helper's Podman.
+
+To check, launch a tool whose image is mirrored and read the trail: the pull's records carry `origin: pull` and name the mirror's host and port, and no record names the registry the mirror stands in for.
 
 ## Reload the policy
 

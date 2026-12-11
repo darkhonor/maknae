@@ -94,7 +94,9 @@ fn comm_of(pid: Pid) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-pub fn end_named(pid_file: &Path, comm: &str) -> io::Result<bool> {
+/// The process `pid_file` names, held by a pidfd, if it is alive and its `comm` is one of
+/// `comms`.
+fn named(pid_file: &Path, comms: &[&str]) -> io::Result<Option<(OwnedFd, Pid)>> {
     let owner_only = TargetRequired {
         owner: Some(crate::effective_uid()),
         mode_mask: Some(0o022),
@@ -107,22 +109,50 @@ pub fn end_named(pid_file: &Path, comm: &str) -> io::Result<bool> {
         Err(crate::IoError::Io {
             kind: crate::IoKind::NotFound,
             ..
-        }) => return Ok(false),
+        }) => return Ok(None),
         Err(e) => return Err(io::Error::other(e.to_string())),
     };
     let pid = pid_in(&text)?;
     let pidfd = match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
         Ok(fd) => fd,
-        Err(rustix::io::Errno::SRCH) => return Ok(false),
+        Err(rustix::io::Errno::SRCH) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let named =
-        comm_of(pid).is_ok_and(|name| name.strip_suffix(b"\n").unwrap_or(&name) == comm.as_bytes());
-    if !named {
+    let named = comm_of(pid).is_ok_and(|name| {
+        let name = name.strip_suffix(b"\n").unwrap_or(&name);
+        comms.iter().any(|c| name == c.as_bytes())
+    });
+    Ok(named.then_some((pidfd, pid)))
+}
+
+pub fn end_named(pid_file: &Path, comm: &str) -> io::Result<bool> {
+    let Some((pidfd, _)) = named(pid_file, &[comm])? else {
         return Ok(false);
-    }
+    };
     rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL)?;
     Ok(true)
+}
+
+/// Hands the process `pid_file` names to `adopt` if its `comm` is one of `comms`, and fails if
+/// it exited before `adopt` returned, when the pid may have named another process.
+pub fn adopt_named(
+    pid_file: &Path,
+    comms: &[&str],
+    adopt: impl FnOnce(u32) -> io::Result<()>,
+) -> io::Result<bool> {
+    let Some((pidfd, pid)) = named(pid_file, comms)? else {
+        return Ok(false);
+    };
+    adopt(pid.as_raw_nonzero().get().unsigned_abs())?;
+    let mut fds = [nix::poll::PollFd::new(
+        std::os::fd::AsFd::as_fd(&pidfd),
+        nix::poll::PollFlags::POLLIN,
+    )];
+    match nix::poll::poll(&mut fds, nix::poll::PollTimeout::ZERO) {
+        Ok(0) => Ok(true),
+        Ok(_) => Err(io::Error::other("the process exited while it was adopted")),
+        Err(e) => Err(io::Error::from_raw_os_error(e as i32)),
+    }
 }
 
 #[cfg(test)]
@@ -240,6 +270,57 @@ mod tests {
         );
         let at = pid_file(&dir, &i32::MAX.to_string());
         assert!(!end_named(&at, "sleep").unwrap(), "no such process");
+    }
+
+    #[test]
+    fn only_a_named_live_process_is_adopted() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let mut child = std::process::Command::new("/usr/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while comm_of(pid).unwrap() != b"sleep\n" {
+            assert!(
+                std::time::Instant::now() < until,
+                "the child never ran sleep"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let at = pid_file(&dir, &format!("{}\n", child.id()));
+        let never = |_| -> io::Result<()> { panic!("adopted a process of another name") };
+        assert!(!adopt_named(&at, &["pasta", "pasta.avx2"], never).unwrap());
+        assert!(!adopt_named(&dir.join("absent"), &["sleep"], never).unwrap());
+        let mut got = None;
+        assert!(adopt_named(&at, &["pasta", "sleep"], |p| {
+            got = Some(p);
+            Ok(())
+        })
+        .unwrap());
+        assert_eq!(got, Some(child.id()));
+        let refused = adopt_named(&at, &["sleep"], |_| Err(io::Error::other("sentinel-808")));
+        assert_eq!(refused.unwrap_err().to_string(), "sentinel-808");
+        let gone = adopt_named(&at, &["sleep"], |p| {
+            rustix::process::kill_process(
+                Pid::from_raw(i32::try_from(p).unwrap()).unwrap(),
+                rustix::process::Signal::KILL,
+            )?;
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !std::fs::read_to_string(format!("/proc/{p}/stat"))
+                .is_ok_and(|stat| stat.contains(") Z "))
+            {
+                assert!(std::time::Instant::now() < until, "the child never died");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(())
+        });
+        assert!(
+            gone.is_err(),
+            "a process that exited while adopted is refused"
+        );
+        child.wait().unwrap();
     }
 
     #[test]

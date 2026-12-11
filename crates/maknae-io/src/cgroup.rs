@@ -5,7 +5,7 @@ use std::io;
 #[cfg(target_os = "linux")]
 mod cgroupfs;
 #[cfg(target_os = "linux")]
-pub use cgroupfs::Cgroupfs;
+pub use cgroupfs::{join, Cgroupfs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
@@ -23,6 +23,8 @@ pub trait CgroupOps: Send + Sync {
     /// process gone before its signal is not counted.
     fn signal_subtree(&self, signal: Signal) -> io::Result<usize>;
     fn kill(&self) -> io::Result<()>;
+    /// Moves `pid` into this cgroup and confirms that its `/proc/<pid>/cgroup` then names it.
+    fn adopt(&self, pid: u32) -> io::Result<()>;
     /// Removes every cgroup beneath, deepest first, then this one.
     fn remove_subtree(&self) -> io::Result<()>;
     /// The path below the cgroup root, as `--cgroup-parent` takes it.
@@ -70,6 +72,21 @@ pub(crate) fn own_relative(proc_self_cgroup: &str) -> io::Result<&str> {
         Ok(path)
     } else {
         Err(invalid("not an absolute cgroup path"))
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn join_relative(relative: &str) -> io::Result<&str> {
+    let ok = relative.starts_with('/')
+        && !relative.contains('\0')
+        && relative
+            .split('/')
+            .skip(1)
+            .all(|c| !matches!(c, "" | "." | ".."));
+    if ok {
+        Ok(relative)
+    } else {
+        Err(invalid("not a cgroup below the root"))
     }
 }
 
@@ -194,6 +211,7 @@ mod fake {
         Populated(String),
         Signal(String, Signal),
         Kill(String),
+        Adopt(String, u32),
         RemoveSubtree(String),
     }
 
@@ -206,6 +224,7 @@ mod fake {
         Populated,
         Signal,
         Kill,
+        Adopt,
         RemoveSubtree,
     }
 
@@ -328,6 +347,13 @@ mod fake {
             Ok(())
         }
 
+        fn adopt(&self, pid: u32) -> io::Result<()> {
+            self.record(
+                CgroupOp::Adopt,
+                CgroupCall::Adopt(self.relative.clone(), pid),
+            )
+        }
+
         fn remove_subtree(&self) -> io::Result<()> {
             self.record(
                 CgroupOp::RemoveSubtree,
@@ -366,6 +392,25 @@ mod tests {
         ] {
             assert_eq!(
                 own_relative(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cgroup_to_join_is_an_absolute_path_below_the_root() {
+        for good in [
+            "/user.slice/user-1001.slice/user@1001.service/maknae-l-01/relay",
+            "/relay",
+        ] {
+            assert_eq!(join_relative(good).unwrap(), good);
+        }
+        for bad in [
+            "", "/", "relay", "/a/../b", "/a/./b", "/a//b", "/a/b/", "/a/\0b",
+        ] {
+            assert_eq!(
+                join_relative(bad).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput,
                 "{bad:?}"
             );
@@ -625,6 +670,7 @@ mod tests {
             CgroupOp::Children,
             CgroupOp::Populated,
             CgroupOp::Signal,
+            CgroupOp::Adopt,
             CgroupOp::RemoveSubtree,
         ] {
             let c = RecordingCgroup::new("/c");
@@ -637,6 +683,7 @@ mod tests {
                 CgroupOp::Populated => c.populated().is_err(),
                 CgroupOp::Signal => c.signal_subtree(Signal::Kill).is_err(),
                 CgroupOp::Kill => c.kill().is_err(),
+                CgroupOp::Adopt => c.adopt(7).is_err(),
                 CgroupOp::RemoveSubtree => c.remove_subtree().is_err(),
             };
             assert!(failed, "{op:?}");

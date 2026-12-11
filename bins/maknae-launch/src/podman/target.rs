@@ -2,31 +2,45 @@
 //! cgroup, its files in `<runtime>/launches/<invocation>` and every trace of it removed when
 //! it ends (#807).
 use super::conf::{
-    config_tree, key_copies, pull_containers_conf, spawn_env, ConfigEntry, Roots, SpawnDirs,
-    CONFIG_DIR, PULL_CONTAINERS_CONF, TMP_DIR, XDG_DIR,
+    auth_json, config_tree, cosign_auth_key, key_copies, pull_containers_conf, spawn_env,
+    ConfigEntry, Roots, SpawnDirs, AUTH_FILE, CONFIG_DIR, COSIGN_AUTH_FILE, NO_AUTHS,
+    PULL_CONTAINERS_CONF, TMP_DIR, XDG_DIR,
 };
 use super::image::{ensure, policies, Store, Wanted};
+use super::network::{
+    allocated, create_args, gateway_is, inspect_args, network_name, relay_args, remove_args,
+    GATEWAY, PASTA_CGROUP, PASTA_COMMS, PASTA_PID, READY_WITHIN, RELAY_CGROUP, RELAY_PORT, SUBNET,
+};
+use super::probe::cosign_present;
+use super::proxy::{check_listener, proxy_url, signed_proxy};
 use super::render::{
     global_args, image_by_digest, render, volume_dirs, Baseline, Layout, CONTAINER_CREDENTIALS,
     CONTAINER_HOME, CONTAINER_NETRC,
 };
-use super::runtime::{registry_drop_in, required, site_key, Checks, DropIns};
+use super::runtime::{
+    cosign_gate, cosign_probed, launch_warnings, registry_drop_in, registry_file, required,
+    site_key, Checks, DropIns, RuntimeRefusal, Version,
+};
 use super::seam::{output_within, Exec, ExecChild, ExecOutput, ExecSpec};
 use crate::boot::{CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, RM_TIMEOUT};
+use crate::relay::READY;
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
-use maknae_config::{LaunchFile, PathGlob, SiteKey};
+use maknae_config::{LaunchFile, PathGlob, Resolution, SiteKey, LAUNCH_FILE};
 use maknae_io::cgroup::{CgroupOps, Signal};
 use maknae_io::container::Reached;
 use maknae_io::mask_walk::{MaskSet, MAX_WALK_ENTRIES};
 use maknae_io::placement::{Placement, PlacementView};
 use maknae_io::program::Program;
-use maknae_io::Anchor;
+use maknae_io::{Anchor, Zeroizing};
 use maknae_launch_gate::CutHandle;
+use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_proto::{WireAttr, WireObligation};
+use maknae_security::tool_launch;
 use std::ffi::OsString;
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -46,6 +60,13 @@ const STATE: &str = "{{.State.Status}} {{.State.StartedAt.IsZero}} {{.State.Exit
 pub trait Proc: Send + Sync {
     fn reach(&self, pid: u32, path: &Path) -> io::Result<Reached>;
     fn end_pause(&self, pid_file: &Path) -> io::Result<bool>;
+    /// Moves the process `pid_file` names into `into`, if its `comm` is one of `comms`.
+    fn adopt_named(
+        &self,
+        pid_file: &Path,
+        comms: &[&str],
+        into: &dyn CgroupOps,
+    ) -> io::Result<bool>;
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -63,6 +84,8 @@ mod fake {
         reached: Mutex<Vec<(u32, PathBuf)>>,
         paused: Mutex<Vec<PathBuf>>,
         pause_fails: bool,
+        adopted: Mutex<Vec<PathBuf>>,
+        no_pasta: bool,
     }
 
     impl Default for RecordingProc {
@@ -80,14 +103,26 @@ mod fake {
                 reached: Mutex::default(),
                 paused: Mutex::default(),
                 pause_fails: false,
+                adopted: Mutex::default(),
+                no_pasta: false,
             }
         }
 
-        pub fn failing_pause(self) -> Self {
-            Self {
-                pause_fails: true,
-                ..self
-            }
+        pub fn without_pasta(mut self) -> Self {
+            self.no_pasta = true;
+            self
+        }
+
+        pub fn adopted(&self) -> Vec<PathBuf> {
+            self.adopted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        pub fn failing_pause(mut self) -> Self {
+            self.pause_fails = true;
+            self
         }
 
         pub fn reached(&self) -> Vec<(u32, PathBuf)> {
@@ -124,7 +159,26 @@ mod fake {
                 false => Ok(true),
             }
         }
+
+        fn adopt_named(
+            &self,
+            pid_file: &Path,
+            comms: &[&str],
+            into: &dyn CgroupOps,
+        ) -> io::Result<bool> {
+            self.adopted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(pid_file.to_path_buf());
+            if self.no_pasta || !comms.contains(&"pasta") {
+                return Ok(false);
+            }
+            into.adopt(FAKE_PASTA)?;
+            Ok(true)
+        }
     }
+
+    pub const FAKE_PASTA: u32 = 4343;
 }
 
 pub const STORAGE: &str = "storage";
@@ -190,16 +244,77 @@ impl Places {
     }
 }
 
+type LoadSite = dyn Fn() -> Result<LaunchFile, String> + Send + Sync;
+
+pub struct Site(Box<LoadSite>);
+
+impl Site {
+    /// A file that existed when the helper started must exist at each launch.
+    pub fn file(path: PathBuf, existed_at_start: bool) -> Self {
+        Site(Box::new(
+            move || match maknae_config::load_launch_file_if_present(&path) {
+                Ok(Some(site)) => Ok(site),
+                Ok(None) if !existed_at_start => Ok(LaunchFile::default()),
+                Ok(None) => Err("it existed when the helper started and is now missing".into()),
+                Err(e) => Err(e.to_string()),
+            },
+        ))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read(load: impl Fn() -> Result<LaunchFile, String> + Send + Sync + 'static) -> Self {
+        Site(Box::new(load))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixed(site: LaunchFile) -> Self {
+        Self::read(move || Ok(site.clone()))
+    }
+
+    fn load(&self) -> Result<LaunchFile, TargetError> {
+        (self.0)().map_err(|e| {
+            eprintln!("maknae-launch: launch refused: {LAUNCH_FILE}: {e}");
+            TargetError::Image
+        })
+    }
+}
+
+/// cosign's version, probed once per helper process by the first launch that needs it.
+#[derive(Default)]
+pub struct CosignVersion(Mutex<Option<Option<Version>>>);
+
+impl CosignVersion {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn probed(version: Option<Version>) -> Self {
+        CosignVersion(Mutex::new(Some(version)))
+    }
+
+    async fn get(&self, exec: &dyn Exec, dirs: &SpawnDirs) -> Result<Option<Version>, TargetError> {
+        if let Some(known) = *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            return Ok(known);
+        }
+        let version = cosign_present(exec, dirs).await.map_err(|e| {
+            eprintln!("maknae-launch: launch refused: {}", RuntimeRefusal::from(e));
+            TargetError::Image
+        })?;
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(version);
+        Ok(version)
+    }
+}
+
 pub struct Podman {
     pub exec: Arc<dyn Exec>,
     pub proc: Arc<dyn Proc>,
     pub cgroup: Arc<dyn CgroupOps>,
     pub places: Places,
     pub baseline: Baseline,
-    pub site: LaunchFile,
+    pub site: Site,
+    pub cosign: CosignVersion,
     pub drop_ins: PathBuf,
     pub root_owner: u32,
     pub keys_from: PathBuf,
+    pub proxy_uid: u32,
+    pub listener_owner: fn(SocketAddr) -> io::Result<u32>,
     #[cfg(feature = "test-support")]
     pub switches: Switches,
 }
@@ -213,6 +328,8 @@ struct Launch {
     created: bool,
     cgroup: Option<Box<dyn CgroupOps>>,
     child: Option<Box<dyn ExecChild>>,
+    network: Option<String>,
+    relay: Option<Box<dyn ExecChild>>,
 }
 
 fn not_cut(cut: &CutHandle) -> Result<(), TargetError> {
@@ -279,8 +396,12 @@ struct Runner {
 
 impl Runner {
     fn spec(&self, args: &[&str]) -> ExecSpec {
+        self.spec_of(args.iter().map(OsString::from))
+    }
+
+    fn spec_of(&self, args: impl IntoIterator<Item = impl Into<OsString>>) -> ExecSpec {
         let mut all = self.globals.clone();
-        all.extend(args.iter().map(OsString::from));
+        all.extend(args.into_iter().map(Into::into));
         ExecSpec {
             program: Program::Podman,
             args: all,
@@ -344,15 +465,28 @@ impl Launch {
             }
             let _ = cgroup.kill();
         }
+        if let Some(mut relay) = self.relay.take() {
+            if tokio::time::timeout(RM_TIMEOUT, relay.wait())
+                .await
+                .is_err()
+            {
+                let _ = relay.kill();
+                let _ = relay.wait().await;
+            }
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait().await;
         }
+        let p = &self.podman;
         if self.created {
-            let p = &self.podman;
             let rm = p.spec(&["rm", "--force", "--time=0", &p.name]);
             let _ = output_within(&*p.exec, rm, RM_TIMEOUT).await;
             self.created = false;
+        }
+        if let Some(network) = self.network.take() {
+            let rm = p.spec_of(remove_args(&network));
+            let _ = output_within(&*p.exec, rm, RM_TIMEOUT).await;
         }
         if let Some(placement) = self.placement.take() {
             let _ = self.proc.end_pause(&self.dir.join(PAUSE_PID));
@@ -392,6 +526,7 @@ pub enum Step {
     Configure,
     Image,
     Walk,
+    Network,
     Inputs,
     Render,
     Volumes,
@@ -399,16 +534,18 @@ pub enum Step {
     Created,
     Enable,
     Init,
+    Relay,
     Pid,
     Start,
 }
 
-pub const STEPS: [Step; 14] = [
+pub const STEPS: [Step; 16] = [
     Step::DropIn,
     Step::Place,
     Step::Configure,
     Step::Image,
     Step::Walk,
+    Step::Network,
     Step::Inputs,
     Step::Render,
     Step::Volumes,
@@ -416,6 +553,7 @@ pub const STEPS: [Step; 14] = [
     Step::Created,
     Step::Enable,
     Step::Init,
+    Step::Relay,
     Step::Pid,
     Step::Start,
 ];
@@ -440,22 +578,22 @@ mod switches {
     pub struct Switches {
         pause: Arc<Mutex<Option<Hook>>>,
         act: Arc<Mutex<Option<Act>>>,
-        plain_http: Arc<Mutex<Option<u16>>>,
+        plain_http: Arc<Mutex<Option<String>>>,
     }
 
     impl Switches {
-        pub fn plain_http_registry(&self, port: u16) {
+        pub fn plain_http_registry(&self, authority: &str) {
             *self
                 .plain_http
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(port);
+                .unwrap_or_else(PoisonError::into_inner) = Some(authority.to_owned());
         }
 
-        pub(super) fn plain_http(&self) -> Option<u16> {
-            *self
-                .plain_http
+        pub(super) fn plain_http(&self) -> Option<String> {
+            self.plain_http
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
 
         pub fn pause_at(&self, step: Step) -> Pause {
@@ -530,14 +668,20 @@ impl Podman {
             created: false,
             cgroup: None,
             child: None,
+            network: None,
+            relay: None,
         })
     }
 
     fn input_files<'r>(
         req: &'r LaunchRequest<'_>,
     ) -> Result<Vec<(&'r str, &'r [u8])>, TargetError> {
-        let paths = list_param(req.signed, "files.path", TargetError::Placement)?;
-        let digests = list_param(req.signed, "files.sha256", TargetError::Placement)?;
+        let paths = list_param(req.signed, tool_launch::FILES_PATH, TargetError::Placement)?;
+        let digests = list_param(
+            req.signed,
+            tool_launch::FILES_SHA256,
+            TargetError::Placement,
+        )?;
         let mut files = Vec::new();
         for (path, bytes) in &req.inputs.files {
             let i = paths
@@ -554,30 +698,44 @@ impl Podman {
         let files = Self::input_files(req)?;
         maknae_io::placement::check(
             req.credentials,
-            str_param(req.signed, "credential.server", TargetError::Placement)?,
+            str_param(
+                req.signed,
+                tool_launch::CREDENTIAL_SERVER,
+                TargetError::Placement,
+            )?,
             &files,
         )
         .map_err(|_| TargetError::Placement)?;
         maknae_io::placement::create(&self.places.launches, hex).map_err(|_| TargetError::Placement)
     }
 
-    fn fill(placement: &mut Placement, req: &LaunchRequest<'_>) -> Result<(), TargetError> {
+    fn fill(
+        placement: &mut Placement,
+        req: &LaunchRequest<'_>,
+        proxy: Option<&Zeroizing<String>>,
+    ) -> Result<(), TargetError> {
         placement
             .fill(
                 req.credentials,
-                str_param(req.signed, "credential.server", TargetError::Placement)?,
+                str_param(
+                    req.signed,
+                    tool_launch::CREDENTIAL_SERVER,
+                    TargetError::Placement,
+                )?,
                 req.inputs.stdin.as_deref().map(Vec::as_slice),
                 &Self::input_files(req)?,
+                proxy,
             )
             .map_err(|_| TargetError::Placement)
     }
 
     async fn masks(&self, req: &LaunchRequest<'_>) -> Result<MaskSet, TargetError> {
-        let Some(root) = str_param(req.signed, "workspace.root", TargetError::Mask)? else {
+        let Some(root) = str_param(req.signed, tool_launch::WORKSPACE_ROOT, TargetError::Mask)?
+        else {
             return Ok(MaskSet::default());
         };
         let ws = req.workspace.ok_or(TargetError::Mask)?;
-        let globs = list_param(req.signed, "workspace.mask", TargetError::Mask)?
+        let globs = list_param(req.signed, tool_launch::WORKSPACE_MASK, TargetError::Mask)?
             .iter()
             .map(|p| PathGlob::parse(p))
             .collect::<Result<Vec<_>, _>>()
@@ -603,7 +761,12 @@ impl Podman {
         }
     }
 
-    fn configure(&self, placement: &mut Placement) -> Result<(), TargetError> {
+    fn configure(
+        &self,
+        site: &LaunchFile,
+        placement: &mut Placement,
+        resolution: &Resolution,
+    ) -> Result<(), TargetError> {
         let dir = placement.view().dir;
         let failed = |_| TargetError::Runtime;
         for rel in [
@@ -620,34 +783,89 @@ impl Podman {
             .add_file(Path::new(EMPTY_FILE), b"")
             .map_err(failed)?;
         let config = Path::new(CONFIG_DIR);
-        for entry in config_tree(&Roots::within(&dir), &self.site.images.lookaside, &[]) {
+        let tree = config_tree(
+            &Roots::within(&dir),
+            &site.images.lookaside,
+            Some(resolution),
+            &[],
+        );
+        for entry in tree {
             match entry {
-                ConfigEntry::Dir(rel) => placement.add_dir(&config.join(rel)).map(drop),
+                ConfigEntry::Dir(rel) => placement
+                    .add_dir(&config.join(rel))
+                    .map(drop)
+                    .map_err(failed)?,
                 ConfigEntry::File(rel, body) => {
                     #[cfg(feature = "test-support")]
                     let body = match self.switches.plain_http() {
-                        Some(port) if rel == Path::new(super::conf::REGISTRIES_CONF) => {
-                            super::conf::registries_conf_with_insecure_local(port)
+                        Some(authority) if rel == Path::new(super::conf::REGISTRIES_CONF) => {
+                            super::conf::registries_conf_with_plain_http(&authority)
                         }
                         _ => body,
                     };
                     placement
                         .add_file(&config.join(rel), body.as_bytes())
                         .map(drop)
+                        .map_err(failed)?
+                }
+                ConfigEntry::Copy { rel, from, secret } => {
+                    let bytes = registry_file(&from, secret, self.root_owner, &self.keys_from)
+                        .map_err(|_| TargetError::Image)?;
+                    placement
+                        .add_file(&config.join(rel), &bytes)
+                        .map(drop)
+                        .map_err(|_| TargetError::Image)?
                 }
             }
-            .map_err(failed)?;
         }
         Ok(())
     }
 
-    fn keys(&self, placement: &mut Placement, checks: Checks) -> Result<Vec<SiteKey>, TargetError> {
+    fn authorize(
+        placement: &mut Placement,
+        registry: &str,
+        value: &[u8],
+    ) -> Result<(), TargetError> {
+        let config = Path::new(CONFIG_DIR);
+        let failed = |_| TargetError::Image;
+        placement
+            .remove_file(&config.join(AUTH_FILE))
+            .map_err(failed)?;
+        let login = auth_json(registry, value).ok_or(TargetError::Image)?;
+        placement
+            .add_file(&config.join(AUTH_FILE), login.as_bytes())
+            .map_err(failed)?;
+        let cosign = auth_json(cosign_auth_key(registry), value).ok_or(TargetError::Image)?;
+        placement
+            .add_file(&config.join(COSIGN_AUTH_FILE), cosign.as_bytes())
+            .map(drop)
+            .map_err(failed)
+    }
+
+    /// Every step is attempted whatever an earlier one did.
+    fn deauthorize(placement: &mut Placement) -> Result<(), TargetError> {
+        let config = Path::new(CONFIG_DIR);
+        let cosign = placement.remove_file(&config.join(COSIGN_AUTH_FILE));
+        let auth = placement.remove_file(&config.join(AUTH_FILE));
+        let empty = placement.add_file(&config.join(AUTH_FILE), NO_AUTHS.as_bytes());
+        match (cosign, auth, empty) {
+            (Ok(()), Ok(()), Ok(_)) => Ok(()),
+            _ => Err(TargetError::Image),
+        }
+    }
+
+    fn keys(
+        &self,
+        site: &LaunchFile,
+        placement: &mut Placement,
+        checks: Checks,
+    ) -> Result<Vec<SiteKey>, TargetError> {
         if !checks.signature && !checks.sbom {
             return Ok(Vec::new());
         }
         let dir = placement.view().dir;
-        let copies = key_copies(&SpawnDirs::within(&dir), &self.site.images.keys);
-        for (key, copy) in self.site.images.keys.iter().zip(&copies) {
+        let copies = key_copies(&SpawnDirs::within(&dir), &site.images.keys);
+        for (key, copy) in site.images.keys.iter().zip(&copies) {
             let bytes =
                 site_key(key, self.root_owner, &self.keys_from).map_err(|_| TargetError::Image)?;
             let rel = copy
@@ -661,19 +879,42 @@ impl Podman {
         Ok(copies)
     }
 
+    fn image_ref(signed: &WireObligation) -> Result<&str, TargetError> {
+        let image_ref = str_param(signed, tool_launch::IMAGE_REF, TargetError::Render)?
+            .ok_or(TargetError::Render)?;
+        image_by_digest(image_ref).map_err(|_| TargetError::Render)
+    }
+
     async fn image(
         &self,
+        site: &LaunchFile,
         dir: &Path,
         placement: &mut Placement,
         req: &LaunchRequest<'_>,
+        resolution: &Resolution,
     ) -> Result<(), TargetError> {
-        let image_ref =
-            str_param(req.signed, "image.ref", TargetError::Render)?.ok_or(TargetError::Render)?;
-        let image_ref = image_by_digest(image_ref).map_err(|_| TargetError::Render)?;
-        let checks = required(&self.site.images, req.signed);
-        let keys = self.keys(placement, checks)?;
+        let image_ref = Self::image_ref(req.signed)?;
+        let proxy = signed_proxy(req.signed)?;
+        check_listener(proxy, self.listener_owner, self.proxy_uid)?;
+        let credentials = req.credentials.credentials();
+        let identity = credentials.pull_identity().ok_or(TargetError::Placement)?;
+        let url = proxy_url(proxy, identity)?;
+        if cosign_probed(&site.images) {
+            let version = self
+                .cosign
+                .get(&*self.exec, &SpawnDirs::within(dir))
+                .await?;
+            cosign_gate(&site.images, version).map_err(|refusal| {
+                eprintln!("maknae-launch: launch refused: {refusal}");
+                TargetError::Image
+            })?;
+        }
+        let checks = required(&site.images, req.signed);
+        let keys = self.keys(site, placement, checks)?;
         let wanted = Wanted {
             image_ref,
+            resolution,
+            proxy: &url,
             checks,
             keys: &keys,
             #[cfg(feature = "test-support")]
@@ -699,13 +940,108 @@ impl Podman {
             tmpdir: self.places.store_tmp.clone(),
             pull_tmp: self.places.pull_tmp.clone(),
         };
+        let login = credentials.image_pull_credential();
+        let authorized = match login {
+            Some(value) => Self::authorize(placement, &resolution.registry, value),
+            None => Ok(()),
+        };
         let cut = &req.admitted.cut;
+        let done = match authorized {
+            Ok(()) => tokio::select! {
+                biased;
+                _ = cut.wait() => Err(TargetError::Stopped),
+                done = ensure(&*self.exec, dir, &wanted, &store) => {
+                    done.map_err(|_| TargetError::Image)
+                }
+            },
+            Err(e) => Err(e),
+        };
+        let cleared = match login {
+            Some(_) => Self::deauthorize(placement),
+            None => Ok(()),
+        };
+        done.and(cleared)
+    }
+
+    fn proxied(signed: &WireObligation) -> Result<bool, TargetError> {
+        match str_param(signed, tool_launch::NETWORK_VIA, TargetError::Render)? {
+            Some(VIA_PROXY) => Ok(true),
+            Some(VIA_NONE) => Ok(false),
+            _ => Err(TargetError::Render),
+        }
+    }
+
+    /// The network is named on the launch before it is created, so `end` removes it whatever
+    /// a create did.
+    async fn network(
+        podman: &Runner,
+        held: &mut Option<String>,
+        hex: &str,
+        cut: &CutHandle,
+    ) -> Result<Ipv4Addr, TargetError> {
+        let name = held.insert(network_name(hex)).as_str();
+        podman
+            .run(cut, podman.spec_of(create_args(name, None)))
+            .await?;
+        let chosen = podman
+            .run(cut, podman.spec_of(inspect_args(name, SUBNET)))
+            .await?;
+        let chosen = allocated(&chosen.stdout).ok_or(TargetError::Runtime)?;
+        podman.run(cut, podman.spec_of(remove_args(name))).await?;
+        podman
+            .run(cut, podman.spec_of(create_args(name, Some(&chosen))))
+            .await?;
+        let gateway = podman
+            .run(cut, podman.spec_of(inspect_args(name, GATEWAY)))
+            .await?;
+        match gateway_is(&gateway.stdout, chosen.gateway) {
+            true => Ok(chosen.gateway),
+            false => Err(TargetError::Runtime),
+        }
+    }
+
+    /// pasta starts in the cgroup of whoever ran `podman init`; moving it beneath the launch's
+    /// cgroup puts it under the launch's `cgroup.kill`.
+    fn pasta(&self, launch: &Launch) -> Result<(), TargetError> {
+        let cgroup = launch.cgroup.as_ref().ok_or(TargetError::Runtime)?;
+        let leaf = cgroup
+            .child(PASTA_CGROUP)
+            .map_err(|_| TargetError::Runtime)?;
+        let pid_file = launch.layout.runroot.join(PASTA_PID);
+        match self.proc.adopt_named(&pid_file, &PASTA_COMMS, &*leaf) {
+            Ok(true) => Ok(()),
+            _ => Err(TargetError::Runtime),
+        }
+    }
+
+    /// The relay joins a leaf beneath the launch's cgroup, so the launch's `cgroup.kill` ends
+    /// it; its `podman unshare` parent is reaped in `end`.
+    async fn relay(
+        &self,
+        launch: &mut Launch,
+        gateway: Ipv4Addr,
+        proxy_port: u16,
+        cut: &CutHandle,
+    ) -> Result<(), TargetError> {
+        let cgroup = launch.cgroup.as_ref().ok_or(TargetError::Runtime)?;
+        let leaf = cgroup
+            .child(RELAY_CGROUP)
+            .map_err(|_| TargetError::Runtime)?;
+        let spec = launch
+            .podman
+            .spec_of(relay_args(gateway, proxy_port, leaf.relative()));
+        let relay = launch.relay.insert(
+            self.exec
+                .spawn_reporting(spec)
+                .map_err(|_| TargetError::Runtime)?,
+        );
         tokio::select! {
             biased;
             _ = cut.wait() => Err(TargetError::Stopped),
-            done = ensure(&*self.exec, dir, &wanted, &store) => {
-                done.map_err(|_| TargetError::Image)
-            }
+            line = tokio::time::timeout(READY_WITHIN, relay.line()) => match line {
+                Ok(Ok(line)) if line == READY => Ok(()),
+                _ => Err(TargetError::Runtime),
+            },
         }
     }
 
@@ -743,12 +1079,12 @@ impl Podman {
         let own = std::process::id();
         let proc = &*self.proc;
         let id = |pid: u32, path: &Path| proc.reach(pid, path).map(|r| r.id);
-        let Ok(root) = str_param(signed, "workspace.root", TargetError::Mount) else {
+        let Ok(root) = str_param(signed, tool_launch::WORKSPACE_ROOT, TargetError::Mount) else {
             return Ok(false);
         };
         if let Some(root) = root {
-            let signed_id =
-                int_param(signed, "workspace.dev").zip(int_param(signed, "workspace.ino"));
+            let signed_id = int_param(signed, tool_launch::WORKSPACE_DEV)
+                .zip(int_param(signed, tool_launch::WORKSPACE_INO));
             if Some(id(pid, Path::new(root))?) != signed_id {
                 return Ok(false);
             }
@@ -797,6 +1133,10 @@ impl Podman {
         req: &LaunchRequest<'_>,
     ) -> Result<(), TargetError> {
         let cut = &req.admitted.cut;
+        let site = self.site.load()?;
+        for warning in launch_warnings(&site) {
+            eprintln!("maknae-launch: warning: {warning}");
+        }
         self.at(Step::DropIn, cut).await?;
         let drop_ins = DropIns {
             dir: &self.drop_ins,
@@ -808,13 +1148,33 @@ impl Podman {
         self.at(Step::Place, cut).await?;
         let placement = launch.placement.insert(self.place(hex, req)?);
         self.at(Step::Configure, cut).await?;
-        self.configure(placement)?;
+        let image_ref = Self::image_ref(req.signed)?;
+        let resolution = site
+            .registries
+            .resolve(image_ref)
+            .map_err(|_| TargetError::Image)?;
+        as_resolved(image_ref, &resolution)?;
+        self.configure(&site, placement, &resolution)?;
         self.at(Step::Image, cut).await?;
-        self.image(&launch.dir, placement, req).await?;
+        self.image(&site, &launch.dir, placement, req, &resolution)
+            .await?;
         self.at(Step::Walk, cut).await?;
         let masks = self.masks(req).await?;
+        self.at(Step::Network, cut).await?;
+        let credentials = req.credentials.credentials();
+        let identity = match Self::proxied(req.signed)? {
+            true => Some(credentials.proxy_identity().ok_or(TargetError::Placement)?),
+            false => None,
+        };
+        let mut gateway = None;
+        let mut tool_proxy = None;
+        if let Some(identity) = identity {
+            let at = Self::network(&launch.podman, &mut launch.network, hex, cut).await?;
+            tool_proxy = Some(proxy_url(SocketAddrV4::new(at, RELAY_PORT), identity)?);
+            gateway = Some(at);
+        }
         self.at(Step::Inputs, cut).await?;
-        Self::fill(placement, req)?;
+        Self::fill(placement, req, tool_proxy.as_ref())?;
         let view = placement.view();
         self.at(Step::Render, cut).await?;
         let create = render(
@@ -824,6 +1184,7 @@ impl Podman {
             &view,
             &masks,
             &launch.podman.name,
+            launch.network.as_deref(),
         )
         .map_err(|_| TargetError::Render)?;
         self.at(Step::Volumes, cut).await?;
@@ -852,8 +1213,15 @@ impl Podman {
         podman
             .run(cut, podman.spec(&["init", &podman.name]))
             .await?;
+        self.at(Step::Relay, cut).await?;
+        if let Some(gateway) = gateway {
+            self.pasta(launch)?;
+            let proxy = signed_proxy(req.signed)?;
+            check_listener(proxy, self.listener_owner, self.proxy_uid)?;
+            self.relay(launch, gateway, proxy.port(), cut).await?;
+        }
         self.at(Step::Pid, cut).await?;
-        let pid = podman.pid(cut).await?;
+        let pid = launch.podman.pid(cut).await?;
         if !self
             .mounts(pid, req.signed, &view, &masks, launch)
             .unwrap_or(false)
@@ -872,6 +1240,13 @@ impl Podman {
         start.stdin = view.stdin;
         launch.child = Some(self.exec.spawn(start).map_err(|_| TargetError::Runtime)?);
         Ok(())
+    }
+}
+
+fn as_resolved(image_ref: &str, resolution: &Resolution) -> Result<(), TargetError> {
+    match image_ref.split_once('/') {
+        Some((registry, _)) if registry == resolution.registry => Ok(()),
+        _ => Err(TargetError::Image),
     }
 }
 
@@ -898,12 +1273,14 @@ impl Target for Podman {
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
+    use crate::podman::network::{network_name, GATEWAY, READY_WITHIN, SUBNET};
     use crate::podman::seam::RecordingExec;
     use maknae_io::cgroup::{CgroupCall, CgroupOp, RecordingCgroup};
-    use maknae_io::credential::{CredentialSlot, LaunchCredentials, LockedCredentials};
+    use maknae_io::credential::{CredentialSlot, LockedCredentials};
     use maknae_io::{AnchorRequired, MaknaeSecretBytes, RamLocks, StrategyPref, Zeroizing};
     use maknae_launch_gate::suite::{rig, Rig};
     use maknae_launch_gate::{Admitted, Gate, LaunchInputs};
+    use maknae_proto::launch::VIA_PROXY;
     use maknae_proto::{InvocationId, LaunchSeq, LauncherId};
     use std::collections::BTreeMap;
     use std::os::fd::{AsFd, OwnedFd};
@@ -914,6 +1291,11 @@ mod tests {
     const PID: &str = "4242\n";
     const LAUNCHER: LauncherId = LauncherId([9; 16]);
     const TOKEN: &[u8] = b"sentinel-807-token";
+    const PROXY_UID: u32 = 977;
+    const PROXY: &str = "127.0.0.1:9797";
+    const IMAGE_PULL: &[u8] = b"robot:sentinel-808-image";
+    const TOOL_IDENTITY: &[u8] =
+        b"7001abcd7001abcd7001abcd7001abcd7001abcd7001abcd7001abcd70010001";
 
     type Overrides = Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>;
 
@@ -930,12 +1312,17 @@ mod tests {
         overrides: Overrides,
         pids: Arc<Mutex<Vec<&'static str>>>,
         fail: Arc<Mutex<Option<&'static str>>>,
+        hang: Arc<Mutex<Option<&'static str>>>,
         seen_conf: Arc<Mutex<Vec<(bool, bool)>>>,
         placed_at_pull: Arc<Mutex<Vec<String>>>,
+        auth_seen: Arc<Mutex<Vec<(String, String)>>>,
         state: Arc<Mutex<&'static str>>,
         stopped_for: Arc<Mutex<u32>>,
         state_at: Arc<Mutex<Option<usize>>>,
         keys: PathBuf,
+        site: Arc<Mutex<LaunchFile>>,
+        cosign_out: Arc<Mutex<&'static str>>,
+        id: u8,
         podman: Podman,
     }
 
@@ -1012,11 +1399,15 @@ mod tests {
         let created: Arc<Mutex<Vec<OsString>>> = Arc::default();
         let pids: Arc<Mutex<Vec<&'static str>>> = Arc::default();
         let fail: Arc<Mutex<Option<&'static str>>> = Arc::default();
+        let hang: Arc<Mutex<Option<&'static str>>> = Arc::default();
         let seen_conf: Arc<Mutex<Vec<(bool, bool)>>> = Arc::default();
         let placed_at_pull: Arc<Mutex<Vec<String>>> = Arc::default();
+        let auth_seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let state: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("exited false 7\n"));
         let state_at: Arc<Mutex<Option<usize>>> = Arc::default();
         let stopped_for: Arc<Mutex<u32>> = Arc::default();
+        let cosign_out: Arc<Mutex<&'static str>> =
+            Arc::new(Mutex::new(r#"{"gitVersion":"v3.1.6"}"#));
         let cgroup = RecordingCgroup::new(UNIT);
         let exec = {
             let (created, pids, fail, seen_conf) = (
@@ -1025,12 +1416,27 @@ mod tests {
                 Arc::clone(&fail),
                 Arc::clone(&seen_conf),
             );
+            let hang = Arc::clone(&hang);
             let (state, state_at, cgroup) =
                 (Arc::clone(&state), Arc::clone(&state_at), cgroup.clone());
             let stopped_for = Arc::clone(&stopped_for);
             let placed_at_pull = Arc::clone(&placed_at_pull);
+            let auth_seen = Arc::clone(&auth_seen);
+            let cosign_out = Arc::clone(&cosign_out);
             RecordingExec::new(move |spec| {
                 let verb = verb(spec);
+                if verb == "pull" || verb == "verify-attestation" {
+                    let home = spec.env.iter().find(|(k, _)| *k == "HOME").unwrap();
+                    let file = match verb.as_str() {
+                        "pull" => AUTH_FILE,
+                        _ => COSIGN_AUTH_FILE,
+                    };
+                    let held = std::fs::read_to_string(PathBuf::from(&home.1).join(file));
+                    auth_seen
+                        .lock()
+                        .unwrap()
+                        .push((verb.clone(), held.unwrap_or_default()));
+                }
                 if verb == "pull" {
                     let config = spec.env.iter().find(|(k, _)| *k == "HOME").unwrap();
                     let dir = PathBuf::from(&config.1).parent().unwrap().to_path_buf();
@@ -1058,6 +1464,12 @@ mod tests {
                     return Err(io::Error::other("sentinel-807-spawn"));
                 }
                 let stdout = match format_of(spec).as_str() {
+                    _ if verb == "unshare" && !failed => "ready\n",
+                    _ if spec.program == Program::Cosign && verb == "version" => {
+                        *cosign_out.lock().unwrap()
+                    }
+                    crate::podman::network::SUBNET => "10.89.0.0/24\n",
+                    crate::podman::network::GATEWAY => "10.89.0.1\n",
                     "{{.State.Pid}}" => {
                         let mut pids = pids.lock().unwrap();
                         match pids.len() {
@@ -1078,8 +1490,9 @@ mod tests {
                     }
                     _ => "",
                 };
+                let hung = hang.lock().unwrap().is_some_and(|at| at == verb);
                 Ok(ExecOutput {
-                    code: Some(if failed { 125 } else { 0 }),
+                    code: (!hung).then_some(if failed { 125 } else { 0 }),
                     stdout: stdout.as_bytes().to_vec(),
                 })
             })
@@ -1101,26 +1514,34 @@ mod tests {
                 maknae_io::container::reach(own, &host)
             }))
         };
+        let site = Arc::new(Mutex::new(LaunchFile {
+            allow_unencrypted_swap: false,
+            images: maknae_config::ImageChecks {
+                keys: vec![SiteKey {
+                    path: keys.join("site.pub"),
+                    format: maknae_config::KeyFormat::Cosign,
+                }],
+                ..maknae_config::ImageChecks::default()
+            },
+            rootful_acknowledged: false,
+            ..LaunchFile::default()
+        }));
         let podman = Podman {
             exec: Arc::new(exec.clone()),
             proc: Arc::clone(&proc) as Arc<dyn Proc>,
             cgroup: Arc::new(cgroup.clone()),
             places,
             baseline: Baseline::new(1000, 1001, true),
-            site: LaunchFile {
-                allow_unencrypted_swap: false,
-                images: maknae_config::ImageChecks {
-                    keys: vec![SiteKey {
-                        path: keys.join("site.pub"),
-                        format: maknae_config::KeyFormat::Cosign,
-                    }],
-                    ..maknae_config::ImageChecks::default()
-                },
-                rootful_acknowledged: false,
+            site: {
+                let site = Arc::clone(&site);
+                Site::read(move || Ok(site.lock().unwrap().clone()))
             },
+            cosign: CosignVersion::probed(Some((3, 1, 6))),
             drop_ins: rig.state_dir().join("drop-ins"),
             root_owner: maknae_io::effective_uid(),
             keys_from: keys.clone(),
+            proxy_uid: PROXY_UID,
+            listener_owner: |_| Ok(PROXY_UID),
             #[cfg(feature = "test-support")]
             switches: Switches::default(),
         };
@@ -1135,12 +1556,17 @@ mod tests {
             overrides,
             pids,
             fail,
+            hang,
             seen_conf,
             placed_at_pull,
+            auth_seen,
             state,
             stopped_for,
             state_at,
             keys,
+            site,
+            cosign_out,
+            id: 1,
             podman,
         }
     }
@@ -1167,7 +1593,11 @@ mod tests {
 
     impl Bench {
         fn hex(&self) -> String {
-            InvocationId([1; 16]).to_hex()
+            InvocationId([self.id; 16]).to_hex()
+        }
+
+        fn site(&self) -> std::sync::MutexGuard<'_, LaunchFile> {
+            self.site.lock().unwrap()
         }
 
         fn dir(&self) -> PathBuf {
@@ -1196,7 +1626,7 @@ mod tests {
         ) -> Request {
             let workspace = maknae_io::open_directory_for_delegation(&self.ws).unwrap();
             let at = maknae_io::directory_identity(workspace.as_fd()).unwrap();
-            let mut ob = self.rig.unsigned(1, None);
+            let mut ob = self.rig.unsigned(self.id, None);
             let ws = self.ws.to_str().unwrap();
             let mask = format!("{ws}/.env");
             for (k, v) in [
@@ -1222,6 +1652,7 @@ mod tests {
                 ("conversation", s("c0ffee")),
                 ("entry", s("rust-build")),
                 ("mode", s("open")),
+                (tool_launch::PROXY_ADDRESS, s(PROXY)),
                 (
                     "stdin.sha256",
                     s(&hex_of(&maknae_crypto::sha256(b"sentinel-807-stdin"))),
@@ -1229,7 +1660,25 @@ mod tests {
             ] {
                 ob.params.insert(k.into(), v);
             }
-            let mut lc = LaunchCredentials::new([1; 16]);
+            let mut lc = maknae_launch_gate::suite::credentials([self.id; 16]);
+            if extra.iter().any(|(k, v)| {
+                *k == tool_launch::NETWORK_VIA && *v == WireAttr::Str(VIA_PROXY.into())
+            }) {
+                MaknaeSecretBytes::new(Zeroizing::new(TOOL_IDENTITY.to_vec()))
+                    .unwrap()
+                    .into_delivered()
+                    .deliver_as_proxy_identity(&mut lc);
+            }
+            if extra
+                .iter()
+                .any(|(k, _)| *k == tool_launch::IMAGE_CREDENTIAL)
+            {
+                MaknaeSecretBytes::new(Zeroizing::new(IMAGE_PULL.to_vec()))
+                    .unwrap()
+                    .into_delivered()
+                    .deliver_to(&mut lc, CredentialSlot::ImagePull)
+                    .unwrap();
+            }
             if creds {
                 ob.params.insert(
                     "credential.delivery".into(),
@@ -1364,9 +1813,23 @@ mod tests {
                 _ => {}
             }
         }
+        let url = crate::podman::proxy::proxy_url(
+            PROXY.parse().unwrap(),
+            maknae_launch_gate::suite::PULL_IDENTITY,
+        )
+        .unwrap();
         for call in b.exec.calls() {
             match verb(&call).as_str() {
-                "pull" => assert_eq!(call.env, pull_env),
+                "pull" => {
+                    assert_eq!(call.env[..pull_env.len()], pull_env[..]);
+                    assert_eq!(
+                        call.env,
+                        crate::podman::conf::pull_env(&dirs, &pull_tmp, &url)
+                    );
+                }
+                "verify-attestation" => {
+                    assert_eq!(call.env, crate::podman::conf::cosign_env(&dirs, &url))
+                }
                 _ => assert_eq!(call.env, spawn_env(&dirs)),
             }
             match verb(&call).as_str() {
@@ -1722,7 +2185,7 @@ mod tests {
         assert_eq!(b.verbs(), ["pull", "verify-attestation"]);
         let at = |s: Step| STEPS.iter().position(|t| *t == s).unwrap();
         assert_eq!(at(Step::Walk), at(Step::Image) + 1);
-        assert_eq!(at(Step::Inputs), at(Step::Walk) + 1);
+        assert_eq!(at(Step::Network), at(Step::Walk) + 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2318,8 +2781,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn checks_on_with_no_keys_refuse_the_launch() {
         for keys in [vec![], vec![("gpg", maknae_config::KeyFormat::Gpg)]] {
-            let mut b = bench();
-            b.podman.site.images.keys = keys
+            let b = bench();
+            b.site().images.keys = keys
                 .iter()
                 .map(|(name, format)| SiteKey {
                     path: b.keys.join(name),
@@ -2342,9 +2805,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn checks_follow_the_site_and_the_entry() {
-        let mut b = bench();
-        b.podman.site.images.signature = false;
-        b.podman.site.images.sbom = false;
+        let b = bench();
+        b.site().images.signature = false;
+        b.site().images.sbom = false;
         std::fs::remove_file(b.keys.join("site.pub")).unwrap();
         let r = b.request(&[], false);
         let _running = b.start(&r).await.unwrap();
@@ -2353,9 +2816,9 @@ mod tests {
         assert!(config.join(crate::podman::conf::POLICY).is_file());
         assert_eq!(std::fs::read_dir(config.join("keys")).unwrap().count(), 0);
 
-        let mut b = bench();
-        b.podman.site.images.signature = false;
-        b.podman.site.images.sbom = false;
+        let b = bench();
+        b.site().images.signature = false;
+        b.site().images.sbom = false;
         let r = b.request(&[("image.verify.sbom", s("required"))], false);
         let _running = b.start(&r).await.unwrap();
         assert_eq!(b.verbs()[..3], ["pull", "verify-attestation", "create"]);
@@ -2369,12 +2832,170 @@ mod tests {
         assert!(written.contains("insecureAcceptAnything"), "{written}");
     }
 
+    fn registries(text: &str) -> maknae_config::Registries {
+        maknae_config::parse_launch_file(&format!("schema_version: 1\nregistries:\n{text}"))
+            .unwrap()
+            .registries
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_auth_files_hold_only_the_refs_registry_and_are_wiped_before_create() {
+        let b = bench();
+        b.site().registries = registries(
+            "  mirrors:\n    reg.example:\n      endpoint: [\"https://mirror.lab.example:5000\"]\n",
+        );
+        let config = SpawnDirs::within(&b.dir()).config;
+        let after: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+        {
+            let (config, after) = (config.clone(), Arc::clone(&after));
+            b.podman.switches.on(Step::Walk, move || {
+                after.lock().unwrap().push((
+                    std::fs::read_to_string(config.join(AUTH_FILE)).unwrap(),
+                    config.join(COSIGN_AUTH_FILE).exists(),
+                ));
+            });
+        }
+        let r = b.request(
+            &[
+                (tool_launch::IMAGE_CREDENTIAL, s("hub-robot")),
+                (
+                    tool_launch::IMAGE_CREDENTIAL_DELIVERY,
+                    WireAttr::Set(vec![tool_launch::PULL.into()]),
+                ),
+            ],
+            false,
+        );
+        let _running = b.start(&r).await.unwrap();
+        let login = auth_json("reg.example", IMAGE_PULL).unwrap().to_string();
+        let seen = b.auth_seen.lock().unwrap().clone();
+        assert_eq!(seen[0], ("pull".to_owned(), login.clone()));
+        assert!(seen.len() > 1);
+        for (verb, held) in &seen[1..] {
+            assert_eq!((verb.as_str(), held), ("verify-attestation", &login));
+        }
+        assert_eq!(*after.lock().unwrap(), [(NO_AUTHS.to_owned(), false)]);
+        let created = b.call("create");
+        let home = created.env.iter().find(|(k, _)| *k == "HOME").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(PathBuf::from(&home.1).join(AUTH_FILE)).unwrap(),
+            NO_AUTHS
+        );
+
+        let b = bench();
+        let r = b.request(&[], false);
+        let _running = b.start(&r).await.unwrap();
+        let seen = b.auth_seen.lock().unwrap().clone();
+        assert_eq!(seen[0], ("pull".to_owned(), NO_AUTHS.to_owned()));
+        assert!(
+            seen[1..].iter().all(|(_, held)| held.is_empty()),
+            "{seen:?}"
+        );
+
+        for failing in ["pull", "verify-attestation"] {
+            let b = bench();
+            *b.fail.lock().unwrap() = Some(failing);
+            let r = b.request(
+                &[
+                    (tool_launch::IMAGE_CREDENTIAL, s("hub-robot")),
+                    (
+                        tool_launch::IMAGE_CREDENTIAL_DELIVERY,
+                        WireAttr::Set(vec![tool_launch::PULL.into()]),
+                    ),
+                ],
+                false,
+            );
+            assert_eq!(refused(&b, &r).await, TargetError::Image, "{failing}");
+            assert!(!b.dir().exists(), "{failing}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_foreign_proxy_listener_refuses_the_launch_before_any_pull() {
+        let owners: [fn(SocketAddr) -> io::Result<u32>; 3] = [
+            |_| Ok(1000),
+            |_| Err(io::ErrorKind::NotFound.into()),
+            |a| match a == SocketAddr::from(([127, 0, 0, 1], 9798)) {
+                true => Ok(PROXY_UID),
+                false => Ok(0),
+            },
+        ];
+        for owner in owners {
+            let mut b = bench();
+            b.podman.listener_owner = owner;
+            let r = b.request(&[], true);
+            assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+            assert!(b.exec.calls().is_empty(), "{:?}", b.verbs());
+            b.assert_made("listener", made(Step::Image));
+        }
+        let b = bench();
+        let r = b.request(&[(tool_launch::PROXY_ADDRESS, s("[::1]:9797"))], true);
+        assert_eq!(refused(&b, &r).await, TargetError::Render);
+        assert!(b.exec.calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_keys_are_read_root_owned_into_zeroizing_buffers_and_wiped_at_end() {
+        let tls = |b: &Bench, key_mode: u32| {
+            for (name, body, mode) in [
+                ("ca.pem", &b"sentinel-808-ca"[..], 0o644),
+                ("client.pem", b"sentinel-808-cert", 0o644),
+                ("client.key", b"sentinel-808-key", key_mode),
+            ] {
+                let at = b.keys.join(name);
+                std::fs::write(&at, body).unwrap();
+                std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let k = b.keys.display();
+            registries(&format!(
+                "  configs:\n    reg.example:\n      tls:\n        ca_file: {k}/ca.pem\n        cert_file: {k}/client.pem\n        key_file: {k}/client.key\n"
+            ))
+        };
+        let b = bench();
+        b.site().registries = tls(&b, 0o640);
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        let certs = SpawnDirs::within(&b.dir())
+            .config
+            .join(crate::podman::conf::CERTS_D)
+            .join("reg.example");
+        for (name, body) in [
+            ("ca.crt", &b"sentinel-808-ca"[..]),
+            ("client.cert", b"sentinel-808-cert"),
+            ("client.key", b"sentinel-808-key"),
+        ] {
+            assert_eq!(std::fs::read(certs.join(name)).unwrap(), body, "{name}");
+            let mode = std::fs::metadata(certs.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+        let cosign = b.call("verify-attestation");
+        let flag = format!(
+            "--registry-client-key={}",
+            certs.join("client.key").display()
+        );
+        assert!(cosign.args.contains(&flag.into()), "{:?}", cosign.args);
+        running.kill().await;
+        assert!(!certs.exists());
+        b.assert_ended();
+
+        for mode in [0o644, 0o604] {
+            let b = bench();
+            b.site().registries = tls(&b, mode);
+            let r = b.request(&[], false);
+            assert_eq!(refused(&b, &r).await, TargetError::Image, "{mode:o}");
+            assert!(b.exec.calls().is_empty());
+            b.assert_made("key", made(Step::Configure));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_plain_http_switch_reaches_the_launch_config_and_cosign() {
-        for (port, plain) in [(None, false), (Some(5807), true)] {
+        for (authority, plain) in [(None, false), (Some("192.0.2.80:5807"), true)] {
             let b = bench();
-            if let Some(port) = port {
-                b.podman.switches.plain_http_registry(port);
+            if let Some(authority) = authority {
+                b.podman.switches.plain_http_registry(authority);
             }
             let r = b.request(&[], false);
             let _running = b.start(&r).await.unwrap();
@@ -2384,11 +3005,12 @@ mod tests {
                     .join(crate::podman::conf::REGISTRIES_CONF),
             )
             .unwrap();
-            assert_eq!(conf.contains("127.0.0.1:5807"), plain, "{conf}");
+            assert_eq!(conf.contains("192.0.2.80:5807"), plain, "{conf}");
             let config = SpawnDirs::within(&b.dir()).config;
             for entry in config_tree(
                 &Roots::within(&b.dir()),
-                &b.podman.site.images.lookaside,
+                &b.site().images.lookaside,
+                None,
                 &[],
             ) {
                 if let ConfigEntry::File(rel, body) = entry {
@@ -2407,5 +3029,564 @@ mod tests {
                 plain
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_launch_reads_the_site_file_as_it_is_then() {
+        let mirror = |host: &str| {
+            registries(&format!(
+                "  mirrors:\n    reg.example:\n      endpoint: [\"https://{host}:5000\"]\n"
+            ))
+        };
+        let conf = |b: &Bench| {
+            std::fs::read_to_string(
+                SpawnDirs::within(&b.dir())
+                    .config
+                    .join(crate::podman::conf::REGISTRIES_CONF),
+            )
+            .unwrap()
+        };
+        let mut b = bench();
+        let first = LaunchFile {
+            registries: mirror("first-808.lab.example"),
+            ..b.site().clone()
+        };
+        *b.site() = first;
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        assert!(conf(&b).contains("first-808.lab.example:5000"));
+        running.kill().await;
+
+        let edited = LaunchFile {
+            registries: mirror("second-808.lab.example"),
+            ..b.site().clone()
+        };
+        *b.site() = edited;
+        b.id = 2;
+        let r = b.request(&[], false);
+        let _running = b.start(&r).await.unwrap();
+        let second = conf(&b);
+        assert!(second.contains("second-808.lab.example:5000"), "{second}");
+        assert!(!second.contains("first-808"), "{second}");
+
+        let refused_site = Arc::new(Mutex::new(0));
+        let b = {
+            let mut b = bench();
+            let count = Arc::clone(&refused_site);
+            b.podman.site = Site::read(move || {
+                *count.lock().unwrap() += 1;
+                Err("sentinel-808-refused".into())
+            });
+            b
+        };
+        let r = b.request(&[], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Image);
+        assert_eq!(*refused_site.lock().unwrap(), 1);
+        assert!(b.exec.calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_file_that_turns_cosign_on_runs_the_cosign_gate_at_that_launch() {
+        let mut b = bench();
+        b.podman.cosign = CosignVersion::default();
+        *b.cosign_out.lock().unwrap() = r#"{"gitVersion":"v2.6.0"}"#;
+        {
+            let mut site = b.site();
+            site.images.signature = false;
+            site.images.sbom = false;
+            site.images.keys = Vec::new();
+        }
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        assert!(!b.verbs().iter().any(|v| v == "version"), "{:?}", b.verbs());
+        running.kill().await;
+
+        let key = SiteKey {
+            path: b.keys.join("site.pub"),
+            format: maknae_config::KeyFormat::Cosign,
+        };
+        {
+            let mut site = b.site();
+            site.images.sbom = true;
+            site.images.keys = vec![key];
+        }
+        b.id = 2;
+        let pulls = b.verbs().iter().filter(|v| *v == "pull").count();
+        let r = b.request(&[], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Image);
+        assert_eq!(b.verbs().iter().filter(|v| *v == "version").count(), 1);
+        assert_eq!(
+            b.verbs().iter().filter(|v| *v == "pull").count(),
+            pulls,
+            "the gate refuses before the pull"
+        );
+
+        let b = bench();
+        b.podman.cosign.0.lock().unwrap().take();
+        let r = b.request(&[], false);
+        let _running = b.start(&r).await.unwrap();
+        assert_eq!(b.verbs().iter().filter(|v| *v == "version").count(), 1);
+    }
+
+    #[test]
+    fn a_launch_file_gone_at_a_launch_refuses_it_only_if_it_existed_at_start() {
+        let gone = std::env::temp_dir().join(format!("maknae_808_gone_{}", std::process::id()));
+        let _ = std::fs::remove_file(&gone);
+        assert_eq!(
+            Site::file(gone.clone(), true).load(),
+            Err(TargetError::Image)
+        );
+        assert_eq!(Site::file(gone, false).load(), Ok(LaunchFile::default()));
+    }
+
+    #[test]
+    fn a_fixed_site_loads_what_it_was_given_at_every_launch() {
+        let given = LaunchFile {
+            allow_unencrypted_swap: true,
+            ..LaunchFile::default()
+        };
+        let site = Site::fixed(given.clone());
+        assert_eq!(site.load(), Ok(given.clone()));
+        assert_eq!(site.load(), Ok(given));
+    }
+
+    #[test]
+    fn a_launch_file_is_read_only_through_the_root_file_loader() {
+        use std::os::unix::fs::MetadataExt;
+        let at = std::env::temp_dir().join(format!("maknae_808_site_{}", std::process::id()));
+        std::fs::write(&at, "schema_version: 1\n").unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let root = std::fs::metadata(&at).unwrap().uid() == 0;
+        let loaded = Site::file(at.clone(), true).load();
+        std::fs::remove_file(&at).unwrap();
+        match root {
+            true => assert_eq!(loaded, Ok(LaunchFile::default())),
+            false => assert_eq!(loaded, Err(TargetError::Image)),
+        }
+    }
+
+    fn obligation(rig: &Rig, params: &[(&str, Option<WireAttr>)]) -> WireObligation {
+        let mut ob = rig.unsigned(1, None);
+        for (k, v) in params {
+            match v {
+                Some(v) => ob.params.insert((*k).into(), v.clone()),
+                None => ob.params.remove(*k),
+            };
+        }
+        ob
+    }
+
+    #[test]
+    fn the_network_route_is_proxy_or_none_and_nothing_else() {
+        let rig = rig();
+        for (via, want) in [
+            (Some(s(VIA_PROXY)), Ok(true)),
+            (Some(s(VIA_NONE)), Ok(false)),
+            (None, Err(TargetError::Render)),
+            (Some(s("direct")), Err(TargetError::Render)),
+            (Some(l(&[VIA_PROXY])), Err(TargetError::Render)),
+        ] {
+            let ob = obligation(&rig, &[(tool_launch::NETWORK_VIA, via.clone())]);
+            assert_eq!(Podman::proxied(&ob), want, "{via:?}");
+        }
+    }
+
+    #[test]
+    fn the_signed_image_must_be_a_string_pinned_by_digest() {
+        let rig = rig();
+        let pinned = format!("reg.example/rust@sha256:{}", "a".repeat(64));
+        let ob = obligation(&rig, &[(tool_launch::IMAGE_REF, Some(s(&pinned)))]);
+        assert_eq!(Podman::image_ref(&ob), Ok(pinned.as_str()));
+        for image in [
+            None,
+            Some(s("reg.example/rust:latest")),
+            Some(l(&[&pinned])),
+        ] {
+            let ob = obligation(&rig, &[(tool_launch::IMAGE_REF, image.clone())]);
+            assert_eq!(
+                Podman::image_ref(&ob),
+                Err(TargetError::Render),
+                "{image:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ref_not_spelled_as_its_resolution_is_refused_before_render() {
+        let pinned = |name: &str| format!("{name}@sha256:{}", "a".repeat(64));
+        let resolved = |registry: &str| Resolution {
+            registry: registry.into(),
+            repository: "a/b".into(),
+            mirrors: Vec::new(),
+            default: None,
+        };
+        for raw in [
+            "quay.io:443/a/b",
+            "Quay.io/a/b",
+            "quay.io./a/b",
+            "other.example/a/b",
+        ] {
+            assert_eq!(
+                as_resolved(&pinned(raw), &resolved("quay.io")),
+                Err(TargetError::Image),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            as_resolved(&pinned("quay.io/a/b"), &resolved("quay.io")),
+            Ok(())
+        );
+    }
+
+    fn proxied() -> [(&'static str, WireAttr); 1] {
+        [(tool_launch::NETWORK_VIA, s(VIA_PROXY))]
+    }
+
+    fn tail(spec: &ExecSpec) -> Vec<String> {
+        spec.args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .skip_while(|a| a.starts_with("--"))
+            .collect()
+    }
+
+    impl Bench {
+        fn network(&self) -> String {
+            network_name(&self.hex())
+        }
+
+        fn network_removals(&self) -> usize {
+            let want = ["network", "rm", "--force", &self.network()].map(String::from);
+            self.exec.calls().iter().filter(|c| tail(c) == want).count()
+        }
+
+        fn relay_spawned(&self) -> bool {
+            self.verbs().iter().any(|v| v == "unshare")
+        }
+    }
+
+    const PROXIED_VERBS: [&str; 13] = [
+        "pull",
+        "verify-attestation",
+        "network",
+        "network {{(index .Subnets 0).Subnet}}",
+        "network",
+        "network",
+        "network {{(index .Subnets 0).Gateway}}",
+        "create",
+        "init",
+        "unshare",
+        "inspect {{.State.Pid}}",
+        "inspect {{.State.Pid}}",
+        "start",
+    ];
+
+    #[tokio::test(start_paused = true)]
+    async fn the_network_exists_before_inputs_and_the_relay_starts_after_init() {
+        let at = |s: Step| STEPS.iter().position(|t| *t == s).unwrap();
+        assert_eq!(at(Step::Network), at(Step::Walk) + 1);
+        assert_eq!(at(Step::Inputs), at(Step::Network) + 1);
+        assert_eq!(at(Step::Relay), at(Step::Init) + 1);
+        assert_eq!(at(Step::Pid), at(Step::Relay) + 1);
+        for (step, done) in [(Step::Inputs, 7), (Step::Relay, 9), (Step::Pid, 10)] {
+            let b = bench();
+            let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+            {
+                let (seen, exec) = (Arc::clone(&seen), b.exec.clone());
+                b.podman.switches.on(step, move || {
+                    *seen.lock().unwrap() = exec
+                        .calls()
+                        .iter()
+                        .map(|c| match format_of(c).as_str() {
+                            "" => verb(c),
+                            f => format!("{} {f}", verb(c)),
+                        })
+                        .collect();
+                });
+            }
+            let r = b.request(&proxied(), false);
+            let _running = b.start(&r).await.unwrap();
+            assert_eq!(b.verbs(), PROXIED_VERBS, "{step:?}");
+            assert_eq!(*seen.lock().unwrap(), PROXIED_VERBS[..done], "{step:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn network_and_relay_commands_use_the_launchs_runner_env() {
+        let b = bench();
+        let r = b.request(&proxied(), false);
+        let _running = b.start(&r).await.unwrap();
+        let dirs = SpawnDirs::within(&b.dir());
+        let roots = Roots::within(&b.dir());
+        let name = b.network();
+        let ours: Vec<ExecSpec> = b
+            .exec
+            .calls()
+            .into_iter()
+            .filter(|c| matches!(verb(c).as_str(), "network" | "unshare"))
+            .collect();
+        assert_eq!(ours.len(), 6);
+        for call in &ours {
+            assert_eq!(call.program, Program::Podman);
+            assert_eq!(call.env, spawn_env(&dirs));
+            assert!(call.args.starts_with(&roots.args()), "{:?}", call.args);
+            assert!(call.args.contains(&"--cgroup-manager=cgroupfs".into()));
+            assert_eq!(call.stdin, None);
+        }
+        let tails: Vec<Vec<String>> = ours.iter().map(tail).collect();
+        let want: [Vec<String>; 6] = [
+            vec![
+                "network",
+                "create",
+                "--internal",
+                "--disable-dns",
+                "--ipv6=false",
+                &name,
+            ],
+            vec!["network", "inspect", "--format", SUBNET, &name],
+            vec!["network", "rm", "--force", &name],
+            vec![
+                "network",
+                "create",
+                "--internal",
+                "--disable-dns",
+                "--ipv6=false",
+                "--subnet=10.89.0.0/24",
+                "--gateway=10.89.0.1",
+                &name,
+            ],
+            vec!["network", "inspect", "--format", GATEWAY, &name],
+            vec![
+                "unshare",
+                "--rootless-netns",
+                "/usr/bin/maknae-launch",
+                "relay",
+                "--listen",
+                "10.89.0.1:3128",
+                "--upstream",
+                "169.254.1.3:9797",
+                "--cgroup",
+                &format!("{}/relay", b.launch_cgroup()),
+            ],
+        ]
+        .map(|v| v.into_iter().map(String::from).collect());
+        assert_eq!(tails, want);
+        assert!(b
+            .cgroup
+            .calls()
+            .contains(&CgroupCall::Child(format!("{}/relay", b.launch_cgroup()))));
+        let create = &b.call("create").args;
+        assert!(create.contains(&format!("--network={name}").into()));
+        assert!(!create.contains(&"--network=none".into()));
+        assert!(create.contains(&"--http-proxy=false".into()));
+        let tool = std::str::from_utf8(TOOL_IDENTITY).unwrap();
+        let env = std::fs::read_to_string(b.dir().join("env")).unwrap();
+        assert_eq!(
+            env,
+            format!(
+                "HTTPS_PROXY=http://maknae:{tool}@10.89.0.1:3128\n\
+                 https_proxy=http://maknae:{tool}@10.89.0.1:3128\n"
+            )
+        );
+        for call in b.exec.calls() {
+            let shown = call
+                .args
+                .iter()
+                .chain(call.env.iter().map(|(_, v)| v))
+                .any(|a| a.to_string_lossy().contains(tool));
+            assert!(
+                !shown,
+                "the tool identity reaches only the env file: {call:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_removes_the_relay_and_network_on_every_path() {
+        let at = |s: Step| STEPS.iter().position(|t| *t == s).unwrap();
+        for step in STEPS {
+            let b = bench();
+            let r = b.request(&proxied(), false);
+            let gate = Arc::clone(&b.gate);
+            b.podman.switches.on(step, move || {
+                gate.stop_all(LAUNCHER, LaunchSeq(1));
+            });
+            assert_eq!(refused(&b, &r).await, TargetError::Stopped, "{step:?}");
+            let network = at(step) > at(Step::Network);
+            let relay = at(step) > at(Step::Relay);
+            assert_eq!(b.network_removals(), 2 * usize::from(network), "{step:?}");
+            assert_eq!(b.relay_spawned(), relay, "{step:?}");
+            assert_eq!(b.exec.kills(), 0, "{step:?}: the relay exits on its own");
+            b.assert_made(&format!("{step:?}"), made(step));
+        }
+
+        let b = bench();
+        let r = b.request(&proxied(), false);
+        let mut running = b.start(&r).await.unwrap();
+        assert_eq!(running.wait().await, Ok(7));
+        assert_eq!(b.verbs()[13..], ["inspect state", "rm", "network"]);
+        assert_eq!(b.network_removals(), 2);
+        assert_eq!(b.exec.kills(), 0, "the relay exits on its own");
+        b.assert_ended();
+
+        let b = bench();
+        let r = b.request(&proxied(), false);
+        let mut running = b.start(&r).await.unwrap();
+        running.kill().await;
+        assert_eq!(b.verbs()[13..], ["rm", "network"]);
+        assert_eq!(b.exec.kills(), 1, "only the attached start");
+        b.assert_ended();
+
+        let b = bench();
+        *b.hang.lock().unwrap() = Some("unshare");
+        let r = b.request(&proxied(), false);
+        let mut running = b.start(&r).await.unwrap();
+        let before = tokio::time::Instant::now();
+        running.kill().await;
+        assert!(
+            before.elapsed() >= RM_TIMEOUT,
+            "the relay's parent had its time"
+        );
+        assert_eq!(b.exec.kills(), 2, "the hung relay and the attached start");
+        b.assert_ended();
+
+        type Fault = fn(&Bench);
+        let faults: [(&str, Fault, Step); 2] = [
+            (
+                "silent relay",
+                |b| *b.fail.lock().unwrap() = Some("unshare"),
+                Step::Relay,
+            ),
+            (
+                "network",
+                |b| *b.fail.lock().unwrap() = Some("network"),
+                Step::Network,
+            ),
+        ];
+        for (what, fault, step) in faults {
+            let b = bench();
+            fault(&b);
+            let r = b.request(&proxied(), false);
+            let before = tokio::time::Instant::now();
+            assert_eq!(refused(&b, &r).await, TargetError::Runtime, "{what}");
+            assert!(!b.verbs().iter().any(|v| v == "start"), "{what}");
+            assert!(b.network_removals() >= 1, "{what}");
+            b.assert_made(what, made(step));
+            if what == "silent relay" {
+                assert!(before.elapsed() >= READY_WITHIN, "{what}");
+                assert!(before.elapsed() < READY_WITHIN * 2, "{what}");
+                assert_eq!(b.exec.kills(), 0, "{what}");
+                assert_eq!(b.network_removals(), 2, "{what}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_none_launch_creates_no_network_or_relay() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        assert!(!b
+            .verbs()
+            .iter()
+            .any(|v| v.starts_with("network") || v == "unshare"));
+        assert!(b.call("create").args.contains(&"--network=none".into()));
+        assert!(!b.dir().join("env").exists(), "no proxy line is placed");
+        assert!(!b
+            .cgroup
+            .calls()
+            .iter()
+            .any(|c| matches!(c, CgroupCall::Child(n) if n.ends_with("/relay"))));
+        running.kill().await;
+        assert_eq!(b.network_removals(), 0);
+        assert_eq!(b.exec.kills(), 1, "only the attached start");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_owned_by_another_uid_refuses_before_the_network() {
+        let mut b = bench();
+        b.podman.listener_owner = |_| Ok(1000);
+        let r = b.request(&proxied(), false);
+        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert!(b.exec.calls().is_empty(), "{:?}", b.verbs());
+        assert_eq!(b.network_removals(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pasta_is_moved_beneath_the_launch_before_the_relay_starts() {
+        let b = bench();
+        let r = b.request(&proxied(), false);
+        let mut running = b.start(&r).await.unwrap();
+        let leaf = format!("{UNIT}/{LAUNCH_CGROUP}{}/{PASTA_CGROUP}", b.hex());
+        let calls = b.cgroup.calls();
+        assert!(
+            calls.contains(&CgroupCall::Child(leaf.clone())),
+            "{calls:?}"
+        );
+        assert!(calls.contains(&CgroupCall::Adopt(leaf, super::fake::FAKE_PASTA)));
+        assert_eq!(
+            b.proc.adopted(),
+            [b.dir().join(crate::podman::conf::RUNROOT).join(PASTA_PID)]
+        );
+        running.kill().await;
+        b.assert_ended();
+
+        let mut b = bench();
+        b.podman.proc = Arc::new(RecordingProc::default().without_pasta());
+        let r = b.request(&proxied(), false);
+        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert!(b.verbs().iter().any(|v| v == "init"));
+        assert!(
+            !b.relay_spawned(),
+            "no relay without pasta beneath the launch"
+        );
+        assert_eq!(b.network_removals(), 2);
+
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        assert!(b.proc.adopted().is_empty());
+        running.kill().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_that_changes_owner_before_the_relay_is_refused() {
+        thread_local! {
+            static OWNER: std::cell::Cell<u32> = const { std::cell::Cell::new(PROXY_UID) };
+        }
+        let mut b = bench();
+        b.podman.listener_owner = |_| Ok(OWNER.with(std::cell::Cell::get));
+        b.podman
+            .switches
+            .on(Step::Relay, || OWNER.with(|o| o.set(PROXY_UID + 1)));
+        let r = b.request(&proxied(), false);
+        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert!(b.verbs().iter().any(|v| v == "init"));
+        assert!(!b.relay_spawned());
+        assert_eq!(b.network_removals(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proxied_launch_without_a_tool_identity_is_refused_before_the_network() {
+        let b = bench();
+        let r = b.request(&proxied(), false);
+        let lc = maknae_launch_gate::suite::credentials([1; 16]);
+        let credentials = lc.lock_in_ram(&RamLocks::traced(None).0).unwrap();
+        let refused = b
+            .podman
+            .start(LaunchRequest {
+                admitted: &r.admitted,
+                signed: &r.signed,
+                credentials: &credentials,
+                inputs: &r.inputs,
+                workspace: Some(&r.workspace),
+            })
+            .await;
+        assert!(matches!(refused, Err(TargetError::Placement)));
+        assert!(
+            !b.verbs().iter().any(|v| v.starts_with("network")),
+            "{:?}",
+            b.verbs()
+        );
     }
 }

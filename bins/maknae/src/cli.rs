@@ -728,7 +728,7 @@ fn payload_kind(p: &Payload) -> &'static str {
         Payload::BoardCleared(_) => "board cleared",
         Payload::BoardListing(_) => "board listing",
         Payload::BoardSeen => "board seen",
-        Payload::ToolPermitted => "tool permitted",
+        Payload::ToolPermitted { .. } => "tool permitted",
         Payload::ToolPermittedProxy { .. } => "tool permitted",
         Payload::WebPermitted { .. } => "web permitted",
     }
@@ -1779,7 +1779,7 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
         | (v, p @ Payload::BoardSeen)
         | (
             v,
-            p @ (Payload::ToolPermitted
+            p @ (Payload::ToolPermitted { .. }
             | Payload::ToolPermittedProxy { .. }
             | Payload::WebPermitted { .. }),
         ) => Err(format!(
@@ -3898,11 +3898,15 @@ mod tests {
                 "board listing",
             ),
             (Payload::BoardSeen, "board seen"),
-            (Payload::ToolPermitted, "tool permitted"),
+            (Payload::ToolPermitted { pull: None }, "tool permitted"),
             (
                 Payload::ToolPermittedProxy {
                     identity: maknae_proto::ProxyIdentityHex::new(maknae_io::Zeroizing::new(
                         "0".repeat(64),
+                    ))
+                    .unwrap(),
+                    pull: maknae_proto::ProxyIdentityHex::new(maknae_io::Zeroizing::new(
+                        "1".repeat(64),
                     ))
                     .unwrap(),
                 },

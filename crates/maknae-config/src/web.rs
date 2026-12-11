@@ -57,21 +57,12 @@ fn bound(entries: &[(String, Value)], key: &str) -> Result<u64, ConfigError> {
 }
 
 fn proxy(entries: &[(String, Value)]) -> Result<SocketAddr, ConfigError> {
-    let text = match entries.iter().find(|(k, _)| k == "proxy") {
-        None => return Err(invalid("web.proxy: required")),
-        Some((_, Value::Str(s))) => s,
-        Some(_) => return Err(invalid("web.proxy: not a string")),
-    };
-    let addr: SocketAddr = text
-        .parse()
-        .map_err(|_| invalid("web.proxy: not an ip:port"))?;
-    if !addr.ip().is_loopback() {
-        return Err(invalid("web.proxy: not a loopback address"));
+    match entries.iter().find(|(k, _)| k == "proxy") {
+        None => Err(invalid("web.proxy: required")),
+        Some((_, v)) => {
+            crate::proxy_cfg::loopback_proxy_addr(v, "web.proxy", false, ConfigError::InvalidWeb)
+        }
     }
-    if addr.port() == 0 {
-        return Err(invalid("web.proxy: port is zero"));
-    }
-    Ok(addr)
 }
 
 fn sites(entries: &[(String, Value)]) -> Result<Vec<Site>, ConfigError> {
@@ -339,6 +330,20 @@ mod tests {
         );
         let one = with("timeout_ms", Some(Value::Int(1)));
         assert_eq!(web_from_section(Some(&one)).unwrap().unwrap().timeout_ms, 1);
+    }
+
+    #[test]
+    fn web_proxy_still_accepts_ipv6_loopback() {
+        let v6 = with("proxy", Some(s("[::1]:8899")));
+        assert_eq!(
+            web_from_section(Some(&v6)).unwrap().unwrap().proxy,
+            "[::1]:8899".parse().unwrap()
+        );
+        let other = with("proxy", Some(s("127.0.0.2:8899")));
+        assert_eq!(
+            web_from_section(Some(&other)).unwrap().unwrap().proxy,
+            "127.0.0.2:8899".parse().unwrap()
+        );
     }
 
     #[test]

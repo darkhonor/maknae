@@ -1656,6 +1656,7 @@ fn agents(pairs: &[(&str, u32)]) -> maknae_kernel::AgentAdmission {
         mutations: Default::default(),
         proxies: Arc::new(maknae_kernel::ProxyIdentities::new(64, 64)),
         web: None,
+        pulls: maknae_kernel::AgentAdmission::none().pulls,
     }
 }
 

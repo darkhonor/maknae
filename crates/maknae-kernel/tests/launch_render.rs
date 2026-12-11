@@ -12,9 +12,13 @@ const WS: &str = "/var/lib/maknae-agents/hobi/tasks/users/1000";
 const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 const SHAPED: &str = r#"schema_version: 1
+credential_classes:
+  harbor-pull:
+    kind: github-machine-user
+    source: stored
 tools:
   sentinel-807-shaped:
-    image: { ref: "ghcr.io/example/maknae-rust-build@sha256:0000000000000000000000000000000000000000000000000000000000000000" }
+    image: { ref: "ghcr.io/example/maknae-rust-build@sha256:0000000000000000000000000000000000000000000000000000000000000000", credential: harbor-pull }
     isolation: container
     executes_workspace: false
     network: none
@@ -170,7 +174,13 @@ fn layout() -> Layout {
     }
 }
 
-fn go(ob: &WireObligation, placement: &PlacementView) -> Result<Vec<String>, RenderRefusal> {
+const NETWORK: &str = "maknae-00112233445566778899aabbccddeeff";
+
+fn go_on(
+    ob: &WireObligation,
+    placement: &PlacementView,
+    network: Option<&str>,
+) -> Result<Vec<String>, RenderRefusal> {
     render(
         ob,
         &Baseline::new(2001, 2001, true),
@@ -178,8 +188,14 @@ fn go(ob: &WireObligation, placement: &PlacementView) -> Result<Vec<String>, Ren
         placement,
         &MaskSet::default(),
         "maknae-l-1",
+        network,
     )
     .map(|args| args.into_iter().map(|a| a.into_string().unwrap()).collect())
+}
+
+fn go(ob: &WireObligation, placement: &PlacementView) -> Result<Vec<String>, RenderRefusal> {
+    let proxied = text(ob, "network.via") == maknae_proto::launch::VIA_PROXY;
+    go_on(ob, placement, proxied.then_some(NETWORK))
 }
 
 fn text<'a>(ob: &'a WireObligation, key: &str) -> &'a str {
@@ -207,6 +223,14 @@ fn every_key_of_a_sealed_obligation_is_classified() {
             seen.insert(key.clone());
         }
     }
+    let shaped = &fixtures()[4];
+    assert_eq!(text(shaped, "image.credential"), "harbor-pull");
+    assert_eq!(text(shaped, "image.credential.source"), "stored");
+    assert_eq!(
+        shaped.params.get("image.credential.delivery"),
+        Some(&WireAttr::Set(vec!["pull".to_string()]))
+    );
+    assert_eq!(text(shaped, "image.credential.server"), "ghcr.io");
     let forge_only = [
         "credential.source",
         "credential.server",
@@ -266,10 +290,9 @@ fn podman_render_matches_the_obligation() {
     assert_eq!(got[got.len() - argv.len() - 1], "gh");
 
     let issues = &fixtures[3];
-    assert_eq!(
-        go(issues, &PlacementView::default()),
-        Err(RenderRefusal::Relay)
-    );
+    let got = go(issues, &PlacementView::default()).unwrap();
+    assert!(got.contains(&format!("--network={NETWORK}")), "{got:?}");
+    assert!(got.contains(&"--http-proxy=false".to_string()));
 }
 
 #[test]
@@ -329,8 +352,8 @@ fn podman_render_refuses_what_it_cannot_launch() {
     let post = &fixtures[0];
     assert_eq!(text(post, "network.via"), "maknae-proxy");
     assert_eq!(
-        go(post, &PlacementView::default()),
-        Err(RenderRefusal::Relay)
+        go_on(post, &PlacementView::default(), None),
+        Err(RenderRefusal::Malformed("network.via"))
     );
     let mut vm = fixtures[2].clone();
     vm.params
@@ -347,4 +370,36 @@ fn podman_render_refuses_what_it_cannot_launch() {
     );
     assert!(text(&fixtures[2], "image.ref").ends_with(DIGEST));
     assert_eq!(list(post, "workspace.mask"), ["/**/.env".to_string()]);
+}
+
+#[test]
+fn the_launch_keys_the_gate_checks_are_the_keys_the_kernel_signs() {
+    use maknae_proto::launch as proto;
+    use maknae_security::tool_launch as signed;
+    for (gate, kernel) in [
+        (proto::CREDENTIAL_SOURCE, signed::CREDENTIAL_SOURCE),
+        (proto::CREDENTIAL_SERVER, signed::CREDENTIAL_SERVER),
+        (proto::CREDENTIAL_DELIVERY, signed::CREDENTIAL_DELIVERY),
+        (proto::OWN_FORGE, signed::OWN_FORGE),
+        (proto::IMAGE_CREDENTIAL, signed::IMAGE_CREDENTIAL),
+        (
+            proto::IMAGE_CREDENTIAL_DELIVERY,
+            signed::IMAGE_CREDENTIAL_DELIVERY,
+        ),
+        (proto::PULL, signed::PULL),
+        (proto::NETWORK_VIA, signed::NETWORK_VIA),
+        (proto::INVOCATION_ID, signed::INVOCATION_ID),
+        (proto::DEADLINE, signed::DEADLINE),
+        (proto::ISSUED, signed::ISSUED),
+        (proto::TASK, signed::TASK),
+        (proto::SUBJECT_UID, signed::SUBJECT_UID),
+        (proto::WORKSPACE_ROOT, signed::WORKSPACE_ROOT),
+        (proto::WORKSPACE_DEV, signed::WORKSPACE_DEV),
+        (proto::WORKSPACE_INO, signed::WORKSPACE_INO),
+        (proto::FILES_PATH, signed::FILES_PATH),
+        (proto::STDIN_SHA256, signed::STDIN_SHA256),
+        (proto::FILES_SHA256, signed::FILES_SHA256),
+    ] {
+        assert_eq!(gate, kernel);
+    }
 }

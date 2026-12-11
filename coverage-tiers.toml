@@ -311,6 +311,9 @@ files = [
   # #806: `launch.yaml`, the launch helper's site settings; a mis-parse admits an
   # unencrypted-swap host the default refuses.
   "crates/maknae-config/src/launch_file.rs",
+  # #808: the `registries` section and the one resolver the kernel and the launch
+  # helper both call; a mis-parse sends a pull, or its pull identity, to the wrong host.
+  "crates/maknae-config/src/registries.rs",
   # #240a: the deputy's decision — bounds containment and shape admission, and
   # the absence of any path by which it could chain to another call.
   "crates/maknae-deputy/src/handle.rs",
@@ -579,6 +582,7 @@ files = [
   "bins/maknae-launch/src/serve.rs",
   "bins/maknae-launch/src/start.rs",
   "bins/maknae-launch/src/target.rs",
+  "bins/maknae-launch/src/target/scripted.rs",
   # #807: the Podman renderer and configuration writer. A defect renders a flag the sandbox
   # baseline forbids, mounts a path the obligation did not sign, or lets the subject's
   # environment or a default configuration reach the runtime.
@@ -596,6 +600,14 @@ files = [
   # #807: the image store and image checks. A defect runs an image whose signature or SBOM
   # the site or the entry requires unverified, or verifies against a key the site did not name.
   "bins/maknae-launch/src/podman/image.rs",
+  # #808: the proxy check before a pull. A defect sends a launch's identities to a listener
+  # that is not maknae-proxy's, or to an address the kernel did not sign.
+  "bins/maknae-launch/src/podman/proxy.rs",
+  # #808: the relay and the per-launch network. A defect gives a proxied tool a route other
+  # than the relay to maknae-proxy, leaves the relay or the network behind, or lets the relay
+  # outlive its launch's cgroup.
+  "bins/maknae-launch/src/relay.rs",
+  "bins/maknae-launch/src/podman/network.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -1432,9 +1444,9 @@ env_bound = "target_os:linux"
 why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
-path = "bins/maknae-launch/src/target.rs"
+path = "bins/maknae-launch/src/target/scripted.rs"
 env_bound = "target_os:linux"
-why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#808: the scripted test target is compiled only on Linux with test-support, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-launch/src/podman/probe.rs"
@@ -1445,11 +1457,6 @@ why = "#807: the probe is part of the launch helper, which is built only on Linu
 path = "bins/maknae-launch/src/podman/target.rs"
 env_bound = "target_os:linux"
 why = "#807: the Podman target is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
-
-[[env_bound_override]]
-path = "bins/maknae-launch/src/podman/image.rs"
-env_bound = "target_os:linux"
-why = "#807: the image checks are part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for them. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-io/src/container.rs"
@@ -1745,6 +1752,11 @@ why = "#566: method_of returns None only for a RequestKind beyond Tunnel and For
 path = "bins/maknae-launch/src/main.rs"
 anchor = "Ok(()) => ExitCode::SUCCESS,"
 why = "run returns Ok only when the helper has served and gone idle, which needs the root-owned /etc/maknae a test cannot create; every check run makes before that is reached through boot.rs and serve.rs, which are T1 and tested"
+
+[[exception]]
+path = "bins/maknae-launch/src/relay.rs"
+anchor = "maknae_io::deny_core_dumps().map_err("
+why = "the relay subcommand's deny_core_dumps fails only when the kernel refuses this process's own setrlimit or prctl; its error mapping is a message. deny_core_dumps itself is tested in maknae-io"
 
 [[exception]]
 path = "bins/maknae-launch/src/start.rs"

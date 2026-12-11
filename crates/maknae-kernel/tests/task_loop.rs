@@ -272,6 +272,7 @@ fn world_under(
         mutations: Default::default(),
         proxies: Arc::new(maknae_kernel::ProxyIdentities::new(64, 64)),
         web: None,
+        pulls: maknae_kernel::AgentAdmission::none().pulls,
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -582,6 +583,7 @@ impl World {
                 mutations: Default::default(),
                 proxies: Arc::new(maknae_kernel::ProxyIdentities::new(64, 64)),
                 web: None,
+                pulls: maknae_kernel::AgentAdmission::none().pulls,
             },
             clock: self.clock.clone(),
             blobs: self.blobs.clone(),
@@ -2557,7 +2559,7 @@ async fn an_agents_configured_call_that_cites_no_task_is_refused() {
         .await;
     assert!(
         got.as_ref()
-            .is_some_and(|r| matches!(r, RespResult::Ok(Payload::ToolPermitted))),
+            .is_some_and(|r| matches!(r, RespResult::Ok(Payload::ToolPermitted { pull: Some(_) }))),
         "{got:?} {:?}",
         reasons(&records)
     );
@@ -2659,7 +2661,10 @@ async fn a_cited_configured_call_carries_the_task_into_its_obligation() {
     let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
     let answer = maknae_proto::decode_response(&frame).unwrap();
     assert!(
-        matches!(answer.result, RespResult::Ok(Payload::ToolPermitted)),
+        matches!(
+            answer.result,
+            RespResult::Ok(Payload::ToolPermitted { pull: Some(_) })
+        ),
         "{answer:?} {:?}",
         reasons(&records)
     );
@@ -2825,7 +2830,10 @@ async fn a_task_stopped_while_its_call_waits_to_be_decided_is_issued_nothing() {
     release.send(()).unwrap();
     let first = first.await.unwrap();
     assert!(
-        matches!(first, Some(RespResult::Ok(Payload::ToolPermitted))),
+        matches!(
+            first,
+            Some(RespResult::Ok(Payload::ToolPermitted { pull: Some(_) }))
+        ),
         "{first:?} {:?}",
         reasons(&first_records)
     );
@@ -2931,7 +2939,7 @@ async fn a_bound_shape_call_answers_a_signed_launch_of_its_rendered_argv() {
         let mut cursor = &raw[..];
         let frame = common::read_frame(&mut cursor, 1 << 20).await.unwrap();
         let answer = maknae_proto::decode_response(&frame).unwrap();
-        let RespResult::Ok(Payload::ToolPermittedProxy { identity }) = &answer.result else {
+        let RespResult::Ok(Payload::ToolPermittedProxy { identity, .. }) = &answer.result else {
             panic!("{case}: {answer:?} {:?}", tool_records(&records));
         };
         let identity = identity.clone();

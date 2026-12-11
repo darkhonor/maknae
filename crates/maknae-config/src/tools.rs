@@ -2,6 +2,7 @@
 
 use crate::argpattern::{ArgPattern, DenyArg};
 use crate::grammar::{ArgvToken, ForgeNeed, GrammarSet, Shape};
+use crate::registries::{image_registry, validate_image_ref};
 use crate::{ConfigError, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -70,6 +71,16 @@ pub enum CredentialSource {
     Stored,
 }
 
+impl CredentialSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CredentialSource::MintedPerTask => "minted-per-task",
+            CredentialSource::MintedPerInvocation => "minted-per-invocation",
+            CredentialSource::Stored => "stored",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialNarrowing {
     Provider,
@@ -130,6 +141,7 @@ pub struct ToolImage {
     pub reference: String,
     pub signature: Option<ToolVerify>,
     pub sbom: Option<ToolVerify>,
+    pub credential: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1036,13 +1048,11 @@ fn parse_class(name: &str, v: &Value) -> Result<CredentialClass, String> {
                 v,
                 "source",
                 &[
-                    ("minted-per-task", CredentialSource::MintedPerTask),
-                    (
-                        "minted-per-invocation",
-                        CredentialSource::MintedPerInvocation,
-                    ),
-                    ("stored", CredentialSource::Stored),
-                ],
+                    CredentialSource::MintedPerTask,
+                    CredentialSource::MintedPerInvocation,
+                    CredentialSource::Stored,
+                ]
+                .map(|s| (s.as_str(), s)),
             )
         })
         .transpose()?;
@@ -1165,36 +1175,16 @@ fn parse_class(name: &str, v: &Value) -> Result<CredentialClass, String> {
     })
 }
 
+pub const DELIVERY_GIT_CREDENTIAL_FILE: &str = "git-credential-file";
+pub const DELIVERY_ENV_PREFIX: &str = "env:";
+
 fn delivery_ok(d: &str) -> bool {
-    d == "git-credential-file"
-        || d.strip_prefix("env:").is_some_and(|n| {
+    d == DELIVERY_GIT_CREDENTIAL_FILE
+        || d.strip_prefix(DELIVERY_ENV_PREFIX).is_some_and(|n| {
             !n.is_empty()
                 && n.bytes()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         })
-}
-
-/// `<registry>/<name>@sha256:<64 lowercase hex>`, where the registry is a host (it holds a
-/// `.` or `:`, or is `localhost`), so no short-name alias or search list can choose it.
-pub fn image_ref_ok(r: &str) -> bool {
-    let Some((name, digest)) = r.split_once("@sha256:") else {
-        return false;
-    };
-    if docker_hub_rewrite(name).is_some() {
-        return false;
-    }
-    let slash = |c: char| c == '/';
-    let first = name.split(slash).next().unwrap_or_default();
-    let last = name.rsplit(slash).next().unwrap_or_default();
-    name.contains('/')
-        && (first.contains(['.', ':']) || first == "localhost")
-        && !last.is_empty()
-        && !name.contains(char::is_whitespace)
-        && !name.contains('@')
-        && digest.len() == 64
-        && digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn docker_hub_rewrite(name: &str) -> Option<String> {
@@ -1276,7 +1266,9 @@ fn parse_entry(
     let description = get(map, "description")
         .map(|v| text(v, "description").map(str::to_string))
         .transpose()?;
-    let image = get(map, "image").map(parse_image).transpose()?;
+    let image = get(map, "image")
+        .map(|v| parse_image(v, classes))
+        .transpose()?;
     let isolation = get(map, "isolation").map_or(Ok(ToolIsolation::Container), |v| {
         choice(v, "isolation", &ToolIsolation::ALL.map(|t| (t.as_str(), t)))
     })?;
@@ -1295,19 +1287,10 @@ fn parse_entry(
     let volumes = get(map, "volumes").map_or(Ok(BTreeMap::new()), parse_volumes)?;
     let ephemeral = get(map, "ephemeral").map_or(Ok(Vec::new()), parse_ephemeral)?;
     separate_mounts(&volumes, &ephemeral)?;
-    let credential = match get(map, "credential") {
-        None => None,
-        Some(v) => match text(v, "credential")? {
-            "none" => None,
-            class => match classes.get(class) {
-                None => return Err(format!("credential class `{class}` is not defined")),
-                Some(Err(why)) => {
-                    return Err(format!("credential class `{class}` is disabled: {why}"))
-                }
-                Some(Ok(_)) => Some(class.to_string()),
-            },
-        },
-    };
+    let credential = get(map, "credential")
+        .map(|v| credential_class(v, "credential", classes))
+        .transpose()?
+        .flatten();
     let output_to_model = choice(
         get(map, "output_to_model").ok_or("output_to_model is required")?,
         "output_to_model",
@@ -1375,8 +1358,26 @@ fn parse_entry(
     ))
 }
 
-fn parse_image(v: &Value) -> Result<ToolImage, String> {
-    let m = fields(v, "image", &["ref", "verify"])?;
+fn credential_class(
+    v: &Value,
+    what: &str,
+    classes: &BTreeMap<&str, Result<CredentialClass, String>>,
+) -> Result<Option<String>, String> {
+    match text(v, what)? {
+        "none" => Ok(None),
+        class => match classes.get(class) {
+            None => Err(format!("credential class `{class}` is not defined")),
+            Some(Err(why)) => Err(format!("credential class `{class}` is disabled: {why}")),
+            Some(Ok(_)) => Ok(Some(class.to_string())),
+        },
+    }
+}
+
+fn parse_image(
+    v: &Value,
+    classes: &BTreeMap<&str, Result<CredentialClass, String>>,
+) -> Result<ToolImage, String> {
+    let m = fields(v, "image", &["ref", "verify", "credential"])?;
     let reference = text(get(m, "ref").ok_or("image.ref is required")?, "image.ref")?;
     if let Some((written, digest)) = reference
         .split_once("@sha256:")
@@ -1386,11 +1387,7 @@ fn parse_image(v: &Value) -> Result<ToolImage, String> {
             "image.ref `{reference}` is not the name containers/image reads it as; write `{written}@sha256:{digest}`"
         ));
     }
-    if !image_ref_ok(reference) {
-        return Err(format!(
-            "image.ref `{reference}` must be `<registry>/<name>@sha256:<64 lowercase hex>`"
-        ));
-    }
+    validate_image_ref(reference).map_err(|why| format!("image.ref: {why}"))?;
     let verify = |m: &Fields, key: &str| {
         get(m, key)
             .map(|v| choice(v, key, &ToolVerify::ALL.map(|t| (t.as_str(), t))))
@@ -1403,10 +1400,18 @@ fn parse_image(v: &Value) -> Result<ToolImage, String> {
             (verify(vm, "signature")?, verify(vm, "sbom")?)
         }
     };
+    let credential = get(m, "credential")
+        .map(|v| credential_class(v, "image.credential", classes))
+        .transpose()?
+        .flatten();
+    if credential.is_some() {
+        image_registry(reference).map_err(|e| format!("image.credential: {e}"))?;
+    }
     Ok(ToolImage {
         reference: reference.to_string(),
         signature,
         sbom,
+        credential,
     })
 }
 
@@ -1936,12 +1941,10 @@ mod tests {
             assert!(c.entry(SENTINEL).is_none(), "{bad}");
             assert!(reason(&c, SENTINEL).contains("image.ref"), "{bad}");
         }
-        for ok in [
-            format!("localhost/x@sha256:{DIGEST}"),
-            format!("reg:5000/x/y@sha256:{DIGEST}"),
-        ] {
-            assert!(image_ref_ok(&ok), "{ok}");
-        }
+        assert_eq!(
+            validate_image_ref(&format!("reg:5000/x/y@sha256:{DIGEST}")),
+            Ok(())
+        );
         let ok = format!("registry.example/x@sha256:{DIGEST}");
         let c = catalog(&doc(
             "  {}\n",
@@ -1967,6 +1970,50 @@ mod tests {
             ),
         ));
         assert_eq!(c.entry("explicit-none").unwrap().credential, None);
+    }
+
+    #[test]
+    fn an_image_credential_parses() {
+        let classes = "  harbor-pull:\n    kind: github-machine-user\n";
+        let c = catalog(&doc(
+            classes,
+            &format!(
+                "  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"{IMAGE}\", credential: harbor-pull }}\n    output_to_model: redacted\n"
+            ),
+        ));
+        let image = c.entry(SENTINEL).unwrap().image.as_ref().unwrap();
+        assert_eq!(image.credential.as_deref(), Some("harbor-pull"));
+        assert_eq!(
+            c.entry("good").unwrap().image.as_ref().unwrap().credential,
+            None
+        );
+    }
+
+    #[test]
+    fn an_unknown_image_credential_class_is_refused() {
+        let c = catalog(&doc(
+            "  {}\n",
+            &format!(
+                "  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"{IMAGE}\", credential: missing-class }}\n    output_to_model: redacted\n"
+            ),
+        ));
+        assert!(c.entry(SENTINEL).is_none());
+        assert!(reason(&c, SENTINEL).contains("missing-class"));
+        let c = catalog(&doc(
+            "  {}\n",
+            &format!(
+                "  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"{IMAGE}\", credential: none }}\n    output_to_model: redacted\n"
+            ),
+        ));
+        assert_eq!(
+            c.entry(SENTINEL)
+                .unwrap()
+                .image
+                .as_ref()
+                .unwrap()
+                .credential,
+            None
+        );
     }
 
     #[test]
@@ -3045,16 +3092,11 @@ mod tests {
     fn image_ref_names_a_registry_host_first() {
         for bad in ["example/x", "library/rust", "a/b/c"] {
             let r = format!("{bad}@sha256:{DIGEST}");
-            assert!(!image_ref_ok(&r), "{r}");
+            assert!(validate_image_ref(&r).is_err(), "{r}");
         }
-        for good in [
-            "localhost/x",
-            "registry.example/x",
-            "reg:5000/x",
-            "ghcr.io/a/b",
-        ] {
+        for good in ["registry.example/x", "reg:5000/x", "ghcr.io/a/b"] {
             let r = format!("{good}@sha256:{DIGEST}");
-            assert!(image_ref_ok(&r), "{r}");
+            assert_eq!(validate_image_ref(&r), Ok(()), "{r}");
         }
     }
 
@@ -3062,7 +3104,7 @@ mod tests {
     fn a_one_component_docker_hub_name_is_refused_with_the_library_form() {
         for bad in ["docker.io/alpine", "index.docker.io/alpine"] {
             let r = format!("{bad}@sha256:{DIGEST}");
-            assert!(!image_ref_ok(&r), "{r}");
+            assert!(validate_image_ref(&r).is_err(), "{r}");
         }
         for good in [
             "docker.io/library/alpine",
@@ -3070,7 +3112,7 @@ mod tests {
             "quay.io/alpine",
         ] {
             let r = format!("{good}@sha256:{DIGEST}");
-            assert!(image_ref_ok(&r), "{r}");
+            assert_eq!(validate_image_ref(&r), Ok(()), "{r}");
         }
         let c = catalog(&doc(
             "  {}\n",
@@ -3092,7 +3134,7 @@ mod tests {
             ("index.docker.io/acme/tool", "docker.io/acme/tool"),
         ] {
             let r = format!("{bad}@sha256:{DIGEST}");
-            assert!(!image_ref_ok(&r), "{r}");
+            assert!(validate_image_ref(&r).is_err(), "{r}");
             let c = catalog(&doc(
                 "  {}\n",
                 &format!("  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"{r}\" }}\n    output_to_model: redacted\n    commands:\n      echo: {{ subcommands: [\"hi *\"] }}\n"),
@@ -3101,6 +3143,30 @@ mod tests {
             assert!(
                 reason(&c, SENTINEL).contains(&format!("write `{write}@sha256:{DIGEST}`")),
                 "{}",
+                reason(&c, SENTINEL)
+            );
+        }
+    }
+
+    #[test]
+    fn an_image_ref_is_read_by_the_registries_grammar() {
+        for bad in [
+            "quay.io:443/a/b",
+            "localhost:5000/a/b",
+            "127.0.0.1:5000/a/b",
+            "Quay.io/a/b",
+            "localhost/x",
+        ] {
+            let r = format!("{bad}@sha256:{DIGEST}");
+            let c = catalog(&doc(
+                "  {}\n",
+                &format!("  {SENTINEL}:\n    executes_workspace: false\n    image: {{ ref: \"{r}\" }}\n    output_to_model: redacted\n"),
+            ));
+            assert!(c.entry(SENTINEL).is_none(), "{r}");
+            let why = crate::validate_image_ref(&r).unwrap_err();
+            assert!(
+                reason(&c, SENTINEL).contains(&why),
+                "{r}: {}",
                 reason(&c, SENTINEL)
             );
         }

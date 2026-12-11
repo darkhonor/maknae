@@ -9,17 +9,20 @@ use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_io::placement::private_dir;
 use maknae_io::program::{command_clean, Program};
 use maknae_io::{AnchorRequired, MaknaeSecretBytes, RamLocks, StrategyPref, Zeroizing};
-use maknae_launch::boot::{boot, sweep, GateInputs, Host, CONTROLLERS, LAUNCHES, SOCKET};
+use maknae_launch::boot::{
+    boot, sweep, GateInputs, Host, CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, SOCKET,
+};
 use maknae_launch::podman::conf::{
-    config_tree, registries_conf_with_insecure_local, spawn_env, ConfigEntry, Roots, SpawnDirs,
-    POLICY, POLICY_COSIGN, POLICY_GPG, REGISTRIES_CONF,
+    config_tree, registries_conf_with_plain_http, spawn_env, ConfigEntry, Roots, SpawnDirs, POLICY,
+    POLICY_COSIGN, POLICY_GPG, REGISTRIES_CONF,
 };
 use maknae_launch::podman::exec::{HostExec, HostProc};
+use maknae_launch::podman::network::PASTA_CGROUP;
 use maknae_launch::podman::render::{Baseline, PIDS_LIMIT};
 use maknae_launch::podman::runtime::REGISTRY_DROP_INS;
 use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
 use maknae_launch::podman::target::{
-    Places, Podman, Proc, Step, Switches, PULL_TMP, STORAGE, STORE_TMP, VOLUMES,
+    Places, Podman, Proc, Site, Step, Switches, PULL_TMP, STORAGE, STORE_TMP, VOLUMES,
 };
 use maknae_launch::serve::{peer_uid, serve, ServeError};
 use maknae_launch_gate::suite::{rig, Rig, MINUTE};
@@ -27,6 +30,7 @@ use maknae_launch_gate::{LaunchExit, LaunchInputs, Launched, Launcher};
 use maknae_loop::helper::HelperLauncher;
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{InvocationId, WireAttr, WireObligation};
+use maknae_security::tool_launch;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -63,7 +67,6 @@ struct Shared {
     store_runroot: PathBuf,
     store_tmp: PathBuf,
     keys: PathBuf,
-    port: u16,
     live: String,
     alias: String,
     unsigned: String,
@@ -72,8 +75,12 @@ struct Shared {
 }
 
 fn label(path: &Path) {
+    label_as(path, "container_file_t");
+}
+
+fn label_as(path: &Path, label: &str) {
     let out = std::process::Command::new("/usr/bin/chcon")
-        .args(["-R", "-t", "container_file_t"])
+        .args(["-R", "-t", label])
         .arg(path)
         .output()
         .unwrap();
@@ -98,11 +105,229 @@ fn free_port() -> u16 {
 }
 
 fn harness_env(base: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
-    spawn_env(&SpawnDirs {
+    let mut env = spawn_env(&SpawnDirs {
         config: base.join("config"),
         runtime: base.join("xdg"),
         tmp: base.join("tmp"),
+    });
+    env.extend(stand_in().env(SETUP));
+    env
+}
+
+const SETUP: &str = "sentinel-808-setup";
+
+/// What the stand-in for maknae-proxy saw: the authority asked for and the Basic login.
+#[derive(Clone, Debug)]
+struct Seen {
+    authority: String,
+    login: Option<(String, String)>,
+    peer_uid: Option<u32>,
+}
+
+/// maknae-proxy's stand-in on loopback. The run's registry is named by a LAN address on which
+/// nothing listens and is reached only through here, so a pull that bypasses the proxy fails.
+struct StandIn {
+    addr: std::net::SocketAddr,
+    registry: String,
+    registry_local: std::net::SocketAddr,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl StandIn {
+    fn env(&self, password: &str) -> Vec<(&'static str, std::ffi::OsString)> {
+        let url = format!(
+            "http://{}:{password}@{}",
+            maknae_io::credential::PROXY_USER,
+            self.addr
+        );
+        ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"]
+            .into_iter()
+            .map(|k| (k, url.clone().into()))
+            .chain([("NO_PROXY", "".into()), ("no_proxy", "".into())])
+            .collect()
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn assert_every_request_logged_in(&self) {
+        for seen in self.seen() {
+            let user = seen.login.as_ref().map(|(u, _)| u.as_str());
+            assert_eq!(
+                user,
+                Some(maknae_io::credential::PROXY_USER),
+                "{}: no Proxy-Authorization: Basic",
+                seen.authority
+            );
+        }
+    }
+}
+
+fn lan_ip() -> std::net::Ipv4Addr {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("192.0.2.1:9").unwrap();
+    match probe.local_addr().unwrap().ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip,
+        other => panic!("no LAN IPv4 address for the run's registry: {other}"),
+    }
+}
+
+fn stand_in() -> &'static StandIn {
+    static STAND_IN: OnceLock<StandIn> = OnceLock::new();
+    STAND_IN.get_or_init(|| {
+        let lan = lan_ip();
+        let unbound = std::net::TcpListener::bind((lan, 0)).unwrap();
+        let registry = unbound.local_addr().unwrap().to_string();
+        drop(unbound);
+        let registry_local = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (route, log) = ((registry.clone(), registry_local), Arc::clone(&seen));
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let (route, log) = (route.clone(), Arc::clone(&log));
+                std::thread::spawn(move || proxied(client, &route, &log));
+            }
+        });
+        StandIn {
+            addr,
+            registry,
+            registry_local,
+            seen,
+        }
     })
+}
+
+fn basic_login(head: &str) -> Option<(String, String)> {
+    use base64::Engine;
+    let value = head.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case("proxy-authorization")
+            .then(|| v.trim().strip_prefix("Basic ").map(str::to_owned))
+            .flatten()
+    })?;
+    let plain = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .ok()?;
+    let (user, password) = std::str::from_utf8(&plain).ok()?.split_once(':')?;
+    Some((user.to_owned(), password.to_owned()))
+}
+
+fn pipe(mut from: std::net::TcpStream, mut to: std::net::TcpStream) {
+    let _ = std::io::copy(&mut from, &mut to);
+    let _ = to.shutdown(std::net::Shutdown::Both);
+    let _ = from.shutdown(std::net::Shutdown::Both);
+}
+
+/// One request per connection: a CONNECT tunnel, or an absolute-form request sent on with
+/// `Connection: close`, so every request is seen.
+fn proxied(
+    mut client: std::net::TcpStream,
+    route: &(String, std::net::SocketAddr),
+    log: &Mutex<Vec<Seen>>,
+) {
+    use std::io::{Read, Write};
+    let peer_uid = match (client.peer_addr(), client.local_addr()) {
+        (Ok(peer), Ok(local)) => maknae_io::tcp_owner::tcp_owner_uid(peer, local, 1 << 20).ok(),
+        _ => None,
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        match client.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+        if buf.len() > 64 * 1024 {
+            return;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let rest = buf[end..].to_vec();
+    let mut line = head.lines().next().unwrap_or("").split(' ');
+    let (method, target) = (line.next().unwrap_or(""), line.next().unwrap_or(""));
+    let (authority, path) = match method {
+        "CONNECT" => (target.to_owned(), None),
+        _ => {
+            let Some(url) = url::Url::parse(target)
+                .ok()
+                .filter(|u| u.scheme() == "http")
+            else {
+                let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+                return;
+            };
+            let host = url.host_str().unwrap_or("").to_owned();
+            let port = url.port_or_known_default().unwrap_or(80);
+            let mut path = url.path().to_owned();
+            if let Some(q) = url.query() {
+                path.push('?');
+                path.push_str(q);
+            }
+            (format!("{host}:{port}"), Some(path))
+        }
+    };
+    let login = basic_login(&head);
+    log.lock().unwrap().push(Seen {
+        authority: authority.clone(),
+        login: login.clone(),
+        peer_uid,
+    });
+    if login.is_none() {
+        let _ = client.write_all(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"maknae\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
+    let upstream = match authority == route.0 {
+        true => std::net::TcpStream::connect(route.1),
+        false => std::net::TcpStream::connect(authority.as_str()),
+    };
+    let Ok(mut upstream) = upstream else {
+        let _ = client.write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    };
+    match path {
+        None => {
+            if client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .is_err()
+            {
+                return;
+            }
+        }
+        Some(path) => {
+            let mut sent = format!("{method} {path} HTTP/1.1\r\n");
+            for l in head.lines().skip(1).filter(|l| !l.is_empty()) {
+                let name = l.split(':').next().unwrap_or("").to_ascii_lowercase();
+                if !matches!(
+                    name.as_str(),
+                    "proxy-authorization" | "proxy-connection" | "connection" | "keep-alive"
+                ) {
+                    sent.push_str(l);
+                    sent.push_str("\r\n");
+                }
+            }
+            sent.push_str("Connection: close\r\n\r\n");
+            if upstream.write_all(sent.as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+    if upstream.write_all(&rest).is_err() {
+        return;
+    }
+    let (Ok(c2), Ok(u2)) = (client.try_clone(), upstream.try_clone()) else {
+        return;
+    };
+    std::thread::spawn(move || pipe(c2, u2));
+    pipe(upstream, client);
 }
 
 fn roots(base: &Path, root: &str, runroot: &str) -> Vec<String> {
@@ -151,11 +376,13 @@ fn podman_once(root: &str, runroot: &str, args: &[&OsStr]) -> std::process::Outp
 
 fn cosign(base: &Path, args: &[&str]) -> String {
     let home = base.join("config");
-    let env = [
+    let proxy = stand_in().env(SETUP);
+    let mut env = vec![
         ("HOME", home.as_os_str()),
         ("PATH", OsStr::new("/usr/bin:/usr/sbin")),
         ("COSIGN_PASSWORD", OsStr::new("")),
     ];
+    env.extend(proxy.iter().map(|(k, v)| (*k, v.as_os_str())));
     let mut cmd = command_clean(Program::Cosign, &env);
     cmd.current_dir(base.join("cosign")).args(args);
     ok(cmd.output().unwrap(), &format!("cosign {args:?}"))
@@ -204,17 +431,19 @@ fn shared() -> &'static Shared {
         }
         fs::set_permissions(at("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(at("keys"), fs::Permissions::from_mode(0o755)).unwrap();
-        let port = free_port();
+        let local = stand_in().registry_local;
+        let registry = stand_in().registry.clone();
         let config = at("config");
-        for entry in config_tree(&Roots::within(&base), &BTreeMap::new(), &[]) {
+        for entry in config_tree(&Roots::within(&base), &BTreeMap::new(), None, &[]) {
             match entry {
                 ConfigEntry::Dir(rel) => fs::create_dir_all(config.join(rel)).unwrap(),
                 ConfigEntry::File(rel, body) => fs::write(config.join(rel), body).unwrap(),
+                ConfigEntry::Copy { .. } => panic!("no copies without a resolution"),
             }
         }
         fs::write(
             config.join(REGISTRIES_CONF),
-            registries_conf_with_insecure_local(port),
+            registries_conf_with_plain_http(&registry),
         )
         .unwrap();
         fs::write(
@@ -227,7 +456,7 @@ fn shared() -> &'static Shared {
             ok(podman_at(&base, root, runroot, &args), &format!("{v:?}"))
         };
         let build = |v: &[&str]| run("build", "brr", v);
-        let addr = format!("REGISTRY_HTTP_ADDR=127.0.0.1:{port}");
+        let addr = format!("REGISTRY_HTTP_ADDR={local}");
         run(
             "reg",
             "regrr",
@@ -244,7 +473,7 @@ fn shared() -> &'static Shared {
             ],
         );
         let until = Instant::now() + WAIT;
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        while std::net::TcpStream::connect(local).is_err() {
             assert!(Instant::now() < until, "the registry never listened");
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -266,7 +495,7 @@ fn shared() -> &'static Shared {
             ]);
         }
         let push = |from: &str, name: &str| {
-            let repo = format!("127.0.0.1:{port}/sentinel-807/{name}");
+            let repo = format!("{registry}/sentinel-807/{name}");
             let digest = at(&format!("{name}.digest"));
             build(&[
                 "push",
@@ -324,7 +553,6 @@ fn shared() -> &'static Shared {
             store_runroot: at("rr"),
             store_tmp: at("store-tmp"),
             keys: at("keys"),
-            port,
             live,
             alias,
             unsigned,
@@ -429,8 +657,19 @@ impl Recorder {
     fn cosigns(&self) -> Vec<ExecSpec> {
         self.calls()
             .into_iter()
-            .filter(|c| c.program == Program::Cosign)
+            .filter(|c| {
+                c.program == Program::Cosign && c.args.first().is_some_and(|a| a != "version")
+            })
             .collect()
+    }
+
+    fn cosign_probes(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|c| {
+                c.program == Program::Cosign && c.args.first().is_some_and(|a| a == "version")
+            })
+            .count()
     }
 }
 
@@ -447,6 +686,11 @@ impl Exec for Recorder {
     fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
         self.0.lock().unwrap().push(spec.clone());
         HOST.spawn(spec)
+    }
+
+    fn spawn_reporting(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
+        self.0.lock().unwrap().push(spec.clone());
+        HOST.spawn_reporting(spec)
     }
 }
 
@@ -506,17 +750,20 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
     label(&ws);
     let gid = fs::metadata(&ws).unwrap().gid();
     let switches = Switches::default();
-    switches.plain_http_registry(shared.port);
+    switches.plain_http_registry(&stand_in().registry);
     let target = Arc::new(Podman {
         exec,
         proc: Arc::new(HostProc),
         cgroup: Arc::clone(&shared.cgroup) as Arc<dyn CgroupOps>,
         places,
         baseline: Baseline::new(rig.euid(), gid, true),
-        site,
+        site: Site::fixed(site),
+        cosign: Default::default(),
         drop_ins: rig.state_dir().join("drop-ins"),
         root_owner: rig.euid(),
         keys_from: shared.keys.clone(),
+        proxy_uid: maknae_io::effective_uid(),
+        listener_owner: maknae_io::tcp_owner::listener_owner_uid,
         switches: switches.clone(),
     });
     booted.listener.set_nonblocking(true).unwrap();
@@ -577,6 +824,7 @@ impl Live {
             ("volumes.path", l(&[])),
             ("entry", s("sentinel-807-live")),
             ("mode", s("open")),
+            (tool_launch::PROXY_ADDRESS, s(&stand_in().addr.to_string())),
         ] {
             ob.params.insert(k.into(), v);
         }
@@ -585,7 +833,7 @@ impl Live {
         }
         Launch {
             signed: ob,
-            credentials: LaunchCredentials::new([id; 16]),
+            credentials: maknae_launch_gate::suite::credentials([id; 16]),
         }
     }
 
@@ -648,6 +896,7 @@ impl Live {
     fn assert_clean(&self, id: u8) {
         assert!(self.launches().is_empty(), "{:?}", self.launches());
         assert!(self.cgroup_gone(id), "the launch cgroup is removed");
+        stand_in().assert_every_request_logged_in();
     }
 }
 
@@ -911,7 +1160,7 @@ async fn a_pull_stages_its_layers_off_the_runtime_tmpfs() {
         &format!("--tag={BIG}"),
         ctx.to_str().unwrap(),
     ]);
-    let repo = format!("127.0.0.1:{}/sentinel-807/big", shared().port);
+    let repo = format!("{}/sentinel-807/big", stand_in().registry);
     let digest = base.join("big.digest");
     build(&[
         "push",
@@ -1032,6 +1281,133 @@ async fn the_baseline_holds_in_the_running_container() {
     assert_eq!(limits[1], PIDS_LIMIT.to_string(), "{limits:?}");
     assert!(limits[2].starts_with("150000 100000"), "{limits:?}");
     h.assert_clean(2);
+}
+
+fn owned_processes(matching: impl Fn(&[u8]) -> bool) -> usize {
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            fs::metadata(e.path()).is_ok_and(|m| m.uid() == maknae_io::effective_uid())
+                && fs::read(e.path().join("cmdline")).is_ok_and(|c| matching(&c))
+        })
+        .count()
+}
+
+const TOOL_IDENTITY: &str = "7001abcd7001abcd7001abcd7001abcd7001abcd7001abcd7001abcd70010067";
+
+fn relays() -> usize {
+    owned_processes(|c| {
+        let mut args = c.split(|b| *b == 0);
+        args.next().is_some_and(|a| a.ends_with(b"maknae-launch")) && args.next() == Some(b"relay")
+    })
+}
+
+fn is_pasta(cmdline: &[u8]) -> bool {
+    cmdline.starts_with(b"/usr/bin/pasta") || cmdline.starts_with(b"pasta")
+}
+
+fn pastas() -> usize {
+    owned_processes(is_pasta)
+}
+
+fn pasta_cgroups() -> Vec<String> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            fs::metadata(e.path()).is_ok_and(|m| m.uid() == maknae_io::effective_uid())
+                && fs::read(e.path().join("cmdline")).is_ok_and(|c| is_pasta(&c))
+        })
+        .filter_map(|e| fs::read_to_string(e.path().join("cgroup")).ok())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman and /usr/bin/maknae-launch from this tree (.58)"]
+async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
+    let h = live();
+    // pasta_t cannot search container_file_t, and from unconfined_service_t its rootless-netns
+    // directory gets no ifconfig_var_run_t transition (#809).
+    label_as(h.runtime.path(), "user_tmp_t");
+    let (relays_before, pastas_before) = (relays(), pastas());
+    let mut credentials = maknae_launch_gate::suite::credentials([67; 16]);
+    MaknaeSecretBytes::new(Zeroizing::new(TOOL_IDENTITY.as_bytes().to_vec()))
+        .unwrap()
+        .into_delivered()
+        .deliver_as_proxy_identity(&mut credentials);
+    let registry = &stand_in().registry;
+    let port = stand_in().addr.port();
+    let script = format!(
+        "env | grep -c -E '^(HTTPS_PROXY|https_proxy)=' > proxy_vars; \
+        login=${{HTTPS_PROXY#http://}}; login=${{login%@*}}; gw=${{HTTPS_PROXY##*@}}; \
+        echo \"$gw\" > relay_at; host=${{gw%:*}}; \
+        auth=$(printf '%s' \"$login\" | base64 | tr -d '\\n'); \
+        {{ printf 'CONNECT {registry} HTTP/1.1\\r\\nHost: {registry}\\r\\nProxy-Authorization: Basic %s\\r\\n\\r\\nGET /v2/ HTTP/1.1\\r\\nHost: {registry}\\r\\nConnection: close\\r\\n\\r\\n' \"$auth\"; sleep 5; }} \
+          | nc -w 10 \"$host\" 3128 > through; \
+        nc -w 3 169.254.1.3 {port} < /dev/null && echo open > loopback; \
+        nc -w 3 \"$host\" 3129 < /dev/null && echo open > other_port; \
+        nc -w 3 {registry_host} {registry_port} < /dev/null && echo open > direct; \
+        touch probed; while [ ! -e go ]; do sleep 0.1; done; exit 0",
+        registry_host = registry.split(':').next().unwrap(),
+        registry_port = registry.rsplit(':').next().unwrap(),
+    );
+    let mut launch = h.launch(67, &script, &[]);
+    launch
+        .signed
+        .params
+        .insert("network.via".into(), s(maknae_proto::launch::VIA_PROXY));
+    launch.credentials = credentials;
+    let seen_before = stand_in().seen().len();
+    let (_l, launched) = h.started(launch).await;
+    h.wait_for("probed").await;
+    let leaf = format!("/{LAUNCH_CGROUP}{}/{PASTA_CGROUP}", Live::hex(67));
+    let held: Vec<String> = pasta_cgroups();
+    assert!(
+        !held.is_empty() && held.iter().all(|c| c.trim_end().ends_with(&leaf)),
+        "pasta is beneath the launch: {held:?}"
+    );
+    fs::write(h.ws.join("go"), b"").unwrap();
+    let exit = tokio::time::timeout(WAIT, launched.exit()).await.unwrap();
+    assert_eq!(exit.unwrap(), LaunchExit::Code(0));
+    assert_eq!(h.out("proxy_vars").trim(), "2");
+    assert!(
+        h.out("relay_at").trim().ends_with(":3128"),
+        "{}",
+        h.out("relay_at")
+    );
+    let through = h.out("through");
+    assert!(
+        through.starts_with("HTTP/1.1 200 Connection Established"),
+        "{through}"
+    );
+    assert!(through.contains("HTTP/1.1 200 OK"), "{through}");
+    let tool = Some((
+        maknae_io::credential::PROXY_USER.to_owned(),
+        TOOL_IDENTITY.to_owned(),
+    ));
+    let seen: Vec<Seen> = stand_in().seen()[seen_before..]
+        .iter()
+        .filter(|s| s.login == tool)
+        .cloned()
+        .collect();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(&seen[0].authority, registry);
+    assert_eq!(
+        seen[0].peer_uid,
+        Some(h.rig.euid()),
+        "the peer check reads the subject's uid through the relay"
+    );
+    for refused in ["loopback", "other_port", "direct"] {
+        assert_eq!(
+            h.out(refused),
+            "",
+            "{refused} is reachable from the container"
+        );
+    }
+    h.assert_clean(67);
+    assert_eq!(relays(), relays_before, "the relay is gone");
+    assert_eq!(pastas(), pastas_before, "pasta is gone");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1367,8 +1743,8 @@ async fn the_subjects_container_config_changes_nothing() {
     fs::write(
         docker.join("config.json"),
         format!(
-            "{{\"credHelpers\":{{\"127.0.0.1:{}\":\"sentinel-807\"}}}}\n",
-            shared().port
+            "{{\"credHelpers\":{{\"{}\":\"sentinel-807\"}}}}\n",
+            stand_in().registry
         ),
     )
     .unwrap();
@@ -1463,10 +1839,11 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
     fs::set_permissions(launch.join("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(launch.join("env"), b"GH_TOKEN=sentinel-807").unwrap();
     let theirs = SpawnDirs::within(&launch);
-    for entry in config_tree(&Roots::within(&launch), &BTreeMap::new(), &[]) {
+    for entry in config_tree(&Roots::within(&launch), &BTreeMap::new(), None, &[]) {
         match entry {
             ConfigEntry::Dir(rel) => fs::create_dir_all(theirs.config.join(rel)).unwrap(),
             ConfigEntry::File(rel, body) => fs::write(theirs.config.join(rel), body).unwrap(),
+            ConfigEntry::Copy { .. } => panic!("no copies without a resolution"),
         }
     }
     let env = spawn_env(&theirs);
@@ -1551,6 +1928,11 @@ async fn a_signed_image_passes_the_signature_check() {
     let (recorder, h) = recorded(site(true, false, &["site.pub"]));
     let exit = h.run(h.launch(20, "touch ran", &[])).await;
     assert_eq!(exit, LaunchExit::Code(0));
+    assert_eq!(
+        recorder.cosign_probes(),
+        1,
+        "a cosign key runs the version gate"
+    );
     assert!(h.ws.join("ran").exists());
     let pulls = recorder.pulls();
     assert_eq!(pulls.len(), 1);
@@ -1805,6 +2187,18 @@ async fn a_store_first_written_by_a_launch_leaves_no_launch_behind() {
         );
     }
     assert!(tmp.join("alive.lck").exists());
+    let proxy = stand_in();
+    proxy.assert_every_request_logged_in();
+    let launched = proxy
+        .seen()
+        .into_iter()
+        .filter(|s| s.authority == proxy.registry)
+        .filter(|s| s.login.as_ref().is_some_and(|(_, p)| p != SETUP))
+        .count();
+    assert!(
+        launched > 0,
+        "no launch's pull reached the registry through the proxy"
+    );
     let out = podman_once(
         "build",
         "brr",

@@ -1,10 +1,15 @@
 //! A signed `tool.launch` obligation, the compiled sandbox baseline, the mask set and the
 //! placement, rendered as the argv of one `podman create` (#807).
 
-use maknae_config::SLOT_FILE_DIR;
+use super::network::is_network_name;
+use maknae_config::{
+    ToolIsolation, ToolVolumeAccess, ToolVolumeScope, ToolWorkspaceAccess, SLOT_FILE_DIR,
+};
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
+use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_proto::{WireAttr, WireObligation};
+use maknae_security::tool_launch;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -15,6 +20,7 @@ pub const PIDS_LIMIT: u32 = 1024;
 pub const CONTAINER_HOME: &str = "/home/maknae";
 pub const CONTAINER_CREDENTIALS: &str = "/run/maknae/credentials";
 pub const CONTAINER_NETRC: &str = "/home/maknae/.netrc";
+const NO_NETWORK: &str = "none";
 
 pub const RESERVED: [&str; 7] = [
     "/proc",
@@ -27,58 +33,63 @@ pub const RESERVED: [&str; 7] = [
 ];
 
 pub const RENDERED: [&str; 22] = [
-    "image.ref",
-    "isolation",
-    "network.via",
-    "workspace.mode",
-    "workspace.root",
-    "workspace.mask",
-    "executes_workspace",
-    "resources.cpus",
-    "resources.memory",
-    "program",
-    "argv",
-    "stdin.sha256",
-    "files.path",
-    "files.sha256",
-    "volumes.name",
-    "volumes.access",
-    "volumes.scope",
-    "volumes.path",
-    "ephemeral.path",
-    "task.partition",
-    "task",
-    "conversation",
+    tool_launch::IMAGE_REF,
+    tool_launch::ISOLATION,
+    tool_launch::NETWORK_VIA,
+    tool_launch::WORKSPACE_MODE,
+    tool_launch::WORKSPACE_ROOT,
+    tool_launch::WORKSPACE_MASK,
+    tool_launch::EXECUTES_WORKSPACE,
+    tool_launch::RESOURCES_CPUS,
+    tool_launch::RESOURCES_MEMORY,
+    tool_launch::PROGRAM,
+    tool_launch::ARGV,
+    tool_launch::STDIN_SHA256,
+    tool_launch::FILES_PATH,
+    tool_launch::FILES_SHA256,
+    tool_launch::VOLUMES_NAME,
+    tool_launch::VOLUMES_ACCESS,
+    tool_launch::VOLUMES_SCOPE,
+    tool_launch::VOLUMES_PATH,
+    tool_launch::EPHEMERAL_PATH,
+    tool_launch::TASK_PARTITION,
+    tool_launch::TASK,
+    tool_launch::CONVERSATION,
 ];
 
-pub const CHECKED: [&str; 12] = [
-    "invocation.id",
-    "deadline",
-    "issued",
-    "subject.uid",
-    "workspace.dev",
-    "workspace.ino",
-    "image.verify.signature",
-    "image.verify.sbom",
-    "credential",
-    "credential.source",
-    "credential.server",
-    "credential.delivery",
+pub const CHECKED: [&str; 13] = [
+    tool_launch::INVOCATION_ID,
+    tool_launch::DEADLINE,
+    tool_launch::ISSUED,
+    tool_launch::SUBJECT_UID,
+    tool_launch::WORKSPACE_DEV,
+    tool_launch::WORKSPACE_INO,
+    tool_launch::IMAGE_VERIFY_SIGNATURE,
+    tool_launch::IMAGE_VERIFY_SBOM,
+    tool_launch::CREDENTIAL,
+    tool_launch::CREDENTIAL_SOURCE,
+    tool_launch::CREDENTIAL_SERVER,
+    tool_launch::CREDENTIAL_DELIVERY,
+    tool_launch::PROXY_ADDRESS,
 ];
 
-pub const NOT_RENDERED: [&str; 12] = [
-    "entry",
-    "mode",
-    "shape",
-    "grammar.sha256",
-    "shape.sha256",
-    "forge.base",
-    "forge.head",
-    "lifetime.max",
-    "timeout",
-    "output",
-    "output_to_model",
-    "network.sites",
+pub const NOT_RENDERED: [&str; 16] = [
+    tool_launch::ENTRY,
+    tool_launch::MODE,
+    tool_launch::SHAPE,
+    tool_launch::GRAMMAR_SHA256,
+    tool_launch::SHAPE_SHA256,
+    tool_launch::FORGE_BASE,
+    tool_launch::FORGE_HEAD,
+    tool_launch::LIFETIME_MAX,
+    tool_launch::TIMEOUT,
+    tool_launch::OUTPUT,
+    tool_launch::OUTPUT_TO_MODEL,
+    tool_launch::NETWORK_SITES,
+    tool_launch::IMAGE_CREDENTIAL,
+    tool_launch::IMAGE_CREDENTIAL_SOURCE,
+    tool_launch::IMAGE_CREDENTIAL_SERVER,
+    tool_launch::IMAGE_CREDENTIAL_DELIVERY,
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,7 +141,6 @@ impl Layout {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderRefusal {
     Vm,
-    Relay,
     NoDigest,
     Unqualified,
     UnknownKey(String),
@@ -298,13 +308,13 @@ fn memory_bytes(value: &str) -> Result<u64, RenderRefusal> {
         "Mi" | "MiB" => (1024, 2),
         "Gi" | "GiB" => (1024, 3),
         "Ti" | "TiB" => (1024, 4),
-        _ => return Err(RenderRefusal::Malformed("resources.memory")),
+        _ => return Err(RenderRefusal::Malformed(tool_launch::RESOURCES_MEMORY)),
     };
     n.parse::<u64>()
         .ok()
         .filter(|n| *n > 0)
         .and_then(|n| n.checked_mul(base.pow(power)))
-        .ok_or(RenderRefusal::Malformed("resources.memory"))
+        .ok_or(RenderRefusal::Malformed(tool_launch::RESOURCES_MEMORY))
 }
 
 fn cpus(value: &str) -> Result<&str, RenderRefusal> {
@@ -316,7 +326,7 @@ fn cpus(value: &str) -> Result<&str, RenderRefusal> {
     if digits(whole) && frac.is_none_or(digits) && parts.next().is_none() && nonzero {
         return Ok(value);
     }
-    Err(RenderRefusal::Malformed("resources.cpus"))
+    Err(RenderRefusal::Malformed(tool_launch::RESOURCES_CPUS))
 }
 
 pub fn image_by_digest(image: &str) -> Result<&str, RenderRefusal> {
@@ -332,7 +342,7 @@ pub fn image_by_digest(image: &str) -> Result<&str, RenderRefusal> {
     {
         return Err(RenderRefusal::NoDigest);
     }
-    if !maknae_config::image_ref_ok(image) {
+    if maknae_config::validate_image_ref(image).is_err() {
         return Err(RenderRefusal::Unqualified);
     }
     Ok(image)
@@ -349,10 +359,14 @@ fn workspace_root<'a>(
     p: &Params<'a>,
     layout: &Layout,
 ) -> Result<Option<(&'a str, &'static str)>, RenderRefusal> {
-    let (root, access) = match (p.need("workspace.mode")?, p.str("workspace.root")?) {
-        ("none", None) => return Ok(None),
-        ("ro", Some(root)) => (root, "ro"),
-        ("rw", Some(root)) => (root, "rw"),
+    let (root, access) = match (
+        ToolWorkspaceAccess::parse(p.need(tool_launch::WORKSPACE_MODE)?),
+        p.str(tool_launch::WORKSPACE_ROOT)?,
+    ) {
+        (Some(ToolWorkspaceAccess::None), None) => return Ok(None),
+        (Some(mode @ (ToolWorkspaceAccess::Ro | ToolWorkspaceAccess::Rw)), Some(root)) => {
+            (root, mode.as_str())
+        }
         _ => return Err(RenderRefusal::Workspace),
     };
     let above_or_in = |r: &str| within(r, root) || (r != "/tmp" && within(root, r));
@@ -415,7 +429,7 @@ fn input_path<'a>(
     taken: &[&str],
 ) -> Result<&'a str, RenderRefusal> {
     if !plain_absolute(path) {
-        return Err(RenderRefusal::Malformed("files.path"));
+        return Err(RenderRefusal::Malformed(tool_launch::FILES_PATH));
     }
     let slot = path != SLOT_FILE_DIR && within(path, SLOT_FILE_DIR);
     let reserved = !slot && RESERVED.iter().any(|r| overlaps(path, r));
@@ -439,10 +453,10 @@ fn input_args<'a>(
     mut taken: Vec<&'a str>,
     args: &mut Vec<OsString>,
 ) -> Result<(), RenderRefusal> {
-    let paths = p.list("files.path")?;
-    let hashes = p.list("files.sha256")?;
+    let paths = p.list(tool_launch::FILES_PATH)?;
+    let hashes = p.list(tool_launch::FILES_SHA256)?;
     if paths.len() != hashes.len() {
-        return Err(RenderRefusal::Malformed("files.sha256"));
+        return Err(RenderRefusal::Malformed(tool_launch::FILES_SHA256));
     }
     for (path, hash) in paths.iter().zip(hashes) {
         let path = input_path(path, workspace, &taken)?;
@@ -451,7 +465,7 @@ fn input_args<'a>(
             .inputs
             .iter()
             .find(|(digest, _)| digest == hash)
-            .ok_or(RenderRefusal::Malformed("files.sha256"))?;
+            .ok_or(RenderRefusal::Malformed(tool_launch::FILES_SHA256))?;
         args.push(bind(placed, Path::new(path), READ_ONLY)?);
     }
     if let Some(dir) = &placement.credentials {
@@ -470,18 +484,18 @@ fn mount_targets<'a>(
     p: &Params<'a>,
     workspace: Option<&str>,
 ) -> Result<Vec<&'a str>, RenderRefusal> {
-    let names = p.list("volumes.name")?;
-    let paths = p.list("volumes.path")?;
+    let names = p.list(tool_launch::VOLUMES_NAME)?;
+    let paths = p.list(tool_launch::VOLUMES_PATH)?;
     if [
-        p.list("volumes.access")?.len(),
-        p.list("volumes.scope")?.len(),
+        p.list(tool_launch::VOLUMES_ACCESS)?.len(),
+        p.list(tool_launch::VOLUMES_SCOPE)?.len(),
         paths.len(),
     ] != [names.len(); 3]
     {
         return Err(RenderRefusal::Volume);
     }
     let mut taken: Vec<&str> = Vec::new();
-    for path in p.list("ephemeral.path")?.iter().chain(paths) {
+    for path in p.list(tool_launch::EPHEMERAL_PATH)?.iter().chain(paths) {
         let path = mount_path(path, workspace)?;
         if taken.iter().any(|t| overlaps(t, path)) {
             return Err(RenderRefusal::Volume);
@@ -498,20 +512,20 @@ struct Volume<'a> {
 }
 
 fn volumes<'a>(p: &Params<'a>) -> Result<Vec<Volume<'a>>, RenderRefusal> {
-    let names = p.list("volumes.name")?;
-    let access = p.list("volumes.access")?;
-    let scopes = p.list("volumes.scope")?;
-    let paths = p.list("volumes.path")?;
+    let names = p.list(tool_launch::VOLUMES_NAME)?;
+    let access = p.list(tool_launch::VOLUMES_ACCESS)?;
+    let scopes = p.list(tool_launch::VOLUMES_SCOPE)?;
+    let paths = p.list(tool_launch::VOLUMES_PATH)?;
     let mut out = Vec::new();
     for (((name, access), scope), path) in names.iter().zip(access).zip(scopes).zip(paths) {
-        let access = match access.as_str() {
-            "ro" | "rw" => access.as_str(),
-            _ => return Err(RenderRefusal::Volume),
-        };
-        let key = match scope.as_str() {
-            "tasker" => tasker_key(p.str("task.partition")?)?,
-            "task" => task_key(p.str("task")?, p.str("conversation")?)?,
-            _ => return Err(RenderRefusal::Volume),
+        let access = ToolVolumeAccess::parse(access)
+            .ok_or(RenderRefusal::Volume)?
+            .as_str();
+        let key = match ToolVolumeScope::parse(scope).ok_or(RenderRefusal::Volume)? {
+            ToolVolumeScope::Tasker => tasker_key(p.str(tool_launch::TASK_PARTITION)?)?,
+            ToolVolumeScope::Task => {
+                task_key(p.str(tool_launch::TASK)?, p.str(tool_launch::CONVERSATION)?)?
+            }
         };
         out.push(Volume {
             dir: Path::new(&key).join(volume_name(name)?),
@@ -530,7 +544,7 @@ pub fn volume_dirs(signed: &WireObligation) -> Result<Vec<PathBuf>, RenderRefusa
 }
 
 fn mount_args(p: &Params, layout: &Layout, args: &mut Vec<OsString>) -> Result<(), RenderRefusal> {
-    for path in p.list("ephemeral.path")? {
+    for path in p.list(tool_launch::EPHEMERAL_PATH)? {
         separator_free(OsStr::new(path))?;
         args.push(arg(&[
             text("--tmpfs="),
@@ -563,12 +577,12 @@ pub fn global_args(layout: &Layout) -> Result<Vec<OsString>, RenderRefusal> {
     ])
 }
 
-fn baseline_args(base: &Baseline, layout: &Layout, name: &str) -> Vec<OsString> {
+fn baseline_args(base: &Baseline, layout: &Layout, name: &str, network: &str) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "create".into(),
         format!("--name={name}").into(),
         "--pull=never".into(),
-        "--network=none".into(),
+        format!("--network={network}").into(),
     ];
     if base.rootless {
         args.push("--userns=keep-id".into());
@@ -598,16 +612,17 @@ fn baseline_args(base: &Baseline, layout: &Layout, name: &str) -> Vec<OsString> 
     args
 }
 
-fn sandbox(p: &Params) -> Result<(), RenderRefusal> {
-    match p.need("isolation")? {
-        "container" => {}
-        "vm" => return Err(RenderRefusal::Vm),
-        _ => return Err(RenderRefusal::Malformed("isolation")),
+/// The `--network` value: none, or the launch's own internal network for a proxied tool.
+fn sandbox<'a>(p: &Params, network: Option<&'a str>) -> Result<&'a str, RenderRefusal> {
+    match ToolIsolation::parse(p.need(tool_launch::ISOLATION)?) {
+        Some(ToolIsolation::Container) => {}
+        Some(ToolIsolation::Vm) => return Err(RenderRefusal::Vm),
+        None => return Err(RenderRefusal::Malformed(tool_launch::ISOLATION)),
     }
-    match p.need("network.via")? {
-        "none" => Ok(()),
-        "maknae-proxy" => Err(RenderRefusal::Relay),
-        _ => Err(RenderRefusal::Malformed("network.via")),
+    match (p.need(tool_launch::NETWORK_VIA)?, network) {
+        (VIA_NONE, None) => Ok(NO_NETWORK),
+        (VIA_PROXY, Some(name)) if is_network_name(name) => Ok(name),
+        _ => Err(RenderRefusal::Malformed(tool_launch::NETWORK_VIA)),
     }
 }
 
@@ -618,8 +633,9 @@ pub fn render(
     placement: &PlacementView,
     masks: &MaskSet,
     name: &str,
+    network: Option<&str>,
 ) -> Result<Vec<OsString>, RenderRefusal> {
-    if signed.id != "tool.launch" {
+    if signed.id != tool_launch::ID {
         return Err(RenderRefusal::Malformed("id"));
     }
     if let Some(key) = signed.params.keys().find(|k| !is_classified(k)) {
@@ -629,13 +645,13 @@ pub fn render(
         return Err(RenderRefusal::Malformed("cgroup_parent"));
     }
     let p = Params(&signed.params);
-    sandbox(&p)?;
-    let image = image_by_digest(p.need("image.ref")?)?;
-    let program = p.need("program")?;
-    let argv = p.list("argv")?;
+    let network = sandbox(&p, network)?;
+    let image = image_by_digest(p.need(tool_launch::IMAGE_REF)?)?;
+    let program = p.need(tool_launch::PROGRAM)?;
+    let argv = p.list(tool_launch::ARGV)?;
     let mut args = global_args(layout)?;
-    args.extend(baseline_args(base, layout, name));
-    match (p.str("stdin.sha256")?, &placement.stdin) {
+    args.extend(baseline_args(base, layout, name, network));
+    match (p.str(tool_launch::STDIN_SHA256)?, &placement.stdin) {
         (Some(_), Some(_)) => args.push("--interactive".into()),
         (None, None) => {}
         _ => return Err(RenderRefusal::Stdin),
@@ -648,10 +664,10 @@ pub fn render(
         text("--workdir="),
         text(workspace.as_deref().unwrap_or(CONTAINER_HOME)),
     ]));
-    if let Some(value) = p.str("resources.cpus")? {
+    if let Some(value) = p.str(tool_launch::RESOURCES_CPUS)? {
         args.push(format!("--cpus={}", cpus(value)?).into());
     }
-    if let Some(value) = p.str("resources.memory")? {
+    if let Some(value) = p.str(tool_launch::RESOURCES_MEMORY)? {
         args.push(format!("--memory={}", memory_bytes(value)?).into());
     }
     args.push(image.into());
@@ -823,7 +839,7 @@ mod tests {
         placement: &PlacementView,
         masks: &MaskSet,
     ) -> Result<Vec<String>, RenderRefusal> {
-        render(ob, base, layout, placement, masks, "maknae-l-1")
+        render(ob, base, layout, placement, masks, "maknae-l-1", None)
             .map(|args| args.into_iter().map(|a| a.into_string().unwrap()).collect())
     }
 
@@ -1255,12 +1271,52 @@ mod tests {
         );
     }
 
+    fn proxied(network: Option<&str>) -> Result<Vec<String>, RenderRefusal> {
+        render(
+            &launch(&[("network.via", s("maknae-proxy"))]),
+            &base(),
+            &layout(),
+            &PlacementView::default(),
+            &MaskSet::default(),
+            "maknae-l-1",
+            network,
+        )
+        .map(|args| args.into_iter().map(|a| a.into_string().unwrap()).collect())
+    }
+
     #[test]
-    fn a_proxy_network_is_refused_until_the_relay() {
+    fn a_proxied_launch_joins_its_network() {
+        let got = proxied(Some("maknae-00112233445566778899aabbccddeeff")).unwrap();
+        let networks: Vec<&String> = got.iter().filter(|a| a.starts_with("--network")).collect();
         assert_eq!(
-            go(&launch(&[("network.via", s("maknae-proxy"))])),
-            Err(RenderRefusal::Relay)
+            networks,
+            ["--network=maknae-00112233445566778899aabbccddeeff"]
         );
+        assert!(has(&got, "--http-proxy=false"));
+        assert_eq!(got.iter().filter(|a| *a == "--http-proxy=false").count(), 1);
+        let none = go(&launch(&[])).unwrap();
+        let mut expected = none.clone();
+        let at = expected.iter().position(|a| a == "--network=none").unwrap();
+        expected[at] = "--network=maknae-00112233445566778899aabbccddeeff".into();
+        assert_eq!(got, expected, "only the network differs");
+        for bad in [
+            None,
+            Some(""),
+            Some("maknae-"),
+            Some("maknae-l-1,other"),
+            Some("maknae:l"),
+            Some("host"),
+            Some("none"),
+            Some("pasta"),
+            Some("container:maknae-01"),
+            Some("maknae-01/other"),
+        ] {
+            assert_eq!(
+                proxied(bad),
+                Err(RenderRefusal::Malformed("network.via")),
+                "{bad:?}"
+            );
+        }
         assert_eq!(
             go(&launch(&[("network.via", s("host"))])),
             Err(RenderRefusal::Malformed("network.via"))
@@ -1272,6 +1328,81 @@ mod tests {
             ])),
             Err(RenderRefusal::Vm)
         );
+    }
+
+    #[test]
+    fn a_none_launch_is_unchanged() {
+        let got = go(&launch(&[])).unwrap();
+        let networks: Vec<&String> = got.iter().filter(|a| a.starts_with("--network")).collect();
+        assert_eq!(networks, ["--network=none"]);
+        assert!(has(&got, "--http-proxy=false"));
+        assert_eq!(
+            render(
+                &launch(&[]),
+                &base(),
+                &layout(),
+                &PlacementView::default(),
+                &MaskSet::default(),
+                "maknae-l-1",
+                Some("maknae-00112233445566778899aabbccddeeff"),
+            ),
+            Err(RenderRefusal::Malformed("network.via")),
+            "a network for a launch with none"
+        );
+    }
+
+    #[test]
+    fn the_identity_is_only_in_the_env_file_never_in_argv() {
+        const IDENTITY: &str = "5e7e1e1808abcd0808abcd0808abcd0808abcd0808abcd0808abcd0808abcd08";
+        let t = tempfile::tempdir().unwrap();
+        let anchor = open_anchor(
+            &t.path().canonicalize().unwrap(),
+            AnchorRequired::OS_DAC,
+            StrategyPref::Auto,
+        )
+        .unwrap();
+        let mut lc = LaunchCredentials::new([9; 16]);
+        MaknaeSecretBytes::new(Zeroizing::new(IDENTITY.as_bytes().to_vec()))
+            .unwrap()
+            .into_delivered()
+            .deliver_as_proxy_identity(&mut lc);
+        let locked = lc.lock_in_ram(&RamLocks::traced(None).0).unwrap();
+        let identity = locked.credentials().proxy_identity().unwrap();
+        let url =
+            crate::podman::proxy::proxy_url("10.89.0.1:3128".parse().unwrap(), identity).unwrap();
+        let mut placement = maknae_io::placement::create(&anchor, "l-1").unwrap();
+        placement
+            .fill(&locked, None, None, &[], Some(&url))
+            .unwrap();
+        let view = placement.view();
+        let ob = launch(&[("network.via", s("maknae-proxy"))]);
+        let got = render(
+            &ob,
+            &base(),
+            &layout(),
+            &view,
+            &MaskSet::default(),
+            "maknae-l-1",
+            Some("maknae-00112233445566778899aabbccddeeff"),
+        )
+        .unwrap();
+        for arg in &got {
+            let arg = arg.to_string_lossy();
+            assert!(!arg.contains(IDENTITY), "{arg}");
+            assert!(!arg.contains("HTTPS_PROXY"), "{arg}");
+        }
+        let env = view.env.clone().unwrap();
+        let flag = format!("--env-file={}", env.display());
+        assert!(got.contains(&flag.into()));
+        let placed = std::fs::read_to_string(&env).unwrap();
+        assert_eq!(
+            placed,
+            format!(
+                "HTTPS_PROXY=http://maknae:{IDENTITY}@10.89.0.1:3128\n\
+                 https_proxy=http://maknae:{IDENTITY}@10.89.0.1:3128\n"
+            )
+        );
+        placement.wipe();
     }
 
     #[test]
@@ -1311,6 +1442,8 @@ mod tests {
             format!("library/rust@sha256:{DIGEST}"),
             format!("reg.example@sha256:{DIGEST}"),
             format!("/rust@sha256:{DIGEST}"),
+            format!("localhost/rust@sha256:{DIGEST}"),
+            format!("reg.example:443/a/b@sha256:{DIGEST}"),
         ] {
             assert_eq!(
                 go(&launch(&[("image.ref", s(&image))])),
@@ -1318,13 +1451,9 @@ mod tests {
                 "{image}"
             );
         }
-        for image in [
-            format!("localhost/rust@sha256:{DIGEST}"),
-            format!("reg.example:5000/a/b@sha256:{DIGEST}"),
-        ] {
-            let got = go(&launch(&[("image.ref", s(&image))])).unwrap();
-            assert!(has(&got, &image), "{image}");
-        }
+        let image = format!("reg.example:5000/a/b@sha256:{DIGEST}");
+        let got = go(&launch(&[("image.ref", s(&image))])).unwrap();
+        assert!(has(&got, &image), "{image}");
     }
 
     #[test]
@@ -1949,7 +2078,7 @@ mod tests {
             ("files.path", l(&["/run/maknae/slots/body"])),
             ("files.sha256", l(&[digest])),
         ]);
-        let got = render(&ob, &base(), &layout(), &view, &masks(), "maknae-l-1").unwrap();
+        let got = render(&ob, &base(), &layout(), &view, &masks(), "maknae-l-1", None).unwrap();
         let needle = b"sentinel-807";
         for arg in &got {
             assert!(

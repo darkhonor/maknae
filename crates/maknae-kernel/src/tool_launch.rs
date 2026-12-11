@@ -10,7 +10,7 @@ use maknae_config::{
     Rendered, Shape, Site, ToolCommand, ToolEntry, ToolNetwork, ToolWorkspaceAccess, Value,
 };
 use maknae_forge::CredentialForge;
-use maknae_proto::launch::VIA_PROXY;
+use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_proto::{ForgeOp, ForgeOps, WireAttr, WireObligation};
 use maknae_security::{
     tool_launch as key, AttrValue, Attributes, Obligation, TOOL_MODE_OPEN, TOOL_MODE_POSITIONAL,
@@ -51,6 +51,7 @@ pub(crate) struct PerCall<'a> {
     pub(crate) server: Option<&'a str>,
     pub(crate) site: &'a ForgeSet,
     pub(crate) class: Option<&'a CredentialClass>,
+    pub(crate) image_class: Option<&'a CredentialClass>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,13 +108,18 @@ fn fixed(launch: &Launch) -> Result<Attributes, NoImage> {
             p.insert(key, text(verify.as_str()));
         }
     }
+    if let Some(class) = &image.credential {
+        let server = maknae_config::image_registry(&image.reference).map_err(|_| NoImage)?;
+        p.insert(key::IMAGE_CREDENTIAL, text(class));
+        p.insert(key::IMAGE_CREDENTIAL_SERVER, text(server));
+    }
     p.insert(key::ISOLATION, text(entry.isolation.as_str()));
     p.insert(
         key::EXECUTES_WORKSPACE,
         AttrValue::Bool(entry.executes_workspace),
     );
     let (via, sites) = match &entry.network {
-        ToolNetwork::None => ("none", Default::default()),
+        ToolNetwork::None => (VIA_NONE, Default::default()),
         ToolNetwork::Proxy { sites } => (VIA_PROXY, sites.iter().map(Site::canonical).collect()),
     };
     p.insert(key::NETWORK_VIA, text(via));
@@ -342,6 +348,30 @@ pub(crate) fn launch_obligation(
         key::SUBJECT_UID,
         AttrValue::Int(i64::from(per_call.subject_uid)),
     );
+    match (
+        launch
+            .entry
+            .image
+            .as_ref()
+            .and_then(|i| i.credential.as_ref()),
+        per_call.image_class,
+    ) {
+        (None, _) => {}
+        (Some(name), None) => {
+            return Err(Unlaunchable::Refused(format!(
+                "tool: image credential class {name} is not defined"
+            )))
+        }
+        (Some(_), Some(class)) => {
+            if let Some(source) = class.source {
+                p.insert(key::IMAGE_CREDENTIAL_SOURCE, text(source.as_str()));
+            }
+            p.insert(
+                key::IMAGE_CREDENTIAL_DELIVERY,
+                AttrValue::Set([key::PULL.to_string()].into()),
+            );
+        }
+    }
     let own = own_credential(
         launch.entry,
         per_call.class,
@@ -503,6 +533,7 @@ mod tests {
             server: None,
             site: &NO_FORGES,
             class: None,
+            image_class: None,
         }
     }
 
@@ -676,6 +707,7 @@ mod tests {
             None,
             Some(identity),
             1_000,
+            None,
             &crate::task::UnverifiedSigner,
         )
         .unwrap();
@@ -701,9 +733,15 @@ mod tests {
         let open = open_call(scratch, "cargo", &[]);
         let mut timed = launch_obligation(&open, &per_call("/w", None, 1)).unwrap();
         timed.params.insert(key::TIMEOUT, str_("5m"));
-        let sealed =
-            crate::tool_invoke::seal(vec![timed], None, None, 0, &crate::task::UnverifiedSigner)
-                .unwrap();
+        let sealed = crate::tool_invoke::seal(
+            vec![timed],
+            None,
+            None,
+            0,
+            None,
+            &crate::task::UnverifiedSigner,
+        )
+        .unwrap();
         let p = &sealed.obligation.params;
         assert_eq!(p.get(key::VOLUMES_PATH), Some(&list(&[])));
         for absent in [key::EPHEMERAL_PATH, key::TASK_PARTITION] {
@@ -846,6 +884,68 @@ mod tests {
             assert_eq!(shape_sha256(&on(&call, &e)).unwrap(), digest);
             assert!(!seen.contains(&digest), "{k} {want}");
             seen.push(digest);
+        }
+    }
+
+    #[test]
+    fn fixed_signs_the_image_credential_with_the_refs_registry_as_server() {
+        let c = catalog();
+        let call = comment(&c, "b", "1");
+        let mut class = c.class("post").unwrap().clone();
+        class.source = Some(maknae_config::CredentialSource::Stored);
+        let mut pc = per_call("/w", None, 1);
+        pc.image_class = Some(&class);
+        for (reference, server) in [
+            (IMAGE.to_string(), "registry.example"),
+            (
+                IMAGE.replace("registry.example", "harbor.example:5000"),
+                "harbor.example:5000",
+            ),
+        ] {
+            let mut e = c.entry("gh-post").unwrap().clone();
+            let image = e.image.as_mut().unwrap();
+            image.reference = reference;
+            image.credential = Some("post".into());
+            let p = launch_obligation(&on(&call, &e), &pc).unwrap().params;
+            assert_eq!(p.str(key::IMAGE_CREDENTIAL), Some("post"));
+            assert_eq!(p.str(key::IMAGE_CREDENTIAL_SOURCE), Some("stored"));
+            assert_eq!(p.str(key::IMAGE_CREDENTIAL_SERVER), Some(server));
+            assert_eq!(p.get(key::IMAGE_CREDENTIAL_DELIVERY), Some(&set(&["pull"])));
+        }
+        let mut e = c.entry("gh-post").unwrap().clone();
+        let image = e.image.as_mut().unwrap();
+        image.reference = IMAGE.replace("registry.example", "registry.example:443");
+        image.credential = Some("post".into());
+        assert!(launch_obligation(&on(&call, &e), &pc).is_err());
+    }
+
+    #[test]
+    fn an_image_credential_whose_class_is_missing_refuses_the_launch() {
+        let c = catalog();
+        let call = comment(&c, "b", "1");
+        let mut e = c.entry("gh-post").unwrap().clone();
+        e.image.as_mut().unwrap().credential = Some("post".into());
+        let pc = per_call("/w", None, 1);
+        assert!(matches!(
+            launch_obligation(&on(&call, &e), &pc),
+            Err(Unlaunchable::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn an_entry_without_one_signs_no_image_credential_keys() {
+        let c = catalog();
+        let call = comment(&c, "b", "1");
+        let p = launch_obligation(&call, &per_call("/w", None, 1))
+            .unwrap()
+            .params;
+        for k in [
+            key::IMAGE_CREDENTIAL,
+            key::IMAGE_CREDENTIAL_SOURCE,
+            key::IMAGE_CREDENTIAL_SERVER,
+            key::IMAGE_CREDENTIAL_DELIVERY,
+        ] {
+            assert_eq!(p.get(k), None, "{k}");
         }
     }
 

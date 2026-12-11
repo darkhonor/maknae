@@ -373,7 +373,7 @@ async fn mint() -> ProxyIdentityHex {
     let response = decode_response(&reply).unwrap();
     let _ = client.shutdown().await;
     match response.result {
-        RespResult::Ok(Payload::ToolPermittedProxy { identity }) => identity,
+        RespResult::Ok(Payload::ToolPermittedProxy { identity, .. }) => identity,
         other => panic!("the tool call was not permitted through the proxy: {other:?}"),
     }
 }

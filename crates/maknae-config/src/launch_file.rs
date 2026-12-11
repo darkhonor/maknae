@@ -1,5 +1,6 @@
 //! `launch.yaml`: the site settings of the per-uid launch helper (#806).
 
+use crate::registries::{https, loopback_host, registries_from_value, registry_name, Registries};
 use crate::{ConfigError, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,7 @@ use url::Url;
 
 pub const LAUNCH_FILE: &str = "launch.yaml";
 
-const TOP_KEYS: [&str; 4] = ["schema_version", "swap", "images", "runtime"];
+const TOP_KEYS: [&str; 5] = ["schema_version", "swap", "images", "runtime", "registries"];
 const SWAP_KEYS: [&str; 1] = ["allow_unencrypted"];
 const IMAGES_KEYS: [&str; 4] = ["signature", "sbom", "keys", "lookaside"];
 const KEY_KEYS: [&str; 2] = ["path", "format"];
@@ -61,13 +62,14 @@ pub struct LaunchFile {
     pub allow_unencrypted_swap: bool,
     pub images: ImageChecks,
     pub rootful_acknowledged: bool,
+    pub registries: Registries,
 }
 
-fn err(reason: impl Into<String>) -> ConfigError {
+pub(crate) fn err(reason: impl Into<String>) -> ConfigError {
     ConfigError::InvalidLaunchFile(reason.into())
 }
 
-fn find<'a>(m: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
+pub(crate) fn find<'a>(m: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
     m.iter().find(|(k, _)| k == name).map(|(_, v)| v)
 }
 
@@ -86,7 +88,7 @@ fn section<'a>(
     }
 }
 
-fn boolean(
+pub(crate) fn boolean(
     m: &[(String, Value)],
     key: &str,
     what: &str,
@@ -99,6 +101,16 @@ fn boolean(
     }
 }
 
+pub(crate) fn path_fault(p: &str) -> Option<&'static str> {
+    match p.strip_prefix('/') {
+        None => Some("is not absolute"),
+        Some(rest) if rest.split('/').any(|c| matches!(c, "" | "." | "..")) => {
+            Some("is not a plain absolute path")
+        }
+        Some(_) => None,
+    }
+}
+
 fn site_key(v: &Value) -> Result<SiteKey, ConfigError> {
     let Value::Map(m) = v else {
         return Err(err("each of 'images.keys' must be a mapping"));
@@ -106,14 +118,9 @@ fn site_key(v: &Value) -> Result<SiteKey, ConfigError> {
     crate::reject_unknown_keys(&format!("{LAUNCH_FILE}/images/keys"), m, &KEY_KEYS)?;
     let path = match find(m, "path") {
         None => return Err(err("'images.keys' path is required")),
-        Some(Value::Str(p)) => match p.strip_prefix('/') {
-            None => return Err(err(format!("'images.keys' path '{p}' is not absolute"))),
-            Some(rest) if rest.split('/').any(|c| matches!(c, "" | "." | "..")) => {
-                return Err(err(format!(
-                    "'images.keys' path '{p}' is not a plain absolute path"
-                )))
-            }
-            Some(_) => PathBuf::from(p),
+        Some(Value::Str(p)) => match path_fault(p) {
+            Some(fault) => return Err(err(format!("'images.keys' path '{p}' {fault}"))),
+            None => PathBuf::from(p),
         },
         Some(_) => return Err(err("'images.keys' path must be a string")),
     };
@@ -128,60 +135,36 @@ fn site_key(v: &Value) -> Result<SiteKey, ConfigError> {
     Ok(SiteKey { path, format })
 }
 
-fn registry_ok(host: &str) -> bool {
-    let (name, port) = match host.split_once(':') {
-        Some((name, port)) => (name, Some(port)),
-        None => (host, None),
-    };
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn https(text: &str) -> Option<Url> {
-    let url = Url::parse(text).ok()?;
-    let plain = url.scheme() == "https"
-        && url.host().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none();
-    plain.then_some(url)
-}
-
 fn lookaside(v: Option<&Value>) -> Result<BTreeMap<String, Url>, ConfigError> {
     let items = match v {
         None => return Ok(BTreeMap::new()),
         Some(Value::Map(items)) => items,
         Some(_) => return Err(err("'images.lookaside' must be a mapping")),
     };
-    items
-        .iter()
-        .map(|(host, url)| {
-            if !registry_ok(host) {
-                return Err(err(format!(
-                    "'images.lookaside' registry '{host}' is not a host"
-                )));
-            }
-            if host == "index.docker.io" {
-                return Err(err(format!(
-                    "'images.lookaside' registry '{host}' is read as 'docker.io'; write 'docker.io'"
-                )));
-            }
-            match url {
-                Value::Str(u) => https(u),
-                _ => None,
-            }
-            .map(|u| (host.clone(), u))
-            .ok_or_else(|| {
-                err(format!(
-                    "'images.lookaside' for '{host}' must be an https URL"
-                ))
-            })
-        })
-        .collect()
+    let mut out = BTreeMap::new();
+    for (host, url) in items {
+        let key = registry_name(host, "images.lookaside")?;
+        let url = match url {
+            Value::Str(u) => https(u),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            err(format!(
+                "'images.lookaside' for '{host}' must be an https URL"
+            ))
+        })?;
+        if let Some(at) = loopback_host(&url) {
+            return Err(err(format!(
+                "'images.lookaside' for '{host}' names '{at}', a loopback host that is not reached through maknae-proxy"
+            )));
+        }
+        if out.insert(key.clone(), url).is_some() {
+            return Err(err(format!(
+                "'images.lookaside' names registry '{key}' twice (a ':443' port is the same registry)"
+            )));
+        }
+    }
+    Ok(out)
 }
 
 fn images(top: &[(String, Value)]) -> Result<ImageChecks, ConfigError> {
@@ -226,6 +209,10 @@ fn from_document(v: &Value) -> Result<LaunchFile, ConfigError> {
             "runtime.rootful_acknowledged",
             false,
         )?,
+        registries: match find(top, "registries") {
+            None => Registries::default(),
+            Some(v) => registries_from_value(v)?,
+        },
     })
 }
 
@@ -237,6 +224,15 @@ pub fn parse_launch_file(text: &str) -> Result<LaunchFile, ConfigError> {
 /// A missing file is the default.
 pub fn load_launch_file(path: &Path) -> Result<LaunchFile, ConfigError> {
     from_loaded(crate::load_root_file(path))
+}
+
+/// As [`load_launch_file`], with `None` for a missing file.
+pub fn load_launch_file_if_present(path: &Path) -> Result<Option<LaunchFile>, ConfigError> {
+    match crate::load_root_file(path) {
+        Ok(doc) => from_document(&doc).map(Some),
+        Err(ConfigError::NotFound { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn from_loaded(loaded: Result<Value, ConfigError>) -> Result<LaunchFile, ConfigError> {
@@ -253,6 +249,19 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     const SHIPPED: &str = include_str!("../../../packaging/common/launch.yaml");
+
+    #[test]
+    fn a_missing_file_is_absent_and_a_present_one_is_read() {
+        let gone = std::env::temp_dir().join(format!("maknae_launch_gone_{}", std::process::id()));
+        let _ = std::fs::remove_file(&gone);
+        assert_eq!(load_launch_file_if_present(&gone).unwrap(), None);
+        let present = fixture("present", 0o644);
+        assert_eq!(
+            load_launch_file_if_present(&present).is_ok(),
+            is_root(&present)
+        );
+        std::fs::remove_file(&present).unwrap();
+    }
 
     fn reason(r: Result<LaunchFile, ConfigError>) -> String {
         match r {
@@ -553,6 +562,8 @@ mod tests {
             "\"reg.example:\"",
             "\"reg.example:x\"",
             "\"a/b\"",
+            "\"REG.example\"",
+            "\"reg.example.\"",
         ] {
             let doc = format!(
                 "schema_version: 1\nimages:\n  lookaside:\n    {host}: https://sig.example\n"
@@ -574,6 +585,73 @@ mod tests {
             )),
             "'images.lookaside' must be a mapping"
         );
+    }
+
+    #[test]
+    fn a_loopback_lookaside_is_refused() {
+        for (url, host) in [
+            ("https://localhost/s", "localhost"),
+            ("https://LOCALHOST:8443/s", "localhost"),
+            ("https://localhost./s", "localhost."),
+            ("https://127.0.0.1/s", "127.0.0.1"),
+            ("https://127.1/s", "127.0.0.1"),
+            ("https://127.9.9.9:8443/s", "127.9.9.9"),
+            ("https://[::1]/s", "[::1]"),
+            ("https://[::ffff:127.0.0.1]/s", "[::ffff:7f00:1]"),
+        ] {
+            let doc =
+                format!("schema_version: 1\nimages:\n  lookaside:\n    reg.example: \"{url}\"\n");
+            assert_eq!(
+                reason(parse_launch_file(&doc)),
+                format!("'images.lookaside' for 'reg.example' names '{host}', a loopback host that is not reached through maknae-proxy"),
+                "{url}"
+            );
+        }
+        let doc = "schema_version: 1\nimages:\n  lookaside:\n    localhost: https://sig.example\n";
+        assert!(reason(parse_launch_file(doc)).contains("maknae-proxy"));
+    }
+
+    #[test]
+    fn a_lookaside_registry_has_one_spelling() {
+        for host in [
+            "REG.example",
+            "reg.example.",
+            "reg.example:0443",
+            "reg.example:05000",
+            "reg.example:+443",
+            "reg.example:",
+            "reg.example:0",
+            "010.0.0.1",
+            "127.1",
+            "reg..example",
+            "-reg.example",
+            "\"*\"",
+        ] {
+            let host = if host.starts_with('"') {
+                host.to_string()
+            } else {
+                format!("\"{host}\"")
+            };
+            let doc = format!(
+                "schema_version: 1\nimages:\n  lookaside:\n    {host}: https://sig.example\n"
+            );
+            assert!(
+                reason(parse_launch_file(&doc)).starts_with("'images.lookaside' registry '"),
+                "{host}"
+            );
+        }
+        let f = parse_launch_file(
+            "schema_version: 1\nimages:\n  lookaside:\n    \"reg.example:443\": https://sig.example\n",
+        )
+        .unwrap();
+        assert_eq!(
+            f.images.lookaside.keys().collect::<Vec<_>>(),
+            ["reg.example"]
+        );
+        let twice = parse_launch_file(
+            "schema_version: 1\nimages:\n  lookaside:\n    reg.example: https://a.example\n    \"reg.example:443\": https://b.example\n",
+        );
+        assert!(reason(twice).contains("twice"));
     }
 
     #[test]

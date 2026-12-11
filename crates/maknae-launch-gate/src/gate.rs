@@ -8,7 +8,11 @@ use crate::{delivery_slot, LaunchExit, LaunchInputs};
 use maknae_config::AgentId;
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_io::IoError;
-use maknae_proto::launch::{CREDENTIAL_DELIVERY, NETWORK_VIA, VIA_PROXY};
+use maknae_proto::launch::{
+    CREDENTIAL_DELIVERY, DEADLINE, FILES_PATH, FILES_SHA256, IMAGE_CREDENTIAL,
+    IMAGE_CREDENTIAL_DELIVERY, INVOCATION_ID, ISSUED, NETWORK_VIA, PULL, STDIN_SHA256, SUBJECT_UID,
+    TASK, VIA_PROXY, WORKSPACE_DEV, WORKSPACE_INO, WORKSPACE_ROOT,
+};
 use maknae_proto::{
     is_identity_hex, HelperNotice, InvocationId, LaunchSeq, LauncherId, Notice, StopScope, TaskId,
     WireAttr, WireObligation,
@@ -344,11 +348,11 @@ impl Gate {
         if !credentials_match(signed, credentials) {
             return Err(Refusal::Credentials);
         }
-        let deadline = signed_int(signed, "deadline")
+        let deadline = signed_int(signed, DEADLINE)
             .and_then(|d| u64::try_from(d).ok())
             .filter(|d| *d > now)
             .ok_or(Refusal::Expired)?;
-        let issued = signed_int(signed, "issued")
+        let issued = signed_int(signed, ISSUED)
             .and_then(|i| u64::try_from(i).ok())
             .filter(|i| {
                 deadline
@@ -356,7 +360,7 @@ impl Gate {
                     .is_some_and(|span| span <= records::span_ms())
             })
             .ok_or(Refusal::Issued)?;
-        let task = match signed.params.get("task") {
+        let task = match signed.params.get(TASK) {
             Some(WireAttr::Str(t)) => t.parse().ok(),
             _ => None,
         };
@@ -368,10 +372,10 @@ impl Gate {
             return Err(Refusal::Replayed);
         }
         let uid = i64::from(self.uid);
-        if signed_int(signed, "subject.uid") != Some(uid) {
+        if signed_int(signed, SUBJECT_UID) != Some(uid) {
             return Err(Refusal::NotMine);
         }
-        if signed.params.contains_key("workspace.root") && !same_directory(signed, workspace) {
+        if signed.params.contains_key(WORKSPACE_ROOT) && !same_directory(signed, workspace) {
             return Err(Refusal::WorkspaceMismatch);
         }
         if !inputs_match(signed, inputs) {
@@ -705,9 +709,10 @@ impl Gate {
 #[cfg(any(test, feature = "test-support"))]
 const PAUSE_MAX: Duration = Duration::from_secs(5);
 
-/// The credential slots are exactly those the signed `credential.delivery` names, and a proxy
-/// identity, in the shape the proxy accepts, travels exactly when the signed network route is the
-/// proxy.
+/// The credential slots are exactly those the signed `credential.delivery` names, plus the image
+/// pull slot exactly when an `image.credential` is signed with a pull delivery; a proxy identity,
+/// in the shape the proxy accepts, travels exactly when the signed network route is the proxy;
+/// and every launch carries a pull identity in that shape, distinct from the proxy identity.
 fn credentials_match(signed: &WireObligation, credentials: &LaunchCredentials) -> bool {
     let named: Vec<CredentialSlot> = match signed.params.get(CREDENTIAL_DELIVERY) {
         None => Vec::new(),
@@ -725,7 +730,22 @@ fn credentials_match(signed: &WireObligation, credentials: &LaunchCredentials) -
             return false
         }
     };
-    let given: Vec<&CredentialSlot> = credentials.slots().collect();
+    let image_credential = match signed.params.get(IMAGE_CREDENTIAL) {
+        None => false,
+        Some(WireAttr::Str(class)) if !class.is_empty() => {
+            match signed.params.get(IMAGE_CREDENTIAL_DELIVERY) {
+                Some(WireAttr::Set(delivery))
+                    if delivery.len() == 1 && delivery.contains(&PULL.to_owned()) => {}
+                _ => return false,
+            }
+            true
+        }
+        Some(_) => return false,
+    };
+    let given: Vec<&CredentialSlot> = credentials
+        .slots()
+        .filter(|s| **s != CredentialSlot::ImagePull)
+        .collect();
     let proxied = matches!(
         signed.params.get(NETWORK_VIA),
         Some(WireAttr::Str(via)) if via == VIA_PROXY
@@ -734,12 +754,15 @@ fn credentials_match(signed: &WireObligation, credentials: &LaunchCredentials) -
         || credentials.proxy_identity_is(|id| std::str::from_utf8(id).is_ok_and(is_identity_hex));
     given.len() == named.len()
         && named.iter().all(|slot| given.contains(&slot))
+        && image_credential == credentials.image_pull_credential().is_some()
         && proxied == credentials.carries_proxy_identity()
         && shaped
+        && credentials.pull_identity_is(|id| std::str::from_utf8(id).is_ok_and(is_identity_hex))
+        && credentials.identities_are_distinct()
 }
 
 pub fn invocation_of(signed: &WireObligation) -> Option<InvocationId> {
-    match signed.params.get("invocation.id")? {
+    match signed.params.get(INVOCATION_ID)? {
         WireAttr::Str(hex) => InvocationId::parse_hex(hex),
         WireAttr::Int(_) | WireAttr::Bool(_) | WireAttr::Set(_) | WireAttr::List(_) => None,
     }
@@ -763,8 +786,7 @@ fn same_directory(signed: &WireObligation, workspace: Option<&OwnedFd>) -> bool 
     let (Ok(dev), Ok(ino)) = (i64::try_from(id.dev), i64::try_from(id.ino)) else {
         return false;
     };
-    signed_int(signed, "workspace.dev") == Some(dev)
-        && signed_int(signed, "workspace.ino") == Some(ino)
+    signed_int(signed, WORKSPACE_DEV) == Some(dev) && signed_int(signed, WORKSPACE_INO) == Some(ino)
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -783,14 +805,14 @@ fn signed_list<'a>(signed: &'a WireObligation, key: &str) -> Option<&'a [String]
 }
 
 fn inputs_match(signed: &WireObligation, inputs: &LaunchInputs) -> bool {
-    let stdin = match (signed.params.get("stdin.sha256"), &inputs.stdin) {
+    let stdin = match (signed.params.get(STDIN_SHA256), &inputs.stdin) {
         (None, None) => true,
         (Some(WireAttr::Str(want)), Some(got)) => *want == sha256_hex(got),
         _ => false,
     };
     let (Some(paths), Some(hashes)) = (
-        signed_list(signed, "files.path"),
-        signed_list(signed, "files.sha256"),
+        signed_list(signed, FILES_PATH),
+        signed_list(signed, FILES_SHA256),
     ) else {
         return false;
     };
@@ -824,6 +846,9 @@ mod tests {
     use maknae_io::{MaknaeSecretBytes, Zeroizing};
 
     const SENTINEL: &[u8] = b"sentinel-806-credential";
+    const PULL_IDENTITY: &[u8] =
+        b"0808abcd0808abcd0808abcd0808abcd0808abcd0808abcd0808abcd08080002";
+
     const PROXY_IDENTITY: &[u8] =
         b"0806abcd0806abcd0806abcd0806abcd0806abcd0806abcd0806abcd0806abcd";
 
@@ -832,7 +857,9 @@ mod tests {
     }
 
     fn bare(ob: &WireObligation) -> LaunchCredentials {
-        LaunchCredentials::new(invocation_of(ob).unwrap().0)
+        let mut lc = LaunchCredentials::new(invocation_of(ob).unwrap().0);
+        credential(PULL_IDENTITY).deliver_as_pull_identity(&mut lc);
+        lc
     }
 
     fn go(
@@ -1318,6 +1345,157 @@ mod tests {
                 Refusal::Credentials,
                 "{:?}",
                 String::from_utf8_lossy(identity)
+            );
+        }
+        assert!(g.observe().launches.is_empty());
+    }
+
+    fn proxied(r: &Rig, id: u8) -> WireObligation {
+        let mut ob = r.unsigned(id, None);
+        ob.params
+            .insert("network.via".into(), WireAttr::Str("maknae-proxy".into()));
+        r.sign(ob)
+    }
+
+    #[test]
+    fn a_launch_without_a_pull_identity_is_refused() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = r.signed(1, None);
+        let none = LaunchCredentials::new(invocation_of(&ob).unwrap().0);
+        assert_eq!(go(&g, 1, 1, &ob, &none).unwrap_err(), Refusal::Credentials);
+        assert!(g.observe().launches.is_empty());
+        let ob = r.signed(2, None);
+        assert!(ran(&g, &go(&g, 1, 2, &ob, &bare(&ob)).unwrap()));
+    }
+
+    #[test]
+    fn a_pull_identity_equal_to_the_tool_identity_is_refused() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = proxied(&r, 1);
+        let mut same = LaunchCredentials::new(invocation_of(&ob).unwrap().0);
+        credential(PROXY_IDENTITY).deliver_as_proxy_identity(&mut same);
+        credential(PROXY_IDENTITY).deliver_as_pull_identity(&mut same);
+        assert_eq!(go(&g, 1, 1, &ob, &same).unwrap_err(), Refusal::Credentials);
+        assert!(g.observe().launches.is_empty());
+        let ob = proxied(&r, 2);
+        let mut apart = bare(&ob);
+        credential(PROXY_IDENTITY).deliver_as_proxy_identity(&mut apart);
+        assert!(ran(&g, &go(&g, 1, 2, &ob, &apart).unwrap()));
+    }
+
+    #[test]
+    fn a_malformed_pull_identity_is_refused() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let upper = PULL_IDENTITY.to_ascii_uppercase();
+        let mut not_utf8 = PULL_IDENTITY.to_vec();
+        not_utf8[0] = 0xff;
+        let bad: [&[u8]; 5] = [
+            b"sentinel-808-pull",
+            &PULL_IDENTITY[1..],
+            &[PULL_IDENTITY, b"0"].concat(),
+            &upper,
+            &not_utf8,
+        ];
+        for (n, identity) in (1u8..).zip(bad) {
+            let ob = r.signed(n, None);
+            let mut given = LaunchCredentials::new(invocation_of(&ob).unwrap().0);
+            credential(identity).deliver_as_pull_identity(&mut given);
+            assert_eq!(
+                go(&g, 1, u64::from(n), &ob, &given).unwrap_err(),
+                Refusal::Credentials,
+                "{:?}",
+                String::from_utf8_lossy(identity)
+            );
+        }
+        assert!(g.observe().launches.is_empty());
+    }
+
+    fn with_image_credential(r: &Rig, id: u8, delivery: Option<&[&str]>) -> WireObligation {
+        let mut ob = r.unsigned(id, None);
+        ob.params.insert(
+            "image.credential".into(),
+            WireAttr::Str("harbor-pull".into()),
+        );
+        if let Some(delivery) = delivery {
+            ob.params.insert(
+                "image.credential.delivery".into(),
+                WireAttr::Set(delivery.iter().map(|d| d.to_string()).collect()),
+            );
+        }
+        r.sign(ob)
+    }
+
+    #[test]
+    fn an_image_pull_credential_without_a_signed_image_credential_is_refused() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = r.signed(1, None);
+        let mut given = bare(&ob);
+        credential(SENTINEL)
+            .deliver_to(&mut given, CredentialSlot::ImagePull)
+            .unwrap();
+        assert_eq!(go(&g, 1, 1, &ob, &given).unwrap_err(), Refusal::Credentials);
+        assert!(g.observe().launches.is_empty());
+    }
+
+    #[test]
+    fn a_signed_image_credential_without_its_value_is_refused() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let ob = with_image_credential(&r, 1, Some(&["pull"]));
+        assert_eq!(
+            go(&g, 1, 1, &ob, &bare(&ob)).unwrap_err(),
+            Refusal::Credentials
+        );
+        for (id, delivery) in [
+            (2u8, None),
+            (3, Some(&["env:GH_TOKEN"][..])),
+            (4, Some(&["pull", "env:GH_TOKEN"][..])),
+            (5, Some(&[][..])),
+        ] {
+            let ob = with_image_credential(&r, id, delivery);
+            let mut given = bare(&ob);
+            credential(SENTINEL)
+                .deliver_to(&mut given, CredentialSlot::ImagePull)
+                .unwrap();
+            assert_eq!(
+                go(&g, 1, u64::from(id), &ob, &given).unwrap_err(),
+                Refusal::Credentials,
+                "{delivery:?}"
+            );
+        }
+        assert!(g.observe().launches.is_empty());
+        let ob = with_image_credential(&r, 6, Some(&["pull"]));
+        let mut given = bare(&ob);
+        credential(SENTINEL)
+            .deliver_to(&mut given, CredentialSlot::ImagePull)
+            .unwrap();
+        assert!(ran(&g, &go(&g, 1, 6, &ob, &given).unwrap()));
+    }
+
+    #[test]
+    fn an_empty_or_non_string_image_credential_class_is_refused() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        for (id, class) in [(1u8, WireAttr::Str(String::new())), (2, WireAttr::Int(1))] {
+            let mut ob = r.unsigned(id, None);
+            ob.params.insert("image.credential".into(), class.clone());
+            ob.params.insert(
+                "image.credential.delivery".into(),
+                WireAttr::Set(["pull".to_string()].into_iter().collect()),
+            );
+            let ob = r.sign(ob);
+            let mut given = bare(&ob);
+            credential(SENTINEL)
+                .deliver_to(&mut given, CredentialSlot::ImagePull)
+                .unwrap();
+            assert_eq!(
+                go(&g, 1, u64::from(id), &ob, &given).unwrap_err(),
+                Refusal::Credentials,
+                "{class:?}"
             );
         }
         assert!(g.observe().launches.is_empty());

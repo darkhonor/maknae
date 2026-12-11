@@ -6,8 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use maknae_config::AgentId;
-use maknae_config::Site;
+use maknae_config::{AgentId, LaunchFile, Registries, Site};
 use maknae_io::DirectoryIdentity;
 use maknae_proto::launch::{MAX_OBLIGATION_SPAN, VIA_PROXY};
 use maknae_proto::tool::{ARGV_SHAPE, ARGV_SLOT, BINDING_SLOT};
@@ -212,11 +211,37 @@ enum Outcome {
         posture: Posture,
     },
     Sealed {
-        sealed: Sealed,
+        sealed: Box<Sealed>,
         cited: Citation,
         mount: Option<Box<Citation>>,
-        proxy: Option<ProxyIdentityHex>,
+        bearers: Bearers,
     },
+}
+
+enum Bearers {
+    Remote,
+    Local {
+        pull: ProxyIdentityHex,
+        tool: Option<ProxyIdentityHex>,
+    },
+}
+
+impl Bearers {
+    fn payload(self) -> Payload {
+        match self {
+            Bearers::Remote => Payload::ToolPermitted { pull: None },
+            Bearers::Local { pull, tool: None } => Payload::ToolPermitted { pull: Some(pull) },
+            Bearers::Local {
+                pull,
+                tool: Some(identity),
+            } => Payload::ToolPermittedProxy { identity, pull },
+        }
+    }
+}
+
+pub(crate) struct LocalSite<'a> {
+    pub(crate) launch: &'a LaunchFile,
+    pub(crate) proxy: Option<std::net::SocketAddr>,
 }
 
 fn refused(audit: impl Into<String>, cited: Citation) -> Outcome {
@@ -249,6 +274,7 @@ fn sealed_or_refused(
     decided_at: Option<u64>,
     conversation: Option<&str>,
     workspace: Option<DirectoryIdentity>,
+    local: Option<&LocalSite<'_>>,
     signer: &dyn TaskSigner,
 ) -> Outcome {
     match decision {
@@ -262,13 +288,13 @@ fn sealed_or_refused(
         }) => {
             let sealed = decided_at
                 .ok_or(SealRefusal::Clock)
-                .and_then(|now| seal(obligations, conversation, workspace, now, signer));
+                .and_then(|now| seal(obligations, conversation, workspace, now, local, signer));
             match sealed {
                 Ok(sealed) => Outcome::Sealed {
-                    sealed,
+                    sealed: Box::new(sealed),
                     cited,
                     mount: mount_cited,
-                    proxy: None,
+                    bearers: Bearers::Remote,
                 },
                 Err(refusal) => Outcome::Refused {
                     audit: refusal.audit().into(),
@@ -293,6 +319,7 @@ pub(crate) struct Deciding<P> {
     pub(crate) timeout: Duration,
     pub(crate) forges: Arc<maknae_config::ForgeSet>,
     pub(crate) proxies: Arc<ProxyIdentities>,
+    pub(crate) pulls: crate::run::Pulls,
 }
 
 /// A mounting entry is decided on the directory `delegated` holds, never on a path name.
@@ -343,6 +370,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         timeout,
         forges,
         proxies,
+        pulls,
     } = deciding;
     if stamped.is_some() && cited.is_none() {
         let (cited, posture) = (Citation::default(), Posture::Unauthorized);
@@ -423,11 +451,17 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
             ));
         });
         let identity = workspace.ok().map(|(_, identity)| identity);
+        let site = pulls.launch_file();
+        let local = LocalSite {
+            launch: &site,
+            proxy: pulls.proxy,
+        };
         let outcome = sealed_or_refused(
             decision,
             decided_at,
             conversation.as_deref(),
             identity,
+            (lane == Lane::Local).then_some(&local),
             &*signer,
         );
         let who = Grantee {
@@ -458,7 +492,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
             sealed,
             cited,
             mount,
-            proxy,
+            bearers,
         } => {
             let invocation = sealed.invocation.to_hex();
             let mut rec = request_outcome_record(
@@ -482,10 +516,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
                 .deliver_launch(
                     stream,
                     &rec,
-                    match proxy {
-                        None => Payload::ToolPermitted,
-                        Some(identity) => Payload::ToolPermittedProxy { identity },
-                    },
+                    bearers.payload(),
                     cited.role,
                     cited.rule.as_ref(),
                     ACTION,
@@ -500,6 +531,14 @@ pub(crate) struct Sealed {
     pub(crate) obligation: WireObligation,
     pub(crate) invocation: InvocationId,
     pub(crate) reach: Option<Box<ProxyReach>>,
+    pub(crate) pull: Option<Box<PullReach>>,
+}
+
+pub(crate) struct PullReach {
+    pub(crate) entry: String,
+    pub(crate) image_ref: String,
+    pub(crate) sites: Vec<Site>,
+    pub(crate) deadline_ms: u64,
 }
 
 /// What a signed proxy-network launch may reach, and until when.
@@ -516,8 +555,9 @@ pub(crate) struct Grantee {
     stamp: GrantStamp,
 }
 
-/// A signed proxy launch on the local lane gets an identity, minted only after its signature
-/// exists; failing to mint refuses the call. Off the local lane the permit carries none.
+/// A signed launch on the local lane gets a pull identity and, for a proxy entry, the tool's,
+/// minted only after its signature exists; failing to mint either refuses the call. Off the
+/// local lane the permit carries none.
 fn minted(
     outcome: Outcome,
     proxies: &ProxyIdentities,
@@ -528,50 +568,131 @@ fn minted(
         mut sealed,
         cited,
         mount,
-        proxy: _,
+        bearers: _,
     } = outcome
     else {
         return outcome;
     };
-    let reach = sealed.reach.take().filter(|_| who.lane == Lane::Local);
-    let Some(reach) = reach.map(|r| *r) else {
+    let (reach, pull) = (sealed.reach.take(), sealed.pull.take());
+    if who.lane != Lane::Local {
         return Outcome::Sealed {
             sealed,
             cited,
             mount,
-            proxy: None,
+            bearers: Bearers::Remote,
         };
+    }
+    let refuse = |refusal: SealRefusal, cited: Citation| Outcome::Refused {
+        audit: refusal.audit().into(),
+        cited,
+        posture: refusal.posture(),
     };
-    let grant = ProxyGrant {
+    let Some(pull) = pull else {
+        return refuse(SealRefusal::Malformed, cited);
+    };
+    let grant = |origin: GrantOrigin, sites: Vec<Site>, deadline_ms: u64| ProxyGrant {
         invocation: sealed.invocation,
-        origin: GrantOrigin::Tool(reach.entry),
-        subject: who.subject,
+        origin,
+        subject: who.subject.clone(),
         role: cited.role.unwrap_or_default().to_owned(),
-        stamp: who.stamp,
+        stamp: who.stamp.clone(),
         lane: who.lane,
         run_as_uid: who.uid,
-        sites: reach.sites,
-        expires_at: std::time::UNIX_EPOCH + Duration::from_millis(reach.deadline_ms),
+        sites,
+        expires_at: std::time::UNIX_EPOCH + Duration::from_millis(deadline_ms),
     };
-    match proxies.mint(grant, now) {
-        Ok(identity) => Outcome::Sealed {
-            sealed,
-            cited,
-            mount,
-            proxy: Some(identity),
-        },
+    let PullReach {
+        entry,
+        image_ref,
+        sites,
+        deadline_ms,
+    } = *pull;
+    let mut grants = vec![grant(
+        GrantOrigin::Pull { entry, image_ref },
+        sites,
+        deadline_ms,
+    )];
+    if let Some(reach) = reach {
+        let ProxyReach {
+            entry,
+            sites,
+            deadline_ms,
+        } = *reach;
+        grants.push(grant(GrantOrigin::Tool(entry), sites, deadline_ms));
+    }
+    match proxies.mint_all(grants, now) {
+        Ok(minted) => {
+            let mut minted = minted.into_iter();
+            match minted.next() {
+                Some(pull) => Outcome::Sealed {
+                    sealed,
+                    cited,
+                    mount,
+                    bearers: Bearers::Local {
+                        pull,
+                        tool: minted.next(),
+                    },
+                },
+                None => refuse(SealRefusal::Random, cited),
+            }
+        }
         Err(refusal) => {
             let refusal = match refusal {
                 MintRefusal::Random => SealRefusal::Random,
                 MintRefusal::Full => SealRefusal::Full,
             };
-            Outcome::Refused {
-                audit: refusal.audit().into(),
-                cited,
-                posture: refusal.posture(),
-            }
+            refuse(refusal, cited)
         }
     }
+}
+
+pub(crate) fn pull_sites(
+    registries: &Registries,
+    image_ref: &str,
+    lookaside: Option<&url::Url>,
+) -> Result<Vec<Site>, SealRefusal> {
+    let resolution = registries
+        .resolve(image_ref)
+        .map_err(|_| SealRefusal::Registries)?;
+    let endpoints = resolution
+        .mirrors
+        .iter()
+        .chain(resolution.default.as_ref())
+        .map(|e| (e.host.as_str(), e.port));
+    let looked = lookaside.and_then(|u| Some((u.host_str()?, u.port())));
+    let mut sites = vec![Site::parse("*").map_err(|_| SealRefusal::Registries)?];
+    for (host, port) in endpoints.chain(looked) {
+        let Some(port) = port.filter(|p| !matches!(p, 443 | 80)) else {
+            continue;
+        };
+        let mut site = Site::parse(host).map_err(|_| SealRefusal::Registries)?;
+        site.port = Some(port);
+        if !sites.contains(&site) {
+            sites.push(site);
+        }
+    }
+    Ok(sites)
+}
+
+fn pull_reach(
+    site: &LaunchFile,
+    params: &maknae_security::Attributes,
+    deadline_ms: u64,
+) -> Result<PullReach, SealRefusal> {
+    let entry = params.str(key::ENTRY).ok_or(SealRefusal::Malformed)?;
+    let image_ref = params.str(key::IMAGE_REF).ok_or(SealRefusal::Malformed)?;
+    let registry = maknae_config::image_registry(image_ref).map_err(|_| SealRefusal::Registries)?;
+    let sites = pull_sites(
+        &site.registries,
+        image_ref,
+        site.images.lookaside.get(&registry),
+    )?;
+    Ok(PullReach {
+        entry: entry.to_owned(),
+        image_ref: image_ref.to_owned(),
+        sites,
+        deadline_ms,
+    })
 }
 
 fn proxy_reach(
@@ -609,6 +730,8 @@ pub(crate) enum SealRefusal {
     Random,
     Full,
     Unsigned,
+    Registries,
+    NoProxyAddress,
 }
 
 impl SealRefusal {
@@ -617,11 +740,13 @@ impl SealRefusal {
             SealRefusal::Clock
             | SealRefusal::Random
             | SealRefusal::Full
-            | SealRefusal::Unsigned => Posture::Unavailable,
+            | SealRefusal::Unsigned
+            | SealRefusal::NoProxyAddress => Posture::Unavailable,
             SealRefusal::Malformed
             | SealRefusal::NoDeadline
             | SealRefusal::OverSpan
-            | SealRefusal::NoWorkspace => Posture::Unauthorized,
+            | SealRefusal::NoWorkspace
+            | SealRefusal::Registries => Posture::Unauthorized,
         }
     }
 
@@ -635,6 +760,10 @@ impl SealRefusal {
             SealRefusal::Random => "tool.invoke: no invocation id",
             SealRefusal::Full => "tool.invoke: the proxy identity map is full",
             SealRefusal::Unsigned => "tool.invoke: the obligation could not be signed",
+            SealRefusal::Registries => {
+                "tool.invoke: the image reference is refused or resolves to no endpoint"
+            }
+            SealRefusal::NoProxyAddress => "tool.invoke: proxy.address is not set",
         }
     }
 }
@@ -671,6 +800,7 @@ pub(crate) fn seal(
     conversation: Option<&str>,
     workspace: Option<DirectoryIdentity>,
     now_ms: u64,
+    local: Option<&LocalSite<'_>>,
     signer: &dyn TaskSigner,
 ) -> Result<Sealed, SealRefusal> {
     let (mut launch, mut mask) = (None, None);
@@ -695,6 +825,17 @@ pub(crate) fn seal(
         return Err(SealRefusal::OverSpan);
     }
     let reach = proxy_reach(&launch.params, deadline)?;
+    let pull = match local {
+        None => None,
+        Some(local) => {
+            let proxy = local.proxy.ok_or(SealRefusal::NoProxyAddress)?;
+            let pull = pull_reach(local.launch, &launch.params, deadline)?;
+            launch
+                .params
+                .insert(key::PROXY_ADDRESS, AttrValue::Str(proxy.to_string()));
+            Some(Box::new(pull))
+        }
+    };
     let deadline = int(deadline).ok_or(SealRefusal::NoDeadline)?;
     let issued = int(now_ms).ok_or(SealRefusal::Clock)?;
     let mut id = [0u8; 16];
@@ -730,6 +871,7 @@ pub(crate) fn seal(
         obligation,
         invocation,
         reach: reach.map(Box::new),
+        pull,
     })
 }
 
@@ -816,7 +958,7 @@ mod tests {
     fn seal_refuses_an_entry_with_no_deadline() {
         let signer = Recording::default();
         for ob in [launch(&[]), launch(&[(key::TIMEOUT, "soon")])] {
-            let got = seal(vec![ob], None, None, 0, &signer);
+            let got = seal(vec![ob], None, None, 0, None, &signer);
             assert_eq!(got.err(), Some(SealRefusal::NoDeadline));
         }
         let got = seal(
@@ -824,6 +966,7 @@ mod tests {
             None,
             None,
             i64::MAX as u64,
+            None,
             &signer,
         );
         assert_eq!(got.err(), Some(SealRefusal::NoDeadline));
@@ -845,12 +988,12 @@ mod tests {
             vec![timed(), mask(&[]), mask(&[])],
             vec![timed(), foreign],
         ] {
-            let got = seal(set, None, None, 0, &signer);
+            let got = seal(set, None, None, 0, None, &signer);
             assert_eq!(got.err(), Some(SealRefusal::Malformed));
         }
         let mut patternless = mask(&[]);
         patternless.params = Attributes::new();
-        let got = seal(vec![timed(), patternless], None, None, 0, &signer);
+        let got = seal(vec![timed(), patternless], None, None, 0, None, &signer);
         assert_eq!(got.err(), Some(SealRefusal::Malformed));
         assert!(signer.0.lock().unwrap().is_empty());
     }
@@ -864,6 +1007,7 @@ mod tests {
             Some("sentinel-771-conv"),
             ID7,
             1_000,
+            None,
             &signer,
         )
         .unwrap();
@@ -908,6 +1052,7 @@ mod tests {
             None,
             ID7,
             0,
+            None,
             &signer,
         )
         .unwrap();
@@ -924,10 +1069,17 @@ mod tests {
         let signer = Recording::default();
         let span = span_ms();
         let at = |lifetime: String| launch(&[(key::LIFETIME_MAX, lifetime.as_str())]);
-        let got = seal(vec![at(format!("{}ms", span + 1))], None, None, 5, &signer);
+        let got = seal(
+            vec![at(format!("{}ms", span + 1))],
+            None,
+            None,
+            5,
+            None,
+            &signer,
+        );
         assert_eq!(got.err(), Some(SealRefusal::OverSpan));
         assert!(signer.0.lock().unwrap().is_empty());
-        let sealed = seal(vec![at(format!("{span}ms"))], None, None, 5, &signer).unwrap();
+        let sealed = seal(vec![at(format!("{span}ms"))], None, None, 5, None, &signer).unwrap();
         let p = &sealed.obligation.params;
         assert_eq!(p.get(key::ISSUED), Some(&WireAttr::Int(5)));
         assert_eq!(p.get(key::DEADLINE), Some(&WireAttr::Int(5 + span as i64)));
@@ -941,7 +1093,7 @@ mod tests {
     fn seal_refuses_a_mounting_entry_with_no_workspace_identity() {
         let signer = Recording::default();
         let ob = launch(&[(key::TIMEOUT, "5m"), (key::WORKSPACE_ROOT, "/w")]);
-        let got = seal(vec![ob], None, None, 0, &signer);
+        let got = seal(vec![ob], None, None, 0, None, &signer);
         assert_eq!(got.err(), Some(SealRefusal::NoWorkspace));
         assert!(signer.0.lock().unwrap().is_empty());
     }
@@ -960,7 +1112,7 @@ mod tests {
             },
         ] {
             let ob = launch(&[(key::TIMEOUT, "5m"), (key::WORKSPACE_ROOT, "/w")]);
-            let got = seal(vec![ob], None, Some(dir), 0, &signer);
+            let got = seal(vec![ob], None, Some(dir), 0, None, &signer);
             assert_eq!(got.err(), Some(SealRefusal::NoWorkspace), "{dir:?}");
         }
         assert!(signer.0.lock().unwrap().is_empty());
@@ -975,6 +1127,7 @@ mod tests {
                 None,
                 None,
                 0,
+                None,
                 &signer,
             )
         };
@@ -990,6 +1143,7 @@ mod tests {
             None,
             None,
             0,
+            None,
             &Defaulted,
         );
         assert_eq!(got.err(), Some(SealRefusal::Unsigned));
@@ -1156,7 +1310,7 @@ mod tests {
             audit,
             cited,
             posture,
-        } = sealed_or_refused(None, Some(0), None, None, &Defaulted)
+        } = sealed_or_refused(None, Some(0), None, None, None, &Defaulted)
         else {
             panic!("sealed");
         };
@@ -1245,7 +1399,36 @@ mod tests {
         }
     }
 
+    const REF: &str =
+        "registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    const SITE: &str = "schema_version: 1\nregistries:\n  mirrors:\n    registry.example:\n      endpoint: [\"https://mirror.lab\", \"https://harbor.lab:5000\"]\nimages:\n  lookaside:\n    registry.example: https://sigs.lab:8443/\n";
+
+    fn site_file(text: &str) -> LaunchFile {
+        maknae_config::parse_launch_file(text).unwrap()
+    }
+
+    fn local(launch: &LaunchFile) -> LocalSite<'_> {
+        LocalSite {
+            launch,
+            proxy: Some("127.0.0.1:3128".parse().unwrap()),
+        }
+    }
+
+    fn imaged(mut ob: Obligation) -> Obligation {
+        ob.params.insert(key::IMAGE_REF, AttrValue::Str(REF.into()));
+        ob
+    }
+
     fn sealed_outcome(ob: Obligation, signer: &dyn TaskSigner) -> Outcome {
+        let site = LaunchFile::default();
+        sealed_outcome_at(imaged(ob), Some(&local(&site)), signer)
+    }
+
+    fn sealed_outcome_at(
+        ob: Obligation,
+        at: Option<&LocalSite<'_>>,
+        signer: &dyn TaskSigner,
+    ) -> Outcome {
         let cited = Citation {
             role: Some("user"),
             rule: None,
@@ -1256,7 +1439,7 @@ mod tests {
             mount_cited: None,
             audited: Default::default(),
         };
-        sealed_or_refused(Some(decision), Some(1_000), None, None, signer)
+        sealed_or_refused(Some(decision), Some(1_000), None, None, at, signer)
     }
 
     #[test]
@@ -1271,6 +1454,7 @@ mod tests {
             None,
             None,
             1_000,
+            None,
             &signer,
         )
         .unwrap();
@@ -1284,6 +1468,7 @@ mod tests {
             None,
             None,
             1_000,
+            None,
             &signer,
         )
         .unwrap();
@@ -1293,6 +1478,7 @@ mod tests {
             None,
             None,
             1_000,
+            None,
             &signer,
         );
         assert!(unspoken.unwrap().reach.is_none());
@@ -1327,7 +1513,7 @@ mod tests {
             unset,
             unnamed,
         ] {
-            let got = seal(vec![ob], None, None, 0, &signer);
+            let got = seal(vec![ob], None, None, 0, None, &signer);
             assert_eq!(got.err(), Some(SealRefusal::Malformed));
         }
         assert!(signer.0.lock().unwrap().is_empty());
@@ -1340,13 +1526,17 @@ mod tests {
         let outcome = sealed_outcome(proxy_launch(&["github.com"]), &Recording::default());
         let Outcome::Sealed {
             sealed,
-            proxy: Some(identity),
+            bearers:
+                Bearers::Local {
+                    tool: Some(identity),
+                    ..
+                },
             ..
         } = minted(outcome, &proxies, who(), now)
         else {
             panic!("no identity");
         };
-        assert!(sealed.reach.is_none());
+        assert!(sealed.reach.is_none() && sealed.pull.is_none());
         let grant = proxies.resolve(&identity, now).expect("resolves");
         assert_eq!(grant.invocation, sealed.invocation);
         assert_eq!(
@@ -1365,41 +1555,316 @@ mod tests {
             std::time::UNIX_EPOCH + Duration::from_millis(301_000)
         );
         assert_eq!(grant.sites.len(), 1);
-        assert_eq!(proxies.len(), 1);
+        assert_eq!(proxies.len(), 2);
     }
 
     #[test]
-    fn a_remote_lane_permit_carries_no_identity() {
+    fn off_the_local_lane_no_identity_is_minted() {
         let proxies = ProxyIdentities::new(64, 64);
         let now = std::time::UNIX_EPOCH + Duration::from_millis(1_000);
-        let outcome = sealed_outcome(proxy_launch(&["github.com"]), &Recording::default());
-        let remote = Grantee {
-            lane: Lane::Remote,
-            ..who()
-        };
-        let Outcome::Sealed { sealed, proxy, .. } = minted(outcome, &proxies, remote, now) else {
-            panic!("a remote permit is still a permit");
-        };
-        assert!(proxy.is_none());
-        assert!(sealed.reach.is_none());
+        let signer = Recording::default();
+        for ob in [
+            proxy_launch(&["github.com"]),
+            launch(&[(key::TIMEOUT, "5m"), (key::NETWORK_VIA, "none")]),
+        ] {
+            let outcome = sealed_outcome_at(imaged(ob), None, &signer);
+            let remote = Grantee {
+                lane: Lane::Remote,
+                ..who()
+            };
+            let Outcome::Sealed {
+                sealed, bearers, ..
+            } = minted(outcome, &proxies, remote, now)
+            else {
+                panic!("a remote permit is still a permit");
+            };
+            assert!(matches!(bearers, Bearers::Remote));
+            assert!(sealed.reach.is_none() && sealed.pull.is_none());
+        }
+        assert!(proxies.is_empty());
+        for signed in signer.0.lock().unwrap().iter() {
+            assert!(
+                !signed.params.contains_key(key::PROXY_ADDRESS),
+                "{signed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_permit_sealed_without_its_site_is_refused() {
+        let proxies = ProxyIdentities::new(64, 64);
+        let outcome = sealed_outcome_at(
+            imaged(launch(&[(key::TIMEOUT, "5m")])),
+            None,
+            &Recording::default(),
+        );
+        assert!(matches!(
+            minted(outcome, &proxies, who(), std::time::UNIX_EPOCH),
+            Outcome::Refused {
+                posture: Posture::Unauthorized,
+                ..
+            }
+        ));
         assert!(proxies.is_empty());
     }
 
     #[test]
-    fn a_none_entry_and_a_refusal_mint_nothing() {
+    fn every_local_launch_mints_a_pull_identity_none_entries_included() {
+        let now = std::time::UNIX_EPOCH + Duration::from_millis(1_000);
+        let site = site_file(SITE);
+        for (ob, proxied) in [
+            (proxy_launch(&["github.com"]), true),
+            (
+                launch(&[(key::TIMEOUT, "5m"), (key::NETWORK_VIA, "none")]),
+                false,
+            ),
+            (launch(&[(key::TIMEOUT, "5m")]), false),
+        ] {
+            let proxies = ProxyIdentities::new(64, 64);
+            let outcome = sealed_outcome_at(imaged(ob), Some(&local(&site)), &Recording::default());
+            let Outcome::Sealed {
+                bearers: Bearers::Local { pull, tool },
+                ..
+            } = minted(outcome, &proxies, who(), now)
+            else {
+                panic!("no pull identity");
+            };
+            assert_eq!(tool.is_some(), proxied);
+            let grant = proxies
+                .resolve(&pull, now)
+                .expect("the pull identity resolves");
+            assert_eq!(
+                grant.origin,
+                GrantOrigin::Pull {
+                    entry: "sentinel-771-entry".into(),
+                    image_ref: REF.into(),
+                }
+            );
+            assert_eq!(grant.origin.action(), "tool.invoke");
+            let shown: Vec<String> = grant.sites.iter().map(Site::canonical).collect();
+            assert_eq!(shown, ["*", "harbor.lab:5000", "sigs.lab:8443"]);
+            assert_eq!(proxies.len(), if proxied { 2 } else { 1 });
+            if let Some(tool) = tool {
+                assert_ne!(tool.as_str(), pull.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn the_pull_grant_shares_subject_uid_and_expiry_with_the_launch() {
         let proxies = ProxyIdentities::new(64, 64);
-        let now = std::time::UNIX_EPOCH;
-        let outcome = sealed_outcome(
-            launch(&[(key::TIMEOUT, "5m"), (key::NETWORK_VIA, "none")]),
-            &Recording::default(),
+        let now = std::time::UNIX_EPOCH + Duration::from_millis(1_000);
+        let agent = Grantee {
+            stamp: GrantStamp::Agent {
+                agent: AgentId::parse("sentinel-808-agent").unwrap(),
+                task: None,
+            },
+            ..who()
+        };
+        let outcome = sealed_outcome(proxy_launch(&["github.com"]), &Recording::default());
+        let Outcome::Sealed {
+            sealed,
+            bearers:
+                Bearers::Local {
+                    pull,
+                    tool: Some(tool),
+                },
+            ..
+        } = minted(outcome, &proxies, agent, now)
+        else {
+            panic!("both identities");
+        };
+        let (pull, tool) = (
+            proxies.resolve(&pull, now).unwrap(),
+            proxies.resolve(&tool, now).unwrap(),
         );
-        assert!(matches!(
-            minted(outcome, &proxies, who(), now),
-            Outcome::Sealed { proxy: None, .. }
-        ));
+        assert_eq!(pull.invocation, sealed.invocation);
+        assert_eq!(
+            (
+                &pull.subject,
+                &pull.role,
+                &pull.stamp,
+                pull.lane,
+                pull.run_as_uid,
+                pull.expires_at
+            ),
+            (
+                &tool.subject,
+                &tool.role,
+                &tool.stamp,
+                tool.lane,
+                tool.run_as_uid,
+                tool.expires_at
+            )
+        );
+        assert_eq!(
+            pull.expires_at,
+            std::time::UNIX_EPOCH + Duration::from_millis(301_000)
+        );
+        assert_ne!(pull.origin, tool.origin);
+    }
+
+    #[test]
+    fn a_pull_mint_failure_refuses_the_call() {
+        let now = std::time::UNIX_EPOCH + Duration::from_millis(1_000);
+        for (proxies, ob) in [
+            (
+                ProxyIdentities::new(0, 0),
+                launch(&[(key::TIMEOUT, "5m"), (key::NETWORK_VIA, "none")]),
+            ),
+            (ProxyIdentities::new(64, 1), proxy_launch(&["github.com"])),
+        ] {
+            let outcome = sealed_outcome(ob, &Recording::default());
+            let Outcome::Refused { audit, posture, .. } = minted(outcome, &proxies, who(), now)
+            else {
+                panic!("a call whose identities cannot both be minted is refused");
+            };
+            assert_eq!(audit, SealRefusal::Full.audit());
+            assert_eq!(posture, Posture::Unavailable);
+            assert_eq!(proxies.len(), 0);
+        }
+    }
+
+    #[test]
+    fn pull_sites_is_star_plus_non_default_ports() {
+        let shown = |text: &str, lookaside: Option<&str>| -> Vec<String> {
+            let url = lookaside.map(|u| url::Url::parse(u).unwrap());
+            pull_sites(&site_file(text).registries, REF, url.as_ref())
+                .unwrap()
+                .iter()
+                .map(Site::canonical)
+                .collect()
+        };
+        let mirrored = |endpoints: &str| {
+            format!("schema_version: 1\nregistries:\n  mirrors:\n    registry.example:\n      endpoint: [{endpoints}]\n")
+        };
+        assert_eq!(shown("schema_version: 1\n", None), ["*"]);
+        assert_eq!(shown(&mirrored("\"https://mirror.lab\""), None), ["*"]);
+        assert_eq!(
+            shown(
+                &mirrored("\"https://mirror.lab:443\", \"http://plain.lab:80\""),
+                None
+            ),
+            ["*"]
+        );
+        assert_eq!(
+            shown(&mirrored("\"https://harbor.lab:5000\""), None),
+            ["*", "harbor.lab:5000"]
+        );
+        assert_eq!(
+            shown("schema_version: 1\n", Some("https://sigs.lab:8443/")),
+            ["*", "sigs.lab:8443"]
+        );
+        assert_eq!(
+            shown(
+                &mirrored("\"https://harbor.lab:5000\""),
+                Some("https://harbor.lab:5000/sigs")
+            ),
+            ["*", "harbor.lab:5000"]
+        );
+        let ported = "registry.example:5443/x@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let got = pull_sites(&LaunchFile::default().registries, ported, None).unwrap();
+        assert_eq!(
+            got.iter().map(Site::canonical).collect::<Vec<_>>(),
+            ["*", "registry.example:5443"]
+        );
+        assert_eq!(
+            pull_sites(&LaunchFile::default().registries, "not-a-ref", None),
+            Err(SealRefusal::Registries)
+        );
+    }
+
+    #[test]
+    fn a_ref_the_registries_refuse_is_refused_before_signing() {
+        let signer = Recording::default();
+        let site = LaunchFile::default();
+        for name in ["docker.io/alpine", "quay.io:443/a/b"] {
+            let mut ob = launch(&[(key::TIMEOUT, "5m")]);
+            ob.params.insert(
+                key::IMAGE_REF,
+                AttrValue::Str(format!("{name}@sha256:{}", "0".repeat(64))),
+            );
+            let got = seal(vec![ob], None, None, 0, Some(&local(&site)), &signer);
+            assert_eq!(got.err(), Some(SealRefusal::Registries), "{name}");
+        }
+        let unimaged = seal(
+            vec![launch(&[(key::TIMEOUT, "5m")])],
+            None,
+            None,
+            0,
+            Some(&local(&site)),
+            &signer,
+        );
+        assert_eq!(unimaged.err(), Some(SealRefusal::Malformed));
+        assert!(signer.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_local_launch_signs_the_proxy_address() {
+        let signer = Recording::default();
+        let site = LaunchFile::default();
+        let sealed = seal(
+            vec![imaged(launch(&[(key::TIMEOUT, "5m")]))],
+            None,
+            None,
+            0,
+            Some(&local(&site)),
+            &signer,
+        )
+        .unwrap();
+        let address = sealed.obligation.params.get(key::PROXY_ADDRESS);
+        assert_eq!(
+            address,
+            Some(&maknae_proto::WireAttr::Str("127.0.0.1:3128".into()))
+        );
+        let unsealed = seal(
+            vec![imaged(launch(&[(key::TIMEOUT, "5m")]))],
+            None,
+            None,
+            0,
+            None,
+            &signer,
+        )
+        .unwrap();
+        assert_eq!(unsealed.obligation.params.get(key::PROXY_ADDRESS), None);
+    }
+
+    #[test]
+    fn a_local_launch_without_proxy_address_is_refused() {
+        let signer = Recording::default();
+        let site = LaunchFile::default();
+        let unset = LocalSite {
+            launch: &site,
+            proxy: None,
+        };
+        let got = seal(
+            vec![imaged(launch(&[(key::TIMEOUT, "5m")]))],
+            None,
+            None,
+            0,
+            Some(&unset),
+            &signer,
+        );
+        assert_eq!(got.err(), Some(SealRefusal::NoProxyAddress));
+        assert!(signer.0.lock().unwrap().is_empty());
+        assert_eq!(SealRefusal::NoProxyAddress.posture(), Posture::Unavailable);
+        assert_eq!(
+            SealRefusal::NoProxyAddress.audit(),
+            "tool.invoke: proxy.address is not set"
+        );
+        assert_eq!(SealRefusal::Registries.posture(), Posture::Unauthorized);
+        assert_eq!(
+            SealRefusal::Registries.audit(),
+            "tool.invoke: the image reference is refused or resolves to no endpoint"
+        );
+    }
+
+    #[test]
+    fn a_refusal_mints_nothing() {
+        let proxies = ProxyIdentities::new(64, 64);
         let unsigned = sealed_outcome(proxy_launch(&["github.com"]), &Defaulted);
         assert!(matches!(
-            minted(unsigned, &proxies, who(), now),
+            minted(unsigned, &proxies, who(), std::time::UNIX_EPOCH),
             Outcome::Refused {
                 posture: Posture::Unavailable,
                 ..

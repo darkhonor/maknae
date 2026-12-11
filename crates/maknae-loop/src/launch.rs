@@ -1,6 +1,7 @@
 //! The launch-helper interface (#771): the front end hands the kernel's signed launch to a
 //! helper and waits on its exit. The helper verifies the signature; #755 builds it.
 use crate::own_credentials::OwnCredentials;
+use crate::send::Identities;
 use maknae_agent::call::{ConfiguredCall, ConfiguredForm};
 use maknae_agent::plane::ConfiguredOutcome;
 use maknae_graph::graph::Graph;
@@ -45,7 +46,7 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
     launcher: &mut L,
     own: &mut O,
     signed: WireObligation,
-    proxy: Option<ProxyIdentityHex>,
+    identities: Identities,
     inputs: LaunchInputs,
     workspace: Option<OwnedFd>,
     stop: &AtomicBool,
@@ -63,7 +64,7 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
         () = stop_requested(stop) => return ConfiguredOutcome::Stopped,
         got = own_credentials(own, &signed, id) => got,
     };
-    let credentials = match placed.and_then(|c| with_proxy_identity(c, &signed, proxy)) {
+    let credentials = match placed.and_then(|c| with_identities(c, &signed, identities)) {
         Ok(credentials) => credentials,
         Err(why) => {
             diagnostics.push(why);
@@ -122,33 +123,42 @@ async fn stop_requested(stop: &AtomicBool) {
     }
 }
 
-/// The signed launch says whether the tool reaches the network through the proxy; the identity
-/// is its bearer, so the two must agree.
-fn with_proxy_identity(
+/// The signed launch says whether the tool reaches the network through the proxy; the proxy
+/// identity is its bearer, so the two must agree. The pull identity is the helper's own.
+fn with_identities(
     mut credentials: LaunchCredentials,
     signed: &WireObligation,
-    proxy: Option<ProxyIdentityHex>,
+    identities: Identities,
 ) -> Result<LaunchCredentials, String> {
     let proxied = matches!(
         signed.params.get(maknae_proto::launch::NETWORK_VIA),
         Some(WireAttr::Str(via)) if via == maknae_proto::launch::VIA_PROXY
     );
-    match (proxied, proxy) {
-        (false, None) => Ok(credentials),
+    let copy = |identity: &ProxyIdentityHex, what: &str| {
+        MaknaeSecretBytes::new(exact_copy(identity.as_str().as_bytes()))
+            .map(MaknaeSecretBytes::into_delivered)
+            .map_err(|e| format!("maknae: the {what} identity could not be copied: {e}"))
+    };
+    match (proxied, &identities.proxy) {
+        (false, None) => {}
         (true, Some(identity)) => {
-            let copy = MaknaeSecretBytes::new(exact_copy(identity.as_str().as_bytes()))
-                .map_err(|e| format!("maknae: the proxy identity could not be copied: {e}"))?;
-            copy.into_delivered()
-                .deliver_as_proxy_identity(&mut credentials);
-            Ok(credentials)
+            copy(identity, "proxy")?.deliver_as_proxy_identity(&mut credentials);
         }
         (true, None) => {
-            Err("maknae: the permitted launch uses the proxy but carries no identity".into())
+            return Err(
+                "maknae: the permitted launch uses the proxy but carries no identity".into(),
+            )
         }
         (false, Some(_)) => {
-            Err("maknae: the permitted launch carries a proxy identity it does not use".into())
+            return Err(
+                "maknae: the permitted launch carries a proxy identity it does not use".into(),
+            )
         }
     }
+    if let Some(identity) = &identities.pull {
+        copy(identity, "pull")?.deliver_as_pull_identity(&mut credentials);
+    }
+    Ok(credentials)
 }
 
 async fn own_credentials<O: OwnCredentials>(
@@ -156,6 +166,11 @@ async fn own_credentials<O: OwnCredentials>(
     signed: &WireObligation,
     id: InvocationId,
 ) -> Result<LaunchCredentials, String> {
+    if let Some(WireAttr::Str(class)) = signed.params.get(key::IMAGE_CREDENTIAL) {
+        return Err(format!(
+            "maknae: image credential {class} has no value to deliver"
+        ));
+    }
     let mut credentials = LaunchCredentials::new(id.0);
     let unplaceable = |why: &str| format!("maknae: the permitted launch's credential {why}");
     match signed.params.get(key::CREDENTIAL_SOURCE) {
@@ -286,6 +301,7 @@ mod tests {
         launched: Vec<InvocationId>,
         placed: Vec<Placed>,
         identities: Vec<(bool, bool)>,
+        pulls: Vec<(bool, bool)>,
         stop_alls: usize,
     }
 
@@ -326,6 +342,13 @@ mod tests {
                 .matches(PROXY_IDENTITY.as_bytes());
             self.identities
                 .push((credentials.carries_proxy_identity(), screens));
+            self.pulls.push((
+                credentials.carries_pull_identity(),
+                credentials
+                    .value_filter()
+                    .unwrap()
+                    .matches(PULL_IDENTITY.as_bytes()),
+            ));
             if let Some(after) = self.acknowledged {
                 tokio::time::sleep(after).await;
             }
@@ -363,7 +386,7 @@ mod tests {
             fake,
             &mut NoOwnCredentials,
             signed,
-            None,
+            Identities::default(),
             LaunchInputs::default(),
             None,
             stop,
@@ -374,6 +397,12 @@ mod tests {
     }
 
     const PROXY_IDENTITY: &str = "5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe5e17e1d0cafe0001";
+
+    const PULL_IDENTITY: &str = "a9b8c7d6e5f4a9b8c7d6e5f4a9b8c7d6e5f4a9b8c7d6e5f4a9b8c7d6e5f40002";
+
+    fn pull_identity() -> maknae_proto::ProxyIdentityHex {
+        maknae_proto::ProxyIdentityHex::new(Zeroizing::new(PULL_IDENTITY.into())).unwrap()
+    }
 
     fn identity() -> maknae_proto::ProxyIdentityHex {
         maknae_proto::ProxyIdentityHex::new(Zeroizing::new(PROXY_IDENTITY.into())).unwrap()
@@ -390,13 +419,14 @@ mod tests {
         fake: &mut Fake,
         signed: WireObligation,
         proxy: Option<maknae_proto::ProxyIdentityHex>,
+        pull: Option<maknae_proto::ProxyIdentityHex>,
     ) -> (ConfiguredOutcome, Vec<String>) {
         let mut diagnostics = Vec::new();
         let got = run_permitted(
             fake,
             &mut NoOwnCredentials,
             signed,
-            proxy,
+            Identities { proxy, pull },
             LaunchInputs::default(),
             None,
             &AtomicBool::new(false),
@@ -409,15 +439,41 @@ mod tests {
     #[tokio::test]
     async fn a_proxy_launch_hands_its_identity_to_the_launcher_and_screens_it() {
         let mut fake = exits();
-        let (got, diagnostics) = run_with(&mut fake, via("maknae-proxy"), Some(identity())).await;
+        let (got, diagnostics) =
+            run_with(&mut fake, via("maknae-proxy"), Some(identity()), None).await;
         assert_eq!(got, ConfiguredOutcome::Exited(0), "{diagnostics:?}");
         assert_eq!(fake.identities, [(true, true)]);
     }
 
     #[tokio::test]
+    async fn the_front_end_delivers_both_identities() {
+        let mut fake = exits();
+        let (got, diagnostics) = run_with(
+            &mut fake,
+            via("maknae-proxy"),
+            Some(identity()),
+            Some(pull_identity()),
+        )
+        .await;
+        assert_eq!(got, ConfiguredOutcome::Exited(0), "{diagnostics:?}");
+        assert_eq!(fake.identities, [(true, true)]);
+        assert_eq!(fake.pulls, [(true, false)]);
+        let mut fake = exits();
+        let (got, diagnostics) =
+            run_with(&mut fake, via("none"), None, Some(pull_identity())).await;
+        assert_eq!(got, ConfiguredOutcome::Exited(0), "{diagnostics:?}");
+        assert_eq!(fake.identities, [(false, false)]);
+        assert_eq!(fake.pulls, [(true, false)]);
+        let mut fake = exits();
+        let (got, _) = run_with(&mut fake, via("none"), None, None).await;
+        assert_eq!(got, ConfiguredOutcome::Exited(0));
+        assert_eq!(fake.pulls, [(false, false)]);
+    }
+
+    #[tokio::test]
     async fn a_none_launch_carries_no_identity() {
         let mut fake = exits();
-        let (got, _) = run_with(&mut fake, via("none"), None).await;
+        let (got, _) = run_with(&mut fake, via("none"), None, None).await;
         assert_eq!(got, ConfiguredOutcome::Exited(0));
         assert_eq!(fake.identities, [(false, false)]);
     }
@@ -430,7 +486,7 @@ mod tests {
             (permitted(INVOCATION), Some(identity())),
         ] {
             let mut fake = exits();
-            let (got, diagnostics) = run_with(&mut fake, signed, proxy).await;
+            let (got, diagnostics) = run_with(&mut fake, signed, proxy, None).await;
             assert_eq!(got, ConfiguredOutcome::NotAvailable);
             assert!(fake.launched.is_empty());
             assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
@@ -715,7 +771,7 @@ mod tests {
             fake,
             own,
             signed,
-            None,
+            Identities::default(),
             LaunchInputs::default(),
             None,
             stop,
@@ -734,6 +790,33 @@ mod tests {
 
     fn gh_token() -> CredentialSlot {
         CredentialSlot::env_var("GH_TOKEN").unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_image_credential_with_no_value_refuses_before_the_frame_naming_its_class() {
+        let mut fake = exits();
+        let mut signed = permitted(INVOCATION);
+        signed.params.insert(
+            "image.credential".into(),
+            WireAttr::Str("harbor-pull".into()),
+        );
+        signed.params.insert(
+            "image.credential.delivery".into(),
+            WireAttr::Set(["pull".to_string()].into()),
+        );
+        let (got, diagnostics) = run_own(
+            &mut fake,
+            &mut NoOwnCredentials,
+            signed,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert_eq!(got, ConfiguredOutcome::NotAvailable);
+        assert!(fake.launched.is_empty());
+        assert_eq!(
+            diagnostics,
+            ["maknae: image credential harbor-pull has no value to deliver"]
+        );
     }
 
     #[tokio::test]

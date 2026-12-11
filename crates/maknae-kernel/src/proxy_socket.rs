@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use maknae_audit_append::{AuditEmit, AuditError, ConnectionAudit, ConnectionStatus, SessionIds};
 use maknae_config::{search_site, Site, SiteHost, ToolNetwork, ToolsCatalog, WebConfig};
+use maknae_io::MAKNAE_PROXY_ACCOUNT;
 use maknae_proto::{
     decode_proxy_frame, encode_proxy_reply, InvocationId, ProxyFrame, ProxyIdentityHex,
     ProxyMethod, ProxyReply, ScreenRule, PROXY_FRAME_MAX,
@@ -25,7 +26,6 @@ use crate::handler::{Stamp, CHANNEL_ACTIONS};
 use crate::proxy_identity::{GrantOrigin, GrantStamp, ProxyGrant, ProxyIdentities, WebAction};
 use crate::workspace::DecidesPinned;
 
-pub(crate) const PROXY_USER: &str = "_maknae-proxy";
 const ACTION: &str = CHANNEL_ACTIONS[0];
 const FORBIDDEN: u16 = 403;
 const UNAVAILABLE: u16 = 503;
@@ -72,7 +72,8 @@ fn method_name(method: ProxyMethod) -> &'static str {
 }
 
 /// The grant's sites that the installed configuration still names: for a tool, its `tools.yaml`
-/// entry's sites; for a fetch, those some `web.sites` entry allows; for a search, the backend.
+/// entry's sites; for a pull, its own while the entry still names its image; for a fetch, those
+/// some `web.sites` entry allows; for a search, the backend.
 pub(crate) fn installed_sites(
     tools: &ToolsCatalog,
     web: Option<&WebConfig>,
@@ -85,6 +86,13 @@ pub(crate) fn installed_sites(
             Some(ToolNetwork::Proxy { sites }) => kept(&|g| sites.contains(g)),
             Some(ToolNetwork::None) | None => Vec::new(),
         },
+        (GrantOrigin::Pull { entry, image_ref }, _) => {
+            let installed = tools.entry(entry).and_then(|e| e.image.as_ref());
+            match installed {
+                Some(image) if image.reference == *image_ref => granted.to_vec(),
+                Some(_) | None => Vec::new(),
+            }
+        }
         (GrantOrigin::Web(WebAction::Fetch), Some(web)) => kept(&|g| {
             g.port
                 .is_some_and(|port| web.sites.iter().any(|s| s.allows(&site_host(g), port)))
@@ -225,6 +233,7 @@ pub(crate) struct Cited {
 pub(crate) struct Ticket {
     invocation: InvocationId,
     uid: u32,
+    origin: &'static str,
     cited: Cited,
     host: String,
     port: u16,
@@ -250,6 +259,7 @@ impl Ticket {
                 invocation: Some(self.invocation.to_hex()),
                 ticket: Some(ticket.to_owned()),
                 uid: Some(self.uid),
+                origin: Some(self.origin.to_owned()),
                 host: self.host.clone(),
                 port: self.port,
                 stage: None,
@@ -324,6 +334,7 @@ fn frame_refusal(reason: &str, ticket: Option<String>) -> Answered {
                 invocation: None,
                 ticket,
                 uid: None,
+                origin: None,
                 host: String::new(),
                 port: 0,
                 stage: Some(Stage::Frame.as_str().into()),
@@ -365,6 +376,7 @@ fn refused(
                 invocation: Some(grant.invocation.to_hex()),
                 ticket: None,
                 uid: Some(grant.run_as_uid),
+                origin: Some(grant.origin.label().to_owned()),
                 host: capped(host.to_owned()),
                 port,
                 stage: Some(stage.as_str().into()),
@@ -628,6 +640,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
         let held = Ticket {
             invocation: grant.invocation,
             uid: grant.run_as_uid,
+            origin: grant.origin.label(),
             cited,
             host: host.to_owned(),
             port,
@@ -787,7 +800,7 @@ impl<E: AuditEmit + Send + Sync> ProxyTrail<E> {
             host: &self.host,
             socket: &self.socket,
             peer_uid: self.proxy_uid,
-            peer_user: Some(PROXY_USER),
+            peer_user: Some(MAKNAE_PROXY_ACCOUNT),
             session_id: self.session_ids.next_session(),
             seq: seq.next(),
             au3_1: &self.au3_1,
@@ -904,10 +917,10 @@ where
 pub(crate) fn proxy_account(
     lookup: impl FnOnce(&str) -> Result<Option<maknae_config::ReaderAccount>, String>,
 ) -> Result<maknae_config::ReaderAccount, String> {
-    match lookup(PROXY_USER) {
+    match lookup(MAKNAE_PROXY_ACCOUNT) {
         Ok(Some(account)) => Ok(account),
         Ok(None) => Err(format!(
-            "the proxy's account '{PROXY_USER}' does not exist on this host"
+            "the proxy's account '{MAKNAE_PROXY_ACCOUNT}' does not exist on this host"
         )),
         Err(e) => Err(format!("the proxy's account could not be resolved: {e}")),
     }
@@ -1118,6 +1131,157 @@ mod tests {
         let off = parsed(&entry_yaml(ENTRY, "    enabled: false\n"));
         assert!(off.entry(ENTRY).is_none());
         assert!(asked(&off, ENTRY).is_empty());
+    }
+
+    const REF: &str =
+        "registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+    fn pull_origin(entry: &str) -> GrantOrigin {
+        GrantOrigin::Pull {
+            entry: entry.into(),
+            image_ref: REF.into(),
+        }
+    }
+
+    fn pull_sites() -> Vec<Site> {
+        ["*", "harbor.lab:5000"]
+            .iter()
+            .map(|s| Site::parse(s).unwrap())
+            .collect()
+    }
+
+    fn pull_grant() -> ProxyGrant {
+        ProxyGrant {
+            origin: pull_origin(ENTRY),
+            sites: pull_sites(),
+            ..grant()
+        }
+    }
+
+    #[test]
+    fn installed_sites_for_a_pull_is_its_own_sites_while_the_entry_and_ref_are_unchanged() {
+        let granted = pull_sites();
+        let none = parsed(&entry_yaml(ENTRY, "    network: none\n"));
+        for installed in [catalog(&GRANTED), catalog(&["elsewhere.example"]), none] {
+            assert_eq!(
+                installed_sites(&installed, None, &pull_origin(ENTRY), &granted),
+                granted
+            );
+        }
+    }
+
+    #[test]
+    fn installed_sites_for_a_pull_is_empty_once_the_ref_changes() {
+        let moved = tools_yaml(&GRANTED).replace(
+            REF,
+            "registry.example/x@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        );
+        assert!(
+            installed_sites(&parsed(&moved), None, &pull_origin(ENTRY), &pull_sites()).is_empty()
+        );
+    }
+
+    #[test]
+    fn installed_sites_for_a_pull_is_empty_once_the_entry_is_removed() {
+        for body in [
+            entry_yaml("sentinel-808-other", ""),
+            entry_yaml(ENTRY, "    enabled: false\n"),
+        ] {
+            let installed = parsed(&body);
+            assert!(
+                installed_sites(&installed, None, &pull_origin(ENTRY), &pull_sites()).is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_connect_with_another_peer_uid_is_refused() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(pull_grant(), now()).unwrap();
+        let ok = f
+            .channel
+            .answer(connect(&identity, "harbor.lab", 5000), now())
+            .await;
+        assert!(matches!(ok.reply, ProxyReply::Admit { .. }), "{ok:?}");
+        let other = decide(
+            &identity,
+            "harbor.lab",
+            5000,
+            Some(nobody() + 1),
+            ProxyMethod::Connect,
+        );
+        let a = f.channel.answer(other, now()).await;
+        assert_eq!(
+            refusal(&a),
+            (
+                403,
+                Stage::Peer.as_str(),
+                "the connecting uid is not the grant's (mismatch)"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pull_grant_ends_when_its_entry_moves_to_another_ref() {
+        let f = fixture(USER_BINDINGS);
+        let identity = f.identities.mint(pull_grant(), now()).unwrap();
+        install_tools(
+            &f,
+            &tools_yaml(&GRANTED).replace(
+                REF,
+                "registry.example/x@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            ),
+        );
+        let a = f
+            .channel
+            .answer(connect(&identity, "cdn.example", 443), now())
+            .await;
+        assert_eq!(
+            refusal(&a),
+            (
+                403,
+                "site",
+                "net.connect: cdn.example:443 is not one of the grant's sites"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn the_pull_audit_record_names_its_origin() {
+        let f = fixture(USER_BINDINGS);
+        let rec = trail(Recorder::default(), 4242);
+        let pull = f.identities.mint(pull_grant(), now()).unwrap();
+        let tool = f.identities.mint(grant(), now()).unwrap();
+        for frame in [
+            connect(&pull, "cdn.example", 443),
+            connect(&pull, "harbor.lab", 5001),
+            connect(&tool, "example.com", 443),
+        ] {
+            let a = f.channel.answer(frame, now()).await;
+            f.channel.settle(a, &rec).await;
+        }
+        f.channel.stop(&rec).await;
+        let records = rec.emit.0.lock().unwrap().clone();
+        let mut shown: Vec<(&str, Option<&str>)> = records
+            .iter()
+            .map(|r| {
+                (
+                    r.action.as_str(),
+                    r.connection.as_ref().unwrap().origin.as_deref(),
+                )
+            })
+            .collect();
+        shown[3..].sort();
+        assert_eq!(
+            shown,
+            [
+                ("proxy.connection.admitted", Some("pull")),
+                ("proxy.connection.refused", Some("pull")),
+                ("proxy.connection.admitted", Some("tool")),
+                ("proxy.connection.unobserved", Some("pull")),
+                ("proxy.connection.unobserved", Some("tool")),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2375,7 +2539,7 @@ mod tests {
     #[test]
     fn the_proxy_account_names_why_the_socket_is_not_bound() {
         let account = maknae_config::ReaderAccount {
-            name: PROXY_USER.into(),
+            name: MAKNAE_PROXY_ACCOUNT.into(),
             uid: 977,
             gid: 977,
             groups: Vec::new(),
@@ -2400,7 +2564,7 @@ mod tests {
         tokio::net::UnixListener,
         std::path::PathBuf,
     ) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let path = dir.path().join("proxy.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         (dir, listener, path)
@@ -2970,7 +3134,10 @@ mod tests {
         assert_eq!(records[1].connection.as_ref().unwrap().ticket, None);
         assert_eq!(records[0].connection.as_ref().unwrap().ticket, None);
         assert_eq!(records[0].source.uid, me);
-        assert_eq!(records[0].subject.user.as_deref(), Some(PROXY_USER));
+        assert_eq!(
+            records[0].subject.user.as_deref(),
+            Some(MAKNAE_PROXY_ACCOUNT)
+        );
     }
 
     mod web {

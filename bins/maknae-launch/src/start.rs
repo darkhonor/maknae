@@ -1,3 +1,10 @@
+pub fn dispatch(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    match args.nth(1).as_deref() {
+        Some(crate::relay::SUBCOMMAND) => crate::relay::start(args, maknae_io::cgroup::join),
+        _ => run(),
+    }
+}
+
 pub fn run() -> Result<(), String> {
     maknae_io::deny_core_dumps().map_err(|e| format!("core dumps cannot be denied: {e}"))?;
     let dirs = crate::boot::parse_args(std::env::args().skip(1))?;
@@ -10,15 +17,32 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     use crate::podman::exec::HostProc;
     use crate::podman::render::Baseline;
     use crate::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
-    use crate::podman::target::{Places, Podman};
+    use crate::podman::target::{Places, Podman, Site};
     use maknae_config::LAUNCH_FILE;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
     let config_dir = Path::new("/etc/maknae");
-    let site = maknae_config::load_launch_file(&config_dir.join(LAUNCH_FILE))
+    let site = maknae_config::load_launch_file_if_present(&config_dir.join(LAUNCH_FILE))
         .map_err(|e| e.to_string())?;
+    let existed = site.is_some();
+    let site = site.unwrap_or_default();
+    let proxy_uid = match maknae_io::user_by_name(maknae_io::MAKNAE_PROXY_ACCOUNT) {
+        Ok(Some(user)) => user.uid.as_raw(),
+        Ok(None) => {
+            return Err(format!(
+                "the account {} does not exist; every launch pulls through maknae-proxy",
+                maknae_io::MAKNAE_PROXY_ACCOUNT
+            ))
+        }
+        Err(e) => {
+            return Err(format!(
+                "the account {} could not be looked up: {e}",
+                maknae_io::MAKNAE_PROXY_ACCOUNT
+            ))
+        }
+    };
     let uid = maknae_io::effective_uid();
     let account = maknae_io::host_account(uid)
         .map_err(|e| e.to_string())?
@@ -92,10 +116,13 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         cgroup: own,
         places,
         baseline: Baseline::for_helper(uid, account.primary_gid),
-        site,
+        site: Site::file(config_dir.join(LAUNCH_FILE), existed),
+        cosign: Default::default(),
         drop_ins: REGISTRY_DROP_INS.into(),
         root_owner: 0,
         keys_from: SITE_KEYS_FROM.into(),
+        proxy_uid,
+        listener_owner: maknae_io::tcp_owner::listener_owner_uid,
         #[cfg(feature = "test-support")]
         switches: Default::default(),
     });

@@ -8,3 +8,15 @@ images:
   lookaside: {}
 runtime:
   rootful_acknowledged: false
+# registries:
+#   disable_default_endpoint: true
+#   mirrors:
+#     docker.io:
+#       endpoint:
+#         - "https://harbor.lab.example:5000"
+#       rewrite:
+#         "^library/(.*)": "dockerhub/library/$1"
+#   configs:
+#     "harbor.lab.example:5000":
+#       tls:
+#         ca_file: /etc/maknae/registries/harbor-ca.pem

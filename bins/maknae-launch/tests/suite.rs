@@ -1,7 +1,6 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use maknae_config::LaunchFile;
-    use maknae_io::credential::LaunchCredentials;
     use maknae_io::RamLocks;
     use maknae_launch::boot::{boot, BootError, GateInputs, SOCKET};
     use maknae_launch::serve::{peer_uid, serve_for_test, ServeError, Switches};
@@ -135,7 +134,7 @@ mod linux {
         {
             let launching = l.launch(
                 ob,
-                LaunchCredentials::new(id.0),
+                maknae_launch_gate::suite::credentials(id.0),
                 LaunchInputs::default(),
                 None,
             );
