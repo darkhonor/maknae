@@ -1,0 +1,24 @@
+#!/bin/bash
+set -e
+
+splice_passt() {
+    local f=/etc/apparmor.d/local/usr.bin.passt tmp
+    mkdir -p /etc/apparmor.d/local
+    tmp="$(mktemp /etc/apparmor.d/local/.usr.bin.passt.XXXXXX)"
+    {
+        if [ -f "$f" ]; then sed '/^# BEGIN maknae-launch$/,/^# END maknae-launch$/d' "$f"; fi
+        cat /usr/share/maknae-launch/apparmor/usr.bin.passt.local
+    } >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+}
+
+case "$1" in
+    configure)
+        splice_passt || echo "maknae-launch: cannot write /etc/apparmor.d/local/usr.bin.passt; pasta cannot open its files under /run/maknae-launch" >&2
+        if [ -f /etc/apparmor.d/usr.bin.passt ] && command -v apparmor_parser >/dev/null 2>&1; then
+            apparmor_parser -r /etc/apparmor.d/usr.bin.passt || echo "maknae-launch: the passt AppArmor profile did not reload; run apparmor_parser -r /etc/apparmor.d/usr.bin.passt" >&2
+        fi
+        systemctl daemon-reload || echo "maknae-launch: systemctl daemon-reload failed; run it by hand" >&2
+        ;;
+esac
+
+exit 0

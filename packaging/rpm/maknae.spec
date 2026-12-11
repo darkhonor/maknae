@@ -40,6 +40,11 @@ Source23:       maknae-proxy
 Source24:       maknae-proxy.service
 Source26:       maknae-agent-fence@.service
 Source25:       proxy.yaml
+Source27:       maknae-launch
+Source28:       maknae-launch@.service
+Source29:       50-maknae-launch.rules
+Source30:       launch.yaml
+Source31:       maknae-launch.fapolicyd.trust
 
 ExclusiveArch:  x86_64
 
@@ -80,6 +85,27 @@ hardened RHEL/Rocky systems.
 A fresh install is not runnable until `sudo maknae enroll` provisions the
 daemon credential and the operator principal (the daemon refuses to start
 until then). See the install guide.
+
+%package -n maknae-launch
+Summary:        Per-uid tool launch helper for Maknae
+Requires:       maknae = %{version}-%{release}
+Requires:       podman >= 5.4.0
+Requires:       crun
+Requires:       passt
+Requires:       netavark
+Requires:       aardvark-dns
+Requires:       catatonit
+Requires:       container-selinux
+%{?selinux_requires}
+Requires(preun): systemd
+Recommends:     cosign >= 2.5.0
+
+%description -n maknae-launch
+The launch helper runs as each person's and each agent's own uid and starts
+the tool containers Maknae admits, under rootless Podman. This package
+installs the helper, its systemd unit template, the polkit rule that lets a
+member of the maknae group start their own helper, and the site launch
+settings in /etc/maknae-launch.
 
 %build
 # Compile the SELinux policy via the refpolicy devel Makefile so the M4 macros
@@ -139,6 +165,13 @@ install -d -m 0755 %{buildroot}%{_sysconfdir}/pki/maknae
 install -d -m 0700 %{buildroot}%{_localstatedir}/log/maknae
 install -d -m 0700 %{buildroot}%{_localstatedir}/lib/maknae
 install -d -m 0755 %{buildroot}%{_localstatedir}/lib/maknae-agents
+
+install -D -m 0755 %{SOURCE27} %{buildroot}%{_bindir}/maknae-launch
+install -D -m 0644 %{SOURCE28} %{buildroot}%{_unitdir}/maknae-launch@.service
+install -D -m 0644 %{SOURCE29} %{buildroot}%{_datadir}/polkit-1/rules.d/50-maknae-launch.rules
+install -D -m 0644 %{SOURCE30} %{buildroot}%{_sysconfdir}/maknae-launch/launch.yaml
+install -d -m 0755 %{buildroot}%{_sysconfdir}/maknae-launch/keys
+install -D -m 0644 %{SOURCE31} %{buildroot}%{_sysconfdir}/fapolicyd/trust.d/maknae-launch
 # audit.jsonl is not a payload file and not package-owned: %post creates it, so
 # erase keeps the trail and an upgrade never replaces the append-only inode.
 
@@ -372,6 +405,29 @@ fi
 %dir %attr(0700,_maknae,_maknae) %{_localstatedir}/log/maknae
 %dir %attr(0700,_maknae,_maknae) %{_localstatedir}/lib/maknae
 %dir %attr(0755,root,root) %{_localstatedir}/lib/maknae-agents
+
+%pre -n maknae-launch
+%selinux_relabel_pre -s %{selinuxtype}
+
+%preun -n maknae-launch
+if [ $1 -eq 0 ]; then
+    systemctl stop 'maknae-launch@*.service' || {
+        echo "maknae-launch: the launch helpers did not stop; the erase is aborted" >&2
+        exit 1
+    }
+fi
+
+%posttrans -n maknae-launch
+%selinux_relabel_post -s %{selinuxtype}
+
+%files -n maknae-launch
+%{_bindir}/maknae-launch
+%{_unitdir}/maknae-launch@.service
+%{_datadir}/polkit-1/rules.d/50-maknae-launch.rules
+%dir %attr(0755,root,root) %{_sysconfdir}/maknae-launch
+%config(noreplace) %attr(0644,root,root) %{_sysconfdir}/maknae-launch/launch.yaml
+%dir %attr(0755,root,root) %{_sysconfdir}/maknae-launch/keys
+%config(noreplace) %{_sysconfdir}/fapolicyd/trust.d/maknae-launch
 
 %changelog
 * Mon Aug 17 2026 Alex Ackerman <developer@maknae.io> - 0.1.0-1

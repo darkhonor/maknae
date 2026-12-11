@@ -894,6 +894,8 @@ mod tests {
                 "/proc/thread-self/environ",
                 "/run/user/1000/keyring/control",
                 "/tmp/krb5cc_1000",
+                "/run/maknae-launch/1000/launch.sock",
+                "/var/lib/maknae-launch/1000/containers/storage.conf",
             ] {
                 assert!(
                     matches!(at(&l, path, h, fold), Ok(Some(_))),

@@ -1,0 +1,25 @@
+polkit.addRule(function (action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var unit = action.lookup("unit");
+    if (typeof unit !== "string" || unit.indexOf("maknae-launch@") !== 0) {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (action.lookup("verb") !== "start") {
+        return polkit.Result.NO;
+    }
+    var uid;
+    try {
+        uid = polkit.spawn(["/usr/bin/id", "-u", "--", subject.user]).trim();
+    } catch (e) {
+        return polkit.Result.NO;
+    }
+    if (unit !== "maknae-launch@" + uid + ".service") {
+        return polkit.Result.NO;
+    }
+    if (subject.isInGroup("maknae")) {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

@@ -1,0 +1,13 @@
+#!/bin/bash
+set -e
+
+case "$1" in
+    remove)
+        systemctl stop 'maknae-launch@*.service' || {
+            echo "maknae-launch: the launch helpers did not stop; removal is aborted" >&2
+            exit 1
+        }
+        ;;
+esac
+
+exit 0

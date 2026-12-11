@@ -1,0 +1,24 @@
+[Unit]
+Description=Maknae launch helper for uid %i
+
+[Service]
+Type=notify
+User=%i
+RuntimeDirectory=maknae-launch/%i
+RuntimeDirectoryMode=0700
+StateDirectory=maknae-launch/%i
+StateDirectoryMode=0700
+ExecStart=/usr/bin/maknae-launch --runtime-dir /run/maknae-launch/%i --state-dir /var/lib/maknae-launch/%i
+TimeoutStartSec=120
+Delegate=yes
+OOMPolicy=continue
+MemoryMax=4G
+CPUQuota=200%
+TasksMax=4096
+LimitCORE=0
+ProtectKernelModules=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+Restart=on-failure

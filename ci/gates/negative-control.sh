@@ -5285,6 +5285,7 @@ printf '#!/usr/bin/env bash\nt="$(mktemp -d "${TMPDIR:-/tmp}/maknae-x.XXXXXXXX")
 expect_accept "scratch-lint/explicit-parents-pass" "every mktemp names its parent" "$here/scratch-lint.sh" "$sl_ok"
 expect_no_leak "leak/feature-resolution-pin"  "$here/feature-resolution-pin.sh"
 expect_no_leak "leak/packaged-binaries"       "$here/packaged-binaries.sh"
+expect_no_leak "leak/packaging-sets"          bash "$here/tests/packaging-sets/run.sh"
 
 # ---- mutation-oracle: the mutation run's oracle beyond its exit status -------
 # #301: an all-unviable `cargo mutants` run exits 0, so coverage-tiers.sh — whose
