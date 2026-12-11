@@ -3,7 +3,7 @@
 //! stay in `main`, so each check here is reached by the test that names it.
 use crate::podman::conf::{config_tree, Roots, SpawnDirs, CONFIG_DIR, TMP_DIR, XDG_DIR};
 use crate::podman::runtime::{RuntimeRefusal, SITE_FILE};
-use crate::podman::seam::{output_within, Bounded, Exec};
+use crate::podman::seam::Exec;
 use crate::podman::target::{Proc, PAUSE_PID};
 use maknae_config::{
     AgentClientConfig, AgentId, AgentsLoad, ConfigError, LaunchFile, RuntimePaths, SectionSpec,
@@ -223,7 +223,9 @@ pub struct ProbeDir {
 
 pub fn probe_dir(runtime: &Anchor, paths: &RuntimePaths) -> Result<ProbeDir, BootError> {
     if let Ok(stale) = maknae_io::placement::adopt(runtime, PROBE) {
-        if !crate::podman::target::wiped(stale, runtime, PROBE).is_empty() {
+        if !crate::podman::target::wiped(stale, || maknae_io::placement::adopt(runtime, PROBE))
+            .is_empty()
+        {
             return Err(BootError::ProbeDir(crate::podman::target::left_behind(
                 PROBE.into(),
             )));
@@ -274,6 +276,7 @@ pub async fn sweep(
             ));
         }
     }
+    let killed: Vec<&dyn CgroupOps> = stray.iter().map(|c| &**c).collect();
     let launches = runtime_dir.join(LAUNCHES);
     if let Some(anchor) = launches_anchor(&launches)? {
         let entries = anchor
@@ -290,7 +293,9 @@ pub async fn sweep(
                 .to_str()
                 .map(|name| maknae_io::placement::adopt(&anchor, name));
             match held {
-                Some(Ok(held)) => warnings.extend(remove_launch(host, dirs, held, &at).await),
+                Some(Ok(held)) => {
+                    warnings.extend(remove_launch(host, dirs, held, &at, &killed).await)
+                }
                 Some(Err(e)) => warnings.push(format!(
                     "{at:?} is not a launch directory and was left ({e:?})"
                 )),
@@ -298,6 +303,7 @@ pub async fn sweep(
             }
         }
     }
+    crate::podman::target::drained(&killed).await;
     for cgroup in &stray {
         if let Err(e) = cgroup.remove_subtree() {
             warnings.push(format!(
@@ -320,6 +326,8 @@ pub struct Host<'a> {
     pub drop_ins: &'a Path,
     pub image_store: &'a Path,
     pub pause: &'a [PathBuf],
+    /// The OCI runtime's name, which is also its state directory's under a launch's runtime dir.
+    pub oci_runtime: &'a str,
 }
 
 pub async fn prepare(
@@ -391,6 +399,7 @@ async fn remove_launch(
     dirs: &SpawnDirs,
     held: Placement,
     at: &Path,
+    killed: &[&dyn CgroupOps],
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let roots = Roots::within(at);
@@ -398,18 +407,12 @@ async fn remove_launch(
     store.push(host.image_store);
     let mut rm = crate::podman::probe::podman(dirs, &roots, &[]);
     rm.args.push(store);
+    let mut state = std::ffi::OsString::from("--runtime-flag=root=");
+    state.push(at.join(XDG_DIR).join(host.oci_runtime));
+    rm.args.push(state);
     rm.args
         .extend(["rm", "--all", "--force"].map(std::ffi::OsString::from));
-    let failed = match output_within(host.exec, rm, RM_TIMEOUT).await {
-        Ok(out) => match out.code {
-            Some(0) => None,
-            Some(code) => Some(format!("exited {code}")),
-            None => Some("was killed by a signal".to_owned()),
-        },
-        Err(Bounded::Io(e)) => Some(format!("could not run: {e}")),
-        Err(bound) => Some(bound.to_string()),
-    };
-    if let Some(failed) = failed {
+    if let Err(failed) = crate::podman::target::remove_killed(killed, host.exec, rm).await {
         warnings.push(format!("podman rm in {at:?} {failed}"));
     }
     if let Err(e) = host.proc.end_pause(&at.join(PAUSE_PID)) {
@@ -1100,6 +1103,7 @@ mod tests {
             drop_ins: Path::new("/nonexistent"),
             image_store: Path::new(STORE),
             pause: pause(),
+            oci_runtime: "crun",
         }
     }
 
@@ -1107,6 +1111,7 @@ mod tests {
         let roots = Roots::within(dir);
         let mut args = roots.args();
         args.push(format!("--storage-opt=additionalimagestore={STORE}").into());
+        args.push(format!("--runtime-flag=root={}/xdg/crun", dir.display()).into());
         args.extend(["rm", "--all", "--force"].map(std::ffi::OsString::from));
         ExecSpec {
             program: Program::Podman,
@@ -1202,6 +1207,12 @@ mod tests {
                 CgroupCall::Child(gone.clone()),
                 CgroupCall::Kill(a.clone()),
                 CgroupCall::Kill(gone.clone()),
+                CgroupCall::Populated(a.clone()),
+                CgroupCall::Populated(gone.clone()),
+                CgroupCall::Populated(a.clone()),
+                CgroupCall::Populated(gone.clone()),
+                CgroupCall::Populated(a.clone()),
+                CgroupCall::Populated(gone.clone()),
                 CgroupCall::RemoveSubtree(a),
                 CgroupCall::RemoveSubtree(gone),
             ]
@@ -1270,6 +1281,78 @@ mod tests {
             );
         }
         assert!(!launches.join("2c3d").exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sweep_waits_for_killed_strays_to_empty_and_tries_a_refused_rm_again() {
+        let (_t, dir, _anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let own = RecordingCgroup::new(UNIT);
+        own.set_children(&["launch-0a1b"]);
+        own.set_populated(true);
+        own.set_populated_after_kill(3);
+        let seen = own.clone();
+        let tried = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::ffi::OsString>::new()));
+        let exec = {
+            let tried = std::sync::Arc::clone(&tried);
+            RecordingExec::new(move |spec| {
+                let reads = seen
+                    .calls()
+                    .iter()
+                    .filter(|c| matches!(c, CgroupCall::Populated(_)))
+                    .count();
+                assert!(reads >= 3, "the killed strays are empty before podman runs");
+                let mut tried = tried.lock().unwrap();
+                let again = tried.contains(&spec.args[0]);
+                tried.push(spec.args[0].clone());
+                Ok(ExecOutput {
+                    code: Some(if again { 0 } else { 125 }),
+                    stdout: Vec::new(),
+                })
+            })
+        };
+        let warnings = sweep(
+            &hosted(&exec, &own, &RecordingProc::default()),
+            &dir,
+            &dirs(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exec.calls().len(), 4);
+        assert_eq!(warnings.len(), 2, "only planted and junk: {warnings:?}");
+        assert!(!launches.join("0a1b").exists());
+        assert!(!launches.join("2c3d").exists());
+
+        let (_t, dir, _anchor) = runtime();
+        let launches = dead_helper(&dir);
+        std::fs::remove_file(launches.join("planted")).unwrap();
+        std::fs::remove_file(launches.join("junk")).unwrap();
+        let refusing = RecordingExec::new(|_| {
+            Ok(ExecOutput {
+                code: Some(125),
+                stdout: Vec::new(),
+            })
+        });
+        let warnings = sweep(
+            &hosted(
+                &refusing,
+                &RecordingCgroup::new(UNIT),
+                &RecordingProc::default(),
+            ),
+            &dir,
+            &dirs(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refusing.calls().len(), 4);
+        let mut want: Vec<String> = ["0a1b", "2c3d"]
+            .iter()
+            .map(|n| format!("podman rm in {:?} exited 125", launches.join(n)))
+            .collect();
+        let mut got = warnings;
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1570,6 +1653,7 @@ mod tests {
             pause: Box::leak(Box::new([planted(keys_from)
                 .oci_runtime_path
                 .with_file_name("catatonit")])),
+            oci_runtime: "crun",
         }
     }
 
@@ -1752,6 +1836,7 @@ mod tests {
             &anchor,
             Host {
                 pause: &[],
+                oci_runtime: "crun",
                 ..host(&paused, &own, &dir, absent)
             },
         )

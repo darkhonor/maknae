@@ -106,6 +106,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &places.image_store,
         pause: &CATATONIT.map(PathBuf::from),
+        oci_runtime: &site.runtime.oci_runtime,
     };
     warn(
         &runtime
@@ -126,6 +127,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         keys_from: SITE_KEYS_FROM.into(),
         proxy_uid,
         listener_owner: maknae_io::tcp_owner::listener_owner_uid,
+        say: crate::podman::target::to_stderr,
         #[cfg(feature = "test-support")]
         switches: Default::default(),
     });

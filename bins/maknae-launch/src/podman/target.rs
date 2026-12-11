@@ -21,7 +21,7 @@ use super::runtime::{
     cosign_check, cosign_probed, launch_warnings, registry_drop_in, required, site_key, Checks,
     CosignFound, DropIns, RuntimeRefusal, SITE_FILE,
 };
-use super::seam::{output_within, Exec, ExecChild, ExecOutput, ExecSpec};
+use super::seam::{output_within, Bounded, Exec, ExecChild, ExecOutput, ExecSpec};
 use crate::boot::{CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, RM_TIMEOUT};
 use crate::relay::READY;
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
@@ -213,16 +213,59 @@ pub struct Places {
     pub volumes_path: PathBuf,
 }
 
-/// What wiping `placement`, the directory `name` under `parent`, left after a second try.
-pub fn wiped(placement: Placement, parent: &Anchor, name: &str) -> Vec<PathBuf> {
+/// What wiping `placement` left, after a second try on what `again` adopts.
+pub fn wiped(
+    placement: Placement,
+    again: impl FnOnce() -> Result<Placement, PlacementError>,
+) -> Vec<PathBuf> {
     let left = placement.wipe().failed;
     if left.is_empty() {
         return left;
     }
-    match maknae_io::placement::adopt(parent, name) {
+    match again() {
         Ok(again) => again.wipe().failed,
         Err(_) => left,
     }
+}
+
+pub async fn drained(killed: &[&dyn CgroupOps]) {
+    for cgroup in killed {
+        for _ in 0..GRACE_POLLS {
+            if !cgroup.populated().unwrap_or(false) {
+                break;
+            }
+            tokio::time::sleep(POPULATED_POLL).await;
+        }
+    }
+}
+
+/// Runs `rm` once `killed` is empty. After conmon is killed the first rm only records that, and
+/// exits non-zero, so a non-zero exit is tried once more.
+pub async fn remove_killed(
+    killed: &[&dyn CgroupOps],
+    exec: &dyn Exec,
+    rm: ExecSpec,
+) -> Result<(), String> {
+    drained(killed).await;
+    let out = match output_within(exec, rm.clone(), RM_TIMEOUT).await {
+        Ok(out) if out.code.is_some_and(|code| code != 0) => {
+            output_within(exec, rm, RM_TIMEOUT).await
+        }
+        first => first,
+    };
+    match out {
+        Ok(out) => match out.code {
+            Some(0) => Ok(()),
+            Some(code) => Err(format!("exited {code}")),
+            None => Err("was killed by a signal".to_owned()),
+        },
+        Err(Bounded::Io(e)) => Err(format!("could not run: {e}")),
+        Err(bound) => Err(bound.to_string()),
+    }
+}
+
+pub fn to_stderr(line: &str) {
+    eprintln!("{line}");
 }
 
 fn left_behind_said(dir: &Path, left: &[PathBuf]) -> Option<String> {
@@ -255,7 +298,7 @@ impl Places {
         private_dir(runtime, STORE_TMP)?;
         private_dir(state, STORAGE)?;
         if let Ok(stale) = adopt(state, PULL_TMP) {
-            if !wiped(stale, state, PULL_TMP).is_empty() {
+            if !wiped(stale, || adopt(state, PULL_TMP)).is_empty() {
                 return Err(left_behind(state_path.join(PULL_TMP)));
             }
         }
@@ -360,6 +403,7 @@ pub struct Podman {
     pub keys_from: PathBuf,
     pub proxy_uid: u32,
     pub listener_owner: fn(SocketAddr) -> io::Result<u32>,
+    pub say: fn(&str),
     #[cfg(feature = "test-support")]
     pub switches: Switches,
 }
@@ -370,6 +414,7 @@ struct Launch {
     layout: Layout,
     launches: Arc<Anchor>,
     hex: String,
+    say: fn(&str),
     dir: PathBuf,
     placement: Option<Placement>,
     created: bool,
@@ -511,12 +556,6 @@ impl Launch {
                 tokio::time::sleep(POPULATED_POLL).await;
             }
             let _ = cgroup.kill();
-            for _ in 0..GRACE_POLLS {
-                if !cgroup.populated().unwrap_or(false) {
-                    break;
-                }
-                tokio::time::sleep(POPULATED_POLL).await;
-            }
         }
         if let Some(mut relay) = self.relay.take() {
             if tokio::time::timeout(RM_TIMEOUT, relay.wait())
@@ -532,17 +571,13 @@ impl Launch {
             let _ = child.wait().await;
         }
         let p = &self.podman;
+        let killed: Vec<&dyn CgroupOps> = self.cgroup.iter().map(|c| &**c).collect();
         if self.created {
-            // After conmon is killed the first rm only records that, and refuses.
-            for _ in 0..2 {
-                let rm = p.spec(&["rm", "--force", "--time=0", &p.name]);
-                if let Ok(out) = output_within(&*p.exec, rm, RM_TIMEOUT).await {
-                    if out.success() {
-                        break;
-                    }
-                }
-            }
+            let rm = p.spec(&["rm", "--force", "--time=0", &p.name]);
+            let _ = remove_killed(&killed, &*p.exec, rm).await;
             self.created = false;
+        } else {
+            drained(&killed).await;
         }
         if let Some(network) = self.network.take() {
             let rm = p.spec_of(remove_args(&network));
@@ -550,9 +585,11 @@ impl Launch {
         }
         if let Some(placement) = self.placement.take() {
             let _ = self.proc.end_pause(&self.dir.join(PAUSE_PID));
-            let left = wiped(placement, &self.launches, &self.hex);
+            let left = wiped(placement, || {
+                maknae_io::placement::adopt(&self.launches, &self.hex)
+            });
             if let Some(said) = left_behind_said(&self.dir, &left) {
-                eprintln!("{said}");
+                (self.say)(&said);
             }
         }
         if let Some(cgroup) = self.cgroup.take() {
@@ -729,6 +766,7 @@ impl Podman {
             layout,
             launches: Arc::clone(&self.places.launches),
             hex: hex.to_owned(),
+            say: self.say,
             dir,
             placement: None,
             created: false,
@@ -1454,6 +1492,8 @@ mod tests {
         seen
     }
 
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
     fn bench() -> Bench {
         bench_with(Duration::ZERO)
     }
@@ -1627,6 +1667,7 @@ mod tests {
             keys_from: keys.clone(),
             proxy_uid: PROXY_UID,
             listener_owner: |_| Ok(PROXY_UID),
+            say: |line| SAID.lock().unwrap().push(line.to_owned()),
             #[cfg(feature = "test-support")]
             switches: Switches::default(),
         };
@@ -3663,6 +3704,81 @@ mod tests {
                 r#""root/x\nmaknae-launch: forged""#
             ))
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_rm_that_exits_without_a_code_is_not_tried_again() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        *b.hang.lock().unwrap() = Some("rm");
+        running.kill().await;
+        assert_eq!(b.verbs().iter().filter(|v| *v == "rm").count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_that_never_empties_is_waited_for_a_bounded_time_then_ended() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        b.cgroup.set_populated(true);
+        b.cgroup.set_populated_after_kill(usize::MAX);
+        running.kill().await;
+        let calls = b.cgroup.calls();
+        let kill = calls
+            .iter()
+            .position(|c| *c == CgroupCall::Kill(b.launch_cgroup()))
+            .unwrap();
+        let after = calls[kill..]
+            .iter()
+            .filter(|c| **c == CgroupCall::Populated(b.launch_cgroup()))
+            .count();
+        assert_eq!(after, GRACE_POLLS as usize, "{calls:?}");
+        assert!(b.verbs().iter().any(|v| v == "rm"));
+        assert!(!b.dir().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_directory_that_cannot_be_wiped_is_left_and_said_escaped() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        let locked = b.dir().join("root/x\nforged");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("f"), b"sentinel-807").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        running.kill().await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(locked.join("f").exists());
+        let dir = format!("{:?}", b.dir());
+        let said: Vec<String> = SAID
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains(&dir))
+            .cloned()
+            .collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(r#""root/x\nforged/f""#), "{}", said[0]);
+        assert!(!said[0].contains('\n'));
+    }
+
+    #[test]
+    fn a_wipe_that_fails_once_is_tried_again() {
+        let rig = rig();
+        let parent = rig.work_dir("parent");
+        let anchor = private(&parent);
+        let held = maknae_io::placement::create(&anchor, "l").unwrap();
+        let locked = parent.join("l/locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("f"), b"sentinel-807").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let left = wiped(held, || {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            maknae_io::placement::adopt(&anchor, "l")
+        });
+        assert_eq!(left, Vec::<PathBuf>::new());
+        assert!(!parent.join("l").exists());
     }
 
     #[tokio::test(start_paused = true)]

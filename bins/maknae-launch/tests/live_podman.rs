@@ -817,6 +817,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         keys_from: shared.keys.clone(),
         proxy_uid: maknae_io::effective_uid(),
         listener_owner: maknae_io::tcp_owner::listener_owner_uid,
+        say: maknae_launch::podman::target::to_stderr,
         switches: switches.clone(),
     });
     booted.listener.set_nonblocking(true).unwrap();
@@ -1933,6 +1934,7 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
     let probe = private();
     let made = maknae_launch::boot::probe_dir(&anchor(probe.path()), &runtime_paths()).unwrap();
     let probe_pause = EndsPause(made.dirs.runtime.join(common::PAUSE));
+    let paths = runtime_paths();
     let host = Host {
         exec: &HostExec,
         proc: &HostProc,
@@ -1942,10 +1944,127 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &shared.store,
         pause: &maknae_launch::podman::runtime::CATATONIT.map(PathBuf::from),
+        oci_runtime: &paths.oci_runtime,
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!launch.exists());
+    drop(probe_pause);
+    assert_eq!(
+        catatonits(),
+        pauses,
+        "the dead launch's pause process is ended"
+    );
+    made.held.wipe();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn a_dead_helpers_running_container_and_its_conmon_are_swept_at_boot() {
+    let shared = shared();
+    let h = live();
+    let dir = h.runtime.path().canonicalize().unwrap();
+    let hex = "0c0d";
+    let launch = dir.join(LAUNCHES).join(hex);
+    for d in ["xdg", "config", "tmp"] {
+        fs::create_dir_all(launch.join(d)).unwrap();
+    }
+    fs::set_permissions(&launch, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(launch.join("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
+    let theirs = SpawnDirs::within(&launch);
+    for entry in config_tree(
+        &runtime_paths(),
+        &Roots::within(&launch),
+        &BTreeMap::new(),
+        None,
+        &[],
+    ) {
+        match entry {
+            ConfigEntry::Dir(rel) => fs::create_dir_all(theirs.config.join(rel)).unwrap(),
+            ConfigEntry::File(rel, body) => fs::write(theirs.config.join(rel), body).unwrap(),
+        }
+    }
+    let stray = shared
+        .cgroup
+        .child(&format!("{LAUNCH_CGROUP}{hex}"))
+        .unwrap();
+    stray.enable_controllers(&CONTROLLERS).unwrap();
+    let env = spawn_env(&theirs);
+    let env: Vec<(&str, &OsStr)> = env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+    let pauses = catatonits();
+    let podman = |args: &[&str], what: &str| {
+        ok(
+            command_clean(Program::Podman, &env)
+                .args(Roots::within(&launch).args())
+                .arg(format!(
+                    "--storage-opt=additionalimagestore={}",
+                    shared.store.display()
+                ))
+                .args(args)
+                .output()
+                .unwrap(),
+            what,
+        )
+    };
+    let pid_file = launch.join("conmon.pid");
+    podman(
+        &[
+            "create",
+            "--name=maknae-sweep-conmon-807",
+            "--network=none",
+            &format!("--cgroup-parent={}", stray.relative()),
+            &format!("--conmon-pidfile={}", pid_file.display()),
+            &shared.live,
+            "sleep",
+            "300",
+        ],
+        "create from the store",
+    );
+    podman(&["start", "maknae-sweep-conmon-807"], "start");
+    let conmon: u32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    stray.child("conmon").unwrap().adopt(conmon).unwrap();
+    assert!(stray.populated().unwrap());
+
+    let probe = private();
+    let made = maknae_launch::boot::probe_dir(&anchor(probe.path()), &runtime_paths()).unwrap();
+    let probe_pause = EndsPause(made.dirs.runtime.join(common::PAUSE));
+    let paths = runtime_paths();
+    let probe_env = spawn_env(&made.dirs);
+    let probe_env: Vec<(&str, &OsStr)> =
+        probe_env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+    ok(
+        command_clean(Program::Podman, &probe_env)
+            .args(made.roots.args())
+            .args(["info", "--format", "json"])
+            .output()
+            .unwrap(),
+        "the start-up probe's podman info",
+    );
+    let host = Host {
+        exec: &HostExec,
+        proc: &HostProc,
+        own: &*shared.cgroup,
+        root_owner: 0,
+        keys_from: Path::new("/"),
+        drop_ins: Path::new(REGISTRY_DROP_INS),
+        image_store: &shared.store,
+        pause: &maknae_launch::podman::runtime::CATATONIT.map(PathBuf::from),
+        oci_runtime: &paths.oci_runtime,
+    };
+    let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(
+        !launch.exists(),
+        "{:?}",
+        fs::read_dir(&launch).map(|d| d.count())
+    );
+    assert!(!Path::new("/proc").join(conmon.to_string()).exists());
+    let unit = Path::new("/sys/fs/cgroup").join(shared.cgroup.relative().trim_start_matches('/'));
+    assert!(!unit.join(format!("{LAUNCH_CGROUP}{hex}")).exists());
     drop(probe_pause);
     assert_eq!(
         catatonits(),
