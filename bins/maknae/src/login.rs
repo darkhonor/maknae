@@ -262,8 +262,19 @@ pub(crate) fn start_note(started: bool, uid: u32) -> Option<String> {
     })
 }
 
-async fn start_helper<S: StartHelper>(start: Option<S>, uid: u32) -> Option<String> {
+/// Where the launch package installs the helper's unit template.
+const HELPER_UNIT: &str = "/usr/lib/systemd/system/maknae-launch@.service";
+
+/// A host without the launch package has no helper to start and nothing to say about it.
+async fn start_helper<S: StartHelper>(
+    start: Option<S>,
+    installed: std::io::Result<bool>,
+    uid: u32,
+) -> Option<String> {
     let start = start?;
+    if matches!(installed, Ok(false)) {
+        return None;
+    }
     let started = tokio::task::spawn_blocking(move || start.start())
         .await
         .unwrap_or(false);
@@ -275,7 +286,8 @@ pub(crate) async fn run_login() -> ExitCode {
         Ok(line) => {
             println!("{line}");
             let uid = nix::unistd::geteuid().as_raw();
-            if let Some(note) = start_helper(helper_start(uid), uid).await {
+            let installed = maknae_io::presence(Path::new(HELPER_UNIT));
+            if let Some(note) = start_helper(helper_start(uid), installed, uid).await {
                 errln!("{note}");
             }
             ExitCode::SUCCESS
@@ -579,11 +591,36 @@ mod tests {
 
     #[tokio::test]
     async fn a_login_notes_only_a_helper_that_did_not_start() {
-        assert_eq!(start_helper(None::<Answers>, 1000).await, None);
-        assert_eq!(start_helper(Some(Answers(true)), 1000).await, None);
+        let installed = || Ok(true);
+        assert_eq!(start_helper(None::<Answers>, installed(), 1000).await, None);
         assert_eq!(
-            start_helper(Some(Answers(false)), 1000).await,
+            start_helper(Some(Answers(true)), installed(), 1000).await,
+            None
+        );
+        assert_eq!(
+            start_helper(Some(Answers(false)), installed(), 1000).await,
             start_note(false, 1000)
+        );
+        assert_eq!(
+            start_helper(
+                Some(Answers(false)),
+                Err(std::io::ErrorKind::PermissionDenied.into()),
+                1000
+            )
+            .await,
+            start_note(false, 1000)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_without_the_helper_unit_says_nothing_at_login() {
+        assert_eq!(
+            start_helper(Some(Answers(false)), Ok(false), 1000).await,
+            None
+        );
+        assert_eq!(
+            HELPER_UNIT,
+            "/usr/lib/systemd/system/maknae-launch@.service"
         );
     }
 
