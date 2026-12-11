@@ -1,3 +1,4 @@
+use crate::enroll::{launch_unit_name, LAUNCH_TEMPLATE};
 use crate::stderr::errln;
 use crate::tty::{read_password, stdin_is_terminal, PromptError};
 use maknae_io::program::Program;
@@ -247,7 +248,7 @@ pub(crate) fn helper_start(uid: u32) -> Option<CommandStart> {
             "start".into(),
             "--no-block".into(),
             "--no-ask-password".into(),
-            format!("maknae-launch@{uid}.service"),
+            launch_unit_name(uid),
         ],
     })
 }
@@ -261,9 +262,6 @@ pub(crate) fn start_note(started: bool, uid: u32) -> Option<String> {
         )
     })
 }
-
-/// Where the launch package installs the helper's unit template.
-const HELPER_UNIT: &str = "/usr/lib/systemd/system/maknae-launch@.service";
 
 /// A host without the launch package has no helper to start and nothing to say about it.
 async fn start_helper<S: StartHelper>(
@@ -286,7 +284,7 @@ pub(crate) async fn run_login() -> ExitCode {
         Ok(line) => {
             println!("{line}");
             let uid = nix::unistd::geteuid().as_raw();
-            let installed = maknae_io::presence(Path::new(HELPER_UNIT));
+            let installed = maknae_io::presence(Path::new(LAUNCH_TEMPLATE));
             if let Some(note) = start_helper(helper_start(uid), installed, uid).await {
                 errln!("{note}");
             }
@@ -619,7 +617,7 @@ mod tests {
             None
         );
         assert_eq!(
-            HELPER_UNIT,
+            LAUNCH_TEMPLATE,
             "/usr/lib/systemd/system/maknae-launch@.service"
         );
     }

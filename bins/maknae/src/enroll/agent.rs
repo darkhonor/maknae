@@ -1123,6 +1123,17 @@ fn start_instance(
             agent_unit::DROP_IN_FILE,
             &agent_unit::drop_in(agent, account),
         )?;
+        agent_unit::place_launch_drop_ins(
+            &open_dir(agent_unit::UNIT_DIR, 0o022)?,
+            agent_unit::launch_installed(maknae_io::presence(Path::new(
+                agent_unit::LAUNCH_TEMPLATE,
+            ))),
+            agent,
+            account.uid,
+            &mut |dir, file, text| {
+                write_unit_drop_in(Path::new(agent_unit::UNIT_DIR), dir, file, text)
+            },
+        )?;
         agent_apparmor::place(
             r,
             agent_apparmor::open_tunables(Path::new(agent_apparmor::TUNABLES_DIR))?.as_ref(),
@@ -4117,6 +4128,30 @@ pub(crate) mod tests {
             assert!(matches!(&got, Err(EnrollError::Io { .. })), "{got:?}");
             assert!(!path.exists());
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn off_root_starting_an_instance_stops_at_its_first_drop_in_and_runs_nothing() {
+        if running_as_root() {
+            return;
+        }
+        let r = super::super::agent_fence::tests::Nft::serving(String::new());
+        let account = agent_unit::ServiceAccount {
+            name: "hobi-svc".into(),
+            uid: 990,
+            gid: 991,
+            home: "/home/hobi-svc".into(),
+        };
+        let e = start_instance(
+            &r,
+            &hobi_id(),
+            &account,
+            &super::super::agent_fence::tests::inputs(),
+        )
+        .unwrap_err();
+        assert!(matches!(e, EnrollError::Io { .. }), "{e:?}");
+        assert!(r.log.borrow().is_empty());
     }
 
     #[cfg(not(target_os = "macos"))]

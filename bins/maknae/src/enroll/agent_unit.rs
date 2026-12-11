@@ -14,6 +14,9 @@ use std::path::Path;
 
 pub(crate) const UNIT_DIR: &str = "/etc/systemd/system";
 pub(crate) const DROP_IN_FILE: &str = "account.conf";
+pub(crate) const LAUNCH_TEMPLATE: &str = "/usr/lib/systemd/system/maknae-launch@.service";
+pub(crate) const LAUNCH_DROP_IN_FILE: &str = "maknae-launch.conf";
+pub(crate) const HELPER_DROP_IN_FILE: &str = "maknae-agent.conf";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ServiceAccount {
@@ -51,6 +54,137 @@ pub(crate) fn drop_in(agent: &AgentId, account: &ServiceAccount) -> String {
         seal_key_cred_name(agent),
         seal_key.path.display()
     )
+}
+
+pub(crate) fn launch_unit_name(uid: u32) -> String {
+    format!("maknae-launch@{uid}.service")
+}
+
+pub(crate) fn launch_drop_in_dir(uid: u32) -> String {
+    format!("{}.d", launch_unit_name(uid))
+}
+
+pub(crate) fn agent_wants_launch(uid: u32) -> String {
+    let unit = launch_unit_name(uid);
+    format!("[Unit]\nWants={unit}\nAfter={unit}\n")
+}
+
+pub(crate) fn launch_binds_agent(agent: &AgentId, uid: u32) -> String {
+    let id = agent.as_str();
+    format!(
+        "[Unit]\nBindsTo={}\nRequires=maknae-agent-fence@{id}.service\nAfter=maknae-agent-fence@{id}.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nExecStart=\nExecStart=/usr/bin/maknae-launch --runtime-dir /run/maknae-launch/{uid} --state-dir /var/lib/maknae-launch/{uid} --no-idle-exit\n",
+        unit_name(agent)
+    )
+}
+
+/// Only an absent template means the launch package is not installed.
+pub(crate) fn launch_installed(probe: std::io::Result<bool>) -> bool {
+    !matches!(probe, Ok(false))
+}
+
+pub(crate) fn place_launch_drop_ins(
+    units: &maknae_io::Anchor,
+    installed: bool,
+    agent: &AgentId,
+    uid: u32,
+    write: &mut dyn FnMut(&str, &str, &str) -> Result<(), EnrollError>,
+) -> Result<(), EnrollError> {
+    if !installed {
+        return remove_launch_drop_ins(units, agent, Some(uid));
+    }
+    write(
+        &drop_in_dir(agent),
+        LAUNCH_DROP_IN_FILE,
+        &agent_wants_launch(uid),
+    )?;
+    write(
+        &launch_drop_in_dir(uid),
+        HELPER_DROP_IN_FILE,
+        &launch_binds_agent(agent, uid),
+    )
+}
+
+const HELPER_DROP_IN_MAX: u64 = 4096;
+
+fn binds(units: &maknae_io::Anchor, rel: &Path, agent: &AgentId) -> Result<bool, EnrollError> {
+    let target = maknae_io::TargetRequired {
+        owner: None,
+        mode_mask: Some(0o022),
+        nlink_exactly_one: true,
+        regular_file: true,
+        max_bytes: Some(HELPER_DROP_IN_MAX),
+    };
+    let bytes = match units.read(rel, None, target) {
+        Ok(o) => o.value,
+        Err(e) if is_not_found(&e) => return Ok(false),
+        Err(e) => return Err(io_error(&Path::new(UNIT_DIR).join(rel), e)),
+    };
+    let want = format!("BindsTo={}", unit_name(agent));
+    Ok(String::from_utf8_lossy(&bytes).lines().any(|l| l == want))
+}
+
+pub(crate) fn launch_uid(
+    units: &maknae_io::Anchor,
+    agent: &AgentId,
+) -> Result<Option<u32>, EnrollError> {
+    let entries = units
+        .enumerate(Path::new(""), None)
+        .map_err(|e| io_error(Path::new(UNIT_DIR), e))?
+        .value;
+    for e in entries {
+        if e.kind != maknae_io::Kind::Dir {
+            continue;
+        }
+        let Some(uid) = e
+            .name
+            .to_str()
+            .and_then(|n| n.strip_prefix("maknae-launch@"))
+            .and_then(|n| n.strip_suffix(".service.d"))
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if binds(
+            units,
+            &Path::new(&launch_drop_in_dir(uid)).join(HELPER_DROP_IN_FILE),
+            agent,
+        )? {
+            return Ok(Some(uid));
+        }
+    }
+    Ok(None)
+}
+
+fn remove_present(units: &maknae_io::Anchor, rel: &Path) -> Result<(), EnrollError> {
+    match units.remove(rel, None) {
+        Ok(_) => Ok(()),
+        Err(e) if is_not_found(&e) => Ok(()),
+        Err(e) => Err(io_error(&Path::new(UNIT_DIR).join(rel), e)),
+    }
+}
+
+pub(crate) fn remove_launch_drop_ins(
+    units: &maknae_io::Anchor,
+    agent: &AgentId,
+    uid: Option<u32>,
+) -> Result<(), EnrollError> {
+    remove_present(
+        units,
+        &Path::new(&drop_in_dir(agent)).join(LAUNCH_DROP_IN_FILE),
+    )?;
+    let uid = match uid {
+        Some(uid) => uid,
+        None => match launch_uid(units, agent)? {
+            Some(uid) => uid,
+            None => return Ok(()),
+        },
+    };
+    let dir = launch_drop_in_dir(uid);
+    remove_present(units, &Path::new(&dir).join(HELPER_DROP_IN_FILE))?;
+    units
+        .remove_empty_dir(std::ffi::OsStr::new(&dir))
+        .map(drop)
+        .map_err(|e| io_error(&Path::new(UNIT_DIR).join(&dir), e))
 }
 
 /// Leaves the empty drop-in directory: `maknae-io` removes no directory, and an
@@ -169,11 +303,36 @@ pub(crate) fn selinux_home_check(
 pub(crate) fn stop(
     r: &dyn Run,
     agent: &AgentId,
+    uid: Option<u32>,
     remove: impl FnOnce() -> Result<(), EnrollError>,
 ) -> Result<(), EnrollError> {
-    systemctl(r, &["disable", "--now", &unit_name(agent)])?;
+    let unit = unit_name(agent);
+    let helper = uid.map(launch_unit_name);
+    let mut units = vec!["stop", unit.as_str()];
+    units.extend(helper.as_deref());
+    systemctl(r, &units)?;
+    systemctl(r, &["disable", &unit])?;
     remove()?;
     systemctl(r, &["daemon-reload"])
+}
+
+pub(crate) fn remove_instance(
+    r: &dyn Run,
+    units: &maknae_io::Anchor,
+    agent: &AgentId,
+    owner: Option<u32>,
+    installed: bool,
+    withdraw: impl FnOnce() -> Result<(), EnrollError>,
+) -> Result<(), EnrollError> {
+    let uid = match owner {
+        Some(uid) => Some(uid),
+        None => launch_uid(units, agent)?,
+    };
+    stop(r, agent, uid.filter(|_| installed), || {
+        remove_drop_in(units, agent)?;
+        remove_launch_drop_ins(units, agent, uid)?;
+        withdraw()
+    })
 }
 
 #[cfg(test)]
@@ -590,7 +749,7 @@ mod tests {
     #[test]
     fn stop_disables_the_instance_before_removing_its_drop_in_and_leaves_the_fence() {
         let r = Recorder::default();
-        stop(&r, &hobi(), || {
+        stop(&r, &hobi(), None, || {
             r.log.borrow_mut().push("remove".into());
             Ok(())
         })
@@ -598,11 +757,258 @@ mod tests {
         assert_eq!(
             *r.log.borrow(),
             [
-                "/usr/bin/systemctl disable --now maknae-agent@hobi.service",
+                "/usr/bin/systemctl stop maknae-agent@hobi.service",
+                "/usr/bin/systemctl disable maknae-agent@hobi.service",
                 "remove",
                 "/usr/bin/systemctl daemon-reload",
             ]
         );
+    }
+
+    #[test]
+    fn the_agent_wants_its_helper() {
+        assert_eq!(
+            agent_wants_launch(990),
+            "[Unit]\nWants=maknae-launch@990.service\nAfter=maknae-launch@990.service\n"
+        );
+        assert_eq!(launch_unit_name(990), "maknae-launch@990.service");
+        assert_eq!(LAUNCH_DROP_IN_FILE, "maknae-launch.conf");
+        assert_eq!(HELPER_DROP_IN_FILE, "maknae-agent.conf");
+        assert_eq!(
+            LAUNCH_TEMPLATE,
+            "/usr/lib/systemd/system/maknae-launch@.service"
+        );
+    }
+
+    #[test]
+    fn the_helper_is_bound_to_the_agent_after_its_fence_and_never_idles_out() {
+        let d = launch_binds_agent(&hobi(), 990);
+        for line in [
+            "BindsTo=maknae-agent@hobi.service",
+            "Requires=maknae-agent-fence@hobi.service",
+            "After=maknae-agent-fence@hobi.service",
+            "Restart=always",
+            "StartLimitBurst=5",
+            "--no-idle-exit",
+            "--runtime-dir /run/maknae-launch/990",
+        ] {
+            assert!(d.contains(line), "{line}");
+        }
+        assert_eq!(
+            d,
+            "[Unit]\nBindsTo=maknae-agent@hobi.service\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nExecStart=\nExecStart=/usr/bin/maknae-launch --runtime-dir /run/maknae-launch/990 --state-dir /var/lib/maknae-launch/990 --no-idle-exit\n"
+        );
+    }
+
+    #[test]
+    fn only_an_absent_launch_template_counts_as_not_installed() {
+        assert!(launch_installed(Ok(true)));
+        assert!(!launch_installed(Ok(false)));
+        assert!(launch_installed(Err(
+            std::io::ErrorKind::PermissionDenied.into()
+        )));
+    }
+
+    fn write_in(root: &Path, dir: &str, file: &str, text: &str) -> Result<(), EnrollError> {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join(file), text).unwrap();
+        Ok(())
+    }
+
+    fn agent_launch_conf(root: &Path) -> std::path::PathBuf {
+        root.join(drop_in_dir(&hobi())).join(LAUNCH_DROP_IN_FILE)
+    }
+
+    fn helper_conf(root: &Path, uid: u32) -> std::path::PathBuf {
+        root.join(launch_drop_in_dir(uid)).join(HELPER_DROP_IN_FILE)
+    }
+
+    fn seed_launch_drop_ins(root: &Path, agent: &AgentId, uid: u32) {
+        write_in(
+            root,
+            &drop_in_dir(agent),
+            LAUNCH_DROP_IN_FILE,
+            &agent_wants_launch(uid),
+        )
+        .unwrap();
+        write_in(
+            root,
+            &launch_drop_in_dir(uid),
+            HELPER_DROP_IN_FILE,
+            &launch_binds_agent(agent, uid),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn enrollment_writes_both_launch_drop_ins_before_daemon_reload() {
+        let (dir, units) = super::super::agent::tests::scratch_anchor("launch-write");
+        let r = fenced();
+        start(&r, &hobi(), &inputs(), || {
+            place_launch_drop_ins(&units, true, &hobi(), 990, &mut |d, f, t| {
+                r.log.borrow_mut().push(format!("write {d}/{f}"));
+                write_in(&dir, d, f, t)
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(agent_launch_conf(&dir)).unwrap(),
+            agent_wants_launch(990)
+        );
+        assert_eq!(
+            std::fs::read_to_string(helper_conf(&dir, 990)).unwrap(),
+            launch_binds_agent(&hobi(), 990)
+        );
+        assert_eq!(
+            r.log.borrow()[..3],
+            [
+                "write maknae-agent@hobi.service.d/maknae-launch.conf",
+                "write maknae-launch@990.service.d/maknae-agent.conf",
+                "/usr/bin/systemctl daemon-reload",
+            ]
+        );
+    }
+
+    #[test]
+    fn without_the_launch_unit_both_launch_drop_ins_are_removed() {
+        let (dir, units) = super::super::agent::tests::scratch_anchor("launch-absent");
+        seed_launch_drop_ins(&dir, &hobi(), 990);
+        write_in(
+            &dir,
+            &drop_in_dir(&hobi()),
+            DROP_IN_FILE,
+            &drop_in(&hobi(), &account()),
+        )
+        .unwrap();
+        place_launch_drop_ins(&units, false, &hobi(), 990, &mut |_, _, _| {
+            panic!("nothing is written without the template")
+        })
+        .unwrap();
+        assert!(!agent_launch_conf(&dir).exists());
+        assert!(!helper_conf(&dir, 990).exists());
+        assert!(!dir.join(launch_drop_in_dir(990)).exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(drop_in_dir(&hobi())).join(DROP_IN_FILE)).unwrap(),
+            drop_in(&hobi(), &account())
+        );
+        place_launch_drop_ins(&units, false, &hobi(), 990, &mut |_, _, _| {
+            panic!("nothing is written without the template")
+        })
+        .unwrap();
+    }
+
+    fn removal_log(r: &Recorder) -> Vec<String> {
+        r.log.borrow().clone()
+    }
+
+    #[test]
+    fn removing_an_agent_stops_both_units_in_one_call_then_removes_both_drop_ins() {
+        for owner in [Some(990), None] {
+            let (dir, units) = super::super::agent::tests::scratch_anchor("launch-remove");
+            seed_launch_drop_ins(&dir, &hobi(), 990);
+            seed_launch_drop_ins(&dir, &AgentId::parse("dal").unwrap(), 991);
+            let r = Recorder::default();
+            remove_instance(&r, &units, &hobi(), owner, true, || {
+                r.log.borrow_mut().push("withdraw".into());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                removal_log(&r),
+                [
+                    "/usr/bin/systemctl stop maknae-agent@hobi.service maknae-launch@990.service",
+                    "/usr/bin/systemctl disable maknae-agent@hobi.service",
+                    "withdraw",
+                    "/usr/bin/systemctl daemon-reload",
+                ],
+                "{owner:?}"
+            );
+            assert!(!agent_launch_conf(&dir).exists(), "{owner:?}");
+            assert!(!helper_conf(&dir, 990).exists(), "{owner:?}");
+            assert!(helper_conf(&dir, 991).exists(), "{owner:?}");
+        }
+    }
+
+    #[test]
+    fn removal_stops_no_helper_the_host_cannot_run_or_never_bound() {
+        let (dir, units) = super::super::agent::tests::scratch_anchor("launch-uninstalled");
+        seed_launch_drop_ins(&dir, &hobi(), 990);
+        let r = Recorder::default();
+        remove_instance(&r, &units, &hobi(), Some(990), false, || Ok(())).unwrap();
+        assert_eq!(
+            removal_log(&r)[0],
+            "/usr/bin/systemctl stop maknae-agent@hobi.service"
+        );
+        assert!(!agent_launch_conf(&dir).exists());
+        assert!(!helper_conf(&dir, 990).exists());
+
+        let (_dir, units) = super::super::agent::tests::scratch_anchor("launch-unbound");
+        let r = Recorder::default();
+        remove_instance(&r, &units, &hobi(), None, true, || Ok(())).unwrap();
+        assert_eq!(
+            removal_log(&r)[0],
+            "/usr/bin/systemctl stop maknae-agent@hobi.service"
+        );
+    }
+
+    #[test]
+    fn the_helper_scan_names_only_the_uid_whose_drop_in_binds_this_agent() {
+        let (dir, units) = super::super::agent::tests::scratch_anchor("launch-scan");
+        assert_eq!(launch_uid(&units, &hobi()).unwrap(), None);
+        seed_launch_drop_ins(&dir, &AgentId::parse("hobi2").unwrap(), 989);
+        std::fs::create_dir(dir.join("maknae-launch@x.service.d")).unwrap();
+        std::fs::write(
+            dir.join("maknae-launch@x.service.d")
+                .join(HELPER_DROP_IN_FILE),
+            launch_binds_agent(&hobi(), 1),
+        )
+        .unwrap();
+        std::fs::write(dir.join("maknae-launch@7.service.d"), "").unwrap();
+        std::fs::create_dir(dir.join("maknae-launch@8.service.d")).unwrap();
+        assert_eq!(launch_uid(&units, &hobi()).unwrap(), None);
+        seed_launch_drop_ins(&dir, &hobi(), 990);
+        assert_eq!(launch_uid(&units, &hobi()).unwrap(), Some(990));
+        remove_launch_drop_ins(&units, &hobi(), None).unwrap();
+        assert!(!helper_conf(&dir, 990).exists());
+        assert!(helper_conf(&dir, 989).exists());
+        remove_launch_drop_ins(&units, &hobi(), None).unwrap();
+        remove_launch_drop_ins(&units, &hobi(), Some(990)).unwrap();
+    }
+
+    #[test]
+    fn a_helper_drop_in_others_may_write_or_a_drop_in_that_is_a_directory_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, units) = super::super::agent::tests::scratch_anchor("launch-refuse");
+        seed_launch_drop_ins(&dir, &hobi(), 990);
+        std::fs::set_permissions(
+            helper_conf(&dir, 990),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        assert!(matches!(
+            launch_uid(&units, &hobi()),
+            Err(EnrollError::Io { .. })
+        ));
+
+        let (dir, units) = super::super::agent::tests::scratch_anchor("launch-refuse-dir");
+        std::fs::create_dir_all(agent_launch_conf(&dir)).unwrap();
+        assert!(matches!(
+            remove_launch_drop_ins(&units, &hobi(), Some(990)),
+            Err(EnrollError::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn a_helper_directory_holding_an_operator_drop_in_is_kept() {
+        let (dir, units) = super::super::agent::tests::scratch_anchor("launch-keep");
+        seed_launch_drop_ins(&dir, &hobi(), 990);
+        std::fs::write(dir.join(launch_drop_in_dir(990)).join("operator.conf"), "").unwrap();
+        remove_launch_drop_ins(&units, &hobi(), Some(990)).unwrap();
+        assert!(!helper_conf(&dir, 990).exists());
+        assert!(dir
+            .join(launch_drop_in_dir(990))
+            .join("operator.conf")
+            .exists());
     }
 
     #[test]
@@ -1001,12 +1407,25 @@ mod tests {
             ..Recorder::default()
         };
         let removed = std::cell::Cell::new(false);
-        let e = stop(&r, &hobi(), || {
+        let e = stop(&r, &hobi(), Some(990), || {
             removed.set(true);
             Ok(())
         })
         .unwrap_err();
         assert!(matches!(e, EnrollError::Command { .. }), "{e:?}");
         assert!(!removed.get());
+
+        let r = Recorder {
+            refuse: Some("stop"),
+            ..Recorder::default()
+        };
+        let e = stop(&r, &hobi(), Some(990), || {
+            removed.set(true);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(e, EnrollError::Command { .. }), "{e:?}");
+        assert!(!removed.get());
+        assert_eq!(r.log.borrow().len(), 1);
     }
 }
