@@ -31,9 +31,10 @@ build() { # $1=dir $2=extra rules appended to maknae_launch.te
   make -C "$1" -f /usr/share/selinux/devel/Makefile maknae.pp maknae_launch.pp >"$1/make.log" 2>&1
 }
 
-install() { # $1=dir $2=expand-check; prints semodule's output
-  { cat "$scratch/semanage.conf"; echo "expand-check=$2"; } >"$root/etc/selinux/semanage.conf"
-  semodule -p "$root" -s "$store" -n -X 200 -i "$1/maknae.pp" "$1/maknae_launch.pp" 2>&1
+install() { # $1=dir $2=expand-check $3=store root, default $root; prints semodule's output
+  local r="${3:-$root}"
+  { cat "$scratch/semanage.conf"; echo "expand-check=$2"; } >"$r/etc/selinux/semanage.conf"
+  semodule -p "$r" -s "$store" -n -X 200 -i "$1/maknae.pp" "$1/maknae_launch.pp" 2>&1
 }
 
 ours() { awk '/^neverallow check failed at / {on = ($0 ~ /\/200\/maknae_launch\/cil:/)} on' || :; }
@@ -51,14 +52,14 @@ want_types='maknae_launch_etc_t maknae_launch_exec_t maknae_launch_runtime_t mak
 got_types="$(seinfo "$pol" -t | awk '$1 ~ /^maknae_(launch|relay)/ {print $1}' | sort | tr '\n' ' ' | sed 's/ $//')"
 [ "$got_types" = "$want_types" ] && ok "the module declares exactly: $want_types" \
   || bad "the module's types are '$got_types', not '$want_types'"
-seinfo "$pol" -a domain -x | grep -qw maknae_launch_t && ok "maknae_launch_t is a domain" || bad "maknae_launch_t is not a domain"
-seinfo "$pol" -a port_type -x | grep -qw maknae_relay_port_t && ok "maknae_relay_port_t is a port type" \
+seinfo "$pol" -a domain -x | grep -w maknae_launch_t >/dev/null && ok "maknae_launch_t is a domain" || bad "maknae_launch_t is not a domain"
+seinfo "$pol" -a port_type -x | grep -w maknae_relay_port_t >/dev/null && ok "maknae_relay_port_t is a port type" \
   || bad "maknae_relay_port_t is not a port type"
 
 reach() { # $1=source $2=target $3=class $4=perm
   sesearch "$pol" -A -s "$1" -t "$2" -c "$3" -p "$4"
 }
-has() { [ -n "$(reach "$@")" ] && ok "allow $1 $2:$3 $4" || bad "no allow $1 $2:$3 $4"; }
+has() { [ -n "$(reach "$@" | grep -v ' \[ ')" ] && ok "allow $1 $2:$3 $4" || bad "no unconditional allow $1 $2:$3 $4"; }
 never() { local r; r="$(reach "$@")"; [ -z "$r" ] && ok "nothing allows $1 $2:$3 $4" || bad "$1 $2:$3 $4 is allowed: $(echo $r)"; }
 
 has maknae_launch_t maknae_proxy_port_t tcp_socket name_connect
@@ -69,6 +70,7 @@ for p in read open getattr; do has maknaed_t maknae_launch_etc_t file "$p"; done
 has maknae_agentd_t maknae_launch_runtime_t dir search
 has maknae_agentd_t maknae_launch_sock_t sock_file write
 has maknae_agentd_t maknae_launch_t unix_stream_socket connectto
+for p in create bind listen accept connect setattr connectto; do has maknae_launch_t maknae_launch_t unix_stream_socket "$p"; done
 for p in create unlink setattr getattr; do has maknae_launch_t maknae_launch_sock_t sock_file "$p"; done
 has maknae_launch_t security_t file getattr
 never maknae_launch_t security_t file read
@@ -151,10 +153,10 @@ PATHS
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
 cases=$pass_n
 
-violation() { # $1=name $2=rule $3=source $4=class
+violation() { # $1=name $2=rule $3=source $4=class $5=store root, default $root
   local d="$scratch/v-$1" out
   build "$d" "$2" || { bad "violation $1: does not build: $(tail -3 "$d/make.log")"; return; }
-  out="$({ install "$d" 1 || :; } | ours)"
+  out="$({ install "$d" 1 "${5:-}" || :; } | ours)"
   grep -Eq "^ *\(neverallow $3 [a-z0-9_]+ \($4 " <<<"$out" \
     && ok "violation $1: '$2' trips $(grep -Eo "^ *\(neverallow $3 [a-z0-9_]+ \($4 " <<<"$out" | head -1 | sed 's/^ *//')" \
     || bad "violation $1: '$2' trips no maknae_launch neverallow on $3 $4: $(echo $out | head -c 300)"
@@ -171,6 +173,29 @@ violation etc-sock 'allow maknae_agentd_t maknae_launch_etc_t:sock_file write;' 
 violation dir 'allow maknae_agentd_t maknae_launch_runtime_t:dir add_name;' maknae_agentd_t dir
 violation launch-connect "$require allow maknae_launch_t http_port_t:tcp_socket name_connect;" maknae_launch_t tcp_socket
 violation tool-connect "$require allow maknae_tool_t http_port_t:tcp_socket name_connect;" maknae_tool_t tcp_socket
+[ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
+
+bare="$scratch/bare"
+mkdir -p "$bare/var/lib/selinux" "$bare/etc/selinux"
+cp -a "/var/lib/selinux/$store" "$bare/var/lib/selinux/"
+cp -a "/etc/selinux/$store" /etc/selinux/config "$bare/etc/selinux/"
+{ cat "$scratch/semanage.conf"; echo "expand-check=0"; } >"$bare/etc/selinux/semanage.conf"
+out="$(semodule -p "$bare" -s "$store" -n -d abrt 2>&1)" || die "abrt cannot be disabled in the scratch store: $out"
+out="$(install "$scratch/clean" 0 "$bare")" \
+  && ok "the module installs into a store with abrt disabled" \
+  || bad "the module does not install with abrt disabled: $(echo $out | head -c 300)"
+members() { seinfo "$1" -a maknae_launch_transition_target -x | awk '$1 ~ /_t;?$/ && $1 != "attribute" {print $1}' | sort | tr '\n' ' ' | sed 's/ $//'; }
+m="$(members "$(ls "$bare/etc/selinux/$store/policy/policy."* | sort -V | tail -1)")"
+[ "$m" = 'maknae_launch_t maknae_tool_t' ] && ok "without abrt, maknae_launch_t may transition only to: $m" \
+  || bad "without abrt, maknae_launch_transition_target is '$m'"
+m="$(members "$pol")"
+[ "$m" = 'abrt_helper_t maknae_launch_t maknae_tool_t' ] && ok "with abrt, maknae_launch_t may transition only to: $m" \
+  || bad "with abrt, maknae_launch_transition_target is '$m'"
+found="$({ install "$scratch/clean" 1 "$bare" || :; } | ours)"
+[ -z "$found" ] && ok "the module's neverallows hold over a policy without abrt" \
+  || bad "the module's neverallows fail without abrt: $(echo $found | head -c 300)"
+violation launch-transition-bare 'gen_require(` type unconfined_t; '"'"') allow maknae_launch_t unconfined_t:process transition;' maknae_launch_t process "$bare"
+violation launch-dyntransition 'gen_require(` type unconfined_t; '"'"') allow maknae_launch_t unconfined_t:process dyntransition;' maknae_launch_t process
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
 
 echo "PASS: selinux-launch-policy: $cases cases, and $((pass_n - cases)) violations each trip a neverallow"

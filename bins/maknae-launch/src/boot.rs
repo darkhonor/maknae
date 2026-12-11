@@ -48,6 +48,7 @@ pub enum BootError {
     Gate(GateError),
     RuntimeDir(IoError),
     Live(PathBuf),
+    Probe(PathBuf, io::Error),
     Bind(io::Error),
     NoHome(u32),
     AgentClient(ConfigError),
@@ -98,6 +99,11 @@ impl std::fmt::Display for BootError {
             BootError::Live(path) => write!(
                 f,
                 "{} is held by a running helper; stop it before starting another",
+                path.display()
+            ),
+            BootError::Probe(path, e) => write!(
+                f,
+                "{} cannot be probed for a running helper ({e}); it is left in place",
                 path.display()
             ),
             BootError::Bind(e) => write!(f, "cannot listen on {SOCKET}: {e}"),
@@ -524,7 +530,8 @@ fn agents_for(
     }
 }
 
-/// A socket left by a helper that is gone is removed; one a running helper answers on is not.
+/// A socket left by a helper that is gone is removed; one a running helper answers on, or one
+/// that cannot be probed, is not.
 /// The mode is set on the socket before it is bound, so the entry never exists wider.
 fn bind(runtime_dir: &Path) -> Result<UnixListener, BootError> {
     let dir = maknae_io::open_anchor(
@@ -539,8 +546,14 @@ fn bind(runtime_dir: &Path) -> Result<UnixListener, BootError> {
     let name = OsStr::new(SOCKET);
     let path = runtime_dir.join(SOCKET);
     if let Some(entry) = dir.entry_identity(name).map_err(BootError::RuntimeDir)? {
-        if UnixStream::connect(&path).is_ok() {
-            return Err(BootError::Live(path));
+        match UnixStream::connect(&path) {
+            Ok(_) => return Err(BootError::Live(path)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) => {}
+            Err(e) => return Err(BootError::Probe(path, e)),
         }
         dir.remove_socket_if(name, entry)
             .map_err(BootError::RuntimeDir)?;
@@ -1774,6 +1787,13 @@ mod tests {
             (
                 BootError::Live("/run/x/launch.sock".into()),
                 "/run/x/launch.sock is held by a running helper",
+            ),
+            (
+                BootError::Probe(
+                    "/run/x/launch.sock".into(),
+                    io::Error::other("sentinel-809-probe"),
+                ),
+                "/run/x/launch.sock cannot be probed for a running helper (sentinel-809-probe); it is left in place",
             ),
             (
                 BootError::Bind(io::Error::other("sentinel-806-bind")),

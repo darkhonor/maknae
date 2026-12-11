@@ -4,7 +4,6 @@ gen_require(`
     type init_t;
     type security_t;
     type auth_port_t;
-    type abrt_helper_t;
     type maknae_tool_t;
     type maknaed_t;
     type maknae_agentd_t;
@@ -30,6 +29,16 @@ files_config_file(maknae_launch_etc_t)
 
 type maknae_relay_port_t;
 corenet_port(maknae_relay_port_t)
+
+attribute maknae_launch_transition_target;
+typeattribute maknae_launch_t maknae_launch_transition_target;
+typeattribute maknae_tool_t maknae_launch_transition_target;
+optional_policy(`
+    gen_require(`
+        type abrt_helper_t;
+    ')
+    typeattribute abrt_helper_t maknae_launch_transition_target;
+')
 
 files_pid_filetrans(init_t, maknae_launch_runtime_t, dir, "maknae-launch")
 files_var_lib_filetrans(init_t, maknae_launch_state_t, dir, "maknae-launch")
@@ -62,7 +71,7 @@ selinux_get_fs_mount(maknae_launch_t)
 allow maknae_launch_t security_t:dir search;
 allow maknae_launch_t security_t:file getattr;
 
-allow maknae_launch_t self:unix_stream_socket { create bind listen accept connect read write getattr getopt setopt shutdown };
+allow maknae_launch_t self:unix_stream_socket { create bind listen accept connect connectto read write getattr setattr getopt setopt shutdown };
 allow maknae_launch_t self:tcp_socket { create connect bind listen accept setopt getopt read write getattr shutdown };
 allow maknae_launch_t maknae_proxy_port_t:tcp_socket name_connect;
 allow maknae_launch_t maknae_relay_port_t:tcp_socket name_bind;
@@ -98,4 +107,5 @@ neverallow maknae_agentd_t { maknae_launch_runtime_t maknae_launch_state_t }:{ f
 neverallow maknae_agentd_t { maknae_launch_runtime_t maknae_launch_state_t maknae_launch_etc_t }:dir { add_name remove_name write reparent rmdir };
 neverallow maknae_launch_t ~{ maknae_proxy_port_t auth_port_t }:tcp_socket name_connect;
 neverallow maknae_tool_t ~maknae_relay_port_t:tcp_socket name_connect;
-neverallow maknae_launch_t ~{ maknae_launch_t maknae_tool_t abrt_helper_t }:process { transition dyntransition };
+neverallow maknae_launch_t ~maknae_launch_transition_target:process transition;
+neverallow maknae_launch_t ~{ maknae_launch_t maknae_tool_t }:process dyntransition;

@@ -1293,6 +1293,36 @@ mod linux {
     }
 
     #[test]
+    fn boot_refuses_when_the_socket_cannot_be_probed_and_leaves_it() {
+        if maknae_io::effective_uid() == 0 {
+            return;
+        }
+        let dir = private_dir();
+        let path = dir.path().join(SOCKET);
+        let held = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let other = rig();
+        let again = boot_with(
+            &other,
+            dir.path(),
+            LaunchFile::default(),
+            &[],
+            true,
+            inputs(&other),
+        );
+        let err = again
+            .err()
+            .expect("a socket that cannot be probed refuses the start");
+        assert!(
+            matches!(&err, BootError::Probe(p, e) if *p == path && e.kind() == std::io::ErrorKind::PermissionDenied),
+            "{err:?}"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(std::os::unix::net::UnixStream::connect(&path).is_ok());
+        drop(held);
+    }
+
+    #[test]
     fn boot_refuses_a_runtime_or_state_dir_others_can_reach() {
         let r = rig();
         let open = tempfile::Builder::new()
