@@ -256,9 +256,10 @@ pub(crate) fn helper_start(uid: u32) -> Option<CommandStart> {
 pub(crate) fn start_note(started: bool, uid: u32) -> Option<String> {
     (!started).then(|| {
         format!(
-            "maknae: the launch helper maknae-launch@{uid}.service did not start; tool launches \
+            "maknae: the launch helper {} did not start; tool launches \
              will try again (if it keeps failing, wait a few minutes or ask an administrator to \
-             run systemctl reset-failed)"
+             run systemctl reset-failed)",
+            launch_unit_name(uid)
         )
     })
 }
