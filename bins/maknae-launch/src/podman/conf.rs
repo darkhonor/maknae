@@ -736,12 +736,12 @@ mod tests {
         "  configs:\n",
         "    \"harbor.lab.example:5000\":\n",
         "      tls:\n",
-        "        ca_file: /etc/maknae/registries/harbor-ca.pem\n",
-        "        cert_file: /etc/maknae/registries/client.pem\n",
-        "        key_file: /etc/maknae/registries/client.key\n",
+        "        ca_file: /etc/maknae-launch/tls/harbor-ca.pem\n",
+        "        cert_file: /etc/maknae-launch/tls/client.pem\n",
+        "        key_file: /etc/maknae-launch/tls/client.key\n",
         "    \"reg.example\":\n",
         "      tls:\n",
-        "        ca_file: /etc/maknae/registries/reg-ca.pem\n",
+        "        ca_file: /etc/maknae-launch/tls/reg-ca.pem\n",
     );
 
     fn resolved(site: &str, image: &str) -> Resolution {
@@ -842,17 +842,17 @@ mod tests {
                 dir(".config/containers/certs.d/harbor.lab.example:5000"),
                 copy(
                     ".config/containers/certs.d/harbor.lab.example:5000/ca.crt",
-                    "/etc/maknae/registries/harbor-ca.pem",
+                    "/etc/maknae-launch/tls/harbor-ca.pem",
                     false
                 ),
                 copy(
                     ".config/containers/certs.d/harbor.lab.example:5000/client.cert",
-                    "/etc/maknae/registries/client.pem",
+                    "/etc/maknae-launch/tls/client.pem",
                     false
                 ),
                 copy(
                     ".config/containers/certs.d/harbor.lab.example:5000/client.key",
-                    "/etc/maknae/registries/client.key",
+                    "/etc/maknae-launch/tls/client.key",
                     true
                 ),
             ]
@@ -864,7 +864,7 @@ mod tests {
                 dir(".config/containers/certs.d/reg.example"),
                 copy(
                     ".config/containers/certs.d/reg.example/ca.crt",
-                    "/etc/maknae/registries/reg-ca.pem",
+                    "/etc/maknae-launch/tls/reg-ca.pem",
                     false
                 ),
             ]

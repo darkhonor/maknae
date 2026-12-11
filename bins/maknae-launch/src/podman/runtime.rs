@@ -1599,7 +1599,7 @@ mod tests {
             "  configs:\n",
             "    \"quay.io\":\n",
             "      tls:\n",
-            "        ca_file: /etc/maknae/registries/quay.pem\n",
+            "        ca_file: /etc/maknae-launch/tls/quay.pem\n",
         ))
         .unwrap();
         let want = vec![

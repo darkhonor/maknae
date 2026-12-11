@@ -7,12 +7,22 @@ use std::path::{Path, PathBuf};
 use url::Url;
 
 pub const LAUNCH_FILE: &str = "launch.yaml";
+pub const LAUNCH_DIR: &str = "/etc/maknae-launch";
+pub const LAUNCH_TLS_DIR: &str = "/etc/maknae-launch/tls";
+pub const LAUNCH_KEYS_DIR: &str = "/etc/maknae-launch/keys";
+pub const OLD_LAUNCH_FILE: &str = "/etc/maknae/launch.yaml";
 
 const TOP_KEYS: [&str; 5] = ["schema_version", "swap", "images", "runtime", "registries"];
 const SWAP_KEYS: [&str; 1] = ["allow_unencrypted"];
 const IMAGES_KEYS: [&str; 4] = ["signature", "sbom", "keys", "lookaside"];
 const KEY_KEYS: [&str; 2] = ["path", "format"];
-const RUNTIME_KEYS: [&str; 1] = ["rootful_acknowledged"];
+const RUNTIME_KEYS: [&str; 5] = [
+    "rootful_acknowledged",
+    "oci_runtime",
+    "oci_runtime_path",
+    "conmon",
+    "helper_binaries",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyFormat {
@@ -56,12 +66,32 @@ impl Default for ImageChecks {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimePaths {
+    pub oci_runtime: String,
+    pub oci_runtime_path: PathBuf,
+    pub conmon: PathBuf,
+    pub helper_binaries: PathBuf,
+}
+
+impl Default for RuntimePaths {
+    fn default() -> Self {
+        Self {
+            oci_runtime: "crun".into(),
+            oci_runtime_path: "/usr/bin/crun".into(),
+            conmon: "/usr/bin/conmon".into(),
+            helper_binaries: "/usr/libexec/podman".into(),
+        }
+    }
+}
+
 /// `allow_unencrypted_swap` admits a host whose swap is not encrypted; the default refuses it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchFile {
     pub allow_unencrypted_swap: bool,
     pub images: ImageChecks,
     pub rootful_acknowledged: bool,
+    pub runtime: RuntimePaths,
     pub registries: Registries,
 }
 
@@ -111,6 +141,12 @@ pub(crate) fn path_fault(p: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn directly_under(dir: &str, p: &str) -> bool {
+    p.strip_prefix(dir)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|name| !matches!(name, "" | "." | "..") && !name.contains('/'))
+}
+
 fn site_key(v: &Value) -> Result<SiteKey, ConfigError> {
     let Value::Map(m) = v else {
         return Err(err("each of 'images.keys' must be a mapping"));
@@ -120,6 +156,11 @@ fn site_key(v: &Value) -> Result<SiteKey, ConfigError> {
         None => return Err(err("'images.keys' path is required")),
         Some(Value::Str(p)) => match path_fault(p) {
             Some(fault) => return Err(err(format!("'images.keys' path '{p}' {fault}"))),
+            None if !directly_under(LAUNCH_KEYS_DIR, p) => {
+                return Err(err(format!(
+                    "'images.keys' path '{p}' is not a file directly under {LAUNCH_KEYS_DIR}/"
+                )))
+            }
             None => PathBuf::from(p),
         },
         Some(_) => return Err(err("'images.keys' path must be a string")),
@@ -182,6 +223,50 @@ fn images(top: &[(String, Value)]) -> Result<ImageChecks, ConfigError> {
     })
 }
 
+fn runtime_path(
+    m: &[(String, Value)],
+    key: &str,
+    default: PathBuf,
+) -> Result<PathBuf, ConfigError> {
+    match find(m, key) {
+        None => Ok(default),
+        Some(Value::Str(p)) => match path_fault(p) {
+            None => Ok(PathBuf::from(p)),
+            Some(fault) => Err(err(format!("'runtime.{key}' '{p}' {fault}"))),
+        },
+        Some(_) => Err(err(format!("'runtime.{key}' must be a string"))),
+    }
+}
+
+fn runtime_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    (1..=32).contains(&b.len())
+        && matches!(b[0], b'a'..=b'z' | b'0'..=b'9')
+        && b.iter()
+            .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+fn runtime_paths(m: &[(String, Value)]) -> Result<RuntimePaths, ConfigError> {
+    let d = RuntimePaths::default();
+    let oci_runtime = match find(m, "oci_runtime") {
+        None => d.oci_runtime,
+        Some(Value::Str(n)) if runtime_name(n) => n.clone(),
+        Some(Value::Str(n)) => {
+            return Err(err(format!(
+                "'runtime.oci_runtime' '{}' is not a runtime name (a-z, 0-9, '_' and '-', at most 32, starting with a letter or digit)",
+                n.escape_debug()
+            )))
+        }
+        Some(_) => return Err(err("'runtime.oci_runtime' must be a string")),
+    };
+    Ok(RuntimePaths {
+        oci_runtime,
+        oci_runtime_path: runtime_path(m, "oci_runtime_path", d.oci_runtime_path)?,
+        conmon: runtime_path(m, "conmon", d.conmon)?,
+        helper_binaries: runtime_path(m, "helper_binaries", d.helper_binaries)?,
+    })
+}
+
 fn from_document(v: &Value) -> Result<LaunchFile, ConfigError> {
     let Value::Map(top) = v else {
         return Err(err("expected a mapping at the top level"));
@@ -209,6 +294,7 @@ fn from_document(v: &Value) -> Result<LaunchFile, ConfigError> {
             "runtime.rootful_acknowledged",
             false,
         )?,
+        runtime: runtime_paths(runtime)?,
         registries: match find(top, "registries") {
             None => Registries::default(),
             Some(v) => registries_from_value(v)?,
@@ -248,7 +334,8 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    const SHIPPED: &str = include_str!("../../../packaging/common/launch.yaml");
+    const SHIPPED: &str = include_str!("../../../packaging/launch/launch.yaml");
+    const SHIPPED_DEB: &str = include_str!("../../../packaging/launch/deb/launch.yaml");
 
     #[test]
     fn a_missing_file_is_absent_and_a_present_one_is_read() {
@@ -379,11 +466,172 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_launch_file_parses_to_the_default() {
+    fn both_shipped_launch_files_parse_with_their_distros_helper_dir() {
         let shipped = parse_launch_file(SHIPPED).unwrap();
         assert_eq!(shipped, LaunchFile::default());
         assert!(SHIPPED.contains("images:"), "{SHIPPED}");
-        assert!(SHIPPED.contains("runtime:"), "{SHIPPED}");
+        assert!(SHIPPED.contains("helper_binaries:"), "{SHIPPED}");
+        let deb = parse_launch_file(SHIPPED_DEB).unwrap();
+        assert_eq!(deb.runtime.helper_binaries, Path::new("/usr/lib/podman"));
+        assert_eq!(
+            LaunchFile {
+                runtime: RuntimePaths {
+                    helper_binaries: "/usr/libexec/podman".into(),
+                    ..deb.runtime.clone()
+                },
+                ..deb
+            },
+            shipped
+        );
+        for text in [SHIPPED, SHIPPED_DEB] {
+            let registries: String = text
+                .lines()
+                .skip_while(|l| !l.starts_with("# registries:"))
+                .map(|l| l.strip_prefix("# ").unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let doc = format!("schema_version: 1\n{registries}\n");
+            assert!(parse_launch_file(&doc).is_ok(), "{doc}");
+            assert!(doc.contains("/etc/maknae-launch/tls/"), "{doc}");
+        }
+    }
+
+    #[test]
+    fn the_runtime_section_names_the_oci_runtime_and_host_paths() {
+        let f = parse_launch_file("schema_version: 1\nruntime:\n  oci_runtime: runc\n  oci_runtime_path: /usr/sbin/runc\n  conmon: /usr/libexec/podman/conmon\n  helper_binaries: /usr/lib/podman\n").unwrap();
+        assert_eq!(f.runtime.oci_runtime, "runc");
+        assert_eq!(f.runtime.oci_runtime_path, Path::new("/usr/sbin/runc"));
+        assert_eq!(f.runtime.conmon, Path::new("/usr/libexec/podman/conmon"));
+        assert_eq!(f.runtime.helper_binaries, Path::new("/usr/lib/podman"));
+        assert_eq!(
+            parse_launch_file("schema_version: 1\n").unwrap().runtime,
+            RuntimePaths::default()
+        );
+        assert_eq!(
+            RuntimePaths::default(),
+            RuntimePaths {
+                oci_runtime: "crun".into(),
+                oci_runtime_path: "/usr/bin/crun".into(),
+                conmon: "/usr/bin/conmon".into(),
+                helper_binaries: "/usr/libexec/podman".into(),
+            }
+        );
+        let f = parse_launch_file("schema_version: 1\nruntime: { conmon: /opt/conmon }\n").unwrap();
+        assert_eq!(
+            f.runtime,
+            RuntimePaths {
+                conmon: "/opt/conmon".into(),
+                ..RuntimePaths::default()
+            }
+        );
+        for name in ["a", "0", "crun-1_x", "abcdefghijklmnopqrstuvwxyz012345"] {
+            let doc = format!("schema_version: 1\nruntime: {{ oci_runtime: \"{name}\" }}\n");
+            assert_eq!(parse_launch_file(&doc).unwrap().runtime.oci_runtime, name);
+        }
+    }
+
+    #[test]
+    fn a_relative_runtime_path_an_unsafe_runtime_name_or_catatonit_is_refused() {
+        for bad in [
+            "oci_runtime_path: crun",
+            "conmon: ../conmon",
+            "oci_runtime: \"c run\"",
+            "oci_runtime: \"\"",
+            "helper_binaries: /usr/lib/../lib/podman",
+            "catatonit: /usr/bin/catatonit",
+        ] {
+            assert!(
+                parse_launch_file(&format!("schema_version: 1\nruntime:\n  {bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+        for name in [
+            "-crun",
+            "_crun",
+            "Crun",
+            "cr.un",
+            "cr/un",
+            "crun\\n",
+            "abcdefghijklmnopqrstuvwxyz0123456",
+        ] {
+            let doc = format!("schema_version: 1\nruntime: {{ oci_runtime: \"{name}\" }}\n");
+            assert!(
+                reason(parse_launch_file(&doc)).starts_with("'runtime.oci_runtime' '"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            reason(parse_launch_file(
+                "schema_version: 1\nruntime: { oci_runtime: 7 }\n"
+            )),
+            "'runtime.oci_runtime' must be a string"
+        );
+        for key in ["oci_runtime_path", "conmon", "helper_binaries"] {
+            assert_eq!(
+                reason(parse_launch_file(&format!(
+                    "schema_version: 1\nruntime: {{ {key}: rel }}\n"
+                ))),
+                format!("'runtime.{key}' 'rel' is not absolute")
+            );
+            assert_eq!(
+                reason(parse_launch_file(&format!(
+                    "schema_version: 1\nruntime: {{ {key}: /a/./b }}\n"
+                ))),
+                format!("'runtime.{key}' '/a/./b' is not a plain absolute path")
+            );
+            assert_eq!(
+                reason(parse_launch_file(&format!(
+                    "schema_version: 1\nruntime: {{ {key}: 7 }}\n"
+                ))),
+                format!("'runtime.{key}' must be a string")
+            );
+        }
+    }
+
+    #[test]
+    fn a_site_key_must_live_directly_under_the_launch_keys_dir() {
+        let ok = parse_launch_file(
+            "schema_version: 1\nimages:\n  keys: [{ path: /etc/maknae-launch/keys/site.pub, format: cosign }]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ok.images.keys[0].path,
+            Path::new("/etc/maknae-launch/keys/site.pub")
+        );
+        for path in [
+            "/etc/maknae/keys/site.pub",
+            "/etc/maknae-launch/keys/sub/site.pub",
+            "/etc/maknae-launch/site.pub",
+            "/etc/maknae-launch/keysx/site.pub",
+            "/etc/maknae-launch/keys",
+            "/etc/maknae-launch/tls/site.pub",
+            "/x/etc/maknae-launch/keys/site.pub",
+        ] {
+            let doc = format!(
+                "schema_version: 1\nimages:\n  keys: [{{ path: \"{path}\", format: cosign }}]\n"
+            );
+            assert_eq!(
+                reason(parse_launch_file(&doc)),
+                format!("'images.keys' path '{path}' is not a file directly under /etc/maknae-launch/keys/"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_is_directly_under_a_dir_only_as_one_plain_component() {
+        for (p, want) in [
+            ("/etc/maknae-launch/tls/a", true),
+            ("/etc/maknae-launch/tls/a.b", true),
+            ("/etc/maknae-launch/tls/", false),
+            ("/etc/maknae-launch/tls", false),
+            ("/etc/maknae-launch/tls/.", false),
+            ("/etc/maknae-launch/tls/..", false),
+            ("/etc/maknae-launch/tls/a/b", false),
+            ("/etc/maknae-launch/tlsa", false),
+            ("/etc/maknae-launch/tlsa/b", false),
+        ] {
+            assert_eq!(directly_under(LAUNCH_TLS_DIR, p), want, "{p}");
+        }
     }
 
     #[test]
@@ -405,7 +653,7 @@ mod tests {
     #[test]
     fn turning_off_a_check_is_read() {
         let f = parse_launch_file(
-            "schema_version: 1\nimages:\n  signature: false\n  keys:\n    - { path: /etc/maknae/keys/a.pub, format: cosign }\n",
+            "schema_version: 1\nimages:\n  signature: false\n  keys:\n    - { path: /etc/maknae-launch/keys/a.pub, format: cosign }\n",
         )
         .unwrap();
         assert!(!f.images.signature);
@@ -413,7 +661,7 @@ mod tests {
         assert_eq!(
             f.images.keys,
             [SiteKey {
-                path: "/etc/maknae/keys/a.pub".into(),
+                path: "/etc/maknae-launch/keys/a.pub".into(),
                 format: KeyFormat::Cosign
             }]
         );
@@ -437,32 +685,35 @@ mod tests {
     #[test]
     fn a_gpg_key_is_read() {
         let f = parse_launch_file(
-            "schema_version: 1\nimages:\n  keys:\n    - { path: /etc/maknae/keys/rh.gpg, format: gpg }\n    - { path: /etc/maknae/keys/site.pub, format: cosign }\n",
+            "schema_version: 1\nimages:\n  keys:\n    - { path: /etc/maknae-launch/keys/rh.gpg, format: gpg }\n    - { path: /etc/maknae-launch/keys/site.pub, format: cosign }\n",
         )
         .unwrap();
         assert_eq!(
             f.images.keys,
             [
                 SiteKey {
-                    path: "/etc/maknae/keys/rh.gpg".into(),
+                    path: "/etc/maknae-launch/keys/rh.gpg".into(),
                     format: KeyFormat::Gpg
                 },
                 SiteKey {
-                    path: "/etc/maknae/keys/site.pub".into(),
+                    path: "/etc/maknae-launch/keys/site.pub".into(),
                     format: KeyFormat::Cosign
                 },
             ]
         );
         for (text, why) in [
             (
-                "{ path: /k, format: pgp }",
+                "{ path: /etc/maknae-launch/keys/k, format: pgp }",
                 "'images.keys' format 'pgp' is not cosign or gpg",
             ),
             (
-                "{ path: /k, format: 1 }",
+                "{ path: /etc/maknae-launch/keys/k, format: 1 }",
                 "'images.keys' format must be a string",
             ),
-            ("{ path: /k }", "'images.keys' format is required"),
+            (
+                "{ path: /etc/maknae-launch/keys/k }",
+                "'images.keys' format is required",
+            ),
             ("{ format: gpg }", "'images.keys' path is required"),
             (
                 "{ path: 7, format: gpg }",

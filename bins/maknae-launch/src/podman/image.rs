@@ -234,9 +234,9 @@ mod tests {
         "  configs:\n",
         "    \"mirror.lab.example:5000\":\n",
         "      tls:\n",
-        "        ca_file: /etc/maknae/registries/ca.pem\n",
-        "        cert_file: /etc/maknae/registries/client.pem\n",
-        "        key_file: /etc/maknae/registries/client.key\n",
+        "        ca_file: /etc/maknae-launch/tls/ca.pem\n",
+        "        cert_file: /etc/maknae-launch/tls/client.pem\n",
+        "        key_file: /etc/maknae-launch/tls/client.key\n",
     );
 
     fn resolution(site: &str) -> Resolution {
