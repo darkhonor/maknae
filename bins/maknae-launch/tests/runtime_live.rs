@@ -28,8 +28,48 @@ fn end_pause(dirs: &SpawnDirs) {
         .unwrap();
 }
 
+fn scratch() -> PathBuf {
+    let dir =
+        std::env::var_os("MAKNAE_LIVE_SCRATCH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(&std::env::var_os("XDG_RUNTIME_DIR").expect(
+                    "XDG_RUNTIME_DIR or MAKNAE_LIVE_SCRATCH names the live suite's scratch",
+                ))
+                .join("maknae-live")
+            });
+    private_dir(&dir);
+    dir.canonicalize().unwrap()
+}
+
+fn first_of(paths: &[&str]) -> PathBuf {
+    paths
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        .unwrap_or_else(|| panic!("none of {paths:?} exists"))
+}
+
+fn runtime_paths() -> maknae_config::RuntimePaths {
+    let (oci_runtime, oci_runtime_path) = match std::env::var("MAKNAE_LIVE_RUNTIME").as_deref() {
+        Err(_) | Ok("crun") => ("crun", PathBuf::from("/usr/bin/crun")),
+        Ok("runc") => ("runc", first_of(&["/usr/bin/runc", "/usr/sbin/runc"])),
+        Ok(other) => panic!("MAKNAE_LIVE_RUNTIME is crun or runc, not {other:?}"),
+    };
+    maknae_config::RuntimePaths {
+        oci_runtime: oci_runtime.into(),
+        oci_runtime_path,
+        helper_binaries: ["/usr/libexec/podman", "/usr/lib/podman"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|d| d.join("netavark").exists())
+            .expect("netavark in /usr/libexec/podman or /usr/lib/podman"),
+        ..maknae_config::RuntimePaths::default()
+    }
+}
+
 fn runtime() -> (tempfile::TempDir, PathBuf, Anchor) {
-    let t = tempfile::tempdir().unwrap();
+    let t = tempfile::tempdir_in(scratch()).unwrap();
     let dir = t.path().canonicalize().unwrap();
     private_dir(&dir);
     let anchor = maknae_io::open_anchor(
@@ -48,14 +88,17 @@ fn runtime() -> (tempfile::TempDir, PathBuf, Anchor) {
 #[ignore = "needs rootless podman (.58)"]
 async fn the_probe_reads_the_test_host() {
     let (_t, _dir, anchor) = runtime();
-    let made = probe_dir(&anchor, &maknae_config::RuntimePaths::default()).unwrap();
+    let made = probe_dir(&anchor, &runtime_paths()).unwrap();
     let drop_ins = DropIns {
         dir: Path::new(REGISTRY_DROP_INS),
         owner: 0,
     };
-    assert!(Path::new(REGISTRY_DROP_INS)
-        .join("000-shortnames.conf")
-        .is_file());
+    let shipped = fs::read_dir(REGISTRY_DROP_INS)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().as_encoded_bytes().ends_with(b".conf"))
+        .count();
+    assert!(shipped > 0, "the host ships a registries.conf.d drop-in");
     let facts = probe(&HostExec, &made.dirs, &made.roots, &drop_ins, true)
         .await
         .unwrap();
@@ -108,7 +151,7 @@ async fn the_probe_reads_the_test_host() {
 #[ignore = "needs rootless podman (.58)"]
 async fn the_host_exec_feeds_stdin_and_kills() {
     let (_t, dir, anchor) = runtime();
-    let made = probe_dir(&anchor, &maknae_config::RuntimePaths::default()).unwrap();
+    let made = probe_dir(&anchor, &runtime_paths()).unwrap();
     let input = dir.join("stdin");
     fs::write(&input, b"sentinel-807-stdin\n").unwrap();
     fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
@@ -180,7 +223,7 @@ async fn the_host_exec_feeds_stdin_and_kills() {
 #[ignore = "needs rootless podman (.58)"]
 async fn a_dead_helpers_container_is_swept_from_the_test_host() {
     let (_t, dir, anchor) = runtime();
-    let made = probe_dir(&anchor, &maknae_config::RuntimePaths::default()).unwrap();
+    let made = probe_dir(&anchor, &runtime_paths()).unwrap();
     let launch = dir.join(LAUNCHES).join("0a1b");
     private_dir(&dir.join(LAUNCHES));
     private_dir(&launch.join("xdg"));

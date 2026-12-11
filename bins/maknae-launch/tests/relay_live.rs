@@ -44,11 +44,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
-const ALPINE: &str = "sha256:eafc1edb577d2e9b458664a15f23ea1c370214193226069eb22921169fc7e43f";
+const CURL_INDEX: &str = "sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c";
 const REGISTRY_IMAGE: &str =
     "docker.io/library/registry@sha256:46faa9a1ae6813194b53921a370f2f4f8c5e1aae228a89bceafef5847a6a3278";
 const PROXIED: &str = "relay-live-proxied";
-const HUB: &str = "relay-live-alpine";
+const PUBLIC: &str = "relay-live-public";
 const PRIVATE: &str = "relay-live-private";
 const LOGIN: &str = "relay-live-login";
 const MIRROR_PORT: u16 = 5443;
@@ -70,7 +70,7 @@ credential_classes:
 tools:
   relay-live-proxied:
     description: The #808 live suite's relayed tool.
-    image: { ref: "docker.io/library/alpine@sha256:eafc1edb577d2e9b458664a15f23ea1c370214193226069eb22921169fc7e43f" }
+    image: { ref: "quay.io/curl/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c" }
     isolation: container
     executes_workspace: false
     network: { via: maknae-proxy, sites: [example.com] }
@@ -80,9 +80,9 @@ tools:
     lifetime: { max: 5m }
     commands:
       sh: { grammar: sh, shapes: [run], timeout: 4m, output: 1MiB }
-  relay-live-alpine:
-    description: The #808 live suite's Docker Hub image, unmirrored or mirrored by the helper's site file.
-    image: { ref: "docker.io/library/alpine@sha256:eafc1edb577d2e9b458664a15f23ea1c370214193226069eb22921169fc7e43f" }
+  relay-live-public:
+    description: The #808 live suite's public registry image, unmirrored or mirrored by the helper's site file.
+    image: { ref: "quay.io/curl/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c" }
     isolation: container
     executes_workspace: false
     network: none
@@ -94,7 +94,7 @@ tools:
       sh: { grammar: sh, shapes: [run], timeout: 4m, output: 1MiB }
   relay-live-private:
     description: The #808 live suite's private registry on a non-default port.
-    image: { ref: "@LAN@:5443/private/alpine@sha256:eafc1edb577d2e9b458664a15f23ea1c370214193226069eb22921169fc7e43f" }
+    image: { ref: "@LAN@:5443/private/curl@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c" }
     isolation: container
     executes_workspace: false
     network: none
@@ -106,7 +106,7 @@ tools:
       sh: { grammar: sh, shapes: [run], timeout: 4m, output: 1MiB }
   relay-live-login:
     description: The #808 live suite's registry that needs a login.
-    image: { ref: "@LAN@:5444/login/alpine@sha256:eafc1edb577d2e9b458664a15f23ea1c370214193226069eb22921169fc7e43f", credential: relay-live-pull }
+    image: { ref: "@LAN@:5444/login/curl@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c", credential: relay-live-pull }
     isolation: container
     executes_workspace: false
     network: none
@@ -121,7 +121,7 @@ tools:
 /// `/etc/maknae/grammars/sh.yaml`, `root:_maknae 0640`.
 pub const GRAMMAR_YAML: &str = r#"schema_version: 1
 program: sh
-tested: { version: "BusyBox v1.37.0", date: 2026-12-11 }
+tested: { version: "BusyBox v1.38.0", date: 2026-12-12 }
 shapes:
   run:
     description: Run the script on standard input.
@@ -131,15 +131,16 @@ shapes:
       script: { at: stdin, description: The script. }
 "#;
 
-/// `/etc/maknae/launch.yaml`, `root:root 0644`: what `maknaed` reads for the pull identity.
+/// `/etc/maknae-launch/launch.yaml`, `root:root 0644`: what `maknaed` reads for the pull
+/// identity.
 pub const LAUNCH_YAML: &str = r#"schema_version: 1
 registries:
   disable_default_endpoint: true
   mirrors:
-    docker.io:
+    quay.io:
       endpoint: ["https://@LAN@:5443"]
       rewrite:
-        "^library/(.*)": "mirror/library/$1"
+        "^curl/(.*)": "mirror/curl/$1"
 "#;
 
 fn lan_ip() -> std::net::Ipv4Addr {
@@ -161,6 +162,9 @@ fn ok(out: std::process::Output, what: &str) -> Vec<u8> {
 }
 
 fn label(path: &Path, label: &str) {
+    if !Path::new("/sys/fs/selinux/enforce").exists() {
+        return;
+    }
     let out = Command::new("/usr/bin/chcon")
         .args(["-R", "-t", label])
         .arg(path)
@@ -172,8 +176,139 @@ fn label(path: &Path, label: &str) {
 fn private() -> tempfile::TempDir {
     tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
+        .tempdir_in(scratch())
         .unwrap()
+}
+
+fn scratch() -> &'static Path {
+    static SCRATCH: OnceLock<PathBuf> = OnceLock::new();
+    SCRATCH.get_or_init(|| {
+        let dir = std::env::var_os("MAKNAE_LIVE_SCRATCH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(&std::env::var_os("XDG_RUNTIME_DIR").expect(
+                    "XDG_RUNTIME_DIR or MAKNAE_LIVE_SCRATCH names the live suite's scratch",
+                ))
+                .join("maknae-live")
+            });
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        dir.canonicalize().unwrap()
+    })
+}
+
+fn first_of(paths: &[&str]) -> PathBuf {
+    paths
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        .unwrap_or_else(|| panic!("none of {paths:?} exists"))
+}
+
+fn runtime_paths() -> maknae_config::RuntimePaths {
+    let (oci_runtime, oci_runtime_path) = match std::env::var("MAKNAE_LIVE_RUNTIME").as_deref() {
+        Err(_) | Ok("crun") => ("crun", PathBuf::from("/usr/bin/crun")),
+        Ok("runc") => ("runc", first_of(&["/usr/bin/runc", "/usr/sbin/runc"])),
+        Ok(other) => panic!("MAKNAE_LIVE_RUNTIME is crun or runc, not {other:?}"),
+    };
+    maknae_config::RuntimePaths {
+        oci_runtime: oci_runtime.into(),
+        oci_runtime_path,
+        helper_binaries: ["/usr/libexec/podman", "/usr/lib/podman"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|d| d.join("netavark").exists())
+            .expect("netavark in /usr/libexec/podman or /usr/lib/podman"),
+        ..maknae_config::RuntimePaths::default()
+    }
+}
+
+fn fixture_cache() -> PathBuf {
+    maknae_io::session_home()
+        .unwrap()
+        .join(".cache/maknae-live")
+}
+
+/// In the host's mount namespace, since a unit's `/usr` may be read-only.
+fn as_root(args: &[&OsStr]) -> Result<(), String> {
+    let out = Command::new("/usr/bin/sudo")
+        .args(["-n", "/usr/bin/nsenter", "-t", "1", "-m", "--"])
+        .args(args)
+        .output()
+        .unwrap();
+    match out.status.success() {
+        true => Ok(()),
+        false => Err(format!("{args:?}: {out:?}")),
+    }
+}
+
+static TRUST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn trust_store() -> tokio::sync::MutexGuard<'static, ()> {
+    TRUST.lock().await
+}
+
+struct TrustedCa {
+    _held: tokio::sync::MutexGuard<'static, ()>,
+    file: PathBuf,
+    refresh: &'static [&'static str],
+}
+
+impl TrustedCa {
+    async fn install() -> Self {
+        let held = trust_store().await;
+        let (dir, refresh) = match Path::new("/usr/sbin/update-ca-certificates").exists() {
+            true => (
+                "/usr/local/share/ca-certificates",
+                &["/usr/sbin/update-ca-certificates", "--fresh"][..],
+            ),
+            false => (
+                "/etc/pki/ca-trust/source/anchors",
+                &["/usr/bin/update-ca-trust"][..],
+            ),
+        };
+        let trusted = Self {
+            _held: held,
+            file: Path::new(dir).join(format!("maknae-relay-live-{}.crt", std::process::id())),
+            refresh,
+        };
+        let ca = site().ca();
+        for step in [
+            &[
+                OsStr::new("/usr/bin/install"),
+                OsStr::new("-m"),
+                OsStr::new("0644"),
+                ca.as_os_str(),
+                trusted.file.as_os_str(),
+            ][..],
+            &refresh.iter().map(OsStr::new).collect::<Vec<_>>(),
+        ] {
+            as_root(step).unwrap();
+        }
+        trusted
+    }
+}
+
+impl Drop for TrustedCa {
+    fn drop(&mut self) {
+        let left: Vec<String> = [
+            as_root(&[
+                OsStr::new("/usr/bin/rm"),
+                OsStr::new("-f"),
+                self.file.as_os_str(),
+            ]),
+            as_root(&self.refresh.iter().map(OsStr::new).collect::<Vec<_>>()),
+        ]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+        if !left.is_empty() && !std::thread::panicking() {
+            panic!("the test CA was not removed from the host trust store: {left:?}");
+        }
+        for e in &left {
+            eprintln!("the test CA was not removed from the host trust store: {e}");
+        }
+    }
 }
 
 fn anchor(dir: &Path) -> maknae_io::Anchor {
@@ -218,7 +353,7 @@ impl Site {
         })
     }
 
-    fn cosign(&self, args: &[&str]) {
+    fn cosign(&self, args: &[&str]) -> Vec<u8> {
         let home = self.base.join("config");
         let docker = self.base.join("docker");
         let env = [
@@ -229,7 +364,7 @@ impl Site {
         ];
         let mut cmd = command_clean(Program::Cosign, &env);
         cmd.current_dir(self.base.join("cosign")).args(args);
-        ok(cmd.output().unwrap(), &format!("cosign {args:?}"));
+        ok(cmd.output().unwrap(), &format!("cosign {args:?}"))
     }
 
     /// Removes what the run's subuids own, as root of the user namespace.
@@ -251,6 +386,7 @@ impl Site {
             .arg(dir)
             .output()
             .unwrap();
+        drop(EndsPause(self.base.join("xdg/libpod/tmp/pause.pid")));
         ok(out, &format!("remove {}", dir.display()));
     }
 }
@@ -266,26 +402,120 @@ fn curl(args: &[&str]) -> Vec<u8> {
     ok(out, &format!("curl {args:?}"))
 }
 
-/// Copies Docker Hub's `library/alpine@ALPINE` byte for byte, so the copy has its digest.
-fn copy_alpine(dir: &Path, to: &str, repo: &str, ca: &Path, login: Option<&str>) {
+fn sha256_of(bytes: &[u8]) -> String {
+    let hex: String = maknae_crypto::sha256(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("sha256:{hex}")
+}
+
+struct Manifest {
+    digest: String,
+    media: String,
+    file: PathBuf,
+}
+
+struct Fetched {
+    index: Manifest,
+    children: Vec<Manifest>,
+    blobs: Vec<(String, PathBuf)>,
+}
+
+struct Quay {
+    bearer: std::cell::OnceCell<String>,
+}
+
+impl Quay {
+    fn bearer(&self) -> &str {
+        self.bearer.get_or_init(|| {
+            let token: serde_json::Value = serde_json::from_slice(&curl(&[
+                "https://quay.io/v2/auth?service=quay.io&scope=repository:curl/curl:pull",
+            ]))
+            .unwrap();
+            format!("Authorization: Bearer {}", token["token"].as_str().unwrap())
+        })
+    }
+
+    fn cached(&self, digest: &str, kind: &str, accept: &[&str]) -> PathBuf {
+        let dir = fixture_cache().join("blobs");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(digest.replace(':', "-"));
+        if fs::read(&file).is_ok_and(|b| sha256_of(&b) == digest) {
+            return file;
+        }
+        let part = dir.join(format!("{}.part", digest.replace(':', "-")));
+        let url = format!("https://quay.io/v2/curl/curl/{kind}/{digest}");
+        let mut args = vec!["-L", "-H", self.bearer()];
+        let accept = format!("Accept: {}", accept.join(", "));
+        if kind == "manifests" {
+            args.extend(["-H", &accept]);
+        }
+        args.extend(["-o", part.to_str().unwrap(), &url]);
+        curl(&args);
+        assert_eq!(sha256_of(&fs::read(&part).unwrap()), digest, "{url}");
+        fs::rename(&part, &file).unwrap();
+        file
+    }
+
+    fn manifest(&self, digest: &str) -> Manifest {
+        let file = self.cached(
+            digest,
+            "manifests",
+            &[
+                "application/vnd.docker.distribution.manifest.list.v2+json",
+                "application/vnd.oci.image.index.v1+json",
+                "application/vnd.docker.distribution.manifest.v2+json",
+                "application/vnd.oci.image.manifest.v1+json",
+            ],
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        Manifest {
+            digest: digest.to_owned(),
+            media: doc["mediaType"].as_str().unwrap().to_owned(),
+            file,
+        }
+    }
+}
+
+fn fetch_curl() -> Fetched {
+    let quay = Quay {
+        bearer: std::cell::OnceCell::new(),
+    };
+    let index = quay.manifest(CURL_INDEX);
+    let listed: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index.file).unwrap()).unwrap();
+    let mut children = Vec::new();
+    let mut blobs: Vec<(String, PathBuf)> = Vec::new();
+    for child in listed["manifests"].as_array().unwrap() {
+        let child = quay.manifest(child["digest"].as_str().unwrap());
+        let doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(&child.file).unwrap()).unwrap();
+        let layers = doc["layers"].as_array().unwrap().iter();
+        for blob in std::iter::once(&doc["config"]).chain(layers) {
+            let digest = blob["digest"].as_str().unwrap().to_owned();
+            if !blobs.iter().any(|(d, _)| *d == digest) {
+                let file = quay.cached(&digest, "blobs", &[]);
+                blobs.push((digest, file));
+            }
+        }
+        children.push(child);
+    }
+    Fetched {
+        index,
+        children,
+        blobs,
+    }
+}
+
+/// Copies the curl image byte for byte, so the copy has its digest.
+fn copy_curl(fetched: &Fetched, to: &str, repo: &str, ca: &Path, login: Option<&str>) {
     let ca = ca.to_str().unwrap();
-    let manifest = fs::read(dir.join("manifest")).unwrap();
-    let media = fs::read_to_string(dir.join("media")).unwrap();
-    let doc: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
-    let mut blobs = vec![doc["config"]["digest"].as_str().unwrap().to_owned()];
-    blobs.extend(
-        doc["layers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|l| l["digest"].as_str().unwrap().to_owned()),
-    );
     let mut auth: Vec<&str> = Vec::new();
     if let Some(login) = login {
         auth.extend(["-u", login]);
     }
-    for blob in blobs {
-        let file = dir.join(&blob);
+    for (blob, file) in &fetched.blobs {
         let mut args = vec!["--cacert", ca, "-X", "POST", "-D", "-", "-o", "/dev/null"];
         args.extend(&auth);
         let start = format!("https://{to}/v2/{repo}/blobs/uploads/");
@@ -320,77 +550,23 @@ fn copy_alpine(dir: &Path, to: &str, repo: &str, ca: &Path, login: Option<&str>)
         args.push(&put);
         curl(&args);
     }
-    let data = format!("@{}", dir.join("manifest").display());
-    let kind = format!("Content-Type: {}", media.trim());
-    let target = format!("https://{to}/v2/{repo}/manifests/{ALPINE}");
-    let mut args = vec![
-        "--cacert",
-        ca,
-        "-X",
-        "PUT",
-        "-H",
-        &kind,
-        "--data-binary",
-        &data,
-    ];
-    args.extend(&auth);
-    args.push(&target);
-    curl(&args);
-}
-
-fn fetch_alpine(dir: &Path) {
-    fs::create_dir(dir).unwrap();
-    let token: serde_json::Value = serde_json::from_slice(&curl(&[
-        "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/alpine:pull",
-    ]))
-    .unwrap();
-    let bearer = format!("Authorization: Bearer {}", token["token"].as_str().unwrap());
-    let manifest = dir.join("manifest");
-    let head = String::from_utf8(curl(&[
-        "-H",
-        &bearer,
-        "-H",
-        "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
-        "-D",
-        "-",
-        "-o",
-        manifest.to_str().unwrap(),
-        &format!("https://registry-1.docker.io/v2/library/alpine/manifests/{ALPINE}"),
-    ]))
-    .unwrap();
-    let media = head
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case("content-type")
-                .then(|| v.trim().to_owned())
-        })
-        .unwrap();
-    fs::write(dir.join("media"), &media).unwrap();
-    let bytes = fs::read(&manifest).unwrap();
-    let digest: String = maknae_crypto::sha256(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    assert_eq!(format!("sha256:{digest}"), ALPINE, "Docker Hub's manifest");
-    let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let mut blobs = vec![doc["config"]["digest"].as_str().unwrap().to_owned()];
-    blobs.extend(
-        doc["layers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|l| l["digest"].as_str().unwrap().to_owned()),
-    );
-    for blob in blobs {
-        curl(&[
-            "-L",
+    for manifest in fetched.children.iter().chain([&fetched.index]) {
+        let data = format!("@{}", manifest.file.display());
+        let kind = format!("Content-Type: {}", manifest.media);
+        let target = format!("https://{to}/v2/{repo}/manifests/{}", manifest.digest);
+        let mut args = vec![
+            "--cacert",
+            ca,
+            "-X",
+            "PUT",
             "-H",
-            &bearer,
-            "-o",
-            dir.join(&blob).to_str().unwrap(),
-            &format!("https://registry-1.docker.io/v2/library/alpine/blobs/{blob}"),
-        ]);
+            &kind,
+            "--data-binary",
+            &data,
+        ];
+        args.extend(&auth);
+        args.push(&target);
+        curl(&args);
     }
 }
 
@@ -399,6 +575,14 @@ fn wait_listening(addr: &str) {
     while std::net::TcpStream::connect(addr).is_err() {
         assert!(Instant::now() < until, "{addr} never listened");
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+struct EndsPause(PathBuf);
+
+impl Drop for EndsPause {
+    fn drop(&mut self) {
+        let _ = maknae_io::container::end_named(&self.0, "catatonit");
     }
 }
 
@@ -420,8 +604,14 @@ fn site() -> &'static Site {
         }
         own.enable_controllers(&CONTROLLERS).unwrap();
 
-        let base = private().keep();
+        let base = tempfile::Builder::new()
+            .prefix("fixture-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(scratch())
+            .unwrap()
+            .keep();
         let at = |rel: &str| base.join(rel);
+        let _pause = EndsPause(at("xdg/libpod/tmp/pause.pid"));
         for d in [
             "config", "xdg", "tmp", "reg", "regrr", "tls", "keys", "cosign", "docker",
         ] {
@@ -430,7 +620,7 @@ fn site() -> &'static Site {
         fs::set_permissions(at("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(at("keys"), fs::Permissions::from_mode(0o755)).unwrap();
         for entry in config_tree(
-            &maknae_config::RuntimePaths::default(),
+            &runtime_paths(),
             &Roots::within(&base),
             &BTreeMap::new(),
             None,
@@ -478,7 +668,7 @@ fn site() -> &'static Site {
         let hash = Command::new("/usr/bin/python3")
             .args([
                 "-c",
-                "import crypt,sys;print(sys.argv[1]+':'+crypt.crypt(sys.argv[2],crypt.mksalt(crypt.METHOD_BLOWFISH)))",
+                "import sys\ntry:\n import bcrypt;h=bcrypt.hashpw(sys.argv[2].encode(),bcrypt.gensalt()).decode()\nexcept ImportError:\n import crypt;h=crypt.crypt(sys.argv[2],crypt.mksalt(crypt.METHOD_BLOWFISH))\nprint(sys.argv[1]+':'+h)",
                 LOGIN_USER,
                 &password,
             ])
@@ -486,10 +676,12 @@ fn site() -> &'static Site {
             .unwrap();
         fs::write(tls.join("htpasswd"), ok(hash, "htpasswd")).unwrap();
         label(&tls, "container_file_t");
+        cache_registry(&base);
         let run = |name: &str, port: u16, extra: &[&str]| {
             let addr = format!("REGISTRY_HTTP_ADDR={lan}:{port}");
             let mount = format!("{}:/certs:ro", tls.display());
             let mut args = vec![
+                "--runtime=/usr/bin/crun",
                 "run",
                 "--detach",
                 "--quiet",
@@ -533,12 +725,12 @@ fn site() -> &'static Site {
             keys: at("keys"),
             password,
         };
-        fetch_alpine(&at("alpine"));
+        let fetched = fetch_curl();
         let ca = site.ca();
-        copy_alpine(&at("alpine"), &site.mirror(), "mirror/library/alpine", &ca, None);
-        copy_alpine(&at("alpine"), &site.mirror(), "private/alpine", &ca, None);
+        copy_curl(&fetched, &site.mirror(), "mirror/curl/curl", &ca, None);
+        copy_curl(&fetched, &site.mirror(), "private/curl", &ca, None);
         let login = format!("{LOGIN_USER}:{}", site.password);
-        copy_alpine(&at("alpine"), &site.login(), "login/alpine", &ca, Some(&login));
+        copy_curl(&fetched, &site.login(), "login/curl", &ca, Some(&login));
         let anonymous = Command::new("/usr/bin/curl")
             .args(["-sS", "-o", "/dev/null", "-w", "%{http_code}", "--cacert"])
             .arg(&ca)
@@ -558,25 +750,28 @@ fn site() -> &'static Site {
         site.cosign(&["generate-key-pair", "--output-key-prefix=site"]);
         fs::write(at("cosign/sbom.spdx.json"), SPDX).unwrap();
         let cacert = format!("--registry-cacert={}", ca.display());
-        let legacy = [
-            "--key=site.key",
-            "--use-signing-config=false",
-            "--tlog-upload=false",
-            "--new-bundle-format=false",
-            "--yes",
-            cacert.as_str(),
-        ];
+        let legacy = |verb: &str| {
+            let help = String::from_utf8(site.cosign(&[verb, "--help"])).unwrap();
+            let mut flags = vec!["--key=site.key", "--tlog-upload=false", "--yes", &cacert];
+            for v3 in ["--use-signing-config=false", "--new-bundle-format=false"] {
+                if help.contains(v3.split('=').next().unwrap()) {
+                    flags.push(v3);
+                }
+            }
+            flags
+        };
+        let (sign, attest) = (legacy("sign"), legacy("attest"));
         let signed = [
             (
-                format!("{}/mirror/library/alpine@{ALPINE}", site.mirror()),
-                Some("docker.io/library/alpine"),
+                format!("{}/mirror/curl/curl@{CURL_INDEX}", site.mirror()),
+                Some("quay.io/curl/curl"),
             ),
-            (format!("{}/private/alpine@{ALPINE}", site.mirror()), None),
-            (format!("{}/login/alpine@{ALPINE}", site.login()), None),
+            (format!("{}/private/curl@{CURL_INDEX}", site.mirror()), None),
+            (format!("{}/login/curl@{CURL_INDEX}", site.login()), None),
         ];
         for (image, identity) in &signed {
             let mut args = vec!["sign"];
-            args.extend(legacy);
+            args.extend(&sign);
             let claimed = identity.map(|i| format!("--sign-container-identity={i}"));
             if let Some(claimed) = &claimed {
                 args.push(claimed);
@@ -584,7 +779,7 @@ fn site() -> &'static Site {
             args.push(image);
             site.cosign(&args);
             let mut args = vec!["attest", "--type=spdxjson", "--predicate=sbom.spdx.json"];
-            args.extend(legacy);
+            args.extend(&attest);
             args.push(image);
             site.cosign(&args);
         }
@@ -604,11 +799,88 @@ fn podman_in(base: &Path, args: &[&str]) {
     let out = command_clean(Program::Podman, &env)
         .arg(format!("--root={}", base.join("reg").display()))
         .arg(format!("--runroot={}", base.join("regrr").display()))
+        .arg(format!(
+            "--storage-opt=additionalimagestore={}",
+            fixture_cache().join("store").display()
+        ))
         .args(["--cgroup-manager=cgroupfs", "--events-backend=none"])
         .args(args)
         .output()
         .unwrap();
     ok(out, &format!("podman {args:?}"));
+}
+
+fn cache_registry(base: &Path) {
+    fs::create_dir_all(fixture_cache().join("store")).unwrap();
+    let accept = base.join("accept.json");
+    fs::write(
+        &accept,
+        "{\"default\":[{\"type\":\"insecureAcceptAnything\"}]}\n",
+    )
+    .unwrap();
+    let env = spawn_env(&SpawnDirs {
+        config: base.join("config"),
+        runtime: base.join("xdg"),
+        tmp: base.join("tmp"),
+    });
+    let run = FixtureRun::open();
+    let held = run
+        .podman(&env)
+        .args(["image", "exists", REGISTRY_IMAGE])
+        .output()
+        .unwrap();
+    if held.status.success() {
+        return;
+    }
+    let out = run
+        .podman(&env)
+        .args(["pull", "--quiet"])
+        .arg(format!("--signature-policy={}", accept.display()))
+        .arg(REGISTRY_IMAGE)
+        .output()
+        .unwrap();
+    ok(out, &format!("cache {REGISTRY_IMAGE}"));
+}
+
+struct FixtureRun(PathBuf);
+
+impl FixtureRun {
+    fn open() -> Self {
+        let dir = fixture_cache().join("run");
+        fs::create_dir_all(dir.join("xdg")).unwrap();
+        fs::set_permissions(dir.join("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
+        Self(dir)
+    }
+
+    fn podman(&self, env: &[(&'static str, std::ffi::OsString)]) -> std::process::Command {
+        let xdg = self.0.join("xdg");
+        let env: Vec<(&str, &OsStr)> = env
+            .iter()
+            .map(|(k, v)| match *k {
+                "XDG_RUNTIME_DIR" => (*k, xdg.as_os_str()),
+                _ => (*k, v.as_os_str()),
+            })
+            .collect();
+        let mut cmd = command_clean(Program::Podman, &env);
+        cmd.arg(format!(
+            "--root={}",
+            fixture_cache().join("store").display()
+        ))
+        .arg(format!("--runroot={}", self.0.join("runroot").display()))
+        .arg(format!("--tmpdir={}", self.0.join("tmp").display()))
+        .args(["--cgroup-manager=cgroupfs", "--events-backend=none"]);
+        cmd
+    }
+}
+
+impl Drop for FixtureRun {
+    fn drop(&mut self) {
+        let _ =
+            maknae_io::container::end_named(&self.0.join("xdg/libpod/tmp/pause.pid"), "catatonit");
+        if let Err(e) = fs::remove_dir_all(&self.0) {
+            eprintln!("{} was not removed: {e}", self.0.display());
+        }
+    }
 }
 
 const SPDX: &str = "{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":\"sentinel-808\",\"documentNamespace\":\"https://example.invalid/sentinel-808\",\"creationInfo\":{\"created\":\"2026-12-11T00:00:00Z\",\"creators\":[\"Tool: sentinel-808\"]},\"packages\":[]}\n";
@@ -717,17 +989,61 @@ struct Helper {
 impl Drop for Helper {
     fn drop(&mut self) {
         self.served.abort();
+        for launch in fs::read_dir(self.runtime.path().join(LAUNCHES))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+        {
+            let _ = maknae_io::container::end_named(
+                &launch.path().join("xdg/libpod/tmp/pause.pid"),
+                "catatonit",
+            );
+        }
         site().remove(self.state.path());
         site().remove(self.runtime.path());
     }
 }
 
+struct FromTree(Arc<dyn Exec>);
+
+impl FromTree {
+    fn rewritten(mut spec: ExecSpec) -> ExecSpec {
+        for arg in spec.args.iter_mut() {
+            if Path::new(arg.as_os_str()) == Program::MaknaeLaunch.path() {
+                *arg = env!("CARGO_BIN_EXE_maknae-launch").into();
+            }
+        }
+        spec
+    }
+}
+
+impl Exec for FromTree {
+    fn output(
+        &self,
+        spec: ExecSpec,
+        limited: Limited,
+    ) -> BoxFuture<'_, std::io::Result<ExecOutput>> {
+        self.0.output(Self::rewritten(spec), limited)
+    }
+
+    fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
+        self.0.spawn(Self::rewritten(spec))
+    }
+
+    fn spawn_reporting(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
+        self.0.spawn_reporting(Self::rewritten(spec))
+    }
+}
+
+/// A key the file names under `/etc/maknae-launch/keys/` is read from the run's copy.
 fn site_file(yaml: &str) -> LaunchFile {
     let site = site();
-    let text = yaml
-        .replace("@LAN@", &site.lan.to_string())
-        .replace("@KEYS@", site.keys.to_str().unwrap());
-    parse_launch_file(&text).unwrap()
+    let mut file = parse_launch_file(&yaml.replace("@LAN@", &site.lan.to_string())).unwrap();
+    for key in &mut file.images.keys {
+        key.path = site.keys.join(key.path.file_name().unwrap());
+    }
+    file.runtime = runtime_paths();
+    file
 }
 
 const CHECKS_OFF: &str = "schema_version: 1
@@ -738,34 +1054,21 @@ const CHECKED: &str = "schema_version: 1
 images:
   signature: true
   sbom: true
-  keys: [{ path: \"@KEYS@/site.pub\", format: cosign }]
-";
-
-const CHECKED_WITH_CA: &str = "schema_version: 1
-images:
-  signature: true
-  sbom: true
-  keys: [{ path: \"@KEYS@/site.pub\", format: cosign }]
-registries:
-  configs:
-    \"@LAN@:5443\": { tls: { ca_file: \"@KEYS@/ca.pem\" } }
-    \"@LAN@:5444\": { tls: { ca_file: \"@KEYS@/ca.pem\" } }
+  keys: [{ path: /etc/maknae-launch/keys/site.pub, format: cosign }]
 ";
 
 const MIRRORED: &str = "schema_version: 1
 images:
   signature: true
   sbom: true
-  keys: [{ path: \"@KEYS@/site.pub\", format: cosign }]
+  keys: [{ path: /etc/maknae-launch/keys/site.pub, format: cosign }]
 registries:
   disable_default_endpoint: true
   mirrors:
-    docker.io:
+    quay.io:
       endpoint: [\"https://@LAN@:5443\"]
       rewrite:
-        \"^library/(.*)\": \"mirror/library/$1\"
-  configs:
-    \"@LAN@:5443\": { tls: { ca_file: \"@KEYS@/ca.pem\" } }
+        \"^curl/(.*)\": \"mirror/curl/$1\"
 ";
 
 fn helper(file: LaunchFile) -> Helper {
@@ -876,13 +1179,13 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         .uid
         .as_raw();
     let target = Arc::new(Podman {
-        exec,
+        exec: Arc::new(FromTree(exec)),
         proc: Arc::new(HostProc),
         cgroup: Arc::clone(&site.cgroup) as Arc<dyn CgroupOps>,
         places,
         baseline: Baseline::for_helper(uid, account.primary_gid, false),
         site: LaunchSite::fixed(file),
-        runtime: maknae_config::RuntimePaths::default(),
+        runtime: runtime_paths(),
         cosign: Default::default(),
         drop_ins: state_path.join("drop-ins"),
         root_owner: uid,
@@ -1257,18 +1560,18 @@ fn pull_hosts(records: &[Connection]) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs rootless podman and the branch's maknaed and maknae-proxy (.58)"]
-async fn an_anonymous_docker_hub_pull_goes_through_the_pull_identity() {
+async fn an_anonymous_public_registry_pull_goes_through_the_pull_identity() {
     let me = maknae_io::effective_uid() as u64;
     {
         let recorded = Arc::new(Pulls::default());
         let h = helper_with(site_file(CHECKED), Arc::clone(&recorded) as Arc<dyn Exec>);
         let offset = trail_len();
-        let permit = invoke(HUB, PULLED).await;
+        let permit = invoke(PUBLIC, PULLED).await;
         let exit = h.run(&permit, None).await;
         assert_eq!(
             exit,
             LaunchExit::NotStarted(LaunchRefusalCode::Image),
-            "Docker Hub's image carries no signature by the site's key"
+            "quay.io's image carries no signature by the site's key"
         );
         let pulls = recorded.pulls();
         assert!(!pulls.is_empty(), "the image step pulled");
@@ -1281,14 +1584,10 @@ async fn an_anonymous_docker_hub_pull_goes_through_the_pull_identity() {
         }
         assert_eq!(recorded.cosigns(), 0, "the refusal precedes the SBOM check");
         let (trail, records) = trail_after(offset, &permit.invocation(), |r| {
-            pull_hosts(r)
-                .iter()
-                .any(|h| h == "registry-1.docker.io:443")
+            pull_hosts(r).iter().any(|h| h == "quay.io:443")
         });
         assert!(
-            pull_hosts(&records)
-                .iter()
-                .any(|h| h == "registry-1.docker.io:443"),
+            pull_hosts(&records).iter().any(|h| h == "quay.io:443"),
             "{records:#?}"
         );
         assert!(admitted(&records, "tool").is_empty(), "{records:#?}");
@@ -1303,7 +1602,7 @@ async fn an_anonymous_docker_hub_pull_goes_through_the_pull_identity() {
     }
     let h = helper(site_file(CHECKS_OFF));
     let offset = trail_len();
-    let permit = invoke(HUB, PULLED).await;
+    let permit = invoke(PUBLIC, PULLED).await;
     let exit = h.run(&permit, None).await;
     assert_eq!(
         exit,
@@ -1312,18 +1611,13 @@ async fn an_anonymous_docker_hub_pull_goes_through_the_pull_identity() {
         explain(&exit, PULLED_CODES)
     );
     let (trail, records) = trail_after(offset, &permit.invocation(), |r| {
-        pull_hosts(r)
-            .iter()
-            .any(|h| h == "registry-1.docker.io:443")
+        pull_hosts(r).iter().any(|h| h == "quay.io:443")
     });
     let hosts = pull_hosts(&records);
-    assert!(
-        hosts.iter().any(|h| h == "registry-1.docker.io:443"),
-        "{records:#?}"
-    );
+    assert!(hosts.iter().any(|h| h == "quay.io:443"), "{records:#?}");
     assert!(
         hosts.iter().all(|h| h.ends_with(":443")),
-        "an anonymous Docker Hub pull reaches only port 443: {hosts:?}"
+        "an anonymous public registry pull reaches only port 443: {hosts:?}"
     );
     assert!(admitted(&records, "pull").iter().all(|c| c.uid == Some(me)));
     assert_identities_absent(&trail, &permit);
@@ -1332,10 +1626,11 @@ async fn an_anonymous_docker_hub_pull_goes_through_the_pull_identity() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs rootless podman and the branch's maknaed and maknae-proxy (.58)"]
-async fn a_docker_io_ref_pulls_from_a_rewriting_mirror_with_the_default_disabled() {
+async fn a_public_ref_pulls_from_a_rewriting_mirror_with_the_default_disabled() {
+    let _ca = TrustedCa::install().await;
     let h = helper(site_file(MIRRORED));
     let offset = trail_len();
-    let permit = invoke(HUB, PULLED).await;
+    let permit = invoke(PUBLIC, PULLED).await;
     let exit = h.run(&permit, None).await;
     assert_eq!(
         exit,
@@ -1358,18 +1653,20 @@ async fn a_docker_io_ref_pulls_from_a_rewriting_mirror_with_the_default_disabled
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs rootless podman and the branch's maknaed and maknae-proxy (.58)"]
-async fn an_unmirrored_private_registry_on_a_non_default_port_with_a_site_ca_pulls() {
+async fn an_unmirrored_private_registry_on_a_non_default_port_with_a_host_trusted_ca_pulls() {
     let registry = site().mirror();
     {
+        let _untrusted = trust_store().await;
         let h = helper(site_file(CHECKED));
         let permit = invoke(PRIVATE, PULLED).await;
         assert_eq!(
             h.run(&permit, None).await,
             LaunchExit::NotStarted(LaunchRefusalCode::Image),
-            "without the site CA the registry's certificate is not trusted"
+            "without the CA in the host trust store the registry's certificate is not trusted"
         );
     }
-    let h = helper(site_file(CHECKED_WITH_CA));
+    let _ca = TrustedCa::install().await;
+    let h = helper(site_file(CHECKED));
     let offset = trail_len();
     let permit = invoke(PRIVATE, PULLED).await;
     let exit = h.run(&permit, None).await;
@@ -1406,6 +1703,7 @@ fn found(paths: &[PathBuf]) -> Vec<String> {
         .args(paths.iter().filter(|p| p.exists()))
         .output()
         .unwrap();
+    drop(EndsPause(site.base.join("xdg/libpod/tmp/pause.pid")));
     assert!(
         matches!(out.status.code(), Some(0) | Some(1)),
         "{}",
@@ -1443,7 +1741,8 @@ async fn a_fed_image_credential_leaves_no_trace() {
     let site = site();
     let mut login = Zeroizing::new(format!("{LOGIN_USER}:").into_bytes());
     login.extend_from_slice(site.password.as_bytes());
-    let h = helper(site_file(CHECKED_WITH_CA));
+    let _ca = TrustedCa::install().await;
+    let h = helper(site_file(CHECKED));
     let log = private();
     let captured = Captured::start(&log.path().join("stderr"));
     tokio::spawn(async { eprintln!("{LOG_CONTROL}") })
