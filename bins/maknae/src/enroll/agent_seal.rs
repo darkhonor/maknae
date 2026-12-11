@@ -131,7 +131,7 @@ impl SealPair<'_> {
                 self.publisher,
             )
             .map_err(|e| io_error(&self.pub_path(agent), e))?;
-        artifact_write::maybe_restorecon(&self.pub_path(agent));
+        artifact_write::RELABEL.restorecon(&self.pub_path(agent));
         Ok(())
     }
 

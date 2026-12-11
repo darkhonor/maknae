@@ -115,6 +115,11 @@ pub(crate) fn require_no_unenrolled_account(exists: bool) -> Result<(), EnrollEr
 }
 
 pub(crate) use maknae_io::SELINUX_ENFORCE;
+
+/// Only an absent enforce file means SELinux is off; a probe error counts as on.
+pub(crate) fn selinux_may_be_on(enforce: std::io::Result<bool>) -> bool {
+    !matches!(enforce, Ok(false))
+}
 pub(crate) const SELINUX_POLICY_PACKAGE: &str =
     "/usr/share/selinux/packages/targeted/maknae.pp.bz2";
 pub(crate) const AGENT_HOME_TYPE: &str = "maknae_agent_home_t";

@@ -1182,7 +1182,7 @@ fn write_unit_drop_in(units: &Path, dir: &str, file: &str, text: &str) -> Result
             FileOwner { uid: 0, gid: 0 },
         )
         .map_err(|e| io_error(&dir.join(file), e))?;
-    artifact_write::maybe_restorecon(&dir.join(file));
+    artifact_write::RELABEL.restorecon(&dir.join(file));
     Ok(())
 }
 
@@ -1610,7 +1610,9 @@ fn check_account(
             maknae_io::presence(Path::new(agent_unit::SELINUX_POLICY_PACKAGE)).unwrap_or(true),
             agent_access::kernel_flag(agent_unit::SELINUX_ENFORCE).as_deref(),
         )?;
-        if Path::new(agent_unit::SELINUX_ENFORCE).exists() {
+        if agent_unit::selinux_may_be_on(maknae_io::presence(Path::new(
+            agent_unit::SELINUX_ENFORCE,
+        ))) {
             agent_unit::selinux_home_check(&agent_access::Host, account, &home)?;
         }
         agent_apparmor::require_enabled(

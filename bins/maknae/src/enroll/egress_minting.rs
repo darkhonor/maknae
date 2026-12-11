@@ -229,7 +229,7 @@ impl MintingFiles<'_> {
                 },
             )
             .map_err(|e| io_error(&self.egress.join(leaf(&r)), e))?;
-        artifact_write::maybe_restorecon(&self.egress.join(leaf(&r)));
+        artifact_write::RELABEL.restorecon(&self.egress.join(leaf(&r)));
         Ok(())
     }
 
@@ -267,7 +267,7 @@ impl MintingFiles<'_> {
                 self.root,
             )
             .map_err(|e| io_error(&path, e))?;
-        artifact_write::maybe_restorecon(&path);
+        artifact_write::RELABEL.restorecon(&path);
         Ok(())
     }
 
