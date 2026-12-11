@@ -741,7 +741,7 @@ mod tests {
     }
 
     fn fixture() -> (tempfile::TempDir, Anchor) {
-        let t = tempfile::tempdir().unwrap();
+        let t = tempfile::tempdir_in("/tmp").unwrap();
         let a = open_anchor(
             &t.path().canonicalize().unwrap(),
             AnchorRequired::OS_DAC,

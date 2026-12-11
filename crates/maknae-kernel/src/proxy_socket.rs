@@ -2564,7 +2564,7 @@ mod tests {
         tokio::net::UnixListener,
         std::path::PathBuf,
     ) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let path = dir.path().join("proxy.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         (dir, listener, path)
