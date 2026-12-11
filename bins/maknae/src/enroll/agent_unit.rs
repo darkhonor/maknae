@@ -114,7 +114,7 @@ pub(crate) fn require_no_unenrolled_account(exists: bool) -> Result<(), EnrollEr
     )))
 }
 
-pub(crate) const SELINUX_ENFORCE: &str = "/sys/fs/selinux/enforce";
+pub(crate) use maknae_io::SELINUX_ENFORCE;
 pub(crate) const SELINUX_POLICY_PACKAGE: &str =
     "/usr/share/selinux/packages/targeted/maknae.pp.bz2";
 pub(crate) const AGENT_HOME_TYPE: &str = "maknae_agent_home_t";

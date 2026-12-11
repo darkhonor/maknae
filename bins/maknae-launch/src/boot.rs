@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const SOCKET: &str = "launch.sock";
-pub const SELINUX_ENFORCE: &str = "/sys/fs/selinux/enforce";
 const BACKLOG: i32 = 64;
 
 pub struct GateInputs {
@@ -59,7 +58,7 @@ pub enum BootError {
     Sweep(IoError),
     Dir(&'static str, IoError),
     NotCanonical(&'static str, PathBuf, PathBuf),
-    Selinux(PathBuf, IoError),
+    Selinux(PathBuf, io::Error),
 }
 
 impl std::fmt::Display for BootError {
@@ -149,14 +148,7 @@ impl std::fmt::Display for BootError {
 
 /// SELinux is on when `enforce` exists, in enforcing or permissive mode alike.
 pub fn selinux(enforce: &Path) -> Result<bool, BootError> {
-    match maknae_io::read_kernel_attribute(enforce, maknae_io::TargetRequired::OS_DAC_REGULAR, 16) {
-        Ok(_) => Ok(true),
-        Err(IoError::Io {
-            kind: maknae_io::IoKind::NotFound,
-            ..
-        }) => Ok(false),
-        Err(e) => Err(BootError::Selinux(enforce.to_path_buf(), e)),
-    }
+    maknae_io::presence(enforce).map_err(|e| BootError::Selinux(enforce.to_path_buf(), e))
 }
 
 pub fn boot(
@@ -720,22 +712,26 @@ mod tests {
         assert!(selinux(&enforce).unwrap());
         std::fs::remove_file(&enforce).unwrap();
         std::fs::create_dir(&enforce).unwrap();
-        let e = selinux(&enforce).unwrap_err();
+        assert!(selinux(&enforce).unwrap());
+        let under_a_file = dir.join("file");
+        std::fs::write(&under_a_file, b"").unwrap();
+        let unreadable = under_a_file.join("enforce");
+        let e = selinux(&unreadable).unwrap_err();
         assert!(
-            matches!(&e, BootError::Selinux(p, _) if *p == enforce),
+            matches!(&e, BootError::Selinux(p, _) if *p == unreadable),
             "{e:?}"
         );
         assert!(
             e.to_string().starts_with(&format!(
                 "whether SELinux is on cannot be read from {} (",
-                enforce.display()
+                unreadable.display()
             )),
             "{e}"
         );
-        assert_eq!(SELINUX_ENFORCE, "/sys/fs/selinux/enforce");
+        assert_eq!(maknae_io::SELINUX_ENFORCE, "/sys/fs/selinux/enforce");
         assert_eq!(
-            selinux(Path::new(SELINUX_ENFORCE)).unwrap(),
-            Path::new(SELINUX_ENFORCE).exists()
+            selinux(Path::new(maknae_io::SELINUX_ENFORCE)).unwrap(),
+            Path::new(maknae_io::SELINUX_ENFORCE).exists()
         );
     }
 

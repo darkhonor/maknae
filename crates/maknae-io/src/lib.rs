@@ -110,7 +110,7 @@ pub use delegated::{
 };
 pub use error::{IoError, IoKind};
 pub use home::{canonical_home, session_home, unit_safe_home, UnsafeHome};
-pub use host_facts::{now_since_epoch, now_unix, presence};
+pub use host_facts::{now_since_epoch, now_unix, presence, SELINUX_ENFORCE};
 #[cfg(target_os = "linux")]
 pub use host_memory::{active_swaps, is_tmpfs};
 pub use host_memory::{

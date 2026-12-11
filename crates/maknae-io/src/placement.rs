@@ -1014,7 +1014,7 @@ mod tests {
             (CredentialSlot::Netrc, b"n"),
             (CredentialSlot::file("t").unwrap(), b"f"),
         ]);
-        let proxy = Zeroizing::new(String::from("http://maknae:ab@10.89.0.1:3128"));
+        let proxy = Zeroizing::new(String::from("http://maknae:ab@10.89.0.1:9798"));
         let planned = plan(&locked, Some("host"), Some(&proxy)).unwrap();
         assert_eq!(planned.env.capacity(), planned.env.len());
         let netrc = planned.netrc.unwrap();
@@ -1463,7 +1463,7 @@ mod tests {
     #[test]
     fn fill_with_a_proxy_writes_both_proxy_lines_into_the_env_file() {
         let proxy = Zeroizing::new(String::from(
-            "http://maknae:sentinel-808-identity@10.89.0.1:3128",
+            "http://maknae:sentinel-808-identity@10.89.0.1:9798",
         ));
         for (held, before) in [
             (
@@ -1477,8 +1477,8 @@ mod tests {
             p.fill(&held, None, None, &[], Some(&proxy)).unwrap();
             let mut want = before.to_vec();
             want.extend_from_slice(
-                b"HTTPS_PROXY=http://maknae:sentinel-808-identity@10.89.0.1:3128\n\
-                  https_proxy=http://maknae:sentinel-808-identity@10.89.0.1:3128\n",
+                b"HTTPS_PROXY=http://maknae:sentinel-808-identity@10.89.0.1:9798\n\
+                  https_proxy=http://maknae:sentinel-808-identity@10.89.0.1:9798\n",
             );
             let v = p.view();
             assert_eq!(read(v.env.as_ref().unwrap()), want);
@@ -1496,8 +1496,8 @@ mod tests {
     #[test]
     fn a_proxy_url_that_breaks_a_line_is_refused_as_such() {
         for bad in [
-            "http://maknae:ab@10.89.0.1:3128\nX=1",
-            "http://m\r@10.89.0.1:3128",
+            "http://maknae:ab@10.89.0.1:9798\nX=1",
+            "http://m\r@10.89.0.1:9798",
         ] {
             let proxy = Zeroizing::new(String::from(bad));
             let r = plan(&creds(&[]), None, Some(&proxy)).err();
@@ -1510,7 +1510,7 @@ mod tests {
 
     #[test]
     fn a_file_slot_named_like_a_proxy_variable_is_placed() {
-        let proxy = Zeroizing::new(String::from("http://maknae:ab@10.89.0.1:3128"));
+        let proxy = Zeroizing::new(String::from("http://maknae:ab@10.89.0.1:9798"));
         for name in ["HTTPS_PROXY", "https_proxy"] {
             let held = creds(&[(CredentialSlot::file(name).unwrap(), SENTINEL)]);
             let planned = plan(&held, None, Some(&proxy)).unwrap();
@@ -1529,7 +1529,7 @@ mod tests {
             CredentialSlot::env_var("https_proxy"),
             Err(crate::credential::SlotError::InvalidName)
         );
-        let proxy = Zeroizing::new(String::from("http://maknae:ab@10.89.0.1:3128"));
+        let proxy = Zeroizing::new(String::from("http://maknae:ab@10.89.0.1:9798"));
         for name in ["HTTPS_PROXY", "https_proxy"] {
             let slot = CredentialSlot::env_var_unchecked(name);
             let held = creds(&[(slot.clone(), SENTINEL)]);

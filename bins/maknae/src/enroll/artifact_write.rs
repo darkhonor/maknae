@@ -102,7 +102,7 @@ fn io_err(path: &Path, e: std::io::Error) -> EnrollError {
 /// next full relabel, which is the same posture the shipped `%post`/postinst
 /// scriptlets already accept for anything created after package install.
 pub fn maybe_restorecon(path: &Path) {
-    if Path::new("/sys/fs/selinux/enforce").exists() {
+    if Path::new(maknae_io::SELINUX_ENFORCE).exists() {
         let _ = maknae_io::program::command(maknae_io::program::Program::Restorecon)
             .arg(path)
             .status();
