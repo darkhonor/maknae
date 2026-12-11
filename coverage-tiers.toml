@@ -582,6 +582,7 @@ files = [
   "bins/maknae-launch/src/serve.rs",
   "bins/maknae-launch/src/start.rs",
   "bins/maknae-launch/src/target.rs",
+  "bins/maknae-launch/src/target/scripted.rs",
   # #807: the Podman renderer and configuration writer. A defect renders a flag the sandbox
   # baseline forbids, mounts a path the obligation did not sign, or lets the subject's
   # environment or a default configuration reach the runtime.
