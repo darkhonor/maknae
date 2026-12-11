@@ -96,6 +96,7 @@ Requires:       netavark
 Requires:       aardvark-dns
 Requires:       catatonit
 Requires:       container-selinux
+Requires:       polkit
 %{?selinux_requires}
 Requires(preun): systemd
 Recommends:     cosign >= 2.5.0
@@ -411,10 +412,14 @@ fi
 
 %preun -n maknae-launch
 if [ $1 -eq 0 ]; then
-    systemctl stop 'maknae-launch@*.service' || {
-        echo "maknae-launch: the launch helpers did not stop; the erase is aborted" >&2
+    rc=0
+    systemctl stop 'maknae-launch@*.service' || rc=1
+    left="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'maknae-launch@*.service')" || rc=1
+    left="$(printf '%%s\n' "$left" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-launch@/) {printf "%%s%%s", s, $i; s=" "; break}}')"
+    if [ "$rc" -ne 0 ] || [ -n "$left" ]; then
+        echo "maknae-launch: the launch helpers did not stop (${left:-the stop or the listing failed}); the erase is aborted" >&2
         exit 1
-    }
+    fi
 fi
 
 %posttrans -n maknae-launch

@@ -251,8 +251,6 @@ install -D -m 0644 "$LAUNCH/50-maknae-launch.rules" \
     "$LAUNCH_ROOT/usr/share/polkit-1/rules.d/50-maknae-launch.rules"
 install -d -m 0755 "$LAUNCH_ROOT/etc/maknae-launch" "$LAUNCH_ROOT/etc/maknae-launch/keys"
 install -m 0644 "$LAUNCH/deb/launch.yaml" "$LAUNCH_ROOT/etc/maknae-launch/launch.yaml"
-install -D -m 0644 "$LAUNCH/deb/usr.bin.passt.local" \
-    "$LAUNCH_ROOT/usr/share/maknae-launch/apparmor/usr.bin.passt.local"
 install -D -m 0644 "$HERE/copyright" "$LAUNCH_ROOT/usr/share/doc/maknae-launch/copyright"
 cat > "$LAUNCH_ROOT/usr/share/doc/maknae-launch/changelog.Debian" <<CHLOG
 maknae-launch (${VERSION}-1) stable; urgency=medium
@@ -266,7 +264,7 @@ gzip -9n "$LAUNCH_ROOT/usr/share/doc/maknae-launch/changelog.Debian"
 chmod 0644 "$LAUNCH_ROOT/usr/share/doc/maknae-launch/changelog.Debian.gz"
 
 (cd "$LAUNCH_ROOT" && find . \( -type f -o -type l \) | sed 's|^\.||') >"$LAUNCH_ROOT.files"
-package_set_check "$LAUNCH_ROOT.files" "$LAUNCH" "$LAUNCH/packaged-binaries.txt" deb
+package_set_check "$LAUNCH_ROOT.files" "$LAUNCH" "$LAUNCH/packaged-binaries.txt" deb "$LAUNCH_ROOT"
 while IFS= read -r cf; do
     [ -f "$LAUNCH_ROOT$cf" ] || { echo "ERROR: maknae-launch conffile '$cf' is not in the payload" >&2; exit 1; }
 done < "$LAUNCH_ROOT/DEBIAN/conffiles"

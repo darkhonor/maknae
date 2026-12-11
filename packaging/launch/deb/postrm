@@ -3,18 +3,6 @@ set -e
 
 case "$1" in
     remove | purge)
-        f=/etc/apparmor.d/local/usr.bin.passt
-        if [ -f "$f" ] && grep -qx '# BEGIN maknae-launch' "$f"; then
-            tmp="$(mktemp /etc/apparmor.d/local/.usr.bin.passt.XXXXXX)"
-            if sed '/^# BEGIN maknae-launch$/,/^# END maknae-launch$/d' "$f" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$f"; then
-                if [ -f /etc/apparmor.d/usr.bin.passt ] && command -v apparmor_parser >/dev/null 2>&1; then
-                    apparmor_parser -r /etc/apparmor.d/usr.bin.passt || echo "maknae-launch: the passt AppArmor profile did not reload; run apparmor_parser -r /etc/apparmor.d/usr.bin.passt" >&2
-                fi
-            else
-                rm -f "$tmp"
-                echo "maknae-launch: cannot remove the maknae-launch block from $f; remove it by hand" >&2
-            fi
-        fi
         systemctl daemon-reload 2>/dev/null || :
         ;;
 esac

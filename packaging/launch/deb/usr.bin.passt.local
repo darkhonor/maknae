@@ -1,3 +1,0 @@
-# BEGIN maknae-launch
-owner @{run}/maknae-launch/@{uid}/** rw,
-# END maknae-launch

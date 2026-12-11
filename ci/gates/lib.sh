@@ -56,9 +56,11 @@ spec_files() {
 }
 
 # $1=the package's shipped paths, one per line $2=its asset directory $3=its binary manifest
-# $4=a subdirectory of $2 every file of which the package ships (a DEB's own assets), optional.
+# $4=a subdirectory of $2 every file of which the package ships (a DEB's own assets) and $5=the
+# payload root those paths are under, both optional. Each such file must match its source byte for
+# byte; DEBIAN/control is compared with its stamped Version, Architecture and maknae pin set aside.
 package_set_check() {
-  local list="$1" assets="$2" manifest="$3" sub="${4:-}" pkg got want f n=0
+  local list="$1" assets="$2" manifest="$3" sub="${4:-}" root="${5:-}" pkg got want f p m n=0
   case "$assets" in
     */packaging/common) pkg=maknae ;;
     */packaging/launch) pkg=maknae-launch ;;
@@ -80,12 +82,25 @@ package_set_check() {
   echo "set check: $pkg ships $(echo $got | wc -w | tr -d ' ') unit(s) matching $assets"
   [ -n "$sub" ] || return 0
   [ -d "$assets/$sub" ] || { echo "ERROR: package $pkg: $assets/$sub is not a directory" >&2; return 1; }
+  [ -n "$root" ] && [ -d "$root" ] || { echo "ERROR: package $pkg: no payload root to compare $sub against" >&2; return 1; }
   for f in "$assets/$sub"/*; do
     [ -f "$f" ] || continue
-    awk -v b="${f##*/}" '{ k = split($0, p, "/"); if (p[k] == b) found = 1 } END { exit !found }' "$list" || {
-      echo "ERROR: package $pkg: $sub/${f##*/} is not in its payload" >&2; return 1; }
+    m=0
+    while IFS= read -r p; do
+      m=$((m + 1))
+      if [ "$p" = /DEBIAN/control ]; then
+        cmp -s <(stamp_neutral <"$f") <(stamp_neutral <"$root$p")
+      else
+        cmp -s "$f" "$root$p"
+      fi || { echo "ERROR: package $pkg: $p is not $sub/${f##*/}" >&2; return 1; }
+    done < <(awk -v b="${f##*/}" '{ k = split($0, q, "/"); if (q[k] == b) print }' "$list")
+    [ "$m" -gt 0 ] || { echo "ERROR: package $pkg: $sub/${f##*/} is not in its payload" >&2; return 1; }
     n=$((n + 1))
   done
   [ "$n" -gt 0 ] || { echo "ERROR: package $pkg: $assets/$sub holds no file; nothing was checked" >&2; return 1; }
-  echo "set check: $pkg ships all $n file(s) of $assets/$sub"
+  echo "set check: $pkg ships all $n file(s) of $assets/$sub, each matching its source"
+}
+
+stamp_neutral() {
+  sed -E -e 's/^Version:.*/Version: -/' -e 's/^Architecture:.*/Architecture: -/' -e 's/maknae \(= [^)]*\)/maknae (= -)/'
 }

@@ -16,14 +16,21 @@ tree() {
   rm -rf -- "${t:?}"; mkdir -p "$t/packaging"
   cp -R "$repo/packaging/common" "$repo/packaging/launch" "$repo/packaging/rpm" "$t/packaging/"
 }
-deb_launch() {
-  printf '%s\n' /DEBIAN/control /DEBIAN/postinst /DEBIAN/prerm /DEBIAN/postrm /DEBIAN/conffiles \
-    /usr/bin/maknae-launch /usr/lib/systemd/system/maknae-launch@.service \
-    /usr/share/polkit-1/rules.d/50-maknae-launch.rules /etc/maknae-launch/launch.yaml \
-    /usr/share/maknae-launch/apparmor/usr.bin.passt.local
+d="$scratch/deb"
+deb_stage() { # the launch DEB payload as build-deb.sh stages it, in $d
+  local l="$t/packaging/launch"
+  rm -rf -- "${d:?}"; mkdir -p "$d/DEBIAN" "$d/usr/bin" "$d/usr/lib/systemd/system" "$d/usr/share/polkit-1/rules.d" "$d/etc/maknae-launch/keys"
+  sed -e 's/^Version:.*/Version: 9.9.9-1/' -e 's/maknae (= [^)]*)/maknae (= 9.9.9-1)/' "$l/deb/control" >"$d/DEBIAN/control"
+  cp "$l/deb/postinst" "$l/deb/prerm" "$l/deb/postrm" "$d/DEBIAN/"
+  echo /etc/maknae-launch/launch.yaml >"$d/DEBIAN/conffiles"
+  : >"$d/usr/bin/maknae-launch"
+  cp "$l/maknae-launch@.service" "$d/usr/lib/systemd/system/"
+  cp "$l/50-maknae-launch.rules" "$d/usr/share/polkit-1/rules.d/"
+  cp "$l/deb/launch.yaml" "$d/etc/maknae-launch/launch.yaml"
 }
+deb_list() { (cd "$d" && find . \( -type f -o -type l \) | sed 's|^\.||') >"$1"; }
 main()   { package_set_check "$1" "$t/packaging/common" "$t/packaging/common/packaged-binaries.txt"; }
-launch() { package_set_check "$1" "$t/packaging/launch" "$t/packaging/launch/packaged-binaries.txt" ${2:+"$2"}; }
+launch() { package_set_check "$1" "$t/packaging/launch" "$t/packaging/launch/packaged-binaries.txt" ${2:+"$2" "$d"}; }
 
 # $1=label $2=pass|fail $3=text the output must contain, then the command
 expect() {
@@ -40,18 +47,16 @@ tree
 spec="$t/packaging/rpm/maknae.spec"
 spec_files "$spec" "" >"$scratch/main.list"
 spec_files "$spec" maknae-launch >"$scratch/launch.list"
-deb_launch >"$scratch/deb.list"
+deb_stage; deb_list "$scratch/deb.list"
 expect "shipped: the main RPM matches packaging/common" pass "set check: maknae ships" main "$scratch/main.list"
 expect "shipped: the launch RPM matches packaging/launch" pass "set check: maknae-launch ships" launch "$scratch/launch.list"
 expect "shipped: the launch DEB matches packaging/launch and ships deb/" pass "set check: maknae-launch ships" launch "$scratch/deb.list" deb
-grep -q 'usr.bin.passt.local' "$scratch/launch.list" \
-  && bad "the launch RPM list names the DEB-only usr.bin.passt.local" \
-  || expect "DEB-only: usr.bin.passt.local absent from the RPM list passes" pass "set check: maknae-launch ships" launch "$scratch/launch.list"
+expect "DEB-only: the RPM check does not ask for deb/launch.yaml's variant" pass "set check: maknae-launch ships" launch "$scratch/launch.list"
 
 : >"$t/packaging/launch/maknae-launch-extra.service"
 expect "an extra launch unit the subpackage does not ship fails, naming the package" fail "package maknae-launch" launch "$scratch/launch.list"
 expect "an extra launch unit fails the DEB too" fail "maknae-launch-extra.service" launch "$scratch/deb.list" deb
-tree
+tree; deb_stage
 
 awk '{print} $0 == "%files" {print "%{_unitdir}/maknae-launch@.service"}' "$spec" >"$scratch/spec.mainunit"
 spec_files "$scratch/spec.mainunit" "" >"$scratch/main.unit.list"
@@ -66,10 +71,16 @@ grep -v '^%{_unitdir}/maknae-launch@.service$' "$spec" >"$scratch/spec.nounit"
 spec_files "$scratch/spec.nounit" maknae-launch >"$scratch/launch.nounit.list"
 expect "a launch %files without its unit fails" fail "maknae-launch@.service" launch "$scratch/launch.nounit.list"
 
-grep -v 'usr.bin.passt.local' "$scratch/deb.list" >"$scratch/deb.nopasst.list"
-expect "usr.bin.passt.local missing from the DEB staging fails" fail "usr.bin.passt.local" launch "$scratch/deb.nopasst.list" deb
 grep -v '^/etc/maknae-launch/launch.yaml$' "$scratch/deb.list" >"$scratch/deb.noyaml.list"
-expect "launch.yaml missing from the DEB staging fails" fail "launch.yaml" launch "$scratch/deb.noyaml.list" deb
+expect "deb/launch.yaml missing from the DEB staging fails" fail "deb/launch.yaml is not in its payload" launch "$scratch/deb.noyaml.list" deb
+cp "$t/packaging/launch/launch.yaml" "$d/etc/maknae-launch/launch.yaml"
+expect "the RPM's launch.yaml staged in the DEB fails" fail "/etc/maknae-launch/launch.yaml is not deb/launch.yaml" launch "$scratch/deb.list" deb
+deb_stage; printf 'exit 1\n' >>"$d/DEBIAN/prerm"
+expect "a staged prerm that differs from deb/prerm fails" fail "/DEBIAN/prerm is not deb/prerm" launch "$scratch/deb.list" deb
+deb_stage; sed 's/, polkitd$//' "$d/DEBIAN/control" >"$d/DEBIAN/c" && mv "$d/DEBIAN/c" "$d/DEBIAN/control"
+expect "a staged control that drops a dependency fails" fail "/DEBIAN/control is not deb/control" launch "$scratch/deb.list" deb
+deb_stage
+expect "a stamped control is not a difference" pass "each matching its source" launch "$scratch/deb.list" deb
 
 printf '%s\n' '%{_unknowndir}/x' >>"$scratch/launch.macro.list"; cat "$scratch/launch.list" >>"$scratch/launch.macro.list"
 expect "an unexpanded macro fails" fail "unexpanded" launch "$scratch/launch.macro.list"
