@@ -1,6 +1,8 @@
 use crate::stderr::errln;
 use crate::tty::{read_password, stdin_is_terminal, PromptError};
+use maknae_io::program::Program;
 use maknae_io::MaknaeSecret;
+use maknae_loop::reconnect::{CommandStart, StartHelper};
 use maknae_vault::{
     check_vault_addr, custody_for_store, custody_label, erase_user_token, observe_systemd_creds,
     read_user_token, store_user_token, userpass_username_is_acceptable, vault_config_from_document,
@@ -236,10 +238,46 @@ fn joined(head: String, note: Option<String>) -> String {
     }
 }
 
+/// Only Linux runs a launch helper under systemd; the start is queued, and whether the helper
+/// came up is for the next connect to find.
+pub(crate) fn helper_start(uid: u32) -> Option<CommandStart> {
+    cfg!(target_os = "linux").then(|| CommandStart {
+        program: Program::Systemctl,
+        args: vec![
+            "start".into(),
+            "--no-block".into(),
+            "--no-ask-password".into(),
+            format!("maknae-launch@{uid}.service"),
+        ],
+    })
+}
+
+pub(crate) fn start_note(started: bool, uid: u32) -> Option<String> {
+    (!started).then(|| {
+        format!(
+            "maknae: the launch helper maknae-launch@{uid}.service did not start; tool launches \
+             will try again (if it keeps failing, wait a few minutes or ask an administrator to \
+             run systemctl reset-failed)"
+        )
+    })
+}
+
+async fn start_helper<S: StartHelper>(start: Option<S>, uid: u32) -> Option<String> {
+    let start = start?;
+    let started = tokio::task::spawn_blocking(move || start.start())
+        .await
+        .unwrap_or(false);
+    start_note(started, uid)
+}
+
 pub(crate) async fn run_login() -> ExitCode {
     match login().await {
         Ok(line) => {
             println!("{line}");
+            let uid = nix::unistd::geteuid().as_raw();
+            if let Some(note) = start_helper(helper_start(uid), uid).await {
+                errln!("{note}");
+            }
             ExitCode::SUCCESS
         }
         Err(Failure::Interrupted) => {
@@ -499,6 +537,55 @@ pub(crate) async fn run_logout() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_helper_start_does_not_fail_the_login() {
+        assert_eq!(start_note(true, 1000), None);
+        let note = start_note(false, 1000).unwrap();
+        assert_eq!(
+            note,
+            "maknae: the launch helper maknae-launch@1000.service did not start; tool launches \
+             will try again (if it keeps failing, wait a few minutes or ask an administrator to \
+             run systemctl reset-failed)"
+        );
+    }
+
+    #[test]
+    fn a_linux_helper_is_started_through_systemctl_without_blocking_or_asking() {
+        let want = CommandStart {
+            program: Program::Systemctl,
+            args: [
+                "start",
+                "--no-block",
+                "--no-ask-password",
+                "maknae-launch@1000.service",
+            ]
+            .map(String::from)
+            .to_vec(),
+        };
+        assert_eq!(
+            helper_start(1000),
+            cfg!(target_os = "linux").then_some(want)
+        );
+    }
+
+    struct Answers(bool);
+
+    impl StartHelper for Answers {
+        fn start(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_notes_only_a_helper_that_did_not_start() {
+        assert_eq!(start_helper(None::<Answers>, 1000).await, None);
+        assert_eq!(start_helper(Some(Answers(true)), 1000).await, None);
+        assert_eq!(
+            start_helper(Some(Answers(false)), 1000).await,
+            start_note(false, 1000)
+        );
+    }
 
     #[test]
     fn a_lifetime_reads_sensibly_at_every_scale() {

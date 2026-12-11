@@ -9,9 +9,11 @@ use maknae_proto::launch_wire::{
     LaunchInputsWire, LaunchOpen, LaunchRefusalCode, WireExit, NO_WORKSPACE, WORKSPACE_ATTACHED,
 };
 use maknae_proto::{Bytes, LaunchSeq, LauncherId, TaskId, WireObligation};
+use nix::errno::Errno;
+use nix::sys::socket::{recv, MsgFlags};
 use std::future::Future;
 use std::io::{self, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -82,6 +84,26 @@ impl HelperLauncher {
             control: Some(control),
             lost: Arc::default(),
         })
+    }
+
+    /// The helper said this launcher is unknown, or the control stream reads as closed. A peek
+    /// consumes nothing, so the next stop still reads its own `Done`.
+    pub fn control_lost(&self) -> bool {
+        if self.lost.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Some(control) = &self.control else {
+            return true;
+        };
+        let mut byte = [0u8; 1];
+        match recv(
+            control.as_raw_fd(),
+            &mut byte,
+            MsgFlags::MSG_PEEK.union(MsgFlags::MSG_DONTWAIT),
+        ) {
+            Ok(n) => n == 0,
+            Err(e) => e != Errno::EAGAIN,
+        }
     }
 
     fn live(&mut self) -> bool {
@@ -267,7 +289,7 @@ async fn exit_of(mut stream: UnixStream, tx: oneshot::Sender<LaunchExit>) {
     let _ = tx.send(exit);
 }
 
-async fn read_async<T: Framed>(stream: &mut UnixStream) -> io::Result<T> {
+pub(crate) async fn read_async<T: Framed>(stream: &mut UnixStream) -> io::Result<T> {
     let mut prefix = [0u8; 4];
     stream.read_exact(&mut prefix).await?;
     let len = frame_len::<T>(prefix).map_err(io::Error::other)?;
@@ -277,7 +299,7 @@ async fn read_async<T: Framed>(stream: &mut UnixStream) -> io::Result<T> {
     decode_frame::<T>(&frame).map_err(io::Error::other)
 }
 
-async fn write_async<T: Framed>(stream: &mut UnixStream, v: &T) -> io::Result<()> {
+pub(crate) async fn write_async<T: Framed>(stream: &mut UnixStream, v: &T) -> io::Result<()> {
     let frame = encode_frame(v).map_err(io::Error::other)?;
     stream.write_all(&frame).await
 }
@@ -773,6 +795,105 @@ mod tests {
             at.elapsed()
         );
         drop(f);
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_launch_keeps_the_control_connection() {
+        let f = fake(
+            Some(ControlDown::Ready),
+            Some(ControlDown::Done),
+            vec![held(vec![]), downs([LaunchDown::Accepted])],
+        );
+        let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
+        short(&mut l);
+        assert_eq!(
+            launch(&mut l, signed(1)).await.unwrap_err(),
+            LaunchError::Lost
+        );
+        assert!(!l.control_lost());
+        assert!(launch(&mut l, signed(2)).await.is_ok());
+        assert!(!l.control_lost());
+        f.seen(|s| {
+            assert_eq!(s.controls_closed, 0);
+            assert_eq!(s.opens.len(), 2);
+        });
+    }
+
+    #[tokio::test]
+    async fn stop_still_gets_done() {
+        let f = fake(Some(ControlDown::Ready), Some(ControlDown::Done), vec![]);
+        let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
+        let at = std::time::Instant::now();
+        l.stop_task(TaskId([2; 16])).await;
+        l.stop_all().await;
+        assert!(at.elapsed() < CONTROL_TIMEOUT / 4, "{:?}", at.elapsed());
+        assert!(!l.control_lost());
+        f.seen(|s| {
+            assert_eq!(s.ups.len(), 2);
+            assert_eq!(s.controls_closed, 0);
+        });
+        let silent = fake(Some(ControlDown::Ready), None, vec![]);
+        let mut l = HelperLauncher::connect(&silent.socket).await.unwrap();
+        short(&mut l);
+        assert!(!l.control_lost());
+        l.stop_all().await;
+        assert!(l.control_lost());
+    }
+
+    /// A helper that answers `Hello` with `Ready`, sends `extra`, then holds the control stream
+    /// open for `hold` before it closes it.
+    fn closing(extra: Vec<u8>, hold: Duration) -> (PathBuf, tempfile::TempDir) {
+        maknae_crypto::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("launch.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_async::<ControlUp>(&mut stream).await.unwrap();
+            write_async(&mut stream, &ControlDown::Ready).await.unwrap();
+            stream.write_all(&extra).await.unwrap();
+            tokio::time::sleep(hold).await;
+        });
+        (socket, dir)
+    }
+
+    #[tokio::test]
+    async fn a_closed_control_stream_is_lost_without_reading_it() {
+        let (socket, _dir) = closing(vec![], Duration::ZERO);
+        let l = HelperLauncher::connect(&socket).await.unwrap();
+        until("the control stream reads as lost", || l.control_lost()).await;
+        assert!(!l.lost.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn an_open_control_stream_with_bytes_waiting_is_not_lost() {
+        let (socket, _dir) = closing(vec![0, 0, 0, 1], Duration::from_secs(5));
+        let mut l = HelperLauncher::connect(&socket).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!l.control_lost());
+        assert!(!l.control_lost());
+        let mut waiting = [9u8; 4];
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            l.control.as_mut().unwrap().read_exact(&mut waiting),
+        )
+        .await
+        .expect("the peek consumed nothing")
+        .unwrap();
+        assert_eq!(waiting, [0, 0, 0, 1]);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_launcher_reads_as_lost() {
+        let f = fake(
+            Some(ControlDown::Ready),
+            Some(ControlDown::Done),
+            vec![refused(LaunchRefusalCode::UnknownLauncher)],
+        );
+        let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
+        assert!(!l.control_lost());
+        let _ = launch(&mut l, signed(1)).await;
+        assert!(l.control_lost());
     }
 
     #[tokio::test]

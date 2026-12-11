@@ -717,6 +717,9 @@ files = [
   # #806: HelperLauncher, the launch protocol's client. T2: the helper's gate decides; a defect
   # loses or refuses a launch, or closes the control connection and the dead-man stops its work.
   "crates/maknae-loop/src/helper.rs",
+  # #809: ReconnectingLauncher, which replaces a lost HelperLauncher before a launch and starts a
+  # person's helper. T2: the helper's gate decides; a defect delays or refuses a launch.
+  "crates/maknae-loop/src/reconnect.rs",
   # #768: the person's own forge login a launch places, and the Agent Daemon's refusal of it.
   # T2: the kernel's permit decides own-forge; a defect refuses a launch or misprints its line.
   "crates/maknae-loop/src/own_credentials.rs",

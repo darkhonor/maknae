@@ -20,6 +20,7 @@ use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{InvocationId, TaskId, WireObligation};
 use std::future::Future;
 use std::os::fd::OwnedFd;
+use std::path::PathBuf;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
@@ -106,6 +107,11 @@ pub trait Launcher: Send {
     fn stop_all(&mut self) -> impl Future<Output = ()> + Send;
 }
 
+/// The socket of the helper that launches for `uid`.
+pub fn helper_socket(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/run/maknae-launch/{uid}/launch.sock"))
+}
+
 /// The slot a signed `credential.delivery` entry names: `env:<NAME>` or `git-credential-file`.
 pub fn delivery_slot(delivery: &str) -> Option<CredentialSlot> {
     match delivery.strip_prefix(maknae_config::DELIVERY_ENV_PREFIX) {
@@ -138,6 +144,14 @@ mod tests {
                 Ok(exit)
             );
         }
+    }
+
+    #[test]
+    fn the_helper_socket_is_per_uid_under_run() {
+        assert_eq!(
+            helper_socket(990),
+            std::path::Path::new("/run/maknae-launch/990/launch.sock")
+        );
     }
 
     #[test]

@@ -1,0 +1,506 @@
+//! A front end's launcher that outlives its helper (#809): a person's helper exits when idle
+//! or restarts, so each launch first reconnects if the control connection is gone.
+use crate::helper::HelperLauncher;
+use crate::launch::{LaunchError, LaunchInputs, Launched, Launcher};
+use maknae_io::credential::LaunchCredentials;
+use maknae_io::program::Program;
+use maknae_proto::{TaskId, WireObligation};
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
+
+pub use maknae_launch_gate::helper_socket;
+
+/// How long a reconnect waits for a helper it has just started to listen.
+pub const HELPER_START_WAIT: Duration = Duration::from_secs(10);
+/// How long after a refused start no start is tried again.
+pub const START_BACKOFF: Duration = Duration::from_secs(60);
+const CONNECT_POLL: Duration = Duration::from_millis(100);
+
+/// Asks for the helper to be started; `true` once the start is queued. Readiness is the
+/// connect's to find.
+pub trait StartHelper: Send + Sync + 'static {
+    fn start(&self) -> bool;
+}
+
+/// A front end that never starts its helper.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoStart;
+
+impl StartHelper for NoStart {
+    fn start(&self) -> bool {
+        false
+    }
+}
+
+impl<S: StartHelper> StartHelper for Option<S> {
+    fn start(&self) -> bool {
+        self.as_ref().is_some_and(S::start)
+    }
+}
+
+/// Starts the helper by running `program` with `args`; a zero exit is a start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandStart {
+    pub program: Program,
+    pub args: Vec<String>,
+}
+
+impl StartHelper for CommandStart {
+    fn start(&self) -> bool {
+        maknae_io::program::command(self.program)
+            .args(&self.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// A [`HelperLauncher`] that is replaced, before a launch, once its control connection is gone.
+/// A launch in flight when the helper dies is still `Lost`.
+pub struct ReconnectingLauncher<S: StartHelper> {
+    socket: PathBuf,
+    start: Arc<S>,
+    held: Option<HelperLauncher>,
+    refused_at: Option<Instant>,
+}
+
+impl<S: StartHelper> ReconnectingLauncher<S> {
+    /// Connects at once, starting the helper if it is not listening; held unconnected if the
+    /// helper still cannot be reached.
+    pub async fn open(socket: PathBuf, start: S) -> Self {
+        let mut launcher = Self::unconnected(socket, start);
+        let _ = launcher.reconnect().await;
+        launcher
+    }
+
+    /// Connects at the first launch.
+    pub fn unconnected(socket: PathBuf, start: S) -> Self {
+        ReconnectingLauncher {
+            socket,
+            start: Arc::new(start),
+            held: None,
+            refused_at: None,
+        }
+    }
+
+    async fn reconnect(&mut self) -> Result<(), LaunchError> {
+        self.held = None;
+        let first = match HelperLauncher::connect(&self.socket).await {
+            Ok(held) => {
+                self.held = Some(held);
+                return Ok(());
+            }
+            Err(e) => e,
+        };
+        if self
+            .refused_at
+            .is_some_and(|at| at.elapsed() < START_BACKOFF)
+        {
+            return Err(first);
+        }
+        let start = Arc::clone(&self.start);
+        let started = tokio::task::spawn_blocking(move || start.start())
+            .await
+            .unwrap_or(false);
+        if !started {
+            self.refused_at = Some(Instant::now());
+            return Err(first);
+        }
+        let deadline = Instant::now() + HELPER_START_WAIT;
+        loop {
+            match HelperLauncher::connect(&self.socket).await {
+                Ok(held) => {
+                    self.held = Some(held);
+                    return Ok(());
+                }
+                Err(e) if Instant::now() >= deadline => return Err(e),
+                Err(_) => tokio::time::sleep(CONNECT_POLL).await,
+            }
+        }
+    }
+}
+
+impl<S: StartHelper> Launcher for ReconnectingLauncher<S> {
+    async fn launch(
+        &mut self,
+        signed: WireObligation,
+        credentials: LaunchCredentials,
+        inputs: LaunchInputs,
+        workspace: Option<OwnedFd>,
+    ) -> Result<Launched, LaunchError> {
+        if self.held.as_ref().is_none_or(HelperLauncher::control_lost) {
+            self.reconnect().await?;
+        }
+        let Some(held) = self.held.as_mut() else {
+            return Err(LaunchError::NoHelper);
+        };
+        held.launch(signed, credentials, inputs, workspace).await
+    }
+
+    async fn stop_task(&mut self, task: TaskId) {
+        if let Some(held) = self.held.as_mut() {
+            held.stop_task(task).await;
+        }
+    }
+
+    async fn stop_all(&mut self) {
+        if let Some(held) = self.held.as_mut() {
+            held.stop_all().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helper::{read_async, write_async};
+    use maknae_io::credential::LaunchCredentials;
+    use maknae_proto::launch_wire::{
+        decode_frame, frame_len, ControlDown, ControlUp, LaunchDown, LaunchOpen,
+    };
+    use maknae_proto::{InvocationId, LauncherId, TaskId, WireAttr, WireObligation};
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{UnixListener, UnixStream};
+
+    #[derive(Default)]
+    struct Seen {
+        hellos: Vec<LauncherId>,
+        launches: Vec<LauncherId>,
+        ups: usize,
+    }
+
+    /// A helper that answers `Hello` with `Ready`, then closes the control stream if `close` is
+    /// set and otherwise answers every stop with `Done`, and accepts every launch.
+    struct Scripted {
+        seen: Arc<Mutex<Seen>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Scripted {
+        fn seen<R>(&self, f: impl FnOnce(&Seen) -> R) -> R {
+            f(&self.seen.lock().unwrap())
+        }
+    }
+
+    impl Drop for Scripted {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn scripted(socket: &Path, close: bool) -> Scripted {
+        maknae_crypto::init().unwrap();
+        let listener = UnixListener::bind(socket).unwrap();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let shared = Arc::clone(&seen);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(answer(stream, close, Arc::clone(&shared)));
+            }
+        });
+        Scripted { seen, task }
+    }
+
+    async fn answer(mut stream: UnixStream, close: bool, seen: Arc<Mutex<Seen>>) {
+        let mut prefix = [0u8; 4];
+        if stream.read_exact(&mut prefix).await.is_err() {
+            return;
+        }
+        let mut frame = prefix.to_vec();
+        frame.resize(4 + frame_len::<ControlUp>(prefix).unwrap(), 0);
+        stream.read_exact(&mut frame[4..]).await.unwrap();
+        if let Ok(open) = decode_frame::<LaunchOpen>(&frame) {
+            seen.lock().unwrap().launches.push(open.launcher);
+            let _ = write_async(&mut stream, &LaunchDown::Accepted).await;
+            return;
+        }
+        let Ok(ControlUp::Hello { launcher }) = decode_frame::<ControlUp>(&frame) else {
+            return;
+        };
+        seen.lock().unwrap().hellos.push(launcher);
+        write_async(&mut stream, &ControlDown::Ready).await.unwrap();
+        if close {
+            return;
+        }
+        while read_async::<ControlUp>(&mut stream).await.is_ok() {
+            seen.lock().unwrap().ups += 1;
+            if write_async(&mut stream, &ControlDown::Done).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    fn signed(id: u8) -> WireObligation {
+        WireObligation {
+            id: "tool.launch".into(),
+            params: BTreeMap::from([(
+                "invocation.id".to_string(),
+                WireAttr::Str(InvocationId([id; 16]).to_hex()),
+            )]),
+            signature: None,
+        }
+    }
+
+    async fn launch<S: StartHelper>(
+        l: &mut ReconnectingLauncher<S>,
+        id: u8,
+    ) -> Result<Launched, LaunchError> {
+        l.launch(
+            signed(id),
+            LaunchCredentials::new([id; 16]),
+            LaunchInputs::default(),
+            None,
+        )
+        .await
+    }
+
+    async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "never: {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn bounded<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(2), f)
+            .await
+            .expect("answered promptly")
+    }
+
+    fn place() -> (tempfile::TempDir, PathBuf) {
+        maknae_crypto::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("launch.sock");
+        (dir, socket)
+    }
+
+    /// Counts its calls; when `binds` is set, a start binds a scripted helper on the socket,
+    /// after `delay`.
+    #[derive(Clone)]
+    struct Starts {
+        answer: bool,
+        calls: Arc<AtomicUsize>,
+        binds: Option<(tokio::runtime::Handle, PathBuf, Duration)>,
+        helpers: Arc<Mutex<Vec<Scripted>>>,
+    }
+
+    impl Starts {
+        fn answering(answer: bool) -> Starts {
+            Starts {
+                answer,
+                calls: Arc::default(),
+                binds: None,
+                helpers: Arc::default(),
+            }
+        }
+
+        fn binding(socket: &Path, delay: Duration) -> Starts {
+            Starts {
+                binds: Some((
+                    tokio::runtime::Handle::current(),
+                    socket.to_path_buf(),
+                    delay,
+                )),
+                ..Starts::answering(true)
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl StartHelper for Starts {
+        fn start(&self) -> bool {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some((handle, socket, delay)) = self.binds.clone() {
+                let helpers = Arc::clone(&self.helpers);
+                handle.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    helpers.lock().unwrap().push(scripted(&socket, false));
+                });
+            }
+            self.answer
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_helper_is_reconnected_before_the_next_launch() {
+        let (_dir, socket) = place();
+        let a = scripted(&socket, true);
+        let mut l = ReconnectingLauncher::open(socket.clone(), NoStart).await;
+        until("helper A's control stream reads as lost", || {
+            l.held.as_ref().is_some_and(HelperLauncher::control_lost)
+        })
+        .await;
+        let first = a.seen(|s| s.hellos.clone());
+        assert_eq!(first.len(), 1);
+        drop(a);
+        std::fs::remove_file(&socket).unwrap();
+        let b = scripted(&socket, false);
+        assert!(launch(&mut l, 1).await.is_ok());
+        b.seen(|s| {
+            assert_eq!(s.hellos.len(), 1);
+            assert_eq!(s.launches, s.hellos);
+            assert_ne!(s.launches[0], first[0]);
+        });
+    }
+
+    #[tokio::test]
+    async fn a_live_helper_is_not_reconnected() {
+        let (_dir, socket) = place();
+        let h = scripted(&socket, false);
+        let mut l = ReconnectingLauncher::open(socket, NoStart).await;
+        assert!(launch(&mut l, 1).await.is_ok());
+        assert!(launch(&mut l, 2).await.is_ok());
+        h.seen(|s| {
+            assert_eq!(s.hellos.len(), 1);
+            assert_eq!(s.launches, [s.hellos[0], s.hellos[0]]);
+        });
+    }
+
+    #[tokio::test]
+    async fn stops_reach_the_held_launcher() {
+        let (_dir, socket) = place();
+        let h = scripted(&socket, false);
+        let mut l = ReconnectingLauncher::open(socket, NoStart).await;
+        l.stop_task(TaskId([1; 16])).await;
+        l.stop_all().await;
+        h.seen(|s| assert_eq!(s.ups, 2));
+        let (_dir, nowhere) = place();
+        let mut unconnected = bounded(ReconnectingLauncher::open(nowhere, NoStart)).await;
+        unconnected.stop_task(TaskId([1; 16])).await;
+        unconnected.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn no_socket_starts_the_helper_once_and_connects() {
+        let (_dir, socket) = place();
+        let starts = Starts::binding(&socket, Duration::ZERO);
+        let mut l = ReconnectingLauncher::open(socket.clone(), starts.clone()).await;
+        assert!(l.held.is_some());
+        assert_eq!(starts.calls(), 1);
+        assert!(launch(&mut l, 1).await.is_ok());
+        assert_eq!(starts.calls(), 1);
+
+        let (_dir, socket) = place();
+        let refusing = Starts::answering(false);
+        let mut l = bounded(ReconnectingLauncher::open(socket, refusing.clone())).await;
+        assert!(l.held.is_none());
+        assert_eq!(refusing.calls(), 1);
+        assert_eq!(
+            bounded(launch(&mut l, 1)).await.unwrap_err(),
+            LaunchError::NoHelper
+        );
+        assert_eq!(
+            bounded(launch(&mut l, 2)).await.unwrap_err(),
+            LaunchError::NoHelper
+        );
+        assert_eq!(refusing.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_started_helper_is_polled_for_until_it_listens() {
+        let (_dir, socket) = place();
+        let starts = Starts::binding(&socket, Duration::from_millis(350));
+        let at = std::time::Instant::now();
+        let mut l = ReconnectingLauncher::open(socket, starts.clone()).await;
+        assert!(l.held.is_some());
+        assert!(
+            at.elapsed() >= Duration::from_millis(350),
+            "{:?}",
+            at.elapsed()
+        );
+        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+        assert!(launch(&mut l, 1).await.is_ok());
+        assert_eq!(starts.calls(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_started_helper_that_never_listens_is_waited_for_helper_start_wait() {
+        let (_dir, socket) = place();
+        let starts = Starts::answering(true);
+        let at = tokio::time::Instant::now();
+        let mut l = tokio::time::timeout(
+            HELPER_START_WAIT * 2,
+            ReconnectingLauncher::open(socket, starts.clone()),
+        )
+        .await
+        .expect("the wait ends");
+        assert!(l.held.is_none());
+        assert_eq!(at.elapsed(), HELPER_START_WAIT);
+        let at = tokio::time::Instant::now();
+        let got = tokio::time::timeout(HELPER_START_WAIT * 2, launch(&mut l, 1))
+            .await
+            .expect("the wait ends");
+        assert_eq!(got.unwrap_err(), LaunchError::NoHelper);
+        assert_eq!(at.elapsed(), HELPER_START_WAIT);
+        assert_eq!(starts.calls(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_start_is_not_tried_again_inside_start_backoff() {
+        let (_dir, socket) = place();
+        let refusing = Starts::answering(false);
+        let mut l = ReconnectingLauncher::open(socket, refusing.clone()).await;
+        assert_eq!(refusing.calls(), 1);
+        tokio::time::advance(START_BACKOFF - Duration::from_millis(1)).await;
+        assert_eq!(launch(&mut l, 1).await.unwrap_err(), LaunchError::NoHelper);
+        assert_eq!(refusing.calls(), 1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(launch(&mut l, 2).await.unwrap_err(), LaunchError::NoHelper);
+        assert_eq!(refusing.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unconnected_launcher_connects_at_its_first_launch() {
+        let (_dir, socket) = place();
+        let h = scripted(&socket, false);
+        let mut l = ReconnectingLauncher::unconnected(socket, NoStart);
+        assert!(l.held.is_none());
+        h.seen(|s| assert!(s.hellos.is_empty()));
+        assert!(launch(&mut l, 1).await.is_ok());
+        h.seen(|s| assert_eq!(s.launches, s.hellos));
+    }
+
+    #[tokio::test]
+    async fn an_agent_never_starts_its_helper() {
+        let (_dir, socket) = place();
+        let mut l = bounded(ReconnectingLauncher::open(socket, NoStart)).await;
+        assert_eq!(
+            bounded(launch(&mut l, 1)).await.unwrap_err(),
+            LaunchError::NoHelper
+        );
+        assert!(!NoStart.start());
+    }
+
+    #[test]
+    fn a_command_start_is_its_commands_zero_exit() {
+        let ls = |arg: &str| CommandStart {
+            program: Program::Ls,
+            args: vec![arg.to_string()],
+        };
+        assert!(ls("/").start());
+        assert!(!ls("/nonexistent-sentinel-809").start());
+    }
+
+    #[test]
+    fn an_absent_start_never_starts() {
+        assert!(!None::<Starts>.start());
+        let present = Starts::answering(true);
+        assert!(Some(present.clone()).start());
+        assert_eq!(present.calls(), 1);
+        assert!(!Some(Starts::answering(false)).start());
+    }
+}

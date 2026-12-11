@@ -12,6 +12,7 @@ use maknae_loop::keys::{
 };
 use maknae_loop::own_credentials::{OwnCredentialError, OwnCredentials};
 use maknae_loop::plane::LoopPlane;
+use maknae_loop::reconnect::ReconnectingLauncher;
 use maknae_proto::{ForgeTokens, ProviderChoice};
 use maknae_seal::SealPublicKey;
 use maknae_vault::{VaultApi, VaultError, WrapExpectation, WrappedSecret};
@@ -755,6 +756,12 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
         seal_key,
         expires_at: session.expires_at,
     };
+    let euid = nix::unistd::geteuid().as_raw();
+    let launcher = ReconnectingLauncher::open(
+        maknae_loop::reconnect::helper_socket(euid),
+        crate::login::helper_start(euid),
+    )
+    .await;
     let mut plane = LoopPlane::new(
         transport,
         client,
@@ -762,13 +769,14 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
         context.output_tokens(),
         write_max,
         keys,
-    );
+    )
+    .with_launcher(launcher);
     let budget = Budget {
         max_steps: agent.max_steps,
         max_tool_calls_per_step: agent.max_tool_calls_per_step,
     };
     let site = plane.site_forges().await;
-    let remotes = maknae_loop::workdir::remotes(&cwd, nix::unistd::geteuid().as_raw());
+    let remotes = maknae_loop::workdir::remotes(&cwd, euid);
     let built = match crate::conversation_scope::build(sensitive, remotes, site, &personal, &cwd) {
         Ok(built) => built,
         Err(why) => {

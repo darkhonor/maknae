@@ -9,6 +9,7 @@ use maknae_loop::agent::{AgentPlane, PersonaFiles, TaskTrust};
 use maknae_loop::control::ControlLink;
 use maknae_loop::keys::AgentKeys;
 use maknae_loop::plane::{LoopPlane, PlaneDial};
+use maknae_loop::reconnect::{helper_socket, NoStart, ReconnectingLauncher};
 use maknae_vault::{AgentLogin, PlaneClient, TrustBundle, VaultError};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ use tokio::sync::watch;
 pub const MAX_STEPS: u32 = 8;
 pub const MAX_TOOL_CALLS_PER_STEP: u32 = 4;
 
-pub type Plane = AgentPlane<AgentKeys, PersonaFiles>;
+pub type Plane = AgentPlane<AgentKeys, PersonaFiles, PlaneDial, ReconnectingLauncher<NoStart>>;
 
 pub fn login(config_dir: &Path, cfg: &AgentClientConfig) -> Result<AgentLogin, String> {
     let plane_key = PlaneKey::parse(&cfg.plane_key).ok_or_else(|| {
@@ -158,8 +159,9 @@ pub fn connect(a: Assembly<'_>) -> Result<Connected, String> {
             eprintln!("maknae-agentd: {line}");
         }
     });
+    let launcher = ReconnectingLauncher::unconnected(helper_socket(a.owner), NoStart);
     Ok(Connected {
-        plane: AgentPlane::new(plane, trust, personas, note),
+        plane: AgentPlane::new(plane, trust, personas, note).with_launcher(launcher),
         control,
     })
 }
