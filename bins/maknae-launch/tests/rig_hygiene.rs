@@ -1,53 +1,77 @@
-const LIVE: [(&str, &str); 4] = [
+const LIVE: [(&str, &str); 5] = [
     ("live_podman.rs", include_str!("live_podman.rs")),
     ("relay_live.rs", include_str!("relay_live.rs")),
     ("runtime_live.rs", include_str!("runtime_live.rs")),
     ("podman_live.rs", include_str!("podman_live.rs")),
+    ("common/mod.rs", include_str!("common/mod.rs")),
 ];
 
-const NEEDLES: [&str; 4] = [
+const NEEDLES: [&str; 8] = [
     concat!("/etc/pki/", "rpm-gpg"),
     concat!("\"/", "tmp"),
     concat!("/usr/bin/", "maknae-launch"),
     concat!("/etc/maknae/", "launch.yaml"),
+    concat!("tempdir", "()"),
+    concat!("NamedTempFile", "::new("),
+    concat!("temp_dir", "()"),
+    concat!("rig", "()"),
 ];
 
 const NO_CGROUPS: &str = concat!("--cgroups", "=disabled");
+const CGROUPS_FLAG: &str = concat!("\"--cgroups", "\"");
+const DISABLED: &str = concat!("\"disabled", "\"");
 const CRUN: &str = concat!("--runtime=", "/usr/bin/crun");
 
 fn line_of(text: &str, at: usize) -> usize {
-    text[..at].lines().count().max(1)
+    text[..at].matches('\n').count() + 1
 }
 
-fn array_around(text: &str, at: usize) -> &str {
+fn crun_array_around(text: &str, at: usize) -> bool {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
-    let mut start = 0;
+    let mut start = None;
     for i in (0..at).rev() {
         match bytes[i] {
             b']' => depth += 1,
             b'[' if depth == 0 => {
-                start = i;
+                start = Some(i);
                 break;
             }
             b'[' => depth -= 1,
+            b';' | b'{' | b'}' if depth == 0 => break,
             _ => {}
         }
     }
     let mut depth = 0usize;
-    let mut end = text.len();
+    let mut end = None;
     for (i, b) in bytes.iter().enumerate().skip(at) {
         match b {
             b'[' => depth += 1,
             b']' if depth == 0 => {
-                end = i + 1;
+                end = Some(i + 1);
                 break;
             }
             b']' => depth -= 1,
+            b';' | b'{' | b'}' if depth == 0 => break,
             _ => {}
         }
     }
-    &text[start..end]
+    match (start, end) {
+        (Some(start), Some(end)) => text[start..end].contains(CRUN),
+        _ => false,
+    }
+}
+
+fn no_cgroups(text: &str) -> Vec<usize> {
+    let mut found: Vec<usize> = text.match_indices(NO_CGROUPS).map(|(at, _)| at).collect();
+    for (at, flag) in text.match_indices(CGROUPS_FLAG) {
+        let rest =
+            text[at + flag.len()..].trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+        if rest.starts_with(DISABLED) {
+            found.push(at);
+        }
+    }
+    found
 }
 
 fn hits(name: &str, text: &str) -> Vec<String> {
@@ -57,8 +81,8 @@ fn hits(name: &str, text: &str) -> Vec<String> {
             found.push(format!("{name}:{}: {needle}", line_of(text, at)));
         }
     }
-    for (at, _) in text.match_indices(NO_CGROUPS) {
-        if !array_around(text, at).contains(CRUN) {
+    for at in no_cgroups(text) {
+        if !crun_array_around(text, at) {
             found.push(format!(
                 "{name}:{}: {NO_CGROUPS} without {CRUN}",
                 line_of(text, at)
@@ -89,4 +113,47 @@ fn each_needle_is_caught() {
     assert!(hits("planted", &paired).is_empty());
     let apart = format!("args(&[\"{CRUN}\"]);\nargs(&[\"run\", \"{NO_CGROUPS}\", &x[..], \"y\"]);");
     assert_eq!(hits("planted", &apart).len(), 1);
+    for planted in [
+        format!("cmd.arg(\"{CRUN}\").arg(\"{NO_CGROUPS}\");"),
+        format!("args.push(\"{CRUN}\");\nargs.push(\"{NO_CGROUPS}\");"),
+        "args(&[\"run\", \"--cgroups\", \"disabled\", \"x\"]);".to_owned(),
+        "args(&[\"run\",\n    \"--cgroups\",\n    \"disabled\"]);".to_owned(),
+    ] {
+        assert_eq!(hits("planted", &planted).len(), 1, "{planted}");
+    }
+    let split = format!("args(&[\"{CRUN}\", \"--cgroups\", \"disabled\"]);");
+    assert!(hits("planted", &split).is_empty(), "{split}");
+    for planted in [
+        concat!("let d = tempfile::", "tempdir", "().unwrap();"),
+        concat!("let d = Builder::new().", "tempdir", "().unwrap();"),
+        concat!("let f = tempfile::", "NamedTempFile", "::new().unwrap();"),
+        concat!("let d = std::env::", "temp_dir", "();"),
+        concat!("let r = suite::", "rig", "();"),
+    ] {
+        assert_eq!(hits("planted", planted).len(), 1, "{planted}");
+    }
+}
+
+#[test]
+fn a_hit_names_its_own_line() {
+    let needle = NEEDLES[0];
+    let planted = format!("let a = 1;\n{needle}\n");
+    assert_eq!(hits("planted", &planted), [format!("planted:2: {needle}")]);
+    let planted = format!("let a = 1;\nlet b = \"{needle}\";\n");
+    assert_eq!(hits("planted", &planted), [format!("planted:2: {needle}")]);
+}
+
+#[test]
+fn every_live_suite_is_scanned() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut live: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with("_live.rs") || n.starts_with("live_"))
+        .collect();
+    live.sort();
+    assert!(live.len() >= 4, "{live:?}");
+    for name in &live {
+        assert!(LIVE.iter().any(|(n, _)| n == name), "{name} is not scanned");
+    }
 }

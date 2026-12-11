@@ -8,6 +8,11 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
+use common::{
+    fixture_cache, fixture_store, label, private, private_named, runtime_paths, EndsPause, FromTree,
+};
 use maknae_config::{
     load_config, parse_launch_file, transport_from_section, LaunchFile, SectionSpec,
     TransportConfig, TRANSPORT_SECTION,
@@ -159,74 +164,6 @@ fn ok(out: std::process::Output, what: &str) -> Vec<u8> {
         String::from_utf8_lossy(&out.stderr)
     );
     out.stdout
-}
-
-fn label(path: &Path, label: &str) {
-    if !Path::new("/sys/fs/selinux/enforce").exists() {
-        return;
-    }
-    let out = Command::new("/usr/bin/chcon")
-        .args(["-R", "-t", label])
-        .arg(path)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-}
-
-fn private() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(scratch())
-        .unwrap()
-}
-
-fn scratch() -> &'static Path {
-    static SCRATCH: OnceLock<PathBuf> = OnceLock::new();
-    SCRATCH.get_or_init(|| {
-        let dir = std::env::var_os("MAKNAE_LIVE_SCRATCH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(&std::env::var_os("XDG_RUNTIME_DIR").expect(
-                    "XDG_RUNTIME_DIR or MAKNAE_LIVE_SCRATCH names the live suite's scratch",
-                ))
-                .join("maknae-live")
-            });
-        fs::create_dir_all(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        dir.canonicalize().unwrap()
-    })
-}
-
-fn first_of(paths: &[&str]) -> PathBuf {
-    paths
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
-        .unwrap_or_else(|| panic!("none of {paths:?} exists"))
-}
-
-fn runtime_paths() -> maknae_config::RuntimePaths {
-    let (oci_runtime, oci_runtime_path) = match std::env::var("MAKNAE_LIVE_RUNTIME").as_deref() {
-        Err(_) | Ok("crun") => ("crun", PathBuf::from("/usr/bin/crun")),
-        Ok("runc") => ("runc", first_of(&["/usr/bin/runc", "/usr/sbin/runc"])),
-        Ok(other) => panic!("MAKNAE_LIVE_RUNTIME is crun or runc, not {other:?}"),
-    };
-    maknae_config::RuntimePaths {
-        oci_runtime: oci_runtime.into(),
-        oci_runtime_path,
-        helper_binaries: ["/usr/libexec/podman", "/usr/lib/podman"]
-            .iter()
-            .map(PathBuf::from)
-            .find(|d| d.join("netavark").exists())
-            .expect("netavark in /usr/libexec/podman or /usr/lib/podman"),
-        ..maknae_config::RuntimePaths::default()
-    }
-}
-
-fn fixture_cache() -> PathBuf {
-    maknae_io::session_home()
-        .unwrap()
-        .join(".cache/maknae-live")
 }
 
 /// In the host's mount namespace, since a unit's `/usr` may be read-only.
@@ -578,14 +515,6 @@ fn wait_listening(addr: &str) {
     }
 }
 
-struct EndsPause(PathBuf);
-
-impl Drop for EndsPause {
-    fn drop(&mut self) {
-        let _ = maknae_io::container::end_named(&self.0, "catatonit");
-    }
-}
-
 /// The unit's processes move to a leaf so its cgroup can take the controllers.
 fn site() -> &'static Site {
     static SITE: OnceLock<Site> = OnceLock::new();
@@ -604,13 +533,28 @@ fn site() -> &'static Site {
         }
         own.enable_controllers(&CONTROLLERS).unwrap();
 
-        let base = tempfile::Builder::new()
-            .prefix("fixture-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(scratch())
-            .unwrap()
-            .keep();
+        let base = private_named("fixture-").keep();
         let at = |rel: &str| base.join(rel);
+        common::remove_at_exit(
+            &base,
+            &spawn_env(&SpawnDirs {
+                config: at("config"),
+                runtime: at("xdg"),
+                tmp: at("tmp"),
+            }),
+            &[
+                format!("--root={}", at("reg").display()).into(),
+                format!("--runroot={}", at("regrr").display()).into(),
+                format!(
+                    "--storage-opt=additionalimagestore={}",
+                    fixture_store().display()
+                )
+                .into(),
+                "--cgroup-manager=cgroupfs".into(),
+                "--events-backend=none".into(),
+            ],
+            &["relay-live-mirror", "relay-live-login"],
+        );
         let _pause = EndsPause(at("xdg/libpod/tmp/pause.pid"));
         for d in [
             "config", "xdg", "tmp", "reg", "regrr", "tls", "keys", "cosign", "docker",
@@ -801,7 +745,7 @@ fn podman_in(base: &Path, args: &[&str]) {
         .arg(format!("--runroot={}", base.join("regrr").display()))
         .arg(format!(
             "--storage-opt=additionalimagestore={}",
-            fixture_cache().join("store").display()
+            fixture_store().display()
         ))
         .args(["--cgroup-manager=cgroupfs", "--events-backend=none"])
         .args(args)
@@ -811,7 +755,6 @@ fn podman_in(base: &Path, args: &[&str]) {
 }
 
 fn cache_registry(base: &Path) {
-    fs::create_dir_all(fixture_cache().join("store")).unwrap();
     let accept = base.join("accept.json");
     fs::write(
         &accept,
@@ -823,64 +766,7 @@ fn cache_registry(base: &Path) {
         runtime: base.join("xdg"),
         tmp: base.join("tmp"),
     });
-    let run = FixtureRun::open();
-    let held = run
-        .podman(&env)
-        .args(["image", "exists", REGISTRY_IMAGE])
-        .output()
-        .unwrap();
-    if held.status.success() {
-        return;
-    }
-    let out = run
-        .podman(&env)
-        .args(["pull", "--quiet"])
-        .arg(format!("--signature-policy={}", accept.display()))
-        .arg(REGISTRY_IMAGE)
-        .output()
-        .unwrap();
-    ok(out, &format!("cache {REGISTRY_IMAGE}"));
-}
-
-struct FixtureRun(PathBuf);
-
-impl FixtureRun {
-    fn open() -> Self {
-        let dir = fixture_cache().join("run");
-        fs::create_dir_all(dir.join("xdg")).unwrap();
-        fs::set_permissions(dir.join("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
-        Self(dir)
-    }
-
-    fn podman(&self, env: &[(&'static str, std::ffi::OsString)]) -> std::process::Command {
-        let xdg = self.0.join("xdg");
-        let env: Vec<(&str, &OsStr)> = env
-            .iter()
-            .map(|(k, v)| match *k {
-                "XDG_RUNTIME_DIR" => (*k, xdg.as_os_str()),
-                _ => (*k, v.as_os_str()),
-            })
-            .collect();
-        let mut cmd = command_clean(Program::Podman, &env);
-        cmd.arg(format!(
-            "--root={}",
-            fixture_cache().join("store").display()
-        ))
-        .arg(format!("--runroot={}", self.0.join("runroot").display()))
-        .arg(format!("--tmpdir={}", self.0.join("tmp").display()))
-        .args(["--cgroup-manager=cgroupfs", "--events-backend=none"]);
-        cmd
-    }
-}
-
-impl Drop for FixtureRun {
-    fn drop(&mut self) {
-        let _ =
-            maknae_io::container::end_named(&self.0.join("xdg/libpod/tmp/pause.pid"), "catatonit");
-        if let Err(e) = fs::remove_dir_all(&self.0) {
-            eprintln!("{} was not removed: {e}", self.0.display());
-        }
-    }
+    common::cache(&env, &accept, REGISTRY_IMAGE);
 }
 
 const SPDX: &str = "{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":\"sentinel-808\",\"documentNamespace\":\"https://example.invalid/sentinel-808\",\"creationInfo\":{\"created\":\"2026-12-11T00:00:00Z\",\"creators\":[\"Tool: sentinel-808\"]},\"packages\":[]}\n";
@@ -1001,37 +887,6 @@ impl Drop for Helper {
         }
         site().remove(self.state.path());
         site().remove(self.runtime.path());
-    }
-}
-
-struct FromTree(Arc<dyn Exec>);
-
-impl FromTree {
-    fn rewritten(mut spec: ExecSpec) -> ExecSpec {
-        for arg in spec.args.iter_mut() {
-            if Path::new(arg.as_os_str()) == Program::MaknaeLaunch.path() {
-                *arg = env!("CARGO_BIN_EXE_maknae-launch").into();
-            }
-        }
-        spec
-    }
-}
-
-impl Exec for FromTree {
-    fn output(
-        &self,
-        spec: ExecSpec,
-        limited: Limited,
-    ) -> BoxFuture<'_, std::io::Result<ExecOutput>> {
-        self.0.output(Self::rewritten(spec), limited)
-    }
-
-    fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
-        self.0.spawn(Self::rewritten(spec))
-    }
-
-    fn spawn_reporting(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
-        self.0.spawn_reporting(Self::rewritten(spec))
     }
 }
 

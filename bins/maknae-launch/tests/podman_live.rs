@@ -1,6 +1,9 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
+use common::{fixture_store, private, runtime_paths, scratch, FixtureRun, PAUSE};
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
 use maknae_io::program::{command_clean, Program};
@@ -8,7 +11,7 @@ use maknae_launch::podman::conf::{config_tree, spawn_env, ConfigEntry, SpawnDirs
 use maknae_launch::podman::render::{render, Baseline, Layout};
 use maknae_proto::{WireAttr, WireObligation};
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -41,105 +44,13 @@ impl Drop for Scratch {
             .args(["rmi", "--force", ENTRY])
             .output();
         let kept = scratch().join(format!("pause-{}", std::process::id()));
-        let _ = fs::copy(self.dir.path().join("xdg/libpod/tmp/pause.pid"), &kept);
+        let _ = fs::copy(self.dir.path().join("xdg").join(PAUSE), &kept);
         let _ = command_clean(Program::Podman, &env)
             .args(["unshare", "rm", "-rf"])
             .arg(self.dir.path())
             .output();
         let _ = maknae_io::container::end_named(&kept, "catatonit");
         let _ = fs::remove_file(&kept);
-    }
-}
-
-fn scratch() -> PathBuf {
-    let dir =
-        std::env::var_os("MAKNAE_LIVE_SCRATCH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(&std::env::var_os("XDG_RUNTIME_DIR").expect(
-                    "XDG_RUNTIME_DIR or MAKNAE_LIVE_SCRATCH names the live suite's scratch",
-                ))
-                .join("maknae-live")
-            });
-    fs::create_dir_all(&dir).unwrap();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-    dir.canonicalize().unwrap()
-}
-
-fn first_of(paths: &[&str]) -> PathBuf {
-    paths
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
-        .unwrap_or_else(|| panic!("none of {paths:?} exists"))
-}
-
-fn runtime_paths() -> maknae_config::RuntimePaths {
-    let (oci_runtime, oci_runtime_path) = match std::env::var("MAKNAE_LIVE_RUNTIME").as_deref() {
-        Err(_) | Ok("crun") => ("crun", PathBuf::from("/usr/bin/crun")),
-        Ok("runc") => ("runc", first_of(&["/usr/bin/runc", "/usr/sbin/runc"])),
-        Ok(other) => panic!("MAKNAE_LIVE_RUNTIME is crun or runc, not {other:?}"),
-    };
-    maknae_config::RuntimePaths {
-        oci_runtime: oci_runtime.into(),
-        oci_runtime_path,
-        helper_binaries: ["/usr/libexec/podman", "/usr/lib/podman"]
-            .iter()
-            .map(PathBuf::from)
-            .find(|d| d.join("netavark").exists())
-            .expect("netavark in /usr/libexec/podman or /usr/lib/podman"),
-        ..maknae_config::RuntimePaths::default()
-    }
-}
-
-fn fixture_cache() -> PathBuf {
-    maknae_io::session_home()
-        .unwrap()
-        .join(".cache/maknae-live")
-}
-
-fn fixture_store() -> PathBuf {
-    fixture_cache().join("store")
-}
-
-struct FixtureRun(PathBuf);
-
-impl FixtureRun {
-    fn open() -> Self {
-        let dir = fixture_cache().join("run");
-        fs::create_dir_all(dir.join("xdg")).unwrap();
-        fs::set_permissions(dir.join("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
-        Self(dir)
-    }
-
-    fn podman(&self, env: &[(&'static str, std::ffi::OsString)]) -> std::process::Command {
-        let xdg = self.0.join("xdg");
-        let env: Vec<(&str, &OsStr)> = env
-            .iter()
-            .map(|(k, v)| match *k {
-                "XDG_RUNTIME_DIR" => (*k, xdg.as_os_str()),
-                _ => (*k, v.as_os_str()),
-            })
-            .collect();
-        let mut cmd = command_clean(Program::Podman, &env);
-        cmd.arg(format!(
-            "--root={}",
-            fixture_cache().join("store").display()
-        ))
-        .arg(format!("--runroot={}", self.0.join("runroot").display()))
-        .arg(format!("--tmpdir={}", self.0.join("tmp").display()))
-        .args(["--cgroup-manager=cgroupfs", "--events-backend=none"]);
-        cmd
-    }
-}
-
-impl Drop for FixtureRun {
-    fn drop(&mut self) {
-        let _ =
-            maknae_io::container::end_named(&self.0.join("xdg/libpod/tmp/pause.pid"), "catatonit");
-        if let Err(e) = fs::remove_dir_all(&self.0) {
-            eprintln!("{} was not removed: {e}", self.0.display());
-        }
     }
 }
 
@@ -177,10 +88,7 @@ fn ok(out: std::process::Output, what: &str) -> String {
 #[ignore = "needs rootless podman (.58)"]
 fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
     let cgroup = delegated_cgroup();
-    let dir = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(scratch())
-        .unwrap();
+    let dir = private();
     let b = dir.path().to_path_buf();
     let at = |rel: &str| -> PathBuf { b.join(rel) };
     for d in [

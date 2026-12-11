@@ -251,7 +251,7 @@ It transfers real descriptors between the subject and service, checks that the d
 
 ### Launch helper live tests
 
-The launch helper's Podman target is exercised end to end by ignored tests in `bins/maknae-launch/tests/` (`live_podman.rs`, `podman_live.rs`, `runtime_live.rs`). They run only on a Linux host with rootless Podman `5.4.0` or later, `crun`, `catatonit`, `cosign` 2.5 or later at `/usr/bin/cosign`, passwordless `sudo` for `nsenter` (`a_system_oci_hook_never_runs` plants a hook in `/usr/share/containers/oci/hooks.d` and removes it), and access to `quay.io`, Docker Hub and `registry.access.redhat.com`. The Red Hat and Rocky GPG keys they verify with are fixtures in `tests/fixtures/`. On an SELinux host they label their own test directories `container_file_t` with `chcon`; on a host without SELinux they label nothing. The helper itself never relabels.
+The launch helper's Podman target is exercised end to end by ignored tests in `bins/maknae-launch/tests/` (`live_podman.rs`, `podman_live.rs`, `runtime_live.rs`). They run only on a Linux host with rootless Podman `5.4.0` or later, `crun`, `runc` (for the `runc` run), `catatonit`, `cosign` 2.5 or later at `/usr/bin/cosign`, passwordless `sudo` for `nsenter` (`a_system_oci_hook_never_runs` plants a hook in `/usr/share/containers/oci/hooks.d` and removes it), and access to `quay.io`, Docker Hub and `registry.access.redhat.com`. The Red Hat and Rocky GPG keys they verify with are fixtures in `tests/fixtures/`. On an SELinux host they label their own test directories `container_file_t` with `chcon`; on a host without SELinux they label nothing. The helper itself never relabels.
 
 The rig reads two variables:
 
@@ -260,7 +260,7 @@ The rig reads two variables:
 
 Fixture images (the tool image `quay.io/curl/curl:8.24.0`, the `alpine` build base, `alpine/git` and the `registry` server) are pulled once per digest into `~/.cache/maknae-live/store` and kept; remove `~/.cache/maknae-live` with `podman unshare rm -rf` when you are done with the host.
 
-Each test binary keeps one shared fixture directory, `fixture-*` in the scratch directory, whose registry runs until the unit ends; remove it after the run with `podman unshare rm -rf`. Everything else a case makes, its pause processes included, is removed when the case ends, whether it passes or panics.
+Each test binary keeps one shared fixture directory, `fixture-*` in the scratch directory, with its registry running; a watcher process removes both once the binary exits. Everything else a case makes, its pause processes and the hostile configuration included, is removed when the case ends, whether it passes or panics, so the scratch directory is empty after a run.
 
 Run them as an unprivileged test account in a transient unit with `Delegate=yes` (`systemd-run --user --collect -p Delegate=yes`, or a system unit), because the helper divides its unit's cgroup, and pass `--ignored --test-threads=1 --nocapture`, once for each runtime:
 
@@ -269,7 +269,7 @@ cargo test -p maknae-launch --features test-support --test live_podman --test po
 MAKNAE_LIVE_RUNTIME=runc cargo test -p maknae-launch --features test-support --test live_podman --test podman_live --test runtime_live -- --ignored --test-threads=1 --nocapture
 ```
 
-`--nocapture` is required: the sentinel case reads the helper's standard error from the process's own file descriptor, which libtest's capture would hide, and it fails by design without the flag. `the_subjects_container_config_changes_nothing` also needs `HOME`, `XDG_CONFIG_HOME` and `DOCKER_CONFIG` set to paths under the scratch directory that do not exist yet, and `CONTAINER_HOST` set to any value; it plants hostile configuration there and panics with the variable names when they are missing. Since `HOME` moves, set `CARGO_HOME` and `RUSTUP_HOME` too, or run the built test binaries directly.
+`--nocapture` is required: the sentinel case reads the helper's standard error from the process's own file descriptor, which libtest's capture would hide, and it fails by design without the flag. `the_subjects_container_config_changes_nothing` also needs `HOME`, `XDG_CONFIG_HOME` and `DOCKER_CONFIG` set to paths under the scratch directory that do not exist yet, and `CONTAINER_HOST` set to any value; it plants hostile configuration there, removes it when it ends, and panics with the variable names when they are missing. Since `HOME` moves, set `CARGO_HOME` and `RUSTUP_HOME` too, or run the built test binaries directly.
 
 `relay_live.rs` runs the relay and the pulls against the real kernel and proxy: a real `tool.invoke` to `maknaed` mints the signed launch and both identities, and `maknae-proxy` carries every connection. The relay runs from this tree's build of `maknae-launch`. Besides the prerequisites above, the host needs:
 

@@ -3,6 +3,12 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
+use common::{
+    fixture_store, private, private_named, runtime_paths, scratch, EndsPause, FromTree,
+    RemovedAtEnd,
+};
 use maknae_config::{ImageChecks, KeyFormat, LaunchFile, SiteKey};
 use maknae_io::cgroup::{CgroupOps, Cgroupfs};
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
@@ -22,7 +28,7 @@ use maknae_launch::podman::render::{Baseline, PIDS_LIMIT};
 use maknae_launch::podman::runtime::REGISTRY_DROP_INS;
 use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
 use maknae_launch::podman::target::{
-    Places, Podman, Proc, Site, Step, Switches, PULL_TMP, STORAGE, STORE_TMP, VOLUMES,
+    Places, Podman, Site, Step, Switches, PULL_TMP, STORAGE, STORE_TMP, VOLUMES,
 };
 use maknae_launch::serve::{peer_uid, serve, ServeError};
 use maknae_launch_gate::suite::{rig_in, Rig, MINUTE};
@@ -74,73 +80,8 @@ struct Shared {
     git: String,
 }
 
-fn scratch() -> &'static Path {
-    static SCRATCH: OnceLock<PathBuf> = OnceLock::new();
-    SCRATCH.get_or_init(|| {
-        let dir = std::env::var_os("MAKNAE_LIVE_SCRATCH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(&std::env::var_os("XDG_RUNTIME_DIR").expect(
-                    "XDG_RUNTIME_DIR or MAKNAE_LIVE_SCRATCH names the live suite's scratch",
-                ))
-                .join("maknae-live")
-            });
-        fs::create_dir_all(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        dir.canonicalize().unwrap()
-    })
-}
-
-fn first_of(paths: &[&str]) -> PathBuf {
-    paths
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
-        .unwrap_or_else(|| panic!("none of {paths:?} exists"))
-}
-
-fn runtime_paths() -> maknae_config::RuntimePaths {
-    let (oci_runtime, oci_runtime_path) = match std::env::var("MAKNAE_LIVE_RUNTIME").as_deref() {
-        Err(_) | Ok("crun") => ("crun", PathBuf::from("/usr/bin/crun")),
-        Ok("runc") => ("runc", first_of(&["/usr/bin/runc", "/usr/sbin/runc"])),
-        Ok(other) => panic!("MAKNAE_LIVE_RUNTIME is crun or runc, not {other:?}"),
-    };
-    maknae_config::RuntimePaths {
-        oci_runtime: oci_runtime.into(),
-        oci_runtime_path,
-        helper_binaries: ["/usr/libexec/podman", "/usr/lib/podman"]
-            .iter()
-            .map(PathBuf::from)
-            .find(|d| d.join("netavark").exists())
-            .expect("netavark in /usr/libexec/podman or /usr/lib/podman"),
-        ..maknae_config::RuntimePaths::default()
-    }
-}
-
-fn fixture_cache() -> PathBuf {
-    maknae_io::session_home()
-        .unwrap()
-        .join(".cache/maknae-live")
-}
-
-fn fixture_store() -> PathBuf {
-    fixture_cache().join("store")
-}
-
 fn label(path: &Path) {
-    label_as(path, "container_file_t");
-}
-
-fn label_as(path: &Path, label: &str) {
-    if !Path::new("/sys/fs/selinux/enforce").exists() {
-        return;
-    }
-    let out = std::process::Command::new("/usr/bin/chcon")
-        .args(["-R", "-t", label])
-        .arg(path)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
+    common::label(path, "container_file_t");
 }
 
 fn ok(out: std::process::Output, what: &str) -> String {
@@ -402,69 +343,7 @@ fn roots(base: &Path, root: &str, runroot: &str) -> Vec<String> {
 }
 
 fn cache(base: &Path, image: &str) {
-    fs::create_dir_all(fixture_store()).unwrap();
-    let run = FixtureRun::open();
-    let env = harness_env(base);
-    let held = run
-        .podman(&env)
-        .args(["image", "exists", image])
-        .output()
-        .unwrap();
-    if held.status.success() {
-        return;
-    }
-    let out = run
-        .podman(&env)
-        .args(["pull", "--quiet"])
-        .arg(format!(
-            "--signature-policy={}",
-            base.join("accept.json").display()
-        ))
-        .arg(image)
-        .output()
-        .unwrap();
-    ok(out, &format!("cache {image}"));
-}
-
-struct FixtureRun(PathBuf);
-
-impl FixtureRun {
-    fn open() -> Self {
-        let dir = fixture_cache().join("run");
-        fs::create_dir_all(dir.join("xdg")).unwrap();
-        fs::set_permissions(dir.join("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
-        Self(dir)
-    }
-
-    fn podman(&self, env: &[(&'static str, std::ffi::OsString)]) -> std::process::Command {
-        let xdg = self.0.join("xdg");
-        let env: Vec<(&str, &OsStr)> = env
-            .iter()
-            .map(|(k, v)| match *k {
-                "XDG_RUNTIME_DIR" => (*k, xdg.as_os_str()),
-                _ => (*k, v.as_os_str()),
-            })
-            .collect();
-        let mut cmd = command_clean(Program::Podman, &env);
-        cmd.arg(format!(
-            "--root={}",
-            fixture_cache().join("store").display()
-        ))
-        .arg(format!("--runroot={}", self.0.join("runroot").display()))
-        .arg(format!("--tmpdir={}", self.0.join("tmp").display()))
-        .args(["--cgroup-manager=cgroupfs", "--events-backend=none"]);
-        cmd
-    }
-}
-
-impl Drop for FixtureRun {
-    fn drop(&mut self) {
-        let _ =
-            maknae_io::container::end_named(&self.0.join("xdg/libpod/tmp/pause.pid"), "catatonit");
-        if let Err(e) = fs::remove_dir_all(&self.0) {
-            eprintln!("{} was not removed: {e}", self.0.display());
-        }
-    }
+    common::cache(&harness_env(base), &base.join("accept.json"), image);
 }
 
 fn podman_at(base: &Path, root: &str, runroot: &str, args: &[&OsStr]) -> std::process::Output {
@@ -514,14 +393,6 @@ fn cosign(base: &Path, args: &[&str]) -> String {
     ok(cmd.output().unwrap(), &format!("cosign {args:?}"))
 }
 
-struct EndsPause(PathBuf);
-
-impl Drop for EndsPause {
-    fn drop(&mut self) {
-        let _ = maknae_io::container::end_named(&self.0, "catatonit");
-    }
-}
-
 /// The unit's processes move to a leaf so its cgroup can take the controllers.
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -539,13 +410,23 @@ fn shared() -> &'static Shared {
         }
         own.enable_controllers(&CONTROLLERS).unwrap();
 
-        let base = tempfile::Builder::new()
-            .prefix("fixture-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(scratch())
-            .unwrap()
-            .keep();
+        let base = private_named("fixture-").keep();
         let at = |rel: &str| base.join(rel);
+        let mut globals: Vec<std::ffi::OsString> = roots(&base, "reg", "regrr")
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        globals.extend(["--cgroup-manager=cgroupfs", "--events-backend=none"].map(Into::into));
+        common::remove_at_exit(
+            &base,
+            &spawn_env(&SpawnDirs {
+                config: at("config"),
+                runtime: at("xdg"),
+                tmp: at("tmp"),
+            }),
+            &globals,
+            &["sentinel-807-registry"],
+        );
         let _pause = EndsPause(at("xdg/libpod/tmp/pause.pid"));
         for d in [
             "config",
@@ -753,13 +634,6 @@ fn remove(paths: &[&Path]) {
     if !out.status.success() {
         eprintln!("{paths:?} were not removed: {out:?}");
     }
-}
-
-fn private() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(scratch())
-        .unwrap()
 }
 
 fn anchor(dir: &Path) -> maknae_io::Anchor {
@@ -1475,37 +1349,6 @@ fn owned_processes(matching: impl Fn(&[u8]) -> bool) -> usize {
 
 const TOOL_IDENTITY: &str = "7001abcd7001abcd7001abcd7001abcd7001abcd7001abcd7001abcd70010067";
 
-struct FromTree;
-
-impl FromTree {
-    fn rewritten(mut spec: ExecSpec) -> ExecSpec {
-        for arg in spec.args.iter_mut() {
-            if Path::new(arg.as_os_str()) == Program::MaknaeLaunch.path() {
-                *arg = env!("CARGO_BIN_EXE_maknae-launch").into();
-            }
-        }
-        spec
-    }
-}
-
-impl Exec for FromTree {
-    fn output(
-        &self,
-        spec: ExecSpec,
-        limited: Limited,
-    ) -> BoxFuture<'_, std::io::Result<ExecOutput>> {
-        HOST.output(Self::rewritten(spec), limited)
-    }
-
-    fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
-        HOST.spawn(Self::rewritten(spec))
-    }
-
-    fn spawn_reporting(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
-        HOST.spawn_reporting(Self::rewritten(spec))
-    }
-}
-
 fn relays() -> usize {
     owned_processes(|c| {
         let mut args = c.split(|b| *b == 0);
@@ -1536,10 +1379,10 @@ fn pasta_cgroups() -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs rootless podman (.58)"]
 async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
-    let h = live_with(Arc::new(FromTree), checked());
+    let h = live_with(Arc::new(FromTree(Arc::new(HostExec))), checked());
     // pasta_t cannot search container_file_t, and from unconfined_service_t its rootless-netns
     // directory gets no ifconfig_var_run_t transition (#809).
-    label_as(h.runtime.path(), "user_tmp_t");
+    common::label(h.runtime.path(), "user_tmp_t");
     let (relays_before, pastas_before) = (relays(), pastas());
     let mut credentials = maknae_launch_gate::suite::credentials([67; 16]);
     MaknaeSecretBytes::new(Zeroizing::new(TOOL_IDENTITY.as_bytes().to_vec()))
@@ -1928,6 +1771,15 @@ async fn the_subjects_container_config_changes_nothing() {
             "{at:?} is planted by this test, so it starts absent"
         );
     }
+    let _planted = RemovedAtEnd(match home.exists() {
+        true => vec![
+            config.clone(),
+            docker.clone(),
+            home.join(".config"),
+            home.join(".docker"),
+        ],
+        false => vec![config.clone(), docker.clone(), home.clone()],
+    });
     let recorder = Arc::new(Recorder::default());
     let h = live_with(Arc::clone(&recorder) as Arc<dyn Exec>, checked());
     let script = "ls -A / > root_listed; grep CapEff /proc/self/status > caps";
@@ -1982,9 +1834,6 @@ async fn the_subjects_container_config_changes_nothing() {
             without(&calls[1], &Live::hex(12)),
             "the {what} argv and environment are the same with the subject's config planted"
         );
-    }
-    for at in [config, home.join(".config"), docker, home.join(".docker")] {
-        fs::remove_dir_all(at).unwrap();
     }
 }
 
@@ -2083,6 +1932,7 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
     assert!(launch.join("xdg/libpod/tmp/pause.pid").exists());
     let probe = private();
     let made = maknae_launch::boot::probe_dir(&anchor(probe.path()), &runtime_paths()).unwrap();
+    let probe_pause = EndsPause(made.dirs.runtime.join(common::PAUSE));
     let host = Host {
         exec: &HostExec,
         proc: &HostProc,
@@ -2096,7 +1946,7 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!launch.exists());
-    let _ = HostProc.end_pause(&made.dirs.runtime.join("libpod/tmp/pause.pid"));
+    drop(probe_pause);
     assert_eq!(
         catatonits(),
         pauses,

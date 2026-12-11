@@ -1,6 +1,9 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
+use common::{private, runtime_paths, EndsPause, PAUSE};
 use maknae_io::cgroup::RecordingCgroup;
 use maknae_io::program::Program;
 use maknae_io::{Anchor, AnchorRequired, StrategyPref};
@@ -23,53 +26,8 @@ fn private_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn end_pause(dirs: &SpawnDirs) {
-    maknae_io::container::end_named(&dirs.runtime.join("libpod/tmp/pause.pid"), "catatonit")
-        .unwrap();
-}
-
-fn scratch() -> PathBuf {
-    let dir =
-        std::env::var_os("MAKNAE_LIVE_SCRATCH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(&std::env::var_os("XDG_RUNTIME_DIR").expect(
-                    "XDG_RUNTIME_DIR or MAKNAE_LIVE_SCRATCH names the live suite's scratch",
-                ))
-                .join("maknae-live")
-            });
-    private_dir(&dir);
-    dir.canonicalize().unwrap()
-}
-
-fn first_of(paths: &[&str]) -> PathBuf {
-    paths
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
-        .unwrap_or_else(|| panic!("none of {paths:?} exists"))
-}
-
-fn runtime_paths() -> maknae_config::RuntimePaths {
-    let (oci_runtime, oci_runtime_path) = match std::env::var("MAKNAE_LIVE_RUNTIME").as_deref() {
-        Err(_) | Ok("crun") => ("crun", PathBuf::from("/usr/bin/crun")),
-        Ok("runc") => ("runc", first_of(&["/usr/bin/runc", "/usr/sbin/runc"])),
-        Ok(other) => panic!("MAKNAE_LIVE_RUNTIME is crun or runc, not {other:?}"),
-    };
-    maknae_config::RuntimePaths {
-        oci_runtime: oci_runtime.into(),
-        oci_runtime_path,
-        helper_binaries: ["/usr/libexec/podman", "/usr/lib/podman"]
-            .iter()
-            .map(PathBuf::from)
-            .find(|d| d.join("netavark").exists())
-            .expect("netavark in /usr/libexec/podman or /usr/lib/podman"),
-        ..maknae_config::RuntimePaths::default()
-    }
-}
-
 fn runtime() -> (tempfile::TempDir, PathBuf, Anchor) {
-    let t = tempfile::tempdir_in(scratch()).unwrap();
+    let t = private();
     let dir = t.path().canonicalize().unwrap();
     private_dir(&dir);
     let anchor = maknae_io::open_anchor(
@@ -89,6 +47,7 @@ fn runtime() -> (tempfile::TempDir, PathBuf, Anchor) {
 async fn the_probe_reads_the_test_host() {
     let (_t, _dir, anchor) = runtime();
     let made = probe_dir(&anchor, &runtime_paths()).unwrap();
+    let pause = EndsPause(made.dirs.runtime.join(PAUSE));
     let drop_ins = DropIns {
         dir: Path::new(REGISTRY_DROP_INS),
         owner: 0,
@@ -142,7 +101,7 @@ async fn the_probe_reads_the_test_host() {
     fs::remove_dir_all(&home).unwrap();
     let unblocked = pull();
     assert!(!unblocked.contains(BLOCKED), "the control: {unblocked}");
-    end_pause(&made.dirs);
+    drop(pause);
     let report = made.held.wipe();
     assert!(report.failed.is_empty(), "{report:?}");
 }
@@ -152,6 +111,7 @@ async fn the_probe_reads_the_test_host() {
 async fn the_host_exec_feeds_stdin_and_kills() {
     let (_t, dir, anchor) = runtime();
     let made = probe_dir(&anchor, &runtime_paths()).unwrap();
+    let pause = EndsPause(made.dirs.runtime.join(PAUSE));
     let input = dir.join("stdin");
     fs::write(&input, b"sentinel-807-stdin\n").unwrap();
     fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
@@ -215,7 +175,7 @@ async fn the_host_exec_feeds_stdin_and_kills() {
         matches!(&got, Err(Bounded::Io(e)) if e.to_string().contains("NotFound")),
         "{got:?}"
     );
-    end_pause(&made.dirs);
+    drop(pause);
     made.held.wipe();
 }
 
@@ -224,6 +184,7 @@ async fn the_host_exec_feeds_stdin_and_kills() {
 async fn a_dead_helpers_container_is_swept_from_the_test_host() {
     let (_t, dir, anchor) = runtime();
     let made = probe_dir(&anchor, &runtime_paths()).unwrap();
+    let pause = EndsPause(made.dirs.runtime.join(PAUSE));
     let launch = dir.join(LAUNCHES).join("0a1b");
     private_dir(&dir.join(LAUNCHES));
     private_dir(&launch.join("xdg"));
@@ -276,7 +237,7 @@ async fn a_dead_helpers_container_is_swept_from_the_test_host() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!launch.exists());
     assert!(dir.join(LAUNCHES).is_dir());
-    end_pause(&made.dirs);
+    drop(pause);
     let report = made.held.wipe();
     assert!(report.failed.is_empty(), "{report:?}");
 }

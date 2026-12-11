@@ -1,0 +1,251 @@
+#![allow(dead_code)]
+
+use maknae_io::program::{command_clean, Program};
+use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub type Env = Vec<(&'static str, OsString)>;
+
+pub const PAUSE: &str = "libpod/tmp/pause.pid";
+
+pub fn scratch() -> &'static Path {
+    static SCRATCH: OnceLock<PathBuf> = OnceLock::new();
+    SCRATCH.get_or_init(|| {
+        let dir = std::env::var_os("MAKNAE_LIVE_SCRATCH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(&std::env::var_os("XDG_RUNTIME_DIR").expect(
+                    "XDG_RUNTIME_DIR or MAKNAE_LIVE_SCRATCH names the live suite's scratch",
+                ))
+                .join("maknae-live")
+            });
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        dir.canonicalize().unwrap()
+    })
+}
+
+pub fn private() -> tempfile::TempDir {
+    private_named(".tmp")
+}
+
+pub fn private_named(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(scratch())
+        .unwrap()
+}
+
+pub fn first_of(paths: &[&str]) -> PathBuf {
+    paths
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        .unwrap_or_else(|| panic!("none of {paths:?} exists"))
+}
+
+pub fn runtime_paths() -> maknae_config::RuntimePaths {
+    let (oci_runtime, oci_runtime_path) = match std::env::var("MAKNAE_LIVE_RUNTIME").as_deref() {
+        Err(_) | Ok("crun") => ("crun", PathBuf::from("/usr/bin/crun")),
+        Ok("runc") => ("runc", first_of(&["/usr/bin/runc", "/usr/sbin/runc"])),
+        Ok(other) => panic!("MAKNAE_LIVE_RUNTIME is crun or runc, not {other:?}"),
+    };
+    maknae_config::RuntimePaths {
+        oci_runtime: oci_runtime.into(),
+        oci_runtime_path,
+        helper_binaries: ["/usr/libexec/podman", "/usr/lib/podman"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|d| d.join("netavark").exists())
+            .expect("netavark in /usr/libexec/podman or /usr/lib/podman"),
+        ..maknae_config::RuntimePaths::default()
+    }
+}
+
+pub fn fixture_cache() -> PathBuf {
+    maknae_io::session_home()
+        .unwrap()
+        .join(".cache/maknae-live")
+}
+
+pub fn fixture_store() -> PathBuf {
+    fixture_cache().join("store")
+}
+
+pub fn label(path: &Path, label: &str) {
+    if !Path::new("/sys/fs/selinux/enforce").exists() {
+        return;
+    }
+    let out = Command::new("/usr/bin/chcon")
+        .args(["-R", "-t", label])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+fn ok(out: std::process::Output, what: &str) {
+    assert!(
+        out.status.success(),
+        "{what}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+pub struct EndsPause(pub PathBuf);
+
+impl Drop for EndsPause {
+    fn drop(&mut self) {
+        let _ = maknae_io::container::end_named(&self.0, "catatonit");
+    }
+}
+
+pub struct RemovedAtEnd(pub Vec<PathBuf>);
+
+impl Drop for RemovedAtEnd {
+    fn drop(&mut self) {
+        for at in &self.0 {
+            match fs::remove_dir_all(at) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    eprintln!("{} was not removed: {e}", at.display());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A pull into the fixture store, with a run root of its own: libpod records the run root in
+/// the store.
+pub struct FixtureRun(PathBuf);
+
+impl FixtureRun {
+    pub fn open() -> Self {
+        let dir = fixture_cache().join("run");
+        fs::create_dir_all(dir.join("xdg")).unwrap();
+        fs::set_permissions(dir.join("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
+        Self(dir)
+    }
+
+    pub fn podman(&self, env: &Env) -> Command {
+        let xdg = self.0.join("xdg");
+        let env: Vec<(&str, &OsStr)> = env
+            .iter()
+            .map(|(k, v)| match *k {
+                "XDG_RUNTIME_DIR" => (*k, xdg.as_os_str()),
+                _ => (*k, v.as_os_str()),
+            })
+            .collect();
+        let mut cmd = command_clean(Program::Podman, &env);
+        cmd.arg(format!("--root={}", fixture_store().display()))
+            .arg(format!("--runroot={}", self.0.join("runroot").display()))
+            .arg(format!("--tmpdir={}", self.0.join("tmp").display()))
+            .args(["--cgroup-manager=cgroupfs", "--events-backend=none"]);
+        cmd
+    }
+}
+
+impl Drop for FixtureRun {
+    fn drop(&mut self) {
+        let _ = maknae_io::container::end_named(&self.0.join("xdg").join(PAUSE), "catatonit");
+        if let Err(e) = fs::remove_dir_all(&self.0) {
+            eprintln!("{} was not removed: {e}", self.0.display());
+        }
+    }
+}
+
+pub fn cache(env: &Env, policy: &Path, image: &str) {
+    fs::create_dir_all(fixture_store()).unwrap();
+    let run = FixtureRun::open();
+    let held = run
+        .podman(env)
+        .args(["image", "exists", image])
+        .output()
+        .unwrap();
+    if held.status.success() {
+        return;
+    }
+    let out = run
+        .podman(env)
+        .args(["pull", "--quiet"])
+        .arg(format!("--signature-policy={}", policy.display()))
+        .arg(image)
+        .output()
+        .unwrap();
+    ok(out, &format!("cache {image}"));
+}
+
+/// Removes `base` once this process has exited, after removing `containers` from the store
+/// `globals` name. The watcher reads its stdin, which only this process holds, so it wakes
+/// at exit; it ignores the stop signal a unit sends to what is left in it.
+pub fn remove_at_exit(base: &Path, env: &Env, globals: &[OsString], containers: &[&str]) {
+    static HELD: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+    const WATCH: &str = r#"trap '' TERM INT HUP
+read _
+sleep 1
+podman=$1 base=$2 n=$3
+shift 3
+names=""
+while [ "$n" -gt 0 ]; do names="$names $1"; shift; n=$((n - 1)); done
+for name in $names; do
+  "$podman" "$@" rm --force --time=0 "$name" >/dev/null 2>&1
+done
+pause=$(cat "$base/xdg/libpod/tmp/pause.pid" 2>/dev/null)
+"$podman" "$@" unshare /usr/bin/rm -rf -- "$base" >/dev/null 2>&1
+[ -n "$pause" ] && kill "$pause" 2>/dev/null
+/usr/bin/rm -rf -- "$base"
+"#;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.env_clear()
+        .envs(env.iter().map(|(k, v)| (*k, v)))
+        .env("PATH", "/usr/bin:/bin")
+        .args(["-c", WATCH, "watch"])
+        .arg(Program::Podman.path())
+        .arg(base)
+        .arg(containers.len().to_string())
+        .args(containers)
+        .args(globals)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    let child = cmd.spawn().unwrap();
+    HELD.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(child);
+}
+
+pub struct FromTree(pub Arc<dyn Exec>);
+
+impl FromTree {
+    fn rewritten(mut spec: ExecSpec) -> ExecSpec {
+        for arg in spec.args.iter_mut() {
+            if Path::new(arg.as_os_str()) == Program::MaknaeLaunch.path() {
+                *arg = env!("CARGO_BIN_EXE_maknae-launch").into();
+            }
+        }
+        spec
+    }
+}
+
+impl Exec for FromTree {
+    fn output(
+        &self,
+        spec: ExecSpec,
+        limited: Limited,
+    ) -> BoxFuture<'_, std::io::Result<ExecOutput>> {
+        self.0.output(Self::rewritten(spec), limited)
+    }
+
+    fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
+        self.0.spawn(Self::rewritten(spec))
+    }
+
+    fn spawn_reporting(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
+        self.0.spawn_reporting(Self::rewritten(spec))
+    }
+}
