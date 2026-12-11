@@ -186,21 +186,7 @@ pub fn cache(env: &Env, policy: &Path, image: &str) {
 /// at exit; it ignores the stop signal a unit sends to what is left in it.
 pub fn remove_at_exit(base: &Path, env: &Env, globals: &[OsString], containers: &[&str]) {
     static HELD: Mutex<Vec<Child>> = Mutex::new(Vec::new());
-    const WATCH: &str = r#"trap '' TERM INT HUP
-read _
-sleep 1
-podman=$1 base=$2 n=$3
-shift 3
-names=""
-while [ "$n" -gt 0 ]; do names="$names $1"; shift; n=$((n - 1)); done
-for name in $names; do
-  "$podman" "$@" rm --force --time=0 "$name" >/dev/null 2>&1
-done
-pause=$(cat "$base/xdg/libpod/tmp/pause.pid" 2>/dev/null)
-"$podman" "$@" unshare /usr/bin/rm -rf -- "$base" >/dev/null 2>&1
-[ -n "$pause" ] && kill "$pause" 2>/dev/null
-/usr/bin/rm -rf -- "$base"
-"#;
+    const WATCH: &str = include_str!("watch.sh");
     let mut cmd = Command::new("/bin/sh");
     cmd.env_clear()
         .envs(env.iter().map(|(k, v)| (*k, v)))

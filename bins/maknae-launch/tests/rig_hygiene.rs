@@ -17,6 +17,9 @@ const NEEDLES: [&str; 8] = [
     concat!("rig", "()"),
 ];
 
+#[cfg(target_os = "linux")]
+const WATCH: &str = include_str!("common/watch.sh");
+
 const NO_CGROUPS: &str = concat!("--cgroups", "=disabled");
 const CGROUPS_FLAG: &str = concat!("\"--cgroups", "\"");
 const DISABLED: &str = concat!("\"disabled", "\"");
@@ -156,4 +159,52 @@ fn every_live_suite_is_scanned() {
     for name in &live {
         assert!(LIVE.iter().any(|(n, _)| n == name), "{name} is not scanned");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)]
+fn watched(base: &std::path::Path, pause: u32) {
+    let pid_file = base.join("xdg/libpod/tmp/pause.pid");
+    std::fs::create_dir_all(pid_file.parent().unwrap()).unwrap();
+    std::fs::write(&pid_file, pause.to_string()).unwrap();
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", WATCH, "watch", "/usr/bin/true"])
+        .arg(base)
+        .arg("0")
+        .stdin(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(!base.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn the_watcher_ends_only_a_catatonit() {
+    let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("watch-{}", std::process::id()));
+    let mut other = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    watched(&scratch.join("base"), other.id());
+    let left = other.try_wait().unwrap().is_none();
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(left, "a pause.pid naming another process is not killed");
+
+    {
+        std::fs::create_dir_all(&scratch).unwrap();
+        let named = scratch.join("catatonit");
+        std::fs::copy("/bin/sleep", &named).unwrap();
+        let mut pause = std::process::Command::new(&named)
+            .arg("30")
+            .spawn()
+            .unwrap();
+        watched(&scratch.join("base"), pause.id());
+        let status = pause.wait().unwrap();
+        assert!(!status.success(), "the catatonit is ended: {status:?}");
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
 }
