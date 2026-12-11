@@ -292,13 +292,9 @@ pub async fn sweep(
             match held {
                 Some(Ok(held)) => warnings.extend(remove_launch(host, dirs, held, &at).await),
                 Some(Err(e)) => warnings.push(format!(
-                    "{} is not a launch directory and was left ({e})",
-                    at.display()
+                    "{at:?} is not a launch directory and was left ({e:?})"
                 )),
-                None => warnings.push(format!(
-                    "{} is not a launch directory and was left",
-                    at.display()
-                )),
+                None => warnings.push(format!("{at:?} is not a launch directory and was left")),
             }
         }
     }
@@ -414,31 +410,35 @@ async fn remove_launch(
         Err(bound) => Some(bound.to_string()),
     };
     if let Some(failed) = failed {
-        warnings.push(format!("podman rm in {} {failed}", at.display()));
+        warnings.push(format!("podman rm in {at:?} {failed}"));
     }
     if let Err(e) = host.proc.end_pause(&at.join(PAUSE_PID)) {
-        warnings.push(format!(
-            "the pause process of {} cannot be ended: {e}",
-            at.display()
-        ));
+        warnings.push(format!("the pause process of {at:?} cannot be ended: {e}"));
     }
     let left = held.wipe().failed;
     if !left.is_empty() {
         warnings.push(format!(
-            "{} was not wholly removed; left: {}",
-            at.display(),
+            "{at:?} was not wholly removed; left: {}",
             listed(&left)
         ));
     }
     warnings
 }
 
-fn listed(paths: &[PathBuf]) -> String {
-    paths
+const LISTED: usize = 8;
+
+/// Names under a launch are chosen by the tool it ran, so each is escaped and the list capped.
+pub fn listed(paths: &[PathBuf]) -> String {
+    let mut said = paths
         .iter()
-        .map(|p| p.display().to_string())
+        .take(LISTED)
+        .map(|p| format!("{p:?}"))
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    if paths.len() > LISTED {
+        said.push_str(&format!(" and {} more", paths.len() - LISTED));
+    }
+    said
 }
 
 pub const PERSON_CONFIG_DIR: &str = ".maknae";
@@ -1038,6 +1038,21 @@ mod tests {
     }
 
     #[test]
+    fn a_leftover_list_escapes_each_name_and_is_capped() {
+        let forged = PathBuf::from("root/x\nmaknae-launch: forged");
+        let said = listed(&[forged]);
+        assert_eq!(said, r#""root/x\nmaknae-launch: forged""#);
+        assert!(!said.contains('\n'));
+        let many: Vec<PathBuf> = (0..20).map(|n| PathBuf::from(format!("f{n}"))).collect();
+        let said = listed(&many);
+        assert_eq!(
+            said,
+            r#""f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7" and 12 more"#
+        );
+        assert_eq!(listed(&many[..8]).matches(", ").count(), 7);
+    }
+
+    #[test]
     fn a_stale_probe_that_cannot_be_wiped_refuses_the_start() {
         let (_t, dir, anchor) = runtime();
         let locked = dir.join(PROBE).join("root/overlay");
@@ -1166,7 +1181,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("outside/kept")).unwrap(), b"kept");
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         for name in ["planted", "junk"] {
-            let named = launches.join(name).display().to_string();
+            let named = format!("{:?}", launches.join(name));
             assert!(
                 warnings
                     .iter()
@@ -1228,8 +1243,8 @@ mod tests {
         )
         .unwrap();
 
-        let a = launches.join("0a1b").display().to_string();
-        let c = launches.join("2c3d").display().to_string();
+        let a = format!("{:?}", launches.join("0a1b"));
+        let c = format!("{:?}", launches.join("2c3d"));
         assert_eq!(warnings.len(), 7, "{warnings:?}");
         assert!(warnings[0].starts_with(&format!(
             "the stray cgroup {UNIT}/launch-0a1b cannot be killed"
@@ -1279,12 +1294,7 @@ mod tests {
         assert_eq!(hung.kills(), 2);
         let mut want: Vec<String> = ["0a1b", "2c3d"]
             .iter()
-            .map(|n| {
-                format!(
-                    "podman rm in {} timed out after 60s",
-                    launches.join(n).display()
-                )
-            })
+            .map(|n| format!("podman rm in {:?} timed out after 60s", launches.join(n)))
             .collect();
         let mut got = warnings.clone();
         got.sort();
@@ -1314,7 +1324,7 @@ mod tests {
     fn what_is_left_is_listed_by_path() {
         assert_eq!(
             listed(&[PathBuf::from("/a b"), PathBuf::from("/c")]),
-            "/a b, /c"
+            r#""/a b", "/c""#
         );
         assert_eq!(listed(&[]), "");
     }

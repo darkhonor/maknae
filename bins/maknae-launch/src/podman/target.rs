@@ -523,8 +523,15 @@ impl Launch {
         }
         let p = &self.podman;
         if self.created {
-            let rm = p.spec(&["rm", "--force", "--time=0", &p.name]);
-            let _ = output_within(&*p.exec, rm, RM_TIMEOUT).await;
+            // After conmon is killed the first rm only records that, and refuses.
+            for _ in 0..2 {
+                let rm = p.spec(&["rm", "--force", "--time=0", &p.name]);
+                if let Ok(out) = output_within(&*p.exec, rm, RM_TIMEOUT).await {
+                    if out.success() {
+                        break;
+                    }
+                }
+            }
             self.created = false;
         }
         if let Some(network) = self.network.take() {
@@ -536,12 +543,9 @@ impl Launch {
             let left = wiped(placement, &self.launches, &self.hex);
             if !left.is_empty() {
                 eprintln!(
-                    "maknae-launch: error: {} was not wholly removed and is left to the next start's sweep; left: {}",
-                    self.dir.display(),
-                    left.iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "maknae-launch: error: {:?} was not wholly removed and is left to the next start's sweep; left: {}",
+                    self.dir,
+                    crate::boot::listed(&left)
                 );
             }
         }
@@ -3639,6 +3643,16 @@ mod tests {
         assert!(b.verbs().iter().any(|v| v == "init"));
         assert!(!b.verbs().iter().any(|v| v == "start"));
         assert!(!b.dir().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_rm_is_tried_once_more() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        *b.fail.lock().unwrap() = Some("rm");
+        running.kill().await;
+        assert_eq!(b.verbs().iter().filter(|v| *v == "rm").count(), 2);
     }
 
     #[tokio::test(start_paused = true)]
