@@ -1162,7 +1162,8 @@ fn start_instance_in(
             agent_unit::DROP_IN_FILE,
             &agent_unit::drop_in(agent, account),
         )?;
-        agent_unit::place_launch_drop_ins(units, launch_installed, agent, account.uid, write)?;
+        let stale =
+            agent_unit::place_launch_drop_ins(units, launch_installed, agent, account.uid, write)?;
         agent_apparmor::place(
             r,
             tunables,
@@ -1170,7 +1171,8 @@ fn start_instance_in(
             &account.name,
             &account.home,
             FileOwner { uid: 0, gid: 0 },
-        )
+        )?;
+        Ok(stale)
     })
 }
 
@@ -4252,6 +4254,24 @@ pub(crate) mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
+    fn starting_an_instance_under_a_new_uid_stops_the_old_helper() {
+        let seed = |d: &Path| {
+            let dir = d.join(agent_unit::launch_drop_in_dir(980));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(agent_unit::HELPER_DROP_IN_FILE),
+                agent_unit::launch_binds_agent(&hobi_id(), 980),
+            )
+            .unwrap();
+        };
+        let (dir, log) = started_in("start-stale", true, seed);
+        assert!(!dir.join(agent_unit::launch_drop_in_dir(980)).exists());
+        let stops: Vec<&String> = log.iter().filter(|l| l.contains(" stop ")).collect();
+        assert_eq!(stops, ["/usr/bin/systemctl stop maknae-launch@980.service"]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
     fn starting_an_instance_without_the_launch_package_removes_both_launch_drop_ins() {
         let seed = |d: &Path| {
             for (dir, file, text) in [
@@ -4628,7 +4648,7 @@ pub(crate) mod tests {
                 &agents,
                 &hobi_id(),
                 &account,
-                || agent_unit::start(nft, &hobi_id(), &fence, None, || Ok(())),
+                || agent_unit::start(nft, &hobi_id(), &fence, None, || Ok(vec![])),
             )
         };
         let stale = Nft::serving(listing(&enrolled));

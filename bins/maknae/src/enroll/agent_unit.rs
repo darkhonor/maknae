@@ -87,12 +87,17 @@ pub(crate) fn place_launch_drop_ins(
     agent: &AgentId,
     uid: u32,
     write: &mut dyn FnMut(&str, &str, &str) -> Result<(), EnrollError>,
-) -> Result<(), EnrollError> {
+) -> Result<Vec<u32>, EnrollError> {
     if !installed {
-        return remove_launch_drop_ins(units, agent, Some(uid));
+        remove_launch_drop_ins(units, agent, Some(uid))?;
+        return Ok(Vec::new());
     }
-    for stale in launch_uids(units, agent)?.into_iter().filter(|u| *u != uid) {
-        remove_helper_drop_in(units, stale)?;
+    let stale: Vec<u32> = launch_uids(units, agent)?
+        .into_iter()
+        .filter(|u| *u != uid)
+        .collect();
+    for old in &stale {
+        remove_helper_drop_in(units, *old)?;
     }
     write(
         &drop_in_dir(agent),
@@ -103,7 +108,8 @@ pub(crate) fn place_launch_drop_ins(
         &launch_drop_in_dir(uid),
         HELPER_DROP_IN_FILE,
         &launch_binds_agent(agent, uid),
-    )
+    )?;
+    Ok(stale)
 }
 
 const HELPER_DROP_IN_MAX: u64 = 4096;
@@ -237,11 +243,17 @@ pub(crate) fn start(
     agent: &AgentId,
     fence: &FenceInputs,
     helper: Option<u32>,
-    write: impl FnOnce() -> Result<(), EnrollError>,
+    write: impl FnOnce() -> Result<Vec<u32>, EnrollError>,
 ) -> Result<(), EnrollError> {
     let unit = unit_name(agent);
-    write()?;
+    let stale = write()?;
     systemctl(r, &["daemon-reload"])?;
+    if helper.is_some() && !stale.is_empty() {
+        let stale: Vec<String> = stale.into_iter().map(launch_unit_name).collect();
+        let mut stop = vec!["stop"];
+        stop.extend(stale.iter().map(String::as_str));
+        systemctl(r, &stop)?;
+    }
     agent_fence::place(r, fence)?;
     systemctl(r, &["enable", &unit])?;
     let helper = helper.map(launch_unit_name);
@@ -664,7 +676,7 @@ mod tests {
         let r = fenced();
         start(&r, &hobi(), &inputs(), None, || {
             r.log.borrow_mut().push("write".into());
-            Ok(())
+            Ok(vec![])
         })
         .unwrap();
         assert_eq!(
@@ -685,7 +697,7 @@ mod tests {
     #[test]
     fn enroll_reloads_the_fence_and_never_restarts_it() {
         let r = fenced();
-        start(&r, &hobi(), &inputs(), None, || Ok(())).unwrap();
+        start(&r, &hobi(), &inputs(), None, || Ok(vec![])).unwrap();
         let fence: Vec<String> = r
             .log
             .borrow()
@@ -715,7 +727,7 @@ mod tests {
             refuse: Some("/usr/bin/systemctl reload-or-restart"),
             ..fenced()
         };
-        let e = start(&r, &hobi(), &inputs(), None, || Ok(())).unwrap_err();
+        let e = start(&r, &hobi(), &inputs(), None, || Ok(vec![])).unwrap_err();
         assert!(
             matches!(&e, EnrollError::Command { program, .. }
                 if program == "/usr/bin/systemctl reload-or-restart maknae-agent-fence@hobi.service"),
@@ -734,7 +746,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n"),
         );
-        let e = start(&r, &hobi(), &inputs(), None, || Ok(())).unwrap_err();
+        let e = start(&r, &hobi(), &inputs(), None, || Ok(vec![])).unwrap_err();
         assert!(
             matches!(&e, EnrollError::State(m) if m.contains("maknae_agent_990")),
             "{e:?}"
@@ -756,7 +768,7 @@ mod tests {
             refuse: Some("/usr/bin/systemctl enable maknae-agent@"),
             ..fenced()
         };
-        let e = start(&r, &hobi(), &inputs(), None, || Ok(())).unwrap_err();
+        let e = start(&r, &hobi(), &inputs(), None, || Ok(vec![])).unwrap_err();
         assert!(
             matches!(&e, EnrollError::Command { program, detail }
                 if program == "/usr/bin/systemctl enable maknae-agent@hobi.service"
@@ -1021,7 +1033,7 @@ mod tests {
     #[test]
     fn a_start_with_the_launch_package_clears_the_helpers_start_limit_with_the_agents() {
         let r = fenced();
-        start(&r, &hobi(), &inputs(), Some(990), || Ok(())).unwrap();
+        start(&r, &hobi(), &inputs(), Some(990), || Ok(vec![])).unwrap();
         let resets: Vec<String> = r
             .log
             .borrow()
@@ -1036,6 +1048,39 @@ mod tests {
         assert_eq!(
             r.log.borrow().last().map(String::as_str),
             Some("/usr/bin/systemctl restart maknae-agent@hobi.service")
+        );
+    }
+
+    #[test]
+    fn a_reenroll_under_a_new_uid_stops_the_old_helper_after_daemon_reload() {
+        let (dir, units) = super::super::agent::tests::scratch_anchor("launch-stop-stale");
+        seed_launch_drop_ins(&dir, &hobi(), 980);
+        let r = fenced();
+        start(&r, &hobi(), &inputs(), Some(990), || {
+            place_launch_drop_ins(&units, true, &hobi(), 990, &mut |d, f, t| {
+                write_in(&dir, d, f, t)
+            })
+        })
+        .unwrap();
+        let log = r.log.borrow().clone();
+        let stops: Vec<&String> = log.iter().filter(|l| l.contains(" stop ")).collect();
+        assert_eq!(stops, ["/usr/bin/systemctl stop maknae-launch@980.service"]);
+        let reload = log
+            .iter()
+            .position(|l| l == "/usr/bin/systemctl daemon-reload")
+            .unwrap();
+        let stop = log.iter().position(|l| l.contains(" stop ")).unwrap();
+        assert_eq!(stop, reload + 1, "{log:?}");
+    }
+
+    #[test]
+    fn a_start_without_the_launch_package_names_no_helper_to_stop() {
+        let r = fenced();
+        start(&r, &hobi(), &inputs(), None, || Ok(vec![980])).unwrap();
+        assert!(
+            !r.log.borrow().iter().any(|l| l.contains("maknae-launch@")),
+            "{:?}",
+            r.log.borrow()
         );
     }
 
