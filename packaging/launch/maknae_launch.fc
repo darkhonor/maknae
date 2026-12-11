@@ -1,0 +1,5 @@
+/usr/bin/maknae-launch      --  gen_context(system_u:object_r:maknae_launch_exec_t,s0)
+/etc/maknae-launch(/.*)?        gen_context(system_u:object_r:maknae_launch_etc_t,s0)
+/run/maknae-launch(/.*)?        gen_context(system_u:object_r:maknae_launch_runtime_t,s0)
+/var/run/maknae-launch(/.*)?    gen_context(system_u:object_r:maknae_launch_runtime_t,s0)
+/var/lib/maknae-launch(/.*)?    gen_context(system_u:object_r:maknae_launch_state_t,s0)

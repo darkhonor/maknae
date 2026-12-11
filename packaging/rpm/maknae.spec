@@ -45,6 +45,9 @@ Source28:       maknae-launch@.service
 Source29:       50-maknae-launch.rules
 Source30:       launch.yaml
 Source31:       maknae-launch.fapolicyd.trust
+Source32:       maknae_launch.te
+Source33:       maknae_launch.fc
+Source34:       maknae_launch.if
 
 ExclusiveArch:  x86_64
 
@@ -98,7 +101,10 @@ Requires:       catatonit
 Requires:       container-selinux
 Requires:       polkit
 %{?selinux_requires}
+Requires(post): maknae = %{version}-%{release}
+Requires(post): policycoreutils-python-utils
 Requires(preun): systemd
+Requires(postun): policycoreutils policycoreutils-python-utils
 Recommends:     cosign >= 2.5.0
 
 %description -n maknae-launch
@@ -114,8 +120,11 @@ settings in /etc/maknae-launch.
 # before checkmodule runs. A bare `checkmodule -m` does not preprocess M4.
 cp %{SOURCE4} maknae.te
 cp %{SOURCE5} maknae.fc
-make -f /usr/share/selinux/devel/Makefile maknae.pp
-bzip2 -9 maknae.pp
+cp %{SOURCE32} maknae_launch.te
+cp %{SOURCE33} maknae_launch.fc
+cp %{SOURCE34} maknae_launch.if
+make -f /usr/share/selinux/devel/Makefile maknae.pp maknae_launch.pp
+bzip2 -9 maknae.pp maknae_launch.pp
 
 %install
 # Binaries
@@ -173,6 +182,7 @@ install -D -m 0644 %{SOURCE29} %{buildroot}%{_datadir}/polkit-1/rules.d/50-makna
 install -D -m 0644 %{SOURCE30} %{buildroot}%{_sysconfdir}/maknae-launch/launch.yaml
 install -d -m 0755 %{buildroot}%{_sysconfdir}/maknae-launch/keys
 install -D -m 0644 %{SOURCE31} %{buildroot}%{_sysconfdir}/fapolicyd/trust.d/maknae-launch
+install -D -m 0644 maknae_launch.pp.bz2 %{buildroot}%{_datadir}/selinux/packages/%{selinuxtype}/maknae_launch.pp.bz2
 # audit.jsonl is not a payload file and not package-owned: %post creates it, so
 # erase keeps the trail and an upgrade never replaces the append-only inode.
 
@@ -422,6 +432,26 @@ if [ $1 -eq 0 ]; then
     fi
 fi
 
+%post -n maknae-launch
+%selinux_modules_install -s %{selinuxtype} %{_datadir}/selinux/packages/%{selinuxtype}/maknae_launch.pp.bz2
+if selinuxenabled && ! semodule -l | grep -qx maknae_launch; then
+    echo "maknae-launch: the maknae_launch SELinux module was not loaded: run semodule -X 200 -i %{_datadir}/selinux/packages/%{selinuxtype}/maknae_launch.pp.bz2" >&2
+fi
+rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 9798 relay 2>/dev/null || rc=$?
+[ "$rc" -eq 0 ] || echo "maknae-launch: tcp/9798 is not labeled maknae_relay_port_t (exit $rc); a proxied launch cannot bind its relay until it is" >&2
+restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch 2>/dev/null || :
+
+%postun -n maknae-launch
+if [ $1 -eq 0 ]; then
+    for l in $(semanage port -l -C | awk '$1=="maknae_relay_port_t" { for (i = 3; i <= NF; i++) { sub(",", "", $i); print $2 "/" $i } }'); do
+        semanage port -d -p "${l%%/*}" "${l#*/}" || echo "maknae-launch: cannot delete the port label $l: the SELinux module stays loaded until it is gone" >&2
+    done
+fi
+%selinux_modules_uninstall -s %{selinuxtype} maknae_launch
+if [ $1 -eq 0 ] && selinuxenabled && semodule -l | grep -qx maknae_launch; then
+    echo "maknae-launch: the maknae_launch SELinux module was not removed: delete each maknae_relay_port_t label (semanage port -l -C) and run semodule -X 200 -r maknae_launch" >&2
+fi
+
 %posttrans -n maknae-launch
 %selinux_relabel_post -s %{selinuxtype}
 
@@ -433,6 +463,7 @@ fi
 %config(noreplace) %attr(0644,root,root) %{_sysconfdir}/maknae-launch/launch.yaml
 %dir %attr(0755,root,root) %{_sysconfdir}/maknae-launch/keys
 %config(noreplace) %{_sysconfdir}/fapolicyd/trust.d/maknae-launch
+%{_datadir}/selinux/packages/%{selinuxtype}/maknae_launch.pp.bz2
 
 %changelog
 * Mon Aug 17 2026 Alex Ackerman <developer@maknae.io> - 0.1.0-1

@@ -78,6 +78,9 @@ install -m 0644 "$LAUNCH/maknae-launch@.service"  "$TOP/SOURCES/"
 install -m 0644 "$LAUNCH/50-maknae-launch.rules"  "$TOP/SOURCES/"
 install -m 0644 "$LAUNCH/launch.yaml"             "$TOP/SOURCES/"
 install -m 0644 "$LAUNCH/maknae-launch.fapolicyd.trust" "$TOP/SOURCES/"
+install -m 0644 "$LAUNCH/maknae_launch.te"        "$TOP/SOURCES/"
+install -m 0644 "$LAUNCH/maknae_launch.fc"        "$TOP/SOURCES/"
+install -m 0644 "$LAUNCH/maknae_launch.if"        "$TOP/SOURCES/"
 
 # --- Each package's %files vs its own manifest and asset directory ----------
 spec_files "$HERE/maknae.spec" "" >"$TOP/maknae.files"

@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo="$(cd "$(dirname "$0")/../../../.." && pwd)"
+die() { echo "FAIL: selinux-launch-policy: $*"; exit 1; }
+
+[ "$(id -u)" = 0 ] || die "run as root: the scratch store is a copy of /var/lib/selinux"
+for t in make semodule sesearch seinfo matchpathcon; do command -v "$t" >/dev/null || die "$t is not installed"; done
+[ -f /usr/share/selinux/devel/Makefile ] || die "selinux-policy-devel is not installed"
+[ -f /etc/selinux/config ] || die "/etc/selinux/config is absent"
+store="$(. /etc/selinux/config; echo "${SELINUXTYPE:-}")"
+[ -n "$store" ] && [ -d "/var/lib/selinux/$store" ] || die "no policy store for '$store'"
+
+scratch="$(mktemp -d /var/tmp/maknae-launch-policy.XXXXXXXX)"
+trap 'rm -rf -- "$scratch"' EXIT INT TERM
+root="$scratch/root"
+mkdir -p "$root/var/lib/selinux" "$root/etc/selinux"
+cp -a "/var/lib/selinux/$store" "$root/var/lib/selinux/"
+cp -a "/etc/selinux/$store" /etc/selinux/config "$root/etc/selinux/"
+grep -v '^expand-check' /etc/selinux/semanage.conf >"$scratch/semanage.conf"
+
+pass_n=0; fail_n=0
+ok()  { printf 'fixture-ok: %s\n' "$1"; pass_n=$((pass_n+1)); }
+bad() { printf 'FIXTURE-FAIL: %s\n' "$1"; fail_n=$((fail_n+1)); }
+
+build() { # $1=dir $2=extra rules appended to maknae_launch.te
+  mkdir -p "$1"
+  cp "$repo/packaging/common/maknae.te" "$repo/packaging/common/maknae.fc" \
+     "$repo/packaging/launch/maknae_launch.te" "$repo/packaging/launch/maknae_launch.fc" \
+     "$repo/packaging/launch/maknae_launch.if" "$1/" 2>/dev/null || return 1
+  printf '%s\n' "${2:-}" >>"$1/maknae_launch.te"
+  make -C "$1" -f /usr/share/selinux/devel/Makefile maknae.pp maknae_launch.pp >"$1/make.log" 2>&1
+}
+
+install() { # $1=dir $2=expand-check; prints semodule's output
+  { cat "$scratch/semanage.conf"; echo "expand-check=$2"; } >"$root/etc/selinux/semanage.conf"
+  semodule -p "$root" -s "$store" -n -X 200 -i "$1/maknae.pp" "$1/maknae_launch.pp" 2>&1
+}
+
+ours() { awk '/^neverallow check failed at / {on = ($0 ~ /\/200\/maknae_launch\/cil:/)} on' || :; }
+
+[ -f "$repo/packaging/launch/maknae_launch.te" ] || die "packaging/launch/maknae_launch.te does not exist"
+build "$scratch/clean" || die "the module does not build: $(tail -5 "$scratch/clean/make.log" 2>/dev/null)"
+found="$({ install "$scratch/clean" 1 || :; } | ours)"
+[ -z "$found" ] && ok "the module's neverallows hold over the whole policy" \
+  || bad "the module's neverallows fail: $found"
+out="$(install "$scratch/clean" 0)" || die "the module does not install into the scratch store: $out"
+pol="$(ls "$root/etc/selinux/$store/policy/policy."* | sort -V | tail -1)"
+[ -f "$pol" ] || die "the scratch store wrote no binary policy"
+
+want_types='maknae_launch_etc_t maknae_launch_exec_t maknae_launch_runtime_t maknae_launch_state_t maknae_launch_t maknae_relay_port_t'
+got_types="$(seinfo "$pol" -t | awk '$1 ~ /^maknae_(launch|relay)/ {print $1}' | sort | tr '\n' ' ' | sed 's/ $//')"
+[ "$got_types" = "$want_types" ] && ok "the module declares exactly: $want_types" \
+  || bad "the module's types are '$got_types', not '$want_types'"
+seinfo "$pol" -a domain -x | grep -qw maknae_launch_t && ok "maknae_launch_t is a domain" || bad "maknae_launch_t is not a domain"
+seinfo "$pol" -a port_type -x | grep -qw maknae_relay_port_t && ok "maknae_relay_port_t is a port type" \
+  || bad "maknae_relay_port_t is not a port type"
+
+reach() { # $1=source $2=target $3=class $4=perm
+  sesearch "$pol" -A -s "$1" -t "$2" -c "$3" -p "$4"
+}
+has() { [ -n "$(reach "$@")" ] && ok "allow $1 $2:$3 $4" || bad "no allow $1 $2:$3 $4"; }
+never() { local r; r="$(reach "$@")"; [ -z "$r" ] && ok "nothing allows $1 $2:$3 $4" || bad "$1 $2:$3 $4 is allowed: $(echo $r)"; }
+
+has maknae_launch_t maknae_proxy_port_t tcp_socket name_connect
+has maknae_launch_t maknae_relay_port_t tcp_socket name_bind
+has maknae_tool_t maknae_relay_port_t tcp_socket name_connect
+has maknaed_t maknae_launch_etc_t dir search
+for p in read open getattr; do has maknaed_t maknae_launch_etc_t file "$p"; done
+has maknae_agentd_t maknae_launch_runtime_t dir search
+has maknae_agentd_t maknae_launch_runtime_t sock_file write
+has maknae_agentd_t maknae_launch_t unix_stream_socket connectto
+has maknae_launch_t security_t file getattr
+never maknae_launch_t security_t file read
+
+connects() { sesearch "$pol" -A -s "$1" -c tcp_socket -p name_connect | grep -v ' \[ ' | awk '{print $3}' | cut -d: -f1 | sort -u | tr '\n' ' ' | sed 's/ $//'; }
+when() { sesearch "$pol" -A -s "$1" -c tcp_socket -p name_connect | grep ' \[ ' || :; }
+c="$(connects maknae_launch_t)"
+[ "$c" = maknae_proxy_port_t ] && ok "maknae_launch_t may name_connect to maknae_proxy_port_t only" \
+  || bad "maknae_launch_t may name_connect to '$c'"
+c="$(when maknae_launch_t)"
+[ "$c" = 'allow daemon auth_port_t:tcp_socket name_connect; [ daemons_use_tcp_wrapper ]:True' ] \
+  && ok "maknae_launch_t's one conditional name_connect is the daemon attribute's auth_port_t under daemons_use_tcp_wrapper" \
+  || bad "maknae_launch_t's conditional name_connect rules are '$(echo $c)'"
+c="$(connects maknae_tool_t)"
+[ "$c" = maknae_relay_port_t ] && ok "maknae_tool_t may name_connect to maknae_relay_port_t only" \
+  || bad "maknae_tool_t may name_connect to '$c'"
+c="$(when maknae_tool_t)"
+[ -z "$c" ] && ok "maknae_tool_t has no conditional name_connect" || bad "maknae_tool_t's conditional name_connect rules are '$(echo $c)'"
+
+for p in ptrace signal sigkill sigstop sigchld transition dyntransition setexec; do
+  never maknae_agentd_t maknae_launch_t process "$p"
+done
+for t in maknae_launch_runtime_t maknae_launch_state_t maknae_launch_etc_t maknae_launch_exec_t; do
+  for c in file lnk_file sock_file; do
+    for p in create write append unlink rename setattr link; do
+      [ "$t/$c/$p" = maknae_launch_runtime_t/sock_file/write ] && continue
+      never maknae_agentd_t "$t" "$c" "$p"
+    done
+  done
+done
+for t in maknae_launch_runtime_t maknae_launch_state_t maknae_launch_etc_t; do
+  for p in add_name remove_name write reparent rmdir; do never maknae_agentd_t "$t" dir "$p"; done
+done
+
+tt="$(sesearch "$pol" -T -s init_t -t var_run_t -c dir -D maknae_launch_runtime_t)"
+grep -Eq '^type_transition init_t var_run_t:dir maknae_launch_runtime_t "?maknae-launch"?;$' <<<"$tt" && ok "init_t creates /run/maknae-launch as maknae_launch_runtime_t" \
+  || bad "no init_t var_run_t:dir transition to maknae_launch_runtime_t named maknae-launch: '$tt'"
+
+fc="$root/etc/selinux/$store/contexts/files/file_contexts"
+label() { matchpathcon -f "$fc" "$1" | awk '{print $2}' | cut -d: -f3; }
+while read -r path want; do
+  got="$(label "$path")"
+  [ "$got" = "$want" ] && ok "$path is $want" || bad "$path is '$got', not $want"
+done <<'PATHS'
+/usr/bin/maknae-launch maknae_launch_exec_t
+/etc/maknae-launch maknae_launch_etc_t
+/etc/maknae-launch/launch.yaml maknae_launch_etc_t
+/etc/maknae-launch/keys/site.pub maknae_launch_etc_t
+/etc/maknae-launch/tls maknae_launch_etc_t
+/run/maknae-launch maknae_launch_runtime_t
+/run/maknae-launch/1000/launch.sock maknae_launch_runtime_t
+/var/lib/maknae-launch maknae_launch_state_t
+/var/lib/maknae-launch/1000/storage maknae_launch_state_t
+/etc/maknae maknae_etc_t
+PATHS
+
+[ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
+cases=$pass_n
+
+violation() { # $1=name $2=rule $3=source $4=class
+  local d="$scratch/v-$1" out
+  build "$d" "$2" || { bad "violation $1: does not build: $(tail -3 "$d/make.log")"; return; }
+  out="$({ install "$d" 1 || :; } | ours)"
+  grep -Eq "^ *\(neverallow $3 [a-z0-9_]+ \($4 " <<<"$out" \
+    && ok "violation $1: '$2' trips $(grep -Eo "^ *\(neverallow $3 [a-z0-9_]+ \($4 " <<<"$out" | head -1 | sed 's/^ *//')" \
+    || bad "violation $1: '$2' trips no maknae_launch neverallow on $3 $4: $(echo $out | head -c 300)"
+}
+require='gen_require(` type http_port_t; '"'"')'
+violation process 'allow maknae_agentd_t maknae_launch_t:process signal;' maknae_agentd_t process
+violation file 'allow maknae_agentd_t maknae_launch_state_t:file write;' maknae_agentd_t file
+violation lnk-exec 'allow maknae_agentd_t maknae_launch_exec_t:lnk_file create;' maknae_agentd_t lnk_file
+violation runtime-sock 'allow maknae_agentd_t maknae_launch_runtime_t:sock_file unlink;' maknae_agentd_t sock_file
+violation etc-sock 'allow maknae_agentd_t maknae_launch_etc_t:sock_file write;' maknae_agentd_t sock_file
+violation dir 'allow maknae_agentd_t maknae_launch_runtime_t:dir add_name;' maknae_agentd_t dir
+violation launch-connect "$require allow maknae_launch_t http_port_t:tcp_socket name_connect;" maknae_launch_t tcp_socket
+violation tool-connect "$require allow maknae_tool_t http_port_t:tcp_socket name_connect;" maknae_tool_t tcp_socket
+[ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
+
+echo "PASS: selinux-launch-policy: $cases cases, and $((pass_n - cases)) violations each trip a neverallow"
