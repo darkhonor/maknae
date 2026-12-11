@@ -4162,6 +4162,30 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn off_root_the_host_start_is_refused_at_its_first_drop_in_and_runs_nothing() {
+        if running_as_root() {
+            return;
+        }
+        let r = super::super::agent_fence::tests::Nft::serving(String::new());
+        let account = agent_unit::ServiceAccount {
+            name: "hobi-svc".into(),
+            uid: 990,
+            gid: 991,
+            home: "/home/hobi-svc".into(),
+        };
+        let e = start_instance(
+            &r,
+            &hobi_id(),
+            &account,
+            &super::super::agent_fence::tests::inputs(),
+        )
+        .unwrap_err();
+        assert!(matches!(e, EnrollError::Io { .. }), "{e:?}");
+        assert!(r.log.borrow().is_empty());
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn started_in(tag: &str, installed: bool, seed: impl FnOnce(&Path)) -> (Scratch, Vec<String>) {
         use super::super::agent_fence::tests::{inputs, listing, Nft};
         let (dir, units) = scratch_anchor(tag);
