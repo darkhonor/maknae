@@ -61,5 +61,10 @@ mod tests {
         }
         let t = tempfile::tempdir().unwrap();
         assert!(ready(Some(t.path().join("absent").into_os_string())).is_err());
+        let long = "n".repeat(200);
+        for at in [format!("@{long}"), format!("/{long}")] {
+            let e = ready(Some(at.clone().into())).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{at}");
+        }
     }
 }
