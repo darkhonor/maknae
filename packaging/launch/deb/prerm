@@ -4,11 +4,13 @@ set -e
 case "$1" in
     remove)
         rc=0
+        systemctl mask --runtime 'maknae-launch@.service' || rc=1
         systemctl stop 'maknae-launch@*.service' 'maknae-launch-runtime@*.service' || rc=1
         left="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'maknae-launch@*.service' 'maknae-launch-runtime@*.service')" || rc=1
         left="$(printf '%s\n' "$left" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-launch(-runtime)?@/) {printf "%s%s", s, $i; s=" "; break}}')"
         if [ "$rc" -ne 0 ] || [ -n "$left" ]; then
-            echo "maknae-launch: the launch helpers did not stop (${left:-the stop or the listing failed}); removal is aborted" >&2
+            systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+            echo "maknae-launch: the launch helpers did not stop (${left:-the mask, the stop or the listing failed}); removal is aborted" >&2
             exit 1
         fi
         ;;

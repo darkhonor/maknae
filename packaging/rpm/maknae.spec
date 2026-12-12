@@ -423,11 +423,13 @@ fi
 %preun -n maknae-launch
 if [ $1 -eq 0 ]; then
     rc=0
+    systemctl mask --runtime 'maknae-launch@.service' || rc=1
     systemctl stop 'maknae-launch@*.service' || rc=1
     left="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'maknae-launch@*.service')" || rc=1
     left="$(printf '%%s\n' "$left" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-launch@/) {printf "%%s%%s", s, $i; s=" "; break}}')"
     if [ "$rc" -ne 0 ] || [ -n "$left" ]; then
-        echo "maknae-launch: the launch helpers did not stop (${left:-the stop or the listing failed}); the erase is aborted" >&2
+        systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+        echo "maknae-launch: the launch helpers did not stop (${left:-the mask, the stop or the listing failed}); the erase is aborted" >&2
         exit 1
     fi
 fi
@@ -454,6 +456,9 @@ fi
 %selinux_modules_uninstall -s %{selinuxtype} maknae_launch
 if [ $1 -eq 0 ] && selinuxenabled && semodule -l | grep -qx maknae_launch; then
     echo "maknae-launch: the maknae_launch SELinux module was not removed: delete each maknae_relay_port_t label (semanage port -l -C) and run semodule -X 200 -r maknae_launch" >&2
+fi
+if [ $1 -eq 0 ]; then
+    systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked until reboot: run systemctl unmask --runtime maknae-launch@.service" >&2
 fi
 
 %posttrans -n maknae-launch
