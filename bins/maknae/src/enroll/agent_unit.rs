@@ -894,7 +894,7 @@ mod tests {
             keyed(DEB_RUNTIME, "Environment"),
             ["MAKNAE_LAUNCH_RUNTIME_DIR=/run/user/%i/maknae-launch"]
         );
-        assert_eq!(keyed(DEB_RUNTIME, "ReadWritePaths"), ["/run/user/%i"]);
+        assert!(keyed(DEB_RUNTIME, "ReadWritePaths").is_empty());
         assert_eq!(
             keyed(DEB_RUNTIME, "ExecStartPre"),
             ["/usr/bin/mkdir -p -m 0700 /run/user/%i/maknae-launch"]
