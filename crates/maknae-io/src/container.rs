@@ -1,6 +1,7 @@
 //! The host's view of a started container: what a path reaches inside its root, and the
 //! rootless runtime's pause process (#807).
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -16,6 +17,7 @@ use crate::checks::TargetRequired;
 const TMPFS_MAGIC: i128 = 0x0102_1994;
 const MAX_PID_FILE: u64 = 32;
 const MAX_COMM: usize = 64;
+const MAX_MOUNTINFO: usize = 4 << 20;
 const FINAL: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +70,48 @@ pub fn reach(pid: u32, path: &Path) -> io::Result<Reached> {
         id: (st.st_dev, st.st_ino),
         tmpfs: i128::from(fs.f_type) == TMPFS_MAGIC,
     })
+}
+
+/// The device of every mount in the calling process's mount namespace.
+pub fn mount_devices() -> io::Result<BTreeSet<u64>> {
+    let fd = rustix::fs::openat(
+        CWD,
+        "/proc/self/mountinfo",
+        OFlags::RDONLY.union(OFlags::CLOEXEC),
+        Mode::empty(),
+    )?;
+    devices_in(&read_at_most(&fd, MAX_MOUNTINFO)?)
+}
+
+fn read_at_most(fd: &OwnedFd, max: usize) -> io::Result<Vec<u8>> {
+    let mut text = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = rustix::io::read(fd, &mut buf)?;
+        if n == 0 {
+            return Ok(text);
+        }
+        if text.len() + n > max {
+            return Err(invalid("the mount table is too large"));
+        }
+        text.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn devices_in(text: &[u8]) -> io::Result<BTreeSet<u64>> {
+    let number = |n: &str| n.parse::<u32>().map_err(|_| invalid("not a mount table"));
+    text.split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (major, minor) = line
+                .split(|b| *b == b' ')
+                .nth(2)
+                .and_then(|f| std::str::from_utf8(f).ok())
+                .and_then(|f| f.split_once(':'))
+                .ok_or_else(|| invalid("not a mount table"))?;
+            Ok(rustix::fs::makedev(number(major)?, number(minor)?))
+        })
+        .collect()
 }
 
 fn pid_in(text: &[u8]) -> io::Result<Pid> {
@@ -167,6 +211,38 @@ mod tests {
 
     fn own() -> u32 {
         std::process::id()
+    }
+
+    #[test]
+    fn the_mounts_of_this_namespace_are_listed_by_device() {
+        let devices = mount_devices().unwrap();
+        for path in ["/", "/proc", "/dev/shm"] {
+            let dev = std::fs::metadata(path).unwrap().dev();
+            assert!(devices.contains(&dev), "{path}");
+        }
+        let text = b"36 35 98:0 / /mnt rw - ext3 /dev/root rw\n37 36 0:52 /x /y rw shared:1 - tmpfs tmpfs rw\n";
+        assert_eq!(
+            devices_in(text).unwrap(),
+            [rustix::fs::makedev(98, 0), rustix::fs::makedev(0, 52)].into()
+        );
+        for bad in [
+            &b"36 35\n"[..],
+            b"36 35 98 / /\n",
+            b"36 35 x:0 / /\n",
+            b"36 35 0:y / /\n",
+        ] {
+            assert!(devices_in(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_mount_table_past_its_bound_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("table");
+        std::fs::write(&path, vec![b'x'; 20_000]).unwrap();
+        let open = || OwnedFd::from(std::fs::File::open(&path).unwrap());
+        assert_eq!(read_at_most(&open(), 20_000).unwrap().len(), 20_000);
+        assert!(read_at_most(&open(), 19_999).is_err());
     }
 
     #[test]

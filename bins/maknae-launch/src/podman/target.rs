@@ -36,6 +36,7 @@ use maknae_launch_gate::CutHandle;
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_proto::{WireAttr, WireObligation};
 use maknae_security::tool_launch;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -62,6 +63,7 @@ const STATE: &str = "{{.State.Status}} {{.State.StartedAt.IsZero}} {{.State.Exit
 
 pub trait Proc: Send + Sync {
     fn reach(&self, pid: u32, path: &Path) -> io::Result<Reached>;
+    fn mount_devices(&self) -> io::Result<BTreeSet<u64>>;
     fn end_pause(&self, pid_file: &Path) -> io::Result<bool>;
     fn pause_alive(&self, pid_file: &Path) -> io::Result<bool>;
     /// Moves the process `pid_file` names into `into`, if its `comm` is one of `comms`.
@@ -93,6 +95,7 @@ mod fake {
         no_conmon: bool,
         live_pause: bool,
         pause_checked: Mutex<Vec<PathBuf>>,
+        devices: Mutex<BTreeSet<u64>>,
     }
 
     impl Default for RecordingProc {
@@ -115,7 +118,12 @@ mod fake {
                 no_conmon: false,
                 live_pause: false,
                 pause_checked: Mutex::default(),
+                devices: Mutex::default(),
             }
+        }
+
+        pub fn set_mount_devices(&self, devices: BTreeSet<u64>) {
+            *self.devices.lock().unwrap_or_else(PoisonError::into_inner) = devices;
         }
 
         pub fn with_live_pause(mut self) -> Self {
@@ -174,6 +182,14 @@ mod fake {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((pid, path.to_path_buf()));
             (self.respond)(pid, path)
+        }
+
+        fn mount_devices(&self) -> io::Result<BTreeSet<u64>> {
+            Ok(self
+                .devices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone())
         }
 
         fn pause_alive(&self, pid_file: &Path) -> io::Result<bool> {
@@ -1257,8 +1273,10 @@ impl Podman {
                 }
             }
         }
+        let host = proc.mount_devices()?;
         for at in [CONTAINER_HOME, "/tmp"] {
-            if !proc.reach(pid, Path::new(at))?.tmpfs {
+            let reached = proc.reach(pid, Path::new(at))?;
+            if !reached.tmpfs || host.contains(&reached.id.0) {
                 return Ok(false);
             }
         }
@@ -1424,7 +1442,7 @@ mod tests {
     use maknae_proto::{InvocationId, LaunchSeq, LauncherId};
     use std::collections::BTreeMap;
     use std::os::fd::{AsFd, OwnedFd};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::Mutex;
 
     const UNIT: &str = "/user.slice/maknae-launch@1000.service";
@@ -1516,6 +1534,18 @@ mod tests {
     }
 
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn shm() -> u64 {
+        std::fs::metadata("/dev/shm").unwrap().dev()
+    }
+
+    /// The bench stands `/dev/shm` in for each tmpfs `podman create` names, so it is taken out
+    /// of the helper's mounts.
+    fn stand_in_unmounted() -> BTreeSet<u64> {
+        let mut devices = maknae_io::container::mount_devices().unwrap();
+        assert!(devices.remove(&shm()));
+        devices
+    }
 
     fn bench() -> Bench {
         bench_with(Duration::ZERO)
@@ -1656,6 +1686,7 @@ mod tests {
                 maknae_io::container::reach(own, &host)
             }))
         };
+        proc.set_mount_devices(stand_in_unmounted());
         let site = Arc::new(Mutex::new(LaunchFile {
             allow_unencrypted_swap: false,
             images: maknae_config::ImageChecks {
@@ -2627,16 +2658,40 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_mount_mismatch_removes_the_container_and_refuses() {
         type Swap = fn(&Bench) -> (PathBuf, PathBuf);
-        let cases: [(&str, Swap); 4] = [
-            ("workspace", |b| (b.ws.clone(), b.rig.work_dir("elsewhere"))),
-            ("credentials", |b| {
-                (CONTAINER_CREDENTIALS.into(), b.ws.clone())
-            }),
-            ("home", |b| (CONTAINER_HOME.into(), b.ws.clone())),
-            ("tmp", |b| ("/tmp".into(), b.ws.clone())),
+        type Mounted = fn() -> BTreeSet<u64>;
+        let unmounted: Mounted = stand_in_unmounted;
+        let cases: [(&str, Swap, Mounted); 7] = [
+            (
+                "workspace",
+                |b| (b.ws.clone(), b.rig.work_dir("elsewhere")),
+                unmounted,
+            ),
+            (
+                "credentials",
+                |b| (CONTAINER_CREDENTIALS.into(), b.ws.clone()),
+                unmounted,
+            ),
+            ("home", |b| (CONTAINER_HOME.into(), b.ws.clone()), unmounted),
+            ("tmp", |b| ("/tmp".into(), b.ws.clone()), unmounted),
+            (
+                "home not tmpfs",
+                |_| (CONTAINER_HOME.into(), "/proc".into()),
+                BTreeSet::new,
+            ),
+            (
+                "tmp not tmpfs",
+                |_| ("/tmp".into(), "/proc".into()),
+                BTreeSet::new,
+            ),
+            (
+                "a tmpfs the helper holds",
+                |_| (CONTAINER_HOME.into(), "/dev/shm".into()),
+                || [shm()].into(),
+            ),
         ];
-        for (what, swap) in cases {
+        for (what, swap, mounted) in cases {
             let b = bench();
+            b.proc.set_mount_devices(mounted());
             let r = b.request(&[], true);
             let (at, to) = swap(&b);
             b.overrides.lock().unwrap().insert(at, to);
