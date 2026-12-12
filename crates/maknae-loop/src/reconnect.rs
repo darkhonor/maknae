@@ -127,7 +127,7 @@ impl<S: StartHelper> ReconnectingLauncher<S> {
             return Err(first);
         }
         let deadline = Instant::now() + HELPER_START_WAIT;
-        let mut next_probe = Instant::now() + CONNECT_POLL;
+        let mut next_probe = Instant::now();
         let mut last = LaunchError::NoHelper;
         let outcome = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -307,7 +307,9 @@ mod tests {
 
     async fn open<S: StartHelper>(socket: PathBuf, start: S) -> ReconnectingLauncher<S> {
         let mut l = ReconnectingLauncher::unconnected(socket, start);
-        let _ = l.reconnect(true).await;
+        let _ = tokio::time::timeout(HELPER_START_WAIT * 4, l.reconnect(true))
+            .await
+            .expect("the wait ends");
         l
     }
 
@@ -462,7 +464,7 @@ mod tests {
         assert!(l.held.is_none());
         let probes = starts.probes.load(Ordering::SeqCst);
         let most = HELPER_START_WAIT.as_millis() / PROBE_EVERY.as_millis();
-        assert!(probes >= 1 && probes as u128 <= most, "{probes} probes");
+        assert_eq!(probes as u128, most);
     }
 
     #[tokio::test(start_paused = true)]
