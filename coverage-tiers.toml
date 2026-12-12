@@ -864,6 +864,10 @@ path = "bins/maknae-egress/src/test_frames.rs"
 why = "#168: test-only frame fixtures shared by serve.rs's and minting.rs's test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared under `#[cfg(test)]` in main.rs, so it has no production regions"
 
 [[t3]]
+path = "bins/maknae-launch/src/fixture.rs"
+why = "#824: test-only fixtures that set their own file modes, so maknae-launch's module test suites pass at any umask; declared under `#[cfg(test)]` in lib.rs and `#![cfg(test)]` in the file, so it has no production regions"
+
+[[t3]]
 path = "crates/maknae-deputy/src/mint/testutil.rs"
 why = "#168: test-only fixtures (the egress directory and agent key files) shared by recipient.rs's and minter.rs's test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared under `#[cfg(test)]` in mint/mod.rs, so it has no production regions"
 
