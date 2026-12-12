@@ -68,6 +68,7 @@ mod linux {
     fn booted(r: &Rig, dir: &Path) -> Booted {
         boot(
             dir,
+            dir,
             &r.state_dir(),
             &LaunchFile::default(),
             &[],
@@ -1082,11 +1083,30 @@ mod linux {
         tmpfs: bool,
         gate: GateInputs,
     ) -> Result<Booted, BootError> {
-        boot(dir, &r.state_dir(), &site, swaps, tmpfs, gate)
+        boot(dir, dir, &r.state_dir(), &site, swaps, tmpfs, gate)
     }
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn boot_binds_the_socket_in_the_socket_dir_and_nothing_in_the_runtime_dir() {
+        let r = rig();
+        let runtime = private_dir();
+        let socket = private_dir();
+        let _booted = boot(
+            runtime.path(),
+            socket.path(),
+            &r.state_dir(),
+            &LaunchFile::default(),
+            &[],
+            true,
+            inputs(&r),
+        )
+        .expect("a boot");
+        assert!(socket.path().join(SOCKET).exists());
+        assert_eq!(std::fs::read_dir(runtime.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -1337,7 +1357,7 @@ mod linux {
             true,
             inputs(&r),
         );
-        assert!(matches!(got, Err(BootError::RuntimeDir(_))));
+        assert!(matches!(got, Err(BootError::SocketDir(_))));
         let dir = private_dir();
         std::fs::set_permissions(r.state_dir(), std::fs::Permissions::from_mode(0o750)).unwrap();
         let got = boot_with(&r, dir.path(), LaunchFile::default(), &[], true, inputs(&r));
@@ -1375,7 +1395,7 @@ mod linux {
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
-            "maknae-launch: refusing to start: usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--no-idle-exit]\n"
+            "maknae-launch: refusing to start: usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]\n"
         );
     }
 

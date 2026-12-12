@@ -25,6 +25,8 @@ deb_stage() { # the launch DEB payload as build-deb.sh stages it, in $d
   echo /etc/maknae-launch/launch.yaml >"$d/DEBIAN/conffiles"
   : >"$d/usr/bin/maknae-launch"
   cp "$l/maknae-launch@.service" "$d/usr/lib/systemd/system/"
+  mkdir -p "$d/usr/lib/systemd/system/maknae-launch@.service.d"
+  cp "$l/deb/maknae-launch-runtime.conf" "$d/usr/lib/systemd/system/maknae-launch@.service.d/"
   cp "$l/50-maknae-launch.rules" "$d/usr/share/polkit-1/rules.d/"
   cp "$l/deb/launch.yaml" "$d/etc/maknae-launch/launch.yaml"
 }

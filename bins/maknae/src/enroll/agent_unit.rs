@@ -69,10 +69,10 @@ pub(crate) fn agent_wants_launch(uid: u32) -> String {
     format!("[Unit]\nWants={unit}\nAfter={unit}\n")
 }
 
-pub(crate) fn launch_binds_agent(agent: &AgentId, uid: u32, home: &str) -> String {
+pub(crate) fn launch_binds_agent(agent: &AgentId, home: &str) -> String {
     let id = agent.as_str();
     format!(
-        "[Unit]\nBindsTo={}\nRequires=maknae-agent-fence@{id}.service\nAfter=maknae-agent-fence@{id}.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths={home}\nExecStart=\nExecStart=/usr/bin/maknae-launch --runtime-dir /run/maknae-launch/{uid} --state-dir /var/lib/maknae-launch/{uid} --no-idle-exit\n",
+        "[Unit]\nBindsTo={}\nRequires=maknae-agent-fence@{id}.service\nAfter=maknae-agent-fence@{id}.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths={home}\nEnvironment=MAKNAE_LAUNCH_FLAGS=--no-idle-exit\n",
         unit_name(agent)
     )
 }
@@ -108,7 +108,7 @@ pub(crate) fn place_launch_drop_ins(
     write(
         &launch_drop_in_dir(uid),
         HELPER_DROP_IN_FILE,
-        &launch_binds_agent(agent, uid, home),
+        &launch_binds_agent(agent, home),
     )?;
     Ok(stale)
 }
@@ -817,29 +817,76 @@ mod tests {
 
     #[test]
     fn the_helper_is_bound_to_the_agent_after_its_fence_and_never_idles_out() {
-        let d = launch_binds_agent(&hobi(), 990, "/home/hobi-svc");
+        let d = launch_binds_agent(&hobi(), "/home/hobi-svc");
         for line in [
             "BindsTo=maknae-agent@hobi.service",
             "Requires=maknae-agent-fence@hobi.service",
             "After=maknae-agent-fence@hobi.service",
             "Restart=always",
             "StartLimitBurst=5",
-            "--no-idle-exit",
-            "--runtime-dir /run/maknae-launch/990",
+            "Environment=MAKNAE_LAUNCH_FLAGS=--no-idle-exit",
         ] {
             assert!(d.contains(line), "{line}");
         }
         assert_eq!(
             d,
-            "[Unit]\nBindsTo=maknae-agent@hobi.service\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths=/home/hobi-svc\nExecStart=\nExecStart=/usr/bin/maknae-launch --runtime-dir /run/maknae-launch/990 --state-dir /var/lib/maknae-launch/990 --no-idle-exit\n"
+            "[Unit]\nBindsTo=maknae-agent@hobi.service\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths=/home/hobi-svc\nEnvironment=MAKNAE_LAUNCH_FLAGS=--no-idle-exit\n"
         );
+    }
+
+    const LAUNCH_UNIT: &str = include_str!("../../../../packaging/launch/maknae-launch@.service");
+    const DEB_RUNTIME: &str =
+        include_str!("../../../../packaging/launch/deb/maknae-launch-runtime.conf");
+
+    fn keyed(text: &'static str, key: &str) -> Vec<&'static str> {
+        text.lines()
+            .filter_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            .collect()
+    }
+
+    #[test]
+    fn only_the_package_unit_composes_the_helpers_command_line() {
+        assert_eq!(
+            keyed(LAUNCH_UNIT, "ExecStart"),
+            ["/usr/bin/maknae-launch --runtime-dir ${MAKNAE_LAUNCH_RUNTIME_DIR} --socket-dir /run/maknae-launch/%i --state-dir /var/lib/maknae-launch/%i $MAKNAE_LAUNCH_FLAGS"]
+        );
+        assert_eq!(
+            keyed(LAUNCH_UNIT, "Environment"),
+            ["MAKNAE_LAUNCH_RUNTIME_DIR=/run/maknae-launch/%i"]
+        );
+        assert!(keyed(DEB_RUNTIME, "ExecStart").is_empty());
+        let d = launch_binds_agent(&hobi(), "/home/hobi-svc");
+        assert!(!d.contains("ExecStart"), "{d}");
+        assert_eq!(
+            Path::new("/run/maknae-launch/990").join("launch.sock"),
+            maknae_loop::reconnect::helper_socket(990)
+        );
+    }
+
+    #[test]
+    fn a_debian_helper_keeps_podman_under_the_users_runtime_dir() {
+        assert_eq!(
+            keyed(DEB_RUNTIME, "Requires"),
+            ["user-runtime-dir@%i.service"]
+        );
+        assert_eq!(keyed(DEB_RUNTIME, "After"), ["user-runtime-dir@%i.service"]);
+        assert_eq!(
+            keyed(DEB_RUNTIME, "Environment"),
+            ["MAKNAE_LAUNCH_RUNTIME_DIR=/run/user/%i/maknae-launch"]
+        );
+        assert_eq!(keyed(DEB_RUNTIME, "ReadWritePaths"), ["/run/user/%i"]);
+        assert_eq!(
+            keyed(DEB_RUNTIME, "ExecStartPre"),
+            ["/usr/bin/mkdir -p -m 0700 /run/user/%i/maknae-launch"]
+        );
+        assert!(!LAUNCH_UNIT.contains("/run/user"));
     }
 
     #[test]
     fn the_agent_helper_may_write_the_agent_home_under_the_read_only_system() {
         let template = include_str!("../../../../packaging/launch/maknae-launch@.service");
         assert!(template.lines().any(|l| l == "ProtectSystem=strict"));
-        let d = launch_binds_agent(&hobi(), 990, "/var/lib/maknae-agents/hobi");
+        let d = launch_binds_agent(&hobi(), "/var/lib/maknae-agents/hobi");
         let service = d.split_once("[Service]\n").unwrap().1;
         assert_eq!(
             service
@@ -885,7 +932,7 @@ mod tests {
             root,
             &launch_drop_in_dir(uid),
             HELPER_DROP_IN_FILE,
-            &launch_binds_agent(agent, uid, HOME),
+            &launch_binds_agent(agent, HOME),
         )
         .unwrap();
     }
@@ -907,7 +954,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(helper_conf(&dir, 990)).unwrap(),
-            launch_binds_agent(&hobi(), 990, HOME)
+            launch_binds_agent(&hobi(), HOME)
         );
         assert_eq!(
             r.log.borrow()[..3],
@@ -1010,7 +1057,7 @@ mod tests {
         std::fs::write(
             dir.join("maknae-launch@x.service.d")
                 .join(HELPER_DROP_IN_FILE),
-            launch_binds_agent(&hobi(), 1, HOME),
+            launch_binds_agent(&hobi(), HOME),
         )
         .unwrap();
         std::fs::write(dir.join("maknae-launch@7.service.d"), "").unwrap();
@@ -1132,7 +1179,7 @@ mod tests {
         assert!(!dir.join(launch_drop_in_dir(980)).exists());
         assert_eq!(
             std::fs::read_to_string(helper_conf(&dir, 990)).unwrap(),
-            launch_binds_agent(&hobi(), 990, HOME)
+            launch_binds_agent(&hobi(), HOME)
         );
         assert_eq!(
             std::fs::read_to_string(agent_launch_conf(&dir)).unwrap(),

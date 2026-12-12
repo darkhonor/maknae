@@ -805,6 +805,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
     let runtime = private();
     let booted = boot(
         runtime.path(),
+        runtime.path(),
         &rig.state_dir(),
         &LaunchFile::default(),
         &[],

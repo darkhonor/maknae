@@ -1000,6 +1000,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
     let state = private();
     let booted = boot(
         runtime.path(),
+        runtime.path(),
         state.path(),
         &LaunchFile::default(),
         &[],

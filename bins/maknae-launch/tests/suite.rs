@@ -42,6 +42,7 @@ mod linux {
         let boot_once = || {
             boot(
                 runtime.path(),
+                runtime.path(),
                 &r.state_dir(),
                 &LaunchFile::default(),
                 &[],

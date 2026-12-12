@@ -4261,7 +4261,7 @@ pub(crate) mod tests {
             (
                 agent_unit::launch_drop_in_dir(990),
                 agent_unit::HELPER_DROP_IN_FILE.to_string(),
-                agent_unit::launch_binds_agent(&hobi_id(), 990, &account.home),
+                agent_unit::launch_binds_agent(&hobi_id(), &account.home),
             ),
         ] {
             assert_eq!(
@@ -4290,7 +4290,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(
                 dir.join(agent_unit::HELPER_DROP_IN_FILE),
-                agent_unit::launch_binds_agent(&hobi_id(), 980, "/home/hobi"),
+                agent_unit::launch_binds_agent(&hobi_id(), "/home/hobi"),
             )
             .unwrap();
         };
@@ -4313,7 +4313,7 @@ pub(crate) mod tests {
                 (
                     agent_unit::launch_drop_in_dir(990),
                     agent_unit::HELPER_DROP_IN_FILE,
-                    agent_unit::launch_binds_agent(&hobi_id(), 990, "/home/hobi"),
+                    agent_unit::launch_binds_agent(&hobi_id(), "/home/hobi"),
                 ),
             ] {
                 std::fs::create_dir_all(d.join(&dir)).unwrap();

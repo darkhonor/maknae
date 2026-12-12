@@ -8,7 +8,8 @@ RuntimeDirectory=maknae-launch/%i
 RuntimeDirectoryMode=0700
 StateDirectory=maknae-launch/%i
 StateDirectoryMode=0700
-ExecStart=/usr/bin/maknae-launch --runtime-dir /run/maknae-launch/%i --state-dir /var/lib/maknae-launch/%i
+Environment=MAKNAE_LAUNCH_RUNTIME_DIR=/run/maknae-launch/%i
+ExecStart=/usr/bin/maknae-launch --runtime-dir ${MAKNAE_LAUNCH_RUNTIME_DIR} --socket-dir /run/maknae-launch/%i --state-dir /var/lib/maknae-launch/%i $MAKNAE_LAUNCH_FLAGS
 TimeoutStartSec=120
 Delegate=yes
 OOMPolicy=continue

@@ -46,7 +46,7 @@ pub enum BootError {
     Agents(ConfigError),
     NotAnAgent(u32),
     Gate(GateError),
-    RuntimeDir(IoError),
+    SocketDir(IoError),
     Live(PathBuf),
     Probe(PathBuf, io::Error),
     Bind(io::Error),
@@ -92,9 +92,9 @@ impl std::fmt::Display for BootError {
                 f,
                 "the state directory cannot be opened ({e:?}); it must be owned by this uid and private to it"
             ),
-            BootError::RuntimeDir(e) => write!(
+            BootError::SocketDir(e) => write!(
                 f,
-                "the runtime directory cannot be used ({e}); it must be owned by this uid and private to it"
+                "the socket directory cannot be used ({e}); it must be owned by this uid and private to it"
             ),
             BootError::Live(path) => write!(
                 f,
@@ -159,6 +159,7 @@ pub fn selinux(enforce: &Path) -> Result<bool, BootError> {
 
 pub fn boot(
     runtime_dir: &Path,
+    socket_dir: &Path,
     state_dir: &Path,
     site: &LaunchFile,
     swaps: &[SwapDevice],
@@ -192,7 +193,7 @@ pub fn boot(
         gate.clock,
     )
     .map_err(BootError::Gate)?;
-    let listener = bind(runtime_dir)?;
+    let listener = bind(socket_dir)?;
     Ok(Booted {
         gate: Arc::new(opened),
         listener,
@@ -565,19 +566,19 @@ fn agents_for(
 /// A socket left by a helper that is gone is removed; one a running helper answers on, or one
 /// that cannot be probed, is not.
 /// The mode is set on the socket before it is bound, so the entry never exists wider.
-fn bind(runtime_dir: &Path) -> Result<UnixListener, BootError> {
+fn bind(socket_dir: &Path) -> Result<UnixListener, BootError> {
     let dir = maknae_io::open_anchor(
-        runtime_dir,
+        socket_dir,
         AnchorRequired {
             owner: Some(maknae_io::effective_uid()),
             mode_mask: Some(0o077),
         },
         StrategyPref::Auto,
     )
-    .map_err(BootError::RuntimeDir)?;
+    .map_err(BootError::SocketDir)?;
     let name = OsStr::new(SOCKET);
-    let path = runtime_dir.join(SOCKET);
-    if let Some(entry) = dir.entry_identity(name).map_err(BootError::RuntimeDir)? {
+    let path = socket_dir.join(SOCKET);
+    if let Some(entry) = dir.entry_identity(name).map_err(BootError::SocketDir)? {
         match UnixStream::connect(&path) {
             Ok(_) => return Err(BootError::Live(path)),
             Err(e)
@@ -588,7 +589,7 @@ fn bind(runtime_dir: &Path) -> Result<UnixListener, BootError> {
             Err(e) => return Err(BootError::Probe(path, e)),
         }
         dir.remove_socket_if(name, entry)
-            .map_err(BootError::RuntimeDir)?;
+            .map_err(BootError::SocketDir)?;
     }
     listen(&path).map_err(BootError::Bind)
 }
@@ -627,12 +628,14 @@ pub fn open_dir(flag: &'static str, given: &Path, uid: u32) -> Result<Anchor, Bo
 #[derive(Debug, PartialEq, Eq)]
 pub struct Dirs {
     pub runtime: PathBuf,
+    pub socket: PathBuf,
     pub state: PathBuf,
     pub idle: Option<Duration>,
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Dirs, String> {
     let mut runtime = None;
+    let mut socket = None;
     let mut state = None;
     let mut idle = Some(crate::serve::IDLE_EXIT);
     let mut args = args.into_iter();
@@ -643,6 +646,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Dirs, String
                 continue;
             }
             "--runtime-dir" => &mut runtime,
+            "--socket-dir" => &mut socket,
             "--state-dir" => &mut state,
             _ => return Err(format!("unknown argument '{flag}'; {USAGE}")),
         };
@@ -651,6 +655,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Dirs, String
     }
     match (runtime, state) {
         (Some(runtime), Some(state)) => Ok(Dirs {
+            socket: socket.unwrap_or_else(|| runtime.clone()),
             runtime,
             state,
             idle,
@@ -659,7 +664,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Dirs, String
     }
 }
 
-const USAGE: &str = "usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--no-idle-exit]";
+const USAGE: &str =
+    "usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]";
 
 /// A uid is an agent's when its account is in `maknae-agents`; a host with no such group has
 /// no agents.
@@ -697,6 +703,7 @@ mod tests {
             parse_args(args(&["--state-dir", "/s", "--runtime-dir", "/r"])),
             Ok(Dirs {
                 runtime: "/r".into(),
+                socket: "/r".into(),
                 state: "/s".into(),
                 idle: Some(crate::serve::IDLE_EXIT),
             })
@@ -728,6 +735,7 @@ mod tests {
                 parse_args(args(given)),
                 Ok(Dirs {
                     runtime: "/r".into(),
+                    socket: "/r".into(),
                     state: "/s".into(),
                     idle: None,
                 }),
@@ -740,7 +748,37 @@ mod tests {
         );
         assert_eq!(
             USAGE,
-            "usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--no-idle-exit]"
+            "usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]"
+        );
+    }
+
+    #[test]
+    fn the_socket_dir_is_given_apart_from_the_runtime_dir() {
+        assert_eq!(
+            parse_args(args(&[
+                "--runtime-dir",
+                "/run/user/1001/maknae-launch",
+                "--socket-dir",
+                "/run/maknae-launch/1001",
+                "--state-dir",
+                "/s",
+            ])),
+            Ok(Dirs {
+                runtime: "/run/user/1001/maknae-launch".into(),
+                socket: "/run/maknae-launch/1001".into(),
+                state: "/s".into(),
+                idle: Some(crate::serve::IDLE_EXIT),
+            })
+        );
+        assert_eq!(
+            parse_args(args(&[
+                "--runtime-dir",
+                "/r",
+                "--state-dir",
+                "/s",
+                "--socket-dir"
+            ])),
+            Err("--socket-dir needs a value".into())
         );
     }
 
@@ -2022,8 +2060,8 @@ mod tests {
                 "the state directory /var/lib/x is held by a running helper",
             ),
             (
-                BootError::RuntimeDir(root()),
-                "the runtime directory cannot be used",
+                BootError::SocketDir(root()),
+                "the socket directory cannot be used",
             ),
             (
                 BootError::Dir("--state-dir", root()),

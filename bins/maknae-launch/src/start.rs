@@ -61,6 +61,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     let trust = maknae_vault::TrustBundle::from_pins(&[&ca]).map_err(|e| e.to_string())?;
     let runtime_dir =
         boot::open_dir("--runtime-dir", &dirs.runtime, uid).map_err(|e| e.to_string())?;
+    boot::open_dir("--socket-dir", &dirs.socket, uid).map_err(|e| e.to_string())?;
     let state_dir = boot::open_dir("--state-dir", &dirs.state, uid).map_err(|e| e.to_string())?;
     let tmpfs = maknae_io::is_tmpfs(&runtime_dir).map_err(|e| e.to_string())?;
     let selinux =
@@ -68,6 +69,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     let swaps = maknae_io::active_swaps().map_err(|e| e.to_string())?;
     let booted = boot::boot(
         &dirs.runtime,
+        &dirs.socket,
         &dirs.state,
         &site,
         &swaps,

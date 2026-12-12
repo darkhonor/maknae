@@ -954,7 +954,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             helper_dir.join(agent_unit::HELPER_DROP_IN_FILE),
-            agent_unit::launch_binds_agent(&hobi(), 990, "/home/hobi"),
+            agent_unit::launch_binds_agent(&hobi(), "/home/hobi"),
         )
         .unwrap();
         ops.stop_agent(&hobi()).unwrap();

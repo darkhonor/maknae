@@ -1,5 +1,5 @@
-//! `maknae-launch --runtime-dir <dir> --state-dir <dir> [--no-idle-exit]`: one user's or agent's
-//! launch helper.
+//! `maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]`: one
+//! user's or agent's launch helper.
 //! `maknae-launch relay --listen <addr> --upstream <addr> --cgroup <path>`: a launch's relay.
 use std::process::ExitCode;
 
