@@ -922,6 +922,19 @@ mod tests {
                 "{path}"
             );
         }
+        for home in ["/home/u", "/var/home/u", "/srv/people/u"] {
+            for rel in [
+                ".local/state/maknae-launch",
+                ".local/state/maknae-launch/storage/overlay/l/diff/usr/bin/gh",
+                ".local/state/maknae-launch/seen-ids",
+            ] {
+                let path = format!("{home}/{rel}");
+                assert!(
+                    matches!(at(&l, &path, Some(home), Fold::None), Ok(Some(_))),
+                    "{path}: a person's helper state is protected wherever their home is"
+                );
+            }
+        }
         for e in l.entries() {
             assert!(
                 !e.starts_with("/private/") && !e.starts_with("/System/Volumes/Data"),

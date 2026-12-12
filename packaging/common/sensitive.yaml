@@ -82,6 +82,7 @@ sensitive:
   - "~/.maknae/**"
   - "/run/maknae-launch/**"
   - "/var/lib/maknae-launch/**"
+  - "~/.local/state/maknae-launch/**"
 
   # Process and runtime secrets, readable by the user on any host: another
   # process's environment, arguments and memory; agent sockets, keyrings and
