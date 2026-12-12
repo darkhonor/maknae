@@ -252,7 +252,7 @@ jobs:
         run: bash ci/gates/tests/agent-instances/run.sh
       - name: Gate — each package ships exactly its own binaries, units and DEB assets (#809)
         run: bash ci/gates/tests/packaging-sets/run.sh
-      - name: Gate — the launch package stops every helper on erase and aborts while one runs (#809)
+      - name: Gate — the launch package stops every helper on erase, restarts them on upgrade and purges their state (#809)
         run: bash ci/gates/tests/launch-instances/run.sh
       - name: Gate — every packaged binary is a bin target, in one package only (#809)
         run: ci/gates/packaged-binaries.sh

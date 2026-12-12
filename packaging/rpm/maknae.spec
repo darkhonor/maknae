@@ -442,6 +442,10 @@ rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 9798 relay 2>/dev/null |
 restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch 2>/dev/null || :
 
 %postun -n maknae-launch
+if [ $1 -ge 1 ]; then
+    systemctl daemon-reload || echo "maknae-launch: systemctl daemon-reload failed; run it by hand" >&2
+    systemctl try-restart 'maknae-launch@*.service' || echo "maknae-launch: the launch helpers did not restart onto the new binary: run systemctl restart 'maknae-launch@*.service'" >&2
+fi
 if [ $1 -eq 0 ]; then
     for l in $(semanage port -l -C | awk '$1=="maknae_relay_port_t" { for (i = 3; i <= NF; i++) { sub(",", "", $i); print $2 "/" $i } }'); do
         semanage port -d -p "${l%%/*}" "${l#*/}" || echo "maknae-launch: cannot delete the port label $l: the SELinux module stays loaded until it is gone" >&2

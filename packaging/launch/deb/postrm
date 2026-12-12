@@ -2,7 +2,12 @@
 set -e
 
 case "$1" in
-    remove | purge)
+    purge)
+        rm -rf --one-file-system /var/lib/maknae-launch || echo "maknae-launch: /var/lib/maknae-launch was not fully removed; remove it by hand" >&2
+        rmdir /run/maknae-launch 2>/dev/null || :
+        systemctl daemon-reload 2>/dev/null || :
+        ;;
+    remove)
         systemctl daemon-reload 2>/dev/null || :
         ;;
 esac

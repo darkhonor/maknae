@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# The launch package stops every maknae-launch@ instance on erase and aborts while one still
-# runs (#809): the rendered RPM %preun -n maknae-launch and the DEB prerm, over a stub systemctl.
+# The launch package stops every helper on erase and aborts while one still runs, restarts every
+# running helper onto the new binary on upgrade, and a DEB purge removes the helpers' state (#809):
+# the rendered RPM %preun and %postun -n maknae-launch, and the DEB prerm, postinst and postrm,
+# over stub systemctl, semanage, semodule and selinuxenabled.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../../../.." && pwd)"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/maknae-launch-instances.XXXXXXXX")"
@@ -19,34 +21,58 @@ case "|${SC_FAIL:-}|" in *"|$*|"*) echo "stub systemctl: $* failed" >&2; exit 1 
 [ "$1" != list-units ] || printf '%b' "${SC_LEFT:-}"
 exit 0
 STUB
-chmod 0755 "$scratch/bin/systemctl"
+for tool in semanage semodule; do printf '#!/bin/sh\nexit 0\n' >"$scratch/bin/$tool"; done
+# BSD rm has no --one-file-system; every path it is given here is under scratch.
+cat >"$scratch/bin/rm" <<'STUB'
+#!/bin/sh
+for a; do shift; [ "$a" = --one-file-system ] || set -- "$@" "$a"; done
+exec /bin/rm "$@"
+STUB
+printf '#!/bin/sh\nexit 1\n' >"$scratch/bin/selinuxenabled"
+chmod 0755 "$scratch/bin/"*
 
-rpm_preun() { # $1=spec: %preun -n maknae-launch, rendered
-  awk '$0 == "%preun -n maknae-launch" {on=1; next}
+rpm_section() { # $1=spec $2=section header: its body, rendered, with its macro lines dropped
+  awk -v h="$2" '$0 == h {on=1; next}
        on && /^%(package|description|pre|post|preun|postun|pretrans|posttrans|files|changelog)([ \t]|$)/ {exit}
-       on {print}' "$1" | sed 's/%%/%/g'
+       on && /^%/ {next}
+       on {print}' "$1" | sed -e 's/%{_libexecdir}/\/usr\/libexec/g' -e 's/%{selinuxtype}/targeted/g' -e 's/%%/%/g'
 }
 
-# $1=script text $2..=its arguments
+root="${scratch:?}/root"
+rooted() { sed -E "s#/(var|run)/#$root/\1/#g"; }
+
+# $1=script text $2..=its arguments. Every /var and /run path is moved into scratch first, and a
+# text that still names one is never run.
 run() {
-  local body="$1"; shift
+  local body; body="$(printf '%s\n' "$1" | rooted)"; shift
+  if printf '%s\n' "$body" | sed "s#$root/##g" | grep -Eq '/(var|run)/'; then
+    echo "FAIL: launch-instances: a script still names /var or /run after the rewrite; not run" >&2
+    exit 1
+  fi
   : >"$scratch/calls"
   CALLS="$scratch/calls" PATH="$scratch/bin:$PATH" bash -c "$body" _ "$@" >/dev/null 2>"$scratch/err"
 }
 calls() { tr '\n' ';' <"$scratch/calls"; }
 err() { tr '\n' ' ' <"$scratch/err"; }
-stopped() { grep -qxF "systemctl stop maknae-launch@*.service" "$scratch/calls"; }
+called() { grep -qxF "systemctl $1" "$scratch/calls"; }
+stopped() { grep -q '^systemctl stop ' "$scratch/calls"; }
+restarted() { called "try-restart maknae-launch@*.service"; }
 
 left=$'maknae-launch@1000.service loaded deactivating stop-sigterm Maknae launch helper for uid 1000\n'
+rt_left=$'maknae-launch-runtime@1000.service loaded active exited Runtime folder of the Maknae launch helper for uid 1000\n'
 list='list-units --plain --no-legend --state=active,activating,deactivating,reloading maknae-launch@*.service'
+rt_list="$list maknae-launch-runtime@*.service"
 
-table() { # $1=label $2=erase script text $3=its erase argument $4=its upgrade argument
-  local l="$1" s="$2" erase="$3" upgrade="$4" rc
+# $1=label $2=erase-time script $3=its erase argument $4=its upgrade argument
+# $5=after-install script $6..=its upgrade arguments (one string each, "-" for empty)
+table() {
+  local l="$1" s="$2" erase="$3" upgrade="$4" post="$5" rc; shift 5
+  local up=(); for a in "$@"; do [ "$a" = - ] && up+=("") || up+=("$a"); done
   rc=0; run "$s" "$erase" || rc=$?
-  [ -n "$s" ] && [ "$rc" -eq 0 ] && stopped && grep -qxF "systemctl $list" "$scratch/calls" \
+  [ -n "$s" ] && [ "$rc" -eq 0 ] && grep -q "^systemctl stop maknae-launch@\*\.service" "$scratch/calls" && grep -qF "systemctl $list" "$scratch/calls" \
     && ok "$l: erase stops every maknae-launch@ instance and checks none is left" \
     || bad "$l: erase -> rc=$rc calls='$(calls)' err='$(err)'"
-  rc=0; SC_FAIL='stop maknae-launch@*.service' run "$s" "$erase" || rc=$?
+  rc=0; SC_FAIL="$(sed -n 's/^systemctl \(stop .*\)/\1/p' "$scratch/calls" | head -1)" run "$s" "$erase" || rc=$?
   [ "$rc" -ne 0 ] && grep -q 'did not stop' "$scratch/err" \
     && ok "$l: a failed stop aborts the erase" \
     || bad "$l: failed stop -> rc=$rc calls='$(calls)' err='$(err)'"
@@ -54,42 +80,111 @@ table() { # $1=label $2=erase script text $3=its erase argument $4=its upgrade a
   [ "$rc" -ne 0 ] && grep -q 'maknae-launch@1000.service' "$scratch/err" \
     && ok "$l: an instance still running aborts the erase and is named" \
     || bad "$l: instance left -> rc=$rc calls='$(calls)' err='$(err)'"
-  rc=0; SC_FAIL="$list" run "$s" "$erase" || rc=$?
+  run "$s" "$erase" || :
+  rc=0; SC_FAIL="$(sed -n 's/^systemctl \(list-units .*\)/\1/p' "$scratch/calls" | head -1)" run "$s" "$erase" || rc=$?
   [ "$rc" -ne 0 ] && grep -q 'did not stop' "$scratch/err" \
     && ok "$l: a listing that cannot answer aborts the erase" \
     || bad "$l: failed listing -> rc=$rc calls='$(calls)' err='$(err)'"
   rc=0; run "$s" "$upgrade" || rc=$?
-  [ "$rc" -eq 0 ] && [ ! -s "$scratch/calls" ] \
-    && ok "$l: an upgrade stops nothing" \
-    || bad "$l: upgrade -> rc=$rc calls='$(calls)'"
+  local pre_calls; pre_calls="$(calls)"
+  local rc2=0; run "$post" "${up[@]}" || rc2=$?
+  [ "$rc" -eq 0 ] && [ -z "$pre_calls" ] && [ "$rc2" -eq 0 ] && restarted && ! stopped \
+    && ok "$l: an upgrade stops nothing and try-restarts every running helper" \
+    || bad "$l: upgrade -> rc=$rc/$rc2 before='$pre_calls' after='$(calls)' err='$(err)'"
+  rc=0; SC_FAIL='try-restart maknae-launch@*.service' run "$post" "${up[@]}" || rc=$?
+  [ "$rc" -eq 0 ] && grep -q 'did not restart' "$scratch/err" \
+    && ok "$l: a failed try-restart is named and does not fail the upgrade" \
+    || bad "$l: failed try-restart -> rc=$rc calls='$(calls)' err='$(err)'"
 }
 
-both() { # $1=label $2=spec $3=prerm
-  table "$1 rpm" "$(rpm_preun "$2")" 0 1
-  table "$1 deb" "$(cat "$3")" remove upgrade
+rpm_postun_erase() { # $1=label $2=%postun
+  local rc=0; run "$2" 0 || rc=$?
+  [ "$rc" -eq 0 ] && ! restarted \
+    && ok "$1: an erase restarts nothing" \
+    || bad "$1: postun erase -> rc=$rc calls='$(calls)' err='$(err)'"
+}
+
+deb_cases() { # $1=label $2=prerm $3=postinst $4=postrm
+  local l="$1" rc
+  rc=0; run "$2" remove || rc=$?
+  [ "$rc" -eq 0 ] && grep -q "^systemctl stop .*maknae-launch-runtime@\*\.service" "$scratch/calls" && called "$rt_list" \
+    && ok "$l: remove stops every maknae-launch-runtime@ instance and checks none is left" \
+    || bad "$l: runtime remove -> rc=$rc calls='$(calls)' err='$(err)'"
+  rc=0; SC_LEFT="$rt_left" run "$2" remove || rc=$?
+  [ "$rc" -ne 0 ] && grep -q 'maknae-launch-runtime@1000.service' "$scratch/err" \
+    && ok "$l: a runtime instance still running aborts the removal and is named" \
+    || bad "$l: runtime left -> rc=$rc calls='$(calls)' err='$(err)'"
+  rc=0; run "$3" configure "" || rc=$?
+  [ "$rc" -eq 0 ] && ! restarted \
+    && ok "$l: a first install restarts nothing" \
+    || bad "$l: first install -> rc=$rc calls='$(calls)' err='$(err)'"
+  rm -rf -- "${root:?}"; mkdir -p "$root/var/lib/maknae-launch/1000/storage" "$root/run/maknae-launch" "$root/var/lib/maknae"
+  : >"$root/var/lib/maknae-launch/1000/storage/layer"; : >"$root/var/lib/maknae/keep"
+  rc=0; run "$4" purge || rc=$?
+  [ "$rc" -eq 0 ] && [ ! -e "$root/var/lib/maknae-launch" ] && [ ! -e "$root/run/maknae-launch" ] && [ -e "$root/var/lib/maknae/keep" ] \
+    && ok "$l: a purge removes /var/lib/maknae-launch and the empty /run/maknae-launch, and nothing else" \
+    || bad "$l: purge -> rc=$rc left='$(cd "$root" && find . | tr '\n' ' ')' err='$(err)'"
+  rm -rf -- "${root:?}"; mkdir -p "$root/var/lib/maknae-launch/1000" "$root/run/maknae-launch/1000"
+  rc=0; run "$4" purge || rc=$?
+  [ "$rc" -eq 0 ] && [ ! -e "$root/var/lib/maknae-launch" ] && [ -d "$root/run/maknae-launch/1000" ] \
+    && ok "$l: a purge leaves a /run/maknae-launch that is not empty" \
+    || bad "$l: purge with a runtime dir -> rc=$rc left='$(cd "$root" && find . | tr '\n' ' ')' err='$(err)'"
+  rm -rf -- "${root:?}"; mkdir -p "$root/var/lib/maknae-launch/1000" "$root/run/maknae-launch"
+  rc=0; run "$4" remove || rc=$?
+  [ "$rc" -eq 0 ] && [ -d "$root/var/lib/maknae-launch/1000" ] && [ -d "$root/run/maknae-launch" ] \
+    && ok "$l: a remove keeps the helpers' state" \
+    || bad "$l: remove -> rc=$rc left='$(cd "$root" && find . | tr '\n' ' ')' err='$(err)'"
+  rm -rf -- "${root:?}"
+}
+
+both() { # $1=label $2=spec $3=prerm $4=postinst $5=postrm
+  table "$1 rpm" "$(rpm_section "$2" '%preun -n maknae-launch')" 0 1 "$(rpm_section "$2" '%postun -n maknae-launch')" 1
+  rpm_postun_erase "$1 rpm" "$(rpm_section "$2" '%postun -n maknae-launch')"
+  table "$1 deb" "$(cat "$3")" remove upgrade "$(cat "$4")" configure 0.0.1-1
+  deb_cases "$1 deb" "$(cat "$3")" "$(cat "$4")" "$(cat "$5")"
 }
 
 spec="$repo/packaging/rpm/maknae.spec"
 prerm="$repo/packaging/launch/deb/prerm"
-both shipped "$spec" "$prerm"
+postinst="$repo/packaging/launch/deb/postinst"
+postrm="$repo/packaging/launch/deb/postrm"
+both shipped "$spec" "$prerm" "$postinst" "$postrm"
 [ "$fail_n" -eq 0 ] || { echo "FAIL: launch-instances: $fail_n case(s) failed"; exit 1; }
 cases=$pass_n
 
-mutant() { # $1=label $2=sed expression applied to both scripts $3=the case its failure must name
-  local out
-  sed "$2" "$spec" >"$scratch/m.spec"; sed "$2" "$prerm" >"$scratch/m.prerm"
-  cmp -s "$scratch/m.spec" "$spec" && cmp -s "$scratch/m.prerm" "$prerm" \
+# $1=label $2=sed expression applied to every script $3=the case its failure must name
+# $4=the packages that must fail it (rpm deb, or one of them)
+mutant() {
+  local out f p
+  sed "$2" "$spec" >"$scratch/m.spec"
+  for f in prerm postinst postrm; do sed "$2" "$repo/packaging/launch/deb/$f" >"$scratch/m.$f"; done
+  cmp -s "$scratch/m.spec" "$spec" && cmp -s "$scratch/m.prerm" "$prerm" && cmp -s "$scratch/m.postinst" "$postinst" && cmp -s "$scratch/m.postrm" "$postrm" \
     && { echo "FAIL: launch-instances: mutant $1 changed nothing"; exit 1; }
-  out="$(both "mutant-$1" "$scratch/m.spec" "$scratch/m.prerm")"
-  printf '%s\n' "$out" | grep -q "^FIXTURE-FAIL: mutant-$1 rpm: $3" && printf '%s\n' "$out" | grep -q "^FIXTURE-FAIL: mutant-$1 deb: $3" \
-    && echo "mutant-ok: $1 fails '$3'" \
-    || { echo "FAIL: launch-instances: mutant $1 did not fail '$3' in both packages"; exit 1; }
+  for f in m.prerm m.postinst m.postrm; do bash -n "$scratch/$f" || { echo "FAIL: launch-instances: mutant $1 is not valid shell ($f)"; exit 1; }; done
+  out="$(both "mutant-$1" "$scratch/m.spec" "$scratch/m.prerm" "$scratch/m.postinst" "$scratch/m.postrm")"
+  for p in ${4:-rpm deb}; do
+    printf '%s\n' "$out" | grep -q "^FIXTURE-FAIL: mutant-$1 $p: $3" \
+      || { echo "FAIL: launch-instances: mutant $1 did not fail '$3' in $p"; printf '%s\n' "$out" | grep FIXTURE-FAIL; exit 1; }
+  done
+  echo "mutant-ok: $1 fails '$3' in ${4:-rpm deb}"
   muts=$((muts+1))
 }
 muts=0
-mutant no-stop '/systemctl stop .maknae-launch@\*\.service./d' 'erase ->'
-mutant swallowed-stop "s/systemctl stop 'maknae-launch@\*\.service' || rc=1/systemctl stop 'maknae-launch@*.service' || :/" 'failed stop'
+mutant no-stop "s/systemctl stop 'maknae-launch@\*\.service'/: stop/" 'erase ->'
+mutant swallowed-stop "s/systemctl stop \('maknae-launch@\*\.service'[^|]*\)|| rc=1/systemctl stop \1|| :/" 'failed stop'
 mutant no-left-check 's/\[ -n "\$left" \]/false/' 'instance left'
-mutant swallowed-listing 's/reloading .maknae-launch@\*\.service.)" || rc=1/reloading '"'"'maknae-launch@*.service'"'"')" || :/' 'failed listing'
+mutant swallowed-listing "s/\('maknae-launch@\*\.service'[^)]*)\"\) || rc=1/\1 || :/" 'failed listing'
+mutant no-try-restart "s/systemctl try-restart 'maknae-launch@\*\.service'/: try-restart/" 'upgrade ->'
+mutant restart-on-every-run 's/if \[ \$1 -ge 1 \]; then/if true; then/; s/if \[ -n "\${2:-}" \]; then/if true; then/' 'postun erase' rpm
+mutant restart-on-first-install 's/if \[ -n "\${2:-}" \]; then/if true; then/' 'first install' deb
+mutant failed-restart-fails "s/systemctl try-restart 'maknae-launch@\*\.service' || echo/systemctl try-restart 'maknae-launch@*.service' || exit 1; echo/" 'failed try-restart'
+mutant silent-restart-failure "s/systemctl try-restart 'maknae-launch@\*\.service' || echo .*/systemctl try-restart 'maknae-launch@*.service' || :/" 'failed try-restart'
+mutant no-runtime-stop "s/ 'maknae-launch-runtime@\*\.service' || rc=1/ || rc=1/" 'runtime remove' deb
+mutant no-runtime-listing "s/ 'maknae-launch-runtime@\*\.service')\"/)\"/" 'runtime remove' deb
+mutant runtime-left-unnamed 's/maknae-launch(-runtime)?@/maknae-launch@/' 'runtime left' deb
+mutant no-state-purge 's#rm -rf --one-file-system /var/lib/maknae-launch#:#' 'purge ->' deb
+mutant no-run-purge 's#rmdir /run/maknae-launch#:#' 'purge ->' deb
+mutant run-purge-forced 's#rmdir /run/maknae-launch#rm -rf /run/maknae-launch#' 'purge with a runtime dir' deb
+mutant state-purge-on-remove 's/^    purge)$/    remove | purge)/' 'remove ->' deb
 
 echo "PASS: launch-instances: $cases cases, and $muts mutants each fail their own case"

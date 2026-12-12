@@ -4,6 +4,9 @@ set -e
 case "$1" in
     configure)
         systemctl daemon-reload || echo "maknae-launch: systemctl daemon-reload failed; run it by hand" >&2
+        if [ -n "${2:-}" ]; then
+            systemctl try-restart 'maknae-launch@*.service' || echo "maknae-launch: the launch helpers did not restart onto the new binary: run systemctl restart 'maknae-launch@*.service'" >&2
+        fi
         ;;
 esac
 
