@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | Draft — for team review; language calls are operator-ratified where marked, proposed otherwise |
-| **Deployment** | A possible future containerized deployment. Maknae today installs as host services from rpm, deb and the macOS .pkg; see the [Service Architecture](diagrams/generated-service-architecture.svg). The egress role ships as the `maknae-egress` process ([ADR-0023](adr/ADR-0023-runtime-loop-role-and-placement.md)); a second process, `maknae-proxy`, is proposed in a design concept ([egress-and-tool-execution.md](egress-and-tool-execution.md)). |
+| **Deployment** | A possible future containerized deployment. Maknae today installs as host services from rpm, deb and the macOS .pkg; see the [Service Architecture](diagrams/generated-service-architecture.svg). The egress role ships as the `maknae-egress` process ([ADR-0023](adr/ADR-0023-runtime-loop-role-and-placement.md)); a second process, `maknae-proxy`, ships as a host service too (#566; [egress-and-tool-execution.md](egress-and-tool-execution.md)). |
 | **Date** | 2026-07-14 (revised 2026-08-22) |
 | **Scope** | Container decomposition for both future deployment models (Compose/Podman stack; full Kubernetes), per-container language selection, trust levels, volumes |
 | **Doctrine** | Language targets best fit for the action being done. Kernel is 100% Rust (operator-ratified 2026-07-14). TDD everywhere (§5). |
@@ -23,7 +23,7 @@
 | # | Container | Plane | Trust | Language | Status |
 |---|---|---|---|---|---|
 | 1 | `kernel` | Trust | **Trusted** | **Rust** | **Ratified** |
-| 2 | `egress-proxy` | Trust | **Trusted** | **Rust** | Proposed; two containers, `maknae-egress` and `maknae-proxy` (§3.2) |
+| 2 | `egress-proxy` | Trust | **Trusted** | **Rust** | Proposed as containers; two, `maknae-egress` and `maknae-proxy`, both built as host services (§3.2) |
 | 2a | `lake-store` | Trust | **Trusted** | **Rust** | Option only: lake storage I/O and intake hold, commanded by the kernel alone; otherwise this lives in `kernel` |
 | 3 | `gateway` | Interaction | Security-relevant | **Go** | Proposed |
 | 4 | `runtime` | Runtime | Untrusted by design | **Python** | Proposed |
@@ -42,12 +42,12 @@ Durable **operational-state storage** (per-operator session state, scheduler tas
 
 The trust plane: PDP (the sole policy decision point, ADR-0005), label-schema enforcement, all six KLC hooks, intake staging and review hold (KLC §8.1), skill-registry signature verification, and the append-only audit writer. Rationale for Rust: memory-safety CSI alignment (the language choice is a citable control), KLC §15 invariants encoded in the type system (illegal states unrepresentable — a `tier_ceiling` automation cannot raise, a downgrade constructible only from a consumed signed authorization), FIPS 140-3 via `aws-lc-rs` (Microkosmos precedent), static binary into a distroless/from-scratch image (TaeBot pattern). The kernel reaches policy through the **policy-agnostic `maknae-security` seam** and composes pluggable `maknae-authz-*` backends deny-overrides ([ADR-0004](adr/ADR-0004-modular-authorization-architecture.md), [ADR-0020](adr/ADR-0020-access-control-model-and-vocabulary.md)).
 
-### 3.2 `egress-proxy` — Rust (`maknae-egress` built; `maknae-proxy` and the containers proposed)
+### 3.2 `egress-proxy` — Rust (`maknae-egress` and `maknae-proxy` built as host services; the containers proposed)
 
 The egress role is the outbound flows Maknae carries or decides, except `maknaed`'s own Vault calls. On the host it runs as processes, not a container, in two parts, with `maknae-ssh` proposed as a third ([ADR-0023](adr/ADR-0023-runtime-loop-role-and-placement.md) decision 3; [egress-and-tool-execution.md](egress-and-tool-execution.md)):
 
 - **`maknae-egress`** (built) runs under its own `_maknae-egress` account, reached by `maknaed` over a peer-credential Unix socket. It carries the trust plane's model calls, and is proposed to carry #168's intake check to the code-hosting site: the provider credential, outbound TLS and response validation live there, never in the PDP. The Hook E data path for those calls (payload label screening and model-endpoint dominance checks as decided by the kernel) is proposed and not built, and which trust-plane process runs it is open (ADR-0022 decision 10). A host proxy (Traefik) was considered for this and rejected: non-Rust, non-FIPS, and it would not take response parsing out of `maknaed`.
-- **`maknae-proxy`** (proposed) is the PEP for the connections of tools Maknae launches for a subject, and the only network path of a tool container at every tier: on a host the container reaches it only through the relay the launch helper runs *(amended 2026-11-27, ADR-0036 amendment 2026-11-27)*, and in a cluster a NetworkPolicy allows the pod egress only to the proxy's Service ([ADR-0036](adr/ADR-0036-the-tool-model.md) decision 9). For a tool run in terminal mode, which is disabled by default, it is the only path only where the network enforces, local services excepted. It decides on the `CONNECT` host and port with the kernel, never terminates the subject's TLS, and sees no content.
+- **`maknae-proxy`** is the PEP for the connections of tools Maknae launches for a subject, and the only network path of a tool container at every tier: on a host the container reaches it only through the relay the launch helper runs *(amended 2026-11-27, ADR-0036 amendment 2026-11-27)*, and in a cluster a NetworkPolicy allows the pod egress only to the proxy's Service ([ADR-0036](adr/ADR-0036-the-tool-model.md) decision 9). For a tool run in terminal mode, which is disabled by default, it is the only path only where the network enforces, local services excepted. It decides on the `CONNECT` host and port with the kernel, never terminates the subject's TLS, and sees no content.
 - **`maknae-ssh`** (proposed, #456) is a third outbound trust-plane process: an SSH client under its own account, deciding each operation with the kernel. Its packaging and container are #456's to settle, and it is not counted in the images below.
 
 Learning fetches and channel egress, both proposed, are outbound flows of the same role; which process carries each is decided when they are designed.
