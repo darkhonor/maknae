@@ -95,7 +95,7 @@ mod fake {
         no_conmon: bool,
         live_pause: bool,
         pause_checked: Mutex<Vec<PathBuf>>,
-        devices: Mutex<BTreeSet<u64>>,
+        devices: Mutex<Option<BTreeSet<u64>>>,
     }
 
     impl Default for RecordingProc {
@@ -118,12 +118,16 @@ mod fake {
                 no_conmon: false,
                 live_pause: false,
                 pause_checked: Mutex::default(),
-                devices: Mutex::default(),
+                devices: Mutex::new(Some(BTreeSet::new())),
             }
         }
 
         pub fn set_mount_devices(&self, devices: BTreeSet<u64>) {
-            *self.devices.lock().unwrap_or_else(PoisonError::into_inner) = devices;
+            *self.devices.lock().unwrap_or_else(PoisonError::into_inner) = Some(devices);
+        }
+
+        pub fn fail_mount_devices(&self) {
+            *self.devices.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
 
         pub fn with_live_pause(mut self) -> Self {
@@ -185,11 +189,11 @@ mod fake {
         }
 
         fn mount_devices(&self) -> io::Result<BTreeSet<u64>> {
-            Ok(self
-                .devices
+            self.devices
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .clone())
+                .clone()
+                .ok_or_else(|| io::Error::other("sentinel-823-mountinfo"))
         }
 
         fn pause_alive(&self, pid_file: &Path) -> io::Result<bool> {
@@ -1230,6 +1234,7 @@ impl Podman {
         view: &PlacementView,
         masks: &MaskSet,
         launch: &Launch,
+        host: &BTreeSet<u64>,
     ) -> io::Result<bool> {
         let own = std::process::id();
         let proc = &*self.proc;
@@ -1273,10 +1278,10 @@ impl Podman {
                 }
             }
         }
-        let host = proc.mount_devices()?;
+        let mut tmpfs = BTreeSet::new();
         for at in [CONTAINER_HOME, "/tmp"] {
             let reached = proc.reach(pid, Path::new(at))?;
-            if !reached.tmpfs || host.contains(&reached.id.0) {
+            if !reached.tmpfs || host.contains(&reached.id.0) || !tmpfs.insert(reached.id.0) {
                 return Ok(false);
             }
         }
@@ -1380,8 +1385,14 @@ impl Podman {
         }
         self.at(Step::Pid, cut).await?;
         let pid = launch.podman.pid(cut).await?;
+        let host = self.proc.mount_devices().map_err(|e| {
+            (self.say)(&format!(
+                "maknae-launch: launch refused: the mount table cannot be read: {e}"
+            ));
+            TargetError::Runtime
+        })?;
         if !self
-            .mounts(pid, req.signed, &view, &masks, launch)
+            .mounts(pid, req.signed, &view, &masks, launch, &host)
             .unwrap_or(false)
         {
             return Err(TargetError::Mount);
@@ -1527,7 +1538,11 @@ mod tests {
             }
             if let Some(v) = a.strip_prefix("--tmpfs=") {
                 let dst = v.split(':').next().unwrap();
-                seen.insert(PathBuf::from(dst), PathBuf::from("/dev/shm"));
+                let src = match dst {
+                    "/tmp" => tmp_stand_in(),
+                    _ => PathBuf::from("/dev/shm"),
+                };
+                seen.insert(PathBuf::from(dst), src);
             }
         }
         seen
@@ -1539,11 +1554,31 @@ mod tests {
         std::fs::metadata("/dev/shm").unwrap().dev()
     }
 
-    /// The bench stands `/dev/shm` in for each tmpfs `podman create` names, so it is taken out
-    /// of the helper's mounts.
+    /// Another of the host's tmpfs mounts, which stands in for `/tmp`'s.
+    fn tmp_stand_in() -> PathBuf {
+        let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        table
+            .lines()
+            .filter_map(|line| {
+                let (head, tail) = line.split_once(" - ")?;
+                let at = head.split(' ').nth(4)?;
+                (tail.split(' ').next()? == "tmpfs" && !at.contains('\\'))
+                    .then(|| PathBuf::from(at))
+            })
+            .find(|at| std::fs::metadata(at).is_ok_and(|m| m.dev() != shm()))
+            .expect("a tmpfs other than /dev/shm")
+    }
+
+    fn tmp() -> u64 {
+        std::fs::metadata(tmp_stand_in()).unwrap().dev()
+    }
+
+    /// The bench stands `/dev/shm` and [`tmp_stand_in`] in for the tmpfs mounts `podman create`
+    /// names, so both are taken out of the helper's mounts.
     fn stand_in_unmounted() -> BTreeSet<u64> {
         let mut devices = maknae_io::container::mount_devices().unwrap();
         assert!(devices.remove(&shm()));
+        assert!(devices.remove(&tmp()));
         devices
     }
 
@@ -2660,7 +2695,7 @@ mod tests {
         type Swap = fn(&Bench) -> (PathBuf, PathBuf);
         type Mounted = fn() -> BTreeSet<u64>;
         let unmounted: Mounted = stand_in_unmounted;
-        let cases: [(&str, Swap, Mounted); 7] = [
+        let cases: [(&str, Swap, Mounted); 8] = [
             (
                 "workspace",
                 |b| (b.ws.clone(), b.rig.work_dir("elsewhere")),
@@ -2688,6 +2723,11 @@ mod tests {
                 |_| (CONTAINER_HOME.into(), "/dev/shm".into()),
                 || [shm()].into(),
             ),
+            (
+                "one tmpfs at both",
+                |_| ("/tmp".into(), "/dev/shm".into()),
+                unmounted,
+            ),
         ];
         for (what, swap, mounted) in cases {
             let b = bench();
@@ -2699,6 +2739,18 @@ mod tests {
             assert!(!b.verbs().iter().any(|v| v == "start"), "{what}");
             b.assert_ended();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_mount_table_is_a_runtime_refusal() {
+        let b = bench();
+        b.proc.fail_mount_devices();
+        let r = b.request(&[], true);
+        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert!(!b.verbs().iter().any(|v| v == "start"));
+        b.assert_ended();
+        assert!(SAID.lock().unwrap().iter().any(|l| l
+            == "maknae-launch: launch refused: the mount table cannot be read: sentinel-823-mountinfo"));
     }
 
     #[tokio::test(start_paused = true)]
