@@ -1150,7 +1150,7 @@ With enroll's defaults and the subpath `openai`, the path is `maknae-kv/metadata
 
 ## Chapter 5 — The forward proxy (`maknae-proxy`, #566)
 
-`maknae-proxy` is the one path for web access from tools: a tool whose `tools.yaml` entry sets `network: { via: maknae-proxy, sites: [...] }` reaches exactly those sites, and the model's `web_fetch` and `web_search` reach the sites in `maknae.yaml`'s `web:` section, each connection decided by `maknaed`, recorded, and bounded. It listens on loopback only. Until a front end calls the launch helper (#755), no launched tool reaches it in production; the web tools do ([Enable the web tools](#enable-the-web-tools)). This chapter installs it and checks that it is up and refusing what it should. Its configuration is `proxy.yaml` (configuration reference §2.10) and the `proxy` section of `maknae.yaml` (§6.8).
+`maknae-proxy` is the one path for web access from tools: a tool whose `tools.yaml` entry sets `network: { via: maknae-proxy, sites: [...] }` reaches exactly those sites, and the model's `web_fetch` and `web_search` reach the sites in `maknae.yaml`'s `web:` section, each connection decided by `maknaed`, recorded, and bounded. It listens on loopback only. A launched tool reaches it through its launch helper's relay ([chapter 6](#chapter-6--install-the-launch-helper-806-to-809)), and the web tools reach it directly ([Enable the web tools](#enable-the-web-tools)). This chapter installs it and checks that it is up and refusing what it should. Its configuration is `proxy.yaml` (configuration reference §2.10) and the `proxy` section of `maknae.yaml` (§6.8).
 
 ### 1. Install and start
 
@@ -1268,24 +1268,121 @@ sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove 9797 proxy
 
 ---
 
-## Chapter 6 — Prepare a host for the launch helper (#806)
+## Chapter 6 — Install the launch helper (#806 to #809)
 
-The launch helper, `maknae-launch`, is the per-uid process that starts tool containers, as rootless Podman containers, for `maknae` and `maknae-agentd`. It holds the credentials a tool needs in memory only, and at every start it refuses to run on a host that could write them to disk or that cannot run its containers. This chapter prepares a Linux host for those checks. The helper's package and its systemd unit are #809's. No package installs the helper yet and no front end calls it, so every tool launch is still refused. Every launch's pull, and every request of a tool whose entry routes through `maknae-proxy`, goes through `maknae-proxy` (chapter 5), so the host needs it running, with the `_maknae-proxy` account the package creates. On macOS the helper refuses to start (`tool execution is not built on macOS (#478)`). Its site settings are `launch.yaml` (configuration reference §2.11).
+The launch helper, `maknae-launch`, is the per-uid process that starts tool containers, as rootless Podman containers, for `maknae` and `maknae-agentd`. One helper runs for each person and each agent, as that account's own uid, under the system unit `maknae-launch@<uid>.service`. It holds the credentials a tool needs in memory only, and at every start it refuses to run on a host that could write them to disk or that cannot run its containers. Both front ends launch through it: a host without the helper's package, or a helper that cannot be started, refuses every tool launch, and the model is told the tool is not available. Every launch's pull, and every request of a tool whose entry routes through `maknae-proxy`, goes through `maknae-proxy` (chapter 5), so the host needs it running, with the `_maknae-proxy` account the main package creates. On macOS the helper refuses to start (`tool execution is not built on macOS (#478)`). Its site settings are `/etc/maknae-launch/launch.yaml` (configuration reference §2.11).
 
-### 1. The runtime directory on tmpfs
+### 1. Install the package
 
-The helper is started as `maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]`. It binds its socket, `launch.sock`, in the socket directory, which is the runtime directory when `--socket-dir` is not given. It exits after five minutes with no connection and no running launch; `--no-idle-exit` keeps it up, as an agent's helper runs. Give every directory as a canonical absolute path with no symbolic link, `.`, `..` or repeated `/` on the way: the helper compares each with the path the kernel reports for the directory it opened, and refuses to start when they differ, naming the real path to give instead. The runtime directory must be on tmpfs, owned by the helper's uid, with no group or other permission (`0700`), and the socket directory needs the same owner and mode. The packaged unit, `maknae-launch@<uid>.service`, binds the socket in `/run/maknae-launch/<uid>/`, where `maknae` and `maknae-agentd` look for it. Its runtime directory is `/run/maknae-launch/<uid>/` on an RPM host. On a Debian host it is `/run/user/<uid>/maknae-launch/`, set by the package's drop-in `maknae-launch@.service.d/maknae-launch-runtime.conf`, because Debian's AppArmor profile for `pasta` lets it write only under `/run/user/<uid>/`, `/tmp` and the home: with the runtime directory under `/run/maknae-launch` every networked launch fails with `pasta failed with exit code 1: Couldn't open PID file …/rootless-netns-conn.pid: Permission denied`. The drop-in also makes the helper require `maknae-launch-runtime@<uid>.service`, which requires `user-runtime-dir@<uid>.service`, so the helper stops when the person's last session ends. That unit removes `/run/user/<uid>/maknae-launch/` once the helper is neither running nor waiting to restart and every process it started has exited, whether it was stopped, failed or was killed; an agent's runtime directory lasts until reboot, so without it a uid reused later would find the last owner's launch folders there. On a systemd host `/run` and `/run/user/<uid>` are tmpfs:
+The helper ships in its own package, `maknae-launch`, built beside `maknae` (an RPM subpackage of the same spec, and a second `.deb` from `build-deb.sh`). It requires `maknae` of the same version, so install both together:
+
+```bash
+sudo dnf install ./maknae-<ver>-1.el10.x86_64.rpm ./maknae-launch-<ver>-1.el10.x86_64.rpm   # RHEL, Rocky
+sudo apt install ./maknae_<ver>-1_amd64.deb ./maknae-launch_<ver>-1_amd64.deb               # Debian
+```
+
+It depends on Podman `5.4.0` or later, `crun`, `passt` (which provides `pasta`), `netavark`, `aardvark-dns`, `catatonit` and polkit, on Debian also `uidmap`, and on Enterprise Linux `container-selinux`. It recommends cosign `2.5.0` or later, which the SBOM check needs (step 9); a host that does not install weak dependencies (`install_weak_deps=False` in `dnf.conf`, `--no-install-recommends` with apt) must install cosign itself.
+
+| Path | Owner and mode | What it is |
+|---|---|---|
+| `/usr/bin/maknae-launch` | `root:root 0755` | the helper |
+| `/usr/lib/systemd/system/maknae-launch@.service` | `root:root 0644` | the unit template; the package starts no instance |
+| `/usr/share/polkit-1/rules.d/50-maknae-launch.rules` | `root:root 0644` | lets a member of `maknae` start their own helper (step 2) |
+| `/etc/maknae-launch/` | `root:root 0755` | the site launch settings, readable by every account that launches |
+| `/etc/maknae-launch/launch.yaml` | `root:root 0644` | the site settings, kept on upgrade (`%config(noreplace)`, a Debian conffile) |
+| `/etc/maknae-launch/keys/` | `root:root 0755` | the public image keys (step 9) |
+| `/usr/share/selinux/packages/targeted/maknae_launch.pp.bz2` | RPM only | the SELinux module `maknae_launch`, installed at priority 200 |
+| `/etc/fapolicyd/trust.d/maknae-launch` | RPM only | fapolicyd trusts `/usr/bin/maknae-launch` through the rpm database |
+| `/usr/lib/systemd/system/maknae-launch@.service.d/maknae-launch-runtime.conf` | DEB only | moves Podman's runtime folder under `/run/user/<uid>` (step 3) |
+| `/usr/lib/systemd/system/maknae-launch-runtime@.service` | DEB only | removes that folder once the helper has stopped (step 3) |
+
+The unit creates `/run/maknae-launch/<uid>/` (`RuntimeDirectory=`, `0700`) and `/var/lib/maknae-launch/<uid>/` (`StateDirectory=`, `0700`) when a helper starts. The main package's `sensitive.yaml` lists both trees, so no file verb reaches them.
+
+On an RPM host `%post` loads the module, labels `tcp/9798`, the relay port, `maknae_relay_port_t`, and relabels the helper's paths. Check them:
+
+```bash
+sudo semodule -l | grep -x maknae_launch
+sudo semanage port -l | grep -E 'maknae_(relay|proxy)_port_t'
+ls -Zd /etc/maknae-launch /usr/bin/maknae-launch
+```
+
+Then, for each enrolled agent, run `sudo maknae enroll agent <id> --refresh-access`. Enrollment binds an agent's helper to the agent only on a host where `/usr/lib/systemd/system/maknae-launch@.service` exists, and removes the binding where it does not ([Enroll an Agent Daemon](#enroll-an-agent-daemon)), so run it again after installing or removing `maknae-launch`.
+
+**Removal.** Removing `maknae-launch` (`dnf remove`, `apt remove`) first stops every `maknae-launch@*` instance, which ends every launch they run, and aborts, naming the instances, when one does not stop. On an RPM host it then deletes each `maknae_relay_port_t` label and removes the module. It leaves `/var/lib/maknae-launch/<uid>/` (each helper's image store, volumes and state) and an empty `/run/maknae-launch`; remove them by hand when no helper will run again. Then run `--refresh-access` for each agent, as above.
+
+### 2. Who starts a helper, and when
+
+- **An agent's helper** is started by systemd, never by the agent. Enrollment writes two drop-ins: `maknae-agent@<id>.service.d/maknae-launch.conf` makes the agent want and start after `maknae-launch@<uid>.service`, and `maknae-launch@<uid>.service.d/maknae-agent.conf` binds the helper to the agent (`BindsTo=`), starts it after the agent's network fence, lets it write the agent's home, and keeps it running (`MAKNAE_LAUNCH_FLAGS=--no-idle-exit`, `Restart=always` after 10 s, at most five starts in ten minutes). So the helper starts at enrollment and whenever the agent starts, and stopping the agent stops its helper with it. A helper that fails costs the agent its tool launches, not the agent. [Enroll an Agent Daemon](#enroll-an-agent-daemon) step 3 has the details, among them how to clear the start limit.
+- **A person's helper** is started at `maknae login`, which runs `systemctl start --no-block --no-ask-password maknae-launch@<uid>.service` after storing the token. A start that is refused prints one line, `maknae: the launch helper maknae-launch@<uid>.service did not start; …`, and the login still succeeds. A person's front end that finds no helper listening at a launch starts it the same way, waits up to 10 seconds for it to listen, and does not try again for 60 seconds after a start that was refused or never answered. A host without `maknae-launch@.service` is not asked, and says nothing.
+- **Idle exit.** A person's front end holds a connection to its helper while it runs. A person's helper exits 5 minutes after the last connection closes with no launch running, and the next front end that launches starts it again. On a Debian host a person's helper also stops when the person's last login session ends (step 3); the next front-end use starts it again.
+- **Restarts.** A helper that exits with a failure is restarted by systemd (`Restart=on-failure`; an agent's, `Restart=always`). A launch running in a helper that dies ends with it, and the front end reconnects at its next launch.
+
+**The polkit rule.** A person needs no `sudo` to start their own helper. `50-maknae-launch.rules` lets a member of the `maknae` group start `maknae-launch@<own uid>.service` and nothing else: every other verb on a `maknae-launch@` unit (`stop`, `restart`, `reload` and the rest) is refused, and so is a start of another uid's instance. A person who is not in `maknae` falls through to polkit's default, which asks for an administrator. Agents are not in the rule; systemd starts their helpers. polkit reads the group from the person's session, so a person added to `maknae` must log in again. Check it as the person:
+
+```bash
+systemctl start --no-ask-password maknae-launch@$(id -u).service    # succeeds
+systemctl stop --no-ask-password maknae-launch@$(id -u).service     # Access denied
+```
+
+Measured on Rocky 9 and Debian 13: the person's own start succeeds, and `stop`, `restart` and a start of another uid's instance answer `Access denied`. On Rocky 9 a non-member's start answers `Interactive authentication required.`
+
+**Subordinate ids.** Rootless Podman maps each container's users through the account's ranges in `/etc/subuid` and `/etc/subgid`. Give every person and agent account that launches a range in both files (step 9); `useradd` gives one to a regular account on most distributions, and not to a system account.
+
+### 3. The runtime directory on tmpfs
+
+The helper is started as `maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]`. It binds its socket, `launch.sock`, in the socket directory, which is the runtime directory when `--socket-dir` is not given. It exits after five minutes with no connection and no running launch; `--no-idle-exit` keeps it up, as an agent's helper runs. Give every directory as a canonical absolute path with no symbolic link, `.`, `..` or repeated `/` on the way: the helper compares each with the path the kernel reports for the directory it opened, and refuses to start when they differ, naming the real path to give instead. The runtime directory must be on tmpfs, owned by the helper's uid, with no group or other permission (`0700`), and the socket directory needs the same owner and mode.
+
+The packaged unit runs `/usr/bin/maknae-launch --runtime-dir ${MAKNAE_LAUNCH_RUNTIME_DIR} --socket-dir /run/maknae-launch/%i --state-dir /var/lib/maknae-launch/%i $MAKNAE_LAUNCH_FLAGS`, so the socket is `/run/maknae-launch/<uid>/launch.sock` on every host, where `maknae` and `maknae-agentd` look for it. Do not override `ExecStart`; to change the flags, set `MAKNAE_LAUNCH_FLAGS`, as enrollment does for an agent.
+
+- **RPM host:** the runtime directory is `/run/maknae-launch/<uid>/` too.
+- **Debian host:** the package's drop-in `maknae-launch@.service.d/maknae-launch-runtime.conf` sets the runtime directory to `/run/user/<uid>/maknae-launch/`, because Debian's AppArmor profile for `pasta` lets it write only under `/run/user/<uid>/`, `/tmp` and the home: with the runtime directory under `/run/maknae-launch`, every networked launch fails with `pasta failed with exit code 1: Couldn't open PID file …/rootless-netns-conn.pid: Permission denied`, and AppArmor logs no denial. The drop-in makes the helper require `maknae-launch-runtime@<uid>.service`, which requires `user-runtime-dir@<uid>.service`, so a person's helper stops when the person's last session ends. That unit removes `/run/user/<uid>/maknae-launch/` once the helper is neither running nor waiting to restart and every process it started has exited, whether it was stopped, failed or was killed. An agent's `/run/user/<uid>` lasts until reboot, so without that removal a uid reused later would find the last owner's launch folders there.
+
+On a systemd host `/run` and `/run/user/<uid>` are tmpfs:
 
 ```bash
 findmnt -no FSTYPE -T /run      # tmpfs
 findmnt -no FSTYPE -T /run/user/$(id -u)      # tmpfs, on Debian
 ```
 
-The state directory (production `/var/lib/maknae-launch/<uid>/`) has the same owner and mode rule, but belongs on persistent storage. It holds the invocation ids already used and the stop records, among them the stops taken while the clock could not be read, which must survive a reboot, and never a credential.
+The state directory (`/var/lib/maknae-launch/<uid>/`) has the same owner and mode rule, but belongs on persistent storage. It holds the invocation ids already used and the stop records, among them the stops taken while the clock could not be read, which must survive a reboot, the image store and the volumes, and never a credential.
 
-### 2. Swap: none, zram, or encrypted
+### 4. Resource bounds and the unit's hardening
 
-At every start the helper reads `/proc/swaps`. It refuses to start while any active swap device is unencrypted, unless `launch.yaml` admits it (step 4). It checks swap only at start: a `swapon` after start is not seen until the next start. A device counts as encrypted only when `/proc/swaps` lists it as a `partition` and it is one of these:
+Every launch runs in a child cgroup of its helper's unit (`Delegate=yes`), so the unit's limits bound every tool, an entry with no `resources` included. The shipped limits are per helper, so per person or agent:
+
+| Setting | Shipped | What it bounds |
+|---|---|---|
+| `MemoryMax=` | `4G` | the helper, Podman and every running tool of that uid together |
+| `CPUQuota=` | `200%` | two CPUs' worth |
+| `TasksMax=` | `4096` | processes and threads; each container also has `--pids-limit=1024` |
+
+`OOMPolicy=continue` keeps the helper running when the kernel kills a process in it: measured on Rocky 9, six concurrent 1 GB allocations in one tool were cut by the kernel's memory-cgroup OOM killer inside that launch's cgroup, the helper kept its process and restart count, and a second tool running beside it completed. An entry's own `resources` narrow a launch further and never widen it.
+
+To change the limits for every helper, write a drop-in for the template, and a per-uid one for a single account (`/etc/systemd/system/maknae-launch@<uid>.service.d/`):
+
+```bash
+sudo install -d -m 0755 /etc/systemd/system/maknae-launch@.service.d
+sudo tee /etc/systemd/system/maknae-launch@.service.d/50-bounds.conf >/dev/null <<'EOF'
+[Service]
+MemoryMax=8G
+CPUQuota=400%
+TasksMax=8192
+EOF
+sudo systemctl daemon-reload
+systemctl show -p MemoryMax,CPUQuotaPerSecUSec,TasksMax maknae-launch@<uid>.service
+```
+
+A helper takes the new limits when it next starts; restarting a running one (`sudo systemctl restart maknae-launch@<uid>.service`) ends its running launches.
+
+The unit also sets `LimitCORE=0`, `ProtectSystem=strict` (the system is read-only to the helper apart from its own directories, `/home`, and for an agent the agent's home) and `PrivateTmp=yes`. It does not set `NoNewPrivileges=`, and must not: rootless Podman runs the setuid `newuidmap` and `newgidmap`, which lose their privilege under it, and on an SELinux host the transition into the helper's domain is refused under it. For the same reason it sets none of `SystemCallArchitectures=`, `LockPersonality=`, `RestrictRealtime=`, `ProtectClock=` and `ProtectKernelModules=`: measured on Rocky 9, each of them alone makes systemd apply `NoNewPrivileges`, the helper then runs in `init_t`, and it refuses to start (`… ~/.maknae cannot be read`). Do not add them in a drop-in on an SELinux host. `ProtectKernelTunables=` and `ProtectHostname=` keep the helper from starting on Rocky 9 and break every launch on Debian 13, and `ProtectKernelLogs=` breaks every launch on Debian 13.
+
+**SELinux (RPM hosts).** The helper runs as `maknae_launch_t`, and Podman, conmon, crun, pasta, cosign and the relay run in that domain with it. Its TCP connections may reach only ports labelled `maknae_proxy_port_t`, plus `auth_port_t`, which the base policy's `daemons_use_tcp_wrapper` boolean grants every system daemon; so a registry that names a loopback auth realm or redirect is refused at connect, with an AVC, and no request reaches the loopback listener. Each container runs as `maknae_tool_t` with its own MCS pair, which may use the workspace's own type (`user_home_t` for a person, `maknae_agent_home_t` for an agent), the launch's tmpfs and image files, and the relay port, and nothing else of the home; nothing is relabelled. `maknae_agentd_t` may connect to its helper's socket and may not signal, ptrace or replace the helper, or write its files. Any login domain may connect to a launch socket: the per-uid `0700` directory and the helper's check of the peer's uid keep each person to their own helper. Measured on Rocky 9 for an unconfined person and for one mapped to `staff_u`: launches run, the workspace is written, and a proxied launch reaches its site through the relay, with no AVC. The module is compiled and checked on Rocky 10, not yet run there.
+
+**AppArmor (Debian hosts).** No AppArmor profile confines the helper or its containers: the helper runs unconfined, and rootless Podman starts each container as `crun (unconfined)`. A tool's containment there is the user namespace, the mount namespace, the relay as its only route and, for an agent, the agent's nftables fence. Nothing on a Debian host keeps a process of the helper's own uid from tampering with the helper.
+
+### 5. Swap: none, zram, or encrypted
+
+At every start the helper reads `/proc/swaps`. It refuses to start while any active swap device is unencrypted, unless `launch.yaml` admits it (step 7). It checks swap only at start: a `swapon` after start is not seen until the next start. A device counts as encrypted only when `/proc/swaps` lists it as a `partition` and it is one of these:
 
 - **zram with no writeback device.** Its pages stay in RAM. A zram device can be given a writeback device (`backing_dev`, or zram-generator's `writeback-device=`), and the kernel then writes idle or incompressible pages to that block device in clear text. So zram counts only when `/sys/block/zram<n>/backing_dev` reads `none`, or is absent because the kernel was built without writeback support. A writeback device, or an attribute the helper cannot read, makes it unencrypted.
 - **dm-crypt.** A device-mapper device whose uuid (`/sys/block/dm-<n>/dm/uuid`) starts with `CRYPT-LUKS1-`, `CRYPT-LUKS2-`, `CRYPT-PLAIN-`, `CRYPT-TCRYPT-`, `CRYPT-BITLK-` or `CRYPT-LOOPAES-`.
@@ -1335,7 +1432,7 @@ To meet the rule, do one of these:
 
 Check with `cat /proc/cmdline` after the reboot.
 
-### 3. Hibernation off
+### 6. Hibernation off
 
 A hibernation image writes RAM to disk, the locked pages that hold credentials included. The helper does not check this: it is a control the host provides. Turn hibernation off:
 
@@ -1344,104 +1441,72 @@ sudo systemctl mask hibernate.target hybrid-sleep.target suspend-then-hibernate.
 systemctl is-enabled hibernate.target      # masked
 ```
 
-Then remove the resume device as in step 2's boot cleanup: `resume=` on the kernel command line, `/etc/initramfs-tools/conf.d/resume` or the dracut configuration, and rebuild the initramfs. A resume device that is left there points the initramfs at a swap device the host no longer uses for hibernation.
+Then remove the resume device as in step 5's boot cleanup: `resume=` on the kernel command line, `/etc/initramfs-tools/conf.d/resume` or the dracut configuration, and rebuild the initramfs. A resume device that is left there points the initramfs at a swap device the host no longer uses for hibernation.
 
-### 4. `launch.yaml`
+### 7. `launch.yaml`
 
-Write `/etc/maknae/launch.yaml`, owned by root and not writable by group or other. It holds no secret, so make it `0644`:
+The package installs `/etc/maknae-launch/launch.yaml`, `root:root 0644`. It holds no secret, and every account that launches reads it; the helper refuses to start on a file that is not owned by root or is writable by group or other. `maknaed` reads the same file at start and at each reload (configuration reference §2.11). The shipped file:
 
-```bash
-sudo tee /etc/maknae/launch.yaml >/dev/null <<'EOF'
+```yaml
 schema_version: 1
 swap:
   allow_unencrypted: false
-EOF
-sudo chown root:root /etc/maknae/launch.yaml
-sudo chmod 0644 /etc/maknae/launch.yaml
+images:
+  signature: true
+  sbom: true
+  keys: []
+  lookaside: {}
+runtime:
+  rootful_acknowledged: false
+  oci_runtime: crun
+  oci_runtime_path: /usr/bin/crun
+  conmon: /usr/bin/conmon
+  helper_binaries: /usr/libexec/podman
 ```
 
-A missing file is the default, which refuses unencrypted swap and requires a signature and an SBOM on every image, so every launch is refused until step 7 gives it keys. The helper's uid must be able to read the file, `/etc/maknae` included; a file it cannot read refuses the start.
+On a Debian host `helper_binaries` is `/usr/lib/podman`, where Debian's Podman keeps its helper programs. With the file missing, the helper takes these values with `/usr/libexec/podman`.
 
-- An enrolled agent's account reaches `/etc/maknae` through the ACL enroll grants.
-- A person's account cannot reach `/etc/maknae` on a packaged host (`root:_maknae 0750`), so a person's helper refuses to start there. The helper's package is #809.
+- **Image checks are on by default.** Both `images.signature` and `images.sbom` are `true`, and `keys` is empty, so every launch is refused (`Image`) until step 9 gives the helper a key. To turn a check off for the site, set it to `false`; the helper then warns at every start, for example `maknae-launch: warning: the image sbom check is off in /etc/maknae-launch/launch.yaml images.sbom; images run unchecked`. An entry's own `image.verify` can still require a check the site turned off, and can never turn off one the site requires.
+- **The runtime section** names the OCI runtime (`oci_runtime`, a name, and `oci_runtime_path`), `conmon` and Podman's helper-binaries directory. They are the paths the helper writes into Podman's generated `containers.conf`; Podman and cosign themselves are always `/usr/bin/podman` and `/usr/bin/cosign`. Each path, every link on the way to it and every directory above them must be owned by root and not writable by group or other, or the helper refuses to start. To use `runc`, set `oci_runtime: runc` and `oci_runtime_path: /usr/bin/runc`; the live suite runs under both.
+- **The rootful acknowledgement.** The helper refuses a rootful Podman, or a helper running as root, unless `runtime.rootful_acknowledged: true`. Set it only when you accept that the helper's authority is then root on the host; it warns at every start.
+- **The swap override.** Set `swap.allow_unencrypted: true` only when you accept that a credential can reach the swap device in clear text. The helper then starts, and at every start prints one line on standard error for each unencrypted device:
 
-**The override.** Set `swap.allow_unencrypted: true` only when you accept that a credential can reach the swap device in clear text. The helper then starts. At every start it prints one line on standard error for each unencrypted device:
+  ```
+  maknae-launch: warning: swap /dev/sda3 is not encrypted; /etc/maknae-launch/launch.yaml swap.allow_unencrypted admits it
+  ```
 
-```
-maknae-launch: warning: swap /dev/sda3 is not encrypted; launch.yaml swap.allow_unencrypted admits it
-```
+`registries` and `images` apply from the next launch; `swap` and `runtime` only when the helper restarts.
 
-### 5. Locked memory
+### 8. Locked memory
 
-Each launch locks the memory pages that hold its credentials. A launch whose credentials cannot be locked under the helper uid's `RLIMIT_MEMLOCK` is refused, and nothing is launched. The worst case comes from three constants: `MAX_CONCURRENT_LAUNCHES` (16 launches at once), `MAX_CREDENTIALS` (16 slots, plus the proxy identity and the pull identity, so 18 values) and `MAX_SECRET_BYTES` (65,536 bytes a value). That is 16 × 18 × 65,536 = 18,874,368 bytes (18 MiB). A value that does not start on a page boundary spans one more page: with 4 KiB pages, 17 pages (69,632 bytes) each, so 16 × 18 × 69,632 = 20,054,016 bytes (19,584 KiB). Set the limit to at least 19,584 KiB (`ulimit -l` reports KiB). With 64 KiB pages a value spans up to two pages, so allow 36 MiB (36,864 KiB). Real credentials are far smaller, and the limit only needs to cover what is in flight at once.
+Each launch locks the memory pages that hold its credentials. A launch whose credentials cannot be locked under the helper uid's `RLIMIT_MEMLOCK` is refused, and nothing is launched. The worst case comes from three constants: `MAX_CONCURRENT_LAUNCHES` (16 launches at once), `MAX_CREDENTIALS` (16 slots, plus the proxy identity and the pull identity, so 18 values) and `MAX_SECRET_BYTES` (65,536 bytes a value). That is 16 × 18 × 65,536 = 18,874,368 bytes (18 MiB). A value that does not start on a page boundary spans one more page: with 4 KiB pages, 17 pages (69,632 bytes) each, so 16 × 18 × 69,632 = 20,054,016 bytes (19,584 KiB). Set the limit to at least 19,584 KiB (`ulimit -l` reports KiB; in the unit, `LimitMEMLOCK=` in a drop-in as in step 4). With 64 KiB pages a value spans up to two pages, so allow 36 MiB (36,864 KiB). Real credentials are far smaller, and the limit only needs to cover what is in flight at once.
 
-### 6. What a refusal says
-
-Each refusal is one line on standard error, `maknae-launch: refusing to start: <reason>`, and the exit status is 1. The table lists the refusals the helper words itself. An I/O error while reading a host fact (`/proc/swaps`, the runtime directory's file system, the account database) is printed as the operating system gives it:
-
-| Reason | Fix |
-|---|---|
-| `unknown argument '<flag>'; usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]` | Start the helper with `--runtime-dir`, `--state-dir` and optionally `--socket-dir` and `--no-idle-exit` only (step 1). |
-| `<flag> needs a value` | Give the flag its directory. |
-| `usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]` | The runtime and state directories are required. |
-| `<dir> is not on tmpfs; credentials may only be held in memory, so mount the runtime directory as tmpfs` | Step 1. |
-| `swap <devices> is not encrypted; use zram or dm-crypt swap, or set swap.allow_unencrypted in /etc/maknae/launch.yaml` | Step 2, or the override in step 4. |
-| `launch.yaml: <reason>`, or an owner, mode or read error for `/etc/maknae/launch.yaml` | Step 4 and configuration reference §2.11. |
-| `the socket directory cannot be used (…); it must be owned by this uid and private to it`, or an owner or mode error for the socket directory | Make the socket directory the helper uid's own, mode `0700`. |
-| `the --runtime-dir directory cannot be used (…); …`, or the same for `--socket-dir` or `--state-dir` | Make the directory the helper uid's own, mode `0700`. |
-| `--runtime-dir <dir> is not the directory's real path; give <path>`, or the same for `--socket-dir` or `--state-dir` | Step 1: give the path it names. |
-| `the state directory cannot be opened (…); it must be owned by this uid and private to it` | The same, for the state directory and the files in it. A state file that cannot be read is never reset: once the helper has started, a removed or replaced file refuses every launch until you investigate. |
-| `<path> is held by a running helper; stop it before starting another` | One helper per uid. |
-| `the state directory <dir> is held by a running helper; stop it before starting another` | One helper per state directory. |
-| `uid <n> is in maknae-agents but no enrolled agent runs as it; …` | Enroll the agent, or remove the account from `maknae-agents`. |
-| `the agent's client file cannot be read (…); re-enroll the agent` | An agent's helper reads the agent's client file and the CA pin under `/etc/maknae`, as `maknae-agentd` does. |
-| `<home>/.maknae cannot be read (…); it must hold the configuration the maknae CLI uses` | A person's helper reads `~/.maknae` under the home in the passwd record, as `maknae enroll` writes it, and its CA pin in `~/.maknae/tls/`. It does not read `MAKNAE_CONFIG_DIR` or `$HOME`. |
-| `uid <n> has no usable home in its passwd record, …` | Give the account a home. |
-| `this uid is in maknae-agents but the agents directory cannot be read: …` | An agent's helper reads `/etc/maknae/agents`, through the ACL enroll grants the agent's account. Re-run `sudo maknae enroll agent <id> --refresh-access`, or check the directory's ACL. |
-| `uid <n> has no account` | The helper's uid has no passwd record. Run the helper only as an account that exists. |
-| an error naming `tls/maknae-root-ca.crt` or `tls/maknae-int-ca.crt` | The CA pin: `/etc/maknae/tls/` for an agent's helper, `~/.maknae/tls/` for a person's. Re-enroll the agent, or have the person re-run `maknae enroll`. |
-| `the FIPS cryptographic provider is not active: …`, `the TLS provider does not match the crypto policy: …`, or another cryptography start-up error | The helper starts Maknae's cryptographic provider before it reads any configuration, as the other Maknae binaries do. The binary or its cryptographic library is not the one Maknae was built with: reinstall it. |
-| `Podman <version> is older than 5.8.0; install Podman 5.8.0`, or `/usr/bin/podman is not installed; install rootless Podman; Docker and containerd are not supported` | Step 7. |
-| `Podman runs rootful or the helper runs as root; run the helper as its own uid with rootless Podman, or set runtime.rootful_acknowledged in /etc/maknae/launch.yaml` | Run the helper as the account's own uid. Set `runtime.rootful_acknowledged: true` only when you accept that the helper's authority is then root on the host. |
-| `the host uses cgroup v1; boot it with the unified cgroup v2 hierarchy`, or `the helper's cgroup cannot be set up (…); run it as a systemd service with Delegate=yes on a cgroup v2 host` | Step 7. |
-| `the registry drop-in <file> cannot be admitted (…); …` | Step 7. |
-| `rootless Podman maps no subordinate ids for this uid; give it ranges in /etc/subuid and /etc/subgid, and install newuidmap and newgidmap` | Step 7. |
-| `rootless Podman's pause process needs catatonit at /usr/libexec/podman/catatonit or /usr/bin/catatonit, …; install catatonit` | Step 7. |
-| `the SBOM check is on but /usr/bin/cosign is not installed; install cosign 3, or set images.sbom: false in /etc/maknae/launch.yaml`, or `the SBOM check, which launch.yaml or a tool entry with a cosign key turns on, needs cosign 3 but /usr/bin/cosign is <version>; …` | Step 7. |
-| `the image key <file> cannot be used (…); it must be a public key in a root-owned file and directory that no group or other user can write` | Step 7. |
-| `the container runtime could not be probed: …` | A `podman` or `cosign` run failed, printed more than 1 MiB, or took more than 30 seconds. Run `podman version --format json` as the helper's uid. |
-| `core dumps cannot be denied: …` | The helper makes itself non-dumpable before anything else. Check that no policy forbids `prctl(PR_SET_DUMPABLE)` or lowering `RLIMIT_CORE`. |
-| `cannot listen on launch.sock: …` | The socket could not be created in the runtime directory: check free space and the directory's owner. |
-| `the account _maknae-proxy does not exist; every launch pulls through maknae-proxy` | Install the package, which creates the account, and start `maknae-proxy`. |
-| `tool execution is not built on macOS (#478)` | The helper runs on Linux only. |
-
-### 7. The container runtime
+### 9. The container runtime
 
 At every start the helper runs `podman version`, `podman info` and, when the SBOM check is on or a site key is in `cosign` format, `cosign version`, each for at most 30 seconds, and refuses to start unless the host meets all of these.
 
-- **Rootless Podman, `5.8.0` up to but not including `5.9.0`**, at `/usr/bin/podman`, with `crun`, `conmon` and the helper binaries at the paths Podman's package installs (`/usr/bin/crun`, `/usr/bin/conmon`, `/usr/libexec/podman`). Docker and containerd are not supported. Older than `5.8.0`, and any pre-release of `5.8.0`, refuse. `5.9.0` or later, or another pre-release, starts with a warning at every start that the release is untested. `podman info` must report `rootless: true`.
-- **catatonit**, at `/usr/libexec/podman/catatonit` or `/usr/bin/catatonit` (the `catatonit` package on Enterprise Linux, Debian and Ubuntu). Rootless Podman runs it as each launch's pause process, and the helper ends that process by its name when the launch ends; Podman's own fallback pause process has another name, so without catatonit start is refused. Podman 5.8 looks for it at these two paths only, compiled into its rootless startup code: `helper_binaries_dir` and `init_path` in `containers.conf` do not change where the pause process is looked for. The file must be one the helper's uid may execute.
+- **Rootless Podman `5.4.0` or later**, at `/usr/bin/podman`. Docker and containerd are not supported. Older than `5.4.0`, or a pre-release of `5.4.0`, refuses; every later release, pre-releases included, starts. `podman info` must report `rootless: true`. The OCI runtime, `conmon` and the helper-binaries directory are those `launch.yaml`'s `runtime` section names (step 7).
+- **catatonit**, at `/usr/libexec/podman/catatonit` or `/usr/bin/catatonit` (the `catatonit` package on Enterprise Linux, Debian and Ubuntu). Rootless Podman runs it as each launch's pause process, and the helper ends that process by its name when the launch ends; Podman's own fallback pause process has another name, so without catatonit start is refused. Podman looks for it at these two paths only, compiled into its rootless startup code: neither `launch.yaml` nor `helper_binaries_dir` changes where it is looked for. The one Podman will run must be a file the helper's uid may execute, and it, each link on the way to it (Rocky 10 ships `/usr/libexec/podman/catatonit` as a link) and every directory above them must be owned by root and not writable by group or other.
 - **Subordinate ids for the helper's uid.** Rootless Podman maps the container's users through ranges in `/etc/subuid` and `/etc/subgid`, using the setuid `newuidmap` and `newgidmap` (the `shadow-utils` package on Enterprise Linux, `uidmap` on Debian and Ubuntu). Give the helper's account a range in both files, for example `sudo usermod --add-subuids 165536-231071 --add-subgids 165536-231071 <account>`, and check that `podman info` as that account lists more than one id under `idMappings`. Without them start is refused.
-- **cgroup v2 with a delegated subtree.** The helper's unit needs `Delegate=yes`. At start the helper moves itself into a `helper` leaf of its unit's cgroup and enables the `cpu`, `memory` and `pids` controllers on the unit's cgroup, and each launch gets its own `launch-<id>` cgroup beneath it. A host on cgroup v1, or a unit without delegation, refuses start.
-- **`cosign` 3 at `/usr/bin/cosign`**, while the SBOM check is on (`images.sbom: true`, the default). Install it from your distribution's package or from the upstream release, verifying it as cosign's own release documentation describes. With the SBOM check off, a tool entry with `image.verify.sbom: required` still turns it on for its own launches, so the helper also probes `cosign` whenever `images.keys` holds a `cosign` key: a cosign of another major version refuses start, and with none installed such an entry's launches are refused `Image`. The same check runs again at the first launch whose `launch.yaml` needs cosign, and the version it finds is kept for the helper's lifetime: a launch that needs cosign is refused `Image` when cosign is missing (with the SBOM check on) or of another major version. With the SBOM check off and no `cosign` key, `cosign` is never run.
+- **cgroup v2 with a delegated subtree.** The packaged unit sets `Delegate=yes`. At start the helper moves itself into a `helper` leaf of its unit's cgroup and enables the `cpu`, `memory` and `pids` controllers on the unit's cgroup, and each launch gets its own `launch-<id>` cgroup beneath it. A host on cgroup v1, or a unit without delegation, refuses start.
+- **cosign `2.5.0` or later, in major version 2 or 3, at `/usr/bin/cosign`**, while the SBOM check is on (`images.sbom: true`, the default). Install your distribution's package (Debian 13 ships 2.5.0) or the upstream release, verifying it as cosign's own release documentation describes. With the SBOM check off, a tool entry with `image.verify.sbom: required` still turns it on for its own launches, so the helper also probes `cosign` whenever `images.keys` holds a `cosign` key: a cosign older than `2.5.0` or of another major version refuses start, and with none installed such an entry's launches are refused `Image`. A cosign that reports no release version (Debian's 2.5.0 reports `devel`) starts with a warning at every start. The same check runs again at the first launch whose `launch.yaml` needs cosign, and the version it finds is kept for the helper's lifetime. With the SBOM check off and no `cosign` key, `cosign` is never run.
 - **No registry configuration of its own.** The helper's Podman reads `/etc/containers/registries.conf.d`, so a drop-in there can redirect a registry. The helper admits only a drop-in that holds an `[aliases]` table, as the stock `000-shortnames.conf` does. It must be in a root-owned file and directory that no group or other user can write, and it must be plain TOML: blank lines, comments, an `[aliases]` header, and key/value pairs whose values are plain double-quoted strings. Anything else refuses start and names the file and what it holds. A drop-in added after start is caught at the next launch.
-- **Keys for the image checks.** Both image checks are on by default, so put at least one key in `images.keys` (configuration reference §2.11):
+- **Keys for the image checks.** Both image checks are on by default, so put at least one key in `/etc/maknae-launch/keys/` and name it in `images.keys` (configuration reference §2.11):
   - a `cosign` public key checks signatures and SBOM attestations;
-  - a `gpg` public keyring, binary or armored, checks signatures only, and reads them from the `images.lookaside` URL named for the image's registry. For Red Hat's images the key is `/etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release` and the lookaside is `https://access.redhat.com/webassets/docker/content/sigstore`.
-  - Each key file, and every directory above it, must be owned by root and not writable by group or other, with no symbolic link on the path. A private key is refused. The helper's uid must be able to read the file, so a key under `/etc/maknae` follows the access rule of step 4. With the SBOM check on and no `cosign` key, every launch is refused.
+  - a `gpg` public keyring, binary or armored, checks signatures only, and reads them from the `images.lookaside` URL named for the image's registry. For Red Hat's images, copy `/etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release` into `keys/`; the lookaside is `https://access.redhat.com/webassets/docker/content/sigstore`.
+  - Each key is a file directly in `/etc/maknae-launch/keys/`: a path anywhere else refuses the file. The file must be owned by root and not writable by group or other, with no symbolic link on the path. A private key is refused. With the SBOM check on and no `cosign` key, every launch is refused.
 
 ```bash
-sudo install -d -o root -g root -m 0755 /etc/maknae/keys
-sudo install -o root -g root -m 0644 site.pub /etc/maknae/keys/site.pub
+sudo install -o root -g root -m 0644 site.pub /etc/maknae-launch/keys/site.pub
 ```
 
 Images must be signed in the format Podman reads, which cosign 3 does not write by default. Sign them as configuration reference §2.11 shows, with `--use-signing-config=false --tlog-upload=false --new-bundle-format=false`.
 
-The helper's image store is under its state directory (`storage/`), and so is `pull-tmp/`, where a pull stages each layer before it is stored: give the state directory room for the largest image's compressed layers, beside the store. A pull goes through `maknae-proxy` at `proxy.address` (configuration reference §6.8), which must equal one of `proxy.yaml`'s `listen` entries; the shipped value of both is `127.0.0.1:9797`. A launch whose listener there is not owned by `_maknae-proxy` is refused `Runtime` before anything is pulled. Each pull `CONNECT` is a `proxy.connection.*` record with `origin: pull` in the audit trail. On a host with SELinux enforcing, a container cannot read the workspace, a volume or the placed credentials until #809 labels them, and a launch fails closed.
+The helper's image store is under its state directory (`storage/`), and so is `pull-tmp/`, where a pull stages each layer before it is stored: give the state directory room for the largest image's compressed layers, beside the store. A pull goes through `maknae-proxy` at `proxy.address` (configuration reference §6.8), which must equal one of `proxy.yaml`'s `listen` entries; the shipped value of both is `127.0.0.1:9797`. A launch whose listener there is not owned by `_maknae-proxy` is refused `Runtime` before anything is pulled. Each pull `CONNECT` is a `proxy.connection.*` record with `origin: pull` in the audit trail. Podman's own error output is not shown: a launch that Podman refuses ends `NotStarted(Runtime)` or `NotStarted(Image)` with no Podman message in the journal (#831).
 
----
+**fapolicyd.** On a host running fapolicyd, the RPM's trust file admits `/usr/bin/maknae-launch`, and Podman, crun and the other runtime programs are trusted through the rpm database. fapolicyd does not mediate the programs a tool runs inside its container (measured on Rocky 10): the image's signature and SBOM checks are the only gate on what a container runs.
 
-### 8. Registry mirrors
+### 10. Registry mirrors and TLS
 
 A site that serves its images from its own registry sets `registries` in `launch.yaml` (configuration reference §2.11). For example, to serve every `docker.io` image from a Harbor on the LAN and never reach Docker Hub:
 
@@ -1459,13 +1524,70 @@ registries:
 - **Copy the attachments, not only the image.** The signature and SBOM checks read `sha256-<digest>.sig` and `sha256-<digest>.att` from the endpoint that serves the image. A pull-through cache that does not fetch them fails both checks: replicate them, for example with `cosign copy`, or sign the mirror's copy with the upstream name (`cosign sign --sign-container-identity docker.io/library/alpine ...`), because the signature policy stays keyed to the ref's own name.
 - **Keep the default disabled when the mirror is the only source you trust.** With `disable_default_endpoint: true`, a pull whose mirrors all fail is refused; it never falls back to Docker Hub.
 - **A login is sent to the ref's own registry only.** An entry's `image.credential` is never sent to a mirror, so a mirror that requires a login cannot be used until #765.
-- **Insecure endpoints are warned at each start and each launch.** An `http://` endpoint starts the helper, and each launch, with `maknae-launch: warning: launch.yaml registries: <entry> is pulled from without TLS verification`. Prefer installing the registry's CA in the host's system trust store. `insecure_skip_verify: true` is refused for an entry that applies to an `https://` endpoint (a registry's own default included), because Podman would also fall back to plaintext HTTP there; unlike RKE2, it cannot skip verification of an `https://` registry.
-- **A private registry's CA goes in the host's system trust store.** `launch.yaml` names no TLS file: `ca_file`, `cert_file` and `key_file` are refused with `... is not a site setting`. The helper writes no `certs.d`, so Podman and cosign verify the registry against the host's CA store. A registry client certificate is the person's or agent's own credential (#765), never a site setting.
-- **A `registries` or `images` edit applies from the next launch.** The helper reads `launch.yaml` again at each launch; `swap` and `runtime.rootful_acknowledged` take effect only when the helper restarts. A file the helper refuses, or one deleted after the helper started, refuses each launch until it is fixed. An edit that adds an endpoint on a port other than 443 or 80 also needs `sudo systemctl reload maknaed`, because `maknaed` mints the pull identity's sites from its own read of the file.
+- **A private registry's CA goes in the host's system trust store**, the way every other host client trusts it: `/etc/pki/ca-trust/source/anchors/` and `sudo update-ca-trust` on Enterprise Linux, `/usr/local/share/ca-certificates/` (a `.crt` file) and `sudo update-ca-certificates` on Debian. Podman verifies the registry end to end through `maknae-proxy`'s tunnel against that store. `launch.yaml` names no TLS file: `ca_file`, `cert_file` and `key_file` are refused with `... is not a site setting`, and the helper writes no `certs.d`. Measured on Rocky 9: with the CA absent the pull is refused at the TLS handshake and no request reaches the registry; with it in the trust store, the same launch's pull reaches the registry.
+- **A registry client certificate is the person's or agent's own credential** (#765), fetched with their own identity and never a site file. Until #765 delivers it, a registry that requires a client certificate cannot be pulled from.
+- **Insecure endpoints are warned at each start and each launch.** An `http://` endpoint starts the helper, and each launch, with `maknae-launch: warning: /etc/maknae-launch/launch.yaml registries: <entry> is pulled from without TLS verification`. Prefer installing the registry's CA in the host trust store. `insecure_skip_verify: true` is refused for an entry that applies to an `https://` endpoint (a registry's own default included), because Podman would also fall back to plaintext HTTP there; unlike RKE2, it cannot skip verification of an `https://` registry.
+- **A `registries` or `images` edit applies from the next launch.** The helper reads `launch.yaml` again at each launch; `swap` and `runtime` take effect only when the helper restarts. A file the helper refuses, or one deleted after the helper started, refuses each launch until it is fixed. An edit that adds an endpoint on a port other than 443 or 80 also needs `sudo systemctl reload maknaed`, because `maknaed` mints the pull identity's sites from its own read of the file.
 - **Write each `image.ref` in the registry's canonical form.** `quay.io:443/a/b` is refused with `write 'quay.io'`, because Podman matches the mirror configuration by the registry's literal spelling.
 - Host trust in `/etc/containers/certs.d` and `/etc/docker/certs.d` still applies to the helper's Podman.
 
 To check, launch a tool whose image is mirrored and read the trail: the pull's records carry `origin: pull` and name the mirror's host and port, and no record names the registry the mirror stands in for.
+
+### 11. What a refusal says
+
+Each refusal is one line on standard error, which the journal keeps (`journalctl -u maknae-launch@<uid>`), `maknae-launch: refusing to start: <reason>`, and the exit status is 1. The table lists the refusals the helper words itself. An I/O error while reading a host fact (`/proc/swaps`, the runtime directory's file system, the account database) is printed as the operating system gives it:
+
+| Reason | Fix |
+|---|---|
+| `unknown argument '<flag>'; usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]` | Start the helper with `--runtime-dir`, `--state-dir` and optionally `--socket-dir` and `--no-idle-exit` only (step 3). |
+| `<flag> needs a value` | Give the flag its directory. |
+| `usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]` | The runtime and state directories are required. |
+| `<dir> is not on tmpfs; credentials may only be held in memory, so mount the runtime directory as tmpfs` | Step 3. |
+| `swap <devices> is not encrypted; use zram or dm-crypt swap, or set swap.allow_unencrypted in /etc/maknae-launch/launch.yaml` | Step 5, or the override in step 7. |
+| `launch.yaml: <reason>`, or an owner, mode or read error for `/etc/maknae-launch/launch.yaml` | Step 7 and configuration reference §2.11. |
+| `the socket directory cannot be used (…); it must be owned by this uid and private to it`, or an owner or mode error for the socket directory | Make the socket directory the helper uid's own, mode `0700`. |
+| `the --runtime-dir directory cannot be used (…); …`, or the same for `--socket-dir` or `--state-dir` | Make the directory the helper uid's own, mode `0700`. |
+| `--runtime-dir <dir> is not the directory's real path; give <path>`, or the same for `--socket-dir` or `--state-dir` | Step 3: give the path it names. |
+| `the state directory cannot be opened (…); it must be owned by this uid and private to it` | The same, for the state directory and the files in it. A state file that cannot be read is never reset: once the helper has started, a removed or replaced file refuses every launch until you investigate. |
+| `<path> is held by a running helper; stop it before starting another` | One helper per uid. |
+| `the state directory <dir> is held by a running helper; stop it before starting another` | One helper per state directory. |
+| `uid <n> is in maknae-agents but no enrolled agent runs as it; …` | Enroll the agent, or remove the account from `maknae-agents`. |
+| `the agent's client file cannot be read (…); re-enroll the agent` | An agent's helper reads the agent's client file and the CA pin under `/etc/maknae`, as `maknae-agentd` does. |
+| `<home>/.maknae cannot be read (…); it must hold the configuration the maknae CLI uses` | A person's helper reads `~/.maknae` under the home in the passwd record, as `maknae enroll` writes it, and its CA pin in `~/.maknae/tls/`. It does not read `MAKNAE_CONFIG_DIR` or `$HOME`. On an SELinux host, the same refusal from a helper running in `init_t` means a drop-in added `NoNewPrivileges` or a directive that implies it (step 4). |
+| `uid <n> has no usable home in its passwd record, …` | Give the account a home. |
+| `this uid is in maknae-agents but the agents directory cannot be read: …` | An agent's helper reads `/etc/maknae/agents`, through the ACL enroll grants the agent's account. Re-run `sudo maknae enroll agent <id> --refresh-access`, or check the directory's ACL. |
+| `uid <n> has no account` | The helper's uid has no passwd record. Run the helper only as an account that exists. |
+| an error naming `tls/maknae-root-ca.crt` or `tls/maknae-int-ca.crt` | The CA pin: `/etc/maknae/tls/` for an agent's helper, `~/.maknae/tls/` for a person's. Re-enroll the agent, or have the person re-run `maknae enroll`. |
+| `the FIPS cryptographic provider is not active: …`, `the TLS provider does not match the crypto policy: …`, or another cryptography start-up error | The helper starts Maknae's cryptographic provider before it reads any configuration, as the other Maknae binaries do. The binary or its cryptographic library is not the one Maknae was built with: reinstall it. |
+| `Podman <version> is older than 5.4.0; install Podman 5.4.0`, or `/usr/bin/podman is not installed; install rootless Podman; Docker and containerd are not supported` | Step 9. |
+| `Podman runs rootful or the helper runs as root; run the helper as its own uid with rootless Podman, or set runtime.rootful_acknowledged in /etc/maknae-launch/launch.yaml` | Run the helper as the account's own uid. Set `runtime.rootful_acknowledged: true` only when you accept that the helper's authority is then root on the host (step 7). |
+| `the host uses cgroup v1; boot it with the unified cgroup v2 hierarchy`, or `the helper's cgroup cannot be set up (…); run it as a systemd service with Delegate=yes on a cgroup v2 host` | Step 9. |
+| `the registry drop-in <file> cannot be admitted (…); …` | Step 9. |
+| `rootless Podman maps no subordinate ids for this uid; give it ranges in /etc/subuid and /etc/subgid, and install newuidmap and newgidmap` | Step 9. |
+| `rootless Podman's pause process needs catatonit at /usr/libexec/podman/catatonit or /usr/bin/catatonit, …; install catatonit`, or `the catatonit Podman runs, <path>, cannot be trusted (…); …` | Step 9. |
+| `the runtime path <path> cannot be trusted (…); …` | A path in `launch.yaml`'s `runtime` section, a link on the way to it or a directory above them is not root-owned, or is writable by group or other (step 7). Fix its owner or mode, or name another. |
+| `the SBOM check is on but /usr/bin/cosign is not installed; install cosign 2.5.0 or later in major 2 or 3, or set images.sbom: false in /etc/maknae-launch/launch.yaml`, or `the SBOM check, which images.sbom or a cosign key in images.keys turns on, needs cosign 2.5.0 or later in major 2 or 3 but /usr/bin/cosign is <version>; …` | Step 9. |
+| `the image key <file> cannot be used (…); it must be a public key in a root-owned file and directory that no group or other user can write` | Step 9. |
+| `the container runtime could not be probed: …` | A `podman` or `cosign` run failed, printed more than 1 MiB, or took more than 30 seconds. Run `podman version --format json` as the helper's uid. |
+| `core dumps cannot be denied: …` | The helper makes itself non-dumpable before anything else. Check that no policy forbids `prctl(PR_SET_DUMPABLE)` or lowering `RLIMIT_CORE`. |
+| `cannot listen on launch.sock: …` | The socket could not be created in the socket directory: check free space and the directory's owner. |
+| `the account _maknae-proxy does not exist; every launch pulls through maknae-proxy` | Install the `maknae` package, which creates the account, and start `maknae-proxy`. |
+| `tool execution is not built on macOS (#478)` | The helper runs on Linux only. |
+
+`launch.yaml` refusals name the key. Among them: `'images.keys' path '<path>' is not a file directly under /etc/maknae-launch/keys/`, and `'registries.configs' tls for '<host>': <key> is not a site setting; install a registry CA in the host trust store, and a client certificate is the person's or agent's own credential (#765)`.
+
+### 12. Check a launch
+
+As a person in `maknae`, with the helper started (`maknae login`, or `systemctl start maknae-launch@$(id -u).service`):
+
+```bash
+systemctl status maknae-launch@$(id -u).service       # active (running)
+ls -l /run/maknae-launch/$(id -u)/launch.sock          # a socket owned by you
+journalctl -u maknae-launch@$(id -u).service -n 20     # warnings and refusals
+systemctl show -p MemoryMax,TasksMax maknae-launch@$(id -u).service
+```
+
+A tool call the kernel permits then runs in a container under that unit; on an SELinux host, `ps -eZ | grep maknae_tool_t` shows it while it runs.
 
 ## Reload the policy
 
