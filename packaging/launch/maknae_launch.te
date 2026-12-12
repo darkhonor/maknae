@@ -58,6 +58,18 @@ type maknae_launch_sock_t;
 files_type(maknae_launch_sock_t)
 type maknae_launch_state_t;
 files_type(maknae_launch_state_t)
+type maknae_launch_user_runtime_t;
+files_type(maknae_launch_user_runtime_t)
+type maknae_launch_user_sock_t;
+files_type(maknae_launch_user_sock_t)
+type maknae_launch_user_state_t;
+files_type(maknae_launch_user_state_t)
+attribute maknae_launch_runtime_type;
+typeattribute maknae_launch_runtime_t maknae_launch_runtime_type;
+typeattribute maknae_launch_user_runtime_t maknae_launch_runtime_type;
+attribute maknae_launch_state_type;
+typeattribute maknae_launch_state_t maknae_launch_state_type;
+typeattribute maknae_launch_user_state_t maknae_launch_state_type;
 type maknae_launch_etc_t;
 files_config_file(maknae_launch_etc_t)
 type maknae_launch_tmpfs_t;
@@ -79,6 +91,7 @@ optional_policy(`
 files_pid_filetrans(init_t, maknae_launch_runtime_t, dir, "maknae-launch")
 files_var_lib_filetrans(init_t, maknae_launch_state_t, dir, "maknae-launch")
 type_transition maknae_launch_t maknae_launch_runtime_t:sock_file maknae_launch_sock_t "launch.sock";
+type_transition maknae_launch_t maknae_launch_user_runtime_t:sock_file maknae_launch_user_sock_t "launch.sock";
 allow init_t maknae_launch_state_t:dir { add_name write };
 allow init_t maknae_launch_sock_t:sock_file unlink;
 
@@ -94,17 +107,18 @@ allow maknae_launch_t maknae_agent_homes_root_t:dir search;
 list_dirs_pattern(maknae_launch_t, maknae_agent_home_t, maknae_agent_home_t)
 allow maknae_launch_t maknae_agent_home_t:{ file lnk_file sock_file fifo_file } getattr;
 
-manage_dirs_pattern(maknae_launch_t, maknae_launch_runtime_t, maknae_launch_runtime_t)
-manage_files_pattern(maknae_launch_t, maknae_launch_runtime_t, maknae_launch_runtime_t)
-manage_lnk_files_pattern(maknae_launch_t, maknae_launch_runtime_t, maknae_launch_runtime_t)
-manage_sock_files_pattern(maknae_launch_t, maknae_launch_runtime_t, maknae_launch_runtime_t)
-manage_fifo_files_pattern(maknae_launch_t, maknae_launch_runtime_t, maknae_launch_runtime_t)
+manage_dirs_pattern(maknae_launch_t, maknae_launch_runtime_type, maknae_launch_runtime_type)
+manage_files_pattern(maknae_launch_t, maknae_launch_runtime_type, maknae_launch_runtime_type)
+manage_lnk_files_pattern(maknae_launch_t, maknae_launch_runtime_type, maknae_launch_runtime_type)
+manage_sock_files_pattern(maknae_launch_t, maknae_launch_runtime_type, maknae_launch_runtime_type)
+manage_fifo_files_pattern(maknae_launch_t, maknae_launch_runtime_type, maknae_launch_runtime_type)
 manage_sock_files_pattern(maknae_launch_t, maknae_launch_runtime_t, maknae_launch_sock_t)
+manage_sock_files_pattern(maknae_launch_t, maknae_launch_user_runtime_t, maknae_launch_user_sock_t)
 files_search_pids(maknae_launch_t)
 files_search_var_lib(maknae_launch_t)
-manage_dirs_pattern(maknae_launch_t, maknae_launch_state_t, maknae_launch_state_t)
-manage_files_pattern(maknae_launch_t, maknae_launch_state_t, maknae_launch_state_t)
-manage_lnk_files_pattern(maknae_launch_t, maknae_launch_state_t, maknae_launch_state_t)
+manage_dirs_pattern(maknae_launch_t, maknae_launch_state_type, maknae_launch_state_type)
+manage_files_pattern(maknae_launch_t, maknae_launch_state_type, maknae_launch_state_type)
+manage_lnk_files_pattern(maknae_launch_t, maknae_launch_state_type, maknae_launch_state_type)
 
 dev_search_sysfs(maknae_launch_t)
 selinux_get_fs_mount(maknae_launch_t)
@@ -174,7 +188,7 @@ allow maknae_launch_t sysctl_irq_t:dir { getattr mounton };
 allow maknae_launch_t sysctl_t:{ dir file } { getattr mounton };
 fs_mount_cgroup(maknae_launch_t)
 allow maknae_launch_t maknae_launch_tmpfs_t:dir relabelfrom;
-allow maknae_launch_t maknae_launch_runtime_t:{ dir file } relabelfrom;
+allow maknae_launch_t maknae_launch_runtime_type:{ dir file } relabelfrom;
 allow maknae_launch_t container_file_t:{ dir file } { relabelfrom relabelto mounton };
 allow maknae_launch_t container_file_t:file execute;
 container_manage_dirs(maknae_launch_t)
@@ -185,11 +199,11 @@ dontaudit maknae_launch_t syslogd_var_run_t:dir { search read };
 dontaudit maknae_launch_t session_dbusd_tmp_t:sock_file { getattr write };
 dontaudit maknae_launch_t system_dbusd_var_run_t:dir search;
 dontaudit maknae_launch_t system_dbusd_var_run_t:sock_file write;
-allow maknae_launch_t { maknae_launch_runtime_t maknae_launch_state_t }:chr_file { create getattr unlink link rename };
-allow maknae_launch_t { maknae_launch_runtime_t maknae_launch_state_t }:dir mounton;
-allow maknae_launch_t maknae_launch_runtime_t:file mounton;
+allow maknae_launch_t { maknae_launch_runtime_type maknae_launch_state_type }:chr_file { create getattr unlink link rename };
+allow maknae_launch_t { maknae_launch_runtime_type maknae_launch_state_type }:dir mounton;
+allow maknae_launch_t maknae_launch_runtime_type:file mounton;
 files_mounton_rootfs(maknae_launch_t)
-allow maknae_launch_t { maknae_launch_runtime_t maknae_launch_state_t }:file map;
+allow maknae_launch_t { maknae_launch_runtime_type maknae_launch_state_type }:file map;
 allow maknae_launch_t self:netlink_route_socket { create bind getattr read write nlmsg_read nlmsg_write setopt connect };
 allow maknae_launch_t self:udp_socket { create ioctl };
 allow maknae_launch_t self:tun_socket create;
@@ -228,7 +242,6 @@ allow maknae_agentd_t maknae_launch_t:unix_stream_socket connectto;
 domtrans_pattern({ staff_t user_t }, maknae_launch_exec_t, maknae_launch_t)
 role staff_r types { maknae_launch_t maknae_tool_t };
 role user_r types { maknae_launch_t maknae_tool_t };
-allow user_r system_r;
 ps_process_pattern({ staff_t user_t }, maknae_launch_t)
 allow { staff_t user_t } maknae_launch_t:process { signal sigkill signull };
 dontaudit { staff_t user_t } maknae_launch_t:process { noatsecure siginh rlimitinh };
@@ -236,10 +249,16 @@ allow maknae_launch_t { staff_t user_t }:unix_stream_socket { read write getattr
 allow maknae_launch_t { staff_t user_t }:unix_dgram_socket sendto;
 allow maknae_launch_t user_tmp_t:sock_file write;
 domain_obj_id_change_exemption(maknae_launch_t)
-domain_system_change_exemption(maknae_launch_t)
-type_transition { staff_t user_t } user_tmp_t:dir maknae_launch_runtime_t "maknae-launch";
-type_transition { staff_t user_t } { user_home_t gconf_home_t }:dir maknae_launch_state_t "maknae-launch";
-allow { staff_t user_t } { maknae_launch_runtime_t maknae_launch_state_t }:dir { create getattr setattr search open read };
+type_transition { staff_t user_t } user_tmp_t:dir maknae_launch_user_runtime_t "maknae-launch";
+type_transition { staff_t user_t } gconf_home_t:dir maknae_launch_user_state_t "maknae-launch";
+manage_dirs_pattern({ staff_t user_t }, { maknae_launch_user_runtime_t maknae_launch_user_state_t }, { maknae_launch_user_runtime_t maknae_launch_user_state_t })
+manage_files_pattern({ staff_t user_t }, { maknae_launch_user_runtime_t maknae_launch_user_state_t }, { maknae_launch_user_runtime_t maknae_launch_user_state_t })
+manage_lnk_files_pattern({ staff_t user_t }, { maknae_launch_user_runtime_t maknae_launch_user_state_t }, { maknae_launch_user_runtime_t maknae_launch_user_state_t })
+manage_fifo_files_pattern({ staff_t user_t }, { maknae_launch_user_runtime_t maknae_launch_user_state_t }, { maknae_launch_user_runtime_t maknae_launch_user_state_t })
+manage_sock_files_pattern({ staff_t user_t }, { maknae_launch_user_runtime_t maknae_launch_user_state_t }, { maknae_launch_user_runtime_t maknae_launch_user_state_t })
+allow { staff_t user_t } { maknae_launch_user_runtime_t maknae_launch_user_state_t }:dir relabelfrom;
+allow { staff_t user_t } { maknae_launch_user_runtime_t maknae_launch_user_state_t }:chr_file { getattr unlink rename };
+allow { staff_t user_t } maknae_launch_user_sock_t:sock_file { getattr write unlink };
 optional_policy(`
     gen_require(`
         type unconfined_t;
@@ -249,21 +268,20 @@ optional_policy(`
     role unconfined_r types { maknae_launch_t maknae_tool_t };
     allow maknae_launch_t unconfined_t:unix_stream_socket { read write getattr ioctl };
     allow maknae_launch_t unconfined_t:unix_dgram_socket sendto;
-    allow { staff_t user_t } unconfined_t:unix_stream_socket { read write getattr };
-    type_transition unconfined_t user_tmp_t:dir maknae_launch_runtime_t "maknae-launch";
-    type_transition unconfined_t { user_home_t gconf_home_t }:dir maknae_launch_state_t "maknae-launch";
+    type_transition unconfined_t user_tmp_t:dir maknae_launch_user_runtime_t "maknae-launch";
+    type_transition unconfined_t gconf_home_t:dir maknae_launch_user_state_t "maknae-launch";
 ')
 
-allow userdomain maknae_launch_runtime_t:dir { getattr search };
-allow userdomain maknae_launch_sock_t:sock_file { getattr write };
+allow userdomain maknae_launch_user_runtime_t:dir { getattr search };
+allow userdomain maknae_launch_user_sock_t:sock_file { getattr write };
 allow userdomain maknae_launch_t:unix_stream_socket connectto;
 
 neverallow maknae_agentd_t maknae_launch_t:process { ptrace signal sigkill sigstop sigchld transition dyntransition setexec };
-neverallow maknae_agentd_t { maknae_launch_runtime_t maknae_launch_state_t maknae_launch_etc_t maknae_launch_exec_t maknae_launch_tmpfs_t }:{ file lnk_file sock_file } { create write append unlink rename setattr link };
+neverallow maknae_agentd_t { maknae_launch_runtime_type maknae_launch_state_type maknae_launch_user_sock_t maknae_launch_etc_t maknae_launch_exec_t maknae_launch_tmpfs_t }:{ file lnk_file sock_file } { create write append unlink rename setattr link };
 neverallow maknae_agentd_t maknae_launch_sock_t:{ file lnk_file } { create write append unlink rename setattr link };
 neverallow maknae_agentd_t maknae_launch_sock_t:sock_file { create append unlink rename setattr link };
-neverallow maknae_agentd_t { maknae_launch_runtime_t maknae_launch_state_t maknae_launch_tmpfs_t }:{ file lnk_file } { read open };
-neverallow maknae_agentd_t { maknae_launch_runtime_t maknae_launch_state_t maknae_launch_etc_t maknae_launch_tmpfs_t }:dir { add_name remove_name write reparent rmdir };
+neverallow maknae_agentd_t { maknae_launch_runtime_type maknae_launch_state_type maknae_launch_tmpfs_t }:{ file lnk_file } { read open };
+neverallow maknae_agentd_t { maknae_launch_runtime_type maknae_launch_state_type maknae_launch_etc_t maknae_launch_tmpfs_t }:dir { add_name remove_name write reparent rmdir };
 neverallow maknae_launch_t ~{ maknae_proxy_port_t auth_port_t }:tcp_socket name_connect;
 neverallow maknae_tool_t ~maknae_relay_port_t:tcp_socket name_connect;
 neverallow maknae_launch_t security_t:security { load_policy setenforce setbool read_policy };
@@ -271,3 +289,5 @@ neverallow maknae_launch_t ~maknae_launch_transition_target:process transition;
 neverallow maknae_launch_t ~{ maknae_launch_t maknae_tool_t }:process dyntransition;
 neverallow { staff_t user_t } maknae_launch_t:process ptrace;
 neverallow { staff_t user_t } { maknae_launch_runtime_t maknae_launch_state_t }:dir { write add_name remove_name rmdir reparent };
+neverallow { staff_t user_t } maknae_launch_state_t:dir search;
+neverallow { staff_t user_t } maknae_launch_sock_t:sock_file { write unlink };
