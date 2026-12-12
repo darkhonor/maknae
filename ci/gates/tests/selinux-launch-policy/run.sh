@@ -75,6 +75,7 @@ for p in create unlink setattr getattr; do has maknae_launch_t maknae_launch_soc
 has maknae_launch_t security_t file getattr
 for p in read write; do has maknae_launch_t security_t file "$p"; done
 has maknae_launch_t security_t security check_context
+for p in read_policy load_policy setenforce setbool setsecparam setcheckreqprot; do never maknae_launch_t security_t security "$p"; done
 for p in read open getattr; do has maknae_launch_t passwd_file_t file "$p"; done
 for p in create write; do has maknae_launch_t maknae_launch_t unix_dgram_socket "$p"; done
 has maknae_launch_t init_t unix_dgram_socket sendto
@@ -131,6 +132,11 @@ for p in entrypoint execute map; do has maknae_tool_t container_file_t file "$p"
 for p in create write unlink; do has maknae_tool_t container_file_t file "$p"; done
 for p in read write; do has maknae_tool_t maknae_launch_t fifo_file "$p"; done
 for p in add_name remove_name write; do has maknae_tool_t user_home_t dir "$p"; done
+has maknae_launch_t maknae_agent_homes_root_t dir search
+for p in add_name remove_name write; do has maknae_tool_t maknae_agent_home_t dir "$p"; done
+for p in create read write unlink; do has maknae_tool_t maknae_agent_home_t file "$p"; done
+seinfo "$pol" -a mcs_constrained_type -x | grep -w maknae_tool_t >/dev/null && ok "maknae_tool_t is mcs_constrained_type" \
+  || bad "maknae_tool_t is not mcs_constrained_type"
 for p in create read write unlink; do has maknae_tool_t user_home_t file "$p"; done
 for t in ssh_home_t home_cert_t user_home_dir_t; do never maknae_tool_t "$t" file read; done
 never maknae_tool_t user_home_dir_t dir write
@@ -230,6 +236,7 @@ violation lnk-exec 'allow maknae_agentd_t maknae_launch_exec_t:lnk_file create;'
 violation runtime-sock 'allow maknae_agentd_t maknae_launch_runtime_t:sock_file write;' maknae_agentd_t sock_file
 violation control-sock 'allow maknae_agentd_t maknae_launch_sock_t:sock_file unlink;' maknae_agentd_t sock_file
 violation state-read 'allow maknae_agentd_t maknae_launch_state_t:file read;' maknae_agentd_t file
+violation read-policy 'allow maknae_launch_t security_t:security read_policy;' maknae_launch_t security
 violation tmpfs-read 'allow maknae_agentd_t maknae_launch_tmpfs_t:file read;' maknae_agentd_t file
 violation tmpfs-write 'allow maknae_agentd_t maknae_launch_tmpfs_t:file write;' maknae_agentd_t file
 violation launch-transition 'gen_require(` type unconfined_t; '"'"') allow maknae_launch_t unconfined_t:process transition;' maknae_launch_t process

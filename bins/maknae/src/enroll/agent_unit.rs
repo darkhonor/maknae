@@ -69,10 +69,10 @@ pub(crate) fn agent_wants_launch(uid: u32) -> String {
     format!("[Unit]\nWants={unit}\nAfter={unit}\n")
 }
 
-pub(crate) fn launch_binds_agent(agent: &AgentId, uid: u32) -> String {
+pub(crate) fn launch_binds_agent(agent: &AgentId, uid: u32, home: &str) -> String {
     let id = agent.as_str();
     format!(
-        "[Unit]\nBindsTo={}\nRequires=maknae-agent-fence@{id}.service\nAfter=maknae-agent-fence@{id}.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nExecStart=\nExecStart=/usr/bin/maknae-launch --runtime-dir /run/maknae-launch/{uid} --state-dir /var/lib/maknae-launch/{uid} --no-idle-exit\n",
+        "[Unit]\nBindsTo={}\nRequires=maknae-agent-fence@{id}.service\nAfter=maknae-agent-fence@{id}.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths={home}\nExecStart=\nExecStart=/usr/bin/maknae-launch --runtime-dir /run/maknae-launch/{uid} --state-dir /var/lib/maknae-launch/{uid} --no-idle-exit\n",
         unit_name(agent)
     )
 }
@@ -86,6 +86,7 @@ pub(crate) fn place_launch_drop_ins(
     installed: bool,
     agent: &AgentId,
     uid: u32,
+    home: &str,
     write: &mut dyn FnMut(&str, &str, &str) -> Result<(), EnrollError>,
 ) -> Result<Vec<u32>, EnrollError> {
     if !installed {
@@ -107,7 +108,7 @@ pub(crate) fn place_launch_drop_ins(
     write(
         &launch_drop_in_dir(uid),
         HELPER_DROP_IN_FILE,
-        &launch_binds_agent(agent, uid),
+        &launch_binds_agent(agent, uid, home),
     )?;
     Ok(stale)
 }
@@ -646,6 +647,8 @@ mod tests {
             .any(|l| l.trim() == "disable maknae-agent@.service"));
     }
 
+    const HOME: &str = "/home/hobi-svc";
+
     fn account() -> ServiceAccount {
         ServiceAccount {
             name: "hobi-svc".into(),
@@ -814,7 +817,7 @@ mod tests {
 
     #[test]
     fn the_helper_is_bound_to_the_agent_after_its_fence_and_never_idles_out() {
-        let d = launch_binds_agent(&hobi(), 990);
+        let d = launch_binds_agent(&hobi(), 990, "/home/hobi-svc");
         for line in [
             "BindsTo=maknae-agent@hobi.service",
             "Requires=maknae-agent-fence@hobi.service",
@@ -828,7 +831,22 @@ mod tests {
         }
         assert_eq!(
             d,
-            "[Unit]\nBindsTo=maknae-agent@hobi.service\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nExecStart=\nExecStart=/usr/bin/maknae-launch --runtime-dir /run/maknae-launch/990 --state-dir /var/lib/maknae-launch/990 --no-idle-exit\n"
+            "[Unit]\nBindsTo=maknae-agent@hobi.service\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths=/home/hobi-svc\nExecStart=\nExecStart=/usr/bin/maknae-launch --runtime-dir /run/maknae-launch/990 --state-dir /var/lib/maknae-launch/990 --no-idle-exit\n"
+        );
+    }
+
+    #[test]
+    fn the_agent_helper_may_write_the_agent_home_under_the_read_only_system() {
+        let template = include_str!("../../../../packaging/launch/maknae-launch@.service");
+        assert!(template.lines().any(|l| l == "ProtectSystem=strict"));
+        let d = launch_binds_agent(&hobi(), 990, "/var/lib/maknae-agents/hobi");
+        let service = d.split_once("[Service]\n").unwrap().1;
+        assert_eq!(
+            service
+                .lines()
+                .filter(|l| l.starts_with("ReadWritePaths="))
+                .collect::<Vec<_>>(),
+            ["ReadWritePaths=/var/lib/maknae-agents/hobi"]
         );
     }
 
@@ -867,7 +885,7 @@ mod tests {
             root,
             &launch_drop_in_dir(uid),
             HELPER_DROP_IN_FILE,
-            &launch_binds_agent(agent, uid),
+            &launch_binds_agent(agent, uid, HOME),
         )
         .unwrap();
     }
@@ -877,7 +895,7 @@ mod tests {
         let (dir, units) = super::super::agent::tests::scratch_anchor("launch-write");
         let r = fenced();
         start(&r, &hobi(), &inputs(), None, || {
-            place_launch_drop_ins(&units, true, &hobi(), 990, &mut |d, f, t| {
+            place_launch_drop_ins(&units, true, &hobi(), 990, HOME, &mut |d, f, t| {
                 r.log.borrow_mut().push(format!("write {d}/{f}"));
                 write_in(&dir, d, f, t)
             })
@@ -889,7 +907,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(helper_conf(&dir, 990)).unwrap(),
-            launch_binds_agent(&hobi(), 990)
+            launch_binds_agent(&hobi(), 990, HOME)
         );
         assert_eq!(
             r.log.borrow()[..3],
@@ -912,7 +930,7 @@ mod tests {
             &drop_in(&hobi(), &account()),
         )
         .unwrap();
-        place_launch_drop_ins(&units, false, &hobi(), 990, &mut |_, _, _| {
+        place_launch_drop_ins(&units, false, &hobi(), 990, HOME, &mut |_, _, _| {
             panic!("nothing is written without the template")
         })
         .unwrap();
@@ -923,7 +941,7 @@ mod tests {
             std::fs::read_to_string(dir.join(drop_in_dir(&hobi())).join(DROP_IN_FILE)).unwrap(),
             drop_in(&hobi(), &account())
         );
-        place_launch_drop_ins(&units, false, &hobi(), 990, &mut |_, _, _| {
+        place_launch_drop_ins(&units, false, &hobi(), 990, HOME, &mut |_, _, _| {
             panic!("nothing is written without the template")
         })
         .unwrap();
@@ -992,7 +1010,7 @@ mod tests {
         std::fs::write(
             dir.join("maknae-launch@x.service.d")
                 .join(HELPER_DROP_IN_FILE),
-            launch_binds_agent(&hobi(), 1),
+            launch_binds_agent(&hobi(), 1, HOME),
         )
         .unwrap();
         std::fs::write(dir.join("maknae-launch@7.service.d"), "").unwrap();
@@ -1062,7 +1080,7 @@ mod tests {
         seed_launch_drop_ins(&dir, &hobi(), 980);
         let r = fenced();
         start(&r, &hobi(), &inputs(), Some(990), || {
-            place_launch_drop_ins(&units, true, &hobi(), 990, &mut |d, f, t| {
+            place_launch_drop_ins(&units, true, &hobi(), 990, HOME, &mut |d, f, t| {
                 write_in(&dir, d, f, t)
             })
         })
@@ -1106,7 +1124,7 @@ mod tests {
     fn enrolling_under_a_new_uid_unbinds_the_helper_of_the_old_one() {
         let (dir, units) = super::super::agent::tests::scratch_anchor("launch-moved");
         seed_launch_drop_ins(&dir, &hobi(), 980);
-        place_launch_drop_ins(&units, true, &hobi(), 990, &mut |d, f, t| {
+        place_launch_drop_ins(&units, true, &hobi(), 990, HOME, &mut |d, f, t| {
             write_in(&dir, d, f, t)
         })
         .unwrap();
@@ -1114,7 +1132,7 @@ mod tests {
         assert!(!dir.join(launch_drop_in_dir(980)).exists());
         assert_eq!(
             std::fs::read_to_string(helper_conf(&dir, 990)).unwrap(),
-            launch_binds_agent(&hobi(), 990)
+            launch_binds_agent(&hobi(), 990, HOME)
         );
         assert_eq!(
             std::fs::read_to_string(agent_launch_conf(&dir)).unwrap(),

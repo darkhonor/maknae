@@ -1162,8 +1162,14 @@ fn start_instance_in(
             agent_unit::DROP_IN_FILE,
             &agent_unit::drop_in(agent, account),
         )?;
-        let stale =
-            agent_unit::place_launch_drop_ins(units, launch_installed, agent, account.uid, write)?;
+        let stale = agent_unit::place_launch_drop_ins(
+            units,
+            launch_installed,
+            agent,
+            account.uid,
+            &account.home,
+            write,
+        )?;
         agent_apparmor::place(
             r,
             tunables,
@@ -4255,7 +4261,7 @@ pub(crate) mod tests {
             (
                 agent_unit::launch_drop_in_dir(990),
                 agent_unit::HELPER_DROP_IN_FILE.to_string(),
-                agent_unit::launch_binds_agent(&hobi_id(), 990),
+                agent_unit::launch_binds_agent(&hobi_id(), 990, &account.home),
             ),
         ] {
             assert_eq!(
@@ -4284,7 +4290,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(
                 dir.join(agent_unit::HELPER_DROP_IN_FILE),
-                agent_unit::launch_binds_agent(&hobi_id(), 980),
+                agent_unit::launch_binds_agent(&hobi_id(), 980, "/home/hobi"),
             )
             .unwrap();
         };
@@ -4307,7 +4313,7 @@ pub(crate) mod tests {
                 (
                     agent_unit::launch_drop_in_dir(990),
                     agent_unit::HELPER_DROP_IN_FILE,
-                    agent_unit::launch_binds_agent(&hobi_id(), 990),
+                    agent_unit::launch_binds_agent(&hobi_id(), 990, "/home/hobi"),
                 ),
             ] {
                 std::fs::create_dir_all(d.join(&dir)).unwrap();

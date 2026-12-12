@@ -13,6 +13,7 @@ gen_require(`
     type maknae_agent_etc_t;
     type maknae_tls_t;
     type maknae_agent_home_t;
+    type maknae_agent_homes_root_t;
     type conmon_exec_t;
     type var_log_t;
     type syslogd_var_run_t;
@@ -83,6 +84,7 @@ allow maknae_launch_t maknae_launch_etc_t:lnk_file { read getattr };
 userdom_search_user_home_dirs(maknae_launch_t)
 userdom_read_user_home_content_files(maknae_launch_t)
 allow maknae_launch_t maknae_agentd_t:fd use;
+allow maknae_launch_t maknae_agent_homes_root_t:dir search;
 list_dirs_pattern(maknae_launch_t, maknae_agent_home_t, maknae_agent_home_t)
 allow maknae_launch_t maknae_agent_home_t:{ file lnk_file sock_file fifo_file } getattr;
 
@@ -205,6 +207,10 @@ allow maknae_tool_t maknae_launch_t:fifo_file { getattr ioctl read write append 
 manage_dirs_pattern(maknae_tool_t, user_home_t, user_home_t)
 manage_files_pattern(maknae_tool_t, user_home_t, user_home_t)
 manage_lnk_files_pattern(maknae_tool_t, user_home_t, user_home_t)
+manage_dirs_pattern(maknae_tool_t, maknae_agent_home_t, maknae_agent_home_t)
+manage_files_pattern(maknae_tool_t, maknae_agent_home_t, maknae_agent_home_t)
+manage_lnk_files_pattern(maknae_tool_t, maknae_agent_home_t, maknae_agent_home_t)
+mcs_constrained(maknae_tool_t)
 
 allow maknaed_t maknae_launch_etc_t:dir { open read search getattr };
 allow maknaed_t maknae_launch_etc_t:file { read open getattr };
@@ -225,5 +231,6 @@ neverallow maknae_agentd_t { maknae_launch_runtime_t maknae_launch_state_t makna
 neverallow maknae_agentd_t { maknae_launch_runtime_t maknae_launch_state_t maknae_launch_etc_t maknae_launch_tmpfs_t }:dir { add_name remove_name write reparent rmdir };
 neverallow maknae_launch_t ~{ maknae_proxy_port_t auth_port_t }:tcp_socket name_connect;
 neverallow maknae_tool_t ~maknae_relay_port_t:tcp_socket name_connect;
+neverallow maknae_launch_t security_t:security { load_policy setenforce setbool read_policy };
 neverallow maknae_launch_t ~maknae_launch_transition_target:process transition;
 neverallow maknae_launch_t ~{ maknae_launch_t maknae_tool_t }:process dyntransition;
