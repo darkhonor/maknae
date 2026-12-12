@@ -303,18 +303,19 @@ mod tests {
     #[tokio::test]
     async fn the_probe_reads_the_drop_ins_it_is_given() {
         let t = tempfile::tempdir().unwrap();
-        let dir = t.path().canonicalize().unwrap();
+        let dir = t.path().canonicalize().unwrap().join("registries.conf.d");
+        crate::fixture::dir(&dir);
         let drop_ins = DropIns {
             dir: &dir,
             owner: maknae_io::effective_uid(),
         };
-        std::fs::write(dir.join("000-shortnames.conf"), "[aliases]\n").unwrap();
+        crate::fixture::file(dir.join("000-shortnames.conf"), "[aliases]\n");
         let exec = RecordingExec::new(answer);
         let facts = probe(&exec, &dirs(), &roots(), &drop_ins, true)
             .await
             .unwrap();
         assert_eq!(facts.registry_drop_in, None);
-        std::fs::write(dir.join("10-x.conf"), "[[registry]]\n").unwrap();
+        crate::fixture::file(dir.join("10-x.conf"), "[[registry]]\n");
         let facts = probe(&exec, &dirs(), &roots(), &drop_ins, true)
             .await
             .unwrap();

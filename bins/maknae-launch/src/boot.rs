@@ -1755,11 +1755,10 @@ mod tests {
         let exec = runtime_answer(VERSION);
         let shortnames = dir.join("drop-ins");
         private_dir(&shortnames);
-        std::fs::write(
+        crate::fixture::file(
             shortnames.join("000-shortnames.conf"),
             "[aliases]\n  \"alpine\" = \"docker.io/library/alpine\"\n",
-        )
-        .unwrap();
+        );
         let warnings = prepare(
             &launch_site(true, &dir),
             &dir,
@@ -1967,8 +1966,8 @@ mod tests {
 
         let shortnames = dir.join("drop-ins");
         private_dir(&shortnames);
-        std::fs::write(shortnames.join("000-shortnames.conf"), "[aliases]\n").unwrap();
-        std::fs::write(shortnames.join("50-mirror.conf"), "[[registry]]\n").unwrap();
+        crate::fixture::file(shortnames.join("000-shortnames.conf"), "[aliases]\n");
+        crate::fixture::file(shortnames.join("50-mirror.conf"), "[[registry]]\n");
         let refused = prepare(
             &launch_site(false, &dir),
             &dir,

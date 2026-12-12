@@ -962,9 +962,9 @@ mod tests {
         );
 
         let (_t, dir) = drop_in_dir();
-        std::fs::write(dir.join("000-shortnames.conf"), SHORTNAMES).unwrap();
+        crate::fixture::file(dir.join("000-shortnames.conf"), SHORTNAMES);
         let mirror = "[[registry]]\nprefix = \"docker.io\"\nlocation = \"mirror.example\"\n";
-        std::fs::write(dir.join("50-mirror.conf"), mirror).unwrap();
+        crate::fixture::file(dir.join("50-mirror.conf"), mirror);
         assert_eq!(
             drop_ins(&dir),
             Some((
@@ -979,9 +979,9 @@ mod tests {
         let (_t, dir) = drop_in_dir();
         assert_eq!(drop_ins(&dir.join("absent")), None);
         assert_eq!(drop_ins(&dir), None);
-        std::fs::write(dir.join("000-shortnames.conf"), SHORTNAMES).unwrap();
-        std::fs::write(dir.join("README"), "[[registry]]\n").unwrap();
-        std::fs::write(dir.join("01-empty.conf"), "# nothing\n\n").unwrap();
+        crate::fixture::file(dir.join("000-shortnames.conf"), SHORTNAMES);
+        crate::fixture::file(dir.join("README"), "[[registry]]\n");
+        crate::fixture::file(dir.join("01-empty.conf"), "# nothing\n\n");
         assert_eq!(drop_ins(&dir), None);
         assert_eq!(aliases_only(SHORTNAMES), Ok(()));
         assert_eq!(aliases_only(&SHORTNAMES.replace('\n', "\r\n")), Ok(()));
@@ -1036,7 +1036,7 @@ mod tests {
 
         let (_t, dir) = drop_in_dir();
         let bad = dir.join("10-bad.conf");
-        std::fs::write(&bad, b"[aliases]\n\xff\n").unwrap();
+        crate::fixture::file(&bad, b"[aliases]\n\xff\n");
         assert_eq!(
             drop_ins(&dir),
             Some((bad.clone(), "it is not UTF-8".into()))
@@ -1050,11 +1050,10 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("elsewhere"), &bad).unwrap();
         assert_eq!(drop_ins(&dir).map(|(p, _)| p), Some(bad.clone()));
         std::fs::remove_file(&bad).unwrap();
-        std::fs::write(
+        crate::fixture::file(
             dir.join("big.conf"),
             vec![b'#'; (MAX_DROP_IN_BYTES + 1) as usize],
-        )
-        .unwrap();
+        );
         assert_eq!(drop_ins(&dir).map(|(p, _)| p), Some(dir.join("big.conf")));
         std::fs::remove_file(dir.join("big.conf")).unwrap();
         assert_eq!(drop_ins(&dir), None);
@@ -1070,7 +1069,7 @@ mod tests {
         });
         assert_eq!(other.map(|(p, _)| p), Some(dir.clone()));
         let plain = dir.join("plain");
-        std::fs::write(&plain, "").unwrap();
+        crate::fixture::file(&plain, "");
         assert_eq!(drop_ins(&plain).map(|(p, _)| p), Some(plain));
     }
 
@@ -1240,7 +1239,7 @@ mod tests {
         std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o755)).unwrap();
         let me = maknae_io::effective_uid();
         let bin = from.join("bin");
-        std::fs::create_dir(&bin).unwrap();
+        crate::fixture::dir(&bin);
         let exe = |name: &str| {
             let path = bin.join(name);
             std::fs::write(&path, b"#!/bin/true\n").unwrap();
@@ -1248,7 +1247,7 @@ mod tests {
             path
         };
         let helpers = from.join("podman");
-        std::fs::create_dir(&helpers).unwrap();
+        crate::fixture::dir(&helpers);
         let paths = RuntimePaths {
             oci_runtime: "runc".into(),
             oci_runtime_path: exe("runc"),
