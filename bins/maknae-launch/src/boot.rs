@@ -277,6 +277,7 @@ pub async fn sweep(
         }
     }
     let killed: Vec<&dyn CgroupOps> = stray.iter().map(|c| &**c).collect();
+    crate::podman::target::drained(&killed).await;
     let launches = runtime_dir.join(LAUNCHES);
     if let Some(anchor) = launches_anchor(&launches)? {
         let entries = anchor
@@ -293,9 +294,7 @@ pub async fn sweep(
                 .to_str()
                 .map(|name| maknae_io::placement::adopt(&anchor, name));
             match held {
-                Some(Ok(held)) => {
-                    warnings.extend(remove_launch(host, dirs, held, &at, &killed).await)
-                }
+                Some(Ok(held)) => warnings.extend(remove_launch(host, dirs, held, &at).await),
                 Some(Err(e)) => warnings.push(format!(
                     "{at:?} is not a launch directory and was left ({e:?})"
                 )),
@@ -303,7 +302,6 @@ pub async fn sweep(
             }
         }
     }
-    crate::podman::target::drained(&killed).await;
     for cgroup in &stray {
         if let Err(e) = cgroup.remove_subtree() {
             warnings.push(format!(
@@ -399,7 +397,6 @@ async fn remove_launch(
     dirs: &SpawnDirs,
     held: Placement,
     at: &Path,
-    killed: &[&dyn CgroupOps],
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let roots = Roots::within(at);
@@ -412,7 +409,7 @@ async fn remove_launch(
     rm.args.push(state);
     rm.args
         .extend(["rm", "--all", "--force"].map(std::ffi::OsString::from));
-    if let Err(failed) = crate::podman::target::remove_killed(killed, host.exec, rm).await {
+    if let Err(failed) = crate::podman::target::rm_retried(host.exec, rm).await {
         warnings.push(format!("podman rm in {at:?} {failed}"));
     }
     if let Err(e) = host.proc.end_pause(&at.join(PAUSE_PID)) {
@@ -1209,10 +1206,6 @@ mod tests {
                 CgroupCall::Kill(gone.clone()),
                 CgroupCall::Populated(a.clone()),
                 CgroupCall::Populated(gone.clone()),
-                CgroupCall::Populated(a.clone()),
-                CgroupCall::Populated(gone.clone()),
-                CgroupCall::Populated(a.clone()),
-                CgroupCall::Populated(gone.clone()),
                 CgroupCall::RemoveSubtree(a),
                 CgroupCall::RemoveSubtree(gone),
             ]
@@ -1281,6 +1274,41 @@ mod tests {
             );
         }
         assert!(!launches.join("2c3d").exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stray_that_never_empties_is_waited_for_once_however_many_launches() {
+        let (_t, dir, _anchor) = runtime();
+        dead_helper(&dir);
+        let own = RecordingCgroup::new(UNIT);
+        own.set_children(&["launch-0a1b"]);
+        own.set_populated(true);
+        own.set_populated_after_kill(usize::MAX);
+        let exec = RecordingExec::new(|_| {
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: Vec::new(),
+            })
+        });
+        let before = tokio::time::Instant::now();
+        sweep(
+            &hosted(&exec, &own, &RecordingProc::default()),
+            &dir,
+            &dirs(),
+        )
+        .await
+        .unwrap();
+        let reads = own
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, CgroupCall::Populated(_)))
+            .count();
+        assert_eq!(reads, crate::podman::target::GRACE_POLLS as usize);
+        assert_eq!(exec.calls().len(), 2);
+        assert!(
+            before.elapsed()
+                < crate::podman::target::POPULATED_POLL * (crate::podman::target::GRACE_POLLS + 1)
+        );
     }
 
     #[tokio::test(start_paused = true)]

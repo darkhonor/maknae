@@ -239,14 +239,9 @@ pub async fn drained(killed: &[&dyn CgroupOps]) {
     }
 }
 
-/// Runs `rm` once `killed` is empty. After conmon is killed the first rm only records that, and
-/// exits non-zero, so a non-zero exit is tried once more.
-pub async fn remove_killed(
-    killed: &[&dyn CgroupOps],
-    exec: &dyn Exec,
-    rm: ExecSpec,
-) -> Result<(), String> {
-    drained(killed).await;
+/// After conmon is killed the first rm only records that, and exits non-zero, so a non-zero exit
+/// is tried once more.
+pub async fn rm_retried(exec: &dyn Exec, rm: ExecSpec) -> Result<(), String> {
     let out = match output_within(exec, rm.clone(), RM_TIMEOUT).await {
         Ok(out) if out.code.is_some_and(|code| code != 0) => {
             output_within(exec, rm, RM_TIMEOUT).await
@@ -568,12 +563,11 @@ impl Launch {
         }
         let p = &self.podman;
         let killed: Vec<&dyn CgroupOps> = self.cgroup.iter().map(|c| &**c).collect();
+        drained(&killed).await;
         if self.created {
             let rm = p.spec(&["rm", "--force", "--time=0", &p.name]);
-            let _ = remove_killed(&killed, &*p.exec, rm).await;
+            let _ = rm_retried(&*p.exec, rm).await;
             self.created = false;
-        } else {
-            drained(&killed).await;
         }
         if let Some(network) = self.network.take() {
             let rm = p.spec_of(remove_args(&network));
