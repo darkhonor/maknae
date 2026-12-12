@@ -75,7 +75,7 @@ package_set_check() {
   [ -n "$want" ] && [ "$got" = "$want" ] || {
     echo "ERROR: package $pkg: its binaries ($(echo $got)) are not exactly $manifest ($(echo $want))" >&2; return 1; }
   echo "set check: $pkg ships $(echo $got | wc -w | tr -d ' ') binary/binaries matching $manifest"
-  want="$(ls -1 "$assets" | awk '/\.(service|socket|path)$/' | sort)"
+  want="$(ls -1 "$assets" ${sub:+"$assets/$sub"} | awk '/\.(service|socket|path)$/' | sort)"
   got="$(sed -n 's|^/usr/lib/systemd/system/\([^/]*\)$|\1|p' "$list" | sort)"
   [ -n "$want" ] && [ "$got" = "$want" ] || {
     echo "ERROR: package $pkg: its units ($(echo $got)) are not exactly those in $assets ($(echo $want))" >&2; return 1; }

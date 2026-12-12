@@ -27,6 +27,7 @@ deb_stage() { # the launch DEB payload as build-deb.sh stages it, in $d
   cp "$l/maknae-launch@.service" "$d/usr/lib/systemd/system/"
   mkdir -p "$d/usr/lib/systemd/system/maknae-launch@.service.d"
   cp "$l/deb/maknae-launch-runtime.conf" "$d/usr/lib/systemd/system/maknae-launch@.service.d/"
+  cp "$l/deb/maknae-launch-runtime@.service" "$d/usr/lib/systemd/system/"
   cp "$l/50-maknae-launch.rules" "$d/usr/share/polkit-1/rules.d/"
   cp "$l/deb/launch.yaml" "$d/etc/maknae-launch/launch.yaml"
 }
@@ -75,6 +76,8 @@ expect "a launch %files without its unit fails" fail "maknae-launch@.service" la
 
 grep -v '^/etc/maknae-launch/launch.yaml$' "$scratch/deb.list" >"$scratch/deb.noyaml.list"
 expect "deb/launch.yaml missing from the DEB staging fails" fail "deb/launch.yaml is not in its payload" launch "$scratch/deb.noyaml.list" deb
+grep -v '^/usr/lib/systemd/system/maknae-launch-runtime@.service$' "$scratch/deb.list" >"$scratch/deb.nort.list"
+expect "a DEB without deb/'s unit fails, naming it" fail "maknae-launch-runtime@.service" launch "$scratch/deb.nort.list" deb
 cp "$t/packaging/launch/launch.yaml" "$d/etc/maknae-launch/launch.yaml"
 expect "the RPM's launch.yaml staged in the DEB fails" fail "/etc/maknae-launch/launch.yaml is not deb/launch.yaml" launch "$scratch/deb.list" deb
 deb_stage; printf 'exit 1\n' >>"$d/DEBIAN/prerm"

@@ -1,0 +1,11 @@
+[Unit]
+Description=Runtime folder of the Maknae launch helper for uid %i
+Requires=user-runtime-dir@%i.service
+After=user-runtime-dir@%i.service
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+ExecStop=/usr/bin/rm -rf --one-file-system /run/user/%i/maknae-launch

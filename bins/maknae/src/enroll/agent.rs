@@ -1112,6 +1112,7 @@ fn start_instance(
         fence,
         UnitHost {
             units: &open_dir(agent_unit::UNIT_DIR, 0o022)?,
+            units_owner: 0,
             launch_installed: agent_unit::launch_installed(maknae_io::presence(Path::new(
                 agent_unit::LAUNCH_TEMPLATE,
             ))),
@@ -1126,6 +1127,7 @@ fn start_instance(
 #[cfg(not(target_os = "macos"))]
 pub(crate) struct UnitHost<'a> {
     pub units: &'a maknae_io::Anchor,
+    pub units_owner: u32,
     pub launch_installed: bool,
     pub tunables: Option<&'a maknae_io::Anchor>,
     pub write: &'a mut dyn FnMut(&str, &str, &str) -> Result<(), EnrollError>,
@@ -1141,6 +1143,7 @@ fn start_instance_in(
 ) -> Result<(), EnrollError> {
     let UnitHost {
         units,
+        units_owner,
         launch_installed,
         tunables,
         write,
@@ -1164,6 +1167,7 @@ fn start_instance_in(
         )?;
         let stale = agent_unit::place_launch_drop_ins(
             units,
+            units_owner,
             launch_installed,
             agent,
             account.uid,
@@ -4211,6 +4215,7 @@ pub(crate) mod tests {
             &inputs(),
             UnitHost {
                 units: &units,
+                units_owner: nix::unistd::geteuid().as_raw(),
                 launch_installed: installed,
                 tunables: None,
                 write: &mut |d, f, t| {

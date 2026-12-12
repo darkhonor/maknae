@@ -267,6 +267,8 @@ struct RealRemoveOps {
     owner: Option<agent_access::Account>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     units: Box<dyn Fn() -> Result<maknae_io::Anchor, EnrollError>>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    units_owner: u32,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -293,6 +295,7 @@ impl RemoveOps for RealRemoveOps {
         agent_unit::remove_instance(
             &*self.runner,
             &(self.units)()?,
+            self.units_owner,
             agent,
             self.owner.as_ref().map(|a| a.uid),
             agent_unit::launch_installed(maknae_io::presence(Path::new(
@@ -453,6 +456,7 @@ pub(crate) async fn run_remove_agent(
             uid: r.uid,
         }),
         units: Box::new(unit_dir),
+        units_owner: 0,
     };
     let out = remove_with_record(&ops, &agent, state, record_uid).await?;
     Ok(summary(locale, &agent, &out))
@@ -778,6 +782,7 @@ mod tests {
             runner: Box::new(host.clone()),
             owner,
             units: no_units(),
+            units_owner: nix::unistd::geteuid().as_raw(),
         };
         (agents_dir, private_dir, ops, host)
     }
@@ -820,6 +825,7 @@ mod tests {
                 )
                 .map_err(|e| io_error(&path, e))
             }),
+            units_owner: nix::unistd::geteuid().as_raw(),
         };
         (units_dir, ops)
     }
@@ -1425,6 +1431,7 @@ mod tests {
             runner: Box::new(agent_access::tests::FakeHost::default()),
             owner: None,
             units: no_units(),
+            units_owner: nix::unistd::geteuid().as_raw(),
         };
         (agents_dir, private_dir, ops)
     }
