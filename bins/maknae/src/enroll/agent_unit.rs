@@ -880,6 +880,45 @@ mod tests {
         );
     }
 
+    const PERSON_UNIT: &str =
+        include_str!("../../../../packaging/launch/user/maknae-launch.service");
+
+    #[test]
+    fn a_persons_helper_runs_in_their_own_user_manager_with_an_agents_bounds() {
+        assert_eq!(
+            keyed(PERSON_UNIT, "ExecStart"),
+            ["/usr/bin/maknae-launch --runtime-dir %t/maknae-launch --state-dir %S/maknae-launch"]
+        );
+        for key in [
+            "Type",
+            "Delegate",
+            "OOMPolicy",
+            "MemoryMax",
+            "CPUQuota",
+            "TasksMax",
+            "LimitCORE",
+        ] {
+            assert_eq!(keyed(PERSON_UNIT, key), keyed(LAUNCH_UNIT, key), "{key}");
+            assert_eq!(keyed(PERSON_UNIT, key).len(), 1, "{key}");
+        }
+        assert_eq!(keyed(PERSON_UNIT, "RuntimeDirectoryPreserve"), ["yes"]);
+        assert_eq!(keyed(PERSON_UNIT, "UMask"), ["0077"]);
+        assert_eq!(keyed(PERSON_UNIT, "KeyringMode"), ["private"]);
+        for key in [
+            "User",
+            "Group",
+            "DynamicUser",
+            "NoNewPrivileges",
+            "PrivateUsers",
+            "PrivateTmp",
+            "ProtectSystem",
+            "ProtectHome",
+        ] {
+            assert!(keyed(PERSON_UNIT, key).is_empty(), "{key}");
+        }
+        assert!(!PERSON_UNIT.contains("ExecStart=+") && !PERSON_UNIT.contains("ExecStart=!"));
+    }
+
     #[test]
     fn a_debian_helper_keeps_podman_under_the_users_runtime_dir() {
         assert_eq!(
