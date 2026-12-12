@@ -182,7 +182,7 @@ fn watched(base: &std::path::Path, pause: u32) {
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn the_watcher_ends_only_a_catatonit() {
-    use std::os::unix::process::CommandExt;
+    use std::os::unix::fs::PermissionsExt;
     let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("watch-{}", std::process::id()));
     let mut other = std::process::Command::new("/bin/sleep")
@@ -198,12 +198,10 @@ fn the_watcher_ends_only_a_catatonit() {
     {
         std::fs::create_dir_all(&scratch).unwrap();
         let named = scratch.join("catatonit");
-        std::fs::copy("/bin/sleep", &named).unwrap();
-        // The kernel names the process after the file it runs; argv[0] stays what a multi-call
-        // `/bin/sleep` dispatches on.
+        std::fs::write(&named, "#!/bin/sh\nread _\n").unwrap();
+        std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut pause = std::process::Command::new(&named)
-            .arg0("sleep")
-            .arg("30")
+            .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
