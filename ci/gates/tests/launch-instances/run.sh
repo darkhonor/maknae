@@ -15,8 +15,9 @@ bad() { printf 'FIXTURE-FAIL: %s\n' "$1"; fail_n=$((fail_n+1)); }
 
 mkdir "$scratch/bin"
 # SC_FAIL lists the argument strings that fail, as a|b. A listing of user@ units prints
-# SC_MANAGERS, any other listing SC_LEFT; show prints SC_LOADSTATE (masked when unset), and a
-# user manager's show prints SC_PERSON (inactive when unset).
+# SC_MANAGERS, any other listing SC_LEFT; show prints SC_LOADSTATE (masked when unset), a user
+# manager's LoadState is masked except SC_UNMASKED's (SC_UNMASKED_STATE, loaded when unset), and its
+# other show prints SC_PERSON (inactive when unset).
 cat >"$scratch/bin/systemctl" <<'STUB'
 #!/bin/sh
 echo "systemctl $*" >>"$CALLS"
@@ -25,6 +26,8 @@ case "$*" in
   list-units*"user@*.service"*) printf '%b' "${SC_MANAGERS:-}" ;;
   list-units*) printf '%b' "${SC_LEFT:-}" ;;
   "show "*) printf '%s\n' "${SC_LOADSTATE-masked}" ;;
+  "--user -M ${SC_UNMASKED:-none}@ show -P LoadState "*) printf '%s\n' "${SC_UNMASKED_STATE-loaded}" ;;
+  "--user -M "*" show -P LoadState "*) printf 'masked\n' ;;
   "--user -M "*" show "*) printf '%s\n' "${SC_PERSON-inactive}" ;;
 esac
 exit 0
@@ -185,6 +188,33 @@ persons() {
   [ "$rc" -eq 0 ] && [ -z "$why" ] && ! grep -q -- '--user -M 0@' "$scratch/calls" \
     && ok "$l: erase reloads each running user manager but root's, stops its person's helper and reads it stopped" \
     || bad "$l: person stop ->$why rc=$rc calls='$(calls)' err='$(err)'"
+  why=""
+  rc=0; SC_MANAGERS="$managers" run "$s" "$erase" || rc=$?
+  for u in 1000 1002; do
+    local r q p
+    r="$(line_of "--user -M $u@ daemon-reload")"; q="$(line_of "--user -M $u@ show -P LoadState maknae-launch.service")"
+    p="$(line_of "--user -M $u@ stop maknae-launch.service")"
+    [ -n "$r" ] && [ -n "$q" ] && [ -n "$p" ] && [ "$r" -lt "$q" ] && [ "$q" -lt "$p" ] || why="$why uid $u"
+  done
+  [ "$rc" -eq 0 ] && [ -z "$why" ] \
+    && ok "$l: erase reads each person's unit masked after reloading their manager and before any person stop" \
+    || bad "$l: person mask probe ->$why calls='$(calls)'"
+  why=""
+  for how in loaded empty query; do
+    rc=0
+    case "$how" in
+      loaded) SC_MANAGERS="$managers" SC_UNMASKED=1002 run "$s" "$erase" || rc=$? ;;
+      empty) SC_MANAGERS="$managers" SC_UNMASKED=1002 SC_UNMASKED_STATE= run "$s" "$erase" || rc=$? ;;
+      query) SC_MANAGERS="$managers" SC_FAIL="--user -M 1002@ show -P LoadState maknae-launch.service" run "$s" "$erase" || rc=$? ;;
+    esac
+    [ "$rc" -ne 0 ] && called "$unmask" && called "$gunmask" && ! stopped && ! grep -q -- '--user -M [0-9]*@ stop' "$scratch/calls" \
+      && grep -q 'uid 1002' "$scratch/err" && grep -q '~/.config/systemd/user' "$scratch/err" \
+      && [ "$(line_of "$gunmask")" -lt "$(awk '/^systemctl --user -M 1002@ daemon-reload$/{n=NR} END{print n+0}' "$scratch/calls")" ] \
+      || why="$why $how: rc=$rc calls='$(calls)' err='$(err)'"
+  done
+  [ -z "$why" ] \
+    && ok "$l: a person's unit the mask does not reach aborts the erase before any stop, lifts both masks, reloads and names the ~/.config copy" \
+    || bad "$l: unmasked person unit ->$why"
   why=""
   for how in running empty stop listing state; do
     rc=0
@@ -358,6 +388,13 @@ mutant no-abort-remove-person-unmask "/^    abort-remove)\$/,/;;/{/--global unma
 mutant no-person-restart 's/systemctl --user -M "\$u@" try-restart maknae-launch.service/true/' 'person upgrade'
 mutant no-person-upgrade-reload 's/{ systemctl --user -M "\$u@" daemon-reload \&\& /{ /' 'person upgrade'
 mutant person-restart-fails-upgrade 's/try-restart maknae-launch.service; } || echo/try-restart maknae-launch.service; } || exit 1; echo/' 'failed person restart'
+mutant no-person-mask-check 's/\[ "\$person" = masked \] ||/true ||/' 'unmasked person unit'
+mutant swallowed-person-mask-query 's/|| person=""/|| person=masked/' 'unmasked person unit'
+mutant no-person-mask-abort 's/if \[ -n "\$unmasked" \]; then/if false; then/' 'unmasked person unit'
+mutant no-person-mask-unmask '/if \[ -n "\$unmasked" \]; then/,/exit 1/{/--global unmask/d;}' 'unmasked person unit'
+mutant no-person-mask-template-unmask "/if \[ -n \"\$unmasked\" \]; then/,/exit 1/{/systemctl unmask --runtime 'maknae-launch@.service'/d;}" 'unmasked person unit'
+mutant no-person-mask-reload '/if \[ -n "\$unmasked" \]; then/,/exit 1/{/daemon-reload || :/d;}' 'unmasked person unit'
+mutant no-person-probe-reload '/^ *unmasked=""$/,/^ *done$/{/daemon-reload || rc=1/d;}' 'person mask probe'
 mutant manager-listing-fails-upgrade 's/|| echo "maknae-launch: the user managers cannot be listed/|| exit 1; echo "x/' 'failed manager listing on upgrade'
 
 echo "PASS: launch-instances: $cases cases, and $muts mutants each fail their own case"

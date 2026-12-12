@@ -436,9 +436,21 @@ if [ $1 -eq 0 ]; then
     fi
     managers="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'user@*.service')" || rc=1
     managers="$(printf '%%s\n' "$managers" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^user@[1-9][0-9]*[.]service$/) {gsub(/[^0-9]/, "", $i); print $i; break}}')"
-    people=""
+    unmasked=""
     for u in $managers; do
         systemctl --user -M "$u@" daemon-reload || rc=1
+        person="$(systemctl --user -M "$u@" show -P LoadState maknae-launch.service)" || person=""
+        [ "$person" = masked ] || unmasked="$unmasked uid $u (LoadState ${person:-unknown})"
+    done
+    if [ -n "$unmasked" ]; then
+        systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the template stays masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+        systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the person's unit stays masked: run systemctl --global unmask --runtime maknae-launch.service" >&2
+        for u in $managers; do systemctl --user -M "$u@" daemon-reload || :; done
+        echo "maknae-launch: the runtime mask does not reach maknae-launch.service for$unmasked: a copy in that person's ~/.config/systemd/user outranks it; have them remove it and retry; the erase is aborted" >&2
+        exit 1
+    fi
+    people=""
+    for u in $managers; do
         systemctl --user -M "$u@" stop maknae-launch.service || rc=1
         state="$(systemctl --user -M "$u@" show -P ActiveState maknae-launch.service)" || rc=1
         case "$state" in inactive|failed) ;; *) people="$people maknae-launch.service(uid $u)" ;; esac
