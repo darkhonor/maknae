@@ -434,7 +434,9 @@ mod tests {
     }
 
     fn socket(path: &Path) -> std::os::unix::net::UnixListener {
-        std::os::unix::net::UnixListener::bind(path).expect("bind")
+        let held = std::os::unix::net::UnixListener::bind(path).expect("bind");
+        chmod(path, 0o600);
+        held
     }
 
     #[test]
