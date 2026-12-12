@@ -1388,6 +1388,37 @@ mod linux {
 
     #[test]
     #[allow(clippy::disallowed_methods)]
+    fn the_binary_refuses_a_socket_dir_given_through_a_symlink_with_its_real_path() {
+        let base = private_dir();
+        let base = base.path().canonicalize().unwrap();
+        for dir in ["run", "state", "parent/sock"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+            std::fs::set_permissions(base.join(dir), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("parent"), base.join("link")).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_maknae-launch"))
+            .arg("--runtime-dir")
+            .arg(base.join("run"))
+            .arg("--state-dir")
+            .arg(base.join("state"))
+            .arg("--socket-dir")
+            .arg(base.join("link/sock"))
+            .output()
+            .expect("the binary runs");
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!(
+                "maknae-launch: refusing to start: --socket-dir {} is not the directory's real path; give {}\n",
+                base.join("link/sock").display(),
+                base.join("parent/sock").display()
+            )
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
     fn the_binary_refuses_without_its_directories() {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_maknae-launch"))
             .output()
