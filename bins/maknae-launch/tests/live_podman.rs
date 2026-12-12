@@ -746,6 +746,55 @@ impl Exec for Recorder {
     }
 }
 
+/// After each `podman rm`, the container state dirs any OCI runtime left under `xdg`.
+struct StateAfterRm(PathBuf, Mutex<Vec<PathBuf>>);
+
+impl StateAfterRm {
+    fn left(xdg: &Path) -> Vec<PathBuf> {
+        let Ok(runtimes) = fs::read_dir(xdg) else {
+            return Vec::new();
+        };
+        runtimes
+            .flatten()
+            .filter_map(|rt| fs::read_dir(rt.path()).ok())
+            .flat_map(|d| d.flatten().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+            .collect()
+    }
+}
+
+impl Exec for StateAfterRm {
+    fn output(
+        &self,
+        spec: ExecSpec,
+        limited: Limited,
+    ) -> BoxFuture<'_, std::io::Result<ExecOutput>> {
+        Box::pin(async move {
+            let rm = spec.args.iter().any(|a| a == "rm");
+            let out = HOST.output(spec, limited).await;
+            if rm {
+                self.1
+                    .lock()
+                    .unwrap()
+                    .extend(Self::left(&self.0.join("xdg")));
+            }
+            out
+        })
+    }
+
+    fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
+        HOST.spawn(spec)
+    }
+
+    fn spawn_reporting(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
+        HOST.spawn_reporting(spec)
+    }
+}
+
 fn live_with(exec: Arc<dyn Exec>, site: LaunchFile) -> Live {
     live_on(exec, site, false)
 }
@@ -1934,7 +1983,6 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
     let probe = private();
     let made = maknae_launch::boot::probe_dir(&anchor(probe.path()), &runtime_paths()).unwrap();
     let probe_pause = EndsPause(made.dirs.runtime.join(common::PAUSE));
-    let paths = runtime_paths();
     let host = Host {
         exec: &HostExec,
         proc: &HostProc,
@@ -1944,7 +1992,6 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &shared.store,
         pause: &maknae_launch::podman::runtime::CATATONIT.map(PathBuf::from),
-        oci_runtime: &paths.oci_runtime,
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -2028,11 +2075,24 @@ async fn a_dead_helpers_running_container_and_its_conmon_are_swept_at_boot() {
         .unwrap();
     stray.child("conmon").unwrap().adopt(conmon).unwrap();
     assert!(stray.populated().unwrap());
+    assert!(
+        !StateAfterRm::left(&launch.join("xdg")).is_empty(),
+        "the runtime keeps the running container's state under the launch"
+    );
+    let launch_pause = launch.join("xdg/libpod/tmp/pause.pid");
+    assert!(maknae_io::container::end_named(&launch_pause, "catatonit").unwrap());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while maknae_io::container::names_live(&launch_pause, &["catatonit"]).unwrap() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the dead helper's pause never ended"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 
     let probe = private();
     let made = maknae_launch::boot::probe_dir(&anchor(probe.path()), &runtime_paths()).unwrap();
     let probe_pause = EndsPause(made.dirs.runtime.join(common::PAUSE));
-    let paths = runtime_paths();
     let probe_env = spawn_env(&made.dirs);
     let probe_env: Vec<(&str, &OsStr)> =
         probe_env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
@@ -2044,8 +2104,9 @@ async fn a_dead_helpers_running_container_and_its_conmon_are_swept_at_boot() {
             .unwrap(),
         "the start-up probe's podman info",
     );
+    let watched = StateAfterRm(launch.clone(), Mutex::default());
     let host = Host {
-        exec: &HostExec,
+        exec: &watched,
         proc: &HostProc,
         own: &*shared.cgroup,
         root_owner: 0,
@@ -2053,10 +2114,14 @@ async fn a_dead_helpers_running_container_and_its_conmon_are_swept_at_boot() {
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &shared.store,
         pause: &maknae_launch::podman::runtime::CATATONIT.map(PathBuf::from),
-        oci_runtime: &paths.oci_runtime,
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(
+        watched.1.lock().unwrap().is_empty(),
+        "the sweep's rm removes the runtime's state: {:?}",
+        watched.1.lock().unwrap()
+    );
     assert!(
         !launch.exists(),
         "{:?}",

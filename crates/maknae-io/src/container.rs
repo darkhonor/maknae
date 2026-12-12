@@ -125,6 +125,10 @@ fn named(pid_file: &Path, comms: &[&str]) -> io::Result<Option<(OwnedFd, Pid)>> 
     Ok(named.then_some((pidfd, pid)))
 }
 
+pub fn names_live(pid_file: &Path, comms: &[&str]) -> io::Result<bool> {
+    Ok(named(pid_file, comms)?.is_some())
+}
+
 pub fn end_named(pid_file: &Path, comm: &str) -> io::Result<bool> {
     let Some((pidfd, _)) = named(pid_file, &[comm])? else {
         return Ok(false);
@@ -240,6 +244,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let at = pid_file(&dir, &format!("{}\n", child.id()));
+        assert!(names_live(&at, &["sleep"]).unwrap());
+        assert!(!names_live(&at, &["catatonit"]).unwrap(), "a reused pid");
         assert!(!end_named(&at, "catatonit").unwrap());
         assert!(!end_named(&at, "slee").unwrap());
         assert!(child.try_wait().unwrap().is_none(), "another name is left");
@@ -250,6 +256,10 @@ mod tests {
             Some(9)
         );
         assert!(!end_named(&at, "sleep").unwrap(), "a reaped pid is gone");
+        assert!(
+            !names_live(&at, &["sleep"]).unwrap(),
+            "a dead pid is not live"
+        );
     }
 
     #[test]
@@ -257,6 +267,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().canonicalize().unwrap();
         assert!(!end_named(&dir.join("absent"), "sleep").unwrap());
+        assert!(!names_live(&dir.join("absent"), &["sleep"]).unwrap());
         for text in ["", "x", "0", "1", "-4", "99999999999"] {
             let at = pid_file(&dir, text);
             let e = end_named(&at, "sleep").unwrap_err();

@@ -63,6 +63,7 @@ const STATE: &str = "{{.State.Status}} {{.State.StartedAt.IsZero}} {{.State.Exit
 pub trait Proc: Send + Sync {
     fn reach(&self, pid: u32, path: &Path) -> io::Result<Reached>;
     fn end_pause(&self, pid_file: &Path) -> io::Result<bool>;
+    fn pause_alive(&self, pid_file: &Path) -> io::Result<bool>;
     /// Moves the process `pid_file` names into `into`, if its `comm` is one of `comms`.
     fn adopt_named(
         &self,
@@ -90,6 +91,8 @@ mod fake {
         adopted: Mutex<Vec<PathBuf>>,
         no_pasta: bool,
         no_conmon: bool,
+        live_pause: bool,
+        pause_checked: Mutex<Vec<PathBuf>>,
     }
 
     impl Default for RecordingProc {
@@ -110,7 +113,21 @@ mod fake {
                 adopted: Mutex::default(),
                 no_pasta: false,
                 no_conmon: false,
+                live_pause: false,
+                pause_checked: Mutex::default(),
             }
+        }
+
+        pub fn with_live_pause(mut self) -> Self {
+            self.live_pause = true;
+            self
+        }
+
+        pub fn pause_checked(&self) -> Vec<PathBuf> {
+            self.pause_checked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
 
         pub fn without_pasta(mut self) -> Self {
@@ -157,6 +174,14 @@ mod fake {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((pid, path.to_path_buf()));
             (self.respond)(pid, path)
+        }
+
+        fn pause_alive(&self, pid_file: &Path) -> io::Result<bool> {
+            self.pause_checked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(pid_file.to_path_buf());
+            Ok(self.live_pause)
         }
 
         fn end_pause(&self, pid_file: &Path) -> io::Result<bool> {
@@ -248,6 +273,14 @@ pub async fn rm_retried(exec: &dyn Exec, rm: ExecSpec) -> Result<(), String> {
         }
         first => first,
     };
+    said(out)
+}
+
+pub async fn ran_within(exec: &dyn Exec, spec: ExecSpec) -> Result<(), String> {
+    said(output_within(exec, spec, RM_TIMEOUT).await)
+}
+
+fn said(out: Result<ExecOutput, Bounded>) -> Result<(), String> {
     match out {
         Ok(out) => match out.code {
             Some(0) => Ok(()),

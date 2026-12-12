@@ -324,8 +324,6 @@ pub struct Host<'a> {
     pub drop_ins: &'a Path,
     pub image_store: &'a Path,
     pub pause: &'a [PathBuf],
-    /// The OCI runtime's name, which is also its state directory's under a launch's runtime dir.
-    pub oci_runtime: &'a str,
 }
 
 pub async fn prepare(
@@ -392,21 +390,51 @@ fn launches_anchor(launches: &Path) -> Result<Option<Anchor>, BootError> {
     }
 }
 
+const SWEEP_STORE: &str = "tmp/sweep";
+
+/// Podman runs under the launch's own `XDG_RUNTIME_DIR`, the one setting conmon's exit cleanup
+/// shares, so the OCI runtime finds the launch's state. A dead pause is replaced by a fresh one
+/// made over an empty store; otherwise podman tries to join the dead conmon.
 async fn remove_launch(
     host: &Host<'_>,
     dirs: &SpawnDirs,
-    held: Placement,
+    mut held: Placement,
     at: &Path,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
+    let own = SpawnDirs {
+        runtime: at.join(XDG_DIR),
+        ..dirs.clone()
+    };
+    match host.proc.pause_alive(&at.join(PAUSE_PID)) {
+        Ok(true) => {}
+        Ok(false) => {
+            match held.remove_file(Path::new(PAUSE_PID)) {
+                Ok(())
+                | Err(PlacementError::Io(IoError::Io {
+                    kind: maknae_io::IoKind::NotFound,
+                    ..
+                })) => {}
+                Err(e) => warnings.push(format!(
+                    "the pause pid file of {at:?} cannot be removed: {e}"
+                )),
+            }
+            let info = crate::podman::probe::podman(
+                &own,
+                &Roots::within(&at.join(SWEEP_STORE)),
+                &["info"],
+            );
+            if let Err(failed) = crate::podman::target::ran_within(host.exec, info).await {
+                warnings.push(format!("podman info in {at:?} {failed}"));
+            }
+        }
+        Err(e) => warnings.push(format!("the pause process of {at:?} cannot be read: {e}")),
+    }
     let roots = Roots::within(at);
     let mut store = std::ffi::OsString::from("--storage-opt=additionalimagestore=");
     store.push(host.image_store);
-    let mut rm = crate::podman::probe::podman(dirs, &roots, &[]);
+    let mut rm = crate::podman::probe::podman(&own, &roots, &[]);
     rm.args.push(store);
-    let mut state = std::ffi::OsString::from("--runtime-flag=root=");
-    state.push(at.join(XDG_DIR).join(host.oci_runtime));
-    rm.args.push(state);
     rm.args
         .extend(["rm", "--all", "--force"].map(std::ffi::OsString::from));
     if let Err(failed) = crate::podman::target::rm_retried(host.exec, rm).await {
@@ -1100,22 +1128,47 @@ mod tests {
             drop_ins: Path::new("/nonexistent"),
             image_store: Path::new(STORE),
             pause: pause(),
-            oci_runtime: "crun",
         }
+    }
+
+    fn launch_env(dir: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
+        spawn_env(&SpawnDirs {
+            runtime: dir.join("xdg"),
+            ..dirs()
+        })
     }
 
     fn rm_in(dir: &Path) -> ExecSpec {
         let roots = Roots::within(dir);
         let mut args = roots.args();
         args.push(format!("--storage-opt=additionalimagestore={STORE}").into());
-        args.push(format!("--runtime-flag=root={}/xdg/crun", dir.display()).into());
         args.extend(["rm", "--all", "--force"].map(std::ffi::OsString::from));
         ExecSpec {
             program: Program::Podman,
             args,
-            env: spawn_env(&dirs()),
+            env: launch_env(dir),
             stdin: None,
         }
+    }
+
+    fn pause_in(dir: &Path) -> ExecSpec {
+        let mut args = Roots::within(&dir.join("tmp/sweep")).args();
+        args.push("info".into());
+        ExecSpec {
+            program: Program::Podman,
+            args,
+            env: launch_env(dir),
+            stdin: None,
+        }
+    }
+
+    fn per_launch(calls: &[ExecSpec], dir: &Path) -> Vec<ExecSpec> {
+        let root = format!("--root={}/", dir.display());
+        calls
+            .iter()
+            .filter(|c| c.args[0].to_str().unwrap().starts_with(&root))
+            .cloned()
+            .collect()
     }
 
     fn dead_helper(dir: &Path) -> PathBuf {
@@ -1125,6 +1178,8 @@ mod tests {
             private_dir(&launches.join(name).join("root/overlay"));
             private_dir(&launches.join(name).join("runroot"));
             std::fs::write(launches.join(name).join("env"), b"GH_TOKEN=sentinel-807").unwrap();
+            private_dir(&launches.join(name).join("xdg/libpod/tmp"));
+            std::fs::write(launches.join(name).join(PAUSE_PID), b"4242\n").unwrap();
         }
         let outside = dir.join("outside");
         private_dir(&outside);
@@ -1149,9 +1204,14 @@ mod tests {
                 .count();
             assert_eq!(killed, 2, "the stray cgroups are killed before podman runs");
             let root = PathBuf::from(spec.args[0].to_str().unwrap().trim_start_matches("--root="));
+            let launch = match spec.args.iter().any(|a| a == "info") {
+                true => root.ancestors().nth(3).unwrap().to_path_buf(),
+                false => root.parent().unwrap().to_path_buf(),
+            };
+            assert!(launch.join("env").exists(), "podman runs before the wipe");
             assert!(
-                root.parent().unwrap().join("env").exists(),
-                "rm runs before the wipe"
+                !launch.join(PAUSE_PID).exists(),
+                "a dead pause's pid file is gone before podman runs"
             );
             Ok(ExecOutput {
                 code: Some(0),
@@ -1164,12 +1224,12 @@ mod tests {
             .await
             .unwrap();
 
-        let mut calls = exec.calls();
-        calls.sort_by(|a, b| a.args.cmp(&b.args));
-        assert_eq!(
-            calls,
-            [rm_in(&launches.join("0a1b")), rm_in(&launches.join("2c3d"))]
-        );
+        let calls = exec.calls();
+        assert_eq!(calls.len(), 4);
+        for name in ["0a1b", "2c3d"] {
+            let at = launches.join(name);
+            assert_eq!(per_launch(&calls, &at), [pause_in(&at), rm_in(&at)]);
+        }
         assert!(!launches.join("0a1b").exists());
         assert!(!launches.join("2c3d").exists());
         let mut paused = proc.paused();
@@ -1240,7 +1300,7 @@ mod tests {
                 },
             );
 
-        let proc = RecordingProc::default().failing_pause();
+        let proc = RecordingProc::default().failing_pause().with_live_pause();
         let warnings = sweep(&hosted(&exec, &own, &proc), &dir, &dirs())
             .await
             .unwrap();
@@ -1277,6 +1337,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_live_pause_of_a_dead_launch_is_joined_not_replaced() {
+        let (_t, dir, _anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let own = RecordingCgroup::new(UNIT);
+        let exec = RecordingExec::new(|spec| {
+            let root = PathBuf::from(spec.args[0].to_str().unwrap().trim_start_matches("--root="));
+            assert!(root.parent().unwrap().join(PAUSE_PID).exists());
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: Vec::new(),
+            })
+        });
+        let proc = RecordingProc::default().with_live_pause();
+        sweep(&hosted(&exec, &own, &proc), &dir, &dirs())
+            .await
+            .unwrap();
+        let calls = exec.calls();
+        for name in ["0a1b", "2c3d"] {
+            let at = launches.join(name);
+            assert_eq!(per_launch(&calls, &at), [rm_in(&at)]);
+        }
+        let mut asked = proc.pause_checked();
+        asked.sort();
+        assert_eq!(
+            asked,
+            [
+                launches.join("0a1b").join(PAUSE_PID),
+                launches.join("2c3d").join(PAUSE_PID)
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_stray_that_never_empties_is_waited_for_once_however_many_launches() {
         let (_t, dir, _anchor) = runtime();
         dead_helper(&dir);
@@ -1292,7 +1385,7 @@ mod tests {
         });
         let before = tokio::time::Instant::now();
         sweep(
-            &hosted(&exec, &own, &RecordingProc::default()),
+            &hosted(&exec, &own, &RecordingProc::default().with_live_pause()),
             &dir,
             &dirs(),
         )
@@ -1340,7 +1433,7 @@ mod tests {
             })
         };
         let warnings = sweep(
-            &hosted(&exec, &own, &RecordingProc::default()),
+            &hosted(&exec, &own, &RecordingProc::default().with_live_pause()),
             &dir,
             &dirs(),
         )
@@ -1365,7 +1458,7 @@ mod tests {
             &hosted(
                 &refusing,
                 &RecordingCgroup::new(UNIT),
-                &RecordingProc::default(),
+                &RecordingProc::default().with_live_pause(),
             ),
             &dir,
             &dirs(),
@@ -1398,7 +1491,7 @@ mod tests {
         })
         .delayed(RM_TIMEOUT + std::time::Duration::from_secs(1));
         let warnings = sweep(
-            &hosted(&hung, &own, &RecordingProc::default()),
+            &hosted(&hung, &own, &RecordingProc::default().with_live_pause()),
             &dir,
             &dirs(),
         )
@@ -1422,7 +1515,7 @@ mod tests {
         std::fs::remove_file(launches.join("junk")).unwrap();
         let killed = RecordingExec::new(|_| Ok(ExecOutput::default()));
         let warnings = sweep(
-            &hosted(&killed, &own, &RecordingProc::default()),
+            &hosted(&killed, &own, &RecordingProc::default().with_live_pause()),
             &dir,
             &dirs(),
         )
@@ -1614,7 +1707,14 @@ mod tests {
                 (Program::Cosign, "--json".to_owned()),
             ]
         );
-        assert_eq!(programs.len(), 5);
+        let pause_then_rm = [
+            (Program::Podman, "info".to_owned()),
+            (Program::Podman, "--force".to_owned()),
+        ];
+        assert_eq!(
+            programs[3..],
+            [pause_then_rm.clone(), pause_then_rm].concat()
+        );
         assert!(!launches.join("2c3d").exists());
         assert_eq!(
             own.calls()[..2],
@@ -1681,7 +1781,6 @@ mod tests {
             pause: Box::leak(Box::new([planted(keys_from)
                 .oci_runtime_path
                 .with_file_name("catatonit")])),
-            oci_runtime: "crun",
         }
     }
 
@@ -1864,7 +1963,6 @@ mod tests {
             &anchor,
             Host {
                 pause: &[],
-                oci_runtime: "crun",
                 ..host(&paused, &own, &dir, absent)
             },
         )

@@ -26,6 +26,10 @@ impl Proc for HostProc {
         maknae_io::container::end_named(pid_file, PAUSE_COMM)
     }
 
+    fn pause_alive(&self, pid_file: &Path) -> io::Result<bool> {
+        maknae_io::container::names_live(pid_file, &[PAUSE_COMM])
+    }
+
     fn adopt_named(
         &self,
         pid_file: &Path,
