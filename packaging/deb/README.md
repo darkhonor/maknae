@@ -82,7 +82,7 @@ does not label ports, so no port step is required before enabling the unit here.
 
 ## The `maknae-launch` package
 
-`build-deb.sh` also builds `dist/maknae-launch_<ver>-1_amd64.deb`, the per-uid launch helper that starts tool containers (`Depends: maknae (= <ver>-1), podman (>= 5.4.0), crun, catatonit, passt, netavark, aardvark-dns, uidmap, polkitd`; `Recommends: cosign (>= 2.5.0)`).
+`build-deb.sh` also builds `dist/maknae-launch_<ver>-1_amd64.deb`, the per-uid launch helper that starts tool containers (`Depends: maknae (= <ver>-1), podman (>= 5.4.0), crun, catatonit, passt, netavark, aardvark-dns, uidmap, polkitd`; `Recommends: cosign (>= 2.5.0)`). Its `postinst` try-restarts every running `maknae-launch@*` instance on upgrade; its `prerm` stops every `maknae-launch@*` and `maknae-launch-runtime@*` instance on removal and aborts while one still runs; its `postrm` removes `/var/lib/maknae-launch` and an empty `/run/maknae-launch` on purge.
 
 | Payload path | Source | Mode / owner |
 |---|---|---|
