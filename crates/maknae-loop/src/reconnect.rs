@@ -20,6 +20,7 @@ pub const HELPER_START_WAIT: Duration = Duration::from_secs(10);
 /// again.
 pub const START_BACKOFF: Duration = Duration::from_secs(60);
 const CONNECT_POLL: Duration = Duration::from_millis(100);
+const PROBE_EVERY: Duration = Duration::from_millis(500);
 
 /// Asks for the helper to be started; `true` once the start is queued. Readiness is the
 /// connect's to find.
@@ -126,6 +127,8 @@ impl<S: StartHelper> ReconnectingLauncher<S> {
             return Err(first);
         }
         let deadline = Instant::now() + HELPER_START_WAIT;
+        let mut next_probe = Instant::now() + CONNECT_POLL;
+        let mut last = LaunchError::NoHelper;
         let outcome = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match tokio::time::timeout(remaining, HelperLauncher::connect(&self.socket)).await {
@@ -133,8 +136,13 @@ impl<S: StartHelper> ReconnectingLauncher<S> {
                     self.held = Some(held);
                     return Ok(());
                 }
-                Ok(Err(_)) if Instant::now() < deadline => {
+                Ok(Err(e)) if Instant::now() < deadline => {
+                    last = e;
                     tokio::time::sleep(CONNECT_POLL).await;
+                    if Instant::now() < next_probe {
+                        continue;
+                    }
+                    next_probe = Instant::now() + PROBE_EVERY;
                     let start = Arc::clone(&self.start);
                     let failed = tokio::task::spawn_blocking(move || start.failed())
                         .await
@@ -144,11 +152,13 @@ impl<S: StartHelper> ReconnectingLauncher<S> {
                     }
                 }
                 Ok(Err(e)) => break e,
-                Err(_) => break LaunchError::NoHelper,
+                Err(_) => break last,
             }
         };
         self.backoff_from = Some(Instant::now());
-        self.start.unanswered();
+        if outcome == LaunchError::NoHelper {
+            self.start.unanswered();
+        }
         Err(outcome)
     }
 
@@ -442,6 +452,30 @@ mod tests {
         assert_eq!(launch(&mut l, 1).await.unwrap_err(), LaunchError::NoHelper);
         assert_eq!(starts.calls(), 1);
         assert_eq!(starts.unanswered(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_failure_probe_runs_at_most_every_probe_interval() {
+        let (_dir, socket) = place();
+        let starts = Starts::answering(true);
+        let l = open(socket, starts.clone()).await;
+        assert!(l.held.is_none());
+        let probes = starts.probes.load(Ordering::SeqCst);
+        let most = HELPER_START_WAIT.as_millis() / PROBE_EVERY.as_millis();
+        assert!(probes >= 1 && probes as u128 <= most, "{probes} probes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_helper_that_refuses_until_the_deadline_is_its_refusal_not_unanswered() {
+        let (_dir, socket) = place();
+        let starts = Starts::binding_as(&socket, Duration::ZERO, Mode::Refuse);
+        let mut l = ReconnectingLauncher::unconnected(socket, starts.clone());
+        let got = tokio::time::timeout(HELPER_START_WAIT * 2, l.reconnect(true))
+            .await
+            .expect("the wait ends");
+        assert_eq!(got.unwrap_err(), LaunchError::Refused);
+        assert_eq!(starts.calls(), 1);
+        assert_eq!(starts.unanswered(), 0);
     }
 
     #[tokio::test(start_paused = true)]

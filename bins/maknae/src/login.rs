@@ -268,12 +268,38 @@ impl StartHelper for HelperUnit {
     }
 
     fn failed(&self) -> bool {
-        self.failed.start()
+        maknae_io::program::command(self.failed.program)
+            .args(&self.failed.args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .is_some_and(|shown| failed_without_job(&shown))
     }
 
     fn unanswered(&self) {
         (self.say)(&unanswered_note(self.uid));
     }
+}
+
+/// `systemctl show -p ActiveState -p Job` output: failed with no job queued. Anything else,
+/// unparsed output included, keeps the wait going.
+fn failed_without_job(shown: &str) -> bool {
+    let mut state = None;
+    let mut job = None;
+    for line in shown.strip_suffix('\n').unwrap_or(shown).split('\n') {
+        let slot = match line.split_once('=') {
+            Some(("ActiveState", v)) => (&mut state, v),
+            Some(("Job", v)) => (&mut job, v),
+            _ => return false,
+        };
+        if slot.0.replace(slot.1).is_some() {
+            return false;
+        }
+    }
+    state == Some("failed") && job == Some("")
 }
 
 fn installed_only<T>(start: Option<T>, installed: &std::io::Result<bool>) -> Option<T> {
@@ -286,7 +312,14 @@ pub(crate) fn run_start(uid: u32, installed: &std::io::Result<bool>) -> Option<H
         start,
         failed: CommandStart {
             program: Program::Systemctl,
-            args: vec!["is-failed".into(), "--quiet".into(), launch_unit_name(uid)],
+            args: vec![
+                "show".into(),
+                "-p".into(),
+                "ActiveState".into(),
+                "-p".into(),
+                "Job".into(),
+                launch_unit_name(uid),
+            ],
         },
         uid,
         say: Arc::new(|line: &str| errln!("{line}")),
@@ -706,9 +739,16 @@ mod tests {
         let want = helper_start(1000).map(|start| {
             let failed = CommandStart {
                 program: Program::Systemctl,
-                args: ["is-failed", "--quiet", "maknae-launch@1000.service"]
-                    .map(String::from)
-                    .to_vec(),
+                args: [
+                    "show",
+                    "-p",
+                    "ActiveState",
+                    "-p",
+                    "Job",
+                    "maknae-launch@1000.service",
+                ]
+                .map(String::from)
+                .to_vec(),
             };
             (start, failed, 1000)
         });
@@ -723,6 +763,13 @@ mod tests {
         assert_eq!(want.is_some(), cfg!(target_os = "linux"));
     }
 
+    fn printing(text: &str) -> CommandStart {
+        CommandStart {
+            program: Program::Env,
+            args: vec!["printf".into(), text.into()],
+        }
+    }
+
     #[test]
     fn a_helper_unit_starts_reads_failure_and_says_it_went_unanswered_through_its_commands() {
         let ls = |arg: &str| CommandStart {
@@ -731,24 +778,56 @@ mod tests {
         };
         let said = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let heard = Arc::clone(&said);
-        let unit = |start: &str, failed: &str| HelperUnit {
-            start: ls(start),
-            failed: ls(failed),
+        let unit = |start: CommandStart, failed: CommandStart| HelperUnit {
+            start,
+            failed,
             uid: 1000,
             say: Arc::new({
                 let heard = Arc::clone(&heard);
                 move |line: &str| heard.lock().unwrap().push(line.to_string())
             }),
         };
-        let up = unit("/", "/nonexistent-sentinel-809");
+        let queued = unit(ls("/"), printing("ActiveState=failed\\nJob=7\\n"));
+        assert!(!queued.failed());
+        let up = unit(ls("/"), printing("ActiveState=activating\\nJob=7\\n"));
         assert!(up.start());
         assert!(!up.failed());
-        let down = unit("/nonexistent-sentinel-809", "/");
+        let down = unit(
+            ls("/nonexistent-sentinel-809"),
+            printing("ActiveState=failed\\nJob=\\n"),
+        );
         assert!(!down.start());
         assert!(down.failed());
+        let silent = unit(ls("/"), ls("/nonexistent-sentinel-809"));
+        assert!(!silent.failed());
         assert!(said.lock().unwrap().is_empty());
         down.unanswered();
         assert_eq!(*said.lock().unwrap(), [unanswered_note(1000)]);
+    }
+
+    #[test]
+    fn a_unit_is_failed_only_when_failed_with_no_job_queued() {
+        assert!(failed_without_job("ActiveState=failed\nJob=\n"));
+        assert!(failed_without_job("Job=\nActiveState=failed\n"));
+        assert!(failed_without_job("ActiveState=failed\nJob="));
+        assert!(!failed_without_job("ActiveState=failed\nJob=1127790\n"));
+        assert!(!failed_without_job("ActiveState=activating\nJob=\n"));
+        assert!(!failed_without_job("ActiveState=inactive\nJob=\n"));
+        for unparsed in [
+            "",
+            "failed\n\n",
+            "ActiveState=failed\n",
+            "Job=\n",
+            "ActiveState=failed\nJob=\nJob=\n",
+            "ActiveState=failed\nActiveState=failed\n",
+            "ActiveState=failed\nJob=\nSubState=failed\n",
+            "ActiveState=failed \nJob=\n",
+            "ActiveState=failed\nJob= \n",
+            "ActiveState=failed\n\nJob=\n",
+            "ActiveState=failed\r\nJob=\r\n",
+        ] {
+            assert!(!failed_without_job(unparsed), "{unparsed:?}");
+        }
     }
 
     #[test]
