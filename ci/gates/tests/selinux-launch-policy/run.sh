@@ -142,14 +142,55 @@ for t in ssh_home_t home_cert_t user_home_dir_t; do never maknae_tool_t "$t" fil
 never maknae_tool_t user_home_dir_t dir write
 has maknae_tool_t maknae_tool_t udp_socket create
 for p in write connect sendto bind; do never maknae_tool_t maknae_tool_t udp_socket "$p"; done
-for d in staff_t user_t; do
-  has "$d" maknae_launch_runtime_t dir search
-  has "$d" maknae_launch_sock_t sock_file write
+for d in staff_t user_t unconfined_t; do
+  for p in search getattr; do has "$d" maknae_launch_runtime_t dir "$p"; done
+  for p in write getattr; do has "$d" maknae_launch_sock_t sock_file "$p"; done
   has "$d" maknae_launch_t unix_stream_socket connectto
-  for p in ptrace signal; do never "$d" maknae_launch_t process "$p"; done
-  never "$d" maknae_launch_runtime_t dir write
+  has "$d" maknae_launch_exec_t file execute
+  has "$d" maknae_launch_t process transition
+  for p in signal sigkill signull; do has "$d" maknae_launch_t process "$p"; done
+  for p in read write; do has maknae_launch_t "$d" unix_stream_socket "$p"; done
+  has maknae_launch_t "$d" unix_dgram_socket sendto
+  tt="$(sesearch "$pol" -T -s "$d" -t maknae_launch_exec_t -c process)"
+  [ "$tt" = "type_transition $d maknae_launch_exec_t:process maknae_launch_t;" ] && ok "$d runs maknae-launch in maknae_launch_t" \
+    || bad "$d's process transition on maknae_launch_exec_t is '$tt'"
+  tt="$(sesearch "$pol" -T -s "$d" -t user_tmp_t -c dir -D maknae_launch_runtime_t)"
+  grep -Eq "^type_transition $d user_tmp_t:dir maknae_launch_runtime_t \"?maknae-launch\"?;\$" <<<"$tt" \
+    && ok "$d creates its runtime maknae-launch as maknae_launch_runtime_t" || bad "no $d user_tmp_t:dir transition named maknae-launch: '$tt'"
+  for parent in user_home_t gconf_home_t; do
+    tt="$(sesearch "$pol" -T -s "$d" -t "$parent" -c dir -D maknae_launch_state_t)"
+    grep -Eq "^type_transition $d $parent:dir maknae_launch_state_t \"?maknae-launch\"?;\$" <<<"$tt" \
+      && ok "$d creates maknae-launch under $parent as maknae_launch_state_t" || bad "no $d $parent:dir transition named maknae-launch: '$tt'"
+  done
+done
+for d in staff_t user_t; do
+  never "$d" maknae_launch_t process ptrace
+  for p in write add_name remove_name rmdir; do never "$d" maknae_launch_runtime_t dir "$p"; done
+  for p in write add_name remove_name rmdir; do never "$d" maknae_launch_state_t dir "$p"; done
+  for p in create setattr; do has "$d" maknae_launch_runtime_t dir "$p"; done
   never "$d" maknae_launch_sock_t sock_file unlink
 done
+for r in staff_r user_r unconfined_r system_r; do
+  for t in maknae_launch_t maknae_tool_t; do
+    seinfo "$pol" -r "$r" -x | grep -qw "$t" && ok "role $r may hold $t" || bad "role $r may not hold $t"
+  done
+done
+for a in can_change_object_identity can_system_change; do
+  seinfo "$pol" -a "$a" -x | grep -qw maknae_launch_t && ok "maknae_launch_t is $a" || bad "maknae_launch_t is not $a"
+done
+for a in can_change_process_identity can_change_process_role mcssetcats process_user_target; do
+  seinfo "$pol" -a "$a" -x | grep -qw maknae_launch_t && bad "maknae_launch_t is $a" || ok "maknae_launch_t is not $a"
+done
+into="$(sesearch "$pol" -A -t maknae_launch_t -c process -p transition | grep -v ' \[ ' | awk '{print $2}' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+[ "$into" = 'initrc_domain spc_t staff_t unconfined_t user_t' ] && ok "only init, spc_t and the login domains enter maknae_launch_t: $into" \
+  || bad "maknae_launch_t is entered from '$into'"
+has maknae_launch_t user_tmp_t sock_file write
+for d in staff_t user_t; do
+  for p in read write; do has "$d" unconfined_t unix_stream_socket "$p"; done
+  never "$d" unconfined_t unix_stream_socket connectto
+done
+for p in getattr search; do has maknae_agentd_t maknae_launch_runtime_t dir "$p"; done
+has maknae_agentd_t maknae_launch_sock_t sock_file getattr
 trans="$(sesearch "$pol" -A -s maknae_launch_t -c process -p transition | grep -vx 'allow domain abrt_helper_t:process transition;' | awk '{print $3}' | cut -d: -f1 | sort -u | grep -vx 'maknae_launch_t\|maknae_tool_t' || :)"
 [ -z "$trans" ] && ok "maknae_launch_t transitions to no domain but maknae_tool_t and the domain attribute's abrt_helper_t" \
   || bad "maknae_launch_t may transition to '$(echo $trans)'"
@@ -217,6 +258,17 @@ done <<'PATHS'
 /var/lib/maknae-launch/1000/storage maknae_launch_state_t
 /etc/maknae maknae_etc_t
 PATHS
+hd="$fc.homedirs"
+[ -f "$hd" ] || die "the scratch store wrote no file_contexts.homedirs"
+home="$(awk -F: '$3 >= 1000 && $3 < 60000 && $6 ~ /^\/home\// {print $6; exit}' /etc/passwd)"
+[ -n "$home" ] || home=/home/maknae-fixture
+while read -r rel want; do
+  got="$(matchpathcon -f "$hd" "$home/$rel" | awk '{print $2}' | cut -d: -f3)"
+  [ "$got" = "$want" ] && ok "~/$rel is $want" || bad "~/$rel is '$got', not $want"
+done <<'PATHS'
+.local/state/maknae-launch maknae_launch_state_t
+.local/state/maknae-launch/storage maknae_launch_state_t
+PATHS
 
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
 cases=$pass_n
@@ -242,6 +294,9 @@ violation tmpfs-write 'allow maknae_agentd_t maknae_launch_tmpfs_t:file write;' 
 violation launch-transition 'gen_require(` type unconfined_t; '"'"') allow maknae_launch_t unconfined_t:process transition;' maknae_launch_t process
 violation etc-sock 'allow maknae_agentd_t maknae_launch_etc_t:sock_file write;' maknae_agentd_t sock_file
 violation dir 'allow maknae_agentd_t maknae_launch_runtime_t:dir add_name;' maknae_agentd_t dir
+violation person-ptrace 'allow staff_t maknae_launch_t:process ptrace;' staff_t process
+violation person-runtime-write 'allow user_t maknae_launch_runtime_t:dir write;' user_t dir
+violation person-state-rmdir 'allow staff_t maknae_launch_state_t:dir rmdir;' staff_t dir
 violation launch-connect "$require allow maknae_launch_t http_port_t:tcp_socket name_connect;" maknae_launch_t tcp_socket
 violation tool-connect "$require allow maknae_tool_t http_port_t:tcp_socket name_connect;" maknae_tool_t tcp_socket
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"

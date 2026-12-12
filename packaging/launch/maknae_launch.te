@@ -39,6 +39,12 @@ gen_require(`
     type iptables_var_run_t;
     type var_run_t;
     type iptables_exec_t;
+    type user_tmp_t;
+    type gconf_home_t;
+    type staff_t;
+    type user_t;
+    role staff_r;
+    role user_r;
     attribute userdomain;
 ')
 
@@ -215,12 +221,41 @@ mcs_constrained(maknae_tool_t)
 allow maknaed_t maknae_launch_etc_t:dir { open read search getattr };
 allow maknaed_t maknae_launch_etc_t:file { read open getattr };
 
-allow maknae_agentd_t maknae_launch_runtime_t:dir search;
-allow maknae_agentd_t maknae_launch_sock_t:sock_file write;
+allow maknae_agentd_t maknae_launch_runtime_t:dir { getattr search };
+allow maknae_agentd_t maknae_launch_sock_t:sock_file { getattr write };
 allow maknae_agentd_t maknae_launch_t:unix_stream_socket connectto;
 
-allow userdomain maknae_launch_runtime_t:dir search;
-allow userdomain maknae_launch_sock_t:sock_file write;
+domtrans_pattern({ staff_t user_t }, maknae_launch_exec_t, maknae_launch_t)
+role staff_r types { maknae_launch_t maknae_tool_t };
+role user_r types { maknae_launch_t maknae_tool_t };
+allow user_r system_r;
+ps_process_pattern({ staff_t user_t }, maknae_launch_t)
+allow { staff_t user_t } maknae_launch_t:process { signal sigkill signull };
+dontaudit { staff_t user_t } maknae_launch_t:process { noatsecure siginh rlimitinh };
+allow maknae_launch_t { staff_t user_t }:unix_stream_socket { read write getattr ioctl };
+allow maknae_launch_t { staff_t user_t }:unix_dgram_socket sendto;
+allow maknae_launch_t user_tmp_t:sock_file write;
+domain_obj_id_change_exemption(maknae_launch_t)
+domain_system_change_exemption(maknae_launch_t)
+type_transition { staff_t user_t } user_tmp_t:dir maknae_launch_runtime_t "maknae-launch";
+type_transition { staff_t user_t } { user_home_t gconf_home_t }:dir maknae_launch_state_t "maknae-launch";
+allow { staff_t user_t } { maknae_launch_runtime_t maknae_launch_state_t }:dir { create getattr setattr search open read };
+optional_policy(`
+    gen_require(`
+        type unconfined_t;
+        role unconfined_r;
+    ')
+    domtrans_pattern(unconfined_t, maknae_launch_exec_t, maknae_launch_t)
+    role unconfined_r types { maknae_launch_t maknae_tool_t };
+    allow maknae_launch_t unconfined_t:unix_stream_socket { read write getattr ioctl };
+    allow maknae_launch_t unconfined_t:unix_dgram_socket sendto;
+    allow { staff_t user_t } unconfined_t:unix_stream_socket { read write getattr };
+    type_transition unconfined_t user_tmp_t:dir maknae_launch_runtime_t "maknae-launch";
+    type_transition unconfined_t { user_home_t gconf_home_t }:dir maknae_launch_state_t "maknae-launch";
+')
+
+allow userdomain maknae_launch_runtime_t:dir { getattr search };
+allow userdomain maknae_launch_sock_t:sock_file { getattr write };
 allow userdomain maknae_launch_t:unix_stream_socket connectto;
 
 neverallow maknae_agentd_t maknae_launch_t:process { ptrace signal sigkill sigstop sigchld transition dyntransition setexec };
@@ -234,3 +269,5 @@ neverallow maknae_tool_t ~maknae_relay_port_t:tcp_socket name_connect;
 neverallow maknae_launch_t security_t:security { load_policy setenforce setbool read_policy };
 neverallow maknae_launch_t ~maknae_launch_transition_target:process transition;
 neverallow maknae_launch_t ~{ maknae_launch_t maknae_tool_t }:process dyntransition;
+neverallow { staff_t user_t } maknae_launch_t:process ptrace;
+neverallow { staff_t user_t } { maknae_launch_runtime_t maknae_launch_state_t }:dir { write add_name remove_name rmdir reparent };

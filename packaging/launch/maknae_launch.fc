@@ -5,3 +5,4 @@
 /run/maknae-launch/[^/]+/launch\.sock      -s  gen_context(system_u:object_r:maknae_launch_sock_t,s0)
 /var/run/maknae-launch/[^/]+/launch\.sock  -s  gen_context(system_u:object_r:maknae_launch_sock_t,s0)
 /var/lib/maknae-launch(/.*)?    gen_context(system_u:object_r:maknae_launch_state_t,s0)
+HOME_DIR/\.local/state/maknae-launch(/.*)?      gen_context(system_u:object_r:maknae_launch_state_t,s0)
