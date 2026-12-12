@@ -324,8 +324,6 @@ pub struct Host<'a> {
     pub drop_ins: &'a Path,
     pub image_store: &'a Path,
     pub pause: &'a [PathBuf],
-    /// The OCI runtime's name, which is also its state directory's under a launch's runtime dir.
-    pub oci_runtime: &'a str,
 }
 
 pub async fn prepare(
@@ -404,9 +402,7 @@ async fn remove_launch(
     store.push(host.image_store);
     let mut rm = crate::podman::probe::podman(dirs, &roots, &[]);
     rm.args.push(store);
-    let mut state = std::ffi::OsString::from("--runtime-flag=root=");
-    state.push(at.join(XDG_DIR).join(host.oci_runtime));
-    rm.args.push(state);
+    rm.args.push(crate::podman::conf::oci_state_arg(at));
     rm.args
         .extend(["rm", "--all", "--force"].map(std::ffi::OsString::from));
     if let Err(failed) = crate::podman::target::rm_retried(host.exec, rm).await {
@@ -1100,7 +1096,6 @@ mod tests {
             drop_ins: Path::new("/nonexistent"),
             image_store: Path::new(STORE),
             pause: pause(),
-            oci_runtime: "crun",
         }
     }
 
@@ -1108,7 +1103,7 @@ mod tests {
         let roots = Roots::within(dir);
         let mut args = roots.args();
         args.push(format!("--storage-opt=additionalimagestore={STORE}").into());
-        args.push(format!("--runtime-flag=root={}/xdg/crun", dir.display()).into());
+        args.push(format!("--runtime-flag=root={}/xdg/oci", dir.display()).into());
         args.extend(["rm", "--all", "--force"].map(std::ffi::OsString::from));
         ExecSpec {
             program: Program::Podman,
@@ -1681,7 +1676,6 @@ mod tests {
             pause: Box::leak(Box::new([planted(keys_from)
                 .oci_runtime_path
                 .with_file_name("catatonit")])),
-            oci_runtime: "crun",
         }
     }
 
@@ -1864,7 +1858,6 @@ mod tests {
             &anchor,
             Host {
                 pause: &[],
-                oci_runtime: "crun",
                 ..host(&paused, &own, &dir, absent)
             },
         )

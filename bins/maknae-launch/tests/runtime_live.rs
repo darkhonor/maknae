@@ -223,7 +223,6 @@ async fn a_dead_helpers_container_is_swept_from_the_test_host() {
 
     let own = RecordingCgroup::new("/sentinel-807");
     private_dir(&dir.join("storage"));
-    let paths = runtime_paths();
     let host = Host {
         exec: &HostExec,
         proc: &HostProc,
@@ -233,7 +232,6 @@ async fn a_dead_helpers_container_is_swept_from_the_test_host() {
         drop_ins: Path::new("/nonexistent"),
         image_store: &dir.join("storage"),
         pause: &maknae_launch::podman::runtime::CATATONIT.map(std::path::PathBuf::from),
-        oci_runtime: &paths.oci_runtime,
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
