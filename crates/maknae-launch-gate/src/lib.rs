@@ -20,6 +20,7 @@ use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{InvocationId, TaskId, WireObligation};
 use std::future::Future;
 use std::os::fd::OwnedFd;
+use std::path::PathBuf;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
@@ -106,6 +107,16 @@ pub trait Launcher: Send {
     fn stop_all(&mut self) -> impl Future<Output = ()> + Send;
 }
 
+/// The socket of an agent's helper, a system unit.
+pub fn agent_helper_socket(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/run/maknae-launch/{uid}/launch.sock"))
+}
+
+/// The socket of a person's helper, a unit of their own user manager.
+pub fn person_helper_socket(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/run/user/{uid}/maknae-launch/launch.sock"))
+}
+
 /// The slot a signed `credential.delivery` entry names: `env:<NAME>` or `git-credential-file`.
 pub fn delivery_slot(delivery: &str) -> Option<CredentialSlot> {
     match delivery.strip_prefix(maknae_config::DELIVERY_ENV_PREFIX) {
@@ -138,6 +149,18 @@ mod tests {
                 Ok(exit)
             );
         }
+    }
+
+    #[test]
+    fn an_agents_helper_socket_is_under_run_and_a_persons_under_their_runtime_dir() {
+        assert_eq!(
+            agent_helper_socket(990),
+            std::path::Path::new("/run/maknae-launch/990/launch.sock")
+        );
+        assert_eq!(
+            person_helper_socket(1001),
+            std::path::Path::new("/run/user/1001/maknae-launch/launch.sock")
+        );
     }
 
     #[test]

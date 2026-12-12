@@ -8,7 +8,7 @@
 #     <version>  e.g. 0.1.0  (required — becomes the deb Version <version>-1)
 #     <bindir>   dir holding the pre-built `maknaed` + `maknae` (default: target/release)
 #
-# Output: dist/maknae_<version>-1_amd64.deb
+# Output: dist/maknae_<version>-1_amd64.deb and dist/maknae-launch_<version>-1_amd64.deb
 #
 # NOTE (vs the rpm): Debian gets the AppArmor profile, NOT the SELinux .pp or the
 # fapolicyd trust fragment — both are SELinux-N/A on Debian and are deliberately
@@ -30,6 +30,7 @@ DEBVER="${VERSION}-1"
 HERE="$(cd "$(dirname "$0")" && pwd)"          # packaging/deb
 REPO="$(cd "$HERE/../.." && pwd)"              # repo root
 COMMON="$REPO/packaging/common"
+LAUNCH="$REPO/packaging/launch"
 DIST="$REPO/dist"
 
 # The binaries this package SHIPS, from the shared manifest. NOT derived from
@@ -39,13 +40,17 @@ DIST="$REPO/dist"
 # (reviewed finding, #293). The helper validates the manifest against metadata
 # in the other direction: every named binary must be a real bin target.
 . "$REPO/ci/gates/packaged-binaries.sh"
+. "$REPO/ci/gates/lib.sh"
 BINS="$(packaged_binaries "$REPO")"
-for b in $BINS; do
+LAUNCH_BINS="$(packaged_binaries "$REPO" "$LAUNCH/packaged-binaries.txt")"
+for b in $BINS $LAUNCH_BINS; do
     [ -x "$BINDIR/$b" ] || { echo "ERROR: missing binary $BINDIR/$b" >&2; exit 1; }
 done
 
 PKG_ROOT="$(mktemp -d)"
-trap 'rm -rf "$PKG_ROOT"' EXIT
+LAUNCH_ROOT="$(mktemp -d)"
+trap 'rm -rf "$PKG_ROOT" "$LAUNCH_ROOT" "$PKG_ROOT.files" "$LAUNCH_ROOT.files"' EXIT
+chmod 0755 "$PKG_ROOT" "$LAUNCH_ROOT"
 
 # --- DEBIAN control directory ---------------------------------------------------
 mkdir -p "$PKG_ROOT/DEBIAN"
@@ -161,30 +166,11 @@ maknae (${VERSION}-1) stable; urgency=medium
  -- Alex Ackerman <developer@maknae.io>  Mon, 17 Aug 2026 00:00:00 +0000
 CHLOG
 gzip -9n "$PKG_ROOT/usr/share/doc/maknae/changelog.Debian"
+chmod 0644 "$PKG_ROOT/usr/share/doc/maknae/changelog.Debian.gz"
 
-# --- Payload vs manifest: what LANDED is exactly what was declared -----------
-# Hobi's point, and the one that matters: the invariant must cover what lands in
-# the .deb, not what happens to sit in target/release. Compared as SETS, so an
-# extra unexpected binary fails too.
-landed="$(cd "$PKG_ROOT/usr/bin" && ls -1 | sort)"
-declared="$(printf '%s\n' $BINS | sort)"
-[ "$landed" = "$declared" ] || {
-    echo "ERROR: payload usr/bin does not match the packaged-binaries manifest" >&2
-    echo "  declared: $(echo $declared)" >&2
-    echo "  landed:   $(echo $landed)" >&2
-    exit 1
-}
-echo "payload check: $(echo $landed | wc -w) binary/binaries match the manifest"
-
-units_landed="$(cd "$PKG_ROOT/usr/lib/systemd/system" && ls | sort)"
-units_want="$(cd "$COMMON" && ls *.service *.socket *.path | sort)"
-[ -n "$units_want" ] && [ "$units_landed" = "$units_want" ] || {
-    echo "ERROR: payload usr/lib/systemd/system does not match the units in packaging/common" >&2
-    echo "  common:  $(echo $units_want)" >&2
-    echo "  payload: $(echo $units_landed)" >&2
-    exit 1
-}
-echo "payload check: $(echo $units_landed | wc -w) unit(s) match packaging/common"
+# --- Payload vs its own manifest and asset directory --------------------------
+(cd "$PKG_ROOT" && find . \( -type f -o -type l \) | sed 's|^\.||') >"$PKG_ROOT.files"
+package_set_check "$PKG_ROOT.files" "$COMMON" "$COMMON/packaged-binaries.txt"
 
 # --- Payload vs declaration: every conffile MUST be in the payload ------------
 # #240a. The failure this prevents, which shipped once and was caught in review:
@@ -241,3 +227,55 @@ OUT="$DIST/maknae_${DEBVER}_${ARCH}.deb"
 dpkg-deb --root-owner-group --build "$PKG_ROOT" "$OUT"
 
 echo "Built: $OUT"
+
+# --- maknae-launch -------------------------------------------------------------
+mkdir -p "$LAUNCH_ROOT/DEBIAN"
+sed -e "s/^Version:.*/Version: ${DEBVER}/" \
+    -e "s/^Architecture:.*/Architecture: ${ARCH}/" \
+    -e "s/maknae (= [^)]*)/maknae (= ${DEBVER})/" \
+    "$LAUNCH/deb/control" > "$LAUNCH_ROOT/DEBIAN/control"
+grep -q "^Depends: maknae (= ${DEBVER})," "$LAUNCH_ROOT/DEBIAN/control" || {
+    echo "ERROR: maknae-launch control does not depend on maknae (= ${DEBVER})" >&2; exit 1; }
+install -m 0755 "$LAUNCH/deb/postinst" "$LAUNCH_ROOT/DEBIAN/postinst"
+install -m 0755 "$LAUNCH/deb/prerm"    "$LAUNCH_ROOT/DEBIAN/prerm"
+install -m 0755 "$LAUNCH/deb/postrm"   "$LAUNCH_ROOT/DEBIAN/postrm"
+printf '%s\n' /etc/maknae-launch/launch.yaml > "$LAUNCH_ROOT/DEBIAN/conffiles"
+
+for b in $LAUNCH_BINS; do
+    install -D -m 0755 "$BINDIR/$b" "$LAUNCH_ROOT/usr/bin/$b"
+    strip --strip-unneeded "$LAUNCH_ROOT/usr/bin/$b" 2>/dev/null || true
+done
+install -D -m 0644 "$LAUNCH/maknae-launch@.service" \
+    "$LAUNCH_ROOT/usr/lib/systemd/system/maknae-launch@.service"
+install -D -m 0644 "$LAUNCH/deb/maknae-launch-runtime@.service" \
+    "$LAUNCH_ROOT/usr/lib/systemd/system/maknae-launch-runtime@.service"
+install -D -m 0644 "$LAUNCH/deb/maknae-launch-runtime.conf" \
+    "$LAUNCH_ROOT/usr/lib/systemd/system/maknae-launch@.service.d/maknae-launch-runtime.conf"
+install -D -m 0644 "$LAUNCH/user/maknae-launch.service" \
+    "$LAUNCH_ROOT/usr/lib/systemd/user/maknae-launch.service"
+install -D -m 0644 "$LAUNCH/user-delegate.conf" \
+    "$LAUNCH_ROOT/usr/lib/systemd/system/user@.service.d/50-maknae-launch.conf"
+install -d -m 0755 "$LAUNCH_ROOT/etc/maknae-launch" "$LAUNCH_ROOT/etc/maknae-launch/keys"
+install -m 0644 "$LAUNCH/deb/launch.yaml" "$LAUNCH_ROOT/etc/maknae-launch/launch.yaml"
+install -D -m 0644 "$HERE/copyright" "$LAUNCH_ROOT/usr/share/doc/maknae-launch/copyright"
+cat > "$LAUNCH_ROOT/usr/share/doc/maknae-launch/changelog.Debian" <<CHLOG
+maknae-launch (${VERSION}-1) stable; urgency=medium
+
+  * The per-uid launch helper, its system and user units and site launch
+    settings (#809).
+
+ -- Alex Ackerman <developer@maknae.io>  Fri, 11 Dec 2026 00:00:00 +0000
+CHLOG
+gzip -9n "$LAUNCH_ROOT/usr/share/doc/maknae-launch/changelog.Debian"
+chmod 0644 "$LAUNCH_ROOT/usr/share/doc/maknae-launch/changelog.Debian.gz"
+
+(cd "$LAUNCH_ROOT" && find . \( -type f -o -type l \) | sed 's|^\.||') >"$LAUNCH_ROOT.files"
+package_set_check "$LAUNCH_ROOT.files" "$LAUNCH" "$LAUNCH/packaged-binaries.txt" deb "$LAUNCH_ROOT"
+while IFS= read -r cf; do
+    [ -f "$LAUNCH_ROOT$cf" ] || { echo "ERROR: maknae-launch conffile '$cf' is not in the payload" >&2; exit 1; }
+done < "$LAUNCH_ROOT/DEBIAN/conffiles"
+
+LAUNCH_OUT="$DIST/maknae-launch_${DEBVER}_${ARCH}.deb"
+dpkg-deb --root-owner-group --build "$LAUNCH_ROOT" "$LAUNCH_OUT"
+
+echo "Built: $LAUNCH_OUT"

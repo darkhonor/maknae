@@ -150,6 +150,8 @@ files = [
   "crates/maknae-io/src/host_facts.rs",
   # #566: the subordinate uid ranges and resolvers the agent uid fence admits; a wrong parse or owner check fences the wrong uids or admits a forged resolver.
   "crates/maknae-io/src/host_net.rs",
+  # #809: a runtime path Podman runs, followed through its links; a wrong arm trusts a binary a non-root user can replace.
+  "crates/maknae-io/src/trusted_path.rs",
   "crates/maknae-io/src/checks.rs",
   # ADR-0009 confinement: every line is a refusal path, and the failure mode is
   # exact — a wrong branch hands a subject an object outside its home,
@@ -581,6 +583,7 @@ files = [
   "bins/maknae-launch/src/main.rs",
   "bins/maknae-launch/src/serve.rs",
   "bins/maknae-launch/src/start.rs",
+  "bins/maknae-launch/src/notify.rs",
   "bins/maknae-launch/src/target.rs",
   "bins/maknae-launch/src/target/scripted.rs",
   # #807: the Podman renderer and configuration writer. A defect renders a flag the sandbox
@@ -714,6 +717,9 @@ files = [
   # #806: HelperLauncher, the launch protocol's client. T2: the helper's gate decides; a defect
   # loses or refuses a launch, or closes the control connection and the dead-man stops its work.
   "crates/maknae-loop/src/helper.rs",
+  # #809: ReconnectingLauncher, which replaces a lost HelperLauncher before a launch and starts a
+  # person's helper. T2: the helper's gate decides; a defect delays or refuses a launch.
+  "crates/maknae-loop/src/reconnect.rs",
   # #768: the person's own forge login a launch places, and the Agent Daemon's refusal of it.
   # T2: the kernel's permit decides own-forge; a defect refuses a launch or misprints its line.
   "crates/maknae-loop/src/own_credentials.rs",
@@ -856,6 +862,10 @@ why = "#566: the fake maknaed and the captured journal shared by maknae-proxy's 
 [[t3]]
 path = "bins/maknae-egress/src/test_frames.rs"
 why = "#168: test-only frame fixtures shared by serve.rs's and minting.rs's test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared under `#[cfg(test)]` in main.rs, so it has no production regions"
+
+[[t3]]
+path = "bins/maknae-launch/src/fixture.rs"
+why = "#824: test-only fixtures that set their own file modes, so maknae-launch's module test suites pass at any umask; declared under `#[cfg(test)]` in lib.rs and `#![cfg(test)]` in the file, so it has no production regions"
 
 [[t3]]
 path = "crates/maknae-deputy/src/mint/testutil.rs"
@@ -1442,6 +1452,11 @@ why = "#806: the launch helper is built only on Linux (#478), so a macOS coverag
 path = "bins/maknae-launch/src/start.rs"
 env_bound = "target_os:linux"
 why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-launch/src/notify.rs"
+env_bound = "target_os:linux"
+why = "#809: the readiness notice is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-launch/src/target/scripted.rs"

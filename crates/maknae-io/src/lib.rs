@@ -82,6 +82,7 @@ mod strategy;
 mod syscall;
 pub mod tcp_owner;
 mod term;
+mod trusted_path;
 mod walk;
 mod write;
 
@@ -109,7 +110,7 @@ pub use delegated::{
 };
 pub use error::{IoError, IoKind};
 pub use home::{canonical_home, session_home, unit_safe_home, UnsafeHome};
-pub use host_facts::{now_since_epoch, now_unix, presence};
+pub use host_facts::{now_since_epoch, now_unix, presence, SELINUX_ENFORCE};
 #[cfg(target_os = "linux")]
 pub use host_memory::{active_swaps, is_tmpfs};
 pub use host_memory::{
@@ -127,6 +128,9 @@ pub use mutation::{
 pub use normalize::normalize;
 pub use page::{read_page, Page, PageNext, PageWindow};
 pub use term::{terminal_size, TerminalSize};
+pub use trusted_path::{
+    owned_socket, owned_socket_from, root_owned_target, root_owned_target_from, MAX_LINKS,
+};
 /// Re-exported as a convenience so consumers need no `zeroize` pin of their own.
 pub use zeroize::Zeroizing;
 

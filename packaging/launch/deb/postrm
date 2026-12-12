@@ -1,0 +1,17 @@
+#!/bin/bash
+set -e
+
+case "$1" in
+    purge)
+        rm -rf --one-file-system /var/lib/maknae-launch || echo "maknae-launch: /var/lib/maknae-launch was not fully removed; remove it by hand" >&2
+        rmdir /run/maknae-launch 2>/dev/null || :
+        systemctl daemon-reload 2>/dev/null || :
+        ;;
+    remove)
+        systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked until reboot: run systemctl unmask --runtime maknae-launch@.service" >&2
+        systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the persons' helpers stay masked until reboot: run systemctl --global unmask --runtime maknae-launch.service" >&2
+        systemctl daemon-reload 2>/dev/null || :
+        ;;
+esac
+
+exit 0

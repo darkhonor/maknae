@@ -42,6 +42,8 @@ zeroize = "1"
 # maknae-llm's, so the graph carries one reqwest; `rustls-no-provider` and never `rustls`,
 # whose stock aws-lc-rs provider would race maknae-crypto's FIPS install (deny.toml bans it).
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
+# A non-consuming peek of the launch helper's control stream.
+nix = { version = "0.32", default-features = false, features = ["socket"] }
 
 [dev-dependencies]
 # The stand-in reads the credential frame through receive_for_test.

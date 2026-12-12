@@ -100,6 +100,10 @@ pub struct Rig {
 }
 
 pub fn rig() -> Rig {
+    rig_in(&std::env::temp_dir())
+}
+
+pub fn rig_in(parent: &Path) -> Rig {
     maknae_io::RamLocks::process();
     maknae_crypto::init().expect("the crypto profile installs");
     let ca = TestCa::new(KEY);
@@ -108,7 +112,7 @@ pub fn rig() -> Rig {
     Rig {
         dir: tempfile::Builder::new()
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .tempdir()
+            .tempdir_in(parent)
             .expect("a state directory private to its owner"),
         ca,
         kernel,

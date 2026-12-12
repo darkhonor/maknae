@@ -1,0 +1,21 @@
+[Unit]
+Description=Maknae launch helper
+
+[Service]
+Type=notify
+RuntimeDirectory=maknae-launch
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+StateDirectory=maknae-launch
+StateDirectoryMode=0700
+ExecStart=/usr/bin/maknae-launch --runtime-dir %t/maknae-launch --state-dir %S/maknae-launch
+TimeoutStartSec=120
+Delegate=yes
+OOMPolicy=continue
+MemoryMax=4G
+CPUQuota=200%
+TasksMax=4096
+LimitCORE=0
+UMask=0077
+KeyringMode=private
+Restart=on-failure

@@ -267,6 +267,8 @@ struct RealRemoveOps {
     owner: Option<agent_access::Account>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     units: Box<dyn Fn() -> Result<maknae_io::Anchor, EnrollError>>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    units_owner: u32,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -290,14 +292,24 @@ impl HasVault for RealRemoveOps {
 impl RemoveOps for RealRemoveOps {
     #[cfg(not(target_os = "macos"))]
     fn stop_agent(&self, agent: &AgentId) -> Result<(), EnrollError> {
-        agent_unit::stop(&*self.runner, agent, || {
-            agent_unit::remove_drop_in(&(self.units)()?, agent)?;
-            agent_apparmor::withdraw(
-                &*self.runner,
-                agent_apparmor::open_tunables(Path::new(agent_apparmor::TUNABLES_DIR))?.as_ref(),
-                agent,
-            )
-        })
+        agent_unit::remove_instance(
+            &*self.runner,
+            &(self.units)()?,
+            self.units_owner,
+            agent,
+            self.owner.as_ref().map(|a| a.uid),
+            agent_unit::launch_installed(maknae_io::presence(Path::new(
+                agent_unit::LAUNCH_TEMPLATE,
+            ))),
+            || {
+                agent_apparmor::withdraw(
+                    &*self.runner,
+                    agent_apparmor::open_tunables(Path::new(agent_apparmor::TUNABLES_DIR))?
+                        .as_ref(),
+                    agent,
+                )
+            },
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -444,6 +456,7 @@ pub(crate) async fn run_remove_agent(
             uid: r.uid,
         }),
         units: Box::new(unit_dir),
+        units_owner: 0,
     };
     let out = remove_with_record(&ops, &agent, state, record_uid).await?;
     Ok(summary(locale, &agent, &out))
@@ -769,6 +782,7 @@ mod tests {
             runner: Box::new(host.clone()),
             owner,
             units: no_units(),
+            units_owner: nix::unistd::geteuid().as_raw(),
         };
         (agents_dir, private_dir, ops, host)
     }
@@ -811,6 +825,7 @@ mod tests {
                 )
                 .map_err(|e| io_error(&path, e))
             }),
+            units_owner: nix::unistd::geteuid().as_raw(),
         };
         (units_dir, ops)
     }
@@ -926,6 +941,32 @@ mod tests {
             "{e:?}"
         );
         assert!(!host.calls().iter().any(|c| c.contains("nft")));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn stopping_an_agent_whose_account_is_gone_finds_and_unbinds_its_helper() {
+        let host = Host::default();
+        let (units, ops) = fence_ops("stop-launch", Box::new(host.clone()));
+        let agent_dir = units.join(agent_unit::drop_in_dir(&hobi()));
+        let helper_dir = units.join(agent_unit::launch_drop_in_dir(990));
+        for d in [&agent_dir, &helper_dir] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(
+            agent_dir.join(agent_unit::LAUNCH_DROP_IN_FILE),
+            agent_unit::agent_wants_launch(990),
+        )
+        .unwrap();
+        std::fs::write(
+            helper_dir.join(agent_unit::HELPER_DROP_IN_FILE),
+            agent_unit::launch_binds_agent(&hobi(), "/home/hobi"),
+        )
+        .unwrap();
+        ops.stop_agent(&hobi()).unwrap();
+        assert!(host.calls()[0].starts_with("/usr/bin/systemctl stop | maknae-agent@hobi.service"));
+        assert!(!agent_dir.join(agent_unit::LAUNCH_DROP_IN_FILE).exists());
+        assert!(std::fs::symlink_metadata(&helper_dir).is_err());
     }
 
     #[cfg(target_os = "macos")]
@@ -1390,6 +1431,7 @@ mod tests {
             runner: Box::new(agent_access::tests::FakeHost::default()),
             owner: None,
             units: no_units(),
+            units_owner: nix::unistd::geteuid().as_raw(),
         };
         (agents_dir, private_dir, ops)
     }

@@ -7,7 +7,7 @@
 #     <version>  e.g. 0.1.0  (required — becomes %{_pkgversion})
 #     <bindir>   dir holding the pre-built `maknaed`, `maknae` and `maknae-egress` (default: ./target/release)
 #
-# Output: dist/maknae-<version>-1.<dist>.x86_64.rpm
+# Output: dist/maknae-<version>-1.<dist>.x86_64.rpm and dist/maknae-launch-<version>-1.<dist>.x86_64.rpm
 set -euo pipefail
 
 VERSION="${1:?usage: build-rpm.sh <version> [<bindir>]}"
@@ -25,6 +25,7 @@ fi
 HERE="$(cd "$(dirname "$0")" && pwd)"          # packaging/rpm
 REPO="$(cd "$HERE/../.." && pwd)"              # repo root
 COMMON="$REPO/packaging/common"
+LAUNCH="$REPO/packaging/launch"
 DIST="$REPO/dist"
 
 # The binaries this package SHIPS, from the shared manifest — NOT derived from
@@ -33,8 +34,10 @@ DIST="$REPO/dist"
 # payload (reviewed finding, #293). The helper validates in the other
 # direction: every named binary must be a real bin target.
 . "$REPO/ci/gates/packaged-binaries.sh"
+. "$REPO/ci/gates/lib.sh"
 BINS="$(packaged_binaries "$REPO")"
-for b in $BINS; do
+LAUNCH_BINS="$(packaged_binaries "$REPO" "$LAUNCH/packaged-binaries.txt")"
+for b in $BINS $LAUNCH_BINS; do
     [ -x "$BINDIR/$b" ] || { echo "ERROR: missing binary $BINDIR/$b" >&2; exit 1; }
 done
 
@@ -44,7 +47,7 @@ mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS}
 
 # Stage numbered sources (must match Source0..N in the spec).
 # ONE list drives the existence check above AND the staging here.
-for b in $BINS; do
+for b in $BINS $LAUNCH_BINS; do
     install -m 0755 "$BINDIR/$b" "$TOP/SOURCES/$b"
 done
 install -m 0644 "$COMMON/maknaed.service"         "$TOP/SOURCES/"
@@ -71,30 +74,20 @@ install -m 0644 "$COMMON/grammars/gh.yaml"        "$TOP/SOURCES/grammar-gh.yaml"
 install -m 0644 "$COMMON/tools.d/gh.yaml"         "$TOP/SOURCES/tools.d-gh.yaml"
 install -m 0644 "$COMMON/maknae-proxy.service"    "$TOP/SOURCES/"
 install -m 0644 "$COMMON/proxy.yaml"              "$TOP/SOURCES/"
+install -m 0644 "$LAUNCH/maknae-launch@.service"  "$TOP/SOURCES/"
+install -m 0644 "$LAUNCH/user/maknae-launch.service" "$TOP/SOURCES/"
+install -m 0644 "$LAUNCH/user-delegate.conf"      "$TOP/SOURCES/"
+install -m 0644 "$LAUNCH/launch.yaml"             "$TOP/SOURCES/"
+install -m 0644 "$LAUNCH/maknae-launch.fapolicyd.trust" "$TOP/SOURCES/"
+install -m 0644 "$LAUNCH/maknae_launch.te"        "$TOP/SOURCES/"
+install -m 0644 "$LAUNCH/maknae_launch.fc"        "$TOP/SOURCES/"
+install -m 0644 "$LAUNCH/maknae_launch.if"        "$TOP/SOURCES/"
 
-# --- Spec %files vs manifest: what the rpm SHIPS is what was declared --------
-# The rpm's equivalent of the deb payload check. rpmbuild builds the payload
-# from the spec, so the spec's %{_bindir} entries ARE the shipped set. Compared
-# as SETS: a binary staged but not shipped, or shipped but not declared, fails.
-spec_bins="$(grep -oE '^%\{_bindir\}/\S+' "$HERE/maknae.spec" | sed 's|^%{_bindir}/||' | sort)"
-want_bins="$(printf '%s\n' $BINS | sort)"
-[ "$spec_bins" = "$want_bins" ] || {
-    echo "ERROR: maknae.spec %files does not match the packaged-binaries manifest" >&2
-    echo "  manifest: $(echo $want_bins)" >&2
-    echo "  spec:     $(echo $spec_bins)" >&2
-    exit 1
-}
-echo "spec check: $(echo $spec_bins | wc -w) binary/binaries match the manifest"
-
-spec_units="$(grep -oE '^%\{_unitdir\}/\S+' "$HERE/maknae.spec" | sed 's|^%{_unitdir}/||' | sort)"
-want_units="$(cd "$COMMON" && ls *.service *.socket *.path | sort)"
-[ -n "$want_units" ] && [ "$spec_units" = "$want_units" ] || {
-    echo "ERROR: maknae.spec %files does not ship exactly the units in packaging/common" >&2
-    echo "  common: $(echo $want_units)" >&2
-    echo "  spec:   $(echo $spec_units)" >&2
-    exit 1
-}
-echo "spec check: $(echo $spec_units | wc -w) unit(s) match packaging/common"
+# --- Each package's %files vs its own manifest and asset directory ----------
+spec_files "$HERE/maknae.spec" "" >"$TOP/maknae.files"
+spec_files "$HERE/maknae.spec" maknae-launch >"$TOP/maknae-launch.files"
+package_set_check "$TOP/maknae.files" "$COMMON" "$COMMON/packaged-binaries.txt"
+package_set_check "$TOP/maknae-launch.files" "$LAUNCH" "$LAUNCH/packaged-binaries.txt"
 
 # --- Declaration vs staging: every Source in the spec MUST be staged --------
 # The rpm's equivalent of the deb payload check, and derived from the spec for

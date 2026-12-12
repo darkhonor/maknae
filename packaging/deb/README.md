@@ -80,6 +80,27 @@ The Vault-port helper (`maknae-selinux-ports.sh`) is shipped for layout parity
 with the rpm but is a **SELinux-only no-op on Debian/AppArmor hosts** — AppArmor
 does not label ports, so no port step is required before enabling the unit here.
 
+## The `maknae-launch` package
+
+`build-deb.sh` also builds `dist/maknae-launch_<ver>-1_amd64.deb`, the per-uid launch helper that starts tool containers (`Depends: maknae (= <ver>-1), podman (>= 5.4.0), crun, catatonit, passt, netavark, aardvark-dns, uidmap`; `Recommends: cosign (>= 2.5.0)`). Its `postinst` try-restarts every running `maknae-launch@*` instance and each person's running `maknae-launch.service` on upgrade; its `prerm` masks `maknae-launch@.service` and, in every user manager, `maknae-launch.service` until reboot on removal, so no helper unit can start while the package goes, aborts unless the template's load state then reads `masked` (a copy in `/etc/systemd/system` outranks the mask) and each running user manager reads the person's unit `masked` (a copy in that person's `~/.config/systemd/user` outranks it), then stops each person's helper in each running user manager and every `maknae-launch@*` and `maknae-launch-runtime@*` instance and aborts while one still runs, lifting both masks again; its `postrm` lifts both masks on removal and removes `/var/lib/maknae-launch` and an empty `/run/maknae-launch` on purge, and its `postinst abort-remove` lifts both masks.
+
+| Payload path | Source | Mode / owner |
+|---|---|---|
+| `/usr/bin/maknae-launch` | built binary | `0755 root:root` |
+| `/usr/lib/systemd/system/maknae-launch@.service` | `launch/maknae-launch@.service` | `0644`; agents' helpers; no instance started |
+| `/usr/lib/systemd/user/maknae-launch.service` | `launch/user/maknae-launch.service` | `0644`; a person's helper, in their own user manager |
+| `/usr/lib/systemd/system/user@.service.d/50-maknae-launch.conf` | `launch/user-delegate.conf` | `0644` |
+| `/usr/lib/systemd/system/maknae-launch@.service.d/maknae-launch-runtime.conf` | `launch/deb/maknae-launch-runtime.conf` | `0644` |
+| `/usr/lib/systemd/system/maknae-launch-runtime@.service` | `launch/deb/maknae-launch-runtime@.service` | `0644` |
+| `/etc/maknae-launch/launch.yaml` | `launch/deb/launch.yaml` (conffile) | `root:root 0644`; `runtime.helper_binaries: /usr/lib/podman` |
+| `/etc/maknae-launch/`, `/etc/maknae-launch/keys/` | directories | `root:root 0755` |
+
+**Podman's runtime folder lives under `/run/user/<uid>`.** Debian's AppArmor profile for `pasta` lets it write only under `/run/user/<uid>/`, `/tmp` and the home, so with Podman's runtime under `/run/maknae-launch/<uid>` every networked launch fails (`Couldn't open PID file …/rootless-netns-conn.pid: Permission denied`, with no AppArmor denial logged). The drop-in `maknae-launch-runtime.conf` gives an agent's helper `/run/user/<uid>/maknae-launch` as its runtime directory and requires `maknae-launch-runtime@<uid>.service`, which requires `user-runtime-dir@<uid>.service` and, running as the agent, removes that folder through `podman unshare` once the helper has fully stopped. A person's helper is a user service whose runtime directory is `/run/user/<uid>/maknae-launch` already. The package ships no change to the `pasta` profile. An agent's socket stays `/run/maknae-launch/<uid>/launch.sock`, which the `maknae-agentd` profile lets an agent connect to (its own uid's only, by `owner`). A person's helper runs in their user manager, so it stops when the person's last login session ends, and the next front-end use starts it again.
+
+**No MAC on the helper or its tools.** No AppArmor profile confines `maknae-launch`, Podman or the tool containers: rootless Podman starts each container as `crun (unconfined)`, and the declared `maknae_tool` profile is not attached to containers. A tool's containment on Debian is the user namespace, the mount namespace, the relay as its only route and, for an agent, the agent's nftables fence. The helper has no tamper resistance against a process of its own uid; on an RPM host the SELinux domain `maknae_launch_t` gives it.
+
+`prerm` stops every `maknae-launch@*` instance on removal and aborts the removal, naming them, when one does not stop. Removal leaves `/var/lib/maknae-launch/<uid>/` (the image store, volumes and state) and an empty `/run/maknae-launch`. After installing or removing it, run `sudo maknae enroll agent <id> --refresh-access` for each agent. See [runbook chapter 6](../../docs/runbook.md#chapter-6--install-the-launch-helper-806-to-809).
+
 ## Build
 
 ```bash

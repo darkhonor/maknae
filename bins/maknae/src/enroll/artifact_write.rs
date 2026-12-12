@@ -95,18 +95,27 @@ fn io_err(path: &Path, e: std::io::Error) -> EnrollError {
     }
 }
 
-/// `restorecon` the given path IFF this host is SELinux-enforcing (probed by
-/// `/sys/fs/selinux/enforce`'s presence, spec §4.1 step 5). Best-effort: a
-/// missing `restorecon` binary or a non-zero exit does not fail enrollment —
-/// the file is still correctly owned/moded, just possibly mislabeled until the
-/// next full relabel, which is the same posture the shipped `%post`/postinst
-/// scriptlets already accept for anything created after package install.
-pub fn maybe_restorecon(path: &Path) {
-    if Path::new("/sys/fs/selinux/enforce").exists() {
-        let _ = maknae_io::program::command(maknae_io::program::Program::Restorecon)
-            .arg(path)
-            .status();
+/// `restorecon` unless `enforce` is absent (spec §4.1 step 5); a probe error relabels.
+/// Best-effort: a missing binary or a failed run does not fail enrollment.
+pub struct Relabel<'a> {
+    pub enforce: &'a str,
+}
+
+pub const RELABEL: Relabel<'static> = Relabel {
+    enforce: maknae_io::SELINUX_ENFORCE,
+};
+
+impl Relabel<'_> {
+    pub fn restorecon(&self, path: &Path) -> Option<std::io::Result<std::process::ExitStatus>> {
+        crate::enroll::agent_unit::selinux_may_be_on(maknae_io::presence(Path::new(self.enforce)))
+            .then(|| restorecon_command(path).status())
     }
+}
+
+fn restorecon_command(path: &Path) -> std::process::Command {
+    let mut cmd = maknae_io::program::command(maknae_io::program::Program::Restorecon);
+    cmd.arg(path);
+    cmd
 }
 
 /// Apply `artifact.owner`/`artifact.mode` to an ALREADY-EXISTING path (a
@@ -126,7 +135,7 @@ pub fn apply_ownership_and_mode(
         std::fs::Permissions::from_mode(artifact.mode),
     )
     .map_err(|e| io_err(&artifact.path, e))?;
-    maybe_restorecon(&artifact.path);
+    RELABEL.restorecon(&artifact.path);
     Ok(())
 }
 
@@ -208,6 +217,42 @@ mod tests {
     use super::*;
     use crate::enroll::artifact_table::{artifact_table, ContentKind};
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn selinux_is_taken_as_on_unless_its_enforce_file_is_absent() {
+        use crate::enroll::agent_unit::selinux_may_be_on;
+        assert!(selinux_may_be_on(Ok(true)));
+        assert!(!selinux_may_be_on(Ok(false)));
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+        ] {
+            assert!(selinux_may_be_on(Err(kind.into())), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn restorecon_runs_unless_the_enforce_file_is_absent() {
+        let t = TempDir::new("relabel");
+        let target = t.0.join("artifact");
+        std::fs::write(&target, b"").unwrap();
+        let enforce = t.0.join("enforce");
+        let probe = Relabel {
+            enforce: enforce.to_str().unwrap(),
+        };
+        assert!(probe.restorecon(&target).is_none());
+        std::fs::write(&enforce, b"1").unwrap();
+        assert!(probe.restorecon(&target).is_some());
+        let under_a_file = enforce.join("x");
+        let unreadable = Relabel {
+            enforce: under_a_file.to_str().unwrap(),
+        };
+        assert!(unreadable.restorecon(&target).is_some());
+        assert_eq!(RELABEL.enforce, maknae_io::SELINUX_ENFORCE);
+        let cmd = restorecon_command(&target);
+        assert_eq!(cmd.get_program(), "/usr/sbin/restorecon");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), [target.as_os_str()]);
+    }
 
     struct TempDir(PathBuf);
     impl TempDir {

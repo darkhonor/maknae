@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
-pub const RELAY_PORT: u16 = 3128;
+pub const RELAY_PORT: u16 = 9798;
 pub const HOST_LOOPBACK_GUEST: Ipv4Addr = Ipv4Addr::new(169, 254, 1, 3);
 pub const RELAY_CGROUP: &str = "relay";
 pub const PASTA_CGROUP: &str = "pasta";
@@ -125,6 +125,11 @@ pub fn relay_args(gateway: Ipv4Addr, proxy_port: u16, cgroup: &str) -> Vec<OsStr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_relay_listens_on_9798() {
+        assert_eq!(RELAY_PORT, 9798);
+    }
 
     #[test]
     fn the_network_is_named_for_the_invocation() {
@@ -250,7 +255,7 @@ mod tests {
                 "/usr/bin/maknae-launch",
                 "relay",
                 "--listen",
-                "10.89.0.1:3128",
+                "10.89.0.1:9798",
                 "--upstream",
                 "169.254.1.3:9797",
                 "--cgroup",

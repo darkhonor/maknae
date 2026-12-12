@@ -42,6 +42,7 @@ mod linux {
         let boot_once = || {
             boot(
                 runtime.path(),
+                runtime.path(),
                 &r.state_dir(),
                 &LaunchFile::default(),
                 &[],
@@ -76,7 +77,7 @@ mod linux {
             Arc::clone(&scripted) as Arc<dyn Target>,
             Arc::new(RamLocks::process().clone()),
             peer_uid(),
-            LONG,
+            Some(LONG),
             switches.clone(),
         ));
         Helper {

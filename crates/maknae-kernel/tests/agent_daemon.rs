@@ -1277,7 +1277,8 @@ async fn agent_plane_web_fetch_reaches_the_verb_inside_a_task() {
         &format!("schema_version: 1\npermissions:\n  allow: []\n  deny: []\n{roles}"),
         &[("hobi", HOBI_UID, &policy)],
     );
-    let (proxy, heads) = web_site("sentinel-566-agent-page").await;
+    // No form of the random proxy identity holds the last byte, so no tail mask reaches it (#819).
+    let (proxy, heads) = web_site("sentinel-566-agent-page.").await;
     w.kernel.lock().unwrap().agents.web = Some(Arc::new(maknae_config::WebConfig {
         proxy,
         sites: vec![maknae_config::Site::parse("site.example:8080").unwrap()],
@@ -1305,7 +1306,7 @@ async fn agent_plane_web_fetch_reaches_the_verb_inside_a_task() {
     assert_eq!(results.len(), 1, "{results:?}");
     assert!(
         results[0].starts_with(
-            "<untrusted-web-content host=\"site.example\">\nsentinel-566-agent-page\n</untrusted-web-content>"
+            "<untrusted-web-content host=\"site.example\">\nsentinel-566-agent-page.\n</untrusted-web-content>"
         ),
         "{results:?}"
     );

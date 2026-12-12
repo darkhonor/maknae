@@ -1,6 +1,7 @@
 //! The host's view of a started container: what a path reaches inside its root, and the
 //! rootless runtime's pause process (#807).
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -10,12 +11,13 @@ use std::path::Path;
 use rustix::fs::{Mode, OFlags, CWD};
 use rustix::process::Pid;
 
-use crate::anchor::{read_absolute, StrategyPref};
+use crate::anchor::{read_absolute, read_kernel_attribute, StrategyPref};
 use crate::checks::TargetRequired;
 
 const TMPFS_MAGIC: i128 = 0x0102_1994;
 const MAX_PID_FILE: u64 = 32;
 const MAX_COMM: usize = 64;
+const MAX_MOUNTINFO: usize = 4 << 20;
 const FINAL: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +70,34 @@ pub fn reach(pid: u32, path: &Path) -> io::Result<Reached> {
         id: (st.st_dev, st.st_ino),
         tmpfs: i128::from(fs.f_type) == TMPFS_MAGIC,
     })
+}
+
+/// The device of every mount in the calling process's mount namespace.
+pub fn mount_devices() -> io::Result<BTreeSet<u64>> {
+    let table = read_kernel_attribute(
+        Path::new("/proc/self/mountinfo"),
+        TargetRequired::OS_DAC_REGULAR,
+        MAX_MOUNTINFO,
+    )
+    .map_err(|e| io::Error::other(e.to_string()))?;
+    devices_in(&table)
+}
+
+fn devices_in(text: &[u8]) -> io::Result<BTreeSet<u64>> {
+    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "not a mount table");
+    let number = |n: &str| n.parse::<u32>().map_err(|_| malformed());
+    text.split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (major, minor) = line
+                .split(|b| *b == b' ')
+                .nth(2)
+                .and_then(|f| std::str::from_utf8(f).ok())
+                .and_then(|f| f.split_once(':'))
+                .ok_or_else(malformed)?;
+            Ok(rustix::fs::makedev(number(major)?, number(minor)?))
+        })
+        .collect()
 }
 
 fn pid_in(text: &[u8]) -> io::Result<Pid> {
@@ -125,6 +155,10 @@ fn named(pid_file: &Path, comms: &[&str]) -> io::Result<Option<(OwnedFd, Pid)>> 
     Ok(named.then_some((pidfd, pid)))
 }
 
+pub fn names_live(pid_file: &Path, comms: &[&str]) -> io::Result<bool> {
+    Ok(named(pid_file, comms)?.is_some())
+}
+
 pub fn end_named(pid_file: &Path, comm: &str) -> io::Result<bool> {
     let Some((pidfd, _)) = named(pid_file, &[comm])? else {
         return Ok(false);
@@ -163,6 +197,32 @@ mod tests {
 
     fn own() -> u32 {
         std::process::id()
+    }
+
+    #[test]
+    fn the_mounts_of_this_namespace_are_listed_by_device() {
+        let devices = mount_devices().unwrap();
+        for path in ["/", "/proc", "/dev/shm"] {
+            let dev = std::fs::metadata(path).unwrap().dev();
+            assert!(devices.contains(&dev), "{path}");
+        }
+        let text = b"36 35 98:0 / /mnt rw - ext3 /dev/root rw\n37 36 0:52 /x /y rw shared:1 - tmpfs tmpfs rw\n";
+        assert_eq!(
+            devices_in(text).unwrap(),
+            [rustix::fs::makedev(98, 0), rustix::fs::makedev(0, 52)].into()
+        );
+        for bad in [
+            &b"36 35\n"[..],
+            b"36 35 98 / /\n",
+            b"36 35 x:0 / /\n",
+            b"36 35 0:y / /\n",
+        ] {
+            assert_eq!(
+                devices_in(bad).map_err(|e| e.kind()),
+                Err(io::ErrorKind::InvalidData),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -240,6 +300,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let at = pid_file(&dir, &format!("{}\n", child.id()));
+        assert!(names_live(&at, &["sleep"]).unwrap());
+        assert!(!names_live(&at, &["catatonit"]).unwrap(), "a reused pid");
         assert!(!end_named(&at, "catatonit").unwrap());
         assert!(!end_named(&at, "slee").unwrap());
         assert!(child.try_wait().unwrap().is_none(), "another name is left");
@@ -250,6 +312,10 @@ mod tests {
             Some(9)
         );
         assert!(!end_named(&at, "sleep").unwrap(), "a reaped pid is gone");
+        assert!(
+            !names_live(&at, &["sleep"]).unwrap(),
+            "a dead pid is not live"
+        );
     }
 
     #[test]
@@ -257,6 +323,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().canonicalize().unwrap();
         assert!(!end_named(&dir.join("absent"), "sleep").unwrap());
+        assert!(!names_live(&dir.join("absent"), &["sleep"]).unwrap());
         for text in ["", "x", "0", "1", "-4", "99999999999"] {
             let at = pid_file(&dir, text);
             let e = end_named(&at, "sleep").unwrap_err();

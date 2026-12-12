@@ -9,16 +9,17 @@ no instance: `maknae enroll agent` starts one per enrolled agent), the opt-in
 sync-back units (`maknae-policy-sync.path`, `maknae-policy-sync.service`, shipped
 disabled, see [Sync back](#sync-back-opt-in)), the MAC policies
 (SELinux on RHEL/Rocky, AppArmor on Debian), the fapolicyd trust fragment, and the
-shipped `/etc/maknae` config defaults. `packaging/macos/` builds the Apple Silicon `.pkg` under its own
+shipped `/etc/maknae` config defaults. A second package, `maknae-launch`, carries the per-uid launch helper that starts tool containers: its binary, the unit template `maknae-launch@.service` for agents, the user unit `maknae-launch.service` for people with a `user@.service` drop-in delegating `cpu`, `memory` and `pids`, its own SELinux module and fapolicyd trust on RHEL/Rocky, and the site launch settings in `/etc/maknae-launch` (see [The launch helper package](#the-launch-helper-package)). `packaging/macos/` builds the Apple Silicon `.pkg` under its own
 lifecycle; see [packaging/macos/README.md](macos/README.md) for the macOS lifecycle: config
 defaults first-install-only, both jobs ship `launchctl disable`d, and the operator runs
 `sudo maknae enroll` (which writes `/etc/maknae/egress-bounds.yaml`), then starts both jobs.
 
 | Layout | Purpose |
 |---|---|
+| `launch/` | The `maknae-launch` package's assets (`maknae-launch@.service` for an agent, `user/maknae-launch.service` for a person and its `user-delegate.conf`, `launch.yaml`, the `maknae_launch` SELinux `.te`/`.fc`/`.if`, fapolicyd trust), with `launch/deb/` for the DEB's control, maintainer scripts, its `launch.yaml` and its runtime-folder units. |
 | `common/` | Shared assets both formats install (units, sysusers, SELinux `.te`/`.fc`, fapolicyd trust, shipped `authz.yaml`/`bindings.yaml`/`maknae.yaml`/`sensitive.yaml`, `maknae-selinux-ports.sh`). |
-| `rpm/` | `maknae.spec` + `build-rpm.sh` → `dist/maknae-<ver>-1.<dist>.x86_64.rpm` (RHEL/Rocky). |
-| `deb/` | `control` + maintainer scripts + AppArmor profile + `build-deb.sh` → `dist/maknae_<ver>-1_amd64.deb` (Debian). |
+| `rpm/` | `maknae.spec` + `build-rpm.sh` → `dist/maknae-<ver>-1.<dist>.x86_64.rpm` and the subpackage `dist/maknae-launch-<ver>-1.<dist>.x86_64.rpm` (RHEL/Rocky). |
+| `deb/` | `control` + maintainer scripts + AppArmor profile + `build-deb.sh` → `dist/maknae_<ver>-1_amd64.deb` and `dist/maknae-launch_<ver>-1_amd64.deb` (Debian). |
 | `sign.sh` | Checksums (`SHA256SUMS`) + optional GPG signing (see [Verifying artifacts](#verifying-artifacts)). |
 | `isolation-contract.md` | Normative isolation contract (property × profile). |
 
@@ -64,6 +65,17 @@ sudo apt install ./maknae_<ver>-1_amd64.deb
 
 The `postinst` performs the equivalent setup and loads the AppArmor profile
 (`apparmor_parser -r /etc/apparmor.d/usr.bin.maknaed`).
+
+### The launch helper package
+
+`maknae-launch` is installed beside `maknae` of the same version, which it requires. Without it every tool launch is refused and the model is told the tool is not available; nothing else needs it.
+
+```bash
+sudo dnf install ./maknae-launch-<ver>-1.el10.x86_64.rpm     # RHEL / Rocky
+sudo apt install ./maknae-launch_<ver>-1_amd64.deb            # Debian
+```
+
+It depends on Podman 5.4.0 or later, crun, passt, netavark, aardvark-dns and catatonit (on Debian also uidmap; on RHEL/Rocky container-selinux) and recommends cosign 2.5.0 or later, which the default SBOM check needs. It starts no helper: an agent's helper starts with the agent once `maknae enroll agent <id> --refresh-access` has bound it, and a person's at `maknae login` or at their first tool launch, as a user service of the person's own user manager (`systemctl --user start maknae-launch.service`); nothing about a person's helper runs as root. A person logged in when the package is first installed gets a helper at their next login, since their running user manager has no `cpu` delegation. An upgrade restarts every running helper onto the new binary, a person's in each running user manager. Removal masks both units, stops every helper first, a person's in each running user manager, and aborts if one does not stop; a DEB purge removes the helpers' state in `/var/lib/maknae-launch`. The host prerequisites (tmpfs `/run`; no swap, encrypted swap or zram; hibernation off; subordinate ids; image keys) and every setting are in [runbook chapter 6](../docs/runbook.md#chapter-6--install-the-launch-helper-806-to-809).
 
 ---
 
@@ -257,6 +269,8 @@ enroll → serve → AppArmor-enforce-clean cycle is **not yet validated — def
 - **Daemon TCP `bind`** — the `.te` grants `maknaed_t` `self:tcp_socket bind` +
   generic-node bind (needed by the Vault client connect as proven on Rocky 10);
   tightening this egress-only daemon to drop listen-capability is future hardening.
+- **Launch helper on Debian (AppArmor)** — no AppArmor profile confines `maknae-launch` or its tool containers; rootless Podman runs each as `crun (unconfined)`. A tool's containment there is the user namespace, the mount namespace, the relay as its only route and, for an agent, the nftables fence. There is no tamper resistance against the helper's own uid.
+- **Launch helper on RHEL / Rocky 10** — the `maknae_launch` module compiles and passes its policy fixture there, but it was grown from AVCs on Rocky 9 and has not been loaded or run on el10 (#828).
 - **OCI / Compose-Podman** — deferred (#81 / TBD). macOS's platform deltas are stated in
   [packaging/macos/README.md](macos/README.md).
 

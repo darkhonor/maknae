@@ -40,6 +40,15 @@ Source23:       maknae-proxy
 Source24:       maknae-proxy.service
 Source26:       maknae-agent-fence@.service
 Source25:       proxy.yaml
+Source27:       maknae-launch
+Source28:       maknae-launch@.service
+Source29:       maknae-launch.service
+Source30:       launch.yaml
+Source31:       maknae-launch.fapolicyd.trust
+Source32:       maknae_launch.te
+Source33:       maknae_launch.fc
+Source34:       maknae_launch.if
+Source35:       user-delegate.conf
 
 ExclusiveArch:  x86_64
 
@@ -81,14 +90,42 @@ A fresh install is not runnable until `sudo maknae enroll` provisions the
 daemon credential and the operator principal (the daemon refuses to start
 until then). See the install guide.
 
+%package -n maknae-launch
+Summary:        Per-uid tool launch helper for Maknae
+Requires:       maknae = %{version}-%{release}
+Requires:       podman >= 5.4.0
+Requires:       crun
+Requires:       passt
+Requires:       netavark
+Requires:       aardvark-dns
+Requires:       catatonit
+Requires:       container-selinux
+%{?selinux_requires}
+Requires(post): maknae = %{version}-%{release}
+Requires(post): policycoreutils-python-utils
+Requires(preun): systemd
+Requires(postun): systemd policycoreutils policycoreutils-python-utils
+Recommends:     cosign >= 2.5.0
+
+%description -n maknae-launch
+The launch helper runs as each person's and each agent's own uid and starts
+the tool containers Maknae admits, under rootless Podman. This package
+installs the helper, the system unit template an agent's helper runs as, the
+user unit a person's helper runs as in their own user manager, the cgroup
+controllers user managers delegate for it, and the site launch settings in
+/etc/maknae-launch.
+
 %build
 # Compile the SELinux policy via the refpolicy devel Makefile so the M4 macros
 # in maknae.te/.fc (policy_module, init_daemon_domain, gen_context, ...) expand
 # before checkmodule runs. A bare `checkmodule -m` does not preprocess M4.
 cp %{SOURCE4} maknae.te
 cp %{SOURCE5} maknae.fc
-make -f /usr/share/selinux/devel/Makefile maknae.pp
-bzip2 -9 maknae.pp
+cp %{SOURCE32} maknae_launch.te
+cp %{SOURCE33} maknae_launch.fc
+cp %{SOURCE34} maknae_launch.if
+make -f /usr/share/selinux/devel/Makefile maknae.pp maknae_launch.pp
+bzip2 -9 maknae.pp maknae_launch.pp
 
 %install
 # Binaries
@@ -139,6 +176,15 @@ install -d -m 0755 %{buildroot}%{_sysconfdir}/pki/maknae
 install -d -m 0700 %{buildroot}%{_localstatedir}/log/maknae
 install -d -m 0700 %{buildroot}%{_localstatedir}/lib/maknae
 install -d -m 0755 %{buildroot}%{_localstatedir}/lib/maknae-agents
+
+install -D -m 0755 %{SOURCE27} %{buildroot}%{_bindir}/maknae-launch
+install -D -m 0644 %{SOURCE28} %{buildroot}%{_unitdir}/maknae-launch@.service
+install -D -m 0644 %{SOURCE29} %{buildroot}%{_userunitdir}/maknae-launch.service
+install -D -m 0644 %{SOURCE35} %{buildroot}%{_unitdir}/user@.service.d/50-maknae-launch.conf
+install -D -m 0644 %{SOURCE30} %{buildroot}%{_sysconfdir}/maknae-launch/launch.yaml
+install -d -m 0755 %{buildroot}%{_sysconfdir}/maknae-launch/keys
+install -D -m 0644 %{SOURCE31} %{buildroot}%{_sysconfdir}/fapolicyd/trust.d/maknae-launch
+install -D -m 0644 maknae_launch.pp.bz2 %{buildroot}%{_datadir}/selinux/packages/%{selinuxtype}/maknae_launch.pp.bz2
 # audit.jsonl is not a payload file and not package-owned: %post creates it, so
 # erase keeps the trail and an upgrade never replaces the append-only inode.
 
@@ -372,6 +418,100 @@ fi
 %dir %attr(0700,_maknae,_maknae) %{_localstatedir}/log/maknae
 %dir %attr(0700,_maknae,_maknae) %{_localstatedir}/lib/maknae
 %dir %attr(0755,root,root) %{_localstatedir}/lib/maknae-agents
+
+%pre -n maknae-launch
+%selinux_relabel_pre -s %{selinuxtype}
+
+%preun -n maknae-launch
+if [ $1 -eq 0 ]; then
+    rc=0
+    systemctl mask --runtime 'maknae-launch@.service' || rc=1
+    systemctl --global mask --runtime maknae-launch.service || rc=1
+    loaded="$(systemctl show -P LoadState 'maknae-launch@0.service')" || loaded=""
+    if [ "$rc" -ne 0 ] || [ "$loaded" != masked ]; then
+        systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the template stays masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+        systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the person's unit stays masked: run systemctl --global unmask --runtime maknae-launch.service" >&2
+        echo "maknae-launch: the runtime mask does not reach maknae-launch@.service (LoadState ${loaded:-unknown}): a unit-file copy in /etc/systemd/system outranks the runtime mask; remove it and retry; the erase is aborted" >&2
+        exit 1
+    fi
+    managers="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'user@*.service')" || rc=1
+    managers="$(printf '%%s\n' "$managers" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^user@[1-9][0-9]*[.]service$/) {gsub(/[^0-9]/, "", $i); print $i; break}}')"
+    unmasked=""
+    for u in $managers; do
+        systemctl --user -M "$u@" daemon-reload || rc=1
+        person="$(systemctl --user -M "$u@" show -P LoadState maknae-launch.service)" || person=""
+        [ "$person" = masked ] || unmasked="$unmasked uid $u (LoadState ${person:-unknown})"
+    done
+    if [ -n "$unmasked" ]; then
+        systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the template stays masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+        systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the person's unit stays masked: run systemctl --global unmask --runtime maknae-launch.service" >&2
+        for u in $managers; do systemctl --user -M "$u@" daemon-reload || :; done
+        echo "maknae-launch: the runtime mask does not reach maknae-launch.service for$unmasked: a copy in that person's ~/.config/systemd/user outranks it; have them remove it and retry; the erase is aborted" >&2
+        exit 1
+    fi
+    people=""
+    for u in $managers; do
+        systemctl --user -M "$u@" stop maknae-launch.service || rc=1
+        state="$(systemctl --user -M "$u@" show -P ActiveState maknae-launch.service)" || rc=1
+        case "$state" in inactive|failed) ;; *) people="$people maknae-launch.service(uid $u)" ;; esac
+    done
+    systemctl stop 'maknae-launch@*.service' || rc=1
+    left="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'maknae-launch@*.service')" || rc=1
+    left="$(printf '%%s\n' "$left" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-launch@/) {printf "%%s%%s", s, $i; s=" "; break}}')$people"
+    if [ "$rc" -ne 0 ] || [ -n "$left" ]; then
+        systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+        systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the persons' helpers stay masked: run systemctl --global unmask --runtime maknae-launch.service" >&2
+        for u in $managers; do systemctl --user -M "$u@" daemon-reload || :; done
+        echo "maknae-launch: the launch helpers did not stop (${left:-the stop or the listing failed}); the erase is aborted" >&2
+        exit 1
+    fi
+fi
+
+%post -n maknae-launch
+%selinux_modules_install -s %{selinuxtype} %{_datadir}/selinux/packages/%{selinuxtype}/maknae_launch.pp.bz2
+if selinuxenabled && ! semodule -l | grep -qx maknae_launch; then
+    echo "maknae-launch: the maknae_launch SELinux module was not loaded: run semodule -X 200 -i %{_datadir}/selinux/packages/%{selinuxtype}/maknae_launch.pp.bz2" >&2
+fi
+rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 9798 relay 2>/dev/null || rc=$?
+[ "$rc" -eq 0 ] || echo "maknae-launch: tcp/9798 is not labeled maknae_relay_port_t (exit $rc); a proxied launch cannot bind its relay until it is" >&2
+restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch 2>/dev/null || :
+
+%postun -n maknae-launch
+if [ $1 -ge 1 ]; then
+    systemctl daemon-reload || echo "maknae-launch: systemctl daemon-reload failed; run it by hand" >&2
+    systemctl try-restart 'maknae-launch@*.service' || echo "maknae-launch: the launch helpers did not restart onto the new binary: run systemctl restart 'maknae-launch@*.service'" >&2
+    managers="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'user@*.service')" || echo "maknae-launch: the user managers cannot be listed; each person's helper keeps the old binary until it restarts" >&2
+    for u in $(printf '%%s\n' "$managers" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^user@[1-9][0-9]*[.]service$/) {gsub(/[^0-9]/, "", $i); print $i; break}}'); do
+        { systemctl --user -M "$u@" daemon-reload && systemctl --user -M "$u@" try-restart maknae-launch.service; } || echo "maknae-launch: the launch helper of uid $u did not restart onto the new binary: run systemctl --user restart maknae-launch.service as that user" >&2
+    done
+fi
+if [ $1 -eq 0 ]; then
+    for l in $(semanage port -l -C | awk '$1=="maknae_relay_port_t" { for (i = 3; i <= NF; i++) { sub(",", "", $i); print $2 "/" $i } }'); do
+        semanage port -d -p "${l%%/*}" "${l#*/}" || echo "maknae-launch: cannot delete the port label $l: the SELinux module stays loaded until it is gone" >&2
+    done
+fi
+%selinux_modules_uninstall -s %{selinuxtype} maknae_launch
+if [ $1 -eq 0 ] && selinuxenabled && semodule -l | grep -qx maknae_launch; then
+    echo "maknae-launch: the maknae_launch SELinux module was not removed: delete each maknae_relay_port_t label (semanage port -l -C) and run semodule -X 200 -r maknae_launch" >&2
+fi
+if [ $1 -eq 0 ]; then
+    systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked until reboot: run systemctl unmask --runtime maknae-launch@.service" >&2
+    systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the persons' helpers stay masked until reboot: run systemctl --global unmask --runtime maknae-launch.service" >&2
+fi
+
+%posttrans -n maknae-launch
+%selinux_relabel_post -s %{selinuxtype}
+
+%files -n maknae-launch
+%{_bindir}/maknae-launch
+%{_unitdir}/maknae-launch@.service
+%{_userunitdir}/maknae-launch.service
+%{_unitdir}/user@.service.d/50-maknae-launch.conf
+%dir %attr(0755,root,root) %{_sysconfdir}/maknae-launch
+%config(noreplace) %attr(0644,root,root) %{_sysconfdir}/maknae-launch/launch.yaml
+%dir %attr(0755,root,root) %{_sysconfdir}/maknae-launch/keys
+%config(noreplace) %{_sysconfdir}/fapolicyd/trust.d/maknae-launch
+%{_datadir}/selinux/packages/%{selinuxtype}/maknae_launch.pp.bz2
 
 %changelog
 * Mon Aug 17 2026 Alex Ackerman <developer@maknae.io> - 0.1.0-1

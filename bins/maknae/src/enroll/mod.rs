@@ -2065,7 +2065,7 @@ async fn seal_linux(
             detail: String::from_utf8_lossy(&output.stderr).to_string(),
         });
     }
-    artifact_write::maybe_restorecon(out_path);
+    artifact_write::RELABEL.restorecon(out_path);
     Ok(())
 }
 
@@ -4516,6 +4516,17 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
         let body = &src[start..start + src[start..].find("\n}\n").expect("its body ends")];
         assert!(body.contains("msg(locale, ROTATE_CLEANUP_DONE)"));
         assert!(!body.contains("EnrollRollbackDestroyed"));
+    }
+
+    #[tokio::test]
+    async fn a_seal_to_a_non_utf8_path_is_refused_before_systemd_creds_runs() {
+        use std::os::unix::ffi::OsStrExt;
+        let out = Path::new(std::ffi::OsStr::from_bytes(b"/nonexistent/\xff"));
+        let got = seal_linux(b"secret", out, "cred", false).await;
+        assert!(
+            matches!(&got, Err(EnrollError::Owner(m)) if m == "non-UTF-8 seal output path"),
+            "{got:?}"
+        );
     }
 
     #[tokio::test]

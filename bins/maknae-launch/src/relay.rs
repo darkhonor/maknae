@@ -383,13 +383,13 @@ mod tests {
     fn the_arguments_are_exactly_the_three_flags() {
         let a = |v: &[&str]| parse_args(v.iter().map(|s| (*s).to_owned()));
         let want = RelayArgs {
-            listen: "10.89.0.1:3128".parse().unwrap(),
+            listen: "10.89.0.1:9798".parse().unwrap(),
             upstream: "169.254.1.3:9797".parse().unwrap(),
             cgroup: "/user.slice/maknae-l-01/relay".into(),
         };
         let good = [
             "--listen",
-            "10.89.0.1:3128",
+            "10.89.0.1:9798",
             "--upstream",
             "169.254.1.3:9797",
             "--cgroup",
@@ -401,9 +401,9 @@ mod tests {
             &good[..5],
             &[
                 "--listen",
-                "10.89.0.1:3128",
+                "10.89.0.1:9798",
                 "--listen",
-                "10.89.0.1:3128",
+                "10.89.0.1:9798",
                 "--upstream",
                 "169.254.1.3:9797",
                 "--cgroup",
@@ -411,7 +411,7 @@ mod tests {
             ][..],
             &[
                 "--listen",
-                "[::1]:3128",
+                "[::1]:9798",
                 "--upstream",
                 "169.254.1.3:9797",
                 "--cgroup",
@@ -419,7 +419,7 @@ mod tests {
             ],
             &[
                 "--listen",
-                "10.89.0.1:3128",
+                "10.89.0.1:9798",
                 "--upstream",
                 "169.254.1.3",
                 "--cgroup",
@@ -435,7 +435,7 @@ mod tests {
             ],
             &[
                 "--listen",
-                "10.89.0.1:3128",
+                "10.89.0.1:9798",
                 "--upstream",
                 "169.254.1.3:9797",
                 "--cgroup",
@@ -444,7 +444,7 @@ mod tests {
             ],
             &[
                 "--listen",
-                "10.89.0.1:3128",
+                "10.89.0.1:9798",
                 "--upstream",
                 "169.254.1.3:9797",
                 "--cgroup",

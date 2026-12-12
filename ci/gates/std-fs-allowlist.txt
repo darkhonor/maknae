@@ -127,6 +127,12 @@ crates/maknae-io/src/host_memory/linux.rs|TargetRequired::OS_DAC_REGULAR,
 crates/maknae-io/src/host_memory/linux.rs|let raw = read_kernel_attribute(proc_swaps, TargetRequired::OS_DAC_REGULAR, MAX_PROC_SWAPS)
 crates/maknae-io/src/host_memory/linux.rs|open_anchor_resolved(&dir, AnchorRequired::OS_DAC, StrategyPref::ForcePortable)
 
+# #809 /proc/self/attr/current is the helper's own SELinux context, a procfs attribute of its own process; the answer is parsed and refused unless it is <user>:<role>:maknae_launch_t:<range>.
+bins/maknae-launch/src/boot.rs|maknae_io::read_kernel_attribute(attr, maknae_io::TargetRequired::OS_DAC_REGULAR, 4096)
+
+# #823 /proc/self/mountinfo is the helper's own mount table, a world-readable procfs file; only its device numbers are read, to refuse a container tmpfs the helper's namespace holds.
+crates/maknae-io/src/container.rs|TargetRequired::OS_DAC_REGULAR,
+
 # #365 the subject's re-open is where the OS decides the read or write; the held object need only be regular and single-link.
 crates/maknae-io/src/mutation.rs|..TargetRequired::OS_DAC_REGULAR
 
