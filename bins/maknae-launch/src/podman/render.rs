@@ -132,7 +132,6 @@ pub struct Layout {
     pub empty_file: PathBuf,
     pub empty_dir: PathBuf,
     pub conmon_pid: PathBuf,
-    pub oci_state: PathBuf,
     pub host_dirs: Vec<PathBuf>,
 }
 
@@ -581,7 +580,6 @@ pub fn global_args(layout: &Layout) -> Result<Vec<OsString>, RenderRefusal> {
         "--cgroup-manager=cgroupfs".into(),
         "--events-backend=none".into(),
         "--default-mounts-file=/dev/null".into(),
-        arg(&[text("--runtime-flag=root="), layout.oci_state.as_os_str()]),
     ])
 }
 
@@ -772,7 +770,6 @@ mod tests {
             empty_file: "/run/maknae-launch/1000/empty".into(),
             empty_dir: "/run/maknae-launch/1000/empty.d".into(),
             conmon_pid: "/run/maknae-launch/1000/l-1/conmon.pid".into(),
-            oci_state: "/run/maknae-launch/1000/l-1/xdg/oci".into(),
             host_dirs: HOST_DIRS.iter().map(PathBuf::from).collect(),
         }
     }
@@ -966,7 +963,6 @@ mod tests {
             "--cgroup-manager=cgroupfs",
             "--events-backend=none",
             "--default-mounts-file=/dev/null",
-            "--runtime-flag=root=/run/maknae-launch/1000/l-1/xdg/oci",
             "create",
             "--name=maknae-l-1",
             "--pull=never",

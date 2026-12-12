@@ -3,7 +3,7 @@
 //! it ends (#807).
 use super::conf::{
     auth_json, config_tree, cosign_auth_key, key_copies, pull_containers_conf, spawn_env,
-    ConfigEntry, Roots, SpawnDirs, AUTH_FILE, CONFIG_DIR, COSIGN_AUTH_FILE, NO_AUTHS, OCI_STATE,
+    ConfigEntry, Roots, SpawnDirs, AUTH_FILE, CONFIG_DIR, COSIGN_AUTH_FILE, NO_AUTHS,
     PULL_CONTAINERS_CONF, TMP_DIR, XDG_DIR,
 };
 use super::image::{ensure, policies, Store, Wanted};
@@ -743,7 +743,6 @@ impl Podman {
             empty_file: dir.join(EMPTY_FILE),
             empty_dir: dir.join(EMPTY_DIR),
             conmon_pid: dir.join(CONMON_PID),
-            oci_state: dir.join(XDG_DIR).join(OCI_STATE),
             host_dirs: self.places.host_dirs(),
         };
         Ok(Launch {
@@ -3695,36 +3694,6 @@ mod tests {
                 r#""root/x\nmaknae-launch: forged""#
             ))
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn every_podman_call_on_a_launch_names_its_oci_state_root() {
-        let b = bench();
-        let r = b.request(&[], true);
-        let mut running = b.start(&r).await.unwrap();
-        running.kill().await;
-        let state = crate::podman::conf::oci_state_arg(&b.dir());
-        assert_eq!(
-            state,
-            OsString::from(format!("--runtime-flag=root={}/xdg/oci", b.dir().display()))
-        );
-        let root = OsString::from(format!("--root={}/root", b.dir().display()));
-        let on_launch: Vec<ExecSpec> = b
-            .exec
-            .calls()
-            .into_iter()
-            .filter(|c| c.args.contains(&root))
-            .collect();
-        for want in ["create", "init", "start", "rm"] {
-            assert!(
-                on_launch.iter().any(|c| verb(c) == want),
-                "{want}: {:?}",
-                on_launch.iter().map(verb).collect::<Vec<_>>()
-            );
-        }
-        for call in &on_launch {
-            assert!(call.args.contains(&state), "{:?}", call.args);
-        }
     }
 
     #[tokio::test(start_paused = true)]

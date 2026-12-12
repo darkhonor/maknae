@@ -52,16 +52,6 @@ impl SpawnDirs {
     }
 }
 
-pub const OCI_STATE: &str = "oci";
-
-/// The OCI runtime's state root for the launch in `dir`, named on every podman call that can reach
-/// the runtime, so a later rm finds what create made.
-pub fn oci_state_arg(dir: &Path) -> OsString {
-    let mut arg = OsString::from("--runtime-flag=root=");
-    arg.push(dir.join(XDG_DIR).join(OCI_STATE));
-    arg
-}
-
 pub const ROOT: &str = "root";
 pub const RUNROOT: &str = "runroot";
 

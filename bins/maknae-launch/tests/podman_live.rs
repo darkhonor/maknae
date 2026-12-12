@@ -109,7 +109,6 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
         empty_file: at("empty"),
         empty_dir: at("empty.d"),
         conmon_pid: at("conmon.pid"),
-        oci_state: at("xdg/oci"),
         host_dirs: vec![at("root"), at("runroot"), fixture_store(), at("volumes")],
     };
     let dirs = SpawnDirs {

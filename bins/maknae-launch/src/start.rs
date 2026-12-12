@@ -106,6 +106,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &places.image_store,
         pause: &CATATONIT.map(PathBuf::from),
+        oci_runtime: &site.runtime.oci_runtime,
     };
     warn(
         &runtime

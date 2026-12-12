@@ -19,8 +19,8 @@ use maknae_launch::boot::{
     boot, sweep, GateInputs, Host, CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, SOCKET,
 };
 use maknae_launch::podman::conf::{
-    config_tree, oci_state_arg, registries_conf_with_plain_http, spawn_env, ConfigEntry, Roots,
-    SpawnDirs, POLICY, POLICY_COSIGN, POLICY_GPG, REGISTRIES_CONF,
+    config_tree, registries_conf_with_plain_http, spawn_env, ConfigEntry, Roots, SpawnDirs, POLICY,
+    POLICY_COSIGN, POLICY_GPG, REGISTRIES_CONF,
 };
 use maknae_launch::podman::exec::{HostExec, HostProc};
 use maknae_launch::podman::network::PASTA_CGROUP;
@@ -1934,6 +1934,7 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
     let probe = private();
     let made = maknae_launch::boot::probe_dir(&anchor(probe.path()), &runtime_paths()).unwrap();
     let probe_pause = EndsPause(made.dirs.runtime.join(common::PAUSE));
+    let paths = runtime_paths();
     let host = Host {
         exec: &HostExec,
         proc: &HostProc,
@@ -1943,6 +1944,7 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &shared.store,
         pause: &maknae_launch::podman::runtime::CATATONIT.map(PathBuf::from),
+        oci_runtime: &paths.oci_runtime,
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -1998,7 +2000,6 @@ async fn a_dead_helpers_running_container_and_its_conmon_are_swept_at_boot() {
                     "--storage-opt=additionalimagestore={}",
                     shared.store.display()
                 ))
-                .arg(oci_state_arg(&launch))
                 .args(args)
                 .output()
                 .unwrap(),
@@ -2031,6 +2032,7 @@ async fn a_dead_helpers_running_container_and_its_conmon_are_swept_at_boot() {
     let probe = private();
     let made = maknae_launch::boot::probe_dir(&anchor(probe.path()), &runtime_paths()).unwrap();
     let probe_pause = EndsPause(made.dirs.runtime.join(common::PAUSE));
+    let paths = runtime_paths();
     let probe_env = spawn_env(&made.dirs);
     let probe_env: Vec<(&str, &OsStr)> =
         probe_env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
@@ -2051,6 +2053,7 @@ async fn a_dead_helpers_running_container_and_its_conmon_are_swept_at_boot() {
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &shared.store,
         pause: &maknae_launch::podman::runtime::CATATONIT.map(PathBuf::from),
+        oci_runtime: &paths.oci_runtime,
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
