@@ -276,7 +276,7 @@ pub(crate) fn user_manager(runtime_dir: Option<&std::ffi::OsStr>) -> Result<(), 
     }
 }
 
-fn session_manager() -> Result<(), String> {
+pub(crate) fn session_manager() -> Result<(), String> {
     user_manager(crate::cli::user_runtime_dir().as_deref())
 }
 

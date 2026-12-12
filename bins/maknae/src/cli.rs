@@ -5181,3 +5181,72 @@ mod tests {
         assert!(result.is_err() && lines.is_empty(), "{result:?}");
     }
 }
+
+#[cfg(test)]
+mod session_tests {
+    #![allow(clippy::disallowed_methods)]
+    use crate::login::{host_run_start, session_manager, user_manager, PERSON_UNIT};
+    use std::path::Path;
+
+    const SESSION_CHILD_ENV: &str = "MAKNAE_TEST_809_SESSION_CHILD";
+
+    fn run_session_child(runtime: Option<&Path>) -> String {
+        let name = concat!(
+            module_path!(),
+            "::the_hosts_session_and_unit_are_read_from_its_environment_and_files"
+        );
+        let name = name.split_once("::").map_or(name, |(_, rest)| rest);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", name, "--test-threads=1", "--nocapture"])
+            .env(SESSION_CHILD_ENV, "1");
+        match runtime {
+            Some(dir) => child.env("XDG_RUNTIME_DIR", dir),
+            None => child.env_remove("XDG_RUNTIME_DIR"),
+        };
+        let out = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "child failed: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran no test: {stdout}"
+        );
+        stdout
+    }
+
+    #[test]
+    fn the_hosts_session_and_unit_are_read_from_its_environment_and_files() {
+        if std::env::var_os(SESSION_CHILD_ENV).is_some() {
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+            assert_eq!(super::user_runtime_dir(), runtime);
+            assert_eq!(session_manager(), user_manager(runtime.as_deref()));
+            let installed = maknae_io::presence(Path::new(PERSON_UNIT));
+            assert_eq!(
+                host_run_start().is_some(),
+                cfg!(target_os = "linux") && !matches!(installed, Ok(false))
+            );
+            println!(
+                "session-child manager={:?} unit={:?}",
+                session_manager(),
+                installed.as_ref().ok()
+            );
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("maknae-cli-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("systemd")).unwrap();
+        std::fs::write(dir.join("systemd/private"), b"").unwrap();
+        let with = run_session_child(Some(&dir));
+        assert!(with.contains("session-child manager=Ok(())"), "{with}");
+        let without = run_session_child(None);
+        assert!(
+            without.contains("session-child manager=Err(\"XDG_RUNTIME_DIR is not set\")"),
+            "{without}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
