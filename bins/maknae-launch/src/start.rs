@@ -66,6 +66,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     let tmpfs = maknae_io::is_tmpfs(&runtime_dir).map_err(|e| e.to_string())?;
     let selinux =
         boot::selinux(Path::new(maknae_io::SELINUX_ENFORCE)).map_err(|e| e.to_string())?;
+    let label = boot::container_label(selinux, Path::new(OWN_CONTEXT))?;
     let swaps = maknae_io::active_swaps().map_err(|e| e.to_string())?;
     let booted = boot::boot(
         &dirs.runtime,
@@ -119,7 +120,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         proc: Arc::new(HostProc),
         cgroup: own,
         places,
-        baseline: Baseline::for_helper(uid, account.primary_gid, selinux),
+        baseline: Baseline::for_helper(uid, account.primary_gid, label),
         runtime: site.runtime.clone(),
         site: Site::file(site_file, existed),
         cosign: Default::default(),
@@ -159,3 +160,5 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     })?;
     served.map_err(|e| e.to_string())
 }
+
+const OWN_CONTEXT: &str = "/proc/self/attr/current";

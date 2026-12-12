@@ -157,6 +157,28 @@ pub fn selinux(enforce: &Path) -> Result<bool, BootError> {
     maknae_io::presence(enforce).map_err(|e| BootError::Selinux(enforce.to_path_buf(), e))
 }
 
+/// The labels a helper under SELinux gives its containers, from its own context in `attr`.
+pub fn container_label(selinux: bool, attr: &Path) -> Result<Vec<String>, String> {
+    if !selinux {
+        return Ok(Vec::new());
+    }
+    let raw =
+        maknae_io::read_kernel_attribute(attr, maknae_io::TargetRequired::OS_DAC_REGULAR, 4096)
+            .map_err(|e| {
+                format!(
+                    "the helper's SELinux context cannot be read from {}: {e}",
+                    attr.display()
+                )
+            })?;
+    let context = std::str::from_utf8(&raw).map_err(|_| {
+        format!(
+            "the helper's SELinux context in {} is not UTF-8",
+            attr.display()
+        )
+    })?;
+    crate::podman::render::tool_label(context)
+}
+
 pub fn boot(
     runtime_dir: &Path,
     socket_dir: &Path,
@@ -780,6 +802,31 @@ mod tests {
             ])),
             Err("--socket-dir needs a value".into())
         );
+    }
+
+    #[test]
+    fn a_helpers_container_label_is_read_from_its_own_context_only_under_selinux() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let attr = dir.join("current");
+        assert_eq!(container_label(false, &attr), Ok(Vec::new()));
+        assert!(container_label(true, &attr).is_err());
+        std::fs::write(&attr, b"staff_u:staff_r:maknae_launch_t:s0-s0:c0.c1023\0").unwrap();
+        assert_eq!(
+            container_label(true, &attr),
+            Ok(
+                crate::podman::render::tool_label("staff_u:staff_r:maknae_launch_t:s0-s0:c0.c1023")
+                    .unwrap()
+            )
+        );
+        assert_eq!(container_label(false, &attr), Ok(Vec::new()));
+        std::fs::write(&attr, b"staff_u:staff_r:staff_t:s0").unwrap();
+        let e = container_label(true, &attr).unwrap_err();
+        assert!(e.contains("staff_t"), "{e}");
+        std::fs::write(&attr, [0xff, 0xfe]).unwrap();
+        let e = container_label(true, &attr).unwrap_err();
+        assert!(e.contains("not UTF-8"), "{e}");
+        assert!(e.contains(attr.to_str().unwrap()), "{e}");
     }
 
     #[test]

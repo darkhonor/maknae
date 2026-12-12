@@ -1039,7 +1039,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         proc: Arc::new(HostProc),
         cgroup: Arc::clone(&site.cgroup) as Arc<dyn CgroupOps>,
         places,
-        baseline: Baseline::for_helper(uid, account.primary_gid, false),
+        baseline: Baseline::for_helper(uid, account.primary_gid, Vec::new()),
         site: LaunchSite::fixed(file),
         runtime: runtime_paths(),
         cosign: Default::default(),

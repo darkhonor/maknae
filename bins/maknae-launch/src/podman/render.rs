@@ -99,7 +99,7 @@ pub struct Baseline {
     pub rootless: bool,
     pub tmp_size: &'static str,
     pub pids_limit: u32,
-    pub selinux: bool,
+    pub label: Vec<String>,
 }
 
 impl Baseline {
@@ -110,13 +110,13 @@ impl Baseline {
             rootless,
             tmp_size: TMP_SIZE,
             pids_limit: PIDS_LIMIT,
-            selinux: false,
+            label: Vec::new(),
         }
     }
 
-    pub fn for_helper(uid: u32, gid: u32, selinux: bool) -> Self {
+    pub fn for_helper(uid: u32, gid: u32, label: Vec<String>) -> Self {
         Self {
-            selinux,
+            label,
             ..Self::new(uid, gid, uid != 0)
         }
     }
@@ -585,6 +585,57 @@ pub fn global_args(layout: &Layout) -> Result<Vec<OsString>, RenderRefusal> {
 
 pub const TOOL_LABEL: &str = "--security-opt=label=type:maknae_tool_t";
 
+/// The container label for a helper whose own SELinux context is `context`: an agent's helper
+/// (`system_u`) labels by type alone; a person's keeps their SELinux user and role, and a
+/// single-level range without categories, so the tool never runs outside the person's clearance.
+pub fn tool_label(context: &str) -> Result<Vec<String>, String> {
+    let bad = || {
+        format!(
+            "the helper's SELinux context {context:?} is not <user>:<role>:maknae_launch_t:<range>"
+        )
+    };
+    let ctx = context.trim_end_matches(['\0', '\n']);
+    let mut parts = ctx.splitn(4, ':');
+    let (Some(user), Some(role), Some(kind), Some(range)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(bad());
+    };
+    let name = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !(name(user) && name(role)) || kind != "maknae_launch_t" || !mls_range(range) {
+        return Err(bad());
+    }
+    if user == "system_u" {
+        return Ok(vec![TOOL_LABEL.into()]);
+    }
+    let mut label = vec![
+        format!("--security-opt=label=user:{user}"),
+        format!("--security-opt=label=role:{role}"),
+        TOOL_LABEL.into(),
+    ];
+    if !range.contains(':') {
+        let low = range.split('-').next().unwrap_or(range);
+        label.push(format!("--security-opt=label=level:{low}"));
+    }
+    Ok(label)
+}
+
+fn mls_range(range: &str) -> bool {
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let category = |c: &str| c.strip_prefix('c').is_some_and(number);
+    let level = |l: &str| {
+        let (sens, cats) = l.split_once(':').unwrap_or((l, ""));
+        sens.strip_prefix('s').is_some_and(number)
+            && (cats.is_empty()
+                || cats.split(',').all(|run| match run.split_once('.') {
+                    Some((a, b)) => category(a) && category(b),
+                    None => category(run),
+                }))
+    };
+    let mut levels = range.split('-');
+    levels.clone().count() <= 2 && levels.all(level)
+}
+
 fn baseline_args(base: &Baseline, layout: &Layout, name: &str, network: &str) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "create".into(),
@@ -621,9 +672,7 @@ fn baseline_args(base: &Baseline, layout: &Layout, name: &str, network: &str) ->
         text("--conmon-pidfile="),
         layout.conmon_pid.as_os_str(),
     ]));
-    if base.selinux {
-        args.push(TOOL_LABEL.into());
-    }
+    args.extend(base.label.iter().map(OsString::from));
     args
 }
 
@@ -824,21 +873,21 @@ mod tests {
     #[test]
     fn only_a_root_helper_is_rootful() {
         assert_eq!(
-            Baseline::for_helper(1000, 1001, false),
+            Baseline::for_helper(1000, 1001, Vec::new()),
             Baseline::new(1000, 1001, true)
         );
         assert_eq!(
-            Baseline::for_helper(0, 0, false),
+            Baseline::for_helper(0, 0, Vec::new()),
             Baseline::new(0, 0, false)
         );
         assert_eq!(
-            Baseline::for_helper(1000, 1001, true),
+            Baseline::for_helper(1000, 1001, vec![TOOL_LABEL.into()]),
             Baseline {
-                selinux: true,
+                label: vec![TOOL_LABEL.into()],
                 ..Baseline::new(1000, 1001, true)
             }
         );
-        assert!(!Baseline::new(1000, 1001, true).selinux);
+        assert!(Baseline::new(1000, 1001, true).label.is_empty());
     }
 
     #[test]
@@ -1117,27 +1166,29 @@ mod tests {
     fn an_selinux_host_labels_every_container_maknae_tool_t() {
         const LABEL: &str = "--security-opt=label=type:maknae_tool_t";
         for (ob, base, placement, masks) in fixtures() {
-            for selinux in [true, false] {
+            for label in [
+                vec![LABEL.to_string()],
+                tool_label("user_u:user_r:maknae_launch_t:s0").unwrap(),
+                Vec::new(),
+            ] {
                 let base = Baseline {
-                    selinux,
+                    label: label.clone(),
                     ..base.clone()
                 };
                 let got = go_with(&ob, &base, &layout(), &placement, &masks).unwrap();
                 assert_eq!(
                     got.iter()
                         .filter(|a| a.contains("label="))
+                        .cloned()
                         .collect::<Vec<_>>(),
-                    match selinux {
-                        true => vec![LABEL],
-                        false => Vec::<&str>::new(),
-                    },
+                    label,
                     "{got:?}"
                 );
                 assert!(!got.iter().any(|a| a.contains("label=disable")));
             }
         }
         let labelled = Baseline {
-            selinux: true,
+            label: vec![LABEL.into()],
             ..base()
         };
         for key in ["label", "security_opt", "security.label", "selinux.type"] {
@@ -1152,6 +1203,58 @@ mod tests {
                 Err(RenderRefusal::UnknownKey(key.into())),
                 "{key}"
             );
+        }
+    }
+
+    #[test]
+    fn a_persons_tool_label_keeps_their_selinux_user_and_role() {
+        let t = |s: &str| s.to_string();
+        assert_eq!(
+            tool_label("system_u:system_r:maknae_launch_t:s0\0"),
+            Ok(vec![t(TOOL_LABEL)])
+        );
+        assert_eq!(
+            tool_label("staff_u:staff_r:maknae_launch_t:s0-s0:c0.c1023\0"),
+            Ok(vec![
+                t("--security-opt=label=user:staff_u"),
+                t("--security-opt=label=role:staff_r"),
+                t(TOOL_LABEL),
+            ])
+        );
+        assert_eq!(
+            tool_label("unconfined_u:unconfined_r:maknae_launch_t:s0-s0:c0.c1023\n"),
+            Ok(vec![
+                t("--security-opt=label=user:unconfined_u"),
+                t("--security-opt=label=role:unconfined_r"),
+                t(TOOL_LABEL),
+            ])
+        );
+        assert_eq!(
+            tool_label("user_u:user_r:maknae_launch_t:s0"),
+            Ok(vec![
+                t("--security-opt=label=user:user_u"),
+                t("--security-opt=label=role:user_r"),
+                t(TOOL_LABEL),
+                t("--security-opt=label=level:s0"),
+            ])
+        );
+        assert_eq!(
+            tool_label("user_u:user_r:maknae_launch_t:s1-s2")
+                .unwrap()
+                .last(),
+            Some(&t("--security-opt=label=level:s1"))
+        );
+        for bad in [
+            "",
+            "unconfined",
+            "staff_u:staff_r:maknae_launch_t",
+            "staff_u:staff_r:staff_t:s0",
+            "a,b:staff_r:maknae_launch_t:s0",
+            "staff_u:sta ff_r:maknae_launch_t:s0",
+            "staff_u::maknae_launch_t:s0",
+            "staff_u:staff_r:maknae_launch_t:s0,c1",
+        ] {
+            assert!(tool_label(bad).is_err(), "{bad:?}");
         }
     }
 
