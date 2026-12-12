@@ -14,7 +14,7 @@ case "$1" in
             exit 1
         fi
         managers="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'user@*.service')" || rc=1
-        managers="$(printf '%s\n' "$managers" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^user@[0-9]+[.]service$/) {gsub(/[^0-9]/, "", $i); print $i; break}}')"
+        managers="$(printf '%s\n' "$managers" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^user@[1-9][0-9]*[.]service$/) {gsub(/[^0-9]/, "", $i); print $i; break}}')"
         people=""
         for u in $managers; do
             systemctl --user -M "$u@" daemon-reload || rc=1

@@ -72,7 +72,7 @@ line_of() { awk -v p="systemctl $1" 'index($0, p) == 1 {print NR; exit}' "$scrat
 masks_or_unmasks() { grep -qE '^systemctl (--global )?(un)?mask ' "$scratch/calls"; }
 gmask='--global mask --runtime maknae-launch.service'
 gunmask='--global unmask --runtime maknae-launch.service'
-managers=$'user@1000.service loaded active running User Manager for UID 1000\nuser@1002.service loaded active running User Manager for UID 1002\n'
+managers=$'user@0.service loaded active running User Manager for UID 0\nuser@1000.service loaded active running User Manager for UID 1000\nuser@1002.service loaded active running User Manager for UID 1002\n'
 mlist='list-units --plain --no-legend --state=active,activating,deactivating,reloading user@*.service'
 person() { printf 'systemctl --user -M %s@ %s' "$1" "$2"; }
 first_stop() { awk '/^systemctl (--user -M [0-9]+@ )?stop /{print NR; exit}' "$scratch/calls"; }
@@ -182,8 +182,8 @@ persons() {
     q="$(line_of "--user -M $u@ show -P ActiveState maknae-launch.service")"
     [ -n "$r" ] && [ -n "$p" ] && [ -n "$q" ] && [ "$m" -lt "$r" ] && [ "$r" -lt "$p" ] && [ "$p" -lt "$q" ] || why="$why uid $u"
   done
-  [ "$rc" -eq 0 ] && [ -z "$why" ] \
-    && ok "$l: erase reloads each running user manager, stops its person's helper and reads it stopped" \
+  [ "$rc" -eq 0 ] && [ -z "$why" ] && ! grep -q -- '--user -M 0@' "$scratch/calls" \
+    && ok "$l: erase reloads each running user manager but root's, stops its person's helper and reads it stopped" \
     || bad "$l: person stop ->$why rc=$rc calls='$(calls)' err='$(err)'"
   why=""
   for how in running empty stop listing state; do
@@ -210,8 +210,8 @@ persons() {
     r="$(line_of "--user -M $u@ daemon-reload")"; t="$(line_of "--user -M $u@ try-restart maknae-launch.service")"
     [ -n "$r" ] && [ -n "$t" ] && [ "$r" -lt "$t" ] || why="$why uid $u"
   done
-  [ "$rc" -eq 0 ] && [ -z "$why" ] && ! grep -q -- '--user -M [0-9]*@ stop' "$scratch/calls" \
-    && ok "$l: an upgrade reloads each running user manager and try-restarts its person's helper" \
+  [ "$rc" -eq 0 ] && [ -z "$why" ] && ! grep -q -- '--user -M [0-9]*@ stop' "$scratch/calls" && ! grep -q -- '--user -M 0@' "$scratch/calls" \
+    && ok "$l: an upgrade reloads each running user manager but root's and try-restarts its person's helper" \
     || bad "$l: person upgrade ->$why rc=$rc calls='$(calls)' err='$(err)'"
   rc=0; SC_MANAGERS="$managers" SC_FAIL="--user -M 1000@ try-restart maknae-launch.service" run "$post" "${up[@]}" || rc=$?
   [ "$rc" -eq 0 ] && grep -q 'uid 1000 did not restart' "$scratch/err" && called "$(person 1002 'try-restart maknae-launch.service' | sed 's/^systemctl //')" \
@@ -308,6 +308,7 @@ mutant() {
   muts=$((muts+1))
 }
 muts=0
+mutant root-manager-reached 's/user@\[1-9\]\[0-9\]\*\[\.\]service/user@[0-9]+[.]service/' 'person stop'
 mutant no-stop "s/systemctl stop 'maknae-launch@\*\.service'/: stop/" 'erase ->'
 mutant swallowed-stop "s/systemctl stop \('maknae-launch@\*\.service'[^|]*\)|| rc=1/systemctl stop \1|| :/" 'failed stop'
 mutant no-left-check 's/\[ -n "\$left" \]/false/' 'instance left'
@@ -343,7 +344,7 @@ mutant no-person-mask '/systemctl --global mask --runtime maknae-launch.service 
 mutant person-mask-after-stop "/systemctl --global mask --runtime maknae-launch.service || rc=1/d; s/^\( *\)\(systemctl stop 'maknae-launch@\*\.service'.*\)\$/\1systemctl --global mask --runtime maknae-launch.service || rc=1; \2/" 'person mask'
 mutant no-person-reload 's/systemctl --user -M "\$u@" daemon-reload || rc=1/:/' 'person stop'
 mutant no-person-stop 's/systemctl --user -M "\$u@" stop maknae-launch.service || rc=1/:/' 'person stop'
-mutant no-manager-parse 's/\^user@\[0-9\]+\[\.\]service\$/^user@x$/' 'person stop'
+mutant no-manager-parse 's/\^user@\[1-9\]\[0-9\]\*\[\.\]service\$/^user@x$/' 'person stop'
 mutant swallowed-person-stop 's/\(systemctl --user -M "\$u@" stop maknae-launch.service\) || rc=1/\1 || :/' 'person abort'
 mutant no-person-check 's/inactive|failed) ;;/inactive|failed|*) ;;/' 'person abort'
 mutant empty-state-stopped 's/inactive|failed) ;;/inactive|failed|"") ;;/' 'person abort'

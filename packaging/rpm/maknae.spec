@@ -435,7 +435,7 @@ if [ $1 -eq 0 ]; then
         exit 1
     fi
     managers="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'user@*.service')" || rc=1
-    managers="$(printf '%%s\n' "$managers" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^user@[0-9]+[.]service$/) {gsub(/[^0-9]/, "", $i); print $i; break}}')"
+    managers="$(printf '%%s\n' "$managers" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^user@[1-9][0-9]*[.]service$/) {gsub(/[^0-9]/, "", $i); print $i; break}}')"
     people=""
     for u in $managers; do
         systemctl --user -M "$u@" daemon-reload || rc=1
@@ -469,7 +469,7 @@ if [ $1 -ge 1 ]; then
     systemctl daemon-reload || echo "maknae-launch: systemctl daemon-reload failed; run it by hand" >&2
     systemctl try-restart 'maknae-launch@*.service' || echo "maknae-launch: the launch helpers did not restart onto the new binary: run systemctl restart 'maknae-launch@*.service'" >&2
     managers="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'user@*.service')" || echo "maknae-launch: the user managers cannot be listed; each person's helper keeps the old binary until it restarts" >&2
-    for u in $(printf '%%s\n' "$managers" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^user@[0-9]+[.]service$/) {gsub(/[^0-9]/, "", $i); print $i; break}}'); do
+    for u in $(printf '%%s\n' "$managers" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^user@[1-9][0-9]*[.]service$/) {gsub(/[^0-9]/, "", $i); print $i; break}}'); do
         { systemctl --user -M "$u@" daemon-reload && systemctl --user -M "$u@" try-restart maknae-launch.service; } || echo "maknae-launch: the launch helper of uid $u did not restart onto the new binary: run systemctl --user restart maknae-launch.service as that user" >&2
     done
 fi
