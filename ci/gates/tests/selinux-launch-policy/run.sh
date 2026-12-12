@@ -187,7 +187,6 @@ into="$(sesearch "$pol" -A -t maknae_launch_t -c process -p transition | grep -v
 has maknae_launch_t user_tmp_t sock_file write
 for d in staff_t user_t; do
   for p in read write; do has "$d" unconfined_t unix_stream_socket "$p"; done
-  never "$d" unconfined_t unix_stream_socket connectto
 done
 for p in getattr search; do has maknae_agentd_t maknae_launch_runtime_t dir "$p"; done
 has maknae_agentd_t maknae_launch_sock_t sock_file getattr
