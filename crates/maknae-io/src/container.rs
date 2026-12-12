@@ -11,7 +11,7 @@ use std::path::Path;
 use rustix::fs::{Mode, OFlags, CWD};
 use rustix::process::Pid;
 
-use crate::anchor::{read_absolute, StrategyPref};
+use crate::anchor::{read_absolute, read_kernel_attribute, StrategyPref};
 use crate::checks::TargetRequired;
 
 const TMPFS_MAGIC: i128 = 0x0102_1994;
@@ -74,32 +74,18 @@ pub fn reach(pid: u32, path: &Path) -> io::Result<Reached> {
 
 /// The device of every mount in the calling process's mount namespace.
 pub fn mount_devices() -> io::Result<BTreeSet<u64>> {
-    let fd = rustix::fs::openat(
-        CWD,
-        "/proc/self/mountinfo",
-        OFlags::RDONLY.union(OFlags::CLOEXEC),
-        Mode::empty(),
-    )?;
-    devices_in(&read_at_most(&fd, MAX_MOUNTINFO)?)
-}
-
-fn read_at_most(fd: &OwnedFd, max: usize) -> io::Result<Vec<u8>> {
-    let mut text = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = rustix::io::read(fd, &mut buf)?;
-        if n == 0 {
-            return Ok(text);
-        }
-        if text.len() + n > max {
-            return Err(invalid("the mount table is too large"));
-        }
-        text.extend_from_slice(&buf[..n]);
-    }
+    let table = read_kernel_attribute(
+        Path::new("/proc/self/mountinfo"),
+        TargetRequired::OS_DAC_REGULAR,
+        MAX_MOUNTINFO,
+    )
+    .map_err(|e| io::Error::other(e.to_string()))?;
+    devices_in(&table)
 }
 
 fn devices_in(text: &[u8]) -> io::Result<BTreeSet<u64>> {
-    let number = |n: &str| n.parse::<u32>().map_err(|_| invalid("not a mount table"));
+    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "not a mount table");
+    let number = |n: &str| n.parse::<u32>().map_err(|_| malformed());
     text.split(|b| *b == b'\n')
         .filter(|line| !line.is_empty())
         .map(|line| {
@@ -108,7 +94,7 @@ fn devices_in(text: &[u8]) -> io::Result<BTreeSet<u64>> {
                 .nth(2)
                 .and_then(|f| std::str::from_utf8(f).ok())
                 .and_then(|f| f.split_once(':'))
-                .ok_or_else(|| invalid("not a mount table"))?;
+                .ok_or_else(malformed)?;
             Ok(rustix::fs::makedev(number(major)?, number(minor)?))
         })
         .collect()
@@ -231,18 +217,12 @@ mod tests {
             b"36 35 x:0 / /\n",
             b"36 35 0:y / /\n",
         ] {
-            assert!(devices_in(bad).is_err(), "{bad:?}");
+            assert_eq!(
+                devices_in(bad).map_err(|e| e.kind()),
+                Err(io::ErrorKind::InvalidData),
+                "{bad:?}"
+            );
         }
-    }
-
-    #[test]
-    fn a_mount_table_past_its_bound_is_refused() {
-        let t = tempfile::tempdir().unwrap();
-        let path = t.path().join("table");
-        std::fs::write(&path, vec![b'x'; 20_000]).unwrap();
-        let open = || OwnedFd::from(std::fs::File::open(&path).unwrap());
-        assert_eq!(read_at_most(&open(), 20_000).unwrap().len(), 20_000);
-        assert!(read_at_most(&open(), 19_999).is_err());
     }
 
     #[test]
