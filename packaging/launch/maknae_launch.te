@@ -284,6 +284,8 @@ neverallow maknae_agentd_t { maknae_launch_runtime_type maknae_launch_state_type
 neverallow maknae_agentd_t { maknae_launch_runtime_type maknae_launch_state_type maknae_launch_etc_t maknae_launch_tmpfs_t }:dir { add_name remove_name write reparent rmdir };
 neverallow maknae_launch_t ~{ maknae_proxy_port_t auth_port_t }:tcp_socket name_connect;
 neverallow maknae_tool_t ~maknae_relay_port_t:tcp_socket name_connect;
+neverallow maknae_tool_t maknae_launch_t:unix_stream_socket connectto;
+neverallow maknae_tool_t { maknae_launch_sock_t maknae_launch_user_sock_t }:sock_file write;
 neverallow maknae_launch_t security_t:security { load_policy setenforce setbool read_policy };
 neverallow maknae_launch_t ~maknae_launch_transition_target:process transition;
 neverallow maknae_launch_t ~{ maknae_launch_t maknae_tool_t }:process dyntransition;

@@ -148,6 +148,8 @@ for t in ssh_home_t home_cert_t user_home_dir_t; do never maknae_tool_t "$t" fil
 never maknae_tool_t user_home_dir_t dir write
 has maknae_tool_t maknae_tool_t udp_socket create
 for p in write connect sendto bind; do never maknae_tool_t maknae_tool_t udp_socket "$p"; done
+never maknae_tool_t maknae_launch_t unix_stream_socket connectto
+for t in maknae_launch_sock_t maknae_launch_user_sock_t; do never maknae_tool_t "$t" sock_file write; done
 for d in staff_t user_t unconfined_t; do
   for p in search getattr; do has "$d" maknae_launch_user_runtime_t dir "$p"; done
   for p in write getattr; do has "$d" maknae_launch_user_sock_t sock_file "$p"; done
@@ -329,6 +331,9 @@ violation person-agent-sock 'allow staff_t maknae_launch_sock_t:sock_file write;
 violation agentd-person-state 'allow maknae_agentd_t maknae_launch_user_state_t:file read;' maknae_agentd_t file
 violation launch-connect "$require allow maknae_launch_t http_port_t:tcp_socket name_connect;" maknae_launch_t tcp_socket
 violation tool-connect "$require allow maknae_tool_t http_port_t:tcp_socket name_connect;" maknae_tool_t tcp_socket
+violation tool-helper-connectto 'allow maknae_tool_t maknae_launch_t:unix_stream_socket connectto;' maknae_tool_t unix_stream_socket
+violation tool-helper-sock 'allow maknae_tool_t maknae_launch_sock_t:sock_file write;' maknae_tool_t sock_file
+violation tool-person-helper-sock 'allow maknae_tool_t maknae_launch_user_sock_t:sock_file write;' maknae_tool_t sock_file
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
 
 bare="$scratch/bare"
