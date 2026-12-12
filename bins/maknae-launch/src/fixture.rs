@@ -1,4 +1,4 @@
-//! Test fixtures that set their own modes, so the suite's result does not depend on the umask.
+#![cfg(test)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
