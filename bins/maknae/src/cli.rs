@@ -5239,7 +5239,8 @@ mod session_tests {
             );
             return;
         }
-        let dir = std::env::temp_dir().join(format!("maknae-cli-session-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("maknae-cli-host-session-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("systemd")).unwrap();
         std::fs::write(dir.join("systemd/private"), b"").unwrap();
