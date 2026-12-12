@@ -1,5 +1,5 @@
-//! A host path another program will run or search, followed through its symlinks and held to
-//! one owner from the root down (#809).
+//! A host path another program will run, search or connect to, followed through its symlinks
+//! and held to its owners from the root down (#809).
 
 use crate::anchor::Kind;
 use crate::dir::kind_of_mode;
@@ -31,9 +31,51 @@ pub fn root_owned_target_from(
     owner: u32,
     kind: Kind,
 ) -> Result<PathBuf, IoError> {
+    let (at, found) = walk(from, path, &[owner])?;
+    match (kind, found) {
+        (want, got) if want == got => Ok(at),
+        (Kind::Dir, _) => Err(IoError::Io {
+            path: at,
+            kind: IoKind::NotADirectory,
+        }),
+        _ => Err(IoError::NotRegularFile { path: at }),
+    }
+}
+
+/// [`owned_socket_from`] walked from `/`.
+pub fn owned_socket(path: &Path, uid: u32) -> Result<(), IoError> {
+    owned_socket_from(Path::new("/"), path, uid)
+}
+
+/// Every directory and link from `from` down belongs to root or `uid` and is not group- or
+/// other-writable, and the socket itself belongs to `uid`.
+pub fn owned_socket_from(from: &Path, path: &Path, uid: u32) -> Result<(), IoError> {
+    let (at, _) = walk(from, path, &owners(uid))?;
+    let st = stat(&at)?;
+    let fmt = mode_bits(st.st_mode) & mode_bits(nix::libc::S_IFMT);
+    if fmt != mode_bits(nix::libc::S_IFSOCK) {
+        return Err(IoError::Io {
+            path: at,
+            kind: IoKind::Other {
+                raw: nix::libc::ENOTSOCK,
+            },
+        });
+    }
+    owned(&at, &st, &[uid])
+}
+
+fn owners(uid: u32) -> [u32; 2] {
+    [0, uid]
+}
+
+fn owned_by(uid: u32, owners: &[u32]) -> bool {
+    owners.contains(&uid)
+}
+
+fn walk(from: &Path, path: &Path, owners: &[u32]) -> Result<(PathBuf, Kind), IoError> {
     let mut rest = beneath(from, path)?;
     let mut at = from.to_path_buf();
-    let mut found = trusted(&at, &stat(&at)?, owner)?;
+    let mut found = trusted(&at, &stat(&at)?, owners)?;
     let mut links = 0;
     while let Some(part) = rest.pop_front() {
         let name = match part {
@@ -55,11 +97,11 @@ pub fn root_owned_target_from(
         let next = at.join(&name);
         let st = stat(&next)?;
         if kind_of_mode(mode_bits(st.st_mode)) != Kind::Symlink {
-            found = trusted(&next, &st, owner)?;
+            found = trusted(&next, &st, owners)?;
             at = next;
             continue;
         }
-        owned(&next, &st, owner)?;
+        owned(&next, &st, owners)?;
         links += 1;
         if links > MAX_LINKS {
             return Err(IoError::TooManyLinks {
@@ -84,14 +126,7 @@ pub fn root_owned_target_from(
             rest.push_front(part);
         }
     }
-    match (kind, found) {
-        (want, got) if want == got => Ok(at),
-        (Kind::Dir, _) => Err(IoError::Io {
-            path: at,
-            kind: IoKind::NotADirectory,
-        }),
-        _ => Err(IoError::NotRegularFile { path: at }),
-    }
+    Ok((at, found))
 }
 
 fn beneath(from: &Path, path: &Path) -> Result<VecDeque<Part>, IoError> {
@@ -122,7 +157,7 @@ fn stat(path: &Path) -> Result<FileStat, IoError> {
     syscall::lstat_path(path).map_err(|e| syscall::map_open_errno(e, path))
 }
 
-fn trusted(path: &Path, st: &FileStat, owner: u32) -> Result<Kind, IoError> {
+fn trusted(path: &Path, st: &FileStat, owners: &[u32]) -> Result<Kind, IoError> {
     let mode = mode_bits(st.st_mode);
     if mode & WRITABLE_BY_OTHERS != 0 {
         return Err(IoError::InsecurePermissions {
@@ -130,17 +165,18 @@ fn trusted(path: &Path, st: &FileStat, owner: u32) -> Result<Kind, IoError> {
             mode: mode & 0o7777,
         });
     }
-    owned(path, st, owner)?;
+    owned(path, st, owners)?;
     Ok(kind_of_mode(mode))
 }
 
-fn owned(path: &Path, st: &FileStat, owner: u32) -> Result<(), IoError> {
-    match st.st_uid == owner {
+/// A refusal names the last owner the caller allows.
+fn owned(path: &Path, st: &FileStat, owners: &[u32]) -> Result<(), IoError> {
+    match owned_by(st.st_uid, owners) {
         true => Ok(()),
         false => Err(IoError::NotOwned {
             path: path.to_path_buf(),
             uid: st.st_uid,
-            want: owner,
+            want: owners.last().copied().unwrap_or_default(),
         }),
     }
 }
@@ -394,6 +430,91 @@ mod tests {
                 mode: 0o775
             })
         );
+    }
+
+    fn socket(path: &Path) -> std::os::unix::net::UnixListener {
+        std::os::unix::net::UnixListener::bind(path).expect("bind")
+    }
+
+    #[test]
+    fn a_helper_socket_needs_its_own_owner_and_directories_of_root_or_that_owner() {
+        let (_t, r) = root();
+        let run = dir(&r.join("run"), 0o755);
+        let mine = dir(&run.join("mine"), 0o700);
+        let sock = mine.join("launch.sock");
+        let _held = socket(&sock);
+        assert_eq!(owned_socket_from(&r, &sock, me()), Ok(()));
+        assert_eq!(
+            owned_socket_from(&r, &sock, me().wrapping_add(1)),
+            Err(IoError::NotOwned {
+                path: r.clone(),
+                uid: me(),
+                want: me().wrapping_add(1)
+            })
+        );
+        chmod(&mine, 0o770);
+        assert_eq!(
+            owned_socket_from(&r, &sock, me()),
+            Err(IoError::InsecurePermissions {
+                path: mine.clone(),
+                mode: 0o770
+            })
+        );
+        chmod(&mine, 0o700);
+        chmod(&sock, 0o622);
+        assert_eq!(
+            owned_socket_from(&r, &sock, me()),
+            Err(IoError::InsecurePermissions {
+                path: sock.clone(),
+                mode: 0o622
+            })
+        );
+        chmod(&sock, 0o600);
+        let plain = file(&mine.join("plain"), 0o600);
+        assert_eq!(
+            owned_socket_from(&r, &plain, me()),
+            Err(IoError::Io {
+                path: plain,
+                kind: IoKind::Other {
+                    raw: nix::libc::ENOTSOCK
+                }
+            })
+        );
+        assert_eq!(
+            owned_socket_from(&r, &mine.join("gone.sock"), me()),
+            Err(IoError::Io {
+                path: mine.join("gone.sock"),
+                kind: IoKind::NotFound
+            })
+        );
+        let link = run.join("link.sock");
+        symlink(&sock, &link).expect("symlink");
+        assert_eq!(owned_socket_from(&r, &link, me()), Ok(()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_root_owned_socket_is_not_the_callers() {
+        let pid1 = Path::new("/run/systemd/private");
+        if me() == 0 || !pid1.exists() {
+            return;
+        }
+        assert_eq!(
+            owned_socket(pid1, me()),
+            Err(IoError::NotOwned {
+                path: pid1.to_path_buf(),
+                uid: 0,
+                want: me()
+            })
+        );
+    }
+
+    #[test]
+    fn a_socket_directory_may_be_roots_while_the_socket_is_the_callers() {
+        assert_eq!(owners(7), [0, 7]);
+        assert!(owned_by(0, &owners(7)));
+        assert!(owned_by(7, &owners(7)));
+        assert!(!owned_by(8, &owners(7)));
     }
 
     #[test]
