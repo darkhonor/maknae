@@ -12,7 +12,6 @@ use maknae_loop::keys::{
 };
 use maknae_loop::own_credentials::{OwnCredentialError, OwnCredentials};
 use maknae_loop::plane::LoopPlane;
-use maknae_loop::reconnect::ReconnectingLauncher;
 use maknae_proto::{ForgeTokens, ProviderChoice};
 use maknae_seal::SealPublicKey;
 use maknae_vault::{VaultApi, VaultError, WrapExpectation, WrappedSecret};
@@ -757,11 +756,8 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
         expires_at: session.expires_at,
     };
     let euid = nix::unistd::geteuid().as_raw();
-    let launcher = ReconnectingLauncher::open(
-        maknae_loop::reconnect::helper_socket(euid),
-        crate::login::helper_start(euid),
-    )
-    .await;
+    let installed = maknae_io::presence(std::path::Path::new(crate::enroll::LAUNCH_TEMPLATE));
+    let launcher = crate::login::run_launcher(euid, crate::login::run_start(euid, &installed));
     let mut plane = LoopPlane::new(
         transport,
         client,

@@ -3,7 +3,7 @@ use crate::stderr::errln;
 use crate::tty::{read_password, stdin_is_terminal, PromptError};
 use maknae_io::program::Program;
 use maknae_io::MaknaeSecret;
-use maknae_loop::reconnect::{CommandStart, StartHelper};
+use maknae_loop::reconnect::{helper_socket, CommandStart, ReconnectingLauncher, StartHelper};
 use maknae_vault::{
     check_vault_addr, custody_for_store, custody_label, erase_user_token, observe_systemd_creds,
     read_user_token, store_user_token, userpass_username_is_acceptable, vault_config_from_document,
@@ -11,6 +11,7 @@ use maknae_vault::{
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 const INTERRUPTED: u8 = 130;
 
@@ -253,6 +254,60 @@ pub(crate) fn helper_start(uid: u32) -> Option<CommandStart> {
     })
 }
 
+/// A run's helper unit: started on its first tool launch, and read as failed to end the wait.
+pub(crate) struct HelperUnit {
+    start: CommandStart,
+    failed: CommandStart,
+    uid: u32,
+    say: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+impl StartHelper for HelperUnit {
+    fn start(&self) -> bool {
+        self.start.start()
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.start()
+    }
+
+    fn unanswered(&self) {
+        (self.say)(&unanswered_note(self.uid));
+    }
+}
+
+fn installed_only<T>(start: Option<T>, installed: &std::io::Result<bool>) -> Option<T> {
+    start.filter(|_| !matches!(installed, Ok(false)))
+}
+
+pub(crate) fn run_start(uid: u32, installed: &std::io::Result<bool>) -> Option<HelperUnit> {
+    let start = installed_only(helper_start(uid), installed)?;
+    Some(HelperUnit {
+        start,
+        failed: CommandStart {
+            program: Program::Systemctl,
+            args: vec!["is-failed".into(), "--quiet".into(), launch_unit_name(uid)],
+        },
+        uid,
+        say: Arc::new(|line: &str| errln!("{line}")),
+    })
+}
+
+/// A run connects at its first tool launch, so a run that launches nothing never starts or
+/// waits for its helper.
+pub(crate) fn run_launcher<S: StartHelper>(uid: u32, start: S) -> ReconnectingLauncher<S> {
+    ReconnectingLauncher::unconnected(helper_socket(uid), start)
+}
+
+fn unanswered_note(uid: u32) -> String {
+    format!(
+        "maknae: the launch helper {} was started and did not answer; tool launches will try \
+         again (if it keeps failing, ask an administrator to read journalctl -u {})",
+        launch_unit_name(uid),
+        launch_unit_name(uid)
+    )
+}
+
 pub(crate) fn start_note(started: bool, uid: u32) -> Option<String> {
     (!started).then(|| {
         format!(
@@ -270,10 +325,7 @@ async fn start_helper<S: StartHelper>(
     installed: std::io::Result<bool>,
     uid: u32,
 ) -> Option<String> {
-    let start = start?;
-    if matches!(installed, Ok(false)) {
-        return None;
-    }
+    let start = installed_only(start, &installed)?;
     let started = tokio::task::spawn_blocking(move || start.start())
         .await
         .unwrap_or(false);
@@ -620,6 +672,92 @@ mod tests {
         assert_eq!(
             LAUNCH_TEMPLATE,
             "/usr/lib/systemd/system/maknae-launch@.service"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct Counted(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl StartHelper for Counted {
+        fn start(&self) -> bool {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+    }
+
+    #[test]
+    fn a_run_that_launches_nothing_never_starts_or_waits_for_its_helper() {
+        let starts = Counted::default();
+        let at = std::time::Instant::now();
+        drop(run_launcher(u32::MAX, starts.clone()));
+        assert!(at.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(starts.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    type Shown = (CommandStart, CommandStart, u32);
+
+    fn shown(unit: Option<HelperUnit>) -> Option<Shown> {
+        unit.map(|u| (u.start, u.failed, u.uid))
+    }
+
+    #[test]
+    fn a_run_starts_its_helper_only_where_the_unit_is_installed() {
+        assert!(run_start(1000, &Ok(false)).is_none());
+        let want = helper_start(1000).map(|start| {
+            let failed = CommandStart {
+                program: Program::Systemctl,
+                args: ["is-failed", "--quiet", "maknae-launch@1000.service"]
+                    .map(String::from)
+                    .to_vec(),
+            };
+            (start, failed, 1000)
+        });
+        assert_eq!(shown(run_start(1000, &Ok(true))), want);
+        assert_eq!(
+            shown(run_start(
+                1000,
+                &Err(std::io::ErrorKind::PermissionDenied.into())
+            )),
+            want
+        );
+        assert_eq!(want.is_some(), cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn a_helper_unit_starts_reads_failure_and_says_it_went_unanswered_through_its_commands() {
+        let ls = |arg: &str| CommandStart {
+            program: Program::Ls,
+            args: vec![arg.to_string()],
+        };
+        let said = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let heard = Arc::clone(&said);
+        let unit = |start: &str, failed: &str| HelperUnit {
+            start: ls(start),
+            failed: ls(failed),
+            uid: 1000,
+            say: Arc::new({
+                let heard = Arc::clone(&heard);
+                move |line: &str| heard.lock().unwrap().push(line.to_string())
+            }),
+        };
+        let up = unit("/", "/nonexistent-sentinel-809");
+        assert!(up.start());
+        assert!(!up.failed());
+        let down = unit("/nonexistent-sentinel-809", "/");
+        assert!(!down.start());
+        assert!(down.failed());
+        assert!(said.lock().unwrap().is_empty());
+        down.unanswered();
+        assert_eq!(*said.lock().unwrap(), [unanswered_note(1000)]);
+    }
+
+    #[test]
+    fn a_started_helper_that_never_answered_is_named_with_where_to_look() {
+        assert_eq!(
+            unanswered_note(1000),
+            "maknae: the launch helper maknae-launch@1000.service was started and did not \
+             answer; tool launches will try again (if it keeps failing, ask an administrator to \
+             read journalctl -u maknae-launch@1000.service)"
         );
     }
 
