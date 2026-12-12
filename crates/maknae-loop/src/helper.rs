@@ -216,8 +216,8 @@ impl Launcher for HelperLauncher {
 }
 
 fn own_peer(stream: &UnixStream, uid: u32) -> Result<(), LaunchError> {
-    match stream.peer_cred() {
-        Ok(cred) if cred.uid() == uid => Ok(()),
+    match maknae_io::peercred::capture(stream) {
+        Ok(cred) if cred.uid == uid => Ok(()),
         _ => Err(LaunchError::Refused),
     }
 }

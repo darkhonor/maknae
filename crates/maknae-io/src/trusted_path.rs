@@ -169,13 +169,14 @@ fn trusted(path: &Path, st: &FileStat, owners: &[u32]) -> Result<Kind, IoError> 
     Ok(kind_of_mode(mode))
 }
 
-/// A refusal names the last owner the caller allows.
 fn owned(path: &Path, st: &FileStat, owners: &[u32]) -> Result<(), IoError> {
-    match owned_by(st.st_uid, owners) {
-        true => Ok(()),
-        false => Err(IoError::NotOwned {
-            path: path.to_path_buf(),
-            uid: st.st_uid,
+    let (path, uid) = (path.to_path_buf(), st.st_uid);
+    match (owned_by(uid, owners), owners) {
+        (true, _) => Ok(()),
+        (false, &[0, want]) => Err(IoError::NotOwnedByRootOr { path, uid, want }),
+        (false, _) => Err(IoError::NotOwned {
+            path,
+            uid,
             want: owners.last().copied().unwrap_or_default(),
         }),
     }
@@ -446,11 +447,20 @@ mod tests {
         assert_eq!(owned_socket_from(&r, &sock, me()), Ok(()));
         assert_eq!(
             owned_socket_from(&r, &sock, me().wrapping_add(1)),
-            Err(IoError::NotOwned {
+            Err(IoError::NotOwnedByRootOr {
                 path: r.clone(),
                 uid: me(),
                 want: me().wrapping_add(1)
             })
+        );
+        assert_eq!(
+            IoError::NotOwnedByRootOr {
+                path: r.clone(),
+                uid: 7,
+                want: 8
+            }
+            .to_string(),
+            format!("owned by 7, require root or 8: {}", r.display())
         );
         chmod(&mine, 0o770);
         assert_eq!(

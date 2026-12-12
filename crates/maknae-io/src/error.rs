@@ -92,6 +92,11 @@ pub enum IoError {
         uid: u32,
         want: u32,
     },
+    NotOwnedByRootOr {
+        path: PathBuf,
+        uid: u32,
+        want: u32,
+    },
     MultiplyLinked {
         path: PathBuf,
         nlink: u64,
@@ -231,6 +236,13 @@ impl std::fmt::Display for IoError {
             }
             Self::NotOwned { path, uid, want } => {
                 write!(f, "owned by {uid}, require {want}: {}", path.display())
+            }
+            Self::NotOwnedByRootOr { path, uid, want } => {
+                write!(
+                    f,
+                    "owned by {uid}, require root or {want}: {}",
+                    path.display()
+                )
             }
             Self::MultiplyLinked { path, nlink } => {
                 write!(f, "hard-linked (nlink={nlink}): {}", path.display())

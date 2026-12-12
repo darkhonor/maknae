@@ -48,7 +48,9 @@ pub fn resolve_config_dir() -> PathBuf {
     PathBuf::from(home).join(".maknae")
 }
 
-/// Where the person's user manager keeps its runtime files.
+/// Where the person's user manager keeps its runtime files. Read here and passed into
+/// `login.rs`, which reads no environment so its password path cannot (guarded by
+/// `the_password_path_in_login_rs_and_tty_rs_reads_no_environment_variable`).
 pub(crate) fn user_runtime_dir() -> Option<std::ffi::OsString> {
     std::env::var_os("XDG_RUNTIME_DIR")
 }
@@ -5185,7 +5187,7 @@ mod tests {
 #[cfg(test)]
 mod session_tests {
     #![allow(clippy::disallowed_methods)]
-    use crate::login::{host_run_start, session_manager, user_manager, PERSON_UNIT};
+    use crate::login::{host_run_start, session_manager, user_manager};
     use std::path::Path;
 
     const SESSION_CHILD_ENV: &str = "MAKNAE_TEST_809_SESSION_CHILD";
@@ -5224,7 +5226,8 @@ mod session_tests {
             let runtime = std::env::var_os("XDG_RUNTIME_DIR");
             assert_eq!(super::user_runtime_dir(), runtime);
             assert_eq!(session_manager(), user_manager(runtime.as_deref()));
-            let installed = maknae_io::presence(Path::new(PERSON_UNIT));
+            let installed =
+                maknae_io::presence(Path::new("/usr/lib/systemd/user/maknae-launch.service"));
             assert_eq!(
                 host_run_start().is_some(),
                 cfg!(target_os = "linux") && !matches!(installed, Ok(false))
