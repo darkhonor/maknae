@@ -74,12 +74,12 @@ pub fn reach(pid: u32, path: &Path) -> io::Result<Reached> {
 
 /// The device of every mount in the calling process's mount namespace.
 pub fn mount_devices() -> io::Result<BTreeSet<u64>> {
-    let table = read_kernel_attribute(
-        Path::new("/proc/self/mountinfo"),
-        TargetRequired::OS_DAC_REGULAR,
-        MAX_MOUNTINFO,
-    )
-    .map_err(|e| io::Error::other(e.to_string()))?;
+    devices_at(Path::new("/proc/self/mountinfo"))
+}
+
+fn devices_at(table: &Path) -> io::Result<BTreeSet<u64>> {
+    let table = read_kernel_attribute(table, TargetRequired::OS_DAC_REGULAR, MAX_MOUNTINFO)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     devices_in(&table)
 }
 
@@ -206,6 +206,8 @@ mod tests {
             let dev = std::fs::metadata(path).unwrap().dev();
             assert!(devices.contains(&dev), "{path}");
         }
+        let t = tempfile::tempdir().unwrap();
+        assert!(devices_at(&t.path().join("absent")).is_err());
         let text = b"36 35 98:0 / /mnt rw - ext3 /dev/root rw\n37 36 0:52 /x /y rw shared:1 - tmpfs tmpfs rw\n";
         assert_eq!(
             devices_in(text).unwrap(),
@@ -216,6 +218,7 @@ mod tests {
             b"36 35 98 / /\n",
             b"36 35 x:0 / /\n",
             b"36 35 0:y / /\n",
+            b"36 35 \xff:0 / /\n",
         ] {
             assert_eq!(
                 devices_in(bad).map_err(|e| e.kind()),
@@ -327,6 +330,8 @@ mod tests {
         for text in ["", "x", "0", "1", "-4", "99999999999"] {
             let at = pid_file(&dir, text);
             let e = end_named(&at, "sleep").unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{text:?}");
+            let e = names_live(&at, &["sleep"]).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{text:?}");
         }
         let at = pid_file(&dir, "123");
