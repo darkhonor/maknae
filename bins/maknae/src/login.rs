@@ -248,12 +248,16 @@ const PERSON_UNIT_NAME: &str = "maknae-launch.service";
 /// Only Linux runs a launch helper under systemd; the start is queued in the person's own user
 /// manager, and whether the helper came up is for the next connect to find.
 pub(crate) fn helper_start() -> Option<CommandStart> {
-    cfg!(target_os = "linux").then(|| CommandStart {
+    cfg!(target_os = "linux").then(person_start)
+}
+
+fn person_start() -> CommandStart {
+    CommandStart {
         program: Program::Systemctl,
         args: ["--user", "start", "--no-block", PERSON_UNIT_NAME]
             .map(String::from)
             .to_vec(),
-    })
+    }
 }
 
 /// `systemctl --user` reaches the user manager through `$XDG_RUNTIME_DIR/systemd/private`.
@@ -702,6 +706,29 @@ mod tests {
                 .to_vec(),
         };
         assert_eq!(helper_start(), cfg!(target_os = "linux").then_some(want));
+    }
+
+    #[test]
+    fn a_persons_start_reaches_only_their_own_user_manager_in_the_default_job_mode() {
+        let start = person_start();
+        assert_eq!(start.program, Program::Systemctl);
+        assert_eq!(start.args.first().map(String::as_str), Some("--user"));
+        assert_eq!(start.args.iter().filter(|a| *a == "start").count(), 1);
+        for a in &start.args {
+            assert!(
+                !a.starts_with("--job-mode") && !a.starts_with("--system"),
+                "{a}"
+            );
+            assert!(
+                !a.starts_with("-M") && !a.starts_with("--machine") && !a.starts_with("-H"),
+                "{a}"
+            );
+            assert!(!a.contains('@'), "{a}");
+        }
+        assert_eq!(
+            start.args.last().map(String::as_str),
+            Some("maknae-launch.service")
+        );
     }
 
     struct Answers(bool);
