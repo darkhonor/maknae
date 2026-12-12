@@ -1253,6 +1253,8 @@ mod tests {
             "staff_u:sta ff_r:maknae_launch_t:s0",
             "staff_u::maknae_launch_t:s0",
             "staff_u:staff_r:maknae_launch_t:s0,c1",
+            "staff_u:staff_r:maknae_launch_t:s0:c0.x",
+            "staff_u:staff_r:maknae_launch_t:s0:x.c1",
         ] {
             assert!(tool_label(bad).is_err(), "{bad:?}");
         }
