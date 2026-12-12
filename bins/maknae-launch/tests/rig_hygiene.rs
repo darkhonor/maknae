@@ -202,9 +202,18 @@ fn the_watcher_ends_only_a_catatonit() {
             .arg("30")
             .spawn()
             .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            pause.try_wait().unwrap().is_none(),
+            "the stand-in catatonit runs until it is signalled"
+        );
         watched(&scratch.join("base"), pause.id());
         let status = pause.wait().unwrap();
-        assert!(!status.success(), "the catatonit is ended: {status:?}");
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(15),
+            "the catatonit is ended by SIGTERM: {status:?}"
+        );
     }
     let _ = std::fs::remove_dir_all(&scratch);
 }
