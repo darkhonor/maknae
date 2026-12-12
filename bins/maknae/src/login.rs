@@ -1,9 +1,10 @@
-use crate::enroll::{launch_unit_name, LAUNCH_TEMPLATE};
 use crate::stderr::errln;
 use crate::tty::{read_password, stdin_is_terminal, PromptError};
 use maknae_io::program::Program;
 use maknae_io::MaknaeSecret;
-use maknae_loop::reconnect::{helper_socket, CommandStart, ReconnectingLauncher, StartHelper};
+use maknae_loop::reconnect::{
+    person_helper_socket, CommandStart, ReconnectingLauncher, StartHelper,
+};
 use maknae_vault::{
     check_vault_addr, custody_for_store, custody_label, erase_user_token, observe_systemd_creds,
     read_user_token, store_user_token, userpass_username_is_acceptable, vault_config_from_document,
@@ -240,30 +241,62 @@ fn joined(head: String, note: Option<String>) -> String {
     }
 }
 
-/// Only Linux runs a launch helper under systemd; the start is queued, and whether the helper
-/// came up is for the next connect to find.
-pub(crate) fn helper_start(uid: u32) -> Option<CommandStart> {
+/// A person's helper unit, installed by the launch package for every user manager.
+pub(crate) const PERSON_UNIT: &str = "/usr/lib/systemd/user/maknae-launch.service";
+const PERSON_UNIT_NAME: &str = "maknae-launch.service";
+
+/// Only Linux runs a launch helper under systemd; the start is queued in the person's own user
+/// manager, and whether the helper came up is for the next connect to find.
+pub(crate) fn helper_start() -> Option<CommandStart> {
     cfg!(target_os = "linux").then(|| CommandStart {
         program: Program::Systemctl,
-        args: vec![
-            "start".into(),
-            "--no-block".into(),
-            "--no-ask-password".into(),
-            launch_unit_name(uid),
-        ],
+        args: ["--user", "start", "--no-block", PERSON_UNIT_NAME]
+            .map(String::from)
+            .to_vec(),
     })
+}
+
+/// `systemctl --user` reaches the user manager through `$XDG_RUNTIME_DIR/systemd/private`.
+pub(crate) fn user_manager(runtime_dir: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    let dir = Path::new(runtime_dir.ok_or("XDG_RUNTIME_DIR is not set")?);
+    if !dir.is_absolute() {
+        return Err(format!(
+            "XDG_RUNTIME_DIR {} is not an absolute path",
+            dir.display()
+        ));
+    }
+    let private = dir.join("systemd").join("private");
+    match maknae_io::presence(&private) {
+        Ok(true) => Ok(()),
+        _ => Err(format!("no user manager listens at {}", private.display())),
+    }
+}
+
+fn session_manager() -> Result<(), String> {
+    user_manager(crate::cli::user_runtime_dir().as_deref())
+}
+
+fn no_manager_note(why: &str) -> String {
+    format!(
+        "maknae: tool launches need a login session with a systemd user manager ({why}); log in \
+         over SSH or at a console, not through su or sudo"
+    )
 }
 
 /// A run's helper unit: started on its first tool launch, and read as failed to end the wait.
 pub(crate) struct HelperUnit {
     start: CommandStart,
     failed: CommandStart,
-    uid: u32,
+    manager: Result<(), String>,
     say: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 impl StartHelper for HelperUnit {
     fn start(&self) -> bool {
+        if let Err(why) = &self.manager {
+            (self.say)(&no_manager_note(why));
+            return false;
+        }
         self.start.start()
     }
 
@@ -280,7 +313,7 @@ impl StartHelper for HelperUnit {
     }
 
     fn unanswered(&self) {
-        (self.say)(&unanswered_note(self.uid));
+        (self.say)(&unanswered_note());
     }
 }
 
@@ -306,48 +339,60 @@ fn installed_only<T>(start: Option<T>, installed: &std::io::Result<bool>) -> Opt
     start.filter(|_| !matches!(installed, Ok(false)))
 }
 
-pub(crate) fn run_start(uid: u32, installed: &std::io::Result<bool>) -> Option<HelperUnit> {
-    let start = installed_only(helper_start(uid), installed)?;
+pub(crate) fn run_start(
+    installed: &std::io::Result<bool>,
+    manager: Result<(), String>,
+) -> Option<HelperUnit> {
+    let start = installed_only(helper_start(), installed)?;
     Some(HelperUnit {
         start,
         failed: CommandStart {
             program: Program::Systemctl,
-            args: vec![
-                "show".into(),
-                "-p".into(),
-                "ActiveState".into(),
-                "-p".into(),
-                "Job".into(),
-                launch_unit_name(uid),
-            ],
+            args: [
+                "--user",
+                "show",
+                "-p",
+                "ActiveState",
+                "-p",
+                "Job",
+                PERSON_UNIT_NAME,
+            ]
+            .map(String::from)
+            .to_vec(),
         },
-        uid,
+        manager,
         say: Arc::new(|line: &str| errln!("{line}")),
     })
+}
+
+/// The start a run gets on this host: the person's unit, where it is installed.
+pub(crate) fn host_run_start() -> Option<HelperUnit> {
+    run_start(
+        &maknae_io::presence(Path::new(PERSON_UNIT)),
+        session_manager(),
+    )
 }
 
 /// A run connects at its first tool launch, so a run that launches nothing never starts or
 /// waits for its helper.
 pub(crate) fn run_launcher<S: StartHelper>(uid: u32, start: S) -> ReconnectingLauncher<S> {
-    ReconnectingLauncher::unconnected(helper_socket(uid), start)
+    ReconnectingLauncher::unconnected(person_helper_socket(uid), start)
 }
 
-fn unanswered_note(uid: u32) -> String {
+fn unanswered_note() -> String {
     format!(
-        "maknae: the launch helper {} was started and did not answer; tool launches will try \
-         again (if it keeps failing, ask an administrator to read journalctl -u {})",
-        launch_unit_name(uid),
-        launch_unit_name(uid)
+        "maknae: the launch helper {PERSON_UNIT_NAME} was started and did not answer; tool \
+         launches will try again (if it keeps failing, read journalctl --user -u \
+         {PERSON_UNIT_NAME})"
     )
 }
 
-pub(crate) fn start_note(started: bool, uid: u32) -> Option<String> {
+pub(crate) fn start_note(started: bool) -> Option<String> {
     (!started).then(|| {
         format!(
-            "maknae: the launch helper {} did not start; tool launches \
-             will try again (if it keeps failing, wait a few minutes or ask an administrator to \
-             run systemctl reset-failed)",
-            launch_unit_name(uid)
+            "maknae: the launch helper {PERSON_UNIT_NAME} did not start; tool launches will try \
+             again (if it keeps failing, read journalctl --user -u {PERSON_UNIT_NAME}, then run \
+             systemctl --user reset-failed {PERSON_UNIT_NAME})"
         )
     })
 }
@@ -356,22 +401,24 @@ pub(crate) fn start_note(started: bool, uid: u32) -> Option<String> {
 async fn start_helper<S: StartHelper>(
     start: Option<S>,
     installed: std::io::Result<bool>,
-    uid: u32,
+    manager: Result<(), String>,
 ) -> Option<String> {
     let start = installed_only(start, &installed)?;
+    if let Err(why) = manager {
+        return Some(no_manager_note(&why));
+    }
     let started = tokio::task::spawn_blocking(move || start.start())
         .await
         .unwrap_or(false);
-    start_note(started, uid)
+    start_note(started)
 }
 
 pub(crate) async fn run_login() -> ExitCode {
     match login().await {
         Ok(line) => {
             println!("{line}");
-            let uid = nix::unistd::geteuid().as_raw();
-            let installed = maknae_io::presence(Path::new(LAUNCH_TEMPLATE));
-            if let Some(note) = start_helper(helper_start(uid), installed, uid).await {
+            let installed = maknae_io::presence(Path::new(PERSON_UNIT));
+            if let Some(note) = start_helper(helper_start(), installed, session_manager()).await {
                 errln!("{note}");
             }
             ExitCode::SUCCESS
@@ -633,36 +680,28 @@ pub(crate) async fn run_logout() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maknae_loop::reconnect::NoStart;
 
     #[test]
     fn a_refused_helper_start_does_not_fail_the_login() {
-        assert_eq!(start_note(true, 1000), None);
-        let note = start_note(false, 1000).unwrap();
+        assert_eq!(start_note(true), None);
         assert_eq!(
-            note,
-            "maknae: the launch helper maknae-launch@1000.service did not start; tool launches \
-             will try again (if it keeps failing, wait a few minutes or ask an administrator to \
-             run systemctl reset-failed)"
+            start_note(false).unwrap(),
+            "maknae: the launch helper maknae-launch.service did not start; tool launches will \
+             try again (if it keeps failing, read journalctl --user -u maknae-launch.service, \
+             then run systemctl --user reset-failed maknae-launch.service)"
         );
     }
 
     #[test]
-    fn a_linux_helper_is_started_through_systemctl_without_blocking_or_asking() {
+    fn a_linux_helper_is_started_by_the_persons_own_user_manager_without_blocking() {
         let want = CommandStart {
             program: Program::Systemctl,
-            args: [
-                "start",
-                "--no-block",
-                "--no-ask-password",
-                "maknae-launch@1000.service",
-            ]
-            .map(String::from)
-            .to_vec(),
+            args: ["--user", "start", "--no-block", "maknae-launch.service"]
+                .map(String::from)
+                .to_vec(),
         };
-        assert_eq!(
-            helper_start(1000),
-            cfg!(target_os = "linux").then_some(want)
-        );
+        assert_eq!(helper_start(), cfg!(target_os = "linux").then_some(want));
     }
 
     struct Answers(bool);
@@ -673,39 +712,85 @@ mod tests {
         }
     }
 
+    fn manager() -> Result<(), String> {
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_login_notes_only_a_helper_that_did_not_start() {
         let installed = || Ok(true);
-        assert_eq!(start_helper(None::<Answers>, installed(), 1000).await, None);
         assert_eq!(
-            start_helper(Some(Answers(true)), installed(), 1000).await,
+            start_helper(None::<Answers>, installed(), manager()).await,
             None
         );
         assert_eq!(
-            start_helper(Some(Answers(false)), installed(), 1000).await,
-            start_note(false, 1000)
+            start_helper(Some(Answers(true)), installed(), manager()).await,
+            None
+        );
+        assert_eq!(
+            start_helper(Some(Answers(false)), installed(), manager()).await,
+            start_note(false)
         );
         assert_eq!(
             start_helper(
                 Some(Answers(false)),
                 Err(std::io::ErrorKind::PermissionDenied.into()),
-                1000
+                manager()
             )
             .await,
-            start_note(false, 1000)
+            start_note(false)
         );
+    }
+
+    #[tokio::test]
+    async fn a_login_without_a_user_manager_says_so_in_one_line_and_starts_nothing() {
+        let starts = Counted::default();
+        let got = start_helper(Some(starts.clone()), Ok(true), Err("why-809".into())).await;
+        assert_eq!(got, Some(no_manager_note("why-809")));
+        assert_eq!(starts.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            no_manager_note("why-809"),
+            "maknae: tool launches need a login session with a systemd user manager (why-809); \
+             log in over SSH or at a console, not through su or sudo"
+        );
+        assert!(!no_manager_note("why-809").contains('\n'));
+    }
+
+    #[test]
+    fn a_user_manager_is_its_private_socket_under_the_runtime_dir() {
+        let dir = std::env::temp_dir().join(format!("maknae-login-manager-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let runtime = dir.as_os_str();
+        assert_eq!(user_manager(None), Err("XDG_RUNTIME_DIR is not set".into()));
+        assert_eq!(
+            user_manager(Some(std::ffi::OsStr::new("run/user/1000"))),
+            Err("XDG_RUNTIME_DIR run/user/1000 is not an absolute path".into())
+        );
+        assert_eq!(
+            user_manager(Some(runtime)),
+            Err(format!(
+                "no user manager listens at {}",
+                dir.join("systemd/private").display()
+            ))
+        );
+        std::fs::create_dir(dir.join("systemd")).unwrap();
+        std::fs::write(dir.join("systemd/private"), b"").unwrap();
+        assert_eq!(user_manager(Some(runtime)), Ok(()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
     async fn a_host_without_the_helper_unit_says_nothing_at_login() {
         assert_eq!(
-            start_helper(Some(Answers(false)), Ok(false), 1000).await,
+            start_helper(Some(Answers(false)), Ok(false), manager()).await,
             None
         );
         assert_eq!(
-            LAUNCH_TEMPLATE,
-            "/usr/lib/systemd/system/maknae-launch@.service"
+            start_helper(Some(Answers(false)), Ok(false), Err("x".into())).await,
+            None
         );
+        assert_eq!(PERSON_UNIT, "/usr/lib/systemd/user/maknae-launch.service");
     }
 
     #[derive(Clone, Default)]
@@ -727,40 +812,55 @@ mod tests {
         assert_eq!(starts.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    type Shown = (CommandStart, CommandStart, u32);
+    #[test]
+    fn a_run_connects_to_the_persons_helper_socket() {
+        assert_eq!(
+            run_launcher(1001, NoStart).socket(),
+            Path::new("/run/user/1001/maknae-launch/launch.sock")
+        );
+    }
+
+    type Shown = (CommandStart, CommandStart, Result<(), String>);
 
     fn shown(unit: Option<HelperUnit>) -> Option<Shown> {
-        unit.map(|u| (u.start, u.failed, u.uid))
+        unit.map(|u| (u.start, u.failed, u.manager))
     }
 
     #[test]
     fn a_run_starts_its_helper_only_where_the_unit_is_installed() {
-        assert!(run_start(1000, &Ok(false)).is_none());
-        let want = helper_start(1000).map(|start| {
-            let failed = CommandStart {
-                program: Program::Systemctl,
-                args: [
-                    "show",
-                    "-p",
-                    "ActiveState",
-                    "-p",
-                    "Job",
-                    "maknae-launch@1000.service",
-                ]
-                .map(String::from)
-                .to_vec(),
-            };
-            (start, failed, 1000)
-        });
-        assert_eq!(shown(run_start(1000, &Ok(true))), want);
+        assert!(run_start(&Ok(false), manager()).is_none());
+        let want = |m: Result<(), String>| {
+            helper_start().map(|start| {
+                let failed = CommandStart {
+                    program: Program::Systemctl,
+                    args: [
+                        "--user",
+                        "show",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "Job",
+                        "maknae-launch.service",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                };
+                (start, failed, m)
+            })
+        };
+        assert_eq!(shown(run_start(&Ok(true), manager())), want(manager()));
+        assert_eq!(
+            shown(run_start(&Ok(true), Err("y".into()))),
+            want(Err("y".into()))
+        );
         assert_eq!(
             shown(run_start(
-                1000,
-                &Err(std::io::ErrorKind::PermissionDenied.into())
+                &Err(std::io::ErrorKind::PermissionDenied.into()),
+                manager()
             )),
-            want
+            want(manager())
         );
-        assert_eq!(want.is_some(), cfg!(target_os = "linux"));
+        assert_eq!(want(manager()).is_some(), cfg!(target_os = "linux"));
     }
 
     fn printing(text: &str) -> CommandStart {
@@ -778,31 +878,51 @@ mod tests {
         };
         let said = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let heard = Arc::clone(&said);
-        let unit = |start: CommandStart, failed: CommandStart| HelperUnit {
-            start,
-            failed,
-            uid: 1000,
-            say: Arc::new({
-                let heard = Arc::clone(&heard);
-                move |line: &str| heard.lock().unwrap().push(line.to_string())
-            }),
-        };
-        let queued = unit(ls("/"), printing("ActiveState=failed\\nJob=7\\n"));
+        let unit =
+            |start: CommandStart, failed: CommandStart, manager: Result<(), String>| HelperUnit {
+                start,
+                failed,
+                manager,
+                say: Arc::new({
+                    let heard = Arc::clone(&heard);
+                    move |line: &str| heard.lock().unwrap().push(line.to_string())
+                }),
+            };
+        let queued = unit(
+            ls("/"),
+            printing("ActiveState=failed\\nJob=7\\n"),
+            manager(),
+        );
         assert!(!queued.failed());
-        let up = unit(ls("/"), printing("ActiveState=activating\\nJob=7\\n"));
+        let up = unit(
+            ls("/"),
+            printing("ActiveState=activating\\nJob=7\\n"),
+            manager(),
+        );
         assert!(up.start());
         assert!(!up.failed());
         let down = unit(
             ls("/nonexistent-sentinel-809"),
             printing("ActiveState=failed\\nJob=\\n"),
+            manager(),
         );
         assert!(!down.start());
         assert!(down.failed());
-        let silent = unit(ls("/"), ls("/nonexistent-sentinel-809"));
+        let silent = unit(ls("/"), ls("/nonexistent-sentinel-809"), manager());
         assert!(!silent.failed());
         assert!(said.lock().unwrap().is_empty());
         down.unanswered();
-        assert_eq!(*said.lock().unwrap(), [unanswered_note(1000)]);
+        assert_eq!(*said.lock().unwrap(), [unanswered_note()]);
+        let managerless = unit(
+            ls("/"),
+            printing("ActiveState=failed\\nJob=\\n"),
+            Err("z".into()),
+        );
+        assert!(!managerless.start());
+        assert_eq!(
+            *said.lock().unwrap(),
+            [unanswered_note(), no_manager_note("z")]
+        );
     }
 
     #[test]
@@ -833,10 +953,10 @@ mod tests {
     #[test]
     fn a_started_helper_that_never_answered_is_named_with_where_to_look() {
         assert_eq!(
-            unanswered_note(1000),
-            "maknae: the launch helper maknae-launch@1000.service was started and did not \
-             answer; tool launches will try again (if it keeps failing, ask an administrator to \
-             read journalctl -u maknae-launch@1000.service)"
+            unanswered_note(),
+            "maknae: the launch helper maknae-launch.service was started and did not answer; \
+             tool launches will try again (if it keeps failing, read journalctl --user -u \
+             maknae-launch.service)"
         );
     }
 

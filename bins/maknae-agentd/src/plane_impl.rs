@@ -9,7 +9,7 @@ use maknae_loop::agent::{AgentPlane, PersonaFiles, TaskTrust};
 use maknae_loop::control::ControlLink;
 use maknae_loop::keys::AgentKeys;
 use maknae_loop::plane::{LoopPlane, PlaneDial};
-use maknae_loop::reconnect::{helper_socket, NoStart, ReconnectingLauncher};
+use maknae_loop::reconnect::{agent_helper_socket, NoStart, ReconnectingLauncher};
 use maknae_vault::{AgentLogin, PlaneClient, TrustBundle, VaultError};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -159,7 +159,7 @@ pub fn connect(a: Assembly<'_>) -> Result<Connected, String> {
             eprintln!("maknae-agentd: {line}");
         }
     });
-    let launcher = ReconnectingLauncher::unconnected(helper_socket(a.owner), NoStart);
+    let launcher = ReconnectingLauncher::unconnected(agent_helper_socket(a.owner), NoStart);
     Ok(Connected {
         plane: AgentPlane::new(plane, trust, personas, note).with_launcher(launcher),
         control,

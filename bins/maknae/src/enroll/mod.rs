@@ -38,7 +38,6 @@ pub mod vault_ops;
 
 use crate::stderr::errln;
 pub(crate) use agent_access::{Host, Platform, Ran, Run};
-pub(crate) use agent_unit::{launch_unit_name, LAUNCH_TEMPLATE};
 use clap::{ArgGroup, Args, Subcommand};
 use maknae_io::program::{command, Program};
 use maknae_io::MaknaeSecret;

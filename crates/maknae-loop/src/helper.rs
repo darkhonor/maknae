@@ -47,6 +47,7 @@ const BOUNDS: Bounds = Bounds {
 /// gone, every later launch is `Lost`.
 pub struct HelperLauncher {
     socket: PathBuf,
+    peer: u32,
     bounds: Bounds,
     id: LauncherId,
     seq: AtomicU64,
@@ -55,8 +56,13 @@ pub struct HelperLauncher {
 }
 
 impl HelperLauncher {
-    /// Says `Hello` with a fresh random launcher id and waits for `Ready`.
+    /// Says `Hello` with a fresh random launcher id and waits for `Ready`. Only a helper running
+    /// as the caller's own uid is spoken to, on this and every later connection.
     pub async fn connect(socket: &Path) -> Result<HelperLauncher, LaunchError> {
+        Self::connect_as(socket, maknae_io::effective_uid()).await
+    }
+
+    async fn connect_as(socket: &Path, peer: u32) -> Result<HelperLauncher, LaunchError> {
         let mut id = [0u8; 16];
         maknae_crypto::random::fill(&mut id).map_err(|_| LaunchError::NoHelper)?;
         let id = LauncherId(id);
@@ -64,6 +70,7 @@ impl HelperLauncher {
             let mut control = UnixStream::connect(socket)
                 .await
                 .map_err(|_| LaunchError::NoHelper)?;
+            own_peer(&control, peer)?;
             write_async(&mut control, &ControlUp::Hello { launcher: id })
                 .await
                 .map_err(|_| LaunchError::NoHelper)?;
@@ -78,6 +85,7 @@ impl HelperLauncher {
             .unwrap_or(Err(LaunchError::NoHelper))?;
         Ok(HelperLauncher {
             socket: socket.to_path_buf(),
+            peer,
             bounds: BOUNDS,
             id,
             seq: AtomicU64::new(0),
@@ -153,6 +161,7 @@ impl Launcher for HelperLauncher {
             seq,
         };
         let socket = self.socket.clone();
+        let peer = self.peer;
         let bounds = self.bounds;
         let lost = Arc::clone(&self.lost);
         async move {
@@ -163,6 +172,7 @@ impl Launcher for HelperLauncher {
             let stream = UnixStream::connect(&socket)
                 .await
                 .map_err(|_| LaunchError::Lost)?;
+            own_peer(&stream, peer)?;
             let stream = written(
                 stream,
                 bounds.write,
@@ -202,6 +212,13 @@ impl Launcher for HelperLauncher {
     async fn stop_all(&mut self) {
         let through = self.last_assigned();
         self.stop(ControlUp::StopAll { through }).await;
+    }
+}
+
+fn own_peer(stream: &UnixStream, uid: u32) -> Result<(), LaunchError> {
+    match stream.peer_cred() {
+        Ok(cred) if cred.uid() == uid => Ok(()),
+        _ => Err(LaunchError::Refused),
     }
 }
 
@@ -482,6 +499,29 @@ mod tests {
         let silent = fake(None, Some(ControlDown::Done), vec![]);
         let got = HelperLauncher::connect(&silent.socket).await;
         assert_eq!(got.err(), Some(LaunchError::NoHelper));
+    }
+
+    #[tokio::test]
+    async fn a_helper_listening_as_another_uid_is_refused_on_every_connection() {
+        let f = fake(
+            Some(ControlDown::Ready),
+            Some(ControlDown::Done),
+            vec![downs([LaunchDown::Accepted])],
+        );
+        let me = maknae_io::effective_uid();
+        let got = HelperLauncher::connect_as(&f.socket, me.wrapping_add(1)).await;
+        assert_eq!(got.err(), Some(LaunchError::Refused));
+        f.seen(|s| assert!(s.opens.is_empty()));
+        let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
+        assert_eq!(l.peer, me);
+        l.peer = me.wrapping_add(1);
+        assert_eq!(
+            launch(&mut l, signed(1)).await.unwrap_err(),
+            LaunchError::Refused
+        );
+        f.seen(|s| assert!(s.opens.is_empty()));
+        l.peer = me;
+        assert!(launch(&mut l, signed(2)).await.is_ok());
     }
 
     #[tokio::test]

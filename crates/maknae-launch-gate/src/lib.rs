@@ -107,9 +107,14 @@ pub trait Launcher: Send {
     fn stop_all(&mut self) -> impl Future<Output = ()> + Send;
 }
 
-/// The socket of the helper that launches for `uid`.
-pub fn helper_socket(uid: u32) -> PathBuf {
+/// The socket of an agent's helper, a system unit.
+pub fn agent_helper_socket(uid: u32) -> PathBuf {
     PathBuf::from(format!("/run/maknae-launch/{uid}/launch.sock"))
+}
+
+/// The socket of a person's helper, a unit of their own user manager.
+pub fn person_helper_socket(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/run/user/{uid}/maknae-launch/launch.sock"))
 }
 
 /// The slot a signed `credential.delivery` entry names: `env:<NAME>` or `git-credential-file`.
@@ -147,10 +152,14 @@ mod tests {
     }
 
     #[test]
-    fn the_helper_socket_is_per_uid_under_run() {
+    fn an_agents_helper_socket_is_under_run_and_a_persons_under_their_runtime_dir() {
         assert_eq!(
-            helper_socket(990),
+            agent_helper_socket(990),
             std::path::Path::new("/run/maknae-launch/990/launch.sock")
+        );
+        assert_eq!(
+            person_helper_socket(1001),
+            std::path::Path::new("/run/user/1001/maknae-launch/launch.sock")
         );
     }
 

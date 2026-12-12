@@ -876,7 +876,7 @@ mod tests {
         assert!(!d.contains("ExecStart"), "{d}");
         assert_eq!(
             Path::new("/run/maknae-launch/990").join("launch.sock"),
-            maknae_loop::reconnect::helper_socket(990)
+            maknae_loop::reconnect::agent_helper_socket(990)
         );
     }
 

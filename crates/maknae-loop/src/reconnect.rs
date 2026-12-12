@@ -4,6 +4,7 @@ use crate::helper::HelperLauncher;
 use crate::launch::{LaunchError, LaunchInputs, Launched, Launcher};
 use maknae_io::credential::LaunchCredentials;
 use maknae_io::program::Program;
+use maknae_io::{IoError, IoKind};
 use maknae_proto::{TaskId, WireObligation};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-pub use maknae_launch_gate::helper_socket;
+pub use maknae_launch_gate::{agent_helper_socket, person_helper_socket};
 
 /// How long a reconnect waits for a helper it has just started to listen.
 pub const HELPER_START_WAIT: Duration = Duration::from_secs(10);
@@ -85,6 +86,7 @@ impl StartHelper for CommandStart {
 /// A launch in flight when the helper dies is still `Lost`.
 pub struct ReconnectingLauncher<S: StartHelper> {
     socket: PathBuf,
+    from: PathBuf,
     start: Arc<S>,
     held: Option<HelperLauncher>,
     backoff_from: Option<Instant>,
@@ -95,9 +97,26 @@ impl<S: StartHelper> ReconnectingLauncher<S> {
     pub fn unconnected(socket: PathBuf, start: S) -> Self {
         ReconnectingLauncher {
             socket,
+            from: PathBuf::from("/"),
             start: Arc::new(start),
             held: None,
             backoff_from: None,
+        }
+    }
+
+    pub fn socket(&self) -> &std::path::Path {
+        &self.socket
+    }
+
+    /// A socket that is gone is no helper; one in a directory another uid may write is refused.
+    async fn connect(&self) -> Result<HelperLauncher, LaunchError> {
+        match maknae_io::owned_socket_from(&self.from, &self.socket, maknae_io::effective_uid()) {
+            Ok(()) => HelperLauncher::connect(&self.socket).await,
+            Err(IoError::Io {
+                kind: IoKind::NotFound,
+                ..
+            }) => Err(LaunchError::NoHelper),
+            Err(_) => Err(LaunchError::Refused),
         }
     }
 
@@ -105,7 +124,7 @@ impl<S: StartHelper> ReconnectingLauncher<S> {
     /// when `may_start`; one that answers, even with a refusal, is running.
     async fn reconnect(&mut self, may_start: bool) -> Result<(), LaunchError> {
         self.held = None;
-        let first = match HelperLauncher::connect(&self.socket).await {
+        let first = match self.connect().await {
             Ok(held) => {
                 self.held = Some(held);
                 return Ok(());
@@ -131,7 +150,7 @@ impl<S: StartHelper> ReconnectingLauncher<S> {
         let mut last = LaunchError::NoHelper;
         let outcome = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match tokio::time::timeout(remaining, HelperLauncher::connect(&self.socket)).await {
+            match tokio::time::timeout(remaining, self.connect()).await {
                 Ok(Ok(held)) => {
                     self.held = Some(held);
                     return Ok(());
@@ -305,8 +324,16 @@ mod tests {
         }
     }
 
+    fn unconnected<S: StartHelper>(socket: PathBuf, start: S) -> ReconnectingLauncher<S> {
+        let from = socket.parent().unwrap().to_path_buf();
+        ReconnectingLauncher {
+            from,
+            ..ReconnectingLauncher::unconnected(socket, start)
+        }
+    }
+
     async fn open<S: StartHelper>(socket: PathBuf, start: S) -> ReconnectingLauncher<S> {
-        let mut l = ReconnectingLauncher::unconnected(socket, start);
+        let mut l = unconnected(socket, start);
         let _ = tokio::time::timeout(HELPER_START_WAIT * 4, l.reconnect(true))
             .await
             .expect("the wait ends");
@@ -471,7 +498,7 @@ mod tests {
     async fn a_helper_that_refuses_until_the_deadline_is_its_refusal_not_unanswered() {
         let (_dir, socket) = place();
         let starts = Starts::binding_as(&socket, Duration::ZERO, Mode::Refuse);
-        let mut l = ReconnectingLauncher::unconnected(socket, starts.clone());
+        let mut l = unconnected(socket, starts.clone());
         let got = tokio::time::timeout(HELPER_START_WAIT * 2, l.reconnect(true))
             .await
             .expect("the wait ends");
@@ -511,6 +538,35 @@ mod tests {
             assert_eq!(s.launches, s.hellos);
             assert_ne!(s.launches[0], first[0]);
         });
+    }
+
+    #[tokio::test]
+    async fn a_socket_whose_directory_others_may_write_is_refused_and_never_started() {
+        let (dir, socket) = place();
+        let h = scripted(&socket, Mode::Serve);
+        let mode = |m: u32| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(0o770);
+        let starts = Starts::answering(true);
+        let mut l = unconnected(socket.clone(), starts.clone());
+        assert_eq!(
+            bounded(launch(&mut l, 1)).await.unwrap_err(),
+            LaunchError::Refused
+        );
+        assert_eq!(starts.calls(), 0);
+        h.seen(|s| assert!(s.hellos.is_empty()));
+        mode(0o700);
+        assert!(bounded(launch(&mut l, 2)).await.is_ok());
+        h.seen(|s| assert_eq!(s.hellos.len(), 1));
+    }
+
+    #[test]
+    fn a_front_end_trusts_its_helper_socket_from_the_root_down() {
+        let l = ReconnectingLauncher::unconnected(PathBuf::from("/run/x/launch.sock"), NoStart);
+        assert_eq!(l.from, Path::new("/"));
+        assert_eq!(l.socket(), Path::new("/run/x/launch.sock"));
     }
 
     #[tokio::test]
@@ -662,7 +718,7 @@ mod tests {
         drop(b);
         std::fs::remove_file(&socket).unwrap();
         let (_dir, nowhere) = place();
-        let mut unconnected = ReconnectingLauncher::unconnected(nowhere, starts.clone());
+        let mut unconnected = unconnected(nowhere, starts.clone());
         bounded(unconnected.stop_task(TaskId([4; 16]))).await;
         bounded(unconnected.stop_all()).await;
         assert_eq!(starts.calls(), 0);
@@ -686,7 +742,7 @@ mod tests {
     async fn an_unconnected_launcher_connects_at_its_first_launch() {
         let (_dir, socket) = place();
         let h = scripted(&socket, Mode::Serve);
-        let mut l = ReconnectingLauncher::unconnected(socket, NoStart);
+        let mut l = unconnected(socket, NoStart);
         assert!(l.held.is_none());
         h.seen(|s| assert!(s.hellos.is_empty()));
         assert!(launch(&mut l, 1).await.is_ok());

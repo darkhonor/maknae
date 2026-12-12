@@ -756,8 +756,7 @@ pub async fn run(label: Option<String>, prompt: String) -> Result<u8, String> {
         expires_at: session.expires_at,
     };
     let euid = nix::unistd::geteuid().as_raw();
-    let installed = maknae_io::presence(std::path::Path::new(crate::enroll::LAUNCH_TEMPLATE));
-    let launcher = crate::login::run_launcher(euid, crate::login::run_start(euid, &installed));
+    let launcher = crate::login::run_launcher(euid, crate::login::host_run_start());
     let mut plane = LoopPlane::new(
         transport,
         client,

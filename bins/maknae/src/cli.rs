@@ -48,6 +48,11 @@ pub fn resolve_config_dir() -> PathBuf {
     PathBuf::from(home).join(".maknae")
 }
 
+/// Where the person's user manager keeps its runtime files.
+pub(crate) fn user_runtime_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+}
+
 /// The section registry the CLI loads its config under: `vault` (required — the CLI
 /// mints a plane leaf) + `transport` (optional — the daemon's socket path / frame cap;
 /// absent → documented defaults) + `agent` (optional — the loop's own advisory bounds,
