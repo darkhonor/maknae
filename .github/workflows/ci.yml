@@ -254,8 +254,6 @@ jobs:
         run: bash ci/gates/tests/packaging-sets/run.sh
       - name: Gate — the launch package stops every helper on erase, restarts them on upgrade and purges their state (#809)
         run: bash ci/gates/tests/launch-instances/run.sh
-      - name: Gate — the launch polkit rule lets a member start only their own helper (#809; node from the runner image)
-        run: bash ci/gates/tests/polkit-launch/run.sh
       - name: Gate — every packaged binary is a bin target, in one package only (#809)
         run: ci/gates/packaged-binaries.sh
       - name: Gate — every mktemp in the gates names its parent (macOS ignores TMPDIR otherwise)

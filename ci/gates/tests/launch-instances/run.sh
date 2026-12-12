@@ -14,14 +14,19 @@ ok()  { printf 'fixture-ok: %s\n' "$1"; pass_n=$((pass_n+1)); }
 bad() { printf 'FIXTURE-FAIL: %s\n' "$1"; fail_n=$((fail_n+1)); }
 
 mkdir "$scratch/bin"
-# SC_FAIL lists the argument strings that fail, as a|b. list-units prints SC_LEFT; show prints
-# SC_LOADSTATE (masked when unset).
+# SC_FAIL lists the argument strings that fail, as a|b. A listing of user@ units prints
+# SC_MANAGERS, any other listing SC_LEFT; show prints SC_LOADSTATE (masked when unset), and a
+# user manager's show prints SC_PERSON (inactive when unset).
 cat >"$scratch/bin/systemctl" <<'STUB'
 #!/bin/sh
 echo "systemctl $*" >>"$CALLS"
 case "|${SC_FAIL:-}|" in *"|$*|"*) echo "stub systemctl: $* failed" >&2; exit 1 ;; esac
-[ "$1" != list-units ] || printf '%b' "${SC_LEFT:-}"
-[ "$1" != show ] || printf '%s\n' "${SC_LOADSTATE-masked}"
+case "$*" in
+  list-units*"user@*.service"*) printf '%b' "${SC_MANAGERS:-}" ;;
+  list-units*) printf '%b' "${SC_LEFT:-}" ;;
+  "show "*) printf '%s\n' "${SC_LOADSTATE-masked}" ;;
+  "--user -M "*" show "*) printf '%s\n' "${SC_PERSON-inactive}" ;;
+esac
 exit 0
 STUB
 for tool in semanage semodule; do printf '#!/bin/sh\nexit 0\n' >"$scratch/bin/$tool"; done
@@ -64,7 +69,13 @@ mask='mask --runtime maknae-launch@.service'
 unmask='unmask --runtime maknae-launch@.service'
 probe='show -P LoadState maknae-launch@0.service'
 line_of() { awk -v p="systemctl $1" 'index($0, p) == 1 {print NR; exit}' "$scratch/calls"; }
-masks_or_unmasks() { grep -qE '^systemctl (un)?mask ' "$scratch/calls"; }
+masks_or_unmasks() { grep -qE '^systemctl (--global )?(un)?mask ' "$scratch/calls"; }
+gmask='--global mask --runtime maknae-launch.service'
+gunmask='--global unmask --runtime maknae-launch.service'
+managers=$'user@1000.service loaded active running User Manager for UID 1000\nuser@1002.service loaded active running User Manager for UID 1002\n'
+mlist='list-units --plain --no-legend --state=active,activating,deactivating,reloading user@*.service'
+person() { printf 'systemctl --user -M %s@ %s' "$1" "$2"; }
+first_stop() { awk '/^systemctl (--user -M [0-9]+@ )?stop /{print NR; exit}' "$scratch/calls"; }
 
 left=$'maknae-launch@1000.service loaded deactivating stop-sigterm Maknae launch helper for uid 1000\n'
 rt_left=$'maknae-launch-runtime@1000.service loaded active exited Runtime folder of the Maknae launch helper for uid 1000\n'
@@ -89,7 +100,7 @@ table() {
     && ok "$l: an instance still running aborts the erase and is named" \
     || bad "$l: instance left -> rc=$rc calls='$(calls)' err='$(err)'"
   run "$s" "$erase" || :
-  rc=0; SC_FAIL="$(sed -n 's/^systemctl \(list-units .*\)/\1/p' "$scratch/calls" | head -1)" run "$s" "$erase" || rc=$?
+  rc=0; SC_FAIL="$(sed -n 's/^systemctl \(list-units .*maknae-launch@.*\)/\1/p' "$scratch/calls" | head -1)" run "$s" "$erase" || rc=$?
   [ "$rc" -ne 0 ] && grep -q 'did not stop' "$scratch/err" \
     && ok "$l: a listing that cannot answer aborts the erase" \
     || bad "$l: failed listing -> rc=$rc calls='$(calls)' err='$(err)'"
@@ -110,7 +121,7 @@ table() {
     && ok "$l: erase masks the template before it stops a helper, and keeps the mask" \
     || bad "$l: erase mask -> rc=$rc calls='$(calls)' err='$(err)'"
   local stop_args; stop_args="$(sed -n 's/^systemctl \(stop .*\)/\1/p' "$scratch/calls" | head -1)"
-  local list_args; list_args="$(sed -n 's/^systemctl \(list-units .*\)/\1/p' "$scratch/calls" | head -1)"
+  local list_args; list_args="$(sed -n 's/^systemctl \(list-units .*maknae-launch@.*\)/\1/p' "$scratch/calls" | head -1)"
   local p
   rc=0; run "$s" "$erase" || rc=$?
   m="$(line_of "$mask")"; p="$(line_of "$probe")"; st="$(line_of 'stop ')"
@@ -126,7 +137,7 @@ table() {
       empty) SC_LOADSTATE= run "$s" "$erase" || rc=$? ;;
       query) SC_FAIL="$probe" run "$s" "$erase" || rc=$? ;;
     esac
-    [ "$rc" -ne 0 ] && called "$unmask" && ! stopped && grep -q '/etc/systemd/system outranks the runtime mask' "$scratch/err" \
+    [ "$rc" -ne 0 ] && called "$unmask" && called "$gunmask" && ! stopped && grep -q '/etc/systemd/system outranks the runtime mask' "$scratch/err" \
       || why="$why $how: rc=$rc calls='$(calls)' err='$(err)'"
   done
   [ -z "$why" ] \
@@ -155,13 +166,70 @@ table() {
     || bad "$l: upgrade mask -> $why"
 }
 
+# $1=label $2=erase-time script $3=its erase argument $4=after-install script $5..=its upgrade arguments
+persons() {
+  local l="$1" s="$2" erase="$3" post="$4" rc m st why u; shift 4
+  local up=(); for a in "$@"; do [ "$a" = - ] && up+=("") || up+=("$a"); done
+  rc=0; SC_MANAGERS="$managers" run "$s" "$erase" || rc=$?
+  m="$(line_of "$gmask")"; st="$(first_stop)"
+  [ "$rc" -eq 0 ] && [ -n "$m" ] && [ -n "$st" ] && [ "$m" -lt "$st" ] && ! called "$gunmask" \
+    && ok "$l: erase masks the person's unit for every user manager before it stops a helper" \
+    || bad "$l: person mask -> rc=$rc calls='$(calls)' err='$(err)'"
+  why=""
+  for u in 1000 1002; do
+    local r p q
+    r="$(line_of "--user -M $u@ daemon-reload")"; p="$(line_of "--user -M $u@ stop maknae-launch.service")"
+    q="$(line_of "--user -M $u@ show -P ActiveState maknae-launch.service")"
+    [ -n "$r" ] && [ -n "$p" ] && [ -n "$q" ] && [ "$m" -lt "$r" ] && [ "$r" -lt "$p" ] && [ "$p" -lt "$q" ] || why="$why uid $u"
+  done
+  [ "$rc" -eq 0 ] && [ -z "$why" ] \
+    && ok "$l: erase reloads each running user manager, stops its person's helper and reads it stopped" \
+    || bad "$l: person stop ->$why rc=$rc calls='$(calls)' err='$(err)'"
+  why=""
+  for how in running empty stop listing state; do
+    rc=0
+    case "$how" in
+      running) SC_MANAGERS="$managers" SC_PERSON=deactivating run "$s" "$erase" || rc=$? ;;
+      empty) SC_MANAGERS="$managers" SC_PERSON= run "$s" "$erase" || rc=$? ;;
+      stop) SC_MANAGERS="$managers" SC_FAIL="--user -M 1002@ stop maknae-launch.service" run "$s" "$erase" || rc=$? ;;
+      listing) SC_MANAGERS="$managers" SC_FAIL="$mlist" run "$s" "$erase" || rc=$? ;;
+      state) SC_MANAGERS="$managers" SC_FAIL="--user -M 1000@ show -P ActiveState maknae-launch.service" run "$s" "$erase" || rc=$? ;;
+    esac
+    [ "$rc" -ne 0 ] && grep -q 'did not stop' "$scratch/err" && called "$gunmask" && called "$unmask" || why="$why $how: rc=$rc calls='$(calls)' err='$(err)'"
+    case "$how" in running|empty) grep -q 'uid 1000' "$scratch/err" || why="$why $how: uid 1000 unnamed" ;; esac
+    case "$how" in listing) ;; *) [ "$(line_of "--user -M 1002@ daemon-reload")" != "$(awk '/^systemctl --user -M 1002@ daemon-reload$/{n=NR} END{print n}' "$scratch/calls")" ] \
+      || why="$why $how: the manager was not reloaded after the unmask" ;; esac
+  done
+  [ -z "$why" ] \
+    && ok "$l: a person's helper left running, a failed person stop, listing or read aborts, lifts both masks and reloads each manager" \
+    || bad "$l: person abort ->$why"
+  rc=0; SC_MANAGERS="$managers" run "$post" "${up[@]}" || rc=$?
+  why=""
+  for u in 1000 1002; do
+    local r t
+    r="$(line_of "--user -M $u@ daemon-reload")"; t="$(line_of "--user -M $u@ try-restart maknae-launch.service")"
+    [ -n "$r" ] && [ -n "$t" ] && [ "$r" -lt "$t" ] || why="$why uid $u"
+  done
+  [ "$rc" -eq 0 ] && [ -z "$why" ] && ! grep -q -- '--user -M [0-9]*@ stop' "$scratch/calls" \
+    && ok "$l: an upgrade reloads each running user manager and try-restarts its person's helper" \
+    || bad "$l: person upgrade ->$why rc=$rc calls='$(calls)' err='$(err)'"
+  rc=0; SC_MANAGERS="$managers" SC_FAIL="--user -M 1000@ try-restart maknae-launch.service" run "$post" "${up[@]}" || rc=$?
+  [ "$rc" -eq 0 ] && grep -q 'uid 1000 did not restart' "$scratch/err" && called "$(person 1002 'try-restart maknae-launch.service' | sed 's/^systemctl //')" \
+    && ok "$l: a person's helper that does not restart is named, and the rest still restart" \
+    || bad "$l: failed person restart -> rc=$rc calls='$(calls)' err='$(err)'"
+  rc=0; SC_MANAGERS="$managers" SC_FAIL="$mlist" run "$post" "${up[@]}" || rc=$?
+  [ "$rc" -eq 0 ] && grep -q 'user managers cannot be listed' "$scratch/err" \
+    && ok "$l: user managers that cannot be listed are named and do not fail the upgrade" \
+    || bad "$l: failed manager listing on upgrade -> rc=$rc calls='$(calls)' err='$(err)'"
+}
+
 rpm_postun_erase() { # $1=label $2=%postun
   local rc=0; run "$2" 0 || rc=$?
   [ "$rc" -eq 0 ] && ! restarted \
     && ok "$1: an erase restarts nothing" \
     || bad "$1: postun erase -> rc=$rc calls='$(calls)' err='$(err)'"
-  [ "$rc" -eq 0 ] && called "$unmask" \
-    && ok "$1: an erase lifts the mask once the payload is gone" \
+  [ "$rc" -eq 0 ] && called "$unmask" && called "$gunmask" \
+    && ok "$1: an erase lifts both masks once the payload is gone" \
     || bad "$1: postun unmask -> rc=$rc calls='$(calls)' err='$(err)'"
 }
 
@@ -195,11 +263,11 @@ deb_cases() { # $1=label $2=prerm $3=postinst $4=postrm
   [ "$rc" -eq 0 ] && [ -d "$root/var/lib/maknae-launch/1000" ] && [ -d "$root/run/maknae-launch" ] \
     && ok "$l: a remove keeps the helpers' state" \
     || bad "$l: remove -> rc=$rc left='$(cd "$root" && find . | tr '\n' ' ')' err='$(err)'"
-  [ "$rc" -eq 0 ] && called "$unmask" \
-    && ok "$l: an erase lifts the mask once the payload is gone" \
+  [ "$rc" -eq 0 ] && called "$unmask" && called "$gunmask" \
+    && ok "$l: an erase lifts both masks once the payload is gone" \
     || bad "$l: postrm unmask -> rc=$rc calls='$(calls)' err='$(err)'"
   rc=0; run "$3" abort-remove || rc=$?
-  [ "$rc" -eq 0 ] && called "$unmask" && ! restarted \
+  [ "$rc" -eq 0 ] && called "$unmask" && called "$gunmask" && ! restarted \
     && ok "$l: abort-remove lifts the mask" \
     || bad "$l: abort-remove -> rc=$rc calls='$(calls)' err='$(err)'"
   rm -rf -- "${root:?}"
@@ -208,7 +276,9 @@ deb_cases() { # $1=label $2=prerm $3=postinst $4=postrm
 both() { # $1=label $2=spec $3=prerm $4=postinst $5=postrm
   table "$1 rpm" "$(rpm_section "$2" '%preun -n maknae-launch')" 0 1 "$(rpm_section "$2" '%postun -n maknae-launch')" 1
   rpm_postun_erase "$1 rpm" "$(rpm_section "$2" '%postun -n maknae-launch')"
+  persons "$1 rpm" "$(rpm_section "$2" '%preun -n maknae-launch')" 0 "$(rpm_section "$2" '%postun -n maknae-launch')" 1
   table "$1 deb" "$(cat "$3")" remove upgrade "$(cat "$4")" configure 0.0.1-1
+  persons "$1 deb" "$(cat "$3")" remove "$(cat "$4")" configure 0.0.1-1
   deb_cases "$1 deb" "$(cat "$3")" "$(cat "$4")" "$(cat "$5")"
 }
 
@@ -269,5 +339,24 @@ mutant mask-check-after-stop "s/^\( *\)loaded=\"\$(systemctl show .*\$/\1loaded=
 mutant no-unreached-unmask "/the template stays masked: run/d" 'unmasked template'
 mutant no-removal-unmask-deb "/stay masked until reboot/d" 'postrm unmask' deb
 mutant no-abort-remove 's/^    abort-remove)$/    abort-remove-never)/' 'abort-remove' deb
+mutant no-person-mask '/systemctl --global mask --runtime maknae-launch.service || rc=1/d' 'person mask'
+mutant person-mask-after-stop "/systemctl --global mask --runtime maknae-launch.service || rc=1/d; s/^\( *\)\(systemctl stop 'maknae-launch@\*\.service'.*\)\$/\1systemctl --global mask --runtime maknae-launch.service || rc=1; \2/" 'person mask'
+mutant no-person-reload 's/systemctl --user -M "\$u@" daemon-reload || rc=1/:/' 'person stop'
+mutant no-person-stop 's/systemctl --user -M "\$u@" stop maknae-launch.service || rc=1/:/' 'person stop'
+mutant no-manager-parse 's/\^user@\[0-9\]+\[\.\]service\$/^user@x$/' 'person stop'
+mutant swallowed-person-stop 's/\(systemctl --user -M "\$u@" stop maknae-launch.service\) || rc=1/\1 || :/' 'person abort'
+mutant no-person-check 's/inactive|failed) ;;/inactive|failed|*) ;;/' 'person abort'
+mutant empty-state-stopped 's/inactive|failed) ;;/inactive|failed|"") ;;/' 'person abort'
+mutant swallowed-manager-listing "s/\('user@\*\.service')\"\) || rc=1/\1 || :/" 'person abort'
+mutant no-abort-reload 's/for u in \$managers; do systemctl --user -M "\$u@" daemon-reload || :; done/:/' 'person abort'
+mutant no-abort-person-unmask "/the persons' helpers stay masked: run/d" 'person abort'
+mutant no-unreached-person-unmask "/the person's unit stays masked: run/d" 'unmasked template'
+mutant no-removal-person-unmask "/the persons' helpers stay masked until reboot/d" 'postun unmask' rpm
+mutant no-removal-person-unmask-deb "/the persons' helpers stay masked until reboot/d" 'postrm unmask' deb
+mutant no-abort-remove-person-unmask "/^    abort-remove)\$/,/;;/{/--global unmask/d;}" 'abort-remove' deb
+mutant no-person-restart 's/systemctl --user -M "\$u@" try-restart maknae-launch.service/true/' 'person upgrade'
+mutant no-person-upgrade-reload 's/{ systemctl --user -M "\$u@" daemon-reload \&\& /{ /' 'person upgrade'
+mutant person-restart-fails-upgrade 's/try-restart maknae-launch.service; } || echo/try-restart maknae-launch.service; } || exit 1; echo/' 'failed person restart'
+mutant manager-listing-fails-upgrade 's/|| echo "maknae-launch: the user managers cannot be listed/|| exit 1; echo "x/' 'failed manager listing on upgrade'
 
 echo "PASS: launch-instances: $cases cases, and $muts mutants each fail their own case"

@@ -19,7 +19,7 @@ tree() {
 d="$scratch/deb"
 deb_stage() { # the launch DEB payload as build-deb.sh stages it, in $d
   local l="$t/packaging/launch"
-  rm -rf -- "${d:?}"; mkdir -p "$d/DEBIAN" "$d/usr/bin" "$d/usr/lib/systemd/system" "$d/usr/share/polkit-1/rules.d" "$d/etc/maknae-launch/keys"
+  rm -rf -- "${d:?}"; mkdir -p "$d/DEBIAN" "$d/usr/bin" "$d/usr/lib/systemd/system/user@.service.d" "$d/usr/lib/systemd/user" "$d/etc/maknae-launch/keys"
   sed -e 's/^Version:.*/Version: 9.9.9-1/' -e 's/maknae (= [^)]*)/maknae (= 9.9.9-1)/' "$l/deb/control" >"$d/DEBIAN/control"
   cp "$l/deb/postinst" "$l/deb/prerm" "$l/deb/postrm" "$d/DEBIAN/"
   echo /etc/maknae-launch/launch.yaml >"$d/DEBIAN/conffiles"
@@ -28,7 +28,8 @@ deb_stage() { # the launch DEB payload as build-deb.sh stages it, in $d
   mkdir -p "$d/usr/lib/systemd/system/maknae-launch@.service.d"
   cp "$l/deb/maknae-launch-runtime.conf" "$d/usr/lib/systemd/system/maknae-launch@.service.d/"
   cp "$l/deb/maknae-launch-runtime@.service" "$d/usr/lib/systemd/system/"
-  cp "$l/50-maknae-launch.rules" "$d/usr/share/polkit-1/rules.d/"
+  cp "$l/user/maknae-launch.service" "$d/usr/lib/systemd/user/"
+  cp "$l/user-delegate.conf" "$d/usr/lib/systemd/system/user@.service.d/50-maknae-launch.conf"
   cp "$l/deb/launch.yaml" "$d/etc/maknae-launch/launch.yaml"
 }
 deb_list() { (cd "$d" && find . \( -type f -o -type l \) | sed 's|^\.||') >"$1"; }
@@ -74,6 +75,23 @@ grep -v '^%{_unitdir}/maknae-launch@.service$' "$spec" >"$scratch/spec.nounit"
 spec_files "$scratch/spec.nounit" maknae-launch >"$scratch/launch.nounit.list"
 expect "a launch %files without its unit fails" fail "maknae-launch@.service" launch "$scratch/launch.nounit.list"
 
+grep -v '^%{_userunitdir}/maknae-launch.service$' "$spec" >"$scratch/spec.nouser"
+spec_files "$scratch/spec.nouser" maknae-launch >"$scratch/launch.nouser.list"
+expect "a launch %files without the person's user unit fails" fail "user/maknae-launch.service" launch "$scratch/launch.nouser.list"
+sed 's|^%{_userunitdir}/maknae-launch.service$|%{_unitdir}/maknae-launch.service|' "$spec" >"$scratch/spec.sysuser"
+spec_files "$scratch/spec.sysuser" maknae-launch >"$scratch/launch.sysuser.list"
+expect "the person's unit shipped as a system unit fails" fail "user/maknae-launch.service" launch "$scratch/launch.sysuser.list"
+grep -v '^/usr/lib/systemd/user/maknae-launch.service$' "$scratch/deb.list" >"$scratch/deb.nouser.list"
+expect "a DEB without the person's user unit fails" fail "user/maknae-launch.service" launch "$scratch/deb.nouser.list" deb
+for l in "$scratch/launch.list" "$scratch/deb.list"; do
+  grep -qx '/usr/lib/systemd/system/user@.service.d/50-maknae-launch.conf' "$l" \
+    && ok "${l##*/}: ships the user managers' delegation drop-in" || bad "${l##*/}: no user@.service.d/50-maknae-launch.conf"
+done
+grep -qx 'User=%i' "$t/packaging/launch/deb/maknae-launch-runtime@.service" \
+  && ok "the Debian runtime-folder unit runs as the helper's uid, not root" || bad "maknae-launch-runtime@.service has no User=%i"
+grep -qxF 'Delegate=cpu memory pids' "$t/packaging/launch/user-delegate.conf" \
+  && ok "user managers delegate cpu, memory and pids" || bad "user-delegate.conf does not delegate cpu memory pids"
+
 grep -v '^/etc/maknae-launch/launch.yaml$' "$scratch/deb.list" >"$scratch/deb.noyaml.list"
 expect "deb/launch.yaml missing from the DEB staging fails" fail "deb/launch.yaml is not in its payload" launch "$scratch/deb.noyaml.list" deb
 grep -v '^/usr/lib/systemd/system/maknae-launch-runtime@.service$' "$scratch/deb.list" >"$scratch/deb.nort.list"
@@ -82,7 +100,7 @@ cp "$t/packaging/launch/launch.yaml" "$d/etc/maknae-launch/launch.yaml"
 expect "the RPM's launch.yaml staged in the DEB fails" fail "/etc/maknae-launch/launch.yaml is not deb/launch.yaml" launch "$scratch/deb.list" deb
 deb_stage; printf 'exit 1\n' >>"$d/DEBIAN/prerm"
 expect "a staged prerm that differs from deb/prerm fails" fail "/DEBIAN/prerm is not deb/prerm" launch "$scratch/deb.list" deb
-deb_stage; sed 's/, polkitd$//' "$d/DEBIAN/control" >"$d/DEBIAN/c" && mv "$d/DEBIAN/c" "$d/DEBIAN/control"
+deb_stage; sed 's/, uidmap$//' "$d/DEBIAN/control" >"$d/DEBIAN/c" && mv "$d/DEBIAN/c" "$d/DEBIAN/control"
 expect "a staged control that drops a dependency fails" fail "/DEBIAN/control is not deb/control" launch "$scratch/deb.list" deb
 deb_stage
 expect "a stamped control is not a difference" pass "each matching its source" launch "$scratch/deb.list" deb

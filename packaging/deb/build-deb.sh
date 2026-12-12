@@ -251,16 +251,18 @@ install -D -m 0644 "$LAUNCH/deb/maknae-launch-runtime@.service" \
     "$LAUNCH_ROOT/usr/lib/systemd/system/maknae-launch-runtime@.service"
 install -D -m 0644 "$LAUNCH/deb/maknae-launch-runtime.conf" \
     "$LAUNCH_ROOT/usr/lib/systemd/system/maknae-launch@.service.d/maknae-launch-runtime.conf"
-install -D -m 0644 "$LAUNCH/50-maknae-launch.rules" \
-    "$LAUNCH_ROOT/usr/share/polkit-1/rules.d/50-maknae-launch.rules"
+install -D -m 0644 "$LAUNCH/user/maknae-launch.service" \
+    "$LAUNCH_ROOT/usr/lib/systemd/user/maknae-launch.service"
+install -D -m 0644 "$LAUNCH/user-delegate.conf" \
+    "$LAUNCH_ROOT/usr/lib/systemd/system/user@.service.d/50-maknae-launch.conf"
 install -d -m 0755 "$LAUNCH_ROOT/etc/maknae-launch" "$LAUNCH_ROOT/etc/maknae-launch/keys"
 install -m 0644 "$LAUNCH/deb/launch.yaml" "$LAUNCH_ROOT/etc/maknae-launch/launch.yaml"
 install -D -m 0644 "$HERE/copyright" "$LAUNCH_ROOT/usr/share/doc/maknae-launch/copyright"
 cat > "$LAUNCH_ROOT/usr/share/doc/maknae-launch/changelog.Debian" <<CHLOG
 maknae-launch (${VERSION}-1) stable; urgency=medium
 
-  * The per-uid launch helper, its unit template, polkit rule and site
-    launch settings (#809).
+  * The per-uid launch helper, its system and user units and site launch
+    settings (#809).
 
  -- Alex Ackerman <developer@maknae.io>  Fri, 11 Dec 2026 00:00:00 +0000
 CHLOG

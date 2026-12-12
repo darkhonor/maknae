@@ -9,6 +9,7 @@ case "$1" in
         ;;
     remove)
         systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked until reboot: run systemctl unmask --runtime maknae-launch@.service" >&2
+        systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the persons' helpers stay masked until reboot: run systemctl --global unmask --runtime maknae-launch.service" >&2
         systemctl daemon-reload 2>/dev/null || :
         ;;
 esac

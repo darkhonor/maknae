@@ -42,12 +42,13 @@ Source26:       maknae-agent-fence@.service
 Source25:       proxy.yaml
 Source27:       maknae-launch
 Source28:       maknae-launch@.service
-Source29:       50-maknae-launch.rules
+Source29:       maknae-launch.service
 Source30:       launch.yaml
 Source31:       maknae-launch.fapolicyd.trust
 Source32:       maknae_launch.te
 Source33:       maknae_launch.fc
 Source34:       maknae_launch.if
+Source35:       user-delegate.conf
 
 ExclusiveArch:  x86_64
 
@@ -99,20 +100,20 @@ Requires:       netavark
 Requires:       aardvark-dns
 Requires:       catatonit
 Requires:       container-selinux
-Requires:       polkit
 %{?selinux_requires}
 Requires(post): maknae = %{version}-%{release}
 Requires(post): policycoreutils-python-utils
 Requires(preun): systemd
-Requires(postun): policycoreutils policycoreutils-python-utils
+Requires(postun): systemd policycoreutils policycoreutils-python-utils
 Recommends:     cosign >= 2.5.0
 
 %description -n maknae-launch
 The launch helper runs as each person's and each agent's own uid and starts
 the tool containers Maknae admits, under rootless Podman. This package
-installs the helper, its systemd unit template, the polkit rule that lets a
-member of the maknae group start their own helper, and the site launch
-settings in /etc/maknae-launch.
+installs the helper, the system unit template an agent's helper runs as, the
+user unit a person's helper runs as in their own user manager, the cgroup
+controllers user managers delegate for it, and the site launch settings in
+/etc/maknae-launch.
 
 %build
 # Compile the SELinux policy via the refpolicy devel Makefile so the M4 macros
@@ -178,7 +179,8 @@ install -d -m 0755 %{buildroot}%{_localstatedir}/lib/maknae-agents
 
 install -D -m 0755 %{SOURCE27} %{buildroot}%{_bindir}/maknae-launch
 install -D -m 0644 %{SOURCE28} %{buildroot}%{_unitdir}/maknae-launch@.service
-install -D -m 0644 %{SOURCE29} %{buildroot}%{_datadir}/polkit-1/rules.d/50-maknae-launch.rules
+install -D -m 0644 %{SOURCE29} %{buildroot}%{_userunitdir}/maknae-launch.service
+install -D -m 0644 %{SOURCE35} %{buildroot}%{_unitdir}/user@.service.d/50-maknae-launch.conf
 install -D -m 0644 %{SOURCE30} %{buildroot}%{_sysconfdir}/maknae-launch/launch.yaml
 install -d -m 0755 %{buildroot}%{_sysconfdir}/maknae-launch/keys
 install -D -m 0644 %{SOURCE31} %{buildroot}%{_sysconfdir}/fapolicyd/trust.d/maknae-launch
@@ -424,17 +426,30 @@ fi
 if [ $1 -eq 0 ]; then
     rc=0
     systemctl mask --runtime 'maknae-launch@.service' || rc=1
+    systemctl --global mask --runtime maknae-launch.service || rc=1
     loaded="$(systemctl show -P LoadState 'maknae-launch@0.service')" || loaded=""
     if [ "$rc" -ne 0 ] || [ "$loaded" != masked ]; then
         systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the template stays masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+        systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the person's unit stays masked: run systemctl --global unmask --runtime maknae-launch.service" >&2
         echo "maknae-launch: the runtime mask does not reach maknae-launch@.service (LoadState ${loaded:-unknown}): a unit-file copy in /etc/systemd/system outranks the runtime mask; remove it and retry; the erase is aborted" >&2
         exit 1
     fi
+    managers="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'user@*.service')" || rc=1
+    managers="$(printf '%%s\n' "$managers" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^user@[0-9]+[.]service$/) {gsub(/[^0-9]/, "", $i); print $i; break}}')"
+    people=""
+    for u in $managers; do
+        systemctl --user -M "$u@" daemon-reload || rc=1
+        systemctl --user -M "$u@" stop maknae-launch.service || rc=1
+        state="$(systemctl --user -M "$u@" show -P ActiveState maknae-launch.service)" || rc=1
+        case "$state" in inactive|failed) ;; *) people="$people maknae-launch.service(uid $u)" ;; esac
+    done
     systemctl stop 'maknae-launch@*.service' || rc=1
     left="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'maknae-launch@*.service')" || rc=1
-    left="$(printf '%%s\n' "$left" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-launch@/) {printf "%%s%%s", s, $i; s=" "; break}}')"
+    left="$(printf '%%s\n' "$left" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-launch@/) {printf "%%s%%s", s, $i; s=" "; break}}')$people"
     if [ "$rc" -ne 0 ] || [ -n "$left" ]; then
         systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+        systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the persons' helpers stay masked: run systemctl --global unmask --runtime maknae-launch.service" >&2
+        for u in $managers; do systemctl --user -M "$u@" daemon-reload || :; done
         echo "maknae-launch: the launch helpers did not stop (${left:-the stop or the listing failed}); the erase is aborted" >&2
         exit 1
     fi
@@ -453,6 +468,10 @@ restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/
 if [ $1 -ge 1 ]; then
     systemctl daemon-reload || echo "maknae-launch: systemctl daemon-reload failed; run it by hand" >&2
     systemctl try-restart 'maknae-launch@*.service' || echo "maknae-launch: the launch helpers did not restart onto the new binary: run systemctl restart 'maknae-launch@*.service'" >&2
+    managers="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'user@*.service')" || echo "maknae-launch: the user managers cannot be listed; each person's helper keeps the old binary until it restarts" >&2
+    for u in $(printf '%%s\n' "$managers" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^user@[0-9]+[.]service$/) {gsub(/[^0-9]/, "", $i); print $i; break}}'); do
+        { systemctl --user -M "$u@" daemon-reload && systemctl --user -M "$u@" try-restart maknae-launch.service; } || echo "maknae-launch: the launch helper of uid $u did not restart onto the new binary: run systemctl --user restart maknae-launch.service as that user" >&2
+    done
 fi
 if [ $1 -eq 0 ]; then
     for l in $(semanage port -l -C | awk '$1=="maknae_relay_port_t" { for (i = 3; i <= NF; i++) { sub(",", "", $i); print $2 "/" $i } }'); do
@@ -465,6 +484,7 @@ if [ $1 -eq 0 ] && selinuxenabled && semodule -l | grep -qx maknae_launch; then
 fi
 if [ $1 -eq 0 ]; then
     systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked until reboot: run systemctl unmask --runtime maknae-launch@.service" >&2
+    systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the persons' helpers stay masked until reboot: run systemctl --global unmask --runtime maknae-launch.service" >&2
 fi
 
 %posttrans -n maknae-launch
@@ -473,7 +493,8 @@ fi
 %files -n maknae-launch
 %{_bindir}/maknae-launch
 %{_unitdir}/maknae-launch@.service
-%{_datadir}/polkit-1/rules.d/50-maknae-launch.rules
+%{_userunitdir}/maknae-launch.service
+%{_unitdir}/user@.service.d/50-maknae-launch.conf
 %dir %attr(0755,root,root) %{_sysconfdir}/maknae-launch
 %config(noreplace) %attr(0644,root,root) %{_sysconfdir}/maknae-launch/launch.yaml
 %dir %attr(0755,root,root) %{_sysconfdir}/maknae-launch/keys

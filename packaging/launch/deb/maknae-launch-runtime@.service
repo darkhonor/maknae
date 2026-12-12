@@ -7,5 +7,6 @@ StopWhenUnneeded=yes
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+User=%i
 ExecStart=/usr/bin/true
-ExecStop=/usr/bin/rm -rf --one-file-system /run/user/%i/maknae-launch
+ExecStop=/usr/bin/podman unshare /usr/bin/rm -rf --one-file-system /run/user/%i/maknae-launch

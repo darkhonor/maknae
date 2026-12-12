@@ -5,17 +5,30 @@ case "$1" in
     remove)
         rc=0
         systemctl mask --runtime 'maknae-launch@.service' || rc=1
+        systemctl --global mask --runtime maknae-launch.service || rc=1
         loaded="$(systemctl show -P LoadState 'maknae-launch@0.service')" || loaded=""
         if [ "$rc" -ne 0 ] || [ "$loaded" != masked ]; then
             systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the template stays masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+            systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the person's unit stays masked: run systemctl --global unmask --runtime maknae-launch.service" >&2
             echo "maknae-launch: the runtime mask does not reach maknae-launch@.service (LoadState ${loaded:-unknown}): a unit-file copy in /etc/systemd/system outranks the runtime mask; remove it and retry; removal is aborted" >&2
             exit 1
         fi
+        managers="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'user@*.service')" || rc=1
+        managers="$(printf '%s\n' "$managers" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^user@[0-9]+[.]service$/) {gsub(/[^0-9]/, "", $i); print $i; break}}')"
+        people=""
+        for u in $managers; do
+            systemctl --user -M "$u@" daemon-reload || rc=1
+            systemctl --user -M "$u@" stop maknae-launch.service || rc=1
+            state="$(systemctl --user -M "$u@" show -P ActiveState maknae-launch.service)" || rc=1
+            case "$state" in inactive|failed) ;; *) people="$people maknae-launch.service(uid $u)" ;; esac
+        done
         systemctl stop 'maknae-launch@*.service' 'maknae-launch-runtime@*.service' || rc=1
         left="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'maknae-launch@*.service' 'maknae-launch-runtime@*.service')" || rc=1
-        left="$(printf '%s\n' "$left" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-launch(-runtime)?@/) {printf "%s%s", s, $i; s=" "; break}}')"
+        left="$(printf '%s\n' "$left" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-launch(-runtime)?@/) {printf "%s%s", s, $i; s=" "; break}}')$people"
         if [ "$rc" -ne 0 ] || [ -n "$left" ]; then
             systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+            systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the persons' helpers stay masked: run systemctl --global unmask --runtime maknae-launch.service" >&2
+            for u in $managers; do systemctl --user -M "$u@" daemon-reload || :; done
             echo "maknae-launch: the launch helpers did not stop (${left:-the stop or the listing failed}); removal is aborted" >&2
             exit 1
         fi

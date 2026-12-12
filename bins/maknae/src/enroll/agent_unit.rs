@@ -904,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn a_debian_helpers_runtime_folder_is_removed_after_every_process_has_exited() {
+    fn a_debian_helpers_runtime_folder_is_removed_as_its_uid_after_every_process_has_exited() {
         assert_eq!(
             keyed(DEB_RUNTIME_UNIT, "Requires"),
             ["user-runtime-dir@%i.service"]
@@ -915,10 +915,10 @@ mod tests {
         );
         assert_eq!(keyed(DEB_RUNTIME_UNIT, "StopWhenUnneeded"), ["yes"]);
         assert_eq!(keyed(DEB_RUNTIME_UNIT, "RemainAfterExit"), ["yes"]);
-        assert!(keyed(DEB_RUNTIME_UNIT, "User").is_empty());
+        assert_eq!(keyed(DEB_RUNTIME_UNIT, "User"), ["%i"]);
         assert_eq!(
             keyed(DEB_RUNTIME_UNIT, "ExecStop"),
-            ["/usr/bin/rm -rf --one-file-system /run/user/%i/maknae-launch"]
+            ["/usr/bin/podman unshare /usr/bin/rm -rf --one-file-system /run/user/%i/maknae-launch"]
         );
     }
 

@@ -45,7 +45,7 @@ spec_files() {
     on && /^%(package|description|prep|build|install|check|clean|pre|post|preun|postun|pretrans|posttrans|files|changelog|verifyscript|trigger[a-z]*|filetrigger[a-z]*|transfiletrigger[a-z]*)([ \t]|$)/ { on = 0 }
     on && NF && !/^#/ {
       while (sub(/^%(dir|config|attr|ghost|doc|license|verify)(\([^)]*\))?[ \t]+/, "")) {}
-      $0 = rep($0, "%{_bindir}", "/usr/bin"); $0 = rep($0, "%{_unitdir}", "/usr/lib/systemd/system")
+      $0 = rep($0, "%{_bindir}", "/usr/bin"); $0 = rep($0, "%{_unitdir}", "/usr/lib/systemd/system"); $0 = rep($0, "%{_userunitdir}", "/usr/lib/systemd/user")
       $0 = rep($0, "%{_presetdir}", "/usr/lib/systemd/system-preset"); $0 = rep($0, "%{_sysusersdir}", "/usr/lib/sysusers.d")
       $0 = rep($0, "%{_datadir}", "/usr/share"); $0 = rep($0, "%{_libexecdir}", "/usr/libexec")
       $0 = rep($0, "%{_sysconfdir}", "/etc"); $0 = rep($0, "%{_localstatedir}", "/var")
@@ -75,8 +75,9 @@ package_set_check() {
   [ -n "$want" ] && [ "$got" = "$want" ] || {
     echo "ERROR: package $pkg: its binaries ($(echo $got)) are not exactly $manifest ($(echo $want))" >&2; return 1; }
   echo "set check: $pkg ships $(echo $got | wc -w | tr -d ' ') binary/binaries matching $manifest"
-  want="$(ls -1 "$assets" ${sub:+"$assets/$sub"} | awk '/\.(service|socket|path)$/' | sort)"
-  got="$(sed -n 's|^/usr/lib/systemd/system/\([^/]*\)$|\1|p' "$list" | sort)"
+  want="$( { ls -1 "$assets" ${sub:+"$assets/$sub"}; [ ! -d "$assets/user" ] || ls -1 "$assets/user" | sed 's|^|user/|'; } \
+    | awk '/\.(service|socket|path)$/' | sort)"
+  got="$(sed -n -e 's|^/usr/lib/systemd/system/\([^/]*\)$|\1|p' -e 's|^/usr/lib/systemd/\(user/[^/]*\)$|\1|p' "$list" | sort)"
   [ -n "$want" ] && [ "$got" = "$want" ] || {
     echo "ERROR: package $pkg: its units ($(echo $got)) are not exactly those in $assets ($(echo $want))" >&2; return 1; }
   echo "set check: $pkg ships $(echo $got | wc -w | tr -d ' ') unit(s) matching $assets"

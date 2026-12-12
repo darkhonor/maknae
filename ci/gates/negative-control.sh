@@ -5287,7 +5287,6 @@ expect_no_leak "leak/feature-resolution-pin"  "$here/feature-resolution-pin.sh"
 expect_no_leak "leak/packaged-binaries"       "$here/packaged-binaries.sh"
 expect_no_leak "leak/packaging-sets"          bash "$here/tests/packaging-sets/run.sh"
 expect_no_leak "leak/launch-instances"        bash "$here/tests/launch-instances/run.sh"
-expect_no_leak "leak/polkit-launch"           bash "$here/tests/polkit-launch/run.sh"
 
 # ---- mutation-oracle: the mutation run's oracle beyond its exit status -------
 # #301: an all-unviable `cargo mutants` run exits 0, so coverage-tiers.sh — whose
