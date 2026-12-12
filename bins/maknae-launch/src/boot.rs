@@ -673,7 +673,9 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Dirs, String
             _ => return Err(format!("unknown argument '{flag}'; {USAGE}")),
         };
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
-        *slot = Some(PathBuf::from(value));
+        if slot.replace(PathBuf::from(value)).is_some() {
+            return Err(format!("{flag} is given twice; {USAGE}"));
+        }
     }
     match (runtime, state) {
         (Some(runtime), Some(state)) => Ok(Dirs {
@@ -744,6 +746,27 @@ mod tests {
             parse_args(args(&["--config", "/c"])),
             Err(format!("unknown argument '--config'; {USAGE}"))
         );
+    }
+
+    #[test]
+    fn a_directory_given_twice_is_refused() {
+        for flag in ["--runtime-dir", "--socket-dir", "--state-dir"] {
+            let given = [
+                "--runtime-dir",
+                "/r",
+                "--state-dir",
+                "/s",
+                "--socket-dir",
+                "/k",
+                flag,
+                "/other",
+            ];
+            assert_eq!(
+                parse_args(args(&given)),
+                Err(format!("{flag} is given twice; {USAGE}")),
+                "{flag}"
+            );
+        }
     }
 
     #[test]
