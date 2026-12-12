@@ -329,7 +329,7 @@ Each item says whether ADR-0035 or ADR-0036 has settled it.
 4. The tool path: the model-facing tool and its verb (#479), the launch-shape obligation and the kernel's forward class (ADR-0035 decision 3), the Podman renderer and relay, the parity test, output redaction, and the reference image repository.
 5. The system drop-ins and the SSH connector.
 6. The credential classes, the operator documentation for credentials, and the tested-tool matrix.
-7. The launch helper's package, unit, polkit rule and SELinux domains (`maknae_launch_t`, `maknae_tool_t`), and its rows in `packaging/isolation-contract.md`: built on Linux (#809). The network fence for the agent's account and subordinate uid range is built on Linux (#566).
+7. The launch helper's package, its agent unit and person's user unit, and its SELinux domains (`maknae_launch_t`, `maknae_tool_t`), and its rows in `packaging/isolation-contract.md`: built on Linux (#809). The network fence for the agent's account and subordinate uid range is built on Linux (#566).
 8. #168 slice 3 as rescoped above, then slice 4.
 9. The Kubernetes renderer and the Maknae RuntimeClass.
 
