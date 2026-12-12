@@ -424,12 +424,18 @@ fi
 if [ $1 -eq 0 ]; then
     rc=0
     systemctl mask --runtime 'maknae-launch@.service' || rc=1
+    loaded="$(systemctl show -P LoadState 'maknae-launch@0.service')" || loaded=""
+    if [ "$rc" -ne 0 ] || [ "$loaded" != masked ]; then
+        systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the template stays masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+        echo "maknae-launch: the runtime mask does not reach maknae-launch@.service (LoadState ${loaded:-unknown}): a unit-file copy in /etc/systemd/system outranks the runtime mask; remove it and retry; the erase is aborted" >&2
+        exit 1
+    fi
     systemctl stop 'maknae-launch@*.service' || rc=1
     left="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'maknae-launch@*.service')" || rc=1
     left="$(printf '%%s\n' "$left" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-launch@/) {printf "%%s%%s", s, $i; s=" "; break}}')"
     if [ "$rc" -ne 0 ] || [ -n "$left" ]; then
         systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked: run systemctl unmask --runtime maknae-launch@.service" >&2
-        echo "maknae-launch: the launch helpers did not stop (${left:-the mask, the stop or the listing failed}); the erase is aborted" >&2
+        echo "maknae-launch: the launch helpers did not stop (${left:-the stop or the listing failed}); the erase is aborted" >&2
         exit 1
     fi
 fi

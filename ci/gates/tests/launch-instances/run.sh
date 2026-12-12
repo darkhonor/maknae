@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The launch package masks the helper template on erase before it stops every helper, aborts while
-# one still runs (lifting the mask), lifts the mask once the payload is gone, restarts every
-# running helper onto the new binary on upgrade, and a DEB purge removes the helpers' state (#809):
+# The launch package masks the helper template on erase, aborts when the mask does not reach it,
+# and only then stops every helper; it aborts while one still runs (lifting the mask), lifts the
+# mask once the payload is gone, restarts every running helper onto the new binary on upgrade, and a DEB purge removes the helpers' state (#809):
 # the rendered RPM %preun and %postun -n maknae-launch, and the DEB prerm, postinst and postrm,
 # over stub systemctl, semanage, semodule and selinuxenabled.
 set -euo pipefail
@@ -14,12 +14,14 @@ ok()  { printf 'fixture-ok: %s\n' "$1"; pass_n=$((pass_n+1)); }
 bad() { printf 'FIXTURE-FAIL: %s\n' "$1"; fail_n=$((fail_n+1)); }
 
 mkdir "$scratch/bin"
-# SC_FAIL lists the argument strings that fail, as a|b. list-units prints SC_LEFT.
+# SC_FAIL lists the argument strings that fail, as a|b. list-units prints SC_LEFT; show prints
+# SC_LOADSTATE (masked when unset).
 cat >"$scratch/bin/systemctl" <<'STUB'
 #!/bin/sh
 echo "systemctl $*" >>"$CALLS"
 case "|${SC_FAIL:-}|" in *"|$*|"*) echo "stub systemctl: $* failed" >&2; exit 1 ;; esac
 [ "$1" != list-units ] || printf '%b' "${SC_LEFT:-}"
+[ "$1" != show ] || printf '%s\n' "${SC_LOADSTATE-masked}"
 exit 0
 STUB
 for tool in semanage semodule; do printf '#!/bin/sh\nexit 0\n' >"$scratch/bin/$tool"; done
@@ -60,6 +62,7 @@ stopped() { grep -q '^systemctl stop ' "$scratch/calls"; }
 restarted() { called "try-restart maknae-launch@*.service"; }
 mask='mask --runtime maknae-launch@.service'
 unmask='unmask --runtime maknae-launch@.service'
+probe='show -P LoadState maknae-launch@0.service'
 line_of() { awk -v p="systemctl $1" 'index($0, p) == 1 {print NR; exit}' "$scratch/calls"; }
 masks_or_unmasks() { grep -qE '^systemctl (un)?mask ' "$scratch/calls"; }
 
@@ -108,15 +111,31 @@ table() {
     || bad "$l: erase mask -> rc=$rc calls='$(calls)' err='$(err)'"
   local stop_args; stop_args="$(sed -n 's/^systemctl \(stop .*\)/\1/p' "$scratch/calls" | head -1)"
   local list_args; list_args="$(sed -n 's/^systemctl \(list-units .*\)/\1/p' "$scratch/calls" | head -1)"
-  rc=0; SC_FAIL="$mask" run "$s" "$erase" || rc=$?
-  [ "$rc" -ne 0 ] && grep -q 'did not stop' "$scratch/err" \
-    && ok "$l: a failed mask aborts the erase" \
-    || bad "$l: failed mask -> rc=$rc calls='$(calls)' err='$(err)'"
+  local p
+  rc=0; run "$s" "$erase" || rc=$?
+  m="$(line_of "$mask")"; p="$(line_of "$probe")"; st="$(line_of 'stop ')"
+  [ "$rc" -eq 0 ] && [ -n "$m" ] && [ -n "$p" ] && [ -n "$st" ] && [ "$m" -lt "$p" ] && [ "$p" -lt "$st" ] \
+    && ok "$l: erase reads the template's load state after the mask and before any stop" \
+    || bad "$l: mask probe -> rc=$rc calls='$(calls)' err='$(err)'"
   local how why=""
-  for how in mask stop left listing; do
+  for how in mask loaded empty query; do
     rc=0
     case "$how" in
       mask) SC_FAIL="$mask" run "$s" "$erase" || rc=$? ;;
+      loaded) SC_LOADSTATE=loaded run "$s" "$erase" || rc=$? ;;
+      empty) SC_LOADSTATE= run "$s" "$erase" || rc=$? ;;
+      query) SC_FAIL="$probe" run "$s" "$erase" || rc=$? ;;
+    esac
+    [ "$rc" -ne 0 ] && called "$unmask" && ! stopped && grep -q '/etc/systemd/system outranks the runtime mask' "$scratch/err" \
+      || why="$why $how: rc=$rc calls='$(calls)' err='$(err)'"
+  done
+  [ -z "$why" ] \
+    && ok "$l: a template the mask does not reach aborts the erase before any stop, lifts the mask and names the /etc copy" \
+    || bad "$l: unmasked template ->$why"
+  why=""
+  for how in stop left listing; do
+    rc=0
+    case "$how" in
       stop) SC_FAIL="$stop_args" run "$s" "$erase" || rc=$? ;;
       left) SC_LEFT="$left" run "$s" "$erase" || rc=$? ;;
       listing) SC_FAIL="$list_args" run "$s" "$erase" || rc=$? ;;
@@ -238,12 +257,16 @@ mutant state-purge-on-remove 's/^    purge)$/    remove | purge)/' 'remove ->' d
 mutant no-mask "/systemctl mask --runtime 'maknae-launch@\.service'/d" 'erase mask'
 mutant mask-after-stop "/systemctl mask --runtime/d; s/^\( *\)\(systemctl stop 'maknae-launch@\*\.service'.*\)\$/\1\2; systemctl mask --runtime 'maknae-launch@.service' || rc=1/" 'erase mask'
 mutant unmask-before-stop "s/^\( *\)\(systemctl stop 'maknae-launch@\*\.service'\)/\1systemctl unmask --runtime 'maknae-launch@.service'; \2/" 'erase mask'
-mutant swallowed-mask "s/\(systemctl mask --runtime 'maknae-launch@\.service'\) || rc=1/\1 || :/" 'failed mask'
+mutant swallowed-mask "s/\(systemctl mask --runtime 'maknae-launch@\.service'\) || rc=1/\1 || :/" 'unmasked template'
 mutant no-abort-unmask "s/systemctl unmask --runtime 'maknae-launch@\.service' || echo \"maknae-launch: the launch helpers stay masked: run/: || echo \"x/" 'aborted erase'
 mutant unmask-before-checks "/systemctl unmask --runtime 'maknae-launch@\.service' || echo \"maknae-launch: the launch helpers stay masked: run/d; s/^\( *\)\(systemctl stop 'maknae-launch@\*\.service'.*\)\$/\1\2; [ \"\$rc\" -eq 0 ] || systemctl unmask --runtime 'maknae-launch@.service'/" 'aborted erase'
 mutant mask-on-upgrade "s/^case \"\$1\" in\$/systemctl mask --runtime 'maknae-launch@.service'; &/; s/^if \[ \$1 -eq 0 \]; then\$/systemctl mask --runtime 'maknae-launch@.service'; &/" 'upgrade mask'
 mutant no-removal-unmask "/stay masked until reboot/d" 'postun unmask' rpm
 mutant unmask-on-upgrade "s/^    systemctl unmask --runtime 'maknae-launch@\.service' || echo \"maknae-launch: the launch helpers stay masked until reboot/    :; fi; if true; then &/" 'upgrade mask' rpm
+mutant no-mask-check 's/\[ "\$loaded" != masked \]/false/' 'unmasked template'
+mutant swallowed-mask-query 's/|| loaded=""/|| loaded=masked/' 'unmasked template'
+mutant mask-check-after-stop "s/^\( *\)loaded=\"\$(systemctl show .*\$/\1loaded=masked/; s/^\( *\)\(systemctl stop 'maknae-launch@\*\.service'.*\)\$/\1\2; systemctl show -P LoadState 'maknae-launch@0.service' >\/dev\/null || :/" 'mask probe'
+mutant no-unreached-unmask "/the template stays masked: run/d" 'unmasked template'
 mutant no-removal-unmask-deb "/stay masked until reboot/d" 'postrm unmask' deb
 mutant no-abort-remove 's/^    abort-remove)$/    abort-remove-never)/' 'abort-remove' deb
 
