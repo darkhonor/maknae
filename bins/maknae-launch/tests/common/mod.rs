@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use maknae_io::program::{command_clean, Program};
+use maknae_launch::podman::runtime::CosignFound;
 use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -72,6 +73,18 @@ pub fn fixture_cache() -> PathBuf {
     maknae_io::session_home()
         .unwrap()
         .join(".local/share/containers/maknae-live")
+}
+
+pub fn cosign_format_flags(found: &CosignFound) -> Result<&'static [&'static str], String> {
+    match found {
+        CosignFound::Version((major, _, _)) if *major < 3 => Ok(&["--tlog-upload=false"]),
+        CosignFound::Version(_) => Ok(&[
+            "--tlog-upload=false",
+            "--use-signing-config=false",
+            "--new-bundle-format=false",
+        ]),
+        other => Err(format!("cosign version --json: {other:?}")),
+    }
 }
 
 pub fn missing_controllers(available: &str, wanted: &[&'static str]) -> Vec<&'static str> {

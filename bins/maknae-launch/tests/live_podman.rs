@@ -1,13 +1,14 @@
-//! The Podman target end to end on .58: each launch goes from `HelperLauncher` through `serve`
-//! to a real rootless container (#807). Run alone, in a unit with `Delegate=yes`.
+//! The Podman target end to end: each launch goes from `HelperLauncher` through `serve` to a
+//! real rootless container (#807). Run it alone, on a cgroup v2 host with `/usr/bin/cosign`, in a
+//! system unit with `Delegate=yes` or a user unit where `user@.service` delegates `cpu`.
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
 mod common;
 
 use common::{
-    fixture_store, private, private_named, require_controllers, runtime_paths, scratch, EndsPause,
-    FromTree, RemovedAtEnd,
+    cosign_format_flags, fixture_store, private, private_named, require_controllers, runtime_paths,
+    scratch, EndsPause, FromTree, RemovedAtEnd,
 };
 use maknae_config::{ImageChecks, KeyFormat, LaunchFile, SiteKey};
 use maknae_io::cgroup::{CgroupOps, Cgroupfs};
@@ -25,7 +26,7 @@ use maknae_launch::podman::conf::{
 use maknae_launch::podman::exec::{HostExec, HostProc};
 use maknae_launch::podman::network::PASTA_CGROUP;
 use maknae_launch::podman::render::{Baseline, PIDS_LIMIT};
-use maknae_launch::podman::runtime::REGISTRY_DROP_INS;
+use maknae_launch::podman::runtime::{cosign_version, CosignFound, REGISTRY_DROP_INS};
 use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
 use maknae_launch::podman::target::{
     Places, Podman, Site, Step, Switches, PULL_TMP, STORAGE, STORE_TMP, VOLUMES,
@@ -535,23 +536,18 @@ fn shared() -> &'static Shared {
         let git = push(GIT, "git");
         cosign(&base, &["generate-key-pair", "--output-key-prefix=site"]);
         fs::write(at("cosign/sbom.spdx.json"), SPDX).unwrap();
-        let legacy = |verb: &str| {
-            let help = cosign(&base, &[verb, "--help"]);
-            let mut flags = vec![
-                "--key=site.key",
-                "--tlog-upload=false",
-                "--allow-http-registry=true",
-                "--allow-insecure-registry=true",
-                "--yes",
-            ];
-            for v3 in ["--use-signing-config=false", "--new-bundle-format=false"] {
-                if help.contains(v3.split('=').next().unwrap()) {
-                    flags.push(v3);
-                }
-            }
-            flags
-        };
-        let (sign, attest) = (legacy("sign"), legacy("attest"));
+        let version = cosign(&base, &["version", "--json"]);
+        let mut sign = vec![
+            "--key=site.key",
+            "--allow-http-registry=true",
+            "--allow-insecure-registry=true",
+            "--yes",
+        ];
+        sign.extend(
+            cosign_format_flags(&cosign_version(version.as_bytes()))
+                .unwrap_or_else(|e| panic!("{e}")),
+        );
+        let attest = sign.clone();
         for image in [&live, &alias, &nosbom, &git] {
             let mut args = vec!["sign"];
             args.extend(&sign);
@@ -2710,4 +2706,26 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
         "the helper logged the credential"
     );
     assert!(fs::read_dir(&launches).unwrap().next().is_none());
+}
+
+#[test]
+fn cosign_format_flags_follow_the_major_version() {
+    for v in [(2, 5, 0), (2, 6, 1)] {
+        assert_eq!(
+            cosign_format_flags(&CosignFound::Version(v)).unwrap(),
+            ["--tlog-upload=false"]
+        );
+    }
+    for v in [(3, 0, 0), (3, 1, 6), (4, 0, 0)] {
+        assert_eq!(
+            cosign_format_flags(&CosignFound::Version(v)).unwrap(),
+            [
+                "--tlog-upload=false",
+                "--use-signing-config=false",
+                "--new-bundle-format=false"
+            ]
+        );
+    }
+    assert!(cosign_format_flags(&CosignFound::Unreadable).is_err());
+    assert!(cosign_format_flags(&CosignFound::Absent).is_err());
 }
