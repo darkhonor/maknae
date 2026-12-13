@@ -199,13 +199,16 @@ impl Drop for FixtureRun {
 
 pub fn store_label_problem(label: &str, store: &Path) -> Option<String> {
     let label = label.trim();
-    match label.split(':').nth(2) {
-        None | Some("container_ro_file_t" | "container_file_t") => return None,
-        Some(_) => {}
+    if let Some("container_ro_file_t" | "container_file_t") = label.split(':').nth(2) {
+        return None;
     }
-    let storage = store.parent()?.parent()?.join("storage");
+    let storage = store
+        .ancestors()
+        .nth(2)
+        .unwrap_or(Path::new("~/.local/share/containers"))
+        .join("storage");
     Some(format!(
-        "{}/overlay is {label}, not container storage, so no container can run from it; label \
+        "{}/overlay is {label:?}, not container storage, so no container can run from it; label \
          the store once, as root: semanage fcontext -a -e {} {} && restorecon -R {}",
         store.display(),
         storage.display(),
@@ -214,20 +217,28 @@ pub fn store_label_problem(label: &str, store: &Path) -> Option<String> {
     ))
 }
 
+pub fn stat_label_problem(stat: &std::process::Output, store: &Path) -> Option<String> {
+    if stat.status.success() {
+        return store_label_problem(&String::from_utf8_lossy(&stat.stdout), store);
+    }
+    let problem = store_label_problem("", store)?;
+    Some(format!(
+        "{problem} (stat: {})",
+        String::from_utf8_lossy(&stat.stderr).trim()
+    ))
+}
+
 pub fn require_store_label(store: &Path) {
     let enforcing = fs::read_to_string("/sys/fs/selinux/enforce").is_ok_and(|e| e.trim() == "1");
     if !enforcing {
         return;
     }
-    let out = Command::new("/usr/bin/stat")
+    let stat = Command::new("/usr/bin/stat")
         .args(["-c", "%C"])
         .arg(store.join("overlay"))
         .output()
         .unwrap();
-    if !out.status.success() {
-        return;
-    }
-    if let Some(problem) = store_label_problem(&String::from_utf8_lossy(&out.stdout), store) {
+    if let Some(problem) = stat_label_problem(&stat, store) {
         panic!("{problem}");
     }
 }
