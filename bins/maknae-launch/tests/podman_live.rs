@@ -3,10 +3,14 @@
 
 mod common;
 
-use common::{fixture_store, private, runtime_paths, scratch, FixtureRun, PAUSE};
+use common::{
+    fixture_store, missing_controllers, private, require_controllers, require_store_label,
+    runtime_paths, scratch, stat_label_problem, store_label_problem, FixtureRun, PAUSE,
+};
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
 use maknae_io::program::{command_clean, Program};
+use maknae_launch::boot::CONTROLLERS;
 use maknae_launch::podman::conf::{config_tree, spawn_env, ConfigEntry, SpawnDirs};
 use maknae_launch::podman::render::{render, Baseline, Layout};
 use maknae_proto::{WireAttr, WireObligation};
@@ -62,6 +66,7 @@ fn delegated_cgroup() -> String {
         .unwrap()
         .to_string();
     let dir = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
+    require_controllers(&dir);
     let leaf = dir.join("leaf");
     fs::create_dir_all(&leaf).expect("run in a systemd unit with Delegate=yes");
     for pid in fs::read_to_string(dir.join("cgroup.procs"))
@@ -70,7 +75,8 @@ fn delegated_cgroup() -> String {
     {
         let _ = fs::write(leaf.join("cgroup.procs"), pid);
     }
-    fs::write(dir.join("cgroup.subtree_control"), "+pids +memory +cpu")
+    let enable: Vec<String> = CONTROLLERS.iter().map(|c| format!("+{c}")).collect();
+    fs::write(dir.join("cgroup.subtree_control"), enable.join(" "))
         .expect("enable the delegated controllers");
     own
 }
@@ -152,6 +158,7 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
             "pull",
         );
     }
+    require_store_label(&fixture_store());
     let ctx = at("ctx");
     ok(
         store(&["build", "--quiet", &format!("--tag={ENTRY}")])
@@ -233,4 +240,84 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
     );
     assert!(!out.contains("sentinel-807-entrypoint"), "{out}");
     assert!(!out.contains("sentinel-807-cmd"), "{out}");
+}
+
+#[test]
+fn missing_controllers_names_what_the_cgroup_lacks() {
+    let want = ["cpu", "memory", "pids"];
+    assert_eq!(missing_controllers("memory pids\n", &want), vec!["cpu"]);
+    assert!(missing_controllers("cpuset cpu io memory pids\n", &want).is_empty());
+    assert_eq!(
+        missing_controllers("", &want),
+        vec!["cpu", "memory", "pids"]
+    );
+    assert_eq!(
+        missing_controllers("cpuset io memory\n", &want),
+        vec!["cpu", "pids"]
+    );
+    assert_eq!(
+        missing_controllers("memory pids\n", &CONTROLLERS),
+        vec!["cpu"]
+    );
+}
+
+#[test]
+fn a_store_label_stat_cannot_read_is_refused() {
+    use std::os::unix::process::ExitStatusExt;
+    let store = Path::new("/home/u/.local/share/containers/maknae-live/store");
+    let stat = |code: i32, stdout: &str, stderr: &str| std::process::Output {
+        status: std::process::ExitStatus::from_raw(code << 8),
+        stdout: stdout.into(),
+        stderr: stderr.into(),
+    };
+    let failed =
+        stat_label_problem(&stat(1, "", "stat: No such file or directory"), store).unwrap();
+    assert!(failed.contains("No such file or directory"), "{failed}");
+    assert!(failed.contains("as root: semanage"), "{failed}");
+    assert!(
+        stat_label_problem(&stat(1, "system_u:object_r:container_file_t:s0", ""), store).is_some()
+    );
+    assert_eq!(
+        stat_label_problem(
+            &stat(0, "system_u:object_r:container_ro_file_t:s0\n", ""),
+            store
+        ),
+        None
+    );
+}
+
+#[test]
+fn a_store_selinux_would_refuse_is_named_with_its_fix() {
+    let store = Path::new("/home/u/.local/share/containers/maknae-live/store");
+    assert_eq!(
+        store_label_problem("system_u:object_r:container_ro_file_t:s0", store),
+        None
+    );
+    for runnable in [
+        "system_u:object_r:container_file_t:s0",
+        "system_u:object_r:container_ro_file_t",
+    ] {
+        assert_eq!(store_label_problem(runnable, store), None, "{runnable}");
+    }
+    for unknown in [
+        "",
+        "?",
+        "container_ro_file_t",
+        "system_u:object_r",
+        "system_u:object_r:container_ro_file_t_x:s0",
+    ] {
+        let named = store_label_problem(unknown, store).unwrap_or_else(|| panic!("{unknown:?}"));
+        assert!(named.contains("as root: semanage"), "{named}");
+    }
+    assert!(store_label_problem("system_u:object_r:data_home_t:s0", Path::new("/")).is_some());
+    let named = store_label_problem("system_u:object_r:data_home_t:s0", store).unwrap();
+    assert!(named.contains("data_home_t"), "{named}");
+    assert!(named.contains("as root: semanage"), "{named}");
+    assert!(
+        named.contains(
+            "semanage fcontext -a -e /home/u/.local/share/containers/storage \
+             /home/u/.local/share/containers/maknae-live/store"
+        ),
+        "{named}"
+    );
 }

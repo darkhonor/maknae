@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use maknae_io::program::{command_clean, Program};
+use maknae_launch::podman::runtime::{CosignFound, COSIGN_FROM, COSIGN_MAJORS};
 use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -71,7 +72,43 @@ pub fn runtime_paths() -> maknae_config::RuntimePaths {
 pub fn fixture_cache() -> PathBuf {
     maknae_io::session_home()
         .unwrap()
-        .join(".cache/maknae-live")
+        .join(".local/share/containers/maknae-live")
+}
+
+pub fn cosign_format_flags(found: &CosignFound) -> Result<&'static [&'static str], String> {
+    match found {
+        CosignFound::Version(v) if *v < COSIGN_FROM || !COSIGN_MAJORS.contains(&v.0) => Err(
+            format!("cosign {v:?} is outside what the helper accepts (from {COSIGN_FROM:?}, majors {COSIGN_MAJORS:?})"),
+        ),
+        CosignFound::Version((2, _, _)) | CosignFound::Unreadable => Ok(&["--tlog-upload=false"]),
+        CosignFound::Version((3, _, _)) => Ok(&[
+            "--tlog-upload=false",
+            "--use-signing-config=false",
+            "--new-bundle-format=false",
+        ]),
+        other => Err(format!("cosign version --json: {other:?}")),
+    }
+}
+
+pub fn missing_controllers(available: &str, wanted: &[&'static str]) -> Vec<&'static str> {
+    let have: Vec<&str> = available.split_ascii_whitespace().collect();
+    wanted
+        .iter()
+        .copied()
+        .filter(|c| !have.contains(c))
+        .collect()
+}
+
+pub fn require_controllers(cgroup_dir: &Path) {
+    let available = fs::read_to_string(cgroup_dir.join("cgroup.controllers"))
+        .unwrap_or_else(|e| panic!("{}: {e}", cgroup_dir.display()));
+    let missing = missing_controllers(&available, &maknae_launch::boot::CONTROLLERS);
+    assert!(
+        missing.is_empty(),
+        "the suite's cgroup lacks {missing:?}: run it in a system unit with Delegate=yes, or with \
+         systemd-run --user -p Delegate=yes on a host whose user@.service delegates them (the \
+         maknae-launch package's user-delegate.conf)"
+    );
 }
 
 pub fn fixture_store() -> PathBuf {
@@ -160,6 +197,52 @@ impl Drop for FixtureRun {
     }
 }
 
+pub fn store_label_problem(label: &str, store: &Path) -> Option<String> {
+    let label = label.trim();
+    if let Some("container_ro_file_t" | "container_file_t") = label.split(':').nth(2) {
+        return None;
+    }
+    let storage = store
+        .ancestors()
+        .nth(2)
+        .unwrap_or(Path::new("~/.local/share/containers"))
+        .join("storage");
+    Some(format!(
+        "{}/overlay is {label:?}, not container storage, so no container can run from it; label \
+         the store once, as root: semanage fcontext -a -e {} {} && restorecon -R {}",
+        store.display(),
+        storage.display(),
+        store.display(),
+        store.display()
+    ))
+}
+
+pub fn stat_label_problem(stat: &std::process::Output, store: &Path) -> Option<String> {
+    if stat.status.success() {
+        return store_label_problem(&String::from_utf8_lossy(&stat.stdout), store);
+    }
+    let problem = store_label_problem("", store)?;
+    Some(format!(
+        "{problem} (stat: {})",
+        String::from_utf8_lossy(&stat.stderr).trim()
+    ))
+}
+
+pub fn require_store_label(store: &Path) {
+    let enforcing = fs::read_to_string("/sys/fs/selinux/enforce").is_ok_and(|e| e.trim() == "1");
+    if !enforcing {
+        return;
+    }
+    let stat = Command::new("/usr/bin/stat")
+        .args(["-c", "%C"])
+        .arg(store.join("overlay"))
+        .output()
+        .unwrap();
+    if let Some(problem) = stat_label_problem(&stat, store) {
+        panic!("{problem}");
+    }
+}
+
 pub fn cache(env: &Env, policy: &Path, image: &str) {
     fs::create_dir_all(fixture_store()).unwrap();
     let run = FixtureRun::open();
@@ -168,17 +251,17 @@ pub fn cache(env: &Env, policy: &Path, image: &str) {
         .args(["image", "exists", image])
         .output()
         .unwrap();
-    if held.status.success() {
-        return;
+    if !held.status.success() {
+        let out = run
+            .podman(env)
+            .args(["pull", "--quiet"])
+            .arg(format!("--signature-policy={}", policy.display()))
+            .arg(image)
+            .output()
+            .unwrap();
+        ok(out, &format!("cache {image}"));
     }
-    let out = run
-        .podman(env)
-        .args(["pull", "--quiet"])
-        .arg(format!("--signature-policy={}", policy.display()))
-        .arg(image)
-        .output()
-        .unwrap();
-    ok(out, &format!("cache {image}"));
+    require_store_label(&fixture_store());
 }
 
 /// Removes `base` once this process has exited, after removing `containers` from the store

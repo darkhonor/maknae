@@ -11,7 +11,8 @@
 mod common;
 
 use common::{
-    fixture_cache, fixture_store, label, private, private_named, runtime_paths, EndsPause, FromTree,
+    cosign_format_flags, fixture_cache, fixture_store, label, private, private_named,
+    require_controllers, runtime_paths, EndsPause, FromTree,
 };
 use maknae_config::{
     load_config, parse_launch_file, transport_from_section, LaunchFile, SectionSpec,
@@ -25,6 +26,7 @@ use maknae_launch::boot::{self, boot, GateInputs, CONTROLLERS, LAUNCHES, SOCKET}
 use maknae_launch::podman::conf::{config_tree, spawn_env, ConfigEntry, Roots, SpawnDirs};
 use maknae_launch::podman::exec::{HostExec, HostProc};
 use maknae_launch::podman::render::Baseline;
+use maknae_launch::podman::runtime::cosign_version;
 use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
 use maknae_launch::podman::target::{Places, Podman, Site as LaunchSite, Switches};
 use maknae_launch::serve::{peer_uid, serve, ServeError};
@@ -523,6 +525,7 @@ fn site() -> &'static Site {
         maknae_crypto::init().unwrap();
         let own = Cgroupfs::own().expect("a unified cgroup");
         let dir = Path::new("/sys/fs/cgroup").join(own.relative().trim_start_matches('/'));
+        require_controllers(&dir);
         let leaf = dir.join("tests");
         fs::create_dir_all(&leaf).expect("run in a systemd unit with Delegate=yes");
         for pid in fs::read_to_string(dir.join("cgroup.procs"))
@@ -694,17 +697,10 @@ fn site() -> &'static Site {
         site.cosign(&["generate-key-pair", "--output-key-prefix=site"]);
         fs::write(at("cosign/sbom.spdx.json"), SPDX).unwrap();
         let cacert = format!("--registry-cacert={}", ca.display());
-        let legacy = |verb: &str| {
-            let help = String::from_utf8(site.cosign(&[verb, "--help"])).unwrap();
-            let mut flags = vec!["--key=site.key", "--tlog-upload=false", "--yes", &cacert];
-            for v3 in ["--use-signing-config=false", "--new-bundle-format=false"] {
-                if help.contains(v3.split('=').next().unwrap()) {
-                    flags.push(v3);
-                }
-            }
-            flags
-        };
-        let (sign, attest) = (legacy("sign"), legacy("attest"));
+        let version = site.cosign(&["version", "--json"]);
+        let mut sign = vec!["--key=site.key", "--yes", &cacert];
+        sign.extend(cosign_format_flags(&cosign_version(&version)).unwrap_or_else(|e| panic!("{e}")));
+        let attest = sign.clone();
         let signed = [
             (
                 format!("{}/mirror/curl/curl@{CURL_INDEX}", site.mirror()),
