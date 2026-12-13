@@ -4,8 +4,8 @@
 mod common;
 
 use common::{
-    fixture_store, missing_controllers, private, require_controllers, runtime_paths, scratch,
-    store_label_problem, FixtureRun, PAUSE,
+    fixture_store, missing_controllers, private, require_controllers, require_store_label,
+    runtime_paths, scratch, store_label_problem, FixtureRun, PAUSE,
 };
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
@@ -158,6 +158,7 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
             "pull",
         );
     }
+    require_store_label(&fixture_store());
     let ctx = at("ctx");
     ok(
         store(&["build", "--quiet", &format!("--tag={ENTRY}")])
@@ -267,9 +268,18 @@ fn a_store_selinux_would_refuse_is_named_with_its_fix() {
         store_label_problem("system_u:object_r:container_ro_file_t:s0", store),
         None
     );
-    assert_eq!(store_label_problem("", store), None);
+    for runnable in [
+        "system_u:object_r:container_file_t:s0",
+        "system_u:object_r:container_ro_file_t",
+        "",
+        "?",
+    ] {
+        assert_eq!(store_label_problem(runnable, store), None, "{runnable}");
+    }
+    assert!(store_label_problem("system_u:object_r:container_ro_file_t_x:s0", store).is_some());
     let named = store_label_problem("system_u:object_r:data_home_t:s0", store).unwrap();
     assert!(named.contains("data_home_t"), "{named}");
+    assert!(named.contains("as root: semanage"), "{named}");
     assert!(
         named.contains(
             "semanage fcontext -a -e /home/u/.local/share/containers/storage \

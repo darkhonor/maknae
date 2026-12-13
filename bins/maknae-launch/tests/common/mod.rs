@@ -199,13 +199,14 @@ impl Drop for FixtureRun {
 
 pub fn store_label_problem(label: &str, store: &Path) -> Option<String> {
     let label = label.trim();
-    if !label.contains(":object_r:") || label.contains(":container_ro_file_t:") {
-        return None;
+    match label.split(':').nth(2) {
+        None | Some("container_ro_file_t" | "container_file_t") => return None,
+        Some(_) => {}
     }
     let storage = store.parent()?.parent()?.join("storage");
     Some(format!(
-        "{}/overlay is {label}, so no container can run from it; label the store as container \
-         storage once with: semanage fcontext -a -e {} {} && restorecon -R {}",
+        "{}/overlay is {label}, not container storage, so no container can run from it; label \
+         the store once, as root: semanage fcontext -a -e {} {} && restorecon -R {}",
         store.display(),
         storage.display(),
         store.display(),
@@ -213,7 +214,11 @@ pub fn store_label_problem(label: &str, store: &Path) -> Option<String> {
     ))
 }
 
-fn require_store_label(store: &Path) {
+pub fn require_store_label(store: &Path) {
+    let enforcing = fs::read_to_string("/sys/fs/selinux/enforce").is_ok_and(|e| e.trim() == "1");
+    if !enforcing {
+        return;
+    }
     let out = Command::new("/usr/bin/stat")
         .args(["-c", "%C"])
         .arg(store.join("overlay"))
