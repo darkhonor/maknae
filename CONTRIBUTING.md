@@ -285,6 +285,19 @@ cargo test -p maknae-launch --features test-support --test relay_live -- --ignor
 
 Run it in the same kind of transient unit. The test copies the curl image into its registries by digest, its blobs cached in `~/.local/share/containers/maknae-live/blobs`, and signs it there with a key it generates; the anonymous public registry case expects the checked pull to be refused `Image` after going through the proxy, because the public image carries no signature by that key.
 
+`installed_live.rs` drives the installed helper instead of this tree's: each case runs as a person, in a login of their own over SSH to `127.0.0.1`, so a confined person runs in their own SELinux domain, and launches through the packaged user unit's socket, so the helper runs in `maknae_launch_user_t` (a person's helper domain; an agent's and the system helper run in `maknae_launch_t`) and the `maknae_launch` module is what is measured. It runs only on a test host, as root, through its runner, `bins/maknae-launch/tests/installed_live.sh`. The host needs the branch's `maknae` and `maknae-launch` packages installed (not enrolled), SELinux enforcing, `cosign` 2.5 or later at `/usr/bin/cosign` (trusted by fapolicyd where it runs), `openssl`, `setools-console`, `audit`, `sshd` accepting key logins on `127.0.0.1`, port 5443 free on the LAN address, and access to `quay.io` and Docker Hub. It works on a host with `/home`, `/tmp` and `/var/tmp` mounted `noexec` and fapolicyd enforcing: run the runner with `bash`, and keep the test binary outside those mounts. The runner:
+
+- `up <test binary>`: stops `maknaed`, makes the accounts `t828u` (`unconfined_u`), `t828user` (`user_u`) and `t828staff` (`staff_u`) with a login key of its own (ECDSA P-384, which a FIPS-mode host accepts), runs a TLS registry as the rootless account `t828reg` under a CA it adds to the host trust store, pushes the curl image signed by a cosign key it makes and again unsigned, installs that key and a site `launch.yaml` that requires signatures (and admits unencrypted swap, which test hosts often have), and starts the packaged `maknae-proxy` against a stand-in kernel (the test binary's `serve_the_stand_in_kernel`, run as `_maknae` in `maknaed_t`) that admits every connection to the registry;
+- `run [account...]`: turns dontaudit off, runs the suite as each account with its store emptied first, and fails on any denial naming a `maknae` type that the policy does not itself silence for exactly that access; denials of the stand-in (`maknaed_t`) are listed apart, and so is the refusal of the case that tries a direct connection from a tool (`maknae_tool_t`'s own TCP `bind` or `name_connect`); it also fails if the stand-in saw no tool connection through `maknae-proxy`; dontaudit is restored on exit;
+- `down`: removes all of it and restores what `up` changed; `selftest` checks the denial filter.
+
+```bash
+cargo test -p maknae-launch --features test-support --test installed_live --no-run
+sudo bins/maknae-launch/tests/installed_live.sh up target/debug/deps/installed_live-<hash>
+sudo bins/maknae-launch/tests/installed_live.sh run
+sudo bins/maknae-launch/tests/installed_live.sh down
+```
+
 The `maknae_launch` SELinux module has its own policy test, `ci/gates/tests/selinux-launch-policy/run.sh`. It is not in CI. It needs root on an SELinux Enterprise Linux host with `selinux-policy-devel`, `setools-console` and `policycoreutils` installed. It builds `maknae.pp` and `maknae_launch.pp` and installs them into a scratch copy of the host's policy store (`semodule -p`), never the live one. It then checks the module's types, file contexts, allow rules and neverallows over the whole policy, and proves that each neverallow trips on a violating rule. Run it on both approved Rocky hosts before pushing a change to `packaging/launch/maknae_launch.*`:
 
 ```bash

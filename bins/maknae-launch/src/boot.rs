@@ -158,7 +158,7 @@ pub fn selinux(enforce: &Path) -> Result<bool, BootError> {
 }
 
 /// The labels a helper under SELinux gives its containers, from its own context in `attr`.
-pub fn container_label(selinux: bool, attr: &Path) -> Result<Vec<String>, String> {
+pub fn container_label(selinux: bool, attr: &Path, agent: bool) -> Result<Vec<String>, String> {
     if !selinux {
         return Ok(Vec::new());
     }
@@ -176,7 +176,7 @@ pub fn container_label(selinux: bool, attr: &Path) -> Result<Vec<String>, String
             attr.display()
         )
     })?;
-    crate::podman::render::tool_label(context)
+    crate::podman::render::tool_label(context, agent)
 }
 
 pub fn boot(
@@ -832,22 +832,28 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().canonicalize().unwrap();
         let attr = dir.join("current");
-        assert_eq!(container_label(false, &attr), Ok(Vec::new()));
-        assert!(container_label(true, &attr).is_err());
-        std::fs::write(&attr, b"staff_u:staff_r:maknae_launch_t:s0-s0:c0.c1023\0").unwrap();
+        assert_eq!(container_label(false, &attr, false), Ok(Vec::new()));
+        assert!(container_label(true, &attr, false).is_err());
+        std::fs::write(
+            &attr,
+            b"staff_u:staff_r:maknae_launch_user_t:s0-s0:c0.c1023\0",
+        )
+        .unwrap();
         assert_eq!(
-            container_label(true, &attr),
-            Ok(
-                crate::podman::render::tool_label("staff_u:staff_r:maknae_launch_t:s0-s0:c0.c1023")
-                    .unwrap()
+            container_label(true, &attr, false),
+            Ok(crate::podman::render::tool_label(
+                "staff_u:staff_r:maknae_launch_user_t:s0-s0:c0.c1023",
+                false
             )
+            .unwrap())
         );
-        assert_eq!(container_label(false, &attr), Ok(Vec::new()));
+        assert!(container_label(true, &attr, true).is_err());
+        assert_eq!(container_label(false, &attr, false), Ok(Vec::new()));
         std::fs::write(&attr, b"staff_u:staff_r:staff_t:s0").unwrap();
-        let e = container_label(true, &attr).unwrap_err();
+        let e = container_label(true, &attr, false).unwrap_err();
         assert!(e.contains("staff_t"), "{e}");
         std::fs::write(&attr, [0xff, 0xfe]).unwrap();
-        let e = container_label(true, &attr).unwrap_err();
+        let e = container_label(true, &attr, false).unwrap_err();
         assert!(e.contains("not UTF-8"), "{e}");
         assert!(e.contains(attr.to_str().unwrap()), "{e}");
     }

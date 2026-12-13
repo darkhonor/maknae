@@ -161,6 +161,10 @@ impl Rig {
         self.ca.trust()
     }
 
+    pub fn ca_pem(&self) -> &str {
+        self.ca.pem()
+    }
+
     pub fn trust_domain(&self) -> &'static str {
         TRUST_DOMAIN
     }
