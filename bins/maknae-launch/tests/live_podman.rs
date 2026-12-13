@@ -2732,6 +2732,9 @@ fn cosign_format_flags_follow_the_major_version() {
             "{v:?}"
         );
     }
-    assert!(cosign_format_flags(&CosignFound::Unreadable).is_err());
+    assert_eq!(
+        cosign_format_flags(&CosignFound::Unreadable).unwrap(),
+        ["--tlog-upload=false"]
+    );
     assert!(cosign_format_flags(&CosignFound::Absent).is_err());
 }

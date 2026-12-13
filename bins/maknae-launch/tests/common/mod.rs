@@ -80,7 +80,7 @@ pub fn cosign_format_flags(found: &CosignFound) -> Result<&'static [&'static str
         CosignFound::Version(v) if *v < COSIGN_FROM || !COSIGN_MAJORS.contains(&v.0) => Err(
             format!("cosign {v:?} is outside what the helper accepts (from {COSIGN_FROM:?}, majors {COSIGN_MAJORS:?})"),
         ),
-        CosignFound::Version((2, _, _)) => Ok(&["--tlog-upload=false"]),
+        CosignFound::Version((2, _, _)) | CosignFound::Unreadable => Ok(&["--tlog-upload=false"]),
         CosignFound::Version((3, _, _)) => Ok(&[
             "--tlog-upload=false",
             "--use-signing-config=false",
