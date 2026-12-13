@@ -66,7 +66,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     let tmpfs = maknae_io::is_tmpfs(&runtime_dir).map_err(|e| e.to_string())?;
     let selinux =
         boot::selinux(Path::new(maknae_io::SELINUX_ENFORCE)).map_err(|e| e.to_string())?;
-    let label = boot::container_label(selinux, Path::new(OWN_CONTEXT))?;
+    let label = boot::container_label(selinux, Path::new(OWN_CONTEXT), is_agent)?;
     let swaps = maknae_io::active_swaps().map_err(|e| e.to_string())?;
     let booted = boot::boot(
         &dirs.runtime,

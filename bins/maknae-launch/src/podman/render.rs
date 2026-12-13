@@ -588,11 +588,15 @@ pub const TOOL_LABEL: &str = "--security-opt=label=type:maknae_tool_t";
 /// The container label for a helper whose own SELinux context is `context`: an agent's helper
 /// (`system_u`) labels by type alone; a person's keeps their SELinux user and role, and a
 /// single-level range without categories, so the tool never runs outside the person's clearance.
-pub fn tool_label(context: &str) -> Result<Vec<String>, String> {
+/// An agent's helper runs in `maknae_launch_t`, a person's in `maknae_launch_user_t` (#833).
+pub fn tool_label(context: &str, agent: bool) -> Result<Vec<String>, String> {
+    let domain = if agent {
+        "maknae_launch_t"
+    } else {
+        "maknae_launch_user_t"
+    };
     let bad = || {
-        format!(
-            "the helper's SELinux context {context:?} is not <user>:<role>:maknae_launch_t:<range>"
-        )
+        format!("the helper's SELinux context {context:?} is not <user>:<role>:{domain}:<range>")
     };
     let ctx = context.trim_end_matches(['\0', '\n']);
     let mut parts = ctx.splitn(4, ':');
@@ -602,7 +606,7 @@ pub fn tool_label(context: &str) -> Result<Vec<String>, String> {
         return Err(bad());
     };
     let name = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if !(name(user) && name(role)) || kind != "maknae_launch_t" || !mls_range(range) {
+    if !(name(user) && name(role)) || kind != domain || !mls_range(range) {
         return Err(bad());
     }
     if user == "system_u" {
@@ -1168,7 +1172,7 @@ mod tests {
         for (ob, base, placement, masks) in fixtures() {
             for label in [
                 vec![LABEL.to_string()],
-                tool_label("user_u:user_r:maknae_launch_t:s0").unwrap(),
+                tool_label("user_u:user_r:maknae_launch_user_t:s0", false).unwrap(),
                 Vec::new(),
             ] {
                 let base = Baseline {
@@ -1210,11 +1214,14 @@ mod tests {
     fn a_persons_tool_label_keeps_their_selinux_user_and_role() {
         let t = |s: &str| s.to_string();
         assert_eq!(
-            tool_label("system_u:system_r:maknae_launch_t:s0\0"),
+            tool_label("system_u:system_r:maknae_launch_t:s0\0", true),
             Ok(vec![t(TOOL_LABEL)])
         );
         assert_eq!(
-            tool_label("staff_u:staff_r:maknae_launch_t:s0-s0:c0.c1023\0"),
+            tool_label(
+                "staff_u:staff_r:maknae_launch_user_t:s0-s0:c0.c1023\0",
+                false
+            ),
             Ok(vec![
                 t("--security-opt=label=user:staff_u"),
                 t("--security-opt=label=role:staff_r"),
@@ -1222,7 +1229,10 @@ mod tests {
             ])
         );
         assert_eq!(
-            tool_label("unconfined_u:unconfined_r:maknae_launch_t:s0-s0:c0.c1023\n"),
+            tool_label(
+                "unconfined_u:unconfined_r:maknae_launch_user_t:s0-s0:c0.c1023\n",
+                false
+            ),
             Ok(vec![
                 t("--security-opt=label=user:unconfined_u"),
                 t("--security-opt=label=role:unconfined_r"),
@@ -1230,7 +1240,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            tool_label("user_u:user_r:maknae_launch_t:s0"),
+            tool_label("user_u:user_r:maknae_launch_user_t:s0", false),
             Ok(vec![
                 t("--security-opt=label=user:user_u"),
                 t("--security-opt=label=role:user_r"),
@@ -1239,7 +1249,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            tool_label("user_u:user_r:maknae_launch_t:s1-s2")
+            tool_label("user_u:user_r:maknae_launch_user_t:s1-s2", false)
                 .unwrap()
                 .last(),
             Some(&t("--security-opt=label=level:s1"))
@@ -1248,6 +1258,7 @@ mod tests {
             "",
             "unconfined",
             "staff_u:staff_r:maknae_launch_t",
+            "staff_u:staff_r:maknae_launch_user_t",
             "staff_u:staff_r:staff_t:s0",
             "a,b:staff_r:maknae_launch_t:s0",
             "staff_u:sta ff_r:maknae_launch_t:s0",
@@ -1256,8 +1267,20 @@ mod tests {
             "staff_u:staff_r:maknae_launch_t:s0:c0.x",
             "staff_u:staff_r:maknae_launch_t:s0:x.c1",
         ] {
-            assert!(tool_label(bad).is_err(), "{bad:?}");
+            for agent in [true, false] {
+                assert!(tool_label(bad, agent).is_err(), "{bad:?}");
+            }
         }
+    }
+
+    #[test]
+    fn each_helper_runs_only_in_its_own_domain() {
+        assert!(tool_label("system_u:system_r:maknae_launch_user_t:s0", true).is_err());
+        assert!(tool_label("staff_u:staff_r:maknae_launch_t:s0-s0:c0.c1023", false).is_err());
+        assert!(tool_label("unconfined_u:unconfined_r:maknae_launch_t:s0", false).is_err());
+        assert!(tool_label("staff_u:staff_r:maknae_launch_user_t:s0", true).is_err());
+        assert!(tool_label("system_u:system_r:maknae_launch_t:s0", true).is_ok());
+        assert!(tool_label("staff_u:staff_r:maknae_launch_user_t:s0", false).is_ok());
     }
 
     #[test]
