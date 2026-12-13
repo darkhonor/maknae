@@ -31,6 +31,10 @@ impl TestCa {
         }
     }
 
+    pub fn pem(&self) -> &str {
+        &self.pem
+    }
+
     pub fn trust(&self) -> Arc<TrustBundle> {
         TrustBundle::from_pins(&[&CaBundle {
             root_der: self.der.clone(),
