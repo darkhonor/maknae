@@ -380,7 +380,7 @@ pub fn spawn_env(dirs: &SpawnDirs) -> Vec<(&'static str, OsString)> {
     let config = |rel: &str| dirs.config.join(rel).into_os_string();
     vec![
         ("HOME", dirs.config.clone().into_os_string()),
-        ("XDG_CONFIG_HOME", dirs.config.clone().into_os_string()),
+        ("XDG_CONFIG_HOME", config(".config")),
         ("XDG_RUNTIME_DIR", dirs.runtime.clone().into_os_string()),
         ("TMPDIR", dirs.tmp.clone().into_os_string()),
         ("PATH", OsString::from(SPAWN_PATH)),
@@ -685,6 +685,25 @@ mod tests {
     }
 
     #[test]
+    fn every_podman_reads_the_signature_storage_config_the_helper_writes() {
+        let dirs = SpawnDirs {
+            config: PathBuf::from("/run/maknae-launch/1001/l-1/config"),
+            runtime: PathBuf::from("/run/maknae-launch/1001/l-1/xdg"),
+            tmp: PathBuf::from("/run/maknae-launch/1001/l-1/tmp"),
+        };
+        let env: BTreeMap<_, _> = spawn_env(&dirs).into_iter().collect();
+        let written = dirs.config.join(REGISTRIES_D);
+        assert_eq!(
+            PathBuf::from(&env["HOME"]).join(".config/containers/registries.d/default.yaml"),
+            written
+        );
+        assert_eq!(
+            PathBuf::from(&env["XDG_CONFIG_HOME"]).join("containers/registries.d/default.yaml"),
+            written
+        );
+    }
+
+    #[test]
     fn the_per_user_registry_drop_ins_are_inside_the_generated_config_and_never_written() {
         let dirs = SpawnDirs {
             config: PathBuf::from("/run/maknae-launch/1001/l-1/config"),
@@ -983,7 +1002,7 @@ mod tests {
             .collect();
         let want: Vec<(&str, String)> = [
             ("HOME", c.to_string()),
-            ("XDG_CONFIG_HOME", c.to_string()),
+            ("XDG_CONFIG_HOME", format!("{c}/.config")),
             (
                 "XDG_RUNTIME_DIR",
                 "/run/maknae-launch/1000/l-1/xdg".to_string(),
