@@ -144,11 +144,24 @@ up() {
   say "up: $(tr '\n' ' ' <"$state/env")"
 }
 
+# $1: one sesearch output line. True for a dontaudit that is unconditional, or whose
+# single-boolean condition holds on this host.
+rule_active() {
+  local expr branch state
+  [[ "$1" =~ ^dontaudit\  ]] || return 1
+  [[ "$1" =~ \]:(True|False) ]] || return 0
+  branch="${BASH_REMATCH[1]}"
+  [[ "$1" =~ \[\ ([a-z0-9_]+)\ \]: ]] || return 1
+  expr="${BASH_REMATCH[1]}"
+  state="$(getsebool "$expr" 2>/dev/null | awk '{print $3}')"
+  { [ "$branch" = True ] && [ "$state" = on ]; } || { [ "$branch" = False ] && [ "$state" = off ]; }
+}
+
 # stdin: audit records. Fails on a denial that touches a maknae type unless $1 dontaudits
 # exactly that source, target, class and permission, or it is the direct-connection probe's
 # refusal: a tool's own tcp_socket bind or name_connect.
 avc_check() {
-  local pol="$1" fail=0 line st tt cls perms p rule
+  local pol="$1" fail=0 line st tt cls perms p rule out l
   while IFS= read -r line; do
     case "$line" in *denied*|*SELINUX_ERR*) ;; *) continue ;; esac
     st="$(sed -nE 's/.* scontext=[^:]+:[^:]+:([^: ]+).*/\1/p' <<<"$line")"
@@ -172,7 +185,11 @@ avc_check() {
         echo "probe: $st $tt:$cls $p"
         continue
       fi
-      rule="$(sesearch "$pol" --dontaudit -s "$st" -t "$tt" -c "$cls" -p "$p" 2>/dev/null | head -1)"
+      out="$(sesearch "$pol" --dontaudit -s "$st" -t "$tt" -c "$cls" -p "$p" 2>&1)" || {
+        echo "DENIED: sesearch could not query $st $tt:$cls $p: $out"; fail=1; continue
+      }
+      rule=""
+      while IFS= read -r l; do rule_active "$l" && { rule="$l"; break; }; done <<<"$out"
       if [ -n "$rule" ]; then
         echo "silenced: $st $tt:$cls $p by '$rule'"
       else
@@ -202,6 +219,15 @@ selftest() {
   if avc_check "$pol" <<<'type=SELINUX_ERR msg=audit(1.0:3): op=security_compute_sid invalid_context="staff_u:object_r:maknae_launch_t:s0"' >/dev/null; then
     die "selftest: a SELINUX_ERR naming maknae passed the check"
   fi
+  if avc_check /nonexistent/policy <<<"$silenced" >/dev/null; then die "selftest: a policy sesearch cannot read silenced a denial"; fi
+  rule_active 'dontaudit domain var_log_t:dir read;' || die "selftest: an unconditional dontaudit was not taken"
+  rule_active 'Invalid policy: policy version not supported' && die "selftest: an error line was taken as a rule"
+  local b on off
+  b=domain_can_mmap_files
+  if [ "$(getsebool "$b" | awk '{print $3}')" = on ]; then on=True off=False; else on=False off=True; fi
+  rule_active "dontaudit domain var_log_t:dir write; [ $b ]:$on" || die "selftest: a dontaudit its boolean enables was not taken"
+  rule_active "dontaudit domain var_log_t:dir write; [ $b ]:$off" && die "selftest: a dontaudit its boolean disables was taken"
+  rule_active "dontaudit domain var_log_t:dir write; [ $b && $b ]:$on" && die "selftest: a compound condition was taken"
   window "13/45/2026 99:00:00" "$pol" >/dev/null && die "selftest: an unreadable window passed" || :
   window "$(date +%x) $(date +%T)" "$pol" >/dev/null || die "selftest: an empty window failed"
   say "selftest: pass"
