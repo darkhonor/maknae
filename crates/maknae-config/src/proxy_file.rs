@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 pub const PROXY_FILE: &str = "proxy.yaml";
+pub const PROXY_PATH: &str = "/etc/maknae/proxy.yaml";
 
 const TOP_KEYS: [&str; 6] = [
     "listen",
@@ -316,6 +317,11 @@ mod tests {
             Err(ConfigError::InvalidProxyFile(m)) => m,
             other => panic!("expected InvalidProxyFile, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn proxy_path_is_absolute_and_under_etc_maknae() {
+        assert_eq!(Path::new(PROXY_PATH), Path::new("/etc/maknae").join(PROXY_FILE));
     }
 
     #[test]

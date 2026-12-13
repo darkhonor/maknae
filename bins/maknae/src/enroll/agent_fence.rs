@@ -53,9 +53,9 @@ pub(crate) struct RealHostFacts;
 
 impl HostFacts for RealHostFacts {
     fn proxy_listen(&self) -> Result<Vec<SocketAddr>, EnrollError> {
-        maknae_config::load_proxy_file(Path::new(maknae_config::PROXY_FILE))
+        maknae_config::load_proxy_file(Path::new(maknae_config::PROXY_PATH))
             .map(|p| p.listen)
-            .map_err(|e| refused("proxy", format!("{}: {e}", maknae_config::PROXY_FILE)))
+            .map_err(|e| refused("proxy", format!("{}: {e}", maknae_config::PROXY_PATH)))
     }
 
     fn subuids(&self, account: &str, uid: u32) -> Result<Vec<RangeInclusive<u32>>, EnrollError> {
@@ -254,6 +254,18 @@ pub(crate) mod tests {
     use super::super::agent_access::Ran;
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn the_real_host_reads_the_proxy_file_by_its_absolute_path() {
+        match RealHostFacts.proxy_listen() {
+            Ok(_) => {}
+            Err(EnrollError::FenceInput { what, detail }) => {
+                assert_eq!(what, "proxy");
+                assert!(detail.contains("/etc/maknae/proxy.yaml"), "{detail}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
 
     pub(crate) fn hobi() -> AgentId {
         AgentId::parse("hobi").unwrap()

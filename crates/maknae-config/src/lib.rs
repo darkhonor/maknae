@@ -195,7 +195,7 @@ pub use proxy_cfg::{
 };
 pub use proxy_file::{
     load_proxy_file, proxy_file_from_document, ProxyBounds, ProxyCapacity, ProxyFile,
-    ProxyUpstream, PROXY_FILE,
+    ProxyUpstream, PROXY_FILE, PROXY_PATH,
 };
 pub use registries::{
     image_registry, registries_from_value, validate_image_ref, Endpoint, Registries, RegistryTls,
