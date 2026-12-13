@@ -72,7 +72,7 @@ pub(crate) fn agent_wants_launch(uid: u32) -> String {
 pub(crate) fn launch_binds_agent(agent: &AgentId, home: &str) -> String {
     let id = agent.as_str();
     format!(
-        "[Unit]\nBindsTo={}\nRequires=maknae-agent-fence@{id}.service\nAfter=maknae-agent-fence@{id}.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths={home}\nEnvironment=MAKNAE_LAUNCH_FLAGS=--no-idle-exit\n",
+        "[Unit]\nBindsTo={}\nRequires=maknae-agent-fence@{id}.service\nAfter=maknae-agent-fence@{id}.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths={home}\nEnvironment=MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent {id}\n",
         unit_name(agent)
     )
 }
@@ -839,13 +839,13 @@ mod tests {
             "After=maknae-agent-fence@hobi.service",
             "Restart=always",
             "StartLimitBurst=5",
-            "Environment=MAKNAE_LAUNCH_FLAGS=--no-idle-exit",
+            "Environment=MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi",
         ] {
             assert!(d.contains(line), "{line}");
         }
         assert_eq!(
             d,
-            "[Unit]\nBindsTo=maknae-agent@hobi.service\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths=/home/hobi-svc\nEnvironment=MAKNAE_LAUNCH_FLAGS=--no-idle-exit\n"
+            "[Unit]\nBindsTo=maknae-agent@hobi.service\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths=/home/hobi-svc\nEnvironment=MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi\n"
         );
     }
 

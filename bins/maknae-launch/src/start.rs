@@ -53,10 +53,10 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         .ok_or_else(|| format!("uid {uid} has no account"))?;
     let agents_gid = maknae_io::maknae_agents_gid().map_err(|e| e.to_string())?;
     let is_agent = boot::is_agent(&account, agents_gid);
-    let agents = match is_agent {
-        true => boot::agent_uids(maknae_config::load_agents(config_dir)),
-        false => Ok(Default::default()),
-    };
+    let agents = Ok(boot::agent_map(is_agent, uid, dirs.agent.as_ref(), |id| {
+        maknae_config::load_agent_enrollment(config_dir, id)
+    })
+    .map_err(|e| e.to_string())?);
     let source = boot::trust_source(is_agent, uid, &agents, maknae_io::session_home())
         .map_err(|e| e.to_string())?;
     let inputs = boot::trust_inputs(&source, config_dir, maknae_config::load_agent_client)
