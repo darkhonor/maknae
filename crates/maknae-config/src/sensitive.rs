@@ -894,6 +894,8 @@ mod tests {
                 "/proc/thread-self/environ",
                 "/run/user/1000/keyring/control",
                 "/tmp/krb5cc_1000",
+                "/run/maknae-launch/1000/launch.sock",
+                "/var/lib/maknae-launch/1000/containers/storage.conf",
             ] {
                 assert!(
                     matches!(at(&l, path, h, fold), Ok(Some(_))),
@@ -919,6 +921,19 @@ mod tests {
                 matches!(at(&l, path, Some("/Users/u"), Fold::Case), Ok(Some(_))),
                 "{path}"
             );
+        }
+        for home in ["/home/u", "/var/home/u", "/srv/people/u"] {
+            for rel in [
+                ".local/state/maknae-launch",
+                ".local/state/maknae-launch/storage/overlay/l/diff/usr/bin/gh",
+                ".local/state/maknae-launch/seen-ids",
+            ] {
+                let path = format!("{home}/{rel}");
+                assert!(
+                    matches!(at(&l, &path, Some(home), Fold::None), Ok(Some(_))),
+                    "{path}: a person's helper state is protected wherever their home is"
+                );
+            }
         }
         for e in l.entries() {
             assert!(

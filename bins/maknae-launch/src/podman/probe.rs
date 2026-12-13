@@ -1,8 +1,8 @@
 //! Reads the host's container runtime through the clean environment, with explicit roots.
 use super::conf::{spawn_env, Roots, SpawnDirs};
 use super::runtime::{
-    cosign_version, podman_info, podman_version, registry_drop_in, DropIns, RuntimeFacts,
-    RuntimeRefusal, Version,
+    cosign_version, podman_info, podman_version, registry_drop_in, CosignFound, DropIns,
+    RuntimeFacts, RuntimeRefusal,
 };
 use super::seam::{output_within, Bounded, Exec, ExecSpec};
 use maknae_io::program::Program;
@@ -77,19 +77,19 @@ async fn run(exec: &dyn Exec, spec: ExecSpec, what: &'static str) -> Result<Vec<
 pub(crate) async fn cosign_present(
     exec: &dyn Exec,
     dirs: &SpawnDirs,
-) -> Result<Option<Version>, RuntimeError> {
+) -> Result<CosignFound, RuntimeError> {
     const WHAT: &str = "cosign version";
     let out = match output_within(exec, cosign(dirs), PROBE_TIMEOUT).await {
-        Err(Bounded::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(Bounded::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(CosignFound::Absent)
+        }
         Err(e) => return Err(RuntimeError::Run(WHAT, e)),
         Ok(out) => out,
     };
     if !out.success() {
         return Err(RuntimeError::Failed(WHAT, out.code));
     }
-    cosign_version(&out.stdout)
-        .map(Some)
-        .ok_or(RuntimeError::Unreadable(WHAT))
+    Ok(cosign_version(&out.stdout))
 }
 
 pub async fn probe(
@@ -116,7 +116,7 @@ pub async fn probe(
     let info = podman_info(&info).ok_or(RuntimeError::Unreadable("podman info"))?;
     let cosign = match cosign {
         true => cosign_present(exec, dirs).await?,
-        false => None,
+        false => CosignFound::Absent,
     };
     Ok(RuntimeFacts {
         version,
@@ -189,7 +189,7 @@ mod tests {
                 euid: maknae_io::effective_uid(),
                 cgroup_v2: true,
                 subordinate_ids: true,
-                cosign: Some((3, 1, 6)),
+                cosign: CosignFound::Version((3, 1, 6)),
                 registry_drop_in: None,
             }
         );
@@ -226,7 +226,7 @@ mod tests {
         let facts = probe(&exec, &dirs(), &roots(), &absent(), false)
             .await
             .unwrap();
-        assert_eq!(facts.cosign, None);
+        assert_eq!(facts.cosign, CosignFound::Absent);
         assert!(exec.calls().iter().all(|c| c.program == Program::Podman));
         assert_eq!(exec.calls().len(), 2);
     }
@@ -277,6 +277,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreadable_cosign_version_is_reported_as_unreadable() {
+        let exec = RecordingExec::new(|s| match s.program {
+            Program::Cosign => ok(br#"{"gitVersion":"devel"}"#),
+            _ => answer(s),
+        });
+        let facts = probe(&exec, &dirs(), &roots(), &absent(), true)
+            .await
+            .unwrap();
+        assert_eq!(facts.cosign, CosignFound::Unreadable);
+    }
+
+    #[tokio::test]
     async fn no_cosign_is_reported_as_none() {
         let exec = RecordingExec::new(|s| match s.program {
             Program::Cosign => Err(io::Error::from(io::ErrorKind::NotFound)),
@@ -285,24 +297,25 @@ mod tests {
         let facts = probe(&exec, &dirs(), &roots(), &absent(), true)
             .await
             .unwrap();
-        assert_eq!(facts.cosign, None);
+        assert_eq!(facts.cosign, CosignFound::Absent);
     }
 
     #[tokio::test]
     async fn the_probe_reads_the_drop_ins_it_is_given() {
         let t = tempfile::tempdir().unwrap();
-        let dir = t.path().canonicalize().unwrap();
+        let dir = t.path().canonicalize().unwrap().join("registries.conf.d");
+        crate::fixture::dir(&dir);
         let drop_ins = DropIns {
             dir: &dir,
             owner: maknae_io::effective_uid(),
         };
-        std::fs::write(dir.join("000-shortnames.conf"), "[aliases]\n").unwrap();
+        crate::fixture::file(dir.join("000-shortnames.conf"), "[aliases]\n");
         let exec = RecordingExec::new(answer);
         let facts = probe(&exec, &dirs(), &roots(), &drop_ins, true)
             .await
             .unwrap();
         assert_eq!(facts.registry_drop_in, None);
-        std::fs::write(dir.join("10-x.conf"), "[[registry]]\n").unwrap();
+        crate::fixture::file(dir.join("10-x.conf"), "[[registry]]\n");
         let facts = probe(&exec, &dirs(), &roots(), &drop_ins, true)
             .await
             .unwrap();
@@ -369,14 +382,6 @@ mod tests {
             })
             .await,
             probe_said("podman info printed nothing this helper can read")
-        );
-        assert_eq!(
-            refused(|s| match s.program {
-                Program::Cosign => ok(b"{}"),
-                _ => answer(s),
-            })
-            .await,
-            probe_said("cosign version printed nothing this helper can read")
         );
         assert_eq!(
             refused(|s| match s.program {

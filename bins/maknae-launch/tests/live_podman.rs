@@ -3,6 +3,12 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
+use common::{
+    fixture_store, private, private_named, runtime_paths, scratch, EndsPause, FromTree,
+    RemovedAtEnd,
+};
 use maknae_config::{ImageChecks, KeyFormat, LaunchFile, SiteKey};
 use maknae_io::cgroup::{CgroupOps, Cgroupfs};
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
@@ -22,10 +28,10 @@ use maknae_launch::podman::render::{Baseline, PIDS_LIMIT};
 use maknae_launch::podman::runtime::REGISTRY_DROP_INS;
 use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
 use maknae_launch::podman::target::{
-    Places, Podman, Proc, Site, Step, Switches, PULL_TMP, STORAGE, STORE_TMP, VOLUMES,
+    Places, Podman, Site, Step, Switches, PULL_TMP, STORAGE, STORE_TMP, VOLUMES,
 };
 use maknae_launch::serve::{peer_uid, serve, ServeError};
-use maknae_launch_gate::suite::{rig, Rig, MINUTE};
+use maknae_launch_gate::suite::{rig_in, Rig, MINUTE};
 use maknae_launch_gate::{LaunchExit, LaunchInputs, Launched, Launcher};
 use maknae_loop::helper::HelperLauncher;
 use maknae_proto::launch_wire::LaunchRefusalCode;
@@ -42,6 +48,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
+const CURL: &str = "quay.io/curl/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c";
 const BASE: &str =
     "docker.io/library/alpine@sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9bea4045fa6c8c44de311d1";
 const REGISTRY: &str =
@@ -49,10 +56,9 @@ const REGISTRY: &str =
 const GIT: &str =
     "docker.io/alpine/git@sha256:ce087d67decd00fb9a8c9207b963500de6bd89f590104ea4eb58e0cd1fff07dc";
 const UBI: &str = "registry.access.redhat.com/ubi9/ubi-micro@sha256:dbd325b96bcd432dd42816d31412bdf1dc0fb973b79ed310344bc23c76c068db";
-const RED_HAT_KEY: &str = "/etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release";
-const OTHER_GPG_KEY: &str = "/etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9";
+const RED_HAT_KEY: &[u8] = include_bytes!("fixtures/redhat-release.gpg");
+const OTHER_GPG_KEY: &[u8] = include_bytes!("fixtures/rocky-9.gpg");
 const RED_HAT_LOOKASIDE: &str = "https://access.redhat.com/webassets/docker/content/sigstore";
-const LIVE: &str = "localhost/sentinel-807-live:1";
 const ALIAS: &str = "localhost/sentinel-807-alias:1";
 const WAIT: Duration = Duration::from_secs(300);
 const LONG: Duration = Duration::from_secs(600);
@@ -75,16 +81,7 @@ struct Shared {
 }
 
 fn label(path: &Path) {
-    label_as(path, "container_file_t");
-}
-
-fn label_as(path: &Path, label: &str) {
-    let out = std::process::Command::new("/usr/bin/chcon")
-        .args(["-R", "-t", label])
-        .arg(path)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
+    common::label(path, "container_file_t");
 }
 
 fn ok(out: std::process::Output, what: &str) -> String {
@@ -335,10 +332,18 @@ fn roots(base: &Path, root: &str, runroot: &str) -> Vec<String> {
         format!("--root={}", base.join(root).display()),
         format!("--runroot={}", base.join(runroot).display()),
     ];
-    if root == "store" {
-        args.push(format!("--tmpdir={}", base.join("store-tmp").display()));
+    match root {
+        "store" => args.push(format!("--tmpdir={}", base.join("store-tmp").display())),
+        _ => args.push(format!(
+            "--storage-opt=additionalimagestore={}",
+            fixture_store().display()
+        )),
     }
     args
+}
+
+fn cache(base: &Path, image: &str) {
+    common::cache(&harness_env(base), &base.join("accept.json"), image);
 }
 
 fn podman_at(base: &Path, root: &str, runroot: &str, args: &[&OsStr]) -> std::process::Output {
@@ -405,12 +410,24 @@ fn shared() -> &'static Shared {
         }
         own.enable_controllers(&CONTROLLERS).unwrap();
 
-        let base = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap()
-            .keep();
+        let base = private_named("fixture-").keep();
         let at = |rel: &str| base.join(rel);
+        let mut globals: Vec<std::ffi::OsString> = roots(&base, "reg", "regrr")
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        globals.extend(["--cgroup-manager=cgroupfs", "--events-backend=none"].map(Into::into));
+        common::remove_at_exit(
+            &base,
+            &spawn_env(&SpawnDirs {
+                config: at("config"),
+                runtime: at("xdg"),
+                tmp: at("tmp"),
+            }),
+            &globals,
+            &["sentinel-807-registry"],
+        );
+        let _pause = EndsPause(at("xdg/libpod/tmp/pause.pid"));
         for d in [
             "config",
             "xdg",
@@ -421,7 +438,6 @@ fn shared() -> &'static Shared {
             "rr",
             "reg",
             "regrr",
-            "ctx",
             "alias",
             "keys",
             "cosign",
@@ -434,11 +450,16 @@ fn shared() -> &'static Shared {
         let local = stand_in().registry_local;
         let registry = stand_in().registry.clone();
         let config = at("config");
-        for entry in config_tree(&Roots::within(&base), &BTreeMap::new(), None, &[]) {
+        for entry in config_tree(
+            &runtime_paths(),
+            &Roots::within(&base),
+            &BTreeMap::new(),
+            None,
+            &[],
+        ) {
             match entry {
                 ConfigEntry::Dir(rel) => fs::create_dir_all(config.join(rel)).unwrap(),
                 ConfigEntry::File(rel, body) => fs::write(config.join(rel), body).unwrap(),
-                ConfigEntry::Copy { .. } => panic!("no copies without a resolution"),
             }
         }
         fs::write(
@@ -451,6 +472,9 @@ fn shared() -> &'static Shared {
             "{\"default\":[{\"type\":\"insecureAcceptAnything\"}]}\n",
         )
         .unwrap();
+        for image in [CURL, BASE, GIT, REGISTRY] {
+            cache(&base, image);
+        }
         let run = |root: &str, runroot: &str, v: &[&str]| {
             let args: Vec<&OsStr> = v.iter().map(OsStr::new).collect();
             ok(podman_at(&base, root, runroot, &args), &format!("{v:?}"))
@@ -461,6 +485,7 @@ fn shared() -> &'static Shared {
             "reg",
             "regrr",
             &[
+                "--runtime=/usr/bin/crun",
                 "run",
                 "--detach",
                 "--quiet",
@@ -477,23 +502,18 @@ fn shared() -> &'static Shared {
             assert!(Instant::now() < until, "the registry never listened");
             std::thread::sleep(Duration::from_millis(100));
         }
-        build(&["pull", "--quiet", BASE]);
-        build(&["pull", "--quiet", GIT]);
-        fs::write(at("ctx/Containerfile"), format!("FROM {BASE}\n")).unwrap();
         fs::write(
             at("alias/Containerfile"),
             format!("FROM {BASE}\nRUN mkdir -p /var/evil && ln -s /var/evil /run/maknae\n"),
         )
         .unwrap();
-        for (tag, ctx) in [(LIVE, "ctx"), (ALIAS, "alias")] {
-            build(&[
-                "build",
-                "--quiet",
-                "--network=none",
-                &format!("--tag={tag}"),
-                at(ctx).to_str().unwrap(),
-            ]);
-        }
+        build(&[
+            "build",
+            "--quiet",
+            "--network=none",
+            &format!("--tag={ALIAS}"),
+            at("alias").to_str().unwrap(),
+        ]);
         let push = |from: &str, name: &str| {
             let repo = format!("{registry}/sentinel-807/{name}");
             let digest = at(&format!("{name}.digest"));
@@ -507,45 +527,50 @@ fn shared() -> &'static Shared {
             ]);
             format!("{repo}@{}", fs::read_to_string(digest).unwrap().trim())
         };
-        let live = push(LIVE, "live");
+        let live = push(CURL, "live");
         let alias = push(ALIAS, "alias");
-        let unsigned = push(LIVE, "unsigned");
-        let nosbom = push(LIVE, "nosbom");
+        let unsigned = push(CURL, "unsigned");
+        let nosbom = push(CURL, "nosbom");
         let git = push(GIT, "git");
         cosign(&base, &["generate-key-pair", "--output-key-prefix=site"]);
         fs::write(at("cosign/sbom.spdx.json"), SPDX).unwrap();
-        let legacy = [
-            "--key=site.key",
-            "--use-signing-config=false",
-            "--tlog-upload=false",
-            "--new-bundle-format=false",
-            "--allow-http-registry=true",
-            "--allow-insecure-registry=true",
-            "--yes",
-        ];
+        let legacy = |verb: &str| {
+            let help = cosign(&base, &[verb, "--help"]);
+            let mut flags = vec![
+                "--key=site.key",
+                "--tlog-upload=false",
+                "--allow-http-registry=true",
+                "--allow-insecure-registry=true",
+                "--yes",
+            ];
+            for v3 in ["--use-signing-config=false", "--new-bundle-format=false"] {
+                if help.contains(v3.split('=').next().unwrap()) {
+                    flags.push(v3);
+                }
+            }
+            flags
+        };
+        let (sign, attest) = (legacy("sign"), legacy("attest"));
         for image in [&live, &alias, &nosbom, &git] {
             let mut args = vec!["sign"];
-            args.extend(legacy);
+            args.extend(&sign);
             args.push(image);
             cosign(&base, &args);
         }
         for image in [&live, &alias, &git] {
             let mut args = vec!["attest", "--type=spdxjson", "--predicate=sbom.spdx.json"];
-            args.extend(legacy);
+            args.extend(&attest);
             args.push(image);
             cosign(&base, &args);
         }
-        for (from, to) in [
-            (at("cosign/site.pub"), "site.pub"),
-            (RED_HAT_KEY.into(), "red-hat.gpg"),
-            (OTHER_GPG_KEY.into(), "other.gpg"),
-        ] {
-            fs::copy(from, at("keys").join(to)).unwrap();
-            fs::set_permissions(at("keys").join(to), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::copy(at("cosign/site.pub"), at("keys/site.pub")).unwrap();
+        fs::write(at("keys/red-hat.gpg"), RED_HAT_KEY).unwrap();
+        fs::write(at("keys/other.gpg"), OTHER_GPG_KEY).unwrap();
+        for key in ["site.pub", "red-hat.gpg", "other.gpg"] {
+            fs::set_permissions(at("keys").join(key), fs::Permissions::from_mode(0o644)).unwrap();
         }
         let accept = format!("--signature-policy={}", at("accept.json").display());
         run("store", "rr", &["pull", "--quiet", &accept, &live]);
-        maknae_io::container::end_named(&at("xdg/libpod/tmp/pause.pid"), "catatonit").unwrap();
         Shared {
             cgroup: Arc::new(own),
             base: base.clone(),
@@ -575,14 +600,40 @@ struct Live {
 impl Drop for Live {
     fn drop(&mut self) {
         self.served.abort();
+        let unit =
+            Path::new("/sys/fs/cgroup").join(shared().cgroup.relative().trim_start_matches('/'));
+        for launch in fs::read_dir(self.runtime.path().join(LAUNCHES))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+        {
+            if std::thread::panicking() {
+                let name = launch.file_name();
+                let cgroup = unit.join(format!("{LAUNCH_CGROUP}{}", name.to_string_lossy()));
+                let _ = fs::write(cgroup.join("cgroup.kill"), "1");
+            }
+            let _ = maknae_io::container::end_named(
+                &launch.path().join("xdg/libpod/tmp/pause.pid"),
+                "catatonit",
+            );
+        }
+        remove(&[
+            self.runtime.path(),
+            self._workspace.path(),
+            &self.rig.state_dir(),
+        ]);
     }
 }
 
-fn private() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap()
+fn remove(paths: &[&Path]) {
+    let mut args: Vec<&OsStr> = ["unshare", "/usr/bin/rm", "-rf", "--"]
+        .map(OsStr::new)
+        .to_vec();
+    args.extend(paths.iter().map(|p| p.as_os_str()));
+    let out = podman_once("build", "brr", &args);
+    if !out.status.success() {
+        eprintln!("{paths:?} were not removed: {out:?}");
+    }
 }
 
 fn anchor(dir: &Path) -> maknae_io::Anchor {
@@ -618,6 +669,7 @@ fn site(signature: bool, sbom: bool, keys: &[&str]) -> LaunchFile {
                 url::Url::parse(RED_HAT_LOOKASIDE).unwrap(),
             )]),
         },
+        runtime: runtime_paths(),
         ..LaunchFile::default()
     }
 }
@@ -694,15 +746,65 @@ impl Exec for Recorder {
     }
 }
 
+/// After each `podman rm`, the container state dirs any OCI runtime left under `xdg`.
+struct StateAfterRm(PathBuf, Mutex<Vec<PathBuf>>);
+
+impl StateAfterRm {
+    fn left(xdg: &Path) -> Vec<PathBuf> {
+        let Ok(runtimes) = fs::read_dir(xdg) else {
+            return Vec::new();
+        };
+        runtimes
+            .flatten()
+            .filter_map(|rt| fs::read_dir(rt.path()).ok())
+            .flat_map(|d| d.flatten().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+            .collect()
+    }
+}
+
+impl Exec for StateAfterRm {
+    fn output(
+        &self,
+        spec: ExecSpec,
+        limited: Limited,
+    ) -> BoxFuture<'_, std::io::Result<ExecOutput>> {
+        Box::pin(async move {
+            let rm = spec.args.iter().any(|a| a == "rm");
+            let out = HOST.output(spec, limited).await;
+            if rm {
+                self.1
+                    .lock()
+                    .unwrap()
+                    .extend(Self::left(&self.0.join("xdg")));
+            }
+            out
+        })
+    }
+
+    fn spawn(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
+        HOST.spawn(spec)
+    }
+
+    fn spawn_reporting(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
+        HOST.spawn_reporting(spec)
+    }
+}
+
 fn live_with(exec: Arc<dyn Exec>, site: LaunchFile) -> Live {
     live_on(exec, site, false)
 }
 
 fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
     let shared = shared();
-    let rig = rig();
+    let rig = rig_in(scratch());
     let runtime = private();
     let booted = boot(
+        runtime.path(),
         runtime.path(),
         &rig.state_dir(),
         &LaunchFile::default(),
@@ -731,7 +833,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         )
         .unwrap(),
         false => Places {
-            launches: private_dir(&anchor(&runtime_path), LAUNCHES).unwrap(),
+            launches: Arc::new(private_dir(&anchor(&runtime_path), LAUNCHES).unwrap()),
             launches_path: runtime_path.join(LAUNCHES),
             image_store: shared.store.clone(),
             store_runroot: shared.store_runroot.clone(),
@@ -758,12 +860,14 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         places,
         baseline: Baseline::new(rig.euid(), gid, true),
         site: Site::fixed(site),
+        runtime: runtime_paths(),
         cosign: Default::default(),
         drop_ins: rig.state_dir().join("drop-ins"),
         root_owner: rig.euid(),
         keys_from: shared.keys.clone(),
         proxy_uid: maknae_io::effective_uid(),
         listener_owner: maknae_io::tcp_owner::listener_owner_uid,
+        say: |line| eprintln!("{line}"),
         switches: switches.clone(),
     });
     booted.listener.set_nonblocking(true).unwrap();
@@ -774,7 +878,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         target,
         Arc::new(RamLocks::process().clone()),
         peer_uid(),
-        LONG,
+        Some(LONG),
     ));
     Live {
         socket: runtime.path().join(SOCKET),
@@ -1324,12 +1428,12 @@ fn pasta_cgroups() -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs rootless podman and /usr/bin/maknae-launch from this tree (.58)"]
+#[ignore = "needs rootless podman (.58)"]
 async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
-    let h = live();
+    let h = live_with(Arc::new(FromTree(Arc::new(HostExec))), checked());
     // pasta_t cannot search container_file_t, and from unconfined_service_t its rootless-netns
     // directory gets no ifconfig_var_run_t transition (#809).
-    label_as(h.runtime.path(), "user_tmp_t");
+    common::label(h.runtime.path(), "user_tmp_t");
     let (relays_before, pastas_before) = (relays(), pastas());
     let mut credentials = maknae_launch_gate::suite::credentials([67; 16]);
     MaknaeSecretBytes::new(Zeroizing::new(TOOL_IDENTITY.as_bytes().to_vec()))
@@ -1340,11 +1444,8 @@ async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
     let port = stand_in().addr.port();
     let script = format!(
         "env | grep -c -E '^(HTTPS_PROXY|https_proxy)=' > proxy_vars; \
-        login=${{HTTPS_PROXY#http://}}; login=${{login%@*}}; gw=${{HTTPS_PROXY##*@}}; \
-        echo \"$gw\" > relay_at; host=${{gw%:*}}; \
-        auth=$(printf '%s' \"$login\" | base64 | tr -d '\\n'); \
-        {{ printf 'CONNECT {registry} HTTP/1.1\\r\\nHost: {registry}\\r\\nProxy-Authorization: Basic %s\\r\\n\\r\\nGET /v2/ HTTP/1.1\\r\\nHost: {registry}\\r\\nConnection: close\\r\\n\\r\\n' \"$auth\"; sleep 5; }} \
-          | nc -w 10 \"$host\" 3128 > through; \
+        gw=${{HTTPS_PROXY##*@}}; echo \"$gw\" > relay_at; host=${{gw%:*}}; \
+        curl -sS -i --max-time 20 --proxytunnel -x \"$HTTPS_PROXY\" http://{registry}/v2/ > through; \
         nc -w 3 169.254.1.3 {port} < /dev/null && echo open > loopback; \
         nc -w 3 \"$host\" 3129 < /dev/null && echo open > other_port; \
         nc -w 3 {registry_host} {registry_port} < /dev/null && echo open > direct; \
@@ -1372,7 +1473,7 @@ async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
     assert_eq!(exit.unwrap(), LaunchExit::Code(0));
     assert_eq!(h.out("proxy_vars").trim(), "2");
     assert!(
-        h.out("relay_at").trim().ends_with(":3128"),
+        h.out("relay_at").trim().ends_with(":9798"),
         "{}",
         h.out("relay_at")
     );
@@ -1700,8 +1801,9 @@ async fn the_subjects_container_config_changes_nothing() {
             panic!("run with HOME, XDG_CONFIG_HOME, DOCKER_CONFIG and CONTAINER_HOST set")
         }));
         assert!(
-            at.starts_with("/tmp/"),
-            "{var} must be a scratch path: {at:?}"
+            at.starts_with(scratch()),
+            "{var} must be under {}: {at:?}",
+            scratch().display()
         );
         at
     };
@@ -1720,6 +1822,15 @@ async fn the_subjects_container_config_changes_nothing() {
             "{at:?} is planted by this test, so it starts absent"
         );
     }
+    let _planted = RemovedAtEnd(match home.exists() {
+        true => vec![
+            config.clone(),
+            docker.clone(),
+            home.join(".config"),
+            home.join(".docker"),
+        ],
+        false => vec![config.clone(), docker.clone(), home.clone()],
+    });
     let recorder = Arc::new(Recorder::default());
     let h = live_with(Arc::clone(&recorder) as Arc<dyn Exec>, checked());
     let script = "ls -A / > root_listed; grep CapEff /proc/self/status > caps";
@@ -1774,9 +1885,6 @@ async fn the_subjects_container_config_changes_nothing() {
             without(&calls[1], &Live::hex(12)),
             "the {what} argv and environment are the same with the subject's config planted"
         );
-    }
-    for at in [config, home.join(".config"), docker, home.join(".docker")] {
-        fs::remove_dir_all(at).unwrap();
     }
 }
 
@@ -1839,11 +1947,16 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
     fs::set_permissions(launch.join("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(launch.join("env"), b"GH_TOKEN=sentinel-807").unwrap();
     let theirs = SpawnDirs::within(&launch);
-    for entry in config_tree(&Roots::within(&launch), &BTreeMap::new(), None, &[]) {
+    for entry in config_tree(
+        &runtime_paths(),
+        &Roots::within(&launch),
+        &BTreeMap::new(),
+        None,
+        &[],
+    ) {
         match entry {
             ConfigEntry::Dir(rel) => fs::create_dir_all(theirs.config.join(rel)).unwrap(),
             ConfigEntry::File(rel, body) => fs::write(theirs.config.join(rel), body).unwrap(),
-            ConfigEntry::Copy { .. } => panic!("no copies without a resolution"),
         }
     }
     let env = spawn_env(&theirs);
@@ -1869,7 +1982,8 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
     );
     assert!(launch.join("xdg/libpod/tmp/pause.pid").exists());
     let probe = private();
-    let made = maknae_launch::boot::probe_dir(&anchor(probe.path())).unwrap();
+    let made = maknae_launch::boot::probe_dir(&anchor(probe.path()), &runtime_paths()).unwrap();
+    let probe_pause = EndsPause(made.dirs.runtime.join(common::PAUSE));
     let host = Host {
         exec: &HostExec,
         proc: &HostProc,
@@ -1883,7 +1997,141 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!launch.exists());
-    let _ = HostProc.end_pause(&made.dirs.runtime.join("libpod/tmp/pause.pid"));
+    drop(probe_pause);
+    assert_eq!(
+        catatonits(),
+        pauses,
+        "the dead launch's pause process is ended"
+    );
+    made.held.wipe();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn a_dead_helpers_running_container_and_its_conmon_are_swept_at_boot() {
+    let shared = shared();
+    let h = live();
+    let dir = h.runtime.path().canonicalize().unwrap();
+    let hex = "0c0d";
+    let launch = dir.join(LAUNCHES).join(hex);
+    for d in ["xdg", "config", "tmp"] {
+        fs::create_dir_all(launch.join(d)).unwrap();
+    }
+    fs::set_permissions(&launch, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(launch.join("xdg"), fs::Permissions::from_mode(0o700)).unwrap();
+    let theirs = SpawnDirs::within(&launch);
+    for entry in config_tree(
+        &runtime_paths(),
+        &Roots::within(&launch),
+        &BTreeMap::new(),
+        None,
+        &[],
+    ) {
+        match entry {
+            ConfigEntry::Dir(rel) => fs::create_dir_all(theirs.config.join(rel)).unwrap(),
+            ConfigEntry::File(rel, body) => fs::write(theirs.config.join(rel), body).unwrap(),
+        }
+    }
+    let stray = shared
+        .cgroup
+        .child(&format!("{LAUNCH_CGROUP}{hex}"))
+        .unwrap();
+    stray.enable_controllers(&CONTROLLERS).unwrap();
+    let env = spawn_env(&theirs);
+    let env: Vec<(&str, &OsStr)> = env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+    let pauses = catatonits();
+    let podman = |args: &[&str], what: &str| {
+        ok(
+            command_clean(Program::Podman, &env)
+                .args(Roots::within(&launch).args())
+                .arg(format!(
+                    "--storage-opt=additionalimagestore={}",
+                    shared.store.display()
+                ))
+                .args(args)
+                .output()
+                .unwrap(),
+            what,
+        )
+    };
+    let pid_file = launch.join("conmon.pid");
+    podman(
+        &[
+            "create",
+            "--name=maknae-sweep-conmon-807",
+            "--network=none",
+            &format!("--cgroup-parent={}", stray.relative()),
+            &format!("--conmon-pidfile={}", pid_file.display()),
+            &shared.live,
+            "sleep",
+            "300",
+        ],
+        "create from the store",
+    );
+    podman(&["start", "maknae-sweep-conmon-807"], "start");
+    let conmon: u32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    stray.child("conmon").unwrap().adopt(conmon).unwrap();
+    assert!(stray.populated().unwrap());
+    assert!(
+        !StateAfterRm::left(&launch.join("xdg")).is_empty(),
+        "the runtime keeps the running container's state under the launch"
+    );
+    let launch_pause = launch.join("xdg/libpod/tmp/pause.pid");
+    assert!(maknae_io::container::end_named(&launch_pause, "catatonit").unwrap());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while maknae_io::container::names_live(&launch_pause, &["catatonit"]).unwrap() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the dead helper's pause never ended"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let probe = private();
+    let made = maknae_launch::boot::probe_dir(&anchor(probe.path()), &runtime_paths()).unwrap();
+    let probe_pause = EndsPause(made.dirs.runtime.join(common::PAUSE));
+    let probe_env = spawn_env(&made.dirs);
+    let probe_env: Vec<(&str, &OsStr)> =
+        probe_env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+    ok(
+        command_clean(Program::Podman, &probe_env)
+            .args(made.roots.args())
+            .args(["info", "--format", "json"])
+            .output()
+            .unwrap(),
+        "the start-up probe's podman info",
+    );
+    let watched = StateAfterRm(launch.clone(), Mutex::default());
+    let host = Host {
+        exec: &watched,
+        proc: &HostProc,
+        own: &*shared.cgroup,
+        root_owner: 0,
+        keys_from: Path::new("/"),
+        drop_ins: Path::new(REGISTRY_DROP_INS),
+        image_store: &shared.store,
+        pause: &maknae_launch::podman::runtime::CATATONIT.map(PathBuf::from),
+    };
+    let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(
+        watched.1.lock().unwrap().is_empty(),
+        "the sweep's rm removes the runtime's state: {:?}",
+        watched.1.lock().unwrap()
+    );
+    assert!(
+        !launch.exists(),
+        "{:?}",
+        fs::read_dir(&launch).map(|d| d.count())
+    );
+    assert!(!Path::new("/proc").join(conmon.to_string()).exists());
+    let unit = Path::new("/sys/fs/cgroup").join(shared.cgroup.relative().trim_start_matches('/'));
+    assert!(!unit.join(format!("{LAUNCH_CGROUP}{hex}")).exists());
+    drop(probe_pause);
     assert_eq!(
         catatonits(),
         pauses,
@@ -2065,10 +2313,14 @@ async fn a_missing_sbom_is_refused() {
 async fn checks_turned_off_by_the_site_skip_verification() {
     let (recorder, h) = recorded(site(false, false, &[]));
     let exit = h
-        .run(h.launch(31, "touch ran", &[("image.ref", s(BASE))]))
+        .run(h.launch(31, "curl --version > version", &[("image.ref", s(CURL))]))
         .await;
     assert_eq!(exit, LaunchExit::Code(0));
-    assert!(h.ws.join("ran").exists());
+    assert!(
+        h.out("version").starts_with("curl 8.24.0 "),
+        "{}",
+        h.out("version")
+    );
     let pulls = recorder.pulls();
     assert_eq!(pulls.len(), 1);
     assert_eq!(policy_of(&pulls[0]), POLICY);

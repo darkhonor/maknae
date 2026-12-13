@@ -77,9 +77,12 @@ sensitive:
   - "/var/lib/cloud/**"
   - "/var/lib/systemd/credential.secret"
 
-  # Maknae's own configuration, host and personal.
+  # Maknae's own configuration, host and personal, and the launch helper's state.
   - "/etc/maknae/**"
   - "~/.maknae/**"
+  - "/run/maknae-launch/**"
+  - "/var/lib/maknae-launch/**"
+  - "~/.local/state/maknae-launch/**"
 
   # Process and runtime secrets, readable by the user on any host: another
   # process's environment, arguments and memory; agent sockets, keyrings and

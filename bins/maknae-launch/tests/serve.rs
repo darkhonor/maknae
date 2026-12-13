@@ -20,7 +20,8 @@ mod linux {
     use maknae_io::{MaknaeSecretBytes, RamLocks, SwapDevice, SwapKind, Zeroizing};
     use maknae_launch::boot::{boot, BootError, Booted, GateInputs, SOCKET};
     use maknae_launch::serve::{
-        peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches, MAX_LIVE_LAUNCHERS,
+        peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches, IDLE_EXIT,
+        MAX_LIVE_LAUNCHERS,
     };
     use maknae_launch::target::{ScriptedTarget, Target};
     use maknae_launch_gate::suite::{notice, rig, task, Behaviour, Rig, MINUTE};
@@ -67,6 +68,7 @@ mod linux {
     fn booted(r: &Rig, dir: &Path) -> Booted {
         boot(
             dir,
+            dir,
             &r.state_dir(),
             &LaunchFile::default(),
             &[],
@@ -91,7 +93,13 @@ mod linux {
         _runtime: tempfile::TempDir,
     }
 
-    fn start_on(peer: PeerUid, served: Served, locks: RamLocks, idle: Duration) -> Helper {
+    fn start_on(
+        peer: PeerUid,
+        served: Served,
+        locks: RamLocks,
+        idle: impl Into<Option<Duration>>,
+    ) -> Helper {
+        let idle = idle.into();
         let r = rig();
         let runtime = private_dir();
         let b = booted(&r, runtime.path());
@@ -889,6 +897,25 @@ mod linux {
         assert!(matches!(ended, Ok(Ok(Ok(())))), "{ended:?}");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn no_idle_exit_keeps_an_unconnected_helper_up() {
+        for served in [Served::Production, Served::Scripted] {
+            let h = start_on(peer_uid(), served, RamLocks::process().clone(), None);
+            tokio::time::sleep(IDLE_EXIT * 3).await;
+            assert!(!h.served.is_finished(), "no idle exit keeps it");
+        }
+        let h = start_on(
+            peer_uid(),
+            Served::Production,
+            RamLocks::process().clone(),
+            IDLE_EXIT,
+        );
+        tokio::time::sleep(IDLE_EXIT / 2).await;
+        assert!(!h.served.is_finished(), "it is not yet idle for IDLE_EXIT");
+        let ended = tokio::time::timeout(IDLE_EXIT, h.served).await;
+        assert!(matches!(ended, Ok(Ok(Ok(())))), "{ended:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_failed_accept_retries_or_ends_by_its_cause() {
         let h = start();
@@ -1056,11 +1083,30 @@ mod linux {
         tmpfs: bool,
         gate: GateInputs,
     ) -> Result<Booted, BootError> {
-        boot(dir, &r.state_dir(), &site, swaps, tmpfs, gate)
+        boot(dir, dir, &r.state_dir(), &site, swaps, tmpfs, gate)
     }
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn boot_binds_the_socket_in_the_socket_dir_and_nothing_in_the_runtime_dir() {
+        let r = rig();
+        let runtime = private_dir();
+        let socket = private_dir();
+        let _booted = boot(
+            runtime.path(),
+            socket.path(),
+            &r.state_dir(),
+            &LaunchFile::default(),
+            &[],
+            true,
+            inputs(&r),
+        )
+        .expect("a boot");
+        assert!(socket.path().join(SOCKET).exists());
+        assert_eq!(std::fs::read_dir(runtime.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -1267,6 +1313,36 @@ mod linux {
     }
 
     #[test]
+    fn boot_refuses_when_the_socket_cannot_be_probed_and_leaves_it() {
+        if maknae_io::effective_uid() == 0 {
+            return;
+        }
+        let dir = private_dir();
+        let path = dir.path().join(SOCKET);
+        let held = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let other = rig();
+        let again = boot_with(
+            &other,
+            dir.path(),
+            LaunchFile::default(),
+            &[],
+            true,
+            inputs(&other),
+        );
+        let err = again
+            .err()
+            .expect("a socket that cannot be probed refuses the start");
+        assert!(
+            matches!(&err, BootError::Probe(p, e) if *p == path && e.kind() == std::io::ErrorKind::PermissionDenied),
+            "{err:?}"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(std::os::unix::net::UnixStream::connect(&path).is_ok());
+        drop(held);
+    }
+
+    #[test]
     fn boot_refuses_a_runtime_or_state_dir_others_can_reach() {
         let r = rig();
         let open = tempfile::Builder::new()
@@ -1281,7 +1357,7 @@ mod linux {
             true,
             inputs(&r),
         );
-        assert!(matches!(got, Err(BootError::RuntimeDir(_))));
+        assert!(matches!(got, Err(BootError::SocketDir(_))));
         let dir = private_dir();
         std::fs::set_permissions(r.state_dir(), std::fs::Permissions::from_mode(0o750)).unwrap();
         let got = boot_with(&r, dir.path(), LaunchFile::default(), &[], true, inputs(&r));
@@ -1312,6 +1388,37 @@ mod linux {
 
     #[test]
     #[allow(clippy::disallowed_methods)]
+    fn the_binary_refuses_a_socket_dir_given_through_a_symlink_with_its_real_path() {
+        let base = private_dir();
+        let base = base.path().canonicalize().unwrap();
+        for dir in ["run", "state", "parent/sock"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+            std::fs::set_permissions(base.join(dir), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("parent"), base.join("link")).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_maknae-launch"))
+            .arg("--runtime-dir")
+            .arg(base.join("run"))
+            .arg("--state-dir")
+            .arg(base.join("state"))
+            .arg("--socket-dir")
+            .arg(base.join("link/sock"))
+            .output()
+            .expect("the binary runs");
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!(
+                "maknae-launch: refusing to start: --socket-dir {} is not the directory's real path; give {}\n",
+                base.join("link/sock").display(),
+                base.join("parent/sock").display()
+            )
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
     fn the_binary_refuses_without_its_directories() {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_maknae-launch"))
             .output()
@@ -1319,7 +1426,7 @@ mod linux {
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
-            "maknae-launch: refusing to start: usage: maknae-launch --runtime-dir <dir> --state-dir <dir>\n"
+            "maknae-launch: refusing to start: usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]\n"
         );
     }
 

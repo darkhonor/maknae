@@ -10,7 +10,7 @@
 set -euo pipefail
 
 packaged_binaries() {
-    local root="$1" manifest="$1/packaging/common/packaged-binaries.txt"
+    local root="$1" manifest="${2:-$1/packaging/common/packaged-binaries.txt}"
     [ -s "$manifest" ] || { echo "ERROR: $manifest is absent or empty" >&2; return 1; }
     local names
     names="$(grep -vE '^[[:space:]]*(#|$)' "$manifest")"
@@ -34,3 +34,12 @@ print('\n'.join(sorted({t['name'] for p in m['packages'] for t in p['targets'] i
     done
     printf '%s\n' $names
 }
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    root="$(cd "$(dirname "$0")/../.." && pwd)"
+    main="$(packaged_binaries "$root")"
+    launch="$(packaged_binaries "$root" "$root/packaging/launch/packaged-binaries.txt")"
+    both="$(printf '%s\n' $main $launch | sort | uniq -d)"
+    [ -z "$both" ] || { echo "ERROR: packaged in both maknae and maknae-launch: $(echo $both)" >&2; exit 1; }
+    echo "packaged-binaries: maknae ships $(echo $main), maknae-launch ships $(echo $launch)"
+fi

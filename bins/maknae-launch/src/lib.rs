@@ -1,6 +1,10 @@
 //! The per-uid launch helper (#806). Linux only: on macOS the binary refuses to start.
 #[cfg(target_os = "linux")]
 pub mod boot;
+#[cfg(test)]
+mod fixture;
+#[cfg(target_os = "linux")]
+pub mod notify;
 pub mod podman;
 pub mod relay;
 #[cfg(target_os = "linux")]

@@ -1,6 +1,9 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
+use common::{private, runtime_paths, EndsPause, PAUSE};
 use maknae_io::cgroup::RecordingCgroup;
 use maknae_io::program::Program;
 use maknae_io::{Anchor, AnchorRequired, StrategyPref};
@@ -9,9 +12,7 @@ use maknae_launch::podman::conf::{spawn_env, Roots, SpawnDirs};
 use maknae_launch::podman::exec::HostExec;
 use maknae_launch::podman::exec::HostProc;
 use maknae_launch::podman::probe::{podman, probe};
-use maknae_launch::podman::runtime::{
-    DropIns, COSIGN_MAJOR, REGISTRY_DROP_INS, TESTED_BELOW, TESTED_FROM,
-};
+use maknae_launch::podman::runtime::{cosign_gate, DropIns, REGISTRY_DROP_INS, TESTED_FROM};
 use maknae_launch::podman::seam::{output_within, Bounded, Exec, ExecSpec};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -25,13 +26,8 @@ fn private_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn end_pause(dirs: &SpawnDirs) {
-    maknae_io::container::end_named(&dirs.runtime.join("libpod/tmp/pause.pid"), "catatonit")
-        .unwrap();
-}
-
 fn runtime() -> (tempfile::TempDir, PathBuf, Anchor) {
-    let t = tempfile::tempdir().unwrap();
+    let t = private();
     let dir = t.path().canonicalize().unwrap();
     private_dir(&dir);
     let anchor = maknae_io::open_anchor(
@@ -50,27 +46,32 @@ fn runtime() -> (tempfile::TempDir, PathBuf, Anchor) {
 #[ignore = "needs rootless podman (.58)"]
 async fn the_probe_reads_the_test_host() {
     let (_t, _dir, anchor) = runtime();
-    let made = probe_dir(&anchor).unwrap();
+    let made = probe_dir(&anchor, &runtime_paths()).unwrap();
+    let pause = EndsPause(made.dirs.runtime.join(PAUSE));
     let drop_ins = DropIns {
         dir: Path::new(REGISTRY_DROP_INS),
         owner: 0,
     };
-    assert!(Path::new(REGISTRY_DROP_INS)
-        .join("000-shortnames.conf")
-        .is_file());
+    let shipped = fs::read_dir(REGISTRY_DROP_INS)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().as_encoded_bytes().ends_with(b".conf"))
+        .count();
+    assert!(shipped > 0, "the host ships a registries.conf.d drop-in");
     let facts = probe(&HostExec, &made.dirs, &made.roots, &drop_ins, true)
         .await
         .unwrap();
-    assert!(
-        TESTED_FROM <= facts.version && facts.version < TESTED_BELOW,
-        "{facts:?}"
-    );
+    assert!(TESTED_FROM <= facts.version, "{facts:?}");
     assert!(
         facts.rootless && facts.cgroup_v2 && facts.subordinate_ids,
         "{facts:?}"
     );
     assert_eq!(facts.euid, maknae_io::effective_uid());
-    assert_eq!(facts.cosign.map(|(major, _, _)| major), Some(COSIGN_MAJOR));
+    assert_eq!(
+        cosign_gate(&maknae_config::ImageChecks::default(), facts.cosign),
+        Ok(()),
+        "{facts:?}"
+    );
     assert_eq!(facts.registry_drop_in, None);
     let home = made
         .dirs
@@ -100,7 +101,7 @@ async fn the_probe_reads_the_test_host() {
     fs::remove_dir_all(&home).unwrap();
     let unblocked = pull();
     assert!(!unblocked.contains(BLOCKED), "the control: {unblocked}");
-    end_pause(&made.dirs);
+    drop(pause);
     let report = made.held.wipe();
     assert!(report.failed.is_empty(), "{report:?}");
 }
@@ -109,7 +110,8 @@ async fn the_probe_reads_the_test_host() {
 #[ignore = "needs rootless podman (.58)"]
 async fn the_host_exec_feeds_stdin_and_kills() {
     let (_t, dir, anchor) = runtime();
-    let made = probe_dir(&anchor).unwrap();
+    let made = probe_dir(&anchor, &runtime_paths()).unwrap();
+    let pause = EndsPause(made.dirs.runtime.join(PAUSE));
     let input = dir.join("stdin");
     fs::write(&input, b"sentinel-807-stdin\n").unwrap();
     fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
@@ -173,7 +175,7 @@ async fn the_host_exec_feeds_stdin_and_kills() {
         matches!(&got, Err(Bounded::Io(e)) if e.to_string().contains("NotFound")),
         "{got:?}"
     );
-    end_pause(&made.dirs);
+    drop(pause);
     made.held.wipe();
 }
 
@@ -181,7 +183,8 @@ async fn the_host_exec_feeds_stdin_and_kills() {
 #[ignore = "needs rootless podman (.58)"]
 async fn a_dead_helpers_container_is_swept_from_the_test_host() {
     let (_t, dir, anchor) = runtime();
-    let made = probe_dir(&anchor).unwrap();
+    let made = probe_dir(&anchor, &runtime_paths()).unwrap();
+    let pause = EndsPause(made.dirs.runtime.join(PAUSE));
     let launch = dir.join(LAUNCHES).join("0a1b");
     private_dir(&dir.join(LAUNCHES));
     private_dir(&launch.join("xdg"));
@@ -234,7 +237,7 @@ async fn a_dead_helpers_container_is_swept_from_the_test_host() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!launch.exists());
     assert!(dir.join(LAUNCHES).is_dir());
-    end_pause(&made.dirs);
+    drop(pause);
     let report = made.held.wipe();
     assert!(report.failed.is_empty(), "{report:?}");
 }

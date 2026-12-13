@@ -8,6 +8,10 @@ images:
   lookaside: {}
 runtime:
   rootful_acknowledged: false
+  oci_runtime: crun
+  oci_runtime_path: /usr/bin/crun
+  conmon: /usr/bin/conmon
+  helper_binaries: /usr/libexec/podman
 # registries:
 #   disable_default_endpoint: true
 #   mirrors:
@@ -16,7 +20,3 @@ runtime:
 #         - "https://harbor.lab.example:5000"
 #       rewrite:
 #         "^library/(.*)": "dockerhub/library/$1"
-#   configs:
-#     "harbor.lab.example:5000":
-#       tls:
-#         ca_file: /etc/maknae/registries/harbor-ca.pem

@@ -31,3 +31,77 @@ join_continuations() {
   awk '{ if (sub(/\\[[:space:]]*$/,"")) { buf = buf $0 " " } else { print buf $0; buf = "" } } END { if (buf != "") print buf }' \
     "$1" > "$2"
 }
+
+# $1=spec $2=subpackage, empty for the main package: the paths of that package's %files, one per
+# line, with the directory macros expanded. A section the spec does not have is an error.
+spec_files() {
+  awk -v h="%files${2:+ -n $2}" '
+    function rep(s, from, to,   i, o) {
+      o = ""
+      while ((i = index(s, from)) > 0) { o = o substr(s, 1, i - 1) to; s = substr(s, i + length(from)) }
+      return o s
+    }
+    $0 == h { on = 1; found = 1; next }
+    on && /^%(package|description|prep|build|install|check|clean|pre|post|preun|postun|pretrans|posttrans|files|changelog|verifyscript|trigger[a-z]*|filetrigger[a-z]*|transfiletrigger[a-z]*)([ \t]|$)/ { on = 0 }
+    on && NF && !/^#/ {
+      while (sub(/^%(dir|config|attr|ghost|doc|license|verify)(\([^)]*\))?[ \t]+/, "")) {}
+      $0 = rep($0, "%{_bindir}", "/usr/bin"); $0 = rep($0, "%{_unitdir}", "/usr/lib/systemd/system"); $0 = rep($0, "%{_userunitdir}", "/usr/lib/systemd/user")
+      $0 = rep($0, "%{_presetdir}", "/usr/lib/systemd/system-preset"); $0 = rep($0, "%{_sysusersdir}", "/usr/lib/sysusers.d")
+      $0 = rep($0, "%{_datadir}", "/usr/share"); $0 = rep($0, "%{_libexecdir}", "/usr/libexec")
+      $0 = rep($0, "%{_sysconfdir}", "/etc"); $0 = rep($0, "%{_localstatedir}", "/var")
+      $0 = rep($0, "%{selinuxtype}", "targeted")
+      print
+    }
+    END { exit !found }' "$1"
+}
+
+# $1=the package's shipped paths, one per line $2=its asset directory $3=its binary manifest
+# $4=a subdirectory of $2 every file of which the package ships (a DEB's own assets) and $5=the
+# payload root those paths are under, both optional. Each such file must match its source byte for
+# byte; DEBIAN/control is compared with its stamped Version, Architecture and maknae pin set aside.
+package_set_check() {
+  local list="$1" assets="$2" manifest="$3" sub="${4:-}" root="${5:-}" pkg got want f p m n=0
+  case "$assets" in
+    */packaging/common) pkg=maknae ;;
+    */packaging/launch) pkg=maknae-launch ;;
+    *) echo "ERROR: package_set_check: no package owns $assets" >&2; return 1 ;;
+  esac
+  [ -s "$list" ] || { echo "ERROR: package $pkg: the shipped list $list is absent or empty" >&2; return 1; }
+  if grep -q '%' "$list"; then
+    echo "ERROR: package $pkg: an unexpanded macro in the shipped list: $(grep -m1 '%' "$list")" >&2; return 1
+  fi
+  want="$(awk '!/^[[:space:]]*(#|$)/ {print $1}' "$manifest" | sort)"
+  got="$(sed -n 's|^/usr/bin/||p' "$list" | sort)"
+  [ -n "$want" ] && [ "$got" = "$want" ] || {
+    echo "ERROR: package $pkg: its binaries ($(echo $got)) are not exactly $manifest ($(echo $want))" >&2; return 1; }
+  echo "set check: $pkg ships $(echo $got | wc -w | tr -d ' ') binary/binaries matching $manifest"
+  want="$( { ls -1 "$assets" ${sub:+"$assets/$sub"}; [ ! -d "$assets/user" ] || ls -1 "$assets/user" | sed 's|^|user/|'; } \
+    | awk '/\.(service|socket|path)$/' | sort)"
+  got="$(sed -n -e 's|^/usr/lib/systemd/system/\([^/]*\)$|\1|p' -e 's|^/usr/lib/systemd/\(user/[^/]*\)$|\1|p' "$list" | sort)"
+  [ -n "$want" ] && [ "$got" = "$want" ] || {
+    echo "ERROR: package $pkg: its units ($(echo $got)) are not exactly those in $assets ($(echo $want))" >&2; return 1; }
+  echo "set check: $pkg ships $(echo $got | wc -w | tr -d ' ') unit(s) matching $assets"
+  [ -n "$sub" ] || return 0
+  [ -d "$assets/$sub" ] || { echo "ERROR: package $pkg: $assets/$sub is not a directory" >&2; return 1; }
+  [ -n "$root" ] && [ -d "$root" ] || { echo "ERROR: package $pkg: no payload root to compare $sub against" >&2; return 1; }
+  for f in "$assets/$sub"/*; do
+    [ -f "$f" ] || continue
+    m=0
+    while IFS= read -r p; do
+      m=$((m + 1))
+      if [ "$p" = /DEBIAN/control ]; then
+        cmp -s <(stamp_neutral <"$f") <(stamp_neutral <"$root$p")
+      else
+        cmp -s "$f" "$root$p"
+      fi || { echo "ERROR: package $pkg: $p is not $sub/${f##*/}" >&2; return 1; }
+    done < <(awk -v b="${f##*/}" '{ k = split($0, q, "/"); if (q[k] == b) print }' "$list")
+    [ "$m" -gt 0 ] || { echo "ERROR: package $pkg: $sub/${f##*/} is not in its payload" >&2; return 1; }
+    n=$((n + 1))
+  done
+  [ "$n" -gt 0 ] || { echo "ERROR: package $pkg: $assets/$sub holds no file; nothing was checked" >&2; return 1; }
+  echo "set check: $pkg ships all $n file(s) of $assets/$sub, each matching its source"
+}
+
+stamp_neutral() {
+  sed -E -e 's/^Version:.*/Version: -/' -e 's/^Architecture:.*/Architecture: -/' -e 's/maknae \(= [^)]*\)/maknae (= -)/'
+}

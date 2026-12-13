@@ -1,6 +1,9 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
+use common::{fixture_store, private, runtime_paths, scratch, FixtureRun, PAUSE};
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
 use maknae_io::program::{command_clean, Program};
@@ -16,6 +19,7 @@ use std::path::{Path, PathBuf};
 const BASE_IMAGE: &str =
     "docker.io/library/alpine@sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9bea4045fa6c8c44de311d1";
 const NAME: &str = "maknae-live-807";
+const ENTRY: &str = "sentinel.example/sentinel-807-entry:1";
 
 const CONTAINERFILE: &str = "FROM docker.io/library/alpine@sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9bea4045fa6c8c44de311d1\n\
 ENTRYPOINT [\"/bin/echo\", \"sentinel-807-entrypoint\"]\n\
@@ -35,16 +39,18 @@ impl Drop for Scratch {
             .args(&self.global)
             .args(["rm", "--force", NAME])
             .output();
-        let kept = tempfile::NamedTempFile::new().unwrap();
-        let _ = fs::copy(
-            self.dir.path().join("xdg/libpod/tmp/pause.pid"),
-            kept.path(),
-        );
+        let _ = FixtureRun::open()
+            .podman(&self.env)
+            .args(["rmi", "--force", ENTRY])
+            .output();
+        let kept = scratch().join(format!("pause-{}", std::process::id()));
+        let _ = fs::copy(self.dir.path().join("xdg").join(PAUSE), &kept);
         let _ = command_clean(Program::Podman, &env)
             .args(["unshare", "rm", "-rf"])
             .arg(self.dir.path())
             .output();
-        let _ = maknae_io::container::end_named(kept.path(), "catatonit");
+        let _ = maknae_io::container::end_named(&kept, "catatonit");
+        let _ = fs::remove_file(&kept);
     }
 }
 
@@ -82,11 +88,11 @@ fn ok(out: std::process::Output, what: &str) -> String {
 #[ignore = "needs rootless podman (.58)"]
 fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
     let cgroup = delegated_cgroup();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private();
     let b = dir.path().to_path_buf();
     let at = |rel: &str| -> PathBuf { b.join(rel) };
     for d in [
-        "config", "xdg", "tmp", "store", "root", "runroot", "volumes", "empty.d", "ctx",
+        "config", "xdg", "tmp", "root", "runroot", "volumes", "empty.d", "ctx",
     ] {
         fs::create_dir(at(d)).unwrap();
     }
@@ -97,23 +103,30 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
     let layout = Layout {
         root: at("root"),
         runroot: at("runroot"),
-        image_store: at("store"),
+        image_store: fixture_store(),
         cgroup_parent: format!("{cgroup}/launch-1"),
         volumes: at("volumes"),
         empty_file: at("empty"),
         empty_dir: at("empty.d"),
-        host_dirs: vec![at("root"), at("runroot"), at("store"), at("volumes")],
+        conmon_pid: at("conmon.pid"),
+        host_dirs: vec![at("root"), at("runroot"), fixture_store(), at("volumes")],
     };
     let dirs = SpawnDirs {
         config: at("config"),
         runtime: at("xdg"),
         tmp: at("tmp"),
     };
-    for entry in config_tree(&layout.roots(), &BTreeMap::new(), None, &[]) {
+    fs::create_dir_all(fixture_store()).unwrap();
+    for entry in config_tree(
+        &runtime_paths(),
+        &layout.roots(),
+        &BTreeMap::new(),
+        None,
+        &[],
+    ) {
         match entry {
             ConfigEntry::Dir(rel) => fs::create_dir_all(dirs.config.join(rel)).unwrap(),
             ConfigEntry::File(rel, body) => fs::write(dirs.config.join(rel), body).unwrap(),
-            ConfigEntry::Copy { .. } => panic!("no copies without a resolution"),
         }
     }
     let mut scratch = Scratch {
@@ -122,43 +135,35 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
         env: spawn_env(&dirs),
     };
 
+    let run = FixtureRun::open();
     let store = |sub: &[&str]| {
-        let env: Vec<(&str, &std::ffi::OsStr)> = scratch
-            .env
-            .iter()
-            .map(|(k, v)| (*k, v.as_os_str()))
-            .collect();
-        let mut cmd = command_clean(Program::Podman, &env);
-        cmd.arg(format!("--root={}", layout.image_store.display()))
-            .arg(format!("--runroot={}", at("build-rr").display()))
-            .args(sub);
+        let mut cmd = run.podman(&scratch.env);
+        cmd.args(sub);
         cmd
     };
-    ok(
-        store(&["pull", "--quiet", BASE_IMAGE]).output().unwrap(),
-        "pull",
-    );
+    if !store(&["image", "exists", BASE_IMAGE])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    {
+        ok(
+            store(&["pull", "--quiet", BASE_IMAGE]).output().unwrap(),
+            "pull",
+        );
+    }
     let ctx = at("ctx");
     ok(
-        store(&[
-            "build",
-            "--quiet",
-            "--tag=sentinel.example/sentinel-807-entry:1",
-        ])
-        .arg(&ctx)
-        .output()
-        .unwrap(),
+        store(&["build", "--quiet", &format!("--tag={ENTRY}")])
+            .arg(&ctx)
+            .output()
+            .unwrap(),
         "build",
     );
     let digest = ok(
-        store(&[
-            "image",
-            "inspect",
-            "--format={{.Digest}}",
-            "sentinel.example/sentinel-807-entry:1",
-        ])
-        .output()
-        .unwrap(),
+        store(&["image", "inspect", "--format={{.Digest}}", ENTRY])
+            .output()
+            .unwrap(),
         "inspect",
     );
 

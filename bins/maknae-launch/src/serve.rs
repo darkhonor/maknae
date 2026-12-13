@@ -94,7 +94,7 @@ pub async fn serve(
     target: Arc<dyn Target>,
     locks: Arc<RamLocks>,
     peer: PeerUid,
-    idle: Duration,
+    idle: Option<Duration>,
 ) -> Result<(), ServeError> {
     let shared = Shared::new(gate, target, locks, peer, Receive::Production);
     accept_until_idle(listener, shared, idle).await
@@ -109,7 +109,7 @@ pub async fn serve_for_test(
     target: Arc<dyn Target>,
     locks: Arc<RamLocks>,
     peer: PeerUid,
-    idle: Duration,
+    idle: Option<Duration>,
     switches: Switches,
 ) -> Result<(), ServeError> {
     let mut shared = Shared::new(gate, target, locks, peer, Receive::Test);
@@ -199,7 +199,7 @@ type Frames = (
 async fn accept_until_idle(
     listener: UnixListener,
     shared: Shared,
-    idle: Duration,
+    idle: Option<Duration>,
 ) -> Result<(), ServeError> {
     let shared = Arc::new(shared);
     let mut active = shared.active.subscribe();
@@ -211,7 +211,7 @@ async fn accept_until_idle(
             0 => quiet_since.or_else(|| Some(Instant::now())),
             _ => None,
         };
-        let idle_at = quiet_since.map(|since| since + idle);
+        let idle_at = quiet_since.zip(idle).map(|(since, idle)| since + idle);
         tokio::select! {
             accepted = next_connection(&listener, &shared) => match accepted {
                 Ok(stream) => {

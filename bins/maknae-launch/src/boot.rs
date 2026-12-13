@@ -2,10 +2,12 @@
 //! gate over the state directory, and the socket. Process hardening and the reading of host facts
 //! stay in `main`, so each check here is reached by the test that names it.
 use crate::podman::conf::{config_tree, Roots, SpawnDirs, CONFIG_DIR, TMP_DIR, XDG_DIR};
-use crate::podman::runtime::RuntimeRefusal;
-use crate::podman::seam::{output_within, Bounded, Exec};
+use crate::podman::runtime::{RuntimeRefusal, SITE_FILE};
+use crate::podman::seam::Exec;
 use crate::podman::target::{Proc, PAUSE_PID};
-use maknae_config::{AgentClientConfig, AgentId, AgentsLoad, ConfigError, LaunchFile, SectionSpec};
+use maknae_config::{
+    AgentClientConfig, AgentId, AgentsLoad, ConfigError, LaunchFile, RuntimePaths, SectionSpec,
+};
 use maknae_io::cgroup::CgroupOps;
 use maknae_io::placement::{Placement, PlacementError};
 use maknae_io::{Anchor, AnchorRequired, HostAccount, IoError, StrategyPref, SwapDevice, SwapKind};
@@ -17,6 +19,7 @@ use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub const SOCKET: &str = "launch.sock";
 const BACKLOG: i32 = 64;
@@ -43,8 +46,9 @@ pub enum BootError {
     Agents(ConfigError),
     NotAnAgent(u32),
     Gate(GateError),
-    RuntimeDir(IoError),
+    SocketDir(IoError),
     Live(PathBuf),
+    Probe(PathBuf, io::Error),
     Bind(io::Error),
     NoHome(u32),
     AgentClient(ConfigError),
@@ -55,6 +59,7 @@ pub enum BootError {
     Sweep(IoError),
     Dir(&'static str, IoError),
     NotCanonical(&'static str, PathBuf, PathBuf),
+    Selinux(PathBuf, io::Error),
 }
 
 impl std::fmt::Display for BootError {
@@ -67,7 +72,7 @@ impl std::fmt::Display for BootError {
             ),
             BootError::UnencryptedSwap(devices) => write!(
                 f,
-                "swap {} is not encrypted; use zram or dm-crypt swap, or set swap.allow_unencrypted in /etc/maknae/launch.yaml",
+                "swap {} is not encrypted; use zram or dm-crypt swap, or set swap.allow_unencrypted in {SITE_FILE}",
                 devices.join(", ")
             ),
             BootError::Agents(e) => write!(
@@ -87,13 +92,18 @@ impl std::fmt::Display for BootError {
                 f,
                 "the state directory cannot be opened ({e:?}); it must be owned by this uid and private to it"
             ),
-            BootError::RuntimeDir(e) => write!(
+            BootError::SocketDir(e) => write!(
                 f,
-                "the runtime directory cannot be used ({e}); it must be owned by this uid and private to it"
+                "the socket directory cannot be used ({e}); it must be owned by this uid and private to it"
             ),
             BootError::Live(path) => write!(
                 f,
                 "{} is held by a running helper; stop it before starting another",
+                path.display()
+            ),
+            BootError::Probe(path, e) => write!(
+                f,
+                "{} cannot be probed for a running helper ({e}); it is left in place",
                 path.display()
             ),
             BootError::Bind(e) => write!(f, "cannot listen on {SOCKET}: {e}"),
@@ -133,12 +143,45 @@ impl std::fmt::Display for BootError {
                 given.display(),
                 real.display()
             ),
+            BootError::Selinux(path, e) => write!(
+                f,
+                "whether SELinux is on cannot be read from {} ({e})",
+                path.display()
+            ),
         }
     }
 }
 
+/// SELinux is on when `enforce` exists, in enforcing or permissive mode alike.
+pub fn selinux(enforce: &Path) -> Result<bool, BootError> {
+    maknae_io::presence(enforce).map_err(|e| BootError::Selinux(enforce.to_path_buf(), e))
+}
+
+/// The labels a helper under SELinux gives its containers, from its own context in `attr`.
+pub fn container_label(selinux: bool, attr: &Path) -> Result<Vec<String>, String> {
+    if !selinux {
+        return Ok(Vec::new());
+    }
+    let raw =
+        maknae_io::read_kernel_attribute(attr, maknae_io::TargetRequired::OS_DAC_REGULAR, 4096)
+            .map_err(|e| {
+                format!(
+                    "the helper's SELinux context cannot be read from {}: {e}",
+                    attr.display()
+                )
+            })?;
+    let context = std::str::from_utf8(&raw).map_err(|_| {
+        format!(
+            "the helper's SELinux context in {} is not UTF-8",
+            attr.display()
+        )
+    })?;
+    crate::podman::render::tool_label(context)
+}
+
 pub fn boot(
     runtime_dir: &Path,
+    socket_dir: &Path,
     state_dir: &Path,
     site: &LaunchFile,
     swaps: &[SwapDevice],
@@ -159,7 +202,7 @@ pub fn boot(
     let warnings = exposed
         .iter()
         .map(|name| {
-            format!("swap {name} is not encrypted; launch.yaml swap.allow_unencrypted admits it")
+            format!("swap {name} is not encrypted; {SITE_FILE} swap.allow_unencrypted admits it")
         })
         .collect();
     let agents = agents_for(gate.is_agent, gate.uid, gate.agents)?;
@@ -172,7 +215,7 @@ pub fn boot(
         gate.clock,
     )
     .map_err(BootError::Gate)?;
-    let listener = bind(runtime_dir)?;
+    let listener = bind(socket_dir)?;
     Ok(Booted {
         gate: Arc::new(opened),
         listener,
@@ -201,9 +244,15 @@ pub struct ProbeDir {
     pub roots: Roots,
 }
 
-pub fn probe_dir(runtime: &Anchor) -> Result<ProbeDir, BootError> {
+pub fn probe_dir(runtime: &Anchor, paths: &RuntimePaths) -> Result<ProbeDir, BootError> {
     if let Ok(stale) = maknae_io::placement::adopt(runtime, PROBE) {
-        stale.wipe();
+        if !crate::podman::target::wiped(stale, || maknae_io::placement::adopt(runtime, PROBE))
+            .is_empty()
+        {
+            return Err(BootError::ProbeDir(crate::podman::target::left_behind(
+                PROBE.into(),
+            )));
+        }
     }
     let mut held = maknae_io::placement::create(runtime, PROBE).map_err(BootError::ProbeDir)?;
     let base = held.view().dir;
@@ -212,13 +261,12 @@ pub fn probe_dir(runtime: &Anchor) -> Result<ProbeDir, BootError> {
         held.add_dir(Path::new(dir)).map_err(BootError::ProbeDir)?;
     }
     let config = Path::new(CONFIG_DIR);
-    for entry in config_tree(&roots, &BTreeMap::new(), None, &[]) {
+    for entry in config_tree(paths, &roots, &BTreeMap::new(), None, &[]) {
         match entry {
             crate::podman::conf::ConfigEntry::Dir(rel) => held.add_dir(&config.join(rel)),
             crate::podman::conf::ConfigEntry::File(rel, body) => {
                 held.add_file(&config.join(rel), body.as_bytes())
             }
-            crate::podman::conf::ConfigEntry::Copy { .. } => continue,
         }
         .map_err(BootError::ProbeDir)?;
     }
@@ -251,6 +299,8 @@ pub async fn sweep(
             ));
         }
     }
+    let killed: Vec<&dyn CgroupOps> = stray.iter().map(|c| &**c).collect();
+    crate::podman::target::drained(&killed).await;
     let launches = runtime_dir.join(LAUNCHES);
     if let Some(anchor) = launches_anchor(&launches)? {
         let entries = anchor
@@ -269,13 +319,9 @@ pub async fn sweep(
             match held {
                 Some(Ok(held)) => warnings.extend(remove_launch(host, dirs, held, &at).await),
                 Some(Err(e)) => warnings.push(format!(
-                    "{} is not a launch directory and was left ({e})",
-                    at.display()
+                    "{at:?} is not a launch directory and was left ({e:?})"
                 )),
-                None => warnings.push(format!(
-                    "{} is not a launch directory and was left",
-                    at.display()
-                )),
+                None => warnings.push(format!("{at:?} is not a launch directory and was left")),
             }
         }
     }
@@ -290,8 +336,8 @@ pub async fn sweep(
     Ok(warnings)
 }
 
-/// `root_owner` must own the site keys and the registry drop-ins, and every directory from
-/// `keys_from` down to each key.
+/// `root_owner` must own the site keys, the registry drop-ins and the runtime paths, and every
+/// directory from `keys_from` down to each key and runtime path.
 pub struct Host<'a> {
     pub exec: &'a dyn Exec,
     pub proc: &'a dyn Proc,
@@ -310,8 +356,10 @@ pub async fn prepare(
     host: Host<'_>,
 ) -> Result<Vec<String>, BootError> {
     use crate::podman::{probe, runtime};
+    runtime::runtime_paths(&site.runtime, host.root_owner, host.keys_from)
+        .map_err(BootError::Runtime)?;
     cgroups(host.own)?;
-    let made = probe_dir(runtime_dir)?;
+    let made = probe_dir(runtime_dir, &site.runtime)?;
     let drop_ins = runtime::DropIns {
         dir: host.drop_ins,
         owner: host.root_owner,
@@ -330,7 +378,8 @@ pub async fn prepare(
         .iter()
         .map(ToString::to_string)
         .collect();
-    runtime::pause_binary(facts.rootless, host.pause).map_err(BootError::Runtime)?;
+    runtime::pause_binary(facts.rootless, host.pause, host.root_owner, host.keys_from)
+        .map_err(BootError::Runtime)?;
     runtime::site_keys(&site.images.keys, host.root_owner, host.keys_from)
         .map_err(BootError::Runtime)?;
     warnings.extend(sweep(&host, runtime_path, &made.dirs).await?);
@@ -364,55 +413,83 @@ fn launches_anchor(launches: &Path) -> Result<Option<Anchor>, BootError> {
     }
 }
 
+const SWEEP_STORE: &str = "tmp/sweep";
+
+/// Podman runs under the launch's own `XDG_RUNTIME_DIR`, the one setting conmon's exit cleanup
+/// shares, so the OCI runtime finds the launch's state. A dead pause is replaced by a fresh one
+/// made over an empty store; otherwise podman tries to join the dead conmon.
 async fn remove_launch(
     host: &Host<'_>,
     dirs: &SpawnDirs,
-    held: Placement,
+    mut held: Placement,
     at: &Path,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
+    let own = SpawnDirs {
+        runtime: at.join(XDG_DIR),
+        ..dirs.clone()
+    };
+    match host.proc.pause_alive(&at.join(PAUSE_PID)) {
+        Ok(true) => {}
+        Ok(false) => {
+            match held.remove_file(Path::new(PAUSE_PID)) {
+                Ok(())
+                | Err(PlacementError::Io(IoError::Io {
+                    kind: maknae_io::IoKind::NotFound,
+                    ..
+                })) => {}
+                Err(e) => warnings.push(format!(
+                    "the pause pid file of {at:?} cannot be removed: {e}"
+                )),
+            }
+            let info = crate::podman::probe::podman(
+                &own,
+                &Roots::within(&at.join(SWEEP_STORE)),
+                &["info"],
+            );
+            if let Err(failed) = crate::podman::target::ran_within(host.exec, info).await {
+                warnings.push(format!("podman info in {at:?} {failed}"));
+            }
+        }
+        Err(e) => warnings.push(format!("the pause process of {at:?} cannot be read: {e}")),
+    }
     let roots = Roots::within(at);
     let mut store = std::ffi::OsString::from("--storage-opt=additionalimagestore=");
     store.push(host.image_store);
-    let mut rm = crate::podman::probe::podman(dirs, &roots, &[]);
+    let mut rm = crate::podman::probe::podman(&own, &roots, &[]);
     rm.args.push(store);
     rm.args
         .extend(["rm", "--all", "--force"].map(std::ffi::OsString::from));
-    let failed = match output_within(host.exec, rm, RM_TIMEOUT).await {
-        Ok(out) => match out.code {
-            Some(0) => None,
-            Some(code) => Some(format!("exited {code}")),
-            None => Some("was killed by a signal".to_owned()),
-        },
-        Err(Bounded::Io(e)) => Some(format!("could not run: {e}")),
-        Err(bound) => Some(bound.to_string()),
-    };
-    if let Some(failed) = failed {
-        warnings.push(format!("podman rm in {} {failed}", at.display()));
+    if let Err(failed) = crate::podman::target::rm_retried(host.exec, rm).await {
+        warnings.push(format!("podman rm in {at:?} {failed}"));
     }
     if let Err(e) = host.proc.end_pause(&at.join(PAUSE_PID)) {
-        warnings.push(format!(
-            "the pause process of {} cannot be ended: {e}",
-            at.display()
-        ));
+        warnings.push(format!("the pause process of {at:?} cannot be ended: {e}"));
     }
     let left = held.wipe().failed;
     if !left.is_empty() {
         warnings.push(format!(
-            "{} was not wholly removed; left: {}",
-            at.display(),
+            "{at:?} was not wholly removed; left: {}",
             listed(&left)
         ));
     }
     warnings
 }
 
-fn listed(paths: &[PathBuf]) -> String {
-    paths
+const LISTED: usize = 8;
+
+/// Names under a launch are chosen by the tool it ran, so each is escaped and the list capped.
+pub fn listed(paths: &[PathBuf]) -> String {
+    let mut said = paths
         .iter()
-        .map(|p| p.display().to_string())
+        .take(LISTED)
+        .map(|p| format!("{p:?}"))
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    if paths.len() > LISTED {
+        said.push_str(&format!(" and {} more", paths.len() - LISTED));
+    }
+    said
 }
 
 pub const PERSON_CONFIG_DIR: &str = ".maknae";
@@ -508,26 +585,33 @@ fn agents_for(
     }
 }
 
-/// A socket left by a helper that is gone is removed; one a running helper answers on is not.
+/// A socket left by a helper that is gone is removed; one a running helper answers on, or one
+/// that cannot be probed, is not.
 /// The mode is set on the socket before it is bound, so the entry never exists wider.
-fn bind(runtime_dir: &Path) -> Result<UnixListener, BootError> {
+fn bind(socket_dir: &Path) -> Result<UnixListener, BootError> {
     let dir = maknae_io::open_anchor(
-        runtime_dir,
+        socket_dir,
         AnchorRequired {
             owner: Some(maknae_io::effective_uid()),
             mode_mask: Some(0o077),
         },
         StrategyPref::Auto,
     )
-    .map_err(BootError::RuntimeDir)?;
+    .map_err(BootError::SocketDir)?;
     let name = OsStr::new(SOCKET);
-    let path = runtime_dir.join(SOCKET);
-    if let Some(entry) = dir.entry_identity(name).map_err(BootError::RuntimeDir)? {
-        if UnixStream::connect(&path).is_ok() {
-            return Err(BootError::Live(path));
+    let path = socket_dir.join(SOCKET);
+    if let Some(entry) = dir.entry_identity(name).map_err(BootError::SocketDir)? {
+        match UnixStream::connect(&path) {
+            Ok(_) => return Err(BootError::Live(path)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) => {}
+            Err(e) => return Err(BootError::Probe(path, e)),
         }
         dir.remove_socket_if(name, entry)
-            .map_err(BootError::RuntimeDir)?;
+            .map_err(BootError::SocketDir)?;
     }
     listen(&path).map_err(BootError::Bind)
 }
@@ -566,29 +650,46 @@ pub fn open_dir(flag: &'static str, given: &Path, uid: u32) -> Result<Anchor, Bo
 #[derive(Debug, PartialEq, Eq)]
 pub struct Dirs {
     pub runtime: PathBuf,
+    pub socket: PathBuf,
     pub state: PathBuf,
+    pub idle: Option<Duration>,
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Dirs, String> {
     let mut runtime = None;
+    let mut socket = None;
     let mut state = None;
+    let mut idle = Some(crate::serve::IDLE_EXIT);
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let slot = match flag.as_str() {
+            "--no-idle-exit" => {
+                idle = None;
+                continue;
+            }
             "--runtime-dir" => &mut runtime,
+            "--socket-dir" => &mut socket,
             "--state-dir" => &mut state,
             _ => return Err(format!("unknown argument '{flag}'; {USAGE}")),
         };
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
-        *slot = Some(PathBuf::from(value));
+        if slot.replace(PathBuf::from(value)).is_some() {
+            return Err(format!("{flag} is given twice; {USAGE}"));
+        }
     }
     match (runtime, state) {
-        (Some(runtime), Some(state)) => Ok(Dirs { runtime, state }),
+        (Some(runtime), Some(state)) => Ok(Dirs {
+            socket: socket.unwrap_or_else(|| runtime.clone()),
+            runtime,
+            state,
+            idle,
+        }),
         _ => Err(USAGE.to_owned()),
     }
 }
 
-const USAGE: &str = "usage: maknae-launch --runtime-dir <dir> --state-dir <dir>";
+const USAGE: &str =
+    "usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]";
 
 /// A uid is an agent's when its account is in `maknae-agents`; a host with no such group has
 /// no agents.
@@ -626,7 +727,9 @@ mod tests {
             parse_args(args(&["--state-dir", "/s", "--runtime-dir", "/r"])),
             Ok(Dirs {
                 runtime: "/r".into(),
-                state: "/s".into()
+                socket: "/r".into(),
+                state: "/s".into(),
+                idle: Some(crate::serve::IDLE_EXIT),
             })
         );
         assert_eq!(
@@ -642,6 +745,146 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--config", "/c"])),
             Err(format!("unknown argument '--config'; {USAGE}"))
+        );
+    }
+
+    #[test]
+    fn a_directory_given_twice_is_refused() {
+        for flag in ["--runtime-dir", "--socket-dir", "--state-dir"] {
+            let given = [
+                "--runtime-dir",
+                "/r",
+                "--state-dir",
+                "/s",
+                "--socket-dir",
+                "/k",
+                flag,
+                "/other",
+            ];
+            assert_eq!(
+                parse_args(args(&given)),
+                Err(format!("{flag} is given twice; {USAGE}")),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_idle_exit_keeps_the_helper_up_without_a_value() {
+        for given in [
+            &["--no-idle-exit", "--runtime-dir", "/r", "--state-dir", "/s"][..],
+            &["--runtime-dir", "/r", "--no-idle-exit", "--state-dir", "/s"],
+            &["--runtime-dir", "/r", "--state-dir", "/s", "--no-idle-exit"],
+        ] {
+            assert_eq!(
+                parse_args(args(given)),
+                Ok(Dirs {
+                    runtime: "/r".into(),
+                    socket: "/r".into(),
+                    state: "/s".into(),
+                    idle: None,
+                }),
+                "{given:?}"
+            );
+        }
+        assert_eq!(
+            parse_args(args(&["--no-idle-exit", "--runtime-dir", "/r"])),
+            Err(USAGE.into())
+        );
+        assert_eq!(
+            USAGE,
+            "usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]"
+        );
+    }
+
+    #[test]
+    fn the_socket_dir_is_given_apart_from_the_runtime_dir() {
+        assert_eq!(
+            parse_args(args(&[
+                "--runtime-dir",
+                "/run/user/1001/maknae-launch",
+                "--socket-dir",
+                "/run/maknae-launch/1001",
+                "--state-dir",
+                "/s",
+            ])),
+            Ok(Dirs {
+                runtime: "/run/user/1001/maknae-launch".into(),
+                socket: "/run/maknae-launch/1001".into(),
+                state: "/s".into(),
+                idle: Some(crate::serve::IDLE_EXIT),
+            })
+        );
+        assert_eq!(
+            parse_args(args(&[
+                "--runtime-dir",
+                "/r",
+                "--state-dir",
+                "/s",
+                "--socket-dir"
+            ])),
+            Err("--socket-dir needs a value".into())
+        );
+    }
+
+    #[test]
+    fn a_helpers_container_label_is_read_from_its_own_context_only_under_selinux() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let attr = dir.join("current");
+        assert_eq!(container_label(false, &attr), Ok(Vec::new()));
+        assert!(container_label(true, &attr).is_err());
+        std::fs::write(&attr, b"staff_u:staff_r:maknae_launch_t:s0-s0:c0.c1023\0").unwrap();
+        assert_eq!(
+            container_label(true, &attr),
+            Ok(
+                crate::podman::render::tool_label("staff_u:staff_r:maknae_launch_t:s0-s0:c0.c1023")
+                    .unwrap()
+            )
+        );
+        assert_eq!(container_label(false, &attr), Ok(Vec::new()));
+        std::fs::write(&attr, b"staff_u:staff_r:staff_t:s0").unwrap();
+        let e = container_label(true, &attr).unwrap_err();
+        assert!(e.contains("staff_t"), "{e}");
+        std::fs::write(&attr, [0xff, 0xfe]).unwrap();
+        let e = container_label(true, &attr).unwrap_err();
+        assert!(e.contains("not UTF-8"), "{e}");
+        assert!(e.contains(attr.to_str().unwrap()), "{e}");
+    }
+
+    #[test]
+    fn selinux_is_on_where_its_enforce_file_exists() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let enforce = dir.join("enforce");
+        assert!(!selinux(&enforce).unwrap());
+        assert!(!selinux(&dir.join("absent/enforce")).unwrap());
+        std::fs::write(&enforce, b"1").unwrap();
+        assert!(selinux(&enforce).unwrap());
+        std::fs::write(&enforce, b"0").unwrap();
+        assert!(selinux(&enforce).unwrap());
+        std::fs::remove_file(&enforce).unwrap();
+        std::fs::create_dir(&enforce).unwrap();
+        assert!(selinux(&enforce).unwrap());
+        let under_a_file = dir.join("file");
+        std::fs::write(&under_a_file, b"").unwrap();
+        let unreadable = under_a_file.join("enforce");
+        let e = selinux(&unreadable).unwrap_err();
+        assert!(
+            matches!(&e, BootError::Selinux(p, _) if *p == unreadable),
+            "{e:?}"
+        );
+        assert!(
+            e.to_string().starts_with(&format!(
+                "whether SELinux is on cannot be read from {} (",
+                unreadable.display()
+            )),
+            "{e}"
+        );
+        assert_eq!(maknae_io::SELINUX_ENFORCE, "/sys/fs/selinux/enforce");
+        assert_eq!(
+            selinux(Path::new(maknae_io::SELINUX_ENFORCE)).unwrap(),
+            Path::new(maknae_io::SELINUX_ENFORCE).exists()
         );
     }
 
@@ -879,7 +1122,7 @@ mod tests {
         private_dir(&probe.join("root/overlay"));
         std::fs::write(probe.join("root/overlay/stale"), b"sentinel-807").unwrap();
 
-        let made = probe_dir(&anchor).unwrap();
+        let made = probe_dir(&anchor, &RuntimePaths::default()).unwrap();
         assert!(!probe.join("root").exists());
         assert_eq!(made.roots, Roots::within(&probe));
         assert_eq!(
@@ -919,13 +1162,54 @@ mod tests {
         made.held.wipe();
         assert!(!probe.exists());
         std::os::unix::fs::symlink(dir.join("elsewhere"), &probe).unwrap();
-        let refused = probe_dir(&anchor).map(drop).unwrap_err();
+        let refused = probe_dir(&anchor, &RuntimePaths::default())
+            .map(drop)
+            .unwrap_err();
         assert!(matches!(refused, BootError::ProbeDir(_)));
         assert!(
             refused.to_string().contains("probe cannot be made"),
             "{refused}"
         );
         assert!(!dir.join("elsewhere").exists());
+    }
+
+    #[test]
+    fn a_leftover_list_escapes_each_name_and_is_capped() {
+        let forged = PathBuf::from("root/x\nmaknae-launch: forged");
+        let said = listed(&[forged]);
+        assert_eq!(said, r#""root/x\nmaknae-launch: forged""#);
+        assert!(!said.contains('\n'));
+        let many: Vec<PathBuf> = (0..20).map(|n| PathBuf::from(format!("f{n}"))).collect();
+        let said = listed(&many);
+        assert_eq!(
+            said,
+            r#""f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7" and 12 more"#
+        );
+        assert_eq!(
+            listed(&many[..8]),
+            r#""f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7""#
+        );
+    }
+
+    #[test]
+    fn a_stale_probe_that_cannot_be_wiped_refuses_the_start() {
+        let (_t, dir, anchor) = runtime();
+        let locked = dir.join(PROBE).join("root/overlay");
+        private_dir(&locked);
+        std::fs::write(locked.join("stale"), b"sentinel-807").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = probe_dir(&anchor, &RuntimePaths::default()).map(drop);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(
+                &refused,
+                Err(BootError::ProbeDir(PlacementError::Io(IoError::Io {
+                    kind: maknae_io::IoKind::DirectoryNotEmpty,
+                    ..
+                })))
+            ),
+            "{refused:?}"
+        );
     }
 
     fn dirs() -> SpawnDirs {
@@ -955,6 +1239,13 @@ mod tests {
         }
     }
 
+    fn launch_env(dir: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
+        spawn_env(&SpawnDirs {
+            runtime: dir.join("xdg"),
+            ..dirs()
+        })
+    }
+
     fn rm_in(dir: &Path) -> ExecSpec {
         let roots = Roots::within(dir);
         let mut args = roots.args();
@@ -963,9 +1254,29 @@ mod tests {
         ExecSpec {
             program: Program::Podman,
             args,
-            env: spawn_env(&dirs()),
+            env: launch_env(dir),
             stdin: None,
         }
+    }
+
+    fn pause_in(dir: &Path) -> ExecSpec {
+        let mut args = Roots::within(&dir.join("tmp/sweep")).args();
+        args.push("info".into());
+        ExecSpec {
+            program: Program::Podman,
+            args,
+            env: launch_env(dir),
+            stdin: None,
+        }
+    }
+
+    fn per_launch(calls: &[ExecSpec], dir: &Path) -> Vec<ExecSpec> {
+        let root = format!("--root={}/", dir.display());
+        calls
+            .iter()
+            .filter(|c| c.args[0].to_str().unwrap().starts_with(&root))
+            .cloned()
+            .collect()
     }
 
     fn dead_helper(dir: &Path) -> PathBuf {
@@ -975,6 +1286,8 @@ mod tests {
             private_dir(&launches.join(name).join("root/overlay"));
             private_dir(&launches.join(name).join("runroot"));
             std::fs::write(launches.join(name).join("env"), b"GH_TOKEN=sentinel-807").unwrap();
+            private_dir(&launches.join(name).join("xdg/libpod/tmp"));
+            std::fs::write(launches.join(name).join(PAUSE_PID), b"4242\n").unwrap();
         }
         let outside = dir.join("outside");
         private_dir(&outside);
@@ -984,7 +1297,7 @@ mod tests {
         launches
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_sweep_removes_a_dead_helpers_launches() {
         let (_t, dir, _anchor) = runtime();
         let launches = dead_helper(&dir);
@@ -999,9 +1312,14 @@ mod tests {
                 .count();
             assert_eq!(killed, 2, "the stray cgroups are killed before podman runs");
             let root = PathBuf::from(spec.args[0].to_str().unwrap().trim_start_matches("--root="));
+            let launch = match spec.args.iter().any(|a| a == "info") {
+                true => root.ancestors().nth(3).unwrap().to_path_buf(),
+                false => root.parent().unwrap().to_path_buf(),
+            };
+            assert!(launch.join("env").exists(), "podman runs before the wipe");
             assert!(
-                root.parent().unwrap().join("env").exists(),
-                "rm runs before the wipe"
+                !launch.join(PAUSE_PID).exists(),
+                "a dead pause's pid file is gone before podman runs"
             );
             Ok(ExecOutput {
                 code: Some(0),
@@ -1014,12 +1332,12 @@ mod tests {
             .await
             .unwrap();
 
-        let mut calls = exec.calls();
-        calls.sort_by(|a, b| a.args.cmp(&b.args));
-        assert_eq!(
-            calls,
-            [rm_in(&launches.join("0a1b")), rm_in(&launches.join("2c3d"))]
-        );
+        let calls = exec.calls();
+        assert_eq!(calls.len(), 4);
+        for name in ["0a1b", "2c3d"] {
+            let at = launches.join(name);
+            assert_eq!(per_launch(&calls, &at), [pause_in(&at), rm_in(&at)]);
+        }
         assert!(!launches.join("0a1b").exists());
         assert!(!launches.join("2c3d").exists());
         let mut paused = proc.paused();
@@ -1036,7 +1354,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("outside/kept")).unwrap(), b"kept");
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         for name in ["planted", "junk"] {
-            let named = launches.join(name).display().to_string();
+            let named = format!("{:?}", launches.join(name));
             assert!(
                 warnings
                     .iter()
@@ -1054,13 +1372,15 @@ mod tests {
                 CgroupCall::Child(gone.clone()),
                 CgroupCall::Kill(a.clone()),
                 CgroupCall::Kill(gone.clone()),
+                CgroupCall::Populated(a.clone()),
+                CgroupCall::Populated(gone.clone()),
                 CgroupCall::RemoveSubtree(a),
                 CgroupCall::RemoveSubtree(gone),
             ]
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_sweep_that_cannot_finish_warns_and_carries_on() {
         let (_t, dir, _anchor) = runtime();
         let launches = dead_helper(&dir);
@@ -1088,7 +1408,7 @@ mod tests {
                 },
             );
 
-        let proc = RecordingProc::default().failing_pause();
+        let proc = RecordingProc::default().failing_pause().with_live_pause();
         let warnings = sweep(&hosted(&exec, &own, &proc), &dir, &dirs())
             .await
             .unwrap();
@@ -1098,8 +1418,8 @@ mod tests {
         )
         .unwrap();
 
-        let a = launches.join("0a1b").display().to_string();
-        let c = launches.join("2c3d").display().to_string();
+        let a = format!("{:?}", launches.join("0a1b"));
+        let c = format!("{:?}", launches.join("2c3d"));
         assert_eq!(warnings.len(), 7, "{warnings:?}");
         assert!(warnings[0].starts_with(&format!(
             "the stray cgroup {UNIT}/launch-0a1b cannot be killed"
@@ -1125,6 +1445,146 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_live_pause_of_a_dead_launch_is_joined_not_replaced() {
+        let (_t, dir, _anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let own = RecordingCgroup::new(UNIT);
+        let exec = RecordingExec::new(|spec| {
+            let root = PathBuf::from(spec.args[0].to_str().unwrap().trim_start_matches("--root="));
+            assert!(root.parent().unwrap().join(PAUSE_PID).exists());
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: Vec::new(),
+            })
+        });
+        let proc = RecordingProc::default().with_live_pause();
+        sweep(&hosted(&exec, &own, &proc), &dir, &dirs())
+            .await
+            .unwrap();
+        let calls = exec.calls();
+        for name in ["0a1b", "2c3d"] {
+            let at = launches.join(name);
+            assert_eq!(per_launch(&calls, &at), [rm_in(&at)]);
+        }
+        let mut asked = proc.pause_checked();
+        asked.sort();
+        assert_eq!(
+            asked,
+            [
+                launches.join("0a1b").join(PAUSE_PID),
+                launches.join("2c3d").join(PAUSE_PID)
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stray_that_never_empties_is_waited_for_once_however_many_launches() {
+        let (_t, dir, _anchor) = runtime();
+        dead_helper(&dir);
+        let own = RecordingCgroup::new(UNIT);
+        own.set_children(&["launch-0a1b"]);
+        own.set_populated(true);
+        own.set_populated_after_kill(usize::MAX);
+        let exec = RecordingExec::new(|_| {
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: Vec::new(),
+            })
+        });
+        let before = tokio::time::Instant::now();
+        sweep(
+            &hosted(&exec, &own, &RecordingProc::default().with_live_pause()),
+            &dir,
+            &dirs(),
+        )
+        .await
+        .unwrap();
+        let reads = own
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, CgroupCall::Populated(_)))
+            .count();
+        assert_eq!(reads, crate::podman::target::GRACE_POLLS as usize);
+        assert_eq!(exec.calls().len(), 2);
+        assert!(
+            before.elapsed()
+                < crate::podman::target::POPULATED_POLL * (crate::podman::target::GRACE_POLLS + 1)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sweep_waits_for_killed_strays_to_empty_and_tries_a_refused_rm_again() {
+        let (_t, dir, _anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let own = RecordingCgroup::new(UNIT);
+        own.set_children(&["launch-0a1b"]);
+        own.set_populated(true);
+        own.set_populated_after_kill(3);
+        let seen = own.clone();
+        let tried = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::ffi::OsString>::new()));
+        let exec = {
+            let tried = std::sync::Arc::clone(&tried);
+            RecordingExec::new(move |spec| {
+                let reads = seen
+                    .calls()
+                    .iter()
+                    .filter(|c| matches!(c, CgroupCall::Populated(_)))
+                    .count();
+                assert!(reads >= 3, "the killed strays are empty before podman runs");
+                let mut tried = tried.lock().unwrap();
+                let again = tried.contains(&spec.args[0]);
+                tried.push(spec.args[0].clone());
+                Ok(ExecOutput {
+                    code: Some(if again { 0 } else { 125 }),
+                    stdout: Vec::new(),
+                })
+            })
+        };
+        let warnings = sweep(
+            &hosted(&exec, &own, &RecordingProc::default().with_live_pause()),
+            &dir,
+            &dirs(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exec.calls().len(), 4);
+        assert_eq!(warnings.len(), 2, "only planted and junk: {warnings:?}");
+        assert!(!launches.join("0a1b").exists());
+        assert!(!launches.join("2c3d").exists());
+
+        let (_t, dir, _anchor) = runtime();
+        let launches = dead_helper(&dir);
+        std::fs::remove_file(launches.join("planted")).unwrap();
+        std::fs::remove_file(launches.join("junk")).unwrap();
+        let refusing = RecordingExec::new(|_| {
+            Ok(ExecOutput {
+                code: Some(125),
+                stdout: Vec::new(),
+            })
+        });
+        let warnings = sweep(
+            &hosted(
+                &refusing,
+                &RecordingCgroup::new(UNIT),
+                &RecordingProc::default().with_live_pause(),
+            ),
+            &dir,
+            &dirs(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refusing.calls().len(), 4);
+        let mut want: Vec<String> = ["0a1b", "2c3d"]
+            .iter()
+            .map(|n| format!("podman rm in {:?} exited 125", launches.join(n)))
+            .collect();
+        let mut got = warnings;
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_hung_or_killed_podman_rm_warns_and_the_launch_is_still_wiped() {
         let (_t, dir, _anchor) = runtime();
         let launches = dead_helper(&dir);
@@ -1139,7 +1599,7 @@ mod tests {
         })
         .delayed(RM_TIMEOUT + std::time::Duration::from_secs(1));
         let warnings = sweep(
-            &hosted(&hung, &own, &RecordingProc::default()),
+            &hosted(&hung, &own, &RecordingProc::default().with_live_pause()),
             &dir,
             &dirs(),
         )
@@ -1149,12 +1609,7 @@ mod tests {
         assert_eq!(hung.kills(), 2);
         let mut want: Vec<String> = ["0a1b", "2c3d"]
             .iter()
-            .map(|n| {
-                format!(
-                    "podman rm in {} timed out after 60s",
-                    launches.join(n).display()
-                )
-            })
+            .map(|n| format!("podman rm in {:?} timed out after 60s", launches.join(n)))
             .collect();
         let mut got = warnings.clone();
         got.sort();
@@ -1168,7 +1623,7 @@ mod tests {
         std::fs::remove_file(launches.join("junk")).unwrap();
         let killed = RecordingExec::new(|_| Ok(ExecOutput::default()));
         let warnings = sweep(
-            &hosted(&killed, &own, &RecordingProc::default()),
+            &hosted(&killed, &own, &RecordingProc::default().with_live_pause()),
             &dir,
             &dirs(),
         )
@@ -1184,7 +1639,7 @@ mod tests {
     fn what_is_left_is_listed_by_path() {
         assert_eq!(
             listed(&[PathBuf::from("/a b"), PathBuf::from("/c")]),
-            "/a b, /c"
+            r#""/a b", "/c""#
         );
         assert_eq!(listed(&[]), "");
     }
@@ -1280,12 +1735,35 @@ mod tests {
         })
     }
 
-    fn launch_site(swap: bool) -> LaunchFile {
+    fn launch_site(swap: bool, dir: &Path) -> LaunchFile {
         LaunchFile {
             allow_unencrypted_swap: swap,
             images: maknae_config::ImageChecks::default(),
             rootful_acknowledged: false,
+            runtime: planted(dir),
             ..LaunchFile::default()
+        }
+    }
+
+    fn planted(dir: &Path) -> RuntimePaths {
+        let at = dir.join("rt");
+        let helpers = at.join("podman");
+        std::fs::create_dir_all(&helpers).unwrap();
+        for d in [&at, &helpers] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let exe = |name: &str| {
+            let path = at.join(name);
+            std::fs::write(&path, b"#!/bin/true\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        exe("catatonit");
+        RuntimePaths {
+            oci_runtime: "crun".into(),
+            oci_runtime_path: exe("crun"),
+            conmon: exe("conmon"),
+            helper_binaries: helpers,
         }
     }
 
@@ -1300,13 +1778,12 @@ mod tests {
         let exec = runtime_answer(VERSION);
         let shortnames = dir.join("drop-ins");
         private_dir(&shortnames);
-        std::fs::write(
+        crate::fixture::file(
             shortnames.join("000-shortnames.conf"),
             "[aliases]\n  \"alpine\" = \"docker.io/library/alpine\"\n",
-        )
-        .unwrap();
+        );
         let warnings = prepare(
-            &launch_site(true),
+            &launch_site(true, &dir),
             &dir,
             &anchor,
             host(&exec, &own, &dir, &shortnames),
@@ -1337,7 +1814,14 @@ mod tests {
                 (Program::Cosign, "--json".to_owned()),
             ]
         );
-        assert_eq!(programs.len(), 5);
+        let pause_then_rm = [
+            (Program::Podman, "info".to_owned()),
+            (Program::Podman, "--force".to_owned()),
+        ];
+        assert_eq!(
+            programs[3..],
+            [pause_then_rm.clone(), pause_then_rm].concat()
+        );
         assert!(!launches.join("2c3d").exists());
         assert_eq!(
             own.calls()[..2],
@@ -1358,7 +1842,7 @@ mod tests {
                 sbom: false,
                 ..maknae_config::ImageChecks::default()
             },
-            ..launch_site(false)
+            ..launch_site(false, &dir)
         };
         let exec = runtime_answer(VERSION);
         let failing = RecordingProc::default().failing_pause();
@@ -1401,7 +1885,9 @@ mod tests {
             keys_from,
             drop_ins,
             image_store: Path::new(STORE),
-            pause: pause(),
+            pause: Box::leak(Box::new([planted(keys_from)
+                .oci_runtime_path
+                .with_file_name("catatonit")])),
         }
     }
 
@@ -1415,9 +1901,9 @@ mod tests {
         let launches = dead_helper(&dir);
         let absent = Path::new("/nonexistent-807");
         let own = RecordingCgroup::new(UNIT);
-        let old = runtime_answer(br#"{"Client":{"Version":"5.7.9"}}"#);
+        let old = runtime_answer(br#"{"Client":{"Version":"5.3.9"}}"#);
         let refused = prepare(
-            &launch_site(false),
+            &launch_site(false, &dir),
             &dir,
             &anchor,
             host(&old, &own, &dir, absent),
@@ -1426,16 +1912,16 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             refused,
-            BootError::Runtime(RuntimeRefusal::RuntimeTooOld((5, 7, 9), false))
+            BootError::Runtime(RuntimeRefusal::RuntimeTooOld((5, 3, 9), false))
         ));
         assert_eq!(
             refused.to_string(),
-            RuntimeRefusal::RuntimeTooOld((5, 7, 9), false).to_string()
+            RuntimeRefusal::RuntimeTooOld((5, 3, 9), false).to_string()
         );
 
         let none = RecordingExec::new(|_| Err(io::Error::from(io::ErrorKind::NotFound)));
         let refused = prepare(
-            &launch_site(false),
+            &launch_site(false, &dir),
             &dir,
             &anchor,
             host(&none, &own, &dir, absent),
@@ -1447,6 +1933,41 @@ mod tests {
             BootError::Runtime(RuntimeRefusal::NoRuntime)
         ));
 
+        let untrusted = runtime_answer(VERSION);
+        let site = launch_site(false, &dir);
+        let planted_host = host(&untrusted, &own, &dir, absent);
+        let loose = dir.join("rt/podman");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let refused = prepare(&site, &dir, &anchor, planted_host)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                BootError::Runtime(RuntimeRefusal::RuntimePath(path, _)) if *path == loose
+            ),
+            "{refused}"
+        );
+        assert!(untrusted.calls().is_empty(), "{:?}", untrusted.calls());
+        let conmon = LaunchFile {
+            runtime: RuntimePaths {
+                conmon: dir.join("absent-conmon"),
+                ..planted(&dir)
+            },
+            ..launch_site(false, &dir)
+        };
+        let refused = prepare(&conmon, &dir, &anchor, host(&untrusted, &own, &dir, absent))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                BootError::Runtime(RuntimeRefusal::RuntimePath(path, _)) if *path == dir.join("absent-conmon")
+            ),
+            "{refused}"
+        );
+        assert!(untrusted.calls().is_empty(), "{:?}", untrusted.calls());
+
         let good = runtime_answer(VERSION);
         let keyed = LaunchFile {
             images: maknae_config::ImageChecks {
@@ -1456,7 +1977,7 @@ mod tests {
                 }],
                 ..maknae_config::ImageChecks::default()
             },
-            ..launch_site(false)
+            ..launch_site(false, &dir)
         };
         let refused = prepare(&keyed, &dir, &anchor, host(&good, &own, &dir, absent))
             .await
@@ -1468,10 +1989,10 @@ mod tests {
 
         let shortnames = dir.join("drop-ins");
         private_dir(&shortnames);
-        std::fs::write(shortnames.join("000-shortnames.conf"), "[aliases]\n").unwrap();
-        std::fs::write(shortnames.join("50-mirror.conf"), "[[registry]]\n").unwrap();
+        crate::fixture::file(shortnames.join("000-shortnames.conf"), "[aliases]\n");
+        crate::fixture::file(shortnames.join("50-mirror.conf"), "[[registry]]\n");
         let refused = prepare(
-            &launch_site(false),
+            &launch_site(false, &dir),
             &dir,
             &anchor,
             host(&good, &own, &dir, &shortnames),
@@ -1485,7 +2006,7 @@ mod tests {
 
         let old_cosign = RecordingExec::new(|s| {
             let stdout: &[u8] = match (s.program, s.args.iter().any(|a| a == "info")) {
-                (Program::Cosign, _) => br#"{"gitVersion":"v2.6.0"}"#,
+                (Program::Cosign, _) => br#"{"gitVersion":"v2.4.9"}"#,
                 (_, true) => INFO,
                 _ => VERSION,
             };
@@ -1503,7 +2024,7 @@ mod tests {
                 }],
                 ..maknae_config::ImageChecks::default()
             },
-            ..launch_site(false)
+            ..launch_site(false, &dir)
         };
         let refused = prepare(
             &sbom_off_with_a_cosign_key,
@@ -1516,14 +2037,14 @@ mod tests {
         assert!(
             matches!(
                 refused,
-                BootError::Runtime(RuntimeRefusal::NoCosign(Some((2, 6, 0))))
+                BootError::Runtime(RuntimeRefusal::NoCosign(Some((2, 4, 9))))
             ),
             "{refused}"
         );
 
         let unmapped = runtime_answer_with(VERSION, INFO_NO_SUBIDS);
         let refused = prepare(
-            &launch_site(false),
+            &launch_site(false, &dir),
             &dir,
             &anchor,
             host(&unmapped, &own, &dir, absent),
@@ -1544,7 +2065,7 @@ mod tests {
 
         let paused = runtime_answer(VERSION);
         let refused = prepare(
-            &launch_site(false),
+            &launch_site(false, &dir),
             &dir,
             &anchor,
             Host {
@@ -1566,7 +2087,7 @@ mod tests {
         let broken = RecordingCgroup::new(UNIT);
         broken.fail(CgroupOp::Enable);
         let refused = prepare(
-            &launch_site(false),
+            &launch_site(false, &dir),
             &dir,
             &anchor,
             host(&good, &broken, &dir, absent),
@@ -1608,8 +2129,8 @@ mod tests {
                 "the state directory /var/lib/x is held by a running helper",
             ),
             (
-                BootError::RuntimeDir(root()),
-                "the runtime directory cannot be used",
+                BootError::SocketDir(root()),
+                "the socket directory cannot be used",
             ),
             (
                 BootError::Dir("--state-dir", root()),
@@ -1622,6 +2143,13 @@ mod tests {
             (
                 BootError::Live("/run/x/launch.sock".into()),
                 "/run/x/launch.sock is held by a running helper",
+            ),
+            (
+                BootError::Probe(
+                    "/run/x/launch.sock".into(),
+                    io::Error::other("sentinel-809-probe"),
+                ),
+                "/run/x/launch.sock cannot be probed for a running helper (sentinel-809-probe); it is left in place",
             ),
             (
                 BootError::Bind(io::Error::other("sentinel-806-bind")),
@@ -1648,5 +2176,10 @@ mod tests {
         for (e, want) in cases {
             assert!(e.to_string().contains(want), "{e}");
         }
+        let swap = BootError::UnencryptedSwap(vec!["/dev/a".into()]).to_string();
+        assert!(
+            swap.ends_with("in /etc/maknae-launch/launch.yaml"),
+            "{swap}"
+        );
     }
 }

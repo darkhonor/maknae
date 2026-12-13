@@ -11,6 +11,7 @@ pub mod mutation;
 pub mod outcome;
 pub mod own_credentials;
 pub mod plane;
+pub mod reconnect;
 pub mod send;
 #[cfg(any(test, feature = "test-support"))]
 pub mod stand_in;

@@ -165,6 +165,7 @@ fn layout() -> Layout {
         image_store: "/var/lib/maknae-launch/2001/storage".into(),
         cgroup_parent: "/user.slice/launch-1".into(),
         volumes: "/var/lib/maknae-launch/2001/volumes".into(),
+        conmon_pid: "/run/maknae-launch/2001/l-1/conmon.pid".into(),
         empty_file: "/run/maknae-launch/2001/empty".into(),
         empty_dir: "/run/maknae-launch/2001/empty.d".into(),
         host_dirs: vec![

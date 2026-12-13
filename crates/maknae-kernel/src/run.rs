@@ -7220,7 +7220,13 @@ pub fn run(config_dir: &Path) -> ExitCode {
         tasks_open: production_tasks,
         board_open: production_board,
         banner_load: maknae_config::load_banner,
-        launch_load: maknae_config::load_launch_file,
+        launch: LaunchSeam {
+            paths: |_| LaunchPaths {
+                dir: PathBuf::from(maknae_config::LAUNCH_DIR),
+                old_file: PathBuf::from(maknae_config::OLD_LAUNCH_FILE),
+            },
+            load: maknae_config::load_launch_file,
+        },
     };
     let code = runtime.block_on(async move {
         match run_inner(
@@ -8270,7 +8276,7 @@ struct Reloader<B: maknae_authz_basic::Baseline, E> {
     banner: Banner,
     banner_load: BannerLoader,
     launch: LaunchSite,
-    launch_load: LaunchLoader,
+    launch_seam: LaunchSeam,
     #[cfg(test)]
     load_gate: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>>,
     #[cfg(test)]
@@ -10020,7 +10026,9 @@ fn load_candidate<B: maknae_authz_basic::Baseline, E>(
         .map_err(|e| Refusal::Load(e.to_string()))?;
     let banner = crate::boot_gate::banner_boot_gate(&reloader.config_dir, reloader.banner_load)
         .map_err(|e| Refusal::Load(e.to_string()))?;
-    let launch = crate::boot_gate::launch_boot_gate(&reloader.config_dir, reloader.launch_load)
+    let launch = reloader
+        .launch_seam
+        .gate(&reloader.config_dir)
         .map_err(|e| Refusal::Load(e.to_string()))?;
     let merged = crate::sync::merge_source(file, persisted.sync.as_ref()).map_err(|e| match e {
         crate::sync::MergeError::Stored(m) => Refusal::Compile(m),
@@ -10528,13 +10536,35 @@ struct BootSeams {
     tasks_open: TasksOpener,
     board_open: BoardOpener,
     banner_load: BannerLoader,
-    launch_load: LaunchLoader,
+    launch: LaunchSeam,
 }
 
 type BannerLoader =
     fn(&Path) -> Result<Option<maknae_proto::BannerSpec>, maknae_config::ConfigError>;
 
 type LaunchLoader = fn(&Path) -> Result<maknae_config::LaunchFile, maknae_config::ConfigError>;
+
+struct LaunchPaths {
+    dir: PathBuf,
+    old_file: PathBuf,
+}
+
+/// `paths` maps the config dir to the launch dir and the old `launch.yaml`.
+#[derive(Clone, Copy)]
+struct LaunchSeam {
+    paths: fn(&Path) -> LaunchPaths,
+    load: LaunchLoader,
+}
+
+impl LaunchSeam {
+    fn gate(
+        &self,
+        config_dir: &Path,
+    ) -> Result<maknae_config::LaunchFile, crate::boot_gate::LaunchFileRefused> {
+        let at = (self.paths)(config_dir);
+        crate::boot_gate::launch_boot_gate(&at.dir, &at.old_file, self.load)
+    }
+}
 
 type ConversationsOpener =
     fn(&Path, u32, WrappingKey) -> Result<Arc<dyn ConversationStore>, ConversationError>;
@@ -11933,7 +11963,9 @@ async fn boot_after_sink(
         crate::egress_socket::production_reach_with(&egress_cfg, |_| seams.env.egress_account());
     let banner = crate::boot_gate::banner_boot_gate(config_dir, seams.banner_load)
         .map_err(|e| RunError::Other(e.to_string()))?;
-    let launch = crate::boot_gate::launch_boot_gate(config_dir, seams.launch_load)
+    let launch = seams
+        .launch
+        .gate(config_dir)
         .map_err(|e| RunError::Other(e.to_string()))?;
 
     // --- AUTHZ GATE (#77, spec D1): the daemon constructs its PDP at boot or
@@ -12286,7 +12318,7 @@ async fn boot_after_sink(
         banner: Arc::new(std::sync::RwLock::new(banner)),
         banner_load: seams.banner_load,
         launch: Arc::new(std::sync::RwLock::new(Arc::new(launch))),
-        launch_load: seams.launch_load,
+        launch_seam: seams.launch,
         #[cfg(test)]
         load_gate: None,
         #[cfg(test)]
@@ -18786,7 +18818,17 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             tasks_open: memory_tasks,
             board_open: memory_board,
             banner_load: owned_banner,
-            launch_load: owned_launch,
+            launch: LaunchSeam {
+                paths: test_launch_paths,
+                load: owned_launch,
+            },
+        }
+    }
+
+    pub(super) fn test_launch_paths(config_dir: &Path) -> LaunchPaths {
+        LaunchPaths {
+            dir: config_dir.join("launch"),
+            old_file: config_dir.join(maknae_config::LAUNCH_FILE),
         }
     }
 
@@ -20480,11 +20522,49 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
     }
 
     #[test]
+    fn maknaed_refuses_to_start_while_the_old_launch_yaml_remains() {
+        let _g = env_lock();
+        let d = fixture("launch-old");
+        let LaunchPaths {
+            dir: launch_dir,
+            old_file: old,
+        } = test_launch_paths(&d.0);
+        put(
+            &launch_dir,
+            maknae_config::LAUNCH_FILE,
+            "schema_version: 1\n",
+            0o644,
+        );
+        put(
+            &d.0,
+            maknae_config::LAUNCH_FILE,
+            "schema_version: 1\n",
+            0o644,
+        );
+        let r = boot(&d);
+        let Err(e @ RunError::Other(m)) = &r else {
+            panic!("expected the start refusal, got {r:?}");
+        };
+        assert!(
+            m.contains(&old.display().to_string())
+                && m.contains(
+                    &launch_dir
+                        .join(maknae_config::LAUNCH_FILE)
+                        .display()
+                        .to_string()
+                ),
+            "{m}"
+        );
+        assert_eq!(refusal_exit_code(e), 1);
+    }
+
+    #[test]
     fn maknaed_refuses_to_start_on_a_launch_yaml_the_parser_refuses() {
         let _g = env_lock();
         let d = fixture("launch-refused");
+        let launch_dir = test_launch_paths(&d.0).dir;
         put(
-            &d.0,
+            &launch_dir,
             maknae_config::LAUNCH_FILE,
             "schema_version: 2\n",
             0o644,
@@ -20494,8 +20574,12 @@ kyIISfxBPHa6GyZY9EYUWd3r0F3e1wkXaIrmVN4PPnYiwUE5D1gD1iI=\n\
             panic!("expected the start refusal, got {r:?}");
         };
         assert!(
-            m.contains(&d.0.join(maknae_config::LAUNCH_FILE).display().to_string())
-                && m.contains("'schema_version' 2 is not 1"),
+            m.contains(
+                &launch_dir
+                    .join(maknae_config::LAUNCH_FILE)
+                    .display()
+                    .to_string()
+            ) && m.contains("'schema_version' 2 is not 1"),
             "{m}"
         );
         assert_eq!(refusal_exit_code(e), 1);
@@ -22957,7 +23041,10 @@ mod reload_fixture {
             banner: Banner::default(),
             banner_load: super::boot_gate_tests::owned_banner,
             launch: LaunchSite::default(),
-            launch_load: super::boot_gate_tests::owned_launch,
+            launch_seam: LaunchSeam {
+                paths: super::boot_gate_tests::test_launch_paths,
+                load: super::boot_gate_tests::owned_launch,
+            },
             load_gate: opts.load_gate.map(|g| Arc::new(std::sync::Mutex::new(g))),
             load_entered: std::sync::Mutex::new(None),
             release_resolved: std::sync::Mutex::new(None),
@@ -25524,7 +25611,12 @@ mod reload_tests {
     #[tokio::test]
     async fn reload_keeps_the_previous_registries_on_a_bad_launch_yaml() {
         let fx = fixture("launch_bad", AUTHZ, Some(ROOT_ADMIN)).await;
-        let path = fx.dir.join(maknae_config::LAUNCH_FILE);
+        let super::LaunchPaths {
+            dir: launch_dir,
+            old_file: old,
+        } = super::boot_gate_tests::test_launch_paths(&fx.dir);
+        std::fs::create_dir_all(&launch_dir).unwrap();
+        let path = launch_dir.join(maknae_config::LAUNCH_FILE);
         let image = "registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000";
         let mirrors = || -> Vec<String> {
             let served = Arc::clone(&fx.reloader.launch.read().unwrap());
@@ -25568,6 +25660,15 @@ mod reload_tests {
                 last.2
             );
         }
+        std::fs::write(&path, "schema_version: 1\n").unwrap();
+        std::fs::write(&old, "schema_version: 1\n").unwrap();
+        let got = bounded(fx.reloader.run()).await;
+        assert!(
+            matches!(&got, Err(crate::reload::Refusal::Load(m)) if m.contains(&old.display().to_string())),
+            "{got:?}"
+        );
+        assert_eq!(mirrors(), ["sentinel-808.lab:5000"]);
+        std::fs::remove_file(&old).unwrap();
         std::fs::remove_file(&path).unwrap();
         bounded(fx.reloader.run()).await.unwrap();
         assert!(mirrors().is_empty(), "a removed file is the default");

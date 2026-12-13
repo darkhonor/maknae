@@ -263,12 +263,33 @@ impl std::fmt::Display for LaunchFileRefused {
     }
 }
 
-/// A missing file is the default.
+/// Refuses while `old_file` exists; otherwise reads `launch_dir/launch.yaml`, where a
+/// missing file is the default.
 pub fn launch_boot_gate(
-    config_dir: &std::path::Path,
+    launch_dir: &std::path::Path,
+    old_file: &std::path::Path,
     load: fn(&std::path::Path) -> Result<maknae_config::LaunchFile, maknae_config::ConfigError>,
 ) -> Result<maknae_config::LaunchFile, LaunchFileRefused> {
-    let path = config_dir.join(maknae_config::LAUNCH_FILE);
+    let path = launch_dir.join(maknae_config::LAUNCH_FILE);
+    let old = |cause: String| LaunchFileRefused {
+        path: old_file.to_path_buf(),
+        cause,
+    };
+    match maknae_io::presence(old_file) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(old(format!(
+                "launch settings are read from {}; move the file there",
+                path.display()
+            )))
+        }
+        Err(e) => {
+            return Err(old(format!(
+                "it cannot be examined ({e}); launch settings are read from {}",
+                path.display()
+            )))
+        }
+    }
     load(&path).map_err(|e| LaunchFileRefused {
         cause: e.to_string(),
         path,
@@ -325,6 +346,76 @@ pub fn root_vault_boot_gate(
 
 #[cfg(test)]
 mod tests {
+    fn launch_tmp(tag: &str) -> std::path::PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("maknae_launch_gate_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("old")).unwrap();
+        std::fs::create_dir_all(d.join("launch")).unwrap();
+        d
+    }
+
+    fn sentinel_load(
+        path: &std::path::Path,
+    ) -> Result<maknae_config::LaunchFile, maknae_config::ConfigError> {
+        match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(maknae_config::LaunchFile::default())
+            }
+            Err(e) => Err(maknae_config::ConfigError::Io(e.to_string())),
+            Ok(text) => maknae_config::parse_launch_file(&text),
+        }
+    }
+
+    #[test]
+    fn an_old_launch_yaml_is_refused_by_name() {
+        let d = launch_tmp("old");
+        let (dir, old) = (d.join("launch"), d.join("old").join("launch.yaml"));
+        assert_eq!(
+            super::launch_boot_gate(&dir, &old, sentinel_load).unwrap(),
+            maknae_config::LaunchFile::default()
+        );
+        std::fs::write(&old, "schema_version: 1\n").unwrap();
+        std::fs::write(
+            dir.join(maknae_config::LAUNCH_FILE),
+            "schema_version: 1\nswap: { allow_unencrypted: true }\n",
+        )
+        .unwrap();
+        let refused = super::launch_boot_gate(&dir, &old, sentinel_load).unwrap_err();
+        assert_eq!(refused.path, old);
+        let m = refused.to_string();
+        assert!(
+            m.contains(&old.display().to_string())
+                && m.contains(&dir.join(maknae_config::LAUNCH_FILE).display().to_string()),
+            "{m}"
+        );
+        std::fs::remove_file(&old).unwrap();
+        assert!(
+            super::launch_boot_gate(&dir, &old, sentinel_load)
+                .unwrap()
+                .allow_unencrypted_swap
+        );
+        std::fs::write(dir.join(maknae_config::LAUNCH_FILE), "schema_version: 2\n").unwrap();
+        let refused = super::launch_boot_gate(&dir, &old, sentinel_load).unwrap_err();
+        assert_eq!(refused.path, dir.join(maknae_config::LAUNCH_FILE));
+        assert!(
+            refused.cause.contains("'schema_version' 2 is not 1"),
+            "{refused}"
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_old_launch_path_that_cannot_be_examined_is_refused() {
+        let d = launch_tmp("unexamined");
+        let blocker = d.join("old").join("file");
+        std::fs::write(&blocker, "x").unwrap();
+        let old = blocker.join("launch.yaml");
+        let r = super::launch_boot_gate(&d.join("launch"), &old, sentinel_load);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(r.unwrap_err().path, old);
+    }
+
     // ---- #240a D5-E: the egress bounds boot gate -------------------------
 
     fn set() -> maknae_config::ProviderSet {

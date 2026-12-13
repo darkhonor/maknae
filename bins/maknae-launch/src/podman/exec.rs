@@ -22,8 +22,16 @@ impl Proc for HostProc {
         maknae_io::container::reach(pid, path)
     }
 
+    fn mount_devices(&self) -> io::Result<std::collections::BTreeSet<u64>> {
+        maknae_io::container::mount_devices()
+    }
+
     fn end_pause(&self, pid_file: &Path) -> io::Result<bool> {
         maknae_io::container::end_named(pid_file, PAUSE_COMM)
+    }
+
+    fn pause_alive(&self, pid_file: &Path) -> io::Result<bool> {
+        maknae_io::container::names_live(pid_file, &[PAUSE_COMM])
     }
 
     fn adopt_named(

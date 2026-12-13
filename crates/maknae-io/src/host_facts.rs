@@ -7,6 +7,8 @@ use nix::errno::Errno;
 
 use crate::syscall;
 
+pub const SELINUX_ENFORCE: &str = "/sys/fs/selinux/enforce";
+
 /// Whether an entry exists at the absolute `path`, without following a final symlink.
 /// Only `ENOENT` is absence; any other failure is an error, never `false`.
 pub fn presence(path: &Path) -> io::Result<bool> {

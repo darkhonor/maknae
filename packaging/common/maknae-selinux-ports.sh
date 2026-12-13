@@ -4,17 +4,19 @@
 # connect to Vault is denied and it cannot AppRole-auth.
 #
 # With `proxy` as the third argument it labels a maknae-proxy listen port with
-# maknae_proxy_port_t instead, so maknae_proxy_t may name_bind to it.
+# maknae_proxy_port_t instead, so maknae_proxy_t may name_bind to it; with
+# `relay`, the launch relay's port with maknae_relay_port_t.
 #
-#   maknae-selinux-ports.sh add    <port> [vault|proxy]   (default 8200, vault)
-#   maknae-selinux-ports.sh remove <port> [vault|proxy]
+#   maknae-selinux-ports.sh add    <port> [vault|proxy|relay]   (default 8200, vault)
+#   maknae-selinux-ports.sh remove <port> [vault|proxy|relay]
 set -euo pipefail
 action="${1:-add}"
 port="${2:-8200}"
 case "${3:-vault}" in
     vault) type=maknae_vault_port_t ;;
     proxy) type=maknae_proxy_port_t ;;
-    *) echo "usage: $0 {add|remove} <port> [vault|proxy]" >&2; exit 2 ;;
+    relay) type=maknae_relay_port_t ;;
+    *) echo "usage: $0 {add|remove} <port> [vault|proxy|relay]" >&2; exit 2 ;;
 esac
 command -v semanage >/dev/null || {
     echo "semanage not found (install policycoreutils-python-utils)" >&2
