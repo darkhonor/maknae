@@ -74,3 +74,17 @@ impl TestCa {
         self.leaf(&agent_uri_san(TRUST_DOMAIN, agent), alg, None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maknae_crypto::rustls::pki_types::pem::PemObject;
+    use maknae_crypto::rustls::pki_types::CertificateDer;
+
+    #[test]
+    fn the_pem_is_the_ca_certificate() {
+        let ca = TestCa::new(PlaneKey::EcdsaP384Sha384);
+        let der = CertificateDer::from_pem_slice(ca.pem().as_bytes()).unwrap();
+        assert_eq!(der.as_ref(), ca.der.as_slice());
+    }
+}

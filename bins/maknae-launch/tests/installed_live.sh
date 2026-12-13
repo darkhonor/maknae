@@ -158,6 +158,10 @@ avc_check() {
     case "$line" in
       *SELINUX_ERR*) case "$line" in *maknae*) echo "DENIED: $line"; fail=1 ;; *) echo "other: $line" ;; esac; continue ;;
     esac
+    if [ -z "$st" ] || [ -z "$tt" ] || [ -z "$cls" ] || [ -z "$perms" ]; then
+      case "$line" in *maknae*) echo "DENIED: unparsed: $line"; fail=1 ;; *) echo "other: $line" ;; esac
+      continue
+    fi
     [ "$st" = maknaed_t ] && { echo "stand-in: $line"; continue; }
     case "$st $tt" in
       *maknae*) ;;
@@ -192,6 +196,9 @@ selftest() {
   avc_check "$pol" <<<"$probe" >/dev/null || die "selftest: the direct-connection probe's refusal failed the check"
   if avc_check "$pol" <<<"${probe/bind/listen}" >/dev/null; then die "selftest: a tool's tcp listen passed the check"; fi
   if avc_check "$pol" <<<"${probe//tclass=tcp_socket/tclass=udp_socket}" >/dev/null; then die "selftest: a tool's udp bind passed the check"; fi
+  if avc_check "$pol" <<<'type=AVC msg=audit(1.0:5): avc:  denied  for  pid=1 scontext=system_u:system_r:maknae_launch_t:s0' >/dev/null; then
+    die "selftest: a denial naming maknae that the check cannot parse passed"
+  fi
   if avc_check "$pol" <<<'type=SELINUX_ERR msg=audit(1.0:3): op=security_compute_sid invalid_context="staff_u:object_r:maknae_launch_t:s0"' >/dev/null; then
     die "selftest: a SELINUX_ERR naming maknae passed the check"
   fi
@@ -221,7 +228,7 @@ as_person() { # $1=user, rest: command
 }
 
 run() {
-  local pol u se dom uid rc=0 start since one failed="" registry
+  local pol u se dom uid rc=0 start since one failed="" registry seen
   [ -f "$state/env" ] || die "run up first"
   pol="$state/policy"
   cp "$(policy_file)" "$pol"
@@ -255,7 +262,9 @@ run() {
     sleep 2
     journalctl -u "$kernel_unit" --since "$since" --no-pager | grep -q "admit $registry for uid $uid identity 8280abcd" \
       || { say "the stand-in admitted no tool connection to $registry for uid $uid"; one=1; }
-    window "$start" "$pol" || one=1
+    seen="$(window "$start" "$pol")" || one=1
+    echo "$seen"
+    grep -q '^probe: ' <<<"$seen" || { say "no refusal of the tool's direct connection for $u"; one=1; }
     [ "$one" = 0 ] && say "== $u: pass" || { say "== $u: FAIL"; failed="$failed $u"; rc=1; }
   done
   [ "$rc" = 0 ] && say "run: pass" || say "run: FAIL:$failed"

@@ -361,7 +361,7 @@ async fn a_launch_through_maknae_proxy_reaches_the_registry() {
     let (host, port) = registry.rsplit_once(':').unwrap();
     let script = format!(
         "curl -sS -k -i --http1.1 --max-time 30 -x \"$HTTPS_PROXY\" https://{registry}/v2/ > through 2> through.err; \
-        echo $? > rc; nc -w 3 {host} {port} < /dev/null && echo open > direct; exit 0"
+        echo $? > rc; nc -w 3 {host} {port} < /dev/null; echo $? > direct; exit 0"
     );
     let mut launch = Launch::new(&input("MAKNAE_828_IMAGE"), VIA_PROXY, &script);
     MaknaeSecretBytes::new(Zeroizing::new(TOOL_IDENTITY.as_bytes().to_vec()))
@@ -383,7 +383,11 @@ async fn a_launch_through_maknae_proxy_reaches_the_registry() {
             .contains("docker-distribution-api-version"),
         "{said}"
     );
-    assert_eq!(ran.out("direct"), "", "the registry is reachable directly");
+    let direct = ran.out("direct");
+    assert!(
+        !matches!(direct.trim(), "" | "0" | "126" | "127"),
+        "the direct connection was not refused, or never tried: {direct:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
