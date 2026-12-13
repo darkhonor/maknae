@@ -413,6 +413,8 @@ violation person-agent-runtime 'allow maknae_launch_user_t maknae_launch_runtime
 violation person-agent-home 'allow maknae_launch_user_t maknae_agent_home_t:file read;' maknae_launch_user_t file
 violation agent-person-state 'allow maknae_launch_t maknae_launch_user_state_t:file write;' maknae_launch_t file
 violation agent-person-sock 'allow maknae_launch_t maknae_launch_user_sock_t:sock_file write;' maknae_launch_t sock_file
+violation agent-signal-person 'allow maknae_launch_t maknae_launch_user_t:process signal;' maknae_launch_t process
+violation person-connect-agent 'allow maknae_launch_user_t maknae_launch_t:unix_stream_socket connectto;' maknae_launch_user_t unix_stream_socket
 violation staff-signal-agent 'allow staff_t maknae_launch_t:process signal;' staff_t process
 violation user-connect-agent 'allow user_t maknae_launch_t:unix_stream_socket connectto;' user_t unix_stream_socket
 violation tool-person-helper-sock 'allow maknae_tool_t maknae_launch_user_sock_t:sock_file write;' maknae_tool_t sock_file
