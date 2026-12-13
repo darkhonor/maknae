@@ -81,7 +81,7 @@ pub fn cosign_format_flags(found: &CosignFound) -> Result<&'static [&'static str
             format!("cosign {v:?} is outside what the helper accepts (from {COSIGN_FROM:?}, majors {COSIGN_MAJORS:?})"),
         ),
         CosignFound::Version((2, _, _)) => Ok(&["--tlog-upload=false"]),
-        CosignFound::Version(_) => Ok(&[
+        CosignFound::Version((3, _, _)) => Ok(&[
             "--tlog-upload=false",
             "--use-signing-config=false",
             "--new-bundle-format=false",
