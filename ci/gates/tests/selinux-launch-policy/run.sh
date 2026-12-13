@@ -201,9 +201,7 @@ for r in staff_r user_r unconfined_r system_r; do
     seinfo "$pol" -r "$r" -x | grep -qw "$t" && ok "role $r may hold $t" || bad "role $r may not hold $t"
   done
 done
-seinfo "$pol" -a can_change_object_identity -x | grep -qw maknae_launch_t && ok "maknae_launch_t is can_change_object_identity" \
-  || bad "maknae_launch_t is not can_change_object_identity"
-for a in can_system_change can_change_process_identity can_change_process_role mcssetcats process_user_target; do
+for a in can_change_object_identity can_system_change can_change_process_identity can_change_process_role mcssetcats process_user_target; do
   seinfo "$pol" -a "$a" -x | grep -qw maknae_launch_t && bad "maknae_launch_t is $a" || ok "maknae_launch_t is not $a"
 done
 into="$(sesearch "$pol" -A -t maknae_launch_t -c process -p transition | grep -v ' \[ ' | awk '{print $2}' | sort -u | tr '\n' ' ' | sed 's/ $//')"

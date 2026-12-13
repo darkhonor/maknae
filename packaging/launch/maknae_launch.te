@@ -248,7 +248,6 @@ dontaudit { staff_t user_t } maknae_launch_t:process { noatsecure siginh rlimiti
 allow maknae_launch_t { staff_t user_t }:unix_stream_socket { read write getattr ioctl };
 allow maknae_launch_t { staff_t user_t }:unix_dgram_socket sendto;
 allow maknae_launch_t user_tmp_t:sock_file write;
-domain_obj_id_change_exemption(maknae_launch_t)
 type_transition { staff_t user_t } user_tmp_t:dir maknae_launch_user_runtime_t "maknae-launch";
 type_transition { staff_t user_t } gconf_home_t:dir maknae_launch_user_state_t "maknae-launch";
 manage_dirs_pattern({ staff_t user_t }, { maknae_launch_user_runtime_t maknae_launch_user_state_t }, { maknae_launch_user_runtime_t maknae_launch_user_state_t })
