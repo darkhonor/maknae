@@ -197,6 +197,36 @@ impl Drop for FixtureRun {
     }
 }
 
+pub fn store_label_problem(label: &str, store: &Path) -> Option<String> {
+    let label = label.trim();
+    if !label.contains(":object_r:") || label.contains(":container_ro_file_t:") {
+        return None;
+    }
+    let storage = store.parent()?.parent()?.join("storage");
+    Some(format!(
+        "{}/overlay is {label}, so no container can run from it; label the store as container \
+         storage once with: semanage fcontext -a -e {} {} && restorecon -R {}",
+        store.display(),
+        storage.display(),
+        store.display(),
+        store.display()
+    ))
+}
+
+fn require_store_label(store: &Path) {
+    let out = Command::new("/usr/bin/stat")
+        .args(["-c", "%C"])
+        .arg(store.join("overlay"))
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        return;
+    }
+    if let Some(problem) = store_label_problem(&String::from_utf8_lossy(&out.stdout), store) {
+        panic!("{problem}");
+    }
+}
+
 pub fn cache(env: &Env, policy: &Path, image: &str) {
     fs::create_dir_all(fixture_store()).unwrap();
     let run = FixtureRun::open();
@@ -205,17 +235,17 @@ pub fn cache(env: &Env, policy: &Path, image: &str) {
         .args(["image", "exists", image])
         .output()
         .unwrap();
-    if held.status.success() {
-        return;
+    if !held.status.success() {
+        let out = run
+            .podman(env)
+            .args(["pull", "--quiet"])
+            .arg(format!("--signature-policy={}", policy.display()))
+            .arg(image)
+            .output()
+            .unwrap();
+        ok(out, &format!("cache {image}"));
     }
-    let out = run
-        .podman(env)
-        .args(["pull", "--quiet"])
-        .arg(format!("--signature-policy={}", policy.display()))
-        .arg(image)
-        .output()
-        .unwrap();
-    ok(out, &format!("cache {image}"));
+    require_store_label(&fixture_store());
 }
 
 /// Removes `base` once this process has exited, after removing `containers` from the store

@@ -5,7 +5,7 @@ mod common;
 
 use common::{
     fixture_store, missing_controllers, private, require_controllers, runtime_paths, scratch,
-    FixtureRun, PAUSE,
+    store_label_problem, FixtureRun, PAUSE,
 };
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
@@ -257,5 +257,24 @@ fn missing_controllers_names_what_the_cgroup_lacks() {
     assert_eq!(
         missing_controllers("memory pids\n", &CONTROLLERS),
         vec!["cpu"]
+    );
+}
+
+#[test]
+fn a_store_selinux_would_refuse_is_named_with_its_fix() {
+    let store = Path::new("/home/u/.local/share/containers/maknae-live/store");
+    assert_eq!(
+        store_label_problem("system_u:object_r:container_ro_file_t:s0", store),
+        None
+    );
+    assert_eq!(store_label_problem("", store), None);
+    let named = store_label_problem("system_u:object_r:data_home_t:s0", store).unwrap();
+    assert!(named.contains("data_home_t"), "{named}");
+    assert!(
+        named.contains(
+            "semanage fcontext -a -e /home/u/.local/share/containers/storage \
+             /home/u/.local/share/containers/maknae-live/store"
+        ),
+        "{named}"
     );
 }
