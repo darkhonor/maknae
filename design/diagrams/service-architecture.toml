@@ -138,7 +138,7 @@ plane = "trust"
 col = 3
 trust = "trusted"
 account = "the subject's own uid"
-unit = "systemd maknae-launch@<uid> (agent) · user maknae-launch.service (person) · maknae_launch_t"
+unit = "systemd maknae-launch@<uid> (agent) · user maknae-launch.service (person) · maknae_launch_t (agent), maknae_launch_user_t (person)"
 status = "built"
 detail = "The launch helper, a launch PEP. Starts a tool only from a kernel-signed obligation; places its credentials in RAM; pulls and relays only through maknae-proxy. Linux only."
 
