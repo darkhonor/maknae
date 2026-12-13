@@ -5,6 +5,7 @@ die() { echo "FAIL: selinux-launch-policy: $*"; exit 1; }
 
 [ "$(id -u)" = 0 ] || die "run as root: the scratch store is a copy of /var/lib/selinux"
 for t in make semodule sesearch seinfo matchpathcon; do command -v "$t" >/dev/null || die "$t is not installed"; done
+[ -x /usr/libexec/selinux/hll/pp ] || die "/usr/libexec/selinux/hll/pp is not installed"
 [ -f /usr/share/selinux/devel/Makefile ] || die "selinux-policy-devel is not installed"
 [ -f /etc/selinux/config ] || die "/etc/selinux/config is absent"
 store="$(. /etc/selinux/config; echo "${SELINUXTYPE:-}")"
@@ -212,8 +213,15 @@ has maknae_launch_t user_tmp_t sock_file write
 for d in staff_t user_t; do
   for p in read write; do never "$d" unconfined_t unix_stream_socket "$p"; done
 done
-r="$(sesearch "$pol" --role_allow -s user_r -t system_r)"
-[ -z "$r" ] && ok "user_r may not change to system_r" || bad "user_r may change to system_r: $r"
+roles() { # $1=build dir; the role-allow rules the two modules add
+  local m
+  for m in maknae maknae_launch; do
+    /usr/libexec/selinux/hll/pp "$1/$m.pp" "$1/$m.cil" >/dev/null 2>&1 || { echo "unreadable $m.pp"; continue; }
+    grep -Eo '\(roleallow [a-z0-9_]+ [a-z0-9_]+\)' "$1/$m.cil" || :
+  done
+}
+r="$(roles "$scratch/clean")"
+[ -z "$r" ] && ok "the modules add no role allow, so user_r gains no change to system_r" || bad "the modules add role allows: $(echo $r)"
 for p in getattr search; do has maknae_agentd_t maknae_launch_runtime_t dir "$p"; done
 has maknae_agentd_t maknae_launch_sock_t sock_file getattr
 trans="$(sesearch "$pol" -A -s maknae_launch_t -c process -p transition | grep -vx 'allow domain abrt_helper_t:process transition;' | awk '{print $3}' | cut -d: -f1 | sort -u | grep -vx 'maknae_launch_t\|maknae_tool_t' || :)"
@@ -299,6 +307,13 @@ done <<'PATHS'
 .local/state/maknae-launch/storage maknae_launch_user_state_t
 PATHS
 
+d="$scratch/v-role"
+if build "$d" 'gen_require(` role user_r, system_r; '"'"') allow user_r system_r;'; then
+  grep -q '(roleallow user_r system_r)' <<<"$(roles "$d")" && ok "the role check: 'allow user_r system_r;' is seen in a module that adds it" \
+    || bad "the role check: 'allow user_r system_r;' is not seen"
+else
+  bad "the role check: does not build: $(tail -3 "$d/make.log")"
+fi
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
 cases=$pass_n
 
