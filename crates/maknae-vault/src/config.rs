@@ -156,14 +156,13 @@ pub fn vault_error_text(e: &vaultrs::error::ClientError) -> String {
 /// An error and its sources, joined by `": "`. The walk stops at a JSON error, whose text can
 /// quote a value from a response, which may be a secret.
 pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
-    let clean = |t: String| -> String { t.chars().filter(|c| !c.is_control()).collect() };
-    let mut text = clean(e.to_string());
+    let mut text = chain_part(e);
     let mut next = e.source();
     while let Some(source) = next {
         if source.downcast_ref::<serde_json::Error>().is_some() {
             break;
         }
-        let part = clean(source.to_string());
+        let part = chain_part(source);
         if !text.ends_with(&part) {
             text.push_str(": ");
             text.push_str(&part);
@@ -171,6 +170,18 @@ pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
         next = source.source();
     }
     text
+}
+
+/// One link's text, without a reqwest error's URL, which can carry userinfo.
+fn chain_part(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = e.to_string();
+    if let Some(url) = e
+        .downcast_ref::<reqwest::Error>()
+        .and_then(reqwest::Error::url)
+    {
+        text = text.replace(&format!(" for url ({url})"), "");
+    }
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// A `pki/sign` refusal's message, with a hint when Vault's message concerns the key: the

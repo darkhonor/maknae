@@ -124,8 +124,9 @@ Two steps label it, and neither needs the operator:
   refuses, with nothing minted, when it cannot. A Vault on `443` cannot be used: `443` is
   `http_port_t`, and the daemon may connect only to `maknae_vault_port_t`.
 
-The helper is idempotent and never relabels a port another policy has labeled. Changing
-Vault's port labels the new one and leaves the old label; `rpm -e` removes every local
+The helper is idempotent and never relabels a port another policy has labeled. A new port is
+labeled at the next `maknae enroll` or package upgrade (or by the helper by hand), and the
+old label stays; `rpm -e` removes every local
 `maknae_vault_port_t` label along with the module that defines the type. To label or remove
 one yourself:
 

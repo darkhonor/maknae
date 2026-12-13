@@ -1210,6 +1210,10 @@ fn parse_host_port(addr: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
+fn maknae_policy_enforced(enforce: std::io::Result<bool>, policy: std::io::Result<bool>) -> bool {
+    agent_unit::selinux_may_be_on(enforce) && policy.unwrap_or(true)
+}
+
 fn vault_port_label_command(port: u16) -> std::process::Command {
     let mut cmd = maknae_io::program::command_clean(
         Program::SelinuxPorts,
@@ -2681,7 +2685,10 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     let (vault_addr, _) = args.host_required()?;
     label_vault_port(
         vault_addr,
-        agent_unit::selinux_may_be_on(maknae_io::presence(Path::new(agent_unit::SELINUX_ENFORCE))),
+        maknae_policy_enforced(
+            maknae_io::presence(Path::new(agent_unit::SELINUX_ENFORCE)),
+            maknae_io::presence(Path::new(agent_unit::SELINUX_POLICY_PACKAGE)),
+        ),
         |port| vault_port_label_command(port).output(),
     )?;
     check_vault_reachable(vault_addr)?;
@@ -4506,6 +4513,15 @@ mod tests {
             label_vault_port("https://vault.example", false, |_| panic!("invalid first")),
             Err(EnrollError::InvalidVaultAddr(_))
         ));
+    }
+
+    #[test]
+    fn only_a_host_with_the_maknae_policy_labels_the_port() {
+        let err = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(maknae_policy_enforced(Ok(true), Ok(true)));
+        assert!(!maknae_policy_enforced(Ok(true), Ok(false)));
+        assert!(!maknae_policy_enforced(Ok(false), Ok(true)));
+        assert!(maknae_policy_enforced(err(), err()));
     }
 
     #[test]

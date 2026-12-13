@@ -855,7 +855,7 @@ impl PlaneClient {
             Err(_elapsed) => return Err(RevokeFailure::Busy),
         };
         match self.revoke_minted_token(&client).await {
-            Some(Err(e)) => Err(RevokeFailure::Refused(e.to_string())),
+            Some(Err(e)) => Err(RevokeFailure::Refused(crate::vault_error_text(&e))),
             Some(Ok(())) | None => Ok(()),
         }
     }

@@ -1564,7 +1564,7 @@ Each refusal is one line on standard error, which the journal keeps (an agent's 
 | `the agent's client file cannot be read (…); re-enroll the agent` | An agent's helper reads the agent's client file and the CA pin under `/etc/maknae`, as `maknae-agentd` does. |
 | `<home>/.maknae cannot be read (…); it must hold the configuration the maknae CLI uses` | A person's helper reads `~/.maknae` under the home in the passwd record, as `maknae enroll` writes it, and its CA pin in `~/.maknae/tls/`. It does not read `MAKNAE_CONFIG_DIR` or `$HOME`. On an SELinux host, the same refusal from a helper running in `init_t` means a drop-in added `NoNewPrivileges` or a directive that implies it (step 4). |
 | `uid <n> has no usable home in its passwd record, …` | Give the account a home. |
-| `this uid is in maknae-agents but the agents directory cannot be read: …` | An agent's helper reads its own `/etc/maknae/agents/<id>/enrollment.yaml`, through the ACL enroll grants the agent's account. Re-run `sudo maknae enroll agent <id> --refresh-access`, or check the file's ACL. |
+| `this uid is in maknae-agents but its enrollment cannot be read: …` | An agent's helper reads its own `/etc/maknae/agents/<id>/enrollment.yaml`, through the ACL enroll grants the agent's account. Re-run `sudo maknae enroll agent <id> --refresh-access`, or check the file's ACL. |
 | `uid <n> is in maknae-agents but no --agent was given; run sudo maknae enroll agent <id> --refresh-access` | The helper's drop-in predates `--agent`: run the refresh it names. |
 | `--agent is only for an agent's helper` | A person's helper takes no `--agent`; remove it from the person's unit. |
 | `--agent '<x>' is not an agent id` | Give the agent's id as enrollment names it. |

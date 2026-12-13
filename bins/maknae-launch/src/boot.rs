@@ -79,7 +79,7 @@ impl std::fmt::Display for BootError {
             ),
             BootError::Agents(e) => write!(
                 f,
-                "this uid is in maknae-agents but the agents directory cannot be read: {e}"
+                "this uid is in maknae-agents but its enrollment cannot be read: {e}"
             ),
             BootError::NoAgentFlag(uid) => write!(
                 f,

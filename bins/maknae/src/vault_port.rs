@@ -26,9 +26,11 @@ pub(crate) fn port(doc: &Document) -> Result<u16, String> {
         _ => None,
     }
     .ok_or("maknae.yaml has no vault.addr")?;
-    maknae_vault::vault_host_port(addr)
-        .map(|(_, port)| port)
-        .map_err(|e| format!("vault.addr {addr:?}: {e}"))
+    match maknae_vault::vault_host_port(addr) {
+        Ok((_, 0)) => Err(format!("vault.addr {addr:?}: port 0 is not a port")),
+        Ok((_, port)) => Ok(port),
+        Err(e) => Err(format!("vault.addr {addr:?}: {e}")),
+    }
 }
 
 fn load(dir: &Path) -> Result<Document, String> {
@@ -77,6 +79,13 @@ mod tests {
         assert_eq!(at("https://vault.example:8201"), Ok(8201));
         assert_eq!(at("https://vault.example"), Ok(443));
         assert!(at("http://vault.example:8200").is_err());
+        assert!(at("https://vault.example:0").is_err());
+    }
+
+    #[test]
+    fn a_missing_maknae_yaml_is_refused() {
+        let err = load(Path::new("/nonexistent/maknae-839")).unwrap_err();
+        assert!(err.contains("/nonexistent/maknae-839"), "{err}");
     }
 
     #[test]

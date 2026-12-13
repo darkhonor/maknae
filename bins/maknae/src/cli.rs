@@ -4307,6 +4307,12 @@ mod tests {
     }
 
     #[test]
+    fn vault_port_is_the_verb_the_rpm_calls() {
+        let cli = Cli::try_parse_from(["maknae", "vault-port"]).expect("parses");
+        assert!(matches!(cli.command.unwrap(), Command::VaultPort));
+    }
+
+    #[test]
     fn bare_tools_still_lists_the_catalog() {
         let cli = Cli::try_parse_from(["maknae", "tools"]).expect("parses");
         assert!(is_tools(&cli));

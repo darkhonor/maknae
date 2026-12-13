@@ -237,12 +237,15 @@ rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 9797 proxy 2>/dev/null |
 [ "$rc" -eq 0 ] || echo "maknae: tcp/9797 is not labeled maknae_proxy_port_t (exit $rc); label the proxy's listen port by hand" >&2
 label_vault_port() {
     rc=0
-    port="$(timeout 60 %{_bindir}/maknae vault-port 2>/dev/null)" || rc=$?
+    errf="$(mktemp)" || errf=/dev/null
+    port="$(timeout 60 %{_bindir}/maknae vault-port 2>"$errf")" || rc=$?
     case "$rc:$port" in
         0:|0:*[!0-9]*|[!0]*)
-            echo "maknae: Vault's port is not labeled maknae_vault_port_t (vault.addr could not be read, exit $rc); run %{_libexecdir}/maknae/maknae-selinux-ports.sh add <port> vault" >&2
+            echo "maknae: Vault's port is not labeled maknae_vault_port_t (vault.addr could not be read, exit $rc: $(head -c 300 "$errf" 2>/dev/null)); run %{_libexecdir}/maknae/maknae-selinux-ports.sh add <port> vault" >&2
+            [ "$errf" = /dev/null ] || rm -f "$errf"
             return 0 ;;
     esac
+    [ "$errf" = /dev/null ] || rm -f "$errf"
     %{_libexecdir}/maknae/maknae-selinux-ports.sh add "$port" vault 2>/dev/null || rc=$?
     [ "$rc" -eq 0 ] || echo "maknae: tcp/$port is not labeled maknae_vault_port_t (exit $rc); label Vault's port by hand" >&2
     return 0
