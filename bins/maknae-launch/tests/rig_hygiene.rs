@@ -1,4 +1,5 @@
-const LIVE: [(&str, &str); 5] = [
+const LIVE: [(&str, &str); 6] = [
+    ("installed_live.rs", include_str!("installed_live.rs")),
     ("live_podman.rs", include_str!("live_podman.rs")),
     ("relay_live.rs", include_str!("relay_live.rs")),
     ("runtime_live.rs", include_str!("runtime_live.rs")),

@@ -4,6 +4,8 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use maknae_io::credential::LaunchCredentials;
 use maknae_io::{MaknaeSecretBytes, Zeroizing};
 use maknae_launch::boot::{trust_inputs, TrustSource, LAUNCHES, LAUNCH_CGROUP};
@@ -98,6 +100,14 @@ fn helper_context() -> String {
         .to_owned()
 }
 
+fn mount_context(line: &str) -> Option<&str> {
+    let rest = line.split_once("context=")?.1;
+    match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next(),
+        None => rest.split([',', ' ', '\n']).next(),
+    }
+}
+
 fn own_context() -> String {
     fs::read_to_string("/proc/self/attr/current")
         .unwrap()
@@ -108,7 +118,7 @@ fn own_context() -> String {
 fn person() -> &'static Person {
     static PERSON: OnceLock<Person> = OnceLock::new();
     PERSON.get_or_init(|| {
-        let rig = rig_in(&std::env::temp_dir());
+        let rig = rig_in(common::scratch());
         let home = maknae_io::session_home().expect("the person has a home");
         write_person_trust(&home, &rig).unwrap();
         let out = Command::new("/usr/bin/systemctl")
@@ -131,7 +141,7 @@ fn person() -> &'static Person {
             Some(user.as_str()),
             "the helper runs as {user}: {helper}"
         );
-        assert_eq!(type_of(&helper), "maknae_launch_t", "{helper}");
+        assert_eq!(type_of(&helper), "maknae_launch_user_t", "{helper}");
         let selinux_user = user;
         Person {
             rig,
@@ -324,11 +334,8 @@ async fn a_plain_launch_runs_as_maknae_tool_t_for_the_person() {
         "the tool runs as {user}: {ctx}"
     );
     let root = ran.out("root");
-    let label = root
-        .split("context=\"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .unwrap_or_else(|| panic!("the root mount carries no context: {root}"));
+    let label =
+        mount_context(&root).unwrap_or_else(|| panic!("the root mount carries no context: {root}"));
     assert_eq!(
         label.split(':').next(),
         Some(user),
@@ -487,10 +494,38 @@ fn answer(
     Ok(said)
 }
 
+fn guard_dirs() -> (Rig, tempfile::TempDir) {
+    let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let home = tempfile::Builder::new().tempdir_in(parent).unwrap();
+    (rig_in(parent), home)
+}
+
+#[test]
+fn a_mount_context_is_read_quoted_or_bare() {
+    let quoted = "1 2 0:76 / / ro - overlay overlay rw,context=\"staff_u:object_r:container_file_t:s0:c1,c2\",lowerdir=/x";
+    let bare = "1 2 0:76 / / ro - overlay overlay rw,context=user_u:object_r:container_file_t:s0,lowerdir=/x";
+    let last = "1 2 0:76 / / ro - overlay overlay rw,context=user_u:object_r:container_file_t:s0\n";
+    assert_eq!(
+        mount_context(quoted),
+        Some("staff_u:object_r:container_file_t:s0:c1,c2")
+    );
+    assert_eq!(
+        mount_context(bare),
+        Some("user_u:object_r:container_file_t:s0")
+    );
+    assert_eq!(
+        mount_context(last),
+        Some("user_u:object_r:container_file_t:s0")
+    );
+    assert_eq!(
+        mount_context("1 2 0:76 / / ro - overlay overlay rw,lowerdir=/x"),
+        None
+    );
+}
+
 #[test]
 fn a_client_config_this_suite_did_not_write_is_never_overwritten() {
-    let rig = rig_in(&std::env::temp_dir());
-    let home = tempfile::tempdir().unwrap();
+    let (rig, home) = guard_dirs();
     let dir = home.path().join(".maknae");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("maknae.yaml"), "someone's own\n").unwrap();
@@ -510,8 +545,7 @@ fn a_client_config_this_suite_did_not_write_is_never_overwritten() {
 
 #[test]
 fn the_written_trust_is_what_the_helper_reads_for_a_person() {
-    let rig = rig_in(&std::env::temp_dir());
-    let home = tempfile::tempdir().unwrap();
+    let (rig, home) = guard_dirs();
     write_person_trust(home.path(), &rig).unwrap();
     let dir = home.path().join(".maknae");
     let inputs = trust_inputs(
