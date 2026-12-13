@@ -258,11 +258,11 @@ The rig reads two variables:
 - `MAKNAE_LIVE_RUNTIME`: the OCI runtime under test, `crun` (the default, `/usr/bin/crun`) or `runc` (the first of `/usr/bin/runc` and `/usr/sbin/runc`). Podman's helper-binaries directory is whichever of `/usr/libexec/podman` and `/usr/lib/podman` holds `netavark`. The fixture registry always runs under `crun`.
 - `MAKNAE_LIVE_SCRATCH`: where every test directory is made, `$XDG_RUNTIME_DIR/maknae-live` by default. Nothing is made under `/tmp`.
 
-Fixture images (the tool image `quay.io/curl/curl:8.24.0`, the `alpine` build base, `alpine/git` and the `registry` server) are pulled once per digest into `~/.cache/maknae-live/store` and kept; remove `~/.cache/maknae-live` with `podman unshare rm -rf` when you are done with the host.
+Fixture images (the tool image `quay.io/curl/curl:8.24.0`, the `alpine` build base, `alpine/git` and the `registry` server) are pulled once per digest into `~/.local/share/containers/maknae-live/store` and kept. It lives there because container-selinux labels a store's layers as container content under `~/.local/share/containers`, and a container cannot run from a store under `~/.cache`. Remove `~/.local/share/containers/maknae-live` with `podman unshare rm -rf` when you are done with the host.
 
 Each test binary keeps one shared fixture directory, `fixture-*` in the scratch directory, with its registry running; a watcher process removes both once the binary exits. Everything else a case makes, its pause processes and the hostile configuration included, is removed when the case ends, whether it passes or panics, so the scratch directory is empty after a run.
 
-Run them as an unprivileged test account in a transient unit with `Delegate=yes` (`systemd-run --user --collect -p Delegate=yes`, or a system unit), because the helper divides its unit's cgroup, and pass `--ignored --test-threads=1 --nocapture`, once for each runtime:
+Run them as an unprivileged test account in a transient unit with `Delegate=yes`, because the helper divides its unit's cgroup and needs the `cpu`, `memory` and `pids` controllers. A user unit (`systemd-run --user --collect -p Delegate=yes`) gets them only where `user@.service` delegates `cpu`, as the `maknae-launch` package's `user-delegate.conf` does; el9's default user manager delegates only `memory` and `pids`, and the suite then stops naming what its cgroup lacks. Otherwise use a system unit (`sudo systemd-run --collect -p Delegate=yes -p User=<account> …`). On an SELinux host, start the test binary from a system unit through `/usr/bin/sh -c`: systemd refuses to execute it directly from a home directory. In either kind of unit, pass `--ignored --test-threads=1 --nocapture`, once for each runtime:
 
 ```bash
 cargo test -p maknae-launch --features test-support --test live_podman --test podman_live --test runtime_live -- --ignored --test-threads=1 --nocapture
@@ -283,7 +283,7 @@ MAKNAE_LIVE_RUNTIME=runc cargo test -p maknae-launch --features test-support --t
 cargo test -p maknae-launch --features test-support --test relay_live -- --ignored --test-threads=1 --nocapture
 ```
 
-Run it in the same kind of transient unit. The test copies the curl image into its registries by digest, its blobs cached in `~/.cache/maknae-live/blobs`, and signs it there with a key it generates; the anonymous public registry case expects the checked pull to be refused `Image` after going through the proxy, because the public image carries no signature by that key.
+Run it in the same kind of transient unit. The test copies the curl image into its registries by digest, its blobs cached in `~/.local/share/containers/maknae-live/blobs`, and signs it there with a key it generates; the anonymous public registry case expects the checked pull to be refused `Image` after going through the proxy, because the public image carries no signature by that key.
 
 The `maknae_launch` SELinux module has its own policy test, `ci/gates/tests/selinux-launch-policy/run.sh`. It is not in CI. It needs root on an SELinux Enterprise Linux host with `selinux-policy-devel`, `setools-console` and `policycoreutils` installed. It builds `maknae.pp` and `maknae_launch.pp` and installs them into a scratch copy of the host's policy store (`semodule -p`), never the live one. It then checks the module's types, file contexts, allow rules and neverallows over the whole policy, and proves that each neverallow trips on a violating rule. Run it on both approved Rocky hosts before pushing a change to `packaging/launch/maknae_launch.*`:
 

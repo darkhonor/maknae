@@ -105,6 +105,16 @@ fn the_live_suites_name_no_host_specific_path() {
 }
 
 #[test]
+fn the_fixture_cache_is_where_policy_labels_container_storage() {
+    let old = concat!(".cache/", "maknae-live");
+    for (name, text) in LIVE {
+        assert!(!text.contains(old), "{name} names the old fixture cache");
+    }
+    let common = LIVE.iter().find(|(n, _)| *n == "common/mod.rs").unwrap().1;
+    assert!(common.contains(concat!(".local/share/containers/", "maknae-live")));
+}
+
+#[test]
 fn each_needle_is_caught() {
     for needle in NEEDLES {
         let planted = format!("let x = \"{needle}\";\n");

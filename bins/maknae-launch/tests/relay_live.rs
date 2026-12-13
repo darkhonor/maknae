@@ -11,7 +11,8 @@
 mod common;
 
 use common::{
-    fixture_cache, fixture_store, label, private, private_named, runtime_paths, EndsPause, FromTree,
+    fixture_cache, fixture_store, label, private, private_named, require_controllers,
+    runtime_paths, EndsPause, FromTree,
 };
 use maknae_config::{
     load_config, parse_launch_file, transport_from_section, LaunchFile, SectionSpec,
@@ -523,6 +524,7 @@ fn site() -> &'static Site {
         maknae_crypto::init().unwrap();
         let own = Cgroupfs::own().expect("a unified cgroup");
         let dir = Path::new("/sys/fs/cgroup").join(own.relative().trim_start_matches('/'));
+        require_controllers(&dir);
         let leaf = dir.join("tests");
         fs::create_dir_all(&leaf).expect("run in a systemd unit with Delegate=yes");
         for pid in fs::read_to_string(dir.join("cgroup.procs"))

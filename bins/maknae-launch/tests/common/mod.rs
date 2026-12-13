@@ -71,7 +71,28 @@ pub fn runtime_paths() -> maknae_config::RuntimePaths {
 pub fn fixture_cache() -> PathBuf {
     maknae_io::session_home()
         .unwrap()
-        .join(".cache/maknae-live")
+        .join(".local/share/containers/maknae-live")
+}
+
+pub fn missing_controllers(available: &str, wanted: &[&'static str]) -> Vec<&'static str> {
+    let have: Vec<&str> = available.split_ascii_whitespace().collect();
+    wanted
+        .iter()
+        .copied()
+        .filter(|c| !have.contains(c))
+        .collect()
+}
+
+pub fn require_controllers(cgroup_dir: &Path) {
+    let available = fs::read_to_string(cgroup_dir.join("cgroup.controllers"))
+        .unwrap_or_else(|e| panic!("{}: {e}", cgroup_dir.display()));
+    let missing = missing_controllers(&available, &maknae_launch::boot::CONTROLLERS);
+    assert!(
+        missing.is_empty(),
+        "the suite's cgroup lacks {missing:?}: run it in a system unit with Delegate=yes, or with \
+         systemd-run --user -p Delegate=yes on a host whose user@.service delegates them (the \
+         maknae-launch package's user-delegate.conf)"
+    );
 }
 
 pub fn fixture_store() -> PathBuf {

@@ -3,10 +3,14 @@
 
 mod common;
 
-use common::{fixture_store, private, runtime_paths, scratch, FixtureRun, PAUSE};
+use common::{
+    fixture_store, missing_controllers, private, require_controllers, runtime_paths, scratch,
+    FixtureRun, PAUSE,
+};
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
 use maknae_io::program::{command_clean, Program};
+use maknae_launch::boot::CONTROLLERS;
 use maknae_launch::podman::conf::{config_tree, spawn_env, ConfigEntry, SpawnDirs};
 use maknae_launch::podman::render::{render, Baseline, Layout};
 use maknae_proto::{WireAttr, WireObligation};
@@ -62,6 +66,7 @@ fn delegated_cgroup() -> String {
         .unwrap()
         .to_string();
     let dir = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
+    require_controllers(&dir);
     let leaf = dir.join("leaf");
     fs::create_dir_all(&leaf).expect("run in a systemd unit with Delegate=yes");
     for pid in fs::read_to_string(dir.join("cgroup.procs"))
@@ -70,7 +75,8 @@ fn delegated_cgroup() -> String {
     {
         let _ = fs::write(leaf.join("cgroup.procs"), pid);
     }
-    fs::write(dir.join("cgroup.subtree_control"), "+pids +memory +cpu")
+    let enable: Vec<String> = CONTROLLERS.iter().map(|c| format!("+{c}")).collect();
+    fs::write(dir.join("cgroup.subtree_control"), enable.join(" "))
         .expect("enable the delegated controllers");
     own
 }
@@ -233,4 +239,19 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
     );
     assert!(!out.contains("sentinel-807-entrypoint"), "{out}");
     assert!(!out.contains("sentinel-807-cmd"), "{out}");
+}
+
+#[test]
+fn missing_controllers_names_what_the_cgroup_lacks() {
+    let want = ["cpu", "memory", "pids"];
+    assert_eq!(missing_controllers("memory pids\n", &want), vec!["cpu"]);
+    assert!(missing_controllers("cpuset cpu io memory pids\n", &want).is_empty());
+    assert_eq!(
+        missing_controllers("", &want),
+        vec!["cpu", "memory", "pids"]
+    );
+    assert_eq!(
+        missing_controllers("cpuset io memory\n", &want),
+        vec!["cpu", "pids"]
+    );
 }
