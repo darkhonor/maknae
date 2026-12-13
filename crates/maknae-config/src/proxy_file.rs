@@ -321,7 +321,10 @@ mod tests {
 
     #[test]
     fn proxy_path_is_absolute_and_under_etc_maknae() {
-        assert_eq!(Path::new(PROXY_PATH), Path::new("/etc/maknae").join(PROXY_FILE));
+        assert_eq!(
+            Path::new(PROXY_PATH),
+            Path::new("/etc/maknae").join(PROXY_FILE)
+        );
     }
 
     #[test]

@@ -952,7 +952,10 @@ mod tests {
     #[test]
     fn an_agent_helper_reads_only_its_own_enrollment() {
         let src = include_str!("start.rs");
-        assert!(!src.contains("load_agents("), "start.rs reads every agent's files");
+        assert!(
+            !src.contains("load_agents("),
+            "start.rs reads every agent's files"
+        );
         assert!(src.contains("maknae_config::load_agent_enrollment"));
     }
 
@@ -994,7 +997,9 @@ mod tests {
     #[test]
     fn a_persons_helper_with_agent_refuses() {
         let hobi = AgentId::parse("hobi").unwrap();
-        let r = agent_map(false, 1000, Some(&hobi), |_| panic!("a person loads no agent"));
+        let r = agent_map(false, 1000, Some(&hobi), |_| {
+            panic!("a person loads no agent")
+        });
         assert!(matches!(r, Err(BootError::AgentFlagForPerson)));
         assert_eq!(
             agent_map(false, 1000, None, |_| panic!("a person loads no agent")).unwrap(),
@@ -1006,7 +1011,12 @@ mod tests {
     fn an_enrollment_for_another_uid_is_not_this_agent() {
         let jin = AgentId::parse("jin").unwrap();
         let map = agent_map(true, 2001, Some(&jin), |_| Ok(enrolled("jin", 2002)));
-        let source = trust_source(true, 2001, &map.map_err(|_| ConfigError::Io("x".into())), None);
+        let source = trust_source(
+            true,
+            2001,
+            &map.map_err(|_| ConfigError::Io("x".into())),
+            None,
+        );
         assert!(matches!(source, Err(BootError::NotAnAgent(2001))));
     }
 
@@ -1019,7 +1029,9 @@ mod tests {
             })
         });
         assert!(matches!(r, Err(BootError::NotAnAgent(2001))));
-        let r = agent_map(true, 2001, Some(&hobi), |_| Err(ConfigError::Io("denied".into())));
+        let r = agent_map(true, 2001, Some(&hobi), |_| {
+            Err(ConfigError::Io("denied".into()))
+        });
         assert!(matches!(r, Err(BootError::Agents(ConfigError::Io(_)))));
     }
 
