@@ -1455,6 +1455,7 @@ mod tests {
                 "/usr/bin/podman",
                 "/usr/bin/cosign",
                 "/usr/bin/maknae-launch",
+                "/usr/libexec/maknae/maknae-selinux-ports.sh",
             ]
         );
     }

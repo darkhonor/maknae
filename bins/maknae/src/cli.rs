@@ -275,6 +275,9 @@ enum Command {
         #[arg(long)]
         stopped: bool,
     },
+    /// Print the TCP port of `vault.addr`, nothing else. Run as root; the RPM calls it to
+    /// label that port maknae_vault_port_t.
+    VaultPort,
     /// Your kernel-recorded conversations.
     Session {
         #[command(subcommand)]
@@ -1861,6 +1864,7 @@ pub async fn run_cli() -> ExitCode {
         Command::AuditReaders { stopped } => {
             crate::audit_readers::run(nix::unistd::geteuid().as_raw(), stopped)
         }
+        Command::VaultPort => crate::vault_port::run(nix::unistd::geteuid().as_raw()),
         Command::Write { path } => wire_exit_code(
             match absolute_path(path) {
                 Ok(path) => execute(Verb::Write { path }).await,

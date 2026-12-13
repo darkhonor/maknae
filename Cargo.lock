@@ -1464,6 +1464,7 @@ dependencies = [
 name = "maknae-vault"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "arc-swap",
  "base64 0.23.1",
  "bytes",

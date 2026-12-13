@@ -149,8 +149,28 @@ pub fn vault_error_text(e: &vaultrs::error::ClientError) -> String {
                 .collect();
             format!("Vault returned {code}: {text}")
         }
-        other => other.to_string(),
+        other => error_chain(other),
     }
+}
+
+/// An error and its sources, joined by `": "`. The walk stops at a JSON error, whose text can
+/// quote a value from a response, which may be a secret.
+pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let clean = |t: String| -> String { t.chars().filter(|c| !c.is_control()).collect() };
+    let mut text = clean(e.to_string());
+    let mut next = e.source();
+    while let Some(source) = next {
+        if source.downcast_ref::<serde_json::Error>().is_some() {
+            break;
+        }
+        let part = clean(source.to_string());
+        if !text.ends_with(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        next = source.source();
+    }
+    text
 }
 
 /// A `pki/sign` refusal's message, with a hint when Vault's message concerns the key: the
@@ -452,6 +472,44 @@ mod tests {
         assert_eq!(
             vault_error_text(&vaultrs::error::ClientError::ResponseEmptyError),
             vaultrs::error::ClientError::ResponseEmptyError.to_string()
+        );
+    }
+
+    #[test]
+    fn error_chain_includes_every_source() {
+        let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Permission denied");
+        let e = vaultrs::error::ClientError::RestClientError {
+            source: rustify::errors::ClientError::RequestError {
+                source: anyhow::Error::from(io),
+                url: "https://vault.example:8200/v1/auth/approle/login".into(),
+                method: "POST".into(),
+            },
+        };
+        assert_eq!(
+            vault_error_text(&e),
+            "An error occurred with the request: Error sending HTTP request: Permission denied"
+        );
+    }
+
+    #[test]
+    fn error_chain_never_includes_a_type_mismatched_value() {
+        let sentinel = "s.SENTINEL-839-token";
+        let json = serde_json::from_str::<u64>(&format!("\"{sentinel}\"")).unwrap_err();
+        assert!(
+            json.to_string().contains(sentinel),
+            "the fixture quotes the value"
+        );
+        let e = vaultrs::error::ClientError::RestClientError {
+            source: rustify::errors::ClientError::ResponseParseError {
+                source: anyhow::Error::from(json),
+                content: Some(sentinel.into()),
+            },
+        };
+        let text = vault_error_text(&e);
+        assert!(!text.contains(sentinel), "{text}");
+        assert_eq!(
+            text,
+            "An error occurred with the request: Error parsing HTTP response"
         );
     }
 

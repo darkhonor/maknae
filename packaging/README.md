@@ -89,8 +89,7 @@ flow, **in this order**:
 ```bash
 # 1. Install (above).
 
-# 2. SELinux/RHEL hosts ONLY — label your Vault TCP port so the daemon may reach it.
-sudo /usr/libexec/maknae/maknae-selinux-ports.sh add <vault-tcp-port>   # default 8200
+# 2. Nothing to label: on SELinux hosts the package and enroll label Vault's port.
 
 # 3. Enroll this deployment (writes the sealed daemon credential, the Egress
 #    Daemon's sealed seal key and its published seal.pub, egress-bounds.yaml
@@ -112,21 +111,34 @@ sudo systemctl enable --now maknae-egress.socket
 maknae login
 ```
 
-### Why step 2 (the Vault port label) is required on SELinux hosts
+### The Vault port label (SELinux hosts)
 
 The SELinux policy grants the daemon `name_connect` **only to a port labeled
-`maknae_vault_port_t`** — Vault egress is mandatory but least-privilege, restricted
-to the one port you declare. Vault's default `8200` is *not* labeled that way out of
-the box, so under enforcement the daemon's connection to Vault is **denied** and it
-cannot AppRole-authenticate. The helper labels your port; run it **before**
-`systemctl enable --now maknaed`. It is idempotent. `rpm -e` removes every local `maknae_vault_port_t` label along with the module that defines the type, so a reinstall runs the helper again. To remove the label yourself:
+`maknae_vault_port_t`**, so Vault egress is restricted to the one port Maknae declares.
+Two steps label it, and neither needs the operator:
+
+- **Install and upgrade:** `%post` labels the port of `vault.addr` in
+  `/etc/maknae/maknae.yaml` (read by `sudo maknae vault-port`; the shipped skeleton's is
+  `8200`). A port it cannot read or label is a warning, never a failed transaction.
+- **`maknae enroll`:** before any Vault call it labels the port of `--vault-addr`, and
+  refuses, with nothing minted, when it cannot. A Vault on `443` cannot be used: `443` is
+  `http_port_t`, and the daemon may connect only to `maknae_vault_port_t`.
+
+The helper is idempotent and never relabels a port another policy has labeled. Changing
+Vault's port labels the new one and leaves the old label; `rpm -e` removes every local
+`maknae_vault_port_t` label along with the module that defines the type. To label or remove
+one yourself:
+
+```bash
+sudo /usr/libexec/maknae/maknae-selinux-ports.sh add <vault-tcp-port>
+```
 
 ```bash
 sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove <vault-tcp-port>
 ```
 
 On Debian/AppArmor hosts the helper is shipped for layout parity but is a no-op —
-AppArmor has no port-label model — so step 2 is skipped there.
+AppArmor has no port-label model — and enroll labels nothing there.
 
 ### Why step 4 (re-login) is required
 

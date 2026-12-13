@@ -740,11 +740,9 @@ id _maknae; id _maknae-egress; getenforce
 
 A locally built package is unsigned. On a host that enforces GPG checks for local packages, either sign it (`packaging/sign.sh`) or pass `--nogpgcheck` for that one transaction.
 
-### 2. Label the Vault port (SELinux)
+### 2. The Vault port (SELinux)
 
-```bash
-sudo /usr/libexec/maknae/maknae-selinux-ports.sh add 8200   # your Vault's TCP port
-```
+Nothing to run. `maknaed` may connect only to a port labeled `maknae_vault_port_t`: the package labels the port of `vault.addr` in `maknae.yaml` at every install and upgrade, and `maknae enroll` labels the port of `--vault-addr` before it contacts Vault, refusing with nothing minted if it cannot. Vault cannot listen on `443` (`http_port_t`). A changed port leaves the old label; `sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove <port>` removes it.
 
 ### 3. Enroll
 

@@ -248,6 +248,8 @@ jobs:
         run: bash ci/gates/tests/reader-grant/run.sh
       - name: Gate — the RPM erase removes the Vault port labels before the SELinux module (#584)
         run: bash ci/gates/tests/selinux-removal/run.sh
+      - name: Gate — the RPM labels Vault's port from vault.addr and never fails on it (#839)
+        run: bash ci/gates/tests/vault-port-label/run.sh
       - name: Gate — the packages stop agent instances on erase and restart them on upgrade (#629)
         run: bash ci/gates/tests/agent-instances/run.sh
       - name: Gate — each package ships exactly its own binaries, units and DEB assets (#809)

@@ -235,6 +235,19 @@ setfacl -P -n -m u:_maknae-proxy:rx %{_sysconfdir}/maknae 2>/dev/null || \
 # #566: the proxy's listen port label. Exit 3 is a foreign label on the port: warn, never fail.
 rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 9797 proxy 2>/dev/null || rc=$?
 [ "$rc" -eq 0 ] || echo "maknae: tcp/9797 is not labeled maknae_proxy_port_t (exit $rc); label the proxy's listen port by hand" >&2
+label_vault_port() {
+    rc=0
+    port="$(timeout 60 %{_bindir}/maknae vault-port 2>/dev/null)" || rc=$?
+    case "$rc:$port" in
+        0:|0:*[!0-9]*|[!0]*)
+            echo "maknae: Vault's port is not labeled maknae_vault_port_t (vault.addr could not be read, exit $rc); run %{_libexecdir}/maknae/maknae-selinux-ports.sh add <port> vault" >&2
+            return 0 ;;
+    esac
+    %{_libexecdir}/maknae/maknae-selinux-ports.sh add "$port" vault 2>/dev/null || rc=$?
+    [ "$rc" -eq 0 ] || echo "maknae: tcp/$port is not labeled maknae_vault_port_t (exit $rc); label Vault's port by hand" >&2
+    return 0
+}
+label_vault_port
 # fapolicyd trust (never restart mid-transaction; the rpm plugin handles it)
 fapolicyd-cli --update 2>/dev/null || :
 # Audit file: created when absent, then append-only; a failure fails %post. Not

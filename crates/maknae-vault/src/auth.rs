@@ -47,7 +47,7 @@ impl AppRoleAuth {
             self.secret_id.expose(),
         )
         .await
-        .map_err(|e| VaultError::Auth(e.to_string()))?;
+        .map_err(|e| VaultError::Auth(crate::vault_error_text(&e)))?;
         let client_token = MaknaeSecret::new(Zeroizing::new(auth.client_token))
             .map_err(|e| secret_error("client token", e))?;
         Ok(VaultToken {

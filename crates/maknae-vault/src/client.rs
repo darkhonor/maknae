@@ -378,7 +378,7 @@ fn plane_settings(addr: &str, vault_ca: &Path) -> Result<VaultClientSettings, Va
         // call site.
         .timeout(Some(PLANE_HTTP_TIMEOUT))
         .build()
-        .map_err(|e| VaultError::Auth(format!("vault client settings: {e}")))
+        .map_err(|e| VaultError::Auth(format!("vault client settings: {}", crate::error_chain(&e))))
 }
 
 impl PlaneClient {
@@ -561,8 +561,9 @@ impl PlaneClient {
     ) -> Result<Self, VaultError> {
         let vault_ca = dir.join("tls").join("vault-ca.crt");
         let settings = plane_settings(addr, &vault_ca)?;
-        let mut client = VaultClient::new(settings)
-            .map_err(|e| VaultError::Auth(format!("vault client: {e}")))?;
+        let mut client = VaultClient::new(settings).map_err(|e| {
+            VaultError::Auth(format!("vault client: {}", crate::vault_error_text(&e)))
+        })?;
         // #240b (codex review): the client vaultrs built follows redirects and
         // is not HTTPS-only — an HTTPS-to-HTTP 307/308 would resend the AppRole
         // login body in plaintext. `http.rs`'s client (no redirects, HTTPS
@@ -934,7 +935,7 @@ impl SupervisorCtx {
         let c = self.client.lock().await;
         let auth = vaultrs::token::renew_self(&*c, None)
             .await
-            .map_err(|e| VaultError::Renew(e.to_string()))?;
+            .map_err(|e| VaultError::Renew(crate::vault_error_text(&e)))?;
         self.lease_secs
             .store(auth.lease_duration, Ordering::Relaxed);
         Ok(auth.lease_duration)
