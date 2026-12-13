@@ -2716,7 +2716,7 @@ fn cosign_format_flags_follow_the_major_version() {
             ["--tlog-upload=false"]
         );
     }
-    for v in [(3, 0, 0), (3, 1, 6), (4, 0, 0)] {
+    for v in [(3, 0, 0), (3, 1, 6)] {
         assert_eq!(
             cosign_format_flags(&CosignFound::Version(v)).unwrap(),
             [
@@ -2724,6 +2724,12 @@ fn cosign_format_flags_follow_the_major_version() {
                 "--use-signing-config=false",
                 "--new-bundle-format=false"
             ]
+        );
+    }
+    for v in [(1, 13, 1), (2, 4, 1), (4, 0, 0)] {
+        assert!(
+            cosign_format_flags(&CosignFound::Version(v)).is_err(),
+            "{v:?}"
         );
     }
     assert!(cosign_format_flags(&CosignFound::Unreadable).is_err());

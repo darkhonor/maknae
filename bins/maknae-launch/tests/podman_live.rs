@@ -254,4 +254,8 @@ fn missing_controllers_names_what_the_cgroup_lacks() {
         missing_controllers("cpuset io memory\n", &want),
         vec!["cpu", "pids"]
     );
+    assert_eq!(
+        missing_controllers("memory pids\n", &CONTROLLERS),
+        vec!["cpu"]
+    );
 }
