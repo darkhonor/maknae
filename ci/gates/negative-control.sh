@@ -7022,17 +7022,36 @@ if command -v readelf >/dev/null 2>&1; then
 #!/usr/bin/env bash
 case "$1" in
   tree) cat "$CS_TREE" ;;
-  build) mkdir -p "$CARGO_TARGET_DIR/$CONFINE_TARGET/release" && cp "$CS_ELF" "$CARGO_TARGET_DIR/$CONFINE_TARGET/release/maknae-confine" ;;
+  metadata) exec "$CS_CARGO" "$@" ;;
+  build)
+    d="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}/$CONFINE_TARGET/release"
+    mkdir -p "$d" && cp "$CS_ELF" "$d/maknae-confine" ;;
   *) exit 99 ;;
 esac
 CARGO
   chmod 755 "$cs_dir/bin/cargo"
+  cs_cargo="$(command -v cargo)"
   expect_reject_because "confine-static/default-checks-the-tree" "openssl-sys" \
-    env PATH="$cs_dir/bin:$PATH" CS_TREE="$cs_dir/native" CS_ELF=/bin/sh CARGO_TARGET_DIR="$cs_dir/target" \
-    CONFINE_TARGET=neg-control "$here/confine-static.sh"
+    env PATH="$cs_dir/bin:$PATH" CS_CARGO="$cs_cargo" CS_TREE="$cs_dir/native" CS_ELF=/bin/sh \
+    CARGO_TARGET_DIR="$cs_dir/target" CONFINE_TARGET=neg-control "$here/confine-static.sh"
   expect_reject_because "confine-static/default-checks-the-binary" "PT_INTERP" \
-    env PATH="$cs_dir/bin:$PATH" CS_TREE="$cs_dir/clean" CS_ELF=/bin/sh CARGO_TARGET_DIR="$cs_dir/target" \
-    CONFINE_TARGET=neg-control "$here/confine-static.sh"
+    env PATH="$cs_dir/bin:$PATH" CS_CARGO="$cs_cargo" CS_TREE="$cs_dir/clean" CS_ELF=/bin/sh \
+    CARGO_TARGET_DIR="$cs_dir/target" CONFINE_TARGET=neg-control "$here/confine-static.sh"
+  cs_fx="$cs_dir/fx"
+  mkdir -p "$cs_fx/src" "$cs_fx/ci/gates" "$cs_fx/target/neg-control/release"
+  printf '[package]\nname = "neg-control-fixture"\nversion = "0.0.0"\nedition = "2021"\n' > "$cs_fx/Cargo.toml"
+  : > "$cs_fx/src/lib.rs"
+  cp "$here/confine-static.sh" "$cs_fx/ci/gates/confine-static.sh"
+  python3 -c 'import struct, sys
+ehdr = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + bytes(9), 2, 62, 1, 0x400078, 64, 0, 0, 64, 56, 1, 64, 0, 0)
+phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, 0x400000, 0x400000, 120, 120, 0x1000)
+open(sys.argv[1], "wb").write(ehdr + phdr)' "$cs_fx/target/neg-control/release/maknae-confine"
+  expect_accept "confine-static/stale-static-elf-passes" "loads nothing" \
+    "$cs_fx/ci/gates/confine-static.sh" --elf "$cs_fx/target/neg-control/release/maknae-confine"
+  expect_reject_because "confine-static/default-follows-cargo-build-target-dir" \
+    "$cs_dir/build-dir/neg-control/release/maknae-confine has a PT_INTERP" \
+    env -u CARGO_TARGET_DIR PATH="$cs_dir/bin:$PATH" CS_CARGO="$cs_cargo" CS_TREE="$cs_dir/clean" CS_ELF=/bin/sh \
+    CARGO_BUILD_TARGET_DIR="$cs_dir/build-dir" CONFINE_TARGET=neg-control "$cs_fx/ci/gates/confine-static.sh"
   cs_so=""
   for f in /lib/x86_64-linux-gnu/libm.so.6 /lib64/libm.so.6 /lib/aarch64-linux-gnu/libm.so.6; do
     [ -f "$f" ] && { cs_so="$f"; break; }
@@ -7043,7 +7062,7 @@ CARGO
     echo "neg-skip: [confine-static/elf-needed] no libm.so.6 on this host"; skipped=$((skipped+1))
   fi
 else
-  echo "neg-skip: [confine-static/elf-*] no readelf on this host"; skipped=$((skipped+4))
+  echo "neg-skip: [confine-static/elf-*] no readelf on this host"; skipped=$((skipped+6))
 fi
 fi
 
