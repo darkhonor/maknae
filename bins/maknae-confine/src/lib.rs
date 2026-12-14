@@ -95,6 +95,14 @@ fn check(spec: &RulesetSpec) -> Result<(), ConfineRefusal> {
     Ok(())
 }
 
+/// The CBOR form of `spec` that [`decode`] reads.
+pub fn encode(spec: &RulesetSpec) -> Result<Vec<u8>, ConfineRefusal> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(spec, &mut bytes)
+        .map_err(|e| spec_err(format!("the ruleset cannot be encoded: {e}")))?;
+    Ok(bytes)
+}
+
 /// Decodes one CBOR ruleset of at most [`MAX_RULESET_BYTES`], with nothing after it.
 pub fn decode(bytes: &[u8]) -> Result<RulesetSpec, ConfineRefusal> {
     if bytes.len() > MAX_RULESET_BYTES {

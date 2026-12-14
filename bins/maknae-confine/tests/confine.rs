@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use maknae_confine::{
-    decode, plan, read_spec, tool_argv, Applied, ConfineRefusal, MAX_RULESET_BYTES,
+    decode, encode, plan, read_spec, tool_argv, Applied, ConfineRefusal, MAX_RULESET_BYTES,
 };
 use maknae_proto::launch::confine::{Forward, LandlockMode, RulesetSpec, PROXY_SOCKET};
 use std::ffi::{CString, OsString};
@@ -47,6 +47,10 @@ const PORTABLE: &[Test] = &[
     (
         "the_tool_argv_follows_the_separator",
         the_tool_argv_follows_the_separator,
+    ),
+    (
+        "an_encoded_ruleset_decodes_to_itself",
+        an_encoded_ruleset_decodes_to_itself,
     ),
 ];
 
@@ -333,6 +337,15 @@ fn exactly(len: usize) -> RulesetSpec {
         }
         assert!(got < len, "cannot encode a ruleset of exactly {len} bytes");
         pad += len - got;
+    }
+}
+
+fn an_encoded_ruleset_decodes_to_itself() {
+    for mode in [LandlockMode::Required, LandlockMode::Recorded] {
+        let good = spec(mode);
+        let bytes = encode(&good).unwrap();
+        assert_eq!(bytes, cbor(&good));
+        assert_eq!(decode(&bytes), Ok(good));
     }
 }
 
