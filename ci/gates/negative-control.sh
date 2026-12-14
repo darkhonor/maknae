@@ -7011,6 +7011,22 @@ expect_accept "confine-static/tree-clean" "no native" "$here/confine-static.sh" 
 expect_reject_because "confine-static/tree-native-sys" "openssl-sys" "$here/confine-static.sh" --tree "$cs_dir/native"
 if command -v readelf >/dev/null 2>&1; then
   expect_reject_because "confine-static/elf-interpreter" "PT_INTERP" "$here/confine-static.sh" --elf /bin/sh
+  mkdir -p "$cs_dir/bin"
+  cat > "$cs_dir/bin/cargo" <<'CARGO'
+#!/usr/bin/env bash
+case "$1" in
+  tree) cat "$CS_TREE" ;;
+  build) mkdir -p "$CARGO_TARGET_DIR/$CONFINE_TARGET/release" && cp "$CS_ELF" "$CARGO_TARGET_DIR/$CONFINE_TARGET/release/maknae-confine" ;;
+  *) exit 99 ;;
+esac
+CARGO
+  chmod 755 "$cs_dir/bin/cargo"
+  expect_reject_because "confine-static/default-checks-the-tree" "openssl-sys" \
+    env PATH="$cs_dir/bin:$PATH" CS_TREE="$cs_dir/native" CS_ELF=/bin/sh CARGO_TARGET_DIR="$cs_dir/target" \
+    CONFINE_TARGET=neg-control "$here/confine-static.sh"
+  expect_reject_because "confine-static/default-checks-the-binary" "PT_INTERP" \
+    env PATH="$cs_dir/bin:$PATH" CS_TREE="$cs_dir/clean" CS_ELF=/bin/sh CARGO_TARGET_DIR="$cs_dir/target" \
+    CONFINE_TARGET=neg-control "$here/confine-static.sh"
   cs_so=""
   for f in /lib/x86_64-linux-gnu/libm.so.6 /lib64/libm.so.6 /lib/aarch64-linux-gnu/libm.so.6; do
     [ -f "$f" ] && { cs_so="$f"; break; }
@@ -7021,7 +7037,7 @@ if command -v readelf >/dev/null 2>&1; then
     echo "neg-skip: [confine-static/elf-needed] no libm.so.6 on this host"; skipped=$((skipped+1))
   fi
 else
-  echo "neg-skip: [confine-static/elf-*] no readelf on this host"; skipped=$((skipped+2))
+  echo "neg-skip: [confine-static/elf-*] no readelf on this host"; skipped=$((skipped+4))
 fi
 fi
 

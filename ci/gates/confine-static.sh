@@ -49,5 +49,7 @@ trap 'rm -f "$tmp"' EXIT
 (cd "$root" && cargo tree --locked -p maknae-confine -e normal --target "$target" --prefix none) > "$tmp"
 check_tree "$tmp"
 (cd "$root" && cargo build --locked --release --target "$target" -p maknae-confine)
-check_elf "$root/target/$target/release/maknae-confine"
+out="${CARGO_TARGET_DIR:-target}"
+case "$out" in /*) ;; *) out="$root/$out" ;; esac
+check_elf "$out/$target/release/maknae-confine"
 echo "confine-static: maknae-confine for $target links no native code and loads nothing at run time"
