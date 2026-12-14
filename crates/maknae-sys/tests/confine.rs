@@ -12,9 +12,9 @@ use std::path::PathBuf;
 
 use common::{errno, in_child, landlock_or_skip};
 use maknae_sys::confine::{
-    default_sigpipe, landlock_abi, landlock_restrict_self, seccomp_socket_allowlist, LandlockRules,
-    LANDLOCK_ACCESS_FS_READ_DIR, LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_NET_BIND_TCP,
-    LANDLOCK_ACCESS_NET_CONNECT_TCP,
+    default_sigpipe, landlock_abi, landlock_restrict_self, no_new_privs, seccomp_socket_allowlist,
+    LandlockRules, LANDLOCK_ACCESS_FS_READ_DIR, LANDLOCK_ACCESS_FS_READ_FILE,
+    LANDLOCK_ACCESS_NET_BIND_TCP, LANDLOCK_ACCESS_NET_CONNECT_TCP,
 };
 
 const ROOT: &str = "MAKNAE_SYS_TEST_ROOT";
@@ -262,4 +262,24 @@ fn sigpipe_is_restored_to_its_default() {
         format!("{before} {}", sigpipe_ignored())
     });
     assert_eq!(answer, "true false");
+}
+
+fn no_new_privs_reported() -> String {
+    let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("NoNewPrivs:"))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn no_new_privs_is_what_the_kernel_reports() {
+    let answer = in_child("no_new_privs_is_what_the_kernel_reports", &[], || {
+        let before = no_new_privs_reported();
+        no_new_privs().unwrap();
+        format!("{before} {}", no_new_privs_reported())
+    });
+    assert_eq!(answer, "0 1");
 }
