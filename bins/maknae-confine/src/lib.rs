@@ -6,12 +6,12 @@ use std::fmt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "apply"))]
 mod apply;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "apply"))]
 pub use apply::{confine, rules, run, run_with};
 
-pub const REFUSED: u8 = 125;
+pub const REFUSED: u8 = 122;
 pub const MAX_RULESET_BYTES: usize = 64 * 1024;
 
 pub(crate) const LANDLOCK: (&str, u32) = ("landlock", 1);
@@ -55,6 +55,12 @@ pub(crate) fn spec_err(why: impl Into<String>) -> ConfineRefusal {
 /// Decides whether `spec` can be applied on a kernel with Landlock ABI `abi`.
 pub fn plan(spec: &RulesetSpec, abi: u32) -> Result<Applied, ConfineRefusal> {
     check(spec)?;
+    if abi < spec.abi_floor {
+        return Err(spec_err(format!(
+            "this kernel's Landlock ABI {abi} is below {}, the ABI the helper planned the launch on",
+            spec.abi_floor
+        )));
+    }
     let Some((feature, _)) = FEATURES.iter().find(|(_, need)| abi < *need) else {
         return Ok(Applied::Full);
     };
@@ -95,11 +101,14 @@ fn check(spec: &RulesetSpec) -> Result<(), ConfineRefusal> {
     Ok(())
 }
 
-/// The CBOR form of `spec` that [`decode`] reads.
+/// The CBOR form of `spec`, refused unless [`decode`] reads it back as `spec`.
 pub fn encode(spec: &RulesetSpec) -> Result<Vec<u8>, ConfineRefusal> {
     let mut bytes = Vec::new();
     ciborium::into_writer(spec, &mut bytes)
         .map_err(|e| spec_err(format!("the ruleset cannot be encoded: {e}")))?;
+    if decode(&bytes)? != *spec {
+        return Err(spec_err("the ruleset does not decode to itself"));
+    }
     Ok(bytes)
 }
 

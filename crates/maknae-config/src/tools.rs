@@ -1484,16 +1484,6 @@ fn parse_ephemeral(v: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 
-const RESERVED_CONTAINER_PATHS: [&str; 7] = [
-    "/proc",
-    "/sys",
-    "/dev",
-    "/tmp",
-    "/home/maknae",
-    "/run/maknae",
-    "/var/run",
-];
-
 fn within(inner: &str, outer: &str) -> bool {
     inner
         .strip_prefix(outer)
@@ -1523,7 +1513,10 @@ fn container_path<'a>(v: &'a Value, what: &str) -> Result<&'a str, String> {
             "{what} `{path}` holds a control character, `:` or `,`"
         ));
     }
-    if let Some(reserved) = RESERVED_CONTAINER_PATHS.iter().find(|r| overlaps(path, r)) {
+    if let Some(reserved) = maknae_proto::launch::RESERVED_CONTAINER_PATHS
+        .iter()
+        .find(|r| overlaps(path, r))
+    {
         return Err(format!("{what} `{path}` overlaps the reserved {reserved}"));
     }
     Ok(path)
@@ -2232,6 +2225,23 @@ mod tests {
             let field = format!("volumes: {{ v: {{ access: rw, scope: tasker, path: {path} }} }}");
             assert_eq!(mounts(&field).unwrap().volumes["v"].path, path);
         }
+    }
+
+    #[test]
+    fn a_path_under_dot_maknae_is_refused() {
+        for path in ["/.maknae", "/.maknae/sentinel-811-x", "/.maknae/confine"] {
+            let field = format!("volumes: {{ v: {{ access: ro, scope: tasker, path: {path} }} }}");
+            assert_eq!(
+                mounts(&field).unwrap_err(),
+                format!("volume path `{path}` overlaps the reserved /.maknae"),
+            );
+            assert_eq!(
+                mounts(&format!("ephemeral: [{path}]")).unwrap_err(),
+                format!("ephemeral path `{path}` overlaps the reserved /.maknae"),
+            );
+        }
+        let field = "volumes: { v: { access: ro, scope: tasker, path: /.maknaex } }";
+        assert_eq!(mounts(field).unwrap().volumes["v"].path, "/.maknaex");
     }
 
     #[test]

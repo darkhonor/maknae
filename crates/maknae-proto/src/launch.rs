@@ -4,6 +4,20 @@ use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 pub mod confine;
 
+pub const CONTAINER_HOME: &str = "/home/maknae";
+/// Container paths no tool mount may overlap: `tools.yaml` refuses them at load and the helper
+/// at render.
+pub const RESERVED_CONTAINER_PATHS: [&str; 8] = [
+    "/proc",
+    "/sys",
+    "/dev",
+    "/tmp",
+    CONTAINER_HOME,
+    "/run/maknae",
+    "/var/run",
+    "/.maknae",
+];
+
 pub const LAUNCH_SIGNING_CONTEXT: &[u8] = b"maknae.tool.launch.v1\0";
 pub const LAUNCH_FRAME_MAX: usize = 1 << 20;
 /// The longest a signed launch may live, from its `issued` to its `deadline`. A helper keeps a

@@ -68,6 +68,7 @@ pub fn compile(
         },
         landlock: mode,
         forward,
+        abi_floor: 0,
     })
 }
 

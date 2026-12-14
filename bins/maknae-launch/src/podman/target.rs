@@ -1119,14 +1119,15 @@ impl Podman {
         signed: &WireObligation,
         hex: &str,
     ) -> Result<Vec<u8>, TargetError> {
-        let spec = compile(signed, site.landlock, Self::proxied(signed)?, None)
+        let mut spec = compile(signed, site.landlock, Self::proxied(signed)?, None)
             .map_err(|_| TargetError::Render)?;
         let refused = |why: String| {
-            (self.say)(&format!("maknae-launch: launch refused: {why}"));
+            (self.say)(&format!("maknae-launch: launch {hex} refused: {why}"));
             TargetError::Runtime
         };
         let abi = (self.landlock_abi)()
             .map_err(|e| refused(format!("the kernel's Landlock ABI cannot be read: {e}")))?;
+        spec.abi_floor = abi;
         match maknae_confine::plan(&spec, abi) {
             Ok(Applied::Full) => {}
             Ok(Applied::Recorded { missing, abi }) => (self.say)(&format!(
@@ -1430,7 +1431,7 @@ impl Podman {
         let pid = launch.podman.pid(cut).await?;
         let host = self.proc.mount_devices().map_err(|e| {
             (self.say)(&format!(
-                "maknae-launch: launch refused: the mount table cannot be read: {e}"
+                "maknae-launch: launch {hex} refused: the mount table cannot be read: {e}"
             ));
             TargetError::Runtime
         })?;
@@ -1492,7 +1493,7 @@ mod tests {
     use maknae_io::{AnchorRequired, MaknaeSecretBytes, RamLocks, StrategyPref, Zeroizing};
     use maknae_launch_gate::suite::{rig, Rig};
     use maknae_launch_gate::{Admitted, Gate, LaunchInputs};
-    use maknae_proto::launch::confine::LandlockMode;
+    use maknae_proto::launch::confine::{LandlockMode, RulesetSpec};
     use maknae_proto::launch::VIA_PROXY;
     use maknae_proto::{InvocationId, LaunchSeq, LauncherId};
     use std::collections::BTreeMap;
@@ -2862,7 +2863,7 @@ mod tests {
             assert_eq!(refused(&b, &r).await, TargetError::Runtime, "{abi}");
             assert_eq!(b.exec.calls(), [], "{abi}");
             assert!(!b.dir().exists(), "{abi}");
-            let line = format!("maknae-launch: launch refused: this kernel's Landlock ABI {abi} lacks {feature}, which the ruleset requires");
+            let line = format!("maknae-launch: launch {} refused: this kernel's Landlock ABI {abi} lacks {feature}, which the ruleset requires", b.hex());
             assert!(SAID.lock().unwrap().contains(&line), "{line}");
         }
     }
@@ -2875,8 +2876,11 @@ mod tests {
         let r = b.request(&[], false);
         assert_eq!(refused(&b, &r).await, TargetError::Runtime);
         assert_eq!(b.exec.calls(), []);
-        assert!(SAID.lock().unwrap().iter().any(|l| l
-            == "maknae-launch: launch refused: the kernel's Landlock ABI cannot be read: sentinel-811-abi"));
+        let line = format!(
+            "maknae-launch: launch {} refused: the kernel's Landlock ABI cannot be read: sentinel-811-abi",
+            b.hex()
+        );
+        assert!(SAID.lock().unwrap().contains(&line), "{line}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2896,7 +2900,10 @@ mod tests {
                 0o400
             );
             let placed = maknae_confine::decode(&std::fs::read(&at).unwrap()).unwrap();
-            let want = compile(&r.signed, LandlockMode::Required, proxied, None).unwrap();
+            let want = RulesetSpec {
+                abi_floor: 6,
+                ..compile(&r.signed, LandlockMode::Required, proxied, None).unwrap()
+            };
             assert_eq!(placed, want);
             assert_eq!(placed.tcp_connect, ports);
             let create = b.call("create").args;
@@ -2908,6 +2915,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_placed_ruleset_carries_the_abi_the_helper_planned_on() {
+        let mut b = bench();
+        b.id = 86;
+        b.podman.landlock_abi = || Ok(3);
+        b.site().landlock = LandlockMode::Recorded;
+        let r = b.request(&[], false);
+        let _running = b.start(&r).await.unwrap();
+        let placed = maknae_confine::decode(&std::fs::read(b.dir().join(RULESET_FILE)).unwrap());
+        assert_eq!(placed.unwrap().abi_floor, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_oversized_ruleset_refuses_before_anything_runs() {
+        let mut b = bench();
+        b.id = 87;
+        let paths: Vec<String> = (0..1200)
+            .map(|i| format!("/sentinel-811-eph-{i:04}-{}", "e".repeat(40)))
+            .collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let r = b.request(&[(tool_launch::EPHEMERAL_PATH, l(&paths))], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert_eq!(b.exec.calls(), []);
+        assert!(!b.dir().exists());
+        let prefix = format!("maknae-launch: launch {} refused: the ruleset is ", b.hex());
+        let said = said_for(&b.hex());
+        let line = said.iter().find(|l| l.starts_with(&prefix));
+        assert!(
+            line.is_some_and(|l| l.ends_with("bytes; the most is 65536")),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_unreadable_mount_table_is_a_runtime_refusal() {
         let b = bench();
         b.proc.fail_mount_devices();
@@ -2915,8 +2955,11 @@ mod tests {
         assert_eq!(refused(&b, &r).await, TargetError::Runtime);
         assert!(!b.verbs().iter().any(|v| v == "start"));
         b.assert_ended();
-        assert!(SAID.lock().unwrap().iter().any(|l| l
-            == "maknae-launch: launch refused: the mount table cannot be read: sentinel-823-mountinfo"));
+        let line = format!(
+            "maknae-launch: launch {} refused: the mount table cannot be read: sentinel-823-mountinfo",
+            b.hex()
+        );
+        assert!(SAID.lock().unwrap().contains(&line), "{line}");
     }
 
     #[tokio::test(start_paused = true)]

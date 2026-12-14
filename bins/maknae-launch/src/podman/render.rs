@@ -18,23 +18,14 @@ use std::path::{Component, Path, PathBuf};
 
 pub const TMP_SIZE: &str = "256m";
 pub const PIDS_LIMIT: u32 = 1024;
-pub const CONTAINER_HOME: &str = "/home/maknae";
+pub const CONTAINER_HOME: &str = maknae_proto::launch::CONTAINER_HOME;
 pub const CONTAINER_CREDENTIALS: &str = "/run/maknae/credentials";
 pub const CONTAINER_NETRC: &str = "/home/maknae/.netrc";
 pub const CONFINE_BINARY: &str = "/usr/libexec/maknae/maknae-confine";
 pub const RULESET_FILE: &str = "confine";
 const NO_NETWORK: &str = "none";
 
-pub const RESERVED: [&str; 8] = [
-    "/proc",
-    "/sys",
-    "/dev",
-    "/tmp",
-    CONTAINER_HOME,
-    "/run/maknae",
-    "/var/run",
-    "/.maknae",
-];
+pub const RESERVED: [&str; 8] = maknae_proto::launch::RESERVED_CONTAINER_PATHS;
 
 pub const RENDERED: [&str; 22] = [
     tool_launch::IMAGE_REF,

@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use maknae_confine::{
-    decode, encode, plan, read_spec, tool_argv, Applied, ConfineRefusal, MAX_RULESET_BYTES,
+    decode, encode, plan, read_spec, tool_argv, Applied, ConfineRefusal, MAX_RULESET_BYTES, REFUSED,
 };
 use maknae_proto::launch::confine::{Forward, LandlockMode, RulesetSpec, PROXY_SOCKET};
 use std::ffi::{CString, OsString};
@@ -51,6 +51,18 @@ const PORTABLE: &[Test] = &[
     (
         "an_encoded_ruleset_decodes_to_itself",
         an_encoded_ruleset_decodes_to_itself,
+    ),
+    (
+        "an_oversized_ruleset_does_not_encode",
+        an_oversized_ruleset_does_not_encode,
+    ),
+    (
+        "a_kernel_below_the_planned_abi_refuses_in_both_modes",
+        a_kernel_below_the_planned_abi_refuses_in_both_modes,
+    ),
+    (
+        "the_refusal_code_is_none_of_podmans",
+        the_refusal_code_is_none_of_podmans,
     ),
 ];
 
@@ -130,6 +142,7 @@ fn spec(landlock: LandlockMode) -> RulesetSpec {
         tcp_connect: Vec::new(),
         landlock,
         forward: None,
+        abi_floor: 0,
     }
 }
 
@@ -347,6 +360,53 @@ fn an_encoded_ruleset_decodes_to_itself() {
         assert_eq!(bytes, cbor(&good));
         assert_eq!(decode(&bytes), Ok(good));
     }
+}
+
+fn an_oversized_ruleset_does_not_encode() {
+    let at = exactly(MAX_RULESET_BYTES);
+    assert_eq!(encode(&at), Ok(cbor(&at)));
+    let why = spec_reason(encode(&exactly(MAX_RULESET_BYTES + 1)));
+    assert!(why.contains("65537") && why.contains("65536"), "{why}");
+}
+
+fn a_kernel_below_the_planned_abi_refuses_in_both_modes() {
+    for mode in [LandlockMode::Required, LandlockMode::Recorded] {
+        let mut s = spec(mode);
+        s.abi_floor = 3;
+        let why = spec_reason(plan(&s, 2));
+        assert_eq!(
+            why,
+            "this kernel's Landlock ABI 2 is below 3, the ABI the helper planned the launch on",
+            "{mode:?}"
+        );
+        spec_reason(plan(&s, 0));
+        let at = plan(&s, 3);
+        match mode {
+            LandlockMode::Required => assert_eq!(
+                at,
+                Err(ConfineRefusal::Missing {
+                    feature: "tcp",
+                    abi: 3
+                })
+            ),
+            LandlockMode::Recorded => assert_eq!(
+                at,
+                Ok(Applied::Recorded {
+                    missing: "tcp",
+                    abi: 3
+                })
+            ),
+        }
+        s.abi_floor = 6;
+        assert_eq!(plan(&s, 6), Ok(Applied::Full), "{mode:?}");
+        assert_eq!(plan(&s, 7), Ok(Applied::Full), "{mode:?}");
+        spec_reason(plan(&s, 5));
+    }
+}
+
+fn the_refusal_code_is_none_of_podmans() {
+    assert!(!(125..=127).contains(&REFUSED), "{REFUSED}");
+    assert_ne!(REFUSED, 0);
 }
 
 fn an_oversized_or_malformed_spec_refuses() {

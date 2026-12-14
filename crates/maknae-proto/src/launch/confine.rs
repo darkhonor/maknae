@@ -28,6 +28,7 @@ pub struct RulesetSpec {
     pub tcp_connect: Vec<u16>,
     pub landlock: LandlockMode,
     pub forward: Option<Forward>,
+    pub abi_floor: u32,
 }
 
 #[cfg(test)]
@@ -47,6 +48,7 @@ mod tests {
                 listen_port: 9798,
                 socket: PROXY_SOCKET.into(),
             }),
+            abi_floor: 4,
         };
         let mut bytes = Vec::new();
         ciborium::into_writer(&spec, &mut bytes).unwrap();
