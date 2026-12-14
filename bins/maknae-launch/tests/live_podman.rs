@@ -2718,6 +2718,18 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
 }
 
 #[test]
+fn the_target_directory_holds_this_test() {
+    let dir = common::target_directory().canonicalize().unwrap();
+    let me = std::env::current_exe().unwrap().canonicalize().unwrap();
+    assert!(
+        me.starts_with(&dir),
+        "{} is not under {}",
+        me.display(),
+        dir.display()
+    );
+}
+
+#[test]
 fn cosign_format_flags_follow_the_major_version() {
     for v in [(2, 5, 0), (2, 6, 1)] {
         assert_eq!(

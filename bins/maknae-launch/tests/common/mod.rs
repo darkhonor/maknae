@@ -121,8 +121,8 @@ pub fn confine_built() -> PathBuf {
     let built = std::env::var_os("MAKNAE_CONFINE")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-                "../../target/{}-unknown-linux-musl/release/maknae-confine",
+            target_directory().join(format!(
+                "{}-unknown-linux-musl/release/maknae-confine",
                 std::env::consts::ARCH
             ))
         });
@@ -133,6 +133,32 @@ pub fn confine_built() -> PathBuf {
         std::env::consts::ARCH
     );
     built
+}
+
+/// The workspace's target directory, as `cargo metadata` names it.
+pub fn target_directory() -> PathBuf {
+    let out = Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
+        .arg("--manifest-path")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cargo metadata: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let dir = metadata["target_directory"]
+        .as_str()
+        .expect("cargo metadata names no target_directory");
+    PathBuf::from(dir)
 }
 
 /// Whether this kernel has Landlock; a test that needs it skips, saying why, when it has not.
