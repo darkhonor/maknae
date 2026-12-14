@@ -5313,6 +5313,18 @@ printf 'error: incremental compilation: could not create session directory lock 
 expect_reject_because "mutation-oracle/enospc-is-not-unviability" "ENVIRONMENT failure" \
   bash "$mo" judge "$mo_enospc" maknae-kernel
 
+# JUDGE: a CAUGHT mutant's own test output may carry an environment signature
+# (a refusal test that panics with EACCES); only build and baseline logs are judged (#811).
+mo_eacces="$(mktemp -d -p "$NC_TMP")"; mkdir -p "$mo_eacces/log"
+printf '{"total_mutants":1,"missed":0,"caught":1,"timeout":0,"unviable":0,"outcomes":[%s,%s]}\n' \
+  '{"scenario":"Baseline","summary":"Success","log_path":"log/baseline.log","phase_results":[{"phase":"Build","process_status":"Success"}]}' \
+  '{"scenario":{"Mutant":{"name":"m"}},"summary":"CaughtMutant","log_path":"log/m.log","phase_results":[{"phase":"Build","process_status":"Success"},{"phase":"Test","process_status":"Failure"}]}' \
+  > "$mo_eacces/outcomes.json"
+printf 'ok\n' > "$mo_eacces/log/baseline.log"
+printf "thread 't' panicked: Permission denied (os error 13)\n" > "$mo_eacces/log/m.log"
+expect_accept "mutation-oracle/a-caught-mutants-test-output-is-not-the-environment" "1 viable" \
+  bash "$mo" judge "$mo_eacces" maknae-sys
+
 # JUDGE: no outcomes.json at all — the run cannot be judged, so it is refused
 # rather than assumed fine (the #301 failure mode is a MISSING measurement).
 mo_empty="$(mktemp -d -p "$NC_TMP")"
