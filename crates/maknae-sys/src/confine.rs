@@ -1,30 +1,30 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-pub const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
-pub const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
-pub const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
-pub const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
-pub const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
-pub const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
-pub const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
-pub const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
-pub const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
-pub const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
-pub const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
-pub const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
-pub const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
-pub const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
-pub const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
-pub const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
+pub const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 0x1;
+pub const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 0x2;
+pub const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 0x4;
+pub const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 0x8;
+pub const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 0x10;
+pub const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 0x20;
+pub const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 0x40;
+pub const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 0x80;
+pub const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 0x100;
+pub const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 0x200;
+pub const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 0x400;
+pub const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 0x800;
+pub const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 0x1000;
+pub const LANDLOCK_ACCESS_FS_REFER: u64 = 0x2000;
+pub const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 0x4000;
+pub const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 0x8000;
 
-pub const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
-pub const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+pub const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 0x1;
+pub const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 0x2;
 
-pub const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
-pub const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
+pub const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 0x1;
+pub const LANDLOCK_SCOPE_SIGNAL: u64 = 0x2;
 
-const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1 << 0;
+const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 0x1;
 const LANDLOCK_RULE_PATH_BENEATH: libc::c_int = 1;
 const LANDLOCK_RULE_NET_PORT: libc::c_int = 2;
 
@@ -72,14 +72,23 @@ pub fn landlock_abi() -> io::Result<u32> {
             LANDLOCK_CREATE_RULESET_VERSION,
         )
     };
-    if rc == -1 {
-        let e = io::Error::last_os_error();
-        return match e.raw_os_error() {
-            Some(libc::ENOSYS | libc::EOPNOTSUPP) => Ok(0),
-            _ => Err(e),
-        };
+    abi_from(checked(rc))
+}
+
+fn abi_from(rc: io::Result<libc::c_long>) -> io::Result<u32> {
+    match rc {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) => Ok(0),
+        Err(e) => Err(e),
+        Ok(abi) => u32::try_from(abi)
+            .map_err(|_| io::Error::other(format!("Landlock ABI {abi} is out of range"))),
     }
-    u32::try_from(rc).map_err(|_| io::Error::other(format!("Landlock ABI {rc} is out of range")))
+}
+
+fn checked(rc: libc::c_long) -> io::Result<libc::c_long> {
+    if rc == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rc)
 }
 
 /// Sets `PR_SET_NO_NEW_PRIVS`, which no exec can clear.
@@ -88,10 +97,7 @@ pub fn no_new_privs() -> io::Result<()> {
     let (one, zero): (libc::c_ulong, libc::c_ulong) = (1, 0);
     // SAFETY: PR_SET_NO_NEW_PRIVS takes integer arguments only and touches no memory.
     let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, one, zero, zero, zero) };
-    if rc == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    status(rc.into())
 }
 
 /// Sets no-new-privileges and restricts the calling thread, and every child it starts after,
@@ -125,14 +131,11 @@ fn create_ruleset(attr: &RulesetAttr) -> io::Result<OwnedFd> {
             0u32,
         )
     };
-    owned(rc)
+    owned(checked(rc)?)
 }
 
 #[allow(unsafe_code)]
 fn owned(rc: libc::c_long) -> io::Result<OwnedFd> {
-    if rc == -1 {
-        return Err(io::Error::last_os_error());
-    }
     let fd = libc::c_int::try_from(rc)
         .map_err(|_| io::Error::other(format!("descriptor {rc} is out of range")))?;
     // SAFETY: `fd` was just returned by landlock_create_ruleset, so it is open and owned by
@@ -189,10 +192,7 @@ fn restrict_self(ruleset: &OwnedFd) -> io::Result<()> {
 }
 
 fn status(rc: libc::c_long) -> io::Result<()> {
-    if rc == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    checked(rc).map(drop)
 }
 
 /// Restores `SIGPIPE` to its default action. The Rust runtime ignores it, and an `exec` would
@@ -218,6 +218,15 @@ const NATIVE_ARCH: Option<u32> = Some(AUDIT_ARCH_X86_64);
 const NATIVE_ARCH: Option<u32> = Some(AUDIT_ARCH_AARCH64);
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const NATIVE_ARCH: Option<u32> = None;
+
+const BPF_LD_W_ABS: u16 = 0x20;
+const BPF_ALU_AND_K: u16 = 0x54;
+const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_JMP_JSET_K: u16 = 0x45;
+const BPF_RET_K: u16 = 0x06;
+const RET_EPERM: u32 = 0x0005_0001;
+const RET_ENOSYS: u32 = 0x0005_0026;
+const SOCK_TYPE_MASK: u32 = 0xfff7_f7ff;
 
 const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
@@ -273,7 +282,7 @@ fn program(arch: u32) -> io::Result<Vec<libc::sock_filter>> {
         Op::Jeq(as_u32(libc::AF_INET6), Some(Inet), Some(Eperm)),
         Op::Mark(Inet),
         Op::Load(offset_arg(1)),
-        Op::And(!as_u32(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC)),
+        Op::And(SOCK_TYPE_MASK),
         Op::Jeq(as_u32(libc::SOCK_STREAM), None, Some(Eperm)),
         Op::Load(offset_arg(2)),
         Op::Jeq(0, Some(Allow), None),
@@ -284,9 +293,9 @@ fn program(arch: u32) -> io::Result<Vec<libc::sock_filter>> {
         Op::Mark(Allow),
         Op::Ret(libc::SECCOMP_RET_ALLOW),
         Op::Mark(Eperm),
-        Op::Ret(libc::SECCOMP_RET_ERRNO | as_u32(libc::EPERM)),
+        Op::Ret(RET_EPERM),
         Op::Mark(Enosys),
-        Op::Ret(libc::SECCOMP_RET_ERRNO | as_u32(libc::ENOSYS)),
+        Op::Ret(RET_ENOSYS),
         Op::Mark(Kill),
         Op::Ret(libc::SECCOMP_RET_KILL_PROCESS),
     ]);
@@ -313,34 +322,18 @@ fn assemble(ops: &[Op]) -> io::Result<Vec<libc::sock_filter>> {
             .and_then(|d| u8::try_from(d).ok())
             .ok_or_else(|| io::Error::other(format!("seccomp jump to {label:?} is out of range")))
     };
-    let code = |v: u32| v as u16;
     let mut out = Vec::with_capacity(at);
     for op in ops {
         let i = out.len();
         let (c, jt, jf, k) = match *op {
             Op::Mark(_) => continue,
-            Op::Load(off) => (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, off),
-            Op::And(k) => (libc::BPF_ALU | libc::BPF_AND | libc::BPF_K, 0, 0, k),
-            Op::Jeq(k, t, f) => (
-                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-                jump(i, t)?,
-                jump(i, f)?,
-                k,
-            ),
-            Op::Jset(k, t, f) => (
-                libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K,
-                jump(i, t)?,
-                jump(i, f)?,
-                k,
-            ),
-            Op::Ret(k) => (libc::BPF_RET | libc::BPF_K, 0, 0, k),
+            Op::Load(off) => (BPF_LD_W_ABS, 0, 0, off),
+            Op::And(k) => (BPF_ALU_AND_K, 0, 0, k),
+            Op::Jeq(k, t, f) => (BPF_JMP_JEQ_K, jump(i, t)?, jump(i, f)?, k),
+            Op::Jset(k, t, f) => (BPF_JMP_JSET_K, jump(i, t)?, jump(i, f)?, k),
+            Op::Ret(k) => (BPF_RET_K, 0, 0, k),
         };
-        out.push(libc::sock_filter {
-            code: code(c),
-            jt,
-            jf,
-            k,
-        });
+        out.push(libc::sock_filter { code: c, jt, jf, k });
     }
     Ok(out)
 }
@@ -375,10 +368,7 @@ fn load_filter(filter: &mut [libc::sock_filter]) -> io::Result<()> {
             zero,
         )
     };
-    if rc == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    status(rc.into())
 }
 
 #[cfg(test)]
@@ -452,6 +442,188 @@ mod tests {
             run(&prog, X32_SYSCALL_BIT, AUDIT_ARCH_X86_64, [0; 6]),
             ENOSYS
         );
+    }
+
+    #[test]
+    fn the_landlock_bits_are_the_uapi_values() {
+        let table = [
+            (LANDLOCK_ACCESS_FS_EXECUTE, 1 << 0),
+            (LANDLOCK_ACCESS_FS_WRITE_FILE, 1 << 1),
+            (LANDLOCK_ACCESS_FS_READ_FILE, 1 << 2),
+            (LANDLOCK_ACCESS_FS_READ_DIR, 1 << 3),
+            (LANDLOCK_ACCESS_FS_REMOVE_DIR, 1 << 4),
+            (LANDLOCK_ACCESS_FS_REMOVE_FILE, 1 << 5),
+            (LANDLOCK_ACCESS_FS_MAKE_CHAR, 1 << 6),
+            (LANDLOCK_ACCESS_FS_MAKE_DIR, 1 << 7),
+            (LANDLOCK_ACCESS_FS_MAKE_REG, 1 << 8),
+            (LANDLOCK_ACCESS_FS_MAKE_SOCK, 1 << 9),
+            (LANDLOCK_ACCESS_FS_MAKE_FIFO, 1 << 10),
+            (LANDLOCK_ACCESS_FS_MAKE_BLOCK, 1 << 11),
+            (LANDLOCK_ACCESS_FS_MAKE_SYM, 1 << 12),
+            (LANDLOCK_ACCESS_FS_REFER, 1 << 13),
+            (LANDLOCK_ACCESS_FS_TRUNCATE, 1 << 14),
+            (LANDLOCK_ACCESS_FS_IOCTL_DEV, 1 << 15),
+            (LANDLOCK_ACCESS_NET_BIND_TCP, 1 << 0),
+            (LANDLOCK_ACCESS_NET_CONNECT_TCP, 1 << 1),
+            (LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET, 1 << 0),
+            (LANDLOCK_SCOPE_SIGNAL, 1 << 1),
+            (u64::from(LANDLOCK_CREATE_RULESET_VERSION), 1 << 0),
+        ];
+        for (n, (got, want)) in table.into_iter().enumerate() {
+            assert_eq!(got, want, "row {n}");
+        }
+        assert_eq!(size_of::<RulesetAttr>(), 24);
+        assert_eq!(size_of::<PathBeneathAttr>(), 12);
+        assert_eq!(size_of::<NetPortAttr>(), 16);
+    }
+
+    #[test]
+    fn the_filter_opcodes_are_the_kernel_values() {
+        let op = |v: u32| u16::try_from(v).unwrap();
+        assert_eq!(BPF_LD_W_ABS, op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS));
+        assert_eq!(
+            BPF_ALU_AND_K,
+            op(libc::BPF_ALU | libc::BPF_AND | libc::BPF_K)
+        );
+        assert_eq!(
+            BPF_JMP_JEQ_K,
+            op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K)
+        );
+        assert_eq!(
+            BPF_JMP_JSET_K,
+            op(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K)
+        );
+        assert_eq!(BPF_RET_K, op(libc::BPF_RET | libc::BPF_K));
+        assert_eq!(RET_EPERM, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32);
+        assert_eq!(RET_ENOSYS, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32);
+        assert_eq!(
+            SOCK_TYPE_MASK,
+            !((libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u32)
+        );
+    }
+
+    #[test]
+    fn minus_one_is_the_error_and_every_other_value_passes() {
+        assert!(checked(-1).is_err());
+        assert!(status(-1).is_err());
+        assert_eq!(checked(0).unwrap(), 0);
+        assert_eq!(checked(7).unwrap(), 7);
+        assert!(status(0).is_ok());
+        assert!(status(1).is_ok());
+    }
+
+    #[test]
+    fn no_landlock_answers_abi_zero_and_any_other_failure_is_an_error() {
+        let os = |e| Err(io::Error::from_raw_os_error(e));
+        assert_eq!(abi_from(os(libc::ENOSYS)).unwrap(), 0);
+        assert_eq!(abi_from(os(libc::EOPNOTSUPP)).unwrap(), 0);
+        let other = abi_from(os(libc::EINVAL)).unwrap_err();
+        assert_eq!(other.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(abi_from(Ok(6)).unwrap(), 6);
+        assert!(abi_from(Ok(libc::c_long::from(u32::MAX) + 1)).is_err());
+        assert!(owned(libc::c_long::MAX).is_err());
+    }
+
+    fn accepts(attr: RulesetAttr) -> bool {
+        create_ruleset(&attr).is_ok()
+    }
+
+    fn fs(bits: u64) -> RulesetAttr {
+        RulesetAttr {
+            handled_access_fs: bits,
+            handled_access_net: 0,
+            scoped: 0,
+        }
+    }
+
+    #[test]
+    fn the_reported_abi_is_the_one_the_kernel_accepts() {
+        let abi = landlock_abi().unwrap();
+        let probes = [
+            (1, accepts(fs(LANDLOCK_ACCESS_FS_EXECUTE))),
+            (2, accepts(fs(LANDLOCK_ACCESS_FS_REFER))),
+            (3, accepts(fs(LANDLOCK_ACCESS_FS_TRUNCATE))),
+            (
+                4,
+                accepts(RulesetAttr {
+                    handled_access_fs: 0,
+                    handled_access_net: LANDLOCK_ACCESS_NET_BIND_TCP,
+                    scoped: 0,
+                }),
+            ),
+            (5, accepts(fs(LANDLOCK_ACCESS_FS_IOCTL_DEV))),
+            (
+                6,
+                accepts(RulesetAttr {
+                    handled_access_fs: 0,
+                    handled_access_net: 0,
+                    scoped: LANDLOCK_SCOPE_SIGNAL,
+                }),
+            ),
+        ];
+        for (version, accepted) in probes {
+            assert_eq!(accepted, abi >= version, "ABI {abi}, probe {version}");
+        }
+    }
+
+    fn errno<T>(r: io::Result<T>) -> Option<i32> {
+        r.err().and_then(|e| e.raw_os_error())
+    }
+
+    #[test]
+    fn a_landlock_call_the_kernel_refuses_returns_its_errno() {
+        let abi = landlock_abi().unwrap();
+        let unless_absent = |e| if abi == 0 { libc::EOPNOTSUPP } else { e };
+        let file: OwnedFd = std::fs::File::open("/proc/self/stat").unwrap().into();
+        let dir: OwnedFd = std::fs::File::open("/").unwrap().into();
+        assert_eq!(
+            errno(create_ruleset(&fs(1 << 63))),
+            Some(unless_absent(libc::EINVAL))
+        );
+        assert_eq!(
+            errno(create_ruleset(&fs(0))),
+            Some(unless_absent(libc::ENOMSG))
+        );
+        assert_eq!(
+            errno(add_path_rule(&file, &dir, LANDLOCK_ACCESS_FS_READ_FILE)),
+            Some(unless_absent(libc::EBADFD))
+        );
+        assert_eq!(
+            errno(add_port_rule(&file, 80)),
+            Some(unless_absent(libc::EBADFD))
+        );
+        let refused = errno(restrict_self(&file));
+        assert!(
+            matches!(refused, Some(libc::EPERM | libc::EBADFD | libc::EOPNOTSUPP)),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_filter_the_kernel_refuses_returns_its_errno() {
+        assert_eq!(errno(load_filter(&mut [])), Some(libc::EINVAL));
+        let blank = libc::sock_filter {
+            code: 0,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        };
+        let too_long = load_filter(&mut vec![blank; usize::from(u16::MAX) + 1]).unwrap_err();
+        assert_eq!(too_long.raw_os_error(), None);
+    }
+
+    #[test]
+    fn a_jump_the_filter_cannot_take_is_refused() {
+        use Label::*;
+        assert!(assemble(&[Op::Jeq(0, Some(Kill), None), Op::Ret(0)]).is_err());
+        assert!(assemble(&[Op::Mark(Allow), Op::Ret(0), Op::Jeq(0, Some(Allow), None)]).is_err());
+        let mut far = vec![Op::Jeq(0, Some(Allow), None)];
+        far.extend((0..256).map(|_| Op::Ret(0)));
+        far.extend([Op::Mark(Allow), Op::Ret(0)]);
+        assert!(assemble(&far).is_err());
+        far.remove(1);
+        let ok = assemble(&far).unwrap();
+        assert_eq!((ok[0].jt, ok[0].jf), (255, 0));
     }
 
     #[test]
