@@ -5325,6 +5325,12 @@ printf "thread 't' panicked: Permission denied (os error 13)\n" > "$mo_eacces/lo
 expect_accept "mutation-oracle/a-caught-mutants-test-output-is-not-the-environment" "1 viable" \
   bash "$mo" judge "$mo_eacces" maknae-sys
 
+# JUDGE: an environment scan that cannot run must refuse, never read as "no hit" (#811).
+mo_nopy="$(mktemp -d -p "$NC_TMP")"; mkdir -p "$mo_nopy/bin"
+printf '#!/bin/sh\nexit 1\n' > "$mo_nopy/bin/python3"; chmod +x "$mo_nopy/bin/python3"
+expect_reject_because "mutation-oracle/a-broken-environment-scan-refuses" "environment scan of the mutation logs exited 1" \
+  env PATH="$mo_nopy/bin:$PATH" bash "$mo" judge "$mo_eacces" maknae-sys
+
 # JUDGE: no outcomes.json at all — the run cannot be judged, so it is refused
 # rather than assumed fine (the #301 failure mode is a MISSING measurement).
 mo_empty="$(mktemp -d -p "$NC_TMP")"

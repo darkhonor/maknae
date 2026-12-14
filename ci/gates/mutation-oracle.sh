@@ -67,7 +67,8 @@ judge() {
   # is not judged: its test output may carry the same strings (#811). Every
   # other log, including one outcomes.json does not map, is.
   if [ -d "$out/log" ]; then
-    hit="$(python3 - "$out" <<'PYEOF' 2>/dev/null | head -3 || true
+    scan=0
+    hit="$(python3 - "$out" <<'PYEOF'
 import json, os, re, sys
 
 out = sys.argv[1]
@@ -103,10 +104,14 @@ for root, _, files in os.walk(os.path.join(out, "log")):
         if found:
             print(path)
 PYEOF
-)"
-    if [ -n "$hit" ]; then
+)" || scan=$?
+    if [ "$scan" -ne 0 ]; then
+      printf 'FAIL: %s: the environment scan of the mutation logs exited %s, so the run cannot be judged\n' \
+        "$cname" "$scan"
+      rc=1
+    elif [ -n "$hit" ]; then
       printf 'FAIL: %s: the mutation run hit an ENVIRONMENT failure, not unviable mutants — the build could not run. Logs: %s\n' \
-        "$cname" "$(printf '%s' "$hit" | tr '\n' ' ')"
+        "$cname" "$(printf '%s\n' "$hit" | head -3 | tr '\n' ' ')"
       rc=1
     fi
   fi
