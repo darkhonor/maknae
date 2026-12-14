@@ -10,6 +10,9 @@ mod reply;
 mod term;
 
 #[cfg(target_os = "linux")]
+pub mod confine;
+
+#[cfg(target_os = "linux")]
 mod linux;
 
 #[cfg(target_os = "macos")]
