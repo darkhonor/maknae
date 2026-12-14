@@ -284,6 +284,7 @@ fn a_dot_or_dot_dot_path_refuses() {
     for path in [
         "/sentinel-811/../etc",
         "/sentinel-811/..",
+        "/sentinel-811/.",
         "/sentinel-811/./etc",
         "/./sentinel-811",
     ] {
