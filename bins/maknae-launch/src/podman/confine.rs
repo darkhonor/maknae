@@ -238,4 +238,80 @@ mod tests {
         assert_eq!(spec.landlock, LandlockMode::Recorded);
         assert_eq!(spec.forward, Some(fwd));
     }
+
+    #[test]
+    fn the_ruleset_matches_the_rendered_mounts() {
+        use super::super::render::{render, Baseline, Layout};
+        use maknae_io::mask_walk::MaskSet;
+        use maknae_io::placement::PlacementView;
+        use std::collections::BTreeSet;
+
+        let ob = launch(&[
+            ("workspace.mode", s("rw")),
+            ("workspace.root", s("/sentinel-811-ws")),
+            ("task", s("sentinel-811-task")),
+            ("volumes.name", l(&["cache", "data"])),
+            ("volumes.access", l(&["rw", "ro"])),
+            ("volumes.scope", l(&["task", "task"])),
+            ("volumes.path", l(&["/sentinel-811-rw", "/sentinel-811-ro"])),
+            ("ephemeral.path", l(&["/sentinel-811-eph"])),
+        ]);
+        let layout = Layout {
+            root: "/r/root".into(),
+            runroot: "/r/runroot".into(),
+            image_store: "/r/images".into(),
+            cgroup_parent: "/user.slice/l-1".into(),
+            volumes: "/r/volumes".into(),
+            empty_file: "/r/empty".into(),
+            empty_dir: "/r/empty.d".into(),
+            conmon_pid: "/r/conmon.pid".into(),
+            host_dirs: Vec::new(),
+        };
+        let args: Vec<String> = render(
+            &ob,
+            &Baseline::new(1000, 1001, true),
+            &layout,
+            &PlacementView::default(),
+            &MaskSet::default(),
+            "maknae-l-1",
+            None,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|a| a.into_string().unwrap())
+        .collect();
+
+        let mut rw = BTreeSet::new();
+        let mut ro = BTreeSet::new();
+        for v in args.iter().filter_map(|a| a.strip_prefix("--volume=")) {
+            let mut parts = v.split(':');
+            let dst = parts.nth(1).unwrap().to_string();
+            if parts.next().unwrap().split(',').next() == Some("rw") {
+                rw.insert(dst);
+            } else {
+                ro.insert(dst);
+            }
+        }
+        for t in args.iter().filter_map(|a| a.strip_prefix("--tmpfs=")) {
+            let path = t.split(':').next().unwrap();
+            if path != "/tmp" && path != CONTAINER_HOME {
+                rw.insert(path.to_string());
+            }
+        }
+
+        let spec = go(&ob, false);
+        let scratch: BTreeSet<&str> = SCRATCH.into_iter().collect();
+        let write: BTreeSet<String> = spec
+            .write
+            .iter()
+            .map(|p| p.to_str().unwrap().to_string())
+            .filter(|p| !scratch.contains(p.as_str()))
+            .collect();
+        assert_eq!(write, rw);
+        assert_eq!(rw.len(), 3);
+        for dst in &ro {
+            assert!(spec.read.contains(&PathBuf::from(dst)), "{dst}");
+        }
+        assert_eq!(ro.len(), 1);
+    }
 }
