@@ -132,5 +132,17 @@ for line in 'maknae-confine usr/libexec/maknae' 'maknae-confine /usr/libexec/mak
   expect "a manifest line '$line' is refused" fail "not '<binary> [<install directory>]'" packaged_binaries "$repo" "$scratch/manifest.bad"
 done
 
+for f in "$repo"/packaging/*/*.fapolicyd.trust; do
+  expect "shipped: ${f#"$repo"/} is only comments and records" pass "trust check:" trust_fragment_check "$f"
+done
+printf '%s\n' '# a comment' '' "/usr/bin/x 12 $(printf '%064d' 0 | tr 0 a)" >"$scratch/trust.ok"
+expect "a record and a comment pass the trust check" pass "trust check:" trust_fragment_check "$scratch/trust.ok"
+printf '%s\n' '/usr/bin/maknae-launch is trusted through the rpmdb backend' >"$scratch/trust.prose"
+expect "an uncommented prose line in a trust fragment fails" fail "not a comment" trust_fragment_check "$scratch/trust.prose"
+printf '%s\n' '/usr/bin/maknae-launch' >"$scratch/trust.bare"
+expect "a bare path in a trust fragment fails" fail "not a comment" trust_fragment_check "$scratch/trust.bare"
+printf '%s\n' "/usr/bin/x 12 $(printf '%063d' 0)" >"$scratch/trust.short"
+expect "a record whose hash is not 64 hex digits fails" fail "not a comment" trust_fragment_check "$scratch/trust.short"
+
 [ "$fail_n" -eq 0 ] || { echo "FAIL: packaging-sets: $fail_n case(s) failed"; exit 1; }
 echo "PASS: packaging-sets: $pass_n cases"

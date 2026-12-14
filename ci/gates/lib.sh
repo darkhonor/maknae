@@ -103,6 +103,14 @@ package_set_check() {
   echo "set check: $pkg ships all $n file(s) of $assets/$sub, each matching its source"
 }
 
+trust_fragment_check() {
+  local bad
+  [ -s "$1" ] || { echo "ERROR: trust fragment $1 is absent or empty" >&2; return 1; }
+  bad="$(grep -nEv '^[[:space:]]*(#|$)|^/[^[:space:]]+ [0-9]+ [0-9a-f]{64}$' "$1")"
+  [ -z "$bad" ] || { echo "ERROR: trust fragment $1 has a line that is not a comment or a <path> <size> <sha256> record: $bad" >&2; return 1; }
+  echo "trust check: $1 holds only comments and records"
+}
+
 stamp_neutral() {
   sed -E -e 's/^Version:.*/Version: -/' -e 's/^Architecture:.*/Architecture: -/' -e 's/maknae \(= [^)]*\)/maknae (= -)/'
 }
