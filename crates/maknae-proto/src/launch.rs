@@ -2,6 +2,8 @@
 use crate::{ProtoCodecError, WireObligation};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
+pub mod confine;
+
 pub const LAUNCH_SIGNING_CONTEXT: &[u8] = b"maknae.tool.launch.v1\0";
 pub const LAUNCH_FRAME_MAX: usize = 1 << 20;
 /// The longest a signed launch may live, from its `issued` to its `deadline`. A helper keeps a

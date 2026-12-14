@@ -164,7 +164,7 @@ pub fn is_classified(key: &str) -> bool {
     RENDERED.contains(&key) || CHECKED.contains(&key) || NOT_RENDERED.contains(&key)
 }
 
-struct Params<'a>(&'a BTreeMap<String, WireAttr>);
+pub(super) struct Params<'a>(pub(super) &'a BTreeMap<String, WireAttr>);
 
 impl<'a> Params<'a> {
     fn str(&self, key: &'static str) -> Result<Option<&'a str>, RenderRefusal> {
@@ -179,7 +179,7 @@ impl<'a> Params<'a> {
         self.str(key)?.ok_or(RenderRefusal::Malformed(key))
     }
 
-    fn list(&self, key: &'static str) -> Result<&'a [String], RenderRefusal> {
+    pub(super) fn list(&self, key: &'static str) -> Result<&'a [String], RenderRefusal> {
         match self.0.get(key) {
             None => Ok(&[]),
             Some(WireAttr::List(items)) => Ok(items),
@@ -361,9 +361,8 @@ fn relative(rel: &Path) -> Result<&Path, RenderRefusal> {
     Ok(rel)
 }
 
-fn workspace_root<'a>(
+pub(super) fn workspace_parts<'a>(
     p: &Params<'a>,
-    layout: &Layout,
 ) -> Result<Option<(&'a str, &'static str)>, RenderRefusal> {
     let (root, access) = match (
         ToolWorkspaceAccess::parse(p.need(tool_launch::WORKSPACE_MODE)?),
@@ -379,6 +378,16 @@ fn workspace_root<'a>(
     if !plain_absolute(root) || RESERVED.iter().any(|r| above_or_in(r)) {
         return Err(RenderRefusal::Workspace);
     }
+    Ok(Some((root, access)))
+}
+
+fn workspace_root<'a>(
+    p: &Params<'a>,
+    layout: &Layout,
+) -> Result<Option<(&'a str, &'static str)>, RenderRefusal> {
+    let Some((root, access)) = workspace_parts(p)? else {
+        return Ok(None);
+    };
     let at = Path::new(root);
     if layout
         .host_dirs
@@ -486,7 +495,7 @@ fn input_args<'a>(
     Ok(())
 }
 
-fn mount_targets<'a>(
+pub(super) fn mount_targets<'a>(
     p: &Params<'a>,
     workspace: Option<&str>,
 ) -> Result<Vec<&'a str>, RenderRefusal> {
@@ -511,13 +520,13 @@ fn mount_targets<'a>(
     Ok(taken)
 }
 
-struct Volume<'a> {
+pub(super) struct Volume<'a> {
     dir: PathBuf,
-    access: &'a str,
-    path: &'a str,
+    pub(super) access: &'a str,
+    pub(super) path: &'a str,
 }
 
-fn volumes<'a>(p: &Params<'a>) -> Result<Vec<Volume<'a>>, RenderRefusal> {
+pub(super) fn volumes<'a>(p: &Params<'a>) -> Result<Vec<Volume<'a>>, RenderRefusal> {
     let names = p.list(tool_launch::VOLUMES_NAME)?;
     let access = p.list(tool_launch::VOLUMES_ACCESS)?;
     let scopes = p.list(tool_launch::VOLUMES_SCOPE)?;
