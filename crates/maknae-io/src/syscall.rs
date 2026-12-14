@@ -162,8 +162,9 @@ fn path_only_flags() -> OFlag {
         .union(OFlag::O_CLOEXEC)
 }
 
-/// `ELOOP` when `path` is, or passes through, a symbolic link. A seccomp profile may refuse
-/// `openat2`, so `ENOSYS` or `EPERM` falls back to [`open_path_only_walk`].
+/// `ELOOP` when `path` is, or passes through, a symbolic link, and `EINVAL` unless it is
+/// absolute with no `.` or `..` component. A seccomp profile may refuse `openat2`, so `ENOSYS`
+/// or `EPERM` falls back to [`open_path_only_walk`].
 #[cfg(target_os = "linux")]
 pub(crate) fn open_path_only(path: &Path) -> nix::Result<OwnedFd> {
     open_path_only_via(path, open_path_only_openat2)
@@ -174,10 +175,21 @@ pub(crate) fn open_path_only_via(
     path: &Path,
     first: impl FnOnce(&Path) -> nix::Result<OwnedFd>,
 ) -> nix::Result<OwnedFd> {
+    plain_absolute(path)?;
     match first(path) {
         Err(nix::errno::Errno::ENOSYS | nix::errno::Errno::EPERM) => open_path_only_walk(path),
         opened => opened,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn plain_absolute(path: &Path) -> nix::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    if !bytes.starts_with(b"/") || bytes.split(|b| *b == b'/').any(|c| c == b"." || c == b"..") {
+        return Err(nix::errno::Errno::EINVAL);
+    }
+    Ok(())
 }
 
 /// With `O_PATH|O_NOFOLLOW` a final symlink opens as the link itself, so its kind is checked.

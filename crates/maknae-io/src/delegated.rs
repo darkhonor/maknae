@@ -637,6 +637,36 @@ mod tests {
                 "{bad}"
             );
         }
+        let first = |p: &std::path::Path| open_path_only_via(p, open_path_only_openat2);
+        let validated: [(&str, Open); 3] = [
+            ("openat2", &first),
+            ("ENOSYS fallback", &fallback),
+            ("EPERM fallback", &refused),
+        ];
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        let unplain = [
+            "src/lib.rs".to_string(),
+            format!("{}/./sentinel-811-real", dir.display()),
+            format!("{}/.", dir.display()),
+            format!("{}/../{name}", dir.display()),
+            format!("{}/sentinel-811-real/..", dir.display()),
+        ];
+        assert!(std::path::Path::new("src/lib.rs").exists());
+        for (lane, open) in validated {
+            for bad in &unplain {
+                assert_eq!(
+                    open(std::path::Path::new(bad)).map(|_| ()),
+                    Err(Errno::EINVAL),
+                    "{lane} {bad}"
+                );
+            }
+        }
+        assert_eq!(
+            open_path_only(std::path::Path::new(&unplain[1]))
+                .map(|_| ())
+                .map_err(|e| e.raw_os_error()),
+            Err(Some(nix::libc::EINVAL))
+        );
         assert_eq!(
             open_path_only_via(&real, |_| Err(Errno::EACCES)).map(|_| ()),
             Err(Errno::EACCES),
