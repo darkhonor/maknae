@@ -317,10 +317,11 @@ fn assemble(ops: &[Op]) -> io::Result<Vec<libc::sock_filter>> {
             .iter()
             .find_map(|(l, i)| (*l == label).then_some(*i))
             .ok_or_else(|| io::Error::other(format!("seccomp label {label:?} is not placed")))?;
-        target
+        let distance = target
             .checked_sub(from + 1)
-            .and_then(|d| u8::try_from(d).ok())
-            .ok_or_else(|| io::Error::other(format!("seccomp jump to {label:?} is out of range")))
+            .ok_or_else(|| io::Error::other(format!("seccomp jump to {label:?} is backward")))?;
+        u8::try_from(distance)
+            .map_err(|_| io::Error::other(format!("seccomp jump to {label:?} is out of range")))
     };
     let mut out = Vec::with_capacity(at);
     for op in ops {
@@ -573,30 +574,23 @@ mod tests {
     #[test]
     fn a_landlock_call_the_kernel_refuses_returns_its_errno() {
         let abi = landlock_abi().unwrap();
-        let unless_absent = |e| if abi == 0 { libc::EOPNOTSUPP } else { e };
+        let refused = |got: Option<i32>, want: &[i32]| {
+            let absent = abi == 0 && matches!(got, Some(libc::EOPNOTSUPP | libc::ENOSYS));
+            assert!(
+                absent || got.is_some_and(|e| want.contains(&e)),
+                "{got:?}, want {want:?}"
+            );
+        };
         let file: OwnedFd = std::fs::File::open("/proc/self/stat").unwrap().into();
         let dir: OwnedFd = std::fs::File::open("/").unwrap().into();
-        assert_eq!(
-            errno(create_ruleset(&fs(1 << 63))),
-            Some(unless_absent(libc::EINVAL))
-        );
-        assert_eq!(
-            errno(create_ruleset(&fs(0))),
-            Some(unless_absent(libc::ENOMSG))
-        );
-        assert_eq!(
+        refused(errno(create_ruleset(&fs(1 << 63))), &[libc::EINVAL]);
+        refused(errno(create_ruleset(&fs(0))), &[libc::ENOMSG]);
+        refused(
             errno(add_path_rule(&file, &dir, LANDLOCK_ACCESS_FS_READ_FILE)),
-            Some(unless_absent(libc::EBADFD))
+            &[libc::EBADFD],
         );
-        assert_eq!(
-            errno(add_port_rule(&file, 80)),
-            Some(unless_absent(libc::EBADFD))
-        );
-        let refused = errno(restrict_self(&file));
-        assert!(
-            matches!(refused, Some(libc::EPERM | libc::EBADFD | libc::EOPNOTSUPP)),
-            "{refused:?}"
-        );
+        refused(errno(add_port_rule(&file, 80)), &[libc::EBADFD]);
+        refused(errno(restrict_self(&file)), &[libc::EPERM, libc::EBADFD]);
     }
 
     #[test]
@@ -615,12 +609,19 @@ mod tests {
     #[test]
     fn a_jump_the_filter_cannot_take_is_refused() {
         use Label::*;
-        assert!(assemble(&[Op::Jeq(0, Some(Kill), None), Op::Ret(0)]).is_err());
-        assert!(assemble(&[Op::Mark(Allow), Op::Ret(0), Op::Jeq(0, Some(Allow), None)]).is_err());
+        let refusal = |ops: &[Op]| assemble(ops).unwrap_err().to_string();
+        assert_eq!(
+            refusal(&[Op::Jeq(0, Some(Kill), None), Op::Ret(0)]),
+            "seccomp label Kill is not placed"
+        );
+        assert_eq!(
+            refusal(&[Op::Mark(Allow), Op::Ret(0), Op::Jeq(0, Some(Allow), None)]),
+            "seccomp jump to Allow is backward"
+        );
         let mut far = vec![Op::Jeq(0, Some(Allow), None)];
         far.extend((0..256).map(|_| Op::Ret(0)));
         far.extend([Op::Mark(Allow), Op::Ret(0)]);
-        assert!(assemble(&far).is_err());
+        assert_eq!(refusal(&far), "seccomp jump to Allow is out of range");
         far.remove(1);
         let ok = assemble(&far).unwrap();
         assert_eq!((ok[0].jt, ok[0].jf), (255, 0));
