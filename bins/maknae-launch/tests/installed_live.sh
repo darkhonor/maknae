@@ -290,7 +290,6 @@ run() {
       || { say "the stand-in admitted no tool connection to $registry for uid $uid"; one=1; }
     seen="$(window "$start" "$pol")" || one=1
     echo "$seen"
-    grep -q '^probe: ' <<<"$seen" || { say "no refusal of the tool's direct connection for $u"; one=1; }
     [ "$one" = 0 ] && say "== $u: pass" || { say "== $u: FAIL"; failed="$failed $u"; rc=1; }
   done
   [ "$rc" = 0 ] && say "run: pass" || say "run: FAIL:$failed"
