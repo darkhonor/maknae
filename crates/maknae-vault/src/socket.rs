@@ -234,7 +234,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn tmpdir(tag: &str, mode: u32) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("mv-sock-{}-{}", std::process::id(), tag));
+        let p =
+            std::path::Path::new("/tmp").join(format!("mv-sock-{}-{}", std::process::id(), tag));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();

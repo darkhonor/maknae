@@ -208,16 +208,16 @@ pub fn default_sigpipe() -> io::Result<()> {
 }
 
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
-#[cfg(any(test, target_arch = "aarch64"))]
 const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
-#[cfg(target_arch = "x86_64")]
-const NATIVE_ARCH: Option<u32> = Some(AUDIT_ARCH_X86_64);
-#[cfg(target_arch = "aarch64")]
-const NATIVE_ARCH: Option<u32> = Some(AUDIT_ARCH_AARCH64);
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const NATIVE_ARCH: Option<u32> = None;
+const NATIVE_ARCH: Option<u32> = if cfg!(target_arch = "x86_64") {
+    Some(AUDIT_ARCH_X86_64)
+} else if cfg!(target_arch = "aarch64") {
+    Some(AUDIT_ARCH_AARCH64)
+} else {
+    None
+};
 
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_ALU_AND_K: u16 = 0x54;

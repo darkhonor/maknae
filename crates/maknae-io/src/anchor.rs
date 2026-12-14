@@ -3953,13 +3953,19 @@ mod tests {
     }
 
     // --- #490: the socket probe's own entry ----------------------------------
+    fn socket_dir(mode: u32) -> tempfile::TempDir {
+        let d = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        d
+    }
+
     fn bound(a: &Anchor, name: &str) -> std::os::unix::net::UnixListener {
         std::os::unix::net::UnixListener::bind(a.path.join(name)).unwrap()
     }
 
     #[test]
     fn a_bound_socket_is_identified_and_removed() {
-        let d = dir(0o750);
+        let d = socket_dir(0o750);
         let a = anchor_at(d.path(), "s");
         let name = std::ffi::OsStr::new("p.sock");
         assert_eq!(a.entry_identity(name).unwrap(), None);
@@ -3992,7 +3998,7 @@ mod tests {
 
     #[test]
     fn a_socket_replaced_after_it_was_identified_is_not_removed() {
-        let d = dir(0o750);
+        let d = socket_dir(0o750);
         let a = anchor_at(d.path(), "s");
         let name = std::ffi::OsStr::new("p.sock");
         let first = bound(&a, "p.sock");
@@ -4018,7 +4024,7 @@ mod tests {
 
     #[test]
     fn a_symlink_is_identified_as_itself_and_not_followed() {
-        let d = dir(0o750);
+        let d = socket_dir(0o750);
         let a = anchor_at(d.path(), "s");
         let _l = bound(&a, "real.sock");
         std::os::unix::fs::symlink(a.path.join("real.sock"), a.path.join("link")).unwrap();
@@ -4030,7 +4036,7 @@ mod tests {
 
     #[test]
     fn an_entry_name_is_one_component() {
-        let d = dir(0o750);
+        let d = socket_dir(0o750);
         let a = anchor_at(d.path(), "s");
         std::fs::create_dir(a.path.join("sub")).unwrap();
         let _l = bound(&a, "sub/p.sock");
@@ -4076,7 +4082,7 @@ mod tests {
 
     #[test]
     fn a_socket_the_directory_forbids_removing_is_an_error() {
-        let d = dir(0o750);
+        let d = socket_dir(0o750);
         let a = anchor_at(d.path(), "s");
         let name = std::ffi::OsStr::new("p.sock");
         drop(bound(&a, "p.sock"));

@@ -64,6 +64,8 @@ mod home;
 mod host_facts;
 mod host_memory;
 mod host_net;
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod mask_walk;
 pub mod mutation;
 pub mod normalize;
@@ -101,8 +103,6 @@ pub use anchor::{
 };
 pub use audit_append::{open_audit_append, open_existing_audit_append};
 pub use checks::{AnchorRequired, DescendantRequired, TargetRequired};
-#[cfg(target_os = "linux")]
-pub use delegated::open_path_only;
 pub use delegated::{
     list_delegated_directory, open_directory_for_delegation, open_path_for_delegation,
     open_path_for_stat, recv_delegated, refuse_access_bearing, refuse_enumerable, send_delegated,
@@ -112,8 +112,6 @@ pub use delegated::{
 };
 pub use error::{IoError, IoKind};
 pub use home::{canonical_home, session_home, unit_safe_home, UnsafeHome};
-#[cfg(target_os = "linux")]
-pub use host_facts::landlock_abi;
 pub use host_facts::{now_since_epoch, now_unix, presence, SELINUX_ENFORCE};
 #[cfg(target_os = "linux")]
 pub use host_memory::{active_swaps, is_tmpfs};
@@ -123,6 +121,8 @@ pub use host_memory::{
 #[cfg(feature = "test-support")]
 pub use host_memory::{LockEvent, Trace};
 pub use host_net::{host_resolvers, subordinate_uids};
+#[cfg(target_os = "linux")]
+pub use linux::{landlock_abi, open_path_only};
 pub use mutation::{
     directory_identity, held_file_is_readable, read_held_file, read_held_page, replace_held_file,
     verify_mutation_directory, verify_unconfined_directory, verify_unconfined_directory_identity,

@@ -380,7 +380,7 @@ mod tests {
 
     fn place() -> (tempfile::TempDir, PathBuf) {
         maknae_crypto::init().unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let socket = dir.path().join("launch.sock");
         (dir, socket)
     }

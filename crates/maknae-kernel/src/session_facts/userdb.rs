@@ -518,7 +518,7 @@ mod tests {
     }
 
     fn serve(answer: impl FnOnce(&mut std::os::unix::net::UnixStream) + Send + 'static) -> Fake {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
         let path = dir.path().join("io.systemd.Multiplexer");
         let listener = UnixListener::bind(&path).expect("bind");
         let server = std::thread::spawn(move || {

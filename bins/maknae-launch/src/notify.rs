@@ -36,7 +36,7 @@ mod tests {
 
     #[test]
     fn ready_writes_ready_1_to_the_notify_socket() {
-        let t = tempfile::tempdir().unwrap();
+        let t = tempfile::tempdir_in("/tmp").unwrap();
         let path = t.path().join("notify");
         let socket = UnixDatagram::bind(&path).unwrap();
         assert!(ready(Some(path.clone().into_os_string())).unwrap());

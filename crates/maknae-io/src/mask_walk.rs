@@ -190,7 +190,10 @@ mod tests {
     use super::*;
 
     fn ws() -> (tempfile::TempDir, OwnedFd) {
-        let t = tempfile::tempdir().unwrap();
+        ws_in(tempfile::tempdir().unwrap())
+    }
+
+    fn ws_in(t: tempfile::TempDir) -> (tempfile::TempDir, OwnedFd) {
         let fd = nix::fcntl::open(
             t.path(),
             nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_DIRECTORY,
@@ -276,7 +279,7 @@ mod tests {
 
     #[test]
     fn a_socket_and_a_fifo_are_masked() {
-        let (t, fd) = ws();
+        let (t, fd) = ws_in(tempfile::tempdir_in("/tmp").unwrap());
         let root = t.path();
         std::fs::create_dir(root.join("run")).unwrap();
         let _l = std::os::unix::net::UnixListener::bind(root.join("run/agent.sock")).unwrap();

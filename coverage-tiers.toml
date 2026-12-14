@@ -541,6 +541,8 @@ files = [
   "crates/maknae-io/src/cgroup.rs",
   # #807: what a path reaches inside a started container and the end of its pause process; a wrong arm passes an aliased mount or kills another process.
   "crates/maknae-io/src/container.rs",
+  # #811: the tool's Landlock ABI and its link-refusing location opens; a wrong arm grants a path through a symbolic link.
+  "crates/maknae-io/src/linux.rs",
   # The kernel graph's schema and codec (#485): a wrong check loads a forged enforcement state.
   "crates/maknae-graph/src/bytes.rs",
   "crates/maknae-graph/src/format.rs",
@@ -1494,6 +1496,11 @@ env_bound = "target_os:linux"
 why = "#807: reads /proc and opens pidfds, built only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
+path = "crates/maknae-io/src/linux.rs"
+env_bound = "target_os:linux"
+why = "#811: the Landlock ABI read and the O_PATH opens compile only on Linux, so a macOS coverage run has no regions for them. The Linux CI lane enforces their floor"
+
+[[env_bound_override]]
 path = "crates/maknae-io/src/host_memory/linux.rs"
 env_bound = "target_os:linux"
 why = "#806: the tmpfs and swap checks read Linux kernel files and are built only on Linux, so a macOS coverage run has no regions for them. The Linux CI lane enforces their floor"
@@ -1581,6 +1588,11 @@ why = "module declarations and re-exports only; no executable production regions
 path = "crates/maknae-io/src/anchor.rs"
 anchor = "syscall::fstat(&afd).map_err"
 why = "fstat on an fd the kernel just returned cannot fail on a healthy FS; the arm is a pure errno passthrough with no decision"
+
+[[exception]]
+path = "crates/maknae-io/src/linux.rs"
+anchor = "let st = crate::syscall::fstat(&fd)?;"
+why = "#811: fstat on the O_PATH descriptor open_path_only returned on the line before, so the fd is valid and open; a pure errno passthrough with no decision, and it fails closed"
 
 [[exception]]
 path = "crates/maknae-io/src/delegated.rs"

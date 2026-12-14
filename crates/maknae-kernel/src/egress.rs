@@ -1457,7 +1457,7 @@ mod tests {
         }
         // with a resolvable account the backend is the socket one: ready()
         // follows the socket's existence, and the deadline is the config's
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let cfg = maknae_config::EgressConfig {
             socket_path: d.path().join("egress.sock"),
             deadline_ms: 7_000,
@@ -1521,7 +1521,7 @@ mod tests {
             search: None,
         };
         let sent = |web: Option<&maknae_config::WebConfig>| {
-            let d = tempfile::tempdir().unwrap();
+            let d = tempfile::tempdir_in("/tmp").unwrap();
             let cfg = maknae_config::EgressConfig {
                 socket_path: d.path().join("egress.sock"),
                 deadline_ms: 5_000,

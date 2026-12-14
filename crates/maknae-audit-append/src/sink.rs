@@ -1032,7 +1032,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // the held primary lock is the wedge under test
     async fn a_timed_out_append_mirrors_write_unconfirmed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let (rx, jpath) = journal_receiver(dir.path());
         let sink = AuditSink::open_with_journal(&cfg_at(dir.path()), &jpath).unwrap();
         let wedge = sink.primary.lock().unwrap();
@@ -1084,7 +1084,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_successful_append_mirrors_with_primary_ok() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let (rx, jpath) = journal_receiver(dir.path());
         let sink = AuditSink::open_with_journal(&cfg_at(dir.path()), &jpath).unwrap();
         sink.append(&sample_record()).await.unwrap();
@@ -1097,7 +1097,7 @@ mod tests {
         // Assert the EXACT marker -- a `refused-` prefix match would pass with
         // the two markers swapped, and sink.rs is mutation-excluded so nothing
         // else would catch the swap.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let (rx, jpath) = journal_receiver(dir.path());
         let mut sink = AuditSink::open_with_journal(&cfg_at(dir.path()), &jpath).unwrap();
         // `trip_after == 0` makes begin_attempt_at return RefuseOpen
@@ -1121,7 +1121,7 @@ mod tests {
         // max_in_flight is a private field `new()` hardcodes -- hence the
         // new_with_limits seam. trip_after high enough not to trip; capacity 0
         // so the first attempt is at capacity immediately.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let (rx, jpath) = journal_receiver(dir.path());
         let mut sink = AuditSink::open_with_journal(&cfg_at(dir.path()), &jpath).unwrap();
         sink.breaker = Arc::new(Mutex::new(BlockingBreaker::new_with_limits(u8::MAX, 0)));
@@ -1143,7 +1143,7 @@ mod tests {
         // no other net. Seam: swap the primary handle for a READ-ONLY fd after
         // open. The breaker admits normally, `write_line` runs and fails EBADF,
         // and the join succeeds with an inner Err -- the `Ok(Err(_))` arm.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let (rx, jpath) = journal_receiver(dir.path());
         let mut sink = AuditSink::open_with_journal(&cfg_at(dir.path()), &jpath).unwrap();
         sink.primary = Arc::new(Mutex::new(Primary::new(File::open("/dev/null").unwrap())));
@@ -1164,7 +1164,7 @@ mod tests {
         // mirror is Some and the send path is real), then torn down before the
         // append -- so `send` returns ECONNREFUSED and the DROP path is
         // genuinely exercised, not merely the `None` branch.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let (rx, jpath) = journal_receiver(dir.path());
         let cfg = cfg_at(dir.path());
         let sink = AuditSink::open_with_journal(&cfg, &jpath).unwrap();
@@ -1204,7 +1204,7 @@ mod tests {
         // DIFFER. This is what dies if an implementer swaps the two arms.
         // Both sides append THE SAME record, so the datagrams can differ only in
         // MAKNAE_PRIMARY; two different records would make assert_ne! vacuous.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         // tempdir() creates only the root; bind into a missing subdir is ENOENT.
         std::fs::create_dir_all(dir.path().join("a")).unwrap();
         std::fs::create_dir_all(dir.path().join("b")).unwrap();

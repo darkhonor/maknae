@@ -380,7 +380,7 @@ mod tests {
     /// (never answering on `None`), and each launch connection, in turn, with the next script.
     fn fake(hello: Option<ControlDown>, stop: Option<ControlDown>, launches: Vec<Script>) -> Fake {
         maknae_crypto::init().unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let socket = dir.path().join("launch.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let seen = Arc::new(Mutex::new(Seen::default()));
@@ -486,7 +486,7 @@ mod tests {
     #[tokio::test]
     async fn connect_without_a_helper_is_no_helper() {
         maknae_crypto::init().unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let got = HelperLauncher::connect(&dir.path().join("launch.sock")).await;
         assert_eq!(got.err(), Some(LaunchError::NoHelper));
     }
@@ -884,7 +884,7 @@ mod tests {
     /// open for `hold` before it closes it.
     fn closing(extra: Vec<u8>, hold: Duration) -> (PathBuf, tempfile::TempDir) {
         maknae_crypto::init().unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let socket = dir.path().join("launch.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         tokio::spawn(async move {

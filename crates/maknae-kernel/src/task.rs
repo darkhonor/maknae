@@ -10836,7 +10836,7 @@ mod tests {
 
         impl Stub {
             fn new(answer: Answer) -> Self {
-                let dir = tempfile::tempdir().unwrap();
+                let dir = tempfile::tempdir_in("/tmp").unwrap();
                 let path = dir.path().join("egress.sock");
                 let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
                 let seen: Arc<Mutex<Vec<ReachRequest>>> = Arc::default();
