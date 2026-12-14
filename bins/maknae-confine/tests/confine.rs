@@ -66,13 +66,30 @@ const PORTABLE: &[Test] = &[
     ),
 ];
 
+#[cfg(not(target_os = "linux"))]
+const ELSEWHERE: &[Test] = &[("the_binary_refuses_off_linux", the_binary_refuses_off_linux)];
+
+#[cfg(not(target_os = "linux"))]
+fn the_binary_refuses_off_linux() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_maknae-confine"))
+        .args(["--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(i32::from(REFUSED)), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "maknae-confine: tool confinement is not built on macOS (#478)\n"
+    );
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     linux::stage();
     #[cfg(target_os = "linux")]
     let tests = [PORTABLE, linux::TESTS].concat();
     #[cfg(not(target_os = "linux"))]
-    let tests = PORTABLE.to_vec();
+    let tests = [PORTABLE, ELSEWHERE].concat();
     std::process::exit(harness(&tests));
 }
 

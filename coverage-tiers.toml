@@ -1498,6 +1498,16 @@ path = "crates/maknae-io/src/host_memory/linux.rs"
 env_bound = "target_os:linux"
 why = "#806: the tmpfs and swap checks read Linux kernel files and are built only on Linux, so a macOS coverage run has no regions for them. The Linux CI lane enforces their floor"
 
+[[env_bound_override]]
+path = "bins/maknae-confine/src/apply.rs"
+env_bound = "target_os:linux"
+why = "#811: the Landlock, seccomp and exec path of the confine entrypoint compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "crates/maknae-sys/src/confine.rs"
+env_bound = "target_os:linux"
+why = "#811: the Landlock and seccomp syscalls (ADR-0027 decision 10) compile only on Linux, so a macOS coverage run has no regions for them. The Linux CI lane enforces its floor"
+
 [[t3]]
 path = "crates/maknae-agent/src/testutil.rs"
 why = "test-only helper shared between the wire and drive test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); it builds fixtures and decides nothing"
