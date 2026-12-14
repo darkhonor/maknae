@@ -3,7 +3,7 @@
 use maknae_proto::launch::confine::{LandlockMode, RulesetSpec};
 use std::ffi::{CString, OsString};
 use std::fmt;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
@@ -74,15 +74,23 @@ fn check(spec: &RulesetSpec) -> Result<(), ConfineRefusal> {
         ));
     }
     let lists = [&spec.read_exec, &spec.write, &spec.read, &spec.devices];
-    if let Some(p) = lists
-        .iter()
-        .flat_map(|l| l.iter())
-        .find(|p| !p.is_absolute())
-    {
-        return Err(spec_err(format!(
-            "the ruleset path {} is not absolute",
-            p.display()
-        )));
+    for p in lists.iter().flat_map(|l| l.iter()) {
+        if !p.is_absolute() {
+            return Err(spec_err(format!(
+                "the ruleset path {} is not absolute",
+                p.display()
+            )));
+        }
+        if p.as_os_str()
+            .as_bytes()
+            .split(|b| *b == b'/')
+            .any(|c| c == b"." || c == b"..")
+        {
+            return Err(spec_err(format!(
+                "the ruleset path {} has a `.` or `..` component",
+                p.display()
+            )));
+        }
     }
     Ok(())
 }

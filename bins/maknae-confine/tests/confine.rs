@@ -37,6 +37,10 @@ const PORTABLE: &[Test] = &[
     ),
     ("a_relative_path_refuses", a_relative_path_refuses),
     (
+        "a_dot_or_dot_dot_path_refuses",
+        a_dot_or_dot_dot_path_refuses,
+    ),
+    (
         "an_oversized_or_malformed_spec_refuses",
         an_oversized_or_malformed_spec_refuses,
     ),
@@ -273,6 +277,46 @@ fn a_relative_path_refuses() {
         assert!(why.contains("sentinel-811-relative"), "{why}");
     }
     assert_eq!(plan(&base, 6), Ok(Applied::Full));
+}
+
+fn a_dot_or_dot_dot_path_refuses() {
+    let base = spec(LandlockMode::Required);
+    for path in [
+        "/sentinel-811/../etc",
+        "/sentinel-811/..",
+        "/sentinel-811/./etc",
+        "/./sentinel-811",
+    ] {
+        for shape in [
+            RulesetSpec {
+                read_exec: vec![path.into()],
+                ..base.clone()
+            },
+            RulesetSpec {
+                write: vec![path.into()],
+                ..base.clone()
+            },
+            RulesetSpec {
+                read: vec![path.into()],
+                ..base.clone()
+            },
+            RulesetSpec {
+                devices: vec![path.into()],
+                ..base.clone()
+            },
+        ] {
+            let why = spec_reason(plan(&shape, 6));
+            assert_eq!(
+                why,
+                format!("the ruleset path {path} has a `.` or `..` component")
+            );
+        }
+    }
+    let dotted = RulesetSpec {
+        read: vec!["/sentinel-811/.hidden/..x".into()],
+        ..base
+    };
+    assert_eq!(plan(&dotted, 6), Ok(Applied::Full));
 }
 
 fn exactly(len: usize) -> RulesetSpec {
