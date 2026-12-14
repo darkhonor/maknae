@@ -701,6 +701,7 @@ images:
     registry.access.redhat.com: https://access.redhat.com/webassets/docker/content/sigstore
 runtime:
   rootful_acknowledged: false
+  landlock: required
   oci_runtime: crun
   oci_runtime_path: /usr/bin/crun
   conmon: /usr/bin/conmon
@@ -719,6 +720,7 @@ runtime:
 | `images.lookaside` | mapping | no, default empty | Per registry host (`host` or `host:port`), the `https://` URL of the GPG simple-signing lookaside store its signatures are read from. Any other scheme refuses the file, and so does `index.docker.io`, which Podman reads as `docker.io`. It applies to `gpg` keys. |
 | `runtime` | mapping | no | Absent, every key under it takes its default. |
 | `runtime.rootful_acknowledged` | boolean | no, default `false` | Admits a rootful Podman. With `false`, the helper refuses a rootful runtime. With `true`, it uses one and warns at every start. |
+| `runtime.landlock` | string | no, default `required` | `required` or `recorded`. Every tool runs under `maknae-confine`, which applies a Landlock ruleset and a seccomp filter before it starts the tool (runbook chapter 6, step 7). The ruleset uses Landlock ABI 6 (`landlock`, `refer`, `truncate`, `tcp`, `ioctl_dev`, `scoping`, by the ABI each arrived in). With `required`, a launch on a kernel without all of them ends not started, and the helper's journal says `maknae-launch: launch refused: this kernel's Landlock ABI <n> lacks <feature>, which the ruleset requires`. With `recorded`, the launch runs without that feature and every later one, and the journal says `maknae-launch: launch <id>: runtime.landlock is recorded: this kernel's Landlock ABI <n> lacks <feature>, so the tool runs without it and what follows it`. Any other value refuses the file: `'runtime.landlock' must be required or recorded`. It applies from the next launch. |
 | `runtime.oci_runtime` | string | no, default `crun` | The OCI runtime's name in Podman's generated `containers.conf`: `a`-`z`, `0`-`9`, `_` and `-`, at most 32, starting with a lowercase letter or digit. |
 | `runtime.oci_runtime_path` | path | no, default `/usr/bin/crun` | The OCI runtime's program. |
 | `runtime.conmon` | path | no, default `/usr/bin/conmon` | Podman's container monitor. |
