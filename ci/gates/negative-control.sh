@@ -7023,9 +7023,11 @@ if command -v readelf >/dev/null 2>&1; then
 case "$1" in
   tree) cat "$CS_TREE" ;;
   metadata) exec "$CS_CARGO" "$@" ;;
-  build)
+  auditable)
+    [ "$2" = build ] || exit 99
     d="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}/$CONFINE_TARGET/release"
     mkdir -p "$d" && cp "$CS_ELF" "$d/maknae-confine" ;;
+  build) echo "the stub refuses a build that embeds no dependency inventory" >&2; exit 98 ;;
   *) exit 99 ;;
 esac
 CARGO
@@ -7043,11 +7045,30 @@ CARGO
   : > "$cs_fx/src/lib.rs"
   cp "$here/confine-static.sh" "$cs_fx/ci/gates/confine-static.sh"
   python3 -c 'import struct, sys
-ehdr = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + bytes(9), 2, 62, 1, 0x400078, 64, 0, 0, 64, 56, 1, 64, 0, 0)
-phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, 0x400000, 0x400000, 120, 120, 0x1000)
-open(sys.argv[1], "wb").write(ehdr + phdr)' "$cs_fx/target/neg-control/release/maknae-confine"
+def elf(path, inventory):
+    names = b"\0.shstrtab\0" + (b".dep-v0\0" if inventory else b"")
+    body = (b"sentinel-811-inventory" if inventory else b"") + names
+    n = 3 if inventory else 2
+    shoff = 120 + len(body)
+    ehdr = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + bytes(9), 2, 62, 1, 0x400078, 64, shoff, 0, 64, 56, 1, 64, n, 1)
+    phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, 0x400000, 0x400000, 120, 120, 0x1000)
+    inv = 22 if inventory else 0
+    sh = [bytes(64), struct.pack("<IIQQQQIIQQ", 1, 3, 0, 0, 120 + inv, len(names), 0, 0, 1, 0)]
+    if inventory:
+        sh.append(struct.pack("<IIQQQQIIQQ", 11, 1, 0, 0, 120, inv, 0, 0, 1, 0))
+    open(path, "wb").write(ehdr + phdr + body + b"".join(sh))
+elf(sys.argv[1], True)
+elf(sys.argv[2], False)' "$cs_fx/target/neg-control/release/maknae-confine" "$cs_dir/static-no-inventory"
   expect_accept "confine-static/stale-static-elf-passes" "loads nothing" \
     "$cs_fx/ci/gates/confine-static.sh" --elf "$cs_fx/target/neg-control/release/maknae-confine"
+  expect_reject_because "confine-static/elf-without-an-inventory" "no cargo-auditable dependency inventory" \
+    "$here/confine-static.sh" --elf "$cs_dir/static-no-inventory"
+  expect_reject_because "confine-static/default-refuses-a-build-without-an-inventory" "no cargo-auditable dependency inventory" \
+    env PATH="$cs_dir/bin:$PATH" CS_CARGO="$cs_cargo" CS_TREE="$cs_dir/clean" CS_ELF="$cs_dir/static-no-inventory" \
+    CARGO_TARGET_DIR="$cs_dir/target" CONFINE_TARGET=neg-control "$here/confine-static.sh"
+  expect_accept "confine-static/default-builds-with-cargo-auditable" "links no native code" \
+    env PATH="$cs_dir/bin:$PATH" CS_CARGO="$cs_cargo" CS_TREE="$cs_dir/clean" CS_ELF="$cs_fx/target/neg-control/release/maknae-confine" \
+    CARGO_TARGET_DIR="$cs_dir/target" CONFINE_TARGET=neg-control "$here/confine-static.sh"
   expect_reject_because "confine-static/default-follows-cargo-build-target-dir" \
     "$cs_dir/build-dir/neg-control/release/maknae-confine has a PT_INTERP" \
     env -u CARGO_TARGET_DIR PATH="$cs_dir/bin:$PATH" CS_CARGO="$cs_cargo" CS_TREE="$cs_dir/clean" CS_ELF=/bin/sh \
@@ -7062,7 +7083,7 @@ open(sys.argv[1], "wb").write(ehdr + phdr)' "$cs_fx/target/neg-control/release/m
     echo "neg-skip: [confine-static/elf-needed] no libm.so.6 on this host"; skipped=$((skipped+1))
   fi
 else
-  echo "neg-skip: [confine-static/elf-*] no readelf on this host"; skipped=$((skipped+6))
+  echo "neg-skip: [confine-static/elf-*] no readelf on this host"; skipped=$((skipped+9))
 fi
 fi
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # maknae-confine is the entrypoint of images with no libc of their own (#811), so it must
 # load nothing at run time: no native code in its graph, no interpreter, no shared library.
+# It ships, so it is built with cargo-auditable and must carry the dependency inventory.
 #   confine-static.sh                     build it for the musl target, then check the tree and the binary;
 #                                         with CONFINE_OUT set, copy the checked binary there
 #   confine-static.sh --elf <file>        check only that ELF file
@@ -36,10 +37,14 @@ check_elf() {
     echo "FAIL confine-static: $1 needs a shared library: $(grep '(NEEDED)' <<<"$dynamic" | tr -s ' ')"
     return 1
   fi
+  if ! readelf -SW "$1" | grep -qE '[[:space:]]\.dep-v0[[:space:]]'; then
+    echo "FAIL confine-static: $1 has no cargo-auditable dependency inventory (.dep-v0)"
+    return 1
+  fi
 }
 
 case "${1:-}" in
-  --elf) check_elf "$2"; echo "confine-static: $2 loads nothing at run time"; exit 0 ;;
+  --elf) check_elf "$2"; echo "confine-static: $2 loads nothing at run time and carries its inventory"; exit 0 ;;
   --tree) check_tree "$2"; echo "confine-static: the tree has no native -sys crate"; exit 0 ;;
   "") ;;
   *) echo "FAIL confine-static: usage: confine-static.sh [--elf <file> | --tree <file>]"; exit 2 ;;
@@ -49,7 +54,7 @@ tmp="$(mktemp "${TMPDIR:-/tmp}/maknae-confine-static.XXXXXXXX")"
 trap 'rm -f "$tmp"' EXIT
 (cd "$root" && cargo tree --locked -p maknae-confine -e normal --target "$target" --prefix none) > "$tmp"
 check_tree "$tmp"
-(cd "$root" && cargo build --locked --release --target "$target" -p maknae-confine)
+(cd "$root" && cargo auditable build --locked --release --target "$target" -p maknae-confine)
 out="$(cd "$root" && cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')" \
   || { echo "FAIL confine-static: cargo metadata does not name the target directory"; exit 1; }
 check_elf "$out/$target/release/maknae-confine"

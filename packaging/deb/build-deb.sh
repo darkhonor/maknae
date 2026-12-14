@@ -9,7 +9,7 @@
 #     <bindir>   dir holding the pre-built `maknaed` + `maknae` (default: target/release)
 #
 # maknae-confine is built here, for x86_64-unknown-linux-musl, by ci/gates/confine-static.sh:
-# that target, readelf and python3 must be installed.
+# that target, cargo-auditable, readelf and python3 must be installed.
 #
 # Output: dist/maknae_<version>-1_amd64.deb and dist/maknae-launch_<version>-1_amd64.deb
 #
