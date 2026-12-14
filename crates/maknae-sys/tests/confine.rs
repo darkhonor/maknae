@@ -56,8 +56,8 @@ fn socketpair(domain: libc::c_int) -> io::Result<()> {
 
 #[allow(unsafe_code)]
 fn io_uring_setup() -> io::Result<()> {
-    // SAFETY: zero entries with a null parameter pointer: the kernel refuses the call before
-    // it reads any parameter, and no memory of this process is written.
+    // SAFETY: a null parameter pointer: unfiltered, the kernel's copy of the parameters faults
+    // and the call fails `EFAULT`; filtered, it never runs. No memory of this process is written.
     let rc = unsafe { libc::syscall(libc::SYS_io_uring_setup, 0, std::ptr::null_mut::<u8>()) };
     if rc == -1 {
         return Err(io::Error::last_os_error());
