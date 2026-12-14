@@ -2,6 +2,7 @@
 
 use crate::registries::{https, loopback_host, registries_from_value, registry_name, Registries};
 use crate::{ConfigError, Value};
+use maknae_proto::launch::confine::LandlockMode;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -15,8 +16,9 @@ const TOP_KEYS: [&str; 5] = ["schema_version", "swap", "images", "runtime", "reg
 const SWAP_KEYS: [&str; 1] = ["allow_unencrypted"];
 const IMAGES_KEYS: [&str; 4] = ["signature", "sbom", "keys", "lookaside"];
 const KEY_KEYS: [&str; 2] = ["path", "format"];
-const RUNTIME_KEYS: [&str; 5] = [
+const RUNTIME_KEYS: [&str; 6] = [
     "rootful_acknowledged",
+    "landlock",
     "oci_runtime",
     "oci_runtime_path",
     "conmon",
@@ -90,6 +92,7 @@ pub struct LaunchFile {
     pub allow_unencrypted_swap: bool,
     pub images: ImageChecks,
     pub rootful_acknowledged: bool,
+    pub landlock: LandlockMode,
     pub runtime: RuntimePaths,
     pub registries: Registries,
 }
@@ -266,6 +269,15 @@ fn runtime_paths(m: &[(String, Value)]) -> Result<RuntimePaths, ConfigError> {
     })
 }
 
+fn landlock(m: &[(String, Value)]) -> Result<LandlockMode, ConfigError> {
+    match find(m, "landlock") {
+        None => Ok(LandlockMode::Required),
+        Some(Value::Str(v)) if v == "required" => Ok(LandlockMode::Required),
+        Some(Value::Str(v)) if v == "recorded" => Ok(LandlockMode::Recorded),
+        Some(_) => Err(err("'runtime.landlock' must be required or recorded")),
+    }
+}
+
 fn from_document(v: &Value) -> Result<LaunchFile, ConfigError> {
     let Value::Map(top) = v else {
         return Err(err("expected a mapping at the top level"));
@@ -293,6 +305,7 @@ fn from_document(v: &Value) -> Result<LaunchFile, ConfigError> {
             "runtime.rootful_acknowledged",
             false,
         )?,
+        landlock: landlock(runtime)?,
         runtime: runtime_paths(runtime)?,
         registries: match find(top, "registries") {
             None => Registries::default(),
@@ -908,6 +921,36 @@ mod tests {
             "schema_version: 1\nimages:\n  lookaside:\n    reg.example: https://a.example\n    \"reg.example:443\": https://b.example\n",
         );
         assert!(reason(twice).contains("twice"));
+    }
+
+    #[test]
+    fn landlock_defaults_to_required() {
+        assert_eq!(LaunchFile::default().landlock, LandlockMode::Required);
+        for text in ["schema_version: 1\n", "schema_version: 1\nruntime: {}\n"] {
+            assert_eq!(
+                parse_launch_file(text).unwrap().landlock,
+                LandlockMode::Required
+            );
+        }
+        for (value, want) in [
+            ("required", LandlockMode::Required),
+            ("recorded", LandlockMode::Recorded),
+        ] {
+            let text = format!("schema_version: 1\nruntime: {{ landlock: {value} }}\n");
+            assert_eq!(parse_launch_file(&text).unwrap().landlock, want, "{value}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_landlock_value_refuses() {
+        for value in ["sentinel-811-off", "Required", "\"\"", "true", "[required]"] {
+            let text = format!("schema_version: 1\nruntime: {{ landlock: {value} }}\n");
+            let why = reason(parse_launch_file(&text));
+            assert!(
+                why.starts_with("'runtime.landlock' must be required or recorded"),
+                "{value}: {why}"
+            );
+        }
     }
 
     #[test]

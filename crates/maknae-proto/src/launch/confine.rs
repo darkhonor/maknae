@@ -6,8 +6,9 @@ pub const CONFINE_PATH: &str = "/.maknae/maknae-confine";
 pub const RULESET_PATH: &str = "/.maknae/confine";
 pub const PROXY_SOCKET: &str = "/.maknae/proxy.sock";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LandlockMode {
+    #[default]
     Required,
     Recorded,
 }

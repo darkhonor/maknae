@@ -8,6 +8,7 @@ images:
   lookaside: {}
 runtime:
   rootful_acknowledged: false
+  landlock: required
   oci_runtime: crun
   oci_runtime_path: /usr/bin/crun
   conmon: /usr/bin/conmon
