@@ -147,3 +147,8 @@ crates/maknae-io/src/audit_append.rs|use std::fs::File;
 crates/maknae-sys/src/flags.rs|use std::fs::File;
 crates/maknae-io/src/audit_append.rs|let parent = File::from(syscall::open_parent_by_path(&parent_path).map_err(io::Error::from)?);
 crates/maknae-io/src/audit_append.rs|.map(File::from)
+
+# #811 /proc/self/status is maknae-confine's own procfs status; only its thread count is read, to refuse confining a process with more than one thread.
+bins/maknae-confine/src/apply.rs|maknae_io::TargetRequired::OS_DAC_REGULAR,
+# #811 the confine ruleset's owner differs by runtime (root in a rootful container, the helper's uid rootless); the target still refuses any write bit, a non-regular file and more than 64 KiB.
+bins/maknae-confine/src/lib.rs|owner: None,

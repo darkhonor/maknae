@@ -6990,6 +6990,29 @@ expect_reject_because "panic-strategy/release-proof-under-abort" "died on SIGABR
   "$NC_TMP/pf-target" "$here/panic-strategy.sh" "$here/../.."
 fi
 
+if nc_part 4; then
+# #811: maknae-confine must load nothing at run time.
+cs_dir="$(mktemp -d -p "$NC_TMP")"
+printf 'maknae-confine v0.0.0\nlibc v0.2.189\nlinux-raw-sys v0.4.15\nmaknae-sys v0.0.0\n' > "$cs_dir/clean"
+printf 'maknae-confine v0.0.0\nlibc v0.2.189\nopenssl-sys v0.9.109\n' > "$cs_dir/native"
+expect_accept "confine-static/tree-clean" "no native" "$here/confine-static.sh" --tree "$cs_dir/clean"
+expect_reject_because "confine-static/tree-native-sys" "openssl-sys" "$here/confine-static.sh" --tree "$cs_dir/native"
+if command -v readelf >/dev/null 2>&1; then
+  expect_reject_because "confine-static/elf-interpreter" "PT_INTERP" "$here/confine-static.sh" --elf /bin/sh
+  cs_so=""
+  for f in /lib/x86_64-linux-gnu/libm.so.6 /lib64/libm.so.6 /lib/aarch64-linux-gnu/libm.so.6; do
+    [ -f "$f" ] && { cs_so="$f"; break; }
+  done
+  if [ -n "$cs_so" ]; then
+    expect_reject_because "confine-static/elf-needed" "needs a shared library" "$here/confine-static.sh" --elf "$cs_so"
+  else
+    echo "neg-skip: [confine-static/elf-needed] no libm.so.6 on this host"; skipped=$((skipped+1))
+  fi
+else
+  echo "neg-skip: [confine-static/elf-*] no readelf on this host"; skipped=$((skipped+2))
+fi
+fi
+
 # The skip count is REPORTED, because `$total` is environment-dependent: probes
 # that need `cargo-auditable`, and the root-guarded ones, drop out silently and
 # a bare `N/N` then looks identical to a full run. CONTRIBUTING tells readers to

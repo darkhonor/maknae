@@ -195,6 +195,18 @@ fn status(rc: libc::c_long) -> io::Result<()> {
     Ok(())
 }
 
+/// Restores `SIGPIPE` to its default action. The Rust runtime ignores it, and an `exec` would
+/// pass that on to the program it starts.
+#[allow(unsafe_code)]
+pub fn default_sigpipe() -> io::Result<()> {
+    // SAFETY: SIG_DFL installs no handler, so no code of this process runs in signal context.
+    let previous = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    if previous == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 #[cfg(any(test, target_arch = "aarch64"))]
 const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;

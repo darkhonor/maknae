@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use common::{errno, in_child, landlock_or_skip};
 use maknae_sys::confine::{
-    landlock_abi, landlock_restrict_self, seccomp_socket_allowlist, LandlockRules,
+    default_sigpipe, landlock_abi, landlock_restrict_self, seccomp_socket_allowlist, LandlockRules,
     LANDLOCK_ACCESS_FS_READ_DIR, LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_NET_BIND_TCP,
     LANDLOCK_ACCESS_NET_CONNECT_TCP,
 };
@@ -243,4 +243,23 @@ fn a_tcp_stream_and_a_unix_socket_still_open() {
         .join(" / ")
     });
     assert_eq!(answer, ["ok"; 5].join(" / "));
+}
+
+fn sigpipe_ignored() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let mask = status
+        .lines()
+        .find_map(|l| l.strip_prefix("SigIgn:"))
+        .unwrap();
+    u64::from_str_radix(mask.trim(), 16).unwrap() & (1 << (libc::SIGPIPE - 1)) != 0
+}
+
+#[test]
+fn sigpipe_is_restored_to_its_default() {
+    let answer = in_child("sigpipe_is_restored_to_its_default", &[], || {
+        let before = sigpipe_ignored();
+        default_sigpipe().unwrap();
+        format!("{before} {}", sigpipe_ignored())
+    });
+    assert_eq!(answer, "true false");
 }

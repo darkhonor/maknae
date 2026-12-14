@@ -11,7 +11,7 @@ TRUSTED_ROOTS=(maknaed maknae-egress maknae-proxy maknae-spifc "${PRIVILEGED_CRA
 # else — incl. maknaed pulling the compiler, or spifc pulling kernel — fails P1.
 TRUST_CONSUMER_ALLOW=("maknaed=maknae-kernel" "maknae-spifc=maknae-spif-compile")
 SYS_CRATE="maknae-sys"
-SYS_CONSUMER_ALLOW=(maknae-io)
+SYS_CONSUMER_ALLOW=(maknae-io maknae-confine)
 
 # The build entry points build-invocation-lint scans; extra `find` terms widen the set for a
 # caller. A non-zero status is a scan error, never an empty result (#219).

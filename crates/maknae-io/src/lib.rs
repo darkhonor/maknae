@@ -101,6 +101,8 @@ pub use anchor::{
 };
 pub use audit_append::{open_audit_append, open_existing_audit_append};
 pub use checks::{AnchorRequired, DescendantRequired, TargetRequired};
+#[cfg(target_os = "linux")]
+pub use delegated::open_path_only;
 pub use delegated::{
     list_delegated_directory, open_directory_for_delegation, open_path_for_delegation,
     open_path_for_stat, recv_delegated, refuse_access_bearing, refuse_enumerable, send_delegated,
