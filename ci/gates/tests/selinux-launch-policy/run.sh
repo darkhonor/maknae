@@ -412,7 +412,7 @@ violation launch-transition 'gen_require(` type unconfined_t; '"'"') allow makna
 violation etc-sock 'allow maknae_agentd_t maknae_launch_etc_t:sock_file write;' maknae_agentd_t sock_file
 violation dir 'allow maknae_agentd_t maknae_launch_runtime_t:dir add_name;' maknae_agentd_t dir
 violation confine-write 'allow maknae_tool_t maknae_confine_exec_t:file write;' maknae_tool_t file
-violation helper-confine-write 'allow maknae_launch_t maknae_confine_exec_t:file setattr;' maknae_launch_t file
+violation helper-confine-write 'allow maknae_launch_t maknae_confine_exec_t:file setattr;' maknae_launch_domain file
 violation ruleset-write 'allow maknae_tool_t maknae_launch_runtime_t:file write;' maknae_tool_t file
 violation person-ptrace 'allow staff_t maknae_launch_t:process ptrace;' staff_t process
 violation person-runtime-write 'allow user_t maknae_launch_runtime_t:dir write;' user_t dir
