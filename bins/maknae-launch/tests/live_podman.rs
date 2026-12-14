@@ -1439,7 +1439,7 @@ async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
     let h = live_with(Arc::new(FromTree(Arc::new(HostExec))), checked());
     // pasta_t cannot search container_file_t, and from unconfined_service_t its rootless-netns
     // directory gets no ifconfig_var_run_t transition (#809).
-    common::label(h.runtime.path(), "user_tmp_t");
+    common::label_for_pasta(h.runtime.path());
     let (relays_before, pastas_before) = (relays(), pastas());
     let mut credentials = maknae_launch_gate::suite::credentials([67; 16]);
     MaknaeSecretBytes::new(Zeroizing::new(TOOL_IDENTITY.as_bytes().to_vec()))

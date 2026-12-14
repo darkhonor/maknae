@@ -167,6 +167,44 @@ pub fn label(path: &Path, label: &str) {
     assert!(out.status.success(), "{out:?}");
 }
 
+pub fn label_for_pasta(path: &Path) {
+    if !Path::new("/sys/fs/selinux/enforce").exists() {
+        return;
+    }
+    label(path, "user_tmp_t");
+    let listed = Command::new("/usr/bin/sudo")
+        .args(["-n", "/usr/sbin/semodule", "-l"])
+        .output()
+        .unwrap();
+    ok_or_rig(&listed, "semodule -l");
+    if String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .any(|m| m == RIG_MODULE)
+    {
+        return;
+    }
+    let cil = path.join(format!("{RIG_MODULE}.cil"));
+    fs::write(&cil, include_str!("../fixtures/maknae_live_rig.cil")).unwrap();
+    let loaded = Command::new("/usr/bin/sudo")
+        .args(["-n", "/usr/sbin/semodule", "-i"])
+        .arg(&cil)
+        .output()
+        .unwrap();
+    fs::remove_file(&cil).unwrap();
+    ok_or_rig(&loaded, "semodule -i");
+}
+
+const RIG_MODULE: &str = "maknae_live_rig";
+
+fn ok_or_rig(out: &std::process::Output, what: &str) {
+    assert!(
+        out.status.success(),
+        "{what}: {}; the rig loads tests/fixtures/{RIG_MODULE}.cil with passwordless sudo, so a \
+         container can open the ruleset placed under a user_tmp_t runtime directory",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+}
+
 fn ok(out: std::process::Output, what: &str) {
     assert!(
         out.status.success(),

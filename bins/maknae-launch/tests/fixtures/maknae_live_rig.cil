@@ -1,0 +1,1 @@
+(allow container_t user_tmp_t (file (open)))
