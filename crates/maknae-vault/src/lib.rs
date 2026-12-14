@@ -67,10 +67,10 @@ pub use client::{
     AgentLogin, PlaneClient, PlaneIdentity, RevokeFailure, PLANE_HTTP_TIMEOUT, PLANE_SHUTDOWN_BOUND,
 };
 pub use config::{
-    load_vault_config, sign_refusal_detail, user_auth_from_value, validate_deployment_id,
-    validate_vault_addr, vault_config_from_document, vault_error_text, UserAuth, UserAuthConfig,
-    UserAuthMethod, VaultConfig, DEFAULT_APPROLE_MOUNT, DEFAULT_PKI_INT_MOUNT,
-    DEFAULT_USERPASS_MOUNT, EGRESS_VAULT_CA_FILE, VAULT_SECTION,
+    error_chain, load_vault_config, sign_refusal_detail, user_auth_from_value,
+    validate_deployment_id, validate_vault_addr, vault_config_from_document, vault_error_text,
+    UserAuth, UserAuthConfig, UserAuthMethod, VaultConfig, DEFAULT_APPROLE_MOUNT,
+    DEFAULT_PKI_INT_MOUNT, DEFAULT_USERPASS_MOUNT, EGRESS_VAULT_CA_FILE, VAULT_SECTION,
 };
 pub use csr_gen::generate_plane_csr;
 pub use env::{scrub_with, NEVER_SCRUB_ENV, SCRUBBED_ENV};

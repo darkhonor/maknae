@@ -110,7 +110,7 @@ pub enum EnrollError {
     /// interactive prompt returned empty).
     MissingToken,
     /// `--vault-addr` could not be parsed into a host:port to reachability-probe.
-    InvalidVaultAddr(String),
+    InvalidVaultAddr,
     /// `--approle-mount` / `--pki-int-mount` failed the mount shape check
     /// (#240b). Its own variant: the message names the flag, never
     /// `--vault-addr`.
@@ -123,6 +123,11 @@ pub enum EnrollError {
     OsRelease(String),
     /// Generating or encoding the Egress Daemon's sealing key failed.
     Seal(maknae_seal::SealError),
+    /// Vault's port could not be labeled `maknae_vault_port_t` (#839).
+    VaultPortLabel {
+        port: u16,
+        detail: String,
+    },
     /// The reachability probe (spec §4.1 step 1) could not reach Vault.
     VaultUnreachable {
         addr: String,
@@ -307,9 +312,10 @@ impl std::fmt::Display for EnrollError {
                 write!(f, "no hardware root of trust available: {detail}")
             }
             EnrollError::MissingToken => write!(f, "no Vault token supplied"),
-            EnrollError::InvalidVaultAddr(addr) => {
-                write!(f, "cannot parse --vault-addr {addr:?} as host:port")
-            }
+            EnrollError::InvalidVaultAddr => write!(
+                f,
+                "--vault-addr must be https://<host>:<port>, with no user name or password"
+            ),
             EnrollError::InvalidVaultMount(msg) => write!(f, "invalid Vault mount: {msg}"),
             EnrollError::InvalidVaultLayout(msg) => write!(f, "invalid Vault setting: {msg}"),
             EnrollError::UnsupportedDistribution => write!(
@@ -321,6 +327,10 @@ impl std::fmt::Display for EnrollError {
             EnrollError::VaultUnreachable { addr, detail } => {
                 write!(f, "cannot reach Vault at {addr}: {detail}")
             }
+            EnrollError::VaultPortLabel { port, detail } => write!(
+                f,
+                "cannot label Vault's port tcp/{port} maknae_vault_port_t: {detail}; nothing was minted or changed in Vault"
+            ),
             EnrollError::InvalidCaChain(msg) => write!(f, "{msg}"),
             EnrollError::State(msg) => write!(f, "{msg}"),
             EnrollError::Clock(msg) => write!(f, "{msg}"),
@@ -1192,7 +1202,9 @@ fn parse_state_accessors(text: &str) -> Result<Vec<(String, String)>, EnrollErro
 fn parse_host_port(addr: &str) -> Option<(String, u16)> {
     let rest = addr.strip_prefix("https://")?;
     let hostport = rest.split(['/', '?', '#']).next()?;
-    let hostport = hostport.rsplit('@').next()?;
+    if hostport.contains('@') {
+        return None;
+    }
     let (host, port) = hostport.rsplit_once(':')?;
     if host.is_empty() {
         return None;
@@ -1201,27 +1213,65 @@ fn parse_host_port(addr: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
+fn maknae_policy_enforced(enforce: std::io::Result<bool>, policy: std::io::Result<bool>) -> bool {
+    agent_unit::selinux_may_be_on(enforce) && policy.unwrap_or(true)
+}
+
+fn vault_port_label_command(port: u16) -> std::process::Command {
+    let mut cmd = maknae_io::program::command_clean(
+        Program::SelinuxPorts,
+        &[("PATH", std::ffi::OsStr::new("/usr/sbin:/usr/bin"))],
+    );
+    cmd.args(["add", &port.to_string(), "vault"]);
+    cmd
+}
+
+/// maknaed_t may connect only to `maknae_vault_port_t`, so the port is labeled before any Vault
+/// call.
+fn label_vault_port(
+    addr: &str,
+    selinux: bool,
+    label: impl FnOnce(u16) -> std::io::Result<std::process::Output>,
+) -> Result<(), EnrollError> {
+    let (_, port) = parse_host_port(addr).ok_or(EnrollError::InvalidVaultAddr)?;
+    if !selinux {
+        return Ok(());
+    }
+    let refused = |detail: String| EnrollError::VaultPortLabel { port, detail };
+    let out = label(port).map_err(|e| refused(e.to_string()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let mut detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.code() == Some(3) && port == 443 {
+        detail.push_str(
+            " Vault must listen on a port other than 443 (http_port_t), since maknaed may connect only to maknae_vault_port_t",
+        );
+    }
+    Err(refused(detail))
+}
+
 fn check_vault_reachable(addr: &str) -> Result<(), EnrollError> {
     use std::net::ToSocketAddrs;
-    let (host, port) =
-        parse_host_port(addr).ok_or_else(|| EnrollError::InvalidVaultAddr(addr.to_string()))?;
+    let (host, port) = parse_host_port(addr).ok_or(EnrollError::InvalidVaultAddr)?;
+    let at = format!("{host}:{port}");
     let resolved =
         (host.as_str(), port)
             .to_socket_addrs()
             .map_err(|e| EnrollError::VaultUnreachable {
-                addr: addr.to_string(),
+                addr: at.clone(),
                 detail: e.to_string(),
             })?;
     let target = resolved
         .into_iter()
         .next()
         .ok_or_else(|| EnrollError::VaultUnreachable {
-            addr: addr.to_string(),
+            addr: at.clone(),
             detail: "no addresses resolved".to_string(),
         })?;
     std::net::TcpStream::connect_timeout(&target, std::time::Duration::from_secs(5)).map_err(
         |e| EnrollError::VaultUnreachable {
-            addr: addr.to_string(),
+            addr: at.clone(),
             detail: e.to_string(),
         },
     )?;
@@ -2635,6 +2685,14 @@ async fn enroll_inner(args: &EnrollArgs, locale: Locale) -> Result<String, Enrol
     let macos = cfg!(target_os = "macos");
 
     let (vault_addr, _) = args.host_required()?;
+    label_vault_port(
+        vault_addr,
+        maknae_policy_enforced(
+            maknae_io::presence(Path::new(agent_unit::SELINUX_ENFORCE)),
+            maknae_io::presence(Path::new(agent_unit::SELINUX_POLICY_PACKAGE)),
+        ),
+        |port| vault_port_label_command(port).output(),
+    )?;
     check_vault_reachable(vault_addr)?;
     let seal_home = seal_pub_home(macos, read_os_release)
         .inspect_err(|_| errln!("{}", msg(locale, MsgId::EnrollPreflightFailed)))?;
@@ -3764,6 +3822,24 @@ mod tests {
     // ---- parse_host_port (reachability probe, pure) ------------------------
 
     #[test]
+    fn a_vault_addr_with_a_password_is_refused_without_echoing_it() {
+        assert_eq!(
+            parse_host_port("https://u:SENTINEL839@vault.example:8200"),
+            None
+        );
+        let err = check_vault_reachable("https://u:SENTINEL839@127.0.0.1:1").unwrap_err();
+        assert!(matches!(err, EnrollError::InvalidVaultAddr));
+        assert!(!err.to_string().contains("SENTINEL839"), "{err}");
+        let err = check_vault_reachable("https://127.0.0.1:1/SENTINEL839").unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("cannot reach Vault at 127.0.0.1:1: "),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("SENTINEL839"), "{err}");
+    }
+
+    #[test]
     fn parse_host_port_https_with_port() {
         assert_eq!(
             parse_host_port("https://vault.example:8200"),
@@ -3772,10 +3848,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_host_port_ignores_path_and_userinfo() {
+    fn parse_host_port_ignores_the_path_and_refuses_userinfo() {
+        assert_eq!(
+            parse_host_port("https://vault.example:8200/v1/sys/health"),
+            Some(("vault.example".to_string(), 8200))
+        );
         assert_eq!(
             parse_host_port("https://user@vault.example:8200/v1/sys/health"),
-            Some(("vault.example".to_string(), 8200))
+            None
         );
     }
 
@@ -4382,6 +4462,99 @@ mod tests {
         ] {
             assert!(clock < body.find(later).unwrap(), "{later}");
         }
+    }
+
+    fn exited(code: i32, stderr: &str) -> std::io::Result<std::process::Output> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        })
+    }
+
+    #[test]
+    fn enroll_labels_the_vault_port_on_selinux() {
+        let mut asked = None;
+        label_vault_port("https://vault.example:8201", true, |p| {
+            asked = Some(p);
+            exited(0, "")
+        })
+        .unwrap();
+        assert_eq!(asked, Some(8201));
+        let cmd = vault_port_label_command(8201);
+        assert_eq!(
+            cmd.get_program(),
+            "/usr/libexec/maknae/maknae-selinux-ports.sh"
+        );
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["add", "8201", "vault"]);
+        assert_eq!(
+            cmd.get_envs().collect::<Vec<_>>(),
+            [(
+                std::ffi::OsStr::new("PATH"),
+                Some(std::ffi::OsStr::new("/usr/sbin:/usr/bin"))
+            )]
+        );
+    }
+
+    #[test]
+    fn enroll_refuses_when_labeling_fails() {
+        let e = label_vault_port("https://vault.example:8201", true, |_| {
+            exited(3, "ERROR: tcp/8201 is already labeled 'foo_port_t'")
+        })
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "cannot label Vault's port tcp/8201 maknae_vault_port_t: ERROR: tcp/8201 is already labeled 'foo_port_t'; nothing was minted or changed in Vault"
+        );
+        let e = label_vault_port("https://vault.example:8201", true, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+        assert!(matches!(e, EnrollError::VaultPortLabel { port: 8201, .. }));
+    }
+
+    #[test]
+    fn enroll_names_port_443() {
+        let e = label_vault_port("https://vault.example:443", true, |_| {
+            exited(3, "ERROR: tcp/443 is already labeled 'http_port_t'")
+        })
+        .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("Vault must listen on a port other than 443"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn enroll_skips_labeling_without_selinux() {
+        label_vault_port("https://vault.example:8201", false, |_| {
+            panic!("no SELinux, no label")
+        })
+        .unwrap();
+        assert!(matches!(
+            label_vault_port("https://vault.example", false, |_| panic!("invalid first")),
+            Err(EnrollError::InvalidVaultAddr)
+        ));
+    }
+
+    #[test]
+    fn only_a_host_with_the_maknae_policy_labels_the_port() {
+        let err = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(maknae_policy_enforced(Ok(true), Ok(true)));
+        assert!(!maknae_policy_enforced(Ok(true), Ok(false)));
+        assert!(!maknae_policy_enforced(Ok(false), Ok(true)));
+        assert!(maknae_policy_enforced(err(), err()));
+    }
+
+    #[test]
+    fn the_vault_port_is_labeled_before_the_reach_probe() {
+        let src = include_str!("mod.rs");
+        let body = &src[src.find("async fn enroll_inner(").unwrap()..];
+        let label = body.find("label_vault_port(").unwrap();
+        assert!(label < body.find("check_vault_reachable(").unwrap());
+        assert!(body[..label].find("vault_addr").is_some());
     }
 
     #[test]

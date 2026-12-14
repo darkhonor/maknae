@@ -149,8 +149,39 @@ pub fn vault_error_text(e: &vaultrs::error::ClientError) -> String {
                 .collect();
             format!("Vault returned {code}: {text}")
         }
-        other => other.to_string(),
+        other => error_chain(other),
     }
+}
+
+/// An error and its sources, joined by `": "`. The walk stops at a JSON error, whose text can
+/// quote a value from a response, which may be a secret.
+pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = chain_part(e);
+    let mut next = e.source();
+    while let Some(source) = next {
+        if source.downcast_ref::<serde_json::Error>().is_some() {
+            break;
+        }
+        let part = chain_part(source);
+        if !text.ends_with(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        next = source.source();
+    }
+    text
+}
+
+/// One link's text, without a reqwest error's URL, which can carry userinfo.
+fn chain_part(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = e.to_string();
+    if let Some(url) = e
+        .downcast_ref::<reqwest::Error>()
+        .and_then(reqwest::Error::url)
+    {
+        text = text.replace(&format!(" for url ({url})"), "");
+    }
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// A `pki/sign` refusal's message, with a hint when Vault's message concerns the key: the
@@ -295,13 +326,18 @@ pub fn validate_vault_addr(addr: &str) -> Result<(), VaultError> {
     // empirically: "https://", "https://:8200", and "https://user@:9" all fail to parse
     // with "empty host". So once parse succeeds AND the scheme is https, a host is
     // guaranteed; a separate empty-host branch would be unreachable (and untestable).
-    let url =
-        url::Url::parse(addr).map_err(|e| VaultError::InvalidAddr(format!("{addr:?}: {e}")))?;
+    let url = url::Url::parse(addr)
+        .map_err(|e| VaultError::InvalidAddr(format!("the Vault address is not a URL: {e}")))?;
     if url.scheme() != "https" {
         return Err(VaultError::InvalidAddr(format!(
-            "{addr:?}: scheme must be https (got {:?}) — plaintext would disclose credentials",
+            "scheme must be https (got {:?}) — plaintext would disclose credentials",
             url.scheme()
         )));
+    }
+    if addr.contains('@') {
+        return Err(VaultError::InvalidAddr(
+            "the Vault address must not carry userinfo".into(),
+        ));
     }
     Ok(())
 }
@@ -456,6 +492,44 @@ mod tests {
     }
 
     #[test]
+    fn error_chain_includes_every_source() {
+        let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Permission denied");
+        let e = vaultrs::error::ClientError::RestClientError {
+            source: rustify::errors::ClientError::RequestError {
+                source: anyhow::Error::from(io),
+                url: "https://vault.example:8200/v1/auth/approle/login".into(),
+                method: "POST".into(),
+            },
+        };
+        assert_eq!(
+            vault_error_text(&e),
+            "An error occurred with the request: Error sending HTTP request: Permission denied"
+        );
+    }
+
+    #[test]
+    fn error_chain_never_includes_a_type_mismatched_value() {
+        let sentinel = "s.SENTINEL-839-token";
+        let json = serde_json::from_str::<u64>(&format!("\"{sentinel}\"")).unwrap_err();
+        assert!(
+            json.to_string().contains(sentinel),
+            "the fixture quotes the value"
+        );
+        let e = vaultrs::error::ClientError::RestClientError {
+            source: rustify::errors::ClientError::ResponseParseError {
+                source: anyhow::Error::from(json),
+                content: Some(sentinel.into()),
+            },
+        };
+        let text = vault_error_text(&e);
+        assert!(!text.contains(sentinel), "{text}");
+        assert_eq!(
+            text,
+            "An error occurred with the request: Error parsing HTTP response"
+        );
+    }
+
+    #[test]
     fn a_key_refusal_names_plane_key_and_others_pass_through() {
         for msg in [
             "Vault returned 400: role requires keys of type ec",
@@ -550,6 +624,14 @@ mod tests {
     #[test]
     fn validate_vault_addr_guard() {
         assert!(validate_vault_addr("https://v.example:8200").is_ok());
+        for bad in [
+            "https://u:SENTINEL839@v.example:8200",
+            "http://u:SENTINEL839@v.example:8200",
+            "not a url SENTINEL839",
+        ] {
+            let err = validate_vault_addr(bad).unwrap_err().to_string();
+            assert!(!err.contains("SENTINEL839"), "{err}");
+        }
         // Plaintext http:// — would disclose the SecretID / Vault token.
         assert!(matches!(
             validate_vault_addr("http://v.example:8200"),

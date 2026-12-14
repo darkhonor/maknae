@@ -255,7 +255,7 @@ fn body_request(builder: RequestBuilder, body: Zeroizing<Vec<u8>>) -> RequestBui
 fn finish(builder: RequestBuilder) -> Result<Request, VaultError> {
     builder.build().map_err(|e| VaultError::VaultTransport {
         op: "request build",
-        detail: e.without_url().to_string(),
+        detail: crate::error_chain(&e),
     })
 }
 

@@ -21,8 +21,6 @@ use tokio::signal::unix::{signal, SignalKind};
 use crate::audit::Journal;
 use crate::policy::PeerLookup;
 
-const CONFIG_PATH: &str = "/etc/maknae/proxy.yaml";
-
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("maknae-proxy: refusing to start: {msg}");
     std::process::exit(1)
@@ -30,7 +28,7 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let mut path = PathBuf::from(CONFIG_PATH);
+    let mut path = PathBuf::from(maknae_config::PROXY_PATH);
     while let Some(a) = args.next() {
         match (a.as_str(), args.next()) {
             ("--config", Some(p)) => path = PathBuf::from(p),

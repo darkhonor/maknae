@@ -6,7 +6,7 @@ use crate::podman::runtime::{RuntimeRefusal, SITE_FILE};
 use crate::podman::seam::Exec;
 use crate::podman::target::{Proc, PAUSE_PID};
 use maknae_config::{
-    AgentClientConfig, AgentId, AgentsLoad, ConfigError, LaunchFile, RuntimePaths, SectionSpec,
+    AgentClientConfig, AgentEnrollment, AgentId, ConfigError, LaunchFile, RuntimePaths, SectionSpec,
 };
 use maknae_io::cgroup::CgroupOps;
 use maknae_io::placement::{Placement, PlacementError};
@@ -45,6 +45,8 @@ pub enum BootError {
     UnencryptedSwap(Vec<String>),
     Agents(ConfigError),
     NotAnAgent(u32),
+    NoAgentFlag(u32),
+    AgentFlagForPerson,
     Gate(GateError),
     SocketDir(IoError),
     Live(PathBuf),
@@ -77,8 +79,13 @@ impl std::fmt::Display for BootError {
             ),
             BootError::Agents(e) => write!(
                 f,
-                "this uid is in maknae-agents but the agents directory cannot be read: {e}"
+                "this uid is in maknae-agents but its enrollment cannot be read: {e}"
             ),
+            BootError::NoAgentFlag(uid) => write!(
+                f,
+                "uid {uid} is in maknae-agents but no --agent was given; run sudo maknae enroll agent <id> --refresh-access"
+            ),
+            BootError::AgentFlagForPerson => write!(f, "--agent is only for an agent's helper"),
             BootError::NotAnAgent(uid) => write!(
                 f,
                 "uid {uid} is in maknae-agents but no enrolled agent runs as it; enroll the agent or remove the account from the group"
@@ -653,6 +660,7 @@ pub struct Dirs {
     pub socket: PathBuf,
     pub state: PathBuf,
     pub idle: Option<Duration>,
+    pub agent: Option<AgentId>,
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Dirs, String> {
@@ -660,11 +668,21 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Dirs, String
     let mut socket = None;
     let mut state = None;
     let mut idle = Some(crate::serve::IDLE_EXIT);
+    let mut agent = None;
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let slot = match flag.as_str() {
             "--no-idle-exit" => {
                 idle = None;
+                continue;
+            }
+            "--agent" => {
+                let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+                let id = AgentId::parse(&value)
+                    .map_err(|_| format!("--agent '{value}' is not an agent id"))?;
+                if agent.replace(id).is_some() {
+                    return Err(format!("{flag} is given twice; {USAGE}"));
+                }
                 continue;
             }
             "--runtime-dir" => &mut runtime,
@@ -683,13 +701,14 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Dirs, String
             runtime,
             state,
             idle,
+            agent,
         }),
         _ => Err(USAGE.to_owned()),
     }
 }
 
 const USAGE: &str =
-    "usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]";
+    "usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit] [--agent <id>]";
 
 /// A uid is an agent's when its account is in `maknae-agents`; a host with no such group has
 /// no agents.
@@ -697,10 +716,24 @@ pub fn is_agent(account: &HostAccount, agents_gid: Option<u32>) -> bool {
     agents_gid.is_some_and(|gid| account.named_groups.contains(&gid))
 }
 
-pub fn agent_uids(
-    load: Result<AgentsLoad, ConfigError>,
-) -> Result<BTreeMap<AgentId, u32>, ConfigError> {
-    load.map(|l| l.enrollments.into_iter().map(|e| (e.id, e.uid)).collect())
+/// An agent's helper reads its own enrollment only: an agent's account can read no other agent's
+/// files.
+pub fn agent_map(
+    is_agent: bool,
+    uid: u32,
+    agent: Option<&AgentId>,
+    load: impl FnOnce(&AgentId) -> Result<AgentEnrollment, ConfigError>,
+) -> Result<BTreeMap<AgentId, u32>, BootError> {
+    match (is_agent, agent) {
+        (false, None) => Ok(BTreeMap::new()),
+        (false, Some(_)) => Err(BootError::AgentFlagForPerson),
+        (true, None) => Err(BootError::NoAgentFlag(uid)),
+        (true, Some(id)) => match load(id) {
+            Ok(e) => Ok(BTreeMap::from([(e.id, e.uid)])),
+            Err(ConfigError::NotFound { .. }) => Err(BootError::NotAnAgent(uid)),
+            Err(e) => Err(BootError::Agents(e)),
+        },
+    }
 }
 
 pub fn system_clock() -> Clock {
@@ -730,6 +763,7 @@ mod tests {
                 socket: "/r".into(),
                 state: "/s".into(),
                 idle: Some(crate::serve::IDLE_EXIT),
+                agent: None,
             })
         );
         assert_eq!(
@@ -783,6 +817,7 @@ mod tests {
                     socket: "/r".into(),
                     state: "/s".into(),
                     idle: None,
+                    agent: None,
                 }),
                 "{given:?}"
             );
@@ -793,7 +828,7 @@ mod tests {
         );
         assert_eq!(
             USAGE,
-            "usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit]"
+            "usage: maknae-launch --runtime-dir <dir> --state-dir <dir> [--socket-dir <dir>] [--no-idle-exit] [--agent <id>]"
         );
     }
 
@@ -813,6 +848,7 @@ mod tests {
                 socket: "/run/maknae-launch/1001".into(),
                 state: "/s".into(),
                 idle: Some(crate::serve::IDLE_EXIT),
+                agent: None,
             })
         );
         assert_eq!(
@@ -914,27 +950,108 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_map_is_each_enrollments_uid() {
-        let enrolled = |id: &str, uid| AgentEnrollment {
+    fn an_agent_helper_reads_only_its_own_enrollment() {
+        let src = include_str!("start.rs");
+        assert!(
+            !src.contains("load_agents("),
+            "start.rs reads every agent's files"
+        );
+        assert!(src.contains("maknae_config::load_agent_enrollment"));
+    }
+
+    fn enrolled(id: &str, uid: u32) -> AgentEnrollment {
+        AgentEnrollment {
             id: AgentId::parse(id).unwrap(),
             account: format!("maknae-{id}"),
             uid,
             role: AgentRole::User,
-        };
-        let load = AgentsLoad {
-            enrollments: vec![enrolled("hobi", 2001), enrolled("jin", 2002)],
-            policies: Vec::new(),
-            skipped: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn an_agent_map_never_reads_another_agents_files() {
+        let hobi = AgentId::parse("hobi").unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let map = agent_map(true, 2001, Some(&hobi), |id| {
+            asked.borrow_mut().push(id.clone());
+            match id.as_str() {
+                "hobi" => Ok(enrolled("hobi", 2001)),
+                _ => Err(ConfigError::Io("permission denied".into())),
+            }
+        })
+        .unwrap();
+        assert_eq!(map, BTreeMap::from([(hobi.clone(), 2001)]));
+        assert_eq!(asked.into_inner(), vec![hobi]);
+    }
+
+    #[test]
+    fn an_agent_helper_without_agent_refuses() {
+        let r = agent_map(true, 2001, None, |_| panic!("no load without --agent"));
+        assert!(matches!(r, Err(BootError::NoAgentFlag(2001))));
         assert_eq!(
-            agent_uids(Ok(load)).unwrap(),
-            BTreeMap::from([
-                (AgentId::parse("hobi").unwrap(), 2001),
-                (AgentId::parse("jin").unwrap(), 2002),
-            ])
+            r.unwrap_err().to_string(),
+            "uid 2001 is in maknae-agents but no --agent was given; run sudo maknae enroll agent <id> --refresh-access"
         );
-        let failed = agent_uids(Err(ConfigError::InvalidLaunchFile("x".into())));
-        assert!(matches!(failed, Err(ConfigError::InvalidLaunchFile(_))));
+    }
+
+    #[test]
+    fn a_persons_helper_with_agent_refuses() {
+        let hobi = AgentId::parse("hobi").unwrap();
+        let r = agent_map(false, 1000, Some(&hobi), |_| {
+            panic!("a person loads no agent")
+        });
+        assert!(matches!(r, Err(BootError::AgentFlagForPerson)));
+        assert_eq!(
+            agent_map(false, 1000, None, |_| panic!("a person loads no agent")).unwrap(),
+            BTreeMap::new()
+        );
+    }
+
+    #[test]
+    fn an_enrollment_for_another_uid_is_not_this_agent() {
+        let jin = AgentId::parse("jin").unwrap();
+        let map = agent_map(true, 2001, Some(&jin), |_| Ok(enrolled("jin", 2002)));
+        let source = trust_source(
+            true,
+            2001,
+            &map.map_err(|_| ConfigError::Io("x".into())),
+            None,
+        );
+        assert!(matches!(source, Err(BootError::NotAnAgent(2001))));
+    }
+
+    #[test]
+    fn an_absent_enrollment_is_not_an_agent() {
+        let hobi = AgentId::parse("hobi").unwrap();
+        let r = agent_map(true, 2001, Some(&hobi), |_| {
+            Err(ConfigError::NotFound {
+                path: "/etc/maknae/agents/hobi/enrollment.yaml".into(),
+            })
+        });
+        assert!(matches!(r, Err(BootError::NotAnAgent(2001))));
+        let r = agent_map(true, 2001, Some(&hobi), |_| {
+            Err(ConfigError::Io("denied".into()))
+        });
+        assert!(matches!(r, Err(BootError::Agents(ConfigError::Io(_)))));
+    }
+
+    #[test]
+    fn the_agent_flag_names_one_valid_agent() {
+        let base = ["--runtime-dir", "/r", "--state-dir", "/s"];
+        let with = |extra: &[&str]| parse_args(args(&[&base[..], extra].concat()));
+        assert_eq!(
+            with(&["--agent", "hobi"]).unwrap().agent,
+            Some(AgentId::parse("hobi").unwrap())
+        );
+        assert_eq!(
+            with(&["--agent", "hobi", "--agent", "jin"]),
+            Err(format!("--agent is given twice; {USAGE}"))
+        );
+        assert_eq!(
+            with(&["--agent", "../x"]),
+            Err("--agent '../x' is not an agent id".into())
+        );
+        assert_eq!(with(&["--agent"]), Err("--agent needs a value".into()));
     }
 
     #[test]

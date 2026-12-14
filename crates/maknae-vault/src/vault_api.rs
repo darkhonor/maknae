@@ -27,7 +27,7 @@ pub struct VaultApi {
 fn transport(op: VaultOp, e: reqwest::Error) -> VaultError {
     VaultError::VaultTransport {
         op: op.as_str(),
-        detail: e.without_url().to_string(),
+        detail: crate::error_chain(&e),
     }
 }
 
@@ -281,6 +281,32 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn an_error_chain_never_carries_the_request_url() {
+        maknae_crypto::init().unwrap();
+        let (_dir, ca) = ca();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let e = rt
+            .block_on(async {
+                crate::http::hardened_http_client(&ca, std::time::Duration::from_secs(2))
+                    .unwrap()
+                    .get("https://u:SENTINEL839@127.0.0.1:1/v1/SENTINEL839")
+                    .send()
+                    .await
+            })
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("SENTINEL839"),
+            "the fixture carries it"
+        );
+        let text = crate::error_chain(&e);
+        assert!(!text.contains("SENTINEL839"), "{text}");
+        assert!(!text.contains("127.0.0.1"), "{text}");
     }
 
     #[test]

@@ -75,7 +75,7 @@ sudo dnf install ./maknae-launch-<ver>-1.el10.x86_64.rpm     # RHEL / Rocky
 sudo apt install ./maknae-launch_<ver>-1_amd64.deb            # Debian
 ```
 
-It depends on Podman 5.4.0 or later, crun, passt, netavark, aardvark-dns and catatonit (on Debian also uidmap; on RHEL/Rocky container-selinux) and recommends cosign 2.5.0 or later, which the default SBOM check needs. It starts no helper: an agent's helper starts with the agent once `maknae enroll agent <id> --refresh-access` has bound it, and a person's at `maknae login` or at their first tool launch, as a user service of the person's own user manager (`systemctl --user start maknae-launch.service`); nothing about a person's helper runs as root. A person logged in when the package is first installed gets a helper at their next login, since their running user manager has no `cpu` delegation. An upgrade restarts every running helper onto the new binary, a person's in each running user manager. Removal masks both units, stops every helper first, a person's in each running user manager, and aborts if one does not stop; a DEB purge removes the helpers' state in `/var/lib/maknae-launch`. The host prerequisites (tmpfs `/run`; no swap, encrypted swap or zram; hibernation off; subordinate ids; image keys) and every setting are in [runbook chapter 6](../docs/runbook.md#chapter-6--install-the-launch-helper-806-to-809).
+It depends on Podman 5.4.0 or later, crun, passt, netavark, aardvark-dns and catatonit (on Debian also uidmap; on RHEL/Rocky container-selinux) and recommends cosign 2.5.0 or later, which the default SBOM check needs. It starts no helper: an agent's helper starts with the agent once `maknae enroll agent <id> --refresh-access` has bound it, and a person's at `maknae login` or at their first tool launch, as a user service of the person's own user manager (`systemctl --user start maknae-launch.service`); nothing about a person's helper runs as root. A person logged in when the package is first installed gets a helper at their next login, since their running user manager has no `cpu` delegation. An upgrade restarts every running helper onto the new binary, a person's in each running user manager. An agent's helper whose drop-in predates `--agent` refuses after the upgrade until `sudo maknae enroll agent <id> --refresh-access`. Removal masks both units, stops every helper first, a person's in each running user manager, and aborts if one does not stop; a DEB purge removes the helpers' state in `/var/lib/maknae-launch`. The host prerequisites (tmpfs `/run`; no swap, encrypted swap or zram; hibernation off; subordinate ids; image keys) and every setting are in [runbook chapter 6](../docs/runbook.md#chapter-6--install-the-launch-helper-806-to-809).
 
 ---
 
@@ -89,8 +89,7 @@ flow, **in this order**:
 ```bash
 # 1. Install (above).
 
-# 2. SELinux/RHEL hosts ONLY — label your Vault TCP port so the daemon may reach it.
-sudo /usr/libexec/maknae/maknae-selinux-ports.sh add <vault-tcp-port>   # default 8200
+# 2. Nothing to label: on SELinux hosts the package and enroll label Vault's port.
 
 # 3. Enroll this deployment (writes the sealed daemon credential, the Egress
 #    Daemon's sealed seal key and its published seal.pub, egress-bounds.yaml
@@ -112,21 +111,35 @@ sudo systemctl enable --now maknae-egress.socket
 maknae login
 ```
 
-### Why step 2 (the Vault port label) is required on SELinux hosts
+### The Vault port label (SELinux hosts)
 
 The SELinux policy grants the daemon `name_connect` **only to a port labeled
-`maknae_vault_port_t`** — Vault egress is mandatory but least-privilege, restricted
-to the one port you declare. Vault's default `8200` is *not* labeled that way out of
-the box, so under enforcement the daemon's connection to Vault is **denied** and it
-cannot AppRole-authenticate. The helper labels your port; run it **before**
-`systemctl enable --now maknaed`. It is idempotent. `rpm -e` removes every local `maknae_vault_port_t` label along with the module that defines the type, so a reinstall runs the helper again. To remove the label yourself:
+`maknae_vault_port_t`**, so Vault egress is restricted to the one port Maknae declares.
+Two steps label it, and neither needs the operator:
+
+- **Install and upgrade:** `%post` labels the port of `vault.addr` in
+  `/etc/maknae/maknae.yaml` (read by `sudo maknae vault-port`; the shipped skeleton's is
+  `8200`). A port it cannot read or label is a warning, never a failed transaction.
+- **`maknae enroll`:** before any Vault call it labels the port of `--vault-addr`, and
+  refuses, with nothing minted, when it cannot. A Vault on `443` cannot be used: `443` is
+  `http_port_t`, and the daemon may connect only to `maknae_vault_port_t`.
+
+The helper is idempotent and never relabels a port another policy has labeled. A new port is
+labeled at the next `maknae enroll` or package upgrade (or by the helper by hand), and the
+old label stays; `rpm -e` removes every local
+`maknae_vault_port_t` label along with the module that defines the type. To label or remove
+one yourself:
+
+```bash
+sudo /usr/libexec/maknae/maknae-selinux-ports.sh add <vault-tcp-port>
+```
 
 ```bash
 sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove <vault-tcp-port>
 ```
 
 On Debian/AppArmor hosts the helper is shipped for layout parity but is a no-op —
-AppArmor has no port-label model — so step 2 is skipped there.
+AppArmor has no port-label model — and enroll labels nothing there.
 
 ### Why step 4 (re-login) is required
 

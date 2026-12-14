@@ -124,9 +124,12 @@ impl OperatorClient {
             .identity(None)
             .timeout(Some(std::time::Duration::from_secs(30)))
             .build()
-            .map_err(|e| VaultError::Operator(format!("vault client settings: {e}")))?;
-        let mut inner = VaultClient::new(settings)
-            .map_err(|e| VaultError::Operator(format!("vault client: {e}")))?;
+            .map_err(|e| {
+                VaultError::Operator(format!("vault client settings: {}", crate::error_chain(&e)))
+            })?;
+        let mut inner = VaultClient::new(settings).map_err(|e| {
+            VaultError::Operator(format!("vault client: {}", crate::vault_error_text(&e)))
+        })?;
         // #240b (codex review): same downgrade protection as the two planes'
         // clients — no redirects, HTTPS only, no proxy (`http.rs`).
         crate::http::harden(
@@ -143,7 +146,7 @@ impl OperatorClient {
     pub async fn read_role_id(&self, mount: &str, role: &str) -> Result<String, VaultError> {
         let resp = vaultrs::auth::approle::role::read_id(&self.inner, mount, role)
             .await
-            .map_err(|e| VaultError::Operator(e.to_string()))?;
+            .map_err(|e| VaultError::Operator(crate::vault_error_text(&e)))?;
         Ok(resp.role_id)
     }
 
@@ -156,7 +159,7 @@ impl OperatorClient {
         match vaultrs::auth::approle::role::read_id(&self.inner, mount, role).await {
             Ok(resp) => Ok(Some(resp.role_id)),
             Err(vaultrs::error::ClientError::APIError { code: 404, .. }) => Ok(None),
-            Err(e) => Err(VaultError::Operator(e.to_string())),
+            Err(e) => Err(VaultError::Operator(crate::vault_error_text(&e))),
         }
     }
 
@@ -172,7 +175,7 @@ impl OperatorClient {
     ) -> Result<(MaknaeSecret, String), VaultError> {
         let resp = vaultrs::auth::approle::role::secret::generate(&self.inner, mount, role, None)
             .await
-            .map_err(|e| VaultError::Operator(e.to_string()))?;
+            .map_err(|e| VaultError::Operator(crate::vault_error_text(&e)))?;
         hold_minted(
             resp.secret_id,
             resp.secret_id_accessor,
@@ -192,7 +195,7 @@ impl OperatorClient {
     ) -> Result<(), VaultError> {
         vaultrs::auth::approle::role::secret::delete_accessor(&self.inner, mount, role, accessor)
             .await
-            .map_err(|e| VaultError::Operator(e.to_string()))?;
+            .map_err(|e| VaultError::Operator(crate::vault_error_text(&e)))?;
         Ok(())
     }
 
@@ -211,7 +214,7 @@ impl OperatorClient {
             Some(&mut bound_secret_id_request(cidrs)),
         )
         .await
-        .map_err(|e| VaultError::Operator(e.to_string()))?;
+        .map_err(|e| VaultError::Operator(crate::vault_error_text(&e)))?;
         hold_minted(
             resp.secret_id,
             resp.secret_id_accessor,
@@ -242,7 +245,7 @@ impl OperatorClient {
             {
                 Ok(())
             }
-            Err(e) => Err(VaultError::Operator(e.to_string())),
+            Err(e) => Err(VaultError::Operator(crate::vault_error_text(&e))),
         }
     }
 
@@ -259,7 +262,7 @@ impl OperatorClient {
             {
                 Ok(Vec::new())
             }
-            Err(e) => Err(VaultError::Operator(e.to_string())),
+            Err(e) => Err(VaultError::Operator(crate::vault_error_text(&e))),
         }
     }
 
@@ -268,7 +271,7 @@ impl OperatorClient {
         match vaultrs::identity::entity::read_by_name(&self.inner, name).await {
             Ok(resp) => Ok(Some(entity_facts(resp))),
             Err(vaultrs::error::ClientError::APIError { code: 404, .. }) => Ok(None),
-            Err(e) => Err(VaultError::Operator(e.to_string())),
+            Err(e) => Err(VaultError::Operator(crate::vault_error_text(&e))),
         }
     }
 
@@ -284,7 +287,7 @@ impl OperatorClient {
             ),
         )
         .await
-        .map_err(|e| VaultError::Operator(e.to_string()))
+        .map_err(|e| VaultError::Operator(crate::vault_error_text(&e)))
     }
 
     /// Fetch the maknae PKI intermediate's default issuer CA chain (PEM), for
@@ -298,7 +301,7 @@ impl OperatorClient {
         };
         let resp = vaultrs::api::exec_with_result(&self.inner, endpoint)
             .await
-            .map_err(|e| VaultError::Operator(e.to_string()))?;
+            .map_err(|e| VaultError::Operator(crate::vault_error_text(&e)))?;
         join_ca_chain(resp.ca_chain)
     }
 }

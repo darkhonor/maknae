@@ -53,8 +53,7 @@ boot gate requires the `principal` section (#77: a daemon that can authorize no
 one refuses to start), so the daemon refuses to serve until `enroll` writes it. Run, **in order**:
 
 ```bash
-# SELinux hosts: label the Vault port (else name_connect to Vault is denied).
-sudo /usr/libexec/maknae/maknae-selinux-ports.sh add <vault-tcp-port>   # default 8200
+# SELinux hosts: enroll labels Vault's port maknae_vault_port_t before it contacts Vault.
 sudo maknae enroll --deployment-id <id>
 # re-login so your shell joins the `maknae` group
 sudo systemctl enable --now maknaed

@@ -1302,6 +1302,10 @@ path = "bins/maknae/src/audit_readers.rs"
 why = "#500: sudo maknae audit-readers — bin code, T3 per the tiering constraint. It loads maknae.yaml and config.d through maknae-config's root-owned loader and validates audit.readers through resolve_readers (both T1 in maknae-config) over maknae-vault's NssAccounts. The pieces carry unit tests: the root preflight, the validation over a fake account database, the one-name-per-line output contract, a refused non-root-owned file, and the --stopped check against a real held directory lock"
 
 [[t3]]
+path = "bins/maknae/src/vault_port.rs"
+why = "#839: sudo maknae vault-port — bin code, T3 per the tiering constraint. It loads maknae.yaml through maknae-config's root-owned loader (T1) and reads vault.addr's port through maknae-vault's vault_host_port (T1). Unit tests cover the root preflight, an explicit port, the 443 default, an http address refused, a missing vault.addr, and the shipped skeleton's REPLACE_ME deployment_id still naming its port; the RPM's use of the output is the vault-port-label gate"
+
+[[t3]]
 path = "bins/maknae/src/enroll/keychain_write.rs"
 why = "#76: enroll's keychain write and release-build checks — the pure builders and parsers (SecretID shape, the per-plane content check that routes the egress item to maknae-vault's seal_key_from_hex, verification_plane, classify_find, the stdin add command, delete/find argv, keychain-line parse, the codesign requirement strings and team pin, Hardened Runtime/entitlement/ad-hoc refusal, embedded-requirement equality) carry unit tests on every target; on macOS, darwin tests prove that check_install_path accepts a hard-linked file, maps a missing binary to NotInstalled, and maps a non-root-owned install path to NotRootInstalled (not NotInstalled). The runners that call codesign/security remain operator-verified, not unit-tested"
 

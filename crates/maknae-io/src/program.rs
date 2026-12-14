@@ -26,10 +26,11 @@ pub enum Program {
     Podman,
     Cosign,
     MaknaeLaunch,
+    SelinuxPorts,
 }
 
 impl Program {
-    pub const ALL: [Program; 22] = [
+    pub const ALL: [Program; 23] = [
         Program::SystemdCreds,
         Program::Setfacl,
         Program::Getfacl,
@@ -52,6 +53,7 @@ impl Program {
         Program::Podman,
         Program::Cosign,
         Program::MaknaeLaunch,
+        Program::SelinuxPorts,
     ];
 
     pub fn path(self) -> &'static Path {
@@ -78,6 +80,7 @@ impl Program {
             Program::Podman => "/usr/bin/podman",
             Program::Cosign => "/usr/bin/cosign",
             Program::MaknaeLaunch => "/usr/bin/maknae-launch",
+            Program::SelinuxPorts => "/usr/libexec/maknae/maknae-selinux-ports.sh",
         })
     }
 }
@@ -144,6 +147,7 @@ mod tests {
             Program::Podman => 19,
             Program::Cosign => 20,
             Program::MaknaeLaunch => 21,
+            Program::SelinuxPorts => 22,
         }
     }
 
@@ -157,7 +161,7 @@ mod tests {
             seen[position(p)] = true;
         }
         assert!(seen.iter().all(|s| *s));
-        assert_eq!(position(Program::MaknaeLaunch), Program::ALL.len() - 1);
+        assert_eq!(position(Program::SelinuxPorts), Program::ALL.len() - 1);
     }
 
     #[test]
@@ -220,6 +224,10 @@ mod tests {
                 (Program::Podman, "/usr/bin/podman"),
                 (Program::Cosign, "/usr/bin/cosign"),
                 (Program::MaknaeLaunch, "/usr/bin/maknae-launch"),
+                (
+                    Program::SelinuxPorts,
+                    "/usr/libexec/maknae/maknae-selinux-ports.sh"
+                ),
             ]
         );
     }
