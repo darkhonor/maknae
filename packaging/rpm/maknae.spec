@@ -414,6 +414,7 @@ fi
 %{_presetdir}/80-maknae.preset
 %{_sysusersdir}/maknae.conf
 %{_datadir}/selinux/packages/%{selinuxtype}/maknae.pp.bz2
+%dir %{_libexecdir}/maknae
 %{_libexecdir}/maknae/maknae-selinux-ports.sh
 %dir %{_datadir}/maknae
 %{_datadir}/maknae/bindings.yaml
@@ -522,6 +523,7 @@ fi
 
 %files -n maknae-launch
 %{_bindir}/maknae-launch
+%dir %{_libexecdir}/maknae
 %{_libexecdir}/maknae/maknae-confine
 %{_unitdir}/maknae-launch@.service
 %{_userunitdir}/maknae-launch.service

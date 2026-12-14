@@ -122,6 +122,15 @@ expect "an empty shipped list fails" fail "absent or empty" launch "$scratch/emp
 expect "an asset directory no package owns fails" fail "no package owns" \
   package_set_check "$scratch/launch.list" "$t/packaging/rpm" "$t/packaging/launch/packaged-binaries.txt"
 expect "a %files section the spec does not have fails" fail "" spec_files "$spec" maknae-nothing
+for pkg in "" maknae-launch; do
+  expect "shipped: ${pkg:-maknae} owns /usr/libexec/maknae" pass "dir check:" libexec_dir_check "$spec" "$pkg"
+done
+grep -vx '%dir %{_libexecdir}/maknae' "$spec" >"$scratch/spec.nolibexecdir"
+expect "a launch %files that ships maknae-confine without owning its directory fails" fail "without owning it" \
+  libexec_dir_check "$scratch/spec.nolibexecdir" maknae-launch
+expect "a main %files that ships the port helper without owning its directory fails" fail "without owning it" \
+  libexec_dir_check "$scratch/spec.nolibexecdir" ""
+expect "a %files section the spec does not have fails the dir check" fail "no %files" libexec_dir_check "$spec" maknae-nothing
 
 m="$t/packaging/launch/packaged-binaries.txt"
 [ "$(packaged_dir "$m" maknae-confine)" = /usr/libexec/maknae ] && [ "$(packaged_dir "$m" maknae-launch)" = /usr/bin ] \

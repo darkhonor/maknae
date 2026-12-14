@@ -35,15 +35,15 @@ join_continuations() {
 # $1=spec $2=subpackage, empty for the main package: the paths of that package's %files, one per
 # line, with the directory macros expanded. A section the spec does not have is an error.
 spec_files() {
-  awk -v h="%files${2:+ -n $2}" '
+  local section
+  section="$(spec_section "$1" "$2")" || return 1
+  awk '
     function rep(s, from, to,   i, o) {
       o = ""
       while ((i = index(s, from)) > 0) { o = o substr(s, 1, i - 1) to; s = substr(s, i + length(from)) }
       return o s
     }
-    $0 == h { on = 1; found = 1; next }
-    on && /^%(package|description|prep|build|install|check|clean|pre|post|preun|postun|pretrans|posttrans|files|changelog|verifyscript|trigger[a-z]*|filetrigger[a-z]*|transfiletrigger[a-z]*)([ \t]|$)/ { on = 0 }
-    on && NF && !/^#/ {
+    NF && !/^#/ {
       while (sub(/^%(dir|config|attr|ghost|doc|license|verify)(\([^)]*\))?[ \t]+/, "")) {}
       $0 = rep($0, "%{_bindir}", "/usr/bin"); $0 = rep($0, "%{_unitdir}", "/usr/lib/systemd/system"); $0 = rep($0, "%{_userunitdir}", "/usr/lib/systemd/user")
       $0 = rep($0, "%{_presetdir}", "/usr/lib/systemd/system-preset"); $0 = rep($0, "%{_sysusersdir}", "/usr/lib/sysusers.d")
@@ -51,8 +51,27 @@ spec_files() {
       $0 = rep($0, "%{_sysconfdir}", "/etc"); $0 = rep($0, "%{_localstatedir}", "/var")
       $0 = rep($0, "%{selinuxtype}", "targeted")
       print
-    }
+    }' <<<"$section"
+}
+
+# $1=spec $2=subpackage, empty for the main package: that package's %files lines as written.
+spec_section() {
+  awk -v h="%files${2:+ -n $2}" '
+    $0 == h { on = 1; found = 1; next }
+    on && /^%(package|description|prep|build|install|check|clean|pre|post|preun|postun|pretrans|posttrans|files|changelog|verifyscript|trigger[a-z]*|filetrigger[a-z]*|transfiletrigger[a-z]*)([ \t]|$)/ { on = 0 }
+    on
     END { exit !found }' "$1"
+}
+
+# $1=spec $2=subpackage: a package that ships a file in /usr/libexec/maknae owns that directory.
+libexec_dir_check() {
+  local section pkg="${2:-maknae}"
+  section="$(spec_section "$1" "$2")" || { echo "ERROR: the spec has no %files for $pkg" >&2; return 1; }
+  if grep -q '^%{_libexecdir}/maknae/' <<<"$section" && ! grep -qx '%dir %{_libexecdir}/maknae' <<<"$section"; then
+    echo "ERROR: package $pkg ships files in /usr/libexec/maknae without owning it (%dir %{_libexecdir}/maknae)" >&2
+    return 1
+  fi
+  echo "dir check: $pkg owns /usr/libexec/maknae where it ships into it"
 }
 
 # $1=the package's shipped paths, one per line $2=its asset directory $3=its binary manifest
