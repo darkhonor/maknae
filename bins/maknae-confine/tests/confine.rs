@@ -414,13 +414,12 @@ mod linux {
 
     const PROBE: &str = "sentinel-811-probe:";
     const REFUSAL: &str = "sentinel-811-refusal:";
-    const DEVICES: [&str; 6] = [
+    const DEVICES: [&str; 5] = [
         "/dev/null",
         "/dev/zero",
         "/dev/full",
         "/dev/tty",
         "/dev/pts",
-        "/dev/ptmx",
     ];
     const FS_V1: u64 = LANDLOCK_ACCESS_FS_EXECUTE
         | LANDLOCK_ACCESS_FS_WRITE_FILE

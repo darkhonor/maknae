@@ -10,13 +10,12 @@ use maknae_security::tool_launch;
 use std::path::PathBuf;
 
 const SCRATCH: [&str; 3] = ["/tmp", CONTAINER_HOME, "/dev/shm"];
-const DEVICES: [&str; 6] = [
+const DEVICES: [&str; 5] = [
     "/dev/null",
     "/dev/zero",
     "/dev/full",
     "/dev/tty",
     "/dev/pts",
-    "/dev/ptmx",
 ];
 
 pub fn compile(
@@ -186,8 +185,7 @@ mod tests {
                     "/dev/zero",
                     "/dev/full",
                     "/dev/tty",
-                    "/dev/pts",
-                    "/dev/ptmx"
+                    "/dev/pts"
                 ]
             );
         }
@@ -219,6 +217,58 @@ mod tests {
         assert_eq!(
             compile(&ob, LandlockMode::Required, false, None),
             Err(RenderRefusal::UnknownKey("sentinel-811-key".into()))
+        );
+    }
+
+    fn refusal(pairs: &[(&str, WireAttr)]) -> RenderRefusal {
+        compile(&launch(pairs), LandlockMode::Required, false, None).unwrap_err()
+    }
+
+    #[test]
+    fn an_obligation_that_is_not_a_tool_launch_refuses() {
+        let mut ob = launch(&[]);
+        ob.id = "sentinel-811-other".into();
+        assert_eq!(
+            compile(&ob, LandlockMode::Required, false, None),
+            Err(RenderRefusal::Malformed("id"))
+        );
+    }
+
+    #[test]
+    fn a_workspace_mode_without_a_root_refuses() {
+        assert_eq!(
+            refusal(&[("workspace.mode", s("rw"))]),
+            RenderRefusal::Workspace
+        );
+    }
+
+    #[test]
+    fn volume_lists_of_different_lengths_refuse() {
+        assert_eq!(
+            refusal(&[("volumes.name", l(&["sentinel-811-vol"]))]),
+            RenderRefusal::Volume
+        );
+    }
+
+    #[test]
+    fn a_volume_access_that_is_neither_rw_nor_ro_refuses() {
+        assert_eq!(
+            refusal(&[
+                ("task", s("sentinel-811-task")),
+                ("volumes.name", l(&["cache"])),
+                ("volumes.access", l(&["sentinel-811-access"])),
+                ("volumes.scope", l(&["task"])),
+                ("volumes.path", l(&["/sentinel-811-rw"])),
+            ]),
+            RenderRefusal::Volume
+        );
+    }
+
+    #[test]
+    fn an_ephemeral_path_that_is_not_a_list_refuses() {
+        assert_eq!(
+            refusal(&[("ephemeral.path", s("/sentinel-811-eph"))]),
+            RenderRefusal::Malformed("ephemeral.path")
         );
     }
 
