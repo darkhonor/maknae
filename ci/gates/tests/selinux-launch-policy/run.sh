@@ -177,7 +177,7 @@ done
 for p in entrypoint execute map; do has maknae_tool_t container_file_t file "$p"; done
 for p in entrypoint execute read map; do has maknae_tool_t maknae_confine_exec_t file "$p"; done
 for H in maknae_launch_t maknae_launch_user_t; do
-  for p in execute read; do has "$H" maknae_confine_exec_t file "$p"; done
+  for p in execute read ioctl; do has "$H" maknae_confine_exec_t file "$p"; done
   for p in write setattr unlink; do never "$H" maknae_confine_exec_t file "$p"; done
 done
 for t in maknae_launch_runtime_t maknae_launch_user_runtime_t; do

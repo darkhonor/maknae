@@ -305,7 +305,7 @@ allow maknae_tool_t self:tcp_socket { create connect setopt getopt read write ge
 allow maknae_tool_t self:udp_socket create;
 allow maknae_tool_t maknae_relay_port_t:tcp_socket name_connect;
 allow maknae_tool_t container_file_t:file { entrypoint execute execute_no_trans map };
-allow maknae_launch_domain maknae_confine_exec_t:file { getattr open read execute map };
+allow maknae_launch_domain maknae_confine_exec_t:file { getattr open read ioctl execute map };
 allow maknae_tool_t maknae_confine_exec_t:file { entrypoint getattr open read execute map };
 allow maknae_tool_t maknae_launch_runtime_type:file { getattr open read };
 container_manage_files(maknae_tool_t)
