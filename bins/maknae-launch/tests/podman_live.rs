@@ -4,14 +4,16 @@
 mod common;
 
 use common::{
-    fixture_store, missing_controllers, private, require_controllers, require_store_label,
-    runtime_paths, scratch, stat_label_problem, store_label_problem, FixtureRun, PAUSE,
+    confine_in, fixture_store, label, missing_controllers, private, require_controllers,
+    require_store_label, runtime_paths, scratch, stat_label_problem, store_label_problem,
+    FixtureRun, PAUSE,
 };
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
 use maknae_io::program::{command_clean, Program};
 use maknae_launch::boot::CONTROLLERS;
 use maknae_launch::podman::conf::{config_tree, spawn_env, ConfigEntry, SpawnDirs};
+use maknae_launch::podman::confine::compile;
 use maknae_launch::podman::render::{render, Baseline, Layout};
 use maknae_proto::{WireAttr, WireObligation};
 use std::collections::BTreeMap;
@@ -98,7 +100,7 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
     let b = dir.path().to_path_buf();
     let at = |rel: &str| -> PathBuf { b.join(rel) };
     for d in [
-        "config", "xdg", "tmp", "root", "runroot", "volumes", "empty.d", "ctx",
+        "config", "xdg", "tmp", "root", "runroot", "volumes", "empty.d", "ctx", "libexec", "placed",
     ] {
         fs::create_dir(at(d)).unwrap();
     }
@@ -116,6 +118,7 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
         empty_dir: at("empty.d"),
         conmon_pid: at("conmon.pid"),
         host_dirs: vec![at("root"), at("runroot"), fixture_store(), at("volumes")],
+        confine: confine_in(&at("libexec")),
     };
     let dirs = SpawnDirs {
         config: at("config"),
@@ -199,12 +202,21 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
         params,
         signature: None,
     };
+    let ruleset = at("placed/confine");
+    let spec = compile(&signed, Default::default(), false, None).unwrap();
+    fs::write(&ruleset, maknae_confine::encode(&spec).unwrap()).unwrap();
+    fs::set_permissions(&ruleset, fs::Permissions::from_mode(0o400)).unwrap();
+    label(&at("placed"), "container_file_t");
+    let placement = PlacementView {
+        dir: at("placed"),
+        ..PlacementView::default()
+    };
     let meta = fs::metadata(&b).unwrap();
     let argv = render(
         &signed,
         &Baseline::new(meta.uid(), meta.gid(), true),
         &layout,
-        &PlacementView::default(),
+        &placement,
         &MaskSet::default(),
         NAME,
         None,

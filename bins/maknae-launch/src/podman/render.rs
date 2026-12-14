@@ -7,6 +7,7 @@ use maknae_config::{
 };
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
+use maknae_proto::launch::confine::{CONFINE_PATH, RULESET_PATH};
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_proto::{WireAttr, WireObligation};
 use maknae_security::tool_launch;
@@ -20,9 +21,11 @@ pub const PIDS_LIMIT: u32 = 1024;
 pub const CONTAINER_HOME: &str = "/home/maknae";
 pub const CONTAINER_CREDENTIALS: &str = "/run/maknae/credentials";
 pub const CONTAINER_NETRC: &str = "/home/maknae/.netrc";
+pub const CONFINE_BINARY: &str = "/usr/libexec/maknae/maknae-confine";
+pub const RULESET_FILE: &str = "confine";
 const NO_NETWORK: &str = "none";
 
-pub const RESERVED: [&str; 7] = [
+pub const RESERVED: [&str; 8] = [
     "/proc",
     "/sys",
     "/dev",
@@ -30,6 +33,7 @@ pub const RESERVED: [&str; 7] = [
     CONTAINER_HOME,
     "/run/maknae",
     "/var/run",
+    "/.maknae",
 ];
 
 pub const RENDERED: [&str; 22] = [
@@ -133,6 +137,7 @@ pub struct Layout {
     pub empty_dir: PathBuf,
     pub conmon_pid: PathBuf,
     pub host_dirs: Vec<PathBuf>,
+    pub confine: PathBuf,
 }
 
 impl Layout {
@@ -672,7 +677,7 @@ fn baseline_args(base: &Baseline, layout: &Layout, name: &str, network: &str) ->
             format!("--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={}", base.tmp_size),
             format!("--tmpfs={CONTAINER_HOME}:rw,noexec,nosuid,nodev,mode=0700,U"),
             format!("--env=HOME={CONTAINER_HOME}"),
-            "--entrypoint=".into(),
+            format!("--entrypoint={CONFINE_PATH}"),
             "--image-volume=ignore".into(),
             "--no-healthcheck".into(),
             "--systemd=false".into(),
@@ -687,6 +692,25 @@ fn baseline_args(base: &Baseline, layout: &Layout, name: &str, network: &str) ->
     ]));
     args.extend(base.label.iter().map(OsString::from));
     args
+}
+
+/// `maknae-confine` and the launch's placed ruleset, each bound read-only under `/.maknae`.
+fn confine_args(
+    layout: &Layout,
+    placement: &PlacementView,
+) -> Result<[OsString; 2], RenderRefusal> {
+    let absolute = |p: &Path| p.to_str().is_some_and(plain_absolute);
+    if !absolute(&layout.confine) || !absolute(&placement.dir) {
+        return Err(RenderRefusal::Malformed("confine"));
+    }
+    Ok([
+        bind(&layout.confine, Path::new(CONFINE_PATH), "ro")?,
+        bind(
+            &placement.dir.join(RULESET_FILE),
+            Path::new(RULESET_PATH),
+            "ro",
+        )?,
+    ])
 }
 
 /// The `--network` value: none, or the launch's own internal network for a proxied tool.
@@ -728,6 +752,7 @@ pub fn render(
     let argv = p.list(tool_launch::ARGV)?;
     let mut args = global_args(layout)?;
     args.extend(baseline_args(base, layout, name, network));
+    args.extend(confine_args(layout, placement)?);
     match (p.str(tool_launch::STDIN_SHA256)?, &placement.stdin) {
         (Some(_), Some(_)) => args.push("--interactive".into()),
         (None, None) => {}
@@ -748,6 +773,7 @@ pub fn render(
         args.push(format!("--memory={}", memory_bytes(value)?).into());
     }
     args.push(image.into());
+    args.push("--".into());
     args.push(program.into());
     args.extend(argv.iter().map(OsString::from));
     Ok(args)
@@ -833,6 +859,16 @@ mod tests {
             empty_dir: "/run/maknae-launch/1000/empty.d".into(),
             conmon_pid: "/run/maknae-launch/1000/l-1/conmon.pid".into(),
             host_dirs: HOST_DIRS.iter().map(PathBuf::from).collect(),
+            confine: CONFINE_BINARY.into(),
+        }
+    }
+
+    const PLACED: &str = "/run/maknae-launch/1000/l-1/placed";
+
+    fn bare() -> PlacementView {
+        PlacementView {
+            dir: PLACED.into(),
+            ..PlacementView::default()
         }
     }
 
@@ -912,13 +948,7 @@ mod tests {
     }
 
     fn go(ob: &WireObligation) -> Result<Vec<String>, RenderRefusal> {
-        go_with(
-            ob,
-            &base(),
-            &layout(),
-            &PlacementView::default(),
-            &MaskSet::default(),
-        )
+        go_with(ob, &base(), &layout(), &bare(), &MaskSet::default())
     }
 
     fn go_with(
@@ -936,9 +966,17 @@ mod tests {
         args.iter().any(|a| a == want)
     }
 
-    fn volumes(args: &[String]) -> Vec<&str> {
+    fn all_volumes(args: &[String]) -> Vec<&str> {
         args.iter()
             .filter_map(|a| a.strip_prefix("--volume="))
+            .collect()
+    }
+
+    /// The binds of the launch itself, without the two under `/.maknae` every render carries.
+    fn volumes(args: &[String]) -> Vec<&str> {
+        all_volumes(args)
+            .into_iter()
+            .filter(|v| !v.contains(":/.maknae/"))
             .collect()
     }
 
@@ -953,7 +991,7 @@ mod tests {
 
     fn placed() -> PlacementView {
         PlacementView {
-            dir: "/run/maknae-launch/1000/l-1/placed".into(),
+            dir: PLACED.into(),
             env: Some("/run/maknae-launch/1000/l-1/placed/env".into()),
             credentials: Some("/run/maknae-launch/1000/l-1/placed/credentials".into()),
             netrc: Some("/run/maknae-launch/1000/l-1/placed/netrc".into()),
@@ -1003,17 +1041,12 @@ mod tests {
             &["workspace.root", "workspace.dev", "workspace.ino"],
         );
         vec![
-            (
-                launch(&[]),
-                base(),
-                PlacementView::default(),
-                MaskSet::default(),
-            ),
+            (launch(&[]), base(), bare(), MaskSet::default()),
             (launch(&[]), rootful.clone(), placed(), masks()),
             (shaped.clone(), base(), fed(), masks()),
             (shaped, rootful, fed(), MaskSet::default()),
             (rust_build(), base(), placed(), masks()),
-            (none, base(), PlacementView::default(), MaskSet::default()),
+            (none, base(), bare(), MaskSet::default()),
         ]
     }
 
@@ -1045,7 +1078,7 @@ mod tests {
             "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m",
             "--tmpfs=/home/maknae:rw,noexec,nosuid,nodev,mode=0700,U",
             "--env=HOME=/home/maknae",
-            "--entrypoint=",
+            "--entrypoint=/.maknae/maknae-confine",
             "--image-volume=ignore",
             "--no-healthcheck",
             "--systemd=false",
@@ -1061,9 +1094,12 @@ mod tests {
         let mut want = baseline_args(true);
         want.extend(
             [
+                "--volume=/usr/libexec/maknae/maknae-confine:/.maknae/maknae-confine:ro",
+                "--volume=/run/maknae-launch/1000/l-1/placed/confine:/.maknae/confine:ro",
                 "--volume=/home/alice/ws:/home/alice/ws:rw,noexec,nosuid,nodev",
                 "--workdir=/home/alice/ws",
                 &image(),
+                "--",
                 "cargo",
                 "build",
                 "--release",
@@ -1114,6 +1150,8 @@ mod tests {
         let mut want = baseline_args(true);
         want.extend(
             [
+                "--volume=/usr/libexec/maknae/maknae-confine:/.maknae/maknae-confine:ro",
+                "--volume=/run/maknae-launch/1000/l-1/placed/confine:/.maknae/confine:ro",
                 "--interactive",
                 "--volume=/home/alice/ws:/home/alice/ws:rw,noexec,nosuid,nodev",
                 "--volume=/run/maknae-launch/1000/empty.d:/home/alice/ws/secrets:ro",
@@ -1132,6 +1170,7 @@ mod tests {
                 "--cpus=2",
                 "--memory=536870912",
                 &image(),
+                "--",
                 "cargo",
                 "build",
                 "--release",
@@ -1139,6 +1178,90 @@ mod tests {
             .map(String::from),
         );
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn every_render_runs_the_tool_through_confine() {
+        for (ob, base, placement, masks) in fixtures() {
+            let got = go_with(&ob, &base, &layout(), &placement, &masks).unwrap();
+            let entry: Vec<&String> = got
+                .iter()
+                .filter(|a| a.starts_with("--entrypoint"))
+                .collect();
+            assert_eq!(entry, ["--entrypoint=/.maknae/maknae-confine"]);
+            let binary = "/usr/libexec/maknae/maknae-confine:/.maknae/maknae-confine:ro";
+            let ruleset = format!("{}/confine:/.maknae/confine:ro", placement.dir.display());
+            let mounted = all_volumes(&got);
+            assert_eq!(
+                mounted
+                    .iter()
+                    .filter(|v| v.contains(":/.maknae"))
+                    .collect::<Vec<_>>(),
+                [&binary, &ruleset.as_str()]
+            );
+            let at = got.iter().position(|a| *a == image()).unwrap();
+            let mut tool = vec!["--".to_string()];
+            tool.push(match ob.params.get("program") {
+                Some(WireAttr::Str(p)) => p.clone(),
+                other => panic!("{other:?}"),
+            });
+            match ob.params.get("argv") {
+                Some(WireAttr::List(argv)) => tool.extend(argv.iter().cloned()),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(got[at + 1..], tool[..]);
+        }
+        let moved = Layout {
+            confine: "/sentinel-811/maknae-confine".into(),
+            ..layout()
+        };
+        let got = go_with(&launch(&[]), &base(), &moved, &bare(), &MaskSet::default()).unwrap();
+        assert!(has(
+            &got,
+            "--volume=/sentinel-811/maknae-confine:/.maknae/maknae-confine:ro"
+        ));
+        for dir in ["", "relative/placed", "/run/../placed", "/run//placed"] {
+            let placement = PlacementView {
+                dir: dir.into(),
+                ..placed()
+            };
+            assert_eq!(
+                go_with(
+                    &launch(&[]),
+                    &base(),
+                    &layout(),
+                    &placement,
+                    &MaskSet::default()
+                ),
+                Err(RenderRefusal::Malformed("confine")),
+                "{dir:?}"
+            );
+            let layout = Layout {
+                confine: dir.into(),
+                ..layout()
+            };
+            assert_eq!(
+                go_with(&launch(&[]), &base(), &layout, &bare(), &MaskSet::default()),
+                Err(RenderRefusal::Malformed("confine")),
+                "{dir:?}"
+            );
+        }
+        let colon = PlacementView {
+            dir: "/run/sentinel-811:placed".into(),
+            ..placed()
+        };
+        assert_eq!(
+            go_with(
+                &launch(&[]),
+                &base(),
+                &layout(),
+                &colon,
+                &MaskSet::default()
+            ),
+            Err(RenderRefusal::Separator(
+                "/run/sentinel-811:placed/confine".into()
+            ))
+        );
     }
 
     #[test]
@@ -1210,7 +1333,7 @@ mod tests {
                     &launch(&[(key, s("type:spc_t"))]),
                     &labelled,
                     &layout(),
-                    &PlacementView::default(),
+                    &bare(),
                     &MaskSet::default(),
                 ),
                 Err(RenderRefusal::UnknownKey(key.into())),
@@ -1299,7 +1422,7 @@ mod tests {
             &launch(&[]),
             &rootful,
             &layout(),
-            &PlacementView::default(),
+            &bare(),
             &MaskSet::default(),
         )
         .unwrap();
@@ -1373,13 +1496,7 @@ mod tests {
             full,
         ] {
             assert_eq!(
-                go_with(
-                    &none(None),
-                    &base(),
-                    &layout(),
-                    &PlacementView::default(),
-                    &one
-                ),
+                go_with(&none(None), &base(), &layout(), &bare(), &one),
                 Err(RenderRefusal::Workspace),
                 "{one:?}"
             );
@@ -1449,13 +1566,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                go_with(
-                    &launch(&[]),
-                    &base(),
-                    &layout(),
-                    &PlacementView::default(),
-                    &masks
-                ),
+                go_with(&launch(&[]), &base(), &layout(), &bare(), &masks),
                 Err(RenderRefusal::Workspace),
                 "{masks:?}"
             );
@@ -1483,7 +1594,7 @@ mod tests {
             &launch(&[("network.via", s("maknae-proxy"))]),
             &base(),
             &layout(),
-            &PlacementView::default(),
+            &bare(),
             &MaskSet::default(),
             "maknae-l-1",
             network,
@@ -1548,7 +1659,7 @@ mod tests {
                 &launch(&[]),
                 &base(),
                 &layout(),
-                &PlacementView::default(),
+                &bare(),
                 &MaskSet::default(),
                 "maknae-l-1",
                 Some("maknae-00112233445566778899aabbccddeeff"),
@@ -1712,14 +1823,7 @@ mod tests {
 
     #[test]
     fn masks_render_as_empty_read_only_binds() {
-        let got = go_with(
-            &launch(&[]),
-            &base(),
-            &layout(),
-            &PlacementView::default(),
-            &masks(),
-        )
-        .unwrap();
+        let got = go_with(&launch(&[]), &base(), &layout(), &bare(), &masks()).unwrap();
         assert_eq!(
             volumes(&got),
             [
@@ -1949,6 +2053,9 @@ mod tests {
             "/dev",
             "/tmp",
             "/tmp/x",
+            "/.maknae",
+            "/.maknae/confine",
+            "/.maknae/maknae-confine",
         ] {
             let ob = one_volume("task", &[("task", s("t")), ("volumes.path", l(&[path]))]);
             assert_eq!(
@@ -1967,7 +2074,14 @@ mod tests {
             go(&launch(&[("ephemeral.path", l(&["/"]))])),
             Err(RenderRefusal::Volume)
         );
-        for path in ["/var/runner", "/home/maknaex", "/procs", "/opt/tmp"] {
+        for path in [
+            "/var/runner",
+            "/home/maknaex",
+            "/procs",
+            "/opt/tmp",
+            "/.maknaex",
+            "/maknae",
+        ] {
             assert!(
                 go(&launch(&[("ephemeral.path", l(&[path]))])).is_ok(),
                 "{path}"
@@ -1993,14 +2107,7 @@ mod tests {
                 ..MaskSet::default()
             };
             assert_eq!(
-                go_with(
-                    &launch(&[]),
-                    &base(),
-                    &layout(),
-                    &PlacementView::default(),
-                    &masks
-                )
-                .err(),
+                go_with(&launch(&[]), &base(), &layout(), &bare(), &masks).err(),
                 separator(&format!("{WS}/{hit}"))
             );
         }
@@ -2043,27 +2150,13 @@ mod tests {
             ..MaskSet::default()
         };
         assert_eq!(
-            go_with(
-                &launch(&[]),
-                &base(),
-                &odd,
-                &PlacementView::default(),
-                &masks
-            )
-            .err(),
+            go_with(&launch(&[]), &base(), &odd, &bare(), &masks).err(),
             separator("/run/e,f")
         );
         let mut store = layout();
         store.image_store = "/var/lib/a,b".into();
         assert_eq!(
-            go_with(
-                &launch(&[]),
-                &base(),
-                &store,
-                &PlacementView::default(),
-                &MaskSet::default()
-            )
-            .err(),
+            go_with(&launch(&[]), &base(), &store, &bare(), &MaskSet::default()).err(),
             separator("/var/lib/a,b")
         );
         let mut creds = placed();
@@ -2165,6 +2258,8 @@ mod tests {
             "/proc/body",
             "/dev/body",
             "/sys/body",
+            "/.maknae/confine",
+            "/.maknae/body",
             WS,
             "/home/alice/ws/body",
             "/home/alice",
@@ -2329,13 +2424,7 @@ mod tests {
             let mut l = layout();
             l.cgroup_parent = bad.into();
             assert_eq!(
-                go_with(
-                    &launch(&[]),
-                    &base(),
-                    &l,
-                    &PlacementView::default(),
-                    &MaskSet::default()
-                ),
+                go_with(&launch(&[]), &base(), &l, &bare(), &MaskSet::default()),
                 Err(RenderRefusal::Malformed("cgroup_parent")),
                 "{bad}"
             );
@@ -2415,7 +2504,10 @@ mod tests {
             Err(RenderRefusal::Malformed("argv"))
         );
         let bare = go(&without(launch(&[]), &["argv"])).unwrap();
-        assert_eq!(bare[bare.len() - 2..], [image(), "cargo".to_string()]);
+        assert_eq!(
+            bare[bare.len() - 3..],
+            [image(), "--".to_string(), "cargo".to_string()]
+        );
         assert_eq!(
             go(&launch(&[("stdin.sha256", WireAttr::Bool(true))])),
             Err(RenderRefusal::Malformed("stdin.sha256"))

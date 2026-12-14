@@ -6,6 +6,7 @@ use super::conf::{
     ConfigEntry, Roots, SpawnDirs, AUTH_FILE, CONFIG_DIR, COSIGN_AUTH_FILE, NO_AUTHS,
     PULL_CONTAINERS_CONF, TMP_DIR, XDG_DIR,
 };
+use super::confine::compile;
 use super::image::{ensure, policies, Store, Wanted};
 use super::network::{
     allocated, create_args, gateway_is, inspect_args, network_name, relay_args, remove_args,
@@ -15,7 +16,7 @@ use super::probe::cosign_present;
 use super::proxy::{check_listener, proxy_url, signed_proxy};
 use super::render::{
     global_args, image_by_digest, render, volume_dirs, Baseline, Layout, CONTAINER_CREDENTIALS,
-    CONTAINER_HOME, CONTAINER_NETRC,
+    CONTAINER_HOME, CONTAINER_NETRC, RULESET_FILE,
 };
 use super::runtime::{
     cosign_check, cosign_probed, launch_warnings, registry_drop_in, required, site_key, Checks,
@@ -26,6 +27,7 @@ use crate::boot::{CONTROLLERS, LAUNCHES, LAUNCH_CGROUP, RM_TIMEOUT};
 use crate::relay::READY;
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
 use maknae_config::{LaunchFile, PathGlob, Resolution, RuntimePaths, SiteKey};
+use maknae_confine::{Applied, ConfineRefusal};
 use maknae_io::cgroup::{CgroupOps, Signal};
 use maknae_io::container::Reached;
 use maknae_io::mask_walk::{MaskSet, MAX_WALK_ENTRIES};
@@ -33,6 +35,7 @@ use maknae_io::placement::{Placement, PlacementError, PlacementView};
 use maknae_io::program::Program;
 use maknae_io::{Anchor, IoError, IoKind, Zeroizing};
 use maknae_launch_gate::CutHandle;
+use maknae_proto::launch::confine::{CONFINE_PATH, RULESET_PATH};
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_proto::{WireAttr, WireObligation};
 use maknae_security::tool_launch;
@@ -448,6 +451,8 @@ pub struct Podman {
     pub proxy_uid: u32,
     pub listener_owner: fn(SocketAddr) -> io::Result<u32>,
     pub say: fn(&str),
+    pub confine: PathBuf,
+    pub landlock_abi: fn() -> io::Result<u32>,
     #[cfg(feature = "test-support")]
     pub switches: Switches,
 }
@@ -797,6 +802,7 @@ impl Podman {
             empty_dir: dir.join(EMPTY_DIR),
             conmon_pid: dir.join(CONMON_PID),
             host_dirs: self.places.host_dirs(),
+            confine: self.confine.clone(),
         };
         Ok(Launch {
             podman: Runner {
@@ -1106,6 +1112,36 @@ impl Podman {
         done.and(cleared)
     }
 
+    /// The launch's ruleset, refused here when `maknae-confine` would refuse it on this kernel.
+    fn ruleset(
+        &self,
+        site: &LaunchFile,
+        signed: &WireObligation,
+        hex: &str,
+    ) -> Result<Vec<u8>, TargetError> {
+        let spec = compile(signed, site.landlock, Self::proxied(signed)?, None)
+            .map_err(|_| TargetError::Render)?;
+        let refused = |why: String| {
+            (self.say)(&format!("maknae-launch: launch refused: {why}"));
+            TargetError::Runtime
+        };
+        let abi = (self.landlock_abi)()
+            .map_err(|e| refused(format!("the kernel's Landlock ABI cannot be read: {e}")))?;
+        match maknae_confine::plan(&spec, abi) {
+            Ok(Applied::Full) => {}
+            Ok(Applied::Recorded { missing, abi }) => (self.say)(&format!(
+                "maknae-launch: launch {hex}: runtime.landlock is recorded: this kernel's Landlock ABI {abi} lacks {missing}, so the tool runs without it and what follows it"
+            )),
+            Err(missing @ ConfineRefusal::Missing { .. }) => return Err(refused(missing.to_string())),
+            Err(ConfineRefusal::Spec(why)) => {
+                return Err(refused(format!(
+                    "maknae-confine would not start the tool on this host: {why}"
+                )))
+            }
+        }
+        maknae_confine::encode(&spec).map_err(|e| refused(e.to_string()))
+    }
+
     fn proxied(signed: &WireObligation) -> Result<bool, TargetError> {
         match str_param(signed, tool_launch::NETWORK_VIA, TargetError::Render)? {
             Some(VIA_PROXY) => Ok(true),
@@ -1268,9 +1304,12 @@ impl Podman {
                 }
             }
         }
+        let ruleset = view.dir.join(RULESET_FILE);
         for (placed, at) in [
-            (&view.credentials, CONTAINER_CREDENTIALS),
-            (&view.netrc, CONTAINER_NETRC),
+            (view.credentials.as_deref(), CONTAINER_CREDENTIALS),
+            (view.netrc.as_deref(), CONTAINER_NETRC),
+            (Some(ruleset.as_path()), RULESET_PATH),
+            (Some(launch.layout.confine.as_path()), CONFINE_PATH),
         ] {
             if let Some(placed) = placed {
                 if id(pid, Path::new(at))? != id(own, placed)? {
@@ -1299,6 +1338,7 @@ impl Podman {
         for warning in launch_warnings(&site) {
             eprintln!("maknae-launch: warning: {warning}");
         }
+        let ruleset = self.ruleset(&site, req.signed, hex)?;
         self.at(Step::DropIn, cut).await?;
         let drop_ins = DropIns {
             dir: &self.drop_ins,
@@ -1337,6 +1377,9 @@ impl Podman {
         }
         self.at(Step::Inputs, cut).await?;
         Self::fill(placement, req, tool_proxy.as_ref())?;
+        placement
+            .add_read_only_file(Path::new(RULESET_FILE), &ruleset)
+            .map_err(|_| TargetError::Placement)?;
         let view = placement.view();
         self.at(Step::Render, cut).await?;
         let create = render(
@@ -1449,6 +1492,7 @@ mod tests {
     use maknae_io::{AnchorRequired, MaknaeSecretBytes, RamLocks, StrategyPref, Zeroizing};
     use maknae_launch_gate::suite::{rig, Rig};
     use maknae_launch_gate::{Admitted, Gate, LaunchInputs};
+    use maknae_proto::launch::confine::LandlockMode;
     use maknae_proto::launch::VIA_PROXY;
     use maknae_proto::{InvocationId, LaunchSeq, LauncherId};
     use std::collections::BTreeMap;
@@ -1595,6 +1639,8 @@ mod tests {
         let state = rig.work_dir("state");
         let places = Places::open(&private(&runtime), &runtime, &private(&state), &state).unwrap();
         let keys = rig.work_dir("keys");
+        let confine = rig.work_dir("libexec").join("maknae-confine");
+        std::fs::write(&confine, b"sentinel-811-confine").unwrap();
         std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(keys.join("site.pub"), KEY).unwrap();
         std::fs::set_permissions(
@@ -1757,6 +1803,8 @@ mod tests {
             proxy_uid: PROXY_UID,
             listener_owner: |_| Ok(PROXY_UID),
             say: |line| SAID.lock().unwrap().push(line.to_owned()),
+            confine,
+            landlock_abi: || Ok(6),
             #[cfg(feature = "test-support")]
             switches: Switches::default(),
         };
@@ -2128,6 +2176,8 @@ mod tests {
         let mut want = vec![
             PathBuf::from(CONTAINER_HOME),
             PathBuf::from(CONTAINER_CREDENTIALS),
+            PathBuf::from(RULESET_PATH),
+            PathBuf::from(CONFINE_PATH),
             PathBuf::from("/tmp"),
             b.ws.clone(),
             b.ws.join(".env"),
@@ -2695,7 +2745,17 @@ mod tests {
         type Swap = fn(&Bench) -> (PathBuf, PathBuf);
         type Mounted = fn() -> BTreeSet<u64>;
         let unmounted: Mounted = stand_in_unmounted;
-        let cases: [(&str, Swap, Mounted); 8] = [
+        let cases: [(&str, Swap, Mounted); 10] = [
+            (
+                "ruleset",
+                |b| (RULESET_PATH.into(), b.ws.join(".env")),
+                unmounted,
+            ),
+            (
+                "confine",
+                |b| (CONFINE_PATH.into(), b.ws.join(".env")),
+                unmounted,
+            ),
             (
                 "workspace",
                 |b| (b.ws.clone(), b.rig.work_dir("elsewhere")),
@@ -2738,6 +2798,112 @@ mod tests {
             assert_eq!(refused(&b, &r).await, TargetError::Mount, "{what}");
             assert!(!b.verbs().iter().any(|v| v == "start"), "{what}");
             b.assert_ended();
+        }
+    }
+
+    fn said_for(hex: &str) -> Vec<String> {
+        SAID.lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains(hex) || l.contains("Landlock"))
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recorded_mode_is_journalled_by_the_helper() {
+        let mut b = bench();
+        b.id = 81;
+        b.podman.landlock_abi = || Ok(0);
+        b.site().landlock = LandlockMode::Recorded;
+        let r = b.request(&[], false);
+        let _running = b.start(&r).await.unwrap();
+        let line = format!(
+            "maknae-launch: launch {}: runtime.landlock is recorded: this kernel's Landlock ABI 0 lacks landlock, so the tool runs without it and what follows it",
+            b.hex()
+        );
+        assert!(
+            said_for(&b.hex()).contains(&line),
+            "{:?}",
+            said_for(&b.hex())
+        );
+        let placed = std::fs::read(b.dir().join(RULESET_FILE)).unwrap();
+        assert_eq!(
+            maknae_confine::decode(&placed).unwrap().landlock,
+            LandlockMode::Recorded
+        );
+        assert!(b.verbs().iter().any(|v| v == "start"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kernel_with_every_feature_journals_nothing() {
+        let mut b = bench();
+        b.id = 82;
+        b.site().landlock = LandlockMode::Recorded;
+        let r = b.request(&[], false);
+        let _running = b.start(&r).await.unwrap();
+        let hex = b.hex();
+        assert!(
+            !SAID.lock().unwrap().iter().any(|l| l.contains(&hex)),
+            "{:?}",
+            said_for(&hex)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kernel_lacking_a_required_feature_refuses_before_anything_runs() {
+        type Abi = fn() -> io::Result<u32>;
+        let cases: [(Abi, u32, &str); 2] = [(|| Ok(0), 0, "landlock"), (|| Ok(5), 5, "scoping")];
+        for (stub, abi, feature) in cases {
+            let mut b = bench();
+            b.id = 83;
+            b.podman.landlock_abi = stub;
+            let r = b.request(&[], true);
+            assert_eq!(refused(&b, &r).await, TargetError::Runtime, "{abi}");
+            assert_eq!(b.exec.calls(), [], "{abi}");
+            assert!(!b.dir().exists(), "{abi}");
+            let line = format!("maknae-launch: launch refused: this kernel's Landlock ABI {abi} lacks {feature}, which the ruleset requires");
+            assert!(SAID.lock().unwrap().contains(&line), "{line}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_landlock_abi_refuses() {
+        let mut b = bench();
+        b.id = 84;
+        b.podman.landlock_abi = || Err(io::Error::other("sentinel-811-abi"));
+        let r = b.request(&[], false);
+        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert_eq!(b.exec.calls(), []);
+        assert!(SAID.lock().unwrap().iter().any(|l| l
+            == "maknae-launch: launch refused: the kernel's Landlock ABI cannot be read: sentinel-811-abi"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ruleset_is_placed_read_only_and_bound_under_maknae() {
+        for (proxied, ports) in [(false, vec![]), (true, vec![RELAY_PORT])] {
+            let mut b = bench();
+            b.id = 85;
+            let via: &[(&str, WireAttr)] = match proxied {
+                true => &[(tool_launch::NETWORK_VIA, WireAttr::Str(VIA_PROXY.into()))],
+                false => &[],
+            };
+            let r = b.request(via, false);
+            let _running = b.start(&r).await.unwrap();
+            let at = b.dir().join(RULESET_FILE);
+            assert_eq!(
+                std::fs::metadata(&at).unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+            let placed = maknae_confine::decode(&std::fs::read(&at).unwrap()).unwrap();
+            let want = compile(&r.signed, LandlockMode::Required, proxied, None).unwrap();
+            assert_eq!(placed, want);
+            assert_eq!(placed.tcp_connect, ports);
+            let create = b.call("create").args;
+            let mounts = mounts_of(&create);
+            assert_eq!(mounts[Path::new(RULESET_PATH)], at);
+            assert_eq!(mounts[Path::new(CONFINE_PATH)], b.podman.confine);
+            assert!(create.contains(&OsString::from("--entrypoint=/.maknae/maknae-confine")));
         }
     }
 

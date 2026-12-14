@@ -115,6 +115,46 @@ pub fn fixture_store() -> PathBuf {
     fixture_cache().join("store")
 }
 
+/// The static `maknae-confine` the live suites bind into each container: `MAKNAE_CONFINE`, or
+/// the musl release build in this workspace's target directory.
+pub fn confine_built() -> PathBuf {
+    let built = std::env::var_os("MAKNAE_CONFINE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "../../target/{}-unknown-linux-musl/release/maknae-confine",
+                std::env::consts::ARCH
+            ))
+        });
+    assert!(
+        built.is_file(),
+        "{} is absent: build it with `cargo build --release --target {}-unknown-linux-musl -p maknae-confine`, or set MAKNAE_CONFINE",
+        built.display(),
+        std::env::consts::ARCH
+    );
+    built
+}
+
+/// Whether this kernel has Landlock; a test that needs it skips, saying why, when it has not.
+pub fn landlock_or_skip(test: &str) -> bool {
+    let listed = fs::read_to_string("/sys/kernel/security/lsm")
+        .map(|l| l.trim().split(',').any(|m| m == "landlock"))
+        .unwrap_or(false);
+    if !listed {
+        eprintln!("skipping {test}: /sys/kernel/security/lsm does not list landlock");
+    }
+    listed
+}
+
+/// A copy of [`confine_built`] in `dir`, which a container may execute.
+pub fn confine_in(dir: &Path) -> PathBuf {
+    let at = dir.join("maknae-confine");
+    fs::copy(confine_built(), &at).unwrap();
+    fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).unwrap();
+    label(&at, "container_file_t");
+    at
+}
+
 pub fn label(path: &Path, label: &str) {
     if !Path::new("/sys/fs/selinux/enforce").exists() {
         return;

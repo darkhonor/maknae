@@ -316,12 +316,16 @@ mod tests {
             empty_dir: "/r/empty.d".into(),
             conmon_pid: "/r/conmon.pid".into(),
             host_dirs: Vec::new(),
+            confine: "/r/maknae-confine".into(),
         };
         let args: Vec<String> = render(
             &ob,
             &Baseline::new(1000, 1001, true),
             &layout,
-            &PlacementView::default(),
+            &PlacementView {
+                dir: "/r/placed".into(),
+                ..PlacementView::default()
+            },
             &MaskSet::default(),
             "maknae-l-1",
             None,
@@ -359,6 +363,13 @@ mod tests {
             .collect();
         assert_eq!(write, rw);
         assert_eq!(rw.len(), 3);
+        let (confine, ro): (BTreeSet<String>, BTreeSet<String>) =
+            ro.into_iter().partition(|d| d.starts_with("/.maknae/"));
+        assert_eq!(
+            confine,
+            BTreeSet::from(["/.maknae/confine".into(), "/.maknae/maknae-confine".into()])
+        );
+        assert_eq!(paths(&spec.read_exec), ["/"]);
         for dst in &ro {
             assert!(spec.read.contains(&PathBuf::from(dst)), "{dst}");
         }

@@ -1045,6 +1045,8 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         proxy_uid,
         listener_owner: maknae_io::tcp_owner::listener_owner_uid,
         say: |line| eprintln!("{line}"),
+        confine: common::confine_in(&state_path),
+        landlock_abi: maknae_io::landlock_abi,
         switches: Switches::default(),
     });
     booted.listener.set_nonblocking(true).unwrap();
