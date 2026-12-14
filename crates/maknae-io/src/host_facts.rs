@@ -40,10 +40,27 @@ pub fn now_unix() -> Result<u64, String> {
     now_since_epoch().map(|d| d.as_secs())
 }
 
+/// The Landlock ABI version this kernel offers, or `0` when it has none or Landlock is off.
+#[cfg(target_os = "linux")]
+pub fn landlock_abi() -> io::Result<u32> {
+    maknae_sys::confine::landlock_abi()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_landlock_abi_is_the_kernels() {
+        let abi = landlock_abi().unwrap();
+        assert_eq!(abi, maknae_sys::confine::landlock_abi().unwrap());
+        let lsm = std::fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
+        if lsm.split(',').any(|m| m.trim() == "landlock") {
+            assert!(abi >= 2, "this kernel lists Landlock; its ABI is {abi}");
+        }
+    }
 
     fn private_dir() -> tempfile::TempDir {
         let d = tempfile::tempdir().expect("tempdir");
