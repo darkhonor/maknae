@@ -76,8 +76,8 @@ fn handled_fs(abi: u32) -> u64 {
 }
 
 fn open(path: &Path) -> Result<Option<(OwnedFd, bool)>, ConfineRefusal> {
-    let fd = match maknae_io::open_path_only(path) {
-        Ok(fd) => fd,
+    let (fd, kind) = match maknae_io::open_path_only(path) {
+        Ok(opened) => opened,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
             return Err(spec_err(format!(
@@ -87,14 +87,7 @@ fn open(path: &Path) -> Result<Option<(OwnedFd, bool)>, ConfineRefusal> {
         }
         Err(e) => return os(&format!("cannot open {}", path.display()), Err(e)),
     };
-    let st = os(
-        &format!("cannot stat {}", path.display()),
-        nix::sys::stat::fstat(&fd),
-    )?;
-    Ok(Some((
-        fd,
-        st.st_mode & nix::libc::S_IFMT == nix::libc::S_IFDIR,
-    )))
+    Ok(Some((fd, kind == maknae_io::Kind::Dir)))
 }
 
 /// The Landlock rules `spec` compiles to on ABI `abi`, or `None` when the kernel has no

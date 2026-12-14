@@ -211,10 +211,12 @@ pub fn open_path_for_delegation(path: &std::path::Path) -> std::io::Result<Owned
 }
 
 /// A location-only descriptor for the absolute `path` (`O_PATH|O_CLOEXEC`) that follows no
-/// symbolic link: a link anywhere on the path is `ELOOP`.
+/// symbolic link, and the kind of what it names: a link anywhere on the path is `ELOOP`.
 #[cfg(target_os = "linux")]
-pub fn open_path_only(path: &std::path::Path) -> std::io::Result<OwnedFd> {
-    crate::syscall::open_path_only(path).map_err(Into::into)
+pub fn open_path_only(path: &std::path::Path) -> std::io::Result<(OwnedFd, crate::Kind)> {
+    let fd = crate::syscall::open_path_only(path)?;
+    let st = crate::syscall::fstat(&fd)?;
+    Ok((fd, crate::dir::kind_of_mode(st.st_mode)))
 }
 
 /// The subject's own open for `fs.stat`: the final component is never followed, so a
@@ -640,6 +642,24 @@ mod tests {
             Err(Errno::EACCES),
             "only ENOSYS and EPERM fall back"
         );
+        for (p, want) in [
+            (&root, crate::Kind::Dir),
+            (&dir, crate::Kind::Dir),
+            (&real, crate::Kind::File),
+        ] {
+            let (fd, kind) = open_path_only(p).unwrap();
+            assert_eq!(kind, want, "{}", p.display());
+            let st = nix::sys::stat::fstat(&fd).unwrap();
+            assert_eq!(
+                crate::dir::kind_of_mode(st.st_mode),
+                want,
+                "{}",
+                p.display()
+            );
+        }
+        let fifo = d.path().join("sentinel-811-fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert_eq!(open_path_only(&fifo).unwrap().1, crate::Kind::Other);
         assert_eq!(
             open_path_only(&below).unwrap_err().raw_os_error(),
             Some(nix::libc::ELOOP)
