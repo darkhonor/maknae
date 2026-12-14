@@ -110,7 +110,7 @@ pub enum EnrollError {
     /// interactive prompt returned empty).
     MissingToken,
     /// `--vault-addr` could not be parsed into a host:port to reachability-probe.
-    InvalidVaultAddr(String),
+    InvalidVaultAddr,
     /// `--approle-mount` / `--pki-int-mount` failed the mount shape check
     /// (#240b). Its own variant: the message names the flag, never
     /// `--vault-addr`.
@@ -312,9 +312,10 @@ impl std::fmt::Display for EnrollError {
                 write!(f, "no hardware root of trust available: {detail}")
             }
             EnrollError::MissingToken => write!(f, "no Vault token supplied"),
-            EnrollError::InvalidVaultAddr(addr) => {
-                write!(f, "cannot parse --vault-addr {addr:?} as host:port")
-            }
+            EnrollError::InvalidVaultAddr => write!(
+                f,
+                "--vault-addr must be https://<host>:<port>, with no user name or password"
+            ),
             EnrollError::InvalidVaultMount(msg) => write!(f, "invalid Vault mount: {msg}"),
             EnrollError::InvalidVaultLayout(msg) => write!(f, "invalid Vault setting: {msg}"),
             EnrollError::UnsupportedDistribution => write!(
@@ -1201,7 +1202,9 @@ fn parse_state_accessors(text: &str) -> Result<Vec<(String, String)>, EnrollErro
 fn parse_host_port(addr: &str) -> Option<(String, u16)> {
     let rest = addr.strip_prefix("https://")?;
     let hostport = rest.split(['/', '?', '#']).next()?;
-    let hostport = hostport.rsplit('@').next()?;
+    if hostport.contains('@') {
+        return None;
+    }
     let (host, port) = hostport.rsplit_once(':')?;
     if host.is_empty() {
         return None;
@@ -1230,8 +1233,7 @@ fn label_vault_port(
     selinux: bool,
     label: impl FnOnce(u16) -> std::io::Result<std::process::Output>,
 ) -> Result<(), EnrollError> {
-    let (_, port) =
-        parse_host_port(addr).ok_or_else(|| EnrollError::InvalidVaultAddr(addr.to_string()))?;
+    let (_, port) = parse_host_port(addr).ok_or(EnrollError::InvalidVaultAddr)?;
     if !selinux {
         return Ok(());
     }
@@ -1251,25 +1253,25 @@ fn label_vault_port(
 
 fn check_vault_reachable(addr: &str) -> Result<(), EnrollError> {
     use std::net::ToSocketAddrs;
-    let (host, port) =
-        parse_host_port(addr).ok_or_else(|| EnrollError::InvalidVaultAddr(addr.to_string()))?;
+    let (host, port) = parse_host_port(addr).ok_or(EnrollError::InvalidVaultAddr)?;
+    let at = format!("{host}:{port}");
     let resolved =
         (host.as_str(), port)
             .to_socket_addrs()
             .map_err(|e| EnrollError::VaultUnreachable {
-                addr: addr.to_string(),
+                addr: at.clone(),
                 detail: e.to_string(),
             })?;
     let target = resolved
         .into_iter()
         .next()
         .ok_or_else(|| EnrollError::VaultUnreachable {
-            addr: addr.to_string(),
+            addr: at.clone(),
             detail: "no addresses resolved".to_string(),
         })?;
     std::net::TcpStream::connect_timeout(&target, std::time::Duration::from_secs(5)).map_err(
         |e| EnrollError::VaultUnreachable {
-            addr: addr.to_string(),
+            addr: at.clone(),
             detail: e.to_string(),
         },
     )?;
@@ -3820,6 +3822,24 @@ mod tests {
     // ---- parse_host_port (reachability probe, pure) ------------------------
 
     #[test]
+    fn a_vault_addr_with_a_password_is_refused_without_echoing_it() {
+        assert_eq!(
+            parse_host_port("https://u:SENTINEL839@vault.example:8200"),
+            None
+        );
+        let err = check_vault_reachable("https://u:SENTINEL839@127.0.0.1:1").unwrap_err();
+        assert!(matches!(err, EnrollError::InvalidVaultAddr));
+        assert!(!err.to_string().contains("SENTINEL839"), "{err}");
+        let err = check_vault_reachable("https://127.0.0.1:1/SENTINEL839").unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("cannot reach Vault at 127.0.0.1:1: "),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("SENTINEL839"), "{err}");
+    }
+
+    #[test]
     fn parse_host_port_https_with_port() {
         assert_eq!(
             parse_host_port("https://vault.example:8200"),
@@ -3828,10 +3848,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_host_port_ignores_path_and_userinfo() {
+    fn parse_host_port_ignores_the_path_and_refuses_userinfo() {
+        assert_eq!(
+            parse_host_port("https://vault.example:8200/v1/sys/health"),
+            Some(("vault.example".to_string(), 8200))
+        );
         assert_eq!(
             parse_host_port("https://user@vault.example:8200/v1/sys/health"),
-            Some(("vault.example".to_string(), 8200))
+            None
         );
     }
 
@@ -4511,7 +4535,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             label_vault_port("https://vault.example", false, |_| panic!("invalid first")),
-            Err(EnrollError::InvalidVaultAddr(_))
+            Err(EnrollError::InvalidVaultAddr)
         ));
     }
 

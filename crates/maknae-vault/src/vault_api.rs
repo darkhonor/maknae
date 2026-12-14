@@ -27,7 +27,7 @@ pub struct VaultApi {
 fn transport(op: VaultOp, e: reqwest::Error) -> VaultError {
     VaultError::VaultTransport {
         op: op.as_str(),
-        detail: e.without_url().to_string(),
+        detail: crate::error_chain(&e),
     }
 }
 

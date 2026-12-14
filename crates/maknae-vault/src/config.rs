@@ -326,13 +326,18 @@ pub fn validate_vault_addr(addr: &str) -> Result<(), VaultError> {
     // empirically: "https://", "https://:8200", and "https://user@:9" all fail to parse
     // with "empty host". So once parse succeeds AND the scheme is https, a host is
     // guaranteed; a separate empty-host branch would be unreachable (and untestable).
-    let url =
-        url::Url::parse(addr).map_err(|e| VaultError::InvalidAddr(format!("{addr:?}: {e}")))?;
+    let url = url::Url::parse(addr)
+        .map_err(|e| VaultError::InvalidAddr(format!("the Vault address is not a URL: {e}")))?;
     if url.scheme() != "https" {
         return Err(VaultError::InvalidAddr(format!(
-            "{addr:?}: scheme must be https (got {:?}) — plaintext would disclose credentials",
+            "scheme must be https (got {:?}) — plaintext would disclose credentials",
             url.scheme()
         )));
+    }
+    if addr.contains('@') {
+        return Err(VaultError::InvalidAddr(
+            "the Vault address must not carry userinfo".into(),
+        ));
     }
     Ok(())
 }
@@ -619,6 +624,14 @@ mod tests {
     #[test]
     fn validate_vault_addr_guard() {
         assert!(validate_vault_addr("https://v.example:8200").is_ok());
+        for bad in [
+            "https://u:SENTINEL839@v.example:8200",
+            "http://u:SENTINEL839@v.example:8200",
+            "not a url SENTINEL839",
+        ] {
+            let err = validate_vault_addr(bad).unwrap_err().to_string();
+            assert!(!err.contains("SENTINEL839"), "{err}");
+        }
         // Plaintext http:// — would disclose the SecretID / Vault token.
         assert!(matches!(
             validate_vault_addr("http://v.example:8200"),

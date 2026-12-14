@@ -72,7 +72,7 @@ pub(crate) fn agent_wants_launch(uid: u32) -> String {
 pub(crate) fn launch_binds_agent(agent: &AgentId, home: &str) -> String {
     let id = agent.as_str();
     format!(
-        "[Unit]\nBindsTo={}\nRequires=maknae-agent-fence@{id}.service\nAfter=maknae-agent-fence@{id}.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths={home}\nEnvironment=MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent {id}\n",
+        "[Unit]\nBindsTo={}\nRequires=maknae-agent-fence@{id}.service\nAfter=maknae-agent-fence@{id}.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths={home}\nEnvironment=\"MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent {id}\"\n",
         unit_name(agent)
     )
 }
@@ -839,14 +839,35 @@ mod tests {
             "After=maknae-agent-fence@hobi.service",
             "Restart=always",
             "StartLimitBurst=5",
-            "Environment=MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi",
+            "Environment=\"MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi\"",
         ] {
             assert!(d.contains(line), "{line}");
         }
         assert_eq!(
             d,
-            "[Unit]\nBindsTo=maknae-agent@hobi.service\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths=/home/hobi-svc\nEnvironment=MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi\n"
+            "[Unit]\nBindsTo=maknae-agent@hobi.service\nRequires=maknae-agent-fence@hobi.service\nAfter=maknae-agent-fence@hobi.service\nStartLimitIntervalSec=600\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=10s\nReadWritePaths=/home/hobi-svc\nEnvironment=\"MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent hobi\"\n"
         );
+    }
+
+    #[test]
+    fn an_environment_value_with_a_space_is_one_quoted_assignment() {
+        let rendered = launch_binds_agent(&hobi(), "/home/hobi-svc");
+        for text in [
+            rendered.as_str(),
+            LAUNCH_UNIT,
+            DEB_RUNTIME,
+            DEB_RUNTIME_UNIT,
+        ] {
+            for value in text.lines().filter_map(|l| l.strip_prefix("Environment=")) {
+                if value.contains(char::is_whitespace) {
+                    let inner = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+                    assert!(
+                        inner.is_some_and(|v| !v.contains('"')),
+                        "systemd splits {value:?} into several assignments"
+                    );
+                }
+            }
+        }
     }
 
     const LAUNCH_UNIT: &str = include_str!("../../../../packaging/launch/maknae-launch@.service");

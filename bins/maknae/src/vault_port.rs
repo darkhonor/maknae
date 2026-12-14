@@ -27,9 +27,9 @@ pub(crate) fn port(doc: &Document) -> Result<u16, String> {
     }
     .ok_or("maknae.yaml has no vault.addr")?;
     match maknae_vault::vault_host_port(addr) {
-        Ok((_, 0)) => Err(format!("vault.addr {addr:?}: port 0 is not a port")),
+        Ok((_, 0)) => Err("vault.addr: port 0 is not a port".to_string()),
         Ok((_, port)) => Ok(port),
-        Err(e) => Err(format!("vault.addr {addr:?}: {e}")),
+        Err(e) => Err(format!("vault.addr: {e}")),
     }
 }
 
@@ -80,6 +80,8 @@ mod tests {
         assert_eq!(at("https://vault.example"), Ok(443));
         assert!(at("http://vault.example:8200").is_err());
         assert!(at("https://vault.example:0").is_err());
+        let err = at("https://u:SENTINEL839@vault.example:8200").unwrap_err();
+        assert!(!err.contains("SENTINEL839"), "{err}");
     }
 
     #[test]
