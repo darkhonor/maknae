@@ -12,8 +12,10 @@ set -euo pipefail
 packaged_binaries() {
     local root="$1" manifest="${2:-$1/packaging/common/packaged-binaries.txt}"
     [ -s "$manifest" ] || { echo "ERROR: $manifest is absent or empty" >&2; return 1; }
-    local names
-    names="$(grep -vE '^[[:space:]]*(#|$)' "$manifest")"
+    local names bad
+    bad="$(awk '!/^[[:space:]]*(#|$)/ && (NF > 2 || (NF == 2 && $2 !~ /^\/usr\/[a-z]+(\/[a-z-]+)*$/))' "$manifest")"
+    [ -z "$bad" ] || { echo "ERROR: $manifest: not '<binary> [<install directory>]': $bad" >&2; return 1; }
+    names="$(awk '!/^[[:space:]]*(#|$)/ {print $1}' "$manifest")"
     [ -n "$names" ] || { echo "ERROR: $manifest declares no binaries" >&2; return 1; }
 
     # Every declared binary must be a real bin TARGET of this workspace.
@@ -33,6 +35,11 @@ print('\n'.join(sorted({t['name'] for p in m['packages'] for t in p['targets'] i
         }
     done
     printf '%s\n' $names
+}
+
+# $1=manifest $2=binary: the directory its package installs it in.
+packaged_dir() {
+    awk -v b="$2" '!/^[[:space:]]*(#|$)/ && $1 == b { print (NF == 2 ? $2 : "/usr/bin"); f = 1 } END { exit !f }' "$1"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

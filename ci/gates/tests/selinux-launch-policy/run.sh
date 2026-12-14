@@ -49,8 +49,8 @@ out="$(install "$scratch/clean" 0)" || die "the module does not install into the
 pol="$(ls "$root/etc/selinux/$store/policy/policy."* | sort -V | tail -1)"
 [ -f "$pol" ] || die "the scratch store wrote no binary policy"
 
-want_types='maknae_launch_etc_t maknae_launch_exec_t maknae_launch_runtime_t maknae_launch_sock_t maknae_launch_state_t maknae_launch_t maknae_launch_tmpfs_t maknae_launch_user_runtime_t maknae_launch_user_sock_t maknae_launch_user_state_t maknae_launch_user_t maknae_relay_port_t'
-got_types="$(seinfo "$pol" -t | awk '$1 ~ /^maknae_(launch|relay)/ {print $1}' | sort | tr '\n' ' ' | sed 's/ $//')"
+want_types='maknae_confine_exec_t maknae_launch_etc_t maknae_launch_exec_t maknae_launch_runtime_t maknae_launch_sock_t maknae_launch_state_t maknae_launch_t maknae_launch_tmpfs_t maknae_launch_user_runtime_t maknae_launch_user_sock_t maknae_launch_user_state_t maknae_launch_user_t maknae_relay_port_t'
+got_types="$(seinfo "$pol" -t | awk '$1 ~ /^maknae_(launch|relay|confine)/ {print $1}' | sort | tr '\n' ' ' | sed 's/ $//')"
 [ "$got_types" = "$want_types" ] && ok "the module declares exactly: $want_types" \
   || bad "the module's types are '$got_types', not '$want_types'"
 for H in maknae_launch_t maknae_launch_user_t; do
@@ -175,6 +175,17 @@ for d in staff_t user_t; do
   never "$d" maknae_launch_t unix_stream_socket connectto
 done
 for p in entrypoint execute map; do has maknae_tool_t container_file_t file "$p"; done
+for p in entrypoint execute read map; do has maknae_tool_t maknae_confine_exec_t file "$p"; done
+for H in maknae_launch_t maknae_launch_user_t; do
+  for p in execute read; do has "$H" maknae_confine_exec_t file "$p"; done
+  for p in write setattr unlink; do never "$H" maknae_confine_exec_t file "$p"; done
+done
+for t in maknae_launch_runtime_t maknae_launch_user_runtime_t; do
+  has maknae_tool_t "$t" file read
+  for p in write append setattr unlink; do never maknae_tool_t "$t" file "$p"; done
+done
+for p in write append setattr unlink; do never maknae_tool_t maknae_confine_exec_t file "$p"; done
+for t in maknae_launch_state_t maknae_launch_user_state_t maknae_launch_etc_t maknae_launch_sock_t; do never maknae_tool_t "$t" file read; done
 for p in create write unlink; do has maknae_tool_t container_file_t file "$p"; done
 for H in maknae_launch_t maknae_launch_user_t; do
   for p in read write; do has maknae_tool_t "$H" fifo_file "$p"; done
@@ -341,6 +352,8 @@ while read -r path want; do
   [ "$got" = "$want" ] && ok "$path is $want" || bad "$path is '$got', not $want"
 done <<'PATHS'
 /usr/bin/maknae-launch maknae_launch_exec_t
+/usr/libexec/maknae/maknae-confine maknae_confine_exec_t
+/usr/libexec/maknae/maknae-selinux-ports.sh bin_t
 /etc/maknae-launch maknae_launch_etc_t
 /etc/maknae-launch/launch.yaml maknae_launch_etc_t
 /etc/maknae-launch/keys/site.pub maknae_launch_etc_t
@@ -398,6 +411,9 @@ violation tmpfs-write 'allow maknae_agentd_t maknae_launch_tmpfs_t:file write;' 
 violation launch-transition 'gen_require(` type unconfined_t; '"'"') allow maknae_launch_t unconfined_t:process transition;' maknae_launch_t process
 violation etc-sock 'allow maknae_agentd_t maknae_launch_etc_t:sock_file write;' maknae_agentd_t sock_file
 violation dir 'allow maknae_agentd_t maknae_launch_runtime_t:dir add_name;' maknae_agentd_t dir
+violation confine-write 'allow maknae_tool_t maknae_confine_exec_t:file write;' maknae_tool_t file
+violation helper-confine-write 'allow maknae_launch_t maknae_confine_exec_t:file setattr;' maknae_launch_t file
+violation ruleset-write 'allow maknae_tool_t maknae_launch_runtime_t:file write;' maknae_tool_t file
 violation person-ptrace 'allow staff_t maknae_launch_t:process ptrace;' staff_t process
 violation person-runtime-write 'allow user_t maknae_launch_runtime_t:dir write;' user_t dir
 violation person-state-rmdir 'allow staff_t maknae_launch_state_t:dir rmdir;' staff_t dir

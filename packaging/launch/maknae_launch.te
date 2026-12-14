@@ -83,6 +83,8 @@ type maknae_launch_etc_t;
 files_config_file(maknae_launch_etc_t)
 type maknae_launch_tmpfs_t;
 files_tmpfs_file(maknae_launch_tmpfs_t)
+type maknae_confine_exec_t;
+files_type(maknae_confine_exec_t)
 
 type maknae_relay_port_t;
 corenet_port(maknae_relay_port_t)
@@ -303,6 +305,9 @@ allow maknae_tool_t self:tcp_socket { create connect setopt getopt read write ge
 allow maknae_tool_t self:udp_socket create;
 allow maknae_tool_t maknae_relay_port_t:tcp_socket name_connect;
 allow maknae_tool_t container_file_t:file { entrypoint execute execute_no_trans map };
+allow maknae_launch_domain maknae_confine_exec_t:file { getattr open read execute map };
+allow maknae_tool_t maknae_confine_exec_t:file { entrypoint getattr open read execute map };
+allow maknae_tool_t maknae_launch_runtime_type:file { getattr open read };
 container_manage_files(maknae_tool_t)
 container_manage_dirs(maknae_tool_t)
 allow maknae_tool_t maknae_launch_domain:fifo_file { getattr ioctl read write append };
@@ -365,6 +370,8 @@ neverallow maknae_agentd_t { maknae_launch_runtime_type maknae_launch_state_type
 neverallow maknae_agentd_t { maknae_launch_runtime_type maknae_launch_state_type maknae_launch_etc_t maknae_launch_tmpfs_t }:dir { add_name remove_name write reparent rmdir };
 neverallow maknae_launch_domain ~{ maknae_proxy_port_t auth_port_t }:tcp_socket name_connect;
 neverallow maknae_tool_t ~maknae_relay_port_t:tcp_socket name_connect;
+neverallow { maknae_tool_t maknae_launch_domain maknae_agentd_t } maknae_confine_exec_t:file { write append setattr unlink rename link };
+neverallow maknae_tool_t maknae_launch_runtime_type:{ dir file lnk_file } { create write append setattr unlink rename link };
 neverallow maknae_tool_t maknae_launch_domain:unix_stream_socket connectto;
 neverallow maknae_tool_t { maknae_launch_sock_t maknae_launch_user_sock_t }:sock_file write;
 neverallow maknae_launch_domain security_t:security { load_policy setenforce setbool read_policy };

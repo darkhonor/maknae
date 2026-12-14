@@ -49,6 +49,7 @@ Source32:       maknae_launch.te
 Source33:       maknae_launch.fc
 Source34:       maknae_launch.if
 Source35:       user-delegate.conf
+Source36:       maknae-confine
 
 ExclusiveArch:  x86_64
 
@@ -178,6 +179,7 @@ install -d -m 0700 %{buildroot}%{_localstatedir}/lib/maknae
 install -d -m 0755 %{buildroot}%{_localstatedir}/lib/maknae-agents
 
 install -D -m 0755 %{SOURCE27} %{buildroot}%{_bindir}/maknae-launch
+install -D -m 0755 %{SOURCE36} %{buildroot}%{_libexecdir}/maknae/maknae-confine
 install -D -m 0644 %{SOURCE28} %{buildroot}%{_unitdir}/maknae-launch@.service
 install -D -m 0644 %{SOURCE29} %{buildroot}%{_userunitdir}/maknae-launch.service
 install -D -m 0644 %{SOURCE35} %{buildroot}%{_unitdir}/user@.service.d/50-maknae-launch.conf
@@ -490,7 +492,7 @@ if selinuxenabled && ! semodule -l | grep -qx maknae_launch; then
 fi
 rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 9798 relay 2>/dev/null || rc=$?
 [ "$rc" -eq 0 ] || echo "maknae-launch: tcp/9798 is not labeled maknae_relay_port_t (exit $rc); a proxied launch cannot bind its relay until it is" >&2
-restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch 2>/dev/null || :
+restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch %{_libexecdir}/maknae/maknae-confine 2>/dev/null || :
 
 %postun -n maknae-launch
 if [ $1 -ge 1 ]; then
@@ -520,6 +522,7 @@ fi
 
 %files -n maknae-launch
 %{_bindir}/maknae-launch
+%{_libexecdir}/maknae/maknae-confine
 %{_unitdir}/maknae-launch@.service
 %{_userunitdir}/maknae-launch.service
 %{_unitdir}/user@.service.d/50-maknae-launch.conf

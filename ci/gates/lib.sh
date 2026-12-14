@@ -60,7 +60,7 @@ spec_files() {
 # payload root those paths are under, both optional. Each such file must match its source byte for
 # byte; DEBIAN/control is compared with its stamped Version, Architecture and maknae pin set aside.
 package_set_check() {
-  local list="$1" assets="$2" manifest="$3" sub="${4:-}" root="${5:-}" pkg got want f p m n=0
+  local list="$1" assets="$2" manifest="$3" sub="${4:-}" root="${5:-}" pkg got want f p m n=0 dirs
   case "$assets" in
     */packaging/common) pkg=maknae ;;
     */packaging/launch) pkg=maknae-launch ;;
@@ -70,8 +70,9 @@ package_set_check() {
   if grep -q '%' "$list"; then
     echo "ERROR: package $pkg: an unexpanded macro in the shipped list: $(grep -m1 '%' "$list")" >&2; return 1
   fi
-  want="$(awk '!/^[[:space:]]*(#|$)/ {print $1}' "$manifest" | sort)"
-  got="$(sed -n 's|^/usr/bin/||p' "$list" | sort)"
+  want="$(awk '!/^[[:space:]]*(#|$)/ {print (NF == 2 ? $2 : "/usr/bin") "/" $1}' "$manifest" | sort)"
+  dirs="$(awk '!/^[[:space:]]*(#|$)/ && NF == 2 {print $2} END {print "/usr/bin"}' "$manifest")"
+  got="$(awk 'NR == FNR { d[$0]; next } { p = $0; sub(/\/[^\/]*$/, "", p); if (p in d) print }' <(printf '%s\n' "$dirs") "$list" | sort)"
   [ -n "$want" ] && [ "$got" = "$want" ] || {
     echo "ERROR: package $pkg: its binaries ($(echo $got)) are not exactly $manifest ($(echo $want))" >&2; return 1; }
   echo "set check: $pkg ships $(echo $got | wc -w | tr -d ' ') binary/binaries matching $manifest"

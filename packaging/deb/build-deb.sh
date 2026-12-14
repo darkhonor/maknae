@@ -8,6 +8,9 @@
 #     <version>  e.g. 0.1.0  (required — becomes the deb Version <version>-1)
 #     <bindir>   dir holding the pre-built `maknaed` + `maknae` (default: target/release)
 #
+# maknae-confine is built here, for x86_64-unknown-linux-musl, by ci/gates/confine-static.sh:
+# that target, readelf and python3 must be installed.
+#
 # Output: dist/maknae_<version>-1_amd64.deb and dist/maknae-launch_<version>-1_amd64.deb
 #
 # NOTE (vs the rpm): Debian gets the AppArmor profile, NOT the SELinux .pp or the
@@ -43,13 +46,16 @@ DIST="$REPO/dist"
 . "$REPO/ci/gates/lib.sh"
 BINS="$(packaged_binaries "$REPO")"
 LAUNCH_BINS="$(packaged_binaries "$REPO" "$LAUNCH/packaged-binaries.txt")"
-for b in $BINS $LAUNCH_BINS; do
-    [ -x "$BINDIR/$b" ] || { echo "ERROR: missing binary $BINDIR/$b" >&2; exit 1; }
-done
 
 PKG_ROOT="$(mktemp -d)"
 LAUNCH_ROOT="$(mktemp -d)"
-trap 'rm -rf "$PKG_ROOT" "$LAUNCH_ROOT" "$PKG_ROOT.files" "$LAUNCH_ROOT.files"' EXIT
+CONFINE_BIN="$(mktemp -d)"
+trap 'rm -rf "$PKG_ROOT" "$LAUNCH_ROOT" "$CONFINE_BIN" "$PKG_ROOT.files" "$LAUNCH_ROOT.files"' EXIT
+CONFINE_TARGET=x86_64-unknown-linux-musl CONFINE_OUT="$CONFINE_BIN/maknae-confine" "$REPO/ci/gates/confine-static.sh"
+bin_src() { if [ -e "$CONFINE_BIN/$1" ]; then echo "$CONFINE_BIN/$1"; else echo "$BINDIR/$1"; fi; }
+for b in $BINS $LAUNCH_BINS; do
+    [ -x "$(bin_src "$b")" ] || { echo "ERROR: missing binary $(bin_src "$b")" >&2; exit 1; }
+done
 chmod 0755 "$PKG_ROOT" "$LAUNCH_ROOT"
 
 # --- DEBIAN control directory ---------------------------------------------------
@@ -242,8 +248,9 @@ install -m 0755 "$LAUNCH/deb/postrm"   "$LAUNCH_ROOT/DEBIAN/postrm"
 printf '%s\n' /etc/maknae-launch/launch.yaml > "$LAUNCH_ROOT/DEBIAN/conffiles"
 
 for b in $LAUNCH_BINS; do
-    install -D -m 0755 "$BINDIR/$b" "$LAUNCH_ROOT/usr/bin/$b"
-    strip --strip-unneeded "$LAUNCH_ROOT/usr/bin/$b" 2>/dev/null || true
+    at="$LAUNCH_ROOT$(packaged_dir "$LAUNCH/packaged-binaries.txt" "$b")/$b"
+    install -D -m 0755 "$(bin_src "$b")" "$at"
+    strip --strip-unneeded "$at" 2>/dev/null || true
 done
 install -D -m 0644 "$LAUNCH/maknae-launch@.service" \
     "$LAUNCH_ROOT/usr/lib/systemd/system/maknae-launch@.service"

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # maknae-confine is the entrypoint of images with no libc of their own (#811), so it must
 # load nothing at run time: no native code in its graph, no interpreter, no shared library.
-#   confine-static.sh                     build it for the musl target, then check the tree and the binary
+#   confine-static.sh                     build it for the musl target, then check the tree and the binary;
+#                                         with CONFINE_OUT set, copy the checked binary there
 #   confine-static.sh --elf <file>        check only that ELF file
 #   confine-static.sh --tree <file>       check only a `cargo tree --prefix none` listing
 set -euo pipefail
@@ -52,4 +53,5 @@ check_tree "$tmp"
 out="$(cd "$root" && cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')" \
   || { echo "FAIL confine-static: cargo metadata does not name the target directory"; exit 1; }
 check_elf "$out/$target/release/maknae-confine"
+[ -z "${CONFINE_OUT:-}" ] || install -m 0755 "$out/$target/release/maknae-confine" "$CONFINE_OUT"
 echo "confine-static: maknae-confine for $target links no native code and loads nothing at run time"
