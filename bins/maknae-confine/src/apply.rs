@@ -206,7 +206,7 @@ pub fn run_with(ruleset: &Path, args: impl IntoIterator<Item = OsString>) -> Con
 
 #[allow(
     clippy::disallowed_methods,
-    reason = "execs the signed tool argv inside the container; ADR-0036 amendment 2026-12-14"
+    reason = "execs the signed tool argv inside the container; ADR-0036 amendment 2026-12-15"
 )]
 fn exec(argv: &[CString]) -> ConfineRefusal {
     let Err(e) = nix::unistd::execvp(&argv[0], argv);

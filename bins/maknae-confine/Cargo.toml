@@ -11,15 +11,21 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["apply"]
+apply = ["dep:maknae-sys", "dep:nix"]
+
 [[bin]]
 name = "maknae-confine"
 path = "src/main.rs"
+required-features = ["apply"]
 
 [[test]]
 name = "confine"
 path = "tests/confine.rs"
 # Confine refuses a process with more than one thread, and libtest runs each test on its own.
 harness = false
+required-features = ["apply"]
 
 [dependencies]
 ciborium = { workspace = true }
@@ -27,7 +33,6 @@ maknae-io = { path = "../../crates/maknae-io" }
 maknae-proto = { path = "../../crates/maknae-proto" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-maknae-sys = { path = "../../crates/maknae-sys" }
-# fs — fstat, to give a file rule only the access a file can carry. process — execvp, the
-# final exec of the tool. The version is the one Cargo.lock already resolves.
-nix = { version = "0.32", default-features = false, features = ["process"] }
+maknae-sys = { path = "../../crates/maknae-sys", optional = true }
+# process — execvp, the final exec of the tool. The version is the one Cargo.lock already resolves.
+nix = { version = "0.32", default-features = false, features = ["process"], optional = true }
