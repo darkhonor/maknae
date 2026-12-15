@@ -1546,9 +1546,6 @@ mod tests {
         }
     }
 
-    /// journald forwards an emerg message to every terminal (`ForwardToWall=yes`,
-    /// `MaxLevelWall=emerg`), so no journal or syslog socket may be reachable and
-    /// the inherited stream may carry no level prefix.
     #[test]
     fn the_agent_daemon_cannot_raise_a_journal_message_to_wall() {
         for reach in [

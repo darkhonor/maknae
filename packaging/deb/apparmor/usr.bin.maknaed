@@ -60,11 +60,7 @@ profile maknaed /usr/bin/maknaed {
   /run/maknae/**                         rw,
   /run/maknae-agent/                     rw,
   /run/maknae-agent/**                   rw,
-  # #240: the deputy's activation socket (maknae-egress.socket). A connect to
-  # a PATHNAME AF_UNIX socket is mediated as a file access on the socket
-  # inode in addition to the `unix` rule below, so the path must be granted
-  # here as the deputy's profile grants it there; the unix rule alone left
-  # the daemon denied (found by codex review of #240).
+  # #240: the deputy's activation socket (maknae-egress.socket).
   /run/maknae-egress/egress.sock         rw,
 
   # Network — Vault egress is MANDATORY for maknae (unlike Microkosmos's opt-in):

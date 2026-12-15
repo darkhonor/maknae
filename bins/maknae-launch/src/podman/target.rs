@@ -4495,6 +4495,8 @@ mod tests {
         started: Mutex<Vec<(String, SocketAddrV4, String)>>,
         kills: Arc<std::sync::atomic::AtomicUsize>,
         refuse: std::sync::atomic::AtomicBool,
+        watched: Mutex<Option<RecordingCgroup>>,
+        killed_at: Arc<Mutex<Vec<usize>>>,
     }
 
     struct FakeRelays(Arc<Relayed>);
@@ -4504,6 +4506,7 @@ mod tests {
         killed: bool,
         refuse: bool,
         kills: Arc<std::sync::atomic::AtomicUsize>,
+        watched: Option<(RecordingCgroup, Arc<Mutex<Vec<usize>>>)>,
     }
 
     impl ExecChild for ReadyChild {
@@ -4518,6 +4521,9 @@ mod tests {
 
         fn kill(&mut self) -> io::Result<()> {
             self.kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some((cgroup, at)) = &self.watched {
+                at.lock().unwrap().push(cgroup.calls().len());
+            }
             if self.refuse {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
@@ -4581,6 +4587,13 @@ mod tests {
                 killed: false,
                 refuse: self.0.refuse.load(std::sync::atomic::Ordering::SeqCst),
                 kills: Arc::clone(&self.0.kills),
+                watched: self
+                    .0
+                    .watched
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(|c| (c, Arc::clone(&self.0.killed_at))),
             }))
         }
     }
@@ -5171,6 +5184,7 @@ mod tests {
         f.relayed
             .refuse
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        *f.relayed.watched.lock().unwrap() = Some(f.b.cgroup.clone());
         let b = &f.b;
         let r = b.request(&proxied(), false);
         let started = tokio::time::timeout(Duration::from_secs(3600), b.start(&r)).await;
@@ -5178,8 +5192,12 @@ mod tests {
         let pull_leaf = format!("{}/{PULL_CGROUP}", b.launch_cgroup());
         let calls = b.cgroup.calls();
         let pos = |c: CgroupCall| calls.iter().position(|x| *x == c).unwrap();
+        let pull_killed = pos(CgroupCall::Kill(pull_leaf.clone()));
+        assert!(pull_killed < pos(CgroupCall::RemoveSubtree(pull_leaf)));
+        let relay_killed = f.relayed.killed_at.lock().unwrap()[0];
         assert!(
-            pos(CgroupCall::Kill(pull_leaf.clone())) < pos(CgroupCall::RemoveSubtree(pull_leaf))
+            pull_killed < relay_killed,
+            "the pull leaf is killed before its relay: {calls:?}"
         );
         let ended = tokio::time::timeout(Duration::from_secs(3600), running.kill()).await;
         assert!(ended.is_ok(), "the tool's relay held the end");
@@ -5206,6 +5224,7 @@ mod tests {
                     killed: false,
                     refuse: false,
                     kills: Arc::default(),
+                    watched: None,
                 }))
             }
         }
