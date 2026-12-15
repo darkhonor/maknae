@@ -118,26 +118,30 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
             .block_on(boot::prepare(&site, &dirs.runtime, &runtime_dir, host))
             .map_err(|e| e.to_string())?,
     );
-    let target = Arc::new(Podman {
-        exec: Arc::new(HostExec),
-        proc: Arc::new(HostProc),
-        cgroup: own,
-        places,
-        baseline: Baseline::for_helper(uid, account.primary_gid, label),
-        runtime: site.runtime.clone(),
-        site: Site::file(site_file, existed),
-        cosign: Default::default(),
-        drop_ins: REGISTRY_DROP_INS.into(),
-        root_owner: 0,
-        keys_from: SITE_KEYS_FROM.into(),
-        proxy_uid,
-        listener_owner: maknae_io::tcp_owner::listener_owner_uid,
-        say: |line| eprintln!("{line}"),
-        confine: CONFINE_BINARY.into(),
-        landlock_abi: maknae_io::landlock_abi,
-        #[cfg(feature = "test-support")]
-        switches: Default::default(),
-    });
+    let target = crate::podman::target::for_mode(
+        site.mode,
+        || Podman {
+            exec: Arc::new(HostExec),
+            proc: Arc::new(HostProc),
+            cgroup: own,
+            places,
+            baseline: Baseline::for_helper(uid, account.primary_gid, label),
+            runtime: site.runtime.clone(),
+            site: Site::file(site_file, existed),
+            cosign: Default::default(),
+            drop_ins: REGISTRY_DROP_INS.into(),
+            root_owner: 0,
+            keys_from: SITE_KEYS_FROM.into(),
+            proxy_uid,
+            listener_owner: maknae_io::tcp_owner::listener_owner_uid,
+            say: |line| eprintln!("{line}"),
+            confine: CONFINE_BINARY.into(),
+            landlock_abi: maknae_io::landlock_abi,
+            #[cfg(feature = "test-support")]
+            switches: Default::default(),
+        },
+        |line| eprintln!("{line}"),
+    );
     let idle = dirs.idle;
     let served = runtime.block_on(async move {
         use crate::serve;

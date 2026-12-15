@@ -381,7 +381,10 @@ pub async fn prepare(
         RuntimeMode::Rootful => {
             runtime::runner_socket(host.runner_socket, host.root_owner)
                 .map_err(BootError::Runtime)?;
-            Ok(vec![runtime::Warning::Rootful.to_string()])
+            Ok(std::iter::once(runtime::Warning::Rootful)
+                .chain(runtime::site_warnings(site))
+                .map(|w| w.to_string())
+                .collect())
         }
         RuntimeMode::Rootless => rootless(site, runtime_path, runtime_dir, host).await,
     }
@@ -2202,9 +2205,60 @@ mod tests {
         .unwrap();
         assert_eq!(
             warnings,
-            [crate::podman::runtime::Warning::Rootful.to_string()]
+            [
+                crate::podman::runtime::Warning::Rootful.to_string(),
+                crate::podman::runtime::Warning::SwapOverride.to_string()
+            ]
         );
         untouched(&exec, &own, &dir, &launches);
+    }
+
+    #[tokio::test]
+    async fn a_rootful_start_warns_for_each_check_turned_off() {
+        use crate::podman::runtime::Warning;
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let runner = dir.join("run.sock");
+        let _listener = UnixListener::bind(&runner).unwrap();
+        let mut site = rootful(launch_site(true, &dir));
+        site.images.signature = false;
+        site.images.sbom = false;
+        site.registries = maknae_config::parse_launch_file(concat!(
+            "schema_version: 1\n",
+            "registries:\n",
+            "  mirrors:\n",
+            "    docker.io:\n",
+            "      endpoint: [\"http://sentinel-845.lab.example:8080\"]\n",
+        ))
+        .unwrap()
+        .registries;
+        for _ in 0..2 {
+            let exec = never();
+            let own = RecordingCgroup::new(UNIT);
+            let warnings = prepare(
+                &site,
+                &dir,
+                &anchor,
+                Host {
+                    runner_socket: &runner,
+                    ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                warnings,
+                [
+                    Warning::Rootful,
+                    Warning::CheckOff("signature"),
+                    Warning::CheckOff("sbom"),
+                    Warning::SwapOverride,
+                    Warning::InsecureRegistry("http://sentinel-845.lab.example:8080".into()),
+                ]
+                .map(|w| w.to_string())
+            );
+            untouched(&exec, &own, &dir, &launches);
+        }
     }
 
     #[tokio::test]

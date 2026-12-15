@@ -1463,6 +1463,41 @@ fn as_resolved(image_ref: &str, resolution: &Resolution) -> Result<(), TargetErr
     }
 }
 
+pub const ROOTFUL_UNSERVED: &str =
+    "runtime.mode is rootful, and this helper does not yet hand launches to maknae-tool-run";
+
+/// Until the helper hands launches to `maknae-tool-run` (#845), a rootful helper refuses each
+/// one and never builds the Podman target.
+pub struct Unserved {
+    pub say: fn(&str),
+}
+
+impl Target for Unserved {
+    fn start<'a>(
+        &'a self,
+        req: LaunchRequest<'a>,
+    ) -> BoxFuture<'a, Result<Box<dyn Running>, TargetError>> {
+        Box::pin(async move {
+            let hex = req.admitted.invocation.to_hex();
+            (self.say)(&format!(
+                "maknae-launch: launch {hex} refused: {ROOTFUL_UNSERVED}"
+            ));
+            Err(TargetError::Runtime)
+        })
+    }
+}
+
+pub fn for_mode(
+    mode: maknae_config::RuntimeMode,
+    podman: impl FnOnce() -> Podman,
+    say: fn(&str),
+) -> std::sync::Arc<dyn Target> {
+    match mode {
+        maknae_config::RuntimeMode::Rootless => std::sync::Arc::new(podman()),
+        maknae_config::RuntimeMode::Rootful => std::sync::Arc::new(Unserved { say }),
+    }
+}
+
 impl Target for Podman {
     fn start<'a>(
         &'a self,
@@ -1492,9 +1527,11 @@ mod tests {
     use maknae_io::credential::{CredentialSlot, LockedCredentials};
     use maknae_io::{AnchorRequired, MaknaeSecretBytes, RamLocks, StrategyPref, Zeroizing};
     use maknae_launch_gate::suite::{rig, Rig};
+    use maknae_launch_gate::LaunchExit;
     use maknae_launch_gate::{Admitted, Gate, LaunchInputs};
     use maknae_proto::launch::confine::{LandlockMode, RulesetSpec};
     use maknae_proto::launch::VIA_PROXY;
+    use maknae_proto::launch_wire::LaunchRefusalCode;
     use maknae_proto::{InvocationId, LaunchSeq, LauncherId};
     use std::collections::BTreeMap;
     use std::os::fd::{AsFd, OwnedFd};
@@ -2035,6 +2072,66 @@ mod tests {
                 name.into()
             ]));
         }
+    }
+
+    fn said(line: &str) {
+        SAID.lock().unwrap().push(line.to_owned());
+    }
+
+    fn launched(r: &Request) -> LaunchRequest<'_> {
+        LaunchRequest {
+            admitted: &r.admitted,
+            signed: &r.signed,
+            credentials: &r.credentials,
+            inputs: &r.inputs,
+            workspace: Some(&r.workspace),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rootful_helper_execs_nothing_for_a_launch() {
+        let mut b = bench();
+        b.id = 0x45;
+        let r = b.request(&[], true);
+        let never = RecordingExec::new(|spec| panic!("sentinel-845-exec: {spec:?}"));
+        b.podman.exec = Arc::new(never.clone());
+        let built = std::sync::atomic::AtomicBool::new(false);
+        let target = for_mode(
+            maknae_config::RuntimeMode::Rootful,
+            || {
+                built.store(true, std::sync::atomic::Ordering::SeqCst);
+                b.podman
+            },
+            said,
+        );
+        let refused = target.start(launched(&r)).await.err();
+        assert_eq!(refused, Some(TargetError::Runtime));
+        assert_eq!(
+            TargetError::Runtime.exit(),
+            LaunchExit::NotStarted(LaunchRefusalCode::Runtime)
+        );
+        assert!(never.calls().is_empty(), "{:?}", never.calls());
+        assert!(!built.load(std::sync::atomic::Ordering::SeqCst));
+        let want = format!(
+            "maknae-launch: launch {} refused: runtime.mode is rootful, and this helper does not yet hand launches to maknae-tool-run",
+            InvocationId([0x45; 16]).to_hex()
+        );
+        assert!(SAID.lock().unwrap().contains(&want), "{want}");
+        assert_eq!(
+            ROOTFUL_UNSERVED,
+            "runtime.mode is rootful, and this helper does not yet hand launches to maknae-tool-run"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rootless_helper_runs_its_launches_through_podman() {
+        let b = bench();
+        let r = b.request(&[], true);
+        let exec = b.exec.clone();
+        let target = for_mode(maknae_config::RuntimeMode::Rootless, move || b.podman, said);
+        let mut running = target.start(launched(&r)).await.unwrap();
+        assert_eq!(verb(&exec.calls()[0]), "pull");
+        running.kill().await;
     }
 
     #[tokio::test(start_paused = true)]

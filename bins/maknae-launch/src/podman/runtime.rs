@@ -328,18 +328,7 @@ pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, Ru
         return Err(RuntimeRefusal::RegistryDropIns(file.clone(), why.clone()));
     }
     warnings.extend(cosign_check(&site.images, facts.cosign)?);
-    for (on, name) in [
-        (site.images.signature, "signature"),
-        (site.images.sbom, "sbom"),
-    ] {
-        if !on {
-            warnings.push(Warning::CheckOff(name));
-        }
-    }
-    if site.allow_unencrypted_swap {
-        warnings.push(Warning::SwapOverride);
-    }
-    warnings.extend(launch_warnings(site));
+    warnings.extend(site_warnings(site));
     Ok(warnings)
 }
 
@@ -392,6 +381,23 @@ pub fn cosign_check(
 ) -> Result<Option<Warning>, RuntimeRefusal> {
     cosign_gate(images, cosign)?;
     Ok((cosign == CosignFound::Unreadable).then_some(Warning::CosignUnreadable))
+}
+
+/// The warnings `launch.yaml` alone gives, in either mode.
+pub fn site_warnings(site: &LaunchFile) -> Vec<Warning> {
+    let mut warnings: Vec<Warning> = [
+        (site.images.signature, "signature"),
+        (site.images.sbom, "sbom"),
+    ]
+    .into_iter()
+    .filter(|(on, _)| !on)
+    .map(|(_, name)| Warning::CheckOff(name))
+    .collect();
+    if site.allow_unencrypted_swap {
+        warnings.push(Warning::SwapOverride);
+    }
+    warnings.extend(launch_warnings(site));
+    warnings
 }
 
 pub fn launch_warnings(site: &LaunchFile) -> Vec<Warning> {
@@ -1489,7 +1495,9 @@ mod tests {
         ];
         for _ in 0..2 {
             assert_eq!(check(&facts(), &all_off), Ok(want.clone()));
+            assert_eq!(site_warnings(&all_off), want);
         }
+        assert_eq!(site_warnings(&site()), vec![]);
         let signature_off = LaunchFile {
             images: ImageChecks {
                 signature: false,
@@ -1993,7 +2001,8 @@ mod tests {
             Warning::InsecureRegistry("http://cache.lab.example:8080".into()),
             Warning::InsecureRegistry("http://plain.lab.example".into()),
         ];
-        assert_eq!(check(&facts(), &insecure), Ok(want));
+        assert_eq!(check(&facts(), &insecure), Ok(want.clone()));
+        assert_eq!(site_warnings(&insecure), want);
         assert_eq!(check(&facts(), &site()), Ok(vec![]));
         assert_eq!(
             Warning::InsecureRegistry("http://cache.lab.example:8080".into()).to_string(),
