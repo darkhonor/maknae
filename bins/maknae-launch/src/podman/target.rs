@@ -1778,7 +1778,6 @@ mod tests {
                 }],
                 ..maknae_config::ImageChecks::default()
             },
-            rootful_acknowledged: false,
             ..LaunchFile::default()
         }));
         let podman = Podman {

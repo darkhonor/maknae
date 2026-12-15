@@ -17,13 +17,20 @@ const SWAP_KEYS: [&str; 1] = ["allow_unencrypted"];
 const IMAGES_KEYS: [&str; 4] = ["signature", "sbom", "keys", "lookaside"];
 const KEY_KEYS: [&str; 2] = ["path", "format"];
 const RUNTIME_KEYS: [&str; 6] = [
-    "rootful_acknowledged",
+    "mode",
     "landlock",
     "oci_runtime",
     "oci_runtime_path",
     "conmon",
     "helper_binaries",
 ];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RuntimeMode {
+    #[default]
+    Rootless,
+    Rootful,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyFormat {
@@ -91,7 +98,7 @@ impl Default for RuntimePaths {
 pub struct LaunchFile {
     pub allow_unencrypted_swap: bool,
     pub images: ImageChecks,
-    pub rootful_acknowledged: bool,
+    pub mode: RuntimeMode,
     pub landlock: LandlockMode,
     pub runtime: RuntimePaths,
     pub registries: Registries,
@@ -269,6 +276,15 @@ fn runtime_paths(m: &[(String, Value)]) -> Result<RuntimePaths, ConfigError> {
     })
 }
 
+fn mode(m: &[(String, Value)]) -> Result<RuntimeMode, ConfigError> {
+    match find(m, "mode") {
+        None => Ok(RuntimeMode::Rootless),
+        Some(Value::Str(v)) if v == "rootless" => Ok(RuntimeMode::Rootless),
+        Some(Value::Str(v)) if v == "rootful" => Ok(RuntimeMode::Rootful),
+        Some(_) => Err(err("'runtime.mode' must be rootless or rootful")),
+    }
+}
+
 fn landlock(m: &[(String, Value)]) -> Result<LandlockMode, ConfigError> {
     match find(m, "landlock") {
         None => Ok(LandlockMode::Required),
@@ -299,12 +315,7 @@ fn from_document(v: &Value) -> Result<LaunchFile, ConfigError> {
             false,
         )?,
         images: images(top)?,
-        rootful_acknowledged: boolean(
-            runtime,
-            "rootful_acknowledged",
-            "runtime.rootful_acknowledged",
-            false,
-        )?,
+        mode: mode(runtime)?,
         landlock: landlock(runtime)?,
         runtime: runtime_paths(runtime)?,
         registries: match find(top, "registries") {
@@ -483,6 +494,7 @@ mod tests {
         assert_eq!(shipped, LaunchFile::default());
         assert!(SHIPPED.contains("images:"), "{SHIPPED}");
         assert!(SHIPPED.contains("helper_binaries:"), "{SHIPPED}");
+        assert!(SHIPPED.contains("  mode: rootless\n"), "{SHIPPED}");
         let deb = parse_launch_file(SHIPPED_DEB).unwrap();
         assert_eq!(deb.runtime.helper_binaries, Path::new("/usr/lib/podman"));
         assert_eq!(
@@ -954,24 +966,45 @@ mod tests {
     }
 
     #[test]
-    fn rootful_is_unacknowledged_by_default() {
-        assert!(!LaunchFile::default().rootful_acknowledged);
+    fn the_mode_is_rootless_by_default_and_rootful_is_named() {
+        assert_eq!(LaunchFile::default().mode, RuntimeMode::Rootless);
         for text in ["schema_version: 1\n", "schema_version: 1\nruntime: {}\n"] {
-            assert!(!parse_launch_file(text).unwrap().rootful_acknowledged);
+            assert_eq!(parse_launch_file(text).unwrap().mode, RuntimeMode::Rootless);
         }
-        let on = parse_launch_file("schema_version: 1\nruntime: { rootful_acknowledged: true }\n")
-            .unwrap();
-        assert!(on.rootful_acknowledged);
-        assert_eq!(
-            reason(parse_launch_file(
-                "schema_version: 1\nruntime: { rootful_acknowledged: yes please }\n"
-            )),
-            "'runtime.rootful_acknowledged' must be a boolean"
-        );
+        for (value, want) in [
+            ("rootless", RuntimeMode::Rootless),
+            ("rootful", RuntimeMode::Rootful),
+        ] {
+            let text = format!("schema_version: 1\nruntime: {{ mode: {value} }}\n");
+            assert_eq!(parse_launch_file(&text).unwrap().mode, want, "{value}");
+        }
+        for value in ["sentinel-845-mode", "Rootful", "true", "\"\"", "[rootful]"] {
+            let text = format!("schema_version: 1\nruntime: {{ mode: {value} }}\n");
+            assert_eq!(
+                reason(parse_launch_file(&text)),
+                "'runtime.mode' must be rootless or rootful",
+                "{value}"
+            );
+        }
         assert_eq!(
             reason(parse_launch_file("schema_version: 1\nruntime: 1\n")),
             "'runtime' must be a mapping"
         );
+    }
+
+    #[test]
+    fn rootful_acknowledged_is_an_unknown_key() {
+        for value in ["true", "false"] {
+            let text = format!("schema_version: 1\nruntime: {{ rootful_acknowledged: {value} }}\n");
+            assert_eq!(
+                parse_launch_file(&text).unwrap_err(),
+                ConfigError::UnknownKey {
+                    section: "launch.yaml/runtime".into(),
+                    key: "rootful_acknowledged".into()
+                },
+                "{value}"
+            );
+        }
     }
 
     #[test]

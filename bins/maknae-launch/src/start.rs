@@ -16,7 +16,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     use crate::podman::exec::HostExec;
     use crate::podman::exec::HostProc;
     use crate::podman::render::{Baseline, CONFINE_BINARY};
-    use crate::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
+    use crate::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM, USER_NAMESPACES};
     use crate::podman::target::{Places, Podman, Site};
     use maknae_config::{LAUNCH_DIR, LAUNCH_FILE};
     use std::path::{Path, PathBuf};
@@ -109,6 +109,9 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &places.image_store,
         pause: &CATATONIT.map(PathBuf::from),
+        euid: uid,
+        user_namespaces: Path::new(USER_NAMESPACES),
+        runner_socket: boot::runner_socket(is_agent),
     };
     warn(
         &runtime

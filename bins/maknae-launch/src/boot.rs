@@ -6,7 +6,8 @@ use crate::podman::runtime::{RuntimeRefusal, SITE_FILE};
 use crate::podman::seam::Exec;
 use crate::podman::target::{Proc, PAUSE_PID};
 use maknae_config::{
-    AgentClientConfig, AgentEnrollment, AgentId, ConfigError, LaunchFile, RuntimePaths, SectionSpec,
+    AgentClientConfig, AgentEnrollment, AgentId, ConfigError, LaunchFile, RuntimeMode,
+    RuntimePaths, SectionSpec,
 };
 use maknae_io::cgroup::CgroupOps;
 use maknae_io::placement::{Placement, PlacementError};
@@ -354,6 +355,16 @@ pub struct Host<'a> {
     pub drop_ins: &'a Path,
     pub image_store: &'a Path,
     pub pause: &'a [PathBuf],
+    pub euid: u32,
+    pub user_namespaces: &'a Path,
+    pub runner_socket: &'a Path,
+}
+
+pub fn runner_socket(is_agent: bool) -> &'static Path {
+    Path::new(match is_agent {
+        true => maknae_proto::launch::RUNNER_AGENT_SOCKET,
+        false => maknae_proto::launch::RUNNER_SOCKET,
+    })
 }
 
 pub async fn prepare(
@@ -362,7 +373,28 @@ pub async fn prepare(
     runtime_dir: &Anchor,
     host: Host<'_>,
 ) -> Result<Vec<String>, BootError> {
+    use crate::podman::runtime;
+    if host.euid == 0 {
+        return Err(BootError::Runtime(RuntimeRefusal::HelperIsRoot));
+    }
+    match site.mode {
+        RuntimeMode::Rootful => {
+            runtime::runner_socket(host.runner_socket, host.root_owner)
+                .map_err(BootError::Runtime)?;
+            Ok(vec![runtime::Warning::Rootful.to_string()])
+        }
+        RuntimeMode::Rootless => rootless(site, runtime_path, runtime_dir, host).await,
+    }
+}
+
+async fn rootless(
+    site: &LaunchFile,
+    runtime_path: &Path,
+    runtime_dir: &Anchor,
+    host: Host<'_>,
+) -> Result<Vec<String>, BootError> {
     use crate::podman::{probe, runtime};
+    runtime::user_namespaces(host.user_namespaces).map_err(BootError::Runtime)?;
     runtime::runtime_paths(&site.runtime, host.root_owner, host.keys_from)
         .map_err(BootError::Runtime)?;
     cgroups(host.own)?;
@@ -1359,6 +1391,9 @@ mod tests {
             drop_ins: Path::new("/nonexistent"),
             image_store: Path::new(STORE),
             pause: pause(),
+            euid: HELPER_UID,
+            user_namespaces: userns_open(),
+            runner_socket: Path::new(NO_RUNNER),
         }
     }
 
@@ -1862,7 +1897,6 @@ mod tests {
         LaunchFile {
             allow_unencrypted_swap: swap,
             images: maknae_config::ImageChecks::default(),
-            rootful_acknowledged: false,
             runtime: planted(dir),
             ..LaunchFile::default()
         }
@@ -2011,7 +2045,210 @@ mod tests {
             pause: Box::leak(Box::new([planted(keys_from)
                 .oci_runtime_path
                 .with_file_name("catatonit")])),
+            euid: HELPER_UID,
+            user_namespaces: userns_open(),
+            runner_socket: Path::new(NO_RUNNER),
         }
+    }
+
+    const HELPER_UID: u32 = 1001;
+    const NO_RUNNER: &str = "/nonexistent-845/run.sock";
+
+    fn userns(body: &str) -> &'static Path {
+        let t = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let path = t.path().join("max_user_namespaces");
+        std::fs::write(&path, body).unwrap();
+        Box::leak(path.into_boxed_path())
+    }
+
+    fn userns_open() -> &'static Path {
+        static OPEN: std::sync::OnceLock<&'static Path> = std::sync::OnceLock::new();
+        OPEN.get_or_init(|| userns("63229\n"))
+    }
+
+    fn rootful(site: LaunchFile) -> LaunchFile {
+        LaunchFile {
+            mode: RuntimeMode::Rootful,
+            ..site
+        }
+    }
+
+    fn never() -> RecordingExec {
+        RecordingExec::new(|spec| panic!("sentinel-845-exec: {spec:?}"))
+    }
+
+    fn untouched(exec: &RecordingExec, own: &RecordingCgroup, dir: &Path, launches: &Path) {
+        assert!(exec.calls().is_empty(), "{:?}", exec.calls());
+        assert!(own.calls().is_empty(), "{:?}", own.calls());
+        assert!(!dir.join(PROBE).exists());
+        for name in ["0a1b", "2c3d"] {
+            assert!(launches.join(name).join("env").exists(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_helper_running_as_root_refuses_in_both_modes() {
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let runner = dir.join("run.sock");
+        let _listener = UnixListener::bind(&runner).unwrap();
+        for site in [launch_site(false, &dir), rootful(launch_site(false, &dir))] {
+            let exec = never();
+            let own = RecordingCgroup::new(UNIT);
+            let refused = prepare(
+                &site,
+                &dir,
+                &anchor,
+                Host {
+                    euid: 0,
+                    runner_socket: &runner,
+                    ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(refused, BootError::Runtime(RuntimeRefusal::HelperIsRoot)),
+                "{:?}: {refused}",
+                site.mode
+            );
+            untouched(&exec, &own, &dir, &launches);
+        }
+    }
+
+    #[tokio::test]
+    async fn rootless_prepare_on_a_host_without_user_namespaces_refuses_before_any_exec() {
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        for limit in [
+            userns("0\n"),
+            Path::new("/nonexistent-845/max_user_namespaces"),
+        ] {
+            let exec = never();
+            let own = RecordingCgroup::new(UNIT);
+            let refused = prepare(
+                &launch_site(false, &dir),
+                &dir,
+                &anchor,
+                Host {
+                    user_namespaces: limit,
+                    ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    refused,
+                    BootError::Runtime(RuntimeRefusal::NoUserNamespaces)
+                ),
+                "{}: {refused}",
+                limit.display()
+            );
+            assert_eq!(
+                refused.to_string(),
+                RuntimeRefusal::NoUserNamespaces.to_string()
+            );
+            untouched(&exec, &own, &dir, &launches);
+        }
+        let exec = never();
+        let own = RecordingCgroup::new(UNIT);
+        let unreadable = userns("sentinel-845-userns\n");
+        let refused = prepare(
+            &launch_site(false, &dir),
+            &dir,
+            &anchor,
+            Host {
+                user_namespaces: unreadable,
+                ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&refused, BootError::Runtime(RuntimeRefusal::Probe(why)) if why.contains(&unreadable.display().to_string())),
+            "{refused}"
+        );
+        untouched(&exec, &own, &dir, &launches);
+    }
+
+    #[tokio::test]
+    async fn rootful_prepare_runs_no_podman() {
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let runner = dir.join("run.sock");
+        let _listener = UnixListener::bind(&runner).unwrap();
+        let exec = never();
+        let own = RecordingCgroup::new(UNIT);
+        let site = LaunchFile {
+            runtime: RuntimePaths {
+                conmon: dir.join("sentinel-845-absent-conmon"),
+                ..planted(&dir)
+            },
+            ..rootful(launch_site(true, &dir))
+        };
+        let warnings = prepare(
+            &site,
+            &dir,
+            &anchor,
+            Host {
+                user_namespaces: userns("0\n"),
+                runner_socket: &runner,
+                pause: &[],
+                ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            warnings,
+            [crate::podman::runtime::Warning::Rootful.to_string()]
+        );
+        untouched(&exec, &own, &dir, &launches);
+    }
+
+    #[tokio::test]
+    async fn rootful_prepare_refuses_when_the_runner_socket_is_missing() {
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let runner = dir.join("run.sock");
+        let plain = dir.join("sentinel-845-plain.sock");
+        std::fs::write(&plain, b"sentinel-845").unwrap();
+        for (at, why) in [
+            (runner.as_path(), "it does not exist"),
+            (plain.as_path(), "it is not a socket"),
+        ] {
+            let exec = never();
+            let own = RecordingCgroup::new(UNIT);
+            let refused = prepare(
+                &rootful(launch_site(false, &dir)),
+                &dir,
+                &anchor,
+                Host {
+                    runner_socket: at,
+                    ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &refused,
+                    BootError::Runtime(RuntimeRefusal::RunnerSocket(path, w)) if path == at && w == why
+                ),
+                "{refused}"
+            );
+            untouched(&exec, &own, &dir, &launches);
+        }
+    }
+
+    #[test]
+    fn each_channel_has_its_own_runner_socket() {
+        assert_eq!(runner_socket(false), Path::new("/run/maknae-tool/run.sock"));
+        assert_eq!(
+            runner_socket(true),
+            Path::new("/run/maknae-tool/agent.sock")
+        );
     }
 
     fn pause() -> &'static [PathBuf] {
