@@ -28,6 +28,7 @@ gen_require(`
     type rpm_exec_t;
     type pasta_exec_t;
     type binfmt_misc_fs_t;
+    type autofs_t;
     type proc_t;
     type devpts_t;
     type sysfs_t;
@@ -585,6 +586,8 @@ allow maknae_tool_run_t { tmp_t var_run_t }:dir mounton;
 allow maknae_tool_run_t net_conf_t:file mounton;
 dontaudit maknae_tool_run_t binfmt_misc_fs_t:dir { getattr search open read };
 dontaudit maknae_tool_run_t binfmt_misc_fs_t:file { getattr open read };
+dontaudit maknae_tool_run_t autofs_t:dir getattr;
+fs_dontaudit_getattr_all_fs(maknae_tool_run_t)
 dontaudit init_t { maknae_tool_run_sock_t maknae_tool_run_agent_sock_t }:sock_file write;
 dontaudit maknae_tool_run_t var_log_t:dir read;
 dontaudit maknae_tool_run_t syslogd_var_run_t:dir { search read };
