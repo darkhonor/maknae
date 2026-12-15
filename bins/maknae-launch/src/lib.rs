@@ -12,3 +12,11 @@ pub mod serve;
 #[cfg(target_os = "linux")]
 pub mod start;
 pub mod target;
+
+#[cfg(target_os = "linux")]
+pub use podman::layout::{
+    relay_context, AudienceTrees, LaunchLayout, Relays, RootfulLayout, RootlessLayout,
+    LAUNCHES_CGROUP, RUNNER_LEAF,
+};
+#[cfg(target_os = "linux")]
+pub use podman::target::Podman;

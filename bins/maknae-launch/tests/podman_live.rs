@@ -119,6 +119,7 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
         conmon_pid: at("conmon.pid"),
         host_dirs: vec![at("root"), at("runroot"), fixture_store(), at("volumes")],
         confine: confine_in(&at("libexec")),
+        rootful: None,
     };
     let dirs = SpawnDirs {
         config: at("config"),
@@ -214,7 +215,7 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
     let meta = fs::metadata(&b).unwrap();
     let argv = render(
         &signed,
-        &Baseline::new(meta.uid(), meta.gid(), true),
+        &Baseline::new(meta.uid(), meta.gid()),
         &layout,
         &placement,
         &MaskSet::default(),

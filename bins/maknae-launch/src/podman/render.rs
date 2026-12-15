@@ -7,7 +7,7 @@ use maknae_config::{
 };
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
-use maknae_proto::launch::confine::{CONFINE_PATH, RULESET_PATH};
+use maknae_proto::launch::confine::{CONFINE_PATH, PROXY_SOCKET, RULESET_PATH};
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_proto::{WireAttr, WireObligation};
 use maknae_security::tool_launch;
@@ -23,6 +23,8 @@ pub const CONTAINER_CREDENTIALS: &str = "/run/maknae/credentials";
 pub const CONTAINER_NETRC: &str = "/home/maknae/.netrc";
 pub const CONFINE_BINARY: &str = "/usr/libexec/maknae/maknae-confine";
 pub const RULESET_FILE: &str = "confine";
+pub const PROXY_SOCKET_FILE: &str = "proxy.sock";
+pub const TOOL_RUN_LABEL: &str = "maknae.tool-run";
 const NO_NETWORK: &str = "none";
 
 pub const RESERVED: [&str; 8] = maknae_proto::launch::RESERVED_CONTAINER_PATHS;
@@ -91,18 +93,16 @@ pub const NOT_RENDERED: [&str; 16] = [
 pub struct Baseline {
     pub uid: u32,
     pub gid: u32,
-    pub rootless: bool,
     pub tmp_size: &'static str,
     pub pids_limit: u32,
     pub label: Vec<String>,
 }
 
 impl Baseline {
-    pub fn new(uid: u32, gid: u32, rootless: bool) -> Self {
+    pub fn new(uid: u32, gid: u32) -> Self {
         Self {
             uid,
             gid,
-            rootless,
             tmp_size: TMP_SIZE,
             pids_limit: PIDS_LIMIT,
             label: Vec::new(),
@@ -112,9 +112,16 @@ impl Baseline {
     pub fn for_helper(uid: u32, gid: u32, label: Vec<String>) -> Self {
         Self {
             label,
-            ..Self::new(uid, gid, uid != 0)
+            ..Self::new(uid, gid)
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rootful {
+    pub audience: String,
+    pub tmpdir: PathBuf,
+    pub proxy_socket: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +136,7 @@ pub struct Layout {
     pub conmon_pid: PathBuf,
     pub host_dirs: Vec<PathBuf>,
     pub confine: PathBuf,
+    pub rootful: Option<Rootful>,
 }
 
 impl Layout {
@@ -575,9 +583,14 @@ fn mount_args(p: &Params, layout: &Layout, args: &mut Vec<OsString>) -> Result<(
 
 pub fn global_args(layout: &Layout) -> Result<Vec<OsString>, RenderRefusal> {
     separator_free(layout.image_store.as_os_str())?;
-    Ok(vec![
+    let mut args = vec![
         arg(&[text("--root="), layout.root.as_os_str()]),
         arg(&[text("--runroot="), layout.runroot.as_os_str()]),
+    ];
+    if let Some(rootful) = &layout.rootful {
+        args.push(arg(&[text("--tmpdir="), rootful.tmpdir.as_os_str()]));
+    }
+    args.extend([
         arg(&[
             text("--storage-opt=additionalimagestore="),
             layout.image_store.as_os_str(),
@@ -585,7 +598,8 @@ pub fn global_args(layout: &Layout) -> Result<Vec<OsString>, RenderRefusal> {
         "--cgroup-manager=cgroupfs".into(),
         "--events-backend=none".into(),
         "--default-mounts-file=/dev/null".into(),
-    ])
+    ]);
+    Ok(args)
 }
 
 pub const TOOL_LABEL: &str = "--security-opt=label=type:maknae_tool_t";
@@ -652,7 +666,7 @@ fn baseline_args(base: &Baseline, layout: &Layout, name: &str, network: &str) ->
         "--pull=never".into(),
         format!("--network={network}").into(),
     ];
-    if base.rootless {
+    if layout.rootful.is_none() {
         args.push("--userns=keep-id".into());
     }
     args.extend(
@@ -682,6 +696,9 @@ fn baseline_args(base: &Baseline, layout: &Layout, name: &str, network: &str) ->
         layout.conmon_pid.as_os_str(),
     ]));
     args.extend(base.label.iter().map(OsString::from));
+    if let Some(rootful) = &layout.rootful {
+        args.push(format!("--label={TOOL_RUN_LABEL}={}", rootful.audience).into());
+    }
     args
 }
 
@@ -704,16 +721,28 @@ fn confine_args(
     ])
 }
 
-/// The `--network` value: none, or the launch's own internal network for a proxied tool.
-fn sandbox<'a>(p: &Params, network: Option<&'a str>) -> Result<&'a str, RenderRefusal> {
+/// The `--network` value, and for a proxied rootful tool the bind of its proxy socket.
+fn sandbox<'a>(
+    p: &Params,
+    network: Option<&'a str>,
+    rootful: Option<&Rootful>,
+) -> Result<(&'a str, Option<OsString>), RenderRefusal> {
     match ToolIsolation::parse(p.need(tool_launch::ISOLATION)?) {
         Some(ToolIsolation::Container) => {}
         Some(ToolIsolation::Vm) => return Err(RenderRefusal::Vm),
         None => return Err(RenderRefusal::Malformed(tool_launch::ISOLATION)),
     }
-    match (p.need(tool_launch::NETWORK_VIA)?, network) {
-        (VIA_NONE, None) => Ok(NO_NETWORK),
-        (VIA_PROXY, Some(name)) if is_network_name(name) => Ok(name),
+    match (p.need(tool_launch::NETWORK_VIA)?, network, rootful) {
+        (VIA_NONE, None, _) => Ok((NO_NETWORK, None)),
+        (VIA_PROXY, Some(name), None) if is_network_name(name) => Ok((name, None)),
+        (VIA_PROXY, None, Some(rootful)) => Ok((
+            NO_NETWORK,
+            Some(bind(
+                &rootful.proxy_socket,
+                Path::new(PROXY_SOCKET),
+                "rw,noexec,nosuid,nodev",
+            )?),
+        )),
         _ => Err(RenderRefusal::Malformed(tool_launch::NETWORK_VIA)),
     }
 }
@@ -737,13 +766,14 @@ pub fn render(
         return Err(RenderRefusal::Malformed("cgroup_parent"));
     }
     let p = Params(&signed.params);
-    let network = sandbox(&p, network)?;
+    let (network, proxy_socket) = sandbox(&p, network, layout.rootful.as_ref())?;
     let image = image_by_digest(p.need(tool_launch::IMAGE_REF)?)?;
     let program = p.need(tool_launch::PROGRAM)?;
     let argv = p.list(tool_launch::ARGV)?;
     let mut args = global_args(layout)?;
     args.extend(baseline_args(base, layout, name, network));
     args.extend(confine_args(layout, placement)?);
+    args.extend(proxy_socket);
     match (p.str(tool_launch::STDIN_SHA256)?, &placement.stdin) {
         (Some(_), Some(_)) => args.push("--interactive".into()),
         (None, None) => {}
@@ -851,6 +881,31 @@ mod tests {
             conmon_pid: "/run/maknae-launch/1000/l-1/conmon.pid".into(),
             host_dirs: HOST_DIRS.iter().map(PathBuf::from).collect(),
             confine: CONFINE_BINARY.into(),
+            rootful: None,
+        }
+    }
+
+    const RUN: &str = "/run/maknae-tool-run/people/1000";
+    const STATE: &str = "/var/lib/maknae-tool-run/people/1000";
+
+    fn rootful_layout() -> Layout {
+        let run = |rel: &str| PathBuf::from(format!("{RUN}/l-1/{rel}"));
+        Layout {
+            root: format!("{STATE}/launches/l-1/root").into(),
+            runroot: run("runroot"),
+            image_store: format!("{STATE}/images").into(),
+            cgroup_parent: "/system.slice/maknae-tool-run.service/launches/l-1".into(),
+            volumes: format!("{STATE}/volumes").into(),
+            empty_file: run("empty"),
+            empty_dir: run("empty.d"),
+            conmon_pid: run("conmon.pid"),
+            host_dirs: vec![RUN.into(), STATE.into()],
+            confine: CONFINE_BINARY.into(),
+            rootful: Some(Rootful {
+                audience: "people".into(),
+                tmpdir: run("tmp"),
+                proxy_socket: run("proxy.sock"),
+            }),
         }
     }
 
@@ -907,27 +962,36 @@ mod tests {
     }
 
     fn base() -> Baseline {
-        Baseline::new(1000, 1001, true)
+        Baseline::new(1000, 1001)
     }
 
     #[test]
-    fn only_a_root_helper_is_rootful() {
+    fn a_helpers_baseline_is_its_uid_gid_and_label_whatever_the_uid() {
         assert_eq!(
             Baseline::for_helper(1000, 1001, Vec::new()),
-            Baseline::new(1000, 1001, true)
+            Baseline::new(1000, 1001)
         );
-        assert_eq!(
-            Baseline::for_helper(0, 0, Vec::new()),
-            Baseline::new(0, 0, false)
-        );
+        assert_eq!(Baseline::for_helper(0, 0, Vec::new()), Baseline::new(0, 0));
         assert_eq!(
             Baseline::for_helper(1000, 1001, vec![TOOL_LABEL.into()]),
             Baseline {
                 label: vec![TOOL_LABEL.into()],
-                ..Baseline::new(1000, 1001, true)
+                ..Baseline::new(1000, 1001)
             }
         );
-        assert!(Baseline::new(1000, 1001, true).label.is_empty());
+        assert!(Baseline::new(1000, 1001).label.is_empty());
+        let root = go_with(
+            &launch(&[]),
+            &Baseline::for_helper(0, 0, Vec::new()),
+            &layout(),
+            &bare(),
+            &MaskSet::default(),
+        )
+        .unwrap();
+        assert!(
+            has(&root, "--userns=keep-id"),
+            "only a rootful layout drops it"
+        );
     }
 
     #[test]
@@ -1018,8 +1082,7 @@ mod tests {
         ])
     }
 
-    fn fixtures() -> Vec<(WireObligation, Baseline, PlacementView, MaskSet)> {
-        let rootful = Baseline::new(1000, 1001, false);
+    fn fixtures() -> Vec<(WireObligation, Baseline, Layout, PlacementView, MaskSet)> {
         let shaped = launch(&[
             ("stdin.sha256", s(DIGEST)),
             ("files.path", l(&["/run/maknae/slots/body"])),
@@ -1032,20 +1095,31 @@ mod tests {
             &["workspace.root", "workspace.dev", "workspace.ino"],
         );
         vec![
-            (launch(&[]), base(), bare(), MaskSet::default()),
-            (launch(&[]), rootful.clone(), placed(), masks()),
-            (shaped.clone(), base(), fed(), masks()),
-            (shaped, rootful, fed(), MaskSet::default()),
-            (rust_build(), base(), placed(), masks()),
-            (none, base(), bare(), MaskSet::default()),
+            (launch(&[]), base(), layout(), bare(), MaskSet::default()),
+            (launch(&[]), base(), rootful_layout(), placed(), masks()),
+            (shaped.clone(), base(), layout(), fed(), masks()),
+            (shaped, base(), rootful_layout(), fed(), MaskSet::default()),
+            (rust_build(), base(), layout(), placed(), masks()),
+            (rust_build(), base(), rootful_layout(), placed(), masks()),
+            (none, base(), layout(), bare(), MaskSet::default()),
         ]
     }
 
-    fn baseline_args(rootless: bool) -> Vec<String> {
-        let mut want = vec![
-            "--root=/run/maknae-launch/1000/l-1/root",
-            "--runroot=/run/maknae-launch/1000/l-1/runroot",
-            "--storage-opt=additionalimagestore=/var/lib/maknae-launch/1000/storage",
+    fn baseline_args(rootful: bool) -> Vec<String> {
+        let mut want = match rootful {
+            false => vec![
+                "--root=/run/maknae-launch/1000/l-1/root",
+                "--runroot=/run/maknae-launch/1000/l-1/runroot",
+                "--storage-opt=additionalimagestore=/var/lib/maknae-launch/1000/storage",
+            ],
+            true => vec![
+                "--root=/var/lib/maknae-tool-run/people/1000/launches/l-1/root",
+                "--runroot=/run/maknae-tool-run/people/1000/l-1/runroot",
+                "--tmpdir=/run/maknae-tool-run/people/1000/l-1/tmp",
+                "--storage-opt=additionalimagestore=/var/lib/maknae-tool-run/people/1000/images",
+            ],
+        };
+        want.extend([
             "--cgroup-manager=cgroupfs",
             "--events-backend=none",
             "--default-mounts-file=/dev/null",
@@ -1053,10 +1127,20 @@ mod tests {
             "--name=maknae-l-1",
             "--pull=never",
             "--network=none",
-        ];
-        if rootless {
+        ]);
+        if !rootful {
             want.push("--userns=keep-id");
         }
+        let (parent, conmon) = match rootful {
+            false => (
+                "--cgroup-parent=/user.slice/maknae-launch@1000.service/launch-1",
+                "--conmon-pidfile=/run/maknae-launch/1000/l-1/conmon.pid",
+            ),
+            true => (
+                "--cgroup-parent=/system.slice/maknae-tool-run.service/launches/l-1",
+                "--conmon-pidfile=/run/maknae-tool-run/people/1000/l-1/conmon.pid",
+            ),
+        };
         want.extend([
             "--user=1000:1001",
             "--read-only",
@@ -1064,7 +1148,7 @@ mod tests {
             "--cap-drop=all",
             "--security-opt=no-new-privileges",
             "--pids-limit=1024",
-            "--cgroup-parent=/user.slice/maknae-launch@1000.service/launch-1",
+            parent,
             "--log-driver=none",
             "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m",
             "--tmpfs=/home/maknae:rw,noexec,nosuid,nodev,mode=0700,U",
@@ -1075,14 +1159,17 @@ mod tests {
             "--systemd=false",
             "--no-hosts",
             "--http-proxy=false",
-            "--conmon-pidfile=/run/maknae-launch/1000/l-1/conmon.pid",
+            conmon,
         ]);
+        if rootful {
+            want.push("--label=maknae.tool-run=people");
+        }
         want.into_iter().map(String::from).collect()
     }
 
     #[test]
     fn the_baseline_is_always_rendered() {
-        let mut want = baseline_args(true);
+        let mut want = baseline_args(false);
         want.extend(
             [
                 "--volume=/usr/libexec/maknae/maknae-confine:/.maknae/maknae-confine:ro",
@@ -1098,9 +1185,9 @@ mod tests {
             .map(String::from),
         );
         assert_eq!(go(&launch(&[])).unwrap(), want);
-        for (ob, base, placement, masks) in fixtures() {
-            let got = go_with(&ob, &base, &layout(), &placement, &masks).unwrap();
-            let want = baseline_args(base.rootless);
+        for (ob, base, layout, placement, masks) in fixtures() {
+            let got = go_with(&ob, &base, &layout, &placement, &masks).unwrap();
+            let want = baseline_args(layout.rootful.is_some());
             assert_eq!(got[..want.len()], want[..]);
             let workdir = match ob.params.get("workspace.root") {
                 Some(WireAttr::Str(root)) => format!("--workdir={root}"),
@@ -1138,7 +1225,7 @@ mod tests {
             ("resources.memory", s("512Mi")),
         ]);
         let got = go_with(&ob, &base(), &layout(), &fed(), &masks()).unwrap();
-        let mut want = baseline_args(true);
+        let mut want = baseline_args(false);
         want.extend(
             [
                 "--volume=/usr/libexec/maknae/maknae-confine:/.maknae/maknae-confine:ro",
@@ -1173,8 +1260,8 @@ mod tests {
 
     #[test]
     fn every_render_runs_the_tool_through_confine() {
-        for (ob, base, placement, masks) in fixtures() {
-            let got = go_with(&ob, &base, &layout(), &placement, &masks).unwrap();
+        for (ob, base, layout, placement, masks) in fixtures() {
+            let got = go_with(&ob, &base, &layout, &placement, &masks).unwrap();
             let entry: Vec<&String> = got
                 .iter()
                 .filter(|a| a.starts_with("--entrypoint"))
@@ -1277,8 +1364,8 @@ mod tests {
             "--http-proxy=true",
             "--dns",
         ];
-        for (ob, base, placement, masks) in fixtures() {
-            let got = go_with(&ob, &base, &layout(), &placement, &masks).unwrap();
+        for (ob, base, layout, placement, masks) in fixtures() {
+            let got = go_with(&ob, &base, &layout, &placement, &masks).unwrap();
             for arg in &got {
                 for bad in forbidden {
                     assert!(!arg.contains(bad), "{arg} carries {bad}");
@@ -1292,7 +1379,7 @@ mod tests {
     #[test]
     fn an_selinux_host_labels_every_container_maknae_tool_t() {
         const LABEL: &str = "--security-opt=label=type:maknae_tool_t";
-        for (ob, base, placement, masks) in fixtures() {
+        for (ob, base, layout, placement, masks) in fixtures() {
             for label in [
                 vec![LABEL.to_string()],
                 tool_label("user_u:user_r:maknae_launch_user_t:s0", false).unwrap(),
@@ -1302,10 +1389,10 @@ mod tests {
                     label: label.clone(),
                     ..base.clone()
                 };
-                let got = go_with(&ob, &base, &layout(), &placement, &masks).unwrap();
+                let got = go_with(&ob, &base, &layout, &placement, &masks).unwrap();
                 assert_eq!(
                     got.iter()
-                        .filter(|a| a.contains("label="))
+                        .filter(|a| a.starts_with("--security-opt=label="))
                         .cloned()
                         .collect::<Vec<_>>(),
                     label,
@@ -1407,21 +1494,202 @@ mod tests {
     }
 
     #[test]
-    fn rootful_renders_user_without_keep_id() {
-        let rootful = Baseline::new(4242, 4343, false);
+    fn rootful_render_has_no_network_and_no_userns() {
+        let people = Baseline::new(4242, 4343);
+        for via in [VIA_NONE, VIA_PROXY] {
+            let got = go_with(
+                &launch(&[("network.via", s(via))]),
+                &people,
+                &rootful_layout(),
+                &bare(),
+                &MaskSet::default(),
+            )
+            .unwrap();
+            assert!(has(&got, "--user=4242:4343"), "{via}");
+            assert!(!got.iter().any(|a| a.starts_with("--userns")), "{via}");
+            let networks: Vec<&String> =
+                got.iter().filter(|a| a.starts_with("--network")).collect();
+            assert_eq!(networks, ["--network=none"], "{via}");
+            assert!(has(&got, "--label=maknae.tool-run=people"), "{via}");
+            assert!(has(&got, "--cap-drop=all") && has(&got, "--security-opt=no-new-privileges"));
+            assert!(has(
+                &got,
+                "--cgroup-parent=/system.slice/maknae-tool-run.service/launches/l-1"
+            ));
+        }
+        let rootless = go(&launch(&[])).unwrap();
+        assert!(has(&rootless, "--userns=keep-id"));
+        assert!(has(&rootless, "--user=1000:1001"));
+        assert!(!rootless.iter().any(|a| a.contains(TOOL_RUN_LABEL)));
+        for network in ["maknae-00112233445566778899aabbccddeeff", "host", "pasta"] {
+            for via in [VIA_NONE, VIA_PROXY] {
+                assert_eq!(
+                    render(
+                        &launch(&[("network.via", s(via))]),
+                        &people,
+                        &rootful_layout(),
+                        &bare(),
+                        &MaskSet::default(),
+                        "maknae-l-1",
+                        Some(network),
+                    ),
+                    Err(RenderRefusal::Malformed("network.via")),
+                    "{via} {network}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_proxied_rootful_tool_reaches_its_launchs_socket_and_nothing_else() {
         let got = go_with(
-            &launch(&[]),
-            &rootful,
-            &layout(),
+            &launch(&[("network.via", s(VIA_PROXY))]),
+            &base(),
+            &rootful_layout(),
             &bare(),
             &MaskSet::default(),
         )
         .unwrap();
-        assert!(has(&got, "--user=4242:4343"));
-        assert!(!got.iter().any(|a| a.starts_with("--userns")));
-        let rootless = go(&launch(&[])).unwrap();
-        assert!(has(&rootless, "--userns=keep-id"));
-        assert!(has(&rootless, "--user=1000:1001"));
+        let socket = "--volume=/run/maknae-tool-run/people/1000/l-1/proxy.sock:/.maknae/proxy.sock:rw,noexec,nosuid,nodev";
+        assert_eq!(got.iter().filter(|a| *a == socket).count(), 1);
+        let none = go_with(
+            &launch(&[]),
+            &base(),
+            &rootful_layout(),
+            &bare(),
+            &MaskSet::default(),
+        )
+        .unwrap();
+        assert!(!none.iter().any(|a| a.contains("proxy.sock")));
+        let mut expected = none.clone();
+        let at = expected
+            .iter()
+            .position(|a| a.contains(":/.maknae/confine:"))
+            .unwrap();
+        expected.insert(at + 1, socket.into());
+        assert_eq!(got, expected, "only the socket differs");
+        let bad = Layout {
+            rootful: Some(Rootful {
+                proxy_socket: "/run/a:b/proxy.sock".into(),
+                ..rootful_layout().rootful.unwrap()
+            }),
+            ..rootful_layout()
+        };
+        assert!(matches!(
+            go_with(
+                &launch(&[("network.via", s(VIA_PROXY))]),
+                &base(),
+                &bad,
+                &bare(),
+                &MaskSet::default()
+            ),
+            Err(RenderRefusal::Separator(_))
+        ));
+        assert_eq!(
+            go(&launch(&[("network.via", s(VIA_PROXY))])),
+            Err(RenderRefusal::Malformed("network.via")),
+            "a rootless proxied tool needs its network"
+        );
+    }
+
+    #[test]
+    fn rootful_render_never_relabels_the_workspace() {
+        for mode in ["rw", "ro"] {
+            let got = go_with(
+                &launch(&[("workspace.mode", s(mode))]),
+                &base(),
+                &rootful_layout(),
+                &bare(),
+                &masks(),
+            )
+            .unwrap();
+            let ws: Vec<&str> = all_volumes(&got)
+                .into_iter()
+                .filter(|v| v.starts_with(WS))
+                .collect();
+            assert_eq!(ws, [format!("{WS}:{WS}:{mode},noexec,nosuid,nodev")]);
+            for v in all_volumes(&got) {
+                let opts = v.rsplit(':').next().unwrap();
+                for opt in opts.split(',') {
+                    assert!(!matches!(opt, "z" | "Z" | "relabel" | "shared"), "{v}");
+                }
+            }
+            assert!(!got.iter().any(|a| a.contains("label=disable")));
+        }
+    }
+
+    #[test]
+    fn rootful_render_keeps_the_proxy_url_out_of_argv() {
+        const URL: &str = "http://maknae:sentinel-845-identity@127.0.0.1:9798";
+        let t = tempfile::tempdir_in("/tmp").unwrap();
+        let anchor = open_anchor(
+            &t.path().canonicalize().unwrap(),
+            AnchorRequired::OS_DAC,
+            StrategyPref::Auto,
+        )
+        .unwrap();
+        let locked = LaunchCredentials::new([9; 16])
+            .lock_in_ram(&RamLocks::traced(None).0)
+            .unwrap();
+        let owner = maknae_io::placement::Owner {
+            uid: maknae_io::effective_uid(),
+            gid: 0,
+        };
+        let mut placement = maknae_io::placement::create_for(&anchor, "l-1", owner).unwrap();
+        placement
+            .fill(
+                &locked,
+                None,
+                None,
+                &[],
+                Some(&Zeroizing::new(URL.to_owned())),
+            )
+            .unwrap();
+        let view = placement.view();
+        let got = go_with(
+            &launch(&[("network.via", s(VIA_PROXY))]),
+            &base(),
+            &rootful_layout(),
+            &view,
+            &MaskSet::default(),
+        )
+        .unwrap();
+        for arg in &got {
+            assert!(!arg.contains("HTTPS_PROXY"), "{arg}");
+            assert!(!arg.contains("sentinel-845-identity"), "{arg}");
+        }
+        let env = view.env.clone().unwrap();
+        assert!(has(&got, &format!("--env-file={}", env.display())));
+        assert_eq!(
+            std::fs::read_to_string(&env).unwrap(),
+            format!("HTTPS_PROXY={URL}\nhttps_proxy={URL}\n")
+        );
+        placement.wipe();
+    }
+
+    #[test]
+    fn rootful_global_args_name_the_launchs_own_root_runroot_and_tmpdir() {
+        let got: Vec<String> = global_args(&rootful_layout())
+            .unwrap()
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "--root=/var/lib/maknae-tool-run/people/1000/launches/l-1/root",
+                "--runroot=/run/maknae-tool-run/people/1000/l-1/runroot",
+                "--tmpdir=/run/maknae-tool-run/people/1000/l-1/tmp",
+                "--storage-opt=additionalimagestore=/var/lib/maknae-tool-run/people/1000/images",
+                "--cgroup-manager=cgroupfs",
+                "--events-backend=none",
+                "--default-mounts-file=/dev/null",
+            ]
+        );
+        assert!(!global_args(&layout())
+            .unwrap()
+            .iter()
+            .any(|a| a.to_string_lossy().starts_with("--tmpdir")));
     }
 
     #[test]
@@ -2503,5 +2771,90 @@ mod tests {
             go(&launch(&[("stdin.sha256", WireAttr::Bool(true))])),
             Err(RenderRefusal::Malformed("stdin.sha256"))
         );
+    }
+
+    fn golden_renders() -> Vec<(&'static str, Vec<String>)> {
+        let shaped = launch(&[
+            ("stdin.sha256", s(DIGEST)),
+            ("files.path", l(&["/run/maknae/slots/body"])),
+            ("files.sha256", l(&[DIGEST])),
+            ("workspace.mode", s("ro")),
+            ("executes_workspace", WireAttr::Bool(true)),
+        ]);
+        let none = without(
+            launch(&[("workspace.mode", s("none"))]),
+            &["workspace.root", "workspace.dev", "workspace.ino"],
+        );
+        let whole = launch(&[
+            ("stdin.sha256", s(DIGEST)),
+            ("files.path", l(&["/run/maknae/slots/body"])),
+            ("files.sha256", l(&[DIGEST])),
+            ("volumes.name", l(&["cargo_registry", "cargo_target"])),
+            ("volumes.access", l(&["ro", "rw"])),
+            ("volumes.scope", l(&["tasker", "task"])),
+            (
+                "volumes.path",
+                l(&["/usr/local/cargo/registry", "/var/cache/cargo-target"]),
+            ),
+            ("ephemeral.path", l(&["/root"])),
+            ("task.partition", s("agents/hobi")),
+            ("task", s("0a1b")),
+            ("resources.cpus", s("2")),
+            ("resources.memory", s("512Mi")),
+        ]);
+        let proxied_ob = launch(&[("network.via", s(VIA_PROXY))]);
+        let strings = |args: Vec<OsString>| -> Vec<String> {
+            args.into_iter().map(|a| a.into_string().unwrap()).collect()
+        };
+        let one = |ob: &WireObligation, p: &PlacementView, m: &MaskSet, net: Option<&str>| {
+            strings(render(ob, &base(), &layout(), p, m, "maknae-l-1", net).unwrap())
+        };
+        vec![
+            (
+                "bare",
+                one(&launch(&[]), &bare(), &MaskSet::default(), None),
+            ),
+            (
+                "placed-masked",
+                one(&launch(&[]), &placed(), &masks(), None),
+            ),
+            ("shaped", one(&shaped, &fed(), &masks(), None)),
+            ("rust-build", one(&rust_build(), &placed(), &masks(), None)),
+            ("none", one(&none, &bare(), &MaskSet::default(), None)),
+            ("whole", one(&whole, &fed(), &masks(), None)),
+            (
+                "proxied",
+                one(
+                    &proxied_ob,
+                    &placed(),
+                    &masks(),
+                    Some("maknae-00112233445566778899aabbccddeeff"),
+                ),
+            ),
+            ("globals", strings(global_args(&layout()).unwrap())),
+        ]
+    }
+
+    #[test]
+    fn rootless_layout_renders_byte_for_byte_as_before() {
+        let golden = [
+            ("bare", include_str!("golden/render-bare.txt")),
+            (
+                "placed-masked",
+                include_str!("golden/render-placed-masked.txt"),
+            ),
+            ("shaped", include_str!("golden/render-shaped.txt")),
+            ("rust-build", include_str!("golden/render-rust-build.txt")),
+            ("none", include_str!("golden/render-none.txt")),
+            ("whole", include_str!("golden/render-whole.txt")),
+            ("proxied", include_str!("golden/render-proxied.txt")),
+            ("globals", include_str!("golden/render-globals.txt")),
+        ];
+        let got = golden_renders();
+        assert_eq!(got.len(), golden.len());
+        for ((name, args), (want_name, want)) in got.into_iter().zip(golden) {
+            assert_eq!(name, want_name);
+            assert_eq!(args.join("\n") + "\n", want, "{name}");
+        }
     }
 }

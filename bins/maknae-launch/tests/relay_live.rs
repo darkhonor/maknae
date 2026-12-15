@@ -25,6 +25,7 @@ use maknae_io::{AnchorRequired, MaknaeSecretBytes, RamLocks, StrategyPref, Zeroi
 use maknae_launch::boot::{self, boot, GateInputs, CONTROLLERS, LAUNCHES, SOCKET};
 use maknae_launch::podman::conf::{config_tree, spawn_env, ConfigEntry, Roots, SpawnDirs};
 use maknae_launch::podman::exec::{HostExec, HostProc};
+use maknae_launch::podman::layout::RootlessLayout;
 use maknae_launch::podman::render::Baseline;
 use maknae_launch::podman::runtime::cosign_version;
 use maknae_launch::podman::seam::{BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited};
@@ -1034,8 +1035,10 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         exec: Arc::new(FromTree(exec)),
         proc: Arc::new(HostProc),
         cgroup: Arc::clone(&site.cgroup) as Arc<dyn CgroupOps>,
-        places,
-        baseline: Baseline::for_helper(uid, account.primary_gid, Vec::new()),
+        layout: RootlessLayout {
+            places,
+            baseline: Baseline::for_helper(uid, account.primary_gid, Vec::new()),
+        },
         site: LaunchSite::fixed(file),
         runtime: runtime_paths(),
         cosign: Default::default(),

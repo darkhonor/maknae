@@ -14,6 +14,38 @@ pub fn open_path_only(path: &std::path::Path) -> std::io::Result<(OwnedFd, crate
     Ok((fd, crate::dir::kind_of_mode(st.st_mode)))
 }
 
+pub const SOCKCREATE: &str = "/proc/thread-self/attr/sockcreate";
+
+/// A context that cannot be cleared is an error even when `make` succeeded.
+pub fn with_sockcreate<T>(context: &str, make: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    with_sockcreate_at(std::path::Path::new(SOCKCREATE), context, make)
+}
+
+fn with_sockcreate_at<T>(
+    attr: &std::path::Path,
+    context: &str,
+    make: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    set_attr(attr, context.as_bytes())?;
+    let made = make();
+    let cleared = set_attr(attr, b"");
+    let made = made?;
+    cleared.map(|()| made)
+}
+
+fn set_attr(attr: &std::path::Path, value: &[u8]) -> io::Result<()> {
+    use nix::fcntl::OFlag;
+    let fd = nix::fcntl::open(
+        attr,
+        OFlag::O_WRONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+        nix::sys::stat::Mode::empty(),
+    )?;
+    match nix::sys::uio::pwrite(&fd, value, 0)? == value.len() {
+        true => Ok(()),
+        false => Err(io::ErrorKind::WriteZero.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +178,81 @@ mod tests {
         );
         let missing = open_path_only(&d.path().join("sentinel-811-absent")).unwrap_err();
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    fn context(raw: &str) -> &str {
+        raw.trim_end_matches(['\0', '\n'])
+    }
+
+    fn sockcreate_now() -> String {
+        context(&std::fs::read_to_string(SOCKCREATE).unwrap()).to_owned()
+    }
+
+    #[test]
+    fn sockets_made_under_a_sockcreate_context_carry_it_and_the_context_is_cleared() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        if !std::path::Path::new(crate::SELINUX_ENFORCE).exists() {
+            eprintln!("skipped: SELinux is not enabled on this host");
+            return;
+        }
+        let own = std::fs::read_to_string("/proc/thread-self/attr/current").unwrap();
+        let parts: Vec<&str> = context(&own).splitn(4, ':').collect();
+        let want = format!("{}:{}:{}:s0:c845", parts[0], parts[1], parts[2]);
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let at = dir.path().join("s");
+        let (listener, client, during) = with_sockcreate(&want, || {
+            let listener = UnixListener::bind(&at)?;
+            let client = UnixStream::connect(&at)?;
+            Ok((listener, client, sockcreate_now()))
+        })
+        .unwrap();
+        assert_eq!(during, want);
+        assert_eq!(sockcreate_now(), "");
+        let _served = listener.accept().unwrap();
+        let peer = crate::peer_identity::peer_security_context(&client).unwrap();
+        assert_eq!(peer.as_deref().map(context), Some(want.as_str()));
+        let outside = UnixStream::connect(&at).unwrap();
+        let _served = listener.accept().unwrap();
+        let peer = crate::peer_identity::peer_security_context(&outside).unwrap();
+        assert_ne!(peer.as_deref().map(context), Some(want.as_str()));
+    }
+
+    #[test]
+    fn a_failed_make_still_clears_the_context_and_keeps_its_own_error() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let attr = dir.path().join("sentinel-845-attr");
+        std::fs::write(&attr, b"").unwrap();
+        let got: io::Result<()> = with_sockcreate_at(&attr, "sentinel-845-ctx", || {
+            assert_eq!(std::fs::read(&attr).unwrap(), b"sentinel-845-ctx");
+            Err(io::Error::other("sentinel-845-make"))
+        });
+        assert_eq!(got.unwrap_err().to_string(), "sentinel-845-make");
+        let made = with_sockcreate_at(&attr, "x", || Ok(845)).unwrap();
+        assert_eq!(made, 845);
+    }
+
+    #[test]
+    fn a_context_that_cannot_be_set_or_cleared_is_an_error() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let absent = dir.path().join("sentinel-845-absent");
+        let ran = std::cell::Cell::new(false);
+        let got = with_sockcreate_at(&absent, "x", || {
+            ran.set(true);
+            Ok(())
+        });
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(
+            !ran.get(),
+            "make never runs under a context that was not set"
+        );
+        let attr = dir.path().join("sentinel-845-attr");
+        std::fs::write(&attr, b"").unwrap();
+        let got = with_sockcreate_at(&attr, "x", || std::fs::remove_file(&attr));
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::NotFound);
+        if std::path::Path::new(crate::SELINUX_ENFORCE).exists() {
+            let refused = with_sockcreate("sentinel-845-not-a-context", || Ok(()));
+            assert!(refused.is_err());
+            assert_eq!(sockcreate_now(), "");
+        }
     }
 }

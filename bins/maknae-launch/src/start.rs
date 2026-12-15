@@ -15,6 +15,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     use crate::boot::{self, GateInputs};
     use crate::podman::exec::HostExec;
     use crate::podman::exec::HostProc;
+    use crate::podman::layout::RootlessLayout;
     use crate::podman::render::{Baseline, CONFINE_BINARY};
     use crate::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM, USER_NAMESPACES};
     use crate::podman::target::{Places, Podman, Site};
@@ -124,8 +125,10 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
             exec: Arc::new(HostExec),
             proc: Arc::new(HostProc),
             cgroup: own,
-            places,
-            baseline: Baseline::for_helper(uid, account.primary_gid, label),
+            layout: RootlessLayout {
+                places,
+                baseline: Baseline::for_helper(uid, account.primary_gid, label),
+            },
             runtime: site.runtime.clone(),
             site: Site::file(site_file, existed),
             cosign: Default::default(),

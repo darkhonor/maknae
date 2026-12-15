@@ -25,6 +25,7 @@ use maknae_launch::podman::conf::{
 };
 use maknae_launch::podman::confine::compile;
 use maknae_launch::podman::exec::{HostExec, HostProc};
+use maknae_launch::podman::layout::RootlessLayout;
 use maknae_launch::podman::network::PASTA_CGROUP;
 use maknae_launch::podman::render::{Baseline, PIDS_LIMIT};
 use maknae_launch::podman::runtime::{cosign_version, CosignFound, REGISTRY_DROP_INS};
@@ -861,8 +862,10 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         exec,
         proc: Arc::new(HostProc),
         cgroup: Arc::clone(&shared.cgroup) as Arc<dyn CgroupOps>,
-        places,
-        baseline: Baseline::new(rig.euid(), gid, true),
+        layout: RootlessLayout {
+            places,
+            baseline: Baseline::new(rig.euid(), gid),
+        },
         site: Site::fixed(site),
         runtime: runtime_paths(),
         cosign: Default::default(),

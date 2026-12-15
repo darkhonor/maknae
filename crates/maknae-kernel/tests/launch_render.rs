@@ -173,6 +173,7 @@ fn layout() -> Layout {
             "/var/lib/maknae-launch/2001".into(),
         ],
         confine: "/usr/libexec/maknae/maknae-confine".into(),
+        rootful: None,
     }
 }
 
@@ -192,7 +193,7 @@ fn go_on(
 ) -> Result<Vec<String>, RenderRefusal> {
     render(
         ob,
-        &Baseline::new(2001, 2001, true),
+        &Baseline::new(2001, 2001),
         &layout(),
         placement,
         &MaskSet::default(),

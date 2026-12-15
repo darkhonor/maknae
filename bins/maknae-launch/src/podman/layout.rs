@@ -1,0 +1,546 @@
+//! Where a launch's files, stores and processes are, and whose they are: the rootless helper's
+//! own trees, or a rootful runner's per-audience, per-uid ones (#845).
+use super::conf::{RUNROOT, TMP_DIR};
+use super::image::Store;
+use super::render::{
+    Baseline, Layout, RenderRefusal, Rootful, CONTAINER_CREDENTIALS, CONTAINER_HOME,
+    CONTAINER_NETRC, PROXY_SOCKET_FILE, RULESET_FILE,
+};
+use super::seam::ExecChild;
+use super::target::{
+    wiped, Places, Proc, CONMON_PID, EMPTY_DIR, EMPTY_FILE, PULL_TMP, STORE_RUNROOT, STORE_TMP,
+    VOLUMES,
+};
+use crate::boot::{LAUNCHES, LAUNCH_CGROUP};
+use crate::target::TargetError;
+use maknae_io::cgroup::CgroupOps;
+use maknae_io::mask_walk::MaskSet;
+use maknae_io::placement::{
+    adopt, create, create_for, owned_dir, private_dir, traversable_dir, Owner, Placement,
+    PlacementError, PlacementView,
+};
+use maknae_io::Anchor;
+use maknae_proto::launch::confine::{CONFINE_PATH, PROXY_SOCKET, RULESET_PATH};
+use maknae_proto::launch::VIA_PROXY;
+use maknae_proto::{WireAttr, WireObligation};
+use maknae_security::tool_launch;
+use std::collections::BTreeSet;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub const RUNNER_LEAF: &str = "runner";
+pub const LAUNCHES_CGROUP: &str = "launches";
+pub const RELAY_SOCKET_TYPE: &str = "maknae_tool_relay_sock_t";
+pub const IMAGES: &str = "images";
+
+pub struct LaunchDirs {
+    pub run: Placement,
+    run_parent: Arc<Anchor>,
+    state: Option<(Placement, Arc<Anchor>)>,
+    hex: String,
+}
+
+impl LaunchDirs {
+    pub fn wipe(self) -> Vec<PathBuf> {
+        let hex = self.hex;
+        let mut left = wiped(self.run, || adopt(&self.run_parent, &hex));
+        if let Some((state, parent)) = self.state {
+            left.extend(wiped(state, || adopt(&parent, &hex)));
+        }
+        left
+    }
+}
+
+pub struct PullProxy {
+    pub addr: SocketAddrV4,
+    pub relay: Option<Box<dyn ExecChild>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Pasta,
+    Socket,
+}
+
+pub struct Mounts<'a> {
+    pub proc: &'a dyn Proc,
+    pub pid: u32,
+    pub signed: &'a WireObligation,
+    pub masks: &'a MaskSet,
+    pub layout: &'a Layout,
+    pub host: &'a BTreeSet<u64>,
+}
+
+pub trait Relays: Send + Sync {
+    fn start(
+        &self,
+        listener: OwnedFd,
+        upstream: SocketAddrV4,
+        into: Option<&dyn CgroupOps>,
+    ) -> io::Result<Box<dyn ExecChild>>;
+}
+
+pub fn relay_context(own: &str) -> Option<String> {
+    let mut fields = own.trim_end_matches(['\n', '\0']).splitn(4, ':');
+    let (user, role, _, level) = (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+    );
+    if [user, role, level].iter().any(|f| f.is_empty()) {
+        return None;
+    }
+    Some(format!("{user}:{role}:{RELAY_SOCKET_TYPE}:{level}"))
+}
+
+pub type SockCreate = fn(&str, &mut dyn FnMut() -> io::Result<OwnedFd>) -> io::Result<OwnedFd>;
+
+pub fn with_sockcreate(
+    context: &str,
+    make: &mut dyn FnMut() -> io::Result<OwnedFd>,
+) -> io::Result<OwnedFd> {
+    maknae_io::with_sockcreate(context, make)
+}
+
+pub trait LaunchLayout: Send + Sync + 'static {
+    fn baseline(&self) -> &Baseline;
+    fn launch_dir(&self, hex: &str) -> PathBuf;
+    fn layout(&self, hex: &str, cgroup_parent: String, confine: PathBuf) -> Layout;
+    fn cgroup_leaf(&self, hex: &str) -> String;
+    fn place(&self, hex: &str) -> Result<LaunchDirs, PlacementError>;
+    fn store(&self) -> Store;
+    fn pull_proxy(&self, upstream: SocketAddrV4) -> io::Result<PullProxy>;
+    fn route(&self) -> Route;
+    fn tool_listener(&self, run: &mut Placement) -> io::Result<OwnedFd>;
+    fn tool_relay(
+        &self,
+        listener: OwnedFd,
+        upstream: SocketAddrV4,
+        into: &dyn CgroupOps,
+    ) -> io::Result<Box<dyn ExecChild>>;
+    fn volumes_dir(&self) -> PathBuf;
+    fn make_volume(&self, rel: &Path) -> Result<PathBuf, PlacementError>;
+    fn workspace_check(&self, signed_path: &Path, fd: &OwnedFd) -> Result<(), RenderRefusal>;
+    fn verify_mounts(
+        &self,
+        inspected: &Mounts<'_>,
+        placed: &PlacementView,
+    ) -> Result<(), TargetError>;
+}
+
+fn str_param<'a>(signed: &'a WireObligation, key: &str) -> Result<Option<&'a str>, ()> {
+    match signed.params.get(key) {
+        None => Ok(None),
+        Some(WireAttr::Str(s)) => Ok(Some(s)),
+        Some(_) => Err(()),
+    }
+}
+
+fn int_param(signed: &WireObligation, key: &str) -> Option<u64> {
+    match signed.params.get(key) {
+        Some(WireAttr::Int(n)) => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+pub fn checked(m: &Mounts<'_>, view: &PlacementView) -> io::Result<bool> {
+    let own = std::process::id();
+    let id = |pid: u32, path: &Path| m.proc.reach(pid, path).map(|r| r.id);
+    let Ok(root) = str_param(m.signed, tool_launch::WORKSPACE_ROOT) else {
+        return Ok(false);
+    };
+    if let Some(root) = root {
+        let signed_id = int_param(m.signed, tool_launch::WORKSPACE_DEV)
+            .zip(int_param(m.signed, tool_launch::WORKSPACE_INO));
+        if Some(id(m.pid, Path::new(root))?) != signed_id {
+            return Ok(false);
+        }
+        let empty_file = id(own, &m.layout.empty_file)?;
+        let empty_dir = id(own, &m.layout.empty_dir)?;
+        let root = Path::new(root);
+        for (rel, want) in &m.masks.ancestors {
+            if id(m.pid, &root.join(rel))? != *want {
+                return Ok(false);
+            }
+        }
+        for (rels, want) in [
+            (&m.masks.dirs, empty_dir),
+            (&m.masks.files, empty_file),
+            (&m.masks.specials, empty_file),
+        ] {
+            for rel in rels {
+                if id(m.pid, &root.join(rel))? != want {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    let ruleset = view.dir.join(RULESET_FILE);
+    for (placed, at) in [
+        (view.credentials.as_deref(), CONTAINER_CREDENTIALS),
+        (view.netrc.as_deref(), CONTAINER_NETRC),
+        (Some(ruleset.as_path()), RULESET_PATH),
+        (Some(m.layout.confine.as_path()), CONFINE_PATH),
+    ] {
+        if let Some(placed) = placed {
+            if id(m.pid, Path::new(at))? != id(own, placed)? {
+                return Ok(false);
+            }
+        }
+    }
+    let mut tmpfs = BTreeSet::new();
+    for at in [CONTAINER_HOME, "/tmp"] {
+        let reached = m.proc.reach(m.pid, Path::new(at))?;
+        if !reached.tmpfs || m.host.contains(&reached.id.0) || !tmpfs.insert(reached.id.0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn mount_checked(passed: io::Result<bool>) -> Result<(), TargetError> {
+    match passed {
+        Ok(true) => Ok(()),
+        _ => Err(TargetError::Mount),
+    }
+}
+
+pub struct RootlessLayout {
+    pub places: Places,
+    pub baseline: Baseline,
+}
+
+impl LaunchLayout for RootlessLayout {
+    fn baseline(&self) -> &Baseline {
+        &self.baseline
+    }
+
+    fn launch_dir(&self, hex: &str) -> PathBuf {
+        self.places.launches_path.join(hex)
+    }
+
+    fn layout(&self, hex: &str, cgroup_parent: String, confine: PathBuf) -> Layout {
+        let dir = self.launch_dir(hex);
+        let roots = super::conf::Roots::within(&dir);
+        Layout {
+            root: roots.root,
+            runroot: roots.runroot,
+            image_store: self.places.image_store.clone(),
+            cgroup_parent,
+            volumes: self.places.volumes_path.clone(),
+            empty_file: dir.join(EMPTY_FILE),
+            empty_dir: dir.join(EMPTY_DIR),
+            conmon_pid: dir.join(CONMON_PID),
+            host_dirs: self.places.host_dirs(),
+            confine,
+            rootful: None,
+        }
+    }
+
+    fn cgroup_leaf(&self, hex: &str) -> String {
+        format!("{LAUNCH_CGROUP}{hex}")
+    }
+
+    fn place(&self, hex: &str) -> Result<LaunchDirs, PlacementError> {
+        Ok(LaunchDirs {
+            run: create(&self.places.launches, hex)?,
+            run_parent: Arc::clone(&self.places.launches),
+            state: None,
+            hex: hex.to_owned(),
+        })
+    }
+
+    fn store(&self) -> Store {
+        Store {
+            roots: super::conf::Roots {
+                root: self.places.image_store.clone(),
+                runroot: self.places.store_runroot.clone(),
+            },
+            tmpdir: self.places.store_tmp.clone(),
+            pull_tmp: self.places.pull_tmp.clone(),
+        }
+    }
+
+    fn pull_proxy(&self, upstream: SocketAddrV4) -> io::Result<PullProxy> {
+        Ok(PullProxy {
+            addr: upstream,
+            relay: None,
+        })
+    }
+
+    fn route(&self) -> Route {
+        Route::Pasta
+    }
+
+    fn tool_listener(&self, _run: &mut Placement) -> io::Result<OwnedFd> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn tool_relay(
+        &self,
+        _listener: OwnedFd,
+        _upstream: SocketAddrV4,
+        _into: &dyn CgroupOps,
+    ) -> io::Result<Box<dyn ExecChild>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn volumes_dir(&self) -> PathBuf {
+        self.places.volumes_path.clone()
+    }
+
+    fn make_volume(&self, rel: &Path) -> Result<PathBuf, PlacementError> {
+        let mut at: Option<Anchor> = None;
+        for part in rel.iter() {
+            let part = part.to_str().ok_or(PlacementError::BadDigest)?;
+            let parent = at.as_ref().unwrap_or(&self.places.volumes);
+            at = Some(private_dir(parent, part)?);
+        }
+        Ok(self.places.volumes_path.join(rel))
+    }
+
+    fn workspace_check(&self, _signed_path: &Path, _fd: &OwnedFd) -> Result<(), RenderRefusal> {
+        Ok(())
+    }
+
+    fn verify_mounts(
+        &self,
+        inspected: &Mounts<'_>,
+        placed: &PlacementView,
+    ) -> Result<(), TargetError> {
+        mount_checked(checked(inspected, placed))
+    }
+}
+
+pub struct AudienceTrees<'a> {
+    pub audience: &'a str,
+    pub state: &'a Anchor,
+    pub state_path: &'a Path,
+    pub run: &'a Anchor,
+    pub run_path: &'a Path,
+}
+
+/// Every directory is the runner's; only the files the tool opens, its proxy socket's path and
+/// its volume leaves are the uid's (#845 Rulings 7 and 8).
+pub struct RootfulLayout {
+    pub audience: String,
+    pub owner: Owner,
+    pub label: Vec<String>,
+    pub socket_context: Option<String>,
+    pub sockcreate: SockCreate,
+    pub relays: Arc<dyn Relays>,
+    baseline: Baseline,
+    run: Arc<Anchor>,
+    run_path: PathBuf,
+    state_path: PathBuf,
+    launches: Arc<Anchor>,
+    volumes: Anchor,
+    host_dirs: Vec<PathBuf>,
+}
+
+impl RootfulLayout {
+    pub fn open(
+        trees: AudienceTrees<'_>,
+        owner: Owner,
+        label: Vec<String>,
+        relays: Arc<dyn Relays>,
+    ) -> Result<RootfulLayout, PlacementError> {
+        let uid = owner.uid.to_string();
+        let state = traversable_dir(trees.state, &uid)?;
+        let run = traversable_dir(trees.run, &uid)?;
+        private_dir(&state, IMAGES)?;
+        private_dir(&state, PULL_TMP)?;
+        private_dir(&run, STORE_RUNROOT)?;
+        private_dir(&run, STORE_TMP)?;
+        let launches = private_dir(&state, LAUNCHES)?;
+        let volumes = traversable_dir(&state, VOLUMES)?;
+        let state_path = trees.state_path.join(&uid);
+        let run_path = trees.run_path.join(&uid);
+        let host_dirs = vec![
+            trees.state_path.to_path_buf(),
+            trees.run_path.to_path_buf(),
+            state_path.clone(),
+            run_path.clone(),
+        ];
+        Ok(RootfulLayout {
+            audience: trees.audience.to_owned(),
+            owner,
+            baseline: Baseline::for_helper(owner.uid, owner.gid, label.clone()),
+            label,
+            socket_context: None,
+            sockcreate: with_sockcreate,
+            relays,
+            run_path,
+            state_path,
+            run: Arc::new(run),
+            launches: Arc::new(launches),
+            volumes,
+            host_dirs,
+        })
+    }
+
+    fn listen(&self, make: &mut dyn FnMut() -> io::Result<OwnedFd>) -> io::Result<OwnedFd> {
+        match &self.socket_context {
+            Some(context) => (self.sockcreate)(context, make),
+            None => make(),
+        }
+    }
+}
+
+fn identity_of(fd: &OwnedFd) -> Option<(u64, u64)> {
+    maknae_io::directory_identity(fd.as_fd())
+        .ok()
+        .map(|id| (id.dev, id.ino))
+}
+
+impl LaunchLayout for RootfulLayout {
+    fn baseline(&self) -> &Baseline {
+        &self.baseline
+    }
+
+    fn launch_dir(&self, hex: &str) -> PathBuf {
+        self.run_path.join(hex)
+    }
+
+    fn layout(&self, hex: &str, cgroup_parent: String, confine: PathBuf) -> Layout {
+        let dir = self.launch_dir(hex);
+        Layout {
+            root: self
+                .state_path
+                .join(LAUNCHES)
+                .join(hex)
+                .join(super::conf::ROOT),
+            runroot: dir.join(RUNROOT),
+            image_store: self.state_path.join(IMAGES),
+            cgroup_parent,
+            volumes: self.volumes_dir(),
+            empty_file: dir.join(EMPTY_FILE),
+            empty_dir: dir.join(EMPTY_DIR),
+            conmon_pid: dir.join(CONMON_PID),
+            host_dirs: self.host_dirs.clone(),
+            confine,
+            rootful: Some(Rootful {
+                audience: self.audience.clone(),
+                tmpdir: dir.join(TMP_DIR),
+                proxy_socket: dir.join(PROXY_SOCKET_FILE),
+            }),
+        }
+    }
+
+    fn cgroup_leaf(&self, hex: &str) -> String {
+        hex.to_owned()
+    }
+
+    fn place(&self, hex: &str) -> Result<LaunchDirs, PlacementError> {
+        let run = create_for(&self.run, hex, self.owner)?;
+        let state = create(&self.launches, hex)?;
+        Ok(LaunchDirs {
+            run,
+            run_parent: Arc::clone(&self.run),
+            state: Some((state, Arc::clone(&self.launches))),
+            hex: hex.to_owned(),
+        })
+    }
+
+    fn store(&self) -> Store {
+        Store {
+            roots: super::conf::Roots {
+                root: self.state_path.join(IMAGES),
+                runroot: self.run_path.join(STORE_RUNROOT),
+            },
+            tmpdir: self.run_path.join(STORE_TMP),
+            pull_tmp: self.state_path.join(PULL_TMP),
+        }
+    }
+
+    fn pull_proxy(&self, upstream: SocketAddrV4) -> io::Result<PullProxy> {
+        let listener = self.listen(&mut || {
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map(OwnedFd::from)
+        })?;
+        let port = std::net::TcpListener::from(listener.try_clone()?)
+            .local_addr()?
+            .port();
+        let relay = self.relays.start(listener, upstream, None)?;
+        Ok(PullProxy {
+            addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+            relay: Some(relay),
+        })
+    }
+
+    fn route(&self) -> Route {
+        Route::Socket
+    }
+
+    fn tool_listener(&self, run: &mut Placement) -> io::Result<OwnedFd> {
+        self.listen(&mut || {
+            run.add_socket(PROXY_SOCKET_FILE)
+                .map_err(|_| io::Error::from(io::ErrorKind::Other))
+        })
+    }
+
+    fn tool_relay(
+        &self,
+        listener: OwnedFd,
+        upstream: SocketAddrV4,
+        into: &dyn CgroupOps,
+    ) -> io::Result<Box<dyn ExecChild>> {
+        self.relays.start(listener, upstream, Some(into))
+    }
+
+    fn volumes_dir(&self) -> PathBuf {
+        self.state_path.join(VOLUMES)
+    }
+
+    fn make_volume(&self, rel: &Path) -> Result<PathBuf, PlacementError> {
+        let parts = rel
+            .iter()
+            .map(|p| p.to_str().ok_or(PlacementError::BadDigest))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (leaf, between) = parts.split_last().ok_or(PlacementError::BadDigest)?;
+        let mut at: Option<Anchor> = None;
+        for part in between {
+            let parent = at.as_ref().unwrap_or(&self.volumes);
+            at = Some(traversable_dir(parent, part)?);
+        }
+        owned_dir(at.as_ref().unwrap_or(&self.volumes), leaf, self.owner)
+    }
+
+    fn workspace_check(&self, signed_path: &Path, fd: &OwnedFd) -> Result<(), RenderRefusal> {
+        let now = maknae_io::open_directory_for_delegation(signed_path)
+            .map_err(|_| RenderRefusal::Workspace)?;
+        match identity_of(&now) {
+            Some(id) if Some(id) == identity_of(fd) => Ok(()),
+            _ => Err(RenderRefusal::Workspace),
+        }
+    }
+
+    fn verify_mounts(
+        &self,
+        inspected: &Mounts<'_>,
+        placed: &PlacementView,
+    ) -> Result<(), TargetError> {
+        mount_checked(checked(inspected, placed))?;
+        let own = std::process::id();
+        let id = |pid: u32, path: &Path| inspected.proc.reach(pid, path).ok().map(|r| r.id);
+        let proxied = matches!(
+            str_param(inspected.signed, tool_launch::NETWORK_VIA),
+            Ok(Some(VIA_PROXY))
+        );
+        if proxied {
+            let rootful = inspected
+                .layout
+                .rootful
+                .as_ref()
+                .ok_or(TargetError::Mount)?;
+            let placed = id(own, &rootful.proxy_socket);
+            if placed.is_none() || id(inspected.pid, Path::new(PROXY_SOCKET)) != placed {
+                return Err(TargetError::Mount);
+            }
+        }
+        Ok(())
+    }
+}

@@ -55,17 +55,22 @@ pub fn compile(
             .iter()
             .map(PathBuf::from),
     );
+    let mut tcp_connect = Vec::new();
+    if proxied {
+        tcp_connect.push(RELAY_PORT);
+    }
+    match &forward {
+        Some(_) if !proxied => return Err(RenderRefusal::Malformed(tool_launch::NETWORK_VIA)),
+        Some(f) if !tcp_connect.contains(&f.listen_port) => tcp_connect.push(f.listen_port),
+        _ => {}
+    }
 
     Ok(RulesetSpec {
         read_exec: vec![PathBuf::from("/")],
         write,
         read,
         devices: DEVICES.iter().map(PathBuf::from).collect(),
-        tcp_connect: if proxied {
-            vec![RELAY_PORT]
-        } else {
-            Vec::new()
-        },
+        tcp_connect,
         landlock: mode,
         forward,
         abi_floor: 0,
@@ -287,7 +292,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(spec.landlock, LandlockMode::Recorded);
-        assert_eq!(spec.forward, Some(fwd));
+        assert_eq!(spec.forward, Some(fwd.clone()));
+        assert_eq!(spec.tcp_connect, [9798]);
+        let other = Forward {
+            listen_port: 8845,
+            ..fwd.clone()
+        };
+        let spec = compile(&launch(&[]), LandlockMode::Required, true, Some(other)).unwrap();
+        assert_eq!(spec.tcp_connect, [9798, 8845]);
+        assert_eq!(
+            compile(&launch(&[]), LandlockMode::Required, false, Some(fwd)),
+            Err(RenderRefusal::Malformed("network.via")),
+            "a forward for a tool with no network"
+        );
     }
 
     #[test]
@@ -318,10 +335,11 @@ mod tests {
             conmon_pid: "/r/conmon.pid".into(),
             host_dirs: Vec::new(),
             confine: "/r/maknae-confine".into(),
+            rootful: None,
         };
         let args: Vec<String> = render(
             &ob,
-            &Baseline::new(1000, 1001, true),
+            &Baseline::new(1000, 1001),
             &layout,
             &PlacementView {
                 dir: "/r/placed".into(),
