@@ -1473,6 +1473,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "maknae-tool-run"
+version = "0.0.0"
+dependencies = [
+ "maknae-config",
+ "maknae-crypto",
+ "maknae-io",
+ "maknae-kernel",
+ "maknae-launch-gate",
+ "maknae-proto",
+ "maknae-vault",
+ "tempfile",
+]
+
+[[package]]
 name = "maknae-vault"
 version = "0.0.0"
 dependencies = [

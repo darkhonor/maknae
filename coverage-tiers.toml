@@ -624,6 +624,16 @@ files = [
   # #811: the ruleset compiled from the signed obligation; a wrong arm grants a path or a port
   # the obligation did not sign.
   "bins/maknae-launch/src/podman/confine.rs",
+  # #845: the rootful runner's admission. A defect serves root, a uid outside the socket's group
+  # or of the other class, spends one uid's obligation as another's, or trusts a configuration a
+  # caller could write.
+  "bins/maknae-tool-run/src/admit.rs",
+  "bins/maknae-tool-run/src/trust.rs",
+  "bins/maknae-tool-run/src/lib.rs",
+  "bins/maknae-tool-run/src/main.rs",
+  # #845: the peer's SELinux context, from which the rootful tool's label is derived; a wrong
+  # read labels the tool with another subject's user, role or level.
+  "crates/maknae-sys/src/peersec.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -632,7 +642,7 @@ files = [
 # critical crates whose fail-closed behavior must be provable to external
 # third parties. Zero missed mutants required.
 # It also carries the loop's decision code (maknae-agent), whose false-assurance surface is T1.
-mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy", "maknae-launch-gate", "maknae-launch", "maknae-confine"]
+mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy", "maknae-launch-gate", "maknae-launch", "maknae-confine", "maknae-tool-run"]
 # Crates whose mutation run needs a non-default feature so feature-gated seam
 # code is LIVE (mutants in cfg'd-out code are unkillable-MISSED — the
 # 2026-08-27 main-red class; #77 generalized the maknae-config special case).
@@ -1509,6 +1519,11 @@ why = "#806: the tmpfs and swap checks read Linux kernel files and are built onl
 path = "bins/maknae-confine/src/apply.rs"
 env_bound = "target_os:linux"
 why = "#811: the Landlock, seccomp and exec path of the confine entrypoint compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "crates/maknae-sys/src/peersec.rs"
+env_bound = "target_os:linux"
+why = "#845: the SO_PEERSEC getsockopt (ADR-0027 decision 11) compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-sys/src/confine.rs"

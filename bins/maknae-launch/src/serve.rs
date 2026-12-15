@@ -22,7 +22,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::time::{Instant, MissedTickBehavior};
 
-pub const MAX_CONCURRENT_LAUNCHES: usize = 16;
+pub use maknae_launch_gate::MAX_CONCURRENT_LAUNCHES;
 pub const MAX_LIVE_LAUNCHERS: usize = 64;
 pub const MAX_LAUNCHERS: usize = 4096;
 pub const LAUNCH_IO_TIMEOUT: Duration = Duration::from_secs(10);

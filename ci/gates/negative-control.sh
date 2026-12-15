@@ -695,7 +695,7 @@ frp_fixture() {
   cat > "$root/Cargo.toml" <<'EOF_G'
 [workspace]
 resolver = "3"
-members = ["crates/maknae-config", "crates/maknae-vault", "crates/maknae-crypto", "crates/maknae-loop", "crates/maknae-audit-append", "crates/maknae-io", "crates/maknae-kernel", "crates/maknae-launch-gate", "bins/maknaed", "bins/maknae", "bins/maknae-agentd", "bins/maknae-egress", "bins/maknae-proxy", "bins/maknae-spifc", "bins/maknae-launch"]
+members = ["crates/maknae-config", "crates/maknae-vault", "crates/maknae-crypto", "crates/maknae-loop", "crates/maknae-audit-append", "crates/maknae-io", "crates/maknae-kernel", "crates/maknae-launch-gate", "bins/maknaed", "bins/maknae", "bins/maknae-agentd", "bins/maknae-egress", "bins/maknae-proxy", "bins/maknae-spifc", "bins/maknae-launch", "bins/maknae-tool-run"]
 EOF_G
   for crate in maknae-config maknae-vault maknae-crypto maknae-loop maknae-audit-append maknae-io maknae-kernel maknae-launch-gate; do
     mkdir -p "$root/crates/$crate/src"
@@ -710,7 +710,7 @@ hermetic-test-seam = []
 test-support = []
 EOF_G
   done
-  for bin in maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc maknae-launch; do
+  for bin in maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc maknae-launch maknae-tool-run; do
     mkdir -p "$root/bins/$bin/src"
     echo 'fn main() {}' > "$root/bins/$bin/src/main.rs"
     {
@@ -730,6 +730,8 @@ expect_reject_because "feature-resolution-pin/normal-dep-enables-seam" "enables 
   "$here/feature-resolution-pin.sh" "$(frp_fixture maknaed maknae-config hermetic-test-seam)"
 expect_reject_because "feature-resolution-pin/normal-dep-enables-vault-test-support" "enables maknae-vault/test-support" \
   "$here/feature-resolution-pin.sh" "$(frp_fixture maknaed maknae-vault test-support)"
+expect_reject_because "feature-resolution-pin/tool-run-enables-seam" "maknae-tool-run's normal resolution enables hermetic-test-seam" \
+  "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-tool-run maknae-config hermetic-test-seam)"
 expect_reject_because "feature-resolution-pin/egress-enables-crypto-test-support" "enables maknae-crypto/test-support" \
   "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-egress maknae-crypto test-support)"
 expect_reject_because "feature-resolution-pin/agentd-enables-loop-test-support" "maknae-agentd's normal resolution enables maknae-loop/test-support" \

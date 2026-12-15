@@ -97,6 +97,50 @@ fn account_with(
     account_of(user.into(), Ok(groups_db), supplementary_groups).map(Some)
 }
 
+/// Whether `uid` is in `group` now: as its primary group, a `gr_mem` entry or a group the NSS
+/// supplementary lookup lists. An unknown uid or group is in no group; a lookup that fails is an
+/// error.
+pub fn in_group(uid: u32, group: &str) -> std::io::Result<bool> {
+    in_group_with(uid, group, getpwuid, group_by_name)
+}
+
+type UserLookup = fn(u32) -> Result<Option<User>, Errno>;
+type GroupLookup = fn(&str) -> Result<Option<Group>, Errno>;
+
+fn in_group_with(
+    uid: u32,
+    group: &str,
+    user: UserLookup,
+    named: GroupLookup,
+) -> std::io::Result<bool> {
+    let Some(user) = not_found_is_none(user(uid))? else {
+        return Ok(false);
+    };
+    let Some(group) = named(group)? else {
+        return Ok(false);
+    };
+    let gid = group.gid.as_raw();
+    let account = account_of(user.into(), Ok(vec![group]), supplementary_groups)
+        .map_err(std::io::Error::other)?;
+    Ok(account.named_groups.contains(&gid))
+}
+
+/// The primary gid of `uid`'s account; a uid with no account is `NotFound`.
+pub fn primary_gid(uid: u32) -> std::io::Result<u32> {
+    primary_gid_with(uid, getpwuid)
+}
+
+fn primary_gid_with(uid: u32, user: UserLookup) -> std::io::Result<u32> {
+    not_found_is_none(user(uid))?
+        .map(|u| u.gid.as_raw())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("uid {uid} has no account"),
+            )
+        })
+}
+
 pub fn group_gid(name: &str) -> Result<Option<u32>, AccountLookupError> {
     Ok(group_by_name(name)
         .map_err(|e| AccountLookupError::Resolve(e.to_string()))?
@@ -160,6 +204,82 @@ mod tests {
     #[test]
     fn an_unknown_group_has_no_gid() {
         assert_eq!(group_gid("no-such-group-maknae-609"), Ok(None));
+    }
+
+    fn ann(uid: u32) -> Result<Option<User>, Errno> {
+        let mut me = User::from_uid(nix::unistd::geteuid())
+            .unwrap()
+            .expect("the test's own account");
+        me.uid = Uid::from_raw(uid);
+        me.name = "sentinel-845-ann".into();
+        me.gid = Gid::from_raw(4_100_000_001);
+        Ok(Some(me))
+    }
+
+    fn primary(_: &str) -> Result<Option<Group>, Errno> {
+        Ok(Some(named(4_100_000_001, &[])))
+    }
+
+    fn listed(_: &str) -> Result<Option<Group>, Errno> {
+        Ok(Some(named(4_100_000_002, &["sentinel-845-ann"])))
+    }
+
+    fn other(_: &str) -> Result<Option<Group>, Errno> {
+        Ok(Some(named(4_100_000_003, &["sentinel-845-bob"])))
+    }
+
+    fn named(gid: u32, mem: &[&str]) -> Group {
+        Group {
+            name: "sentinel-845-group".into(),
+            passwd: std::ffi::CString::new("x").unwrap(),
+            gid: Gid::from_raw(gid),
+            mem: mem.iter().map(|m| m.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_member_by_primary_group_or_by_gr_mem_is_in_it_and_no_one_else_is() {
+        assert!(in_group_with(7, "g", ann, primary).unwrap());
+        assert!(in_group_with(7, "g", ann, listed).unwrap());
+        assert!(!in_group_with(7, "g", ann, other).unwrap());
+    }
+
+    #[test]
+    fn an_unknown_uid_or_group_is_in_no_group() {
+        assert!(!in_group_with(7, "g", |_| Ok(None), primary).unwrap());
+        assert!(!in_group_with(7, "g", |_| Err(Errno::ENOENT), primary).unwrap());
+        assert!(!in_group_with(7, "g", ann, |_| Ok(None)).unwrap());
+    }
+
+    #[test]
+    fn a_lookup_that_fails_is_an_error_not_an_answer() {
+        assert!(in_group_with(7, "g", |_| Err(Errno::EIO), primary).is_err());
+        assert!(in_group_with(7, "g", ann, |_| Err(Errno::EIO)).is_err());
+        assert!(primary_gid_with(7, |_| Err(Errno::EIO)).is_err());
+    }
+
+    #[test]
+    fn the_primary_gid_is_the_accounts_and_a_uid_with_none_has_none() {
+        assert_eq!(primary_gid_with(7, ann).unwrap(), 4_100_000_001);
+        let none = primary_gid_with(7, |_| Ok(None)).unwrap_err();
+        assert_eq!(none.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn the_host_answers_for_the_tests_own_account() {
+        let me = nix::unistd::geteuid().as_raw();
+        let account = host_account(me).unwrap().expect("the test's own account");
+        assert_eq!(primary_gid(me).unwrap(), account.primary_gid);
+        let own = group_by_gid(account.primary_gid)
+            .unwrap()
+            .expect("the primary group");
+        assert!(in_group(me, &own.name).unwrap());
+        assert!(!in_group(me, "no-such-group-maknae-845").unwrap());
+        assert!(!in_group(4_000_000_000, &own.name).unwrap());
+        assert_eq!(
+            primary_gid(4_000_000_000).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 
     #[cfg(target_os = "linux")]

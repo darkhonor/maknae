@@ -1,5 +1,7 @@
 use crate::peercred::{capture, PeerCreds};
+use std::io;
 use std::os::fd::AsFd;
+use std::path::Path;
 
 /// Is the connected peer running as `expected_uid`?
 ///
@@ -38,9 +40,113 @@ pub fn creds_match_listener_uid(creds: &PeerCreds, expected_uid: u32) -> bool {
     creds.uid == expected_uid || creds.uid == 0
 }
 
+/// The connected peer's SELinux context (`SO_PEERSEC`), or `None` where SELinux is off, which is
+/// where [`crate::SELINUX_ENFORCE`] does not exist. A descriptor that is not a connected socket is
+/// an error either way.
+pub fn peer_security_context<Fd: AsFd>(fd: &Fd) -> io::Result<Option<String>> {
+    security_context_where(fd, Path::new(crate::SELINUX_ENFORCE))
+}
+
+fn security_context_where<Fd: AsFd>(fd: &Fd, enforce: &Path) -> io::Result<Option<String>> {
+    capture(fd)?;
+    if !crate::presence(enforce)? {
+        return Ok(None);
+    }
+    crate::syscall::peer_context(fd.as_fd())
+        .and_then(context_of)
+        .map(Some)
+}
+
+/// One trailing NUL, which SELinux includes, is not part of the context.
+fn context_of(mut raw: Vec<u8>) -> io::Result<String> {
+    if raw.last() == Some(&0) {
+        raw.pop();
+    }
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the peer's security context is empty or holds a NUL",
+        ));
+    }
+    String::from_utf8(raw).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the peer's security context is not UTF-8",
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_context_loses_one_trailing_nul_and_nothing_else() {
+        assert_eq!(
+            context_of(b"sentinel_845_u:r:t:s0\0".to_vec()).unwrap(),
+            "sentinel_845_u:r:t:s0"
+        );
+        assert_eq!(
+            context_of(b"sentinel_845_u:r:t:s0".to_vec()).unwrap(),
+            "sentinel_845_u:r:t:s0"
+        );
+        for bad in [&b""[..], b"\0", b"a\0\0", b"a\0b", b"\xff\xfe"] {
+            let e = context_of(bad.to_vec()).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn with_selinux_off_the_context_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(
+            security_context_where(&a, &dir.path().join("enforce")).unwrap(),
+            None
+        );
+        assert!(security_context_where(&a, Path::new("relative/enforce")).is_err());
+    }
+
+    #[test]
+    fn a_descriptor_that_is_not_a_socket_has_no_context_to_give() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = std::fs::File::open("/dev/null").unwrap();
+        assert!(security_context_where(&f, &dir.path().join("enforce")).is_err());
+        assert!(peer_security_context(&f).is_err());
+    }
+
+    #[test]
+    fn with_selinux_on_the_context_is_the_kernels_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let enforce = dir.path().join("enforce");
+        std::fs::write(&enforce, b"1").unwrap();
+        let f = std::fs::File::open("/dev/null").unwrap();
+        assert!(security_context_where(&f, &enforce).is_err());
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let got = security_context_where(&a, &enforce);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        #[cfg(target_os = "linux")]
+        if Path::new(crate::SELINUX_ENFORCE).exists() {
+            let own = std::fs::read_to_string("/proc/self/attr/current").unwrap();
+            assert_eq!(
+                got.unwrap(),
+                Some(own.trim_end_matches(['\0', '\n']).to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn the_host_context_is_none_exactly_where_selinux_is_off() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let got = peer_security_context(&a).unwrap();
+        if !Path::new(crate::SELINUX_ENFORCE).exists() {
+            assert_eq!(got, None);
+            return;
+        }
+        let own = std::fs::read_to_string("/proc/self/attr/current").unwrap();
+        assert_eq!(got, Some(own.trim_end_matches(['\0', '\n']).to_owned()));
+    }
 
     fn creds(uid: u32) -> PeerCreds {
         PeerCreds {

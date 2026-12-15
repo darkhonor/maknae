@@ -1,0 +1,32 @@
+[package]
+name = "maknae-tool-run"
+publish.workspace = true
+description = "The rootful tool runner (#845): a root service behind two group-gated sockets that admits each launch by its peer's uid, live group and class, re-verifies it through a per-uid gate, and starts the tool container as that uid."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "maknae-tool-run"
+path = "src/main.rs"
+
+[dependencies]
+maknae-config = { path = "../../crates/maknae-config" }
+maknae-crypto = { path = "../../crates/maknae-crypto" }
+maknae-io = { path = "../../crates/maknae-io" }
+maknae-kernel = { path = "../../crates/maknae-kernel" }
+maknae-launch-gate = { path = "../../crates/maknae-launch-gate" }
+maknae-proto = { path = "../../crates/maknae-proto" }
+maknae-vault = { path = "../../crates/maknae-vault" }
+
+[dev-dependencies]
+maknae-config = { path = "../../crates/maknae-config", features = ["hermetic-test-seam"] }
+maknae-crypto = { path = "../../crates/maknae-crypto", features = ["test-support"] }
+maknae-launch-gate = { path = "../../crates/maknae-launch-gate", features = ["test-support"] }
+maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
+tempfile = "3"

@@ -88,7 +88,8 @@ class PlatformSelection(unittest.TestCase):
     def test_maknae_sys_platform_file_is_excluded_only_where_inactive(self):
         linux, darwin = self.exclusion("Linux"), self.exclusion("Darwin")
         macos_file = [m for m in SYS_INVENTORY if m.startswith("crates/maknae-sys/src/macos.rs:")]
-        linux_files = ("crates/maknae-sys/src/linux.rs:", "crates/maknae-sys/src/confine.rs:")
+        linux_files = ("crates/maknae-sys/src/linux.rs:", "crates/maknae-sys/src/confine.rs:",
+                       "crates/maknae-sys/src/peersec.rs:")
         linux_file = [m for m in SYS_INVENTORY if m.startswith(linux_files)]
         portable = [m for m in SYS_INVENTORY
                     if m.startswith(("crates/maknae-sys/src/reply.rs:", "crates/maknae-sys/src/flags.rs:",
@@ -105,7 +106,7 @@ class PlatformSelection(unittest.TestCase):
         for mutant in linux_file:
             self.assertRegex(mutant, darwin)
             self.assertNotRegex(mutant, linux)
-            self.assertNotRegex(re.sub(r"src/(linux|confine)\.rs:", "src/other.rs:", mutant), darwin)
+            self.assertNotRegex(re.sub(r"src/(linux|confine|peersec)\.rs:", "src/other.rs:", mutant), darwin)
         root_only = [m for m in portable if any(re.search(alt, m) for alt in PLATFORMS_ROOT_ONLY["macos"])]
         self.assertEqual([m.split(": ", 1)[1] for m in root_only],
                          ["replace is_append_only -> io::Result<bool> with Ok(false)"])

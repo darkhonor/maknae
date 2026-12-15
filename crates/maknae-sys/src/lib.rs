@@ -18,9 +18,15 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
+#[cfg(target_os = "linux")]
+mod peersec;
+
 pub use flags::is_append_only;
 pub use mem::{lock_bytes, unlock_range};
 pub use term::window_size;
 
 #[cfg(target_os = "macos")]
 pub use macos::full_path;
+
+#[cfg(target_os = "linux")]
+pub use peersec::{peer_security_context, PEERSEC_MAX};
