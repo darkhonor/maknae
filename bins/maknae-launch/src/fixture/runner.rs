@@ -25,6 +25,7 @@ pub(crate) enum Answer {
     StopOnClose(Duration),
     Silent,
     DribbleReply,
+    Stall(Duration),
 }
 
 pub(crate) struct Heard {
@@ -50,6 +51,10 @@ pub(crate) fn fake_runner(answer: Answer) -> FakeRunner {
     let listener = UnixListener::bind(&socket).unwrap();
     let heard = std::thread::spawn(move || {
         let (mut s, _) = listener.accept().unwrap();
+        if let Answer::Stall(held) = answer {
+            std::thread::sleep(held);
+            return None;
+        }
         if let Answer::RefuseUnread(code) = answer {
             s.write_all(&encode_frame(&LaunchDown::Refused { code }).unwrap())
                 .unwrap();
@@ -91,7 +96,7 @@ pub(crate) fn fake_runner(answer: Answer) -> FakeRunner {
                 reply(&mut s, LaunchDown::Exit { exit });
             }
             Answer::Refuse(code) => reply(&mut s, LaunchDown::Refused { code }),
-            Answer::RefuseUnread(_) => unreachable!(),
+            Answer::RefuseUnread(_) | Answer::Stall(_) => unreachable!(),
             Answer::StopOnClose(after) => {
                 reply(&mut s, LaunchDown::Accepted);
                 s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
@@ -162,16 +167,17 @@ pub(crate) struct Launch {
 pub(crate) const LAUNCHER: LauncherId = LauncherId([0x6c; 16]);
 
 pub(crate) fn launch(id: u8) -> Launch {
+    launch_carrying(id, b"sentinel-845-file".to_vec())
+}
+
+pub(crate) fn launch_carrying(id: u8, file: Vec<u8>) -> Launch {
     let rig = rig();
     let gate = rig.open_gate().unwrap();
     let signed = rig.signed(id, None);
     let lc = credentials([id; 16]);
     let inputs = LaunchInputs {
         stdin: Some(Zeroizing::new(b"sentinel-845-stdin".to_vec())),
-        files: vec![(
-            "/w/in".into(),
-            Zeroizing::new(b"sentinel-845-file".to_vec()),
-        )],
+        files: vec![("/w/in".into(), Zeroizing::new(file))],
     };
     let reg = gate.register(LAUNCHER, LaunchSeq(7)).unwrap();
     let admitted = gate

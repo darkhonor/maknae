@@ -189,7 +189,7 @@ impl Target for Forwarding {
                     self.socket.display()
                 )
             };
-            let (stream, cut) = match self.hand(&req) {
+            let (stream, cut) = match tokio::task::block_in_place(|| self.hand(&req)) {
                 Ok(stream) => (stream, None),
                 Err(Handed::Refused(why)) => return Err(refused(why)),
                 Err(Handed::Lost(e)) => return Err(refused(lost(e))),
@@ -248,7 +248,9 @@ impl Target for Forwarding {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture::runner::{fake_runner, forwarding, launch, said, Answer, LAUNCHER, SAID};
+    use crate::fixture::runner::{
+        fake_runner, forwarding, launch, launch_carrying, said, Answer, LAUNCHER, SAID,
+    };
     use maknae_launch_gate::LaunchExit;
     use maknae_proto::launch_wire::LaunchRefusalCode;
     use maknae_proto::{InvocationId, LaunchSeq};
@@ -256,13 +258,46 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::time::Instant;
 
+    #[test]
+    fn a_runner_that_stalls_the_hand_off_does_not_stall_the_helpers_other_tasks() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let runner = fake_runner(Answer::Stall(Duration::from_secs(3)));
+            let fw = forwarding(&runner);
+            let l = launch_carrying(0x47, vec![0x5a; 600 * 1024]);
+            let handing = tokio::spawn(async move {
+                let started = fw.start(l.request()).await;
+                (Instant::now(), started.is_err())
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let ticked = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Instant::now()
+            })
+            .await
+            .unwrap();
+            let (handed, refused) = handing.await.unwrap();
+            assert!(refused);
+            assert!(
+                handed.duration_since(ticked) > Duration::from_secs(1),
+                "a task spawned beside the hand-off ran only {:?} before it ended",
+                handed.duration_since(ticked)
+            );
+            assert!(runner.heard.join().unwrap().is_none());
+        });
+    }
+
     fn same_dir(a: &OwnedFd, b: &OwnedFd) -> bool {
         let id = |fd: &OwnedFd| maknae_io::directory_identity(fd.as_fd()).unwrap();
         let (a, b) = (id(a), id(b));
         (a.dev, a.ino) == (b.dev, b.ino)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_launch_is_handed_whole_and_its_exit_is_the_runners() {
         let runner = fake_runner(Answer::Exit(WireExit::Code(23)));
         let l = launch(0x41);
@@ -293,7 +328,7 @@ mod tests {
         assert!(same_dir(heard.workspace.as_ref().unwrap(), &l.workspace));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_launch_without_a_workspace_says_so() {
         let runner = fake_runner(Answer::Exit(WireExit::Code(0)));
         let l = launch(0x42);
@@ -305,7 +340,7 @@ mod tests {
         assert!(heard.workspace.is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn each_runner_exit_is_the_launchs_own() {
         for (exit, want) in [
             (WireExit::Stopped, LaunchExit::Stopped),
@@ -328,7 +363,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_runner_refusal_ends_the_helper_launch_as_not_started_with_the_runner_code() {
         let runner = fake_runner(Answer::Refuse(LaunchRefusalCode::Busy));
         let l = launch(0x44);
@@ -346,7 +381,7 @@ mod tests {
         assert!(SAID.lock().unwrap().contains(&want), "{want}");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_runner_that_refuses_before_reading_the_launch_still_names_its_code() {
         let runner = fake_runner(Answer::RefuseUnread(LaunchRefusalCode::NotMine));
         let mut l = launch(0x4a);
@@ -359,7 +394,7 @@ mod tests {
         assert!(runner.heard.join().unwrap().is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_runner_that_closes_unanswered_mid_launch_loses_it() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let socket = dir.path().join("run.sock");
@@ -413,7 +448,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_runner_socket_not_served_by_root_is_sent_nothing() {
         let runner = fake_runner(Answer::Exit(WireExit::Code(0)));
         let l = launch(0x46);
@@ -432,7 +467,7 @@ mod tests {
         assert_eq!(Forwarding::to_runner("/x".into(), said).runner_uid, 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_runner_that_is_not_listening_refuses_the_launch() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let l = launch(0x47);
@@ -455,7 +490,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_rootful_helper_kill_returns_only_after_the_runner_reports_stopped() {
         let runner = fake_runner(Answer::StopOnClose(Duration::from_millis(300)));
         let l = launch(0x48);
@@ -470,7 +505,7 @@ mod tests {
         assert_eq!(RUNNER_STOP_WAIT, Duration::from_secs(30));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_runner_that_never_reports_stopped_loses_the_launch_at_the_bound() {
         let runner = fake_runner(Answer::Silent);
         let l = launch(0x49);

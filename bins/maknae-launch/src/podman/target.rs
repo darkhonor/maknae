@@ -2174,7 +2174,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_rootful_helper_never_execs_podman() {
         use crate::fixture::runner::{fake_runner, forwarding, Answer};
         use maknae_proto::launch_wire::WireExit;
