@@ -358,7 +358,7 @@ mod tests {
     use maknae_proto::launch_wire::{encode_frame, LaunchInputsWire, WireExit, NO_WORKSPACE};
     use maknae_proto::{LaunchSeq, LauncherId, WireObligation};
     use std::io::Write;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Mutex, PoisonError};
     use std::time::Instant;
@@ -841,11 +841,6 @@ mod tests {
         assert_eq!(reply, refused_with(LaunchRefusalCode::Replayed));
         assert_eq!(exit(&mut again), None);
 
-        let mut other = served.fixture.signed(0x24, ANN);
-        other.params.insert(
-            "subject.uid".into(),
-            maknae_proto::WireAttr::Int(i64::from(BOB)),
-        );
         let resigned = served.fixture.signed(0x24, BOB);
         let (_, reply) = tokio::task::spawn_blocking({
             let served = Arc::clone(&served);
@@ -854,7 +849,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(reply, refused_with(LaunchRefusalCode::NotMine));
-        drop(other);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1097,6 +1091,5 @@ mod tests {
             ServeError(io::Error::other("sentinel-845")).to_string(),
             "the runner socket stopped accepting: sentinel-845"
         );
-        let _ = Path::new("/");
     }
 }
