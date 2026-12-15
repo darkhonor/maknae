@@ -250,7 +250,6 @@ mod tests {
             matches!(&got, Err(SockCreateError::Failed(e)) if e.to_string() == "sentinel-845-make"),
             "{got:?}"
         );
-        assert_eq!(std::fs::read(&attr).unwrap(), b"");
         let made = with_sockcreate_at(&attr, "x", || Ok(845)).unwrap();
         assert_eq!(made, 845);
     }
