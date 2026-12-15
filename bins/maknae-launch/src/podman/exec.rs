@@ -9,6 +9,7 @@ use maknae_io::container::Reached;
 use maknae_io::{StrategyPref, TargetRequired, Zeroizing};
 use std::ffi::OsStr;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -115,6 +116,10 @@ impl ExecChild for HostChild {
             Ok(line)
         })
     }
+
+    fn pid(&self) -> Option<u32> {
+        self.0.id()
+    }
 }
 
 impl Exec for HostExec {
@@ -150,5 +155,18 @@ impl Exec for HostExec {
         let mut cmd = command(&spec);
         cmd.stdout(Stdio::piped());
         Ok(Box::new(HostChild(start(cmd, stdin)?)))
+    }
+
+    fn spawn_reporting_from(
+        &self,
+        spec: ExecSpec,
+        stdin: OwnedFd,
+    ) -> io::Result<Box<dyn ExecChild>> {
+        if spec.stdin.is_some() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut cmd = command(&spec);
+        cmd.stdin(Stdio::from(stdin)).stdout(Stdio::piped());
+        Ok(Box::new(HostChild(cmd.spawn()?)))
     }
 }

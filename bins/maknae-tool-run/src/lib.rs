@@ -1,6 +1,10 @@
 //! The rootful tool runner (#845): a root service behind two group-gated sockets that starts each
 //! admitted tool container as its caller's uid. Linux only: on macOS the binary refuses to start.
 pub mod admit;
+#[cfg(target_os = "linux")]
+pub mod run;
+#[cfg(target_os = "linux")]
+pub mod serve;
 pub mod trust;
 
 use std::path::{Path, PathBuf};
@@ -62,22 +66,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Audience, St
     }
 }
 
-/// Reads what the runner trusts, then refuses: the runner does not serve yet (#845).
-pub fn start(
-    args: impl IntoIterator<Item = String>,
-    etc: &Path,
-) -> Result<std::convert::Infallible, String> {
-    let audience = parse_args(args)?;
-    let trust = trust::host_trust(etc)?;
-    Err(format!(
-        "the {} runner, trusting {}, does not serve yet (#845)",
-        audience.name(),
-        trust.trust_domain
-    ))
-}
-
 #[cfg(test)]
 mod tests {
+    pub(crate) mod fixture;
+
     use super::*;
 
     fn args(given: &[&str]) -> Vec<String> {
@@ -119,18 +111,6 @@ mod tests {
         assert_eq!(
             Audience::Agents.state_root(),
             Path::new("/var/lib/maknae-tool-run/agents")
-        );
-    }
-
-    #[test]
-    fn start_refuses_bad_arguments_and_an_untrusted_configuration() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let Err(usage) = start(args(&["--audience"]), dir.path());
-        assert!(usage.starts_with("usage:"), "{usage}");
-        let Err(untrusted) = start(args(&["--audience", "agents"]), dir.path());
-        assert!(
-            untrusted.contains("the host configuration in"),
-            "{untrusted}"
         );
     }
 }

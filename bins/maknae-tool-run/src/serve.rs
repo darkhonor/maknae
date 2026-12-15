@@ -1,0 +1,1004 @@
+//! The runner's socket (#845). Each connection is decided from its peer before any frame is read,
+//! then carries one helper launch from its `LaunchOpen` on: the runner admits it through the
+//! peer's gate, says `Accepted` and sends exactly one exit frame, or refuses it and sends nothing
+//! more. A write-side close, or the signed deadline, stops the launch.
+use crate::admit::{admit_uid, Bounded, Bounds, Connection, Gates, RunnerRefusal};
+use crate::Audience;
+use maknae_io::RamLocks;
+use maknae_launch::serve::{
+    accept_step, frames, read_blocking, refusal_code, refused, reply, run, AcceptStep, Accepted,
+    ReceiveCredentials, LAUNCH_IO_TIMEOUT,
+};
+use maknae_launch::target::Target;
+use maknae_launch_gate::Refusal;
+use maknae_proto::launch_wire::{LaunchDown, LaunchOpen, LaunchRefusalCode};
+use std::io::{self, Read};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::UnixListener;
+use tokio::sync::oneshot;
+use tokio::time::MissedTickBehavior;
+
+/// The code the helper ends its launch with: a uid this socket does not serve is `NotMine`,
+/// and a lookup that did not answer is the runtime's.
+pub fn code_of(why: RunnerRefusal) -> LaunchRefusalCode {
+    match why {
+        RunnerRefusal::Root | RunnerRefusal::NotInGroup(_) | RunnerRefusal::WrongClass => {
+            LaunchRefusalCode::NotMine
+        }
+        RunnerRefusal::Lookup => LaunchRefusalCode::Runtime,
+        RunnerRefusal::Busy => LaunchRefusalCode::Busy,
+        RunnerRefusal::Gate(why) => refusal_code(why),
+    }
+}
+
+const TICK: Duration = Duration::from_secs(1);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+pub type PeerUid = Arc<dyn Fn(&UnixStream) -> io::Result<u32> + Send + Sync>;
+/// The tool's container label, from the connection's peer.
+pub type PeerLabel = Arc<dyn Fn(&UnixStream) -> Result<Vec<String>, String> + Send + Sync>;
+
+/// The uid a launch runs as, and the label its container takes.
+pub struct Caller {
+    pub uid: u32,
+    pub gid: u32,
+    pub label: Vec<String>,
+}
+
+pub type Targets = Arc<dyn Fn(&Caller) -> Result<Arc<dyn Target>, String> + Send + Sync>;
+
+pub struct Runner {
+    pub audience: Audience,
+    /// One for the whole process, so its bound on lookups in flight holds across connections.
+    pub identity: Bounded,
+    pub bounds: Bounds,
+    pub gates: Gates,
+    pub targets: Targets,
+    pub peer: PeerUid,
+    pub label: PeerLabel,
+    pub locks: Arc<RamLocks>,
+    pub receive: ReceiveCredentials,
+    pub say: fn(&str),
+}
+
+#[derive(Debug)]
+pub struct ServeError(pub io::Error);
+
+impl std::fmt::Display for ServeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the runner socket stopped accepting: {}", self.0)
+    }
+}
+
+pub fn peer_uid() -> PeerUid {
+    Arc::new(|stream| maknae_io::peercred::capture(stream).map(|creds| creds.uid))
+}
+
+/// Under SELinux the peer is a helper domain and its context names the tool's; otherwise the
+/// tool takes the runtime's default label.
+pub fn peer_label(selinux: bool, audience: Audience) -> PeerLabel {
+    Arc::new(move |stream| {
+        if !selinux {
+            return Ok(Vec::new());
+        }
+        label_for(
+            maknae_io::peer_identity::peer_security_context(stream),
+            audience,
+        )
+    })
+}
+
+/// The tool's label from its helper's context: an agent's helper is `maknae_launch_t`, a
+/// person's `maknae_launch_user_t`.
+pub fn label_for(
+    context: io::Result<Option<String>>,
+    audience: Audience,
+) -> Result<Vec<String>, String> {
+    let context = context
+        .map_err(|e| format!("the peer's SELinux context cannot be read: {e}"))?
+        .ok_or("the peer has no SELinux context")?;
+    let agent = match audience {
+        Audience::Agents => true,
+        Audience::People => false,
+    };
+    maknae_launch::podman::render::tool_label(&context, agent)
+}
+
+struct Admission {
+    accepted: Accepted,
+    connection: Connection,
+    target: Arc<dyn Target>,
+}
+
+fn blocking(stream: tokio::net::UnixStream) -> io::Result<UnixStream> {
+    let stream = stream.into_std()?;
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(LAUNCH_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(LAUNCH_IO_TIMEOUT))?;
+    Ok(stream)
+}
+
+impl Runner {
+    fn refuse(&self, stream: &mut UnixStream, code: LaunchRefusalCode, why: &str) {
+        (self.say)(&format!(
+            "maknae-tool-run: {} connection refused: {why}",
+            self.audience.name()
+        ));
+        let _ = reply(stream, &refused(code));
+    }
+
+    /// `reading` is told just before the first frame is read; from then the caller bounds every
+    /// read by one deadline.
+    fn admit(&self, mut stream: UnixStream, reading: oneshot::Sender<()>) -> Option<Admission> {
+        let uid = match (self.peer)(&stream) {
+            Ok(uid) => uid,
+            Err(e) => {
+                let why = format!("its peer cannot be read: {e}");
+                self.refuse(&mut stream, code_of(RunnerRefusal::Lookup), &why);
+                return None;
+            }
+        };
+        let peer = match admit_uid(self.audience, uid, &self.bounds, &self.identity) {
+            Ok(peer) => peer,
+            Err(why) => {
+                self.refuse(&mut stream, code_of(why), &format!("uid {uid}: {why:?}"));
+                return None;
+            }
+        };
+        let label = match (self.label)(&stream) {
+            Ok(label) => label,
+            Err(why) => {
+                self.refuse(&mut stream, LaunchRefusalCode::Runtime, &why);
+                return None;
+            }
+        };
+        let caller = Caller {
+            uid,
+            gid: peer.gid(),
+            label,
+        };
+        let target = match (self.targets)(&caller) {
+            Ok(target) => target,
+            Err(why) => {
+                let why = format!("uid {uid}'s launch trees cannot be used: {why}");
+                self.refuse(&mut stream, LaunchRefusalCode::Runtime, &why);
+                return None;
+            }
+        };
+        let connection = match Connection::open(&self.gates, peer) {
+            Ok(connection) => connection,
+            Err(e) => {
+                let why = format!("uid {uid}'s gate cannot be opened: {e:?}");
+                self.refuse(&mut stream, LaunchRefusalCode::Runtime, &why);
+                return None;
+            }
+        };
+        let _ = reading.send(());
+        let Some(open) = read_blocking::<LaunchOpen>(&mut stream) else {
+            let _ = reply(&mut stream, &refused(LaunchRefusalCode::Frame));
+            return None;
+        };
+        let reg = match connection.register(open.seq) {
+            Ok(reg) => reg,
+            Err(why) => {
+                let _ = reply(&mut stream, &refused(code_of(why)));
+                return None;
+            }
+        };
+        let (signed, credentials, inputs, workspace) = match frames(&mut stream, self.receive) {
+            Ok(frames) => frames,
+            Err(why) => {
+                connection.gate().refuse(reg, why);
+                let _ = reply(&mut stream, &refused(refusal_code(why)));
+                return None;
+            }
+        };
+        let Ok(credentials) = credentials.lock_in_ram(&self.locks) else {
+            connection.gate().refuse(reg, Refusal::Credentials);
+            let _ = reply(&mut stream, &refused(LaunchRefusalCode::Credentials));
+            return None;
+        };
+        let admitted = match connection.admit(
+            &reg,
+            &signed,
+            credentials.credentials(),
+            &inputs,
+            workspace.as_ref(),
+        ) {
+            Ok(admitted) => admitted,
+            Err(why) => {
+                let _ = reply(&mut stream, &refused(code_of(why)));
+                return None;
+            }
+        };
+        reply(&mut stream, &LaunchDown::Accepted).ok()?;
+        stream.set_read_timeout(None).ok()?;
+        Some(Admission {
+            accepted: Accepted {
+                stream,
+                open: LaunchOpen {
+                    launcher: connection.launcher(),
+                    seq: open.seq,
+                },
+                admitted,
+                signed,
+                credentials,
+                inputs,
+                workspace,
+            },
+            connection,
+            target,
+        })
+    }
+}
+
+/// Past `Accepted` the helper sends nothing; a read that returns is its write side closing.
+fn closed(mut watched: UnixStream) {
+    let mut byte = [0u8; 1];
+    let _ = watched.read(&mut byte);
+}
+
+async fn connection(runner: Arc<Runner>, stream: tokio::net::UnixStream) {
+    let Ok(stream) = blocking(stream) else {
+        return;
+    };
+    let Ok(watched) = stream.try_clone() else {
+        return;
+    };
+    let admitting = Arc::clone(&runner);
+    let (reading, read_from) = oneshot::channel();
+    let mut admit = tokio::task::spawn_blocking(move || admitting.admit(stream, reading));
+    let read_by = async {
+        match read_from.await {
+            Ok(()) => tokio::time::sleep(LAUNCH_IO_TIMEOUT).await,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    let admitted = tokio::select! {
+        biased;
+        admitted = &mut admit => admitted,
+        () = read_by => {
+            let _ = watched.shutdown(std::net::Shutdown::Read);
+            admit.await
+        }
+    };
+    drop(watched);
+    let Ok(Some(admission)) = admitted else {
+        return;
+    };
+    let Admission {
+        accepted,
+        connection,
+        target,
+    } = admission;
+    let (Ok(watched), Ok(ending)) = (accepted.stream.try_clone(), accepted.stream.try_clone())
+    else {
+        return;
+    };
+    let gate = Arc::clone(connection.gate());
+    let launcher = connection.launcher();
+    let watch = tokio::task::spawn_blocking(move || {
+        closed(watched);
+        gate.drop_launcher(launcher);
+    });
+    run(connection.gate(), &*target, accepted).await;
+    let _ = ending.shutdown(std::net::Shutdown::Both);
+    let _ = watch.await;
+    drop(connection);
+}
+
+/// Serves until the socket fails, and returns how.
+pub async fn serve(listener: UnixListener, runner: Arc<Runner>) -> ServeError {
+    let mut ticks = tokio::time::interval(TICK);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    tokio::spawn(connection(Arc::clone(&runner), stream));
+                }
+                Err(e) => match accept_step(&e) {
+                    AcceptStep::Retry => {}
+                    AcceptStep::BackOff => tokio::time::sleep(ACCEPT_BACKOFF).await,
+                    AcceptStep::Fatal => return ServeError(e),
+                },
+            },
+            _ = ticks.tick() => runner.gates.tick(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::fixture::{runner, Fake, Runner as Fixture, ANN, BOB, DOMAIN};
+    use maknae_io::credential::LaunchCredentials;
+    use maknae_launch::target::{BoxFuture, LaunchRequest, Running, TargetError};
+    use maknae_launch_gate::suite::{self, MINUTE};
+    use maknae_proto::launch_wire::{encode_frame, LaunchInputsWire, WireExit, NO_WORKSPACE};
+    use maknae_proto::{LaunchSeq, LauncherId, WireObligation};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Mutex, PoisonError};
+    use std::time::Instant;
+
+    /// What each launch does, by the first byte of its invocation id.
+    #[derive(Clone, Copy)]
+    enum Does {
+        Exit(i32),
+        Run,
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        started: Vec<(u32, u8, LaunchSeq)>,
+        removed: Vec<(u8, Instant)>,
+    }
+
+    struct Fakes {
+        does: fn(u8) -> Does,
+        seen: Arc<Mutex<Seen>>,
+        uid: u32,
+        running: Arc<AtomicUsize>,
+    }
+
+    struct Ran {
+        id: u8,
+        does: Does,
+        seen: Arc<Mutex<Seen>>,
+        running: Arc<AtomicUsize>,
+    }
+
+    impl Target for Fakes {
+        fn start<'a>(
+            &'a self,
+            launch: LaunchRequest<'a>,
+        ) -> BoxFuture<'a, Result<Box<dyn Running>, TargetError>> {
+            Box::pin(async move {
+                let id = launch.admitted.invocation.0[0];
+                self.seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .started
+                    .push((self.uid, id, launch.seq));
+                self.running.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(Ran {
+                    id,
+                    does: (self.does)(id),
+                    seen: Arc::clone(&self.seen),
+                    running: Arc::clone(&self.running),
+                }) as Box<dyn Running>)
+            })
+        }
+    }
+
+    impl Running for Ran {
+        fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>> {
+            Box::pin(async move {
+                match self.does {
+                    Does::Exit(code) => {
+                        self.running.fetch_sub(1, Ordering::SeqCst);
+                        Ok(code)
+                    }
+                    Does::Run => std::future::pending().await,
+                }
+            })
+        }
+
+        fn kill(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                self.running.fetch_sub(1, Ordering::SeqCst);
+                self.seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .removed
+                    .push((self.id, Instant::now()));
+            })
+        }
+    }
+
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn said(line: &str) {
+        SAID.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(line.to_owned());
+    }
+
+    struct Served {
+        fixture: Fixture,
+        runner: Arc<Runner>,
+        socket: PathBuf,
+        seen: Arc<Mutex<Seen>>,
+        running: Arc<AtomicUsize>,
+        _dir: tempfile::TempDir,
+    }
+
+    struct Options {
+        identity: Bounded,
+        peer: PeerUid,
+        label: PeerLabel,
+        targets: Option<Targets>,
+        does: fn(u8) -> Does,
+        locks: RamLocks,
+    }
+
+    fn options(uid: u32) -> Options {
+        Options {
+            identity: Bounded::new(Arc::new(Fake::person(uid))),
+            peer: Arc::new(move |_| Ok(uid)),
+            label: Arc::new(|_| Ok(Vec::new())),
+            targets: None,
+            does: |id| match id {
+                0x10..=0x1f => Does::Run,
+                id => Does::Exit(i32::from(id)),
+            },
+            locks: RamLocks::traced(None).0,
+        }
+    }
+
+    async fn serving(o: Options) -> Served {
+        let fixture = runner();
+        let seen = Arc::<Mutex<Seen>>::default();
+        let running = Arc::<AtomicUsize>::default();
+        let (s, r, does) = (Arc::clone(&seen), Arc::clone(&running), o.does);
+        let targets = o.targets.unwrap_or_else(|| {
+            Arc::new(move |caller: &Caller| {
+                Ok(Arc::new(Fakes {
+                    does,
+                    seen: Arc::clone(&s),
+                    uid: caller.uid,
+                    running: Arc::clone(&r),
+                }) as Arc<dyn Target>)
+            })
+        });
+        let runner = Arc::new(Runner {
+            audience: Audience::People,
+            identity: o.identity,
+            bounds: Bounds::default(),
+            gates: Gates::new(
+                &fixture.root.path().canonicalize().unwrap(),
+                fixture.ca.trust(),
+                DOMAIN,
+                fixture.rig.clock(),
+            ),
+            targets,
+            peer: o.peer,
+            label: o.label,
+            locks: Arc::new(o.locks),
+            receive: LaunchCredentials::receive_for_test,
+            say: said,
+        });
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("run.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(serve(listener, Arc::clone(&runner)));
+        Served {
+            fixture,
+            runner,
+            socket,
+            seen,
+            running,
+            _dir: dir,
+        }
+    }
+
+    const L: LauncherId = LauncherId([0x4c; 16]);
+
+    impl Served {
+        fn connect(&self) -> UnixStream {
+            let s = UnixStream::connect(&self.socket).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(4))).unwrap();
+            s
+        }
+
+        fn signed(&self, id: u8) -> WireObligation {
+            self.fixture.signed(id, ANN)
+        }
+
+        /// A helper's launch connection, as `forward` writes it; the reply is read off it.
+        fn launch(&self, id: u8, seq: u64) -> (UnixStream, Option<LaunchDown>) {
+            self.launch_signed(&self.signed(id), seq)
+        }
+
+        fn launch_signed(
+            &self,
+            signed: &WireObligation,
+            seq: u64,
+        ) -> (UnixStream, Option<LaunchDown>) {
+            let mut s = self.connect();
+            let id = maknae_launch_gate::invocation_of(signed).unwrap();
+            let open = LaunchOpen {
+                launcher: L,
+                seq: LaunchSeq(seq),
+            };
+            s.write_all(&encode_frame(&open).unwrap()).unwrap();
+            s.write_all(&encode_frame(signed).unwrap()).unwrap();
+            suite::credentials(id.0).send_ref(&mut s).unwrap();
+            s.write_all(&encode_frame(&LaunchInputsWire::default()).unwrap())
+                .unwrap();
+            s.write_all(&[NO_WORKSPACE]).unwrap();
+            let reply = read_blocking::<LaunchDown>(&mut s);
+            (s, reply)
+        }
+
+        async fn until(&self, what: impl Fn(&Seen) -> bool) {
+            let began = Instant::now();
+            while !what(&self.seen.lock().unwrap()) {
+                assert!(began.elapsed() < Duration::from_secs(4), "timed out");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        fn launchers(&self, uid: u32) -> usize {
+            self.runner.gates.for_uid(uid).unwrap().observe().launchers
+        }
+    }
+
+    fn exit(s: &mut UnixStream) -> Option<LaunchDown> {
+        read_blocking::<LaunchDown>(s)
+    }
+
+    async fn blocking_exit(mut s: UnixStream) -> (UnixStream, Option<LaunchDown>, Instant) {
+        tokio::task::spawn_blocking(move || {
+            let down = exit(&mut s);
+            (s, down, Instant::now())
+        })
+        .await
+        .unwrap()
+    }
+
+    fn code(code: i32) -> Option<LaunchDown> {
+        Some(LaunchDown::Exit {
+            exit: WireExit::Code(code),
+        })
+    }
+
+    fn stopped() -> Option<LaunchDown> {
+        Some(LaunchDown::Exit {
+            exit: WireExit::Stopped,
+        })
+    }
+
+    fn refused_with(code: LaunchRefusalCode) -> Option<LaunchDown> {
+        Some(LaunchDown::Refused { code })
+    }
+
+    async fn launched(served: &Arc<Served>, id: u8, seq: u64) -> (UnixStream, Option<LaunchDown>) {
+        let served = Arc::clone(served);
+        tokio::task::spawn_blocking(move || served.launch(id, seq))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_launch_is_accepted_then_ends_with_its_one_exit_frame() {
+        let served = Arc::new(serving(options(ANN)).await);
+        let (mut s, reply) = launched(&served, 0x21, 9).await;
+        assert_eq!(reply, Some(LaunchDown::Accepted));
+        let (_s, down, _) = blocking_exit(s.try_clone().unwrap()).await;
+        assert_eq!(down, code(0x21));
+        assert_eq!(exit(&mut s), None, "nothing follows the exit frame");
+        assert_eq!(
+            served.seen.lock().unwrap().started,
+            [(ANN, 0x21, LaunchSeq(9))]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_concurrent_launches_from_one_uid_both_run() {
+        let served = Arc::new(serving(options(ANN)).await);
+        let (first, a) = launched(&served, 0x11, 1).await;
+        let (second, b) = launched(&served, 0x12, 1).await;
+        assert_eq!(
+            (a, b),
+            (Some(LaunchDown::Accepted), Some(LaunchDown::Accepted))
+        );
+        served.until(|s| s.started.len() == 2).await;
+        assert_eq!(served.running.load(Ordering::SeqCst), 2);
+        assert_eq!(served.launchers(ANN), 2);
+        for s in [&first, &second] {
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        let ((_, a, _), (_, b, _)) = (blocking_exit(first).await, blocking_exit(second).await);
+        assert_eq!((a, b), (stopped(), stopped()));
+        assert_eq!(served.running.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_side_close_stops_and_removes_before_the_exit_frame() {
+        let served = Arc::new(serving(options(ANN)).await);
+        let (s, reply) = launched(&served, 0x13, 1).await;
+        assert_eq!(reply, Some(LaunchDown::Accepted));
+        served.until(|s| s.started.len() == 1).await;
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let (_, down, read_at) = blocking_exit(s).await;
+        assert_eq!(down, stopped());
+        let removed = served.seen.lock().unwrap().removed.clone();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].0, 0x13);
+        assert!(removed[0].1 <= read_at);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_deadline_stops_a_container_whose_connection_is_still_open() {
+        let served = Arc::new(serving(options(ANN)).await);
+        let (s, reply) = launched(&served, 0x14, 1).await;
+        assert_eq!(reply, Some(LaunchDown::Accepted));
+        served.until(|s| s.started.len() == 1).await;
+        served.fixture.rig.advance(MINUTE);
+        let (s, down, _) = blocking_exit(s).await;
+        assert_eq!(down, stopped());
+        assert_eq!(served.seen.lock().unwrap().removed.len(), 1);
+        drop(s);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sequential_launches_from_one_maknaed_launcher_all_run() {
+        let served = Arc::new(serving(options(ANN)).await);
+        for n in 1..=5u8 {
+            let (s, reply) = launched(&served, 0x30 + n, u64::from(n)).await;
+            assert_eq!(reply, Some(LaunchDown::Accepted), "{n}");
+            let (_, down, _) = blocking_exit(s).await;
+            assert_eq!(down, code(i32::from(0x30 + n)), "{n}");
+        }
+        let seqs: Vec<LaunchSeq> = served
+            .seen
+            .lock()
+            .unwrap()
+            .started
+            .iter()
+            .map(|s| s.2)
+            .collect();
+        assert_eq!(seqs, (1..=5).map(LaunchSeq).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropped_runner_launchers_are_pruned() {
+        let served = Arc::new(serving(options(ANN)).await);
+        let (s, _) = launched(&served, 0x15, 1).await;
+        served.until(|s| s.started.len() == 1).await;
+        assert_eq!(served.launchers(ANN), 1);
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let (s, _, _) = blocking_exit(s).await;
+        drop(s);
+        let began = Instant::now();
+        while served.launchers(ANN) != 0 {
+            assert!(began.elapsed() < Duration::from_secs(4));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (s, _) = launched(&served, 0x22, 1).await;
+        let (_, down, _) = blocking_exit(s).await;
+        assert_eq!(down, code(0x22));
+        let began = Instant::now();
+        while served.launchers(ANN) != 0 {
+            assert!(began.elapsed() < Duration::from_secs(4));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_the_audience_does_not_serve_is_refused_before_any_frame() {
+        for (uid, identity, code) in [
+            (0, Fake::person(0), LaunchRefusalCode::NotMine),
+            (BOB, Fake::person(ANN), LaunchRefusalCode::NotMine),
+            (BOB, Fake::agent(BOB), LaunchRefusalCode::NotMine),
+            (
+                ANN,
+                Fake {
+                    failing: true,
+                    ..Fake::person(ANN)
+                },
+                LaunchRefusalCode::Runtime,
+            ),
+        ] {
+            let mut o = options(uid);
+            o.identity = Bounded::new(Arc::new(identity));
+            let served = serving(o).await;
+            let mut s = tokio::task::spawn_blocking({
+                let socket = served.socket.clone();
+                move || {
+                    let s = UnixStream::connect(socket).unwrap();
+                    s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                    s
+                }
+            })
+            .await
+            .unwrap();
+            let down = tokio::task::spawn_blocking(move || exit(&mut s))
+                .await
+                .unwrap();
+            assert_eq!(down, refused_with(code), "{uid}");
+            assert!(served.seen.lock().unwrap().started.is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_cannot_be_read_is_refused() {
+        let mut o = options(ANN);
+        o.peer = Arc::new(|_| Err(io::Error::other("sentinel-845-peer")));
+        let served = serving(o).await;
+        let mut s = served.connect();
+        let down = tokio::task::spawn_blocking(move || exit(&mut s))
+            .await
+            .unwrap();
+        assert_eq!(down, refused_with(LaunchRefusalCode::Runtime));
+        assert!(SAID
+            .lock()
+            .unwrap()
+            .contains(&"maknae-tool-run: people connection refused: its peer cannot be read: sentinel-845-peer".to_owned()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_label_or_a_target_that_cannot_be_had_refuses_the_connection() {
+        let mut o = options(ANN);
+        o.label = Arc::new(|_| Err("sentinel-845-label".into()));
+        let served = serving(o).await;
+        let mut s = served.connect();
+        let down = tokio::task::spawn_blocking(move || exit(&mut s))
+            .await
+            .unwrap();
+        assert_eq!(down, refused_with(LaunchRefusalCode::Runtime));
+        assert!(SAID.lock().unwrap().contains(
+            &"maknae-tool-run: people connection refused: sentinel-845-label".to_owned()
+        ));
+
+        let mut o = options(ANN);
+        o.targets = Some(Arc::new(|caller: &Caller| {
+            assert_eq!((caller.uid, caller.gid), (ANN, ANN + 7));
+            Err("sentinel-845-trees".into())
+        }));
+        let served = serving(o).await;
+        let mut s = served.connect();
+        let down = tokio::task::spawn_blocking(move || exit(&mut s))
+            .await
+            .unwrap();
+        assert_eq!(down, refused_with(LaunchRefusalCode::Runtime));
+        let want = format!(
+            "maknae-tool-run: people connection refused: uid {ANN}'s launch trees cannot be used: sentinel-845-trees"
+        );
+        assert!(SAID.lock().unwrap().contains(&want), "{want}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_label_the_peer_gives_is_the_callers() {
+        let mut o = options(ANN);
+        o.label = Arc::new(|_| Ok(vec!["sentinel-845-label".into()]));
+        let labels = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&labels);
+        o.targets = Some(Arc::new(move |caller: &Caller| {
+            seen.lock().unwrap().push(caller.label.clone());
+            Err("stop".into())
+        }));
+        let served = serving(o).await;
+        let mut s = served.connect();
+        let _ = tokio::task::spawn_blocking(move || exit(&mut s)).await;
+        assert_eq!(
+            *labels.lock().unwrap(),
+            [vec!["sentinel-845-label".to_owned()]]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_launch_the_gate_refuses_is_refused_with_its_code_and_nothing_after() {
+        let served = Arc::new(serving(options(ANN)).await);
+        let (s, first) = launched(&served, 0x23, 1).await;
+        assert_eq!(first, Some(LaunchDown::Accepted));
+        let (_, _, _) = blocking_exit(s).await;
+        let (mut again, reply) = launched(&served, 0x23, 2).await;
+        assert_eq!(reply, refused_with(LaunchRefusalCode::Replayed));
+        assert_eq!(exit(&mut again), None);
+
+        let mut other = served.fixture.signed(0x24, ANN);
+        other.params.insert(
+            "subject.uid".into(),
+            maknae_proto::WireAttr::Int(i64::from(BOB)),
+        );
+        let resigned = served.fixture.signed(0x24, BOB);
+        let (_, reply) = tokio::task::spawn_blocking({
+            let served = Arc::clone(&served);
+            move || served.launch_signed(&resigned, 3)
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply, refused_with(LaunchRefusalCode::NotMine));
+        drop(other);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn credentials_that_cannot_be_locked_in_ram_refuse_the_launch() {
+        let served = Arc::new(
+            serving(Options {
+                locks: RamLocks::traced(Some(0)).0,
+                ..options(ANN)
+            })
+            .await,
+        );
+        let (mut s, reply) = launched(&served, 0x25, 1).await;
+        assert_eq!(reply, refused_with(LaunchRefusalCode::Credentials));
+        assert_eq!(exit(&mut s), None);
+        assert!(served.seen.lock().unwrap().started.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_malformed_open_or_frame_is_refused() {
+        let served = Arc::new(serving(options(ANN)).await);
+        let mut s = served.connect();
+        s.write_all(&[0xff; 8]).unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let down = tokio::task::spawn_blocking(move || exit(&mut s))
+            .await
+            .unwrap();
+        assert_eq!(down, refused_with(LaunchRefusalCode::Frame));
+
+        let mut s = served.connect();
+        let open = LaunchOpen {
+            launcher: L,
+            seq: LaunchSeq(1),
+        };
+        s.write_all(&encode_frame(&open).unwrap()).unwrap();
+        s.write_all(&[0xff; 8]).unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let down = tokio::task::spawn_blocking(move || exit(&mut s))
+            .await
+            .unwrap();
+        assert_eq!(down, refused_with(LaunchRefusalCode::Frame));
+        assert!(served.seen.lock().unwrap().started.is_empty());
+        let began = Instant::now();
+        while served.launchers(ANN) != 0 {
+            assert!(began.elapsed() < Duration::from_secs(4));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_dribbles_its_frames_is_refused_at_one_deadline_and_freed() {
+        let served = Arc::new(serving(options(ANN)).await);
+        let mut s = served.connect();
+        s.set_read_timeout(Some(LAUNCH_IO_TIMEOUT * 2)).unwrap();
+        let open = LaunchOpen {
+            launcher: L,
+            seq: LaunchSeq(1),
+        };
+        s.write_all(&encode_frame(&open).unwrap()).unwrap();
+        let signed = encode_frame(&served.signed(0x25)).unwrap();
+        let mut dribbling = s.try_clone().unwrap();
+        let dribbler = std::thread::spawn(move || {
+            for byte in signed.iter() {
+                if dribbling.write_all(&[*byte]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+        let began = Instant::now();
+        let down = tokio::task::spawn_blocking(move || exit(&mut s))
+            .await
+            .unwrap();
+        let took = began.elapsed();
+        assert_eq!(down, refused_with(LaunchRefusalCode::Frame));
+        assert!(
+            took >= LAUNCH_IO_TIMEOUT - Duration::from_secs(1),
+            "{took:?}"
+        );
+        assert!(
+            took < LAUNCH_IO_TIMEOUT + Duration::from_secs(4),
+            "{took:?}"
+        );
+        let began = Instant::now();
+        while served.runner.bounds.uids() != 0 || served.launchers(ANN) != 0 {
+            assert!(began.elapsed() < Duration::from_secs(5), "the slot is held");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        dribbler.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ninth_concurrent_lookup_across_connections_is_busy() {
+        let (release, held) = mpsc::channel();
+        let held = Fake {
+            hold: Some(Mutex::new(held)),
+            ..Fake::person(ANN)
+        };
+        let mut o = options(ANN);
+        o.identity = Bounded::new(Arc::new(held));
+        let served = Arc::new(serving(o).await);
+        let mut waiting = Vec::new();
+        for _ in 0..8 {
+            waiting.push(served.connect());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut ninth = served.connect();
+        let down = tokio::task::spawn_blocking(move || exit(&mut ninth))
+            .await
+            .unwrap();
+        assert_eq!(down, refused_with(LaunchRefusalCode::Busy));
+        for _ in 0..64 {
+            let _ = release.send(());
+        }
+        drop(waiting);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_uid_past_its_connection_bound_is_busy() {
+        let served = Arc::new(serving(options(ANN)).await);
+        let mut open = Vec::new();
+        for n in 0..16u8 {
+            let (s, reply) = launched(&served, 0x10 + n, 1).await;
+            assert_eq!(reply, Some(LaunchDown::Accepted));
+            open.push(s);
+        }
+        let mut seventeenth = served.connect();
+        let down = tokio::task::spawn_blocking(move || exit(&mut seventeenth))
+            .await
+            .unwrap();
+        assert_eq!(down, refused_with(LaunchRefusalCode::Busy));
+        drop(open);
+    }
+
+    #[test]
+    fn each_runner_refusal_has_its_code() {
+        for (why, code) in [
+            (RunnerRefusal::Root, LaunchRefusalCode::NotMine),
+            (
+                RunnerRefusal::NotInGroup(maknae_io::MAKNAE_GROUP),
+                LaunchRefusalCode::NotMine,
+            ),
+            (RunnerRefusal::WrongClass, LaunchRefusalCode::NotMine),
+            (RunnerRefusal::Lookup, LaunchRefusalCode::Runtime),
+            (RunnerRefusal::Busy, LaunchRefusalCode::Busy),
+            (
+                RunnerRefusal::Gate(Refusal::Replayed),
+                LaunchRefusalCode::Replayed,
+            ),
+            (
+                RunnerRefusal::Gate(Refusal::NotMine),
+                LaunchRefusalCode::NotMine,
+            ),
+        ] {
+            assert_eq!(code_of(why), code, "{why:?}");
+        }
+    }
+
+    #[test]
+    fn the_tool_label_follows_the_audience_of_the_helper() {
+        let person = || Ok(Some("staff_u:staff_r:maknae_launch_user_t:s0".to_owned()));
+        let agent = || Ok(Some("system_u:system_r:maknae_launch_t:s0".to_owned()));
+        assert!(label_for(person(), Audience::People).is_ok());
+        assert!(label_for(agent(), Audience::Agents).is_ok());
+        assert!(label_for(person(), Audience::Agents).is_err());
+        assert!(label_for(agent(), Audience::People).is_err());
+        assert_eq!(
+            label_for(Ok(None), Audience::People),
+            Err("the peer has no SELinux context".into())
+        );
+        assert_eq!(
+            label_for(Err(io::Error::other("sentinel-845-sec")), Audience::People),
+            Err("the peer's SELinux context cannot be read: sentinel-845-sec".into())
+        );
+    }
+
+    #[test]
+    fn the_peer_is_read_from_the_socket() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert_eq!(peer_uid()(&a).unwrap(), maknae_io::effective_uid());
+        assert_eq!(peer_label(false, Audience::People)(&a), Ok(Vec::new()));
+        let own = std::fs::read_to_string("/proc/self/attr/current").unwrap_or_default();
+        let labelled = peer_label(true, Audience::People)(&a);
+        if own.contains(":maknae_launch_user_t:") {
+            assert!(labelled.is_ok());
+        } else {
+            assert!(labelled.is_err(), "{labelled:?}");
+        }
+        assert_eq!(
+            ServeError(io::Error::other("sentinel-845")).to_string(),
+            "the runner socket stopped accepting: sentinel-845"
+        );
+        let _ = Path::new("/");
+    }
+}

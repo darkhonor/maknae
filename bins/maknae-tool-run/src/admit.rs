@@ -6,7 +6,7 @@ use maknae_io::credential::LaunchCredentials;
 use maknae_io::placement::PlacementError;
 use maknae_io::{AnchorRequired, StrategyPref};
 use maknae_launch_gate::{
-    Admitted, Clock, Gate, GateError, LaunchInputs, Refusal, MAX_CONCURRENT_LAUNCHES,
+    Admitted, Clock, Gate, GateError, LaunchInputs, Refusal, Registration, MAX_CONCURRENT_LAUNCHES,
 };
 use maknae_proto::{LaunchSeq, LauncherId, WireObligation};
 use maknae_vault::TrustBundle;
@@ -212,7 +212,7 @@ impl Bounds {
     }
 
     #[cfg(test)]
-    fn uids(&self) -> usize {
+    pub(crate) fn uids(&self) -> usize {
         counted(&self.counts).per_uid.len()
     }
 }
@@ -257,6 +257,16 @@ pub fn admit_connection<Fd: AsFd>(
     let uid = maknae_io::peercred::capture(stream)
         .map_err(|_| RunnerRefusal::Lookup)?
         .uid;
+    admit_uid(audience, uid, bounds, id)
+}
+
+/// [`admit_connection`] for a uid already read from the connection.
+pub fn admit_uid(
+    audience: Audience,
+    uid: u32,
+    bounds: &Bounds,
+    id: &dyn Identity,
+) -> Result<Peer, RunnerRefusal> {
     let bound = bounds.enter(uid).ok_or(RunnerRefusal::Busy)?;
     let gid = admit_peer(audience, uid, id)?;
     Ok(Peer {
@@ -293,8 +303,9 @@ impl Gates {
         }
     }
 
-    /// Every directory on the gate's path is the runner's own and closed to every other uid.
-    fn for_uid(&self, uid: u32) -> Result<Arc<Gate>, OpenError> {
+    /// Every directory on the gate's path is the runner's own; the uid's is traversable, as the
+    /// rootful layout leaves it, and the gate's is closed to every other uid.
+    pub(crate) fn for_uid(&self, uid: u32) -> Result<Arc<Gate>, OpenError> {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(gate) = open.get(&uid) {
             return Ok(Arc::clone(gate));
@@ -309,7 +320,7 @@ impl Gates {
         )
         .map_err(|e| OpenError::Gate(GateError::StateDir(e)))?;
         let dir = self.root.join(uid.to_string()).join(GATE_DIR);
-        let mine = maknae_io::placement::private_dir(&root, &uid.to_string())
+        let mine = maknae_io::placement::traversable_dir(&root, &uid.to_string())
             .map_err(OpenError::Placement)?;
         maknae_io::placement::private_dir(&mine, GATE_DIR).map_err(OpenError::Placement)?;
         let gate = Arc::new(
@@ -326,6 +337,20 @@ impl Gates {
         open.insert(uid, Arc::clone(&gate));
         Ok(gate)
     }
+
+    /// Cuts, in every open gate, each launch past its deadline.
+    pub fn tick(&self) {
+        let open: Vec<Arc<Gate>> = self
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for gate in open {
+            gate.tick();
+        }
+    }
 }
 
 /// One runner connection's launcher in its peer's gate: a fresh random id, dropped and pruned
@@ -333,7 +358,6 @@ impl Gates {
 pub struct Connection {
     gate: Arc<Gate>,
     launcher: LauncherId,
-    seq: u64,
     peer: Peer,
 }
 
@@ -345,7 +369,6 @@ impl Connection {
         Ok(Connection {
             gate,
             launcher: LauncherId(id),
-            seq: 0,
             peer,
         })
     }
@@ -358,20 +381,27 @@ impl Connection {
         &self.peer
     }
 
+    pub fn launcher(&self) -> LauncherId {
+        self.launcher
+    }
+
+    /// Counts a launch under this connection's launcher, keeping the helper's `seq`.
+    pub fn register(&self, seq: LaunchSeq) -> Result<Registration, RunnerRefusal> {
+        self.gate
+            .register(self.launcher, seq)
+            .map_err(RunnerRefusal::Gate)
+    }
+
     pub fn admit(
-        &mut self,
+        &self,
+        reg: &Registration,
         signed: &WireObligation,
         credentials: &LaunchCredentials,
         inputs: &LaunchInputs,
         workspace: Option<&OwnedFd>,
     ) -> Result<Admitted, RunnerRefusal> {
-        self.seq += 1;
-        let reg = self
-            .gate
-            .register(self.launcher, LaunchSeq(self.seq))
-            .map_err(RunnerRefusal::Gate)?;
         self.gate
-            .admit(&reg, signed, credentials, inputs, workspace)
+            .admit(reg, signed, credentials, inputs, workspace)
             .map_err(RunnerRefusal::Gate)
     }
 }
@@ -386,70 +416,15 @@ impl Drop for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maknae_crypto::plane_key::PlaneKey;
+    use crate::tests::fixture::{runner, sign, Fake, Runner, ANN, BOB, DOMAIN, KEY};
     use maknae_io::IoError;
-    use maknae_launch_gate::suite::{self, Rig, MINUTE};
-    use maknae_proto::{InvocationId, WireAttr};
+    use maknae_launch_gate::suite::{self, MINUTE};
+    use maknae_proto::InvocationId;
     use maknae_vault::launch_sig::LaunchSignatureError;
     use maknae_vault::test_pki::TestCa;
-    use maknae_vault::{Plane, PlaneIdentity};
-    use std::collections::BTreeSet;
+    use maknae_vault::Plane;
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
-
-    const DOMAIN: &str = "sentinel-845-runner";
-    const KEY: PlaneKey = PlaneKey::EcdsaP384Sha384;
-    const ANN: u32 = 4_100_000_101;
-    const BOB: u32 = 4_100_000_102;
-
-    #[derive(Default)]
-    struct Fake {
-        groups: BTreeSet<(u32, &'static str)>,
-        agents: BTreeSet<u32>,
-        failing: bool,
-        hold: Option<Mutex<mpsc::Receiver<()>>>,
-    }
-
-    impl Fake {
-        fn person(uid: u32) -> Fake {
-            Fake {
-                groups: BTreeSet::from([(uid, maknae_io::MAKNAE_GROUP)]),
-                ..Fake::default()
-            }
-        }
-
-        fn agent(uid: u32) -> Fake {
-            Fake {
-                groups: BTreeSet::from([(uid, maknae_io::MAKNAE_AGENTS_GROUP)]),
-                agents: BTreeSet::from([uid]),
-                ..Fake::default()
-            }
-        }
-
-        fn answer<T>(&self, t: T) -> io::Result<T> {
-            if let Some(hold) = &self.hold {
-                let _ = hold.lock().unwrap_or_else(PoisonError::into_inner).recv();
-            }
-            match self.failing {
-                true => Err(io::Error::other("sentinel-845-nss")),
-                false => Ok(t),
-            }
-        }
-    }
-
-    impl Identity for Fake {
-        fn in_group(&self, uid: u32, group: &str) -> io::Result<bool> {
-            self.answer(self.groups.iter().any(|(u, g)| *u == uid && *g == group))
-        }
-
-        fn primary_gid(&self, uid: u32) -> io::Result<u32> {
-            self.answer(uid + 7)
-        }
-
-        fn is_agent(&self, uid: u32) -> io::Result<bool> {
-            self.answer(self.agents.contains(&uid))
-        }
-    }
 
     #[test]
     fn uid_zero_is_refused() {
@@ -727,39 +702,6 @@ mod tests {
         .is_err());
     }
 
-    struct Runner {
-        rig: Rig,
-        ca: TestCa,
-        kernel: PlaneIdentity,
-        root: tempfile::TempDir,
-        gates: Gates,
-        bounds: Bounds,
-    }
-
-    fn runner() -> Runner {
-        let rig = suite::rig_in(Path::new("/tmp"));
-        let ca = TestCa::new(KEY);
-        let kernel = ca.leaf(&Plane::Kernel.uri_san(DOMAIN), KEY, None);
-        let root = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o755))
-            .tempdir_in("/tmp")
-            .unwrap();
-        let gates = Gates::new(
-            &root.path().canonicalize().unwrap(),
-            ca.trust(),
-            DOMAIN,
-            rig.clock(),
-        );
-        Runner {
-            rig,
-            ca,
-            kernel,
-            root,
-            gates,
-            bounds: Bounds::default(),
-        }
-    }
-
     impl Runner {
         fn open(&self, uid: u32) -> Connection {
             let peer = Peer {
@@ -770,34 +712,21 @@ mod tests {
             Connection::open(&self.gates, peer).unwrap()
         }
 
-        fn unsigned(&self, id: u8, uid: u32) -> WireObligation {
-            let mut ob = self.rig.unsigned(id, None);
-            ob.params
-                .insert("subject.uid".into(), WireAttr::Int(i64::from(uid)));
-            ob
-        }
-
-        fn signed(&self, id: u8, uid: u32) -> WireObligation {
-            sign(&self.kernel, self.unsigned(id, uid))
-        }
-
         fn admit(
             &self,
             conn: &mut Connection,
             ob: &WireObligation,
         ) -> Result<Admitted, RunnerRefusal> {
             let id = maknae_launch_gate::invocation_of(ob).unwrap();
+            let reg = conn.register(LaunchSeq(u64::from(id.0[0])))?;
             conn.admit(
+                &reg,
                 ob,
                 &suite::credentials(id.0),
                 &LaunchInputs::default(),
                 None,
             )
         }
-    }
-
-    fn sign(by: &PlaneIdentity, ob: WireObligation) -> WireObligation {
-        maknae_vault::launch_sig::sign_launch(by, ob).unwrap()
     }
 
     #[test]
@@ -928,15 +857,45 @@ mod tests {
         assert_eq!(bob.observe().launches.len(), 1);
 
         let root = r.root.path().canonicalize().unwrap();
+        let mode = |dir: &Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
         for uid in [ANN, BOB] {
-            for dir in [
-                root.join(uid.to_string()),
-                root.join(uid.to_string()).join(GATE_DIR),
-            ] {
-                let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o700, "{dir:?}");
-            }
+            let mine = root.join(uid.to_string());
+            assert_eq!(mode(&mine), 0o711, "{mine:?}");
+            assert_eq!(mode(&mine.join(GATE_DIR)), 0o700, "{mine:?}");
         }
+    }
+
+    #[test]
+    fn a_uid_directory_the_rootful_layout_left_traversable_opens_its_gate() {
+        let r = runner();
+        let mine = r.root.path().canonicalize().unwrap().join(ANN.to_string());
+        std::fs::create_dir(&mine).unwrap();
+        std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o711)).unwrap();
+        assert!(r.gates.for_uid(ANN).is_ok());
+        std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o731)).unwrap();
+        assert!(r.gates.for_uid(BOB).is_ok());
+        let fresh = Gates::new(
+            &r.root.path().canonicalize().unwrap(),
+            r.ca.trust(),
+            DOMAIN,
+            r.rig.clock(),
+        );
+        assert!(matches!(
+            fresh.for_uid(ANN).err(),
+            Some(OpenError::Placement(_))
+        ));
+    }
+
+    #[test]
+    fn the_open_gates_are_ticked_past_their_deadlines() {
+        let r = runner();
+        let mut conn = r.open(ANN);
+        let running = r.admit(&mut conn, &r.signed(1, ANN)).unwrap();
+        r.gates.tick();
+        assert!(running.cut.now().is_none());
+        r.rig.advance(MINUTE);
+        r.gates.tick();
+        assert_eq!(running.cut.now(), Some(maknae_launch_gate::Cut::Deadline));
     }
 
     #[test]
@@ -955,7 +914,6 @@ mod tests {
         assert!(other.cut.now().is_none());
         assert_eq!(gate.observe().launchers, 1);
         assert!(r.admit(&mut second, &r.signed(3, ANN)).is_ok());
-        assert_eq!(second.seq, 2);
         drop(second);
         assert_eq!(gate.observe().launchers, 0);
     }

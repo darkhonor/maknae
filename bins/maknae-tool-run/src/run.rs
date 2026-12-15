@@ -1,0 +1,1331 @@
+//! The runner's start (#845): the host checks the rootful helper does not run, the sweep of what
+//! a previous run left, and the per-uid pieces each launch's rootful Podman target is built from.
+use crate::admit::{Bounded, Bounds, Gates, Host};
+use crate::serve::{peer_label, peer_uid, Caller, Runner, Targets};
+use crate::trust::HostTrust;
+use crate::Audience;
+use maknae_config::LaunchFile;
+use maknae_io::cgroup::CgroupOps;
+use maknae_io::placement::{adopt, Owner};
+use maknae_io::program::Program;
+use maknae_io::{Anchor, AnchorRequired, StrategyPref};
+use maknae_launch::boot::{self, CONTROLLERS};
+use maknae_launch::podman::conf::SpawnDirs;
+use maknae_launch::podman::layout::{
+    relay_context, AudienceTrees, LaunchStore, PullLock, Relays, RootfulLayout, SocketLabel,
+    LAUNCHES_CGROUP, RUNNER_LEAF,
+};
+use maknae_launch::podman::render::TOOL_RUN_LABEL;
+use maknae_launch::podman::runtime::{self, RuntimeRefusal};
+use maknae_launch::podman::seam::{Exec, ExecChild, ExecSpec};
+use maknae_launch::podman::target::{drained, rm_retried, Podman, PodmanHost, Site};
+use maknae_launch::relay::{LISTEN_STDIN, SUBCOMMAND, UPSTREAM};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io;
+use std::net::SocketAddrV4;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+pub const RUN_ROOT: &str = "/run/maknae-tool-run";
+pub const PROBE: &str = "probe";
+const OWN_CONTEXT: &str = "/proc/self/attr/current";
+
+/// Each uid's one pull lock (Ruling 15).
+#[derive(Default)]
+pub struct PullLocks(Mutex<BTreeMap<u32, PullLock>>);
+
+impl PullLocks {
+    pub fn for_uid(&self, uid: u32) -> PullLock {
+        Arc::clone(
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(uid)
+                .or_default(),
+        )
+    }
+}
+
+/// `setpriv` drops to the caller's uid and gid with no supplementary group, then runs the relay
+/// on the listener root bound.
+pub fn relay_spec(owner: Owner, upstream: SocketAddrV4) -> ExecSpec {
+    let args: [OsString; 9] = [
+        format!("--reuid={}", owner.uid).into(),
+        format!("--regid={}", owner.gid).into(),
+        "--clear-groups".into(),
+        "--".into(),
+        Program::MaknaeLaunch.path().into(),
+        SUBCOMMAND.into(),
+        LISTEN_STDIN.into(),
+        UPSTREAM.into(),
+        upstream.to_string().into(),
+    ];
+    ExecSpec {
+        program: Program::Setpriv,
+        args: args.into(),
+        env: Vec::new(),
+        stdin: None,
+    }
+}
+
+pub struct SetprivRelays {
+    pub exec: Arc<dyn Exec>,
+    pub owner: Owner,
+}
+
+/// Root moves the child into `into` as soon as it is spawned; one it cannot place is killed.
+pub fn spawn_placed(
+    exec: &dyn Exec,
+    spec: ExecSpec,
+    stdin: OwnedFd,
+    into: &dyn CgroupOps,
+) -> io::Result<Box<dyn ExecChild>> {
+    let mut child = exec.spawn_reporting_from(spec, stdin)?;
+    let placed = child
+        .pid()
+        .ok_or_else(|| io::Error::other("the relay ended before it could be placed"))
+        .and_then(|pid| into.adopt(pid));
+    match placed {
+        Ok(()) => Ok(child),
+        Err(e) => {
+            let _ = child.kill();
+            Err(e)
+        }
+    }
+}
+
+impl Relays for SetprivRelays {
+    fn start(
+        &self,
+        listener: OwnedFd,
+        upstream: SocketAddrV4,
+        into: &dyn CgroupOps,
+    ) -> io::Result<Box<dyn ExecChild>> {
+        spawn_placed(
+            &*self.exec,
+            relay_spec(self.owner, upstream),
+            listener,
+            into,
+        )
+    }
+}
+
+/// The relays' sockets take the relay socket type, in the runner's own user, role and level.
+pub fn socket_label(selinux: bool, own: &Path) -> Result<SocketLabel, String> {
+    if !selinux {
+        return Ok(SocketLabel::Unlabeled);
+    }
+    let raw =
+        maknae_io::read_kernel_attribute(own, maknae_io::TargetRequired::OS_DAC_REGULAR, 4096)
+            .map_err(|e| format!("the runner's SELinux context cannot be read: {e}"))?;
+    std::str::from_utf8(&raw)
+        .ok()
+        .and_then(relay_context)
+        .map(SocketLabel::Context)
+        .ok_or_else(|| "the runner's SELinux context is not <user>:<role>:<type>:<range>".into())
+}
+
+fn root_owned() -> AnchorRequired {
+    AnchorRequired {
+        owner: Some(maknae_io::effective_uid()),
+        mode_mask: Some(0o022),
+    }
+}
+
+/// The audience's two trees, each held from its root.
+pub struct Trees {
+    pub audience: Audience,
+    pub state: Anchor,
+    pub state_path: PathBuf,
+    pub run: Anchor,
+    pub run_path: PathBuf,
+}
+
+impl Trees {
+    pub fn open(audience: Audience, state_path: &Path, run_path: &Path) -> Result<Trees, String> {
+        let open = |path: &Path| {
+            maknae_io::open_anchor(path, root_owned(), StrategyPref::Auto)
+                .map_err(|e| format!("{} cannot be used: {e}", path.display()))
+        };
+        Ok(Trees {
+            audience,
+            state: open(state_path)?,
+            state_path: state_path.to_path_buf(),
+            run: open(run_path)?,
+            run_path: run_path.to_path_buf(),
+        })
+    }
+
+    fn audience_trees(&self) -> AudienceTrees<'_> {
+        AudienceTrees {
+            audience: self.audience.name(),
+            state: &self.state,
+            state_path: &self.state_path,
+            run: &self.run,
+            run_path: &self.run_path,
+        }
+    }
+}
+
+fn uids(dir: &Path) -> Vec<(u32, PathBuf)> {
+    let Ok(anchor) = maknae_io::open_anchor(dir, root_owned(), StrategyPref::Auto) else {
+        return Vec::new();
+    };
+    let Ok(entries) = anchor.enumerate(Path::new(""), None) else {
+        return Vec::new();
+    };
+    entries
+        .value
+        .into_iter()
+        .filter_map(|e| {
+            let uid = e.name.to_str()?.parse::<u32>().ok()?;
+            Some((uid, dir.join(&e.name)))
+        })
+        .collect()
+}
+
+fn children(dir: &Path) -> Result<(Anchor, Vec<String>), String> {
+    let anchor = maknae_io::open_anchor(dir, root_owned(), StrategyPref::Auto)
+        .map_err(|e| format!("{} cannot be swept: {e}", dir.display()))?;
+    let names = anchor
+        .enumerate(Path::new(""), None)
+        .map_err(|e| format!("{} cannot be listed: {e}", dir.display()))?
+        .value
+        .into_iter()
+        .filter(|e| e.name != "." && e.name != "..")
+        .filter_map(|e| e.name.into_string().ok())
+        .collect();
+    Ok((anchor, names))
+}
+
+fn wipe_children(dir: &Path, warnings: &mut Vec<String>) {
+    let (anchor, names) = match children(dir) {
+        Ok(found) => found,
+        Err(why) => return warnings.push(why),
+    };
+    for name in names {
+        let at = dir.join(&name);
+        match adopt(&anchor, &name) {
+            Ok(held) => {
+                let left = held.wipe().failed;
+                if !left.is_empty() {
+                    warnings.push(format!(
+                        "{at:?} was not wholly removed; left: {}",
+                        boot::listed(&left)
+                    ));
+                }
+            }
+            Err(e) => warnings.push(format!("{at:?} was left: {e}")),
+        }
+    }
+}
+
+fn arg(flag: &str, path: &Path) -> OsString {
+    let mut arg = OsString::from(flag);
+    arg.push(path);
+    arg
+}
+
+/// Root's Podman for launch `inv` of the uid whose trees are `uid_state` and `uid_run` removes
+/// every container of this audience its store still records.
+pub fn rm_spec(
+    audience: Audience,
+    uid_state: &Path,
+    uid_run: &Path,
+    inv: &str,
+    dirs: &SpawnDirs,
+) -> ExecSpec {
+    let store = LaunchStore::of(uid_state, uid_run, inv);
+    let mut args = vec![
+        arg("--root=", &store.root),
+        arg("--runroot=", &store.runroot),
+        arg("--tmpdir=", &store.tmpdir),
+        arg("--storage-opt=additionalimagestore=", &store.image_store),
+    ];
+    args.extend(
+        [
+            "--cgroup-manager=cgroupfs",
+            "--events-backend=none",
+            "rm",
+            "--force",
+            "--time=0",
+            "--filter",
+        ]
+        .map(OsString::from),
+    );
+    args.push(format!("label={TOOL_RUN_LABEL}={}", audience.name()).into());
+    ExecSpec {
+        program: Program::Podman,
+        args,
+        env: maknae_launch::podman::conf::spawn_env(dirs),
+        stdin: None,
+    }
+}
+
+/// Kills what a previous run left in the launches cgroup, has root's Podman forget each launch's
+/// containers, then removes the per-launch state and every runtime directory under each uid.
+/// Only this audience's trees are walked, and only root-owned directories in them.
+pub async fn sweep(
+    exec: &dyn Exec,
+    launches: &dyn CgroupOps,
+    trees: &Trees,
+    dirs: &SpawnDirs,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut stray = Vec::new();
+    match launches.children() {
+        Ok(names) => {
+            for name in names {
+                match launches.child(&name) {
+                    Ok(cgroup) => stray.push(cgroup),
+                    Err(e) => warnings.push(format!("the stray cgroup {name} cannot be held: {e}")),
+                }
+            }
+        }
+        Err(e) => warnings.push(format!("the launches cgroup cannot be listed: {e}")),
+    }
+    for cgroup in &stray {
+        if let Err(e) = cgroup.kill() {
+            warnings.push(format!(
+                "the stray cgroup {} cannot be killed: {e}",
+                cgroup.relative()
+            ));
+        }
+    }
+    let killed: Vec<&dyn CgroupOps> = stray.iter().map(|c| &**c).collect();
+    drained(&killed).await;
+    for (uid, uid_state) in uids(&trees.state_path) {
+        let uid_run = trees.run_path.join(uid.to_string());
+        let launches_dir = uid_state.join(boot::LAUNCHES);
+        let names = match children(&launches_dir) {
+            Ok((_, names)) => names,
+            Err(why) => {
+                warnings.push(why);
+                continue;
+            }
+        };
+        for inv in &names {
+            let rm = rm_spec(trees.audience, &uid_state, &uid_run, inv, dirs);
+            if let Err(failed) = rm_retried(exec, rm).await {
+                warnings.push(format!("podman rm for {launches_dir:?}/{inv} {failed}"));
+            }
+        }
+        wipe_children(&launches_dir, &mut warnings);
+    }
+    for (_, uid_run) in uids(&trees.run_path) {
+        wipe_children(&uid_run, &mut warnings);
+    }
+    for cgroup in &stray {
+        if let Err(e) = cgroup.remove_subtree() {
+            warnings.push(format!(
+                "the stray cgroup {} cannot be removed: {e}",
+                cgroup.relative()
+            ));
+        }
+    }
+    warnings
+}
+
+/// The host facts the runner checks at start, each against `root_owner` from `keys_from` down.
+pub struct Checks<'a> {
+    pub exec: &'a dyn Exec,
+    pub euid: u32,
+    pub own: &'a dyn CgroupOps,
+    pub site: &'a LaunchFile,
+    pub root_owner: u32,
+    pub keys_from: &'a Path,
+    pub drop_ins: &'a Path,
+    pub pause: &'a [PathBuf],
+}
+
+/// What the rootful helper does not check (A8): the runtime paths, the cgroup and its
+/// delegation, Podman's version and mode, catatonit and the site keys; then the sweep. The
+/// launches cgroup every launch's is made under is returned.
+pub async fn prepare(
+    checks: &Checks<'_>,
+    trees: &Trees,
+) -> Result<(Box<dyn CgroupOps>, Vec<String>), String> {
+    let refused = |e: RuntimeRefusal| e.to_string();
+    let site = checks.site;
+    runtime::runtime_paths(&site.runtime, checks.root_owner, checks.keys_from).map_err(refused)?;
+    boot::cgroups_beside(checks.own, RUNNER_LEAF).map_err(|e| e.to_string())?;
+    let launches = checks
+        .own
+        .child(LAUNCHES_CGROUP)
+        .and_then(|launches| launches.enable_controllers(&CONTROLLERS).map(|()| launches))
+        .map_err(|e| boot::BootError::Cgroup(e).to_string())?;
+    let made = boot::probe_dir(&trees.run, &site.runtime).map_err(|e| e.to_string())?;
+    let drop_ins = runtime::DropIns {
+        dir: checks.drop_ins,
+        owner: checks.root_owner,
+    };
+    let mut facts = maknae_launch::podman::probe::probe_rootful(
+        checks.exec,
+        &made.dirs,
+        &made.roots,
+        &made.dirs.tmp,
+        &drop_ins,
+        runtime::cosign_probed(&site.images),
+    )
+    .await
+    .map_err(|e| refused(e.into()))?;
+    facts.euid = checks.euid;
+    let mut warnings: Vec<String> = runtime::check_rootful(&facts, site)
+        .map_err(refused)?
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    runtime::pause_binary(true, checks.pause, checks.root_owner, checks.keys_from)
+        .map_err(refused)?;
+    runtime::site_keys(&site.images.keys, checks.root_owner, checks.keys_from).map_err(refused)?;
+    warnings.extend(sweep(checks.exec, &*launches, trees, &made.dirs).await);
+    let left = made.held.wipe().failed;
+    if !left.is_empty() {
+        warnings.push(format!(
+            "the runtime probe's directory was not wholly removed; left: {}",
+            boot::listed(&left)
+        ));
+    }
+    Ok((launches, warnings))
+}
+
+/// Each caller's launches run in its own trees, as its uid, under the label its helper's
+/// context gives them.
+pub fn targets(
+    host: PodmanHost,
+    trees: Arc<Trees>,
+    socket: SocketLabel,
+    site: Arc<dyn Fn() -> Site + Send + Sync>,
+    locks: Arc<PullLocks>,
+) -> Targets {
+    Arc::new(move |caller: &Caller| {
+        let owner = Owner {
+            uid: caller.uid,
+            gid: caller.gid,
+        };
+        let relays = Arc::new(SetprivRelays {
+            exec: Arc::clone(&host.exec),
+            owner,
+        });
+        let layout = RootfulLayout::open(
+            trees.audience_trees(),
+            owner,
+            caller.label.clone(),
+            socket.clone(),
+            relays,
+            locks.for_uid(caller.uid),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Arc::new(Podman::on(host.clone(), layout, site()))
+            as Arc<dyn maknae_launch::target::Target>)
+    })
+}
+
+pub const CA_FILES: [&str; 2] = ["tls/maknae-root-ca.crt", "tls/maknae-int-ca.crt"];
+
+/// The CA pin, each file `owner`'s from `from` down with nothing on the way another may write.
+pub fn trust_bundle(
+    ca_dir: &Path,
+    owner: u32,
+    from: &Path,
+) -> Result<Arc<maknae_vault::TrustBundle>, String> {
+    for file in CA_FILES {
+        let path = ca_dir.join(file);
+        maknae_io::root_owned_target_from(from, &path, owner, maknae_io::Kind::File)
+            .map_err(|e| format!("the CA pin {} cannot be trusted: {e}", path.display()))?;
+    }
+    let ca = maknae_vault::load_ca_pin(ca_dir).map_err(|e| e.to_string())?;
+    maknae_vault::TrustBundle::from_pins(&[&ca]).map_err(|e| e.to_string())
+}
+
+/// The uid every launch's pulls must reach the proxy as.
+pub fn proxy_uid(lookup: impl FnOnce(&str) -> io::Result<Option<u32>>) -> Result<u32, String> {
+    let account = maknae_io::MAKNAE_PROXY_ACCOUNT;
+    match lookup(account) {
+        Ok(Some(uid)) => Ok(uid),
+        Ok(None) => Err(format!(
+            "the account {account} does not exist; every launch pulls through maknae-proxy"
+        )),
+        Err(e) => Err(format!("the account {account} could not be looked up: {e}")),
+    }
+}
+
+/// Reads what the runner trusts, checks the host and serves its socket until it fails.
+pub fn main(
+    args: impl IntoIterator<Item = String>,
+    etc: &Path,
+) -> Result<std::convert::Infallible, String> {
+    let audience = crate::parse_args(args)?;
+    let trust = crate::trust::host_trust(etc)?;
+    start(audience, trust)
+}
+
+/// Runs the runner for `audience` until its socket fails.
+pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infallible, String> {
+    use maknae_launch::podman::exec::{HostExec, HostProc};
+    use maknae_launch::podman::render::CONFINE_BINARY;
+    use maknae_launch::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
+    use maknae_launch::podman::target::Site;
+
+    maknae_io::deny_core_dumps().map_err(|e| format!("core dumps cannot be denied: {e}"))?;
+    maknae_crypto::init().map_err(|e| maknae_vault::crypto_refusal_message(&e))?;
+    if maknae_io::effective_uid() != 0 {
+        return Err(RuntimeRefusal::RunnerNotRoot.to_string());
+    }
+    let site_file = Path::new(maknae_config::LAUNCH_DIR).join(maknae_config::LAUNCH_FILE);
+    let site = maknae_config::load_launch_file_if_present(&site_file).map_err(|e| e.to_string())?;
+    let existed = site.is_some();
+    let site = site.unwrap_or_default();
+    let proxy_uid = proxy_uid(|name| {
+        maknae_io::user_by_name(name)
+            .map(|user| user.map(|user| user.uid.as_raw()))
+            .map_err(io::Error::from)
+    })?;
+    let bundle = trust_bundle(&trust.ca_dir, 0, Path::new("/"))?;
+    let selinux =
+        boot::selinux(Path::new(maknae_io::SELINUX_ENFORCE)).map_err(|e| e.to_string())?;
+    let socket = socket_label(selinux, Path::new(OWN_CONTEXT))?;
+    let own =
+        maknae_io::cgroup::Cgroupfs::own().map_err(|e| boot::BootError::Cgroup(e).to_string())?;
+    let trees = Arc::new(Trees::open(
+        audience,
+        &audience.state_root(),
+        &Path::new(RUN_ROOT).join(audience.name()),
+    )?);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let pause = CATATONIT.map(PathBuf::from);
+    let checks = Checks {
+        exec: &HostExec,
+        euid: maknae_io::effective_uid(),
+        own: &own,
+        site: &site,
+        root_owner: 0,
+        keys_from: Path::new(SITE_KEYS_FROM),
+        drop_ins: Path::new(REGISTRY_DROP_INS),
+        pause: &pause,
+    };
+    let (launches, warnings) = runtime.block_on(prepare(&checks, &trees))?;
+    for warning in warnings {
+        eprintln!("maknae-tool-run: warning: {warning}");
+    }
+    let host = PodmanHost {
+        exec: Arc::new(HostExec),
+        proc: Arc::new(HostProc),
+        cgroup: Arc::from(launches),
+        runtime: site.runtime.clone(),
+        drop_ins: REGISTRY_DROP_INS.into(),
+        root_owner: 0,
+        keys_from: SITE_KEYS_FROM.into(),
+        proxy_uid,
+        listener_owner: maknae_io::tcp_owner::listener_owner_uid,
+        say: |line| eprintln!("{line}"),
+        confine: CONFINE_BINARY.into(),
+        landlock_abi: maknae_io::landlock_abi,
+    };
+    let runner = Arc::new(Runner {
+        audience,
+        identity: Bounded::new(Arc::new(Host {
+            etc: trust.ca_dir.clone(),
+        })),
+        bounds: Bounds::default(),
+        gates: Gates::new(
+            &audience.state_root(),
+            bundle,
+            &trust.trust_domain,
+            boot::system_clock(),
+        ),
+        targets: targets(
+            host,
+            trees,
+            socket,
+            Arc::new(move || Site::file(site_file.clone(), existed)),
+            Arc::default(),
+        ),
+        peer: peer_uid(),
+        label: peer_label(selinux, audience),
+        locks: Arc::new(maknae_io::RamLocks::process().clone()),
+        receive: maknae_io::credential::LaunchCredentials::receive,
+        say: |line| eprintln!("{line}"),
+    });
+    let listener = listenfd::ListenFd::from_env()
+        .take_unix_listener(0)
+        .map_err(|e| format!("the socket systemd passes cannot be taken: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "no socket was passed; start {} through its .socket unit",
+                audience.socket()
+            )
+        })?;
+    let served = runtime.block_on(async move {
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let listener = tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?;
+        maknae_launch::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
+            .map_err(|e| format!("systemd cannot be told the runner is ready: {e}"))?;
+        Ok::<_, String>(crate::serve::serve(listener, runner).await)
+    })?;
+    Err(served.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maknae_io::cgroup::{CgroupCall, CgroupOp, RecordingCgroup};
+    use maknae_launch::podman::seam::{ExecOutput, RecordingExec, FAKE_PID};
+    use std::os::unix::fs::PermissionsExt;
+
+    const ANN: u32 = 4_100_000_101;
+    const UNIT: &str = "system.slice/maknae-tool-run.service";
+    const INV: &str = "0a1b2c3d";
+
+    fn dir(path: &Path, mode: u32) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn base() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir_in("/tmp").unwrap();
+        let at = t.path().canonicalize().unwrap();
+        dir(&at, 0o755);
+        (t, at)
+    }
+
+    fn listener() -> OwnedFd {
+        OwnedFd::from(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+    }
+
+    fn owner() -> Owner {
+        Owner {
+            uid: ANN,
+            gid: ANN + 7,
+        }
+    }
+
+    #[test]
+    fn the_relay_is_started_as_the_peer_uid() {
+        let upstream: SocketAddrV4 = "127.0.0.1:3128".parse().unwrap();
+        let spec = relay_spec(owner(), upstream);
+        assert_eq!(spec.program, Program::Setpriv);
+        assert_eq!(
+            spec.args,
+            [
+                "--reuid=4100000101",
+                "--regid=4100000108",
+                "--clear-groups",
+                "--",
+                "/usr/bin/maknae-launch",
+                "relay",
+                "--listen-stdin",
+                "--upstream",
+                "127.0.0.1:3128",
+            ]
+            .map(OsString::from)
+        );
+        assert!(spec.env.is_empty() && spec.stdin.is_none());
+
+        let exec = Arc::new(answering());
+        let relays = SetprivRelays {
+            exec: Arc::clone(&exec) as Arc<dyn Exec>,
+            owner: owner(),
+        };
+        let leaf = RecordingCgroup::new(&format!("{UNIT}/launches/{INV}/relay"));
+        let relay = relays.start(listener(), upstream, &leaf).unwrap();
+        assert_eq!(relay.pid(), Some(FAKE_PID));
+        assert_eq!(exec.stdins().len(), 1);
+        assert_eq!(
+            leaf.calls(),
+            [CgroupCall::Adopt(
+                format!("{UNIT}/launches/{INV}/relay"),
+                FAKE_PID
+            )]
+        );
+        assert_eq!(exec.kills(), 0);
+    }
+
+    #[test]
+    fn a_relay_that_cannot_be_placed_is_killed() {
+        let exec = answering();
+        let leaf = RecordingCgroup::new("relay");
+        leaf.fail(CgroupOp::Adopt);
+        let spec = relay_spec(owner(), "127.0.0.1:1".parse().unwrap());
+        assert!(spawn_placed(&exec, spec, listener(), &leaf).is_err());
+        assert_eq!(exec.kills(), 1);
+    }
+
+    #[test]
+    fn the_relay_socket_takes_the_runners_user_role_and_level() {
+        let (_t, at) = base();
+        assert_eq!(
+            socket_label(false, &at.join("absent")),
+            Ok(SocketLabel::Unlabeled)
+        );
+        let own = at.join("current");
+        std::fs::write(&own, b"system_u:system_r:maknae_tool_run_t:s0\0").unwrap();
+        assert_eq!(
+            socket_label(true, &own),
+            Ok(SocketLabel::Context(
+                "system_u:system_r:maknae_tool_relay_sock_t:s0".into()
+            ))
+        );
+        std::fs::write(&own, b"unlabeled").unwrap();
+        assert_eq!(
+            socket_label(true, &own),
+            Err("the runner's SELinux context is not <user>:<role>:<type>:<range>".into())
+        );
+        let unread = socket_label(true, &at.join("absent")).unwrap_err();
+        assert!(
+            unread.starts_with("the runner's SELinux context cannot be read: "),
+            "{unread}"
+        );
+    }
+
+    #[test]
+    fn each_uid_has_one_pull_lock() {
+        let locks = PullLocks::default();
+        assert!(Arc::ptr_eq(&locks.for_uid(ANN), &locks.for_uid(ANN)));
+        assert!(!Arc::ptr_eq(&locks.for_uid(ANN), &locks.for_uid(ANN + 1)));
+    }
+
+    #[test]
+    fn the_proxy_uid_is_its_accounts() {
+        assert_eq!(proxy_uid(|_| Ok(Some(990))), Ok(990));
+        let asked = std::cell::Cell::new(String::new());
+        let _ = proxy_uid(|name| {
+            asked.set(name.to_owned());
+            Ok(Some(1))
+        });
+        assert_eq!(asked.take(), maknae_io::MAKNAE_PROXY_ACCOUNT);
+        assert_eq!(
+            proxy_uid(|_| Ok(None)),
+            Err(format!(
+                "the account {} does not exist; every launch pulls through maknae-proxy",
+                maknae_io::MAKNAE_PROXY_ACCOUNT
+            ))
+        );
+        assert_eq!(
+            proxy_uid(|_| Err(io::Error::other("sentinel-845-nss"))),
+            Err(format!(
+                "the account {} could not be looked up: sentinel-845-nss",
+                maknae_io::MAKNAE_PROXY_ACCOUNT
+            ))
+        );
+    }
+
+    #[test]
+    fn the_ca_pin_must_be_its_owners_all_the_way_down() {
+        let (_t, at) = base();
+        let ca = maknae_vault::test_pki::TestCa::new(
+            maknae_crypto::plane_key::PlaneKey::EcdsaP384Sha384,
+        );
+        let tls = at.join("etc/tls");
+        dir(&at.join("etc"), 0o755);
+        dir(&tls, 0o755);
+        std::fs::write(tls.join("maknae-root-ca.crt"), ca.pem()).unwrap();
+        std::fs::write(tls.join("maknae-int-ca.crt"), ca.pem()).unwrap();
+        let me = maknae_io::effective_uid();
+        assert!(trust_bundle(&at.join("etc"), me, &at).is_ok());
+        let other = trust_bundle(&at.join("etc"), me + 1, &at).err().unwrap();
+        assert!(
+            other.starts_with(&format!(
+                "the CA pin {} cannot be trusted: ",
+                tls.join("maknae-root-ca.crt").display()
+            )),
+            "{other}"
+        );
+        std::fs::set_permissions(
+            tls.join("maknae-int-ca.crt"),
+            std::fs::Permissions::from_mode(0o664),
+        )
+        .unwrap();
+        let writable = trust_bundle(&at.join("etc"), me, &at).err().unwrap();
+        assert!(
+            writable.starts_with(&format!(
+                "the CA pin {} cannot be trusted: ",
+                tls.join("maknae-int-ca.crt").display()
+            )),
+            "{writable}"
+        );
+        std::fs::set_permissions(
+            tls.join("maknae-int-ca.crt"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        std::fs::write(tls.join("maknae-int-ca.crt"), b"not a pem").unwrap();
+        assert!(trust_bundle(&at.join("etc"), me, &at).is_err());
+    }
+
+    struct Planted {
+        _t: tempfile::TempDir,
+        at: PathBuf,
+        state: PathBuf,
+        run: PathBuf,
+    }
+
+    /// A previous run's launch `INV` for `ANN` in each audience, and the uid's kept trees.
+    fn planted() -> Planted {
+        let (t, at) = base();
+        let (state, run) = (at.join("state"), at.join("run"));
+        for aud in ["people", "agents"] {
+            let uid_state = state.join(aud).join(ANN.to_string());
+            let uid_run = run.join(aud).join(ANN.to_string());
+            for d in [&state, &run, &state.join(aud), &run.join(aud)] {
+                dir(d, 0o755);
+            }
+            dir(&uid_state, 0o711);
+            dir(&uid_run, 0o711);
+            dir(&uid_state.join("launches"), 0o700);
+            dir(
+                &uid_state.join("launches").join(INV).join("root/overlay"),
+                0o700,
+            );
+            dir(&uid_state.join("images"), 0o700);
+            std::fs::write(uid_state.join("images/kept"), b"kept").unwrap();
+            dir(&uid_run.join(INV).join("runroot"), 0o700);
+            std::fs::write(uid_run.join(INV).join("env"), b"GH_TOKEN=sentinel-845").unwrap();
+            dir(&uid_run.join("store-runroot"), 0o700);
+            dir(&run.join(aud).join(PROBE), 0o700);
+        }
+        Planted {
+            _t: t,
+            at,
+            state,
+            run,
+        }
+    }
+
+    impl Planted {
+        fn trees(&self, audience: Audience) -> Trees {
+            Trees::open(
+                audience,
+                &self.state.join(audience.name()),
+                &self.run.join(audience.name()),
+            )
+            .unwrap()
+        }
+
+        fn uid_state(&self, aud: &str) -> PathBuf {
+            self.state.join(aud).join(ANN.to_string())
+        }
+
+        fn uid_run(&self, aud: &str) -> PathBuf {
+            self.run.join(aud).join(ANN.to_string())
+        }
+    }
+
+    fn answering() -> RecordingExec {
+        RecordingExec::new(|spec| {
+            let out = |b: &[u8]| {
+                Ok(ExecOutput {
+                    code: Some(0),
+                    stdout: b.to_vec(),
+                })
+            };
+            match (
+                spec.program,
+                spec.args.iter().any(|a| a == "version"),
+                spec.args.iter().any(|a| a == "info"),
+            ) {
+                (Program::Cosign, _, _) => out(br#"{"gitVersion":"v3.1.6"}"#),
+                (_, true, _) => out(br#"{"Client":{"Version":"5.8.2"}}"#),
+                (_, _, true) => out(br#"{"host":{"cgroupVersion":"v2","security":{"rootless":false},"idMappings":{}}}"#),
+                _ => out(b""),
+            }
+        })
+    }
+
+    fn dirs() -> SpawnDirs {
+        SpawnDirs {
+            config: "/probe/config".into(),
+            runtime: "/probe/xdg".into(),
+            tmp: "/probe/tmp".into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sweep_removes_leftover_containers_and_directories() {
+        let p = planted();
+        let exec = answering();
+        let launches = RecordingCgroup::new(&format!("{UNIT}/launches"));
+        launches.set_children(&[INV]);
+        let warnings = sweep(&exec, &launches, &p.trees(Audience::People), &dirs()).await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            exec.calls(),
+            [rm_spec(
+                Audience::People,
+                &p.uid_state("people"),
+                &p.uid_run("people"),
+                INV,
+                &dirs()
+            )]
+        );
+        let rm = &exec.calls()[0];
+        let at = |rel: &str| OsString::from(format!("{}", p.at.join(rel).display()));
+        let flag = |name: &str, rel: &str| {
+            let mut f = OsString::from(name);
+            f.push(at(rel));
+            f
+        };
+        assert_eq!(
+            rm.args,
+            [
+                flag(
+                    "--root=",
+                    &format!("state/people/{ANN}/launches/{INV}/root")
+                ),
+                flag("--runroot=", &format!("run/people/{ANN}/{INV}/runroot")),
+                flag("--tmpdir=", &format!("run/people/{ANN}/{INV}/tmp")),
+                flag(
+                    "--storage-opt=additionalimagestore=",
+                    &format!("state/people/{ANN}/images")
+                ),
+                "--cgroup-manager=cgroupfs".into(),
+                "--events-backend=none".into(),
+                "rm".into(),
+                "--force".into(),
+                "--time=0".into(),
+                "--filter".into(),
+                "label=maknae.tool-run=people".into(),
+            ]
+        );
+        assert_eq!(rm.env, maknae_launch::podman::conf::spawn_env(&dirs()));
+        assert!(!p.uid_state("people").join("launches").join(INV).exists());
+        assert!(p.uid_state("people").join("launches").exists());
+        assert!(!p.uid_run("people").join(INV).exists());
+        assert!(!p.uid_run("people").join("store-runroot").exists());
+        assert!(p.uid_state("people").join("images/kept").exists());
+        assert!(p.run.join("people").join(PROBE).exists());
+        let calls = launches.calls();
+        let stray = format!("{UNIT}/launches/{INV}");
+        let kill = calls
+            .iter()
+            .position(|c| *c == CgroupCall::Kill(stray.clone()));
+        let removed = calls
+            .iter()
+            .position(|c| *c == CgroupCall::RemoveSubtree(stray.clone()));
+        assert!(kill.unwrap() < removed.unwrap(), "{calls:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_agents_sweep_leaves_a_people_launch_running() {
+        let p = planted();
+        let exec = answering();
+        let launches = RecordingCgroup::new("system.slice/maknae-tool-run-agent.service/launches");
+        let warnings = sweep(&exec, &launches, &p.trees(Audience::Agents), &dirs()).await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(exec.calls().len(), 1);
+        assert!(exec.calls()[0]
+            .args
+            .iter()
+            .any(|a| a == "label=maknae.tool-run=agents"));
+        assert!(!exec.calls()[0]
+            .args
+            .iter()
+            .any(|a| a.to_string_lossy().contains("/people/")));
+        assert!(!p.uid_state("agents").join("launches").join(INV).exists());
+        assert!(p
+            .uid_state("people")
+            .join("launches")
+            .join(INV)
+            .join("root/overlay")
+            .exists());
+        assert!(p.uid_run("people").join(INV).join("env").exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sweep_walks_only_what_root_owns_and_carries_on() {
+        let p = planted();
+        let people = p.state.join("people");
+        let named = people.join("not-a-uid");
+        dir(&named.join("launches").join(INV), 0o700);
+        let other_writable = p.uid_state("people").join("launches");
+        std::fs::set_permissions(&other_writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let exec = answering();
+        let launches = RecordingCgroup::new("l");
+        launches.fail(CgroupOp::Children);
+        let warnings = sweep(&exec, &launches, &p.trees(Audience::People), &dirs()).await;
+        assert!(exec.calls().is_empty(), "{:?}", exec.calls());
+        assert!(named.join("launches").join(INV).exists());
+        assert!(other_writable.join(INV).exists());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].starts_with("the launches cgroup cannot be listed: "));
+        assert!(warnings[1].starts_with(&format!("{} cannot be swept: ", other_writable.display())));
+        assert!(!p.uid_run("people").join(INV).exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_rm_and_a_stray_that_will_not_go_are_warned_of() {
+        let p = planted();
+        let exec = RecordingExec::new(|_| {
+            Ok(ExecOutput {
+                code: Some(125),
+                stdout: Vec::new(),
+            })
+        });
+        let launches = RecordingCgroup::new("l");
+        launches.set_children(&[INV]);
+        launches.fail(CgroupOp::Kill);
+        launches.fail(CgroupOp::RemoveSubtree);
+        let warnings = sweep(&exec, &launches, &p.trees(Audience::People), &dirs()).await;
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[0].starts_with(&format!("the stray cgroup l/{INV} cannot be killed: ")));
+        assert!(warnings[1].starts_with("podman rm for "), "{}", warnings[1]);
+        assert!(warnings[2].starts_with(&format!("the stray cgroup l/{INV} cannot be removed: ")));
+    }
+
+    #[test]
+    fn a_tree_the_runner_does_not_hold_alone_cannot_be_opened() {
+        let p = planted();
+        let (state, run) = (p.state.join("people"), p.run.join("people"));
+        let missing = p.at.join("sentinel-845-missing");
+        let refused =
+            |state: &Path, run: &Path| Trees::open(Audience::People, state, run).err().unwrap();
+        assert!(
+            refused(&missing, &run).starts_with(&format!("{} cannot be used: ", missing.display()))
+        );
+        assert!(refused(&state, &missing)
+            .starts_with(&format!("{} cannot be used: ", missing.display())));
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(refused(&state, &run).starts_with(&format!("{} cannot be used: ", run.display())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_the_sweep_cannot_take_is_warned_of_and_left() {
+        use std::os::unix::ffi::OsStrExt;
+        let p = planted();
+        let shared = p.run.join("people").join((ANN + 1).to_string());
+        dir(&shared.join(INV), 0o700);
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let elsewhere = p.at.join("sentinel-845-elsewhere");
+        dir(&elsewhere, 0o700);
+        let link = p.uid_run("people").join("link");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let unnamed = p
+            .state
+            .join("people")
+            .join(std::ffi::OsStr::from_bytes(b"\xff"));
+        dir(&unnamed.join("launches").join(INV), 0o700);
+        let launches = RecordingCgroup::new("l");
+        launches.set_children(&[INV]);
+        launches.fail(CgroupOp::Child);
+        let warnings = sweep(&answering(), &launches, &p.trees(Audience::People), &dirs()).await;
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(&format!("the stray cgroup {INV} cannot be held: ")),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with(&format!("{link:?} was left: "))),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with(&format!("{} cannot be swept: ", shared.display()))),
+            "{warnings:?}"
+        );
+        assert!(shared.join(INV).exists());
+        assert!(elsewhere.exists());
+        assert!(unnamed.join("launches").join(INV).exists());
+        assert!(!p.uid_run("people").join(INV).exists());
+        assert!(launches
+            .calls()
+            .iter()
+            .all(|c| !matches!(c, CgroupCall::Kill(_))));
+    }
+
+    fn planted_runtime(at: &Path) -> maknae_config::RuntimePaths {
+        let rt = at.join("rt");
+        dir(&rt.join("podman"), 0o755);
+        dir(&rt, 0o755);
+        let exe = |name: &str| {
+            let path = rt.join(name);
+            std::fs::write(&path, b"#!/bin/true\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        exe("catatonit");
+        maknae_config::RuntimePaths {
+            oci_runtime: "crun".into(),
+            oci_runtime_path: exe("crun"),
+            conmon: exe("conmon"),
+            helper_binaries: rt.join("podman"),
+        }
+    }
+
+    struct Start {
+        p: Planted,
+        exec: RecordingExec,
+        own: RecordingCgroup,
+        site: LaunchFile,
+        pause: Vec<PathBuf>,
+        drop_ins: PathBuf,
+    }
+
+    fn starting() -> Start {
+        let p = planted();
+        let site = LaunchFile {
+            runtime: planted_runtime(&p.at),
+            ..LaunchFile::default()
+        };
+        let pause = vec![p.at.join("rt/catatonit")];
+        Start {
+            drop_ins: p.at.join("no-drop-ins"),
+            exec: answering(),
+            own: RecordingCgroup::new(UNIT),
+            site,
+            pause,
+            p,
+        }
+    }
+
+    impl Start {
+        async fn prepare(&self) -> Result<(Box<dyn CgroupOps>, Vec<String>), String> {
+            let checks = Checks {
+                exec: &self.exec,
+                euid: 0,
+                own: &self.own,
+                site: &self.site,
+                root_owner: maknae_io::effective_uid(),
+                keys_from: &self.p.at,
+                drop_ins: &self.drop_ins,
+                pause: &self.pause,
+            };
+            prepare(&checks, &self.p.trees(Audience::People)).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_runner_checks_its_host_then_sweeps() {
+        let s = starting();
+        s.own.set_children(&[]);
+        let (launches, warnings) = s.prepare().await.unwrap();
+        assert_eq!(launches.relative(), format!("{UNIT}/launches"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            s.own.calls()[..4],
+            [
+                CgroupCall::EnterLeaf(format!("{UNIT}/runner")),
+                CgroupCall::Enable(
+                    UNIT.into(),
+                    vec!["cpu".into(), "memory".into(), "pids".into()]
+                ),
+                CgroupCall::Child(format!("{UNIT}/launches")),
+                CgroupCall::Enable(
+                    format!("{UNIT}/launches"),
+                    vec!["cpu".into(), "memory".into(), "pids".into()]
+                ),
+            ]
+        );
+        let calls = s.exec.calls();
+        let probe = s.p.run.join("people").join(PROBE);
+        let tmpdir = format!("--tmpdir={}", probe.join("tmp").display());
+        assert!(
+            calls[0].args.iter().any(|a| *a == *tmpdir),
+            "{:?}",
+            calls[0].args
+        );
+        assert!(calls[0].args.iter().any(|a| a == "version"));
+        assert!(calls[1].args.iter().any(|a| a == "info"));
+        assert_eq!(calls[2].program, Program::Cosign);
+        assert!(calls[3].args.iter().any(|a| a == "rm"));
+        assert_eq!(calls.len(), 4);
+        assert!(!probe.exists());
+        assert!(!s.p.uid_state("people").join("launches").join(INV).exists());
+        assert!(s.p.uid_state("agents").join("launches").join(INV).exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_runner_check_refuses_the_start() {
+        let refused = |s: &Start| {
+            let calls = s.exec.calls();
+            assert!(!calls.iter().any(|c| c.args.iter().any(|a| a == "rm")));
+            assert!(s.p.uid_state("people").join("launches").join(INV).exists());
+        };
+
+        let mut s = starting();
+        s.site.runtime.conmon = s.p.at.join("rt/absent");
+        let why = s.prepare().await.err().unwrap();
+        assert!(why.contains("absent"), "{why}");
+        assert!(s.own.calls().is_empty());
+        refused(&s);
+
+        let s = starting();
+        s.own.fail(CgroupOp::EnterLeaf);
+        assert!(s.prepare().await.is_err());
+        assert!(s.exec.calls().is_empty());
+        refused(&s);
+
+        let s = starting();
+        s.own.fail(CgroupOp::Child);
+        assert!(s.prepare().await.is_err());
+        assert!(s.exec.calls().is_empty());
+
+        let s = starting();
+        s.own.fail(CgroupOp::Enable);
+        assert!(s.prepare().await.is_err());
+
+        let mut s = starting();
+        s.exec = RecordingExec::new(|_| Err(io::Error::other("sentinel-845-podman")));
+        let why = s.prepare().await.err().unwrap();
+        assert!(why.contains("sentinel-845-podman"), "{why}");
+        refused(&s);
+
+        let mut s = starting();
+        s.exec = RecordingExec::new(|spec| {
+            let body: &[u8] = if spec.args.iter().any(|a| a == "info") {
+                br#"{"host":{"cgroupVersion":"v2","security":{"rootless":true}}}"#
+            } else if spec.program == Program::Cosign {
+                br#"{"gitVersion":"v3.1.6"}"#
+            } else {
+                br#"{"Client":{"Version":"5.8.2"}}"#
+            };
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: body.to_vec(),
+            })
+        });
+        assert_eq!(
+            s.prepare().await.err(),
+            Some(RuntimeRefusal::RunnerNotRoot.to_string())
+        );
+        refused(&s);
+
+        let mut s = starting();
+        s.exec = RecordingExec::new(|spec| {
+            let body: &[u8] = if spec.args.iter().any(|a| a == "info") {
+                br#"{"host":{"cgroupVersion":"v2","security":{"rootless":false}}}"#
+            } else if spec.program == Program::Cosign {
+                br#"{"gitVersion":"v3.1.6"}"#
+            } else {
+                br#"{"Client":{"Version":"5.3.0"}}"#
+            };
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: body.to_vec(),
+            })
+        });
+        assert_eq!(
+            s.prepare().await.err(),
+            Some(RuntimeRefusal::RuntimeTooOld((5, 3, 0), false).to_string())
+        );
+        refused(&s);
+
+        let mut s = starting();
+        s.pause = vec![s.p.at.join("rt/no-catatonit")];
+        assert_eq!(
+            s.prepare().await.err(),
+            Some(RuntimeRefusal::NoCatatonit.to_string())
+        );
+        refused(&s);
+
+        let mut s = starting();
+        let key = s.p.at.join("keys/absent.pub");
+        s.site.images.keys = vec![maknae_config::SiteKey {
+            path: key.clone(),
+            format: maknae_config::KeyFormat::Cosign,
+        }];
+        let why = s.prepare().await.err().unwrap();
+        assert!(why.contains(&key.display().to_string()), "{why}");
+        refused(&s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_runner_check_warning_and_a_sweep_warning_are_both_returned() {
+        let mut s = starting();
+        s.site.images.sbom = false;
+        s.own.set_children(&[]);
+        let launches_dir = s.p.uid_state("people").join("launches");
+        std::fs::set_permissions(&launches_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let (_, warnings) = s.prepare().await.unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(
+            warnings[0],
+            maknae_launch::podman::runtime::Warning::CheckOff("sbom").to_string()
+        );
+        assert!(warnings[1].starts_with(&format!("{} cannot be swept: ", launches_dir.display())));
+    }
+
+    #[test]
+    fn a_launch_target_is_built_in_its_callers_own_trees() {
+        let p = planted();
+        let exec: Arc<dyn Exec> = Arc::new(RecordingExec::new(|_| unreachable!()));
+        let host = PodmanHost {
+            exec,
+            proc: Arc::new(maknae_launch::podman::target::RecordingProc::default()),
+            cgroup: Arc::new(RecordingCgroup::new("l")),
+            runtime: maknae_config::RuntimePaths::default(),
+            drop_ins: p.at.join("d"),
+            root_owner: 0,
+            keys_from: "/".into(),
+            proxy_uid: 990,
+            listener_owner: |_| Ok(990),
+            say: |_| {},
+            confine: "/c".into(),
+            landlock_abi: || Ok(6),
+        };
+        let built = targets(
+            host,
+            Arc::new(p.trees(Audience::People)),
+            SocketLabel::Unlabeled,
+            Arc::new(|| Site::fixed(LaunchFile::default())),
+            Arc::default(),
+        );
+        let bob = ANN + 1;
+        let caller = |uid| Caller {
+            uid,
+            gid: uid + 7,
+            label: Vec::new(),
+        };
+        assert!(built(&caller(bob)).is_ok());
+        for made in ["launches", "images", "volumes"] {
+            assert!(
+                p.uid_state("people")
+                    .with_file_name(bob.to_string())
+                    .join(made)
+                    .exists(),
+                "{made}"
+            );
+        }
+        std::fs::write(p.state.join("people").join((bob + 1).to_string()), b"").unwrap();
+        assert!(built(&caller(bob + 1)).is_err());
+    }
+
+    #[test]
+    fn start_refuses_bad_arguments_and_an_untrusted_configuration() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let Err(usage) = main(args(&["--audience"]), dir.path());
+        assert!(usage.starts_with("usage:"), "{usage}");
+        let Err(untrusted) = main(args(&["--audience", "agents"]), dir.path());
+        assert!(
+            untrusted.contains("the host configuration in"),
+            "{untrusted}"
+        );
+    }
+
+    fn args(given: &[&str]) -> Vec<String> {
+        given.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn the_runner_refuses_to_start_unless_it_is_root() {
+        if maknae_io::effective_uid() == 0 {
+            return;
+        }
+        let trust = HostTrust {
+            trust_domain: "sentinel-845".into(),
+            ca_dir: "/nonexistent-845".into(),
+        };
+        assert_eq!(
+            start(Audience::People, trust).err(),
+            Some(RuntimeRefusal::RunnerNotRoot.to_string())
+        );
+    }
+}

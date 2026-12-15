@@ -61,6 +61,9 @@ pub struct PullProxy {
     pub cgroup: Option<Box<dyn CgroupOps>>,
 }
 
+/// One per uid: every pull into the uid's image store holds it (#845 Ruling 15).
+pub type PullLock = Arc<tokio::sync::Mutex<()>>;
+
 pub type PullLeaf<'a> = dyn FnMut() -> io::Result<Box<dyn CgroupOps>> + 'a;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +131,7 @@ pub trait LaunchLayout: Send + Sync + 'static {
     fn place(&self, hex: &str) -> Result<LaunchDirs, PlacementError>;
     fn store(&self) -> Store;
     fn pull_proxy(&self, upstream: SocketAddrV4, leaf: &mut PullLeaf<'_>) -> io::Result<PullProxy>;
+    fn pull_lock(&self) -> Option<&PullLock>;
     fn route(&self) -> Route;
     fn tool_listener(&self, run: &mut Placement) -> io::Result<OwnedFd>;
     fn tool_relay(
@@ -282,6 +286,10 @@ impl LaunchLayout for RootlessLayout {
         })
     }
 
+    fn pull_lock(&self) -> Option<&PullLock> {
+        None
+    }
+
     fn route(&self) -> Route {
         Route::Pasta
     }
@@ -339,6 +347,7 @@ pub struct RootfulLayout {
     pub(crate) sockcreate: SockCreate,
     pub(crate) uncleared: Uncleared,
     pub(crate) relays: Arc<dyn Relays>,
+    pub(crate) pull_lock: PullLock,
     baseline: Baseline,
     run: Arc<Anchor>,
     run_path: PathBuf,
@@ -355,6 +364,7 @@ impl RootfulLayout {
         label: Vec<String>,
         socket: SocketLabel,
         relays: Arc<dyn Relays>,
+        pull_lock: PullLock,
     ) -> Result<RootfulLayout, PlacementError> {
         let uid = owner.uid.to_string();
         let state = traversable_dir(trees.state, &uid)?;
@@ -388,6 +398,7 @@ impl RootfulLayout {
             sockcreate: with_sockcreate,
             uncleared: abort_uncleared,
             relays,
+            pull_lock,
             run_path,
             state_path,
             run: Arc::new(run),
@@ -415,6 +426,27 @@ fn identity_of(fd: &OwnedFd) -> Option<(u64, u64)> {
         .map(|id| (id.dev, id.ino))
 }
 
+/// Where root's Podman keeps one rootful launch's containers, from the uid's two trees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchStore {
+    pub root: PathBuf,
+    pub runroot: PathBuf,
+    pub tmpdir: PathBuf,
+    pub image_store: PathBuf,
+}
+
+impl LaunchStore {
+    pub fn of(uid_state: &Path, uid_run: &Path, hex: &str) -> LaunchStore {
+        let dir = uid_run.join(hex);
+        LaunchStore {
+            root: uid_state.join(LAUNCHES).join(hex).join(super::conf::ROOT),
+            runroot: dir.join(RUNROOT),
+            tmpdir: dir.join(TMP_DIR),
+            image_store: uid_state.join(IMAGES),
+        }
+    }
+}
+
 impl LaunchLayout for RootfulLayout {
     fn baseline(&self) -> &Baseline {
         &self.baseline
@@ -426,14 +458,11 @@ impl LaunchLayout for RootfulLayout {
 
     fn layout(&self, hex: &str, cgroup_parent: String, confine: PathBuf) -> Layout {
         let dir = self.launch_dir(hex);
+        let store = LaunchStore::of(&self.state_path, &self.run_path, hex);
         Layout {
-            root: self
-                .state_path
-                .join(LAUNCHES)
-                .join(hex)
-                .join(super::conf::ROOT),
-            runroot: dir.join(RUNROOT),
-            image_store: self.state_path.join(IMAGES),
+            root: store.root,
+            runroot: store.runroot,
+            image_store: store.image_store,
             cgroup_parent,
             volumes: self.volumes_dir(),
             empty_file: dir.join(EMPTY_FILE),
@@ -443,7 +472,7 @@ impl LaunchLayout for RootfulLayout {
             confine,
             rootful: Some(Rootful {
                 audience: self.audience.clone(),
-                tmpdir: dir.join(TMP_DIR),
+                tmpdir: store.tmpdir,
                 proxy_socket: dir.join(PROXY_SOCKET_FILE),
             }),
         }
@@ -486,6 +515,10 @@ impl LaunchLayout for RootfulLayout {
             relay: Some(self.relays.start(listener.into(), upstream, &*leaf)?),
             cgroup: Some(leaf),
         })
+    }
+
+    fn pull_lock(&self) -> Option<&PullLock> {
+        Some(&self.pull_lock)
     }
 
     fn route(&self) -> Route {

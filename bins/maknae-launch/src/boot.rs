@@ -241,7 +241,12 @@ pub const RM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// The helper's own processes move to a leaf, so the unit's cgroup, the parent of every
 /// launch's, can take the domain controllers.
 pub fn cgroups(own: &dyn CgroupOps) -> Result<(), BootError> {
-    own.enter_leaf(HELPER_CGROUP).map_err(BootError::Cgroup)?;
+    cgroups_beside(own, HELPER_CGROUP)
+}
+
+/// [`cgroups`], with the process's own leaf named `leaf`.
+pub fn cgroups_beside(own: &dyn CgroupOps, leaf: &str) -> Result<(), BootError> {
+    own.enter_leaf(leaf).map_err(BootError::Cgroup)?;
     own.enable_controllers(&CONTROLLERS)
         .map_err(BootError::Cgroup)
 }

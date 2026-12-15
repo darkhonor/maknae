@@ -28,10 +28,11 @@ pub enum Program {
     MaknaeLaunch,
     SelinuxPorts,
     ConfineInContainer,
+    Setpriv,
 }
 
 impl Program {
-    pub const ALL: [Program; 24] = [
+    pub const ALL: [Program; 25] = [
         Program::SystemdCreds,
         Program::Setfacl,
         Program::Getfacl,
@@ -56,6 +57,7 @@ impl Program {
         Program::MaknaeLaunch,
         Program::SelinuxPorts,
         Program::ConfineInContainer,
+        Program::Setpriv,
     ];
 
     pub fn path(self) -> &'static Path {
@@ -84,6 +86,7 @@ impl Program {
             Program::MaknaeLaunch => "/usr/bin/maknae-launch",
             Program::SelinuxPorts => "/usr/libexec/maknae/maknae-selinux-ports.sh",
             Program::ConfineInContainer => "/.maknae/maknae-confine",
+            Program::Setpriv => "/usr/bin/setpriv",
         })
     }
 }
@@ -152,6 +155,7 @@ mod tests {
             Program::MaknaeLaunch => 21,
             Program::SelinuxPorts => 22,
             Program::ConfineInContainer => 23,
+            Program::Setpriv => 24,
         }
     }
 
@@ -165,10 +169,7 @@ mod tests {
             seen[position(p)] = true;
         }
         assert!(seen.iter().all(|s| *s));
-        assert_eq!(
-            position(Program::ConfineInContainer),
-            Program::ALL.len() - 1
-        );
+        assert_eq!(position(Program::Setpriv), Program::ALL.len() - 1);
     }
 
     #[test]
@@ -236,6 +237,7 @@ mod tests {
                     "/usr/libexec/maknae/maknae-selinux-ports.sh"
                 ),
                 (Program::ConfineInContainer, "/.maknae/maknae-confine"),
+                (Program::Setpriv, "/usr/bin/setpriv"),
             ]
         );
     }

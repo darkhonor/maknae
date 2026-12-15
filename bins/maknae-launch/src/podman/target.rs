@@ -457,6 +457,47 @@ pub struct Podman<L: LaunchLayout = RootlessLayout> {
     pub switches: Switches,
 }
 
+/// Everything a [`Podman`] target takes from its host, shared by every layout it serves.
+#[derive(Clone)]
+pub struct PodmanHost {
+    pub exec: Arc<dyn Exec>,
+    pub proc: Arc<dyn Proc>,
+    pub cgroup: Arc<dyn CgroupOps>,
+    pub runtime: RuntimePaths,
+    pub drop_ins: PathBuf,
+    pub root_owner: u32,
+    pub keys_from: PathBuf,
+    pub proxy_uid: u32,
+    pub listener_owner: fn(SocketAddr) -> io::Result<u32>,
+    pub say: fn(&str),
+    pub confine: PathBuf,
+    pub landlock_abi: fn() -> io::Result<u32>,
+}
+
+impl<L: LaunchLayout> Podman<L> {
+    pub fn on(host: PodmanHost, layout: L, site: Site) -> Self {
+        Podman {
+            exec: host.exec,
+            proc: host.proc,
+            cgroup: host.cgroup,
+            layout,
+            site,
+            runtime: host.runtime,
+            cosign: CosignVersion::default(),
+            drop_ins: host.drop_ins,
+            root_owner: host.root_owner,
+            keys_from: host.keys_from,
+            proxy_uid: host.proxy_uid,
+            listener_owner: host.listener_owner,
+            say: host.say,
+            confine: host.confine,
+            landlock_abi: host.landlock_abi,
+            #[cfg(feature = "test-support")]
+            switches: Switches::default(),
+        }
+    }
+}
+
 struct Launch {
     podman: Runner,
     proc: Arc<dyn Proc>,
@@ -1069,8 +1110,16 @@ impl<L: LaunchLayout> Podman<L> {
             Some(relay) => ready(relay, cut).await,
             None => Ok(()),
         };
-        let pulled = match readied {
-            Ok(()) => {
+        let serial = match (&readied, self.layout.pull_lock()) {
+            (Ok(()), Some(lock)) => tokio::select! {
+                biased;
+                _ = cut.wait() => Err(TargetError::Stopped),
+                held = lock.lock() => Ok(Some(held)),
+            },
+            _ => Ok(None),
+        };
+        let pulled = match (readied, serial) {
+            (Ok(()), Ok(_held)) => {
                 self.pull(
                     site,
                     dir,
@@ -1081,7 +1130,7 @@ impl<L: LaunchLayout> Podman<L> {
                 )
                 .await
             }
-            Err(e) => Err(e),
+            (Err(e), _) | (_, Err(e)) => Err(e),
         };
         ended(pull.relay).await;
         if let Some(leaf) = pull.cgroup {
@@ -1507,38 +1556,15 @@ fn as_resolved(image_ref: &str, resolution: &Resolution) -> Result<(), TargetErr
     }
 }
 
-pub const ROOTFUL_UNSERVED: &str =
-    "runtime.mode is rootful, and this helper does not yet hand launches to maknae-tool-run";
-
-/// Until the helper hands launches to `maknae-tool-run` (#845), a rootful helper refuses each
-/// one and never builds the Podman target.
-pub struct Unserved {
-    pub say: fn(&str),
-}
-
-impl Target for Unserved {
-    fn start<'a>(
-        &'a self,
-        req: LaunchRequest<'a>,
-    ) -> BoxFuture<'a, Result<Box<dyn Running>, TargetError>> {
-        Box::pin(async move {
-            let hex = req.admitted.invocation.to_hex();
-            (self.say)(&format!(
-                "maknae-launch: launch {hex} refused: {ROOTFUL_UNSERVED}"
-            ));
-            Err(TargetError::Runtime)
-        })
-    }
-}
-
+/// The mode the helper booted in decides; a rootful helper never builds the Podman target.
 pub fn for_mode(
     mode: maknae_config::RuntimeMode,
     podman: impl FnOnce() -> Podman,
-    say: fn(&str),
+    forwarding: impl FnOnce() -> crate::forward::Forwarding,
 ) -> std::sync::Arc<dyn Target> {
     match mode {
         maknae_config::RuntimeMode::Rootless => std::sync::Arc::new(podman()),
-        maknae_config::RuntimeMode::Rootful => std::sync::Arc::new(Unserved { say }),
+        maknae_config::RuntimeMode::Rootful => std::sync::Arc::new(forwarding()),
     }
 }
 
@@ -2077,6 +2103,8 @@ mod tests {
         async fn start(&self, r: &Request) -> Result<Box<dyn Running>, TargetError> {
             self.podman
                 .start(LaunchRequest {
+                    launcher: maknae_proto::LauncherId([0xa5; 16]),
+                    seq: maknae_proto::LaunchSeq(1),
                     admitted: &r.admitted,
                     signed: &r.signed,
                     credentials: &r.credentials,
@@ -2134,12 +2162,10 @@ mod tests {
         }
     }
 
-    fn said(line: &str) {
-        SAID.lock().unwrap().push(line.to_owned());
-    }
-
     fn launched(r: &Request) -> LaunchRequest<'_> {
         LaunchRequest {
+            launcher: maknae_proto::LauncherId([0xa5; 16]),
+            seq: maknae_proto::LaunchSeq(1),
             admitted: &r.admitted,
             signed: &r.signed,
             credentials: &r.credentials,
@@ -2148,13 +2174,16 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_rootful_helper_execs_nothing_for_a_launch() {
+    #[tokio::test]
+    async fn a_rootful_helper_never_execs_podman() {
+        use crate::fixture::runner::{fake_runner, forwarding, Answer};
+        use maknae_proto::launch_wire::WireExit;
         let mut b = bench();
         b.id = 0x45;
         let r = b.request(&[], true);
         let never = RecordingExec::new(|spec| panic!("sentinel-845-exec: {spec:?}"));
         b.podman.exec = Arc::new(never.clone());
+        let runner = fake_runner(Answer::Exit(WireExit::Code(5)));
         let built = std::sync::atomic::AtomicBool::new(false);
         let target = for_mode(
             maknae_config::RuntimeMode::Rootful,
@@ -2162,25 +2191,14 @@ mod tests {
                 built.store(true, std::sync::atomic::Ordering::SeqCst);
                 b.podman
             },
-            said,
+            || forwarding(&runner),
         );
-        let refused = target.start(launched(&r)).await.err();
-        assert_eq!(refused, Some(TargetError::Runtime));
-        assert_eq!(
-            TargetError::Runtime.exit(),
-            LaunchExit::NotStarted(LaunchRefusalCode::Runtime)
-        );
+        let mut running = target.start(launched(&r)).await.unwrap();
+        assert_eq!(running.wait().await, Ok(5));
         assert!(never.calls().is_empty(), "{:?}", never.calls());
         assert!(!built.load(std::sync::atomic::Ordering::SeqCst));
-        let want = format!(
-            "maknae-launch: launch {} refused: runtime.mode is rootful, and this helper does not yet hand launches to maknae-tool-run",
-            InvocationId([0x45; 16]).to_hex()
-        );
-        assert!(SAID.lock().unwrap().contains(&want), "{want}");
-        assert_eq!(
-            ROOTFUL_UNSERVED,
-            "runtime.mode is rootful, and this helper does not yet hand launches to maknae-tool-run"
-        );
+        let heard = runner.heard.join().unwrap().unwrap();
+        assert_eq!(heard.signed, r.signed);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2188,7 +2206,11 @@ mod tests {
         let b = bench();
         let r = b.request(&[], true);
         let exec = b.exec.clone();
-        let target = for_mode(maknae_config::RuntimeMode::Rootless, move || b.podman, said);
+        let target = for_mode(
+            maknae_config::RuntimeMode::Rootless,
+            move || b.podman,
+            || panic!("sentinel-845-forwarding"),
+        );
         let mut running = target.start(launched(&r)).await.unwrap();
         assert_eq!(verb(&exec.calls()[0]), "pull");
         running.kill().await;
@@ -3173,6 +3195,8 @@ mod tests {
             let r = self.request(&[("workspace.mask", l(&[&mask]))], false);
             self.podman
                 .masks(&LaunchRequest {
+                    launcher: maknae_proto::LauncherId([0xa5; 16]),
+                    seq: maknae_proto::LaunchSeq(1),
                     admitted: &r.admitted,
                     signed: &r.signed,
                     credentials: &r.credentials,
@@ -3235,6 +3259,8 @@ mod tests {
         let masks = b
             .podman
             .masks(&LaunchRequest {
+                launcher: maknae_proto::LauncherId([0xa5; 16]),
+                seq: maknae_proto::LaunchSeq(1),
                 admitted: &r.admitted,
                 signed: &r.signed,
                 credentials: &r.credentials,
@@ -3252,6 +3278,8 @@ mod tests {
         let mut unsigned = r.signed.clone();
         unsigned.params.remove(tool_launch::WORKSPACE_ROOT);
         let req = |signed, workspace| LaunchRequest {
+            launcher: maknae_proto::LauncherId([0xa5; 16]),
+            seq: maknae_proto::LaunchSeq(1),
             admitted: &r.admitted,
             signed,
             credentials: &r.credentials,
@@ -3324,6 +3352,8 @@ mod tests {
             let placed = b.podman.place(
                 &b.hex(),
                 &LaunchRequest {
+                    launcher: maknae_proto::LauncherId([0xa5; 16]),
+                    seq: maknae_proto::LaunchSeq(1),
                     admitted: &r.admitted,
                     signed,
                     credentials: &r.credentials,
@@ -4360,6 +4390,8 @@ mod tests {
         let refused = b
             .podman
             .start(LaunchRequest {
+                launcher: maknae_proto::LauncherId([0xa5; 16]),
+                seq: maknae_proto::LaunchSeq(1),
                 admitted: &r.admitted,
                 signed: &r.signed,
                 credentials: &credentials,
@@ -4481,6 +4513,10 @@ mod tests {
             self.killed = true;
             self.kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
+        }
+
+        fn pid(&self) -> Option<u32> {
+            None
         }
 
         fn line(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>> {
@@ -4653,6 +4689,7 @@ mod tests {
             vec![PEOPLE_LABEL.into()],
             SocketLabel::Context(context.clone()),
             Arc::new(FakeRelays(Arc::clone(&relayed))),
+            Arc::default(),
         )
         .unwrap();
         layout.sockcreate = recorded_sockcreate;
@@ -4828,6 +4865,78 @@ mod tests {
         }
         assert_eq!(running.wait().await, Ok(7));
         assert!(!b.dir().exists() && !f.state_dir().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_runner_journals_a_recorded_landlock_outcome() {
+        let mut f = rootful_bench(120);
+        f.b.podman.landlock_abi = || Ok(0);
+        f.b.site().landlock = LandlockMode::Recorded;
+        let b = &f.b;
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        let line = format!(
+            "maknae-launch: launch {}: runtime.landlock is recorded: this kernel's Landlock ABI 0 lacks landlock, so the tool runs without it and what follows it",
+            b.hex()
+        );
+        assert!(
+            said_for(&b.hex()).contains(&line),
+            "{:?}",
+            said_for(&b.hex())
+        );
+        let placed = std::fs::read(b.dir().join(RULESET_FILE)).unwrap();
+        assert_eq!(
+            maknae_confine::decode(&placed).unwrap().landlock,
+            LandlockMode::Recorded
+        );
+        assert!(b.verbs().iter().any(|v| v == "start"));
+        running.kill().await;
+    }
+
+    #[test]
+    fn only_a_rootful_layout_serialises_its_pulls() {
+        assert!(bench().podman.layout.pull_lock().is_none());
+        let f = rootful_bench(123);
+        let lock = f.b.podman.layout.pull_lock().unwrap();
+        assert!(Arc::ptr_eq(lock, &f.b.podman.layout.pull_lock));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_pulls_for_one_uid_are_serialised_by_the_per_uid_pull_lock() {
+        let f = rootful_bench(121);
+        let b = &f.b;
+        let r = b.request(&[], false);
+        let lock = Arc::clone(&b.podman.layout.pull_lock);
+        let held = lock.lock().await;
+        let started = b.start(&r);
+        tokio::pin!(started);
+        assert!(tokio::time::timeout(Duration::from_secs(600), &mut started)
+            .await
+            .is_err());
+        assert!(!b.verbs().iter().any(|v| v == "pull"), "{:?}", b.verbs());
+        assert_eq!(f.relayed.started.lock().unwrap().len(), 1);
+        drop(held);
+        let mut running = started.await.unwrap();
+        assert!(b.verbs().iter().any(|v| v == "pull"));
+        running.kill().await;
+        assert!(lock.try_lock().is_ok(), "the pull lock is released");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_while_waiting_for_the_pull_lock_stops_the_launch() {
+        let f = rootful_bench(122);
+        let b = &f.b;
+        let r = b.request(&[], false);
+        let lock = Arc::clone(&b.podman.layout.pull_lock);
+        let _held = lock.lock().await;
+        let started = b.start(&r);
+        tokio::pin!(started);
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut started)
+            .await
+            .is_err());
+        b.gate.drop_launcher(LAUNCHER);
+        assert_eq!(started.await.err(), Some(TargetError::Stopped));
+        assert!(!b.verbs().iter().any(|v| v == "pull"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -5358,6 +5467,7 @@ mod tests {
                 Vec::new(),
                 SocketLabel::Unlabeled,
                 Arc::new(FakeRelays(Arc::default())),
+                Arc::default(),
             )
         };
         let (state_anchor, run_anchor) = (private(&state), private(&run));

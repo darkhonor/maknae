@@ -78,6 +78,7 @@ pub enum RuntimeRefusal {
     NoRuntime,
     RuntimeTooOld(Version, bool),
     HelperIsRoot,
+    RunnerNotRoot,
     NoUserNamespaces,
     RunnerSocket(PathBuf, String),
     NoSubordinateIds,
@@ -147,6 +148,10 @@ impl std::fmt::Display for RuntimeRefusal {
             RuntimeRefusal::HelperIsRoot => write!(
                 f,
                 "the helper runs as root or its Podman reports rootful; run the helper as its own uid, and to run tools under rootful Podman set runtime.mode: rootful in {SITE_FILE}"
+            ),
+            RuntimeRefusal::RunnerNotRoot => write!(
+                f,
+                "maknae-tool-run runs as root with rootful Podman; start it as maknae-tool-run.service or maknae-tool-run-agent.service"
             ),
             RuntimeRefusal::NoUserNamespaces => write!(
                 f,
@@ -307,20 +312,41 @@ pub fn runner_socket(path: &Path, owner: u32) -> Result<(), RuntimeRefusal> {
     }
 }
 
-pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, RuntimeRefusal> {
-    let mut warnings = Vec::new();
+fn version_floor(facts: &RuntimeFacts) -> Result<(), RuntimeRefusal> {
     if facts.version < TESTED_FROM || (facts.prerelease && facts.version == TESTED_FROM) {
         return Err(RuntimeRefusal::RuntimeTooOld(
             facts.version,
             facts.prerelease,
         ));
     }
+    Ok(())
+}
+
+pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, RuntimeRefusal> {
+    version_floor(facts)?;
     if !facts.rootless || facts.euid == 0 {
         return Err(RuntimeRefusal::HelperIsRoot);
     }
     if !facts.subordinate_ids {
         return Err(RuntimeRefusal::NoSubordinateIds);
     }
+    host_checks(facts, site)
+}
+
+/// The rootful runner's checks: the helper's, for a root process whose Podman is rootful.
+pub fn check_rootful(
+    facts: &RuntimeFacts,
+    site: &LaunchFile,
+) -> Result<Vec<Warning>, RuntimeRefusal> {
+    version_floor(facts)?;
+    if facts.rootless || facts.euid != 0 {
+        return Err(RuntimeRefusal::RunnerNotRoot);
+    }
+    host_checks(facts, site)
+}
+
+fn host_checks(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, RuntimeRefusal> {
+    let mut warnings = Vec::new();
     if !facts.cgroup_v2 {
         return Err(RuntimeRefusal::CgroupV1);
     }
@@ -960,6 +986,39 @@ mod tests {
         assert_eq!(
             Warning::Rootful.to_string(),
             "runtime.mode is rootful: tool containers are started by maknae-tool-run as root, each as the caller's uid"
+        );
+    }
+
+    #[test]
+    fn the_runner_check_wants_root_and_rootful_podman_and_the_helpers_other_checks() {
+        let root = |f: &mut RuntimeFacts| {
+            f.rootless = false;
+            f.euid = 0;
+            f.subordinate_ids = false;
+        };
+        assert_eq!(check_rootful(&with(root), &site()), Ok(vec![]));
+        for not_root in [with(|f| f.euid = 0), with(|f| f.rootless = false), facts()] {
+            assert_eq!(
+                check_rootful(&not_root, &site()),
+                Err(RuntimeRefusal::RunnerNotRoot)
+            );
+        }
+        let old = with(|f| {
+            root(f);
+            f.version = (5, 3, 9);
+        });
+        assert_eq!(
+            check_rootful(&old, &site()),
+            Err(RuntimeRefusal::RuntimeTooOld((5, 3, 9), false))
+        );
+        let v1 = with(|f| {
+            root(f);
+            f.cgroup_v2 = false;
+        });
+        assert_eq!(check_rootful(&v1, &site()), Err(RuntimeRefusal::CgroupV1));
+        assert_eq!(
+            RuntimeRefusal::RunnerNotRoot.to_string(),
+            "maknae-tool-run runs as root with rootful Podman; start it as maknae-tool-run.service or maknae-tool-run-agent.service"
         );
     }
 

@@ -4,6 +4,8 @@ pub mod boot;
 #[cfg(test)]
 mod fixture;
 #[cfg(target_os = "linux")]
+pub mod forward;
+#[cfg(target_os = "linux")]
 pub mod notify;
 pub mod podman;
 pub mod relay;

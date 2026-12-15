@@ -979,6 +979,14 @@ impl Exec for Pulls {
     fn spawn_reporting(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
         HostExec.spawn_reporting(spec)
     }
+
+    fn spawn_reporting_from(
+        &self,
+        spec: ExecSpec,
+        stdin: std::os::fd::OwnedFd,
+    ) -> std::io::Result<Box<dyn ExecChild>> {
+        HostExec.spawn_reporting_from(spec, stdin)
+    }
 }
 
 fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {

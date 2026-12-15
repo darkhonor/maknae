@@ -421,4 +421,12 @@ impl Exec for FromTree {
     fn spawn_reporting(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
         self.0.spawn_reporting(Self::rewritten(spec))
     }
+
+    fn spawn_reporting_from(
+        &self,
+        spec: ExecSpec,
+        stdin: std::os::fd::OwnedFd,
+    ) -> std::io::Result<Box<dyn ExecChild>> {
+        self.0.spawn_reporting_from(Self::rewritten(spec), stdin)
+    }
 }

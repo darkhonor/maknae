@@ -1457,6 +1457,7 @@ mod tests {
                 "/usr/bin/maknae-launch",
                 "/usr/libexec/maknae/maknae-selinux-ports.sh",
                 "/.maknae/maknae-confine",
+                "/usr/bin/setpriv",
             ]
         );
     }

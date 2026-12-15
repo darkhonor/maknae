@@ -749,6 +749,15 @@ impl Exec for Recorder {
         self.0.lock().unwrap().push(spec.clone());
         HOST.spawn_reporting(spec)
     }
+
+    fn spawn_reporting_from(
+        &self,
+        spec: ExecSpec,
+        stdin: std::os::fd::OwnedFd,
+    ) -> std::io::Result<Box<dyn ExecChild>> {
+        self.0.lock().unwrap().push(spec.clone());
+        HOST.spawn_reporting_from(spec, stdin)
+    }
 }
 
 /// After each `podman rm`, the container state dirs any OCI runtime left under `xdg`.
@@ -797,6 +806,14 @@ impl Exec for StateAfterRm {
 
     fn spawn_reporting(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
         HOST.spawn_reporting(spec)
+    }
+
+    fn spawn_reporting_from(
+        &self,
+        spec: ExecSpec,
+        stdin: std::os::fd::OwnedFd,
+    ) -> std::io::Result<Box<dyn ExecChild>> {
+        HOST.spawn_reporting_from(spec, stdin)
     }
 }
 

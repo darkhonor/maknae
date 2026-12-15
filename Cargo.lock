@@ -1476,14 +1476,17 @@ dependencies = [
 name = "maknae-tool-run"
 version = "0.0.0"
 dependencies = [
+ "listenfd",
  "maknae-config",
  "maknae-crypto",
  "maknae-io",
  "maknae-kernel",
+ "maknae-launch",
  "maknae-launch-gate",
  "maknae-proto",
  "maknae-vault",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

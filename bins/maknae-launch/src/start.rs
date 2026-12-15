@@ -143,7 +143,11 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
             #[cfg(feature = "test-support")]
             switches: Default::default(),
         },
-        |line| eprintln!("{line}"),
+        || {
+            crate::forward::Forwarding::to_runner(boot::runner_socket(is_agent).into(), |line| {
+                eprintln!("{line}")
+            })
+        },
     );
     let idle = dirs.idle;
     let served = runtime.block_on(async move {

@@ -133,6 +133,9 @@ bins/maknae-launch/src/boot.rs|maknae_io::read_kernel_attribute(attr, maknae_io:
 # #845 /proc/sys/user/max_user_namespaces is a world-readable sysctl; the answer is parsed as a count and only 0 or a parse failure changes anything, both refusals.
 bins/maknae-launch/src/podman/runtime.rs|TargetRequired::OS_DAC_REGULAR,
 
+# #845 /proc/self/attr/current is the runner's own SELinux context, a procfs attribute of its own process; only its user, role and level are taken, for the relay socket's context, and an unparsable answer refuses the relay.
+bins/maknae-tool-run/src/run.rs|maknae_io::read_kernel_attribute(own, maknae_io::TargetRequired::OS_DAC_REGULAR, 4096)
+
 # #823 /proc/self/mountinfo is the helper's own mount table, a world-readable procfs file; only its device numbers are read, to refuse a container tmpfs the helper's namespace holds.
 crates/maknae-io/src/container.rs|let table = read_kernel_attribute(table, TargetRequired::OS_DAC_REGULAR, MAX_MOUNTINFO)
 
