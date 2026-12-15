@@ -73,7 +73,7 @@ fn agent_rules(f: &FenceInputs) -> Vec<String> {
                 .collect::<Vec<_>>(),
         )
     };
-    let mut rules = Vec::new();
+    let mut rules = vec!["oifname \"lo\" ct direction 1 accept".to_string()];
     for (ip, port) in endpoints(&f.proxy).into_iter().chain(endpoints(&f.vault)) {
         rules.push(format!(
             "{} daddr {ip} tcp dport {port} accept",
@@ -221,6 +221,19 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_on_loopback_is_the_only_traffic_that_needs_no_endpoint() {
+        let t = transaction(&inputs());
+        let reply = pos(
+            &t,
+            "add rule inet maknae_agent_990 agent oifname \"lo\" ct direction 1 accept",
+        );
+        assert!(reply < pos(&t, "ip daddr 127.0.0.1 tcp dport 9797 accept"));
+        assert_eq!(t.matches("ct direction").count(), 1);
+        assert!(expected_listing(&inputs())
+            .contains(&"oifname \"lo\" ct direction 1 accept".to_string()));
+    }
+
+    #[test]
     fn addresses_are_sorted_and_deduplicated() {
         let mut f = inputs();
         f.proxy = vec![
@@ -364,6 +377,7 @@ mod tests {
         \t}\n\
         \n\
         \tchain agent {\n\
+        \t\toifname \"lo\" ct direction 1 accept\n\
         \t\tip daddr 127.0.0.1 tcp dport 9797 accept\n\
         \t\tip6 daddr ::1 tcp dport 9797 accept\n\
         \t\tip daddr 192.0.2.10 tcp dport 8200 accept\n\
@@ -382,6 +396,7 @@ mod tests {
         \t}\n\
         \n\
         \tchain agent {\n\
+        \t\toifname \"lo\" ct direction 1 accept\n\
         \t\tip daddr 127.0.0.1 tcp dport 9797 accept\n\
         \t\tip6 daddr ::1 tcp dport 9797 accept\n\
         \t\tip daddr 192.0.2.10 tcp dport 8200 accept\n\
@@ -400,6 +415,7 @@ mod tests {
         \t}\n\
         \n\
         \tchain agent {\n\
+        \t\toifname \"lo\" ct direction 1 accept\n\
         \t\tip daddr 127.0.0.1 tcp dport 9797 accept\n\
         \t\tip6 daddr ::1 tcp dport 9797 accept\n\
         \t\tip daddr 192.0.2.10 tcp dport 8200 accept\n\
@@ -418,6 +434,7 @@ mod tests {
         \t}\n\
         \n\
         \tchain agent {\n\
+        \t\toifname \"lo\" ct direction 1 accept\n\
         \t\tip daddr 127.0.0.1 tcp dport 9797 accept\n\
         \t\tip6 daddr ::1 tcp dport 9797 accept\n\
         \t\tip daddr 192.0.2.10 tcp dport 8200 accept\n\
@@ -487,7 +504,7 @@ mod tests {
 
     #[test]
     fn a_known_agent_renders_exactly() {
-        const WANT: &str = "add table inet maknae_agent_990 { comment \"maknae agent coder\"; }; flush table inet maknae_agent_990; add chain inet maknae_agent_990 output { type filter hook output priority filter; policy accept; }; add chain inet maknae_agent_990 agent; add rule inet maknae_agent_990 output meta skuid { 990, 100000-165535 } jump agent; add rule inet maknae_agent_990 agent ip daddr 127.0.0.1 tcp dport 9797 accept; add rule inet maknae_agent_990 agent ip6 daddr ::1 tcp dport 9797 accept; add rule inet maknae_agent_990 agent ip daddr 192.0.2.10 tcp dport 8200 accept; add rule inet maknae_agent_990 agent ip daddr 127.0.0.53 udp dport 53 accept; add rule inet maknae_agent_990 agent ip daddr 127.0.0.53 tcp dport 53 accept; add rule inet maknae_agent_990 agent counter drop";
+        const WANT: &str = "add table inet maknae_agent_990 { comment \"maknae agent coder\"; }; flush table inet maknae_agent_990; add chain inet maknae_agent_990 output { type filter hook output priority filter; policy accept; }; add chain inet maknae_agent_990 agent; add rule inet maknae_agent_990 output meta skuid { 990, 100000-165535 } jump agent; add rule inet maknae_agent_990 agent oifname \"lo\" ct direction 1 accept; add rule inet maknae_agent_990 agent ip daddr 127.0.0.1 tcp dport 9797 accept; add rule inet maknae_agent_990 agent ip6 daddr ::1 tcp dport 9797 accept; add rule inet maknae_agent_990 agent ip daddr 192.0.2.10 tcp dport 8200 accept; add rule inet maknae_agent_990 agent ip daddr 127.0.0.53 udp dport 53 accept; add rule inet maknae_agent_990 agent ip daddr 127.0.0.53 tcp dport 53 accept; add rule inet maknae_agent_990 agent counter drop";
         assert_eq!(transaction(&inputs()), WANT);
     }
 

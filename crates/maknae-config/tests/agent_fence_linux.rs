@@ -283,6 +283,38 @@ fn udp_reaches(ids: Option<(u32, u32)>, socket: &UdpSocket) -> bool {
     matches!(socket.recv(&mut buf), Ok(4) if &buf[..4] == b"ping")
 }
 
+fn answers_on_loopback(ids: (u32, u32)) -> bool {
+    let mut server = Command::new("/usr/bin/setpriv")
+        .args([
+            format!("--reuid={}", ids.0),
+            format!("--regid={}", ids.1),
+            "--clear-groups".into(),
+            "/usr/bin/python3".into(),
+            "-c".into(),
+            "import socket\ns = socket.socket()\ns.bind(('127.0.0.1', 0))\ns.listen()\nprint(s.getsockname()[1], flush=True)\nc, _ = s.accept()\nc.sendall(b'pong')\nc.close()".into(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut port = String::new();
+    let read = std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(server.stdout.take().unwrap()),
+        &mut port,
+    );
+    let mut got = Vec::new();
+    if let (Ok(_), Ok(port)) = (read, port.trim().parse()) {
+        let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&to, Duration::from_secs(2)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = std::io::Read::read_to_end(&mut stream, &mut got);
+        }
+    }
+    let _ = server.kill();
+    let _ = server.wait();
+    got == b"pong"
+}
+
 fn host_address() -> IpAddr {
     let out = ok(
         "/usr/sbin/ip",
@@ -374,6 +406,10 @@ fn the_fence_admits_proxy_vault_and_dns_and_drops_the_rest() {
         connect(subordinate, addr(&proxy4)),
         0,
         "subordinate uid to the proxy"
+    );
+    assert!(
+        answers_on_loopback((account.uid, account.gid)),
+        "the agent answers a local connection to its socket"
     );
     assert_eq!(
         before,
