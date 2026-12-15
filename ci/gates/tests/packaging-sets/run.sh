@@ -36,8 +36,6 @@ deb_stage() { # the launch DEB payload as build-deb.sh stages it, in $d
   : >"$d/usr/libexec/maknae/maknae-tool-run"
   for u in maknae-tool-run maknae-tool-run-agent; do
     cp "$l/$u.socket" "$l/$u.service" "$d/usr/lib/systemd/system/" 2>/dev/null || :
-    mkdir -p "$d/usr/lib/systemd/system/$u.service.d"
-    cp "$l/deb/maknae-tool-run-crun.conf" "$d/usr/lib/systemd/system/$u.service.d/" 2>/dev/null || :
   done
   mkdir -p "$d/etc/apparmor.d"
   cp "$l/deb/apparmor/usr.libexec.maknae.maknae-tool-run" "$l/deb/apparmor/maknae-tool-relay" "$d/etc/apparmor.d/" 2>/dev/null || :
@@ -78,8 +76,8 @@ for l in "$scratch/launch.list" "$scratch/deb.list"; do
   done
 done
 for u in maknae-tool-run maknae-tool-run-agent; do
-  grep -qx "/usr/lib/systemd/system/$u.service.d/maknae-tool-run-crun.conf" "$scratch/deb.list" \
-    && ok "deb.list: $u.service takes the Debian crun drop-in" || bad "deb.list: no $u.service.d/maknae-tool-run-crun.conf"
+  grep -q "^/usr/lib/systemd/system/$u.service.d/" "$scratch/deb.list" \
+    && bad "deb.list: $u.service takes a drop-in" || ok "deb.list: $u.service takes no drop-in"
 done
 for p in usr.libexec.maknae.maknae-tool-run maknae-tool-relay; do
   grep -qx "/etc/apparmor.d/$p" "$scratch/deb.list" \
@@ -109,15 +107,16 @@ done
 for pair in "maknae-tool-run:people" "maknae-tool-run-agent:agents"; do
   IFS=: read -r u aud <<<"$pair"
   for line in "ExecStart=/usr/libexec/maknae/maknae-tool-run --audience $aud" Type=notify "Requires=$u.socket" \
-      ProtectSystem=full PrivateTmp=yes NoNewPrivileges=yes RestrictSUIDSGID=yes LimitCORE=0 \
+      ProtectSystem=full PrivateTmp=yes NoNewPrivileges=yes LimitCORE=0 \
       "StateDirectory=maknae-tool-run/$aud" StateDirectoryMode=0711 "RuntimeDirectory=maknae-tool-run/$aud" \
       RuntimeDirectoryMode=0711 RuntimeDirectoryPreserve=yes Delegate=yes Restart=always; do
     key "$lt/$u.service" "$line"
   done
   grep -qE '^(User|DynamicUser)=' "$lt/$u.service" && bad "$u.service sets a User=: the runner is root" || ok "$u.service runs as root"
+  grep -q '^RestrictSUIDSGID=' "$lt/$u.service" && bad "$u.service sets RestrictSUIDSGID: an image with a setgid directory cannot be unpacked" \
+    || ok "$u.service leaves RestrictSUIDSGID unset"
 done
-grep -qxF RestrictSUIDSGID=no "$lt/deb/maknae-tool-run-crun.conf" && [ "$(grep -cvE '^\[Service\]$|^$' "$lt/deb/maknae-tool-run-crun.conf")" = 1 ] \
-  && ok "the Debian drop-in lifts RestrictSUIDSGID and nothing else" || bad "deb/maknae-tool-run-crun.conf is not exactly [Service] RestrictSUIDSGID=no"
+[ -e "$lt/deb/maknae-tool-run-crun.conf" ] && bad "deb/maknae-tool-run-crun.conf still exists" || ok "no Debian runner drop-in"
 aa="$lt/deb/apparmor/usr.libexec.maknae.maknae-tool-run"
 grep -qxF 'profile maknae-tool-run /usr/libexec/maknae/maknae-tool-run flags=(unconfined) {' "$aa" \
   && ok "the runner's profile attaches to the runner in unconfined mode" || bad "$aa does not attach maknae-tool-run in flags=(unconfined)"

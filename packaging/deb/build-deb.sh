@@ -265,8 +265,6 @@ install -D -m 0644 "$LAUNCH/user-delegate.conf" \
 for u in maknae-tool-run maknae-tool-run-agent; do
     install -D -m 0644 "$LAUNCH/$u.socket" "$LAUNCH_ROOT/usr/lib/systemd/system/$u.socket"
     install -D -m 0644 "$LAUNCH/$u.service" "$LAUNCH_ROOT/usr/lib/systemd/system/$u.service"
-    install -D -m 0644 "$LAUNCH/deb/maknae-tool-run-crun.conf" \
-        "$LAUNCH_ROOT/usr/lib/systemd/system/$u.service.d/maknae-tool-run-crun.conf"
 done
 install -D -m 0644 "$LAUNCH/deb/apparmor/usr.libexec.maknae.maknae-tool-run" \
     "$LAUNCH_ROOT/etc/apparmor.d/usr.libexec.maknae.maknae-tool-run"

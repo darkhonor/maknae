@@ -15,6 +15,5 @@ Delegate=yes
 ProtectSystem=full
 PrivateTmp=yes
 NoNewPrivileges=yes
-RestrictSUIDSGID=yes
 LimitCORE=0
 Restart=always
