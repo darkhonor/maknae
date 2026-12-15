@@ -10,8 +10,9 @@ use maknae_launch::serve::{
     ReceiveCredentials, LAUNCH_IO_TIMEOUT,
 };
 use maknae_launch::target::Target;
-use maknae_launch_gate::Refusal;
+use maknae_launch_gate::{invocation_of, Refusal};
 use maknae_proto::launch_wire::{LaunchDown, LaunchOpen, LaunchRefusalCode};
+use maknae_proto::WireObligation;
 use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -154,6 +155,24 @@ impl Runner {
         let _ = reply(stream, &refused(code));
     }
 
+    fn refuse_launch(
+        &self,
+        stream: &mut UnixStream,
+        uid: u32,
+        signed: Option<&WireObligation>,
+        code: LaunchRefusalCode,
+    ) {
+        let launch = match signed.and_then(invocation_of) {
+            Some(id) => format!("launch {}", id.to_hex()),
+            None => "launch".to_owned(),
+        };
+        (self.say)(&format!(
+            "maknae-tool-run: {} {launch} from uid {uid} refused: {code:?}",
+            self.audience.name()
+        ));
+        let _ = reply(stream, &refused(code));
+    }
+
     /// `reading` is told just before the first frame is read; from then the caller bounds every
     /// read by one deadline, and `Accepted` is sent only if `admitting` is claimed before it.
     fn admit(
@@ -207,13 +226,13 @@ impl Runner {
         };
         let _ = reading.send(());
         let Some(open) = read_blocking::<LaunchOpen>(&mut stream) else {
-            let _ = reply(&mut stream, &refused(LaunchRefusalCode::Frame));
+            self.refuse_launch(&mut stream, uid, None, LaunchRefusalCode::Frame);
             return None;
         };
         let reg = match connection.register(open.seq) {
             Ok(reg) => reg,
             Err(why) => {
-                let _ = reply(&mut stream, &refused(code_of(why)));
+                self.refuse_launch(&mut stream, uid, None, code_of(why));
                 return None;
             }
         };
@@ -221,13 +240,14 @@ impl Runner {
             Ok(frames) => frames,
             Err(why) => {
                 connection.gate().refuse(reg, why);
-                let _ = reply(&mut stream, &refused(refusal_code(why)));
+                self.refuse_launch(&mut stream, uid, None, refusal_code(why));
                 return None;
             }
         };
         let Ok(credentials) = credentials.lock_in_ram(&self.locks) else {
             connection.gate().refuse(reg, Refusal::Credentials);
-            let _ = reply(&mut stream, &refused(LaunchRefusalCode::Credentials));
+            let code = LaunchRefusalCode::Credentials;
+            self.refuse_launch(&mut stream, uid, Some(&signed), code);
             return None;
         };
         let admitted = match connection.admit(
@@ -239,12 +259,13 @@ impl Runner {
         ) {
             Ok(admitted) => admitted,
             Err(why) => {
-                let _ = reply(&mut stream, &refused(code_of(why)));
+                self.refuse_launch(&mut stream, uid, Some(&signed), code_of(why));
                 return None;
             }
         };
         if !admitting.accept() {
-            let _ = reply(&mut stream, &refused(LaunchRefusalCode::Frame));
+            let code = LaunchRefusalCode::Frame;
+            self.refuse_launch(&mut stream, uid, Some(&signed), code);
             return None;
         }
         reply(&mut stream, &LaunchDown::Accepted).ok()?;
@@ -842,6 +863,7 @@ mod tests {
         assert_eq!(exit(&mut again), None);
 
         let resigned = served.fixture.signed(0x24, BOB);
+        let foreign = invocation_of(&resigned).unwrap().to_hex();
         let (_, reply) = tokio::task::spawn_blocking({
             let served = Arc::clone(&served);
             move || served.launch_signed(&resigned, 3)
@@ -849,6 +871,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(reply, refused_with(LaunchRefusalCode::NotMine));
+        let replayed = invocation_of(&served.signed(0x23)).unwrap().to_hex();
+        let said = SAID.lock().unwrap();
+        for want in [
+            format!("maknae-tool-run: people launch {replayed} from uid {ANN} refused: Replayed"),
+            format!("maknae-tool-run: people launch {foreign} from uid {ANN} refused: NotMine"),
+        ] {
+            assert!(said.contains(&want), "{want}\n{said:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
