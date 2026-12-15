@@ -767,7 +767,17 @@ impl Placement {
     pub fn wipe(mut self) -> WipeReport {
         self.held
             .take()
-            .map(|h| wipe_held(h, None))
+            .map(|h| walk_held(h, Clear::Zero(None)))
+            .unwrap_or_default()
+    }
+
+    /// Unlinks every entry beneath without zeroing, then the placement's own directory. As
+    /// with [`Placement::wipe`], a link is unlinked and not followed, and a directory on another
+    /// device is left.
+    pub fn remove(mut self) -> WipeReport {
+        self.held
+            .take()
+            .map(|h| walk_held(h, Clear::Unlink))
             .unwrap_or_default()
     }
 
@@ -775,7 +785,7 @@ impl Placement {
     pub fn wipe_observed(mut self, observe: &mut dyn FnMut(&Path, &[u8])) -> WipeReport {
         self.held
             .take()
-            .map(|h| wipe_held(h, Some(observe)))
+            .map(|h| walk_held(h, Clear::Zero(Some(observe))))
             .unwrap_or_default()
     }
 }
@@ -783,7 +793,7 @@ impl Placement {
 impl Drop for Placement {
     fn drop(&mut self) {
         if let Some(held) = self.held.take() {
-            let _ = wipe_held(held, None);
+            let _ = walk_held(held, Clear::Zero(None));
         }
     }
 }
@@ -813,18 +823,23 @@ fn file_flags() -> OFlag {
         .union(OFlag::O_CLOEXEC)
 }
 
+enum Clear<'a> {
+    Zero(Observer<'a>),
+    Unlink,
+}
+
 struct Wiper<'a> {
     report: WipeReport,
-    observe: Observer<'a>,
+    clear: Clear<'a>,
     device: u64,
     ancestors: Vec<DirId>,
 }
 
-fn wipe_held(held: Held, observe: Observer<'_>) -> WipeReport {
+fn walk_held(held: Held, clear: Clear<'_>) -> WipeReport {
     let ids = dir_id(&held.parent).and_then(|p| Ok((p, dir_id(&held.dir)?)));
     let mut wiper = Wiper {
         report: WipeReport::default(),
-        observe,
+        clear,
         device: 0,
         ancestors: Vec::new(),
     };
@@ -859,7 +874,10 @@ impl Wiper<'_> {
             let removed = match entry.kind {
                 Kind::Dir => self.subdir(dir, name, &at),
                 Kind::File => {
-                    let zeroed = zero_file(dir, name, &at, &mut self.observe).is_ok();
+                    let zeroed = match &mut self.clear {
+                        Clear::Zero(observe) => zero_file(dir, name, &at, observe).is_ok(),
+                        Clear::Unlink => true,
+                    };
                     unlink(dir, name, UnlinkatFlags::NoRemoveDir).is_ok() && zeroed
                 }
                 Kind::Symlink | Kind::Other => {
@@ -1899,6 +1917,26 @@ mod tests {
         assert!(report.failed.is_empty(), "{report:?}");
         assert_eq!((report.files, report.dirs), (1, 3));
         assert!(!left.exists());
+        assert_eq!(read(&outside.join("kept")), b"kept");
+    }
+
+    #[test]
+    fn an_adopted_directory_is_removed_without_zeroing_and_a_link_is_not_followed() {
+        let (_t, a) = fixture();
+        let left = a.path().join("dead");
+        std::fs::create_dir_all(left.join("root/overlay/diff")).unwrap();
+        std::fs::write(left.join("root/overlay/diff/layer"), SENTINEL).unwrap();
+        let outside = a.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), b"kept").unwrap();
+        std::fs::hard_link(left.join("root/overlay/diff/layer"), outside.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&outside, left.join("root/planted")).unwrap();
+
+        let report = adopt(&a, "dead").unwrap().remove();
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!((report.files, report.dirs), (1, 4));
+        assert!(!left.exists());
+        assert_eq!(read(&outside.join("linked")), SENTINEL);
         assert_eq!(read(&outside.join("kept")), b"kept");
     }
 

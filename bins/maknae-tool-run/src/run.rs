@@ -6,7 +6,7 @@ use crate::trust::HostTrust;
 use crate::Audience;
 use maknae_config::LaunchFile;
 use maknae_io::cgroup::CgroupOps;
-use maknae_io::placement::{adopt, Owner};
+use maknae_io::placement::{adopt, Owner, Placement, WipeReport};
 use maknae_io::program::Program;
 use maknae_io::{Anchor, AnchorRequired, StrategyPref};
 use maknae_launch::boot::{self, CONTROLLERS};
@@ -200,7 +200,7 @@ fn children(dir: &Path) -> Result<(Anchor, Vec<String>), String> {
     Ok((anchor, names))
 }
 
-fn wipe_children(dir: &Path, warnings: &mut Vec<String>) {
+fn clear_children(dir: &Path, clear: fn(Placement) -> WipeReport, warnings: &mut Vec<String>) {
     let (anchor, names) = match children(dir) {
         Ok(found) => found,
         Err(why) => return warnings.push(why),
@@ -209,7 +209,7 @@ fn wipe_children(dir: &Path, warnings: &mut Vec<String>) {
         let at = dir.join(&name);
         match adopt(&anchor, &name) {
             Ok(held) => {
-                let left = held.wipe().failed;
+                let left = clear(held).failed;
                 if !left.is_empty() {
                     warnings.push(format!(
                         "{at:?} was not wholly removed; left: {}",
@@ -265,7 +265,8 @@ pub fn rm_spec(
 }
 
 /// Kills what a previous run left in the launches cgroup, has root's Podman forget each launch's
-/// containers, then removes the per-launch state and every runtime directory under each uid.
+/// containers, then unlinks the per-launch state and zeroes and unlinks every runtime directory
+/// under each uid.
 /// Only this audience's trees are walked, and only root-owned directories in them.
 pub async fn sweep(
     exec: &dyn Exec,
@@ -312,10 +313,10 @@ pub async fn sweep(
                 warnings.push(format!("podman rm for {launches_dir:?}/{inv} {failed}"));
             }
         }
-        wipe_children(&launches_dir, &mut warnings);
+        clear_children(&launches_dir, Placement::remove, &mut warnings);
     }
     for (_, uid_run) in uids(&trees.run_path) {
-        wipe_children(&uid_run, &mut warnings);
+        clear_children(&uid_run, Placement::wipe, &mut warnings);
     }
     for cgroup in &stray {
         if let Err(e) = cgroup.remove_subtree() {
@@ -1039,6 +1040,40 @@ mod tests {
             .calls()
             .iter()
             .all(|c| !matches!(c, CgroupCall::Kill(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_root_is_unlinked_unzeroed_and_its_run_tree_is_still_zeroed() {
+        let p = planted();
+        let layer = p
+            .uid_state("people")
+            .join("launches")
+            .join(INV)
+            .join("root/overlay/layer");
+        std::fs::write(&layer, b"sentinel-845-layer").unwrap();
+        let layer_link = p.at.join("layer-link");
+        std::fs::hard_link(&layer, &layer_link).unwrap();
+        let outside = p.at.join("outside");
+        dir(&outside, 0o700);
+        std::fs::write(outside.join("kept"), b"kept").unwrap();
+        std::os::unix::fs::symlink(&outside, layer.with_file_name("planted")).unwrap();
+        let env_link = p.at.join("env-link");
+        std::fs::hard_link(p.uid_run("people").join(INV).join("env"), &env_link).unwrap();
+        let launches = RecordingCgroup::new("l");
+        let warnings = sweep(&answering(), &launches, &p.trees(Audience::People), &dirs()).await;
+        assert!(!p.uid_state("people").join("launches").join(INV).exists());
+        assert_eq!(std::fs::read(&layer_link).unwrap(), b"sentinel-845-layer");
+        assert_eq!(std::fs::read(outside.join("kept")).unwrap(), b"kept");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(&format!(
+                "{:?} was not wholly removed; left: ",
+                p.uid_run("people").join(INV)
+            )),
+            "{}",
+            warnings[0]
+        );
+        assert_eq!(std::fs::read(&env_link).unwrap(), b"GH_TOKEN=sentinel-845");
     }
 
     fn planted_runtime(at: &Path) -> maknae_config::RuntimePaths {
