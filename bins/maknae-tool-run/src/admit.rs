@@ -294,7 +294,7 @@ impl Gates {
     }
 
     /// Every directory on the gate's path is the runner's own and closed to every other uid.
-    pub fn for_uid(&self, uid: u32) -> Result<Arc<Gate>, OpenError> {
+    fn for_uid(&self, uid: u32) -> Result<Arc<Gate>, OpenError> {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(gate) = open.get(&uid) {
             return Ok(Arc::clone(gate));
