@@ -57,6 +57,12 @@ fn security_context_where<Fd: AsFd>(fd: &Fd, enforce: &Path) -> io::Result<Optio
         .map(Some)
 }
 
+/// Whether the socket `fd` is listening (`SO_ACCEPTCONN`). Apple has no `SO_ACCEPTCONN`, so
+/// there a socket with a peer is the one refused.
+pub fn socket_listening<Fd: AsFd>(fd: &Fd) -> io::Result<bool> {
+    crate::syscall::socket_listening(fd.as_fd())
+}
+
 /// One trailing NUL, which SELinux includes, is not part of the context.
 fn context_of(mut raw: Vec<u8>) -> io::Result<String> {
     if raw.last() == Some(&0) {
@@ -79,6 +85,19 @@ fn context_of(mut raw: Vec<u8>) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_listening_socket_is_listening() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.path().join("s")).unwrap();
+        assert!(socket_listening(&listener).unwrap());
+        let (connected, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!socket_listening(&connected).unwrap());
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(socket_listening(&tcp).unwrap());
+        let client = std::net::TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
+        assert!(!socket_listening(&client).unwrap());
+    }
 
     #[test]
     fn a_context_loses_one_trailing_nul_and_nothing_else() {

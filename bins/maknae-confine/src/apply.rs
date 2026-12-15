@@ -5,12 +5,12 @@ use maknae_io::program::{self, Program};
 use maknae_proto::launch::confine::{Forward, RulesetSpec, RULESET_PATH};
 use maknae_sys::confine::*;
 use nix::poll::{PollFd, PollFlags, PollTimeout};
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const fn union(bits: &[u64]) -> u64 {
@@ -196,11 +196,19 @@ pub struct Forwarder {
     pub ruleset: RulesetSpec,
 }
 
+const PROFILE_ENV: &str = "LLVM_PROFILE_FILE";
+
 impl Forwarder {
-    /// `/.maknae/maknae-confine --forward-only`, under [`forwarder_ruleset`].
+    /// `/.maknae/maknae-confine --forward-only` with a cleared environment, under
+    /// [`forwarder_ruleset`]. Only a coverage build's `LLVM_PROFILE_FILE` passes through.
     pub fn in_container() -> Self {
+        let profile = std::env::var_os(PROFILE_ENV);
+        let env: Vec<(&str, &OsStr)> = profile
+            .iter()
+            .map(|p| (PROFILE_ENV, p.as_os_str()))
+            .collect();
         Self {
-            command: program::command(Program::ConfineInContainer),
+            command: program::command_clean(Program::ConfineInContainer, &env),
             ruleset: forwarder_ruleset(),
         }
     }
@@ -233,14 +241,23 @@ fn prepare(ruleset: &Path, forwarder: Command) -> Result<(), ConfineRefusal> {
     let spec = read_spec(ruleset)?;
     let abi = os("Landlock ABI", landlock_abi())?;
     plan(&spec, abi)?;
-    if let Some(fwd) = &spec.forward {
-        start_forwarder(forwarder, fwd)?;
+    let started = match &spec.forward {
+        Some(fwd) => Some(start_forwarder(forwarder, fwd)?),
+        None => None,
+    };
+    let confined = confine(&spec, abi).and_then(|_| os("SIGPIPE", default_sigpipe()));
+    if confined.is_err() {
+        started.into_iter().for_each(end);
     }
-    confine(&spec, abi)?;
-    os("SIGPIPE", default_sigpipe())
+    confined
 }
 
-fn start_forwarder(mut command: Command, fwd: &Forward) -> Result<(), ConfineRefusal> {
+fn end(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn start_forwarder(mut command: Command, fwd: &Forward) -> Result<Child, ConfineRefusal> {
     let mut child = os(
         "cannot start the proxy forwarder",
         command
@@ -255,11 +272,13 @@ fn start_forwarder(mut command: Command, fwd: &Forward) -> Result<(), ConfineRef
         Some(out) => ready_within(out, READY_WAIT),
         None => Err("has no standard output".into()),
     };
-    ready.map_err(|why| {
-        let _ = child.kill();
-        let _ = child.wait();
-        spec_err(format!("the proxy forwarder {why}"))
-    })
+    match ready {
+        Ok(()) => Ok(child),
+        Err(why) => {
+            end(child);
+            Err(spec_err(format!("the proxy forwarder {why}")))
+        }
+    }
 }
 
 fn ready_within(mut out: ChildStdout, wait: Duration) -> Result<(), String> {
@@ -303,18 +322,21 @@ fn forward_only(fwd: &Forward, ruleset: &RulesetSpec) -> ConfineRefusal {
             ))
         }
     };
-    let ready = os("Landlock ABI", landlock_abi())
-        .and_then(|abi| confine(ruleset, abi))
-        .and_then(|_| {
-            let mut out = std::io::stdout().lock();
-            os(
-                "cannot say ready",
-                out.write_all(READY).and_then(|()| out.flush()),
-            )
-        });
-    if let Err(refusal) = ready {
+    let abi = match os("Landlock ABI", landlock_abi()) {
+        Ok(abi) => abi,
+        Err(refusal) => return refusal,
+    };
+    if let Err(refusal) = confine(ruleset, abi) {
         return refusal;
     }
+    let mut out = std::io::stdout().lock();
+    if let Err(refusal) = os(
+        "cannot say ready",
+        out.write_all(READY).and_then(|()| out.flush()),
+    ) {
+        return refusal;
+    }
+    drop(out);
     let e = forward(&listener, &fwd.socket, MAX_FORWARDS);
     spec_err(format!(
         "cannot reach the proxy socket {}: {e}",

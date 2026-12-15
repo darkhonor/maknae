@@ -61,6 +61,14 @@ const PORTABLE: &[Test] = &[
         forward_copies_both_ways_until_the_socket_refuses,
     ),
     ("forward_caps_its_connections", forward_caps_its_connections),
+    (
+        "forward_drops_a_connection_it_cannot_connect_and_continues",
+        forward_drops_a_connection_it_cannot_connect_and_continues,
+    ),
+    (
+        "forward_ends_when_the_socket_refuses",
+        forward_ends_when_the_socket_refuses,
+    ),
     ("a_relative_path_refuses", a_relative_path_refuses),
     (
         "a_dot_or_dot_dot_path_refuses",
@@ -119,6 +127,9 @@ fn main() {
     std::process::exit(harness(&tests));
 }
 
+/// Unset, the harness stops at the first failure, so a mutant fails within cargo-mutants' timeout.
+const RUN_EVERY: &str = "SENTINEL_CONFINE_RUN_EVERY";
+
 fn harness(tests: &[Test]) -> i32 {
     let mut args = std::env::args().skip(1);
     let (mut filters, mut skips, mut exact, mut list) = (Vec::new(), Vec::new(), false, false);
@@ -152,6 +163,7 @@ fn harness(tests: &[Test]) -> i32 {
         return 0;
     }
     let (mut passed, mut failed) = (0, Vec::new());
+    let every = std::env::var_os(RUN_EVERY).is_some();
     for (name, test) in tests.iter().filter(|(n, _)| selected(n)) {
         if std::panic::catch_unwind(*test).is_ok() {
             println!("test {name} ... ok");
@@ -159,6 +171,9 @@ fn harness(tests: &[Test]) -> i32 {
         } else {
             println!("test {name} ... FAILED");
             failed.push(*name);
+            if !every {
+                break;
+            }
         }
     }
     let verdict = if failed.is_empty() { "ok" } else { "FAILED" };
@@ -368,11 +383,14 @@ fn the_forward_only_mode_takes_a_port_and_an_absolute_socket() {
         spec_reason(forward_of(&["--forward-only", "9798", "sentinel-845.sock"])),
         "the ruleset path sentinel-845.sock is not absolute"
     );
-    spec_reason(forward_of(&[
-        "--forward-only",
-        "9798",
-        "/.maknae/./proxy.sock",
-    ]));
+    assert_eq!(
+        spec_reason(forward_of(&[
+            "--forward-only",
+            "9798",
+            "/.maknae/./proxy.sock"
+        ])),
+        "the ruleset path /.maknae/./proxy.sock has a `.` or `..` component"
+    );
 }
 
 fn the_forwarder_reads_only_under_maknae_and_writes_nothing() {
@@ -473,6 +491,15 @@ fn until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+fn ended<T>(t: std::thread::JoinHandle<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !t.is_finished() {
+        assert!(Instant::now() < deadline, "the forwarder did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    t.join().unwrap()
+}
+
 fn forward_copies_both_ways_until_the_socket_refuses() {
     let up = upstream("forward_copies", 2);
     let (listener, port) = loopback();
@@ -486,13 +513,72 @@ fn forward_copies_both_ways_until_the_socket_refuses() {
     assert_eq!(round_trip(port, &big), reversed(&big));
     up.done.join().unwrap();
     let mut gone = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let ended = forwarding.join().unwrap();
+    let ended = ended(forwarding);
     assert_eq!(ended.kind(), std::io::ErrorKind::NotFound, "{ended}");
     let mut back = Vec::new();
     let _ = gone.read_to_end(&mut back);
     assert!(back.is_empty());
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
     std::fs::remove_dir_all(&up.dir).unwrap();
+}
+
+fn running_as_root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let probe = std::env::temp_dir().join(format!("sentinel-845-uid-{}", std::process::id()));
+    std::fs::write(&probe, b"").unwrap();
+    let uid = std::fs::metadata(&probe).unwrap().uid();
+    std::fs::remove_file(&probe).unwrap();
+    uid == 0
+}
+
+fn forward_drops_a_connection_it_cannot_connect_and_continues() {
+    if running_as_root() {
+        eprintln!("skipping: root connects through a mode-0 directory");
+        return;
+    }
+    let up = upstream("forward_drops", 1);
+    let (listener, port) = loopback();
+    let sock = up.sock.clone();
+    let forwarding = std::thread::spawn(move || forward(&listener, &sock, MAX_FORWARDS));
+    std::fs::set_permissions(&up.dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let mut dropped = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    dropped
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut back = Vec::new();
+    let _ = dropped.read_to_end(&mut back);
+    assert!(back.is_empty());
+    assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+    assert!(
+        !forwarding.is_finished(),
+        "a permission error ends one connection only"
+    );
+    std::fs::set_permissions(&up.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        round_trip(port, b"sentinel-845-after"),
+        reversed(b"sentinel-845-after")
+    );
+    up.done.join().unwrap();
+    drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
+    assert_eq!(ended(forwarding).kind(), std::io::ErrorKind::NotFound);
+    std::fs::remove_dir_all(&up.dir).unwrap();
+}
+
+fn forward_ends_when_the_socket_refuses() {
+    let dir = Path::new("/tmp").join(format!("sentinel-845-refuses-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("proxy.sock");
+    drop(UnixListener::bind(&sock).unwrap());
+    let (listener, port) = loopback();
+    let target = sock.clone();
+    let forwarding = std::thread::spawn(move || forward(&listener, &target, MAX_FORWARDS));
+    drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
+    assert_eq!(
+        ended(forwarding).kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn forward_caps_its_connections() {
@@ -519,7 +605,7 @@ fn forward_caps_its_connections() {
     assert_eq!(round_trip(port, b""), b"");
     up.done.join().unwrap();
     drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
-    forwarding.join().unwrap();
+    ended(forwarding);
     std::fs::remove_dir_all(&up.dir).unwrap();
 }
 
@@ -753,12 +839,32 @@ mod linux {
             a_forwarder_that_ends_before_ready_refuses,
         ),
         (
+            "a_ready_line_in_two_reads_is_ready",
+            a_ready_line_in_two_reads_is_ready,
+        ),
+        (
             "a_forwarder_that_cannot_start_refuses",
             a_forwarder_that_cannot_start_refuses,
         ),
         (
             "a_forwarder_that_cannot_listen_refuses",
             a_forwarder_that_cannot_listen_refuses,
+        ),
+        (
+            "a_refusal_after_the_start_ends_the_forwarder",
+            a_refusal_after_the_start_ends_the_forwarder,
+        ),
+        (
+            "the_forwarder_runs_under_seccomp_and_no_new_privileges",
+            the_forwarder_runs_under_seccomp_and_no_new_privileges,
+        ),
+        (
+            "the_forwarder_can_read_nothing_outside_maknae_and_write_nothing",
+            the_forwarder_can_read_nothing_outside_maknae_and_write_nothing,
+        ),
+        (
+            "the_in_container_forwarder_starts_with_a_clean_environment",
+            the_in_container_forwarder_starts_with_a_clean_environment,
         ),
         (
             "a_malformed_invocation_refuses_before_reading_the_ruleset",
@@ -874,6 +980,24 @@ mod linux {
                 eprintln!("{REFUSAL}{refusal}");
                 std::process::exit(i32::from(maknae_confine::REFUSED));
             }
+            "--forward-probe-stage" => {
+                let bare = Forwarder {
+                    command: Command::new("/sentinel-845-unused"),
+                    ruleset: forwarder_ruleset(),
+                };
+                let refusal = maknae_confine::run_with(
+                    Path::new("/sentinel-845-unused"),
+                    bare,
+                    args[4..].to_vec(),
+                );
+                let read = errno(std::fs::read(&args[2]));
+                let write = errno(std::fs::write(&args[3], b"sentinel-845"));
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "{PROBE}read {read} write {write}").unwrap();
+                out.flush().unwrap();
+                eprintln!("{REFUSAL}{refusal}");
+                std::process::exit(i32::from(maknae_confine::REFUSED));
+            }
             "--forward-stage" => {
                 let refusal = maknae_confine::run_with(
                     Path::new("/sentinel-845-unused"),
@@ -962,6 +1086,7 @@ mod linux {
             Ok("silent") => sh("exec sleep 5"),
             Ok("liar") => sh("printf rexdy; exec sleep 5"),
             Ok("quits") => sh("exit 0"),
+            Ok("split") => sh("printf re; sleep 0.2; printf 'ady\\n'; exec sleep 5"),
             Ok("absent") => Command::new("/sentinel-845-absent-forwarder"),
             _ => {
                 let mut c = Command::new(me());
@@ -987,21 +1112,50 @@ mod linux {
 
     /// [`confined`] with `kind` as the forwarder, and standard error in a file, because a
     /// forwarder that outlives the tool holds it open.
-    fn forwarded(test: &str, mut ruleset: RulesetSpec, kind: &str, tool: &[OsString]) -> Forwarded {
+    fn forwarded(test: &str, ruleset: RulesetSpec, kind: &str, tool: &[OsString]) -> Forwarded {
+        forwarded_in("--confine-child", test, ruleset, kind, tool)
+    }
+
+    fn forwarded_in(
+        mode: &str,
+        test: &str,
+        mut ruleset: RulesetSpec,
+        kind: &str,
+        tool: &[OsString],
+    ) -> Forwarded {
         ruleset.write.extend(profile_dir());
         let dir = scratch(&format!("{test}-ruleset"));
         let path = place(&dir, "ruleset", &cbor(&ruleset), 0o444);
         let stderr = dir.join("stderr");
         let started = Instant::now();
-        let out = Command::new(me())
-            .arg("--confine-child")
+        let stdout = dir.join("stdout");
+        let mut child = Command::new(me())
+            .arg(mode)
             .arg(&path)
             .arg("--")
             .args(tool)
             .env(FORWARDER, kind)
+            .stdout(std::fs::File::create(&stdout).unwrap())
             .stderr(std::fs::File::create(&stderr).unwrap())
-            .output()
+            .spawn()
             .unwrap();
+        let deadline = started + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{test}: the confined process did not end within 10 s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let out = Output {
+            status,
+            stdout: std::fs::read(&stdout).unwrap(),
+            stderr: Vec::new(),
+        };
         Forwarded {
             out,
             stderr,
@@ -1126,7 +1280,7 @@ mod linux {
         );
         up.done.join().unwrap();
         drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
-        let out = forwarder.wait_with_output().unwrap();
+        let out = exited(forwarder);
         let err = refused(&out);
         assert!(
             err.contains(&format!(
@@ -1195,6 +1349,20 @@ mod linux {
         );
     }
 
+    fn a_ready_line_in_two_reads_is_ready() {
+        let test = "a_ready_line_in_two_reads_is_ready";
+        let (_, port) = loopback();
+        let s = forwarded_spec(LandlockMode::Recorded, port, "/sentinel-845-absent.sock");
+        let tool = os(&["sh", "-c", "echo sentinel-845-ran"]);
+        let run = forwarded(test, s, "split", &tool);
+        assert!(run.out.status.success(), "{}", run.stderr());
+        assert_eq!(
+            String::from_utf8_lossy(&run.out.stdout),
+            "sentinel-845-ran\n"
+        );
+        std::fs::remove_dir_all(&run.dir).unwrap();
+    }
+
     fn a_forwarder_that_ends_before_ready_refuses() {
         let err = forwarded_refusal("a_forwarder_that_ends_before_ready_refuses", "quits");
         assert_eq!(
@@ -1256,6 +1424,145 @@ mod linux {
                 "{REFUSAL}usage: maknae-confine -- <argv...> | --forward-only <port> <socket>\n"
             )
         );
+    }
+
+    fn a_refusal_after_the_start_ends_the_forwarder() {
+        let test = "a_refusal_after_the_start_ends_the_forwarder";
+        let (free, port) = loopback();
+        drop(free);
+        let s = RulesetSpec {
+            tcp_connect: vec![port],
+            ..forwarded_spec(LandlockMode::Recorded, port, "/sentinel-845-absent.sock")
+        };
+        let run = forwarded_in(
+            "--confine-child-threaded",
+            test,
+            s,
+            "stage",
+            &relay_probe(port),
+        );
+        let err = run.stderr();
+        assert!(err.contains(&format!("{REFUSAL}2 threads")), "{err}");
+        assert!(
+            TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "the forwarder still listens after the refusal"
+        );
+        std::fs::remove_dir_all(&run.dir).unwrap();
+    }
+
+    /// The output of `child` once it exits; it is killed, and the test fails, after 5 s.
+    fn exited(mut child: std::process::Child) -> Output {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the forwarder did not end within 5 s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn status_line(pid: u32, key: &str) -> String {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with(key))
+            .unwrap_or_else(|| panic!("no {key} in the status of {pid}"))
+            .to_owned()
+    }
+
+    fn the_forwarder_runs_under_seccomp_and_no_new_privileges() {
+        let test = "the_forwarder_runs_under_seccomp_and_no_new_privileges";
+        if !landlock_or_skip(test, 1) {
+            return;
+        }
+        let (free, port) = loopback();
+        drop(free);
+        let mut forwarder = Command::new(env!("CARGO_BIN_EXE_maknae-confine"))
+            .args([
+                "--forward-only",
+                &port.to_string(),
+                "/sentinel-845-absent.sock",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0u8; 6];
+        forwarder
+            .stdout
+            .take()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(&ready, READY);
+        let pid = forwarder.id();
+        assert_eq!(status_line(pid, "Seccomp:"), "Seccomp:\t2");
+        assert_eq!(status_line(pid, "NoNewPrivs:"), "NoNewPrivs:\t1");
+        drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        refused(&exited(forwarder));
+    }
+
+    fn the_forwarder_can_read_nothing_outside_maknae_and_write_nothing() {
+        let test = "the_forwarder_can_read_nothing_outside_maknae_and_write_nothing";
+        if !landlock_or_skip(test, 1) {
+            return;
+        }
+        let dir = scratch(test);
+        let readable = place(&dir, "readable", b"sentinel-845", 0o644);
+        let written = dir.join("written");
+        assert_eq!(std::fs::read(&readable).unwrap(), b"sentinel-845");
+        let (free, port) = loopback();
+        drop(free);
+        let mut forwarder = Command::new(me())
+            .arg("--forward-probe-stage")
+            .arg(&readable)
+            .arg(&written)
+            .args([
+                "--forward-only",
+                &port.to_string(),
+                "/sentinel-845-absent.sock",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = forwarder.stdout.take().unwrap();
+        let mut ready = [0u8; 6];
+        out.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, READY);
+        drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        let mut rest = String::new();
+        exited(forwarder);
+        out.read_to_string(&mut rest).unwrap();
+        let denied = format!("errno {}", nix::libc::EACCES);
+        assert_eq!(
+            rest.lines().find_map(|l| l.strip_prefix(PROBE)),
+            Some(format!("read {denied} write {denied}").as_str()),
+            "{rest}"
+        );
+        assert!(!written.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn the_in_container_forwarder_starts_with_a_clean_environment() {
+        let f = Forwarder::in_container();
+        assert_eq!(f.command.get_program(), Path::new(CONFINE_PATH).as_os_str());
+        assert_eq!(f.ruleset, forwarder_ruleset());
+        let envs: Vec<_> = f.command.get_envs().collect();
+        let profile = std::env::var_os("LLVM_PROFILE_FILE");
+        match &profile {
+            Some(p) => assert_eq!(
+                envs,
+                [(
+                    std::ffi::OsStr::new("LLVM_PROFILE_FILE"),
+                    Some(p.as_os_str())
+                )]
+            ),
+            None => assert!(envs.is_empty(), "{envs:?}"),
+        }
     }
 
     fn the_binary_refuses_without_its_ruleset() {

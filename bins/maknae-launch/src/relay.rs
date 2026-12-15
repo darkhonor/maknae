@@ -119,6 +119,9 @@ impl Listener {
         if socket_type(&fd)? != SocketType::STREAM {
             return refuse("not a stream socket");
         }
+        if !maknae_io::peer_identity::socket_listening(&fd).unwrap_or(false) {
+            return refuse("not listening");
+        }
         match getsockname(&fd)?.address_family() {
             AddressFamily::UNIX => {
                 let std = std::os::unix::net::UnixListener::from(fd);
@@ -743,6 +746,11 @@ mod tests {
         assert_eq!(refused(udp.into()), "the listener is not a stream socket");
         let (dgram, _) = std::os::unix::net::UnixDatagram::pair().unwrap();
         assert_eq!(refused(dgram.into()), "the listener is not a stream socket");
+        let (connected, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(refused(connected.into()), "the listener is not listening");
+        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = std::net::TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
+        assert_eq!(refused(client.into()), "the listener is not listening");
         if let Ok(v6) = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
             assert_eq!(
                 refused(v6.into()),

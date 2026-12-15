@@ -4,7 +4,7 @@
 use maknae_proto::launch::confine::{Forward, LandlockMode, RulesetSpec};
 use std::ffi::{CString, OsString};
 use std::fmt;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
@@ -25,6 +25,7 @@ pub const READY_WAIT: Duration = Duration::from_secs(2);
 pub const MAX_FORWARDS: usize = 256;
 pub const FORWARDER_READ: &str = "/.maknae";
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+const FORWARD_STACK: usize = 65_536;
 
 pub(crate) const LANDLOCK: (&str, u32) = ("landlock", 1);
 pub(crate) const REFER: (&str, u32) = ("refer", 2);
@@ -237,8 +238,13 @@ impl Drop for Permit {
     }
 }
 
+fn forward_thread() -> std::thread::Builder {
+    std::thread::Builder::new().stack_size(FORWARD_STACK)
+}
+
 /// Copies between each connection `listener` accepts and a new connection to `socket`, with at
-/// most `cap` at once. It returns only when `socket` cannot be connected to.
+/// most `cap` at once. It returns when `socket` is gone or refuses; any other failure to
+/// connect drops that one connection.
 pub fn forward(listener: &TcpListener, socket: &Path, cap: usize) -> io::Error {
     let (give_back, permits) = sync_channel::<()>(cap);
     for _ in 0..cap {
@@ -252,9 +258,16 @@ pub fn forward(listener: &TcpListener, socket: &Path, cap: usize) -> io::Error {
         };
         let unix = match UnixStream::connect(socket) {
             Ok(unix) => unix,
-            Err(e) => return e,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                return e
+            }
+            Err(_) => {
+                drop(tcp);
+                std::thread::sleep(ACCEPT_BACKOFF);
+                continue;
+            }
         };
-        let _ = std::thread::Builder::new().spawn(move || {
+        let _ = forward_thread().spawn(move || {
             let _permit = permit;
             pipe(tcp, unix);
         });
@@ -266,7 +279,7 @@ fn pipe(tcp: TcpStream, unix: UnixStream) {
     let (Ok(tcp_in), Ok(unix_out)) = (tcp.try_clone(), unix.try_clone()) else {
         return;
     };
-    let Ok(up) = std::thread::Builder::new().spawn(move || {
+    let Ok(up) = forward_thread().spawn(move || {
         let _ = io::copy(&mut &tcp_in, &mut &unix_out);
         let _ = unix_out.shutdown(Shutdown::Write);
     }) else {
