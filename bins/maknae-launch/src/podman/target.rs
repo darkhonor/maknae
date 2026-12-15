@@ -4482,7 +4482,15 @@ mod tests {
             .unwrap()
             .to_path_buf();
         std::os::unix::net::UnixStream::connect(&at).unwrap();
-        format!("unix {}", at.display())
+        let shown = match at.strip_prefix("/proc/self/fd") {
+            Ok(rel) => {
+                let mut parts = rel.iter();
+                let fd = Path::new("/proc/self/fd").join(parts.next().unwrap());
+                std::fs::read_link(fd).unwrap().join(parts.as_path())
+            }
+            Err(_) => at,
+        };
+        format!("unix {}", shown.display())
     }
 
     impl Relays for FakeRelays {
