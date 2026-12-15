@@ -44,6 +44,7 @@ profile maknae-agentd /usr/bin/maknae-agentd {
   owner @{MAKNAE_AGENT_HOMES}/**               rwk,
 
   owner @{PROC}/@{pid}/cgroup                   r,
+  @{PROC}/@{pid}/net/                          r,
   @{PROC}/@{pid}/net/tcp                       r,
   @{PROC}/@{pid}/net/tcp6                      r,
   /sys/fs/cgroup/                              r,

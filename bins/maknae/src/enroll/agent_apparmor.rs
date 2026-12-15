@@ -402,6 +402,7 @@ mod tests {
             ("owner /run/maknae-launch/*/launch.sock", "rw"),
             ("owner @{MAKNAE_AGENT_HOMES}/**", "rwk"),
             ("owner @{PROC}/@{pid}/cgroup", "r"),
+            ("@{PROC}/@{pid}/net/", "r"),
             ("@{PROC}/@{pid}/net/tcp", "r"),
             ("@{PROC}/@{pid}/net/tcp6", "r"),
             ("network inet", "stream"),

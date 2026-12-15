@@ -117,6 +117,11 @@ for pair in "maknae-tool-run:people" "maknae-tool-run-agent:agents"; do
     || ok "$u.service leaves RestrictSUIDSGID unset"
 done
 [ -e "$lt/deb/maknae-tool-run-crun.conf" ] && bad "deb/maknae-tool-run-crun.conf still exists" || ok "no Debian runner drop-in"
+px="$repo/packaging/deb/apparmor/usr.bin.maknae-proxy"
+for line in '@{PROC}/@{pid}/net/' '@{PROC}/@{pid}/net/tcp' '@{PROC}/@{pid}/net/tcp6'; do
+  awk '{$1=$1};1' "$px" | grep -qxF "$line r," \
+    && ok "the proxy's profile reads $line" || bad "$px does not grant '$line r'"
+done
 aa="$lt/deb/apparmor/usr.libexec.maknae.maknae-tool-run"
 grep -qxF 'profile maknae-tool-run /usr/libexec/maknae/maknae-tool-run flags=(unconfined) {' "$aa" \
   && ok "the runner's profile attaches to the runner in unconfined mode" || bad "$aa does not attach maknae-tool-run in flags=(unconfined)"
