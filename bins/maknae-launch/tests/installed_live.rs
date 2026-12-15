@@ -604,6 +604,7 @@ mod rootful {
     use std::os::unix::net::UnixStream;
 
     const SIGNER: &str = "/run/installed-live-845/signer.sock";
+    const NO_ONE: u32 = 4_000_000_000;
     const CA: &str = "/run/installed-live-845/ca.pem";
     const OBSERVE: &str = "/usr/local/libexec/installed-live-845/observe";
     const TRUST_DOMAIN: &str = "d";
@@ -695,11 +696,14 @@ mod rootful {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    fn sign(ob: WireObligation) -> WireObligation {
+    fn try_sign(ob: WireObligation) -> Option<WireObligation> {
         let mut stream = UnixStream::connect(SIGNER).unwrap();
         stream.write_all(&encode_frame(&ob).unwrap()).unwrap();
         maknae_launch::serve::read_blocking::<WireObligation>(&mut stream)
-            .expect("the signer answers with a signed obligation")
+    }
+
+    fn sign(ob: WireObligation) -> WireObligation {
+        try_sign(ob).expect("the signer answers with a signed obligation")
     }
 
     fn helper_context() -> String {
@@ -813,12 +817,16 @@ mod rootful {
             self
         }
 
-        fn signed(&self) -> WireObligation {
-            sign(WireObligation {
+        fn obligation(&self) -> WireObligation {
+            WireObligation {
                 id: tool_launch::ID.into(),
                 params: self.params.clone(),
                 signature: None,
-            })
+            }
+        }
+
+        fn signed(&self) -> WireObligation {
+            sign(self.obligation())
         }
 
         fn ran(&self) -> Ran {
@@ -1199,8 +1207,24 @@ mod rootful {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
-    async fn a_replayed_obligation_and_one_for_another_uid_are_refused_and_journalled() {
+    async fn the_signer_signs_only_for_its_caller() {
         let c = caller();
+        let mine = RLaunch::plain("exit 0").without_workspace();
+        assert!(try_sign(mine.obligation()).is_some());
+        for uid in [0, c.uid + 1] {
+            let theirs = RLaunch::plain("exit 0")
+                .without_workspace()
+                .with("subject.uid", WireAttr::Int(i64::from(uid)));
+            assert!(
+                try_sign(theirs.obligation()).is_none(),
+                "signed for uid {uid}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn a_replayed_obligation_and_one_for_another_uid_are_refused_and_journalled() {
         let from = since();
         let launch = RLaunch::plain("exit 0").without_workspace();
         let signed = launch.signed();
@@ -1220,7 +1244,7 @@ mod rootful {
         );
         let other = RLaunch::plain("exit 0")
             .without_workspace()
-            .with("subject.uid", WireAttr::Int(i64::from(c.uid + 1)));
+            .with("subject.uid", WireAttr::Int(i64::from(NO_ONE)));
         let foreign = to_runner(&other.signed(), other.id);
         assert_eq!(
             foreign,
@@ -1229,7 +1253,7 @@ mod rootful {
             }
         );
         let through_helper = RLaunch::plain("echo other > out")
-            .with("subject.uid", WireAttr::Int(i64::from(c.uid + 1)));
+            .with("subject.uid", WireAttr::Int(i64::from(NO_ONE)));
         let ran = through_helper.ran();
         let fd = maknae_io::open_directory_for_delegation(&through_helper.ws).unwrap();
         let mut h = HelperLauncher::connect(&caller().socket).await.unwrap();
@@ -1568,17 +1592,40 @@ mod rootful {
         let rig = rig_in(Path::new(&input("MAKNAE_845_SIGNER_STATE")));
         assert_eq!(rig.trust_domain(), TRUST_DOMAIN);
         fs::write(input("MAKNAE_845_CA_OUT"), rig.ca_pem()).unwrap();
+        let callers: Vec<u32> = input("MAKNAE_845_SIGNER_UIDS")
+            .split_whitespace()
+            .map(|u| u.parse().unwrap())
+            .collect();
+        assert!(!callers.is_empty() && !callers.contains(&0));
         let path = PathBuf::from(path);
         let _ = fs::remove_file(&path);
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
-        eprintln!("signer on {}", path.display());
+        eprintln!("signer on {} for uids {callers:?}", path.display());
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
+            let Ok(peer) = maknae_io::peercred::capture(&stream) else {
+                continue;
+            };
+            if !callers.contains(&peer.uid) {
+                eprintln!("signer: refused uid {}: not a caller of the rig", peer.uid);
+                continue;
+            }
             let Some(ob) = maknae_launch::serve::read_blocking::<WireObligation>(&mut stream)
             else {
                 continue;
             };
+            let subject = match ob.params.get("subject.uid") {
+                Some(WireAttr::Int(n)) => Some(*n),
+                _ => None,
+            };
+            if subject != Some(i64::from(peer.uid)) && subject != Some(i64::from(NO_ONE)) {
+                eprintln!(
+                    "signer: refused uid {}: the obligation names {subject:?}",
+                    peer.uid
+                );
+                continue;
+            }
             let signed = rig.sign(ob);
             let _ = stream.write_all(&encode_frame(&signed).unwrap());
         }
