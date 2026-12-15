@@ -678,7 +678,7 @@ mod tests {
     /// prompt content and the Vault key path reach the socket.
     #[test]
     fn a_peer_whose_uid_is_not_expected_is_refused_before_anything_is_written() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let (path, seen) = fake_deputy(d.path(), None);
         let me = nix::unistd::getuid().as_raw();
         if me == 0 {
@@ -712,7 +712,7 @@ mod tests {
     /// against a 400 ms deadline.
     #[test]
     fn a_dribbling_deputy_is_cut_off_at_the_deadline_not_per_read() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let path = d.path().join("egress.sock");
         let l = UnixListener::bind(&path).unwrap();
         std::thread::spawn(move || {
@@ -788,7 +788,7 @@ mod tests {
     /// full send timer per `write`.
     #[test]
     fn a_peer_that_drains_the_request_a_byte_at_a_time_is_cut_off_at_the_deadline() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let path = d.path().join("egress.sock");
         let l = UnixListener::bind(&path).unwrap();
         std::thread::spawn(move || {
@@ -840,7 +840,7 @@ mod tests {
     fn an_over_cap_request_is_refused_before_anything_is_written() {
         let cap = crate::egress::EGRESS_MAX_REQUEST_FRAME_BYTES;
         for over in [cap, cap + 2 * 1024 * 1024] {
-            let d = tempfile::tempdir().unwrap();
+            let d = tempfile::tempdir_in("/tmp").unwrap();
             let (path, seen) = fake_deputy(d.path(), None);
             let me = nix::unistd::getuid().as_raw();
             let e = SocketEgress::new(path, me, Duration::from_secs(2), 64 * 1024);
@@ -896,7 +896,7 @@ mod tests {
 
     #[test]
     fn a_peer_with_the_expected_uid_completes_a_round_trip() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let reply = maknae_proto::PromptReply {
             reasoning: None,
             blocks: vec![ContentBlock::Text {
@@ -921,7 +921,7 @@ mod tests {
 
     #[test]
     fn a_deputy_that_refuses_before_any_provider_io_is_refused_before_send() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let (path, seen) = fake_deputy(d.path(), Some(EgressSocketReply::RefusedBeforeSend));
         let me = nix::unistd::getuid().as_raw();
         let e = SocketEgress::new(path, me, Duration::from_secs(2), 64 * 1024);
@@ -935,7 +935,7 @@ mod tests {
 
     #[test]
     fn a_deputy_at_capacity_is_a_named_refusal_not_a_lost_send() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let (path, seen) = fake_deputy(d.path(), Some(EgressSocketReply::AtCapacity));
         let me = nix::unistd::getuid().as_raw();
         let e = SocketEgress::new(path, me, Duration::from_secs(2), 64 * 1024);
@@ -949,7 +949,7 @@ mod tests {
 
     #[test]
     fn a_deputy_that_finds_the_reply_unusable_is_a_reply_unusable_failure() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let (path, _seen) = fake_deputy(
             d.path(),
             Some(EgressSocketReply::Prompt(EgressFrameReply::Unusable {
@@ -973,7 +973,7 @@ mod tests {
     /// no deputy to talk to.
     #[test]
     fn ready_fails_closed_with_no_socket() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let e = SocketEgress::new(
             d.path().join("absent.sock"),
             0,
@@ -985,7 +985,7 @@ mod tests {
 
     #[test]
     fn ready_succeeds_once_the_deputy_socket_exists() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let (path, _seen) = fake_deputy(d.path(), None);
         let e = SocketEgress::new(path, 0, Duration::from_secs(1), 64 * 1024);
         assert_eq!(e.ready(), Ok(()));
@@ -1018,7 +1018,7 @@ mod tests {
 
     #[test]
     fn a_connect_to_no_deputy_is_unreachable_not_a_refusal() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let e = SocketEgress::new(
             d.path().join("absent.sock"),
             0,
@@ -1037,7 +1037,7 @@ mod tests {
     /// process on the other end of the socket.
     #[test]
     fn a_deputy_that_answers_with_garbage_is_a_post_send_failure_outcome_unknown() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let path = d.path().join("egress.sock");
         let l = UnixListener::bind(&path).unwrap();
         std::thread::spawn(move || {
@@ -1066,7 +1066,7 @@ mod tests {
     /// the content left, and the kernel must not invent a reply.
     #[test]
     fn a_deputy_that_hangs_up_is_a_post_send_failure_outcome_unknown() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let path = d.path().join("egress.sock");
         let l = UnixListener::bind(&path).unwrap();
         std::thread::spawn(move || {
@@ -1103,7 +1103,7 @@ mod tests {
     /// just as well and, when the guard is gone, fails in milliseconds.
     #[test]
     fn a_deputy_declaring_an_enormous_frame_is_refused_before_allocating() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let path = d.path().join("egress.sock");
         let l = UnixListener::bind(&path).unwrap();
         std::thread::spawn(move || {
@@ -1173,7 +1173,7 @@ mod tests {
         let me = nix::unistd::getuid().as_raw();
 
         // n == cap: past the cap check, so the failure is a DECODE failure.
-        let d1 = tempfile::tempdir().unwrap();
+        let d1 = tempfile::tempdir_in("/tmp").unwrap();
         let e1 = SocketEgress::new(
             deputy_declaring(d1.path(), cap as u32),
             me,
@@ -1189,7 +1189,7 @@ mod tests {
         }
 
         // n == cap + 1: refused by the cap, before any allocation.
-        let d2 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir_in("/tmp").unwrap();
         let e2 = SocketEgress::new(
             deputy_declaring(d2.path(), cap as u32 + 1),
             me,
@@ -1263,7 +1263,7 @@ mod tests {
     /// peer-credential check needs a live peer (macOS: `ENOTCONN` otherwise).
     #[test]
     fn a_peer_that_hangs_up_mid_write_is_reported_at_once_not_at_the_deadline() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let path = d.path().join("egress.sock");
         let l = UnixListener::bind(&path).unwrap();
         std::thread::spawn(move || {
@@ -1366,7 +1366,7 @@ mod tests {
         let intent = crate::egress::DurableEgressIntent::canned_for_test();
 
         let at = request_of_tagged_len(cap);
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let (path, seen) = fake_deputy(d.path(), Some(EgressSocketReply::AtCapacity));
         let e = SocketEgress::new(path, me, CAP_TEST_TIMEOUT, 64 * 1024);
         assert_eq!(
@@ -1387,7 +1387,7 @@ mod tests {
         ))
         .len();
         assert!(bare <= cap, "the bare request alone fits: {bare}");
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let (path, seen) = fake_deputy(d.path(), None);
         let e = SocketEgress::new(path, me, CAP_TEST_TIMEOUT, 64 * 1024);
         match e.send(&intent, over) {
@@ -1418,7 +1418,7 @@ mod tests {
                 EgressFailure::RefusedBeforeSend,
             ),
         ] {
-            let d = tempfile::tempdir().unwrap();
+            let d = tempfile::tempdir_in("/tmp").unwrap();
             let e = SocketEgress::new(
                 deputy_answering(d.path(), bytes),
                 me,
@@ -1433,7 +1433,7 @@ mod tests {
             assert_eq!(got, want);
         }
         for nested in ["at_capacity", "refused_before_send"] {
-            let d = tempfile::tempdir().unwrap();
+            let d = tempfile::tempdir_in("/tmp").unwrap();
             let bytes = cbor(&std::collections::BTreeMap::from([("prompt", nested)]));
             let e = SocketEgress::new(
                 deputy_answering(d.path(), bytes),
@@ -1458,7 +1458,7 @@ mod tests {
             )),
             EgressSocketReply::Revoke(maknae_proto::RevokeReply::Revoked),
         ] {
-            let d = tempfile::tempdir().unwrap();
+            let d = tempfile::tempdir_in("/tmp").unwrap();
             let (path, _seen) = fake_deputy(d.path(), Some(reply));
             let e = SocketEgress::new(path, me, Duration::from_secs(2), 64 * 1024);
             match e.send(&intent, req()) {
@@ -1506,7 +1506,7 @@ mod tests {
     }
 
     fn reach_through(reply: EgressSocketReply) -> ReachOutcome {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let (path, seen) = fake_deputy(d.path(), Some(reply));
         let me = nix::unistd::getuid().as_raw();
         let e = SocketEgress::new(path, me, Duration::from_secs(2), 64 * 1024);
@@ -1533,7 +1533,7 @@ mod tests {
 
     #[test]
     fn the_reach_frame_is_what_the_deputy_reads() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let path = d.path().join("egress.sock");
         let l = UnixListener::bind(&path).unwrap();
         let got = std::thread::spawn(move || {
@@ -1591,7 +1591,7 @@ mod tests {
 
     #[test]
     fn a_reach_connection_closed_with_no_reply_is_outcome_unknown() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let (path, seen) = fake_deputy(d.path(), None);
         let me = nix::unistd::getuid().as_raw();
         let out =
@@ -1610,7 +1610,7 @@ mod tests {
             eprintln!("skipped: running as root");
             return;
         }
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let (path, seen) = fake_deputy(d.path(), Some(EgressSocketReply::Reach(observed())));
         let e = SocketEgress::new(path, me.wrapping_add(1), Duration::from_secs(2), 64 * 1024);
         let out = e.reach(reach_req(1_000));
@@ -1631,7 +1631,7 @@ mod tests {
             )
         );
         assert_eq!(reach_socket_wait(u64::MAX), Duration::from_millis(u64::MAX));
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let path = d.path().join("egress.sock");
         let l = UnixListener::bind(&path).unwrap();
         std::thread::spawn(move || {
@@ -1662,7 +1662,7 @@ mod tests {
 
     #[test]
     fn the_reach_handle_is_built_without_providers_and_reports_its_socket() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let me = nix::unistd::getuid().as_raw();
         let cfg = |p: PathBuf| maknae_config::EgressConfig {
             socket_path: p,

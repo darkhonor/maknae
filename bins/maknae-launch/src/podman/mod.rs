@@ -1,5 +1,6 @@
 //! The rootless Podman runtime adapter (#807).
 pub mod conf;
+pub mod confine;
 #[cfg(target_os = "linux")]
 pub mod exec;
 pub mod image;

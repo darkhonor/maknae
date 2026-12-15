@@ -156,6 +156,90 @@ pub(crate) fn open_path_delegation(path: &Path) -> nix::Result<OwnedFd> {
 }
 
 #[cfg(target_os = "linux")]
+fn path_only_flags() -> OFlag {
+    OFlag::O_PATH
+        .union(OFlag::O_NOFOLLOW)
+        .union(OFlag::O_CLOEXEC)
+}
+
+/// `ELOOP` when `path` is, or passes through, a symbolic link, and `EINVAL` unless it is
+/// absolute with no `.` or `..` component. A seccomp profile may refuse `openat2`, so `ENOSYS`
+/// or `EPERM` falls back to [`open_path_only_walk`].
+#[cfg(target_os = "linux")]
+pub(crate) fn open_path_only(path: &Path) -> nix::Result<OwnedFd> {
+    open_path_only_via(path, open_path_only_openat2)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_path_only_via(
+    path: &Path,
+    first: impl FnOnce(&Path) -> nix::Result<OwnedFd>,
+) -> nix::Result<OwnedFd> {
+    plain_absolute(path)?;
+    match first(path) {
+        Err(nix::errno::Errno::ENOSYS | nix::errno::Errno::EPERM) => open_path_only_walk(path),
+        opened => opened,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn plain_absolute(path: &Path) -> nix::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    if !bytes.starts_with(b"/") || bytes.split(|b| *b == b'/').any(|c| c == b"." || c == b"..") {
+        return Err(nix::errno::Errno::EINVAL);
+    }
+    Ok(())
+}
+
+/// With `O_PATH|O_NOFOLLOW` a final symlink opens as the link itself, so its kind is checked.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_path_only_openat2(path: &Path) -> nix::Result<OwnedFd> {
+    use nix::fcntl::{openat2, OpenHow, ResolveFlag, AT_FDCWD};
+    let how = OpenHow::new()
+        .flags(path_only_flags())
+        .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS.union(ResolveFlag::RESOLVE_NO_MAGICLINKS));
+    not_a_link(openat2(AT_FDCWD, path, how)?)
+}
+
+/// Opens an absolute `path` one component at a time from `/`, refusing `..` with `EINVAL`.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_path_only_walk(path: &Path) -> nix::Result<OwnedFd> {
+    use std::path::Component;
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(nix::errno::Errno::EINVAL);
+    }
+    let mut at = nix::fcntl::open(
+        "/",
+        OFlag::O_PATH
+            .union(OFlag::O_DIRECTORY)
+            .union(OFlag::O_CLOEXEC),
+        NixMode::empty(),
+    )?;
+    for component in components {
+        let Component::Normal(name) = component else {
+            return Err(nix::errno::Errno::EINVAL);
+        };
+        at = not_a_link(nix::fcntl::openat(
+            &at,
+            name,
+            path_only_flags(),
+            NixMode::empty(),
+        )?)?;
+    }
+    Ok(at)
+}
+
+#[cfg(target_os = "linux")]
+fn not_a_link(fd: OwnedFd) -> nix::Result<OwnedFd> {
+    if fstat(&fd)?.st_mode & nix::libc::S_IFMT == nix::libc::S_IFLNK {
+        return Err(nix::errno::Errno::ELOOP);
+    }
+    Ok(fd)
+}
+
+#[cfg(target_os = "linux")]
 use linux_path_stat_flags as path_stat_flags;
 #[cfg(target_os = "macos")]
 use macos_path_stat_flags as path_stat_flags;

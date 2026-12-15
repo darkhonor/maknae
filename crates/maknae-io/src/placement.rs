@@ -304,9 +304,20 @@ fn make_dir<F: AsFd>(parent: &F, name: &str, at: &Path) -> Result<OwnedFd, Place
 }
 
 fn write_file<F: AsFd>(dir: &F, name: &str, bytes: &[u8], at: &Path) -> Result<(), PlacementError> {
+    write_file_mode(dir, name, bytes, at, NixMode::from_bits_truncate(0o600))
+}
+
+fn write_file_mode<F: AsFd>(
+    dir: &F,
+    name: &str,
+    bytes: &[u8],
+    at: &Path,
+    mode: NixMode,
+) -> Result<(), PlacementError> {
     let fd = crate::syscall::open_temp_excl(dir, name, Mode(0o600)).map_err(errno_at(at))?;
     nix::sys::stat::fchmod(fd.as_fd(), NixMode::from_bits_truncate(0o600)).map_err(errno_at(at))?;
-    crate::write::write_all(&fd, bytes).map_err(errno_at(at))
+    crate::write::write_all(&fd, bytes).map_err(errno_at(at))?;
+    nix::sys::stat::fchmod(fd.as_fd(), mode).map_err(errno_at(at))
 }
 
 /// Whether `Placement::fill` would refuse these credentials and inputs, without writing any.
@@ -498,6 +509,17 @@ impl Placement {
         self.add(rel, |parent, name, at| write_file(parent, name, bytes, at))
     }
 
+    /// As [`Placement::add_file`], but the file is left readable by its owner only (`0400`).
+    pub fn add_read_only_file(
+        &mut self,
+        rel: &Path,
+        bytes: &[u8],
+    ) -> Result<PathBuf, PlacementError> {
+        self.add(rel, |parent, name, at| {
+            write_file_mode(parent, name, bytes, at, NixMode::from_bits_truncate(0o400))
+        })
+    }
+
     /// Zeroes the regular file `rel` beneath to its length, syncs and unlinks it.
     pub fn remove_file(&mut self, rel: &Path) -> Result<(), PlacementError> {
         self.add(rel, |parent, name, at| {
@@ -677,13 +699,27 @@ fn unlink(dir: &OwnedFd, name: &OsStr, flags: UnlinkatFlags) -> nix::Result<()> 
     nix::unistd::unlinkat(dir, name, flags)
 }
 
+/// An owner-read-only file, made owner-writable again so it can be zeroed.
+fn writable(dir: &OwnedFd, name: &OsStr) -> nix::Result<OwnedFd> {
+    let read = OFlag::O_RDONLY
+        .union(OFlag::O_NOFOLLOW)
+        .union(OFlag::O_NONBLOCK)
+        .union(OFlag::O_CLOEXEC);
+    let held = nix::fcntl::openat(dir, name, read, NixMode::empty())?;
+    nix::sys::stat::fchmod(held.as_fd(), NixMode::from_bits_truncate(0o600))?;
+    nix::fcntl::openat(dir, name, file_flags(), NixMode::empty())
+}
+
 fn zero_file(
     dir: &OwnedFd,
     name: &OsStr,
     at: &Path,
     observe: &mut Observer<'_>,
 ) -> nix::Result<()> {
-    let fd = nix::fcntl::openat(dir, name, file_flags(), NixMode::empty())?;
+    let fd = match nix::fcntl::openat(dir, name, file_flags(), NixMode::empty()) {
+        Err(nix::errno::Errno::EACCES) => writable(dir, name)?,
+        opened => opened?,
+    };
     let st = crate::syscall::fstat(&fd)?;
     if crate::dir::kind_of_mode(crate::syscall::mode_bits(st.st_mode)) != Kind::File {
         return Err(nix::errno::Errno::EINVAL);
@@ -1375,6 +1411,44 @@ mod tests {
         let report = p.wipe();
         assert_eq!(report.files, 1, "{report:?}");
         assert_eq!(report.dirs, 3, "{report:?}");
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_read_only_file_is_placed_0400_and_still_zeroed_by_the_wipe() {
+        let (_t, a) = fixture();
+        let mut p = create(&a, "probe").unwrap();
+        let root = p.view().dir;
+        let file = p
+            .add_read_only_file(Path::new("sentinel-811-ruleset"), SENTINEL)
+            .unwrap();
+        assert_eq!(file, root.join("sentinel-811-ruleset"));
+        assert_eq!(read(&file), SENTINEL);
+        assert_eq!(mode(&file), 0o400);
+        assert!(p
+            .add_read_only_file(Path::new("sentinel-811-ruleset"), b"x")
+            .is_err());
+        assert!(p
+            .add_read_only_file(Path::new("../sentinel-811-escape"), b"x")
+            .is_err());
+        let mut seen = Vec::new();
+        let report =
+            p.wipe_observed(&mut |rel, bytes| seen.push((rel.to_path_buf(), bytes.to_vec())));
+        assert_eq!(
+            seen,
+            [(
+                PathBuf::from("sentinel-811-ruleset"),
+                vec![0; SENTINEL.len()]
+            )]
+        );
+        assert_eq!(
+            report,
+            WipeReport {
+                files: 1,
+                dirs: 1,
+                failed: vec![]
+            }
+        );
         assert!(!root.exists());
     }
 

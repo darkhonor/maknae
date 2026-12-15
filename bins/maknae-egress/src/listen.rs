@@ -70,7 +70,7 @@ mod tests {
     #[test]
     fn a_bound_socket_is_group_gated() {
         use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn a_group_writable_directory_is_refused() {
         use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

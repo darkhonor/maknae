@@ -11,8 +11,8 @@
 mod common;
 
 use common::{
-    cosign_format_flags, fixture_cache, fixture_store, label, private, private_named,
-    require_controllers, runtime_paths, EndsPause, FromTree,
+    cosign_format_flags, fixture_cache, fixture_store, label, label_for_pasta, private,
+    private_named, require_controllers, runtime_paths, EndsPause, FromTree,
 };
 use maknae_config::{
     load_config, parse_launch_file, transport_from_section, LaunchFile, SectionSpec,
@@ -1013,7 +1013,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
     .unwrap();
     // pasta_t cannot search container_file_t, and from unconfined_service_t its rootless-netns
     // directory gets no ifconfig_var_run_t transition (#809).
-    label(runtime.path(), "user_tmp_t");
+    label_for_pasta(runtime.path());
     label(state.path(), "container_file_t");
     let runtime_path = runtime.path().canonicalize().unwrap();
     let state_path = state.path().canonicalize().unwrap();
@@ -1045,6 +1045,8 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         proxy_uid,
         listener_owner: maknae_io::tcp_owner::listener_owner_uid,
         say: |line| eprintln!("{line}"),
+        confine: common::confine_in(&state_path),
+        landlock_abi: maknae_io::landlock_abi,
         switches: Switches::default(),
     });
     booted.listener.set_nonblocking(true).unwrap();

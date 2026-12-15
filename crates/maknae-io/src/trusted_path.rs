@@ -197,7 +197,10 @@ mod tests {
     }
 
     fn root() -> (tempfile::TempDir, PathBuf) {
-        let t = tempfile::tempdir().expect("tempdir");
+        root_in(tempfile::tempdir().expect("tempdir"))
+    }
+
+    fn root_in(t: tempfile::TempDir) -> (tempfile::TempDir, PathBuf) {
         let root = t.path().to_path_buf();
         chmod(&root, 0o755);
         (t, root)
@@ -441,7 +444,7 @@ mod tests {
 
     #[test]
     fn a_helper_socket_needs_its_own_owner_and_directories_of_root_or_that_owner() {
-        let (_t, r) = root();
+        let (_t, r) = root_in(tempfile::tempdir_in("/tmp").expect("tempdir"));
         let run = dir(&r.join("run"), 0o755);
         let mine = dir(&run.join("mine"), 0o700);
         let sock = mine.join("launch.sock");

@@ -5313,6 +5313,24 @@ printf 'error: incremental compilation: could not create session directory lock 
 expect_reject_because "mutation-oracle/enospc-is-not-unviability" "ENVIRONMENT failure" \
   bash "$mo" judge "$mo_enospc" maknae-kernel
 
+# JUDGE: a CAUGHT mutant's own test output may carry an environment signature
+# (a refusal test that panics with EACCES); only build and baseline logs are judged (#811).
+mo_eacces="$(mktemp -d -p "$NC_TMP")"; mkdir -p "$mo_eacces/log"
+printf '{"total_mutants":1,"missed":0,"caught":1,"timeout":0,"unviable":0,"outcomes":[%s,%s]}\n' \
+  '{"scenario":"Baseline","summary":"Success","log_path":"log/baseline.log","phase_results":[{"phase":"Build","process_status":"Success"}]}' \
+  '{"scenario":{"Mutant":{"name":"m"}},"summary":"CaughtMutant","log_path":"log/m.log","phase_results":[{"phase":"Build","process_status":"Success"},{"phase":"Test","process_status":"Failure"}]}' \
+  > "$mo_eacces/outcomes.json"
+printf 'ok\n' > "$mo_eacces/log/baseline.log"
+printf "thread 't' panicked: Permission denied (os error 13)\n" > "$mo_eacces/log/m.log"
+expect_accept "mutation-oracle/a-caught-mutants-test-output-is-not-the-environment" "1 viable" \
+  bash "$mo" judge "$mo_eacces" maknae-sys
+
+# JUDGE: an environment scan that cannot run must refuse, never read as "no hit" (#811).
+mo_nopy="$(mktemp -d -p "$NC_TMP")"; mkdir -p "$mo_nopy/bin"
+printf '#!/bin/sh\nexit 1\n' > "$mo_nopy/bin/python3"; chmod +x "$mo_nopy/bin/python3"
+expect_reject_because "mutation-oracle/a-broken-environment-scan-refuses" "environment scan of the mutation logs exited 1" \
+  env PATH="$mo_nopy/bin:$PATH" bash "$mo" judge "$mo_eacces" maknae-sys
+
 # JUDGE: no outcomes.json at all — the run cannot be judged, so it is refused
 # rather than assumed fine (the #301 failure mode is a MISSING measurement).
 mo_empty="$(mktemp -d -p "$NC_TMP")"
@@ -6988,6 +7006,85 @@ fi
 expect_reject_because "panic-strategy/release-proof-under-abort" "died on SIGABRT" \
   bash -c 'ulimit -c 0; exec env CARGO_PROFILE_RELEASE_PANIC=abort CARGO_TARGET_DIR="$1" "$2" --root "$3" --release-proof' _ \
   "$NC_TMP/pf-target" "$here/panic-strategy.sh" "$here/../.."
+fi
+
+if nc_part 4; then
+# #811: maknae-confine must load nothing at run time.
+cs_dir="$(mktemp -d -p "$NC_TMP")"
+printf 'maknae-confine v0.0.0\nlibc v0.2.189\nlinux-raw-sys v0.4.15\nmaknae-sys v0.0.0\n' > "$cs_dir/clean"
+printf 'maknae-confine v0.0.0\nlibc v0.2.189\nopenssl-sys v0.9.109\n' > "$cs_dir/native"
+expect_accept "confine-static/tree-clean" "no native" "$here/confine-static.sh" --tree "$cs_dir/clean"
+expect_reject_because "confine-static/tree-native-sys" "openssl-sys" "$here/confine-static.sh" --tree "$cs_dir/native"
+if command -v readelf >/dev/null 2>&1; then
+  expect_reject_because "confine-static/elf-interpreter" "PT_INTERP" "$here/confine-static.sh" --elf /bin/sh
+  mkdir -p "$cs_dir/bin"
+  cat > "$cs_dir/bin/cargo" <<'CARGO'
+#!/usr/bin/env bash
+case "$1" in
+  tree) cat "$CS_TREE" ;;
+  metadata) exec "$CS_CARGO" "$@" ;;
+  auditable)
+    [ "$2" = build ] || exit 99
+    d="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}/$CONFINE_TARGET/release"
+    mkdir -p "$d" && cp "$CS_ELF" "$d/maknae-confine" ;;
+  build) echo "the stub refuses a build that embeds no dependency inventory" >&2; exit 98 ;;
+  *) exit 99 ;;
+esac
+CARGO
+  chmod 755 "$cs_dir/bin/cargo"
+  cs_cargo="$(command -v cargo)"
+  expect_reject_because "confine-static/default-checks-the-tree" "openssl-sys" \
+    env PATH="$cs_dir/bin:$PATH" CS_CARGO="$cs_cargo" CS_TREE="$cs_dir/native" CS_ELF=/bin/sh \
+    CARGO_TARGET_DIR="$cs_dir/target" CONFINE_TARGET=neg-control "$here/confine-static.sh"
+  expect_reject_because "confine-static/default-checks-the-binary" "PT_INTERP" \
+    env PATH="$cs_dir/bin:$PATH" CS_CARGO="$cs_cargo" CS_TREE="$cs_dir/clean" CS_ELF=/bin/sh \
+    CARGO_TARGET_DIR="$cs_dir/target" CONFINE_TARGET=neg-control "$here/confine-static.sh"
+  cs_fx="$cs_dir/fx"
+  mkdir -p "$cs_fx/src" "$cs_fx/ci/gates" "$cs_fx/target/neg-control/release"
+  printf '[package]\nname = "neg-control-fixture"\nversion = "0.0.0"\nedition = "2021"\n' > "$cs_fx/Cargo.toml"
+  : > "$cs_fx/src/lib.rs"
+  cp "$here/confine-static.sh" "$cs_fx/ci/gates/confine-static.sh"
+  python3 -c 'import struct, sys
+def elf(path, inventory):
+    names = b"\0.shstrtab\0" + (b".dep-v0\0" if inventory else b"")
+    body = (b"sentinel-811-inventory" if inventory else b"") + names
+    n = 3 if inventory else 2
+    shoff = 120 + len(body)
+    ehdr = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + bytes(9), 2, 62, 1, 0x400078, 64, shoff, 0, 64, 56, 1, 64, n, 1)
+    phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, 0x400000, 0x400000, 120, 120, 0x1000)
+    inv = 22 if inventory else 0
+    sh = [bytes(64), struct.pack("<IIQQQQIIQQ", 1, 3, 0, 0, 120 + inv, len(names), 0, 0, 1, 0)]
+    if inventory:
+        sh.append(struct.pack("<IIQQQQIIQQ", 11, 1, 0, 0, 120, inv, 0, 0, 1, 0))
+    open(path, "wb").write(ehdr + phdr + body + b"".join(sh))
+elf(sys.argv[1], True)
+elf(sys.argv[2], False)' "$cs_fx/target/neg-control/release/maknae-confine" "$cs_dir/static-no-inventory"
+  expect_accept "confine-static/stale-static-elf-passes" "loads nothing" \
+    "$cs_fx/ci/gates/confine-static.sh" --elf "$cs_fx/target/neg-control/release/maknae-confine"
+  expect_reject_because "confine-static/elf-without-an-inventory" "no cargo-auditable dependency inventory" \
+    "$here/confine-static.sh" --elf "$cs_dir/static-no-inventory"
+  expect_reject_because "confine-static/default-refuses-a-build-without-an-inventory" "no cargo-auditable dependency inventory" \
+    env PATH="$cs_dir/bin:$PATH" CS_CARGO="$cs_cargo" CS_TREE="$cs_dir/clean" CS_ELF="$cs_dir/static-no-inventory" \
+    CARGO_TARGET_DIR="$cs_dir/target" CONFINE_TARGET=neg-control "$here/confine-static.sh"
+  expect_accept "confine-static/default-builds-with-cargo-auditable" "links no native code" \
+    env PATH="$cs_dir/bin:$PATH" CS_CARGO="$cs_cargo" CS_TREE="$cs_dir/clean" CS_ELF="$cs_fx/target/neg-control/release/maknae-confine" \
+    CARGO_TARGET_DIR="$cs_dir/target" CONFINE_TARGET=neg-control "$here/confine-static.sh"
+  expect_reject_because "confine-static/default-follows-cargo-build-target-dir" \
+    "$cs_dir/build-dir/neg-control/release/maknae-confine has a PT_INTERP" \
+    env -u CARGO_TARGET_DIR PATH="$cs_dir/bin:$PATH" CS_CARGO="$cs_cargo" CS_TREE="$cs_dir/clean" CS_ELF=/bin/sh \
+    CARGO_BUILD_TARGET_DIR="$cs_dir/build-dir" CONFINE_TARGET=neg-control "$cs_fx/ci/gates/confine-static.sh"
+  cs_so=""
+  for f in /lib/x86_64-linux-gnu/libm.so.6 /lib64/libm.so.6 /lib/aarch64-linux-gnu/libm.so.6; do
+    [ -f "$f" ] && { cs_so="$f"; break; }
+  done
+  if [ -n "$cs_so" ]; then
+    expect_reject_because "confine-static/elf-needed" "needs a shared library" "$here/confine-static.sh" --elf "$cs_so"
+  else
+    echo "neg-skip: [confine-static/elf-needed] no libm.so.6 on this host"; skipped=$((skipped+1))
+  fi
+else
+  echo "neg-skip: [confine-static/elf-*] no readelf on this host"; skipped=$((skipped+9))
+fi
 fi
 
 # The skip count is REPORTED, because `$total` is environment-dependent: probes

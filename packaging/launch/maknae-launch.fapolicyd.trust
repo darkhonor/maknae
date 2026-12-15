@@ -1,1 +1,1 @@
-# /usr/bin/maknae-launch is trusted through the rpmdb backend; a record here needs its size and sha256.
+# /usr/bin/maknae-launch and /usr/libexec/maknae/maknae-confine are trusted through the rpmdb backend; a record here needs its size and sha256.

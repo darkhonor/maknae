@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn round_trips_a_record_through_a_real_socket() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let (rx, path) = receiver(dir.path());
         let m = JournalMirror::open(&path).expect("connect to a bound socket must succeed");
         m.mirror(&rec(), PrimaryOutcome::Ok);
@@ -174,7 +174,7 @@ mod tests {
     fn absent_socket_is_a_named_none_not_an_error() {
         // The darwin case, structurally: /run/systemd/journal/socket does not
         // exist there, so no cfg gate is needed anywhere in this crate.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         assert!(JournalMirror::open(&dir.path().join("does-not-exist.sock")).is_none());
     }
 
@@ -183,7 +183,7 @@ mod tests {
         // Exercises the `let _ = send(..)` DROP path -- a connected socket whose
         // peer is gone returns ECONNREFUSED. This is the real failure path, not
         // the None branch.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let (rx, path) = receiver(dir.path());
         let m = JournalMirror::open(&path).unwrap();
         drop(rx);
@@ -201,7 +201,7 @@ mod tests {
     /// payload anchor never appears and the degraded marker does.
     #[test]
     fn an_oversize_datagram_degrades_instead_of_vanishing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let (rx, path) = receiver(dir.path());
         let m = JournalMirror::open(&path).unwrap();
         let mut r = rec();
@@ -231,7 +231,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_full_receive_buffer_drops_rather_than_blocking() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let (_rx, path) = receiver(dir.path());
         let m = JournalMirror::open(&path).unwrap();
         let r = rec();

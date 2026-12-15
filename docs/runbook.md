@@ -1284,6 +1284,7 @@ It depends on Podman `5.4.0` or later, `crun`, `passt` (which provides `pasta`),
 | Path | Owner and mode | What it is |
 |---|---|---|
 | `/usr/bin/maknae-launch` | `root:root 0755` | the helper |
+| `/usr/libexec/maknae/maknae-confine` | `root:root 0755` | every tool's entrypoint, a static binary that applies the launch's Landlock ruleset and seccomp filter (step 7); `maknae_confine_exec_t` under SELinux |
 | `/usr/lib/systemd/system/maknae-launch@.service` | `root:root 0644` | the unit template for agents' helpers; the package starts no instance |
 | `/usr/lib/systemd/user/maknae-launch.service` | `root:root 0644` | a person's helper, run by the person's own user manager (step 2) |
 | `/usr/lib/systemd/system/user@.service.d/50-maknae-launch.conf` | `root:root 0644` | delegates the `cpu`, `memory` and `pids` controllers to every user manager, so a person's helper's bounds apply (step 4) |
@@ -1467,6 +1468,7 @@ images:
   lookaside: {}
 runtime:
   rootful_acknowledged: false
+  landlock: required
   oci_runtime: crun
   oci_runtime_path: /usr/bin/crun
   conmon: /usr/bin/conmon
@@ -1477,6 +1479,7 @@ On a Debian host `helper_binaries` is `/usr/lib/podman`, where Debian's Podman k
 
 - **Image checks are on by default.** Both `images.signature` and `images.sbom` are `true`, and `keys` is empty, so every launch is refused (`Image`) until step 9 gives the helper a key. To turn a check off for the site, set it to `false`; the helper then warns at every start, for example `maknae-launch: warning: the image sbom check is off in /etc/maknae-launch/launch.yaml images.sbom; images run unchecked`. An entry's own `image.verify` can still require a check the site turned off, and can never turn off one the site requires.
 - **The runtime section** names the OCI runtime (`oci_runtime`, a name, and `oci_runtime_path`), `conmon` and Podman's helper-binaries directory. They are the paths the helper writes into Podman's generated `containers.conf`; Podman and cosign themselves are always `/usr/bin/podman` and `/usr/bin/cosign`. Each path, every link on the way to it and every directory above them must be owned by root and not writable by group or other, or the helper refuses to start. To use `runc`, set `oci_runtime: runc` and `oci_runtime_path: /usr/bin/runc`; the live suite runs under both.
+- **Landlock.** Every container's entrypoint is `/usr/libexec/maknae/maknae-confine`, bound read-only at `/.maknae/maknae-confine`, with the launch's ruleset (`0400`, in the launch's placed files) at `/.maknae/confine`. It applies a Landlock ruleset (read and execute everywhere, write only to `/tmp`, `/home/maknae`, `/dev/shm`, the workspace and volumes the entry mounts read-write and its ephemeral paths, TCP connect only to the relay for a proxied entry, and no other) and a seccomp filter that refuses every socket but Unix and TCP ones, and io_uring (a UDP socket fails with `Operation not permitted`), then runs the tool. With `runtime.landlock: required`, the default, a launch on a kernel older than Landlock ABI 6 (Linux 6.12) is refused before anything runs: `maknae-launch: launch <id> refused: this kernel's Landlock ABI <n> lacks <feature>, which the ruleset requires`. Set `recorded` only when you accept running on such a kernel without the features it lacks; each launch then journals `maknae-launch: launch <id>: runtime.landlock is recorded: this kernel's Landlock ABI <n> lacks <feature>, so the tool runs without it and what follows it`. Under `required`, `cat /sys/kernel/security/lsm` must list `landlock`; under `recorded` a kernel without it runs tools under seccomp alone. Rocky 9's kernel reports ABI 6 and Debian 13's 6.12 kernel does too. The ruleset records the ABI the helper planned on, and `maknae-confine` refuses, in either mode, a kernel that reports a lower one. A ruleset larger than 64 KiB is refused before anything runs (`maknae-launch: launch <id> refused: the ruleset is <n> bytes; the most is 65536`). When `maknae-confine` refuses inside the container, it prints `maknae-confine: <reason>` on the tool's standard error and exits `122`, a code Podman does not use (`125`, `126` and `127` are Podman's). The helper journals nothing of its own for it: the launch ends as the tool's exit with code `122`, so a tool that itself exits `122` cannot be told apart from it.
 - **The rootful acknowledgement.** The helper refuses a rootful Podman, or a helper running as root, unless `runtime.rootful_acknowledged: true`. Set it only when you accept that the helper's authority is then root on the host; it warns at every start.
 - **The swap override.** Set `swap.allow_unencrypted: true` only when you accept that a credential can reach the swap device in clear text. The helper then starts, and at every start prints one line on standard error for each unencrypted device:
 
@@ -1484,7 +1487,7 @@ On a Debian host `helper_binaries` is `/usr/lib/podman`, where Debian's Podman k
   maknae-launch: warning: swap /dev/sda3 is not encrypted; /etc/maknae-launch/launch.yaml swap.allow_unencrypted admits it
   ```
 
-`registries` and `images` apply from the next launch; `swap` and `runtime` only when the helper restarts.
+`registries`, `images` and `runtime.landlock` apply from the next launch; `swap` and the rest of `runtime` only when the helper restarts.
 
 ### 8. Locked memory
 

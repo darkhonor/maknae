@@ -53,7 +53,7 @@ fn distinct_credentials_preserve_os_authority() {
     assert_ne!(user.uid, daemon.uid);
     assert!(!user.uid.is_root() && !daemon.uid.is_root());
     let base =
-        std::env::temp_dir().join(format!("maknae-subject-mutations-{}", std::process::id()));
+        PathBuf::from("/tmp").join(format!("maknae-subject-mutations-{}", std::process::id()));
     std::fs::create_dir(&base).unwrap();
     permissions(&base, 0o755);
     struct Cleanup(PathBuf);

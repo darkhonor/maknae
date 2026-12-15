@@ -37,7 +37,7 @@ mod linux {
     fn start(r: &Rig) -> Helper {
         let runtime = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in("/tmp")
             .expect("a private runtime directory");
         let boot_once = || {
             boot(

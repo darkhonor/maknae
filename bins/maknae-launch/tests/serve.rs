@@ -50,7 +50,7 @@ mod linux {
     fn private_dir() -> tempfile::TempDir {
         tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in("/tmp")
             .expect("a private directory")
     }
 

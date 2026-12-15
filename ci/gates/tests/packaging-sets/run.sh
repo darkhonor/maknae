@@ -4,6 +4,7 @@
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../../../.." && pwd)"
 . "$repo/ci/gates/lib.sh"
+. "$repo/ci/gates/packaged-binaries.sh"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/maknae-packaging-sets.XXXXXXXX")"
 trap 'rm -rf -- "${scratch:?}"' EXIT INT TERM
 
@@ -24,6 +25,7 @@ deb_stage() { # the launch DEB payload as build-deb.sh stages it, in $d
   cp "$l/deb/postinst" "$l/deb/prerm" "$l/deb/postrm" "$d/DEBIAN/"
   echo /etc/maknae-launch/launch.yaml >"$d/DEBIAN/conffiles"
   : >"$d/usr/bin/maknae-launch"
+  mkdir -p "$d/usr/libexec/maknae"; : >"$d/usr/libexec/maknae/maknae-confine"
   cp "$l/maknae-launch@.service" "$d/usr/lib/systemd/system/"
   mkdir -p "$d/usr/lib/systemd/system/maknae-launch@.service.d"
   cp "$l/deb/maknae-launch-runtime.conf" "$d/usr/lib/systemd/system/maknae-launch@.service.d/"
@@ -71,6 +73,14 @@ expect "the launch binary in the main %files fails" fail "package maknae:" main 
 grep -v '^%{_bindir}/maknae-launch$' "$spec" >"$scratch/spec.nobin"
 spec_files "$scratch/spec.nobin" maknae-launch >"$scratch/launch.nobin.list"
 expect "a launch %files without its binary fails" fail "package maknae-launch" launch "$scratch/launch.nobin.list"
+grep -v '^%{_libexecdir}/maknae/maknae-confine$' "$spec" >"$scratch/spec.noconfine"
+spec_files "$scratch/spec.noconfine" maknae-launch >"$scratch/launch.noconfine.list"
+expect "a launch %files without maknae-confine fails" fail "/usr/libexec/maknae/maknae-confine" launch "$scratch/launch.noconfine.list"
+sed 's|^%{_libexecdir}/maknae/maknae-confine$|%{_bindir}/maknae-confine|' "$spec" >"$scratch/spec.binconfine"
+spec_files "$scratch/spec.binconfine" maknae-launch >"$scratch/launch.binconfine.list"
+expect "maknae-confine shipped in /usr/bin fails" fail "/usr/bin/maknae-confine" launch "$scratch/launch.binconfine.list"
+grep -v '^/usr/libexec/maknae/maknae-confine$' "$scratch/deb.list" >"$scratch/deb.noconfine.list"
+expect "a DEB without maknae-confine fails" fail "/usr/libexec/maknae/maknae-confine" launch "$scratch/deb.noconfine.list" deb
 grep -v '^%{_unitdir}/maknae-launch@.service$' "$spec" >"$scratch/spec.nounit"
 spec_files "$scratch/spec.nounit" maknae-launch >"$scratch/launch.nounit.list"
 expect "a launch %files without its unit fails" fail "maknae-launch@.service" launch "$scratch/launch.nounit.list"
@@ -112,6 +122,36 @@ expect "an empty shipped list fails" fail "absent or empty" launch "$scratch/emp
 expect "an asset directory no package owns fails" fail "no package owns" \
   package_set_check "$scratch/launch.list" "$t/packaging/rpm" "$t/packaging/launch/packaged-binaries.txt"
 expect "a %files section the spec does not have fails" fail "" spec_files "$spec" maknae-nothing
+for pkg in "" maknae-launch; do
+  expect "shipped: ${pkg:-maknae} owns /usr/libexec/maknae" pass "dir check:" libexec_dir_check "$spec" "$pkg"
+done
+grep -vx '%dir %{_libexecdir}/maknae' "$spec" >"$scratch/spec.nolibexecdir"
+expect "a launch %files that ships maknae-confine without owning its directory fails" fail "without owning it" \
+  libexec_dir_check "$scratch/spec.nolibexecdir" maknae-launch
+expect "a main %files that ships the port helper without owning its directory fails" fail "without owning it" \
+  libexec_dir_check "$scratch/spec.nolibexecdir" ""
+expect "a %files section the spec does not have fails the dir check" fail "no %files" libexec_dir_check "$spec" maknae-nothing
+
+m="$t/packaging/launch/packaged-binaries.txt"
+[ "$(packaged_dir "$m" maknae-confine)" = /usr/libexec/maknae ] && [ "$(packaged_dir "$m" maknae-launch)" = /usr/bin ] \
+  && ok "the manifest names each binary's install directory, /usr/bin by default" || bad "packaged_dir misreads $m"
+expect "a binary the manifest does not name has no directory" fail "" packaged_dir "$m" sentinel-811-absent
+for line in 'maknae-confine usr/libexec/maknae' 'maknae-confine /usr/libexec/maknae extra' 'maknae-confine /usr/../etc'; do
+  printf '%s\n' "$line" >"$scratch/manifest.bad"
+  expect "a manifest line '$line' is refused" fail "not '<binary> [<install directory>]'" packaged_binaries "$repo" "$scratch/manifest.bad"
+done
+
+for f in "$repo"/packaging/*/*.fapolicyd.trust; do
+  expect "shipped: ${f#"$repo"/} is only comments and records" pass "trust check:" trust_fragment_check "$f"
+done
+printf '%s\n' '# a comment' '' "/usr/bin/x 12 $(printf '%064d' 0 | tr 0 a)" >"$scratch/trust.ok"
+expect "a record and a comment pass the trust check" pass "trust check:" trust_fragment_check "$scratch/trust.ok"
+printf '%s\n' '/usr/bin/maknae-launch is trusted through the rpmdb backend' >"$scratch/trust.prose"
+expect "an uncommented prose line in a trust fragment fails" fail "not a comment" trust_fragment_check "$scratch/trust.prose"
+printf '%s\n' '/usr/bin/maknae-launch' >"$scratch/trust.bare"
+expect "a bare path in a trust fragment fails" fail "not a comment" trust_fragment_check "$scratch/trust.bare"
+printf '%s\n' "/usr/bin/x 12 $(printf '%063d' 0)" >"$scratch/trust.short"
+expect "a record whose hash is not 64 hex digits fails" fail "not a comment" trust_fragment_check "$scratch/trust.short"
 
 [ "$fail_n" -eq 0 ] || { echo "FAIL: packaging-sets: $fail_n case(s) failed"; exit 1; }
 echo "PASS: packaging-sets: $pass_n cases"

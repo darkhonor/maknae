@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn a_deadline_spent_by_the_connect_refuses_the_write() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
         let path = dir.path().join("sock");
         let _listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
         let me = nix::unistd::getuid().as_raw();

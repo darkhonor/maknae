@@ -172,6 +172,14 @@ fn layout() -> Layout {
             "/run/maknae-launch/2001".into(),
             "/var/lib/maknae-launch/2001".into(),
         ],
+        confine: "/usr/libexec/maknae/maknae-confine".into(),
+    }
+}
+
+fn placed() -> PlacementView {
+    PlacementView {
+        dir: "/run/maknae-launch/2001/l-1/placed".into(),
+        ..PlacementView::default()
     }
 }
 
@@ -249,15 +257,21 @@ fn every_key_of_a_sealed_obligation_is_classified() {
 fn podman_render_matches_the_obligation() {
     let fixtures = fixtures();
     let scratch = &fixtures[2];
-    let got = go(scratch, &PlacementView::default()).unwrap();
+    let got = go(scratch, &placed()).unwrap();
     let n = got.len();
-    assert_eq!(got[n - 3..], [text(scratch, "image.ref"), "cargo", "build"]);
+    assert_eq!(
+        got[n - 4..],
+        [text(scratch, "image.ref"), "--", "cargo", "build"]
+    );
     assert!(got.contains(&format!("--volume={WS}:{WS}:rw,nosuid,nodev")));
     assert!(got.contains(&"--network=none".to_string()));
     assert!(got.contains(&"--cpus=2".to_string()));
     assert!(got.contains(&"--memory=4294967296".to_string()));
     assert!(!got.contains(&"--interactive".to_string()));
-    assert!(got.contains(&"--entrypoint=".to_string()));
+    assert!(got.contains(&"--entrypoint=/.maknae/maknae-confine".to_string()));
+    assert!(got.contains(
+        &"--volume=/run/maknae-launch/2001/l-1/placed/confine:/.maknae/confine:ro".to_string()
+    ));
     assert!(got.contains(&format!("--workdir={WS}")));
 
     let shaped = &fixtures[4];
@@ -275,7 +289,7 @@ fn podman_render_matches_the_obligation() {
                 )
             })
             .collect(),
-        ..PlacementView::default()
+        ..placed()
     };
     let got = go(shaped, &placement).unwrap();
     assert!(got.contains(&format!("--volume={WS}:{WS}:ro,noexec,nosuid,nodev")));
@@ -288,10 +302,10 @@ fn podman_render_matches_the_obligation() {
     assert!(got.contains(&"--tmpfs=/root:rw,noexec,nosuid,nodev,mode=0700,U".to_string()));
     let argv = list(shaped, "argv");
     assert_eq!(got[got.len() - argv.len()..], argv[..]);
-    assert_eq!(got[got.len() - argv.len() - 1], "gh");
+    assert_eq!(got[got.len() - argv.len() - 2..][..2], ["--", "gh"]);
 
     let issues = &fixtures[3];
-    let got = go(issues, &PlacementView::default()).unwrap();
+    let got = go(issues, &placed()).unwrap();
     assert!(got.contains(&format!("--network={NETWORK}")), "{got:?}");
     assert!(got.contains(&"--http-proxy=false".to_string()));
 }
@@ -301,7 +315,7 @@ fn the_kernel_keys_each_volume_scope_the_renderer_renders() {
     let fixtures = fixtures();
     let build = &fixtures[1];
     assert_eq!(text(build, "task.partition"), "users/2001");
-    let got = go(build, &PlacementView::default()).unwrap();
+    let got = go(build, &placed()).unwrap();
     let volumes: Vec<&String> = got
         .iter()
         .filter(|a| a.starts_with("--volume=/var/lib/maknae-launch"))
@@ -327,7 +341,7 @@ fn the_kernel_keys_each_volume_scope_the_renderer_renders() {
         &[],
     );
     let task = text(&tasked, "task").to_string();
-    let got = go(&tasked, &PlacementView::default()).unwrap();
+    let got = go(&tasked, &placed()).unwrap();
     assert!(got.contains(&format!(
         "--volume=/var/lib/maknae-launch/2001/volumes/task-{task}/cargo_target:/var/cache/cargo-target:rw,noexec,nosuid,nodev"
     )));
@@ -341,10 +355,7 @@ fn the_kernel_keys_each_volume_scope_the_renderer_renders() {
         WorkForTest::Operator { conversation: None },
         &[],
     );
-    assert_eq!(
-        go(&unkeyed, &PlacementView::default()),
-        Err(RenderRefusal::NoVolumeKey)
-    );
+    assert_eq!(go(&unkeyed, &placed()), Err(RenderRefusal::NoVolumeKey));
 }
 
 #[test]
@@ -353,22 +364,19 @@ fn podman_render_refuses_what_it_cannot_launch() {
     let post = &fixtures[0];
     assert_eq!(text(post, "network.via"), "maknae-proxy");
     assert_eq!(
-        go_on(post, &PlacementView::default(), None),
+        go_on(post, &placed(), None),
         Err(RenderRefusal::Malformed("network.via"))
     );
     let mut vm = fixtures[2].clone();
     vm.params
         .insert("isolation".into(), WireAttr::Str("vm".into()));
-    assert_eq!(go(&vm, &PlacementView::default()), Err(RenderRefusal::Vm));
+    assert_eq!(go(&vm, &placed()), Err(RenderRefusal::Vm));
     let mut tagged = fixtures[2].clone();
     tagged.params.insert(
         "image.ref".into(),
         WireAttr::Str("registry.example/gh:latest".into()),
     );
-    assert_eq!(
-        go(&tagged, &PlacementView::default()),
-        Err(RenderRefusal::NoDigest)
-    );
+    assert_eq!(go(&tagged, &placed()), Err(RenderRefusal::NoDigest));
     assert!(text(&fixtures[2], "image.ref").ends_with(DIGEST));
     assert_eq!(list(post, "workspace.mask"), ["/**/.env".to_string()]);
 }

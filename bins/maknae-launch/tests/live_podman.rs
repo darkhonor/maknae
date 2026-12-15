@@ -7,8 +7,8 @@
 mod common;
 
 use common::{
-    cosign_format_flags, fixture_store, private, private_named, require_controllers, runtime_paths,
-    scratch, EndsPause, FromTree, RemovedAtEnd,
+    confine_in, cosign_format_flags, fixture_store, landlock_or_skip, private, private_named,
+    require_controllers, runtime_paths, scratch, EndsPause, FromTree, RemovedAtEnd,
 };
 use maknae_config::{ImageChecks, KeyFormat, LaunchFile, SiteKey};
 use maknae_io::cgroup::{CgroupOps, Cgroupfs};
@@ -23,6 +23,7 @@ use maknae_launch::podman::conf::{
     config_tree, registries_conf_with_plain_http, spawn_env, ConfigEntry, Roots, SpawnDirs, POLICY,
     POLICY_COSIGN, POLICY_GPG, REGISTRIES_CONF,
 };
+use maknae_launch::podman::confine::compile;
 use maknae_launch::podman::exec::{HostExec, HostProc};
 use maknae_launch::podman::network::PASTA_CGROUP;
 use maknae_launch::podman::render::{Baseline, PIDS_LIMIT};
@@ -79,6 +80,8 @@ struct Shared {
     unsigned: String,
     nosbom: String,
     git: String,
+    alpine: String,
+    confine: PathBuf,
 }
 
 fn label(path: &Path) {
@@ -444,6 +447,7 @@ fn shared() -> &'static Shared {
             "keys",
             "cosign",
             "store-tmp",
+            "libexec",
         ] {
             fs::create_dir(at(d)).unwrap();
         }
@@ -534,6 +538,7 @@ fn shared() -> &'static Shared {
         let unsigned = push(CURL, "unsigned");
         let nosbom = push(CURL, "nosbom");
         let git = push(GIT, "git");
+        let alpine = push(BASE, "alpine");
         cosign(&base, &["generate-key-pair", "--output-key-prefix=site"]);
         fs::write(at("cosign/sbom.spdx.json"), SPDX).unwrap();
         let version = cosign(&base, &["version", "--json"]);
@@ -548,13 +553,13 @@ fn shared() -> &'static Shared {
                 .unwrap_or_else(|e| panic!("{e}")),
         );
         let attest = sign.clone();
-        for image in [&live, &alias, &nosbom, &git] {
+        for image in [&live, &alias, &nosbom, &git, &alpine] {
             let mut args = vec!["sign"];
             args.extend(&sign);
             args.push(image);
             cosign(&base, &args);
         }
-        for image in [&live, &alias, &git] {
+        for image in [&live, &alias, &git, &alpine] {
             let mut args = vec!["attest", "--type=spdxjson", "--predicate=sbom.spdx.json"];
             args.extend(&attest);
             args.push(image);
@@ -580,6 +585,8 @@ fn shared() -> &'static Shared {
             unsigned,
             nosbom,
             git,
+            alpine,
+            confine: confine_in(&at("libexec")),
         }
     })
 }
@@ -865,6 +872,8 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         proxy_uid: maknae_io::effective_uid(),
         listener_owner: maknae_io::tcp_owner::listener_owner_uid,
         say: |line| eprintln!("{line}"),
+        confine: shared.confine.clone(),
+        landlock_abi: maknae_io::landlock_abi,
         switches: switches.clone(),
     });
     booted.listener.set_nonblocking(true).unwrap();
@@ -1430,7 +1439,7 @@ async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
     let h = live_with(Arc::new(FromTree(Arc::new(HostExec))), checked());
     // pasta_t cannot search container_file_t, and from unconfined_service_t its rootless-netns
     // directory gets no ifconfig_var_run_t transition (#809).
-    common::label(h.runtime.path(), "user_tmp_t");
+    common::label_for_pasta(h.runtime.path());
     let (relays_before, pastas_before) = (relays(), pastas());
     let mut credentials = maknae_launch_gate::suite::credentials([67; 16]);
     MaknaeSecretBytes::new(Zeroizing::new(TOOL_IDENTITY.as_bytes().to_vec()))
@@ -2709,6 +2718,18 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
 }
 
 #[test]
+fn the_target_directory_holds_this_test() {
+    let dir = common::target_directory().canonicalize().unwrap();
+    let me = std::env::current_exe().unwrap().canonicalize().unwrap();
+    assert!(
+        me.starts_with(&dir),
+        "{} is not under {}",
+        me.display(),
+        dir.display()
+    );
+}
+
+#[test]
 fn cosign_format_flags_follow_the_major_version() {
     for v in [(2, 5, 0), (2, 6, 1)] {
         assert_eq!(
@@ -2737,4 +2758,170 @@ fn cosign_format_flags_follow_the_major_version() {
         ["--tlog-upload=false"]
     );
     assert!(cosign_format_flags(&CosignFound::Absent).is_err());
+}
+
+/// `podman run` of the shared store's `live` image as this uid, with `confine` as its entrypoint
+/// or with the image's own; `binds` are `(host, container, options)`.
+fn run_direct(
+    confine: Option<&Path>,
+    binds: &[(&Path, &str, &str)],
+    script: &str,
+) -> std::process::Output {
+    let (uid, gid) = (
+        maknae_io::effective_uid(),
+        fs::metadata(scratch()).unwrap().gid(),
+    );
+    let mut args: Vec<std::ffi::OsString> = [
+        "--runtime=/usr/bin/crun",
+        "run",
+        "--rm",
+        "--cgroups=disabled",
+        "--network=none",
+        "--userns=keep-id",
+        "--read-only",
+        "--cap-drop=all",
+        "--security-opt=no-new-privileges",
+        "--pull=never",
+        "--log-driver=none",
+    ]
+    .map(Into::into)
+    .to_vec();
+    args.push(format!("--user={uid}:{gid}").into());
+    for (host, at, opts) in binds {
+        let mut v = std::ffi::OsString::from("--volume=");
+        v.push(host.as_os_str());
+        v.push(format!(":{at}:{opts}"));
+        args.push(v);
+    }
+    match confine {
+        Some(ruleset) => {
+            args.push("--entrypoint=/.maknae/maknae-confine".into());
+            let mut v = std::ffi::OsString::from("--volume=");
+            v.push(shared().confine.as_os_str());
+            v.push(":/.maknae/maknae-confine:ro");
+            args.push(v);
+            let mut v = std::ffi::OsString::from("--volume=");
+            v.push(ruleset.as_os_str());
+            v.push(":/.maknae/confine:ro");
+            args.push(v);
+            args.extend([shared().live.as_str(), "--"].map(Into::into));
+        }
+        None => args.extend(["--entrypoint=", shared().live.as_str()].map(Into::into)),
+    }
+    args.extend(["sh", "-c", script].map(Into::into));
+    let args: Vec<&OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+    podman_once("store", "rr", &args)
+}
+
+/// The ruleset the helper would place for `launch`, written beside it as the container reads it.
+fn ruleset_for(dir: &Path, launch: &Launch) -> PathBuf {
+    let spec = compile(&launch.signed, Default::default(), false, None).unwrap();
+    let at = dir.join("confine");
+    fs::write(&at, maknae_confine::encode(&spec).unwrap()).unwrap();
+    fs::set_permissions(&at, fs::Permissions::from_mode(0o400)).unwrap();
+    label(dir);
+    at
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn confine_refuses_a_write_outside_the_allowed_paths() {
+    if !landlock_or_skip("confine_refuses_a_write_outside_the_allowed_paths") {
+        return;
+    }
+    let h = live();
+    let scratch = private();
+    let out = scratch.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let ruleset = ruleset_for(scratch.path(), &h.launch(91, "true", &[]));
+    let ws = h.ws.to_str().unwrap().to_owned();
+    let script = format!(
+        "echo in > {ws}/sentinel-811-in; {{ echo out > /sentinel-811-out/f; }} 2> {ws}/sentinel-811-err; echo $? > {ws}/sentinel-811-rc"
+    );
+    let binds = [
+        (out.as_path(), "/sentinel-811-out", "rw"),
+        (h.ws.as_path(), ws.as_str(), "rw"),
+    ];
+    let confined = run_direct(Some(&ruleset), &binds, &script);
+    assert!(confined.status.success(), "{confined:?}");
+    assert_eq!(h.out("sentinel-811-in"), "in\n");
+    assert!(!out.join("f").exists(), "confine let the write through");
+    assert_ne!(h.out("sentinel-811-rc").trim(), "0");
+    assert!(
+        h.out("sentinel-811-err").contains("Permission denied"),
+        "{}",
+        h.out("sentinel-811-err")
+    );
+    let plain = run_direct(None, &binds, &script);
+    assert!(plain.status.success(), "{plain:?}");
+    assert_eq!(fs::read_to_string(out.join("f")).unwrap(), "out\n");
+    assert_eq!(h.out("sentinel-811-rc").trim(), "0");
+    remove(&[scratch.path()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn an_ordinary_shell_pipeline_runs_under_confine() {
+    let h = live();
+    fs::create_dir(h.ws.join("w")).unwrap();
+    let script = "set -e; ls / >/dev/null 2>&1; echo x >/dev/stderr; mkdir w/a w/b; touch w/a/f; mv w/a/f w/b/f; git --version > version";
+    let exit = h
+        .run(h.launch(92, script, &[("image.ref", s(&shared().git))]))
+        .await;
+    assert_eq!(exit, LaunchExit::Code(0));
+    assert!(h.ws.join("w/b/f").is_file());
+    assert!(!h.ws.join("w/a/f").exists());
+    assert!(
+        h.out("version").starts_with("git version "),
+        "{}",
+        h.out("version")
+    );
+    h.assert_clean(92);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn confine_runs_in_an_alpine_image() {
+    let h = live();
+    let musl = format!("/lib/ld-musl-{}.so.1", std::env::consts::ARCH);
+    let script = format!(
+        "test -f /etc/alpine-release && test -e {musl} && ! test -e /lib64/ld-linux-x86-64.so.2 && ! test -e /lib/ld-linux-aarch64.so.1 && grep '^Seccomp_filters:' /proc/self/status > filters && echo ran > ran"
+    );
+    let exit = h
+        .run(h.launch(93, &script, &[("image.ref", s(&shared().alpine))]))
+        .await;
+    assert_eq!(exit, LaunchExit::Code(0));
+    assert_eq!(h.out("ran"), "ran\n");
+    assert_eq!(
+        h.out("filters"),
+        "Seccomp_filters:\t2\n",
+        "podman's filter and confine's"
+    );
+    h.assert_clean(93);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn a_udp_socket_is_refused() {
+    let h = live();
+    let ws = h.ws.to_str().unwrap().to_owned();
+    let script = format!("nc -u -w 1 127.0.0.1 9 < /dev/null 2> {ws}/sentinel-811-udp; echo $? > {ws}/sentinel-811-rc");
+    let exit = h.run(h.launch(94, &script, &[])).await;
+    assert_eq!(exit, LaunchExit::Code(0));
+    assert_ne!(h.out("sentinel-811-rc").trim(), "0");
+    assert!(
+        h.out("sentinel-811-udp")
+            .contains("Operation not permitted"),
+        "{}",
+        h.out("sentinel-811-udp")
+    );
+    h.assert_clean(94);
+    let plain = run_direct(None, &[(h.ws.as_path(), ws.as_str(), "rw")], &script);
+    assert!(plain.status.success(), "{plain:?}");
+    assert_eq!(
+        h.out("sentinel-811-rc").trim(),
+        "0",
+        "{}",
+        h.out("sentinel-811-udp")
+    );
 }

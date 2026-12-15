@@ -902,7 +902,7 @@ mod tests {
             + Sync
             + 'static,
     {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let path = d.path().join("egress.sock");
         let l = UnixListener::bind(&path).unwrap();
         let me = nix::unistd::getuid().as_raw();

@@ -1171,6 +1171,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "maknae-confine"
+version = "0.0.0"
+dependencies = [
+ "ciborium",
+ "maknae-io",
+ "maknae-proto",
+ "maknae-sys",
+ "nix",
+]
+
+[[package]]
 name = "maknae-crypto"
 version = "0.0.0"
 dependencies = [
@@ -1286,6 +1297,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "maknae-config",
+ "maknae-confine",
  "maknae-crypto",
  "maknae-io",
  "maknae-launch",

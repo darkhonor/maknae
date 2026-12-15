@@ -459,7 +459,8 @@ mod accept_reject {
     /// A private (0700) temp dir — `socket::bind_listener` refuses a group/other-writable
     /// parent (see `socket.rs`).
     fn tmp_sock_dir(tag: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("mv-accept-reject-{}-{tag}", std::process::id()));
+        let p = std::path::Path::new("/tmp")
+            .join(format!("mv-accept-reject-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();

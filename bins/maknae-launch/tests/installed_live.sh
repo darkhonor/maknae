@@ -2,7 +2,8 @@
 # The host runner for installed_live.rs (#828). Test hosts only: it adds accounts, a
 # registry, a trust anchor and a site key, and turns dontaudit off while it runs.
 #   installed_live.sh up <test binary>   provision the host
-#   installed_live.sh run [user...]      run the suite as each person (default: all three)
+#   installed_live.sh run [user...]      run the SELinux probe, then the suite as each person
+#                                         (default: all three)
 #   installed_live.sh down               remove everything up made
 #   installed_live.sh selftest           prove the AVC check passes a silenced denial and fails another
 set -euo pipefail
@@ -105,7 +106,14 @@ up() {
   install -d -m 0755 "$libexec"
   install -m 0755 "$bin" "$libexec/installed_live"
   install -m 0755 "$bin" "$libexec/kernel"
+  install -d -m 0700 "$libexec/probe" "$libexec/probe/rootfs"
+  for b in podman conmon crun; do install -m 0755 "/usr/bin/$b" "$libexec/probe/$b"; done
+  local c
+  c="$(reg create -q "$curl_image")"
+  reg export "$c" | tar -x -C "$libexec/probe/rootfs"
+  reg rm -f "$c" >/dev/null
   restorecon -R "$libexec"
+  chcon -R -t container_file_t "$libexec/probe/rootfs"
   chcon -t maknaed_exec_t "$libexec/kernel"
   if systemctl is-active --quiet fapolicyd; then
     fapolicyd-cli --file add "$libexec" --trust-file installed-live-828 && fapolicyd-cli --update
@@ -201,6 +209,21 @@ avc_check() {
   return "$fail"
 }
 
+# The tool's type with no maknae-confine, so Landlock is out of the way: a rootful run whose
+# podman, conmon and crun are bin copies, so they stay unconfined_t, which may enter maknae_tool_t.
+probe() { # $1=registry
+  local p="$libexec/probe" rc=0
+  echo | "$p/podman" --root "$p/storage" --runroot "$p/run" --tmpdir "$p/tmp" --cgroup-manager=cgroupfs \
+    --runtime="$p/crun" --conmon="$p/conmon" run -i --rm --network=host \
+    --security-opt label=type:maknae_tool_t --rootfs "$p/rootfs" \
+    curl -sS --max-time 5 "https://$1/v2/" >/dev/null 2>&1 || rc=$?
+  echo "$rc"
+}
+
+# stdin: avc_check's output for the probe's window. True when SELinux refused maknae_tool_t's
+# name_connect.
+probe_refused() { grep -qE '^probe: maknae_tool_t [a-z0-9_]+:tcp_socket name_connect$'; }
+
 selftest() {
   local pol silenced loud
   pol="$(policy_file)"
@@ -213,6 +236,10 @@ selftest() {
   avc_check "$pol" <<<"$probe" >/dev/null || die "selftest: the direct-connection probe's refusal failed the check"
   if avc_check "$pol" <<<"${probe/bind/listen}" >/dev/null; then die "selftest: a tool's tcp listen passed the check"; fi
   if avc_check "$pol" <<<"${probe//tclass=tcp_socket/tclass=udp_socket}" >/dev/null; then die "selftest: a tool's udp bind passed the check"; fi
+  connect="${probe/\{ bind \}/\{ name_connect \}}"
+  connect="${connect/tcontext=staff_u:staff_r:maknae_tool_t:s0:c1,c2/tcontext=system_u:object_r:unreserved_port_t:s0}"
+  avc_check "$pol" <<<"$connect" | probe_refused || die "selftest: the probe's name_connect refusal was not seen"
+  if avc_check "$pol" <<<"$probe" | probe_refused; then die "selftest: a bind refusal passed as the probe's name_connect"; fi
   if avc_check "$pol" <<<'type=AVC msg=audit(1.0:5): avc:  denied  for  pid=1 scontext=system_u:system_r:maknae_launch_t:s0' >/dev/null; then
     die "selftest: a denial naming maknae that the check cannot parse passed"
   fi
@@ -264,6 +291,15 @@ run() {
   local envs=()
   while IFS= read -r line; do envs+=("$line"); done <"$state/env"
   registry="$(sed -n 's/^MAKNAE_828_REGISTRY=//p' "$state/env")"
+  start="$(date +%x) $(date +%T)"
+  one="$(probe "$registry")"
+  seen="$(window "$start" "$pol")" || :
+  echo "$seen"
+  if [ "$one" = 0 ] || ! probe_refused <<<"$seen"; then
+    say "== probe: FAIL: SELinux did not refuse maknae_tool_t's direct connection (curl exit $one)"; failed=" probe"; rc=1
+  else
+    say "== probe: SELinux refused maknae_tool_t's direct connection (curl exit $one)"
+  fi
   if [ "$#" = 0 ]; then
     local all=() p
     for p in $people; do all+=("${p%%:*}"); done
@@ -290,7 +326,6 @@ run() {
       || { say "the stand-in admitted no tool connection to $registry for uid $uid"; one=1; }
     seen="$(window "$start" "$pol")" || one=1
     echo "$seen"
-    grep -q '^probe: ' <<<"$seen" || { say "no refusal of the tool's direct connection for $u"; one=1; }
     [ "$one" = 0 ] && say "== $u: pass" || { say "== $u: FAIL"; failed="$failed $u"; rc=1; }
   done
   [ "$rc" = 0 ] && say "run: pass" || say "run: FAIL:$failed"

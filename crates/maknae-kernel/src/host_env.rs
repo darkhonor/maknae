@@ -69,7 +69,7 @@ mod tests {
 
     #[test]
     fn the_host_answers_from_the_host() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let env = HostEnv {
             config_dir: dir.path().to_path_buf(),
         };

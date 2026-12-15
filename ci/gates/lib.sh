@@ -11,7 +11,7 @@ TRUSTED_ROOTS=(maknaed maknae-egress maknae-proxy maknae-spifc "${PRIVILEGED_CRA
 # else — incl. maknaed pulling the compiler, or spifc pulling kernel — fails P1.
 TRUST_CONSUMER_ALLOW=("maknaed=maknae-kernel" "maknae-spifc=maknae-spif-compile")
 SYS_CRATE="maknae-sys"
-SYS_CONSUMER_ALLOW=(maknae-io)
+SYS_CONSUMER_ALLOW=(maknae-io maknae-confine)
 
 # The build entry points build-invocation-lint scans; extra `find` terms widen the set for a
 # caller. A non-zero status is a scan error, never an empty result (#219).
@@ -35,15 +35,15 @@ join_continuations() {
 # $1=spec $2=subpackage, empty for the main package: the paths of that package's %files, one per
 # line, with the directory macros expanded. A section the spec does not have is an error.
 spec_files() {
-  awk -v h="%files${2:+ -n $2}" '
+  local section
+  section="$(spec_section "$1" "$2")" || return 1
+  awk '
     function rep(s, from, to,   i, o) {
       o = ""
       while ((i = index(s, from)) > 0) { o = o substr(s, 1, i - 1) to; s = substr(s, i + length(from)) }
       return o s
     }
-    $0 == h { on = 1; found = 1; next }
-    on && /^%(package|description|prep|build|install|check|clean|pre|post|preun|postun|pretrans|posttrans|files|changelog|verifyscript|trigger[a-z]*|filetrigger[a-z]*|transfiletrigger[a-z]*)([ \t]|$)/ { on = 0 }
-    on && NF && !/^#/ {
+    NF && !/^#/ {
       while (sub(/^%(dir|config|attr|ghost|doc|license|verify)(\([^)]*\))?[ \t]+/, "")) {}
       $0 = rep($0, "%{_bindir}", "/usr/bin"); $0 = rep($0, "%{_unitdir}", "/usr/lib/systemd/system"); $0 = rep($0, "%{_userunitdir}", "/usr/lib/systemd/user")
       $0 = rep($0, "%{_presetdir}", "/usr/lib/systemd/system-preset"); $0 = rep($0, "%{_sysusersdir}", "/usr/lib/sysusers.d")
@@ -51,8 +51,27 @@ spec_files() {
       $0 = rep($0, "%{_sysconfdir}", "/etc"); $0 = rep($0, "%{_localstatedir}", "/var")
       $0 = rep($0, "%{selinuxtype}", "targeted")
       print
-    }
+    }' <<<"$section"
+}
+
+# $1=spec $2=subpackage, empty for the main package: that package's %files lines as written.
+spec_section() {
+  awk -v h="%files${2:+ -n $2}" '
+    $0 == h { on = 1; found = 1; next }
+    on && /^%(package|description|prep|build|install|check|clean|pre|post|preun|postun|pretrans|posttrans|files|changelog|verifyscript|trigger[a-z]*|filetrigger[a-z]*|transfiletrigger[a-z]*)([ \t]|$)/ { on = 0 }
+    on
     END { exit !found }' "$1"
+}
+
+# $1=spec $2=subpackage: a package that ships a file in /usr/libexec/maknae owns that directory.
+libexec_dir_check() {
+  local section pkg="${2:-maknae}"
+  section="$(spec_section "$1" "$2")" || { echo "ERROR: the spec has no %files for $pkg" >&2; return 1; }
+  if grep -q '^%{_libexecdir}/maknae/' <<<"$section" && ! grep -qx '%dir %{_libexecdir}/maknae' <<<"$section"; then
+    echo "ERROR: package $pkg ships files in /usr/libexec/maknae without owning it (%dir %{_libexecdir}/maknae)" >&2
+    return 1
+  fi
+  echo "dir check: $pkg owns /usr/libexec/maknae where it ships into it"
 }
 
 # $1=the package's shipped paths, one per line $2=its asset directory $3=its binary manifest
@@ -60,7 +79,7 @@ spec_files() {
 # payload root those paths are under, both optional. Each such file must match its source byte for
 # byte; DEBIAN/control is compared with its stamped Version, Architecture and maknae pin set aside.
 package_set_check() {
-  local list="$1" assets="$2" manifest="$3" sub="${4:-}" root="${5:-}" pkg got want f p m n=0
+  local list="$1" assets="$2" manifest="$3" sub="${4:-}" root="${5:-}" pkg got want f p m n=0 dirs
   case "$assets" in
     */packaging/common) pkg=maknae ;;
     */packaging/launch) pkg=maknae-launch ;;
@@ -70,8 +89,9 @@ package_set_check() {
   if grep -q '%' "$list"; then
     echo "ERROR: package $pkg: an unexpanded macro in the shipped list: $(grep -m1 '%' "$list")" >&2; return 1
   fi
-  want="$(awk '!/^[[:space:]]*(#|$)/ {print $1}' "$manifest" | sort)"
-  got="$(sed -n 's|^/usr/bin/||p' "$list" | sort)"
+  want="$(awk '!/^[[:space:]]*(#|$)/ {print (NF == 2 ? $2 : "/usr/bin") "/" $1}' "$manifest" | sort)"
+  dirs="$(awk '!/^[[:space:]]*(#|$)/ && NF == 2 {print $2} END {print "/usr/bin"}' "$manifest")"
+  got="$(awk 'NR == FNR { d[$0]; next } { p = $0; sub(/\/[^\/]*$/, "", p); if (p in d) print }' <(printf '%s\n' "$dirs") "$list" | sort)"
   [ -n "$want" ] && [ "$got" = "$want" ] || {
     echo "ERROR: package $pkg: its binaries ($(echo $got)) are not exactly $manifest ($(echo $want))" >&2; return 1; }
   echo "set check: $pkg ships $(echo $got | wc -w | tr -d ' ') binary/binaries matching $manifest"
@@ -100,6 +120,14 @@ package_set_check() {
   done
   [ "$n" -gt 0 ] || { echo "ERROR: package $pkg: $assets/$sub holds no file; nothing was checked" >&2; return 1; }
   echo "set check: $pkg ships all $n file(s) of $assets/$sub, each matching its source"
+}
+
+trust_fragment_check() {
+  local bad
+  [ -s "$1" ] || { echo "ERROR: trust fragment $1 is absent or empty" >&2; return 1; }
+  bad="$(grep -nEv '^[[:space:]]*(#|$)|^/[^[:space:]]+ [0-9]+ [0-9a-f]{64}$' "$1")"
+  [ -z "$bad" ] || { echo "ERROR: trust fragment $1 has a line that is not a comment or a <path> <size> <sha256> record: $bad" >&2; return 1; }
+  echo "trust check: $1 holds only comments and records"
 }
 
 stamp_neutral() {

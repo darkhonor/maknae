@@ -541,6 +541,8 @@ files = [
   "crates/maknae-io/src/cgroup.rs",
   # #807: what a path reaches inside a started container and the end of its pause process; a wrong arm passes an aliased mount or kills another process.
   "crates/maknae-io/src/container.rs",
+  # #811: the tool's Landlock ABI and its link-refusing location opens; a wrong arm grants a path through a symbolic link.
+  "crates/maknae-io/src/linux.rs",
   # The kernel graph's schema and codec (#485): a wrong check loads a forged enforcement state.
   "crates/maknae-graph/src/bytes.rs",
   "crates/maknae-graph/src/format.rs",
@@ -611,6 +613,17 @@ files = [
   # outlive its launch's cgroup.
   "bins/maknae-launch/src/relay.rs",
   "bins/maknae-launch/src/podman/network.rs",
+  # #811: the container entrypoint. A defect runs the tool with less Landlock or seccomp than the
+  # signed ruleset asks for, or on a kernel that lacks a feature the site requires.
+  "bins/maknae-confine/src/lib.rs",
+  "bins/maknae-confine/src/apply.rs",
+  "bins/maknae-confine/src/main.rs",
+  # #811: the Landlock and seccomp calls the entrypoint makes; a wrong bit leaves the tool a
+  # write, a socket family or a scope the ruleset withholds.
+  "crates/maknae-sys/src/confine.rs",
+  # #811: the ruleset compiled from the signed obligation; a wrong arm grants a path or a port
+  # the obligation did not sign.
+  "bins/maknae-launch/src/podman/confine.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -619,7 +632,7 @@ files = [
 # critical crates whose fail-closed behavior must be provable to external
 # third parties. Zero missed mutants required.
 # It also carries the loop's decision code (maknae-agent), whose false-assurance surface is T1.
-mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy", "maknae-launch-gate", "maknae-launch"]
+mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy", "maknae-launch-gate", "maknae-launch", "maknae-confine"]
 # Crates whose mutation run needs a non-default feature so feature-gated seam
 # code is LIVE (mutants in cfg'd-out code are unkillable-MISSED — the
 # 2026-08-27 main-red class; #77 generalized the maknae-config special case).
@@ -1483,9 +1496,24 @@ env_bound = "target_os:linux"
 why = "#807: reads /proc and opens pidfds, built only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
+path = "crates/maknae-io/src/linux.rs"
+env_bound = "target_os:linux"
+why = "#811: the Landlock ABI read and the O_PATH opens compile only on Linux, so a macOS coverage run has no regions for them. The Linux CI lane enforces their floor"
+
+[[env_bound_override]]
 path = "crates/maknae-io/src/host_memory/linux.rs"
 env_bound = "target_os:linux"
 why = "#806: the tmpfs and swap checks read Linux kernel files and are built only on Linux, so a macOS coverage run has no regions for them. The Linux CI lane enforces their floor"
+
+[[env_bound_override]]
+path = "bins/maknae-confine/src/apply.rs"
+env_bound = "target_os:linux"
+why = "#811: the Landlock, seccomp and exec path of the confine entrypoint compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "crates/maknae-sys/src/confine.rs"
+env_bound = "target_os:linux"
+why = "#811: the Landlock and seccomp syscalls (ADR-0027 decision 10) compile only on Linux, so a macOS coverage run has no regions for them. The Linux CI lane enforces its floor"
 
 [[t3]]
 path = "crates/maknae-agent/src/testutil.rs"
@@ -1560,6 +1588,11 @@ why = "module declarations and re-exports only; no executable production regions
 path = "crates/maknae-io/src/anchor.rs"
 anchor = "syscall::fstat(&afd).map_err"
 why = "fstat on an fd the kernel just returned cannot fail on a healthy FS; the arm is a pure errno passthrough with no decision"
+
+[[exception]]
+path = "crates/maknae-io/src/linux.rs"
+anchor = "let st = crate::syscall::fstat(&fd)?;"
+why = "#811: fstat on the O_PATH descriptor open_path_only returned on the line before, so the fd is valid and open; a pure errno passthrough with no decision, and it fails closed"
 
 [[exception]]
 path = "crates/maknae-io/src/delegated.rs"
@@ -1787,3 +1820,7 @@ path = "bins/maknae-launch/src/start.rs"
 anchor = "start(dirs)"
 end_anchor = "served.map_err(|e| e.to_string())"
 why = "the production assembly: launch.yaml and the agents directory must be root-owned, the CA pin and the agent client file or the person's CLI configuration are the host's, and so are the tmpfs and swap facts, the unit's delegated cgroup and the host's Podman. Each decision it feeds is made in boot.rs (trust_source, trust_inputs, the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock, and prepare: the cgroups, the probe, the runtime rules, the site keys and the sweep, through the Exec and CgroupOps seams) and served by serve.rs, both T1 and tested; start only reads and passes values"
+
+[[t3]]
+path = "crates/maknae-proto/src/launch/confine.rs"
+why = "#811: the confine ruleset's wire types and path constants only; no executable production regions"

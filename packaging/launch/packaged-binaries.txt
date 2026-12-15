@@ -1,1 +1,3 @@
+# <binary> [<install directory, default /usr/bin>]
 maknae-launch
+maknae-confine /usr/libexec/maknae

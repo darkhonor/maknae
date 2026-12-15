@@ -15,7 +15,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     use crate::boot::{self, GateInputs};
     use crate::podman::exec::HostExec;
     use crate::podman::exec::HostProc;
-    use crate::podman::render::Baseline;
+    use crate::podman::render::{Baseline, CONFINE_BINARY};
     use crate::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
     use crate::podman::target::{Places, Podman, Site};
     use maknae_config::{LAUNCH_DIR, LAUNCH_FILE};
@@ -130,6 +130,8 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         proxy_uid,
         listener_owner: maknae_io::tcp_owner::listener_owner_uid,
         say: |line| eprintln!("{line}"),
+        confine: CONFINE_BINARY.into(),
+        landlock_abi: maknae_io::landlock_abi,
         #[cfg(feature = "test-support")]
         switches: Default::default(),
     });

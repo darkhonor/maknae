@@ -7,6 +7,9 @@
 #     <version>  e.g. 0.1.0  (required — becomes %{_pkgversion})
 #     <bindir>   dir holding the pre-built `maknaed`, `maknae` and `maknae-egress` (default: ./target/release)
 #
+# maknae-confine is built here, for x86_64-unknown-linux-musl, by ci/gates/confine-static.sh:
+# that target, cargo-auditable, readelf and python3 must be installed.
+#
 # Output: dist/maknae-<version>-1.<dist>.x86_64.rpm and dist/maknae-launch-<version>-1.<dist>.x86_64.rpm
 set -euo pipefail
 
@@ -37,18 +40,20 @@ DIST="$REPO/dist"
 . "$REPO/ci/gates/lib.sh"
 BINS="$(packaged_binaries "$REPO")"
 LAUNCH_BINS="$(packaged_binaries "$REPO" "$LAUNCH/packaged-binaries.txt")"
-for b in $BINS $LAUNCH_BINS; do
-    [ -x "$BINDIR/$b" ] || { echo "ERROR: missing binary $BINDIR/$b" >&2; exit 1; }
-done
 
 TOP="$(mktemp -d)"
 trap 'rm -rf "$TOP"' EXIT
-mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS}
+mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS,CONFINE}
+CONFINE_TARGET=x86_64-unknown-linux-musl CONFINE_OUT="$TOP/CONFINE/maknae-confine" "$REPO/ci/gates/confine-static.sh"
+bin_src() { if [ -e "$TOP/CONFINE/$1" ]; then echo "$TOP/CONFINE/$1"; else echo "$BINDIR/$1"; fi; }
+for b in $BINS $LAUNCH_BINS; do
+    [ -x "$(bin_src "$b")" ] || { echo "ERROR: missing binary $(bin_src "$b")" >&2; exit 1; }
+done
 
 # Stage numbered sources (must match Source0..N in the spec).
 # ONE list drives the existence check above AND the staging here.
 for b in $BINS $LAUNCH_BINS; do
-    install -m 0755 "$BINDIR/$b" "$TOP/SOURCES/$b"
+    install -m 0755 "$(bin_src "$b")" "$TOP/SOURCES/$b"
 done
 install -m 0644 "$COMMON/maknaed.service"         "$TOP/SOURCES/"
 install -m 0644 "$COMMON/maknae.sysusers"         "$TOP/SOURCES/"

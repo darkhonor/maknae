@@ -115,6 +115,72 @@ pub fn fixture_store() -> PathBuf {
     fixture_cache().join("store")
 }
 
+/// The static `maknae-confine` the live suites bind into each container: `MAKNAE_CONFINE`, or
+/// the musl release build in this workspace's target directory.
+pub fn confine_built() -> PathBuf {
+    let built = std::env::var_os("MAKNAE_CONFINE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            target_directory().join(format!(
+                "{}-unknown-linux-musl/release/maknae-confine",
+                std::env::consts::ARCH
+            ))
+        });
+    assert!(
+        built.is_file(),
+        "{} is absent: build it with `cargo build --release --target {}-unknown-linux-musl -p maknae-confine`, or set MAKNAE_CONFINE",
+        built.display(),
+        std::env::consts::ARCH
+    );
+    built
+}
+
+/// The workspace's target directory, as `cargo metadata` names it.
+pub fn target_directory() -> PathBuf {
+    let out = Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
+        .arg("--manifest-path")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cargo metadata: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let dir = metadata["target_directory"]
+        .as_str()
+        .expect("cargo metadata names no target_directory");
+    PathBuf::from(dir)
+}
+
+/// Whether this kernel has Landlock; a test that needs it skips, saying why, when it has not.
+pub fn landlock_or_skip(test: &str) -> bool {
+    let listed = fs::read_to_string("/sys/kernel/security/lsm")
+        .map(|l| l.trim().split(',').any(|m| m == "landlock"))
+        .unwrap_or(false);
+    if !listed {
+        eprintln!("skipping {test}: /sys/kernel/security/lsm does not list landlock");
+    }
+    listed
+}
+
+/// A copy of [`confine_built`] in `dir`, which a container may execute.
+pub fn confine_in(dir: &Path) -> PathBuf {
+    let at = dir.join("maknae-confine");
+    fs::copy(confine_built(), &at).unwrap();
+    fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).unwrap();
+    label(&at, "container_file_t");
+    at
+}
+
 pub fn label(path: &Path, label: &str) {
     if !Path::new("/sys/fs/selinux/enforce").exists() {
         return;
@@ -125,6 +191,44 @@ pub fn label(path: &Path, label: &str) {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
+}
+
+pub fn label_for_pasta(path: &Path) {
+    if !Path::new("/sys/fs/selinux/enforce").exists() {
+        return;
+    }
+    label(path, "user_tmp_t");
+    let listed = Command::new("/usr/bin/sudo")
+        .args(["-n", "/usr/sbin/semodule", "-l"])
+        .output()
+        .unwrap();
+    ok_or_rig(&listed, "semodule -l");
+    if String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .any(|m| m == RIG_MODULE)
+    {
+        return;
+    }
+    let cil = path.join(format!("{RIG_MODULE}.cil"));
+    fs::write(&cil, include_str!("../fixtures/maknae_live_rig.cil")).unwrap();
+    let loaded = Command::new("/usr/bin/sudo")
+        .args(["-n", "/usr/sbin/semodule", "-i"])
+        .arg(&cil)
+        .output()
+        .unwrap();
+    fs::remove_file(&cil).unwrap();
+    ok_or_rig(&loaded, "semodule -i");
+}
+
+const RIG_MODULE: &str = "maknae_live_rig";
+
+fn ok_or_rig(out: &std::process::Output, what: &str) {
+    assert!(
+        out.status.success(),
+        "{what}: {}; the rig loads tests/fixtures/{RIG_MODULE}.cil with passwordless sudo, so a \
+         container can open the ruleset placed under a user_tmp_t runtime directory",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
 }
 
 fn ok(out: std::process::Output, what: &str) {

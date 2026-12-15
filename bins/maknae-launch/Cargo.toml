@@ -35,6 +35,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "ti
 # launch.yaml are written into registries.d with this crate.
 url = "2.5.9"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+maknae-confine = { path = "../maknae-confine", default-features = false }
+
 [dev-dependencies]
 maknae-launch = { path = ".", features = ["test-support"] }
 maknae-launch-gate = { path = "../../crates/maknae-launch-gate", features = ["test-support"] }

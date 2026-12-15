@@ -1486,7 +1486,7 @@ mod tests {
     #[test]
     fn credentials_survive_a_write_before_accept() {
         use std::io::Write;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
         let sock = dir.path().join("s");
         let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
         rustix::net::sockopt::set_socket_passcred(&listener, true).expect("passcred");

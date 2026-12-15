@@ -63,11 +63,55 @@ judge() {
 
   # An ENVIRONMENT failure is not an unviable mutant; it is the gate's own
   # footing giving way, and must be named rather than inflating the count.
+  # A mutant whose build succeeded and whose tests ran (caught, missed, timeout)
+  # is not judged: its test output may carry the same strings (#811). Every
+  # other log, including one outcomes.json does not map, is.
   if [ -d "$out/log" ]; then
-    hit="$(grep -rlE 'No space left on device|could not create session directory lock file|Permission denied \(os error 13\)|Too many open files' "$out/log" 2>/dev/null | head -3 || true)"
-    if [ -n "$hit" ]; then
+    scan=0
+    hit="$(python3 - "$out" <<'PYEOF'
+import json, os, re, sys
+
+out = sys.argv[1]
+ran = set()
+try:
+    with open(os.path.join(out, "outcomes.json")) as f:
+        outcomes = json.load(f).get("outcomes")
+except (OSError, ValueError, AttributeError):
+    outcomes = None
+for o in outcomes if isinstance(outcomes, list) else []:
+    if not isinstance(o, dict) or o.get("scenario") == "Baseline":
+        continue
+    if o.get("summary") not in ("CaughtMutant", "MissedMutant", "Timeout"):
+        continue
+    phases = o.get("phase_results")
+    built = isinstance(phases, list) and any(
+        isinstance(r, dict) and r.get("phase") == "Build" and r.get("process_status") == "Success"
+        for r in phases
+    )
+    if built and isinstance(o.get("log_path"), str):
+        ran.add(os.path.normpath(os.path.join(out, o["log_path"])))
+sig = re.compile(rb"No space left on device|could not create session directory lock file|Permission denied \(os error 13\)|Too many open files")
+for root, _, files in os.walk(os.path.join(out, "log")):
+    for name in sorted(files):
+        path = os.path.normpath(os.path.join(root, name))
+        if path in ran:
+            continue
+        try:
+            with open(path, "rb") as f:
+                found = sig.search(f.read())
+        except OSError:
+            found = True
+        if found:
+            print(path)
+PYEOF
+)" || scan=$?
+    if [ "$scan" -ne 0 ]; then
+      printf 'FAIL: %s: the environment scan of the mutation logs exited %s, so the run cannot be judged\n' \
+        "$cname" "$scan"
+      rc=1
+    elif [ -n "$hit" ]; then
       printf 'FAIL: %s: the mutation run hit an ENVIRONMENT failure, not unviable mutants — the build could not run. Logs: %s\n' \
-        "$cname" "$(printf '%s' "$hit" | tr '\n' ' ')"
+        "$cname" "$(printf '%s\n' "$hit" | head -3 | tr '\n' ' ')"
       rc=1
     fi
   fi
