@@ -394,6 +394,8 @@ done <<'PATHS'
 PATHS
 
 has init_t maknae_tool_run_exec_t file execute
+has init_t maknae_tool_run_t process2 nnp_transition
+has init_t maknae_tool_run_t process2 nosuid_transition
 [ -n "$(sesearch "$pol" -T -s init_t -t maknae_tool_run_exec_t -c process | grep -w maknae_tool_run_t)" ] \
   && ok "systemd starts maknae-tool-run in maknae_tool_run_t" || bad "no init_t transition to maknae_tool_run_t"
 [ -n "$(sesearch "$pol" -T -s maknae_tool_run_t -t maknae_launch_exec_t -c process | grep -w maknae_tool_relay_t)" ] \

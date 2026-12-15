@@ -317,7 +317,7 @@ allow maknae_tool_t self:udp_socket create;
 allow maknae_tool_t maknae_relay_port_t:tcp_socket name_connect;
 allow maknae_tool_t container_file_t:file { entrypoint execute execute_no_trans map };
 allow maknae_launch_domain maknae_confine_exec_t:file { getattr open read ioctl execute map };
-allow maknae_tool_t maknae_confine_exec_t:file { entrypoint getattr open read execute map };
+allow maknae_tool_t maknae_confine_exec_t:file { entrypoint getattr open read execute execute_no_trans map };
 allow maknae_tool_t maknae_launch_runtime_type:file { getattr open read };
 container_manage_files(maknae_tool_t)
 container_manage_dirs(maknae_tool_t)
@@ -408,6 +408,7 @@ neverallow maknae_launch_t { maknae_launch_user_runtime_t maknae_launch_user_sta
 type maknae_tool_run_t;
 type maknae_tool_run_exec_t;
 init_daemon_domain(maknae_tool_run_t, maknae_tool_run_exec_t)
+allow init_t maknae_tool_run_t:process2 { nnp_transition nosuid_transition };
 domain_subj_id_change_exemption(maknae_tool_run_t)
 domain_role_change_exemption(maknae_tool_run_t)
 domain_obj_id_change_exemption(maknae_tool_run_t)
@@ -498,6 +499,9 @@ manage_lnk_files_pattern(maknae_tool_run_t, { container_var_lib_t container_ro_f
 manage_fifo_files_pattern(maknae_tool_run_t, { container_var_lib_t container_file_t container_var_run_t }, { container_var_lib_t container_file_t container_var_run_t })
 manage_sock_files_pattern(maknae_tool_run_t, { container_var_lib_t container_file_t container_var_run_t }, { container_var_lib_t container_file_t container_var_run_t })
 manage_chr_files_pattern(maknae_tool_run_t, { container_var_lib_t container_ro_file_t container_file_t }, { container_var_lib_t container_ro_file_t container_file_t })
+manage_blk_files_pattern(maknae_tool_run_t, { container_var_lib_t container_ro_file_t container_file_t }, { container_var_lib_t container_ro_file_t container_file_t })
+manage_chr_files_pattern(maknae_tool_run_t, maknae_tool_run_runtime_t, maknae_tool_run_runtime_t)
+files_manage_generic_locks(maknae_tool_run_t)
 allow maknae_tool_run_t { container_var_lib_t container_ro_file_t container_file_t container_var_run_t container_runtime_tmpfs_t }:{ dir file lnk_file chr_file fifo_file sock_file } { relabelfrom relabelto };
 allow maknae_tool_run_t { container_var_lib_t container_ro_file_t container_file_t container_var_run_t container_runtime_tmpfs_t }:{ dir file } mounton;
 allow maknae_tool_run_t { container_var_lib_t container_ro_file_t container_file_t container_var_run_t container_runtime_tmpfs_t }:file { execute map lock };
@@ -512,6 +516,8 @@ allow maknae_tool_run_t self:tcp_socket { create connect bind listen accept seto
 allow maknae_tool_run_t self:netlink_route_socket { create bind getattr read write nlmsg_read nlmsg_write setopt connect };
 allow maknae_tool_run_t self:key { create write search read view link setattr };
 allow maknae_tool_run_t self:sem create_sem_perms;
+allow maknae_tool_run_t self:bpf { prog_load prog_run };
+allow maknae_tool_run_t self:capability2 { bpf perfmon };
 dontaudit maknae_tool_run_t self:udp_socket { create connect };
 
 allow maknae_tool_run_t maknae_proxy_port_t:tcp_socket name_connect;
@@ -526,14 +532,16 @@ allow maknae_tool_run_t maknae_launch_t:fd use;
 allow maknae_tool_run_t maknae_launch_user_t:fd use;
 userdom_search_user_home_dirs(maknae_tool_run_t)
 allow maknae_tool_run_t maknae_agent_homes_root_t:dir search;
-allow maknae_tool_run_t { user_home_t maknae_agent_home_t }:dir { search getattr mounton };
+allow maknae_tool_run_t { user_home_t maknae_agent_home_t }:dir { search getattr mounton open read ioctl };
+allow maknae_tool_run_t { user_home_t maknae_agent_home_t }:lnk_file read;
 allow maknae_tool_run_t { user_home_t maknae_agent_home_t }:{ file lnk_file sock_file fifo_file } getattr;
 allow maknae_tool_run_t { user_home_t maknae_agent_home_t }:file mounton;
 
 container_runtime_exec(maknae_tool_run_t)
 corecmd_exec_bin(maknae_tool_run_t)
 can_exec(maknae_tool_run_t, conmon_exec_t)
-dontaudit maknae_tool_run_t rpm_exec_t:file execute;
+dontaudit maknae_tool_run_t { rpm_exec_t pasta_exec_t }:file { getattr execute };
+dontaudit maknae_tool_run_t fs_t:filesystem quotamod;
 allow maknae_tool_run_t maknae_confine_exec_t:file { getattr open read ioctl execute map };
 
 allow maknae_tool_run_t maknae_tool_run_transition_target:process transition;
@@ -543,7 +551,9 @@ dontaudit maknae_tool_run_t { maknae_tool_t maknae_tool_relay_t }:process { noat
 allow maknae_tool_run_t maknae_tool_t:key create;
 allow maknae_tool_run_t { maknae_tool_t maknae_tool_relay_t }:process { signal sigkill signull sigstop };
 allow maknae_tool_run_t maknae_tool_t:dir search;
-allow maknae_tool_run_t maknae_tool_t:file { open read };
+allow maknae_tool_run_t maknae_tool_t:file { getattr open read };
+allow maknae_tool_run_t maknae_tool_relay_t:dir search;
+allow maknae_tool_run_t maknae_tool_relay_t:file { getattr open read };
 allow maknae_tool_run_t maknae_tool_t:lnk_file read;
 allow maknae_tool_run_t maknae_launch_exec_t:file { getattr open read execute map };
 type_transition maknae_tool_run_t maknae_launch_exec_t:process maknae_tool_relay_t;
@@ -557,6 +567,7 @@ fs_read_nsfs_files(maknae_tool_run_t)
 allow maknae_tool_run_t nsfs_t:filesystem { getattr unmount };
 allow maknae_tool_run_t fs_t:filesystem { getattr mount remount unmount relabelfrom };
 allow maknae_tool_run_t tmpfs_t:filesystem { getattr mount remount unmount relabelfrom };
+allow maknae_tool_run_t tmpfs_t:dir relabelfrom;
 allow maknae_tool_run_t devpts_t:filesystem { getattr mount remount unmount relabelfrom };
 allow maknae_tool_run_t mqueue_spool_t:filesystem { getattr mount unmount relabelfrom };
 kernel_mount_proc(maknae_tool_run_t)
@@ -572,7 +583,9 @@ allow maknae_tool_run_t random_device_t:chr_file ioctl;
 files_mounton_rootfs(maknae_tool_run_t)
 allow maknae_tool_run_t { tmp_t var_run_t }:dir mounton;
 allow maknae_tool_run_t net_conf_t:file mounton;
-dontaudit maknae_tool_run_t binfmt_misc_fs_t:dir { getattr read };
+dontaudit maknae_tool_run_t binfmt_misc_fs_t:dir { getattr search open read };
+dontaudit maknae_tool_run_t binfmt_misc_fs_t:file { getattr open read };
+dontaudit init_t { maknae_tool_run_sock_t maknae_tool_run_agent_sock_t }:sock_file write;
 dontaudit maknae_tool_run_t var_log_t:dir read;
 dontaudit maknae_tool_run_t syslogd_var_run_t:dir { search read };
 dontaudit maknae_tool_run_t system_dbusd_var_run_t:dir search;
@@ -591,6 +604,7 @@ allow maknae_launch_t maknae_tool_run_agent_sock_t:sock_file { getattr write };
 
 allow maknae_tool_relay_t maknae_launch_exec_t:file { getattr open read execute map };
 allow maknae_tool_relay_t maknae_tool_run_t:fd use;
+allow maknae_tool_relay_t maknae_tool_run_t:fifo_file { getattr write append };
 allow maknae_tool_relay_t maknae_tool_run_t:process sigchld;
 init_use_fds(maknae_tool_relay_t)
 allow maknae_tool_relay_t init_t:unix_stream_socket { getattr ioctl read write append };
@@ -616,7 +630,10 @@ corenet_tcp_bind_generic_node(maknae_tool_t)
 allow maknae_tool_t maknae_relay_port_t:tcp_socket name_bind;
 allow maknae_tool_t maknae_tool_relay_sock_t:unix_stream_socket connectto;
 allow maknae_tool_t maknae_tool_run_t:fifo_file { getattr ioctl read write append };
+allow maknae_tool_t maknae_tool_run_runtime_t:dir search;
 allow maknae_tool_t maknae_tool_run_runtime_t:file { getattr open read };
+allow maknae_tool_t container_file_t:chr_file { getattr open read write append ioctl };
+allow maknae_tool_t container_ro_file_t:file { getattr open read };
 allow maknae_tool_t maknae_tool_run_runtime_t:sock_file { getattr write };
 manage_dirs_pattern(maknae_tool_t, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t }, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t })
 manage_files_pattern(maknae_tool_t, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t }, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t })
