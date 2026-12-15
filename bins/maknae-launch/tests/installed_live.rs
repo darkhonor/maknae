@@ -54,6 +54,10 @@ fn make_private_dir(path: &Path) -> Result<(), String> {
 
 /// The rig's CA as the person's client trust, in the directory the helper reads for a person.
 fn write_person_trust(home: &Path, rig: &Rig) -> Result<(), String> {
+    write_person_trust_pem(home, rig.trust_domain(), rig.ca_pem())
+}
+
+fn write_person_trust_pem(home: &Path, trust_domain: &str, ca_pem: &str) -> Result<(), String> {
     let dir = home.join(maknae_launch::boot::PERSON_CONFIG_DIR);
     if dir.exists() && !dir.join(MARKER).exists() {
         return Err(format!(
@@ -67,13 +71,12 @@ fn write_person_trust(home: &Path, rig: &Rig) -> Result<(), String> {
     write_private(
         &dir.join("maknae.yaml"),
         format!(
-            "core:\n  deployment_id: {}\nvault:\n  addr: https://vault.installed-live.invalid:8200\ntransport: {{}}\nagent: {{}}\n",
-            rig.trust_domain()
+            "core:\n  deployment_id: {trust_domain}\nvault:\n  addr: https://vault.installed-live.invalid:8200\ntransport: {{}}\nagent: {{}}\n"
         )
         .as_bytes(),
     )?;
     for name in ["maknae-root-ca.crt", "maknae-int-ca.crt"] {
-        write_private(&dir.join("tls").join(name), rig.ca_pem().as_bytes())?;
+        write_private(&dir.join("tls").join(name), ca_pem.as_bytes())?;
     }
     Ok(())
 }
@@ -477,20 +480,28 @@ fn answer(
             port,
             peer_uid,
             ..
-        } => (
-            ProxyReply::Admit {
-                ticket: format!("installed-live-828-{n}"),
-                capacity_key: "installed-live-828".into(),
-                expires_at_unix_ms: (now_ms() + SPAN_MS) as u64,
-                screen: ScreenRule::Literal(registry),
-                attribution: "installed-live-828".into(),
-            },
-            format!(
-                "admit {host}:{port} for uid {} identity {}",
-                peer_uid.map_or("none".into(), |u| u.to_string()),
-                &identity.as_str()[..8]
-            ),
-        ),
+        } => {
+            if let Some(ms) = std::env::var("MAKNAE_845_HOLD_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            (
+                ProxyReply::Admit {
+                    ticket: format!("installed-live-828-{n}"),
+                    capacity_key: "installed-live-828".into(),
+                    expires_at_unix_ms: (now_ms() + SPAN_MS) as u64,
+                    screen: ScreenRule::Literal(registry),
+                    attribution: "installed-live-828".into(),
+                },
+                format!(
+                    "admit {host}:{port} for uid {} identity {}",
+                    peer_uid.map_or("none".into(), |u| u.to_string()),
+                    &identity.as_str()[..8]
+                ),
+            )
+        }
         ProxyFrame::Closed { ticket, reason, .. } => {
             (ProxyReply::Recorded, format!("closed {ticket}: {reason}"))
         }
@@ -574,4 +585,1002 @@ fn the_written_trust_is_what_the_helper_reads_for_a_person() {
         Duration::from_millis(rig.now()),
     )
     .unwrap();
+}
+
+/// The rootful runner end to end (#845): each case runs as a person (`byeori`, through the user
+/// unit's helper and `run.sock`) or as an agent (`hobi`, through `maknae-launch@<uid>` and
+/// `agent.sock`), as `MAKNAE_845_AUDIENCE` says. Run it only through `installed_live.sh
+/// rootful-run`, which also runs the root-side checks through its `observe` script.
+mod rootful {
+    use super::*;
+    use maknae_launch_gate::agent_helper_socket;
+    use maknae_launch_gate::suite::PULL_IDENTITY;
+    use maknae_proto::launch::{LaunchSeq, LauncherId};
+    use maknae_proto::launch_wire::{
+        encode_frame, LaunchDown, LaunchInputsWire, LaunchOpen, WireExit, NO_WORKSPACE,
+    };
+    use maknae_proto::TaskId;
+    use std::collections::BTreeMap;
+    use std::os::unix::net::UnixStream;
+
+    const SIGNER: &str = "/run/installed-live-845/signer.sock";
+    const CA: &str = "/run/installed-live-845/ca.pem";
+    const OBSERVE: &str = "/usr/local/libexec/installed-live-845/observe";
+    const TRUST_DOMAIN: &str = "d";
+    const ONE_SHOT: Duration = Duration::from_secs(120);
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Audience {
+        People,
+        Agents,
+    }
+
+    impl Audience {
+        fn name(self) -> &'static str {
+            match self {
+                Audience::People => "people",
+                Audience::Agents => "agents",
+            }
+        }
+    }
+
+    struct Caller {
+        aud: Audience,
+        uid: u32,
+        gid: u32,
+        home: PathBuf,
+        socket: PathBuf,
+        selinux: bool,
+    }
+
+    fn status_id(field: &str) -> u32 {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let line = status
+            .lines()
+            .find(|l| l.starts_with(field))
+            .unwrap_or_else(|| panic!("no {field} in /proc/self/status"));
+        line.split_whitespace().nth(2).unwrap().parse().unwrap()
+    }
+
+    fn caller() -> &'static Caller {
+        static CALLER: OnceLock<Caller> = OnceLock::new();
+        CALLER.get_or_init(|| {
+            maknae_crypto::init().expect("the crypto profile installs");
+            let aud = match input("MAKNAE_845_AUDIENCE").as_str() {
+                "people" => Audience::People,
+                "agents" => Audience::Agents,
+                other => panic!("MAKNAE_845_AUDIENCE is {other:?}"),
+            };
+            let uid = maknae_io::effective_uid();
+            let gid = status_id("Gid:");
+            let home = maknae_io::session_home().expect("the caller has a home");
+            let selinux = Path::new(maknae_io::SELINUX_ENFORCE).exists();
+            let socket = match aud {
+                Audience::People => {
+                    let pem = fs::read_to_string(CA).unwrap();
+                    write_person_trust_pem(&home, TRUST_DOMAIN, &pem).unwrap();
+                    let out = Command::new("/usr/bin/systemctl")
+                        .args(["--user", "restart", UNIT])
+                        .output()
+                        .unwrap();
+                    assert!(out.status.success(), "{UNIT} did not start: {out:?}");
+                    person_helper_socket(uid)
+                }
+                Audience::Agents => agent_helper_socket(uid),
+            };
+            Caller {
+                aud,
+                uid,
+                gid,
+                home,
+                socket,
+                selinux,
+            }
+        })
+    }
+
+    fn observe(args: &[&str]) -> String {
+        let out = Command::new("/usr/bin/sudo")
+            .arg("-n")
+            .arg(OBSERVE)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "observe {args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn sign(ob: WireObligation) -> WireObligation {
+        let mut stream = UnixStream::connect(SIGNER).unwrap();
+        stream.write_all(&encode_frame(&ob).unwrap()).unwrap();
+        maknae_launch::serve::read_blocking::<WireObligation>(&mut stream)
+            .expect("the signer answers with a signed obligation")
+    }
+
+    fn helper_context() -> String {
+        let c = caller();
+        let mut cmd = Command::new("/usr/bin/systemctl");
+        match c.aud {
+            Audience::People => cmd.args(["--user", "show", "-p", "MainPID", "--value", UNIT]),
+            Audience::Agents => cmd.args([
+                "show",
+                "-p",
+                "MainPID",
+                "--value",
+                &format!("maknae-launch@{}.service", c.uid),
+            ]),
+        };
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let pid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        assert_ne!(pid, "0", "the helper has no main process");
+        fs::read_to_string(format!("/proc/{pid}/attr/current"))
+            .unwrap()
+            .trim_end_matches(['\0', '\n'])
+            .to_owned()
+    }
+
+    fn task_id() -> TaskId {
+        TaskId(fresh_id())
+    }
+
+    struct RLaunch {
+        id: [u8; 16],
+        ws: PathBuf,
+        params: BTreeMap<String, WireAttr>,
+        credentials: LaunchCredentials,
+        inputs: LaunchInputs,
+    }
+
+    impl RLaunch {
+        fn new(via: &str, script: &str) -> RLaunch {
+            let c = caller();
+            let id = fresh_id();
+            let hex = InvocationId(id).to_hex();
+            let base = c.home.join("installed-live-845");
+            make_private_dir(&base).unwrap();
+            let ws = base.join(&hex);
+            make_private_dir(&ws).unwrap();
+            let mut launch = RLaunch {
+                id,
+                ws: ws.clone(),
+                params: BTreeMap::new(),
+                credentials: pull_only(id),
+                inputs: LaunchInputs::default(),
+            };
+            if via == VIA_PROXY {
+                MaknaeSecretBytes::new(Zeroizing::new(TOOL_IDENTITY.as_bytes().to_vec()))
+                    .unwrap()
+                    .into_delivered()
+                    .deliver_as_proxy_identity(&mut launch.credentials);
+            }
+            let now = now_ms();
+            for (k, v) in [
+                ("entry", s("installed-live-845")),
+                ("mode", s("open")),
+                ("invocation.id", s(&hex)),
+                ("issued", WireAttr::Int(now)),
+                ("deadline", WireAttr::Int(now + SPAN_MS)),
+                ("subject.uid", WireAttr::Int(i64::from(c.uid))),
+                ("executes_workspace", WireAttr::Bool(false)),
+                ("image.ref", s(&input("MAKNAE_845_IMAGE"))),
+                ("isolation", s("container")),
+                ("network.via", s(via)),
+                ("network.sites", WireAttr::Set(Vec::new())),
+                ("workspace.mode", s("rw")),
+                ("workspace.root", s(ws.to_str().unwrap())),
+                ("workspace.mask", l(&[])),
+                ("program", s("sh")),
+                ("argv", l(&["-c", script])),
+                ("volumes.name", l(&[])),
+                ("volumes.access", l(&[])),
+                ("volumes.scope", l(&[])),
+                ("volumes.path", l(&[])),
+                (tool_launch::PROXY_ADDRESS, s(&input("MAKNAE_845_PROXY"))),
+            ] {
+                launch.params.insert(k.into(), v);
+            }
+            launch.identify();
+            launch
+        }
+
+        fn identify(&mut self) {
+            let fd = maknae_io::open_directory_for_delegation(&self.ws).unwrap();
+            let at = maknae_io::directory_identity(fd.as_fd()).unwrap();
+            self.params
+                .insert("workspace.dev".into(), WireAttr::Int(at.dev as i64));
+            self.params
+                .insert("workspace.ino".into(), WireAttr::Int(at.ino as i64));
+        }
+
+        fn plain(script: &str) -> RLaunch {
+            RLaunch::new(VIA_NONE, script)
+        }
+
+        fn with(mut self, k: &str, v: WireAttr) -> RLaunch {
+            self.params.insert(k.into(), v);
+            self
+        }
+
+        fn without_workspace(mut self) -> RLaunch {
+            self.params.retain(|k, _| !k.starts_with("workspace."));
+            self.params.insert("workspace.mode".into(), s("none"));
+            self
+        }
+
+        fn signed(&self) -> WireObligation {
+            sign(WireObligation {
+                id: tool_launch::ID.into(),
+                params: self.params.clone(),
+                signature: None,
+            })
+        }
+
+        fn ran(&self) -> Ran {
+            Ran {
+                id: self.id,
+                ws: self.ws.clone(),
+            }
+        }
+
+        async fn start(self) -> (HelperLauncher, maknae_launch_gate::Launched, Ran) {
+            let signed = self.signed();
+            let ran = self.ran();
+            let fd = maknae_io::open_directory_for_delegation(&self.ws).unwrap();
+            let mut h = HelperLauncher::connect(&caller().socket).await.unwrap();
+            let launched = h
+                .launch(signed, self.credentials, self.inputs, Some(fd))
+                .await
+                .unwrap();
+            (h, launched, ran)
+        }
+
+        async fn run(self) -> (LaunchExit, Ran) {
+            let (_h, launched, ran) = self.start().await;
+            (ended(launched).await, ran)
+        }
+    }
+
+    async fn ended(launched: maknae_launch_gate::Launched) -> LaunchExit {
+        tokio::time::timeout(WAIT, launched.exit())
+            .await
+            .expect("the launch ends within its bound")
+            .expect("the launch has an exit")
+    }
+
+    impl Ran {
+        fn hex(&self) -> String {
+            InvocationId(self.id).to_hex()
+        }
+
+        fn state(&self) -> BTreeMap<String, String> {
+            let c = caller();
+            observe(&["state", c.aud.name(), &c.uid.to_string(), &self.hex()])
+                .lines()
+                .filter_map(|l| l.split_once(' '))
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        }
+
+        fn assert_gone(&self) {
+            let state = self.state();
+            for key in ["run-dir", "launch-root", "cgroup"] {
+                assert_eq!(
+                    state.get(key).map(String::as_str),
+                    Some("absent"),
+                    "{key} of {}: {state:?}",
+                    self.hex()
+                );
+            }
+            assert_eq!(
+                state.get("processes").map(String::as_str),
+                Some("none"),
+                "{state:?}"
+            );
+        }
+
+        fn launch_dir(&self) -> PathBuf {
+            let c = caller();
+            PathBuf::from(format!(
+                "/run/maknae-tool-run/{}/{}/{}",
+                c.aud.name(),
+                c.uid,
+                self.hex()
+            ))
+        }
+    }
+
+    /// The runner's own protocol, spoken as the caller: a fresh launcher, one launch, and the
+    /// runner's first answer.
+    fn pull_only(id: [u8; 16]) -> LaunchCredentials {
+        let mut credentials = LaunchCredentials::new(id);
+        MaknaeSecretBytes::new(Zeroizing::new(PULL_IDENTITY.to_vec()))
+            .unwrap()
+            .into_delivered()
+            .deliver_as_pull_identity(&mut credentials);
+        credentials
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn decoded<T: maknae_proto::launch_wire::Framed>(bytes: &[u8]) -> T {
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        a.write_all(bytes).unwrap();
+        drop(a);
+        maknae_launch::serve::read_blocking::<T>(&mut b).expect("a whole frame")
+    }
+
+    const DIRECT: &str = "/usr/local/libexec/installed-live-845/direct";
+
+    /// The runner admits only a helper's SELinux domain, so on an SELinux host the direct
+    /// client is a copy of this binary labelled `maknae_launch_exec_t`.
+    fn to_runner(signed: &WireObligation, id: [u8; 16]) -> LaunchDown {
+        let c = caller();
+        if !c.selinux {
+            return to_runner_here(c.aud, signed, &pull_only(id));
+        }
+        let ob = hex(&encode_frame(signed).unwrap());
+        let said = match c.aud {
+            Audience::People => {
+                let out = Command::new(DIRECT)
+                    .args(["--ignored", "--exact", "rootful::serve_the_direct_client"])
+                    .args(["--nocapture", "--test-threads=1"])
+                    .env("MAKNAE_845_DIRECT_OB", &ob)
+                    .env("MAKNAE_845_DIRECT_ID", hex(&id))
+                    .output()
+                    .unwrap();
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            }
+            Audience::Agents => observe(&["direct", &ob, &hex(&id)]),
+        };
+        let line = said
+            .lines()
+            .find_map(|l| l.split_once("DIRECT ").map(|(_, rest)| rest))
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_else(|| panic!("the direct client did not answer:\n{said}"));
+        decoded(&unhex(line))
+    }
+
+    fn to_runner_here(
+        aud: Audience,
+        signed: &WireObligation,
+        credentials: &LaunchCredentials,
+    ) -> LaunchDown {
+        let socket = match aud {
+            Audience::People => maknae_proto::launch::RUNNER_SOCKET,
+            Audience::Agents => maknae_proto::launch::RUNNER_AGENT_SOCKET,
+        };
+        let mut stream = UnixStream::connect(socket).unwrap();
+        stream.set_write_timeout(Some(ONE_SHOT)).unwrap();
+        stream.set_read_timeout(Some(ONE_SHOT)).unwrap();
+        let open = LaunchOpen {
+            launcher: LauncherId(fresh_id()),
+            seq: LaunchSeq(1),
+        };
+        stream.write_all(&encode_frame(&open).unwrap()).unwrap();
+        stream.write_all(&encode_frame(signed).unwrap()).unwrap();
+        credentials.send_ref(&mut stream).unwrap();
+        stream
+            .write_all(&encode_frame(&LaunchInputsWire::default()).unwrap())
+            .unwrap();
+        stream.write_all(&[NO_WORKSPACE]).unwrap();
+        let first = maknae_launch::serve::read_blocking::<LaunchDown>(&mut stream)
+            .expect("the runner answers");
+        if matches!(first, LaunchDown::Accepted) {
+            return maknae_launch::serve::read_blocking::<LaunchDown>(&mut stream)
+                .expect("the runner reports the exit");
+        }
+        first
+    }
+
+    fn since() -> String {
+        maknae_io::now_since_epoch().unwrap().as_secs().to_string()
+    }
+
+    fn runner_unit() -> &'static str {
+        match caller().aud {
+            Audience::People => "maknae-tool-run.service",
+            Audience::Agents => "maknae-tool-run-agent.service",
+        }
+    }
+
+    fn journal(unit: &str, from: &str) -> String {
+        observe(&["journal", unit, from])
+    }
+
+    fn status_field<'a>(status: &'a str, field: &str) -> &'a str {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(field))
+            .map(str::trim)
+            .unwrap_or_else(|| panic!("no {field} in {status}"))
+    }
+
+    fn refused_here(said: &str) -> bool {
+        !matches!(said.trim(), "" | "0" | "126" | "127")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn rootful_tool_runs_as_the_caller() {
+        let c = caller();
+        let (exit, ran) = RLaunch::plain(
+            "id -u > uid; id -g > gid; cat /proc/self/status > status; \
+             cat /proc/self/attr/current > ctx 2>/dev/null; exit 5",
+        )
+        .run()
+        .await;
+        assert_eq!(exit, LaunchExit::Code(5));
+        assert_eq!(ran.out("uid").trim(), c.uid.to_string());
+        assert_eq!(ran.out("gid").trim(), c.gid.to_string());
+        let status = ran.out("status");
+        assert_eq!(status_field(&status, "CapEff:"), "0000000000000000");
+        assert_eq!(status_field(&status, "NoNewPrivs:"), "1");
+        assert_eq!(status_field(&status, "Seccomp:"), "2");
+        if c.selinux {
+            let ctx = ran.out("ctx");
+            let ctx = ctx.trim_end_matches(['\0', '\n']);
+            let helper = helper_context();
+            let tool: Vec<&str> = ctx.splitn(4, ':').collect();
+            let own: Vec<&str> = helper.splitn(4, ':').collect();
+            assert_eq!(tool[2], "maknae_tool_t", "{ctx}");
+            assert_eq!(tool[0], own[0], "user: tool {ctx}, helper {helper}");
+            assert_eq!(tool[1], own[1], "role: tool {ctx}, helper {helper}");
+            let low = own[3].split('-').next().unwrap();
+            let (sensitivity, pair) = tool[3].split_once(':').unwrap_or((tool[3], ""));
+            assert_eq!(
+                Some(sensitivity),
+                low.split(':').next(),
+                "sensitivity: tool {ctx}, helper {helper}"
+            );
+            let pair: Vec<&str> = pair.split(',').collect();
+            assert!(
+                pair.len() == 2 && pair[0] != pair[1] && pair.iter().all(|c| c.starts_with('c')),
+                "the tool's categories are not a unique pair: {ctx}"
+            );
+        }
+        ran.assert_gone();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn rootful_container_cannot_reach_a_host_listener() {
+        let lan = input("MAKNAE_845_LAN");
+        let registry = input("MAKNAE_845_REGISTRY");
+        let (_, port) = registry.rsplit_once(':').unwrap();
+        for via in [VIA_NONE, VIA_PROXY] {
+            let script = format!(
+                "nc -w 3 {lan} {port} < /dev/null 2> lan.err; echo $? > lan; \
+                 nc -w 3 {lan} 22 < /dev/null 2> ssh.err; echo $? > ssh; \
+                 nc -w 3 127.0.0.1 9797 < /dev/null 2> proxy.err; echo $? > proxy; exit 0"
+            );
+            let (exit, ran) = RLaunch::new(via, &script).run().await;
+            assert_eq!(exit, LaunchExit::Code(0), "{via}");
+            for name in ["lan", "ssh", "proxy"] {
+                let said = ran.out(name);
+                assert!(
+                    refused_here(&said),
+                    "{via}: {name} was reached or never tried: {said:?} {}",
+                    ran.out(&format!("{name}.err"))
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn another_user_cannot_reach_the_callers_relay() {
+        let c = caller();
+        let launch = RLaunch::new(VIA_PROXY, "touch running; exec sleep 600");
+        let (mut h, launched, ran) = launch.start().await;
+        let uid = c.uid.to_string();
+        let until = Instant::now() + WAIT;
+        let port = loop {
+            let found = observe(&["pull-port", &uid]);
+            if let Some(port) = found.split_whitespace().next() {
+                break port.to_owned();
+            }
+            assert!(
+                Instant::now() < until,
+                "no pull relay listened for uid {uid}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let said = observe(&["other-proxy", &port, &input("MAKNAE_845_REGISTRY")]);
+        assert!(
+            said.starts_with("HTTP/1.1 407"),
+            "the pull's port, with no identity: {said}"
+        );
+        ran.wait_for("running").await;
+        let socket = ran.launch_dir().join("proxy.sock");
+        let said = observe(&["other-connect", socket.to_str().unwrap()]);
+        assert!(
+            said.contains("Permission denied") || said.contains("Errno 13"),
+            "another account's connect to {}: {said}",
+            socket.display()
+        );
+        h.stop_all().await;
+        assert_eq!(ended(launched).await, LaunchExit::Stopped);
+        ran.assert_gone();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn landlock_refuses_a_write_outside_the_allowed_paths() {
+        if !common::landlock_or_skip("landlock_refuses_a_write_outside_the_allowed_paths") {
+            return;
+        }
+        let (exit, ran) = RLaunch::plain(
+            "stat -c %a:%u /proc/self/comm > comm; { echo sentinel845 > /proc/self/comm; } 2> outside.err; echo $? > outside; \
+             { echo x > /tmp/sentinel-845; } 2> scratch.err; echo $? > scratch; \
+             echo x > in-workspace; exit 0",
+        )
+        .run()
+        .await;
+        assert_eq!(exit, LaunchExit::Code(0));
+        assert_eq!(
+            ran.out("comm").trim(),
+            format!("644:{}", caller().uid),
+            "DAC would allow the write"
+        );
+        assert_ne!(ran.out("outside").trim(), "0");
+        assert!(
+            ran.out("outside.err").contains("Permission denied"),
+            "{}",
+            ran.out("outside.err")
+        );
+        assert_eq!(ran.out("scratch").trim(), "0", "{}", ran.out("scratch.err"));
+        assert_eq!(ran.out("in-workspace"), "x\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn an_ordinary_shell_pipeline_runs_under_confine() {
+        let (exit, ran) = RLaunch::plain(
+            "echo sentinel-845-pipeline | tr a-z A-Z | sed s/PIPELINE/PIPE/ | tee piped | wc -c > count; \
+             { echo sentinel845 > /proc/self/comm; } 2> outside.err; echo $? > outside; \
+             grep -E '^(NoNewPrivs|Seccomp):' /proc/self/status > status; exit 0",
+        )
+        .run()
+        .await;
+        assert_eq!(exit, LaunchExit::Code(0));
+        assert_eq!(ran.out("piped"), "SENTINEL-845-PIPE\n");
+        assert_eq!(ran.out("count").trim(), "18");
+        assert_ne!(
+            ran.out("outside").trim(),
+            "0",
+            "the pipeline wrote outside its ruleset"
+        );
+        assert!(
+            ran.out("outside.err").contains("Permission denied"),
+            "{}",
+            ran.out("outside.err")
+        );
+        assert_eq!(ran.out("status"), "NoNewPrivs:\t1\nSeccomp:\t2\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn a_udp_socket_is_refused() {
+        let (exit, ran) = RLaunch::new(
+            VIA_PROXY,
+            "nc -u -w 1 127.0.0.1 53 < /dev/null 2> nc.err; echo $? > nc; \
+             nslookup example.com 127.0.0.1 > ns.out 2>&1; echo $? > ns; exit 0",
+        )
+        .run()
+        .await;
+        assert_eq!(exit, LaunchExit::Code(0));
+        let said = format!("{}{}", ran.out("nc.err"), ran.out("ns.out"));
+        assert_ne!(ran.out("nc").trim(), "0", "{said}");
+        assert_ne!(ran.out("ns").trim(), "0", "{said}");
+        assert!(
+            said.contains("Operation not permitted") || said.contains("Permission denied"),
+            "{said}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn a_replayed_obligation_and_one_for_another_uid_are_refused_and_journalled() {
+        let c = caller();
+        let from = since();
+        let launch = RLaunch::plain("exit 0").without_workspace();
+        let signed = launch.signed();
+        let first = to_runner(&signed, launch.id);
+        assert_eq!(
+            first,
+            LaunchDown::Exit {
+                exit: WireExit::Code(0)
+            }
+        );
+        let replayed = to_runner(&signed, launch.id);
+        assert_eq!(
+            replayed,
+            LaunchDown::Refused {
+                code: LaunchRefusalCode::Replayed
+            }
+        );
+        let other = RLaunch::plain("exit 0")
+            .without_workspace()
+            .with("subject.uid", WireAttr::Int(i64::from(c.uid + 1)));
+        let foreign = to_runner(&other.signed(), other.id);
+        assert_eq!(
+            foreign,
+            LaunchDown::Refused {
+                code: LaunchRefusalCode::NotMine
+            }
+        );
+        let through_helper = RLaunch::plain("echo other > out")
+            .with("subject.uid", WireAttr::Int(i64::from(c.uid + 1)));
+        let ran = through_helper.ran();
+        let fd = maknae_io::open_directory_for_delegation(&through_helper.ws).unwrap();
+        let mut h = HelperLauncher::connect(&caller().socket).await.unwrap();
+        let refused = h
+            .launch(
+                through_helper.signed(),
+                through_helper.credentials,
+                through_helper.inputs,
+                Some(fd),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(maknae_launch_gate::LaunchError::Refused)),
+            "{refused:?}"
+        );
+        assert_eq!(ran.out("out"), "");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let said = journal(runner_unit(), &from);
+        for (hex, what) in [
+            (launch.ran().hex(), "Replayed"),
+            (other.ran().hex(), "NotMine"),
+        ] {
+            assert!(
+                said.lines().any(|l| l.contains(&hex) && l.contains(what)),
+                "the runner's journal does not name {hex} {what}:\n{said}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn stopping_a_launch_removes_the_container_before_the_helper_returns() {
+        let (mut h, launched, ran) = RLaunch::plain("touch running; exec sleep 600")
+            .start()
+            .await;
+        ran.wait_for("running").await;
+        let running = ran.state();
+        assert_eq!(
+            running.get("cgroup").map(String::as_str),
+            Some("present"),
+            "{running:?}"
+        );
+        assert_eq!(
+            running.get("run-dir").map(String::as_str),
+            Some("present"),
+            "{running:?}"
+        );
+        h.stop_all().await;
+        assert_eq!(ended(launched).await, LaunchExit::Stopped);
+        ran.assert_gone();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn a_proxied_tool_and_its_pull_reach_maknae_proxy_as_the_caller_uid() {
+        let c = caller();
+        let from = since();
+        let registry = input("MAKNAE_845_REGISTRY");
+        let script = format!(
+            "curl -sS -k -i --http1.1 --max-time 30 -x \"$HTTPS_PROXY\" https://{registry}/v2/ > through 2> through.err; \
+             echo $? > rc; exit 0"
+        );
+        let (exit, ran) = RLaunch::new(VIA_PROXY, &script).run().await;
+        assert_eq!(exit, LaunchExit::Code(0));
+        let through = ran.out("through");
+        assert_eq!(ran.out("rc"), "0\n", "{through}{}", ran.out("through.err"));
+        assert!(
+            through.contains("HTTP/1.1 200 OK"),
+            "{through}{}",
+            ran.out("through.err")
+        );
+        ran.assert_gone();
+        let left = observe(&["relays", &c.uid.to_string()]);
+        assert_eq!(
+            left.trim(),
+            "none",
+            "a forwarder or relay outlived its tool: {left}"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let said = observe(&["kernel", &from]);
+        let pull = std::str::from_utf8(&PULL_IDENTITY[..8]).unwrap();
+        for identity in [&TOOL_IDENTITY[..8], pull] {
+            let want = format!("admit {registry} for uid {} identity {identity}", c.uid);
+            assert!(
+                said.lines().any(|l| l.contains(&want)),
+                "the proxy's decision for {identity} does not carry uid {}:\n{said}",
+                c.uid
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn a_person_removed_from_maknae_is_refused_at_the_next_launch() {
+        let c = caller();
+        let (exit, _) = RLaunch::plain("exit 0").run().await;
+        assert_eq!(exit, LaunchExit::Code(0));
+        let group = match c.aud {
+            Audience::People => "maknae",
+            Audience::Agents => "maknae-agents",
+        };
+        let name = input("MAKNAE_845_ACCOUNT");
+        observe(&["group", "del", &name, group]);
+        let refused = RLaunch::plain("echo ran > out").run().await;
+        observe(&["group", "add", &name, group]);
+        let (exit, ran) = refused;
+        assert_eq!(exit, LaunchExit::NotStarted(LaunchRefusalCode::NotMine));
+        assert_eq!(ran.out("out"), "");
+        let (exit, _) = RLaunch::plain("exit 0").run().await;
+        assert_eq!(exit, LaunchExit::Code(0), "after {name} is back in {group}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn a_workspace_swapped_to_another_users_directory_is_refused() {
+        let target = input("MAKNAE_845_FOREIGN");
+        let launch = RLaunch::plain("echo ran > out; ls > listed");
+        let ws = launch.ws.clone();
+        let (_h, launched, ran) = launch.start().await;
+        let aside = ws.with_extension("aside");
+        fs::rename(&ws, &aside).unwrap();
+        std::os::unix::fs::symlink(&target, &ws).unwrap();
+        let exit = ended(launched).await;
+        fs::remove_file(&ws).unwrap();
+        fs::rename(&aside, &ws).unwrap();
+        assert!(
+            matches!(
+                exit,
+                LaunchExit::NotStarted(LaunchRefusalCode::Mount | LaunchRefusalCode::Render)
+            ),
+            "{exit:?}"
+        );
+        assert_eq!(ran.out("out"), "");
+        let foreign = observe(&["foreign"]);
+        assert_eq!(
+            foreign.trim(),
+            "sentinel-845-foreign",
+            "the foreign directory changed"
+        );
+        ran.assert_gone();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn a_rootful_rw_volume_is_writable_by_the_tool() {
+        let task = task_id().to_string();
+        let volume = |script: &str| {
+            RLaunch::plain(script)
+                .with("task", s(&task))
+                .with("volumes.name", l(&["sentinel-845-vol"]))
+                .with("volumes.access", l(&["rw"]))
+                .with("volumes.scope", l(&["task"]))
+                .with("volumes.path", l(&["/vol"]))
+        };
+        let (exit, ran) = volume("echo kept > /vol/f 2> err; echo $? > rc; ls -ldn /vol > mode")
+            .run()
+            .await;
+        assert_eq!(exit, LaunchExit::Code(0));
+        assert_eq!(ran.out("rc").trim(), "0", "{}", ran.out("err"));
+        let (exit, ran) = volume("cat /vol/f > back").run().await;
+        assert_eq!(exit, LaunchExit::Code(0));
+        assert_eq!(ran.out("back"), "kept\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn an_ephemeral_path_is_writable_under_confine() {
+        if !common::landlock_or_skip("an_ephemeral_path_is_writable_under_confine") {
+            return;
+        }
+        let (exit, ran) = RLaunch::plain(
+            "echo eph > /opt/sentinel-845-eph/f 2> err; echo $? > rc; cat /opt/sentinel-845-eph/f > back; \
+             echo no > /opt/sentinel-845-not 2> not.err; echo $? > not",
+        )
+        .with("ephemeral.path", l(&["/opt/sentinel-845-eph"]))
+        .run()
+        .await;
+        assert_eq!(exit, LaunchExit::Code(0));
+        assert_eq!(ran.out("rc").trim(), "0", "{}", ran.out("err"));
+        assert_eq!(ran.out("back"), "eph\n");
+        assert_ne!(ran.out("not").trim(), "0", "{}", ran.out("not.err"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn a_runner_restart_leaves_no_container_behind() {
+        let (_h, launched, ran) = RLaunch::plain("touch running; exec sleep 600")
+            .start()
+            .await;
+        ran.wait_for("running").await;
+        assert_eq!(
+            ran.state().get("cgroup").map(String::as_str),
+            Some("present")
+        );
+        let from = since();
+        observe(&["restart", caller().aud.name()]);
+        let exit = ended(launched).await;
+        assert!(
+            matches!(
+                exit,
+                LaunchExit::NotStarted(_) | LaunchExit::Stopped | LaunchExit::Code(_)
+            ),
+            "{exit:?}"
+        );
+        ran.assert_gone();
+        let said = journal(runner_unit(), &from);
+        let warned: Vec<&str> = said
+            .lines()
+            .filter(|l| l.contains("warning"))
+            .filter(|l| {
+                ![
+                    "images.sbom",
+                    "swap.allow_unencrypted",
+                    "does not report a release version",
+                ]
+                .iter()
+                .any(|site| l.contains(site))
+            })
+            .collect();
+        assert!(
+            warned.is_empty(),
+            "the sweep after the restart warned:\n{said}"
+        );
+        let (exit, _) = RLaunch::plain("exit 0").run().await;
+        assert_eq!(exit, LaunchExit::Code(0), "a launch after the restart");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn a_file_credential_and_an_input_are_the_callers_tools_alone() {
+        let digest = maknae_crypto::sha256(b"sentinel-845-input");
+        let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let mut launch = RLaunch::plain(
+            "cat /run/maknae/credentials/git-credentials > cred 2> cred.err; cat /run/maknae/slots/body > body; \
+             touch running; exec sleep 600",
+        )
+        .with(
+            "credential.delivery",
+            WireAttr::Set(vec!["git-credential-file".into()]),
+        )
+        .with("credential.server", s("github.com"))
+        .with("files.path", l(&["/run/maknae/slots/body"]))
+        .with("files.sha256", l(&[&digest]));
+        MaknaeSecretBytes::new(Zeroizing::new(b"sentinel-845-token".to_vec()))
+            .unwrap()
+            .into_delivered()
+            .deliver_to(
+                &mut launch.credentials,
+                maknae_io::credential::CredentialSlot::GitCredentialHelper,
+            )
+            .unwrap();
+        launch.inputs.files.push((
+            "/run/maknae/slots/body".into(),
+            Zeroizing::new(b"sentinel-845-input".to_vec()),
+        ));
+        let (mut h, launched, ran) = launch.start().await;
+        ran.wait_for("running").await;
+        assert!(
+            ran.out("cred").contains("sentinel-845-token"),
+            "{}",
+            ran.out("cred.err")
+        );
+        assert_eq!(ran.out("body"), "sentinel-845-input");
+        let dir = ran.launch_dir();
+        let listed = observe(&["ls", dir.to_str().unwrap()]);
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o711, "{listed}");
+        assert!(
+            fs::read_dir(&dir).is_err(),
+            "the caller can list {}",
+            dir.display()
+        );
+        let mut files = Vec::new();
+        let mut under = dir.clone();
+        for line in listed.lines() {
+            if let Some(header) = line.strip_suffix(':') {
+                under = PathBuf::from(header);
+            } else if line.starts_with('-') {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                let name = under.join(cols[cols.len() - 1]);
+                files.push((cols[0].to_owned(), cols[2].to_owned(), name));
+            }
+        }
+        let owned: Vec<_> = files
+            .iter()
+            .filter(|(_, owner, _)| *owner == caller().uid.to_string())
+            .collect();
+        assert!(
+            !owned.is_empty(),
+            "no file in {} is the caller's: {listed}",
+            dir.display()
+        );
+        for (mode, _, path) in &owned {
+            assert_eq!(
+                mode.trim_end_matches(['.', '+']),
+                "-r--------",
+                "{}: {listed}",
+                path.display()
+            );
+            let said = observe(&["other-read", path.to_str().unwrap()]);
+            assert!(
+                said.contains("Permission denied"),
+                "{}: {said}",
+                path.display()
+            );
+        }
+        h.stop_all().await;
+        assert_eq!(ended(launched).await, LaunchExit::Stopped);
+        ran.assert_gone();
+    }
+
+    #[test]
+    #[ignore = "the direct runner client, run by to_runner in a helper's domain"]
+    fn serve_the_direct_client() {
+        let Ok(ob) = std::env::var("MAKNAE_845_DIRECT_OB") else {
+            return;
+        };
+        let aud = match input("MAKNAE_845_AUDIENCE").as_str() {
+            "people" => Audience::People,
+            _ => Audience::Agents,
+        };
+        let id: [u8; 16] = unhex(&input("MAKNAE_845_DIRECT_ID")).try_into().unwrap();
+        let signed: WireObligation = decoded(&unhex(&ob));
+        let down = to_runner_here(aud, &signed, &pull_only(id));
+        println!("DIRECT {}", hex(&encode_frame(&down).unwrap()));
+    }
+
+    /// Signs whatever it is sent with a test CA's kernel identity, for the run's callers and
+    /// the runner's trust alike. It returns at once unless the runner names a socket.
+    #[test]
+    #[ignore = "the rootful runner's signer"]
+    fn serve_the_rootful_signer() {
+        let Some(path) = std::env::var_os("MAKNAE_845_SIGNER") else {
+            return;
+        };
+        let rig = rig_in(Path::new(&input("MAKNAE_845_SIGNER_STATE")));
+        assert_eq!(rig.trust_domain(), TRUST_DOMAIN);
+        fs::write(input("MAKNAE_845_CA_OUT"), rig.ca_pem()).unwrap();
+        let path = PathBuf::from(path);
+        let _ = fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        eprintln!("signer on {}", path.display());
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let Some(ob) = maknae_launch::serve::read_blocking::<WireObligation>(&mut stream)
+            else {
+                continue;
+            };
+            let signed = rig.sign(ob);
+            let _ = stream.write_all(&encode_frame(&signed).unwrap());
+        }
+    }
 }

@@ -6,6 +6,9 @@
 #                                         (default: all three)
 #   installed_live.sh down               remove everything up made
 #   installed_live.sh selftest           prove the AVC check passes a silenced denial and fails another
+#   installed_live.sh rootful-up <test binary>   provision the rootful runner's suite (#845)
+#   installed_live.sh rootful-run [people|agents...]   run it as the person and as the agent
+#   installed_live.sh rootful-down       remove everything rootful-up made and restore the host
 set -euo pipefail
 export LC_ALL=C
 
@@ -319,7 +322,7 @@ run() {
       --ignored --test-threads=1 --nocapture --exact a_cold_store_pulls_and_verifies_the_signed_image || one=1
     as_person "$u" /usr/bin/env "${envs[@]}" MAKNAE_828_SEUSER="$se" MAKNAE_828_DOMAIN="$dom" "$libexec/installed_live" \
       --ignored --test-threads=1 --nocapture --skip a_cold_store_pulls_and_verifies_the_signed_image \
-      --skip serve_the_stand_in_kernel || one=1
+      --skip serve_the_stand_in_kernel --skip rootful:: || one=1
     as_person "$u" systemctl --user stop maknae-launch.service 2>/dev/null || :
     sleep 2
     journalctl -u "$kernel_unit" --since "$since" --no-pager | grep -q "admit $registry for uid $uid identity 8280abcd" \
@@ -357,10 +360,370 @@ down() {
   say "down: done"
 }
 
+r_state=/var/lib/installed-live-845
+r_libexec=/usr/local/libexec/installed-live-845
+r_run=/run/installed-live-845
+r_person="${MAKNAE_845_PERSON:-byeori}"
+r_agent=hobi
+r_other=t845o
+r_reg_user=t845reg
+r_reg_home=/var/lib/installed-live-845-registry
+r_kernel_unit=installed-live-845-kernel
+r_signer_unit=installed-live-845-signer
+r_registry_unit=installed-live-845-registry
+r_key=/etc/maknae-launch/keys/installed-live-845.pub
+r_foreign="/home/$r_other/sentinel-845-private/target"
+r_marker=installed-live-845
+
+el() { [ -f /etc/redhat-release ]; }
+r_podman() { podman --root "$r_state/store" --runroot "$r_state/runroot" --tmpdir "$r_state/tmp" "$@"; }
+r_anchor() { if el; then echo /etc/pki/ca-trust/source/anchors/installed-live-845.pem; else echo /usr/local/share/ca-certificates/installed-live-845.crt; fi; }
+r_update_trust() { if el; then update-ca-trust; else update-ca-certificates >/dev/null; fi; }
+r_runner() { case "$1" in people) echo maknae-tool-run.service ;; agents) echo maknae-tool-run-agent.service ;; *) die "no audience $1" ;; esac; }
+
+r_observe() {
+  cat <<OBS
+#!/bin/bash
+# The root side of the rootful suite's checks (#845): a fixed set of reads and acts, nothing else.
+set -euo pipefail
+export LC_ALL=C
+other=$r_other
+foreign=$r_foreign
+OBS
+  cat <<'OBS'
+fail() { echo "observe: $*" >&2; exit 2; }
+aud() { case "$1" in people) echo maknae-tool-run.service ;; agents) echo maknae-tool-run-agent.service ;; *) fail "no audience $1" ;; esac; }
+num() { [[ "$1" =~ ^[0-9]+$ ]] || fail "not a number: $1"; }
+under() { case "$(realpath -m "$1")" in /run/maknae-tool-run/*) ;; *) fail "$1 is not under /run/maknae-tool-run" ;; esac; }
+as_other() { runuser -u "$other" -- "$@"; }
+case "${1:-}" in
+  state)
+    unit="$(aud "$2")"; num "$3"; [[ "$4" =~ ^[0-9a-f]{32}$ ]] || fail "not an invocation: $4"
+    for pair in "run-dir:/run/maknae-tool-run/$2/$3/$4" "launch-root:/var/lib/maknae-tool-run/$2/$3/launches/$4"; do
+      if [ -e "${pair#*:}" ]; then echo "${pair%%:*} present"; else echo "${pair%%:*} absent"; fi
+    done
+    cg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/launches/$4"
+    if [ -d "$cg" ]; then
+      echo "cgroup present"
+      procs="$(find "$cg" -name cgroup.procs -exec cat {} + | tr '\n' ' ')"
+      echo "processes ${procs:-none}"
+    else
+      echo "cgroup absent"; echo "processes none"
+    fi ;;
+  relays)
+    num "$2"
+    left="$(pgrep -u "$2" -a -f 'maknae-confine|maknae-launch relay' || :)"
+    echo "${left:-none}" ;;
+  pull-port)
+    num "$2"
+    for pid in $(pgrep -u "$2" -f 'maknae-launch relay --listen-stdin --upstream' || :); do
+      ino="$(readlink "/proc/$pid/fd/0" 2>/dev/null | sed -n 's/^socket:\[\([0-9]*\)\]$/\1/p')"
+      [ -n "$ino" ] || continue
+      hexport="$(awk -v ino="$ino" '$4 == "0A" && $10 == ino { split($2, a, ":"); print a[2] }' /proc/net/tcp)"
+      [ -z "$hexport" ] || echo $((16#$hexport))
+    done ;;
+  other-proxy)
+    num "$2"
+    as_other /usr/bin/python3 -c '
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 10)
+s.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (sys.argv[2], sys.argv[2])).encode())
+print(s.recv(4096).decode(errors="replace").splitlines()[0])' "$2" "$3" ;;
+  other-connect)
+    under "$2"
+    as_other /usr/bin/python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.connect(sys.argv[1]); print("connected")
+except OSError as e:
+    print(e)' "$2" ;;
+  other-read) under "$2"; as_other cat "$2" 2>&1 || : ;;
+  ls) under "$2"; ls -lanR "$2" ;;
+  restart) systemctl restart "$(aud "$2")" ;;
+  group)
+    case "$2" in del) gpasswd -d "$3" "$4" >/dev/null ;; add) gpasswd -a "$3" "$4" >/dev/null ;; *) fail "group del|add" ;; esac
+    command -v sss_cache >/dev/null && sss_cache -E 2>/dev/null || : ;;
+  journal) case "$2" in maknae-tool-run.service|maknae-tool-run-agent.service) ;; *) fail "no runner unit $2" ;; esac; num "$3"; journalctl -u "$2" --since "@$3" -o cat --no-pager ;;
+  kernel) num "$2"; journalctl -u installed-live-845-kernel --since "@$2" -o cat --no-pager ;;
+  direct)
+    [[ "${2:-}" =~ ^[0-9a-f]+$ && "${3:-}" =~ ^[0-9a-f]{32}$ ]] || fail "direct <obligation hex> <id hex>"
+    num "${SUDO_UID:-}"; [ "$SUDO_UID" != 0 ] || fail "direct runs as its caller"
+    systemd-run --quiet --wait --pipe --collect -p User="$SUDO_UID" -p SELinuxContext=system_u:system_r:maknae_launch_t:s0 \
+      -E MAKNAE_845_AUDIENCE=agents -E MAKNAE_845_DIRECT_OB="$2" -E MAKNAE_845_DIRECT_ID="$3" \
+      /usr/local/libexec/installed-live-845/direct --ignored --exact rootful::serve_the_direct_client --nocapture --test-threads=1 </dev/null ;;
+  foreign) [ "$(ls -A "$foreign")" = foreign ] && cat "$foreign/foreign" || ls -lA "$foreign" ;;
+  *) fail "unknown: ${1:-}" ;;
+esac
+OBS
+}
+
+r_up() {
+  local bin="${1:?usage: rootful-up <test binary>}" ip digest u uid c site_orig agid
+  [ -x "$bin" ] || die "$bin is not an executable"
+  if el; then
+    rpm -q maknae maknae-launch >/dev/null || die "maknae and maknae-launch are not installed"
+    [ "$(getenforce)" = Enforcing ] || die "SELinux is not enforcing"
+  else
+    dpkg -s maknae maknae-launch >/dev/null 2>&1 || die "maknae and maknae-launch are not installed"
+  fi
+  for t in podman cosign openssl python3 setfacl ssh-keygen runuser; do command -v "$t" >/dev/null || die "$t is not installed"; done
+  id "$r_person" >/dev/null || die "the person $r_person does not exist"
+  [ ! -e "$r_state" ] || die "$r_state exists: run rootful-down first"
+  install -d -m 0700 "$r_state" "$r_state/tls" "$r_state/signer" "$r_state/tmp"
+  install -d -m 0755 "$r_run"
+  sysctl -n user.max_user_namespaces >"$r_state/sysctl.before"
+  if [ "$(cat "$r_state/sysctl.before")" != 0 ]; then sysctl -q -w user.max_user_namespaces=0; fi
+  say "user.max_user_namespaces: $(cat "$r_state/sysctl.before") before, $(sysctl -n user.max_user_namespaces) for the run"
+  ip="$(lan_ip)"; [ -n "$ip" ] || die "no LAN address"
+
+  tar --acls --xattrs -cpf "$r_state/etc-maknae.tar" -C /etc maknae
+  cp -a "$site" "$r_state/launch.yaml.orig"
+  for s in maknaed maknae-proxy; do systemctl is-active --quiet "$s" && touch "$r_state/$s.was-active" || :; done
+  systemctl stop maknaed
+  id -nG "$r_person" | tr ' ' '\n' | grep -qx maknae && touch "$r_state/person-in-maknae"
+
+  openssl req -x509 -newkey rsa:3072 -nodes -days 2 -subj /CN=installed-live-845-ca \
+    -keyout "$r_state/tls/ca.key" -out "$r_state/tls/ca.pem" 2>/dev/null
+  openssl req -newkey rsa:3072 -nodes -subj "/CN=$ip" -keyout "$r_state/tls/leaf.key" -out "$r_state/tls/leaf.csr" 2>/dev/null
+  printf 'subjectAltName=IP:%s\n' "$ip" >"$r_state/tls/ext"
+  openssl x509 -req -in "$r_state/tls/leaf.csr" -CA "$r_state/tls/ca.pem" -CAkey "$r_state/tls/ca.key" -CAcreateserial \
+    -days 2 -extfile "$r_state/tls/ext" -out "$r_state/tls/leaf.pem" 2>/dev/null
+  install -m 0644 "$r_state/tls/ca.pem" "$(r_anchor)"
+  r_update_trust
+
+  install -d -m 0755 "$r_libexec"
+  install -m 0755 "$bin" "$r_libexec/installed_live"
+  install -m 0755 "$bin" "$r_libexec/kernel"
+  install -m 0755 "$bin" "$r_libexec/direct"
+  r_observe >"$r_libexec/observe"; chmod 0755 "$r_libexec/observe"
+  r_podman pull -q "$registry_image" >/dev/null
+  r_podman pull -q "$curl_image" >/dev/null
+  c="$(r_podman create -q "$registry_image")"
+  r_podman export "$c" | tar -x -C "$r_state/tmp" bin/registry etc/docker/registry/config.yml
+  r_podman rm -f "$c" >/dev/null
+  install -m 0755 "$r_state/tmp/bin/registry" "$r_libexec/registry"
+  install -m 0644 "$r_state/tmp/etc/docker/registry/config.yml" "$r_libexec/registry.yml"
+  if el; then
+    restorecon -R "$r_libexec"
+    chcon -t maknaed_exec_t "$r_libexec/kernel"
+    chcon -t maknae_launch_exec_t "$r_libexec/direct"
+    if systemctl is-active --quiet fapolicyd; then
+      fapolicyd-cli --file add "$r_libexec" --trust-file installed-live-845 && fapolicyd-cli --update
+      touch "$r_state/fapolicyd"
+      trusted() { systemd-run -q --wait --collect -p User=nobody "$r_libexec/registry" --version >/dev/null 2>&1; }
+      for _ in $(seq 30); do trusted && break; sleep 1; done
+      trusted || die "fapolicyd does not trust $r_libexec yet"
+    fi
+  fi
+
+  id "$r_reg_user" >/dev/null 2>&1 && die "$r_reg_user exists already"
+  useradd -r -m -d "$r_reg_home" -s /usr/sbin/nologin "$r_reg_user"; echo "$r_reg_user" >>"$r_state/users"
+  install -d -o "$r_reg_user" -m 0700 "$r_reg_home/data"
+  install -o "$r_reg_user" -m 0600 "$r_state/tls/leaf.pem" "$r_state/tls/leaf.key" "$r_reg_home/"
+  systemd-run -q --unit="$r_registry_unit" -p User="$r_reg_user" \
+    -E REGISTRY_HTTP_ADDR="$ip:$port" -E REGISTRY_HTTP_TLS_CERTIFICATE="$r_reg_home/leaf.pem" \
+    -E REGISTRY_HTTP_TLS_KEY="$r_reg_home/leaf.key" -E REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY="$r_reg_home/data" \
+    "$r_libexec/registry" serve "$r_libexec/registry.yml"
+  for _ in $(seq 50); do curl -fsS "https://$ip:$port/v2/" >/dev/null 2>&1 && break; sleep 0.2; done
+  curl -fsS "https://$ip:$port/v2/" >/dev/null || die "the registry does not answer: $(journalctl -u "$r_registry_unit" -n 20 --no-pager)"
+  r_podman push -q --digestfile "$r_state/signed.digest" "$curl_image" "$ip:$port/t845/curl:1"
+  digest="$(cat "$r_state/signed.digest")"
+  (cd "$r_state" && COSIGN_PASSWORD='' cosign generate-key-pair --output-key-prefix cosign >/dev/null 2>&1)
+  # shellcheck disable=SC2046
+  COSIGN_PASSWORD='' cosign sign --yes --key "$r_state/cosign.key" $(cosign_flags) "$ip:$port/t845/curl@$digest" >/dev/null 2>&1 \
+    || die "cosign could not sign $ip:$port/t845/curl@$digest"
+  install -m 0644 "$r_state/cosign.pub" "$r_key"
+
+  systemd-run -q --unit="$r_signer_unit" -E MAKNAE_845_SIGNER="$r_run/signer.sock" \
+    -E MAKNAE_845_SIGNER_STATE="$r_state/signer" -E MAKNAE_845_CA_OUT="$r_run/ca.pem" \
+    "$r_libexec/installed_live" --ignored --exact rootful::serve_the_rootful_signer --nocapture --test-threads=1
+  for _ in $(seq 50); do [ -S "$r_run/signer.sock" ] && [ -s "$r_run/ca.pem" ] && break; sleep 0.2; done
+  [ -S "$r_run/signer.sock" ] || die "the signer did not start: $(journalctl -u "$r_signer_unit" -n 20 --no-pager)"
+  chmod 0644 "$r_run/ca.pem"
+  install -d -m 0750 -o root -g _maknae /etc/maknae/tls
+  for f in maknae-root-ca.crt maknae-int-ca.crt; do install -m 0640 -o root -g _maknae "$r_run/ca.pem" "/etc/maknae/tls/$f"; done
+  sed -i -E 's/^(  deployment_id:).*/\1 d/' /etc/maknae/maknae.yaml
+  grep -qx '  deployment_id: d' /etc/maknae/maknae.yaml || die "/etc/maknae/maknae.yaml did not take the deployment id"
+
+  agid="$(getent group maknae-agents | cut -d: -f3)"; [ -n "$agid" ] || die "the maknae-agents group does not exist"
+  if ! id "$r_agent" >/dev/null 2>&1; then
+    useradd --system -m -d "/var/lib/maknae-agents/$r_agent" -s /usr/sbin/nologin -c "Maknae agent $r_agent" "$r_agent"
+    touch "$r_state/agent-created"
+  fi
+  id -nG "$r_agent" | tr ' ' '\n' | grep -qx maknae-agents || { gpasswd -a "$r_agent" maknae-agents >/dev/null; touch "$r_state/agent-added"; }
+  uid="$(id -u "$r_agent")"
+  install -d -m 0750 -o root -g _maknae /etc/maknae/agents "/etc/maknae/agents/$r_agent"
+  printf 'agent_id: %s\naccount: %s\nuid: %s\napprole_mount: maknae-agent-approle\nrole_name: agent-%s\nrole_id: 845845cc-8450-4845-8845-845845845845\nbind_cidrs:\n  - %s/32\nrole: user\nsource: tpm2\n' \
+    "$r_agent" "$r_agent" "$uid" "$r_agent" "$ip" >"/etc/maknae/agents/$r_agent/enrollment.yaml"
+  printf -- '---\nagent_id: %s\nvault:\n  addr: "https://vault.installed-live-845.invalid:8200"\n  approle_mount: maknae-agent-approle\n  role_id: 845845cc-8450-4845-8845-845845845845\n  pki_int_mount: maknae-pki-int\n  plane_key: ecdsa-p384-sha384\n  kv_mount: maknae-kv\n  agent_prefix: maknae/agents\ntrust_domain: d\nagent_socket_path: /run/maknae-agent/maknaed.sock\nprompt_max_bytes: 1048576\nprovider:\n  provider: openai\n  model: installed-live-845\n  key:\n    subpath: openai\n    field: api_key\n  context_tokens: 512000\npersona: admin\n' \
+    "$r_agent" >"/etc/maknae/agents/$r_agent/agent.yaml"
+  printf 'schema_version: 1\ntaskers: ["%s"]\nactions:\n  allow:\n    - "fs.*"\n' "$r_person" >"/etc/maknae/agents/$r_agent/policy.yaml"
+  chown root:_maknae /etc/maknae/agents/"$r_agent"/*.yaml; chmod 0640 /etc/maknae/agents/"$r_agent"/*.yaml
+  setfacl -m "u:$r_agent:rx" /etc/maknae /etc/maknae/tls /etc/maknae/agents "/etc/maknae/agents/$r_agent"
+  setfacl -m "u:$r_agent:r" /etc/maknae/tls/maknae-root-ca.crt /etc/maknae/tls/maknae-int-ca.crt \
+    "/etc/maknae/agents/$r_agent/enrollment.yaml" "/etc/maknae/agents/$r_agent/agent.yaml"
+  if el; then restorecon -RF /etc/maknae; fi
+
+  id "$r_other" >/dev/null 2>&1 && die "$r_other exists already"
+  useradd -m "$r_other"; echo "$r_other" >>"$r_state/users"
+  install -d -o "$r_other" -g "$r_other" -m 0700 "/home/$r_other/sentinel-845-private"
+  install -d -o "$r_other" -g "$r_other" -m 0755 "$r_foreign"
+  echo sentinel-845-foreign >"$r_foreign/foreign"; chown "$r_other:" "$r_foreign/foreign"
+
+  ssh-keygen -q -t ecdsa -b 384 -N '' -C "$r_marker" -f "$r_state/ssh"
+  u="$(getent passwd "$r_person" | cut -d: -f6)"
+  install -d -m 0700 -o "$r_person" -g "$(id -g "$r_person")" "$u/.ssh"
+  cat "$r_state/ssh.pub" >>"$u/.ssh/authorized_keys"
+  chown "$r_person:" "$u/.ssh/authorized_keys"; chmod 0600 "$u/.ssh/authorized_keys"
+  if [ -e "$u/.maknae" ] && [ ! -e "$u/.maknae/.installed-live-828" ]; then mv "$u/.maknae" "$u/.maknae.pre-845"; touch "$r_state/person-maknae-moved"; fi
+  if el; then restorecon -RF "$u/.ssh"; fi
+
+  sed -e 's/^  sbom: true$/  sbom: false/' -e 's/^  allow_unencrypted: false$/  allow_unencrypted: true/' \
+      -e 's/^  mode: rootless$/  mode: rootful/' -e '/^  rootful_acknowledged:/d' \
+      -e "s|^  keys: \[\]\$|  keys:\n    - path: $r_key\n      format: cosign|" "$r_state/launch.yaml.orig" >"$site"
+  grep -q '^  mode: rootful$' "$site" || sed -i 's/^runtime:$/runtime:\n  mode: rootful/' "$site"
+  for want in "path: $r_key" '  allow_unencrypted: true' '  mode: rootful'; do grep -q -- "$want" "$site" || die "$site did not take '$want'"; done
+  if el; then restorecon "$site" "$r_key"; fi
+
+  getent passwd _maknae >/dev/null || die "the _maknae account does not exist"
+  systemd-run -q --unit="$r_kernel_unit" -p User=_maknae -p SupplementaryGroups=_maknae-proxy \
+    -p RuntimeDirectory=maknae -p RuntimeDirectoryMode=0751 -p RuntimeDirectoryPreserve=yes \
+    -E MAKNAE_828_KERNEL_SOCKET="$kernel_socket" -E MAKNAE_828_REGISTRY="$ip:$port" -E MAKNAE_845_HOLD_MS=2000 \
+    -E MAKNAE_828_KERNEL_GID="$(getent group _maknae-proxy | cut -d: -f3)" \
+    "$r_libexec/kernel" --ignored --exact serve_the_stand_in_kernel --nocapture --test-threads=1
+  for _ in $(seq 50); do [ -S "$kernel_socket" ] && break; sleep 0.2; done
+  [ -S "$kernel_socket" ] || die "the stand-in kernel did not bind $kernel_socket: $(journalctl -u "$r_kernel_unit" -n 20 --no-pager)"
+  systemctl restart maknae-proxy
+  for _ in $(seq 50); do ss -ltn 'sport = :9797' | grep -q 9797 && break; sleep 0.2; done
+  ss -ltn 'sport = :9797' | grep -q 9797 || die "maknae-proxy is not listening: $(journalctl -u maknae-proxy -n 20 --no-pager)"
+
+  printf '%s ALL=(root) NOPASSWD: %s/observe\n%s ALL=(root) NOPASSWD: %s/observe\n' \
+    "$r_person" "$r_libexec" "$r_agent" "$r_libexec" >/etc/sudoers.d/installed-live-845
+  chmod 0440 /etc/sudoers.d/installed-live-845
+  visudo -cq -f /etc/sudoers.d/installed-live-845 || die "the sudoers drop-in does not parse"
+
+  systemctl stop maknae-tool-run.service maknae-tool-run-agent.service
+  systemctl start maknae-tool-run.socket maknae-tool-run-agent.socket
+  if [ ! -d "/etc/systemd/system/maknae-launch@$uid.service.d" ]; then
+    install -d -m 0755 "/etc/systemd/system/maknae-launch@$uid.service.d"
+    printf '[Service]\nReadWritePaths=%s\nEnvironment="MAKNAE_LAUNCH_FLAGS=--no-idle-exit --agent %s"\n' \
+      "$(getent passwd "$r_agent" | cut -d: -f6)" "$r_agent" >"/etc/systemd/system/maknae-launch@$uid.service.d/installed-live-845.conf"
+    touch "$r_state/agent-dropin"
+    systemctl daemon-reload
+  fi
+  systemctl reset-failed "maknae-launch@$uid.service" 2>/dev/null || :
+  systemctl restart "maknae-launch@$uid.service" || die "the agent's helper did not start: $(journalctl -u "maknae-launch@$uid.service" -n 20 --no-pager)"
+  touch "$r_state/agent-helper"
+  {
+    echo "MAKNAE_845_IMAGE=$ip:$port/t845/curl@$digest"
+    echo "MAKNAE_845_REGISTRY=$ip:$port"
+    echo "MAKNAE_845_PROXY=127.0.0.1:9797"
+    echo "MAKNAE_845_LAN=$ip"
+    echo "MAKNAE_845_FOREIGN=$r_foreign"
+  } >"$r_state/env"
+  say "rootful-up: $(tr '\n' ' ' <"$r_state/env")"
+}
+
+r_suite() { # $1=audience
+  local aud="$1" account envs=() line
+  while IFS= read -r line; do envs+=("$line"); done <"$r_state/env"
+  case "$aud" in
+    people)
+      account="$r_person"
+      ssh -q -i "$r_state/ssh" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+        -o UserKnownHostsFile="$r_state/known_hosts" "$account@127.0.0.1" \
+        "$(printf '%q ' /usr/bin/env "${envs[@]}" MAKNAE_845_AUDIENCE=people MAKNAE_845_ACCOUNT="$account" \
+          "$r_libexec/installed_live" --ignored --test-threads=1 --nocapture rootful:: --skip rootful::serve_)" </dev/null ;;
+    agents)
+      account="$r_agent"
+      (cd / && runuser -u "$account" -- /usr/bin/env "${envs[@]}" MAKNAE_845_AUDIENCE=agents MAKNAE_845_ACCOUNT="$account" \
+        "$r_libexec/installed_live" --ignored --test-threads=1 --nocapture rootful:: --skip rootful::serve_) ;;
+    *) die "no audience $aud" ;;
+  esac
+}
+
+r_run_all() {
+  local aud rc=0 one start pol="" seen failed=""
+  [ -f "$r_state/env" ] || die "run rootful-up first"
+  if el; then
+    pol="$r_state/policy"; cp "$(policy_file)" "$pol"
+    trap 'semodule -B; say "dontaudit restored"' EXIT
+    trap 'exit 130' INT TERM
+    semodule -DB
+  fi
+  [ "$#" -gt 0 ] || set -- people agents
+  for aud in "$@"; do
+    start="$(date +%x) $(date +%T)"
+    say "== $aud from $start"
+    one=0
+    r_suite "$aud" || one=1
+    if el; then seen="$(window "$start" "$pol")" || one=1; echo "$seen"; fi
+    [ "$one" = 0 ] && say "== $aud: pass" || { say "== $aud: FAIL"; failed="$failed $aud"; rc=1; }
+  done
+  [ "$rc" = 0 ] && say "rootful-run: pass" || say "rootful-run: FAIL:$failed"
+  return "$rc"
+}
+
+r_down() {
+  local u uid before home
+  systemctl stop "$r_kernel_unit" "$r_signer_unit" "$r_registry_unit" 2>/dev/null || :
+  systemctl reset-failed "$r_kernel_unit" "$r_signer_unit" "$r_registry_unit" 2>/dev/null || :
+  rm -f "$kernel_socket"
+  uid="$(id -u "$r_agent" 2>/dev/null || :)"
+  [ -f "$r_state/agent-helper" ] && [ -n "$uid" ] && { systemctl stop "maknae-launch@$uid.service" || :; systemctl reset-failed "maknae-launch@$uid.service" 2>/dev/null || :; }
+  if [ -f "$r_state/agent-dropin" ] && [ -n "$uid" ]; then
+    rm -rf "/etc/systemd/system/maknae-launch@$uid.service.d"; systemctl daemon-reload
+  fi
+  home="$(getent passwd "$r_person" | cut -d: -f6)"
+  runuser -u "$r_person" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$r_person")" systemctl --user stop maknae-launch.service 2>/dev/null || :
+  systemctl stop maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || :
+  for u in "$(id -u "$r_person")" $uid; do
+    rm -rf "/var/lib/maknae-tool-run/people/$u" "/var/lib/maknae-tool-run/agents/$u" \
+      "/run/maknae-tool-run/people/$u" "/run/maknae-tool-run/agents/$u"
+  done
+  if [ -f "$r_state/etc-maknae.tar" ]; then rm -rf /etc/maknae; tar --acls --xattrs -xpf "$r_state/etc-maknae.tar" -C /etc; fi
+  [ -f "$r_state/launch.yaml.orig" ] && cp -a "$r_state/launch.yaml.orig" "$site"
+  rm -f "$r_key" /etc/sudoers.d/installed-live-845 "$(r_anchor)"; r_update_trust
+  if el; then restorecon -RF /etc/maknae "$site" 2>/dev/null || :; fi
+  [ -f "$r_state/fapolicyd" ] && { fapolicyd-cli --file delete "$r_libexec" --trust-file installed-live-845 || :; fapolicyd-cli --update || :; }
+  if [ -n "$home" ] && [ -f "$home/.ssh/authorized_keys" ]; then sed -i "/ $r_marker\$/d" "$home/.ssh/authorized_keys"; fi
+  if [ -n "$home" ] && [ -e "$home/.maknae/.installed-live-828" ]; then rm -rf "$home/.maknae"; fi
+  [ -f "$r_state/person-maknae-moved" ] && mv "$home/.maknae.pre-845" "$home/.maknae"
+  [ -n "$home" ] && rm -rf "$home/installed-live-845"
+  [ -f "$r_state/person-in-maknae" ] && { id -nG "$r_person" | tr ' ' '\n' | grep -qx maknae || gpasswd -a "$r_person" maknae >/dev/null; }
+  if [ -n "$uid" ]; then
+    rm -rf "$(getent passwd "$r_agent" | cut -d: -f6)/installed-live-845"
+    [ -f "$r_state/agent-added" ] && gpasswd -d "$r_agent" maknae-agents >/dev/null || :
+    [ -f "$r_state/agent-created" ] || { id -nG "$r_agent" | tr ' ' '\n' | grep -qx maknae-agents || gpasswd -a "$r_agent" maknae-agents >/dev/null; }
+    [ -f "$r_state/agent-created" ] && { userdel -r "$r_agent" 2>/dev/null || say "$r_agent was not removed"; }
+  fi
+  if [ -f "$r_state/users" ]; then
+    while IFS= read -r u; do
+      pkill -u "$u" 2>/dev/null || :
+      userdel -r "$u" 2>/dev/null || say "$u was not removed"
+    done <"$r_state/users"
+  fi
+  if [ -f "$r_state/maknae-proxy.was-active" ]; then systemctl restart maknae-proxy || :; else systemctl stop maknae-proxy || :; fi
+  [ -f "$r_state/maknaed.was-active" ] && { systemctl start maknaed || say "maknaed did not start again"; }
+  if [ -f "$r_state/sysctl.before" ]; then
+    before="$(cat "$r_state/sysctl.before")"
+    [ "$(sysctl -n user.max_user_namespaces)" = "$before" ] || sysctl -q -w user.max_user_namespaces="$before"
+    say "user.max_user_namespaces: $(sysctl -n user.max_user_namespaces) (it was $before)"
+  fi
+  [ -d "$r_state/store" ] && { r_podman rmi -a -f >/dev/null 2>&1 || :; }
+  rm -rf "$r_libexec" "$r_run" "$r_state"
+  if el; then semodule -B; fi
+  say "rootful-down: done"
+}
+
 case "${1:-}" in
   up) shift; up "$@" ;;
   run) shift; run "$@" ;;
   down) down ;;
   selftest) selftest ;;
-  *) die "usage: $0 up <test binary> | run [user...] | down | selftest" ;;
+  rootful-up) shift; r_up "$@" ;;
+  rootful-run) shift; r_run_all "$@" ;;
+  rootful-down) r_down ;;
+  *) die "usage: $0 up <test binary> | run [user...] | down | selftest | rootful-up <test binary> | rootful-run [people|agents...] | rootful-down" ;;
 esac
