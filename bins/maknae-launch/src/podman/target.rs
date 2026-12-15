@@ -651,8 +651,7 @@ impl Launch {
                 .await
                 .is_err()
             {
-                let _ = relay.kill();
-                let _ = relay.wait().await;
+                ended(Some(relay), self.say, &self.dir).await;
             }
         }
         if let Some(mut child) = self.child.take() {
@@ -841,10 +840,14 @@ async fn ready(relay: &mut Box<dyn ExecChild>, cut: &CutHandle) -> Result<(), Ta
     }
 }
 
-async fn ended(relay: Option<Box<dyn ExecChild>>) {
+async fn ended(relay: Option<Box<dyn ExecChild>>, say: fn(&str), dir: &Path) {
     if let Some(mut relay) = relay {
-        let _ = relay.kill();
-        let _ = relay.wait().await;
+        if let Err(e) = relay.kill() {
+            say(&format!(
+                "maknae-launch: error: the relay of {dir:?} refused its kill: {e}"
+            ));
+        }
+        let _ = tokio::time::timeout(RM_TIMEOUT, relay.wait()).await;
     }
 }
 
@@ -1132,9 +1135,11 @@ impl<L: LaunchLayout> Podman<L> {
             }
             (Err(e), _) | (_, Err(e)) => Err(e),
         };
-        ended(pull.relay).await;
-        if let Some(leaf) = pull.cgroup {
+        if let Some(leaf) = &pull.cgroup {
             let _ = leaf.kill();
+        }
+        ended(pull.relay, self.say, dir).await;
+        if let Some(leaf) = pull.cgroup {
             let _ = leaf.remove_subtree();
         }
         pulled
@@ -4489,6 +4494,7 @@ mod tests {
     struct Relayed {
         started: Mutex<Vec<(String, SocketAddrV4, String)>>,
         kills: Arc<std::sync::atomic::AtomicUsize>,
+        refuse: std::sync::atomic::AtomicBool,
     }
 
     struct FakeRelays(Arc<Relayed>);
@@ -4496,6 +4502,7 @@ mod tests {
     struct ReadyChild {
         said: bool,
         killed: bool,
+        refuse: bool,
         kills: Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -4510,8 +4517,11 @@ mod tests {
         }
 
         fn kill(&mut self) -> io::Result<()> {
-            self.killed = true;
             self.kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.refuse {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            self.killed = true;
             Ok(())
         }
 
@@ -4569,6 +4579,7 @@ mod tests {
             Ok(Box::new(ReadyChild {
                 said: false,
                 killed: false,
+                refuse: self.0.refuse.load(std::sync::atomic::Ordering::SeqCst),
                 kills: Arc::clone(&self.0.kills),
             }))
         }
@@ -5155,6 +5166,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_relay_that_refuses_its_kill_is_journalled_and_does_not_hold_the_launch() {
+        let f = rootful_bench(130);
+        f.relayed
+            .refuse
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let b = &f.b;
+        let r = b.request(&proxied(), false);
+        let started = tokio::time::timeout(Duration::from_secs(3600), b.start(&r)).await;
+        let mut running = started.expect("the pull's relay held the launch").unwrap();
+        let pull_leaf = format!("{}/{PULL_CGROUP}", b.launch_cgroup());
+        let calls = b.cgroup.calls();
+        let pos = |c: CgroupCall| calls.iter().position(|x| *x == c).unwrap();
+        assert!(
+            pos(CgroupCall::Kill(pull_leaf.clone())) < pos(CgroupCall::RemoveSubtree(pull_leaf))
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(3600), running.kill()).await;
+        assert!(ended.is_ok(), "the tool's relay held the end");
+        let refused: Vec<String> = said_for(&b.hex())
+            .into_iter()
+            .filter(|l| l.contains("refused its kill"))
+            .collect();
+        assert_eq!(refused.len(), 2, "{:?}", said_for(&b.hex()));
+        b.assert_ended();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_rootful_pull_relay_that_never_readies_refuses_before_the_pull() {
         struct Silent;
         impl Relays for Silent {
@@ -5167,6 +5204,7 @@ mod tests {
                 Ok(Box::new(ReadyChild {
                     said: true,
                     killed: false,
+                    refuse: false,
                     kills: Arc::default(),
                 }))
             }
