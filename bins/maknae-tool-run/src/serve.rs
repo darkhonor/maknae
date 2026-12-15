@@ -873,6 +873,15 @@ mod tests {
     }
 
     #[test]
+    fn the_helper_waits_out_the_runners_longest_admission() {
+        let longest = 3 * crate::admit::LOOKUP_BOUND + LAUNCH_IO_TIMEOUT;
+        assert!(
+            longest < maknae_launch::forward::RUNNER_REPLY_WITHIN,
+            "{longest:?} of lookups and frames is not inside the helper's reply bound"
+        );
+    }
+
+    #[test]
     fn the_admission_and_its_deadline_each_claim_it_once_and_the_other_yields() {
         let accepted = Admitting::default();
         assert!(accepted.accept());
