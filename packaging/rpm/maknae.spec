@@ -488,6 +488,7 @@ if [ $1 -eq 0 ]; then
     done
     systemctl stop 'maknae-launch@*.service' || rc=1
     systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service || rc=1
+    rm -f /var/lib/maknae-tool-run/sockets-enabled
     left="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'maknae-launch@*.service')" || rc=1
     left="$(printf '%%s\n' "$left" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-launch@/) {printf "%%s%%s", s, $i; s=" "; break}}')$people"
     if [ "$rc" -ne 0 ] || [ -n "$left" ]; then
@@ -506,11 +507,15 @@ if selinuxenabled && ! semodule -l | grep -qx maknae_launch; then
 fi
 rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 9798 relay 2>/dev/null || rc=$?
 [ "$rc" -eq 0 ] || echo "maknae-launch: tcp/9798 is not labeled maknae_relay_port_t (exit $rc); a proxied launch cannot bind its relay until it is" >&2
-restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch %{_libexecdir}/maknae/maknae-confine %{_libexecdir}/maknae/maknae-tool-run /run/maknae-tool /run/maknae-tool-run %{_localstatedir}/lib/maknae-tool-run 2>/dev/null || :
-if [ $1 -eq 1 ]; then
+if [ ! -e /var/lib/maknae-tool-run/sockets-enabled ]; then
     systemctl daemon-reload || echo "maknae-launch: systemctl daemon-reload failed; run it by hand" >&2
-    systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket || echo "maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+    if systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket; then
+        mkdir -p /var/lib/maknae-tool-run && : >/var/lib/maknae-tool-run/sockets-enabled
+    else
+        echo "maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+    fi
 fi
+restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch %{_libexecdir}/maknae/maknae-confine %{_libexecdir}/maknae/maknae-tool-run /run/maknae-tool /run/maknae-tool-run %{_localstatedir}/lib/maknae-tool-run 2>/dev/null || :
 
 %postun -n maknae-launch
 if [ $1 -ge 1 ]; then

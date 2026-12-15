@@ -317,12 +317,24 @@ unrun='disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-
 runner() {
   local l="$1" s="$2" erase="$3" inst="$4" first="$5" again="$6" post="$7" rc; shift 7
   local up=(); for a in "$@"; do [ "$a" = - ] && up+=("") || up+=("$a"); done
+  rm -rf -- "${root:?}/var/lib/maknae-tool-run"
   rc=0; run "$inst" $first || rc=$?
   [ "$rc" -eq 0 ] && called "$sockets" \
     && ok "$l: a first install enables both runner sockets" || bad "$l: runner sockets -> rc=$rc calls='$(calls)' err='$(err)'"
   rc=0; run "$inst" $again || rc=$?
   [ "$rc" -eq 0 ] && ! called "$sockets" \
     && ok "$l: an upgrade leaves the runner sockets as the site set them" || bad "$l: upgrade sockets -> rc=$rc calls='$(calls)'"
+  rm -rf -- "${root:?}/var/lib/maknae-tool-run"
+  rc=0; run "$inst" $again || rc=$?
+  [ "$rc" -eq 0 ] && called "$sockets" \
+    && ok "$l: an upgrade from a version without the runner enables both runner sockets" || bad "$l: pre-runner upgrade sockets -> rc=$rc calls='$(calls)' err='$(err)'"
+  rm -rf -- "${root:?}/var/lib/maknae-tool-run"
+  rc=0; SC_FAIL="$sockets" run "$inst" $first || rc=$?
+  [ "$rc" -eq 0 ] && grep -q 'runner sockets are not enabled' "$scratch/err" \
+    && ok "$l: sockets that do not enable are named and do not fail the install" || bad "$l: failed sockets -> rc=$rc err='$(err)'"
+  rc=0; run "$inst" $again || rc=$?
+  [ "$rc" -eq 0 ] && called "$sockets" \
+    && ok "$l: the next upgrade enables the sockets that did not enable" || bad "$l: failed sockets retried -> rc=$rc calls='$(calls)'"
   rc=0; run "$post" "${up[@]}" || rc=$?
   [ "$rc" -eq 0 ] && called "$runners" \
     && ok "$l: an upgrade try-restarts both runners" || bad "$l: runner upgrade -> rc=$rc calls='$(calls)' err='$(err)'"
@@ -332,6 +344,9 @@ runner() {
   rc=0; run "$s" "$erase" || rc=$?
   [ "$rc" -eq 0 ] && called "$unrun" \
     && ok "$l: erase stops and disables both runners and their sockets" || bad "$l: runner erase -> rc=$rc calls='$(calls)' err='$(err)'"
+  rc=0; run "$inst" $again || rc=$?
+  [ "$rc" -eq 0 ] && called "$sockets" \
+    && ok "$l: a reinstall after a remove enables both runner sockets" || bad "$l: reinstall sockets -> rc=$rc calls='$(calls)' err='$(err)'"
   rc=0; SC_FAIL="$unrun" run "$s" "$erase" || rc=$?
   [ "$rc" -ne 0 ] && grep -q 'did not stop' "$scratch/err" \
     && ok "$l: a runner that does not stop aborts the erase" || bad "$l: failed runner stop -> rc=$rc calls='$(calls)' err='$(err)'"
@@ -433,7 +448,11 @@ mutant no-person-mask-template-unmask "/if \[ -n \"\$unmasked\" \]; then/,/exit 
 mutant no-person-mask-reload '/if \[ -n "\$unmasked" \]; then/,/exit 1/{/daemon-reload || :/d;}' 'unmasked person unit'
 mutant no-person-probe-reload '/^ *unmasked=""$/,/^ *done$/{/daemon-reload || rc=1/d;}' 'person mask probe'
 mutant no-runner-sockets 's/systemctl enable --now maknae-tool-run.socket/: enable/' 'runner sockets'
-mutant sockets-on-upgrade 's/if \[ \$1 -eq 1 \]; then/if true; then/; s/if \[ -z "\${2:-}" \]; then/if true; then/' 'upgrade sockets'
+mutant sockets-on-upgrade 's/if \[ ! -e \/var\/lib\/maknae-tool-run\/sockets-enabled \]; then/if true; then/' 'upgrade sockets'
+mutant no-sockets-marker 's/&& : >\/var\/lib\/maknae-tool-run\/sockets-enabled/\&\& :/' 'upgrade sockets'
+mutant marker-kept-on-erase 's/rm -f \/var\/lib\/maknae-tool-run\/sockets-enabled/:/' 'reinstall sockets'
+mutant marker-on-failed-enable 's/if systemctl enable --now \(.*\); then/systemctl enable --now \1 || :; if true; then/' 'failed sockets retried'
+mutant sockets-on-first-only 's/if \[ ! -e \/var\/lib\/maknae-tool-run\/sockets-enabled \]; then/if [ -z "${2:-}" ] \&\& [ "${1:-}" != 2 ]; then/' 'pre-runner upgrade sockets'
 mutant no-runner-restart 's/systemctl try-restart maknae-tool-run.service/: try-restart/' 'runner upgrade'
 mutant no-runner-stop 's/systemctl disable --now maknae-tool-run.socket/: disable/' 'runner erase'
 mutant swallowed-runner-stop 's/\(maknae-tool-run-agent.service\) || rc=1/\1 || :/' 'failed runner stop'

@@ -41,6 +41,7 @@ async fn a_relay_runs_in_the_launchs_cgroup_as_the_callers_uid() {
             gid: NOBODY,
         },
         "127.0.0.1:9".parse().unwrap(),
+        None,
     );
     assert_eq!(spec.program, Program::Setpriv);
     let at = spec.args.iter().position(|a| a == "--").unwrap();

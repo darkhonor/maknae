@@ -245,7 +245,7 @@ grep -q "^Depends: maknae (= ${DEBVER})," "$LAUNCH_ROOT/DEBIAN/control" || {
 install -m 0755 "$LAUNCH/deb/postinst" "$LAUNCH_ROOT/DEBIAN/postinst"
 install -m 0755 "$LAUNCH/deb/prerm"    "$LAUNCH_ROOT/DEBIAN/prerm"
 install -m 0755 "$LAUNCH/deb/postrm"   "$LAUNCH_ROOT/DEBIAN/postrm"
-printf '%s\n' /etc/maknae-launch/launch.yaml /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run > "$LAUNCH_ROOT/DEBIAN/conffiles"
+printf '%s\n' /etc/maknae-launch/launch.yaml /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run /etc/apparmor.d/maknae-tool-relay > "$LAUNCH_ROOT/DEBIAN/conffiles"
 
 for b in $LAUNCH_BINS; do
     at="$LAUNCH_ROOT$(packaged_dir "$LAUNCH/packaged-binaries.txt" "$b")/$b"
@@ -270,6 +270,8 @@ for u in maknae-tool-run maknae-tool-run-agent; do
 done
 install -D -m 0644 "$LAUNCH/deb/apparmor/usr.libexec.maknae.maknae-tool-run" \
     "$LAUNCH_ROOT/etc/apparmor.d/usr.libexec.maknae.maknae-tool-run"
+install -D -m 0644 "$LAUNCH/deb/apparmor/maknae-tool-relay" \
+    "$LAUNCH_ROOT/etc/apparmor.d/maknae-tool-relay"
 install -d -m 0755 "$LAUNCH_ROOT/etc/maknae-launch" "$LAUNCH_ROOT/etc/maknae-launch/keys"
 install -m 0644 "$LAUNCH/deb/launch.yaml" "$LAUNCH_ROOT/etc/maknae-launch/launch.yaml"
 install -D -m 0644 "$HERE/copyright" "$LAUNCH_ROOT/usr/share/doc/maknae-launch/copyright"

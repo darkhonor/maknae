@@ -5305,6 +5305,23 @@ expect_no_leak "leak/packaged-binaries"       "$here/packaged-binaries.sh"
 expect_no_leak "leak/packaging-sets"          bash "$here/tests/packaging-sets/run.sh"
 expect_no_leak "leak/launch-instances"        bash "$here/tests/launch-instances/run.sh"
 
+# REJECT: a type selinux-launch-policy queries is missing from the policy; `set -e` used to end
+# the run there with no FAIL line. Needs root: the gate builds into a copy of the host's store.
+if [ "$(id -u)" -ne 0 ] || ! command -v sesearch >/dev/null 2>&1 || [ ! -f /usr/share/selinux/devel/Makefile ]; then
+  echo "neg-skip: [selinux-launch-policy/a-missing-type-is-named] needs root, sesearch and selinux-policy-devel"
+  skipped=$((skipped+1))
+else
+  fx_sl="$(mktemp -d -p "$NC_TMP")"
+  mkdir -p "$fx_sl/ci/gates/tests/selinux-launch-policy" "$fx_sl/packaging/common" "$fx_sl/packaging/launch"
+  cp "$here/tests/selinux-launch-policy/run.sh" "$fx_sl/ci/gates/tests/selinux-launch-policy/"
+  for f in common/maknae.te common/maknae.fc launch/maknae_launch.te launch/maknae_launch.fc launch/maknae_launch.if; do
+    sed 's/maknae_tool_relay_t/maknae_tool_relayx_t/g' "$here/../../packaging/$f" >"$fx_sl/packaging/$f"
+  done
+  expect_reject_because "selinux-launch-policy/a-missing-type-is-named" \
+    "maknae_tool_relay_t:process transition; a type, class or permission is missing from the policy" \
+    bash "$fx_sl/ci/gates/tests/selinux-launch-policy/run.sh"
+fi
+
 # ---- mutation-oracle: the mutation run's oracle beyond its exit status -------
 # #301: an all-unviable `cargo mutants` run exits 0, so coverage-tiers.sh — whose
 # only oracle was that status — passed the zero-missed contract having tested

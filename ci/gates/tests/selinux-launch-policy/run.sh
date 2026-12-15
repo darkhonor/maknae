@@ -2,6 +2,7 @@
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../../../.." && pwd)"
 die() { echo "FAIL: selinux-launch-policy: $*"; exit 1; }
+trap 'echo "FAIL: selinux-launch-policy: line $LINENO: $BASH_COMMAND exited $?"' ERR
 
 [ "$(id -u)" = 0 ] || die "run as root: the scratch store is a copy of /var/lib/selinux"
 for t in make semodule sesearch seinfo matchpathcon; do command -v "$t" >/dev/null || die "$t is not installed"; done
@@ -49,7 +50,7 @@ out="$(install "$scratch/clean" 0)" || die "the module does not install into the
 pol="$(ls "$root/etc/selinux/$store/policy/policy."* | sort -V | tail -1)"
 [ -f "$pol" ] || die "the scratch store wrote no binary policy"
 
-want_types='maknae_confine_exec_t maknae_launch_etc_t maknae_launch_exec_t maknae_launch_runtime_t maknae_launch_sock_t maknae_launch_state_t maknae_launch_t maknae_launch_tmpfs_t maknae_launch_user_runtime_t maknae_launch_user_sock_t maknae_launch_user_state_t maknae_launch_user_t maknae_relay_port_t maknae_tool_relay_sock_t maknae_tool_relay_t maknae_tool_run_agent_sock_t maknae_tool_run_exec_t maknae_tool_run_runtime_t maknae_tool_run_sock_t maknae_tool_run_t maknae_tool_run_var_lib_t'
+want_types='maknae_confine_exec_t maknae_launch_etc_t maknae_launch_exec_t maknae_launch_runtime_t maknae_launch_sock_t maknae_launch_state_t maknae_launch_t maknae_launch_tmpfs_t maknae_launch_user_runtime_t maknae_launch_user_sock_t maknae_launch_user_state_t maknae_launch_user_t maknae_relay_port_t maknae_tool_relay_sock_t maknae_tool_relay_t maknae_tool_run_agent_sock_t maknae_tool_run_exec_t maknae_tool_run_runtime_t maknae_tool_run_sock_t maknae_tool_run_t maknae_tool_run_var_lib_t maknae_tool_run_volume_t'
 got_types="$(seinfo "$pol" -t | awk '$1 ~ /^maknae_(launch|relay|confine|tool_run|tool_relay)/ {print $1}' | sort | tr '\n' ' ' | sed 's/ $//')"
 [ "$got_types" = "$want_types" ] && ok "the module declares exactly: $want_types" \
   || bad "the module's types are '$got_types', not '$want_types'"
@@ -59,11 +60,12 @@ done
 seinfo "$pol" -a port_type -x | grep -w maknae_relay_port_t >/dev/null && ok "maknae_relay_port_t is a port type" \
   || bad "maknae_relay_port_t is not a port type"
 
-reach() { # $1=source $2=target $3=class $4=perm
-  sesearch "$pol" -A -s "$1" -t "$2" -c "$3" -p "$4"
+reach() { # $1=source $2=target $3=class $4=perm; sets r
+  r="$(sesearch "$pol" -A -s "$1" -t "$2" -c "$3" -p "$4" 2>&1)" \
+    || die "sesearch cannot query $1 $2:$3 $4; a type, class or permission is missing from the policy: $r"
 }
-has() { [ -n "$(reach "$@" | grep -v ' \[ ')" ] && ok "allow $1 $2:$3 $4" || bad "no unconditional allow $1 $2:$3 $4"; }
-never() { local r; r="$(reach "$@")"; [ -z "$r" ] && ok "nothing allows $1 $2:$3 $4" || bad "$1 $2:$3 $4 is allowed: $(echo $r)"; }
+has() { reach "$@"; [ -n "$(grep -v ' \[ ' <<<"$r")" ] && ok "allow $1 $2:$3 $4" || bad "no unconditional allow $1 $2:$3 $4"; }
+never() { reach "$@"; [ -z "$r" ] && ok "nothing allows $1 $2:$3 $4" || bad "$1 $2:$3 $4 is allowed: $(echo $r)"; }
 
 has maknae_agentd_t maknae_launch_runtime_t dir search
 has maknae_agentd_t maknae_launch_sock_t sock_file write
@@ -165,7 +167,8 @@ done
 for p in create unlink setattr getattr; do has maknae_launch_user_t maknae_launch_user_sock_t sock_file "$p"; done
 for p in create write unlink; do never maknae_launch_user_t maknae_launch_sock_t sock_file "$p"; done
 for p in create write unlink; do never maknae_launch_t maknae_launch_user_sock_t sock_file "$p"; done
-[ -z "$(reach maknae_launch_user_t maknae_agentd_t fd use | grep -v ' \[ ')" ] \
+reach maknae_launch_user_t maknae_agentd_t fd use
+[ -z "$(grep -v ' \[ ' <<<"$r")" ] \
   && ok "no unconditional allow maknae_launch_user_t maknae_agentd_t:fd use" \
   || bad "maknae_launch_user_t maknae_agentd_t:fd use is allowed unconditionally"
 for p in read write add_name; do never maknae_launch_user_t maknae_agent_home_t dir "$p"; done
@@ -360,7 +363,10 @@ done <<'PATHS'
 /run/maknae-tool-run/people/1000/inv/placed maknae_tool_run_runtime_t
 /run/maknae-tool-run/agents/1001/inv/runroot/overlay container_var_run_t
 /var/lib/maknae-tool-run maknae_tool_run_var_lib_t
-/var/lib/maknae-tool-run/people/1000/volumes/v maknae_tool_run_var_lib_t
+/var/lib/maknae-tool-run/people/1000/volumes maknae_tool_run_volume_t
+/var/lib/maknae-tool-run/people/1000/volumes/v maknae_tool_run_volume_t
+/var/lib/maknae-tool-run/people/1000/volumes/images maknae_tool_run_volume_t
+/var/lib/maknae-tool-run/people/1000/volumes/a/root maknae_tool_run_volume_t
 /var/lib/maknae-tool-run/people/1000/images/overlay container_var_lib_t
 /var/lib/maknae-tool-run/agents/1001/launches/inv/root/overlay container_var_lib_t
 /usr/libexec/maknae/maknae-selinux-ports.sh bin_t
@@ -392,6 +398,14 @@ has init_t maknae_tool_run_exec_t file execute
   && ok "systemd starts maknae-tool-run in maknae_tool_run_t" || bad "no init_t transition to maknae_tool_run_t"
 [ -n "$(sesearch "$pol" -T -s maknae_tool_run_t -t maknae_launch_exec_t -c process | grep -w maknae_tool_relay_t)" ] \
   && ok "the runner's relay enters maknae_tool_relay_t" || bad "no maknae_tool_run_t transition to maknae_tool_relay_t"
+seinfo "$pol" -a process_user_target -x | grep -qw maknae_tool_t \
+  && ok "maknae_tool_t is a process_user_target, so the runner may start a person's tool under that person's SELinux user" \
+  || bad "maknae_tool_t is not a process_user_target: the constraint on process transition refuses the runner's entry into a person's tool"
+tt="$(sesearch "$pol" -T -s maknae_tool_run_t -t maknae_tool_run_var_lib_t -c dir | awk '{print $NF, $(NF-1)}' | sort | tr '\n' ' ')"
+[ "$tt" = 'images; container_var_lib_t root; container_var_lib_t volumes; maknae_tool_run_volume_t ' ] \
+  && ok "in its state tree the runner names exactly images, root and volumes" || bad "the runner's named transitions in its state tree are '$tt'"
+tt="$(sesearch "$pol" -T -s maknae_tool_run_t -t maknae_tool_run_volume_t)"
+[ -z "$tt" ] && ok "no name a caller gives a volume changes its label" || bad "a volume's name changes its label: '$tt'"
 for a in can_change_process_identity can_change_process_role can_change_object_identity; do
   m="$(seinfo "$pol" -a "$a" -x | awk '$1 ~ /^maknae_/ {print $1}' | sort | tr '\n' ' ' | sed 's/ $//')"
   case "$a" in

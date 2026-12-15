@@ -31,6 +31,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub const RUN_ROOT: &str = "/run/maknae-tool-run";
 pub const PROBE: &str = "probe";
 const OWN_CONTEXT: &str = "/proc/self/attr/current";
+pub const APPARMOR_ENABLED: &str = "/sys/module/apparmor/parameters/enabled";
+pub const RELAY_PROFILE: &str = "maknae-tool-relay";
 
 /// Each uid's one pull lock (Ruling 15).
 #[derive(Default)]
@@ -48,23 +50,38 @@ impl PullLocks {
     }
 }
 
-/// `setpriv` drops to the caller's uid and gid with no supplementary group, then runs the relay
-/// on the listener root bound.
-pub fn relay_spec(owner: Owner, upstream: SocketAddrV4) -> ExecSpec {
-    let args: [OsString; 9] = [
+/// The relay's AppArmor profile when AppArmor is enabled on this host, and none otherwise.
+pub fn relay_profile(enabled: &Path) -> Result<Option<&'static str>, String> {
+    let refused = |e: &dyn std::fmt::Display| format!("{} cannot be read: {e}", enabled.display());
+    if !maknae_io::presence(enabled).map_err(|e| refused(&e))? {
+        return Ok(None);
+    }
+    let raw =
+        maknae_io::read_kernel_attribute(enabled, maknae_io::TargetRequired::OS_DAC_REGULAR, 16)
+            .map_err(|e| refused(&e))?;
+    Ok((raw.trim_ascii() == b"Y").then_some(RELAY_PROFILE))
+}
+
+/// `setpriv` drops to the caller's uid and gid with no supplementary group, sets the relay's
+/// AppArmor profile when there is one, then runs the relay on the listener root bound.
+pub fn relay_spec(owner: Owner, upstream: SocketAddrV4, profile: Option<&str>) -> ExecSpec {
+    let mut args: Vec<OsString> = vec![
         format!("--reuid={}", owner.uid).into(),
         format!("--regid={}", owner.gid).into(),
         "--clear-groups".into(),
+    ];
+    args.extend(profile.map(|p| format!("--apparmor-profile={p}").into()));
+    args.extend([
         "--".into(),
         Program::MaknaeLaunch.path().into(),
         SUBCOMMAND.into(),
         LISTEN_STDIN.into(),
         UPSTREAM.into(),
         upstream.to_string().into(),
-    ];
+    ]);
     ExecSpec {
         program: Program::Setpriv,
-        args: args.into(),
+        args,
         env: Vec::new(),
         stdin: None,
     }
@@ -73,6 +90,7 @@ pub fn relay_spec(owner: Owner, upstream: SocketAddrV4) -> ExecSpec {
 pub struct SetprivRelays {
     pub exec: Arc<dyn Exec>,
     pub owner: Owner,
+    pub profile: Option<&'static str>,
 }
 
 /// Root moves the child into `into` as soon as it is spawned; one it cannot place is killed.
@@ -105,7 +123,7 @@ impl Relays for SetprivRelays {
     ) -> io::Result<Box<dyn ExecChild>> {
         spawn_placed(
             &*self.exec,
-            relay_spec(self.owner, upstream),
+            relay_spec(self.owner, upstream, self.profile),
             listener,
             into,
         )
@@ -400,6 +418,7 @@ pub fn targets(
     socket: SocketLabel,
     site: Arc<dyn Fn() -> Site + Send + Sync>,
     locks: Arc<PullLocks>,
+    profile: Option<&'static str>,
 ) -> Targets {
     Arc::new(move |caller: &Caller| {
         let owner = Owner {
@@ -409,6 +428,7 @@ pub fn targets(
         let relays = Arc::new(SetprivRelays {
             exec: Arc::clone(&host.exec),
             owner,
+            profile,
         });
         let layout = RootfulLayout::open(
             trees.audience_trees(),
@@ -488,6 +508,7 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
     let selinux =
         boot::selinux(Path::new(maknae_io::SELINUX_ENFORCE)).map_err(|e| e.to_string())?;
     let socket = socket_label(selinux, Path::new(OWN_CONTEXT))?;
+    let profile = relay_profile(Path::new(APPARMOR_ENABLED))?;
     let own =
         maknae_io::cgroup::Cgroupfs::own().map_err(|e| boot::BootError::Cgroup(e).to_string())?;
     let trees = Arc::new(Trees::open(
@@ -546,6 +567,7 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
             socket,
             Arc::new(move || Site::file(site_file.clone(), existed)),
             Arc::default(),
+            profile,
         ),
         peer: peer_uid(),
         label: peer_label(selinux, audience),
@@ -609,7 +631,7 @@ mod tests {
     #[test]
     fn the_relay_is_started_as_the_peer_uid() {
         let upstream: SocketAddrV4 = "127.0.0.1:3128".parse().unwrap();
-        let spec = relay_spec(owner(), upstream);
+        let spec = relay_spec(owner(), upstream, None);
         assert_eq!(spec.program, Program::Setpriv);
         assert_eq!(
             spec.args,
@@ -632,6 +654,7 @@ mod tests {
         let relays = SetprivRelays {
             exec: Arc::clone(&exec) as Arc<dyn Exec>,
             owner: owner(),
+            profile: None,
         };
         let leaf = RecordingCgroup::new(&format!("{UNIT}/launches/{INV}/relay"));
         let relay = relays.start(listener(), upstream, &leaf).unwrap();
@@ -648,11 +671,65 @@ mod tests {
     }
 
     #[test]
+    fn under_apparmor_the_relay_is_started_in_its_profile() {
+        let upstream: SocketAddrV4 = "127.0.0.1:3128".parse().unwrap();
+        let exec = Arc::new(answering());
+        let relays = SetprivRelays {
+            exec: Arc::clone(&exec) as Arc<dyn Exec>,
+            owner: owner(),
+            profile: Some(RELAY_PROFILE),
+        };
+        let leaf = RecordingCgroup::new("relay");
+        relays.start(listener(), upstream, &leaf).unwrap();
+        let spawned = exec.calls();
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(
+            spawned[0].args,
+            [
+                "--reuid=4100000101",
+                "--regid=4100000108",
+                "--clear-groups",
+                "--apparmor-profile=maknae-tool-relay",
+                "--",
+                "/usr/bin/maknae-launch",
+                "relay",
+                "--listen-stdin",
+                "--upstream",
+                "127.0.0.1:3128",
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn the_relay_has_a_profile_only_where_apparmor_is_enabled() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let enabled = dir.path().join("enabled");
+        assert_eq!(relay_profile(&enabled), Ok(None));
+        for (text, want) in [
+            ("Y\n", Some(RELAY_PROFILE)),
+            ("Y", Some(RELAY_PROFILE)),
+            ("N\n", None),
+            ("", None),
+            ("YY\n", None),
+        ] {
+            std::fs::write(&enabled, text).unwrap();
+            assert_eq!(relay_profile(&enabled), Ok(want), "{text:?}");
+        }
+        assert_eq!(APPARMOR_ENABLED, "/sys/module/apparmor/parameters/enabled");
+        let profile = include_str!("../../../packaging/launch/deb/apparmor/maknae-tool-relay");
+        assert!(profile
+            .lines()
+            .any(|l| l == format!("profile {RELAY_PROFILE} flags=(enforce) {{")));
+        assert!(relay_profile(Path::new("relative/enabled")).is_err());
+    }
+
+    #[test]
     fn a_relay_that_cannot_be_placed_is_killed() {
         let exec = answering();
         let leaf = RecordingCgroup::new("relay");
         leaf.fail(CgroupOp::Adopt);
-        let spec = relay_spec(owner(), "127.0.0.1:1".parse().unwrap());
+        let spec = relay_spec(owner(), "127.0.0.1:1".parse().unwrap(), None);
         assert!(spawn_placed(&exec, spec, listener(), &leaf).is_err());
         assert_eq!(exec.kills(), 1);
     }
@@ -1312,6 +1389,7 @@ mod tests {
             SocketLabel::Unlabeled,
             Arc::new(|| Site::fixed(LaunchFile::default())),
             Arc::default(),
+            None,
         );
         let bob = ANN + 1;
         let caller = |uid| Caller {

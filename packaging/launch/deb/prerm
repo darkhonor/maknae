@@ -36,6 +36,7 @@ case "$1" in
         done
         systemctl stop 'maknae-launch@*.service' 'maknae-launch-runtime@*.service' || rc=1
         systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service || rc=1
+        rm -f /var/lib/maknae-tool-run/sockets-enabled
         left="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'maknae-launch@*.service' 'maknae-launch-runtime@*.service')" || rc=1
         left="$(printf '%s\n' "$left" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-launch(-runtime)?@/) {printf "%s%s", s, $i; s=" "; break}}')$people"
         if [ "$rc" -ne 0 ] || [ -n "$left" ]; then
@@ -47,6 +48,7 @@ case "$1" in
         fi
         if command -v apparmor_parser >/dev/null 2>&1; then
             apparmor_parser -R /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run 2>/dev/null || :
+            apparmor_parser -R /etc/apparmor.d/maknae-tool-relay 2>/dev/null || :
         fi
         ;;
 esac

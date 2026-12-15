@@ -6,9 +6,14 @@ case "$1" in
         systemctl daemon-reload || echo "maknae-launch: systemctl daemon-reload failed; run it by hand" >&2
         if [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ] && command -v apparmor_parser >/dev/null 2>&1; then
             apparmor_parser -r /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run || echo "maknae-launch: the maknae-tool-run AppArmor profile did not load: run apparmor_parser -r /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run" >&2
+            apparmor_parser -r /etc/apparmor.d/maknae-tool-relay || echo "maknae-launch: the maknae-tool-relay AppArmor profile did not load, so every rootful launch's relay fails to start: run apparmor_parser -r /etc/apparmor.d/maknae-tool-relay" >&2
         fi
-        if [ -z "${2:-}" ]; then
-            systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket || echo "maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+        if [ ! -e /var/lib/maknae-tool-run/sockets-enabled ]; then
+            if systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket; then
+                mkdir -p /var/lib/maknae-tool-run && : >/var/lib/maknae-tool-run/sockets-enabled
+            else
+                echo "maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+            fi
         fi
         if [ -n "${2:-}" ]; then
             systemctl try-restart maknae-tool-run.service maknae-tool-run-agent.service || echo "maknae-launch: the tool runners did not restart onto the new binary: run systemctl restart maknae-tool-run.service maknae-tool-run-agent.service" >&2

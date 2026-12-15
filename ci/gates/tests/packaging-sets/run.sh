@@ -40,7 +40,7 @@ deb_stage() { # the launch DEB payload as build-deb.sh stages it, in $d
     cp "$l/deb/maknae-tool-run-crun.conf" "$d/usr/lib/systemd/system/$u.service.d/" 2>/dev/null || :
   done
   mkdir -p "$d/etc/apparmor.d"
-  cp "$l/deb/apparmor/usr.libexec.maknae.maknae-tool-run" "$d/etc/apparmor.d/" 2>/dev/null || :
+  cp "$l/deb/apparmor/usr.libexec.maknae.maknae-tool-run" "$l/deb/apparmor/maknae-tool-relay" "$d/etc/apparmor.d/" 2>/dev/null || :
 }
 deb_list() { (cd "$d" && find . \( -type f -o -type l \) | sed 's|^\.||') >"$1"; }
 main()   { package_set_check "$1" "$t/packaging/common" "$t/packaging/common/packaged-binaries.txt"; }
@@ -81,8 +81,10 @@ for u in maknae-tool-run maknae-tool-run-agent; do
   grep -qx "/usr/lib/systemd/system/$u.service.d/maknae-tool-run-crun.conf" "$scratch/deb.list" \
     && ok "deb.list: $u.service takes the Debian crun drop-in" || bad "deb.list: no $u.service.d/maknae-tool-run-crun.conf"
 done
-grep -qx /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run "$scratch/deb.list" \
-  && ok "deb.list: ships the runner's AppArmor profile" || bad "deb.list: no /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run"
+for p in usr.libexec.maknae.maknae-tool-run maknae-tool-relay; do
+  grep -qx "/etc/apparmor.d/$p" "$scratch/deb.list" \
+    && ok "deb.list: ships the AppArmor profile $p" || bad "deb.list: no /etc/apparmor.d/$p"
+done
 grep -v '^%{_libexecdir}/maknae/maknae-tool-run$' "$spec" >"$scratch/spec.norunner"
 spec_files "$scratch/spec.norunner" maknae-launch >"$scratch/launch.norunner.list"
 expect "a launch %files without maknae-tool-run fails" fail "/usr/libexec/maknae/maknae-tool-run" launch "$scratch/launch.norunner.list"
@@ -119,9 +121,19 @@ grep -qxF RestrictSUIDSGID=no "$lt/deb/maknae-tool-run-crun.conf" && [ "$(grep -
 aa="$lt/deb/apparmor/usr.libexec.maknae.maknae-tool-run"
 grep -qxF 'profile maknae-tool-run /usr/libexec/maknae/maknae-tool-run flags=(unconfined) {' "$aa" \
   && ok "the runner's profile attaches to the runner in unconfined mode" || bad "$aa does not attach maknae-tool-run in flags=(unconfined)"
-for f in postinst prerm; do
-  case "$f" in postinst) want='apparmor_parser -r /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run' ;; prerm) want='apparmor_parser -R /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run' ;; esac
-  grep -qF "$want" "$lt/deb/$f" && ok "deb/$f: $want" || bad "deb/$f does not run $want"
+grep -qxF 'profile maknae-tool-run /usr/libexec/maknae/maknae-tool-run flags=(unconfined) {' "$aa" && [ "$(grep -cvE '^(abi |include |profile |\}|$)' "$aa")" = 0 ] \
+  && ok "the runner's profile grants nothing beyond unconfined mode" || bad "$aa holds rules besides its profile line"
+ra="$lt/deb/apparmor/maknae-tool-relay"
+grep -qxF 'profile maknae-tool-relay flags=(enforce) {' "$ra" \
+  && ok "the relay's profile is named, unattached and enforced" || bad "$ra is not 'profile maknae-tool-relay flags=(enforce) {'"
+for line in '/usr/bin/maknae-launch mr,' 'network inet stream,' 'deny capability,' 'deny /** w,' 'deny /** x,' 'deny network inet6,'; do
+  [ "$(grep -cxF -- "  $line" "$ra")" = 1 ] && ok "maknae-tool-relay: $line" || bad "maknae-tool-relay: not exactly one '$line'"
+done
+for p in usr.libexec.maknae.maknae-tool-run maknae-tool-relay; do
+  for f in postinst prerm; do
+    case "$f" in postinst) want="apparmor_parser -r /etc/apparmor.d/$p " ;; prerm) want="apparmor_parser -R /etc/apparmor.d/$p " ;; esac
+    grep -qF "$want" "$lt/deb/$f" && ok "deb/$f: $want" || bad "deb/$f does not run $want"
+  done
 done
 for f in "$lt/deb/postinst" "$spec"; do
   grep -qF 'systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket' "$f" \

@@ -415,6 +415,8 @@ type maknae_tool_run_runtime_t;
 files_pid_file(maknae_tool_run_runtime_t)
 type maknae_tool_run_var_lib_t;
 files_type(maknae_tool_run_var_lib_t)
+type maknae_tool_run_volume_t;
+files_type(maknae_tool_run_volume_t)
 type maknae_tool_run_sock_t;
 files_type(maknae_tool_run_sock_t)
 type maknae_tool_run_agent_sock_t;
@@ -428,6 +430,7 @@ role system_r types maknae_tool_relay_sock_t;
 
 attribute maknae_tool_run_transition_target;
 typeattribute maknae_tool_t maknae_tool_run_transition_target;
+domain_user_exemption_target(maknae_tool_t)
 typeattribute maknae_tool_relay_t maknae_tool_run_transition_target;
 optional_policy(`
     gen_require(`
@@ -473,14 +476,15 @@ manage_files_pattern(maknae_tool_run_t, maknae_tool_run_runtime_t, maknae_tool_r
 manage_lnk_files_pattern(maknae_tool_run_t, maknae_tool_run_runtime_t, maknae_tool_run_runtime_t)
 manage_sock_files_pattern(maknae_tool_run_t, maknae_tool_run_runtime_t, maknae_tool_run_runtime_t)
 manage_fifo_files_pattern(maknae_tool_run_t, maknae_tool_run_runtime_t, maknae_tool_run_runtime_t)
-manage_dirs_pattern(maknae_tool_run_t, maknae_tool_run_var_lib_t, maknae_tool_run_var_lib_t)
-manage_files_pattern(maknae_tool_run_t, maknae_tool_run_var_lib_t, maknae_tool_run_var_lib_t)
-manage_lnk_files_pattern(maknae_tool_run_t, maknae_tool_run_var_lib_t, maknae_tool_run_var_lib_t)
-allow maknae_tool_run_t { maknae_tool_run_runtime_t maknae_tool_run_var_lib_t }:file { lock map };
-allow maknae_tool_run_t { maknae_tool_run_runtime_t maknae_tool_run_var_lib_t }:{ dir file } { mounton relabelfrom };
+manage_dirs_pattern(maknae_tool_run_t, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t }, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t })
+manage_files_pattern(maknae_tool_run_t, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t }, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t })
+manage_lnk_files_pattern(maknae_tool_run_t, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t }, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t })
+allow maknae_tool_run_t { maknae_tool_run_runtime_t maknae_tool_run_var_lib_t maknae_tool_run_volume_t }:file { lock map };
+allow maknae_tool_run_t { maknae_tool_run_runtime_t maknae_tool_run_var_lib_t maknae_tool_run_volume_t }:{ dir file } { mounton relabelfrom };
 type_transition maknae_tool_run_t maknae_tool_run_runtime_t:{ file sock_file } maknae_tool_run_runtime_t;
 type_transition maknae_tool_run_t maknae_tool_run_var_lib_t:dir container_var_lib_t "images";
 type_transition maknae_tool_run_t maknae_tool_run_var_lib_t:dir container_var_lib_t "root";
+type_transition maknae_tool_run_t maknae_tool_run_var_lib_t:dir maknae_tool_run_volume_t "volumes";
 type_transition maknae_tool_run_t maknae_tool_run_runtime_t:dir container_var_run_t "runroot";
 container_filetrans_named_content(maknae_tool_run_t)
 
@@ -614,9 +618,9 @@ allow maknae_tool_t maknae_tool_relay_sock_t:unix_stream_socket connectto;
 allow maknae_tool_t maknae_tool_run_t:fifo_file { getattr ioctl read write append };
 allow maknae_tool_t maknae_tool_run_runtime_t:file { getattr open read };
 allow maknae_tool_t maknae_tool_run_runtime_t:sock_file { getattr write };
-manage_dirs_pattern(maknae_tool_t, maknae_tool_run_var_lib_t, maknae_tool_run_var_lib_t)
-manage_files_pattern(maknae_tool_t, maknae_tool_run_var_lib_t, maknae_tool_run_var_lib_t)
-manage_lnk_files_pattern(maknae_tool_t, maknae_tool_run_var_lib_t, maknae_tool_run_var_lib_t)
+manage_dirs_pattern(maknae_tool_t, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t }, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t })
+manage_files_pattern(maknae_tool_t, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t }, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t })
+manage_lnk_files_pattern(maknae_tool_t, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t }, { maknae_tool_run_var_lib_t maknae_tool_run_volume_t })
 
 neverallow maknae_agentd_t maknae_tool_run_t:process { ptrace signal sigkill sigstop transition dyntransition setexec };
 neverallow maknae_agentd_t { maknae_tool_run_sock_t maknae_tool_run_agent_sock_t }:sock_file { create write append unlink rename setattr link getattr };

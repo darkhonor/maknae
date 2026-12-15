@@ -2,5 +2,4 @@ abi <abi/4.0>,
 include <tunables/global>
 
 profile maknae-tool-run /usr/libexec/maknae/maknae-tool-run flags=(unconfined) {
-  userns,
 }

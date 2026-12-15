@@ -1,0 +1,21 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+profile maknae-tool-relay flags=(enforce) {
+  include <abstractions/base>
+
+  /usr/bin/maknae-launch mr,
+
+  network unix stream,
+  network inet stream,
+  unix (accept, receive, send, getattr, getopt, setopt, shutdown) type=stream,
+
+  deny capability,
+  deny network inet6,
+  deny network inet dgram,
+  deny network inet raw,
+  deny /** w,
+  deny /** x,
+  deny ptrace,
+  deny mount,
+}

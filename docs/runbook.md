@@ -1300,6 +1300,7 @@ It depends on Podman `5.4.0` or later, `crun`, `passt` (which provides `pasta`),
 | `/usr/lib/systemd/system/maknae-launch-runtime@.service` | DEB only | removes that folder once the helper has stopped (step 3) |
 | `/usr/lib/systemd/system/maknae-tool-run.service.d/maknae-tool-run-crun.conf`, and the same under `maknae-tool-run-agent.service.d` | DEB only | sets `RestrictSUIDSGID=no` for both runners (step 13) |
 | `/etc/apparmor.d/usr.libexec.maknae.maknae-tool-run` | DEB only | the runner's AppArmor profile, loaded by `postinst` (step 13) |
+| `/etc/apparmor.d/maknae-tool-relay` | DEB only | the rootful relay's AppArmor profile, loaded by `postinst` (step 13) |
 
 An agent's helper unit creates `/run/maknae-launch/<uid>/` (`RuntimeDirectory=`, `0700`) and `/var/lib/maknae-launch/<uid>/` (`StateDirectory=`, `0700`) when it starts. A person's helper unit creates `/run/user/<uid>/maknae-launch/` and `~/.local/state/maknae-launch/` (both `0700`). The main package's `sensitive.yaml` lists `/run/maknae-launch`, `/var/lib/maknae-launch`, `/run/user/*/**` and `~/.local/state/maknae-launch`, so no file verb reaches them, whatever a role grants. A workspace mount masks every `sensitive.yaml` entry beneath its root, so a mount of `~/.local` masks the helper's image store from the tool.
 
@@ -1623,7 +1624,7 @@ With `runtime.mode: rootful` (step 7) each helper keeps running unprivileged and
 | `maknae-tool-run.socket`, `maknae-tool-run.service` | `/run/maknae-tool/run.sock`, `root:maknae 0660` | a person's helper: a member of `maknae` that is not an agent | `/var/lib/maknae-tool-run/people/<uid>/`, `/run/maknae-tool-run/people/<uid>/` |
 | `maknae-tool-run-agent.socket`, `maknae-tool-run-agent.service` | `/run/maknae-tool/agent.sock`, `root:maknae-agents 0660` | an agent's helper: a member of `maknae-agents` the agent map enrolls | `/var/lib/maknae-tool-run/agents/<uid>/`, `/run/maknae-tool-run/agents/<uid>/` |
 
-The package enables both sockets on its first install, and each socket starts its runner at the first connection. To turn the rootful path off, disable them; to turn it back on:
+The package enables both sockets the first time it is configured with the runner (a first install, an upgrade from a version without it, or a reinstall after a removal) and records that in `/var/lib/maknae-tool-run/sockets-enabled`; later upgrades leave them as you set them. Each socket starts its runner at the first connection. To turn the rootful path off, disable them; to turn it back on:
 
 ```bash
 sudo systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket
@@ -1638,12 +1639,12 @@ Then set `runtime.mode: rootful` in `/etc/maknae-launch/launch.yaml` and restart
 - **What it checks.** The runner verifies the signed obligation itself, against `/etc/maknae`'s trust anchors, and spends it once in the uid's own gate, so a uid cannot run another uid's obligation or replay one. Image pulls and their signature and SBOM checks run in the runner, against the uid's own image store, through `maknae-proxy` as the caller's uid; the site key and registry settings are step 9's.
 - **Volumes and images are per mode.** A rootful launch uses `/var/lib/maknae-tool-run/<audience>/<uid>/volumes` and `images`. The rootless helper's volumes and image store are not shared with it, so a tool whose volume held data in rootless mode starts with an empty one in rootful mode, and each image is pulled again.
 - **Switching modes.** Each mode sweeps only its own leftovers at start. A switch from rootless to rootful leaves unswept any rootless launch the helper had not cleaned up when it stopped (its containers and directories under the helper's `launches/`): restart the helper once more in `rootless` mode, whose start-up sweep removes them, then switch; or remove them by hand as the helper's uid. A switch back to rootless leaves the runner's trees in place; `sudo systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket` stops the runners, and the trees under `/var/lib/maknae-tool-run` can then be removed.
-- **Confinement.** On an SELinux host the runner is `maknae_tool_run_t` and its tools `maknae_tool_t`, each with the caller's SELinux user and role and a unique MCS pair; `ps -eZ | grep maknae_tool` shows them. On a Debian host the runner's AppArmor profile is unconfined by design, so Podman's own profiles apply, and the tool runs in `containers-default`. Debian's runner units drop `RestrictSUIDSGID` through a drop-in, because crun on Debian 13 cannot start under it.
+- **Confinement.** On an SELinux host the runner is `maknae_tool_run_t` and its tools `maknae_tool_t`, each with the caller's SELinux user and role and a unique MCS pair; `ps -eZ | grep maknae_tool` shows them. On a Debian host the runner's AppArmor profile is unconfined by design, so Podman's own profiles apply, and the tool runs in `containers-default`; each launch's relay runs in the `maknae-tool-relay` profile, which may only use its socket and open TCP streams. Debian's runner units drop `RestrictSUIDSGID` through a drop-in, because crun on Debian 13 cannot start under it.
 
 ```bash
 sudo semodule -l | grep -x maknae_launch                         # RPM hosts
 ls -Z /run/maknae-tool/run.sock /run/maknae-tool/agent.sock      # maknae_tool_run_sock_t, maknae_tool_run_agent_sock_t
-sudo aa-status | grep maknae-tool-run                            # DEB hosts
+sudo aa-status | grep -E "maknae-tool-(run|relay)"               # DEB hosts
 ```
 
 ## Reload the policy
