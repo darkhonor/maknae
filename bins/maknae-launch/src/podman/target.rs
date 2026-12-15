@@ -3245,6 +3245,30 @@ mod tests {
         assert_eq!(masks, Err(TargetError::Mask));
     }
 
+    #[test]
+    fn a_rootless_workspace_check_refuses_a_signed_workspace_without_its_descriptor() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut unsigned = r.signed.clone();
+        unsigned.params.remove(tool_launch::WORKSPACE_ROOT);
+        let req = |signed, workspace| LaunchRequest {
+            admitted: &r.admitted,
+            signed,
+            credentials: &r.credentials,
+            inputs: &r.inputs,
+            workspace,
+        };
+        assert_eq!(
+            b.podman.workspace_held(&req(&r.signed, None)),
+            Err(TargetError::Render)
+        );
+        assert_eq!(
+            b.podman.workspace_held(&req(&r.signed, Some(&r.workspace))),
+            Ok(())
+        );
+        assert_eq!(b.podman.workspace_held(&req(&unsigned, None)), Ok(()));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_signed_input_file_is_placed_under_its_digest() {
         let b = bench();
