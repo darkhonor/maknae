@@ -477,7 +477,7 @@ fn not_cut(cut: &CutHandle) -> Result<(), TargetError> {
     }
 }
 
-fn str_param<'a>(
+pub(super) fn str_param<'a>(
     signed: &'a WireObligation,
     key: &str,
     wrong: TargetError,
@@ -486,6 +486,13 @@ fn str_param<'a>(
         None => Ok(None),
         Some(WireAttr::Str(s)) => Ok(Some(s)),
         Some(_) => Err(wrong),
+    }
+}
+
+pub(super) fn int_param(signed: &WireObligation, key: &str) -> Option<u64> {
+    match signed.params.get(key) {
+        Some(WireAttr::Int(n)) => u64::try_from(*n).ok(),
+        _ => None,
     }
 }
 
@@ -5157,5 +5164,199 @@ mod tests {
         let started = rootful.relayed.started.lock().unwrap();
         let at = started[0].0.strip_prefix("tcp ").unwrap();
         assert!(proxy.ends_with(&format!("@{at}")), "{proxy}");
+    }
+
+    fn unreachable() -> PathBuf {
+        PathBuf::from("/sentinel-845-unreachable")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_container_path_that_cannot_be_reached_at_any_check_refuses() {
+        type Swap = fn(&Bench) -> PathBuf;
+        let cases: [(&str, Swap); 4] = [
+            ("workspace", |b| b.ws.clone()),
+            ("mask", |b| b.ws.join(".env")),
+            ("ruleset", |_| RULESET_PATH.into()),
+            ("confine", |_| CONFINE_PATH.into()),
+        ];
+        for (what, at) in cases {
+            let b = bench();
+            let r = b.request(&[], false);
+            b.overrides.lock().unwrap().insert(at(&b), unreachable());
+            assert_eq!(refused(&b, &r).await, TargetError::Mount, "{what}");
+            b.assert_ended();
+        }
+        let b = bench();
+        std::fs::create_dir_all(b.ws.join("a/b")).unwrap();
+        std::fs::write(b.ws.join("a/b/secret"), b"sentinel-845-secret").unwrap();
+        let mask = format!("{}/a/b/secret", b.ws.display());
+        let r = b.request(&[("workspace.mask", l(&[&mask]))], false);
+        b.overrides
+            .lock()
+            .unwrap()
+            .insert(b.ws.join("a"), unreachable());
+        assert_eq!(refused(&b, &r).await, TargetError::Mount, "ancestor");
+        b.assert_ended();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_whose_mask_stand_ins_are_gone_is_refused() {
+        for gone in [EMPTY_FILE, EMPTY_DIR] {
+            let b = bench();
+            let r = b.request(&[], false);
+            let at = b.dir().join(gone);
+            b.podman.switches.on(Step::Pid, move || {
+                let _ = std::fs::remove_file(&at);
+                let _ = std::fs::remove_dir(&at);
+            });
+            assert_eq!(refused(&b, &r).await, TargetError::Mount, "{gone}");
+            b.assert_ended();
+        }
+    }
+
+    #[test]
+    fn a_rootless_layout_has_no_socket_route() {
+        let b = bench();
+        let layout = &b.podman.layout;
+        assert_eq!(layout.route(), Route::Pasta);
+        let mut dirs = layout.place("sentinel-845-l").unwrap();
+        let listener = layout.tool_listener(&mut dirs.run).unwrap_err();
+        assert_eq!(listener.kind(), io::ErrorKind::Unsupported);
+        let held: OwnedFd = std::net::TcpListener::bind("127.0.0.1:0").unwrap().into();
+        let relay = layout
+            .tool_relay(held, PROXY.parse().unwrap(), &b.cgroup)
+            .err()
+            .unwrap();
+        assert_eq!(relay.kind(), io::ErrorKind::Unsupported);
+        let pull = layout.pull_proxy(PROXY.parse().unwrap()).unwrap();
+        assert_eq!(pull.addr, PROXY.parse().unwrap());
+        assert!(pull.relay.is_none());
+        assert!(dirs.wipe().is_empty());
+    }
+
+    #[test]
+    fn a_volume_path_that_is_not_a_name_is_refused_in_both_layouts() {
+        use std::os::unix::ffi::OsStrExt;
+        let rootless = bench();
+        let rootful = rootful_bench(107);
+        let bad = Path::new(std::ffi::OsStr::from_bytes(b"task-0a1b/\xff"));
+        assert!(rootless.podman.layout.make_volume(bad).is_err());
+        assert!(rootful.b.podman.layout.make_volume(bad).is_err());
+        assert!(rootful.b.podman.layout.make_volume(Path::new("")).is_err());
+        let volumes = rootful.uid_state().join(VOLUMES);
+        std::fs::write(volumes.join("task-file"), b"").unwrap();
+        assert!(rootful
+            .b
+            .podman
+            .layout
+            .make_volume(Path::new("task-file/cargo_target"))
+            .is_err());
+        assert!(!volumes.join("task-file").is_dir());
+    }
+
+    #[test]
+    fn a_rootful_tree_another_may_write_is_refused() {
+        let t = tempfile::tempdir_in("/tmp").unwrap();
+        let base = t.path().canonicalize().unwrap();
+        let (state, run) = (base.join("state"), base.join("run"));
+        for d in [&state, &run] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let owner = tool_owner(&base);
+        let open = |state_anchor: &Anchor, run_anchor: &Anchor| {
+            RootfulLayout::open(
+                AudienceTrees {
+                    audience: "people",
+                    state: state_anchor,
+                    state_path: &state,
+                    run: run_anchor,
+                    run_path: &run,
+                },
+                owner,
+                Vec::new(),
+                Arc::new(FakeRelays(Arc::default())),
+            )
+        };
+        let (state_anchor, run_anchor) = (private(&state), private(&run));
+        let uid = owner.uid.to_string();
+        std::fs::create_dir(run.join(&uid)).unwrap();
+        std::fs::set_permissions(run.join(&uid), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(open(&state_anchor, &run_anchor).is_err());
+        std::fs::set_permissions(run.join(&uid), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(run.join(&uid).join(STORE_TMP), b"").unwrap();
+        assert!(open(&state_anchor, &run_anchor).is_err());
+        std::fs::remove_file(run.join(&uid).join(STORE_TMP)).unwrap();
+        let opened = open(&state_anchor, &run_anchor).unwrap();
+        assert_eq!(mode_of(&run.join(&uid)), 0o711);
+        assert_eq!(opened.volumes_dir(), state.join(&uid).join(VOLUMES));
+    }
+
+    #[test]
+    fn a_proxy_socket_already_there_is_refused() {
+        let f = rootful_bench(108);
+        let layout = &f.b.podman.layout;
+        let mut dirs = layout.place("sentinel-845-l").unwrap();
+        let first = layout.tool_listener(&mut dirs.run).unwrap();
+        assert!(layout.tool_listener(&mut dirs.run).is_err());
+        drop(first);
+        assert!(dirs.wipe().is_empty());
+    }
+
+    #[test]
+    fn a_listener_with_no_context_is_made_directly() {
+        let mut f = rootful_bench(109);
+        f.b.podman.layout.socket_context = None;
+        let pull =
+            f.b.podman
+                .layout
+                .pull_proxy(PROXY.parse().unwrap())
+                .unwrap();
+        assert_eq!(*pull.addr.ip(), Ipv4Addr::LOCALHOST);
+        assert!(f.contexts().is_empty());
+    }
+
+    #[test]
+    fn the_sockcreate_seam_labels_with_the_given_context() {
+        let own = std::fs::read_to_string("/proc/thread-self/attr/current").unwrap_or_default();
+        let own = own.trim_end_matches(['\n', '\0']).to_owned();
+        let made = crate::podman::layout::with_sockcreate(&own, &mut || {
+            std::net::TcpListener::bind("127.0.0.1:0").map(OwnedFd::from)
+        });
+        match std::path::Path::new(maknae_io::SELINUX_ENFORCE).exists() {
+            true => assert!(made.is_ok(), "{made:?}"),
+            false => assert!(made.is_err()),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rootful_pull_relay_or_listener_that_cannot_start_refuses_before_the_pull() {
+        struct Refusing;
+        impl Relays for Refusing {
+            fn start(
+                &self,
+                _: OwnedFd,
+                _: SocketAddrV4,
+                _: Option<&dyn CgroupOps>,
+            ) -> io::Result<Box<dyn ExecChild>> {
+                Err(io::Error::other("sentinel-845-relay"))
+            }
+        }
+        fn refusing_sockcreate(
+            _: &str,
+            _: &mut dyn FnMut() -> io::Result<OwnedFd>,
+        ) -> io::Result<OwnedFd> {
+            Err(io::Error::other("sentinel-845-sockcreate"))
+        }
+        for relay in [true, false] {
+            let mut f = rootful_bench(110);
+            match relay {
+                true => f.b.podman.layout.relays = Arc::new(Refusing),
+                false => f.b.podman.layout.sockcreate = refusing_sockcreate,
+            }
+            let r = f.b.request(&[], false);
+            assert_eq!(refused(&f.b, &r).await, TargetError::Runtime, "{relay}");
+            assert!(!f.b.verbs().iter().any(|v| v == "pull"), "{relay}");
+            assert!(!f.b.dir().exists() && !f.state_dir().exists(), "{relay}");
+        }
     }
 }

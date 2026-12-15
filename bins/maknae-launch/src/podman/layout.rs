@@ -8,8 +8,8 @@ use super::render::{
 };
 use super::seam::ExecChild;
 use super::target::{
-    wiped, Places, Proc, CONMON_PID, EMPTY_DIR, EMPTY_FILE, PULL_TMP, STORE_RUNROOT, STORE_TMP,
-    VOLUMES,
+    int_param, str_param, wiped, Places, Proc, CONMON_PID, EMPTY_DIR, EMPTY_FILE, PULL_TMP,
+    STORE_RUNROOT, STORE_TMP, VOLUMES,
 };
 use crate::boot::{LAUNCHES, LAUNCH_CGROUP};
 use crate::target::TargetError;
@@ -22,7 +22,7 @@ use maknae_io::placement::{
 use maknae_io::Anchor;
 use maknae_proto::launch::confine::{CONFINE_PATH, PROXY_SOCKET, RULESET_PATH};
 use maknae_proto::launch::VIA_PROXY;
-use maknae_proto::{WireAttr, WireObligation};
+use maknae_proto::WireObligation;
 use maknae_security::tool_launch;
 use std::collections::BTreeSet;
 use std::io;
@@ -84,17 +84,13 @@ pub trait Relays: Send + Sync {
 }
 
 pub fn relay_context(own: &str) -> Option<String> {
-    let mut fields = own.trim_end_matches(['\n', '\0']).splitn(4, ':');
-    let (user, role, _, level) = (
-        fields.next()?,
-        fields.next()?,
-        fields.next()?,
-        fields.next()?,
-    );
-    if [user, role, level].iter().any(|f| f.is_empty()) {
-        return None;
+    let fields: Vec<&str> = own.trim_end_matches(['\n', '\0']).splitn(4, ':').collect();
+    match fields[..] {
+        [user, role, _, level] if ![user, role, level].contains(&"") => {
+            Some(format!("{user}:{role}:{RELAY_SOCKET_TYPE}:{level}"))
+        }
+        _ => None,
     }
-    Some(format!("{user}:{role}:{RELAY_SOCKET_TYPE}:{level}"))
 }
 
 pub type SockCreate = fn(&str, &mut dyn FnMut() -> io::Result<OwnedFd>) -> io::Result<OwnedFd>;
@@ -132,38 +128,26 @@ pub trait LaunchLayout: Send + Sync + 'static {
     ) -> Result<(), TargetError>;
 }
 
-fn str_param<'a>(signed: &'a WireObligation, key: &str) -> Result<Option<&'a str>, ()> {
-    match signed.params.get(key) {
-        None => Ok(None),
-        Some(WireAttr::Str(s)) => Ok(Some(s)),
-        Some(_) => Err(()),
-    }
-}
-
-fn int_param(signed: &WireObligation, key: &str) -> Option<u64> {
-    match signed.params.get(key) {
-        Some(WireAttr::Int(n)) => u64::try_from(*n).ok(),
-        _ => None,
-    }
-}
-
 pub fn checked(m: &Mounts<'_>, view: &PlacementView) -> io::Result<bool> {
     let own = std::process::id();
-    let id = |pid: u32, path: &Path| m.proc.reach(pid, path).map(|r| r.id);
-    let Ok(root) = str_param(m.signed, tool_launch::WORKSPACE_ROOT) else {
+    let id = |pid: u32, path: &Path| m.proc.reach(pid, path).ok().map(|r| r.id);
+    let Ok(root) = str_param(m.signed, tool_launch::WORKSPACE_ROOT, TargetError::Mount) else {
         return Ok(false);
     };
     if let Some(root) = root {
         let signed_id = int_param(m.signed, tool_launch::WORKSPACE_DEV)
             .zip(int_param(m.signed, tool_launch::WORKSPACE_INO));
-        if Some(id(m.pid, Path::new(root))?) != signed_id {
+        if signed_id.is_none() || id(m.pid, Path::new(root)) != signed_id {
             return Ok(false);
         }
-        let empty_file = id(own, &m.layout.empty_file)?;
-        let empty_dir = id(own, &m.layout.empty_dir)?;
+        let (Some(empty_file), Some(empty_dir)) =
+            (id(own, &m.layout.empty_file), id(own, &m.layout.empty_dir))
+        else {
+            return Ok(false);
+        };
         let root = Path::new(root);
         for (rel, want) in &m.masks.ancestors {
-            if id(m.pid, &root.join(rel))? != *want {
+            if id(m.pid, &root.join(rel)) != Some(*want) {
                 return Ok(false);
             }
         }
@@ -173,7 +157,7 @@ pub fn checked(m: &Mounts<'_>, view: &PlacementView) -> io::Result<bool> {
             (&m.masks.specials, empty_file),
         ] {
             for rel in rels {
-                if id(m.pid, &root.join(rel))? != want {
+                if id(m.pid, &root.join(rel)) != Some(want) {
                     return Ok(false);
                 }
             }
@@ -187,8 +171,9 @@ pub fn checked(m: &Mounts<'_>, view: &PlacementView) -> io::Result<bool> {
         (Some(m.layout.confine.as_path()), CONFINE_PATH),
     ] {
         if let Some(placed) = placed {
-            if id(m.pid, Path::new(at))? != id(own, placed)? {
-                return Ok(false);
+            match (id(m.pid, Path::new(at)), id(own, placed)) {
+                (Some(inside), Some(outside)) if inside == outside => {}
+                _ => return Ok(false),
             }
         }
     }
@@ -200,6 +185,12 @@ pub fn checked(m: &Mounts<'_>, view: &PlacementView) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+fn parts(rel: &Path) -> Result<Vec<&str>, PlacementError> {
+    rel.iter()
+        .map(|p| p.to_str().ok_or(PlacementError::BadDigest))
+        .collect()
 }
 
 fn mount_checked(passed: io::Result<bool>) -> Result<(), TargetError> {
@@ -295,8 +286,7 @@ impl LaunchLayout for RootlessLayout {
 
     fn make_volume(&self, rel: &Path) -> Result<(), PlacementError> {
         let mut at: Option<Anchor> = None;
-        for part in rel.iter() {
-            let part = part.to_str().ok_or(PlacementError::BadDigest)?;
+        for part in parts(rel)? {
             let parent = at.as_ref().unwrap_or(&self.places.volumes);
             at = Some(private_dir(parent, part)?);
         }
@@ -352,12 +342,18 @@ impl RootfulLayout {
         let uid = owner.uid.to_string();
         let state = traversable_dir(trees.state, &uid)?;
         let run = traversable_dir(trees.run, &uid)?;
-        private_dir(&state, IMAGES)?;
-        private_dir(&state, PULL_TMP)?;
-        private_dir(&run, STORE_RUNROOT)?;
-        private_dir(&run, STORE_TMP)?;
-        let launches = private_dir(&state, LAUNCHES)?;
-        let volumes = traversable_dir(&state, VOLUMES)?;
+        for (at, name) in [
+            (&state, IMAGES),
+            (&state, PULL_TMP),
+            (&run, STORE_RUNROOT),
+            (&run, STORE_TMP),
+        ] {
+            private_dir(at, name)?;
+        }
+        let (launches, volumes) = (
+            private_dir(&state, LAUNCHES)?,
+            traversable_dir(&state, VOLUMES)?,
+        );
         let state_path = trees.state_path.join(&uid);
         let run_path = trees.run_path.join(&uid);
         let host_dirs = vec![
@@ -458,16 +454,13 @@ impl LaunchLayout for RootfulLayout {
     }
 
     fn pull_proxy(&self, upstream: SocketAddrV4) -> io::Result<PullProxy> {
-        let listener = self.listen(&mut || {
+        let listener = std::net::TcpListener::from(self.listen(&mut || {
             std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map(OwnedFd::from)
-        })?;
-        let port = std::net::TcpListener::from(listener.try_clone()?)
-            .local_addr()?
-            .port();
-        let relay = self.relays.start(listener, upstream, None)?;
+        })?);
+        let port = listener.local_addr()?.port();
         Ok(PullProxy {
             addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
-            relay: Some(relay),
+            relay: Some(self.relays.start(listener.into(), upstream, None)?),
         })
     }
 
@@ -496,10 +489,7 @@ impl LaunchLayout for RootfulLayout {
     }
 
     fn make_volume(&self, rel: &Path) -> Result<(), PlacementError> {
-        let parts = rel
-            .iter()
-            .map(|p| p.to_str().ok_or(PlacementError::BadDigest))
-            .collect::<Result<Vec<_>, _>>()?;
+        let parts = parts(rel)?;
         let (leaf, between) = parts.split_last().ok_or(PlacementError::BadDigest)?;
         let mut at: Option<Anchor> = None;
         for part in between {
@@ -527,7 +517,11 @@ impl LaunchLayout for RootfulLayout {
         let own = std::process::id();
         let id = |pid: u32, path: &Path| inspected.proc.reach(pid, path).ok().map(|r| r.id);
         let proxied = matches!(
-            str_param(inspected.signed, tool_launch::NETWORK_VIA),
+            str_param(
+                inspected.signed,
+                tool_launch::NETWORK_VIA,
+                TargetError::Mount
+            ),
             Ok(Some(VIA_PROXY))
         );
         if proxied {
