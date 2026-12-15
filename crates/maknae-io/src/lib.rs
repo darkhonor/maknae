@@ -122,7 +122,7 @@ pub use host_memory::{
 pub use host_memory::{LockEvent, Trace};
 pub use host_net::{host_resolvers, subordinate_uids};
 #[cfg(target_os = "linux")]
-pub use linux::{landlock_abi, open_path_only, with_sockcreate, SOCKCREATE};
+pub use linux::{landlock_abi, open_path_only, with_sockcreate, SockCreateError, SOCKCREATE};
 pub use mutation::{
     directory_identity, held_file_is_readable, read_held_file, read_held_page, replace_held_file,
     verify_mutation_directory, verify_unconfined_directory, verify_unconfined_directory_identity,

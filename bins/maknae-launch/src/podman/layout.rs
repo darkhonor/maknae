@@ -19,7 +19,7 @@ use maknae_io::placement::{
     adopt, create, create_for, owned_dir, private_dir, traversable_dir, Owner, Placement,
     PlacementError, PlacementView,
 };
-use maknae_io::Anchor;
+use maknae_io::{Anchor, SockCreateError};
 use maknae_proto::launch::confine::{CONFINE_PATH, PROXY_SOCKET, RULESET_PATH};
 use maknae_proto::launch::VIA_PROXY;
 use maknae_proto::WireObligation;
@@ -103,13 +103,21 @@ pub enum SocketLabel {
     Unlabeled,
 }
 
-pub type SockCreate = fn(&str, &mut dyn FnMut() -> io::Result<OwnedFd>) -> io::Result<OwnedFd>;
+pub type SockCreate =
+    fn(&str, &mut dyn FnMut() -> io::Result<OwnedFd>) -> Result<OwnedFd, SockCreateError>;
 
 pub fn with_sockcreate(
     context: &str,
     make: &mut dyn FnMut() -> io::Result<OwnedFd>,
-) -> io::Result<OwnedFd> {
+) -> Result<OwnedFd, SockCreateError> {
     maknae_io::with_sockcreate(context, make)
+}
+
+pub type Uncleared = fn(&SockCreateError) -> !;
+
+pub fn abort_uncleared(why: &SockCreateError) -> ! {
+    eprintln!("maknae-launch: {why}; this process ends rather than mislabel its next socket");
+    std::process::abort()
 }
 
 pub trait LaunchLayout: Send + Sync + 'static {
@@ -329,6 +337,7 @@ pub struct RootfulLayout {
     pub label: Vec<String>,
     pub(crate) socket: SocketLabel,
     pub(crate) sockcreate: SockCreate,
+    pub(crate) uncleared: Uncleared,
     pub(crate) relays: Arc<dyn Relays>,
     baseline: Baseline,
     run: Arc<Anchor>,
@@ -377,6 +386,7 @@ impl RootfulLayout {
             label,
             socket,
             sockcreate: with_sockcreate,
+            uncleared: abort_uncleared,
             relays,
             run_path,
             state_path,
@@ -389,7 +399,11 @@ impl RootfulLayout {
 
     fn listen(&self, make: &mut dyn FnMut() -> io::Result<OwnedFd>) -> io::Result<OwnedFd> {
         match &self.socket {
-            SocketLabel::Context(context) => (self.sockcreate)(context, make),
+            SocketLabel::Context(context) => match (self.sockcreate)(context, make) {
+                Ok(made) => Ok(made),
+                Err(SockCreateError::Failed(e)) => Err(e),
+                Err(uncleared @ SockCreateError::Uncleared(_)) => (self.uncleared)(&uncleared),
+            },
             SocketLabel::Unlabeled => make(),
         }
     }

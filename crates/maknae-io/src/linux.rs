@@ -16,8 +16,30 @@ pub fn open_path_only(path: &std::path::Path) -> std::io::Result<(OwnedFd, crate
 
 pub const SOCKCREATE: &str = "/proc/thread-self/attr/sockcreate";
 
-/// A context that cannot be cleared is an error even when `make` succeeded.
-pub fn with_sockcreate<T>(context: &str, make: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+#[derive(Debug)]
+pub enum SockCreateError {
+    Failed(io::Error),
+    /// The calling thread still creates sockets with the context.
+    Uncleared(io::Error),
+}
+
+impl std::fmt::Display for SockCreateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SockCreateError::Failed(e) => e.fmt(f),
+            SockCreateError::Uncleared(e) => {
+                write!(f, "the thread's socket context cannot be cleared: {e}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SockCreateError {}
+
+pub fn with_sockcreate<T>(
+    context: &str,
+    make: impl FnOnce() -> io::Result<T>,
+) -> Result<T, SockCreateError> {
     with_sockcreate_at(std::path::Path::new(SOCKCREATE), context, make)
 }
 
@@ -25,12 +47,11 @@ fn with_sockcreate_at<T>(
     attr: &std::path::Path,
     context: &str,
     make: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
-    set_attr(attr, context.as_bytes())?;
+) -> Result<T, SockCreateError> {
+    set_attr(attr, context.as_bytes()).map_err(SockCreateError::Failed)?;
     let made = make();
-    let cleared = set_attr(attr, b"");
-    let made = made?;
-    cleared.map(|()| made)
+    set_attr(attr, b"").map_err(SockCreateError::Uncleared)?;
+    made.map_err(SockCreateError::Failed)
 }
 
 const ATTR_FLAGS: nix::fcntl::OFlag = nix::fcntl::OFlag::O_WRONLY
@@ -221,11 +242,15 @@ mod tests {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let attr = dir.path().join("sentinel-845-attr");
         std::fs::write(&attr, b"").unwrap();
-        let got: io::Result<()> = with_sockcreate_at(&attr, "sentinel-845-ctx", || {
+        let got: Result<(), _> = with_sockcreate_at(&attr, "sentinel-845-ctx", || {
             assert_eq!(std::fs::read(&attr).unwrap(), b"sentinel-845-ctx");
             Err(io::Error::other("sentinel-845-make"))
         });
-        assert_eq!(got.unwrap_err().to_string(), "sentinel-845-make");
+        assert!(
+            matches!(&got, Err(SockCreateError::Failed(e)) if e.to_string() == "sentinel-845-make"),
+            "{got:?}"
+        );
+        assert_eq!(std::fs::read(&attr).unwrap(), b"");
         let made = with_sockcreate_at(&attr, "x", || Ok(845)).unwrap();
         assert_eq!(made, 845);
     }
@@ -239,7 +264,10 @@ mod tests {
             ran.set(true);
             Ok(())
         });
-        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(
+            matches!(&got, Err(SockCreateError::Failed(e)) if e.kind() == io::ErrorKind::NotFound),
+            "{got:?}"
+        );
         assert!(
             !ran.get(),
             "make never runs under a context that was not set"
@@ -247,7 +275,23 @@ mod tests {
         let attr = dir.path().join("sentinel-845-attr");
         std::fs::write(&attr, b"").unwrap();
         let got = with_sockcreate_at(&attr, "x", || std::fs::remove_file(&attr));
-        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(
+            matches!(&got, Err(SockCreateError::Uncleared(e)) if e.kind() == io::ErrorKind::NotFound),
+            "{got:?}"
+        );
+        std::fs::write(&attr, b"").unwrap();
+        let got: Result<(), _> = with_sockcreate_at(&attr, "x", || {
+            std::fs::remove_file(&attr)?;
+            Err(io::Error::other("sentinel-845-make"))
+        });
+        assert!(
+            matches!(&got, Err(SockCreateError::Uncleared(_))),
+            "an uncleared context outranks the make's own error: {got:?}"
+        );
+        assert!(got
+            .unwrap_err()
+            .to_string()
+            .starts_with("the thread's socket context cannot be cleared: "));
         let target = dir.path().join("sentinel-845-target");
         std::fs::write(&target, b"").unwrap();
         let link = dir.path().join("sentinel-845-link");
@@ -257,7 +301,10 @@ mod tests {
             ran.set(true);
             Ok(())
         });
-        assert_eq!(got.unwrap_err().raw_os_error(), Some(nix::libc::ELOOP));
+        assert!(
+            matches!(&got, Err(SockCreateError::Failed(e)) if e.raw_os_error() == Some(nix::libc::ELOOP)),
+            "{got:?}"
+        );
         assert!(!ran.get());
         assert_eq!(
             std::fs::read(&target).unwrap(),

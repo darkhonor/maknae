@@ -1566,8 +1566,8 @@ mod tests {
     use super::*;
     use crate::boot::LAUNCH_CGROUP;
     use crate::podman::layout::{
-        AudienceTrees, Relays, RootfulLayout, SocketLabel, LAUNCHES_CGROUP, RELAY_SOCKET_TYPE,
-        RUNNER_LEAF,
+        abort_uncleared, AudienceTrees, Relays, RootfulLayout, SocketLabel, Uncleared,
+        LAUNCHES_CGROUP, RELAY_SOCKET_TYPE, RUNNER_LEAF,
     };
     use crate::podman::network::{network_name, GATEWAY, READY_WITHIN, SUBNET};
     use crate::podman::render::{Baseline, CONTAINER_CREDENTIALS, CONTAINER_HOME};
@@ -4518,8 +4518,8 @@ mod tests {
     fn recorded_sockcreate(
         context: &str,
         make: &mut dyn FnMut() -> io::Result<OwnedFd>,
-    ) -> io::Result<OwnedFd> {
-        let made = make()?;
+    ) -> Result<OwnedFd, maknae_io::SockCreateError> {
+        let made = make().map_err(maknae_io::SockCreateError::Failed)?;
         let kind = listening(&made);
         SOCKCREATED.lock().unwrap().push((context.to_owned(), kind));
         Ok(made)
@@ -5396,6 +5396,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_uncleared_socket_context_ends_the_process() {
+        use maknae_io::SockCreateError;
+        fn uncleared(
+            _: &str,
+            make: &mut dyn FnMut() -> io::Result<OwnedFd>,
+        ) -> Result<OwnedFd, SockCreateError> {
+            drop(make());
+            Err(SockCreateError::Uncleared(io::Error::other(
+                "sentinel-845-clear",
+            )))
+        }
+        fn fatal(why: &SockCreateError) -> ! {
+            panic!("fatal: {why}")
+        }
+        let mut f = rootful_bench(112);
+        let default: Uncleared = abort_uncleared;
+        assert_eq!(f.b.podman.layout.uncleared as usize, default as usize);
+        f.b.podman.layout.sockcreate = uncleared;
+        f.b.podman.layout.uncleared = fatal;
+        let layout = &f.b.podman.layout;
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            layout.pull_proxy(PROXY.parse().unwrap(), &mut || {
+                f.b.cgroup.child("sentinel-845-pull")
+            })
+        }));
+        let why = ended.err().unwrap().downcast::<String>().unwrap();
+        assert_eq!(
+            *why,
+            "fatal: the thread's socket context cannot be cleared: sentinel-845-clear"
+        );
+        assert!(f.relayed.started.lock().unwrap().is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_rootful_pull_relay_or_listener_that_cannot_start_refuses_before_the_pull() {
         struct Refusing;
@@ -5412,8 +5446,10 @@ mod tests {
         fn refusing_sockcreate(
             _: &str,
             _: &mut dyn FnMut() -> io::Result<OwnedFd>,
-        ) -> io::Result<OwnedFd> {
-            Err(io::Error::other("sentinel-845-sockcreate"))
+        ) -> Result<OwnedFd, maknae_io::SockCreateError> {
+            Err(maknae_io::SockCreateError::Failed(io::Error::other(
+                "sentinel-845-sockcreate",
+            )))
         }
         for relay in [true, false] {
             let mut f = rootful_bench(110);
