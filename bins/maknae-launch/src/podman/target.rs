@@ -1395,11 +1395,12 @@ impl<L: LaunchLayout> Podman<L> {
                 gateway = Some(at);
             }
             (Some(identity), Route::Socket) => {
-                launch.listener = Some(
-                    self.layout
-                        .tool_listener(placement)
-                        .map_err(|_| TargetError::Runtime)?,
-                );
+                launch.listener = Some(self.layout.tool_listener(placement).map_err(|e| {
+                    (self.say)(&format!(
+                        "maknae-launch: launch {hex} refused: the proxy socket cannot be placed: {e}"
+                    ));
+                    TargetError::Runtime
+                })?);
                 let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, RELAY_PORT);
                 tool_proxy = Some(proxy_url(at, identity)?);
             }
@@ -5355,9 +5356,38 @@ mod tests {
         let layout = &f.b.podman.layout;
         let mut dirs = layout.place("sentinel-845-l").unwrap();
         let first = layout.tool_listener(&mut dirs.run).unwrap();
-        assert!(layout.tool_listener(&mut dirs.run).is_err());
+        let again = layout.tool_listener(&mut dirs.run).unwrap_err().to_string();
+        let placed = dirs
+            .run
+            .view()
+            .dir
+            .join(crate::podman::render::PROXY_SOCKET_FILE);
+        assert!(again.contains(&placed.display().to_string()), "{again}");
         drop(first);
         assert!(dirs.wipe().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_socket_that_cannot_be_placed_is_refused_with_its_cause() {
+        let f = rootful_bench(113);
+        let at = f.b.dir().join(crate::podman::render::PROXY_SOCKET_FILE);
+        let squat = at.clone();
+        f.b.podman.switches.on(Step::Network, move || {
+            std::fs::write(&squat, b"sentinel-845-squat").unwrap();
+        });
+        let r = f.b.request(&proxied(), false);
+        assert_eq!(refused(&f.b, &r).await, TargetError::Runtime);
+        let want = format!(
+            "maknae-launch: launch {} refused: the proxy socket cannot be placed: ",
+            f.b.hex()
+        );
+        let said = SAID.lock().unwrap();
+        let line = said.iter().find(|l| l.starts_with(&want)).expect(&want);
+        assert!(line.contains(&at.display().to_string()), "{line}");
+        assert!(
+            f.relayed.started.lock().unwrap().len() == 1,
+            "only the pull's relay"
+        );
     }
 
     #[test]

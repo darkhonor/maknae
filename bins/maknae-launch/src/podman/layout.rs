@@ -495,7 +495,7 @@ impl LaunchLayout for RootfulLayout {
     fn tool_listener(&self, run: &mut Placement) -> io::Result<OwnedFd> {
         self.listen(&mut || {
             run.add_socket(PROXY_SOCKET_FILE)
-                .map_err(|_| io::Error::from(io::ErrorKind::Other))
+                .map_err(|e| io::Error::other(e.to_string()))
         })
     }
 
