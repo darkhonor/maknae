@@ -684,7 +684,8 @@ impl Placement {
             }));
         }
         let at = held.view.dir.join(name);
-        let listener = std::os::unix::net::UnixListener::bind(&at).map_err(|e| {
+        let bound = crate::syscall::bind_path(&held.dir, name, &at);
+        let listener = std::os::unix::net::UnixListener::bind(bound).map_err(|e| {
             errno_at(&at)(nix::errno::Errno::from_raw(
                 e.raw_os_error().unwrap_or(nix::libc::EINVAL),
             ))
@@ -2070,6 +2071,22 @@ mod tests {
         let mut empty = Placement { held: None };
         assert!(empty.add_socket("proxy.sock").is_err());
         assert_eq!(empty.owner(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_is_bound_in_the_held_directory_even_after_its_path_is_replaced() {
+        let (_t, a) = fixture();
+        let mut p = create(&a, "held").unwrap();
+        let shown = p.view().dir;
+        let moved = shown.with_file_name("moved");
+        std::fs::rename(&shown, &moved).unwrap();
+        std::fs::create_dir(&shown).unwrap();
+        let _sock = p.add_socket("proxy.sock").unwrap();
+        let st = std::fs::symlink_metadata(moved.join("proxy.sock")).unwrap();
+        assert!(std::os::unix::fs::FileTypeExt::is_socket(&st.file_type()));
+        assert!(!shown.join("proxy.sock").exists());
+        assert_eq!(mode(&moved.join("proxy.sock")), 0o600);
     }
 
     #[test]

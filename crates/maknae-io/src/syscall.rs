@@ -19,16 +19,16 @@ use std::path::Path;
 pub(crate) use unsupported_fd_path as fd_path;
 #[cfg(target_os = "linux")]
 pub(crate) use {
-    linux_dir_kernel_form as dir_kernel_form, linux_fd_path as fd_path,
-    linux_peer_context as peer_context, linux_probe_openat2 as probe_openat2,
-    linux_socket_listening as socket_listening,
+    linux_bind_path as bind_path, linux_dir_kernel_form as dir_kernel_form,
+    linux_fd_path as fd_path, linux_peer_context as peer_context,
+    linux_probe_openat2 as probe_openat2, linux_socket_listening as socket_listening,
 };
 #[cfg(target_os = "macos")]
 pub(crate) use {macos_dir_kernel_form as dir_kernel_form, macos_fd_path as fd_path};
 #[cfg(not(target_os = "linux"))]
 pub(crate) use {
-    portable_peer_context as peer_context, portable_probe_openat2 as probe_openat2,
-    portable_socket_listening as socket_listening,
+    portable_bind_path as bind_path, portable_peer_context as peer_context,
+    portable_probe_openat2 as probe_openat2, portable_socket_listening as socket_listening,
 };
 
 /// Widen `mode_t` to `u32`. The cast is load-bearing on darwin, where `mode_t` is
@@ -372,6 +372,21 @@ pub(crate) fn linux_socket_listening(fd: std::os::fd::BorrowedFd<'_>) -> std::io
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn portable_socket_listening(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<bool> {
     Ok(rustix::net::getpeername(fd).is_err())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_bind_path<F: AsFd>(dir: &F, name: &str, _shown: &Path) -> std::path::PathBuf {
+    use std::os::fd::AsRawFd;
+    format!("/proc/self/fd/{}/{name}", dir.as_fd().as_raw_fd()).into()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn portable_bind_path<F: AsFd>(
+    _dir: &F,
+    _name: &str,
+    shown: &Path,
+) -> std::path::PathBuf {
+    shown.to_path_buf()
 }
 
 #[cfg(target_os = "linux")]
