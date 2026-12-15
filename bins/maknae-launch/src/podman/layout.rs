@@ -125,11 +125,7 @@ pub trait LaunchLayout: Send + Sync + 'static {
     fn volumes_dir(&self) -> PathBuf;
     fn make_volume(&self, rel: &Path) -> Result<(), PlacementError>;
     fn workspace_check(&self, signed_path: &Path, fd: &OwnedFd) -> Result<(), RenderRefusal>;
-    fn verify_mounts(
-        &self,
-        inspected: &Mounts<'_>,
-        placed: &PlacementView,
-    ) -> Result<(), TargetError>;
+    fn verify_own_mounts(&self, inspected: &Mounts<'_>) -> Result<(), TargetError>;
 }
 
 pub fn checked(m: &Mounts<'_>, view: &PlacementView) -> io::Result<bool> {
@@ -197,7 +193,7 @@ fn parts(rel: &Path) -> Result<Vec<&str>, PlacementError> {
         .collect()
 }
 
-fn mount_checked(passed: io::Result<bool>) -> Result<(), TargetError> {
+pub(super) fn mount_checked(passed: io::Result<bool>) -> Result<(), TargetError> {
     match passed {
         Ok(true) => Ok(()),
         _ => Err(TargetError::Mount),
@@ -306,12 +302,8 @@ impl LaunchLayout for RootlessLayout {
         Ok(())
     }
 
-    fn verify_mounts(
-        &self,
-        inspected: &Mounts<'_>,
-        placed: &PlacementView,
-    ) -> Result<(), TargetError> {
-        mount_checked(checked(inspected, placed))
+    fn verify_own_mounts(&self, _inspected: &Mounts<'_>) -> Result<(), TargetError> {
+        Ok(())
     }
 }
 
@@ -519,12 +511,7 @@ impl LaunchLayout for RootfulLayout {
         }
     }
 
-    fn verify_mounts(
-        &self,
-        inspected: &Mounts<'_>,
-        placed: &PlacementView,
-    ) -> Result<(), TargetError> {
-        mount_checked(checked(inspected, placed))?;
+    fn verify_own_mounts(&self, inspected: &Mounts<'_>) -> Result<(), TargetError> {
         let own = std::process::id();
         let id = |pid: u32, path: &Path| inspected.proc.reach(pid, path).ok().map(|r| r.id);
         let proxied = matches!(

@@ -8,7 +8,9 @@ use super::conf::{
 };
 use super::confine::compile;
 use super::image::{ensure, policies, Wanted};
-use super::layout::{LaunchDirs, LaunchLayout, Mounts, RootlessLayout, Route, PULL_CGROUP};
+use super::layout::{
+    checked, mount_checked, LaunchDirs, LaunchLayout, Mounts, RootlessLayout, Route, PULL_CGROUP,
+};
 use super::network::{
     allocated, create_args, gateway_is, inspect_args, network_name, relay_args, remove_args,
     GATEWAY, PASTA_CGROUP, PASTA_COMMS, PASTA_PID, READY_WITHIN, RELAY_CGROUP, RELAY_PORT, SUBNET,
@@ -1480,7 +1482,8 @@ impl<L: LaunchLayout> Podman<L> {
             layout: &launch.layout,
             host: &host,
         };
-        self.layout.verify_mounts(&inspected, &view)?;
+        mount_checked(checked(&inspected, &view))?;
+        self.layout.verify_own_mounts(&inspected)?;
         if launch.podman.pid(cut).await? != pid {
             return Err(TargetError::Mount);
         }
