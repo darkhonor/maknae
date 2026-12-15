@@ -35,6 +35,7 @@ pub const RUNNER_LEAF: &str = "runner";
 pub const LAUNCHES_CGROUP: &str = "launches";
 pub const RELAY_SOCKET_TYPE: &str = "maknae_tool_relay_sock_t";
 pub const IMAGES: &str = "images";
+pub const PULL_CGROUP: &str = "pull";
 
 pub struct LaunchDirs {
     pub run: Placement,
@@ -57,7 +58,10 @@ impl LaunchDirs {
 pub struct PullProxy {
     pub addr: SocketAddrV4,
     pub relay: Option<Box<dyn ExecChild>>,
+    pub cgroup: Option<Box<dyn CgroupOps>>,
 }
+
+pub type PullLeaf<'a> = dyn FnMut() -> io::Result<Box<dyn CgroupOps>> + 'a;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -79,7 +83,7 @@ pub trait Relays: Send + Sync {
         &self,
         listener: OwnedFd,
         upstream: SocketAddrV4,
-        into: Option<&dyn CgroupOps>,
+        into: &dyn CgroupOps,
     ) -> io::Result<Box<dyn ExecChild>>;
 }
 
@@ -109,7 +113,7 @@ pub trait LaunchLayout: Send + Sync + 'static {
     fn cgroup_leaf(&self, hex: &str) -> String;
     fn place(&self, hex: &str) -> Result<LaunchDirs, PlacementError>;
     fn store(&self) -> Store;
-    fn pull_proxy(&self, upstream: SocketAddrV4) -> io::Result<PullProxy>;
+    fn pull_proxy(&self, upstream: SocketAddrV4, leaf: &mut PullLeaf<'_>) -> io::Result<PullProxy>;
     fn route(&self) -> Route;
     fn tool_listener(&self, run: &mut Placement) -> io::Result<OwnedFd>;
     fn tool_relay(
@@ -256,10 +260,15 @@ impl LaunchLayout for RootlessLayout {
         }
     }
 
-    fn pull_proxy(&self, upstream: SocketAddrV4) -> io::Result<PullProxy> {
+    fn pull_proxy(
+        &self,
+        upstream: SocketAddrV4,
+        _leaf: &mut PullLeaf<'_>,
+    ) -> io::Result<PullProxy> {
         Ok(PullProxy {
             addr: upstream,
             relay: None,
+            cgroup: None,
         })
     }
 
@@ -453,14 +462,16 @@ impl LaunchLayout for RootfulLayout {
         }
     }
 
-    fn pull_proxy(&self, upstream: SocketAddrV4) -> io::Result<PullProxy> {
+    fn pull_proxy(&self, upstream: SocketAddrV4, leaf: &mut PullLeaf<'_>) -> io::Result<PullProxy> {
         let listener = std::net::TcpListener::from(self.listen(&mut || {
             std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map(OwnedFd::from)
         })?);
         let port = listener.local_addr()?.port();
+        let leaf = leaf()?;
         Ok(PullProxy {
             addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
-            relay: Some(self.relays.start(listener.into(), upstream, None)?),
+            relay: Some(self.relays.start(listener.into(), upstream, &*leaf)?),
+            cgroup: Some(leaf),
         })
     }
 
@@ -481,7 +492,7 @@ impl LaunchLayout for RootfulLayout {
         upstream: SocketAddrV4,
         into: &dyn CgroupOps,
     ) -> io::Result<Box<dyn ExecChild>> {
-        self.relays.start(listener, upstream, Some(into))
+        self.relays.start(listener, upstream, into)
     }
 
     fn volumes_dir(&self) -> PathBuf {

@@ -8,7 +8,7 @@ use super::conf::{
 };
 use super::confine::compile;
 use super::image::{ensure, policies, Wanted};
-use super::layout::{LaunchDirs, LaunchLayout, Mounts, RootlessLayout, Route};
+use super::layout::{LaunchDirs, LaunchLayout, Mounts, RootlessLayout, Route, PULL_CGROUP};
 use super::network::{
     allocated, create_args, gateway_is, inspect_args, network_name, relay_args, remove_args,
     GATEWAY, PASTA_CGROUP, PASTA_COMMS, PASTA_PID, READY_WITHIN, RELAY_CGROUP, RELAY_PORT, SUBNET,
@@ -781,6 +781,12 @@ mod switches {
     }
 }
 
+struct Pulling<'a> {
+    dir: &'a Path,
+    cgroup: &'a mut Option<Box<dyn CgroupOps>>,
+    hex: &'a str,
+}
+
 async fn ready(relay: &mut Box<dyn ExecChild>, cut: &CutHandle) -> Result<(), TargetError> {
     tokio::select! {
         biased;
@@ -1033,7 +1039,7 @@ impl<L: LaunchLayout> Podman<L> {
     async fn image(
         &self,
         site: &LaunchFile,
-        dir: &Path,
+        pulling: Pulling<'_>,
         placement: &mut Placement,
         req: &LaunchRequest<'_>,
         resolution: &Resolution,
@@ -1044,9 +1050,18 @@ impl<L: LaunchLayout> Podman<L> {
         let credentials = req.credentials.credentials();
         let identity = credentials.pull_identity().ok_or(TargetError::Placement)?;
         let cut = &req.admitted.cut;
+        let Pulling { dir, cgroup, hex } = pulling;
+        let leaf = self.layout.cgroup_leaf(hex);
+        let mut pull_leaf = || {
+            let launch = match cgroup.take() {
+                Some(made) => made,
+                None => self.cgroup.child(&leaf)?,
+            };
+            cgroup.insert(launch).child(PULL_CGROUP)
+        };
         let mut pull = self
             .layout
-            .pull_proxy(proxy)
+            .pull_proxy(proxy, &mut pull_leaf)
             .map_err(|_| TargetError::Runtime)?;
         let readied = match pull.relay.as_mut() {
             Some(relay) => ready(relay, cut).await,
@@ -1067,6 +1082,10 @@ impl<L: LaunchLayout> Podman<L> {
             Err(e) => Err(e),
         };
         ended(pull.relay).await;
+        if let Some(leaf) = pull.cgroup {
+            let _ = leaf.kill();
+            let _ = leaf.remove_subtree();
+        }
         pulled
     }
 
@@ -1350,7 +1369,12 @@ impl<L: LaunchLayout> Podman<L> {
         };
         self.configure(&site, placement, &resolution, &roots)?;
         self.at(Step::Image, cut).await?;
-        self.image(&site, &launch.dir, placement, req, &resolution)
+        let pulling = Pulling {
+            dir: &launch.dir,
+            cgroup: &mut launch.cgroup,
+            hex,
+        };
+        self.image(&site, pulling, placement, req, &resolution)
             .await?;
         self.at(Step::Walk, cut).await?;
         let masks = self.masks(req).await?;
@@ -1410,11 +1434,14 @@ impl<L: LaunchLayout> Podman<L> {
         };
         launch.podman.run(cut, spec).await?;
         self.at(Step::Created, cut).await?;
-        let cgroup = launch.cgroup.insert(
-            self.cgroup
+        let made = match launch.cgroup.take() {
+            Some(made) => made,
+            None => self
+                .cgroup
                 .child(&self.layout.cgroup_leaf(hex))
                 .map_err(|_| TargetError::Runtime)?,
-        );
+        };
+        let cgroup = launch.cgroup.insert(made);
         self.at(Step::Enable, cut).await?;
         cgroup
             .enable_controllers(&CONTROLLERS)
@@ -4399,7 +4426,7 @@ mod tests {
 
     #[derive(Default)]
     struct Relayed {
-        started: Mutex<Vec<(String, SocketAddrV4, Option<String>)>>,
+        started: Mutex<Vec<(String, SocketAddrV4, String)>>,
         kills: Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -4459,12 +4486,12 @@ mod tests {
             &self,
             listener: OwnedFd,
             upstream: SocketAddrV4,
-            into: Option<&dyn CgroupOps>,
+            into: &dyn CgroupOps,
         ) -> io::Result<Box<dyn ExecChild>> {
             self.0.started.lock().unwrap().push((
                 listening(&listener),
                 upstream,
-                into.map(|c| c.relative().to_owned()),
+                into.relative().to_owned(),
             ));
             Ok(Box::new(ReadyChild {
                 said: false,
@@ -4906,7 +4933,7 @@ mod tests {
             (
                 format!("unix {}", socket.display()),
                 PROXY.parse().unwrap(),
-                Some(relay_leaf)
+                relay_leaf
             )
         );
     }
@@ -4949,7 +4976,21 @@ mod tests {
         assert_eq!(*at.ip(), Ipv4Addr::LOCALHOST);
         assert_ne!(at.port(), 0);
         assert_eq!(*upstream, PROXY.parse().unwrap());
-        assert_eq!(*into, None);
+        let pull_leaf = format!("{}/{PULL_CGROUP}", b.launch_cgroup());
+        assert_eq!(*into, pull_leaf);
+        let calls = b.cgroup.calls();
+        let pos = |c: CgroupCall| calls.iter().position(|x| *x == c).unwrap();
+        assert!(
+            pos(CgroupCall::Child(pull_leaf.clone())) < pos(CgroupCall::Kill(pull_leaf.clone()))
+        );
+        assert!(
+            pos(CgroupCall::RemoveSubtree(pull_leaf.clone()))
+                < pos(CgroupCall::Enable(
+                    b.launch_cgroup(),
+                    CONTROLLERS.iter().map(|c| (*c).to_owned()).collect()
+                )),
+            "{calls:?}"
+        );
         let pull = b.call("pull");
         let proxy = pull
             .env
@@ -4975,7 +5016,7 @@ mod tests {
                 &self,
                 _: OwnedFd,
                 _: SocketAddrV4,
-                _: Option<&dyn CgroupOps>,
+                _: &dyn CgroupOps,
             ) -> io::Result<Box<dyn ExecChild>> {
                 Ok(Box::new(ReadyChild {
                     said: true,
@@ -5228,9 +5269,13 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(relay.kind(), io::ErrorKind::Unsupported);
-        let pull = layout.pull_proxy(PROXY.parse().unwrap()).unwrap();
+        let pull = layout
+            .pull_proxy(PROXY.parse().unwrap(), &mut || {
+                panic!("a rootless pull has no relay to place")
+            })
+            .unwrap();
         assert_eq!(pull.addr, PROXY.parse().unwrap());
-        assert!(pull.relay.is_none());
+        assert!(pull.relay.is_none() && pull.cgroup.is_none());
         assert!(dirs.wipe().is_empty());
     }
 
@@ -5306,13 +5351,23 @@ mod tests {
     fn a_listener_with_no_context_is_made_directly() {
         let mut f = rootful_bench(109);
         f.b.podman.layout.socket_context = None;
-        let pull =
-            f.b.podman
-                .layout
-                .pull_proxy(PROXY.parse().unwrap())
-                .unwrap();
+        let layout = &f.b.podman.layout;
+        let pull = layout
+            .pull_proxy(PROXY.parse().unwrap(), &mut || {
+                f.b.cgroup.child("sentinel-845-pull")
+            })
+            .unwrap();
         assert_eq!(*pull.addr.ip(), Ipv4Addr::LOCALHOST);
         assert!(f.contexts().is_empty());
+        let unplaced = layout.pull_proxy(PROXY.parse().unwrap(), &mut || {
+            Err(io::Error::other("sentinel-845-leaf"))
+        });
+        assert_eq!(unplaced.err().unwrap().to_string(), "sentinel-845-leaf");
+        assert_eq!(
+            f.relayed.started.lock().unwrap().len(),
+            1,
+            "no relay without its cgroup"
+        );
     }
 
     #[test]
@@ -5336,7 +5391,7 @@ mod tests {
                 &self,
                 _: OwnedFd,
                 _: SocketAddrV4,
-                _: Option<&dyn CgroupOps>,
+                _: &dyn CgroupOps,
             ) -> io::Result<Box<dyn ExecChild>> {
                 Err(io::Error::other("sentinel-845-relay"))
             }
