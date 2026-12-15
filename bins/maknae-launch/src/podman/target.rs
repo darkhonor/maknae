@@ -1566,7 +1566,8 @@ mod tests {
     use super::*;
     use crate::boot::LAUNCH_CGROUP;
     use crate::podman::layout::{
-        AudienceTrees, Relays, RootfulLayout, LAUNCHES_CGROUP, RELAY_SOCKET_TYPE, RUNNER_LEAF,
+        AudienceTrees, Relays, RootfulLayout, SocketLabel, LAUNCHES_CGROUP, RELAY_SOCKET_TYPE,
+        RUNNER_LEAF,
     };
     use crate::podman::network::{network_name, GATEWAY, READY_WITHIN, SUBNET};
     use crate::podman::render::{Baseline, CONTAINER_CREDENTIALS, CONTAINER_HOME};
@@ -4606,6 +4607,7 @@ mod tests {
         }
         let owner = tool_owner(&base);
         let relayed = Arc::new(Relayed::default());
+        let context = format!("u:r:{RELAY_SOCKET_TYPE}:s0:c{id}");
         let mut layout = RootfulLayout::open(
             AudienceTrees {
                 audience: "people",
@@ -4616,11 +4618,10 @@ mod tests {
             },
             owner,
             vec![PEOPLE_LABEL.into()],
+            SocketLabel::Context(context.clone()),
             Arc::new(FakeRelays(Arc::clone(&relayed))),
         )
         .unwrap();
-        let context = format!("u:r:{RELAY_SOCKET_TYPE}:s0:c{id}");
-        layout.socket_context = Some(context.clone());
         layout.sockcreate = recorded_sockcreate;
         let Bench {
             rig,
@@ -5322,6 +5323,7 @@ mod tests {
                 },
                 owner,
                 Vec::new(),
+                SocketLabel::Unlabeled,
                 Arc::new(FakeRelays(Arc::default())),
             )
         };
@@ -5353,7 +5355,7 @@ mod tests {
     #[test]
     fn a_listener_with_no_context_is_made_directly() {
         let mut f = rootful_bench(109);
-        f.b.podman.layout.socket_context = None;
+        f.b.podman.layout.socket = SocketLabel::Unlabeled;
         let layout = &f.b.podman.layout;
         let pull = layout
             .pull_proxy(PROXY.parse().unwrap(), &mut || {

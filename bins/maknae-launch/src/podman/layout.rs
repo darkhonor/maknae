@@ -97,6 +97,12 @@ pub fn relay_context(own: &str) -> Option<String> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketLabel {
+    Context(String),
+    Unlabeled,
+}
+
 pub type SockCreate = fn(&str, &mut dyn FnMut() -> io::Result<OwnedFd>) -> io::Result<OwnedFd>;
 
 pub fn with_sockcreate(
@@ -321,9 +327,9 @@ pub struct RootfulLayout {
     pub audience: String,
     pub owner: Owner,
     pub label: Vec<String>,
-    pub socket_context: Option<String>,
-    pub sockcreate: SockCreate,
-    pub relays: Arc<dyn Relays>,
+    pub(crate) socket: SocketLabel,
+    pub(crate) sockcreate: SockCreate,
+    pub(crate) relays: Arc<dyn Relays>,
     baseline: Baseline,
     run: Arc<Anchor>,
     run_path: PathBuf,
@@ -338,6 +344,7 @@ impl RootfulLayout {
         trees: AudienceTrees<'_>,
         owner: Owner,
         label: Vec<String>,
+        socket: SocketLabel,
         relays: Arc<dyn Relays>,
     ) -> Result<RootfulLayout, PlacementError> {
         let uid = owner.uid.to_string();
@@ -368,7 +375,7 @@ impl RootfulLayout {
             owner,
             baseline: Baseline::for_helper(owner.uid, owner.gid, label.clone()),
             label,
-            socket_context: None,
+            socket,
             sockcreate: with_sockcreate,
             relays,
             run_path,
@@ -381,9 +388,9 @@ impl RootfulLayout {
     }
 
     fn listen(&self, make: &mut dyn FnMut() -> io::Result<OwnedFd>) -> io::Result<OwnedFd> {
-        match &self.socket_context {
-            Some(context) => (self.sockcreate)(context, make),
-            None => make(),
+        match &self.socket {
+            SocketLabel::Context(context) => (self.sockcreate)(context, make),
+            SocketLabel::Unlabeled => make(),
         }
     }
 }

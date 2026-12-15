@@ -15,7 +15,7 @@ pub mod target;
 
 #[cfg(target_os = "linux")]
 pub use podman::layout::{
-    relay_context, AudienceTrees, LaunchLayout, Relays, RootfulLayout, RootlessLayout,
+    relay_context, AudienceTrees, LaunchLayout, Relays, RootfulLayout, RootlessLayout, SocketLabel,
     LAUNCHES_CGROUP, RUNNER_LEAF,
 };
 #[cfg(target_os = "linux")]
