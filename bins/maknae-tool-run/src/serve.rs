@@ -14,6 +14,7 @@ use maknae_launch_gate::Refusal;
 use maknae_proto::launch_wire::{LaunchDown, LaunchOpen, LaunchRefusalCode};
 use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixListener;
@@ -106,6 +107,30 @@ pub fn label_for(
     maknae_launch::podman::render::tool_label(&context, agent)
 }
 
+/// Which of the admission and its deadline came first; whichever claims it, the other yields.
+#[derive(Default)]
+struct Admitting(AtomicU8);
+
+const READING: u8 = 0;
+const ACCEPTING: u8 = 1;
+const EXPIRED: u8 = 2;
+
+impl Admitting {
+    fn accept(&self) -> bool {
+        self.claim(ACCEPTING)
+    }
+
+    fn expire(&self) -> bool {
+        self.claim(EXPIRED)
+    }
+
+    fn claim(&self, to: u8) -> bool {
+        self.0
+            .compare_exchange(READING, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
 struct Admission {
     accepted: Accepted,
     connection: Connection,
@@ -130,8 +155,13 @@ impl Runner {
     }
 
     /// `reading` is told just before the first frame is read; from then the caller bounds every
-    /// read by one deadline.
-    fn admit(&self, mut stream: UnixStream, reading: oneshot::Sender<()>) -> Option<Admission> {
+    /// read by one deadline, and `Accepted` is sent only if `admitting` is claimed before it.
+    fn admit(
+        &self,
+        mut stream: UnixStream,
+        reading: oneshot::Sender<()>,
+        admitting: &Admitting,
+    ) -> Option<Admission> {
         let uid = match (self.peer)(&stream) {
             Ok(uid) => uid,
             Err(e) => {
@@ -213,6 +243,10 @@ impl Runner {
                 return None;
             }
         };
+        if !admitting.accept() {
+            let _ = reply(&mut stream, &refused(LaunchRefusalCode::Frame));
+            return None;
+        }
         reply(&mut stream, &LaunchDown::Accepted).ok()?;
         stream.set_read_timeout(None).ok()?;
         Some(Admission {
@@ -247,9 +281,11 @@ async fn connection(runner: Arc<Runner>, stream: tokio::net::UnixStream) {
     let Ok(watched) = stream.try_clone() else {
         return;
     };
-    let admitting = Arc::clone(&runner);
+    let admitter = Arc::clone(&runner);
+    let admitting = Arc::new(Admitting::default());
+    let claimed = Arc::clone(&admitting);
     let (reading, read_from) = oneshot::channel();
-    let mut admit = tokio::task::spawn_blocking(move || admitting.admit(stream, reading));
+    let mut admit = tokio::task::spawn_blocking(move || admitter.admit(stream, reading, &claimed));
     let read_by = async {
         match read_from.await {
             Ok(()) => tokio::time::sleep(LAUNCH_IO_TIMEOUT).await,
@@ -260,7 +296,9 @@ async fn connection(runner: Arc<Runner>, stream: tokio::net::UnixStream) {
         biased;
         admitted = &mut admit => admitted,
         () = read_by => {
-            let _ = watched.shutdown(std::net::Shutdown::Read);
+            if admitting.expire() {
+                let _ = watched.shutdown(std::net::Shutdown::Read);
+            }
             admit.await
         }
     };
@@ -489,6 +527,20 @@ mod tests {
 
     const L: LauncherId = LauncherId([0x4c; 16]);
 
+    fn write_launch(
+        s: &mut UnixStream,
+        open: &LaunchOpen,
+        signed: &WireObligation,
+        id: maknae_proto::InvocationId,
+    ) {
+        s.write_all(&encode_frame(open).unwrap()).unwrap();
+        s.write_all(&encode_frame(signed).unwrap()).unwrap();
+        suite::credentials(id.0).send_ref(s).unwrap();
+        s.write_all(&encode_frame(&LaunchInputsWire::default()).unwrap())
+            .unwrap();
+        s.write_all(&[NO_WORKSPACE]).unwrap();
+    }
+
     impl Served {
         fn connect(&self) -> UnixStream {
             let s = UnixStream::connect(&self.socket).unwrap();
@@ -517,12 +569,7 @@ mod tests {
                 launcher: L,
                 seq: LaunchSeq(seq),
             };
-            s.write_all(&encode_frame(&open).unwrap()).unwrap();
-            s.write_all(&encode_frame(signed).unwrap()).unwrap();
-            suite::credentials(id.0).send_ref(&mut s).unwrap();
-            s.write_all(&encode_frame(&LaunchInputsWire::default()).unwrap())
-                .unwrap();
-            s.write_all(&[NO_WORKSPACE]).unwrap();
+            write_launch(&mut s, &open, signed, id);
             let reply = read_blocking::<LaunchDown>(&mut s);
             (s, reply)
         }
@@ -822,6 +869,48 @@ mod tests {
         let (mut s, reply) = launched(&served, 0x25, 1).await;
         assert_eq!(reply, refused_with(LaunchRefusalCode::Credentials));
         assert_eq!(exit(&mut s), None);
+        assert!(served.seen.lock().unwrap().started.is_empty());
+    }
+
+    #[test]
+    fn the_admission_and_its_deadline_each_claim_it_once_and_the_other_yields() {
+        let accepted = Admitting::default();
+        assert!(accepted.accept());
+        assert!(!accepted.expire());
+        assert!(!accepted.accept());
+        let expired = Admitting::default();
+        assert!(expired.expire());
+        assert!(!expired.accept());
+        assert!(!expired.expire());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_admission_whose_deadline_fired_is_refused_and_never_accepted() {
+        let served = Arc::new(serving(options(ANN)).await);
+        let (server, mut client) = UnixStream::pair().unwrap();
+        for s in [&server, &client] {
+            s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(4))).unwrap();
+        }
+        let signed = served.signed(0x26);
+        let id = maknae_launch_gate::invocation_of(&signed).unwrap();
+        let open = LaunchOpen {
+            launcher: L,
+            seq: LaunchSeq(1),
+        };
+        write_launch(&mut client, &open, &signed, id);
+        let admitting = Admitting::default();
+        assert!(admitting.expire());
+        let (reading, _read_from) = oneshot::channel();
+        let runner = Arc::clone(&served.runner);
+        let admitted = tokio::task::spawn_blocking(move || {
+            runner.admit(server, reading, &admitting).is_some()
+        })
+        .await
+        .unwrap();
+        assert!(!admitted);
+        assert_eq!(exit(&mut client), refused_with(LaunchRefusalCode::Frame));
+        assert_eq!(exit(&mut client), None);
         assert!(served.seen.lock().unwrap().started.is_empty());
     }
 
