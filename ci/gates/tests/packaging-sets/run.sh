@@ -126,9 +126,13 @@ grep -qxF 'profile maknae-tool-run /usr/libexec/maknae/maknae-tool-run flags=(un
 ra="$lt/deb/apparmor/maknae-tool-relay"
 grep -qxF 'profile maknae-tool-relay flags=(enforce) {' "$ra" \
   && ok "the relay's profile is named, unattached and enforced" || bad "$ra is not 'profile maknae-tool-relay flags=(enforce) {'"
-for line in '/usr/bin/maknae-launch mr,' 'network inet stream,' 'deny capability,' 'deny /** w,' 'deny /** x,' 'deny network inet6,'; do
+for line in '/usr/bin/maknae-launch mr,' 'network inet stream,' 'signal (receive) set=(kill, term) peer=maknae-tool-run,' 'deny capability,' 'deny /** w,' 'deny /** x,' 'deny network inet6,'; do
   [ "$(grep -cxF -- "  $line" "$ra")" = 1 ] && ok "maknae-tool-relay: $line" || bad "maknae-tool-relay: not exactly one '$line'"
 done
+grep -qE '^ *network +unix' "$ra" && bad "maknae-tool-relay grants a network unix rule, which admits every Unix stream connect" \
+  || ok "maknae-tool-relay's Unix access is only its unix (...) rule"
+[ "$(grep -cxF '  unix (accept, receive, send, getattr, getopt, setopt, shutdown) type=stream,' "$ra")" = 1 ] \
+  && ok "maknae-tool-relay may only use its inherited Unix stream socket" || bad "maknae-tool-relay: not exactly one 'unix (accept, receive, send, getattr, getopt, setopt, shutdown) type=stream,'"
 for p in usr.libexec.maknae.maknae-tool-run maknae-tool-relay; do
   for f in postinst prerm; do
     case "$f" in postinst) want="apparmor_parser -r /etc/apparmor.d/$p " ;; prerm) want="apparmor_parser -R /etc/apparmor.d/$p " ;; esac

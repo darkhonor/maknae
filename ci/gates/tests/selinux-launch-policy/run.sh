@@ -401,7 +401,7 @@ has init_t maknae_tool_run_exec_t file execute
 seinfo "$pol" -a process_user_target -x | grep -qw maknae_tool_t \
   && ok "maknae_tool_t is a process_user_target, so the runner may start a person's tool under that person's SELinux user" \
   || bad "maknae_tool_t is not a process_user_target: the constraint on process transition refuses the runner's entry into a person's tool"
-tt="$(sesearch "$pol" -T -s maknae_tool_run_t -t maknae_tool_run_var_lib_t -c dir | awk '{print $NF, $(NF-1)}' | sort | tr '\n' ' ')"
+tt="$(sesearch "$pol" -T -s maknae_tool_run_t -t maknae_tool_run_var_lib_t -c dir | tr -d '"' | awk '{print $NF, $(NF-1)}' | sort | tr '\n' ' ')"
 [ "$tt" = 'images; container_var_lib_t root; container_var_lib_t volumes; maknae_tool_run_volume_t ' ] \
   && ok "in its state tree the runner names exactly images, root and volumes" || bad "the runner's named transitions in its state tree are '$tt'"
 tt="$(sesearch "$pol" -T -s maknae_tool_run_t -t maknae_tool_run_volume_t)"
