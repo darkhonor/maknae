@@ -123,7 +123,7 @@ pub trait LaunchLayout: Send + Sync + 'static {
         into: &dyn CgroupOps,
     ) -> io::Result<Box<dyn ExecChild>>;
     fn volumes_dir(&self) -> PathBuf;
-    fn make_volume(&self, rel: &Path) -> Result<PathBuf, PlacementError>;
+    fn make_volume(&self, rel: &Path) -> Result<(), PlacementError>;
     fn workspace_check(&self, signed_path: &Path, fd: &OwnedFd) -> Result<(), RenderRefusal>;
     fn verify_mounts(
         &self,
@@ -231,7 +231,7 @@ impl LaunchLayout for RootlessLayout {
             runroot: roots.runroot,
             image_store: self.places.image_store.clone(),
             cgroup_parent,
-            volumes: self.places.volumes_path.clone(),
+            volumes: self.volumes_dir(),
             empty_file: dir.join(EMPTY_FILE),
             empty_dir: dir.join(EMPTY_DIR),
             conmon_pid: dir.join(CONMON_PID),
@@ -293,14 +293,14 @@ impl LaunchLayout for RootlessLayout {
         self.places.volumes_path.clone()
     }
 
-    fn make_volume(&self, rel: &Path) -> Result<PathBuf, PlacementError> {
+    fn make_volume(&self, rel: &Path) -> Result<(), PlacementError> {
         let mut at: Option<Anchor> = None;
         for part in rel.iter() {
             let part = part.to_str().ok_or(PlacementError::BadDigest)?;
             let parent = at.as_ref().unwrap_or(&self.places.volumes);
             at = Some(private_dir(parent, part)?);
         }
-        Ok(self.places.volumes_path.join(rel))
+        Ok(())
     }
 
     fn workspace_check(&self, _signed_path: &Path, _fd: &OwnedFd) -> Result<(), RenderRefusal> {
@@ -495,7 +495,7 @@ impl LaunchLayout for RootfulLayout {
         self.state_path.join(VOLUMES)
     }
 
-    fn make_volume(&self, rel: &Path) -> Result<PathBuf, PlacementError> {
+    fn make_volume(&self, rel: &Path) -> Result<(), PlacementError> {
         let parts = rel
             .iter()
             .map(|p| p.to_str().ok_or(PlacementError::BadDigest))
@@ -506,7 +506,7 @@ impl LaunchLayout for RootfulLayout {
             let parent = at.as_ref().unwrap_or(&self.volumes);
             at = Some(traversable_dir(parent, part)?);
         }
-        owned_dir(at.as_ref().unwrap_or(&self.volumes), leaf, self.owner)
+        owned_dir(at.as_ref().unwrap_or(&self.volumes), leaf, self.owner).map(drop)
     }
 
     fn workspace_check(&self, signed_path: &Path, fd: &OwnedFd) -> Result<(), RenderRefusal> {

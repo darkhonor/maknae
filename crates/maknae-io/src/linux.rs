@@ -33,13 +33,12 @@ fn with_sockcreate_at<T>(
     cleared.map(|()| made)
 }
 
+const ATTR_FLAGS: nix::fcntl::OFlag = nix::fcntl::OFlag::O_WRONLY
+    .union(nix::fcntl::OFlag::O_CLOEXEC)
+    .union(nix::fcntl::OFlag::O_NOFOLLOW);
+
 fn set_attr(attr: &std::path::Path, value: &[u8]) -> io::Result<()> {
-    use nix::fcntl::OFlag;
-    let fd = nix::fcntl::open(
-        attr,
-        OFlag::O_WRONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
-        nix::sys::stat::Mode::empty(),
-    )?;
+    let fd = nix::fcntl::open(attr, ATTR_FLAGS, nix::sys::stat::Mode::empty())?;
     match nix::sys::uio::pwrite(&fd, value, 0)? == value.len() {
         true => Ok(()),
         false => Err(io::ErrorKind::WriteZero.into()),
@@ -249,6 +248,22 @@ mod tests {
         std::fs::write(&attr, b"").unwrap();
         let got = with_sockcreate_at(&attr, "x", || std::fs::remove_file(&attr));
         assert_eq!(got.unwrap_err().kind(), io::ErrorKind::NotFound);
+        let target = dir.path().join("sentinel-845-target");
+        std::fs::write(&target, b"").unwrap();
+        let link = dir.path().join("sentinel-845-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let ran = std::cell::Cell::new(false);
+        let got = with_sockcreate_at(&link, "x", || {
+            ran.set(true);
+            Ok(())
+        });
+        assert_eq!(got.unwrap_err().raw_os_error(), Some(nix::libc::ELOOP));
+        assert!(!ran.get());
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"",
+            "a link is never written through"
+        );
         if std::path::Path::new(crate::SELINUX_ENFORCE).exists() {
             let refused = with_sockcreate("sentinel-845-not-a-context", || Ok(()));
             assert!(refused.is_err());
