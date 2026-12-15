@@ -535,7 +535,7 @@ fn fill(
         let at = root.join("env");
         let mode = match owner {
             Some(_) => NixMode::S_IRUSR,
-            None => NixMode::S_IRUSR | NixMode::S_IWUSR,
+            None => NixMode::from_bits_truncate(0o600),
         };
         write_file_mode(&held.dir, "env", &planned.env, &at, mode)?;
         held.view.env = Some(at);
