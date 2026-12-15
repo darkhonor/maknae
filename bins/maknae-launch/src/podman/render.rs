@@ -1659,10 +1659,16 @@ mod tests {
             assert!(!arg.contains("sentinel-845-identity"), "{arg}");
         }
         let env = view.env.clone().unwrap();
-        assert!(has(&got, &format!("--env-file={}", env.display())));
+        let env_args: Vec<&String> = got
+            .iter()
+            .filter(|a| a.starts_with("--env") || *a == "-e")
+            .collect();
         assert_eq!(
-            std::fs::read_to_string(&env).unwrap(),
-            format!("HTTPS_PROXY={URL}\nhttps_proxy={URL}\n")
+            env_args,
+            [
+                &format!("--env=HOME={CONTAINER_HOME}"),
+                &format!("--env-file={}", env.display())
+            ]
         );
         placement.wipe();
     }
