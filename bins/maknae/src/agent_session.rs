@@ -1456,6 +1456,7 @@ mod tests {
                 "/usr/bin/cosign",
                 "/usr/bin/maknae-launch",
                 "/usr/libexec/maknae/maknae-selinux-ports.sh",
+                "/.maknae/maknae-confine",
             ]
         );
     }

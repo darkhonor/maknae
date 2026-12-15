@@ -1,10 +1,17 @@
-use crate::{plan, read_spec, spec_err, tool_argv, Applied, ConfineRefusal};
+use crate::{forward, forwarder_ruleset, invocation, plan, read_spec, spec_err};
+use crate::{Applied, ConfineRefusal, Invocation, FORWARD_ONLY, MAX_FORWARDS, READY, READY_WAIT};
 use crate::{IOCTL_DEV, LANDLOCK, REFER, SCOPING, TCP, TRUNCATE};
-use maknae_proto::launch::confine::{RulesetSpec, RULESET_PATH};
+use maknae_io::program::{self, Program};
+use maknae_proto::launch::confine::{Forward, RulesetSpec, RULESET_PATH};
 use maknae_sys::confine::*;
+use nix::poll::{PollFd, PollFlags, PollTimeout};
 use std::ffi::{CString, OsString};
-use std::os::fd::OwnedFd;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::process::{ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 const fn union(bits: &[u64]) -> u64 {
     let mut all = 0;
@@ -183,25 +190,136 @@ pub fn confine(spec: &RulesetSpec, abi: u32) -> Result<Applied, ConfineRefusal> 
     Ok(applied)
 }
 
-/// [`run_with`] on the ruleset the container mounts at [`RULESET_PATH`].
-pub fn run(args: impl IntoIterator<Item = OsString>) -> ConfineRefusal {
-    run_with(Path::new(RULESET_PATH), args)
+/// How the tool's `maknae-confine` starts its forwarder, and the ruleset the forwarder applies.
+pub struct Forwarder {
+    pub command: Command,
+    pub ruleset: RulesetSpec,
 }
 
-/// Confines this process to the ruleset at `ruleset` and execs the tool argv `args` carries.
-/// It returns only to refuse.
-pub fn run_with(ruleset: &Path, args: impl IntoIterator<Item = OsString>) -> ConfineRefusal {
-    let prepared = tool_argv(args).and_then(|argv| {
-        let spec = read_spec(ruleset)?;
-        let abi = os("Landlock ABI", landlock_abi())?;
-        confine(&spec, abi)?;
-        os("SIGPIPE", default_sigpipe())?;
-        Ok(argv)
-    });
-    match prepared {
-        Ok(argv) => exec(&argv),
-        Err(refusal) => refusal,
+impl Forwarder {
+    /// `/.maknae/maknae-confine --forward-only`, under [`forwarder_ruleset`].
+    pub fn in_container() -> Self {
+        Self {
+            command: program::command(Program::ConfineInContainer),
+            ruleset: forwarder_ruleset(),
+        }
     }
+}
+
+/// [`run_with`] on the ruleset the container mounts at [`RULESET_PATH`].
+pub fn run(args: impl IntoIterator<Item = OsString>) -> ConfineRefusal {
+    run_with(Path::new(RULESET_PATH), Forwarder::in_container(), args)
+}
+
+/// With `-- <argv>`: confines this process to the ruleset at `ruleset`, first starting the
+/// forwarder when the ruleset asks for one, and execs the tool argv. With `--forward-only`:
+/// runs as the forwarder. It returns only to refuse.
+pub fn run_with(
+    ruleset: &Path,
+    forwarder: Forwarder,
+    args: impl IntoIterator<Item = OsString>,
+) -> ConfineRefusal {
+    match invocation(args) {
+        Err(refusal) => refusal,
+        Ok(Invocation::Forward(fwd)) => forward_only(&fwd, &forwarder.ruleset),
+        Ok(Invocation::Tool(argv)) => match prepare(ruleset, forwarder.command) {
+            Ok(()) => exec(&argv),
+            Err(refusal) => refusal,
+        },
+    }
+}
+
+fn prepare(ruleset: &Path, forwarder: Command) -> Result<(), ConfineRefusal> {
+    let spec = read_spec(ruleset)?;
+    let abi = os("Landlock ABI", landlock_abi())?;
+    plan(&spec, abi)?;
+    if let Some(fwd) = &spec.forward {
+        start_forwarder(forwarder, fwd)?;
+    }
+    confine(&spec, abi)?;
+    os("SIGPIPE", default_sigpipe())
+}
+
+fn start_forwarder(mut command: Command, fwd: &Forward) -> Result<(), ConfineRefusal> {
+    let mut child = os(
+        "cannot start the proxy forwarder",
+        command
+            .arg(FORWARD_ONLY)
+            .arg(fwd.listen_port.to_string())
+            .arg(&fwd.socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn(),
+    )?;
+    let ready = match child.stdout.take() {
+        Some(out) => ready_within(out, READY_WAIT),
+        None => Err("has no standard output".into()),
+    };
+    ready.map_err(|why| {
+        let _ = child.kill();
+        let _ = child.wait();
+        spec_err(format!("the proxy forwarder {why}"))
+    })
+}
+
+fn ready_within(mut out: ChildStdout, wait: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + wait;
+    let mut got = Vec::with_capacity(READY.len());
+    while got.len() < READY.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let timeout = PollTimeout::from(u16::try_from(left.as_millis()).unwrap_or(u16::MAX));
+        let mut fds = [PollFd::new(out.as_fd(), PollFlags::POLLIN)];
+        let polled =
+            nix::poll::poll(&mut fds, timeout).map_err(|e| format!("cannot be waited on: {e}"))?;
+        if polled == 0 {
+            return Err(format!("was not ready within {} s", wait.as_secs()));
+        }
+        let mut buf = [0u8; READY.len()];
+        let n = out
+            .read(&mut buf[..READY.len() - got.len()])
+            .map_err(|e| format!("cannot be read: {e}"))?;
+        if n == 0 {
+            return Err("ended before it was ready".into());
+        }
+        got.extend_from_slice(&buf[..n]);
+        if !READY.starts_with(&got) {
+            return Err(format!(
+                "said {:?}, not ready",
+                String::from_utf8_lossy(&got)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Listens on `127.0.0.1:<port>`, confines itself to `ruleset`, says [`READY`], and forwards.
+fn forward_only(fwd: &Forward, ruleset: &RulesetSpec) -> ConfineRefusal {
+    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, fwd.listen_port)) {
+        Ok(listener) => listener,
+        Err(e) => {
+            return spec_err(format!(
+                "cannot listen on 127.0.0.1:{}: {e}",
+                fwd.listen_port
+            ))
+        }
+    };
+    let ready = os("Landlock ABI", landlock_abi())
+        .and_then(|abi| confine(ruleset, abi))
+        .and_then(|_| {
+            let mut out = std::io::stdout().lock();
+            os(
+                "cannot say ready",
+                out.write_all(READY).and_then(|()| out.flush()),
+            )
+        });
+    if let Err(refusal) = ready {
+        return refusal;
+    }
+    let e = forward(&listener, &fwd.socket, MAX_FORWARDS);
+    spec_err(format!(
+        "cannot reach the proxy socket {}: {e}",
+        fwd.socket.display()
+    ))
 }
 
 #[allow(
