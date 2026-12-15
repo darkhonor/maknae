@@ -3,6 +3,8 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 
 pub const PEERSEC_MAX: usize = 4096;
 
+const _: () = assert!(PEERSEC_MAX <= libc::socklen_t::MAX as usize);
+
 /// The security context the kernel reports for the peer of a connected socket
 /// (`SO_PEERSEC`), as the bytes it returned. A context longer than [`PEERSEC_MAX`] is the
 /// kernel's `ERANGE`.
@@ -15,11 +17,11 @@ pub fn peer_security_context(fd: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
 
 #[allow(unsafe_code)]
 fn peersec_into(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
-    let mut len = libc::socklen_t::try_from(buf.len()).unwrap_or(libc::socklen_t::MAX);
+    let mut len = buf.len() as libc::socklen_t;
     // SAFETY: the descriptor is borrowed, so it stays open for the call. The value pointer is
-    // to `buf`, which is writable for `len` bytes and outlives the call, and the length pointer
-    // is to the local `len`, at most `buf.len()`; the kernel writes at most `len` bytes and stores
-    // the length it wrote.
+    // to `buf`, which is writable for `len` bytes and outlives the call: the cast can only lower
+    // `buf.len()`, and is exact for every buffer up to `PEERSEC_MAX`. The length pointer is to the
+    // local `len`; the kernel writes at most `len` bytes and stores the length it wrote.
     let rc = unsafe {
         libc::getsockopt(
             fd.as_raw_fd(),

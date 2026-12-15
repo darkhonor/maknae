@@ -1,9 +1,10 @@
 //! Who the runner serves: the peer's uid, its live group and class, the bounds on connections and
 //! lookups, and the per-uid gate every launch is admitted through.
 use crate::Audience;
+use maknae_crypto::CryptoError;
 use maknae_io::credential::LaunchCredentials;
 use maknae_io::placement::PlacementError;
-use maknae_io::{AnchorRequired, IoError, StrategyPref};
+use maknae_io::{AnchorRequired, StrategyPref};
 use maknae_launch_gate::{
     Admitted, Clock, Gate, GateError, LaunchInputs, Refusal, MAX_CONCURRENT_LAUNCHES,
 };
@@ -231,9 +232,19 @@ impl Drop for BoundGuard {
 
 /// A connection the runner will read frames from: its peer, within the bounds.
 pub struct Peer {
-    pub uid: u32,
-    pub gid: u32,
-    pub bound: BoundGuard,
+    uid: u32,
+    gid: u32,
+    _bound: BoundGuard,
+}
+
+impl Peer {
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+
+    pub fn gid(&self) -> u32 {
+        self.gid
+    }
 }
 
 /// Decides a connection from its `SO_PEERCRED` uid, before any byte of it is read.
@@ -248,7 +259,18 @@ pub fn admit_connection<Fd: AsFd>(
         .uid;
     let bound = bounds.enter(uid).ok_or(RunnerRefusal::Busy)?;
     let gid = admit_peer(audience, uid, id)?;
-    Ok(Peer { uid, gid, bound })
+    Ok(Peer {
+        uid,
+        gid,
+        _bound: bound,
+    })
+}
+
+#[derive(Debug)]
+pub enum OpenError {
+    Gate(GateError),
+    Placement(PlacementError),
+    Random(CryptoError),
 }
 
 /// One gate per uid under `root`, at `<root>/<uid>/gate`, opened on first use and kept.
@@ -272,7 +294,7 @@ impl Gates {
     }
 
     /// Every directory on the gate's path is the runner's own and closed to every other uid.
-    pub fn for_uid(&self, uid: u32) -> Result<Arc<Gate>, GateError> {
+    pub fn for_uid(&self, uid: u32) -> Result<Arc<Gate>, OpenError> {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(gate) = open.get(&uid) {
             return Ok(Arc::clone(gate));
@@ -285,57 +307,55 @@ impl Gates {
             },
             StrategyPref::Auto,
         )
-        .map_err(GateError::StateDir)?;
+        .map_err(|e| OpenError::Gate(GateError::StateDir(e)))?;
         let dir = self.root.join(uid.to_string()).join(GATE_DIR);
-        let placed = |e: PlacementError| match e {
-            PlacementError::Io(e) => GateError::StateDir(e),
-            _ => GateError::StateDir(unanswered(&dir)),
-        };
-        let mine = maknae_io::placement::private_dir(&root, &uid.to_string()).map_err(placed)?;
-        maknae_io::placement::private_dir(&mine, GATE_DIR).map_err(placed)?;
-        let gate = Arc::new(Gate::open(
-            &dir,
-            Arc::clone(&self.trust),
-            &self.trust_domain,
-            uid,
-            BTreeMap::new(),
-            Arc::clone(&self.clock),
-        )?);
+        let mine = maknae_io::placement::private_dir(&root, &uid.to_string())
+            .map_err(OpenError::Placement)?;
+        maknae_io::placement::private_dir(&mine, GATE_DIR).map_err(OpenError::Placement)?;
+        let gate = Arc::new(
+            Gate::open(
+                &dir,
+                Arc::clone(&self.trust),
+                &self.trust_domain,
+                uid,
+                BTreeMap::new(),
+                Arc::clone(&self.clock),
+            )
+            .map_err(OpenError::Gate)?,
+        );
         open.insert(uid, Arc::clone(&gate));
         Ok(gate)
     }
 }
 
-fn unanswered(path: &Path) -> IoError {
-    IoError::Io {
-        path: path.to_path_buf(),
-        kind: maknae_io::IoKind::Other { raw: 0 },
-    }
-}
-
 /// One runner connection's launcher in its peer's gate: a fresh random id, dropped and pruned
-/// when the connection ends.
+/// when the connection ends, which is also when the peer's place in the bounds is freed.
 pub struct Connection {
     gate: Arc<Gate>,
     launcher: LauncherId,
     seq: u64,
+    peer: Peer,
 }
 
 impl Connection {
-    pub fn open(gates: &Gates, peer_uid: u32) -> Result<Connection, GateError> {
-        let gate = gates.for_uid(peer_uid)?;
+    pub fn open(gates: &Gates, peer: Peer) -> Result<Connection, OpenError> {
+        let gate = gates.for_uid(peer.uid)?;
         let mut id = [0u8; 16];
-        maknae_crypto::random::fill(&mut id)
-            .map_err(|_| GateError::StateDir(unanswered(&gates.root)))?;
+        maknae_crypto::random::fill(&mut id).map_err(OpenError::Random)?;
         Ok(Connection {
             gate,
             launcher: LauncherId(id),
             seq: 0,
+            peer,
         })
     }
 
     pub fn gate(&self) -> &Arc<Gate> {
         &self.gate
+    }
+
+    pub fn peer(&self) -> &Peer {
+        &self.peer
     }
 
     pub fn admit(
@@ -367,6 +387,7 @@ impl Drop for Connection {
 mod tests {
     use super::*;
     use maknae_crypto::plane_key::PlaneKey;
+    use maknae_io::IoError;
     use maknae_launch_gate::suite::{self, Rig, MINUTE};
     use maknae_proto::{InvocationId, WireAttr};
     use maknae_vault::launch_sig::LaunchSignatureError;
@@ -482,7 +503,7 @@ mod tests {
         let admitted = admit_connection(Audience::People, &server, &bounds, &Fake::person(me))
             .ok()
             .unwrap();
-        assert_eq!((admitted.uid, admitted.gid), (me, me + 7));
+        assert_eq!((admitted.uid(), admitted.gid()), (me, me + 7));
         assert_eq!(bounds.uids(), 1);
     }
 
@@ -712,6 +733,7 @@ mod tests {
         kernel: PlaneIdentity,
         root: tempfile::TempDir,
         gates: Gates,
+        bounds: Bounds,
     }
 
     fn runner() -> Runner {
@@ -734,10 +756,20 @@ mod tests {
             kernel,
             root,
             gates,
+            bounds: Bounds::default(),
         }
     }
 
     impl Runner {
+        fn open(&self, uid: u32) -> Connection {
+            let peer = Peer {
+                uid,
+                gid: uid + 7,
+                _bound: self.bounds.enter(uid).unwrap(),
+            };
+            Connection::open(&self.gates, peer).unwrap()
+        }
+
         fn unsigned(&self, id: u8, uid: u32) -> WireObligation {
             let mut ob = self.rig.unsigned(id, None);
             ob.params
@@ -771,16 +803,40 @@ mod tests {
     #[test]
     fn a_signed_obligation_for_the_peer_is_admitted() {
         let r = runner();
-        let mut conn = Connection::open(&r.gates, ANN).unwrap();
+        let mut conn = r.open(ANN);
         let admitted = r.admit(&mut conn, &r.signed(1, ANN)).unwrap();
         assert_eq!(admitted.invocation, InvocationId([1; 16]));
         assert!(admitted.cut.now().is_none());
     }
 
     #[test]
+    fn a_connection_is_admitted_through_its_peers_gate_and_no_other() {
+        let r = runner();
+        let me = maknae_io::effective_uid();
+        let other = if me == ANN { BOB } else { ANN };
+        let (server, _client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let admitted = |bounds: &Bounds| {
+            admit_connection(Audience::People, &server, bounds, &Fake::person(me))
+                .ok()
+                .unwrap()
+        };
+        let mut conn = Connection::open(&r.gates, admitted(&r.bounds)).unwrap();
+        assert_eq!(conn.peer().uid(), me);
+        assert_eq!(
+            r.admit(&mut conn, &r.signed(1, other)).err(),
+            Some(RunnerRefusal::Gate(Refusal::NotMine))
+        );
+        assert!(r.admit(&mut conn, &r.signed(2, me)).is_ok());
+        assert_eq!(r.gates.for_uid(me).unwrap().observe().launches.len(), 1);
+        assert_eq!(r.bounds.uids(), 1);
+        drop(conn);
+        assert_eq!(r.bounds.uids(), 0);
+    }
+
+    #[test]
     fn an_obligation_for_another_uid_is_refused() {
         let r = runner();
-        let mut conn = Connection::open(&r.gates, ANN).unwrap();
+        let mut conn = r.open(ANN);
         assert_eq!(
             r.admit(&mut conn, &r.signed(1, BOB)).err(),
             Some(RunnerRefusal::Gate(Refusal::NotMine))
@@ -791,14 +847,14 @@ mod tests {
     fn a_replayed_obligation_is_refused() {
         let r = runner();
         let ob = r.signed(1, ANN);
-        let mut conn = Connection::open(&r.gates, ANN).unwrap();
+        let mut conn = r.open(ANN);
         assert!(r.admit(&mut conn, &ob).is_ok());
         assert_eq!(
             r.admit(&mut conn, &ob).err(),
             Some(RunnerRefusal::Gate(Refusal::Replayed))
         );
         drop(conn);
-        let mut again = Connection::open(&r.gates, ANN).unwrap();
+        let mut again = r.open(ANN);
         assert_eq!(
             r.admit(&mut again, &ob).err(),
             Some(RunnerRefusal::Gate(Refusal::Replayed))
@@ -808,7 +864,7 @@ mod tests {
     #[test]
     fn an_unsigned_obligation_is_refused() {
         let r = runner();
-        let mut conn = Connection::open(&r.gates, ANN).unwrap();
+        let mut conn = r.open(ANN);
         assert_eq!(
             r.admit(&mut conn, &r.unsigned(1, ANN)).err(),
             Some(RunnerRefusal::Gate(Refusal::BadSignature(
@@ -821,7 +877,7 @@ mod tests {
     fn an_obligation_signed_by_another_key_is_refused() {
         let r = runner();
         let stranger = TestCa::new(KEY).leaf(&Plane::Kernel.uri_san(DOMAIN), KEY, None);
-        let mut conn = Connection::open(&r.gates, ANN).unwrap();
+        let mut conn = r.open(ANN);
         assert!(matches!(
             r.admit(&mut conn, &sign(&stranger, r.unsigned(1, ANN))),
             Err(RunnerRefusal::Gate(Refusal::BadSignature(_)))
@@ -834,7 +890,7 @@ mod tests {
         let r = runner();
         let ob = r.signed(1, ANN);
         r.rig.advance(MINUTE);
-        let mut conn = Connection::open(&r.gates, ANN).unwrap();
+        let mut conn = r.open(ANN);
         assert_eq!(
             r.admit(&mut conn, &ob).err(),
             Some(RunnerRefusal::Gate(Refusal::Expired))
@@ -846,7 +902,7 @@ mod tests {
         let r = runner();
         let elsewhere =
             r.ca.leaf(&Plane::Kernel.uri_san("sentinel-845-elsewhere"), KEY, None);
-        let mut conn = Connection::open(&r.gates, ANN).unwrap();
+        let mut conn = r.open(ANN);
         assert_eq!(
             r.admit(&mut conn, &sign(&elsewhere, r.unsigned(1, ANN)))
                 .err(),
@@ -864,8 +920,8 @@ mod tests {
         let bob = r.gates.for_uid(BOB).unwrap();
         assert!(!Arc::ptr_eq(&ann, &bob));
 
-        let mut for_ann = Connection::open(&r.gates, ANN).unwrap();
-        let mut for_bob = Connection::open(&r.gates, BOB).unwrap();
+        let mut for_ann = r.open(ANN);
+        let mut for_bob = r.open(BOB);
         assert!(r.admit(&mut for_ann, &r.signed(1, ANN)).is_ok());
         assert!(r.admit(&mut for_bob, &r.signed(1, BOB)).is_ok());
         assert_eq!(ann.observe().launches.len(), 1);
@@ -887,8 +943,8 @@ mod tests {
     fn a_closed_connection_leaves_no_launcher_and_cuts_what_it_ran() {
         let r = runner();
         let gate = r.gates.for_uid(ANN).unwrap();
-        let mut first = Connection::open(&r.gates, ANN).unwrap();
-        let mut second = Connection::open(&r.gates, ANN).unwrap();
+        let mut first = r.open(ANN);
+        let mut second = r.open(ANN);
         assert_ne!(first.launcher, second.launcher);
         assert!(Arc::ptr_eq(first.gate(), &gate));
         let running = r.admit(&mut first, &r.signed(1, ANN)).unwrap();
@@ -913,17 +969,19 @@ mod tests {
         assert!(
             matches!(
                 &refused,
-                Some(GateError::StateDir(IoError::Io {
+                Some(OpenError::Placement(PlacementError::Io(IoError::Io {
                     kind: maknae_io::IoKind::NotADirectory,
                     path,
-                })) if *path == root.join(ANN.to_string())
+                }))) if *path == root.join(ANN.to_string())
             ),
             "{refused:?}"
         );
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o775)).unwrap();
         assert!(matches!(
             r.gates.for_uid(BOB).err(),
-            Some(GateError::StateDir(IoError::InsecurePermissions { .. }))
+            Some(OpenError::Gate(GateError::StateDir(
+                IoError::InsecurePermissions { .. }
+            )))
         ));
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(r.gates.for_uid(BOB).is_ok());

@@ -11,7 +11,7 @@ pub struct HostTrust {
 }
 
 /// The trust domain is `maknaed`'s deployment id, read through the root-owned loader under the
-/// daemon's own section registry; the CA pin is read from `etc`.
+/// daemon's own section registry.
 pub fn host_trust(etc: &Path) -> Result<HostTrust, String> {
     trust_of(
         etc,
