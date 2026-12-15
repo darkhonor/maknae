@@ -960,15 +960,18 @@ mod tests {
         s.write_all(&encode_frame(&open).unwrap()).unwrap();
         let signed = encode_frame(&served.signed(0x25)).unwrap();
         let mut dribbling = s.try_clone().unwrap();
+        let began = Instant::now();
         let dribbler = std::thread::spawn(move || {
             for byte in signed.iter() {
-                if dribbling.write_all(&[*byte]).is_err() {
-                    return;
+                if began.elapsed() > LAUNCH_IO_TIMEOUT + Duration::from_secs(3)
+                    || dribbling.write_all(&[*byte]).is_err()
+                {
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(400));
             }
+            let _ = dribbling.shutdown(std::net::Shutdown::Both);
         });
-        let began = Instant::now();
         let down = tokio::task::spawn_blocking(move || exit(&mut s))
             .await
             .unwrap();
