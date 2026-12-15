@@ -37,3 +37,7 @@ maknae-sys = { path = "../../crates/maknae-sys", optional = true }
 # process — execvp, the final exec of the tool; poll — the wait for the forwarder's ready line.
 # The version is the one Cargo.lock already resolves.
 nix = { version = "0.32", default-features = false, features = ["poll", "process"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# signal — the test harness kills the forwarders it adopts. The version is the dependency's own.
+nix = { version = "0.32", default-features = false, features = ["process", "signal"] }

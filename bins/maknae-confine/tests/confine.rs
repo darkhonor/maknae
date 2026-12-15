@@ -121,10 +121,23 @@ fn main() {
     #[cfg(target_os = "linux")]
     linux::stage();
     #[cfg(target_os = "linux")]
+    nix::sys::prctl::set_child_subreaper(true).unwrap();
+    #[cfg(target_os = "linux")]
     let tests = [PORTABLE, linux::TESTS].concat();
     #[cfg(not(target_os = "linux"))]
     let tests = [PORTABLE, ELSEWHERE].concat();
     std::process::exit(harness(&tests));
+}
+
+/// Kills and reaps every child of this harness when dropped, the forwarders it adopted as
+/// their parents ended included.
+struct Reaper;
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        linux::reap_children();
+    }
 }
 
 /// Unset, the harness stops at the first failure, so a mutant fails within cargo-mutants' timeout.
@@ -165,7 +178,10 @@ fn harness(tests: &[Test]) -> i32 {
     let (mut passed, mut failed) = (0, Vec::new());
     let every = std::env::var_os(RUN_EVERY).is_some();
     for (name, test) in tests.iter().filter(|(n, _)| selected(n)) {
-        if std::panic::catch_unwind(*test).is_ok() {
+        let reaper = Reaper;
+        let ran = std::panic::catch_unwind(*test);
+        drop(reaper);
+        if ran.is_ok() {
             println!("test {name} ... ok");
             passed += 1;
         } else {
@@ -210,11 +226,38 @@ fn cbor(spec: &RulesetSpec) -> Vec<u8> {
     bytes
 }
 
-fn scratch(test: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("sentinel-811-{test}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn at(dir: PathBuf) -> Scratch {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+fn scratch(test: &str) -> Scratch {
+    Scratch::at(std::env::temp_dir().join(format!("sentinel-811-{test}-{}", std::process::id())))
 }
 
 fn place(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> PathBuf {
@@ -419,7 +462,7 @@ fn the_forwarder_is_started_from_the_mounted_confine() {
 }
 
 struct Upstream {
-    dir: PathBuf,
+    dir: Scratch,
     sock: PathBuf,
     accepted: Arc<AtomicUsize>,
     done: std::thread::JoinHandle<()>,
@@ -428,9 +471,8 @@ struct Upstream {
 /// A Unix listener under `/tmp` that answers each of `conns` connections with what it read,
 /// reversed, then removes its socket.
 fn upstream(test: &str, conns: usize) -> Upstream {
-    let dir = Path::new("/tmp").join(format!("sentinel-845-{test}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir =
+        Scratch::at(Path::new("/tmp").join(format!("sentinel-845-{test}-{}", std::process::id())));
     let sock = dir.join("proxy.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -565,9 +607,8 @@ fn forward_drops_a_connection_it_cannot_connect_and_continues() {
 }
 
 fn forward_ends_when_the_socket_refuses() {
-    let dir = Path::new("/tmp").join(format!("sentinel-845-refuses-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir =
+        Scratch::at(Path::new("/tmp").join(format!("sentinel-845-refuses-{}", std::process::id())));
     let sock = dir.join("proxy.sock");
     drop(UnixListener::bind(&sock).unwrap());
     let (listener, port) = loopback();
@@ -1070,6 +1111,34 @@ mod linux {
         std::env::current_exe().unwrap()
     }
 
+    fn children() -> Vec<nix::unistd::Pid> {
+        let mut pids = Vec::new();
+        for task in std::fs::read_dir("/proc/self/task").unwrap() {
+            let listed = std::fs::read_to_string(task.unwrap().path().join("children"));
+            pids.extend(
+                listed
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .map(|p| nix::unistd::Pid::from_raw(p.parse().unwrap())),
+            );
+        }
+        pids
+    }
+
+    pub fn reap_children() {
+        for _ in 0..16 {
+            let pids = children();
+            if pids.is_empty() {
+                return;
+            }
+            for pid in pids {
+                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+                let _ = nix::sys::wait::waitpid(pid, None);
+            }
+        }
+        panic!("children were still being born after 16 rounds of reaping");
+    }
+
     const FORWARDER: &str = "SENTINEL_845_FORWARDER";
 
     /// The forwarder a `--confine-child` starts, as [`FORWARDER`] names it: by default this
@@ -1100,7 +1169,7 @@ mod linux {
     struct Forwarded {
         out: Output,
         stderr: PathBuf,
-        dir: PathBuf,
+        dir: Scratch,
         took: Duration,
     }
 
@@ -1691,7 +1760,7 @@ mod linux {
         );
     }
 
-    fn linked(test: &str) -> (PathBuf, PathBuf, PathBuf) {
+    fn linked(test: &str) -> (Scratch, PathBuf, PathBuf) {
         let dir = scratch(test);
         let target = dir.join("target");
         std::fs::create_dir_all(&target).unwrap();
