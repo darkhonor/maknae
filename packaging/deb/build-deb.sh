@@ -245,7 +245,7 @@ grep -q "^Depends: maknae (= ${DEBVER})," "$LAUNCH_ROOT/DEBIAN/control" || {
 install -m 0755 "$LAUNCH/deb/postinst" "$LAUNCH_ROOT/DEBIAN/postinst"
 install -m 0755 "$LAUNCH/deb/prerm"    "$LAUNCH_ROOT/DEBIAN/prerm"
 install -m 0755 "$LAUNCH/deb/postrm"   "$LAUNCH_ROOT/DEBIAN/postrm"
-printf '%s\n' /etc/maknae-launch/launch.yaml > "$LAUNCH_ROOT/DEBIAN/conffiles"
+printf '%s\n' /etc/maknae-launch/launch.yaml /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run > "$LAUNCH_ROOT/DEBIAN/conffiles"
 
 for b in $LAUNCH_BINS; do
     at="$LAUNCH_ROOT$(packaged_dir "$LAUNCH/packaged-binaries.txt" "$b")/$b"
@@ -262,6 +262,14 @@ install -D -m 0644 "$LAUNCH/user/maknae-launch.service" \
     "$LAUNCH_ROOT/usr/lib/systemd/user/maknae-launch.service"
 install -D -m 0644 "$LAUNCH/user-delegate.conf" \
     "$LAUNCH_ROOT/usr/lib/systemd/system/user@.service.d/50-maknae-launch.conf"
+for u in maknae-tool-run maknae-tool-run-agent; do
+    install -D -m 0644 "$LAUNCH/$u.socket" "$LAUNCH_ROOT/usr/lib/systemd/system/$u.socket"
+    install -D -m 0644 "$LAUNCH/$u.service" "$LAUNCH_ROOT/usr/lib/systemd/system/$u.service"
+    install -D -m 0644 "$LAUNCH/deb/maknae-tool-run-crun.conf" \
+        "$LAUNCH_ROOT/usr/lib/systemd/system/$u.service.d/maknae-tool-run-crun.conf"
+done
+install -D -m 0644 "$LAUNCH/deb/apparmor/usr.libexec.maknae.maknae-tool-run" \
+    "$LAUNCH_ROOT/etc/apparmor.d/usr.libexec.maknae.maknae-tool-run"
 install -d -m 0755 "$LAUNCH_ROOT/etc/maknae-launch" "$LAUNCH_ROOT/etc/maknae-launch/keys"
 install -m 0644 "$LAUNCH/deb/launch.yaml" "$LAUNCH_ROOT/etc/maknae-launch/launch.yaml"
 install -D -m 0644 "$HERE/copyright" "$LAUNCH_ROOT/usr/share/doc/maknae-launch/copyright"
@@ -282,6 +290,14 @@ while IFS= read -r cf; do
     [ -f "$LAUNCH_ROOT$cf" ] || { echo "ERROR: maknae-launch conffile '$cf' is not in the payload" >&2; exit 1; }
 done < "$LAUNCH_ROOT/DEBIAN/conffiles"
 
+for p in $(cd "$LAUNCH/deb/apparmor" && ls); do
+    grep -qx "/etc/apparmor.d/$p" "$LAUNCH_ROOT/DEBIAN/conffiles" || {
+        echo "ERROR: AppArmor profile $p is not a declared maknae-launch conffile" >&2; exit 1; }
+    grep -q "apparmor_parser -r /etc/apparmor.d/$p " "$LAUNCH_ROOT/DEBIAN/postinst" || {
+        echo "ERROR: the maknae-launch postinst does not load the AppArmor profile $p" >&2; exit 1; }
+    grep -q "apparmor_parser -R /etc/apparmor.d/$p " "$LAUNCH_ROOT/DEBIAN/prerm" || {
+        echo "ERROR: the maknae-launch prerm does not unload the AppArmor profile $p" >&2; exit 1; }
+done
 LAUNCH_OUT="$DIST/maknae-launch_${DEBVER}_${ARCH}.deb"
 dpkg-deb --root-owner-group --build "$LAUNCH_ROOT" "$LAUNCH_OUT"
 

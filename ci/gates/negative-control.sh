@@ -311,6 +311,21 @@ expect_reject_because "isolation-contract/zero-rows-linted-is-refused" \
   "linted ZERO rows" \
   "$here/isolation-contract-lint.sh" "$(ic_fixture '| seccomp | ✓ | ✓ | ✓ |')"
 
+fx_ic="$(ic_fixture '| runner | `maknae-tool-run.socket` ✓ | ✓ | deferred | ✓ |')"
+mkdir -p "$fx_ic/packaging/launch"
+: >"$fx_ic/packaging/launch/maknae-tool-run.socket"
+expect_accept "isolation-contract/a-named-launch-unit-passes" "1 launch units and binaries named" \
+  "$here/isolation-contract-lint.sh" "$fx_ic"
+: >"$fx_ic/packaging/launch/maknae-tool-run-agent.service"
+expect_reject_because "isolation-contract/an-unnamed-launch-unit-is-refused" \
+  "ships maknae-tool-run-agent.service, and no property × profile row names it" \
+  "$here/isolation-contract-lint.sh" "$fx_ic"
+rm -f "$fx_ic/packaging/launch/maknae-tool-run-agent.service"
+printf '%s\n' '# comment' 'maknae-tool-run /usr/libexec/maknae' >"$fx_ic/packaging/launch/packaged-binaries.txt"
+expect_reject_because "isolation-contract/an-unnamed-launch-binary-is-refused" \
+  "ships maknae-tool-run, and no property × profile row names it" \
+  "$here/isolation-contract-lint.sh" "$fx_ic"
+
 # REJECT: the contract is present but UNREADABLE. `done < "$f"` made bash print
 # its own `Permission denied` and exit 1 with no FAIL line -- a mute failure,
 # and unprobeable by `expect_reject` until the root override above made this

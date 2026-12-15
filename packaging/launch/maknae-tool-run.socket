@@ -1,0 +1,14 @@
+[Unit]
+Description=Maknae rootful tool runner socket for people
+
+[Socket]
+ListenStream=/run/maknae-tool/run.sock
+SocketUser=root
+SocketGroup=maknae
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

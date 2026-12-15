@@ -1,0 +1,20 @@
+[Unit]
+Description=Maknae rootful tool runner for people
+Requires=maknae-tool-run.socket
+After=maknae-tool-run.socket
+
+[Service]
+Type=notify
+ExecStart=/usr/libexec/maknae/maknae-tool-run --audience people
+StateDirectory=maknae-tool-run/people
+StateDirectoryMode=0711
+RuntimeDirectory=maknae-tool-run/people
+RuntimeDirectoryMode=0711
+RuntimeDirectoryPreserve=yes
+Delegate=yes
+ProtectSystem=full
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LimitCORE=0
+Restart=always

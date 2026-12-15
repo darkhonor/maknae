@@ -1877,9 +1877,15 @@ mod tests {
                 || h.starts_with("%filetrigger")
                 || h.starts_with("%transfiletrigger")
         };
+        let runner_sockets =
+            "systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket || ";
         let mut section = "";
+        let mut launch = false;
         for l in spec.lines() {
             let head = l.split_whitespace().next().unwrap_or("");
+            if scriptlet(head) {
+                launch = l.split_whitespace().eq([head, "-n", "maknae-launch"]);
+            }
             if scriptlet(head)
                 || [
                     "%description",
@@ -1900,7 +1906,8 @@ mod tests {
                     "maknae.spec {section}"
                 );
             }
-            if scriptlet(section) {
+            let runner = launch && section == "%post" && l.trim_start().starts_with(runner_sockets);
+            if scriptlet(section) && !runner {
                 assert!(
                     !(l.contains("systemctl") && (l.contains("enable") || l.contains("preset"))),
                     "maknae.spec {section}: {l}"

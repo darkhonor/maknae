@@ -66,4 +66,5 @@ profile maknae-agentd /usr/bin/maknae-agentd {
   deny /etc/maknae/private/**                  rwklx,
   deny /var/lib/maknae/**                      rwklx,
   deny /var/log/maknae/**                      rwklx,
+  deny /run/maknae-tool/**                     rwklx,
 }

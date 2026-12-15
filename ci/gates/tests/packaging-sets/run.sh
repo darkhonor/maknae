@@ -33,6 +33,14 @@ deb_stage() { # the launch DEB payload as build-deb.sh stages it, in $d
   cp "$l/user/maknae-launch.service" "$d/usr/lib/systemd/user/"
   cp "$l/user-delegate.conf" "$d/usr/lib/systemd/system/user@.service.d/50-maknae-launch.conf"
   cp "$l/deb/launch.yaml" "$d/etc/maknae-launch/launch.yaml"
+  : >"$d/usr/libexec/maknae/maknae-tool-run"
+  for u in maknae-tool-run maknae-tool-run-agent; do
+    cp "$l/$u.socket" "$l/$u.service" "$d/usr/lib/systemd/system/" 2>/dev/null || :
+    mkdir -p "$d/usr/lib/systemd/system/$u.service.d"
+    cp "$l/deb/maknae-tool-run-crun.conf" "$d/usr/lib/systemd/system/$u.service.d/" 2>/dev/null || :
+  done
+  mkdir -p "$d/etc/apparmor.d"
+  cp "$l/deb/apparmor/usr.libexec.maknae.maknae-tool-run" "$d/etc/apparmor.d/" 2>/dev/null || :
 }
 deb_list() { (cd "$d" && find . \( -type f -o -type l \) | sed 's|^\.||') >"$1"; }
 main()   { package_set_check "$1" "$t/packaging/common" "$t/packaging/common/packaged-binaries.txt"; }
@@ -58,6 +66,67 @@ expect "shipped: the main RPM matches packaging/common" pass "set check: maknae 
 expect "shipped: the launch RPM matches packaging/launch" pass "set check: maknae-launch ships" launch "$scratch/launch.list"
 expect "shipped: the launch DEB matches packaging/launch and ships deb/" pass "set check: maknae-launch ships" launch "$scratch/deb.list" deb
 expect "DEB-only: the RPM check does not ask for deb/launch.yaml's variant" pass "set check: maknae-launch ships" launch "$scratch/launch.list"
+
+runner_units="maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service"
+for l in "$scratch/launch.list" "$scratch/deb.list"; do
+  grep -qx /usr/libexec/maknae/maknae-tool-run "$l" && ok "${l##*/}: ships /usr/libexec/maknae/maknae-tool-run" \
+    || bad "${l##*/}: no /usr/libexec/maknae/maknae-tool-run"
+  grep -qx /usr/libexec/maknae/maknae-confine "$l" && ok "${l##*/}: ships /usr/libexec/maknae/maknae-confine" \
+    || bad "${l##*/}: no /usr/libexec/maknae/maknae-confine"
+  for u in $runner_units; do
+    grep -qx "/usr/lib/systemd/system/$u" "$l" && ok "${l##*/}: ships $u" || bad "${l##*/}: no $u"
+  done
+done
+for u in maknae-tool-run maknae-tool-run-agent; do
+  grep -qx "/usr/lib/systemd/system/$u.service.d/maknae-tool-run-crun.conf" "$scratch/deb.list" \
+    && ok "deb.list: $u.service takes the Debian crun drop-in" || bad "deb.list: no $u.service.d/maknae-tool-run-crun.conf"
+done
+grep -qx /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run "$scratch/deb.list" \
+  && ok "deb.list: ships the runner's AppArmor profile" || bad "deb.list: no /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run"
+grep -v '^%{_libexecdir}/maknae/maknae-tool-run$' "$spec" >"$scratch/spec.norunner"
+spec_files "$scratch/spec.norunner" maknae-launch >"$scratch/launch.norunner.list"
+expect "a launch %files without maknae-tool-run fails" fail "/usr/libexec/maknae/maknae-tool-run" launch "$scratch/launch.norunner.list"
+for u in $runner_units; do
+  grep -v "^%{_unitdir}/$u\$" "$spec" >"$scratch/spec.no-$u"
+  spec_files "$scratch/spec.no-$u" maknae-launch >"$scratch/launch.no-$u.list"
+  expect "a launch %files without $u fails" fail "$u" launch "$scratch/launch.no-$u.list"
+  grep -vx "/usr/lib/systemd/system/$u" "$scratch/deb.list" >"$scratch/deb.no-$u.list"
+  expect "a DEB without $u fails" fail "$u" launch "$scratch/deb.no-$u.list" deb
+done
+
+key() { # $1=unit file $2=Key=value line: present exactly once
+  [ "$(grep -cxF -- "$2" "$1")" = 1 ] && ok "${1##*/}: $2" || bad "${1##*/}: not exactly one '$2'"
+}
+lt="$t/packaging/launch"
+for pair in "maknae-tool-run:/run/maknae-tool/run.sock:maknae" "maknae-tool-run-agent:/run/maknae-tool/agent.sock:maknae-agents"; do
+  IFS=: read -r u sock group <<<"$pair"
+  for line in "ListenStream=$sock" SocketUser=root "SocketGroup=$group" SocketMode=0660 Accept=no RemoveOnStop=yes WantedBy=sockets.target; do
+    key "$lt/$u.socket" "$line"
+  done
+done
+for pair in "maknae-tool-run:people" "maknae-tool-run-agent:agents"; do
+  IFS=: read -r u aud <<<"$pair"
+  for line in "ExecStart=/usr/libexec/maknae/maknae-tool-run --audience $aud" Type=notify "Requires=$u.socket" \
+      ProtectSystem=full PrivateTmp=yes NoNewPrivileges=yes RestrictSUIDSGID=yes LimitCORE=0 \
+      "StateDirectory=maknae-tool-run/$aud" StateDirectoryMode=0711 "RuntimeDirectory=maknae-tool-run/$aud" \
+      RuntimeDirectoryMode=0711 RuntimeDirectoryPreserve=yes Delegate=yes Restart=always; do
+    key "$lt/$u.service" "$line"
+  done
+  grep -qE '^(User|DynamicUser)=' "$lt/$u.service" && bad "$u.service sets a User=: the runner is root" || ok "$u.service runs as root"
+done
+grep -qxF RestrictSUIDSGID=no "$lt/deb/maknae-tool-run-crun.conf" && [ "$(grep -cvE '^\[Service\]$|^$' "$lt/deb/maknae-tool-run-crun.conf")" = 1 ] \
+  && ok "the Debian drop-in lifts RestrictSUIDSGID and nothing else" || bad "deb/maknae-tool-run-crun.conf is not exactly [Service] RestrictSUIDSGID=no"
+aa="$lt/deb/apparmor/usr.libexec.maknae.maknae-tool-run"
+grep -qxF 'profile maknae-tool-run /usr/libexec/maknae/maknae-tool-run flags=(unconfined) {' "$aa" \
+  && ok "the runner's profile attaches to the runner in unconfined mode" || bad "$aa does not attach maknae-tool-run in flags=(unconfined)"
+for f in postinst prerm; do
+  case "$f" in postinst) want='apparmor_parser -r /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run' ;; prerm) want='apparmor_parser -R /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run' ;; esac
+  grep -qF "$want" "$lt/deb/$f" && ok "deb/$f: $want" || bad "deb/$f does not run $want"
+done
+for f in "$lt/deb/postinst" "$spec"; do
+  grep -qF 'systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket' "$f" \
+    && ok "${f##*/} enables both runner sockets" || bad "${f##*/} does not enable both runner sockets"
+done
 
 : >"$t/packaging/launch/maknae-launch-extra.service"
 expect "an extra launch unit the subpackage does not ship fails, naming the package" fail "package maknae-launch" launch "$scratch/launch.list"

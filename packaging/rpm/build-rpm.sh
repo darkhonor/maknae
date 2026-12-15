@@ -80,6 +80,9 @@ install -m 0644 "$COMMON/tools.d/gh.yaml"         "$TOP/SOURCES/tools.d-gh.yaml"
 install -m 0644 "$COMMON/maknae-proxy.service"    "$TOP/SOURCES/"
 install -m 0644 "$COMMON/proxy.yaml"              "$TOP/SOURCES/"
 install -m 0644 "$LAUNCH/maknae-launch@.service"  "$TOP/SOURCES/"
+for u in maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service; do
+    install -m 0644 "$LAUNCH/$u" "$TOP/SOURCES/"
+done
 install -m 0644 "$LAUNCH/user/maknae-launch.service" "$TOP/SOURCES/"
 install -m 0644 "$LAUNCH/user-delegate.conf"      "$TOP/SOURCES/"
 install -m 0644 "$LAUNCH/launch.yaml"             "$TOP/SOURCES/"
