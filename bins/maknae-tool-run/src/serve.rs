@@ -83,8 +83,9 @@ pub struct Runner {
     pub pre_read: Duration,
 }
 
-/// The three bounded lookups before the first read, and as long again for the rest.
-pub const PRE_READ_WITHIN: Duration = Duration::from_secs(4 * crate::admit::LOOKUP_BOUND.as_secs());
+/// The three bounded lookups before the first read, and one second more.
+pub const PRE_READ_WITHIN: Duration =
+    Duration::from_secs(3 * crate::admit::LOOKUP_BOUND.as_secs() + 1);
 
 #[derive(Debug)]
 pub struct ServeError(pub io::Error);
@@ -1093,10 +1094,11 @@ mod tests {
 
     #[test]
     fn the_helper_waits_out_the_runners_longest_admission() {
-        let longest = 3 * crate::admit::LOOKUP_BOUND + LAUNCH_IO_TIMEOUT;
+        let longest = PRE_READ_WITHIN + LAUNCH_IO_TIMEOUT;
+        let margin = Duration::from_secs(2);
         assert!(
-            longest < maknae_launch::forward::RUNNER_REPLY_WITHIN,
-            "{longest:?} of lookups and frames is not inside the helper's reply bound"
+            longest + margin <= maknae_launch::forward::RUNNER_REPLY_WITHIN,
+            "{longest:?} before the first read and of frames is not {margin:?} inside the helper's reply bound"
         );
         let unread = 3 * crate::admit::LOOKUP_BOUND;
         assert!(
