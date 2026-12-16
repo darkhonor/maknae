@@ -22,7 +22,7 @@ use super::runtime::{
     cosign_check, cosign_probed, launch_warnings, registry_drop_in, required, site_key, Checks,
     CosignFound, DropIns, RuntimeRefusal, SITE_FILE,
 };
-use super::seam::{output_within, Bounded, Exec, ExecChild, ExecOutput, ExecSpec};
+use super::seam::{output_within, Bounded, Exec, ExecChild, ExecOutput, ExecSpec, Placing};
 use crate::boot::{CONTROLLERS, LAUNCHES, RM_TIMEOUT};
 use crate::relay::READY;
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
@@ -62,6 +62,7 @@ const PAUSE_DIRS: [&str; 2] = ["xdg/libpod", "xdg/libpod/tmp"];
 pub const PAUSE_COMM: &str = "catatonit";
 pub const CONMON_PID: &str = "conmon.pid";
 pub const CONMON_CGROUP: &str = "conmon";
+pub const PODMAN_CGROUP: &str = "podman";
 pub const CONMON_COMMS: [&str; 1] = ["conmon"];
 const STATE: &str = "{{.State.Status}} {{.State.StartedAt.IsZero}} {{.State.ExitCode}}";
 
@@ -588,6 +589,7 @@ impl Runner {
             args: all,
             env: spawn_env(&self.dirs),
             stdin: None,
+            cgroup: None,
         }
     }
 
@@ -1097,6 +1099,14 @@ impl<L: LaunchLayout> Podman<L> {
         let identity = credentials.pull_identity().ok_or(TargetError::Placement)?;
         let cut = &req.admitted.cut;
         let Pulling { dir, cgroup, hex } = pulling;
+        let _held = match self.layout.pull_lock() {
+            Some(lock) => Some(tokio::select! {
+                biased;
+                _ = cut.wait() => return Err(TargetError::Stopped),
+                held = lock.lock() => held,
+            }),
+            None => None,
+        };
         let mut pull_leaf = || {
             let launch = match cgroup.take() {
                 Some(made) => made,
@@ -1108,21 +1118,15 @@ impl<L: LaunchLayout> Podman<L> {
             .layout
             .pull_proxy(proxy, &mut pull_leaf)
             .map_err(|_| TargetError::Runtime)?;
+        let exec = self.placed(pull.cgroup.as_deref());
         let readied = match pull.relay.as_mut() {
             Some(relay) => ready(relay, cut).await,
             None => Ok(()),
         };
-        let serial = match (&readied, self.layout.pull_lock()) {
-            (Ok(()), Some(lock)) => tokio::select! {
-                biased;
-                _ = cut.wait() => Err(TargetError::Stopped),
-                held = lock.lock() => Ok(Some(held)),
-            },
-            _ => Ok(None),
-        };
-        let pulled = match (readied, serial) {
-            (Ok(()), Ok(_held)) => {
+        let pulled = match readied {
+            Ok(()) => {
                 self.pull(
+                    &*exec,
                     site,
                     dir,
                     placement,
@@ -1132,7 +1136,7 @@ impl<L: LaunchLayout> Podman<L> {
                 )
                 .await
             }
-            (Err(e), _) | (_, Err(e)) => Err(e),
+            Err(e) => Err(e),
         };
         if let Some(leaf) = &pull.cgroup {
             let _ = leaf.kill();
@@ -1144,8 +1148,21 @@ impl<L: LaunchLayout> Podman<L> {
         pulled
     }
 
+    /// The exec whose every child joins `cgroup` before it execs, or the host's own without one.
+    fn placed(&self, cgroup: Option<&dyn CgroupOps>) -> Arc<dyn Exec> {
+        match cgroup {
+            Some(cgroup) => Arc::new(Placing {
+                exec: Arc::clone(&self.exec),
+                cgroup: cgroup.relative().to_owned(),
+            }),
+            None => Arc::clone(&self.exec),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn pull(
         &self,
+        exec: &dyn Exec,
         site: &LaunchFile,
         dir: &Path,
         placement: &mut Placement,
@@ -1156,10 +1173,7 @@ impl<L: LaunchLayout> Podman<L> {
         let image_ref = Self::image_ref(req.signed)?;
         let credentials = req.credentials.credentials();
         if cosign_probed(&site.images) {
-            let version = self
-                .cosign
-                .get(&*self.exec, &SpawnDirs::within(dir))
-                .await?;
+            let version = self.cosign.get(exec, &SpawnDirs::within(dir)).await?;
             let warned = cosign_check(&site.images, version).map_err(|refusal| {
                 eprintln!("maknae-launch: launch refused: {refusal}");
                 TargetError::Image
@@ -1202,7 +1216,7 @@ impl<L: LaunchLayout> Podman<L> {
             Ok(()) => tokio::select! {
                 biased;
                 _ = cut.wait() => Err(TargetError::Stopped),
-                done = ensure(&*self.exec, dir, &wanted, &store) => {
+                done = ensure(exec, dir, &wanted, &store) => {
                     done.map_err(|_| TargetError::Image)
                 }
             },
@@ -1288,8 +1302,8 @@ impl<L: LaunchLayout> Podman<L> {
         }
     }
 
-    /// conmon starts in the helper's cgroup and runs `podman container cleanup` when the
-    /// container exits; beneath the launch's cgroup, `end` waits for both before the wipe.
+    /// conmon starts in the cgroup of the `podman init` that forks it and runs `podman container
+    /// cleanup` when the container exits; in its own leaf, `end` waits for both before the wipe.
     fn conmon(&self, launch: &Launch) -> Result<(), TargetError> {
         let cgroup = launch.cgroup.as_ref().ok_or(TargetError::Runtime)?;
         let leaf = cgroup
@@ -1335,7 +1349,9 @@ impl<L: LaunchLayout> Podman<L> {
             .podman
             .spec_of(relay_args(gateway, proxy_port, leaf.relative()));
         let relay = launch.relay.insert(
-            self.exec
+            launch
+                .podman
+                .exec
                 .spawn_reporting(spec)
                 .map_err(|_| TargetError::Runtime)?,
         );
@@ -1359,6 +1375,25 @@ impl<L: LaunchLayout> Podman<L> {
                 .map_err(|_| TargetError::Runtime)?,
         );
         ready(relay, cut).await
+    }
+
+    /// A bounded launch's cgroup is made before anything runs for it, and every Podman process
+    /// the launch starts joins its `podman` leaf before it execs.
+    fn podman_leaf(&self, launch: &mut Launch, hex: &str) -> Result<(), TargetError> {
+        if self.layout.launch_limits().is_none() {
+            return Ok(());
+        }
+        let made = match launch.cgroup.take() {
+            Some(made) => made,
+            None => self.launch_cgroup(hex).map_err(|_| TargetError::Runtime)?,
+        };
+        let leaf = launch
+            .cgroup
+            .insert(made)
+            .child(PODMAN_CGROUP)
+            .map_err(|_| TargetError::Runtime)?;
+        launch.podman.exec = self.placed(Some(&*leaf));
+        Ok(())
     }
 
     /// The launch's own cgroup, bounded by the layout's limits; one that cannot be bounded is
@@ -1425,6 +1460,7 @@ impl<L: LaunchLayout> Podman<L> {
         if registry_drop_in(&drop_ins).is_some() {
             return Err(TargetError::Runtime);
         }
+        self.podman_leaf(launch, hex)?;
         self.at(Step::Place, cut).await?;
         let placement = &mut launch.dirs.insert(self.place(hex, req)?).run;
         self.at(Step::Configure, cut).await?;
@@ -1503,6 +1539,7 @@ impl<L: LaunchLayout> Podman<L> {
             args: create,
             env: spawn_env(&launch.podman.dirs),
             stdin: None,
+            cgroup: None,
         };
         launch.podman.run(cut, spec).await?;
         self.at(Step::Created, cut).await?;
@@ -1561,7 +1598,13 @@ impl<L: LaunchLayout> Podman<L> {
             None => podman.spec(&["start", "--attach", &podman.name]),
         };
         start.stdin = view.stdin;
-        launch.child = Some(self.exec.spawn(start).map_err(|_| TargetError::Runtime)?);
+        launch.child = Some(
+            launch
+                .podman
+                .exec
+                .spawn(start)
+                .map_err(|_| TargetError::Runtime)?,
+        );
         Ok(())
     }
 }
@@ -4950,10 +4993,15 @@ mod tests {
             .await
             .is_err());
         assert!(!b.verbs().iter().any(|v| v == "pull"), "{:?}", b.verbs());
-        assert_eq!(f.relayed.started.lock().unwrap().len(), 1);
+        assert_eq!(
+            f.relayed.started.lock().unwrap().len(),
+            0,
+            "a launch queued on the pull lock holds no relay"
+        );
         drop(held);
         let mut running = started.await.unwrap();
         assert!(b.verbs().iter().any(|v| v == "pull"));
+        assert_eq!(f.relayed.started.lock().unwrap().len(), 1);
         running.kill().await;
         assert!(lock.try_lock().is_ok(), "the pull lock is released");
     }
@@ -5024,6 +5072,51 @@ mod tests {
             1
         );
         running.kill().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_process_a_rootful_launch_starts_joins_its_launchs_cgroup_before_it_execs() {
+        let f = rootful_bench(133);
+        let b = &f.b;
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        running.kill().await;
+        let parent = format!("{UNIT}/{LAUNCHES_CGROUP}/{}", b.hex());
+        let pulling = Some(format!("{parent}/{PULL_CGROUP}"));
+        let podman = Some(format!("{parent}/{PODMAN_CGROUP}"));
+        let calls = b.exec.calls();
+        assert!(calls.iter().any(|c| verb(c) == "pull"));
+        for verb_is in ["create", "init", "start", "rm"] {
+            assert!(calls.iter().any(|c| verb(c) == verb_is), "{verb_is}");
+        }
+        for call in &calls {
+            let want = match (call.program, verb(call).as_str()) {
+                (Program::Cosign, _) | (_, "pull") => &pulling,
+                _ => &podman,
+            };
+            assert_eq!(&call.cgroup, want, "{call:?}");
+        }
+        let made = b.cgroup.calls();
+        let leaf = made
+            .iter()
+            .position(|c| *c == CgroupCall::Child(podman.clone().unwrap()))
+            .expect("the podman leaf is made");
+        let limited = made
+            .iter()
+            .position(|c| *c == CgroupCall::Limit(parent.clone(), LAUNCH_LIMITS))
+            .unwrap();
+        assert!(limited < leaf, "{made:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rootless_launchs_processes_start_where_its_helper_runs() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        running.kill().await;
+        let calls = b.exec.calls();
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|c| c.cgroup.is_none()), "{calls:?}");
     }
 
     #[tokio::test(start_paused = true)]
