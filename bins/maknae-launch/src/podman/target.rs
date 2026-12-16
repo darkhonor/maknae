@@ -571,6 +571,8 @@ fn exit_of(out: &ExecOutput) -> Result<i32, TargetError> {
 
 struct Runner {
     exec: Arc<dyn Exec>,
+    /// Root's work after the tool has ended, which the uid's bound must not starve.
+    teardown: Arc<dyn Exec>,
     name: String,
     dirs: SpawnDirs,
     globals: Vec<OsString>,
@@ -620,7 +622,7 @@ impl Runner {
         let deadline = tokio::time::Instant::now() + EXIT_WINDOW;
         loop {
             let spec = self.spec(&["inspect", "--format", STATE, &self.name]);
-            let read = output_within(&*self.exec, spec, STEP_TIMEOUT);
+            let read = output_within(&*self.teardown, spec, STEP_TIMEOUT);
             let out = match tokio::time::timeout_at(deadline, read).await {
                 Ok(Ok(out)) if out.success() => out,
                 _ => return Ok(UNKNOWN_EXIT),
@@ -665,12 +667,17 @@ impl Launch {
         drained(&killed).await;
         if self.created {
             let rm = p.spec(&["rm", "--force", "--time=0", &p.name]);
-            let _ = rm_retried(&*p.exec, rm).await;
+            if let Err(failed) = rm_retried(&*p.teardown, rm).await {
+                (self.say)(&format!(
+                    "maknae-launch: launch {}: the container was not removed: podman rm {failed}",
+                    p.name.trim_start_matches("maknae-")
+                ));
+            }
             self.created = false;
         }
         if let Some(network) = self.network.take() {
             let rm = p.spec_of(remove_args(&network));
-            let _ = output_within(&*p.exec, rm, RM_TIMEOUT).await;
+            let _ = output_within(&*p.teardown, rm, RM_TIMEOUT).await;
         }
         self.listener = None;
         if let Some(dirs) = self.dirs.take() {
@@ -865,6 +872,7 @@ impl<L: LaunchLayout> Podman<L> {
         Ok(Launch {
             podman: Runner {
                 exec: Arc::clone(&self.exec),
+                teardown: Arc::clone(&self.exec),
                 name: format!("maknae-{hex}"),
                 dirs: SpawnDirs::within(&dir),
                 globals: global_args(&layout).map_err(|_| TargetError::Render)?,
@@ -5092,6 +5100,7 @@ mod tests {
         for call in &calls {
             let want = match (call.program, verb(call).as_str()) {
                 (Program::Cosign, _) | (_, "pull") => &pulling,
+                (_, "rm") => &None,
                 _ => &podman,
             };
             assert_eq!(&call.cgroup, want, "{call:?}");
@@ -5106,6 +5115,41 @@ mod tests {
             .position(|c| *c == CgroupCall::Limit(parent.clone(), LAUNCH_LIMITS))
             .unwrap();
         assert!(limited < leaf, "{made:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rootful_launchs_teardown_runs_outside_the_uids_bound() {
+        let f = rootful_bench(134);
+        let b = &f.b;
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        assert_eq!(running.wait().await, Ok(7));
+        let calls = b.exec.calls();
+        let exit = calls
+            .iter()
+            .filter(|c| format_of(c) == STATE)
+            .collect::<Vec<_>>();
+        let rm = calls.iter().filter(|c| verb(c) == "rm").collect::<Vec<_>>();
+        assert!(!exit.is_empty() && !rm.is_empty(), "{calls:?}");
+        for call in exit.into_iter().chain(rm) {
+            assert_eq!(call.cgroup, None, "{call:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rootful_teardown_rm_that_fails_is_said() {
+        let f = rootful_bench(135);
+        let b = &f.b;
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        *b.fail.lock().unwrap() = Some("rm");
+        running.kill().await;
+        let want = format!(
+            "maknae-launch: launch {}: the container was not removed: podman rm exited 125",
+            b.hex()
+        );
+        let said = said_for(&b.hex());
+        assert!(said.iter().any(|l| l.starts_with(&want)), "{said:?}");
     }
 
     #[tokio::test(start_paused = true)]
