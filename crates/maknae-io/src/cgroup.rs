@@ -139,6 +139,71 @@ pub(crate) fn populated_in(events: &str) -> io::Result<bool> {
     }
 }
 
+/// The pid a held peer has, and for one held by pid its start time (`/proc/<pid>/stat` field 22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct Sighting {
+    pub pid: u32,
+    pub start: Option<u64>,
+}
+
+/// The cgroup read between `before` and `after` is the peer's only if the peer was still alive
+/// after the read and neither its pid nor its start time moved.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn confirmed(
+    before: Sighting,
+    cgroup: String,
+    alive: bool,
+    after: Sighting,
+) -> io::Result<String> {
+    if !alive {
+        return Err(io::Error::other(
+            "the process exited while its cgroup was read",
+        ));
+    }
+    if after.pid != before.pid {
+        return Err(io::Error::other(format!(
+            "the peer's pid moved from {} to {} while its cgroup was read",
+            before.pid, after.pid
+        )));
+    }
+    if after.start != before.start {
+        return Err(io::Error::other(format!(
+            "pid {} is another process than the one held",
+            before.pid
+        )));
+    }
+    Ok(cgroup)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn pid_in_fdinfo(text: &str) -> io::Result<u32> {
+    let field = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Pid:"))
+        .ok_or_else(|| io::Error::other("the pidfd's fdinfo has no Pid"))?;
+    match field.trim().parse::<i64>() {
+        Ok(pid) if pid > 0 => u32::try_from(pid).map_err(|_| io::Error::other("not a pid")),
+        Ok(_) => Err(io::Error::other(
+            "the held process has exited or is outside this pid namespace",
+        )),
+        Err(_) => Err(io::Error::other("the pidfd's Pid is not a number")),
+    }
+}
+
+/// Field 22 of `/proc/<pid>/stat`; the command name in field 2 may hold spaces and `)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn start_in_stat(text: &str) -> io::Result<u64> {
+    let (_, after) = text
+        .rsplit_once(')')
+        .ok_or_else(|| io::Error::other("the stat line has no command name"))?;
+    after
+        .split_whitespace()
+        .nth(19)
+        .and_then(|f| f.parse().ok())
+        .ok_or_else(|| io::Error::other("the stat line has no start time"))
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn pids_in(procs: &str) -> io::Result<Vec<i32>> {
     procs
@@ -425,6 +490,61 @@ pub use fake::{CgroupCall, CgroupOp, RecordingCgroup};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_whose_pid_or_start_time_moved_during_the_read_is_refused() {
+        let at = |pid, start| Sighting { pid, start };
+        let read = || "/system.slice/x.service".to_owned();
+        assert_eq!(
+            confirmed(at(7, Some(5)), read(), true, at(7, Some(5))).unwrap(),
+            read()
+        );
+        assert_eq!(
+            confirmed(at(7, None), read(), true, at(7, None)).unwrap(),
+            read()
+        );
+        for (alive, after, why) in [
+            (
+                false,
+                at(7, Some(5)),
+                "the process exited while its cgroup was read",
+            ),
+            (
+                true,
+                at(8, Some(5)),
+                "the peer's pid moved from 7 to 8 while its cgroup was read",
+            ),
+            (
+                true,
+                at(7, Some(6)),
+                "pid 7 is another process than the one held",
+            ),
+            (
+                true,
+                at(7, None),
+                "pid 7 is another process than the one held",
+            ),
+        ] {
+            let e = confirmed(at(7, Some(5)), read(), alive, after).unwrap_err();
+            assert_eq!(e.to_string(), why);
+        }
+    }
+
+    #[test]
+    fn fdinfo_and_stat_are_parsed_as_the_kernel_writes_them() {
+        assert_eq!(
+            pid_in_fdinfo("pos:\t0\nflags:\t02000002\nPid:\t4242\n").unwrap(),
+            4242
+        );
+        for gone in ["Pid:\t-1\n", "Pid:\t0\n", "Pid:\tx\n", "pos:\t0\n"] {
+            assert!(pid_in_fdinfo(gone).is_err(), "{gone:?}");
+        }
+        let fields: Vec<String> = (3..=52).map(|n| n.to_string()).collect();
+        let line = format!("42 (a b) c) {}\n", fields.join(" "));
+        assert_eq!(start_in_stat(&line).unwrap(), 22);
+        assert!(start_in_stat("42 (x) S 1 2").is_err());
+        assert!(start_in_stat("no name").is_err());
+    }
 
     #[test]
     fn the_own_cgroup_is_the_unified_line() {
