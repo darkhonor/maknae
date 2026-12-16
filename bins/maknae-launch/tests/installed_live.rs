@@ -1533,7 +1533,10 @@ mod rootful {
             .iter()
             .filter(|r| r[4].contains(" pull ") && r[4].contains(&format!("/{}/images", c.uid)))
             .collect();
-        assert!(!pulls.is_empty(), "no pull of the launch was seen");
+        assert!(
+            pulls.iter().any(|r| r[4].contains(&ran.hex())),
+            "no pull of the launch was seen"
+        );
         let attach: Vec<_> = rows
             .iter()
             .filter(|r| r[4].contains(" start --attach ") && r[4].contains(&ran.hex()))
@@ -1571,7 +1574,10 @@ mod rootful {
             assert!(inside, "{} ({}) runs in {}", row[1], row[4], row[0]);
         }
         for row in &pulls {
-            assert_eq!(leaf(row).as_deref(), Some("pull"), "{row:?}");
+            let at = row[0]
+                .split_once(&launch)
+                .or_else(|| row[0].split_once(&other));
+            assert_eq!(at.map(|(_, l)| l), Some("pull"), "{row:?}");
         }
         for row in &attach {
             assert_eq!(leaf(row).as_deref(), Some("podman"), "{row:?}");
