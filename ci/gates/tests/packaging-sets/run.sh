@@ -122,6 +122,19 @@ for u in "$lt/maknae-launch@.service" "$lt/user/maknae-launch.service"; do
     key "$u" "$line"
   done
 done
+requirements() { # $1=requirements page: its per-uid table names each bound the helper units set, and the launch limit
+  local page="$1" k v n
+  for k in MemoryMax MemorySwapMax CPUQuota TasksMax; do
+    v="$(awk -F= -v k="$k" '$1 == k { print $2; exit }' "$lt/maknae-launch@.service")"
+    [ -n "$v" ] || { echo "the agents' unit sets no $k"; return 1; }
+    grep -qF "| \`$k=$v\` |" "$page" || { echo "the requirements page does not state $k=$v"; return 1; }
+  done
+  n="$(sed -n 's/^pub const MAX_CONCURRENT_LAUNCHES: usize = \([0-9]*\);$/\1/p' "$repo/crates/maknae-launch-gate/src/lib.rs")"
+  [ -n "$n" ] && grep -qF "| \`MAX_CONCURRENT_LAUNCHES\` ($n) |" "$page" || { echo "the requirements page does not state MAX_CONCURRENT_LAUNCHES ($n)"; return 1; }
+}
+why="$(requirements "$repo/docs/requirements.md")" && ok "the requirements page states the helper units' bounds and the launch limit" || bad "$why"
+sed 's/`MemorySwapMax=0`/`MemorySwapMax=1G`/' "$repo/docs/requirements.md" >"$scratch/requirements.md"
+requirements "$scratch/requirements.md" >/dev/null && bad "a requirements page with another swap bound passes" || ok "a requirements page with another swap bound fails"
 [ -e "$lt/deb/maknae-tool-run-crun.conf" ] && bad "deb/maknae-tool-run-crun.conf still exists" || ok "no Debian runner drop-in"
 px="$repo/packaging/deb/apparmor/usr.bin.maknae-proxy"
 for line in '@{PROC}/@{pid}/net/' '@{PROC}/@{pid}/net/tcp' '@{PROC}/@{pid}/net/tcp6'; do

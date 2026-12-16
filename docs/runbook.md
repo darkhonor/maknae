@@ -3,6 +3,8 @@
 Operator-facing procedures for standing up and evaluating Maknae capabilities. Grown
 per implementation stage.
 
+What a host needs first, platforms, operating systems, hardware, kernel settings, software, Vault and ports, is in [Requirements](requirements.md). Each chapter's Prerequisites lists only what its own procedure adds.
+
 ---
 
 ## Chapter 1 — Mint a plane cert (`maknae-vault` Stage 1)
@@ -12,6 +14,8 @@ Prove the plane-cert client authenticates to your Vault and mints a memory-only
 the daemon + CLI round-trip arrives in later stages.
 
 ### Prerequisites
+
+The host meets [Requirements](requirements.md). This chapter also needs:
 
 - Your Vault holds the Maknae PKI (root and intermediate mounts, the `maknae-kernel` role and the `maknaed` AppRole) and is reachable. `deploy/vault-pki/` is one way to create them; Maknae does not require it.
 - `aws-lc-rs` FIPS builds on the host (verified on macOS/aarch64 and Linux).
@@ -125,6 +129,8 @@ arrive in Stage 3). Machine channels (the Agent Daemon, the gateway) use mutual 
 listening yet.
 
 ### Prerequisites
+
+The host meets [Requirements](requirements.md). This chapter also needs:
 
 - Chapter 1 works (the kernel plane mints a leaf against your Vault).
 - Your account is a Vault userpass user with a password set ([first-provider step 1](first-provider.md#1-create-the-user-in-vault)). The CLI plane has no AppRole: it mints a leaf with the Vault token `maknae login` stores, which `maknaed` does not request on the client channel and #116 removes (`crates/maknae-vault/src/client.rs`, `PlaneClient::for_user`).
@@ -245,6 +251,8 @@ live milestone; Chapters 1–2 proved the credential and the transport in isolat
 chapter proves the whole daemon.
 
 ### Prerequisites
+
+The host meets [Requirements](requirements.md). This chapter also needs:
 
 - Chapter 1 works for the kernel plane, and Chapter 2's CLI dir holds a `maknae login` token (Chapter 2 §1).
 - Chapter 2's live loopback passes (the certless client channel + peer-creds round-trip already proven).
@@ -720,13 +728,11 @@ Prove Maknae works as an agent on a **packaged** Linux install. An operator enro
 
 ### Prerequisites
 
-- **RHEL / Rocky 10**, SELinux enforcing, **with a TPM2** (a vTPM on a VM). Enroll refuses without a working `systemd-creds --with-key=tpm2` round-trip; the TPM2 seals both the daemon's credential and the Egress Daemon's sealing key. fapolicyd may be active. On RHEL 9, enroll is expected to work but has not been run live there, nor has enroll → serve (`packaging/rpm/README.md`).
-- **Vault holding Maknae's objects:** the AppRole mount `maknae-approle` with the one AppRole `maknaed` and its policy, the PKI mounts, the **KV v2** mount `maknae-kv`, the userpass mount `maknae-userpass`, the `maknae-user` policy, one userpass user per local user, an identity entity `maknae-<user>` for each, and the group `maknae-users` that grants them the policy. Each user's keys live under `user_prefix` (default `maknae/users`), at `maknae-kv/data/maknae/users/<user>/…`, which only that user's login may read or write. Enroll creates none of these; it expects them. `deploy/vault-pki` is one way to create them (`terraform apply -var 'deployment_id=<id>'`, `deploy/vault-pki/main.tf`); a deployment that manages Vault its own way creates the same objects.
+The host meets [Requirements](requirements.md): its operating system, the TPM2 that enroll seals to, SELinux enforcing, `jq` and `semanage` (`sudo dnf install -y jq policycoreutils-python-utils`), and Vault holding Maknae's objects ([External services](requirements.md#external-services)). This chapter is written for RHEL or Rocky 10; on RHEL 9, enroll is expected to work but has not been run live there, nor has enroll → serve. It also needs:
+
 - **You are a Vault user with a password set** ([first-provider step 1](first-provider.md#1-create-the-user-in-vault)): the operator who enrolls is also the user who holds the conversation.
-- **An operator Vault token carrying the `maknae-enroll` policy** (`vault token create -policy=maknae-enroll`). Without it, every enroll call returns 403.
-- **The Vault CA** as a PEM file on the host.
+- **An operator Vault token carrying the `maknae-enroll` policy** and **the Vault CA** as a PEM file on the host ([External services](requirements.md#external-services)).
 - **The RPM, built on the target OS** (`packaging/rpm/README.md`), so its SELinux module is compiled against that host's policy.
-- **`jq` and `semanage`**: `sudo dnf install -y jq policycoreutils-python-utils`.
 - **#365 PR 1 landed** (writes are subject-side attempts, and the SELinux policy lets `maknaed` receive no-access home descriptors). Before it, the shipped SELinux policy refuses every write on an enforcing host (`denied { ioctl }` for `maknaed_t` on `user_home_t` `dir`), and the trail records `fs.write` `deny`, reason `mutation descriptor missing`.
 - **#365 PR 2 landed** (reads are subject-side attempts).
 - **A provider API key**, which you will put into Vault in step 6. It never goes in a file on this host.
@@ -1270,6 +1276,13 @@ sudo /usr/libexec/maknae/maknae-selinux-ports.sh remove 9797 proxy
 
 The launch helper, `maknae-launch`, is the per-uid process that starts tool containers, as rootless Podman containers, for `maknae` and `maknae-agentd`. One helper runs for each person and each agent, as that account's own uid: an agent's under the system unit `maknae-launch@<uid>.service`, a person's under their user unit `maknae-launch.service`. It holds the credentials a tool needs in memory only, and at every start it refuses to run on a host that could write them to disk or that cannot run its containers. Both front ends launch through it: a host without the helper's package, or a helper that cannot be started, refuses every tool launch, and the model is told the tool is not available. Every launch's pull, and every request of a tool whose entry routes through `maknae-proxy`, goes through `maknae-proxy` (chapter 5), so the host needs it running, with the `_maknae-proxy` account the main package creates. On macOS the helper refuses to start (`tool execution is not built on macOS (#478)`). Its site settings are `/etc/maknae-launch/launch.yaml` (configuration reference §2.11).
 
+### Prerequisites
+
+The host meets [Requirements](requirements.md), including its rows for tool launches: cgroup v2 with delegation and swap accounting, Podman, crun, cosign, Landlock, and for the mode you choose either `user.max_user_namespaces` above `0` with subordinate ids (rootless) or, for rootful on a kernel before 6.5, SELinux enforcing. This chapter also needs:
+
+- `maknae` installed and enrolled (chapter 4), with `maknae-proxy` running (chapter 5).
+- A site key for the image checks (step 9) and the registry your tools' images come from.
+
 ### 1. Install the package
 
 The helper ships in its own package, `maknae-launch`, built beside `maknae` (an RPM subpackage of the same spec, and a second `.deb` from `build-deb.sh`). It requires `maknae` of the same version, so install both together:
@@ -1366,6 +1379,7 @@ Every launch runs in a child cgroup of its helper's unit (`Delegate=yes`), so th
 | Setting | Shipped | What it bounds |
 |---|---|---|
 | `MemoryMax=` | `4G` | the helper, Podman and every running tool of that uid together |
+| `MemorySwapMax=` | `0` | no swap for any of them: a helper whose unit's `memory.swap.max` does not read `0` refuses to start |
 | `CPUQuota=` | `200%` | two CPUs' worth |
 | `TasksMax=` | `4096` | processes and threads; each container also has `--pids-limit=1024` |
 
