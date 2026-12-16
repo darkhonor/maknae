@@ -66,6 +66,7 @@ pub struct Caller {
 }
 
 pub type Targets = Arc<dyn Fn(&Caller) -> Result<Arc<dyn Target>, String> + Send + Sync>;
+pub type Say = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct Runner {
     pub audience: Audience,
@@ -79,7 +80,7 @@ pub struct Runner {
     pub label: PeerLabel,
     pub locks: Arc<RamLocks>,
     pub receive: ReceiveCredentials,
-    pub say: fn(&str),
+    pub say: Say,
     /// How long a connection may take before its first frame is read.
     pub pre_read: Duration,
 }
@@ -425,20 +426,26 @@ async fn connection(
     drop(connection);
 }
 
+/// What became of an accepted connection.
+enum Taken {
+    Served,
+    Busy,
+    Unread(String),
+}
+
 /// Hands an accepted connection to its own task once its uid's and the socket's permits are
-/// taken; false when either is spent and the connection was turned away `Busy`.
+/// taken; a connection whose peer cannot be read, or past either permit, is refused at once.
 fn taken(
     runner: &Arc<Runner>,
     permits: &Arc<Semaphore>,
     awaiting: &Awaiting,
     mut stream: UnixStream,
-) -> bool {
+) -> Taken {
     let uid = match (runner.peer)(&stream) {
         Ok(uid) => uid,
         Err(e) => {
-            let why = format!("its peer cannot be read: {e}");
-            runner.refuse(&mut stream, code_of(RunnerRefusal::Lookup), &why);
-            return true;
+            let _ = reply(&mut stream, &refused(code_of(RunnerRefusal::Lookup)));
+            return Taken::Unread(e.to_string());
         }
     };
     let held = awaiting.enter(uid).and_then(|guard| {
@@ -450,12 +457,54 @@ fn taken(
     match held {
         Some((guard, permit)) => {
             tokio::spawn(connection(Arc::clone(runner), stream, uid, guard, permit));
-            true
+            Taken::Served
         }
         None => {
             let _ = reply(&mut stream, &refused(LaunchRefusalCode::Busy));
-            false
+            Taken::Busy
         }
+    }
+}
+
+/// The connections refused at accept since the last tick, journalled once a tick.
+#[derive(Default)]
+struct Refusals {
+    busy: usize,
+    unread: usize,
+    last_unread: String,
+}
+
+impl Refusals {
+    fn count(&mut self, taken: Taken) {
+        match taken {
+            Taken::Served => {}
+            Taken::Busy => self.busy += 1,
+            Taken::Unread(why) => {
+                self.unread += 1;
+                self.last_unread = why;
+            }
+        }
+    }
+
+    fn say(&mut self, runner: &Runner) {
+        let aud = runner.audience.name();
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        if self.busy > 0 {
+            (runner.say)(&format!(
+                "maknae-tool-run: {aud}: {} connection{} turned away busy before admission",
+                self.busy,
+                plural(self.busy)
+            ));
+        }
+        if self.unread > 0 {
+            (runner.say)(&format!(
+                "maknae-tool-run: {aud}: {} connection{} refused: its peer cannot be read: {}",
+                self.unread,
+                plural(self.unread),
+                self.last_unread
+            ));
+        }
+        *self = Refusals::default();
     }
 }
 
@@ -463,7 +512,7 @@ fn taken(
 pub async fn serve(listener: UnixListener, runner: Arc<Runner>) -> ServeError {
     let permits = Arc::new(Semaphore::new(PER_SOCKET));
     let awaiting = Awaiting::default();
-    let mut busy = 0usize;
+    let mut refusals = Refusals::default();
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -471,7 +520,7 @@ pub async fn serve(listener: UnixListener, runner: Arc<Runner>) -> ServeError {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     if let Ok(stream) = stream.into_std() {
-                        busy += usize::from(!taken(&runner, &permits, &awaiting, stream));
+                        refusals.count(taken(&runner, &permits, &awaiting, stream));
                     }
                 }
                 Err(e) => match accept_step(&e) {
@@ -482,14 +531,7 @@ pub async fn serve(listener: UnixListener, runner: Arc<Runner>) -> ServeError {
             },
             _ = ticks.tick() => {
                 runner.gates.tick();
-                if busy > 0 {
-                    let s = if busy == 1 { "" } else { "s" };
-                    (runner.say)(&format!(
-                        "maknae-tool-run: {}: {busy} connection{s} turned away busy before admission",
-                        runner.audience.name()
-                    ));
-                    busy = 0;
-                }
+                refusals.say(&runner);
             }
         }
     }
@@ -498,13 +540,14 @@ pub async fn serve(listener: UnixListener, runner: Arc<Runner>) -> ServeError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admit::AWAITING_PER_UID;
+    use crate::admit::{AWAITING_PER_UID, LOOKUPS_IN_FLIGHT};
     use crate::tests::fixture::{runner, Fake, Runner as Fixture, ANN, BOB, DOMAIN};
     use maknae_io::credential::LaunchCredentials;
     use maknae_launch::target::{BoxFuture, LaunchRequest, Running, TargetError};
     use maknae_launch_gate::suite::{self, MINUTE};
     use maknae_proto::launch_wire::{encode_frame, LaunchInputsWire, WireExit, NO_WORKSPACE};
     use maknae_proto::{LaunchSeq, LauncherId, WireObligation};
+    use std::collections::BTreeMap;
     use std::io::Write;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -587,21 +630,23 @@ mod tests {
         }
     }
 
-    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-    fn said(line: &str) {
-        SAID.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(line.to_owned());
-    }
-
     struct Served {
         fixture: Fixture,
         runner: Arc<Runner>,
         socket: PathBuf,
         seen: Arc<Mutex<Seen>>,
         running: Arc<AtomicUsize>,
+        lines: Arc<Mutex<Vec<String>>>,
         _dir: tempfile::TempDir,
+    }
+
+    impl Served {
+        fn said(&self) -> Vec<String> {
+            self.lines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
     }
 
     /// Answers each read of the peer's cgroup in turn, the last for every read after.
@@ -622,6 +667,32 @@ mod tests {
 
     fn in_cgroups(answers: fn(u32) -> Vec<io::Result<String>>, uid: u32) -> PeerProcess {
         Arc::new(move |_| Ok(Box::new(Moving(Mutex::new(answers(uid)))) as Box<dyn Pinned>))
+    }
+
+    struct Fixed(String);
+
+    impl Pinned for Fixed {
+        fn cgroup(&self, _: &UnixStream) -> io::Result<String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Each connection's peer is a uid of its own, in that uid's helper unit.
+    fn each_its_own_uid() -> (PeerUid, PeerProcess) {
+        use std::os::fd::AsRawFd;
+        let next = Arc::new(AtomicUsize::new(0));
+        let uids = Arc::new(Mutex::new(BTreeMap::new()));
+        let seen = Arc::clone(&uids);
+        let peer: PeerUid = Arc::new(move |s: &UnixStream| {
+            let uid = 6000 + u32::try_from(next.fetch_add(1, Ordering::SeqCst)).unwrap();
+            seen.lock().unwrap().insert(s.as_raw_fd(), uid);
+            Ok(uid)
+        });
+        let process: PeerProcess = Arc::new(move |s: &UnixStream| {
+            let uid = uids.lock().unwrap()[&s.as_raw_fd()];
+            Ok(Box::new(Fixed(helper_unit(Audience::People, uid))) as Box<dyn Pinned>)
+        });
+        (peer, process)
     }
 
     struct Options {
@@ -655,6 +726,7 @@ mod tests {
         let fixture = runner();
         let seen = Arc::<Mutex<Seen>>::default();
         let running = Arc::<AtomicUsize>::default();
+        let lines = Arc::<Mutex<Vec<String>>>::default();
         let (s, r, does) = (Arc::clone(&seen), Arc::clone(&running), o.does);
         let targets = o.targets.unwrap_or_else(|| {
             Arc::new(move |caller: &Caller| {
@@ -682,7 +754,15 @@ mod tests {
             label: o.label,
             locks: Arc::new(o.locks),
             receive: LaunchCredentials::receive_for_test,
-            say: said,
+            say: {
+                let lines = Arc::clone(&lines);
+                Arc::new(move |line: &str| {
+                    lines
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(line.to_owned())
+                })
+            },
             pre_read: o.pre_read,
         });
         let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -695,6 +775,7 @@ mod tests {
             socket,
             seen,
             running,
+            lines,
             _dir: dir,
         }
     }
@@ -924,7 +1005,7 @@ mod tests {
             "maknae-tool-run: people connection refused: uid {ANN}: its process is in {agentd}, not in {}",
             helper_unit(Audience::People, ANN)
         );
-        assert!(SAID.lock().unwrap().contains(&want), "{want}");
+        assert!(served.said().contains(&want), "{want}");
 
         let mut o = options(ANN);
         o.process = in_cgroups(|_| vec![Err(io::Error::other("sentinel-845-cgroup"))], ANN);
@@ -937,7 +1018,7 @@ mod tests {
         let want = format!(
             "maknae-tool-run: people connection refused: uid {ANN}: its process's cgroup cannot be read: sentinel-845-cgroup"
         );
-        assert!(SAID.lock().unwrap().contains(&want), "{want}");
+        assert!(served.said().contains(&want), "{want}");
 
         let mut o = options(ANN);
         o.process = Arc::new(|_| Err(io::Error::other("sentinel-845-pidfd")));
@@ -950,7 +1031,7 @@ mod tests {
         let want = format!(
             "maknae-tool-run: people connection refused: uid {ANN}: its process cannot be held: sentinel-845-pidfd"
         );
-        assert!(SAID.lock().unwrap().contains(&want), "{want}");
+        assert!(served.said().contains(&want), "{want}");
         assert!(served.seen.lock().unwrap().started.is_empty());
     }
 
@@ -985,7 +1066,7 @@ mod tests {
         assert_eq!(exit(&mut s), None);
         assert!(served.seen.lock().unwrap().started.is_empty());
         let id = invocation_of(&served.signed(0x26)).unwrap().to_hex();
-        let said = SAID.lock().unwrap();
+        let said = served.said();
         for want in [
             format!(
                 "maknae-tool-run: people connection refused: uid {ANN}: its process is in /user.slice/user-4100000101.slice/session-1.scope, not in {}",
@@ -1038,15 +1119,38 @@ mod tests {
         let mut o = options(ANN);
         o.peer = Arc::new(|_| Err(io::Error::other("sentinel-845-peer")));
         let served = serving(o).await;
-        let mut s = served.connect();
-        let down = tokio::task::spawn_blocking(move || exit(&mut s))
-            .await
-            .unwrap();
-        assert_eq!(down, refused_with(LaunchRefusalCode::Runtime));
-        assert!(SAID
-            .lock()
-            .unwrap()
-            .contains(&"maknae-tool-run: people connection refused: its peer cannot be read: sentinel-845-peer".to_owned()));
+        for _ in 0..3 {
+            let mut s = served.connect();
+            let down = tokio::task::spawn_blocking(move || exit(&mut s))
+                .await
+                .unwrap();
+            assert_eq!(down, refused_with(LaunchRefusalCode::Runtime));
+        }
+        let tail = " refused: its peer cannot be read: sentinel-845-peer";
+        let counted = |said: &[String]| -> usize {
+            said.iter()
+                .filter_map(|l| {
+                    l.strip_prefix("maknae-tool-run: people: ")?
+                        .strip_suffix(tail)
+                })
+                .map(|n| n.split(' ').next().unwrap().parse::<usize>().unwrap())
+                .sum()
+        };
+        let began = Instant::now();
+        while counted(&served.said()) < 3 {
+            assert!(
+                began.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                served.said()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let said = served.said();
+        assert_eq!(counted(&said), 3, "{said:?}");
+        assert!(
+            said.len() < 3,
+            "one line covers the refusals of a tick: {said:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1059,7 +1163,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(down, refused_with(LaunchRefusalCode::Runtime));
-        assert!(SAID.lock().unwrap().contains(
+        assert!(served.said().contains(
             &"maknae-tool-run: people connection refused: sentinel-845-label".to_owned()
         ));
 
@@ -1077,7 +1181,7 @@ mod tests {
         let want = format!(
             "maknae-tool-run: people connection refused: uid {ANN}'s launch trees cannot be used: sentinel-845-trees"
         );
-        assert!(SAID.lock().unwrap().contains(&want), "{want}");
+        assert!(served.said().contains(&want), "{want}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1119,7 +1223,7 @@ mod tests {
         .unwrap();
         assert_eq!(reply, refused_with(LaunchRefusalCode::NotMine));
         let replayed = invocation_of(&served.signed(0x23)).unwrap().to_hex();
-        let said = SAID.lock().unwrap();
+        let said = served.said();
         for want in [
             format!("maknae-tool-run: people launch {replayed} from uid {ANN} refused: Replayed"),
             format!("maknae-tool-run: people launch {foreign} from uid {ANN} refused: NotMine"),
@@ -1306,9 +1410,10 @@ mod tests {
         };
         let mut o = options(ANN);
         o.identity = Bounded::new(Arc::new(held));
+        (o.peer, o.process) = each_its_own_uid();
         let served = Arc::new(serving(o).await);
         let mut waiting = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..LOOKUPS_IN_FLIGHT {
             waiting.push(served.connect());
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1361,12 +1466,12 @@ mod tests {
         assert_eq!(HELD.load(Ordering::SeqCst), PER_SOCKET);
         let want = "maknae-tool-run: people: 1 connection turned away busy before admission";
         let began = Instant::now();
-        while !SAID.lock().unwrap().iter().any(|l| l == want) {
+        while !served.said().iter().any(|l| l == want) {
             assert!(began.elapsed() < Duration::from_secs(3), "{want}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         tokio::time::sleep(TICK + TICK / 2).await;
-        let said = SAID.lock().unwrap().clone();
+        let said = served.said();
         assert_eq!(said.iter().filter(|l| *l == want).count(), 1, "{said:?}");
         assert!(
             !said.iter().any(|l| l.contains(": 0 connections")),
@@ -1386,6 +1491,36 @@ mod tests {
                 "no permit is freed"
             );
         };
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn five_of_one_uids_launches_awaiting_admission_are_all_admitted() {
+        static HELD: AtomicUsize = AtomicUsize::new(0);
+        let (release, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let mut o = options(ANN);
+        o.process = Arc::new(move |_| {
+            HELD.fetch_add(1, Ordering::SeqCst);
+            let _ = held.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            Ok(Box::new(Fixed(helper_unit(Audience::People, ANN))) as Box<dyn Pinned>)
+        });
+        let served = Arc::new(serving(o).await);
+        let burst: Vec<UnixStream> = (0..5).map(|_| served.connect()).collect();
+        let began = Instant::now();
+        while HELD.load(Ordering::SeqCst) < 5 {
+            assert!(
+                began.elapsed() < Duration::from_secs(3),
+                "only {HELD:?} of 5 reached admission"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !served.said().iter().any(|l| l.contains("busy")),
+            "{:?}",
+            served.said()
+        );
+        drop(release);
+        drop(burst);
     }
 
     #[tokio::test(flavor = "multi_thread")]

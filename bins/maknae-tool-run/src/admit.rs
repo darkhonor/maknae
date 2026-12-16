@@ -22,7 +22,7 @@ pub const LOOKUP_BOUND: Duration = Duration::from_secs(5);
 pub const LOOKUPS_IN_FLIGHT: usize = 8;
 pub const PER_UID: usize = MAX_CONCURRENT_LAUNCHES;
 pub const PER_SOCKET: usize = 4 * MAX_CONCURRENT_LAUNCHES;
-pub const AWAITING_PER_UID: usize = 4;
+pub const AWAITING_PER_UID: usize = MAX_CONCURRENT_LAUNCHES;
 pub const GATE_DIR: &str = "gate";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -710,7 +710,7 @@ mod tests {
         assert_eq!(LOOKUPS_IN_FLIGHT, 8);
         assert_eq!(PER_UID, 16);
         assert_eq!(PER_SOCKET, 64);
-        assert_eq!(AWAITING_PER_UID, 4);
+        assert_eq!(AWAITING_PER_UID, 16);
         assert_eq!(
             io::Error::other(Saturated).to_string(),
             "8 lookups are already in flight"

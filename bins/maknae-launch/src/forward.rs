@@ -383,15 +383,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_runner_that_refuses_before_reading_the_launch_still_names_its_code() {
-        let runner = fake_runner(Answer::RefuseUnread(LaunchRefusalCode::NotMine));
-        let mut l = launch(0x4a);
-        l.inputs.stdin = Some(Zeroizing::new(vec![0x4a; 900 << 10]));
-        let refused = forwarding(&runner).start(l.request()).await.err();
-        assert_eq!(
-            refused,
-            Some(TargetError::Refused(LaunchRefusalCode::NotMine))
-        );
-        assert!(runner.heard.join().unwrap().is_none());
+        for code in [LaunchRefusalCode::NotMine, LaunchRefusalCode::Busy] {
+            let runner = fake_runner(Answer::RefuseUnread(code));
+            let mut l = launch(0x4a);
+            l.inputs.stdin = Some(Zeroizing::new(vec![0x4a; 900 << 10]));
+            let refused = forwarding(&runner).start(l.request()).await.err();
+            assert_eq!(refused, Some(TargetError::Refused(code)), "{code:?}");
+            assert!(runner.heard.join().unwrap().is_none());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
