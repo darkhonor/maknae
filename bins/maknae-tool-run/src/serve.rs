@@ -884,6 +884,19 @@ mod tests {
         assert!(served.seen.lock().unwrap().started.is_empty());
     }
 
+    #[test]
+    fn the_connections_own_peer_is_held_and_its_cgroup_read_through_the_socket() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let own = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let own = own.lines().find_map(|l| l.strip_prefix("0::")).unwrap();
+        let held = peer_process(true)(&a).unwrap();
+        assert_eq!(held.cgroup(&a).unwrap(), own);
+        match peer_process(false)(&a) {
+            Ok(held) => assert_eq!(held.cgroup(&a).unwrap(), own),
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::Unsupported),
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_peer_that_leaves_its_helpers_unit_before_admission_is_refused() {
         let mut o = options(ANN);
