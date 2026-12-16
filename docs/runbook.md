@@ -2202,7 +2202,7 @@ An Agent Daemon runs under its own service account, one per agent, and reaches `
 
    ```bash
    systemctl is-active maknae-agent-fence@hobi                  # active
-   sudo nft list table inet maknae_agent_$(id -u hobi)          # the loopback reply accept, the proxy, Vault and port 53 accepts, then counter drop
+   sudo nft list table inet maknae_agent_$(id -u hobi)          # the reply accept for root's loopback connections, the proxy, Vault and port 53 accepts, then counter drop
    ```
 
    **Keeping the fence loaded.** The fence is its own nftables table, beside firewalld's: firewalld reloads and restarts leave it in place, and it changes nothing firewalld or the STIG's firewall checks read, so leave firewalld as it is. Where `nftables.service` runs instead, its restart and reload load the table again by themselves, but `sudo systemctl stop nftables` flushes it and stops the fence and every agent with it, and a later `sudo systemctl start nftables` loads the table without starting the agents: start each one with `sudo systemctl start maknae-agent@hobi`. The account's user manager, `user@<uid>.service`, requires the fence too (its `maknae-fence-hobi.conf` drop-in), so if one runs for the account, a restart of the fence restarts it and a stop of the fence, or of `nftables.service`, stops it. Anything else that flushes the ruleset (`nft flush ruleset`, an `nftables.conf` that begins with `flush ruleset` loaded by hand, configuration management) removes the table while the fence unit still reads `active`, and nothing notices: the agent then reaches the network unfenced. After such a flush, run `sudo systemctl restart maknae-agent-fence@hobi`, which restarts the agent too, and check the table as above.

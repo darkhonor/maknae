@@ -283,7 +283,7 @@ fn udp_reaches(ids: Option<(u32, u32)>, socket: &UdpSocket) -> bool {
     matches!(socket.recv(&mut buf), Ok(4) if &buf[..4] == b"ping")
 }
 
-fn answers_on_loopback(ids: (u32, u32)) -> bool {
+fn answers_on_loopback(ids: (u32, u32), client: Option<(u32, u32)>) -> bool {
     let mut server = Command::new("/usr/bin/setpriv")
         .args([
             format!("--reuid={}", ids.0),
@@ -303,11 +303,34 @@ fn answers_on_loopback(ids: (u32, u32)) -> bool {
         &mut port,
     );
     let mut got = Vec::new();
-    if let (Ok(_), Ok(port)) = (read, port.trim().parse()) {
-        let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-        if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&to, Duration::from_secs(2)) {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = std::io::Read::read_to_end(&mut stream, &mut got);
+    if let (Ok(_), Ok(port)) = (read, port.trim().parse::<u16>()) {
+        match client {
+            None => {
+                let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+                if let Ok(mut stream) =
+                    std::net::TcpStream::connect_timeout(&to, Duration::from_secs(2))
+                {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = std::io::Read::read_to_end(&mut stream, &mut got);
+                }
+            }
+            Some((uid, gid)) => {
+                let out = Command::new("/usr/bin/timeout")
+                    .args([
+                        "3".to_string(),
+                        "/usr/bin/setpriv".into(),
+                        format!("--reuid={uid}"),
+                        format!("--regid={gid}"),
+                        "--clear-groups".into(),
+                        "/usr/bin/bash".into(),
+                        "-c".into(),
+                        format!("exec 3<>/dev/tcp/127.0.0.1/{port} && cat <&3"),
+                    ])
+                    .stderr(Stdio::null())
+                    .output()
+                    .unwrap();
+                got = out.stdout;
+            }
         }
     }
     let _ = server.kill();
@@ -408,8 +431,8 @@ fn the_fence_admits_proxy_vault_and_dns_and_drops_the_rest() {
         "subordinate uid to the proxy"
     );
     assert!(
-        answers_on_loopback((account.uid, account.gid)),
-        "the agent answers a local connection to its socket"
+        answers_on_loopback((account.uid, account.gid), None),
+        "the agent answers root's local connection to its socket"
     );
     assert_eq!(
         before,
@@ -446,8 +469,12 @@ fn the_fence_admits_proxy_vault_and_dns_and_drops_the_rest() {
         TIMED_OUT,
         "subordinate uid elsewhere"
     );
+    assert!(
+        !answers_on_loopback((account.uid, account.gid), nobody),
+        "the agent answered another uid's local connection"
+    );
     let after = drops(account.uid);
-    assert!(after >= before + 6, "drop counter {before} -> {after}");
+    assert!(after >= before + 7, "drop counter {before} -> {after}");
 
     assert_eq!(connect(None, addr(&other)), 0, "root is not fenced");
     assert_eq!(
