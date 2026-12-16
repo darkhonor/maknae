@@ -198,6 +198,61 @@ for f in "$lt/deb/postinst" "$spec"; do
   done
 done
 
+removal() { # $1=deb|rpm $2=stuck|stopped: run the launch removal script; print the runner calls and whether the marker is left
+  local b="$scratch/removal" helpers=""
+  rm -rf -- "${b:?}"; mkdir -p "$b/bin" "$b/state"
+  [ "$2" = stuck ] && helpers='maknae-launch@1000.service loaded active running'
+  : >"$b/state/sockets-enabled"
+  cat >"$b/bin/systemctl" <<STUB
+#!/bin/bash
+echo "\$*" >>"$b/calls"
+case "\$*" in
+  "show -P LoadState maknae-launch@0.service") echo masked ;;
+  *"list-units"*"maknae-launch@*.service"*) echo "$helpers" ;;
+  *"list-units"*) : ;;
+esac
+STUB
+  chmod 0755 "$b/bin/systemctl"
+  case "$1" in
+    deb) sed "s|/var/lib/maknae-tool-run/sockets-enabled|$b/state/sockets-enabled|g" "$lt/deb/prerm" >"$b/run.sh"; set -- remove ;;
+    rpm) awk '$0 == "%preun -n maknae-launch" { on = 1; next } on && /^%(pre|post|preun|postun|posttrans|files|changelog|package|description)( |$)/ { on = 0 } on' "$spec" \
+           | sed -e 's/%%/%/g' -e "s|/var/lib/maknae-tool-run/sockets-enabled|$b/state/sockets-enabled|g" >"$b/run.sh"; set -- 0 ;;
+  esac
+  PATH="$b/bin:/usr/bin:/bin" bash "$b/run.sh" "$@" >/dev/null 2>&1 && echo "exit 0" || echo "exit $?"
+  grep 'maknae-tool-run' "$b/calls" || :
+  [ -e "$b/state/sockets-enabled" ] && echo "marker left" || echo "marker gone"
+}
+for pkg in deb rpm; do
+  got="$(removal "$pkg" stuck)"
+  case "$got" in
+    *"exit 1"*"marker left"*) grep -q '^disable --now maknae-tool-run' <<<"$got" \
+        && bad "$pkg: an aborted removal disables the runner sockets: ${got//$'\n'/; }" \
+        || ok "$pkg: an aborted removal leaves the runner sockets and their marker" ;;
+    *) bad "$pkg: an aborted removal is not aborted with the marker left: ${got//$'\n'/; }" ;;
+  esac
+  got="$(removal "$pkg" stopped)"
+  [[ "$got" == *"exit 0"*"disable --now maknae-tool-run.socket"*"marker gone"* ]] \
+    && ok "$pkg: a removal whose helpers stop disables the runner sockets and removes the marker" \
+    || bad "$pkg: a completed removal leaves the runner sockets: ${got//$'\n'/; }"
+done
+before_rootful() { # $1=script $2=the start of a line that must come before the rootful block
+  W="$2" awk 'index($0, ENVIRON["W"]) == 1 && !at { at = NR } /^ *if rootful; then$/ && !seen { seen = NR } END { exit !(at && seen && at < seen) }' "$1"
+}
+post="$scratch/post.rpm"; awk '$0 == "%post -n maknae-launch" { on = 1; next } on && /^%(pre|post|preun|postun|posttrans|files|changelog|package|description)( |$)/ { on = 0 } on' "$spec" >"$post"
+relabel='restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch %{_libexecdir}/maknae/maknae-confine %{_libexecdir}/maknae/maknae-tool-run /run/maknae-tool /run/maknae-tool-run %{_localstatedir}/lib/maknae-tool-run '
+before_rootful "$post" "$relabel" && ok "the RPM relabels the runner and its trees before it can start the runner sockets" \
+  || bad "the RPM's %post enables the runner sockets before restorecon relabels the runner"
+W="$relabel" awk '$0 == "mkdir -p /var/lib/maknae-tool-run" && !m { m = NR } index($0, ENVIRON["W"]) == 1 && !r { r = NR } END { exit !(m && r && m < r) }' "$post" \
+  && ok "the RPM makes the runner's state tree before restorecon labels it" || bad "the RPM's %post does not make /var/lib/maknae-tool-run before the relabel"
+grep -q 'mkdir -p /var/lib/maknae-tool-run &&' "$post" && bad "the RPM still makes the state tree after the sockets start" \
+  || ok "the RPM makes no runner tree after the sockets start"
+before_rootful "$lt/deb/postinst" '            apparmor_parser -r /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run ' \
+  && ok "the DEB loads the runner's AppArmor profile before it can start the runner sockets" \
+  || bad "the DEB's postinst enables the runner sockets before the runner's profile is loaded"
+grep -vF "$relabel" "$post" >"$scratch/post.late"; grep -F "$relabel" "$post" >>"$scratch/post.late" || :
+before_rootful "$scratch/post.late" "$relabel" \
+  && bad "a restorecon after the rootful block passes the order check" || ok "a restorecon after the rootful block fails the order check"
+
 : >"$t/packaging/launch/maknae-launch-extra.service"
 expect "an extra launch unit the subpackage does not ship fails, naming the package" fail "package maknae-launch" launch "$scratch/launch.list"
 expect "an extra launch unit fails the DEB too" fail "maknae-launch-extra.service" launch "$scratch/deb.list" deb

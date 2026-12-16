@@ -487,8 +487,6 @@ if [ $1 -eq 0 ]; then
         case "$state" in inactive|failed) ;; *) people="$people maknae-launch.service(uid $u)" ;; esac
     done
     systemctl stop 'maknae-launch@*.service' || rc=1
-    systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service || rc=1
-    rm -f /var/lib/maknae-tool-run/sockets-enabled
     left="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'maknae-launch@*.service')" || rc=1
     left="$(printf '%%s\n' "$left" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-launch@/) {printf "%%s%%s", s, $i; s=" "; break}}')$people"
     if [ "$rc" -ne 0 ] || [ -n "$left" ]; then
@@ -498,6 +496,15 @@ if [ $1 -eq 0 ]; then
         echo "maknae-launch: the launch helpers did not stop (${left:-the stop or the listing failed}); the erase is aborted" >&2
         exit 1
     fi
+    if ! systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service; then
+        [ ! -e /var/lib/maknae-tool-run/sockets-enabled ] || systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket || echo "maknae-launch: the runner sockets stay disabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+        systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+        systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the persons' helpers stay masked: run systemctl --global unmask --runtime maknae-launch.service" >&2
+        for u in $managers; do systemctl --user -M "$u@" daemon-reload || :; done
+        echo "maknae-launch: the tool runners did not stop; the erase is aborted" >&2
+        exit 1
+    fi
+    rm -f /var/lib/maknae-tool-run/sockets-enabled
 fi
 
 %post -n maknae-launch
@@ -509,10 +516,12 @@ rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 9798 relay 2>/dev/null |
 [ "$rc" -eq 0 ] || echo "maknae-launch: tcp/9798 is not labeled maknae_relay_port_t (exit $rc); a proxied launch cannot bind its relay until it is" >&2
 rootful() { mode="$(/usr/libexec/maknae/maknae-tool-run --mode)" || mode=; [ "$mode" = rootful ]; }
 systemctl daemon-reload || echo "maknae-launch: systemctl daemon-reload failed; run it by hand" >&2
+mkdir -p /var/lib/maknae-tool-run
+restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch %{_libexecdir}/maknae/maknae-confine %{_libexecdir}/maknae/maknae-tool-run /run/maknae-tool /run/maknae-tool-run %{_localstatedir}/lib/maknae-tool-run 2>/dev/null || :
 if rootful; then
     if [ ! -e /var/lib/maknae-tool-run/sockets-enabled ]; then
         if systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket; then
-            mkdir -p /var/lib/maknae-tool-run && : >/var/lib/maknae-tool-run/sockets-enabled
+            : >/var/lib/maknae-tool-run/sockets-enabled
         else
             echo "maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
         fi
@@ -522,7 +531,6 @@ else
     systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || echo "maknae-launch: $why, but the runner sockets could not be disabled: run systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
     rm -f /var/lib/maknae-tool-run/sockets-enabled
 fi
-restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch %{_libexecdir}/maknae/maknae-confine %{_libexecdir}/maknae/maknae-tool-run /run/maknae-tool /run/maknae-tool-run %{_localstatedir}/lib/maknae-tool-run 2>/dev/null || :
 
 %postun -n maknae-launch
 if [ $1 -ge 1 ]; then

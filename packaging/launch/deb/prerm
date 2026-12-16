@@ -35,8 +35,6 @@ case "$1" in
             case "$state" in inactive|failed) ;; *) people="$people maknae-launch.service(uid $u)" ;; esac
         done
         systemctl stop 'maknae-launch@*.service' 'maknae-launch-runtime@*.service' || rc=1
-        systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service || rc=1
-        rm -f /var/lib/maknae-tool-run/sockets-enabled
         left="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'maknae-launch@*.service' 'maknae-launch-runtime@*.service')" || rc=1
         left="$(printf '%s\n' "$left" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^maknae-launch(-runtime)?@/) {printf "%s%s", s, $i; s=" "; break}}')$people"
         if [ "$rc" -ne 0 ] || [ -n "$left" ]; then
@@ -46,6 +44,15 @@ case "$1" in
             echo "maknae-launch: the launch helpers did not stop (${left:-the stop or the listing failed}); removal is aborted" >&2
             exit 1
         fi
+        if ! systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service; then
+            [ ! -e /var/lib/maknae-tool-run/sockets-enabled ] || systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket || echo "maknae-launch: the runner sockets stay disabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+            systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+            systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the persons' helpers stay masked: run systemctl --global unmask --runtime maknae-launch.service" >&2
+            for u in $managers; do systemctl --user -M "$u@" daemon-reload || :; done
+            echo "maknae-launch: the tool runners did not stop; removal is aborted" >&2
+            exit 1
+        fi
+        rm -f /var/lib/maknae-tool-run/sockets-enabled
         if command -v apparmor_parser >/dev/null 2>&1; then
             apparmor_parser -R /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run 2>/dev/null || :
             apparmor_parser -R /etc/apparmor.d/maknae-tool-relay 2>/dev/null || :
