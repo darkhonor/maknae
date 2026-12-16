@@ -110,7 +110,7 @@ for pair in "maknae-tool-run:people" "maknae-tool-run-agent:agents"; do
       ProtectSystem=full PrivateTmp=yes NoNewPrivileges=yes LimitCORE=0 \
       "StateDirectory=maknae-tool-run/$aud" StateDirectoryMode=0711 "RuntimeDirectory=maknae-tool-run/$aud" \
       RuntimeDirectoryMode=0711 RuntimeDirectoryPreserve=yes Delegate=yes Restart=always \
-      OOMPolicy=continue TimeoutStopSec=30 TasksMax=infinity MemoryMax=infinity; do
+      OOMPolicy=continue TimeoutStopSec=30 TasksMax=infinity MemoryMax=infinity MemorySwapMax=0; do
     key "$lt/$u.service" "$line"
   done
   grep -qE '^(User|DynamicUser)=' "$lt/$u.service" && bad "$u.service sets a User=: the runner is root" || ok "$u.service runs as root"

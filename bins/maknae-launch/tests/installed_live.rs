@@ -1600,6 +1600,11 @@ mod rootful {
                 "the runner's unit carries a {f} every uid shares: {unit_before:?}"
             );
         }
+        assert_eq!(
+            unit_before.get("memory.swap.max").map(String::as_str),
+            Some("0"),
+            "nothing the runner writes may swap: {unit_before:?}"
+        );
         let before = uid_events();
         let hog = "touch running; (dd if=/dev/zero of=/dev/stdout bs=3072M count=1 \
                    iflag=fullblock 2>/dev/null; echo $? > rc) | sleep 20";

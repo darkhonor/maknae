@@ -368,6 +368,7 @@ pub struct Checks<'a> {
     pub keys_from: &'a Path,
     pub drop_ins: &'a Path,
     pub pause: &'a [PathBuf],
+    pub tmpfs: fn(&Anchor) -> io::Result<bool>,
 }
 
 /// What the rootful helper does not check (A8): the runtime paths, the cgroup and its
@@ -380,6 +381,23 @@ pub async fn prepare(
     let refused = |e: RuntimeRefusal| e.to_string();
     let site = checks.site;
     runtime::runtime_paths(&site.runtime, checks.root_owner, checks.keys_from).map_err(refused)?;
+    boot::no_swap(checks.own).map_err(|e| match e {
+        boot::BootError::Swap(why) => format!(
+            "the runner's unit lets what it writes swap ({why}); its unit sets MemorySwapMax=0, \
+             which this host's systemd or kernel did not apply"
+        ),
+        e => e.to_string(),
+    })?;
+    let run = trees.run_path.display();
+    match (checks.tmpfs)(&trees.run) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!(
+                "{run} is not on tmpfs, so what is placed there could reach disk"
+            ))
+        }
+        Err(e) => return Err(format!("{run} cannot be checked for tmpfs: {e}")),
+    }
     boot::cgroups_beside(checks.own, RUNNER_LEAF).map_err(|e| e.to_string())?;
     let launches = checks
         .own
@@ -566,6 +584,7 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
         keys_from: Path::new(SITE_KEYS_FROM),
         drop_ins: Path::new(REGISTRY_DROP_INS),
         pause: &pause,
+        tmpfs: maknae_io::is_tmpfs,
     };
     let (launches, warnings) = runtime.block_on(prepare(&checks, &trees))?;
     for warning in warnings {
@@ -1225,6 +1244,7 @@ mod tests {
         site: LaunchFile,
         pause: Vec<PathBuf>,
         drop_ins: PathBuf,
+        tmpfs: fn(&Anchor) -> io::Result<bool>,
     }
 
     fn starting() -> Start {
@@ -1240,6 +1260,7 @@ mod tests {
             own: RecordingCgroup::new(UNIT),
             site,
             pause,
+            tmpfs: |_| Ok(true),
             p,
         }
     }
@@ -1255,6 +1276,7 @@ mod tests {
                 keys_from: &self.p.at,
                 drop_ins: &self.drop_ins,
                 pause: &self.pause,
+                tmpfs: self.tmpfs,
             };
             prepare(&checks, &self.p.trees(Audience::People)).await
         }
@@ -1383,6 +1405,44 @@ mod tests {
             Some(RuntimeRefusal::NoCatatonit.to_string())
         );
         refused(&s);
+
+        let s = starting();
+        s.own.set_swap_max("max");
+        assert_eq!(
+            s.prepare().await.err(),
+            Some(
+                "the runner's unit lets what it writes swap (memory.swap.max is \"max\"); its unit \
+                 sets MemorySwapMax=0, which this host's systemd or kernel did not apply"
+                    .to_owned()
+            )
+        );
+        assert!(s.own.calls().is_empty());
+        assert!(s.exec.calls().is_empty());
+        refused(&s);
+
+        let s = starting();
+        s.own.fail(CgroupOp::SwapMax);
+        let why = s.prepare().await.err().unwrap();
+        assert!(why.contains("memory.swap.max cannot be read"), "{why}");
+        assert!(s.own.calls().is_empty());
+        refused(&s);
+
+        for tmpfs in [(|_| Ok(false)) as fn(&Anchor) -> io::Result<bool>, |_| {
+            Err(io::Error::other("sentinel-845-statfs"))
+        }] {
+            let mut s = starting();
+            s.tmpfs = tmpfs;
+            let why = s.prepare().await.err().unwrap();
+            let run = s.p.run.join("people");
+            assert!(
+                why.starts_with(&format!("{} ", run.display())) && why.contains("tmpfs"),
+                "{why}"
+            );
+            assert!(s.own.calls().is_empty());
+            assert!(s.exec.calls().is_empty());
+            assert!(!run.join(PROBE).join("tmp").exists());
+            refused(&s);
+        }
 
         let mut s = starting();
         let key = s.p.at.join("keys/absent.pub");
