@@ -44,12 +44,12 @@ pub type PeerUid = Arc<dyn Fn(&UnixStream) -> io::Result<u32> + Send + Sync>;
 
 /// The connection's peer process, held so its cgroup can be read again.
 pub trait Pinned: Send {
-    fn cgroup(&self) -> io::Result<String>;
+    fn cgroup(&self, stream: &UnixStream) -> io::Result<String>;
 }
 
 impl Pinned for maknae_io::cgroup::PeerProcess {
-    fn cgroup(&self) -> io::Result<String> {
-        maknae_io::cgroup::PeerProcess::cgroup(self)
+    fn cgroup(&self, stream: &UnixStream) -> io::Result<String> {
+        maknae_io::cgroup::PeerProcess::cgroup(self, stream)
     }
 }
 
@@ -94,13 +94,11 @@ pub fn peer_uid() -> PeerUid {
     Arc::new(|stream| maknae_io::peercred::capture(stream).map(|creds| creds.uid))
 }
 
-/// The process `SO_PEERCRED` names, held by pidfd.
-pub fn peer_process() -> PeerProcess {
-    Arc::new(|stream| {
-        let pid = maknae_io::peercred::capture(stream)?
-            .pid
-            .ok_or_else(|| io::Error::other("the peer has no pid"))?;
-        Ok(Box::new(maknae_io::cgroup::PeerProcess::pin(pid)?) as Box<dyn Pinned>)
+/// The connection's peer, held by `SO_PEERPIDFD`; by `SO_PEERCRED`'s pid only where `by_pid`
+/// (an SELinux host, whose peer label is checked too) and the kernel lacks `SO_PEERPIDFD`.
+pub fn peer_process(by_pid: bool) -> PeerProcess {
+    Arc::new(move |stream| {
+        Ok(Box::new(maknae_io::cgroup::PeerProcess::of(stream, by_pid)?) as Box<dyn Pinned>)
     })
 }
 
@@ -174,9 +172,9 @@ fn blocking(stream: tokio::net::UnixStream) -> io::Result<UnixStream> {
 
 impl Runner {
     /// The peer must be in its caller's helper unit.
-    fn in_helper(&self, process: &dyn Pinned, uid: u32) -> Result<(), String> {
+    fn in_helper(&self, process: &dyn Pinned, stream: &UnixStream, uid: u32) -> Result<(), String> {
         let cgroup = process
-            .cgroup()
+            .cgroup(stream)
             .map_err(|e| format!("uid {uid}: its process's cgroup cannot be read: {e}"))?;
         match in_helper_unit(&cgroup, self.audience, uid) {
             true => Ok(()),
@@ -237,7 +235,7 @@ impl Runner {
                 return None;
             }
         };
-        if let Err(why) = self.in_helper(&*process, uid) {
+        if let Err(why) = self.in_helper(&*process, &stream, uid) {
             self.refuse(&mut stream, LaunchRefusalCode::NotMine, &why);
             return None;
         }
@@ -296,7 +294,7 @@ impl Runner {
                 return None;
             }
         };
-        if let Err(why) = self.in_helper(&*process, uid) {
+        if let Err(why) = self.in_helper(&*process, &stream, uid) {
             connection.gate().refuse(reg, Refusal::NotMine);
             (self.say)(&format!(
                 "maknae-tool-run: {} connection refused: {why}",
@@ -543,7 +541,7 @@ mod tests {
     struct Moving(Mutex<Vec<io::Result<String>>>);
 
     impl Pinned for Moving {
-        fn cgroup(&self) -> io::Result<String> {
+        fn cgroup(&self, _: &UnixStream) -> io::Result<String> {
             let mut answers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             match answers.len() {
                 1 => match &answers[0] {

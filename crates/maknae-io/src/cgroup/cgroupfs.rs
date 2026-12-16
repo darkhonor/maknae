@@ -203,39 +203,175 @@ pub fn join(relative: &str) -> io::Result<()> {
     }
 }
 
-/// A process held by its pidfd, so a read of `/proc/<pid>/cgroup` is known to be its own.
+/// A connection's peer process, held by a pidfd so a read of `/proc/<pid>/cgroup` is known
+/// to be its own.
 #[derive(Debug)]
 pub struct PeerProcess {
     pidfd: OwnedFd,
-    pid: u32,
+    held: Held,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// `SO_PEERPIDFD`: the kernel's reference to the process that connected.
+    Peer,
+    /// `pidfd_open` on `SO_PEERCRED`'s pid, for a kernel without `SO_PEERPIDFD`.
+    ByPid(Sighting),
+}
+
+/// The pid a held peer has, and for one held by pid its start time (`/proc/<pid>/stat` field 22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sighting {
+    pub pid: u32,
+    pub start: Option<u64>,
+}
+
+/// The cgroup read between `before` and `after` is the peer's only if the peer was still alive
+/// after the read and neither its pid nor its start time moved.
+pub fn confirmed(
+    before: Sighting,
+    cgroup: String,
+    alive: bool,
+    after: Sighting,
+) -> io::Result<String> {
+    if !alive {
+        return Err(io::Error::other(
+            "the process exited while its cgroup was read",
+        ));
+    }
+    if after.pid != before.pid {
+        return Err(io::Error::other(format!(
+            "the peer's pid moved from {} to {} while its cgroup was read",
+            before.pid, after.pid
+        )));
+    }
+    if after.start != before.start {
+        return Err(io::Error::other(format!(
+            "pid {} is another process than the one held",
+            before.pid
+        )));
+    }
+    Ok(cgroup)
 }
 
 impl PeerProcess {
-    pub fn pin(pid: u32) -> io::Result<Self> {
-        let raw = i32::try_from(pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a pid"))?;
-        let pidfd = rustix::process::pidfd_open(raw, rustix::process::PidfdFlags::empty())?;
-        Ok(Self { pidfd, pid })
+    /// Holds the peer of `socket`. Without `SO_PEERPIDFD` it is held by pid only when
+    /// `by_pid` allows it, and refused otherwise.
+    pub fn of<Fd: AsFd>(socket: &Fd, by_pid: bool) -> io::Result<Self> {
+        match nix::sys::socket::getsockopt(socket, nix::sys::socket::sockopt::PeerPidfd) {
+            Ok(pidfd) => Ok(Self {
+                pidfd,
+                held: Held::Peer,
+            }),
+            Err(nix::errno::Errno::ENOPROTOOPT) if by_pid => {
+                let pid = crate::peercred::capture(socket)?
+                    .pid
+                    .ok_or_else(|| io::Error::other("the peer has no pid"))?;
+                Self::by_pid(pid)
+            }
+            Err(nix::errno::Errno::ENOPROTOOPT) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this kernel has no SO_PEERPIDFD, which the peer check needs on this host",
+            )),
+            Err(e) => Err(errno(e)),
+        }
     }
 
-    /// The unified cgroup `/proc/<pid>/cgroup` names, refused if the held process had exited
-    /// by the end of the read.
-    pub fn cgroup(&self) -> io::Result<String> {
-        let text = cgroup_file(&format!("/proc/{}/cgroup", self.pid))?;
-        let relative = own_relative(&text)?;
+    fn by_pid(pid: u32) -> io::Result<Self> {
+        let pidfd = pidfd_open(pid)?;
+        let start = Some(start_time(pid)?);
+        Ok(Self {
+            pidfd,
+            held: Held::ByPid(Sighting { pid, start }),
+        })
+    }
+
+    /// The unified cgroup `/proc/<pid>/cgroup` names for the held peer of `socket`.
+    pub fn cgroup<Fd: AsFd>(&self, socket: &Fd) -> io::Result<String> {
+        let before = match self.held {
+            Held::Peer => self.sighting(socket)?,
+            Held::ByPid(pinned) => pinned,
+        };
+        let text = cgroup_file(&format!("/proc/{}/cgroup", before.pid))?;
+        let relative = own_relative(&text)?.to_owned();
+        let alive = self.alive()?;
+        confirmed(before, relative, alive, self.sighting(socket)?)
+    }
+
+    fn sighting<Fd: AsFd>(&self, socket: &Fd) -> io::Result<Sighting> {
+        match self.held {
+            Held::Peer => Ok(Sighting {
+                pid: pidfd_pid(&self.pidfd)?,
+                start: None,
+            }),
+            Held::ByPid(_) => {
+                let pid = crate::peercred::capture(socket)?
+                    .pid
+                    .ok_or_else(|| io::Error::other("the peer has no pid"))?;
+                Ok(Sighting {
+                    pid,
+                    start: Some(start_time(pid)?),
+                })
+            }
+        }
+    }
+
+    fn alive(&self) -> io::Result<bool> {
         let mut fds = [nix::poll::PollFd::new(
             self.pidfd.as_fd(),
             nix::poll::PollFlags::POLLIN,
         )];
-        match nix::poll::poll(&mut fds, nix::poll::PollTimeout::ZERO).map_err(errno)? {
-            0 => Ok(relative.to_owned()),
-            _ => Err(io::Error::other(
-                "the process exited while its cgroup was read",
-            )),
-        }
+        Ok(nix::poll::poll(&mut fds, nix::poll::PollTimeout::ZERO).map_err(errno)? == 0)
     }
+}
+
+fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+    let raw = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a pid"))?;
+    Ok(rustix::process::pidfd_open(
+        raw,
+        rustix::process::PidfdFlags::empty(),
+    )?)
+}
+
+/// The pid a pidfd names in this pid namespace, from `/proc/self/fdinfo/<fd>`.
+fn pidfd_pid(pidfd: &OwnedFd) -> io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let text = cgroup_file(&format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))?;
+    pid_in_fdinfo(&text)
+}
+
+fn pid_in_fdinfo(text: &str) -> io::Result<u32> {
+    let field = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Pid:"))
+        .ok_or_else(|| io::Error::other("the pidfd's fdinfo has no Pid"))?;
+    match field.trim().parse::<i64>() {
+        Ok(pid) if pid > 0 => u32::try_from(pid).map_err(|_| io::Error::other("not a pid")),
+        Ok(_) => Err(io::Error::other(
+            "the held process has exited or is outside this pid namespace",
+        )),
+        Err(_) => Err(io::Error::other("the pidfd's Pid is not a number")),
+    }
+}
+
+fn start_time(pid: u32) -> io::Result<u64> {
+    let text = cgroup_file(&format!("/proc/{pid}/stat"))?;
+    start_in_stat(&text)
+}
+
+/// Field 22 of `/proc/<pid>/stat`; the command name in field 2 may hold spaces and `)`.
+fn start_in_stat(text: &str) -> io::Result<u64> {
+    let (_, after) = text
+        .rsplit_once(')')
+        .ok_or_else(|| io::Error::other("the stat line has no command name"))?;
+    after
+        .split_whitespace()
+        .nth(19)
+        .and_then(|f| f.parse().ok())
+        .ok_or_else(|| io::Error::other("the stat line has no start time"))
 }
 
 impl Cgroupfs {
@@ -386,18 +522,47 @@ mod tests {
     }
 
     #[test]
-    fn a_held_process_reads_its_own_cgroup_and_an_exited_one_none() {
-        let own = PeerProcess::pin(std::process::id()).unwrap();
-        assert_eq!(
-            own.cgroup().unwrap(),
-            own_relative(&own_cgroup().unwrap()).unwrap()
-        );
+    fn a_connected_peer_is_held_and_reads_its_own_cgroup() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let own = own_relative(&own_cgroup().unwrap()).unwrap().to_owned();
+        let peerpidfd = nix::sys::socket::getsockopt(&a, nix::sys::socket::sockopt::PeerPidfd);
+        match peerpidfd {
+            Ok(_) => {
+                for by_pid in [false, true] {
+                    let held = PeerProcess::of(&a, by_pid).unwrap();
+                    assert_eq!(held.held, Held::Peer);
+                    assert_eq!(held.cgroup(&a).unwrap(), own);
+                }
+            }
+            Err(nix::errno::Errno::ENOPROTOOPT) => {
+                assert_eq!(
+                    PeerProcess::of(&a, false).unwrap_err().kind(),
+                    io::ErrorKind::Unsupported
+                );
+                let held = PeerProcess::of(&a, true).unwrap();
+                assert!(matches!(held.held, Held::ByPid(s) if s.pid == std::process::id()));
+                assert_eq!(held.cgroup(&a).unwrap(), own);
+            }
+            Err(e) => panic!("SO_PEERPIDFD: {e}"),
+        }
+    }
+
+    #[test]
+    fn a_held_process_that_exits_reads_no_cgroup() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("30")
             .spawn()
             .unwrap();
-        let held = PeerProcess::pin(child.id()).unwrap();
-        assert_eq!(held.cgroup().unwrap(), own.cgroup().unwrap());
+        let held = PeerProcess {
+            pidfd: pidfd_open(child.id()).unwrap(),
+            held: Held::Peer,
+        };
+        assert_eq!(pidfd_pid(&held.pidfd).unwrap(), child.id());
+        assert_eq!(
+            held.cgroup(&a).unwrap(),
+            own_relative(&own_cgroup().unwrap()).unwrap()
+        );
         child.kill().unwrap();
         let stat = format!("/proc/{}/stat", child.id());
         let until = Instant::now() + Duration::from_secs(10);
@@ -405,18 +570,75 @@ mod tests {
             assert!(Instant::now() < until, "the child never exited");
             std::thread::sleep(Duration::from_millis(20));
         }
-        let exited = held.cgroup().unwrap_err();
         assert_eq!(
-            exited.to_string(),
+            held.cgroup(&a).unwrap_err().to_string(),
             "the process exited while its cgroup was read"
         );
         child.wait().unwrap();
-        assert!(held.cgroup().is_err());
+        assert!(pidfd_pid(&held.pidfd).is_err());
+        assert!(held.cgroup(&a).is_err());
         assert_eq!(
-            PeerProcess::pin(0).unwrap_err().kind(),
+            pidfd_open(0).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
-        assert!(PeerProcess::pin(u32::MAX).is_err());
+        assert!(pidfd_open(u32::MAX).is_err());
+    }
+
+    #[test]
+    fn a_peer_whose_pid_or_start_time_moved_during_the_read_is_refused() {
+        let at = |pid, start| Sighting { pid, start };
+        let read = || "/system.slice/x.service".to_owned();
+        assert_eq!(
+            confirmed(at(7, Some(5)), read(), true, at(7, Some(5))).unwrap(),
+            read()
+        );
+        assert_eq!(
+            confirmed(at(7, None), read(), true, at(7, None)).unwrap(),
+            read()
+        );
+        for (alive, after, why) in [
+            (
+                false,
+                at(7, Some(5)),
+                "the process exited while its cgroup was read",
+            ),
+            (
+                true,
+                at(8, Some(5)),
+                "the peer's pid moved from 7 to 8 while its cgroup was read",
+            ),
+            (
+                true,
+                at(7, Some(6)),
+                "pid 7 is another process than the one held",
+            ),
+            (
+                true,
+                at(7, None),
+                "pid 7 is another process than the one held",
+            ),
+        ] {
+            let e = confirmed(at(7, Some(5)), read(), alive, after).unwrap_err();
+            assert_eq!(e.to_string(), why);
+        }
+    }
+
+    #[test]
+    fn fdinfo_and_stat_are_parsed_as_the_kernel_writes_them() {
+        assert_eq!(
+            pid_in_fdinfo("pos:\t0\nflags:\t02000002\nPid:\t4242\n").unwrap(),
+            4242
+        );
+        for gone in ["Pid:\t-1\n", "Pid:\t0\n", "Pid:\tx\n", "pos:\t0\n"] {
+            assert!(pid_in_fdinfo(gone).is_err(), "{gone:?}");
+        }
+        let fields: Vec<String> = (3..=52).map(|n| n.to_string()).collect();
+        let line = format!("42 (a b) c) {}\n", fields.join(" "));
+        assert_eq!(start_in_stat(&line).unwrap(), 22);
+        assert!(start_in_stat("42 (x) S 1 2").is_err());
+        assert!(start_in_stat("no name").is_err());
+        let own = start_time(std::process::id()).unwrap();
+        assert_eq!(start_time(std::process::id()).unwrap(), own);
     }
 
     #[test]

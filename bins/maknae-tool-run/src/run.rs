@@ -583,7 +583,7 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
             profile,
         ),
         peer: peer_uid(),
-        process: peer_process(),
+        process: peer_process(selinux),
         label: peer_label(selinux, audience),
         locks: Arc::new(maknae_io::RamLocks::process().clone()),
         receive: maknae_io::credential::LaunchCredentials::receive,
