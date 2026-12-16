@@ -15,11 +15,12 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 pub const LOOKUP_BOUND: Duration = Duration::from_secs(5);
 pub const LOOKUPS_IN_FLIGHT: usize = 8;
+pub const LOOKUPS_IN_FLIGHT_PER_UID: usize = LOOKUPS_IN_FLIGHT / 2;
 pub const PER_UID: usize = MAX_CONCURRENT_LAUNCHES;
 pub const PER_SOCKET: usize = 4 * MAX_CONCURRENT_LAUNCHES;
 pub const AWAITING_PER_UID: usize = MAX_CONCURRENT_LAUNCHES;
@@ -107,11 +108,62 @@ impl Drop for Slot {
     }
 }
 
+#[derive(Default)]
+struct PerUid {
+    held: Mutex<BTreeMap<u32, usize>>,
+    freed: Condvar,
+}
+
+struct UidSlot(Arc<PerUid>, u32);
+
+impl Drop for UidSlot {
+    fn drop(&mut self) {
+        let mut held = self.0.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = held.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.1);
+            }
+        }
+        self.0.freed.notify_all();
+    }
+}
+
+impl PerUid {
+    /// Waits until `deadline` for one of `uid`'s own [`LOOKUPS_IN_FLIGHT_PER_UID`] slots.
+    fn take(self: &Arc<Self>, uid: u32, deadline: Instant) -> io::Result<UidSlot> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let n = held.entry(uid).or_default();
+            if *n < LOOKUPS_IN_FLIGHT_PER_UID {
+                *n += 1;
+                return Ok(UidSlot(Arc::clone(self), uid));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(timed_out());
+            }
+            held = self
+                .freed
+                .wait_timeout(held, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "the lookup did not answer in time")
+}
+
 /// Each lookup runs on its own thread and is answered within `wait`, with at most
-/// [`LOOKUPS_IN_FLIGHT`] unanswered at once; a lookup that never returns keeps its slot.
+/// [`LOOKUPS_IN_FLIGHT`] unanswered at once and at most [`LOOKUPS_IN_FLIGHT_PER_UID`] of them
+/// for one uid; a uid at its own cap waits for its own slot within `wait`. A lookup that never
+/// returns keeps both its slots.
 pub struct Bounded {
     inner: Arc<dyn Identity>,
     in_flight: Arc<AtomicUsize>,
+    per_uid: Arc<PerUid>,
     wait: Duration,
 }
 
@@ -124,14 +176,18 @@ impl Bounded {
         Self {
             inner,
             in_flight: Arc::new(AtomicUsize::new(0)),
+            per_uid: Arc::default(),
             wait,
         }
     }
 
     fn ask<T: Send + 'static>(
         &self,
+        uid: u32,
         lookup: impl FnOnce(&dyn Identity) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
+        let deadline = Instant::now() + self.wait;
+        let own = self.per_uid.take(uid, deadline)?;
         self.in_flight
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < LOOKUPS_IN_FLIGHT).then_some(n + 1)
@@ -143,27 +199,26 @@ impl Bounded {
         std::thread::Builder::new()
             .name("maknae-tool-run-lookup".into())
             .spawn(move || {
-                let _slot = slot;
+                let _slots = (slot, own);
                 let _ = tx.send(lookup(&*inner));
             })?;
-        rx.recv_timeout(self.wait).map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "the lookup did not answer in time")
-        })?
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| timed_out())?
     }
 }
 
 impl Identity for Bounded {
     fn in_group(&self, uid: u32, group: &str) -> io::Result<bool> {
         let group = group.to_owned();
-        self.ask(move |id| id.in_group(uid, &group))
+        self.ask(uid, move |id| id.in_group(uid, &group))
     }
 
     fn primary_gid(&self, uid: u32) -> io::Result<u32> {
-        self.ask(move |id| id.primary_gid(uid))
+        self.ask(uid, move |id| id.primary_gid(uid))
     }
 
     fn is_agent(&self, uid: u32) -> io::Result<bool> {
-        self.ask(move |id| id.is_agent(uid))
+        self.ask(uid, move |id| id.is_agent(uid))
     }
 }
 
@@ -666,11 +721,13 @@ mod tests {
             ..Fake::person(ANN)
         };
         let bounded = Bounded::within(Arc::new(hung), Duration::from_millis(20));
-        for _ in 0..LOOKUPS_IN_FLIGHT {
-            assert_eq!(
-                admit_peer(Audience::People, ANN, &bounded),
-                Err(RunnerRefusal::Lookup)
-            );
+        for uid in [BOB, BOB + 1] {
+            for _ in 0..LOOKUPS_IN_FLIGHT_PER_UID {
+                assert_eq!(
+                    admit_peer(Audience::People, uid, &bounded),
+                    Err(RunnerRefusal::Lookup)
+                );
+            }
         }
         assert_eq!(
             admit_peer(Audience::People, ANN, &bounded),
@@ -686,6 +743,53 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(admit_peer(Audience::People, ANN, &bounded), Ok(ANN + 7));
+    }
+
+    #[test]
+    fn one_uid_at_its_lookups_in_flight_waits_for_its_own_and_another_uid_still_looks_up() {
+        struct Split(Fake, Fake);
+        impl Split {
+            fn of(&self, uid: u32) -> &Fake {
+                if uid == ANN {
+                    &self.0
+                } else {
+                    &self.1
+                }
+            }
+        }
+        impl Identity for Split {
+            fn in_group(&self, uid: u32, group: &str) -> io::Result<bool> {
+                self.of(uid).in_group(uid, group)
+            }
+            fn primary_gid(&self, uid: u32) -> io::Result<u32> {
+                self.of(uid).primary_gid(uid)
+            }
+            fn is_agent(&self, uid: u32) -> io::Result<bool> {
+                self.of(uid).is_agent(uid)
+            }
+        }
+        let (release, held) = mpsc::channel::<()>();
+        let hung = Fake {
+            hold: Some(Mutex::new(held)),
+            ..Fake::person(ANN)
+        };
+        let bounded = Bounded::within(
+            Arc::new(Split(hung, Fake::person(BOB))),
+            Duration::from_millis(40),
+        );
+        for _ in 0..LOOKUPS_IN_FLIGHT {
+            assert_eq!(
+                admit_peer(Audience::People, ANN, &bounded),
+                Err(RunnerRefusal::Lookup),
+                "a uid at its own cap waits for its own slot and is not refused Busy"
+            );
+        }
+        assert_eq!(
+            bounded.in_flight.load(Ordering::SeqCst),
+            LOOKUPS_IN_FLIGHT_PER_UID
+        );
+        assert_eq!(admit_peer(Audience::People, BOB, &bounded), Ok(BOB + 7));
+        drop(release);
     }
 
     #[test]

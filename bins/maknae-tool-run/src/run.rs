@@ -1176,6 +1176,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_kept_runroot_is_zeroed_when_a_later_sweep_removes_it() {
+        let p = planted();
+        let launches_dir = p.uid_state("people").join("launches");
+        std::fs::set_permissions(&launches_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let record = p.uid_run("people").join(INV).join("runroot/db.sql");
+        std::fs::write(&record, b"GH_TOKEN=sentinel-845-kept").unwrap();
+        let mut open = std::fs::File::open(&record).unwrap();
+        let launches = RecordingCgroup::new("l");
+        sweep(&answering(), &launches, &p.trees(Audience::People), &dirs()).await;
+        assert_eq!(
+            std::fs::read(&record).unwrap(),
+            b"GH_TOKEN=sentinel-845-kept",
+            "the first sweep keeps the runroot"
+        );
+        std::fs::set_permissions(&launches_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let warnings = sweep(&answering(), &launches, &p.trees(Audience::People), &dirs()).await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!p.uid_run("people").join(INV).exists());
+        let mut seen = Vec::new();
+        std::io::Read::read_to_end(&mut open, &mut seen).unwrap();
+        assert!(!seen.is_empty() && seen.iter().all(|b| *b == 0), "{seen:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_refused_rm_and_a_stray_that_will_not_go_are_warned_of() {
         let p = planted();
         let exec = RecordingExec::new(|_| {
