@@ -1892,9 +1892,9 @@ why = "the production assembly, reached only as root under systemd: launch.yaml 
 
 [[exception]]
 path = "bins/maknae-tool-run/src/serve.rs"
-anchor = "let stream = stream.into_std()?;"
+anchor = "stream.set_nonblocking(false)?;"
 end_anchor = "stream.set_write_timeout(Some(LAUNCH_IO_TIMEOUT))?;"
-why = "taking an accepted socket out of tokio and setting its blocking mode and timeouts fails only on a descriptor that is not a socket, which accept never returns; each failure ends that connection unanswered"
+why = "setting an accepted socket's blocking mode and timeouts fails only on a descriptor that is not a socket, which accept never returns; each failure ends that connection unanswered"
 
 [[exception]]
 path = "bins/maknae-tool-run/src/serve.rs"

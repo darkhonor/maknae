@@ -425,6 +425,40 @@ async fn connection(
     drop(connection);
 }
 
+/// Hands an accepted connection to its own task once its uid's and the socket's permits are
+/// taken; false when either is spent and the connection was turned away `Busy`.
+fn taken(
+    runner: &Arc<Runner>,
+    permits: &Arc<Semaphore>,
+    awaiting: &Awaiting,
+    mut stream: UnixStream,
+) -> bool {
+    let uid = match (runner.peer)(&stream) {
+        Ok(uid) => uid,
+        Err(e) => {
+            let why = format!("its peer cannot be read: {e}");
+            runner.refuse(&mut stream, code_of(RunnerRefusal::Lookup), &why);
+            return true;
+        }
+    };
+    let held = awaiting.enter(uid).and_then(|guard| {
+        Arc::clone(permits)
+            .try_acquire_owned()
+            .ok()
+            .map(|p| (guard, p))
+    });
+    match held {
+        Some((guard, permit)) => {
+            tokio::spawn(connection(Arc::clone(runner), stream, uid, guard, permit));
+            true
+        }
+        None => {
+            let _ = reply(&mut stream, &refused(LaunchRefusalCode::Busy));
+            false
+        }
+    }
+}
+
 /// Serves until the socket fails, and returns how.
 pub async fn serve(listener: UnixListener, runner: Arc<Runner>) -> ServeError {
     let permits = Arc::new(Semaphore::new(PER_SOCKET));
@@ -436,28 +470,8 @@ pub async fn serve(listener: UnixListener, runner: Arc<Runner>) -> ServeError {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    let Ok(mut stream) = stream.into_std() else {
-                        continue;
-                    };
-                    let uid = match (runner.peer)(&stream) {
-                        Ok(uid) => uid,
-                        Err(e) => {
-                            let why = format!("its peer cannot be read: {e}");
-                            runner.refuse(&mut stream, code_of(RunnerRefusal::Lookup), &why);
-                            continue;
-                        }
-                    };
-                    let held = awaiting.enter(uid).and_then(|guard| {
-                        Arc::clone(&permits).try_acquire_owned().ok().map(|p| (guard, p))
-                    });
-                    match held {
-                        Some((guard, permit)) => {
-                            tokio::spawn(connection(Arc::clone(&runner), stream, uid, guard, permit));
-                        }
-                        None => {
-                            let _ = reply(&mut stream, &refused(LaunchRefusalCode::Busy));
-                            busy += 1;
-                        }
+                    if let Ok(stream) = stream.into_std() {
+                        busy += usize::from(!taken(&runner, &permits, &awaiting, stream));
                     }
                 }
                 Err(e) => match accept_step(&e) {
