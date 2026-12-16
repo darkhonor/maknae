@@ -1884,25 +1884,9 @@ mod rootful {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
     async fn an_env_credential_never_reaches_the_persistent_state_tree() {
-        const NEEDLE: &str = "sentinel-845-env-credential";
         let c = caller();
-        let mut launch = RLaunch::plain("printenv GH_TOKEN > env; touch running; exec sleep 600")
-            .with(
-                "credential.delivery",
-                WireAttr::Set(vec!["env:GH_TOKEN".into()]),
-            );
-        MaknaeSecretBytes::new(Zeroizing::new(NEEDLE.as_bytes().to_vec()))
-            .unwrap()
-            .into_delivered()
-            .deliver_to(
-                &mut launch.credentials,
-                maknae_io::credential::CredentialSlot::env_var("GH_TOKEN").unwrap(),
-            )
-            .unwrap();
-        let (mut h, launched, ran) = launch.start().await;
-        ran.wait_for("running").await;
-        assert_eq!(ran.out("env").trim(), NEEDLE, "the tool has its credential");
-        let held = observe(&["holds", c.aud.name(), &c.uid.to_string(), NEEDLE]);
+        let (mut h, launched, ran) = with_env_credential(ENV_NEEDLE).await;
+        let held = observe(&["holds", c.aud.name(), &c.uid.to_string(), ENV_NEEDLE]);
         let state = format!("/var/lib/maknae-tool-run/{}/{}/", c.aud.name(), c.uid);
         let on_disk: Vec<&str> = held.lines().filter(|l| l.starts_with(&state)).collect();
         assert!(
@@ -1916,6 +1900,48 @@ mod rootful {
         h.stop_all().await;
         assert_eq!(ended(launched).await, LaunchExit::Stopped);
         ran.assert_gone();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn an_env_credential_is_in_no_tree_once_the_restarted_runner_has_swept() {
+        const NEEDLE: &str = "sentinel-845-env-restart";
+        let c = caller();
+        let (_h, launched, ran) = with_env_credential(NEEDLE).await;
+        let held = observe(&["holds", c.aud.name(), &c.uid.to_string(), NEEDLE]);
+        assert!(
+            held.lines().any(|l| l.contains("/runroot/")),
+            "the runroot holds no record of the credential, so the search proves nothing: {held}"
+        );
+        observe(&["restart", c.aud.name()]);
+        let _ = ended(launched).await;
+        ran.assert_gone();
+        let left = observe(&["holds", c.aud.name(), &c.uid.to_string(), NEEDLE]);
+        assert_eq!(left.trim(), "", "the credential outlived the sweep: {left}");
+    }
+
+    const ENV_NEEDLE: &str = "sentinel-845-env-credential";
+
+    async fn with_env_credential(
+        needle: &str,
+    ) -> (HelperLauncher, maknae_launch_gate::Launched, Ran) {
+        let mut launch = RLaunch::plain("printenv GH_TOKEN > env; touch running; exec sleep 600")
+            .with(
+                "credential.delivery",
+                WireAttr::Set(vec!["env:GH_TOKEN".into()]),
+            );
+        MaknaeSecretBytes::new(Zeroizing::new(needle.as_bytes().to_vec()))
+            .unwrap()
+            .into_delivered()
+            .deliver_to(
+                &mut launch.credentials,
+                maknae_io::credential::CredentialSlot::env_var("GH_TOKEN").unwrap(),
+            )
+            .unwrap();
+        let (h, launched, ran) = launch.start().await;
+        ran.wait_for("running").await;
+        assert_eq!(ran.out("env").trim(), needle, "the tool has its credential");
+        (h, launched, ran)
     }
 
     #[tokio::test(flavor = "multi_thread")]
