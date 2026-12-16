@@ -20,7 +20,7 @@ use maknae_launch::podman::runtime::{self, RuntimeRefusal};
 use maknae_launch::podman::seam::{Exec, ExecChild, ExecSpec};
 use maknae_launch::podman::target::{drained, rm_retried, Podman, PodmanHost, Site};
 use maknae_launch::relay::{LISTEN_STDIN, SUBCOMMAND, UPSTREAM};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io;
 use std::net::SocketAddrV4;
@@ -228,7 +228,13 @@ fn children(dir: &Path) -> Result<(Anchor, Vec<String>), String> {
     Ok((anchor, names))
 }
 
-fn clear_children(dir: &Path, clear: fn(Placement) -> WipeReport, warnings: &mut Vec<String>) {
+/// Clears each child of `dir`; one named in `kept` loses only what was placed in it.
+fn clear_children(
+    dir: &Path,
+    kept: &BTreeSet<String>,
+    clear: fn(Placement) -> WipeReport,
+    warnings: &mut Vec<String>,
+) {
     let (anchor, names) = match children(dir) {
         Ok(found) => found,
         Err(why) => return warnings.push(why),
@@ -237,7 +243,11 @@ fn clear_children(dir: &Path, clear: fn(Placement) -> WipeReport, warnings: &mut
         let at = dir.join(&name);
         match adopt(&anchor, &name) {
             Ok(held) => {
-                let left = clear(held).failed;
+                let left = match kept.contains(&name) {
+                    true => held.clear_placed(),
+                    false => clear(held),
+                }
+                .failed;
                 if !left.is_empty() {
                     warnings.push(format!(
                         "{at:?} was not wholly removed; left: {}",
@@ -295,7 +305,8 @@ pub fn rm_spec(
 
 /// Kills and removes each uid's cgroup a previous run left in the launches cgroup, has root's
 /// Podman forget each launch's containers, then unlinks the per-launch state and zeroes and
-/// unlinks every runtime directory under each uid.
+/// unlinks every runtime directory under each uid. A launch whose containers Podman did not
+/// forget keeps its store for the next start, losing only what was placed for its tool.
 /// Only this audience's trees are walked, and only root-owned directories in them.
 pub async fn sweep(
     exec: &dyn Exec,
@@ -326,6 +337,7 @@ pub async fn sweep(
     }
     let killed: Vec<&dyn CgroupOps> = stray.iter().map(|c| &**c).collect();
     drained(&killed).await;
+    let mut kept: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
     for (uid, uid_state) in uids(&trees.state_path) {
         let uid_run = trees.run_path.join(uid.to_string());
         let launches_dir = uid_state.join(boot::LAUNCHES);
@@ -336,16 +348,22 @@ pub async fn sweep(
                 continue;
             }
         };
+        let uid_kept = kept.entry(uid).or_default();
         for inv in &names {
             let rm = rm_spec(trees.audience, &uid_state, &uid_run, inv, dirs);
             if let Err(failed) = rm_retried(exec, rm).await {
-                warnings.push(format!("podman rm for {launches_dir:?}/{inv} {failed}"));
+                warnings.push(format!(
+                    "podman rm for {launches_dir:?}/{inv} {failed}; its store is kept for the next \
+                     start"
+                ));
+                uid_kept.insert(inv.clone());
             }
         }
-        clear_children(&launches_dir, Placement::remove, &mut warnings);
+        clear_children(&launches_dir, uid_kept, Placement::remove, &mut warnings);
     }
-    for (_, uid_run) in uids(&trees.run_path) {
-        clear_children(&uid_run, Placement::wipe, &mut warnings);
+    for (uid, uid_run) in uids(&trees.run_path) {
+        let uid_kept = kept.remove(&uid).unwrap_or_default();
+        clear_children(&uid_run, &uid_kept, Placement::wipe, &mut warnings);
     }
     for cgroup in &stray {
         if let Err(e) = cgroup.remove_subtree() {
@@ -1117,7 +1135,24 @@ mod tests {
         assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(warnings[0].starts_with(&format!("the stray cgroup l/{INV} cannot be killed: ")));
         assert!(warnings[1].starts_with("podman rm for "), "{}", warnings[1]);
+        assert!(
+            warnings[1].ends_with("; its store is kept for the next start"),
+            "{}",
+            warnings[1]
+        );
         assert!(warnings[2].starts_with(&format!("the stray cgroup l/{INV} cannot be removed: ")));
+        let (state, run) = (
+            p.uid_state("people").join("launches").join(INV),
+            p.uid_run("people").join(INV),
+        );
+        assert!(state.join("root/overlay").exists());
+        assert!(run.join("runroot").exists());
+        assert!(!run.join("env").exists());
+
+        let launches = RecordingCgroup::new("l");
+        let warnings = sweep(&answering(), &launches, &p.trees(Audience::People), &dirs()).await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!state.exists() && !run.exists());
     }
 
     #[test]

@@ -72,6 +72,22 @@ impl LaunchDirs {
         }
         left
     }
+
+    /// After a failed `podman rm`: a launch whose store is its own keeps it, so the runner's next
+    /// start can remove the container, and loses only what was placed for the tool.
+    pub fn keep_store(self) -> (bool, Vec<PathBuf>) {
+        let Some((state, _)) = self.state else {
+            return (false, self.wipe_run());
+        };
+        let mut left = self.run.clear_placed().failed;
+        left.extend(state.clear_placed().failed);
+        (true, left)
+    }
+
+    fn wipe_run(self) -> Vec<PathBuf> {
+        let hex = self.hex;
+        wiped(self.run, || adopt(&self.run_parent, &hex))
+    }
 }
 
 pub struct PullProxy {

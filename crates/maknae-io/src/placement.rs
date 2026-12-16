@@ -28,6 +28,7 @@ const CARGO_PROVIDER: &[u8] = b"CARGO_REGISTRY_CREDENTIAL_PROVIDER=cargo:token";
 const ZEROS: [u8; 8192] = [0; 8192];
 const PROXY_ENV: [&str; 2] = ["HTTPS_PROXY", "https_proxy"];
 const MAX_WIPE_DEPTH: usize = 64;
+const PLACED: [&str; 5] = ["env", "credentials", "netrc", "stdin", "inputs"];
 
 #[derive(Debug)]
 pub enum PlacementError {
@@ -789,6 +790,41 @@ impl Placement {
             .unwrap_or_default()
     }
 
+    /// Zeroes, syncs and unlinks what [`Placement::fill`] placed (`env`, `credentials`, `netrc`,
+    /// `stdin`, `inputs`) and leaves everything else, the directory included, where it is.
+    pub fn clear_placed(mut self) -> WipeReport {
+        let Some(held) = self.held.take() else {
+            return WipeReport::default();
+        };
+        let mut wiper = Wiper {
+            report: WipeReport::default(),
+            clear: Clear::Zero(None),
+            device: 0,
+            ancestors: Vec::new(),
+        };
+        match dir_id(&held.parent).and_then(|p| Ok((p, dir_id(&held.dir)?))) {
+            Ok((parent, root)) => {
+                wiper.device = root.0;
+                wiper.ancestors = vec![parent, root];
+            }
+            Err(_) => {
+                wiper.report.failed.push(PathBuf::new());
+                return wiper.report;
+            }
+        }
+        for name in PLACED.map(OsStr::new) {
+            match crate::syscall::fstatat_nofollow(&held.dir, name) {
+                Ok(st) => {
+                    let kind = crate::dir::kind_of_mode(crate::syscall::mode_bits(st.st_mode));
+                    wiper.entry(&held.dir, name, kind, Path::new(name));
+                }
+                Err(nix::errno::Errno::ENOENT) => {}
+                Err(_) => wiper.report.failed.push(PathBuf::from(name)),
+            }
+        }
+        wiper.report
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn wipe_observed(mut self, observe: &mut dyn FnMut(&Path, &[u8])) -> WipeReport {
         self.held
@@ -878,26 +914,27 @@ impl Wiper<'_> {
             if name == OsStr::new(".") || name == OsStr::new("..") {
                 continue;
             }
-            let at = rel.join(name);
-            let removed = match entry.kind {
-                Kind::Dir => self.subdir(dir, name, &at),
-                Kind::File => {
-                    let zeroed = match &mut self.clear {
-                        Clear::Zero(observe) => zero_file(dir, name, &at, observe).is_ok(),
-                        Clear::Unlink => true,
-                    };
-                    unlink(dir, name, UnlinkatFlags::NoRemoveDir).is_ok() && zeroed
-                }
-                Kind::Symlink | Kind::Other => {
-                    unlink(dir, name, UnlinkatFlags::NoRemoveDir).is_ok()
-                }
-            };
-            match (removed, entry.kind) {
-                (true, Kind::Dir) => self.report.dirs += 1,
-                (true, Kind::File) => self.report.files += 1,
-                (true, _) => {}
-                (false, _) => self.report.failed.push(at),
+            self.entry(dir, name, entry.kind, &rel.join(name));
+        }
+    }
+
+    fn entry(&mut self, dir: &OwnedFd, name: &OsStr, kind: Kind, at: &Path) {
+        let removed = match kind {
+            Kind::Dir => self.subdir(dir, name, at),
+            Kind::File => {
+                let zeroed = match &mut self.clear {
+                    Clear::Zero(observe) => zero_file(dir, name, at, observe).is_ok(),
+                    Clear::Unlink => true,
+                };
+                unlink(dir, name, UnlinkatFlags::NoRemoveDir).is_ok() && zeroed
             }
+            Kind::Symlink | Kind::Other => unlink(dir, name, UnlinkatFlags::NoRemoveDir).is_ok(),
+        };
+        match (removed, kind) {
+            (true, Kind::Dir) => self.report.dirs += 1,
+            (true, Kind::File) => self.report.files += 1,
+            (true, _) => {}
+            (false, _) => self.report.failed.push(at.to_path_buf()),
         }
     }
 
@@ -1053,6 +1090,56 @@ mod tests {
         );
         assert_eq!(v.netrc, None);
         assert_eq!(v.stdin, None);
+    }
+
+    #[test]
+    fn clearing_a_placement_zeroes_what_was_placed_and_keeps_the_rest() {
+        use std::io::Read;
+        let (t, a) = fixture();
+        let mut p = place(
+            &a,
+            "launch",
+            &creds(&[
+                (env("GH_TOKEN"), SENTINEL),
+                (CredentialSlot::GitCredentialHelper, b"git-807"),
+                (CredentialSlot::Netrc, b"netrc-807"),
+            ]),
+            Some("github.com"),
+            Some(b"stdin-807"),
+            &[(DIGEST, b"test")],
+        )
+        .unwrap();
+        p.add_dir(Path::new("runroot")).unwrap();
+        p.add_file(Path::new("runroot/kept"), b"kept").unwrap();
+        let launch = p.view().dir;
+        let held = std::fs::File::open(launch.join("env")).unwrap();
+        let report = p.clear_placed();
+        assert_eq!(
+            report,
+            WipeReport {
+                files: 5,
+                dirs: 2,
+                failed: Vec::new()
+            }
+        );
+        for gone in ["env", "credentials", "netrc", "stdin", "inputs"] {
+            assert!(!launch.join(gone).exists(), "{gone}");
+        }
+        assert_eq!(read(&launch.join("runroot/kept")), b"kept");
+        let mut seen = Vec::new();
+        (&held).read_to_end(&mut seen).unwrap();
+        assert!(!seen.is_empty() && seen.iter().all(|b| *b == 0), "{seen:?}");
+
+        let empty = create(&a, "empty").unwrap();
+        assert_eq!(empty.clear_placed(), WipeReport::default());
+        assert!(t.path().join("empty").exists());
+
+        let shut = create(&a, "shut").unwrap();
+        let at = shut.view().dir;
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0)).unwrap();
+        let failed = shut.clear_placed().failed;
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(failed, PLACED.map(PathBuf::from), "{failed:?}");
     }
 
     #[test]

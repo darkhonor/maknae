@@ -665,14 +665,10 @@ impl Launch {
         let p = &self.podman;
         let killed: Vec<&dyn CgroupOps> = self.cgroup.iter().map(|c| &**c).collect();
         drained(&killed).await;
+        let mut not_removed = None;
         if self.created {
             let rm = p.spec(&["rm", "--force", "--time=0", &p.name]);
-            if let Err(failed) = rm_retried(&*p.teardown, rm).await {
-                (self.say)(&format!(
-                    "maknae-launch: launch {}: the container was not removed: podman rm {failed}",
-                    p.name.trim_start_matches("maknae-")
-                ));
-            }
+            not_removed = rm_retried(&*p.teardown, rm).await.err();
             self.created = false;
         }
         if let Some(network) = self.network.take() {
@@ -680,12 +676,30 @@ impl Launch {
             let _ = output_within(&*p.teardown, rm, RM_TIMEOUT).await;
         }
         self.listener = None;
+        let mut kept = false;
         if let Some(dirs) = self.dirs.take() {
             let _ = self.proc.end_pause(&self.dir.join(PAUSE_PID));
-            let left = dirs.wipe();
+            let left = match not_removed {
+                Some(_) => {
+                    let (store, left) = dirs.keep_store();
+                    kept = store;
+                    left
+                }
+                None => dirs.wipe(),
+            };
             if let Some(said) = left_behind_said(&self.dir, &left) {
                 (self.say)(&said);
             }
+        }
+        if let Some(failed) = not_removed {
+            let store = match kept {
+                true => "; its store is kept for the runner's next start",
+                false => "",
+            };
+            (self.say)(&format!(
+                "maknae-launch: launch {}: the container was not removed: podman rm {failed}{store}",
+                p.name.trim_start_matches("maknae-")
+            ));
         }
         if let Some(cgroup) = self.cgroup.take() {
             let _ = cgroup.remove_subtree();
@@ -5137,19 +5151,57 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_rootful_teardown_rm_that_fails_is_said() {
+    async fn a_rootful_teardown_rm_that_fails_is_said_and_keeps_only_the_store() {
         let f = rootful_bench(135);
         let b = &f.b;
-        let r = b.request(&[], false);
+        let r = b.request(&[], true);
         let mut running = b.start(&r).await.unwrap();
+        let (state, run) = (f.state_dir(), f.uid_run().join(b.hex()));
+        assert!(run.join("env").exists() && state.exists());
         *b.fail.lock().unwrap() = Some("rm");
         running.kill().await;
         let want = format!(
-            "maknae-launch: launch {}: the container was not removed: podman rm exited 125",
+            "maknae-launch: launch {}: the container was not removed: podman rm exited 125; \
+             its store is kept for the runner's next start",
             b.hex()
         );
         let said = said_for(&b.hex());
         assert!(said.iter().any(|l| l.starts_with(&want)), "{said:?}");
+        assert!(state.exists());
+        for placed in ["env", "credentials", "netrc", "stdin", "inputs"] {
+            assert!(!run.join(placed).exists(), "{placed}");
+        }
+        assert!(std::fs::read_dir(&run).unwrap().next().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rootless_teardown_rm_that_fails_still_wipes_its_launch_dir() {
+        let b = bench();
+        let r = b.request(&[], true);
+        let mut running = b.start(&r).await.unwrap();
+        assert!(b.dir().join("env").exists());
+        *b.fail.lock().unwrap() = Some("rm");
+        running.kill().await;
+        assert!(!b.dir().exists());
+        let said = said_for(&b.hex());
+        assert!(
+            said.iter()
+                .any(|l| l.ends_with("the container was not removed: podman rm exited 125")),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rootful_teardown_whose_rm_succeeds_removes_both_trees() {
+        let f = rootful_bench(136);
+        let b = &f.b;
+        let r = b.request(&[], true);
+        let mut running = b.start(&r).await.unwrap();
+        let (state, run) = (f.state_dir(), f.uid_run().join(b.hex()));
+        assert!(run.join("env").exists() && state.exists());
+        running.kill().await;
+        assert!(!state.exists() && !run.exists());
+        assert!(!said_for(&b.hex()).iter().any(|l| l.contains("kept")));
     }
 
     #[tokio::test(start_paused = true)]
