@@ -500,8 +500,8 @@ manage_lnk_files_pattern(maknae_tool_run_t, { container_var_lib_t container_ro_f
 manage_fifo_files_pattern(maknae_tool_run_t, { container_var_lib_t container_file_t container_var_run_t }, { container_var_lib_t container_file_t container_var_run_t })
 manage_sock_files_pattern(maknae_tool_run_t, { container_var_lib_t container_file_t container_var_run_t }, { container_var_lib_t container_file_t container_var_run_t })
 manage_chr_files_pattern(maknae_tool_run_t, { container_var_lib_t container_ro_file_t container_file_t }, { container_var_lib_t container_ro_file_t container_file_t })
-manage_blk_files_pattern(maknae_tool_run_t, { container_var_lib_t container_ro_file_t container_file_t }, { container_var_lib_t container_ro_file_t container_file_t })
-manage_chr_files_pattern(maknae_tool_run_t, maknae_tool_run_runtime_t, maknae_tool_run_runtime_t)
+dontaudit maknae_tool_run_t { container_var_lib_t container_ro_file_t container_file_t }:blk_file create;
+dontaudit maknae_tool_run_t maknae_tool_run_runtime_t:chr_file create;
 files_manage_generic_locks(maknae_tool_run_t)
 allow maknae_tool_run_t { container_var_lib_t container_ro_file_t container_file_t container_var_run_t container_runtime_tmpfs_t }:{ dir file lnk_file chr_file fifo_file sock_file } { relabelfrom relabelto };
 allow maknae_tool_run_t { container_var_lib_t container_ro_file_t container_file_t container_var_run_t container_runtime_tmpfs_t }:{ dir file } mounton;
@@ -518,7 +518,7 @@ allow maknae_tool_run_t self:netlink_route_socket { create bind getattr read wri
 allow maknae_tool_run_t self:key { create write search read view link setattr };
 allow maknae_tool_run_t self:sem create_sem_perms;
 allow maknae_tool_run_t self:bpf { prog_load prog_run };
-allow maknae_tool_run_t self:capability2 { bpf perfmon };
+dontaudit maknae_tool_run_t self:capability2 { bpf perfmon };
 dontaudit maknae_tool_run_t self:udp_socket { create connect };
 
 allow maknae_tool_run_t maknae_proxy_port_t:tcp_socket name_connect;
@@ -534,7 +534,6 @@ allow maknae_tool_run_t maknae_launch_user_t:fd use;
 userdom_search_user_home_dirs(maknae_tool_run_t)
 allow maknae_tool_run_t maknae_agent_homes_root_t:dir search;
 allow maknae_tool_run_t { user_home_t maknae_agent_home_t }:dir { search getattr mounton open read ioctl };
-allow maknae_tool_run_t { user_home_t maknae_agent_home_t }:lnk_file read;
 allow maknae_tool_run_t { user_home_t maknae_agent_home_t }:{ file lnk_file sock_file fifo_file } getattr;
 allow maknae_tool_run_t { user_home_t maknae_agent_home_t }:file mounton;
 
@@ -552,7 +551,8 @@ dontaudit maknae_tool_run_t { maknae_tool_t maknae_tool_relay_t }:process { noat
 allow maknae_tool_run_t maknae_tool_t:key create;
 allow maknae_tool_run_t { maknae_tool_t maknae_tool_relay_t }:process { signal sigkill signull sigstop };
 allow maknae_tool_run_t maknae_tool_t:dir search;
-allow maknae_tool_run_t maknae_tool_t:file { getattr open read };
+allow maknae_tool_run_t maknae_tool_t:file { open read };
+dontaudit maknae_tool_run_t maknae_tool_t:file getattr;
 allow maknae_tool_run_t maknae_tool_relay_t:dir search;
 allow maknae_tool_run_t maknae_tool_relay_t:file { getattr open read };
 allow maknae_tool_run_t maknae_tool_t:lnk_file read;
@@ -568,7 +568,7 @@ fs_read_nsfs_files(maknae_tool_run_t)
 allow maknae_tool_run_t nsfs_t:filesystem { getattr unmount };
 allow maknae_tool_run_t fs_t:filesystem { getattr mount remount unmount relabelfrom };
 allow maknae_tool_run_t tmpfs_t:filesystem { getattr mount remount unmount relabelfrom };
-allow maknae_tool_run_t tmpfs_t:dir relabelfrom;
+dontaudit maknae_tool_run_t tmpfs_t:dir relabelfrom;
 allow maknae_tool_run_t devpts_t:filesystem { getattr mount remount unmount relabelfrom };
 allow maknae_tool_run_t mqueue_spool_t:filesystem { getattr mount unmount relabelfrom };
 kernel_mount_proc(maknae_tool_run_t)
@@ -625,7 +625,7 @@ miscfiles_read_localization(maknae_tool_relay_t)
 dev_read_urand(maknae_tool_relay_t)
 kernel_read_system_state(maknae_tool_relay_t)
 kernel_read_crypto_sysctls(maknae_tool_relay_t)
-fs_manage_cgroup_files(maknae_tool_relay_t)
+fs_write_cgroup_files(maknae_tool_relay_t)
 fs_search_cgroup_dirs(maknae_tool_relay_t)
 
 allow maknae_tool_t self:tcp_socket { bind listen accept };
