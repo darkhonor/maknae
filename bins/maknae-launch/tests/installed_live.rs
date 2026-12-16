@@ -1520,7 +1520,11 @@ mod rootful {
         let seen = watch.join().unwrap();
         eprintln!("the runner's children:\n{seen}");
         let launch = format!("/launches/{}/{}/", c.uid, ran.hex());
-        let rows: Vec<Vec<&str>> = seen.lines().map(|l| l.split('\t').collect()).collect();
+        let rows: Vec<Vec<&str>> = seen
+            .lines()
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .filter(|r| !r[4].starts_with("/usr/libexec/maknae/maknae-tool-run "))
+            .collect();
         let leaf = |row: &Vec<&str>| row[0].split_once(&launch).map(|(_, l)| l.to_owned());
         let pulls: Vec<_> = rows
             .iter()

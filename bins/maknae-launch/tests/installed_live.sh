@@ -564,7 +564,7 @@ while time.monotonic() < until:
         rss = next((l.split()[1] for l in status.splitlines() if l.startswith("VmRSS:")), "0")
         threads = next((l.split()[1] for l in status.splitlines() if l.startswith("Threads:")), "0")
         seen.add((p, comm))
-        print("%s\t%s\t%s\t%s\t%s" % (cg, comm, rss, threads, args[:400]), flush=True)
+        print("%s\t%s\t%s\t%s\t%s" % (cg, comm, rss, threads, args), flush=True)
     time.sleep(0.01)
 ' "$main" "$3" ;;
   helper-swap)
