@@ -95,7 +95,7 @@ for u in $runner_units; do
 done
 
 key() { # $1=unit file $2=Key=value line: present exactly once
-  [ "$(grep -cxF -- "$2" "$1")" = 1 ] && ok "${1##*/}: $2" || bad "${1##*/}: not exactly one '$2'"
+  [ "$(grep -cxF -- "$2" "$1")" = 1 ] && [ "$(grep -c -- "^${2%%=*}=" "$1")" = 1 ] && ok "${1##*/}: $2" || bad "${1##*/}: not exactly one '$2'"
 }
 lt="$t/packaging/launch"
 for pair in "maknae-tool-run:/run/maknae-tool/run.sock:maknae" "maknae-tool-run-agent:/run/maknae-tool/agent.sock:maknae-agents"; do

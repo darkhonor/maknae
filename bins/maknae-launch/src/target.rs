@@ -56,8 +56,6 @@ pub trait Target: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Box<dyn Running>, TargetError>>;
 }
 
-/// `wait` and `kill` each end the launch whole: every process is gone when they return, and the
-/// container and the placed files are removed or what was not removed is journalled.
 pub trait Running: Send {
     fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>>;
     fn kill(&mut self) -> BoxFuture<'_, ()>;
