@@ -445,6 +445,8 @@ files_pid_filetrans(init_t, maknae_tool_run_runtime_t, dir, "maknae-tool-run")
 files_var_lib_filetrans(init_t, maknae_tool_run_var_lib_t, dir, "maknae-tool-run")
 allow init_t { maknae_tool_run_runtime_t maknae_tool_run_var_lib_t }:dir { create getattr setattr search open read add_name remove_name write rmdir };
 allow init_t { maknae_tool_run_sock_t maknae_tool_run_agent_sock_t }:sock_file { create getattr setattr unlink };
+# systemd's touch() of the node after listen(), whose failure it ignores
+dontaudit init_t { maknae_tool_run_sock_t maknae_tool_run_agent_sock_t }:sock_file write;
 
 allow maknae_tool_run_t maknae_tool_run_exec_t:file { read execute execute_no_trans open getattr map };
 allow maknae_tool_run_t { maknae_etc_t maknae_agent_etc_t maknae_tls_t maknae_launch_etc_t }:dir { open read search getattr };

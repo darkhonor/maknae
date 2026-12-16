@@ -66,6 +66,11 @@ reach() { # $1=source $2=target $3=class $4=perm; sets r
 }
 has() { reach "$@"; [ -n "$(grep -v ' \[ ' <<<"$r")" ] && ok "allow $1 $2:$3 $4" || bad "no unconditional allow $1 $2:$3 $4"; }
 never() { reach "$@"; [ -z "$r" ] && ok "nothing allows $1 $2:$3 $4" || bad "$1 $2:$3 $4 is allowed: $(echo $r)"; }
+quiet() {
+  r="$(sesearch "$pol" --dontaudit -s "$1" -t "$2" -c "$3" -p "$4" 2>&1)" \
+    || die "sesearch cannot query dontaudit $1 $2:$3 $4: $r"
+  [ -n "$r" ] && ok "dontaudit $1 $2:$3 $4" || bad "no dontaudit $1 $2:$3 $4"
+}
 
 has maknae_agentd_t maknae_launch_runtime_t dir search
 for t in user_home_t maknae_agent_home_t; do never maknae_tool_run_t "$t" lnk_file read; done
@@ -456,6 +461,10 @@ has maknae_launch_t maknae_tool_run_agent_sock_t sock_file write
 for d in maknae_launch_t maknae_launch_user_t; do has maknae_tool_run_t "$d" dir search; has maknae_tool_run_t "$d" file read; done
 has init_t maknae_tool_run_sock_t sock_file create
 has init_t maknae_tool_run_agent_sock_t sock_file unlink
+for s in maknae_tool_run_sock_t maknae_tool_run_agent_sock_t; do
+  never init_t "$s" sock_file write
+  quiet init_t "$s" sock_file write
+done
 has maknae_tool_relay_t maknae_proxy_port_t tcp_socket name_connect
 has maknae_tool_relay_t maknae_tool_relay_sock_t unix_stream_socket accept
 has maknae_tool_relay_t maknae_tool_run_t fd use
