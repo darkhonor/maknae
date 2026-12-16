@@ -557,8 +557,10 @@ while time.monotonic() < until:
         comm = (read(p, "comm") or b"").decode(errors="replace").strip()
         if not comm or comm.startswith("maknae-tool-r") or (p, comm) in seen:
             continue
-        cg = (read(p, "cgroup") or b"").decode(errors="replace")
-        cg = next((l[3:] for l in cg.splitlines() if l.startswith("0::")), "?")
+        cg = read(p, "cgroup")
+        if cg is None:
+            continue
+        cg = next((l[3:] for l in cg.decode(errors="replace").splitlines() if l.startswith("0::")), "?")
         args = (read(p, "cmdline") or b"").replace(b"\0", b" ").decode(errors="replace")
         status = (read(p, "status") or b"").decode(errors="replace")
         rss = next((l.split()[1] for l in status.splitlines() if l.startswith("VmRSS:")), "0")
