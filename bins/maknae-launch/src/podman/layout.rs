@@ -13,7 +13,7 @@ use super::target::{
 };
 use crate::boot::{LAUNCHES, LAUNCH_CGROUP};
 use crate::target::TargetError;
-use maknae_io::cgroup::CgroupOps;
+use maknae_io::cgroup::{CgroupOps, Limits};
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::{
     adopt, create, create_for, owned_dir, private_dir, traversable_dir, Owner, Placement,
@@ -36,6 +36,14 @@ pub const LAUNCHES_CGROUP: &str = "launches";
 pub const RELAY_SOCKET_TYPE: &str = "maknae_tool_relay_sock_t";
 pub const IMAGES: &str = "images";
 pub const PULL_CGROUP: &str = "pull";
+/// The helper unit's `MemoryMax=4G`, `CPUQuota=200%` and `TasksMax=4096`, on each rootful
+/// launch's own cgroup.
+pub const LAUNCH_LIMITS: Limits = Limits {
+    memory_bytes: 4 << 30,
+    cpu_quota_us: 200_000,
+    cpu_period_us: 100_000,
+    pids: 4096,
+};
 
 pub struct LaunchDirs {
     pub run: Placement,
@@ -128,6 +136,7 @@ pub trait LaunchLayout: Send + Sync + 'static {
     fn launch_dir(&self, hex: &str) -> PathBuf;
     fn layout(&self, hex: &str, cgroup_parent: String, confine: PathBuf) -> Layout;
     fn cgroup_leaf(&self, hex: &str) -> String;
+    fn launch_limits(&self) -> Option<Limits>;
     fn place(&self, hex: &str) -> Result<LaunchDirs, PlacementError>;
     fn store(&self) -> Store;
     fn pull_proxy(&self, upstream: SocketAddrV4, leaf: &mut PullLeaf<'_>) -> io::Result<PullProxy>;
@@ -252,6 +261,10 @@ impl LaunchLayout for RootlessLayout {
 
     fn cgroup_leaf(&self, hex: &str) -> String {
         format!("{LAUNCH_CGROUP}{hex}")
+    }
+
+    fn launch_limits(&self) -> Option<Limits> {
+        None
     }
 
     fn place(&self, hex: &str) -> Result<LaunchDirs, PlacementError> {
@@ -480,6 +493,10 @@ impl LaunchLayout for RootfulLayout {
 
     fn cgroup_leaf(&self, hex: &str) -> String {
         hex.to_owned()
+    }
+
+    fn launch_limits(&self) -> Option<Limits> {
+        Some(LAUNCH_LIMITS)
     }
 
     fn place(&self, hex: &str) -> Result<LaunchDirs, PlacementError> {

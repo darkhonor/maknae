@@ -1097,11 +1097,10 @@ impl<L: LaunchLayout> Podman<L> {
         let identity = credentials.pull_identity().ok_or(TargetError::Placement)?;
         let cut = &req.admitted.cut;
         let Pulling { dir, cgroup, hex } = pulling;
-        let leaf = self.layout.cgroup_leaf(hex);
         let mut pull_leaf = || {
             let launch = match cgroup.take() {
                 Some(made) => made,
-                None => self.cgroup.child(&leaf)?,
+                None => self.launch_cgroup(hex)?,
             };
             cgroup.insert(launch).child(PULL_CGROUP)
         };
@@ -1362,6 +1361,22 @@ impl<L: LaunchLayout> Podman<L> {
         ready(relay, cut).await
     }
 
+    /// The launch's own cgroup, bounded by the layout's limits; one that cannot be bounded is
+    /// removed.
+    fn launch_cgroup(&self, hex: &str) -> io::Result<Box<dyn CgroupOps>> {
+        let made = self.cgroup.child(&self.layout.cgroup_leaf(hex))?;
+        let Some(limits) = self.layout.launch_limits() else {
+            return Ok(made);
+        };
+        match made.limit(&limits) {
+            Ok(()) => Ok(made),
+            Err(e) => {
+                let _ = made.remove_subtree();
+                Err(e)
+            }
+        }
+    }
+
     async fn at(&self, step: Step, cut: &CutHandle) -> Result<(), TargetError> {
         #[cfg(feature = "test-support")]
         self.switches.hold(step).await;
@@ -1493,10 +1508,7 @@ impl<L: LaunchLayout> Podman<L> {
         self.at(Step::Created, cut).await?;
         let made = match launch.cgroup.take() {
             Some(made) => made,
-            None => self
-                .cgroup
-                .child(&self.layout.cgroup_leaf(hex))
-                .map_err(|_| TargetError::Runtime)?,
+            None => self.launch_cgroup(hex).map_err(|_| TargetError::Runtime)?,
         };
         let cgroup = launch.cgroup.insert(made);
         self.at(Step::Enable, cut).await?;
@@ -1599,7 +1611,7 @@ mod tests {
     use crate::boot::LAUNCH_CGROUP;
     use crate::podman::layout::{
         abort_uncleared, AudienceTrees, Relays, RootfulLayout, SocketLabel, Uncleared,
-        LAUNCHES_CGROUP, RELAY_SOCKET_TYPE, RUNNER_LEAF,
+        LAUNCHES_CGROUP, LAUNCH_LIMITS, RELAY_SOCKET_TYPE, RUNNER_LEAF,
     };
     use crate::podman::network::{network_name, GATEWAY, READY_WITHIN, SUBNET};
     use crate::podman::render::{Baseline, CONTAINER_CREDENTIALS, CONTAINER_HOME};
@@ -4986,6 +4998,79 @@ mod tests {
             .cgroup
             .calls()
             .contains(&CgroupCall::RemoveSubtree(parent)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rootful_launchs_cgroup_is_bounded_before_anything_runs_in_it() {
+        let f = rootful_bench(131);
+        let b = &f.b;
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        let parent = format!("{UNIT}/{LAUNCHES_CGROUP}/{}", b.hex());
+        let calls = b.cgroup.calls();
+        let made = calls
+            .iter()
+            .position(|c| *c == CgroupCall::Child(parent.clone()))
+            .unwrap();
+        assert_eq!(
+            calls[made + 1],
+            CgroupCall::Limit(parent.clone(), LAUNCH_LIMITS)
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| matches!(c, CgroupCall::Limit(..)))
+                .count(),
+            1
+        );
+        running.kill().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rootful_launch_whose_cgroup_cannot_be_bounded_never_pulls() {
+        let f = rootful_bench(132);
+        let b = &f.b;
+        b.cgroup.fail(CgroupOp::Limit);
+        let r = b.request(&[], false);
+        assert_eq!(b.start(&r).await.err(), Some(TargetError::Runtime));
+        let parent = format!("{UNIT}/{LAUNCHES_CGROUP}/{}", b.hex());
+        assert!(b
+            .cgroup
+            .calls()
+            .contains(&CgroupCall::RemoveSubtree(parent)));
+        assert!(!b.verbs().iter().any(|v| v == "pull" || v == "create"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rootless_launch_is_bounded_by_its_helpers_unit_alone() {
+        let b = bench();
+        let r = b.request(&[], false);
+        let mut running = b.start(&r).await.unwrap();
+        assert!(!b
+            .cgroup
+            .calls()
+            .iter()
+            .any(|c| matches!(c, CgroupCall::Limit(..))));
+        running.kill().await;
+    }
+
+    #[test]
+    fn the_rootful_launch_bound_is_the_helper_units() {
+        let unit = include_str!("../../../../packaging/launch/maknae-launch@.service");
+        let key = |k: &str| {
+            unit.lines()
+                .find_map(|l| l.strip_prefix(k))
+                .unwrap_or_else(|| panic!("no {k}"))
+        };
+        assert_eq!(key("MemoryMax="), "4G");
+        assert_eq!(LAUNCH_LIMITS.memory_bytes, 4 << 30);
+        assert_eq!(key("CPUQuota="), "200%");
+        assert_eq!(
+            LAUNCH_LIMITS.cpu_quota_us * 100 / LAUNCH_LIMITS.cpu_period_us,
+            200
+        );
+        assert_eq!(key("TasksMax="), "4096");
+        assert_eq!(LAUNCH_LIMITS.pids, 4096);
     }
 
     #[tokio::test(start_paused = true)]

@@ -9,7 +9,7 @@ use nix::unistd::UnlinkatFlags;
 
 use super::{
     checked_name, child_relative, join_relative, own_relative, pids_in, populated_in, remove_walk,
-    signal_walk, subtree_control, CgroupOps, Children, Signal, Tree,
+    signal_walk, subtree_control, CgroupOps, Children, Limits, Signal, Tree,
 };
 use crate::anchor::Kind;
 
@@ -260,6 +260,13 @@ impl CgroupOps for Cgroupfs {
         )
     }
 
+    fn limit(&self, limits: &Limits) -> io::Result<()> {
+        for (file, value) in limits.files() {
+            write_attr(&self.dir, file, value.as_bytes())?;
+        }
+        Ok(())
+    }
+
     fn children(&self) -> io::Result<Vec<String>> {
         subdirs(&self.dir)
     }
@@ -310,6 +317,37 @@ mod tests {
     fn cloexec(fd: &OwnedFd) -> bool {
         let flags = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD).unwrap();
         nix::fcntl::FdFlag::from_bits_truncate(flags).contains(nix::fcntl::FdFlag::FD_CLOEXEC)
+    }
+
+    #[test]
+    fn a_limit_writes_each_bound_and_stops_at_the_first_it_cannot() {
+        let t = tempfile::tempdir().unwrap();
+        for f in ["memory.max", "cpu.max", "pids.max"] {
+            std::fs::write(t.path().join(f), b"max").unwrap();
+        }
+        let cg = Cgroupfs {
+            dir: crate::syscall::open_parent_by_path(t.path()).unwrap(),
+            parent: None,
+            relative: "/l".into(),
+        };
+        let limits = Limits {
+            memory_bytes: 4 << 30,
+            cpu_quota_us: 200_000,
+            cpu_period_us: 100_000,
+            pids: 4096,
+        };
+        cg.limit(&limits).unwrap();
+        let read = |f: &str| std::fs::read_to_string(t.path().join(f)).unwrap();
+        assert_eq!(read("memory.max"), "4294967296");
+        assert_eq!(read("cpu.max"), "200000 100000");
+        assert_eq!(read("pids.max"), "4096");
+        std::fs::remove_file(t.path().join("cpu.max")).unwrap();
+        std::fs::write(t.path().join("pids.max"), b"max").unwrap();
+        assert_eq!(
+            cg.limit(&limits).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(read("pids.max"), "max");
     }
 
     #[test]

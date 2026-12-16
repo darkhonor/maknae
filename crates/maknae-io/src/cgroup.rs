@@ -17,6 +17,8 @@ pub trait CgroupOps: Send + Sync {
     fn enter_leaf(&self, name: &str) -> io::Result<()>;
     fn child(&self, name: &str) -> io::Result<Box<dyn CgroupOps>>;
     fn enable_controllers(&self, controllers: &[&str]) -> io::Result<()>;
+    /// Bounds everything beneath this cgroup together.
+    fn limit(&self, limits: &Limits) -> io::Result<()>;
     fn children(&self) -> io::Result<Vec<String>>;
     fn populated(&self) -> io::Result<bool>;
     /// Signals every process in every `cgroup.procs` beneath, this cgroup's own included; a
@@ -29,6 +31,28 @@ pub trait CgroupOps: Send + Sync {
     fn remove_subtree(&self) -> io::Result<()>;
     /// The path below the cgroup root, as `--cgroup-parent` takes it.
     fn relative(&self) -> &str;
+}
+
+/// `memory.max`, `cpu.max` (quota over period, in microseconds) and `pids.max`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub memory_bytes: u64,
+    pub cpu_quota_us: u64,
+    pub cpu_period_us: u64,
+    pub pids: u64,
+}
+
+impl Limits {
+    pub fn files(&self) -> [(&'static str, String); 3] {
+        [
+            ("memory.max", self.memory_bytes.to_string()),
+            (
+                "cpu.max",
+                format!("{} {}", self.cpu_quota_us, self.cpu_period_us),
+            ),
+            ("pids.max", self.pids.to_string()),
+        ]
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -207,6 +231,7 @@ mod fake {
         EnterLeaf(String),
         Child(String),
         Enable(String, Vec<String>),
+        Limit(String, Limits),
         Children(String),
         Populated(String),
         Signal(String, Signal),
@@ -220,6 +245,7 @@ mod fake {
         EnterLeaf,
         Child,
         Enable,
+        Limit,
         Children,
         Populated,
         Signal,
@@ -321,6 +347,13 @@ mod fake {
                     self.relative.clone(),
                     controllers.iter().map(|c| (*c).to_owned()).collect(),
                 ),
+            )
+        }
+
+        fn limit(&self, limits: &Limits) -> io::Result<()> {
+            self.record(
+                CgroupOp::Limit,
+                CgroupCall::Limit(self.relative.clone(), *limits),
             )
         }
 
@@ -643,6 +676,25 @@ mod tests {
         assert!(remove_walk(&t, &"a1", MAX_TREE_DEPTH + 1).is_err());
     }
 
+    const LIMITS: Limits = Limits {
+        memory_bytes: 4 << 30,
+        cpu_quota_us: 200_000,
+        cpu_period_us: 100_000,
+        pids: 4096,
+    };
+
+    #[test]
+    fn limits_are_written_as_the_cgroup_files_take_them() {
+        assert_eq!(
+            LIMITS.files(),
+            [
+                ("memory.max", "4294967296".to_owned()),
+                ("cpu.max", "200000 100000".to_owned()),
+                ("pids.max", "4096".to_owned()),
+            ]
+        );
+    }
+
     #[test]
     fn the_recording_cgroup_records_and_injects() {
         let own = RecordingCgroup::new("/system.slice/u.service");
@@ -661,6 +713,7 @@ mod tests {
         launch.remove_subtree().unwrap();
         assert!(own.child("../x").is_err());
         assert!(own.enable_controllers(&["bad name"]).is_err());
+        launch.limit(&LIMITS).unwrap();
         own.fail(CgroupOp::Kill);
         assert!(launch.kill().is_err());
         let l = "/system.slice/u.service/launch-1".to_owned();
@@ -679,6 +732,7 @@ mod tests {
                 CgroupCall::Kill(l.clone()),
                 CgroupCall::Populated(l.clone()),
                 CgroupCall::RemoveSubtree(l.clone()),
+                CgroupCall::Limit(l.clone(), LIMITS),
                 CgroupCall::Kill(l),
             ]
         );
@@ -686,6 +740,7 @@ mod tests {
             CgroupOp::EnterLeaf,
             CgroupOp::Child,
             CgroupOp::Enable,
+            CgroupOp::Limit,
             CgroupOp::Children,
             CgroupOp::Populated,
             CgroupOp::Signal,
@@ -698,6 +753,7 @@ mod tests {
                 CgroupOp::EnterLeaf => c.enter_leaf("h").is_err(),
                 CgroupOp::Child => c.child("h").is_err(),
                 CgroupOp::Enable => c.enable_controllers(&["cpu"]).is_err(),
+                CgroupOp::Limit => c.limit(&LIMITS).is_err(),
                 CgroupOp::Children => c.children().is_err(),
                 CgroupOp::Populated => c.populated().is_err(),
                 CgroupOp::Signal => c.signal_subtree(Signal::Kill).is_err(),
