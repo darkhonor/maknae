@@ -34,6 +34,26 @@ pub enum RunnerRefusal {
     Gate(Refusal),
 }
 
+/// The cgroup of the helper that calls on `audience`'s socket for `uid`: an agent's system unit,
+/// or a person's user unit in their own manager.
+pub fn helper_unit(audience: Audience, uid: u32) -> String {
+    match audience {
+        Audience::Agents => {
+            format!("/system.slice/system-maknae\\x2dlaunch.slice/maknae-launch@{uid}.service")
+        }
+        Audience::People => format!(
+            "/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/maknae-launch.service"
+        ),
+    }
+}
+
+/// Whether `cgroup` is that helper's unit or beneath it.
+pub fn in_helper_unit(cgroup: &str, audience: Audience, uid: u32) -> bool {
+    cgroup
+        .strip_prefix(helper_unit(audience, uid).as_str())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 pub trait Identity: Send + Sync {
     fn in_group(&self, uid: u32, group: &str) -> io::Result<bool>;
     fn primary_gid(&self, uid: u32) -> io::Result<u32>;
@@ -425,6 +445,54 @@ mod tests {
     use maknae_vault::Plane;
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn only_the_callers_own_helper_unit_or_beneath_it_is_its_helper() {
+        let agent = r"/system.slice/system-maknae\x2dlaunch.slice/maknae-launch@990.service";
+        let person =
+            "/user.slice/user-1001.slice/user@1001.service/app.slice/maknae-launch.service";
+        assert_eq!(helper_unit(Audience::Agents, 990), agent);
+        assert_eq!(helper_unit(Audience::People, 1001), person);
+        for (cgroup, audience, uid) in [
+            (agent.to_owned(), Audience::Agents, 990),
+            (format!("{agent}/helper"), Audience::Agents, 990),
+            (person.to_owned(), Audience::People, 1001),
+            (format!("{person}/a/b"), Audience::People, 1001),
+        ] {
+            assert!(in_helper_unit(&cgroup, audience, uid), "{cgroup}");
+        }
+        for (cgroup, audience, uid) in [
+            (agent.to_owned(), Audience::Agents, 99),
+            (agent.to_owned(), Audience::People, 990),
+            (format!("{agent}x"), Audience::Agents, 990),
+            (format!("{agent}.d/x"), Audience::Agents, 990),
+            (
+                "/system.slice/system-maknae\\x2dagent.slice/maknae-agent@hobi.service".to_owned(),
+                Audience::Agents,
+                990,
+            ),
+            (
+                "/system.slice/run-u12.service".to_owned(),
+                Audience::Agents,
+                990,
+            ),
+            (
+                "/user.slice/user-1001.slice/session-3.scope".to_owned(),
+                Audience::People,
+                1001,
+            ),
+            (
+                "/user.slice/user-1001.slice/user@1001.service/app.slice/run-x.scope".to_owned(),
+                Audience::People,
+                1001,
+            ),
+            (person.to_owned(), Audience::People, 100),
+            ("/".to_owned(), Audience::People, 1001),
+            (String::new(), Audience::Agents, 990),
+        ] {
+            assert!(!in_helper_unit(&cgroup, audience, uid), "{cgroup}");
+        }
+    }
 
     #[test]
     fn uid_zero_is_refused() {

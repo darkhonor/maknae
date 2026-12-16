@@ -2,7 +2,9 @@
 //! then carries one helper launch from its `LaunchOpen` on: the runner admits it through the
 //! peer's gate, says `Accepted` and sends exactly one exit frame, or refuses it and sends nothing
 //! more. A write-side close, or the signed deadline, stops the launch.
-use crate::admit::{admit_uid, Bounded, Bounds, Connection, Gates, RunnerRefusal};
+use crate::admit::{
+    admit_uid, helper_unit, in_helper_unit, Bounded, Bounds, Connection, Gates, RunnerRefusal,
+};
 use crate::Audience;
 use maknae_io::RamLocks;
 use maknae_launch::serve::{
@@ -39,6 +41,19 @@ const TICK: Duration = Duration::from_secs(1);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 pub type PeerUid = Arc<dyn Fn(&UnixStream) -> io::Result<u32> + Send + Sync>;
+
+/// The connection's peer process, held so its cgroup can be read again.
+pub trait Pinned: Send {
+    fn cgroup(&self) -> io::Result<String>;
+}
+
+impl Pinned for maknae_io::cgroup::PeerProcess {
+    fn cgroup(&self) -> io::Result<String> {
+        maknae_io::cgroup::PeerProcess::cgroup(self)
+    }
+}
+
+pub type PeerProcess = Arc<dyn Fn(&UnixStream) -> io::Result<Box<dyn Pinned>> + Send + Sync>;
 /// The tool's container label, from the connection's peer.
 pub type PeerLabel = Arc<dyn Fn(&UnixStream) -> Result<Vec<String>, String> + Send + Sync>;
 
@@ -59,6 +74,7 @@ pub struct Runner {
     pub gates: Gates,
     pub targets: Targets,
     pub peer: PeerUid,
+    pub process: PeerProcess,
     pub label: PeerLabel,
     pub locks: Arc<RamLocks>,
     pub receive: ReceiveCredentials,
@@ -76,6 +92,16 @@ impl std::fmt::Display for ServeError {
 
 pub fn peer_uid() -> PeerUid {
     Arc::new(|stream| maknae_io::peercred::capture(stream).map(|creds| creds.uid))
+}
+
+/// The process `SO_PEERCRED` names, held by pidfd.
+pub fn peer_process() -> PeerProcess {
+    Arc::new(|stream| {
+        let pid = maknae_io::peercred::capture(stream)?
+            .pid
+            .ok_or_else(|| io::Error::other("the peer has no pid"))?;
+        Ok(Box::new(maknae_io::cgroup::PeerProcess::pin(pid)?) as Box<dyn Pinned>)
+    })
 }
 
 /// Under SELinux the peer is a helper domain and its context names the tool's; otherwise the
@@ -147,6 +173,20 @@ fn blocking(stream: tokio::net::UnixStream) -> io::Result<UnixStream> {
 }
 
 impl Runner {
+    /// The peer must be in its caller's helper unit.
+    fn in_helper(&self, process: &dyn Pinned, uid: u32) -> Result<(), String> {
+        let cgroup = process
+            .cgroup()
+            .map_err(|e| format!("uid {uid}: its process's cgroup cannot be read: {e}"))?;
+        match in_helper_unit(&cgroup, self.audience, uid) {
+            true => Ok(()),
+            false => Err(format!(
+                "uid {uid}: its process is in {cgroup}, not in {}",
+                helper_unit(self.audience, uid)
+            )),
+        }
+    }
+
     fn refuse(&self, stream: &mut UnixStream, code: LaunchRefusalCode, why: &str) {
         (self.say)(&format!(
             "maknae-tool-run: {} connection refused: {why}",
@@ -189,6 +229,18 @@ impl Runner {
                 return None;
             }
         };
+        let process = match (self.process)(&stream) {
+            Ok(process) => process,
+            Err(e) => {
+                let why = format!("uid {uid}: its process cannot be held: {e}");
+                self.refuse(&mut stream, LaunchRefusalCode::Runtime, &why);
+                return None;
+            }
+        };
+        if let Err(why) = self.in_helper(&*process, uid) {
+            self.refuse(&mut stream, LaunchRefusalCode::NotMine, &why);
+            return None;
+        }
         let peer = match admit_uid(self.audience, uid, &self.bounds, &self.identity) {
             Ok(peer) => peer,
             Err(why) => {
@@ -244,6 +296,16 @@ impl Runner {
                 return None;
             }
         };
+        if let Err(why) = self.in_helper(&*process, uid) {
+            connection.gate().refuse(reg, Refusal::NotMine);
+            (self.say)(&format!(
+                "maknae-tool-run: {} connection refused: {why}",
+                self.audience.name()
+            ));
+            let code = LaunchRefusalCode::NotMine;
+            self.refuse_launch(&mut stream, uid, Some(&signed), code);
+            return None;
+        }
         let Ok(credentials) = credentials.lock_in_ram(&self.locks) else {
             connection.gate().refuse(reg, Refusal::Credentials);
             let code = LaunchRefusalCode::Credentials;
@@ -477,9 +539,30 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
+    /// Answers each read of the peer's cgroup in turn, the last for every read after.
+    struct Moving(Mutex<Vec<io::Result<String>>>);
+
+    impl Pinned for Moving {
+        fn cgroup(&self) -> io::Result<String> {
+            let mut answers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            match answers.len() {
+                1 => match &answers[0] {
+                    Ok(cgroup) => Ok(cgroup.clone()),
+                    Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+                },
+                _ => answers.remove(0),
+            }
+        }
+    }
+
+    fn in_cgroups(answers: fn(u32) -> Vec<io::Result<String>>, uid: u32) -> PeerProcess {
+        Arc::new(move |_| Ok(Box::new(Moving(Mutex::new(answers(uid)))) as Box<dyn Pinned>))
+    }
+
     struct Options {
         identity: Bounded,
         peer: PeerUid,
+        process: PeerProcess,
         label: PeerLabel,
         targets: Option<Targets>,
         does: fn(u8) -> Does,
@@ -490,6 +573,7 @@ mod tests {
         Options {
             identity: Bounded::new(Arc::new(Fake::person(uid))),
             peer: Arc::new(move |_| Ok(uid)),
+            process: in_cgroups(|uid| vec![Ok(helper_unit(Audience::People, uid))], uid),
             label: Arc::new(|_| Ok(Vec::new())),
             targets: None,
             does: |id| match id {
@@ -527,6 +611,7 @@ mod tests {
             ),
             targets,
             peer: o.peer,
+            process: o.process,
             label: o.label,
             locks: Arc::new(o.locks),
             receive: LaunchCredentials::receive_for_test,
@@ -747,6 +832,87 @@ mod tests {
         while served.launchers(ANN) != 0 {
             assert!(began.elapsed() < Duration::from_secs(4));
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_outside_its_helpers_unit_is_refused_before_any_lookup_or_frame() {
+        const AGENTD: &str =
+            r"/system.slice/system-maknae\x2dagent.slice/maknae-agent@hobi.service";
+        let agentd = AGENTD;
+        let mut o = options(ANN);
+        o.process = in_cgroups(|_| vec![Ok(AGENTD.to_owned())], ANN);
+        o.identity = Bounded::new(Arc::new(Fake {
+            failing: true,
+            ..Fake::person(ANN)
+        }));
+        let served = serving(o).await;
+        let mut s = served.connect();
+        let down = tokio::task::spawn_blocking(move || exit(&mut s))
+            .await
+            .unwrap();
+        assert_eq!(down, refused_with(LaunchRefusalCode::NotMine));
+        let want = format!(
+            "maknae-tool-run: people connection refused: uid {ANN}: its process is in {agentd}, not in {}",
+            helper_unit(Audience::People, ANN)
+        );
+        assert!(SAID.lock().unwrap().contains(&want), "{want}");
+
+        let mut o = options(ANN);
+        o.process = in_cgroups(|_| vec![Err(io::Error::other("sentinel-845-cgroup"))], ANN);
+        let served = serving(o).await;
+        let mut s = served.connect();
+        let down = tokio::task::spawn_blocking(move || exit(&mut s))
+            .await
+            .unwrap();
+        assert_eq!(down, refused_with(LaunchRefusalCode::NotMine));
+        let want = format!(
+            "maknae-tool-run: people connection refused: uid {ANN}: its process's cgroup cannot be read: sentinel-845-cgroup"
+        );
+        assert!(SAID.lock().unwrap().contains(&want), "{want}");
+
+        let mut o = options(ANN);
+        o.process = Arc::new(|_| Err(io::Error::other("sentinel-845-pidfd")));
+        let served = serving(o).await;
+        let mut s = served.connect();
+        let down = tokio::task::spawn_blocking(move || exit(&mut s))
+            .await
+            .unwrap();
+        assert_eq!(down, refused_with(LaunchRefusalCode::Runtime));
+        let want = format!(
+            "maknae-tool-run: people connection refused: uid {ANN}: its process cannot be held: sentinel-845-pidfd"
+        );
+        assert!(SAID.lock().unwrap().contains(&want), "{want}");
+        assert!(served.seen.lock().unwrap().started.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_leaves_its_helpers_unit_before_admission_is_refused() {
+        let mut o = options(ANN);
+        o.process = in_cgroups(
+            |uid| {
+                vec![
+                    Ok(helper_unit(Audience::People, uid)),
+                    Ok("/user.slice/user-4100000101.slice/session-1.scope".to_owned()),
+                ]
+            },
+            ANN,
+        );
+        let served = Arc::new(serving(o).await);
+        let (mut s, reply) = launched(&served, 0x26, 1).await;
+        assert_eq!(reply, refused_with(LaunchRefusalCode::NotMine));
+        assert_eq!(exit(&mut s), None);
+        assert!(served.seen.lock().unwrap().started.is_empty());
+        let id = invocation_of(&served.signed(0x26)).unwrap().to_hex();
+        let said = SAID.lock().unwrap();
+        for want in [
+            format!(
+                "maknae-tool-run: people connection refused: uid {ANN}: its process is in /user.slice/user-4100000101.slice/session-1.scope, not in {}",
+                helper_unit(Audience::People, ANN)
+            ),
+            format!("maknae-tool-run: people launch {id} from uid {ANN} refused: NotMine"),
+        ] {
+            assert!(said.contains(&want), "{want}");
         }
     }
 

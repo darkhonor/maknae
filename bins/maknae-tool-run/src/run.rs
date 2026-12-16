@@ -1,7 +1,7 @@
 //! The runner's start (#845): the host checks the rootful helper does not run, the sweep of what
 //! a previous run left, and the per-uid pieces each launch's rootful Podman target is built from.
 use crate::admit::{Bounded, Bounds, Gates, Host};
-use crate::serve::{peer_label, peer_uid, Caller, Runner, Targets};
+use crate::serve::{peer_label, peer_process, peer_uid, Caller, Runner, Targets};
 use crate::trust::HostTrust;
 use crate::Audience;
 use maknae_config::LaunchFile;
@@ -583,6 +583,7 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
             profile,
         ),
         peer: peer_uid(),
+        process: peer_process(),
         label: peer_label(selinux, audience),
         locks: Arc::new(maknae_io::RamLocks::process().clone()),
         receive: maknae_io::credential::LaunchCredentials::receive,

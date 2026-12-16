@@ -448,6 +448,7 @@ has maknae_launch_user_t maknae_tool_run_t unix_stream_socket connectto
 has maknae_launch_user_t maknae_tool_run_sock_t sock_file write
 has maknae_launch_t maknae_tool_run_t unix_stream_socket connectto
 has maknae_launch_t maknae_tool_run_agent_sock_t sock_file write
+for d in maknae_launch_t maknae_launch_user_t; do has maknae_tool_run_t "$d" dir search; has maknae_tool_run_t "$d" file read; done
 has init_t maknae_tool_run_sock_t sock_file create
 has init_t maknae_tool_run_agent_sock_t sock_file unlink
 has maknae_tool_relay_t maknae_proxy_port_t tcp_socket name_connect

@@ -604,6 +604,8 @@ allow maknae_launch_user_t maknae_tool_run_t:unix_stream_socket connectto;
 allow maknae_launch_user_t maknae_tool_run_sock_t:sock_file { getattr write };
 allow maknae_launch_t maknae_tool_run_t:unix_stream_socket connectto;
 allow maknae_launch_t maknae_tool_run_agent_sock_t:sock_file { getattr write };
+allow maknae_tool_run_t { maknae_launch_t maknae_launch_user_t }:dir search;
+allow maknae_tool_run_t { maknae_launch_t maknae_launch_user_t }:file { getattr open read };
 
 allow maknae_tool_relay_t maknae_launch_exec_t:file { getattr open read execute map };
 allow maknae_tool_relay_t maknae_tool_run_t:fd use;

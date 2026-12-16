@@ -203,6 +203,41 @@ pub fn join(relative: &str) -> io::Result<()> {
     }
 }
 
+/// A process held by its pidfd, so a read of `/proc/<pid>/cgroup` is known to be its own.
+#[derive(Debug)]
+pub struct PeerProcess {
+    pidfd: OwnedFd,
+    pid: u32,
+}
+
+impl PeerProcess {
+    pub fn pin(pid: u32) -> io::Result<Self> {
+        let raw = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a pid"))?;
+        let pidfd = rustix::process::pidfd_open(raw, rustix::process::PidfdFlags::empty())?;
+        Ok(Self { pidfd, pid })
+    }
+
+    /// The unified cgroup `/proc/<pid>/cgroup` names, refused if the held process had exited
+    /// by the end of the read.
+    pub fn cgroup(&self) -> io::Result<String> {
+        let text = cgroup_file(&format!("/proc/{}/cgroup", self.pid))?;
+        let relative = own_relative(&text)?;
+        let mut fds = [nix::poll::PollFd::new(
+            self.pidfd.as_fd(),
+            nix::poll::PollFlags::POLLIN,
+        )];
+        match nix::poll::poll(&mut fds, nix::poll::PollTimeout::ZERO).map_err(errno)? {
+            0 => Ok(relative.to_owned()),
+            _ => Err(io::Error::other(
+                "the process exited while its cgroup was read",
+            )),
+        }
+    }
+}
+
 impl Cgroupfs {
     pub fn own() -> io::Result<Self> {
         let text = own_cgroup()?;
@@ -348,6 +383,40 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert_eq!(read("pids.max"), "max");
+    }
+
+    #[test]
+    fn a_held_process_reads_its_own_cgroup_and_an_exited_one_none() {
+        let own = PeerProcess::pin(std::process::id()).unwrap();
+        assert_eq!(
+            own.cgroup().unwrap(),
+            own_relative(&own_cgroup().unwrap()).unwrap()
+        );
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let held = PeerProcess::pin(child.id()).unwrap();
+        assert_eq!(held.cgroup().unwrap(), own.cgroup().unwrap());
+        child.kill().unwrap();
+        let stat = format!("/proc/{}/stat", child.id());
+        let until = Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_to_string(&stat).unwrap().contains(") Z ") {
+            assert!(Instant::now() < until, "the child never exited");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let exited = held.cgroup().unwrap_err();
+        assert_eq!(
+            exited.to_string(),
+            "the process exited while its cgroup was read"
+        );
+        child.wait().unwrap();
+        assert!(held.cgroup().is_err());
+        assert_eq!(
+            PeerProcess::pin(0).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(PeerProcess::pin(u32::MAX).is_err());
     }
 
     #[test]
