@@ -934,37 +934,86 @@ mod rootful {
 
     const DIRECT: &str = "/usr/local/libexec/installed-live-845/direct";
 
-    /// The runner admits only a helper's SELinux domain, so on an SELinux host the direct
-    /// client is a copy of this binary labelled `maknae_launch_exec_t`.
+    /// The runner admits only a process in its caller's helper unit, so the direct client is a
+    /// copy of this binary that root moves there; on an SELinux host it is labelled
+    /// `maknae_launch_exec_t`, because the runner also admits only a helper's domain.
     fn to_runner(signed: &WireObligation, id: [u8; 16]) -> LaunchDown {
+        direct(signed, id, true).0
+    }
+
+    /// As [`to_runner`], from a process of the caller outside its helper's unit: a person's own
+    /// session, or on Debian an agent in `maknae-agentd`'s profile.
+    fn to_runner_outside(signed: &WireObligation, id: [u8; 16]) -> (LaunchDown, String) {
+        direct(signed, id, false)
+    }
+
+    /// The runner's answer, and the client's own MAC label.
+    fn direct(signed: &WireObligation, id: [u8; 16], adopted: bool) -> (LaunchDown, String) {
         let c = caller();
-        if !c.selinux {
-            return to_runner_here(c.aud, signed, &pull_only(id));
-        }
         let ob = hex(&encode_frame(signed).unwrap());
         let said = match c.aud {
             Audience::People => {
-                let out = Command::new(DIRECT)
-                    .args(["--ignored", "--exact", "rootful::serve_the_direct_client"])
+                let mut cmd = Command::new(DIRECT);
+                cmd.args(["--ignored", "--exact", "rootful::serve_the_direct_client"])
                     .args(["--nocapture", "--test-threads=1"])
                     .env("MAKNAE_845_DIRECT_OB", &ob)
                     .env("MAKNAE_845_DIRECT_ID", hex(&id))
-                    .output()
-                    .unwrap();
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                if adopted {
+                    cmd.env("MAKNAE_845_DIRECT_IN", person_helper_cgroup());
+                }
+                let child = cmd.spawn().unwrap();
+                if adopted {
+                    observe(&["adopt", "people", &child.id().to_string()]);
+                }
+                let out = child.wait_with_output().unwrap();
                 format!(
                     "{}{}",
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr)
                 )
             }
-            Audience::Agents => observe(&["direct", &ob, &hex(&id)]),
+            Audience::Agents => {
+                observe(&[if adopted { "direct" } else { "outside" }, &ob, &hex(&id)])
+            }
         };
         let line = said
             .lines()
             .find_map(|l| l.split_once("DIRECT ").map(|(_, rest)| rest))
             .and_then(|rest| rest.split_whitespace().next())
             .unwrap_or_else(|| panic!("the direct client did not answer:\n{said}"));
-        decoded(&unhex(line))
+        let label = said
+            .lines()
+            .find_map(|l| l.split_once("LABEL ").map(|(_, rest)| rest.to_owned()))
+            .unwrap_or_default();
+        (decoded(&unhex(line)), label)
+    }
+
+    fn person_helper_cgroup() -> String {
+        let out = Command::new("/usr/bin/systemctl")
+            .args(["--user", "show", "-p", "ControlGroup", "--value", UNIT])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// The direct client waits until root has moved it into its helper's unit.
+    fn await_cgroup(want: &str) {
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let own = fs::read_to_string("/proc/self/cgroup").unwrap();
+            if own.lines().any(|l| l.strip_prefix("0::") == Some(want)) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "never moved into {want}: {own}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn to_runner_here(
@@ -983,13 +1032,15 @@ mod rootful {
             launcher: LauncherId(fresh_id()),
             seq: LaunchSeq(1),
         };
-        stream.write_all(&encode_frame(&open).unwrap()).unwrap();
-        stream.write_all(&encode_frame(signed).unwrap()).unwrap();
-        credentials.send_ref(&mut stream).unwrap();
-        stream
-            .write_all(&encode_frame(&LaunchInputsWire::default()).unwrap())
-            .unwrap();
-        stream.write_all(&[NO_WORKSPACE]).unwrap();
+        let written = stream
+            .write_all(&encode_frame(&open).unwrap())
+            .and_then(|()| stream.write_all(&encode_frame(signed).unwrap()))
+            .and_then(|()| credentials.send_ref(&mut stream))
+            .and_then(|()| stream.write_all(&encode_frame(&LaunchInputsWire::default()).unwrap()))
+            .and_then(|()| stream.write_all(&[NO_WORKSPACE]));
+        if let Err(e) = written {
+            eprintln!("the runner closed before every frame was written: {e}");
+        }
         let first = maknae_launch::serve::read_blocking::<LaunchDown>(&mut stream)
             .expect("the runner answers");
         if matches!(first, LaunchDown::Accepted) {
@@ -1368,8 +1419,117 @@ mod rootful {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn a_connection_from_outside_the_helpers_unit_is_refused_and_journalled() {
+        let c = caller();
+        let from = since();
+        let launch = RLaunch::plain("echo ran > out").without_workspace();
+        let (refused, label) = to_runner_outside(&launch.signed(), launch.id);
+        let apparmor = fs::read_to_string("/sys/module/apparmor/parameters/enabled")
+            .is_ok_and(|y| y.trim() == "Y");
+        if c.aud == Audience::Agents && !c.selinux && apparmor {
+            assert!(
+                label.starts_with("maknae-agentd "),
+                "the outside client is not in maknae-agentd's profile: {label:?}"
+            );
+        }
+        assert_eq!(
+            refused,
+            LaunchDown::Refused {
+                code: LaunchRefusalCode::NotMine
+            }
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let said = journal(runner_unit(), &from);
+        let want = format!(
+            "maknae-tool-run: {} connection refused: uid {}: its process is in ",
+            c.aud.name(),
+            c.uid
+        );
+        assert!(
+            said.lines().any(|l| l.contains(&want)
+                && l.contains(", not in ")
+                && l.contains("maknae-launch")),
+            "the runner's journal does not name the refusal:\n{said}"
+        );
+        let admitted = to_runner(&launch.signed(), launch.id);
+        assert_eq!(
+            admitted,
+            LaunchDown::Exit {
+                exit: WireExit::Code(0)
+            },
+            "the obligation was not spent by the refused connection"
+        );
+    }
+
+    fn unit_facts() -> BTreeMap<String, String> {
+        observe(&["unit", caller().aud.name()])
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn a_launchs_oom_kill_leaves_the_runner_and_its_other_launches_running() {
+        let before = unit_facts();
+        let (mut h, launched, held) = RLaunch::plain("touch running; exec sleep 600")
+            .start()
+            .await;
+        held.wait_for("running").await;
+        let bounds = observe(&["bounds", caller().aud.name(), &held.hex()]);
+        for want in [
+            "memory.max 4294967296",
+            "cpu.max 200000 100000",
+            "pids.max 4096",
+        ] {
+            assert!(
+                bounds.lines().any(|l| l == want),
+                "{want} is not in:\n{bounds}"
+            );
+        }
+        let (exit, hog) =
+            RLaunch::plain("dd if=/dev/zero of=/dev/null bs=256M count=1; echo $? > rc")
+                .with("resources.memory", s("64Mi"))
+                .run()
+                .await;
+        assert_eq!(exit, LaunchExit::Code(0));
+        assert_eq!(hog.out("rc"), "137\n", "the hog was not killed");
+        let after = unit_facts();
+        assert_eq!(
+            after.get("active").map(String::as_str),
+            Some("active"),
+            "{after:?}"
+        );
+        assert_eq!(
+            after.get("pid"),
+            before.get("pid"),
+            "the runner restarted: {after:?}"
+        );
+        assert_eq!(after.get("restarts"), before.get("restarts"), "{after:?}");
+        let kills = |f: &BTreeMap<String, String>| f["oom_kill"].parse::<u64>().unwrap();
+        assert!(
+            kills(&after) > kills(&before),
+            "the unit saw no OOM kill: {after:?}"
+        );
+        let state = held.state();
+        assert_ne!(
+            state.get("processes").map(String::as_str),
+            Some("none"),
+            "{state:?}"
+        );
+        let (exit, _) = RLaunch::plain("exit 0").run().await;
+        assert_eq!(exit, LaunchExit::Code(0), "a launch after the OOM kill");
+        h.stop_all().await;
+        assert_eq!(ended(launched).await, LaunchExit::Stopped);
+        held.assert_gone();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
     async fn a_workspace_swapped_to_another_users_directory_is_refused() {
         let target = input("MAKNAE_845_FOREIGN");
+        let from = since();
         let launch = RLaunch::plain("echo ran > out; ls > listed");
         let ws = launch.ws.clone();
         let (_h, launched, ran) = launch.start().await;
@@ -1381,11 +1541,25 @@ mod rootful {
         fs::remove_file(&ws).unwrap();
         fs::rename(&aside, &ws).unwrap();
         eprintln!("the swapped launch ended {exit:?}");
-        let refused_by = match fs::read_to_string("/sys/fs/selinux/enforce").as_deref() {
-            Ok("1") => LaunchRefusalCode::Runtime,
-            _ => LaunchRefusalCode::Mount,
+        let enforcing = matches!(
+            fs::read_to_string("/sys/fs/selinux/enforce").as_deref(),
+            Ok("1")
+        );
+        let refused_by = match enforcing {
+            true => LaunchRefusalCode::Runtime,
+            false => LaunchRefusalCode::Mount,
         };
         assert_eq!(exit, LaunchExit::NotStarted(refused_by));
+        if enforcing {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let said = journal(runner_unit(), &from);
+            let want = format!("cannot stat `{}`: Permission denied", ws.display());
+            assert!(
+                said.lines().any(|l| l.contains(&want)),
+                "the runtime was not refused the planted link {}:\n{said}",
+                ws.display()
+            );
+        }
         assert_eq!(ran.out("out"), "");
         let foreign = observe(&["foreign"]);
         assert_eq!(
@@ -1590,6 +1764,9 @@ mod rootful {
             _ => Audience::Agents,
         };
         let id: [u8; 16] = unhex(&input("MAKNAE_845_DIRECT_ID")).try_into().unwrap();
+        if let Ok(want) = std::env::var("MAKNAE_845_DIRECT_IN") {
+            await_cgroup(&want);
+        }
         let signed: WireObligation = decoded(&unhex(&ob));
         let down = to_runner_here(aud, &signed, &pull_only(id));
         println!("DIRECT {}", hex(&encode_frame(&down).unwrap()));

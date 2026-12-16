@@ -8,6 +8,7 @@
 #   installed_live.sh selftest           prove the AVC check passes a silenced denial and fails another
 #   installed_live.sh rootful-up <test binary>   provision the rootful runner's suite (#845)
 #   installed_live.sh rootful-run [people|agents...]   run it as the person and as the agent
+#                                         (MAKNAE_845_ONLY=<test filter> narrows it)
 #   installed_live.sh rootful-down       remove everything rootful-up made and restore the host
 set -euo pipefail
 export LC_ALL=C
@@ -409,6 +410,13 @@ under() {
   case "$p" in /run/maknae-tool-run/*) echo "$p" ;; *) fail "$1 is not under /run/maknae-tool-run" ;; esac
 }
 as_other() { runuser -u "$other" -- "$@"; }
+direct=/usr/local/libexec/installed-live-845/direct
+helper_cg() {
+  case "$1" in
+    people) systemctl --user -M "$person@" show -p ControlGroup --value maknae-launch.service ;;
+    agents) systemctl show -p ControlGroup --value "maknae-launch@$(id -u "$agent").service" ;;
+  esac
+}
 case "${1:-}" in
   state)
     unit="$(aud "$2")"; caller_uid "$3"; [[ "$4" =~ ^[0-9a-f]{32}$ ]] || fail "not an invocation: $4"
@@ -469,12 +477,44 @@ except OSError as e:
     command -v sss_cache >/dev/null && sss_cache -E 2>/dev/null || : ;;
   journal) case "$2" in maknae-tool-run.service|maknae-tool-run-agent.service) ;; *) fail "no runner unit $2" ;; esac; num "$3"; journalctl -u "$2" --since "@$3" -o cat --no-pager ;;
   kernel) num "$2"; journalctl -u installed-live-845-kernel --since "@$2" -o cat --no-pager ;;
-  direct)
-    [[ "${2:-}" =~ ^[0-9a-f]+$ && "${3:-}" =~ ^[0-9a-f]{32}$ ]] || fail "direct <obligation hex> <id hex>"
-    caller_uid "${SUDO_UID:-}"
-    systemd-run --quiet --wait --pipe --collect -p User="$SUDO_UID" -p SELinuxContext=system_u:system_r:maknae_launch_t:s0 \
-      -E MAKNAE_845_AUDIENCE=agents -E MAKNAE_845_DIRECT_OB="$2" -E MAKNAE_845_DIRECT_ID="$3" \
-      /usr/local/libexec/installed-live-845/direct --ignored --exact rootful::serve_the_direct_client --nocapture --test-threads=1 </dev/null ;;
+  adopt)
+    [ "${2:-}" = people ] || fail "adopt people <pid>"; num "${3:-}"
+    [ "${SUDO_UID:-}" = "$(id -u "$person")" ] || fail "adopt: only $person"
+    [ "$(stat -c %u "/proc/$3")" = "$SUDO_UID" ] || fail "pid $3 is not uid $SUDO_UID's"
+    [ "$(readlink "/proc/$3/exe")" = "$direct" ] || fail "pid $3 is not the direct client"
+    echo "$3" >"/sys/fs/cgroup$(helper_cg people)/cgroup.procs" ;;
+  direct|outside)
+    [[ "${2:-}" =~ ^[0-9a-f]+$ && "${3:-}" =~ ^[0-9a-f]{32}$ ]] || fail "$1 <obligation hex> <id hex>"
+    [ "${SUDO_UID:-}" = "$(id -u "$agent")" ] || fail "$1: only $agent"
+    cg="$(helper_cg agents)"; [ -n "$cg" ] || fail "the agent's helper has no cgroup"
+    unit="installed-live-845-$1-$3-$$"; props=(-p User="$SUDO_UID")
+    if [ -e /sys/fs/selinux/enforce ]; then props+=(-p SELinuxContext=system_u:system_r:maknae_launch_t:s0)
+    elif [ "$1" = outside ] && grep -q '^maknae-agentd ' /sys/kernel/security/apparmor/profiles 2>/dev/null; then props+=(-p AppArmorProfile=maknae-agentd); fi
+    env=(-E MAKNAE_845_AUDIENCE=agents -E MAKNAE_845_DIRECT_OB="$2" -E MAKNAE_845_DIRECT_ID="$3")
+    [ "$1" = direct ] && env+=(-E MAKNAE_845_DIRECT_IN="$cg")
+    systemd-run --quiet --wait --pipe --collect --unit="$unit" "${props[@]}" "${env[@]}" \
+      "$direct" --ignored --exact rootful::serve_the_direct_client --nocapture --test-threads=1 </dev/null &
+    ran=$!
+    pid=0
+    for _ in $(seq 200); do
+      pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || echo 0)"
+      [ "${pid:-0}" != 0 ] && [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$direct" ] && break
+      sleep 0.05
+    done
+    [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$direct" ] || fail "the direct client never started"
+    [ "$1" = direct ] && echo "$pid" >"/sys/fs/cgroup$cg/cgroup.procs"
+    echo "LABEL $(tr -d '\0' <"/proc/$pid/attr/current" 2>/dev/null || :)"
+    wait "$ran" ;;
+  bounds)
+    unit="$(aud "$2")"; [[ "${3:-}" =~ ^[0-9a-f]{32}$ ]] || fail "not an invocation: ${3:-}"
+    cg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/launches/$3"
+    for f in memory.max cpu.max pids.max; do echo "$f $(cat "$cg/$f")"; done ;;
+  unit)
+    unit="$(aud "$2")"
+    echo "pid $(systemctl show -p MainPID --value "$unit")"
+    echo "restarts $(systemctl show -p NRestarts --value "$unit")"
+    echo "active $(systemctl is-active "$unit" || :)"
+    echo "oom_kill $(awk '$1 == "oom_kill" { print $2 }' "/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/memory.events")" ;;
   foreign) [ "$(ls -A "$foreign")" = foreign ] && cat "$foreign/foreign" || ls -lA "$foreign" ;;
   *) fail "unknown: ${1:-}" ;;
 esac
@@ -638,6 +678,9 @@ r_up() {
   id -nG "$r_agent" | tr ' ' '\n' | grep -qx maknae && die "observe put $r_agent in maknae"
 
   systemctl stop maknae-tool-run.service maknae-tool-run-agent.service
+  for u in maknae-tool-run.socket maknae-tool-run-agent.socket; do
+    systemctl -q is-active "$u" || echo "$u" >>"$r_state/sockets-started"
+  done
   systemctl start maknae-tool-run.socket maknae-tool-run-agent.socket
   if [ ! -d "/etc/systemd/system/maknae-launch@$uid.service.d" ]; then
     install -d -m 0755 "/etc/systemd/system/maknae-launch@$uid.service.d"
@@ -668,11 +711,11 @@ r_suite() { # $1=audience
       ssh -q -i "$r_state/ssh" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
         -o UserKnownHostsFile="$r_state/known_hosts" "$account@127.0.0.1" \
         "$(printf '%q ' /usr/bin/env "${envs[@]}" MAKNAE_845_AUDIENCE=people MAKNAE_845_ACCOUNT="$account" \
-          "$r_libexec/installed_live" --ignored --test-threads=1 --nocapture rootful:: --skip rootful::serve_)" </dev/null ;;
+          "$r_libexec/installed_live" --ignored --test-threads=1 --nocapture "${MAKNAE_845_ONLY:-rootful::}" --skip rootful::serve_)" </dev/null ;;
     agents)
       account="$r_agent"
       (cd / && runuser -u "$account" -- /usr/bin/env "${envs[@]}" MAKNAE_845_AUDIENCE=agents MAKNAE_845_ACCOUNT="$account" \
-        "$r_libexec/installed_live" --ignored --test-threads=1 --nocapture rootful:: --skip rootful::serve_) ;;
+        "$r_libexec/installed_live" --ignored --test-threads=1 --nocapture "${MAKNAE_845_ONLY:-rootful::}" --skip rootful::serve_) ;;
     *) die "no audience $aud" ;;
   esac
 }
@@ -725,6 +768,7 @@ r_down() {
     done
   fi
   systemctl stop maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || :
+  [ -f "$r_state/sockets-started" ] && { xargs -r systemctl stop <"$r_state/sockets-started" || :; }
   if el; then restorecon -RF /etc/maknae "$site" 2>/dev/null || :; fi
   [ -f "$r_state/fapolicyd" ] && { fapolicyd-cli --file delete "$r_libexec" --trust-file installed-live-845 || :; rm -f /etc/fapolicyd/trust.d/installed-live-845; fapolicyd-cli --update || :; }
   if [ -n "$home" ] && [ -f "$home/.ssh/authorized_keys" ]; then sed -i "/ $r_marker\$/d" "$home/.ssh/authorized_keys"; fi

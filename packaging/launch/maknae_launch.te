@@ -588,7 +588,6 @@ dontaudit maknae_tool_run_t binfmt_misc_fs_t:dir { getattr search open read };
 dontaudit maknae_tool_run_t binfmt_misc_fs_t:file { getattr open read };
 dontaudit maknae_tool_run_t autofs_t:dir getattr;
 fs_dontaudit_getattr_all_fs(maknae_tool_run_t)
-dontaudit init_t { maknae_tool_run_sock_t maknae_tool_run_agent_sock_t }:sock_file write;
 dontaudit maknae_tool_run_t var_log_t:dir read;
 dontaudit maknae_tool_run_t syslogd_var_run_t:dir { search read };
 dontaudit maknae_tool_run_t system_dbusd_var_run_t:dir search;
