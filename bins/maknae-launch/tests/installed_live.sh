@@ -499,11 +499,15 @@ except OSError as e:
     for _ in $(seq 200); do
       pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || echo 0)"
       [ "${pid:-0}" != 0 ] && [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$direct" ] && break
+      kill -0 "$ran" 2>/dev/null || break
       sleep 0.05
     done
-    [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$direct" ] || fail "the direct client never started"
-    [ "$1" = direct ] && echo "$pid" >"/sys/fs/cgroup$cg/cgroup.procs"
-    echo "LABEL $(tr -d '\0' <"/proc/$pid/attr/current" 2>/dev/null || :)"
+    if [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$direct" ]; then
+      [ "$1" = direct ] && echo "$pid" >"/sys/fs/cgroup$cg/cgroup.procs"
+      echo "LABEL $(tr -d '\0' <"/proc/$pid/attr/current" 2>/dev/null || :)"
+    elif [ "$1" = direct ]; then
+      fail "the direct client never started"
+    fi
     wait "$ran" ;;
   bounds)
     unit="$(aud "$2")"; [[ "${3:-}" =~ ^[0-9a-f]{32}$ ]] || fail "not an invocation: ${3:-}"
