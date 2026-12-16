@@ -575,7 +575,9 @@ while time.monotonic() < until:
     echo "pid $(systemctl show -p MainPID --value "$unit")"
     echo "restarts $(systemctl show -p NRestarts --value "$unit")"
     echo "active $(systemctl is-active "$unit" || :)"
-    echo "oom_kill $(awk '$1 == "oom_kill" { print $2 }' "/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/memory.events")" ;;
+    ucg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")"
+    for f in pids.max memory.max; do echo "$f $(cat "$ucg/$f")"; done
+    echo "oom_kill $(awk '$1 == "oom_kill" { print $2 }' "$ucg/memory.events")" ;;
   foreign) [ "$(ls -A "$foreign")" = foreign ] && cat "$foreign/foreign" || ls -lA "$foreign" ;;
   *) fail "unknown: ${1:-}" ;;
 esac

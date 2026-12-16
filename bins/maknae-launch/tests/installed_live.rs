@@ -1517,6 +1517,8 @@ mod rootful {
         tokio::time::sleep(Duration::from_secs(3)).await;
         h.stop_all().await;
         assert_eq!(ended(launched).await, LaunchExit::Stopped);
+        let (exit, exited) = RLaunch::plain("exit 3").run().await;
+        assert_eq!(exit, LaunchExit::Code(3));
         let seen = watch.join().unwrap();
         eprintln!("the runner's children:\n{seen}");
         let launch = format!("/launches/{}/{}/", c.uid, ran.hex());
@@ -1525,6 +1527,7 @@ mod rootful {
             .map(|l| l.split('\t').collect::<Vec<_>>())
             .filter(|r| !r[4].starts_with("/usr/libexec/maknae/maknae-tool-run "))
             .collect();
+        let other = format!("/launches/{}/{}/", c.uid, exited.hex());
         let leaf = |row: &Vec<&str>| row[0].split_once(&launch).map(|(_, l)| l.to_owned());
         let pulls: Vec<_> = rows
             .iter()
@@ -1536,17 +1539,34 @@ mod rootful {
             .filter(|r| r[4].contains(" start --attach ") && r[4].contains(&ran.hex()))
             .collect();
         assert!(!attach.is_empty(), "no podman start --attach was seen");
-        let teardown = |r: &Vec<&str>| r[4].contains(" rm --force ") && r[4].contains(&ran.hex());
+        let teardown = |r: &Vec<&str>| {
+            [ran.hex(), exited.hex()]
+                .iter()
+                .any(|h| r[4].contains(h.as_str()))
+                && (r[4].contains(" rm --force ") || r[4].contains(" {{.State.Status}} "))
+        };
         let removals: Vec<_> = rows.iter().filter(|r| teardown(r)).collect();
-        assert!(!removals.is_empty(), "no podman rm of the launch was seen");
+        for (h, what) in [
+            (ran.hex(), " rm --force "),
+            (exited.hex(), " rm --force "),
+            (exited.hex(), " {{.State.Status}} "),
+        ] {
+            assert!(
+                removals
+                    .iter()
+                    .any(|r| r[4].contains(&h) && r[4].contains(what)),
+                "no{what}of launch {h} was seen"
+            );
+        }
         for row in &removals {
             assert!(row[0].ends_with("/runner"), "{row:?}");
         }
         let uid = format!("/launches/{}/", c.uid);
         for row in rows.iter().filter(|r| !teardown(r)) {
-            let inside = match row[4].contains(&ran.hex()) {
-                true => leaf(row).is_some(),
-                false => row[0].contains(&uid),
+            let inside = match (row[4].contains(&ran.hex()), row[4].contains(&exited.hex())) {
+                (true, _) => leaf(row).is_some(),
+                (_, true) => row[0].contains(&other),
+                _ => row[0].contains(&uid),
             };
             assert!(inside, "{} ({}) runs in {}", row[1], row[4], row[0]);
         }
@@ -1567,6 +1587,13 @@ mod rootful {
         let (exit, _) = RLaunch::plain("exit 0").run().await;
         assert_eq!(exit, LaunchExit::Code(0), "the runner is up");
         let unit_before = unit_facts();
+        for f in ["pids.max", "memory.max"] {
+            assert_eq!(
+                unit_before.get(f).map(String::as_str),
+                Some("max"),
+                "the runner's unit carries a {f} every uid shares: {unit_before:?}"
+            );
+        }
         let before = uid_events();
         let hog = "touch running; (dd if=/dev/zero of=/dev/stdout bs=3072M count=1 \
                    iflag=fullblock 2>/dev/null; echo $? > rc) | sleep 20";
