@@ -528,6 +528,45 @@ except OSError as e:
         echo "$k swap_max $(cat "$cg/memory.swap.max")"
       done
     done ;;
+  watch)
+    unit="$(aud "$2")"; num "$3"
+    main="$(systemctl show -p MainPID --value "$unit")"; num "$main"; [ "$main" != 0 ] || fail "$unit is not running"
+    /usr/bin/python3 -c '
+import os, sys, time
+main, until = sys.argv[1], time.monotonic() + int(sys.argv[2])
+seen = set()
+def read(p, f):
+    try:
+        with open("/proc/%s/%s" % (p, f), "rb") as h:
+            return h.read()
+    except OSError:
+        return None
+while time.monotonic() < until:
+    parent = {}
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            stat = read(p, "stat")
+            if stat:
+                parent[p] = stat.rsplit(b")", 1)[1].split()[1].decode()
+    for p in parent:
+        q, chain = p, 0
+        while q in parent and q != main and chain < 64:
+            q, chain = parent[q], chain + 1
+        if q != main or p == main:
+            continue
+        comm = (read(p, "comm") or b"").decode(errors="replace").strip()
+        if not comm or comm.startswith("maknae-tool-r") or (p, comm) in seen:
+            continue
+        cg = (read(p, "cgroup") or b"").decode(errors="replace")
+        cg = next((l[3:] for l in cg.splitlines() if l.startswith("0::")), "?")
+        args = (read(p, "cmdline") or b"").replace(b"\0", b" ").decode(errors="replace")
+        status = (read(p, "status") or b"").decode(errors="replace")
+        rss = next((l.split()[1] for l in status.splitlines() if l.startswith("VmRSS:")), "0")
+        threads = next((l.split()[1] for l in status.splitlines() if l.startswith("Threads:")), "0")
+        seen.add((p, comm))
+        print("%s\t%s\t%s\t%s\t%s" % (cg, comm, rss, threads, args[:400]), flush=True)
+    time.sleep(0.01)
+' "$main" "$3" ;;
   unit)
     unit="$(aud "$2")"
     echo "pid $(systemctl show -p MainPID --value "$unit")"

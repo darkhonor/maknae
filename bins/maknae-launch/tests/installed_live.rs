@@ -1503,6 +1503,54 @@ mod rootful {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn every_process_the_runner_starts_for_a_launch_is_in_the_launchs_cgroup() {
+        let c = caller();
+        let (exit, _) = RLaunch::plain("exit 0").run().await;
+        assert_eq!(exit, LaunchExit::Code(0), "the runner is up");
+        let aud = c.aud.name();
+        let watch = std::thread::spawn(move || observe(&["watch", aud, "25"]));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (mut h, launched, ran) = RLaunch::new(VIA_PROXY, "touch running; exec sleep 600")
+            .start()
+            .await;
+        ran.wait_for("running").await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        h.stop_all().await;
+        assert_eq!(ended(launched).await, LaunchExit::Stopped);
+        let seen = watch.join().unwrap();
+        eprintln!("the runner's children:\n{seen}");
+        let launch = format!("/launches/{}/{}/", c.uid, ran.hex());
+        let rows: Vec<Vec<&str>> = seen.lines().map(|l| l.split('\t').collect()).collect();
+        let leaf = |row: &Vec<&str>| row[0].split_once(&launch).map(|(_, l)| l.to_owned());
+        let pulls: Vec<_> = rows
+            .iter()
+            .filter(|r| r[4].contains(" pull ") && r[4].contains(&format!("/{}/images", c.uid)))
+            .collect();
+        assert!(!pulls.is_empty(), "no pull of the launch was seen");
+        let attach: Vec<_> = rows
+            .iter()
+            .filter(|r| r[4].contains(" start --attach ") && r[4].contains(&ran.hex()))
+            .collect();
+        assert!(!attach.is_empty(), "no podman start --attach was seen");
+        let uid = format!("/launches/{}/", c.uid);
+        for row in &rows {
+            let inside = match row[4].contains(&ran.hex()) {
+                true => leaf(row).is_some(),
+                false => row[0].contains(&uid),
+            };
+            assert!(inside, "{} ({}) runs in {}", row[1], row[4], row[0]);
+        }
+        for row in &pulls {
+            assert_eq!(leaf(row).as_deref(), Some("pull"), "{row:?}");
+        }
+        for row in &attach {
+            assert_eq!(leaf(row).as_deref(), Some("podman"), "{row:?}");
+        }
+        ran.assert_gone();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
     async fn one_uids_concurrent_launches_share_one_bound() {
         let c = caller();
         let own = format!("{}/{}", c.aud.name(), c.uid);
