@@ -169,6 +169,7 @@ async fn the_host_exec_feeds_stdin_and_kills() {
         args: vec!["version".into()],
         env: spawn_env(&made.dirs),
         stdin: Some(dir.join("missing")),
+        cgroup: None,
     };
     let got = output_within(&HostExec, missing, LIMIT).await;
     assert!(

@@ -52,6 +52,7 @@ fn podman_in(dirs: &SpawnDirs, mut all: Vec<OsString>, args: &[&str]) -> ExecSpe
         args: all,
         env: spawn_env(dirs),
         stdin: None,
+        cgroup: None,
     }
 }
 
@@ -61,6 +62,7 @@ fn cosign(dirs: &SpawnDirs) -> ExecSpec {
         args: vec!["version".into(), "--json".into()],
         env: spawn_env(dirs),
         stdin: None,
+        cgroup: None,
     }
 }
 
@@ -236,6 +238,7 @@ mod tests {
             args,
             env: spawn_env(&dirs()),
             stdin: None,
+            cgroup: None,
         };
         assert_eq!(
             exec.calls(),

@@ -1422,6 +1422,7 @@ mod tests {
             args,
             env: launch_env(dir),
             stdin: None,
+            cgroup: None,
         }
     }
 
@@ -1433,6 +1434,7 @@ mod tests {
             args,
             env: launch_env(dir),
             stdin: None,
+            cgroup: None,
         }
     }
 

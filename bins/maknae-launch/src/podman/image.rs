@@ -100,6 +100,7 @@ fn pull(dirs: &SpawnDirs, store: &Store, policy: &Policy, wanted: &Wanted<'_>) -
         args,
         env: pull_env(dirs, &store.pull_tmp, wanted.proxy),
         stdin: None,
+        cgroup: None,
     }
 }
 
@@ -134,6 +135,7 @@ fn attestation(dirs: &SpawnDirs, wanted: &Wanted<'_>, at: &Attestation<'_>) -> E
         args,
         env: cosign_env(dirs, wanted.proxy),
         stdin: None,
+        cgroup: None,
     }
 }
 

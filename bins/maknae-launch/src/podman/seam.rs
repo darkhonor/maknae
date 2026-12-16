@@ -8,6 +8,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -18,6 +19,8 @@ pub struct ExecSpec {
     pub args: Vec<OsString>,
     pub env: Vec<(&'static str, OsString)>,
     pub stdin: Option<PathBuf>,
+    /// The cgroup, below the root, the child joins before it execs.
+    pub cgroup: Option<String>,
 }
 
 /// The environment carries the launch's proxy credential, so only its keys are shown.
@@ -29,6 +32,7 @@ impl fmt::Debug for ExecSpec {
             .field("args", &self.args)
             .field("env", &keys)
             .field("stdin", &self.stdin)
+            .field("cgroup", &self.cgroup)
             .finish()
     }
 }
@@ -86,6 +90,41 @@ pub trait Exec: Send + Sync {
 }
 
 pub const MAX_STDOUT: usize = 1 << 20;
+
+/// Every child `exec` starts joins `cgroup` before it execs.
+pub struct Placing {
+    pub exec: Arc<dyn Exec>,
+    pub cgroup: String,
+}
+
+impl Placing {
+    fn placed(&self, mut spec: ExecSpec) -> ExecSpec {
+        spec.cgroup = Some(self.cgroup.clone());
+        spec
+    }
+}
+
+impl Exec for Placing {
+    fn output(&self, spec: ExecSpec, limited: Limited) -> BoxFuture<'_, io::Result<ExecOutput>> {
+        self.exec.output(self.placed(spec), limited)
+    }
+
+    fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
+        self.exec.spawn(self.placed(spec))
+    }
+
+    fn spawn_reporting(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
+        self.exec.spawn_reporting(self.placed(spec))
+    }
+
+    fn spawn_reporting_from(
+        &self,
+        spec: ExecSpec,
+        stdin: OwnedFd,
+    ) -> io::Result<Box<dyn ExecChild>> {
+        self.exec.spawn_reporting_from(self.placed(spec), stdin)
+    }
+}
 
 #[derive(Debug)]
 pub enum Bounded {
@@ -301,6 +340,7 @@ mod tests {
             args: vec![arg.into()],
             env: vec![("PATH", "/usr/bin".into())],
             stdin: None,
+            cgroup: None,
         }
     }
 

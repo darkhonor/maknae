@@ -45,16 +45,29 @@ impl Proc for HostProc {
     }
 }
 
-fn command(spec: &ExecSpec) -> tokio::process::Command {
+#[cfg(target_os = "linux")]
+fn within(cmd: &mut std::process::Command, cgroup: &str) -> io::Result<()> {
+    maknae_io::cgroup::spawn_within(cmd, cgroup)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn within(_: &mut std::process::Command, _: &str) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn command(spec: &ExecSpec) -> io::Result<tokio::process::Command> {
     let env: Vec<(&str, &OsStr)> = spec.env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
-    let mut cmd =
-        tokio::process::Command::from(maknae_io::program::command_clean(spec.program, &env));
+    let mut std = maknae_io::program::command_clean(spec.program, &env);
+    if let Some(cgroup) = &spec.cgroup {
+        within(&mut std, cgroup)?;
+    }
+    let mut cmd = tokio::process::Command::from(std);
     cmd.args(&spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    cmd
+    Ok(cmd)
 }
 
 fn stdin_bytes(spec: &ExecSpec) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
@@ -126,7 +139,7 @@ impl Exec for HostExec {
     fn output(&self, spec: ExecSpec, _: Limited) -> BoxFuture<'_, io::Result<ExecOutput>> {
         Box::pin(async move {
             let stdin = stdin_bytes(&spec)?;
-            let mut cmd = command(&spec);
+            let mut cmd = command(&spec)?;
             cmd.stdout(Stdio::piped());
             let mut child = start(cmd, stdin)?;
             let mut stdout = Vec::new();
@@ -147,12 +160,12 @@ impl Exec for HostExec {
 
     fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
         let stdin = stdin_bytes(&spec)?;
-        Ok(Box::new(HostChild(start(command(&spec), stdin)?)))
+        Ok(Box::new(HostChild(start(command(&spec)?, stdin)?)))
     }
 
     fn spawn_reporting(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
         let stdin = stdin_bytes(&spec)?;
-        let mut cmd = command(&spec);
+        let mut cmd = command(&spec)?;
         cmd.stdout(Stdio::piped());
         Ok(Box::new(HostChild(start(cmd, stdin)?)))
     }
@@ -165,7 +178,7 @@ impl Exec for HostExec {
         if spec.stdin.is_some() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut cmd = command(&spec);
+        let mut cmd = command(&spec)?;
         cmd.stdin(Stdio::from(stdin)).stdout(Stdio::piped());
         Ok(Box::new(HostChild(cmd.spawn()?)))
     }
