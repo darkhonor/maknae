@@ -156,8 +156,6 @@ impl Running for Forwarded {
         Box::pin(self.ended())
     }
 
-    /// The runner sends `Stopped` only once the container is gone; past `stop_wait` the launch
-    /// is reported lost and the connection is closed.
     fn kill(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let _ = self.stream.shutdown(std::net::Shutdown::Write);
