@@ -410,6 +410,16 @@ pub async fn prepare(
     Ok((launches, warnings))
 }
 
+/// `host` with its launches made beneath `uid`'s bounded cgroup.
+pub fn for_uid(host: &PodmanHost, uid: u32) -> Result<PodmanHost, String> {
+    let made = uid_cgroup(&*host.cgroup, uid)
+        .map_err(|e| format!("uid {uid}'s launches cgroup cannot be bounded: {e}"))?;
+    Ok(PodmanHost {
+        cgroup: Arc::from(made),
+        ..host.clone()
+    })
+}
+
 /// Each caller's launches run in its own trees, as its uid, under the label its helper's
 /// context gives them.
 pub fn targets(
@@ -439,17 +449,10 @@ pub fn targets(
             locks.for_uid(caller.uid),
         )
         .map_err(|e| e.to_string())?;
-        let uid = uid_cgroup(&*host.cgroup, caller.uid).map_err(|e| {
-            format!(
-                "uid {}'s launches cgroup cannot be bounded: {e}",
-                caller.uid
-            )
-        })?;
-        let host = PodmanHost {
-            cgroup: Arc::from(uid),
-            ..host.clone()
-        };
-        Ok(Arc::new(Podman::on(host, layout, site())) as Arc<dyn maknae_launch::target::Target>)
+        Ok(
+            Arc::new(Podman::on(for_uid(&host, caller.uid)?, layout, site()))
+                as Arc<dyn maknae_launch::target::Target>,
+        )
     })
 }
 
@@ -1412,7 +1415,7 @@ mod tests {
             landlock_abi: || Ok(6),
         };
         let built = targets(
-            host,
+            host.clone(),
             Arc::new(p.trees(Audience::People)),
             SocketLabel::Unlabeled,
             Arc::new(|| Site::fixed(LaunchFile::default())),
@@ -1427,6 +1430,7 @@ mod tests {
         };
         assert!(built(&caller(bob)).is_ok());
         let uid = format!("l/{bob}");
+        assert_eq!(for_uid(&host, bob).unwrap().cgroup.relative(), uid);
         assert!(launches
             .calls()
             .contains(&CgroupCall::Limit(uid.clone(), LAUNCH_LIMITS)));
