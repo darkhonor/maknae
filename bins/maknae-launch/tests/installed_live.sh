@@ -713,7 +713,7 @@ r_down() {
   fi
   systemctl stop maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || :
   if el; then restorecon -RF /etc/maknae "$site" 2>/dev/null || :; fi
-  [ -f "$r_state/fapolicyd" ] && { fapolicyd-cli --file delete "$r_libexec" --trust-file installed-live-845 || :; fapolicyd-cli --update || :; }
+  [ -f "$r_state/fapolicyd" ] && { fapolicyd-cli --file delete "$r_libexec" --trust-file installed-live-845 || :; rm -f /etc/fapolicyd/trust.d/installed-live-845; fapolicyd-cli --update || :; }
   if [ -n "$home" ] && [ -f "$home/.ssh/authorized_keys" ]; then sed -i "/ $r_marker\$/d" "$home/.ssh/authorized_keys"; fi
   if [ -n "$home" ] && [ -e "$home/.maknae/.installed-live-828" ]; then rm -rf "$home/.maknae"; fi
   [ -f "$r_state/person-maknae-moved" ] && mv "$home/.maknae.pre-845" "$home/.maknae"
