@@ -189,10 +189,7 @@ fn cgroup_file(path: &str) -> io::Result<String> {
 /// `/proc/self/cgroup` then names it.
 pub fn join(relative: &str) -> io::Result<()> {
     let relative = join_relative(relative)?;
-    let mut dir = crate::syscall::open_parent_by_path(Path::new(ROOT)).map_err(errno)?;
-    for component in relative.split('/').skip(1) {
-        dir = open_dir(&dir, component)?;
-    }
+    let dir = open_below_root(relative)?;
     write_attr(
         &dir,
         "cgroup.procs",
@@ -202,6 +199,29 @@ pub fn join(relative: &str) -> io::Result<()> {
         true => Ok(()),
         false => Err(io::Error::other("not in the cgroup it joined")),
     }
+}
+
+fn open_below_root(relative: &str) -> io::Result<OwnedFd> {
+    let mut dir = crate::syscall::open_parent_by_path(Path::new(ROOT)).map_err(errno)?;
+    for component in relative.split('/').skip(1) {
+        dir = open_dir(&dir, component)?;
+    }
+    Ok(dir)
+}
+
+/// The child `cmd` spawns joins the cgroup at `relative`, below the root, before it execs; one
+/// the kernel will not move there fails to spawn.
+pub fn spawn_within(cmd: &mut std::process::Command, relative: &str) -> io::Result<()> {
+    let dir = open_below_root(join_relative(relative)?)?;
+    let procs = nix::fcntl::openat(
+        &dir,
+        "cgroup.procs",
+        OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        NixMode::empty(),
+    )
+    .map_err(errno)?;
+    maknae_sys::join_cgroup_before_exec(cmd, procs);
+    Ok(())
 }
 
 /// A connection's peer process, held by a pidfd so a read of `/proc/<pid>/cgroup` is known
@@ -428,6 +448,22 @@ mod tests {
     fn cloexec(fd: &OwnedFd) -> bool {
         let flags = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD).unwrap();
         nix::fcntl::FdFlag::from_bits_truncate(flags).contains(nix::fcntl::FdFlag::FD_CLOEXEC)
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_child_is_never_spawned_for_a_cgroup_that_cannot_be_held() {
+        for bad in ["relative", "/a/../b", "/a//b", ""] {
+            let mut cmd = std::process::Command::new("/bin/true");
+            assert_eq!(
+                spawn_within(&mut cmd, bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad:?}"
+            );
+        }
+        let mut cmd = std::process::Command::new("/bin/true");
+        let absent = spawn_within(&mut cmd, "/maknae-io-sentinel-845-absent").unwrap_err();
+        assert_eq!(absent.kind(), io::ErrorKind::NotFound, "{absent}");
     }
 
     #[test]

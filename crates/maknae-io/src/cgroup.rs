@@ -5,7 +5,7 @@ use std::io;
 #[cfg(target_os = "linux")]
 mod cgroupfs;
 #[cfg(target_os = "linux")]
-pub use cgroupfs::{join, Cgroupfs, PeerProcess};
+pub use cgroupfs::{join, spawn_within, Cgroupfs, PeerProcess};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
