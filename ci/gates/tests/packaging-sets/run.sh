@@ -151,7 +151,7 @@ for p in usr.libexec.maknae.maknae-tool-run maknae-tool-relay; do
     grep -qF "$want" "$lt/deb/$f" && ok "deb/$f: $want" || bad "deb/$f does not run $want"
   done
 done
-rootful_fn='rootful() { [ "$(/usr/libexec/maknae/maknae-tool-run --mode)" = rootful ]; }'
+rootful_fn='rootful() { mode="$(/usr/libexec/maknae/maknae-tool-run --mode)" || mode=; [ "$mode" = rootful ]; }'
 guarded() { # $1=script: the sockets are enabled only under rootful, and disabled otherwise
   awk -v fn="$rootful_fn" '
     { line = $0; sub(/^[[:space:]]+/, "", line) }
@@ -171,6 +171,27 @@ sed 's/^\( *\)if rootful; then$/\1if true; then/' "$lt/deb/postinst" >"$scratch/
 guarded "$scratch/postinst.unguarded" && bad "an unguarded enable passes the guard check" || ok "an unguarded enable fails the guard check"
 sed 's|^rootful() .*|rootful() { grep -q "mode: rootful" /etc/maknae-launch/launch.yaml; }|' "$lt/deb/postinst" >"$scratch/postinst.reader"
 guarded "$scratch/postinst.reader" && bad "a rootful() that does not ask the runner passes the guard check" || ok "a rootful() that does not ask the runner fails the guard check"
+disabled_reason() { # $1=script $2=--mode stub body, or absent; the else branch's message when disable fails
+  local b="$scratch/branch" m="$scratch/branch/mode"
+  rm -rf -- "${b:?}"; mkdir -p "$b/bin"
+  printf '#!/bin/sh\nexit 1\n' >"$b/bin/systemctl"; printf '#!/bin/sh\n:\n' >"$b/bin/rm"
+  if [ "$2" = absent ]; then m="$b/absent"; else printf '#!/bin/sh\n%s\n' "$2" >"$m"; chmod 0755 "$m"; fi
+  chmod 0755 "$b/bin/systemctl" "$b/bin/rm"
+  awk '/^ *rootful\(\) \{/ { print }
+    /^ *if rootful; then$/ { on = 1; ind = index($0, "i") }
+    on { print }
+    on && /^ *fi$/ && index($0, "f") == ind { on = 0 }' "$1" | sed "s|/usr/libexec/maknae/maknae-tool-run|$m|" >"$b/run.sh"
+  PATH="$b/bin:/usr/bin:/bin" bash "$b/run.sh" 2>&1 >/dev/null | grep '^maknae-launch:' || :
+}
+for f in "$lt/deb/postinst" "$spec"; do
+  for c in "echo rootless|runtime.mode is rootless, but" \
+           "echo refused >&2; exit 1|maknae-tool-run --mode gave no answer, but" \
+           "absent|maknae-tool-run --mode gave no answer, but"; do
+    got="$(disabled_reason "$f" "${c%%|*}")"
+    [[ "$got" == "maknae-launch: ${c#*|}"* ]] && ok "${f##*/}: --mode '${c%%|*}' is reported as '${c#*|}'" \
+      || bad "${f##*/}: --mode '${c%%|*}' is reported as '$got'"
+  done
+done
 
 : >"$t/packaging/launch/maknae-launch-extra.service"
 expect "an extra launch unit the subpackage does not ship fails, naming the package" fail "package maknae-launch" launch "$scratch/launch.list"
