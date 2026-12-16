@@ -515,13 +515,17 @@ except OSError as e:
     if [ -n "${4:-}" ]; then [[ "$4" =~ ^[0-9a-f]{32}$ ]] || fail "not an invocation: $4"; cg="$cg/$4"; fi
     for f in memory.max cpu.max pids.max; do echo "$f $(cat "$cg/$f")"; done
     echo "oom_kill $(awk '$1 == "oom_kill" { print $2 }' "$cg/memory.events")" ;;
-  oom-kills)
+  uid-events)
+    echo "host swap_total $(awk '$1 == "SwapTotal:" { print $2 }' /proc/meminfo)"
     for a in people agents; do
       top="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$(aud "$a")")/launches"
       [ -d "$top" ] || continue
       for cg in "$top"/*/; do
-        [ -f "$cg/memory.events" ] || continue
-        echo "$a/$(basename "$cg") $(awk '$1 == "oom_kill" { print $2 }' "$cg/memory.events")"
+        [ -f "$cg/memory.events.local" ] || continue
+        k="$a/$(basename "$cg")"
+        echo "$k oom_kill $(awk '$1 == "oom_kill" { print $2 }' "$cg/memory.events")"
+        awk -v k="$k" '$1 == "max" || $1 == "oom" { print k, "local_" $1, $2 }' "$cg/memory.events.local"
+        echo "$k swap_max $(cat "$cg/memory.swap.max")"
       done
     done ;;
   unit)

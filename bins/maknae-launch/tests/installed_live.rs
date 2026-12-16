@@ -1482,12 +1482,23 @@ mod rootful {
             .collect()
     }
 
-    fn oom_kills() -> BTreeMap<String, u64> {
-        observe(&["oom-kills"])
+    fn uid_events() -> BTreeMap<(String, String), String> {
+        observe(&["uid-events"])
             .lines()
-            .filter_map(|l| l.split_once(' '))
-            .map(|(k, v)| (k.to_owned(), v.parse().unwrap()))
+            .filter_map(|l| {
+                let mut f = l.split(' ');
+                Some((
+                    (f.next()?.to_owned(), f.next()?.to_owned()),
+                    f.next()?.to_owned(),
+                ))
+            })
             .collect()
+    }
+
+    fn count(events: &BTreeMap<(String, String), String>, cgroup: &str, field: &str) -> u64 {
+        events
+            .get(&(cgroup.to_owned(), field.to_owned()))
+            .map_or(0, |v| v.parse().unwrap())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1498,7 +1509,7 @@ mod rootful {
         let (exit, _) = RLaunch::plain("exit 0").run().await;
         assert_eq!(exit, LaunchExit::Code(0), "the runner is up");
         let unit_before = unit_facts();
-        let kills_before = oom_kills();
+        let before = uid_events();
         let hog = "touch running; (dd if=/dev/zero of=/dev/stdout bs=3072M count=1 \
                    iflag=fullblock 2>/dev/null; echo $? > rc) | sleep 20";
         let (_h1, first, one) = RLaunch::plain(hog).start().await;
@@ -1515,21 +1526,39 @@ mod rootful {
         assert_eq!(ended(second).await, LaunchExit::Code(0));
         let rcs = [one.out("rc"), two.out("rc")];
         eprintln!("the two 3 GiB allocations under one 4 GiB bound ended {rcs:?}");
+        let after = uid_events();
+        eprintln!("uid cgroup events: before {before:?}, after {after:?}");
         assert!(
-            rcs.iter().any(|rc| rc == "137\n"),
-            "neither allocation was killed: {rcs:?}"
+            count(&after, &own, "local_max") > count(&before, &own, "local_max"),
+            "{own}'s own bound was never reached: {after:?}"
         );
-        let kills_after = oom_kills();
-        eprintln!("oom_kill per uid cgroup: before {kills_before:?}, after {kills_after:?}");
-        assert!(
-            kills_after.get(&own) > kills_before.get(&own).or(Some(&0)),
-            "{own} saw no OOM kill: {kills_after:?}"
-        );
-        for (other, after) in kills_after.iter().filter(|(k, _)| **k != own) {
+        let swaps = count(&after, "host", "swap_total") > 0
+            && after
+                .get(&(own.clone(), "swap_max".to_owned()))
+                .map(String::as_str)
+                != Some("0");
+        if swaps {
+            eprintln!("the host swaps and {own} may, so the bound reclaimed instead of killing");
+        } else {
+            assert!(
+                rcs.iter().any(|rc| rc == "137\n"),
+                "neither allocation was killed: {rcs:?}"
+            );
+            for field in ["local_oom", "oom_kill"] {
+                assert!(
+                    count(&after, &own, field) > count(&before, &own, field),
+                    "{own}'s {field} did not rise: {after:?}"
+                );
+            }
+        }
+        for (key, value) in after
+            .iter()
+            .filter(|((k, f), _)| *k != own && k != "host" && f != "swap_max")
+        {
             assert_eq!(
-                Some(after),
-                kills_before.get(other).or(Some(&0)),
-                "{other} saw {own}'s OOM kill"
+                Some(value),
+                before.get(key).or(Some(&"0".to_owned())),
+                "{key:?} saw {own}'s bound"
             );
         }
         let unit_after = unit_facts();
