@@ -1069,6 +1069,11 @@ mod tests {
             longest < maknae_launch::forward::RUNNER_REPLY_WITHIN,
             "{longest:?} of lookups and frames is not inside the helper's reply bound"
         );
+        let unread = 3 * crate::admit::LOOKUP_BOUND;
+        assert!(
+            unread < maknae_launch::forward::RUNNER_WRITE_WITHIN,
+            "{unread:?} of lookups before the first read is not inside the helper's write bound"
+        );
     }
 
     #[test]

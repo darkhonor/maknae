@@ -1,6 +1,6 @@
 //! The rootful helper's target (#845): each admitted launch is handed to `maknae-tool-run` on its
 //! channel's runner socket, and the runner's exit frame ends the launch.
-use crate::serve::{read_blocking, LAUNCH_IO_TIMEOUT};
+use crate::serve::read_blocking;
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
 use maknae_io::Zeroizing;
 use maknae_launch_gate::LaunchInputs;
@@ -19,6 +19,8 @@ use tokio::task::JoinHandle;
 pub const RUNNER_STOP_WAIT: Duration = Duration::from_secs(30);
 /// The runner decides a connection with up to three bounded lookups before it reads a frame.
 pub const RUNNER_REPLY_WITHIN: Duration = Duration::from_secs(30);
+/// A write can wait on those same lookups when the frames outgrow the socket's buffer.
+pub const RUNNER_WRITE_WITHIN: Duration = RUNNER_REPLY_WITHIN;
 
 pub struct Forwarding {
     pub socket: PathBuf,
@@ -68,7 +70,7 @@ impl Forwarding {
     fn connect(&self) -> Result<UnixStream, Handed> {
         let stream = UnixStream::connect(&self.socket).map_err(Handed::Lost)?;
         stream
-            .set_write_timeout(Some(LAUNCH_IO_TIMEOUT))
+            .set_write_timeout(Some(RUNNER_WRITE_WITHIN))
             .map_err(Handed::Lost)?;
         stream
             .set_read_timeout(Some(RUNNER_REPLY_WITHIN))
@@ -446,6 +448,26 @@ mod tests {
             Forwarding::to_runner("/x".into(), said).reply_within,
             RUNNER_REPLY_WITHIN
         );
+    }
+
+    #[test]
+    fn a_write_to_the_runner_waits_out_its_admission_as_the_reply_does() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("run.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let f = Forwarding {
+            socket,
+            runner_uid: maknae_io::effective_uid(),
+            say: said,
+            stop_wait: RUNNER_STOP_WAIT,
+            reply_within: RUNNER_REPLY_WITHIN,
+        };
+        let Ok(s) = f.connect() else {
+            panic!("the runner socket was not connected");
+        };
+        assert_eq!(s.write_timeout().unwrap(), Some(RUNNER_WRITE_WITHIN));
+        assert_eq!(s.read_timeout().unwrap(), Some(RUNNER_REPLY_WITHIN));
+        assert_eq!(RUNNER_WRITE_WITHIN, RUNNER_REPLY_WITHIN);
     }
 
     #[tokio::test(flavor = "multi_thread")]
