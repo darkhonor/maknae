@@ -641,6 +641,9 @@ files = [
   # #845: the peer's SELinux context, from which the rootful tool's label is derived; a wrong
   # read labels the tool with another subject's user, role or level.
   "crates/maknae-sys/src/peersec.rs",
+  # #845: a rootful launch's child joins its cgroup before it execs; a defect runs a pull, Podman
+  # or the relay outside the caller's bound.
+  "crates/maknae-sys/src/spawn.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -1559,6 +1562,11 @@ why = "#811: the Landlock, seccomp and exec path of the confine entrypoint compi
 path = "crates/maknae-sys/src/peersec.rs"
 env_bound = "target_os:linux"
 why = "#845: the SO_PEERSEC getsockopt (ADR-0027 decision 11) compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "crates/maknae-sys/src/spawn.rs"
+env_bound = "target_os:linux"
+why = "#845: the pre_exec cgroup join (ADR-0027 decision 12) compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-sys/src/confine.rs"
