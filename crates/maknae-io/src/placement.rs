@@ -626,18 +626,26 @@ impl Placement {
     }
 
     /// As [`Placement::add_file`], but the file is left readable by its owner only (`0400`),
-    /// or by anyone (`0444`) in a placement for another owner.
+    /// or, in a placement for another owner, kept ours and readable by that owner's group
+    /// (`0440`).
     pub fn add_read_only_file(
         &mut self,
         rel: &Path,
         bytes: &[u8],
     ) -> Result<PathBuf, PlacementError> {
-        let mode = self.shared_mode(
-            NixMode::from_bits_truncate(0o400),
-            NixMode::from_bits_truncate(0o444),
-        );
+        let Some(owner) = self.owner() else {
+            return self.add(rel, |parent, name, at| {
+                write_file_mode(parent, name, bytes, at, NixMode::S_IRUSR)
+            });
+        };
         self.add(rel, |parent, name, at| {
-            write_file_mode(parent, name, bytes, at, mode)
+            let fd = written(parent, name, bytes, at, NixMode::from_bits_truncate(0o440))?;
+            nix::unistd::fchown(
+                fd.as_fd(),
+                None,
+                Some(nix::unistd::Gid::from_raw(owner.gid)),
+            )
+            .map_err(errno_at(at))
         })
     }
 
@@ -2048,7 +2056,7 @@ mod tests {
     }
 
     #[test]
-    fn an_owned_placements_shared_files_are_readable_by_all_and_writable_by_none() {
+    fn an_owned_placements_shared_files_are_readable_by_its_owner_and_writable_by_none() {
         let (_t, _a, owner, mut p) = owned_fixture();
         let ruleset = p
             .add_read_only_file(Path::new("confine"), b"sentinel-845-ruleset")
@@ -2057,8 +2065,10 @@ mod tests {
         let empty_dir = p.add_visible_dir(Path::new("empty.d")).unwrap();
         let config = p.add_dir(Path::new("config")).unwrap();
         let auth = p.add_file(Path::new("config/auth.json"), b"{}").unwrap();
+        assert_eq!(mode(&ruleset), 0o440);
+        assert_eq!(uid_of(&ruleset), crate::effective_uid());
+        assert_eq!(gid_of(&ruleset), owner.gid);
         for (path, want) in [
-            (&ruleset, 0o444),
             (&empty, 0o444),
             (&empty_dir, 0o555),
             (&config, 0o700),

@@ -5110,14 +5110,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rootful_env_file_is_root_owned_0400_and_ruleset_root_owned_0444() {
+    async fn rootful_env_file_is_root_owned_0400_and_ruleset_the_callers_group_0440() {
         let f = rootful_bench(94);
         let b = &f.b;
         let r = b.request(&proxied(), false);
         let _running = b.start(&r).await.unwrap();
         let (env, ruleset) = (b.dir().join("env"), b.dir().join(RULESET_FILE));
         assert!(kept(&env, f.owner) && mode_of(&env) == 0o400);
-        assert!(kept(&ruleset, f.owner) && mode_of(&ruleset) == 0o444);
+        let held = std::fs::symlink_metadata(&ruleset).unwrap();
+        assert_eq!(held.uid(), maknae_io::effective_uid());
+        assert_eq!(held.gid(), f.owner.gid);
+        assert_eq!(mode_of(&ruleset), 0o440);
         let identity = std::str::from_utf8(TOOL_IDENTITY).unwrap();
         let url = format!("http://maknae:{identity}@127.0.0.1:9798");
         assert_eq!(
