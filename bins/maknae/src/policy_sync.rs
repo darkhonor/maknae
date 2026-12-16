@@ -1881,6 +1881,7 @@ mod tests {
             "if systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket; then",
             "echo \"maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket\" >&2",
         ];
+        let runner_restore = "[ ! -e /var/lib/maknae-tool-run/sockets-enabled ] || systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket || echo \"maknae-launch: the runner sockets stay disabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket\" >&2";
         let mut section = "";
         let mut launch = false;
         for l in spec.lines() {
@@ -1908,7 +1909,9 @@ mod tests {
                     "maknae.spec {section}"
                 );
             }
-            let runner = launch && section == "%post" && runner_sockets.contains(&l.trim());
+            let runner = launch
+                && ((section == "%post" && runner_sockets.contains(&l.trim()))
+                    || (section == "%preun" && l.trim() == runner_restore));
             if scriptlet(section) && !runner {
                 assert!(
                     !(l.contains("systemctl") && (l.contains("enable") || l.contains("preset"))),
