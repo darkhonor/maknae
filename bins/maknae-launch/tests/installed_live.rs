@@ -1469,6 +1469,89 @@ mod rootful {
             .collect()
     }
 
+    fn bounds(launch: Option<&Ran>) -> BTreeMap<String, String> {
+        let c = caller();
+        let uid = c.uid.to_string();
+        let hex = launch.map(Ran::hex);
+        let mut args = vec!["bounds", c.aud.name(), &uid];
+        args.extend(hex.as_deref());
+        observe(&args)
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    }
+
+    fn oom_kills() -> BTreeMap<String, u64> {
+        observe(&["oom-kills"])
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .map(|(k, v)| (k.to_owned(), v.parse().unwrap()))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn one_uids_concurrent_launches_share_one_bound() {
+        let c = caller();
+        let own = format!("{}/{}", c.aud.name(), c.uid);
+        let unit_before = unit_facts();
+        let kills_before = oom_kills();
+        let hog = "touch running; (dd if=/dev/zero of=/dev/stdout bs=3072M count=1 \
+                   iflag=fullblock 2>/dev/null; echo $? > rc) | sleep 20";
+        let (_h1, first, one) = RLaunch::plain(hog).start().await;
+        let (_h2, second, two) = RLaunch::plain(hog).start().await;
+        one.wait_for("running").await;
+        two.wait_for("running").await;
+        let shared = bounds(None);
+        assert_eq!(
+            shared.get("memory.max").map(String::as_str),
+            Some("4294967296"),
+            "{shared:?}"
+        );
+        assert_eq!(ended(first).await, LaunchExit::Code(0));
+        assert_eq!(ended(second).await, LaunchExit::Code(0));
+        let rcs = [one.out("rc"), two.out("rc")];
+        eprintln!("the two 3 GiB allocations under one 4 GiB bound ended {rcs:?}");
+        assert!(
+            rcs.iter().any(|rc| rc == "137\n"),
+            "neither allocation was killed: {rcs:?}"
+        );
+        let kills_after = oom_kills();
+        eprintln!("oom_kill per uid cgroup: before {kills_before:?}, after {kills_after:?}");
+        assert!(
+            kills_after.get(&own) > kills_before.get(&own).or(Some(&0)),
+            "{own} saw no OOM kill: {kills_after:?}"
+        );
+        for (other, after) in kills_after.iter().filter(|(k, _)| **k != own) {
+            assert_eq!(
+                Some(after),
+                kills_before.get(other).or(Some(&0)),
+                "{other} saw {own}'s OOM kill"
+            );
+        }
+        let unit_after = unit_facts();
+        assert_eq!(
+            unit_after.get("active").map(String::as_str),
+            Some("active"),
+            "{unit_after:?}"
+        );
+        assert_eq!(
+            unit_after.get("pid"),
+            unit_before.get("pid"),
+            "{unit_after:?}"
+        );
+        assert_eq!(unit_after.get("restarts"), unit_before.get("restarts"));
+        let (exit, _) = RLaunch::plain("exit 0").run().await;
+        assert_eq!(
+            exit,
+            LaunchExit::Code(0),
+            "a launch after the shared OOM kill"
+        );
+        one.assert_gone();
+        two.assert_gone();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
     async fn a_launchs_oom_kill_leaves_the_runner_and_its_other_launches_running() {
@@ -1477,16 +1560,18 @@ mod rootful {
             .start()
             .await;
         held.wait_for("running").await;
-        let bounds = observe(&["bounds", caller().aud.name(), &held.hex()]);
-        for want in [
-            "memory.max 4294967296",
-            "cpu.max 200000 100000",
-            "pids.max 4096",
-        ] {
-            assert!(
-                bounds.lines().any(|l| l == want),
-                "{want} is not in:\n{bounds}"
-            );
+        for bounds in [bounds(Some(&held)), bounds(None)] {
+            for (file, want) in [
+                ("memory.max", "4294967296"),
+                ("cpu.max", "200000 100000"),
+                ("pids.max", "4096"),
+            ] {
+                assert_eq!(
+                    bounds.get(file).map(String::as_str),
+                    Some(want),
+                    "{bounds:?}"
+                );
+            }
         }
         let (exit, hog) =
             RLaunch::plain("dd if=/dev/zero of=/dev/null bs=256M count=1; echo $? > rc")
@@ -1533,7 +1618,13 @@ mod rootful {
         let launch = RLaunch::plain("echo ran > out; ls > listed");
         let ws = launch.ws.clone();
         let (_h, launched, ran) = launch.start().await;
-        observe(&["await-enabled", caller().aud.name(), &ran.hex()]);
+        let c = caller();
+        observe(&[
+            "await-enabled",
+            c.aud.name(),
+            &c.uid.to_string(),
+            &ran.hex(),
+        ]);
         let aside = ws.with_extension("aside");
         fs::rename(&ws, &aside).unwrap();
         std::os::unix::fs::symlink(&target, &ws).unwrap();

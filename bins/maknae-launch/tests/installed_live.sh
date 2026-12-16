@@ -423,7 +423,7 @@ case "${1:-}" in
     for pair in "run-dir:/run/maknae-tool-run/$2/$3/$4" "launch-root:/var/lib/maknae-tool-run/$2/$3/launches/$4"; do
       if [ -e "${pair#*:}" ]; then echo "${pair%%:*} present"; else echo "${pair%%:*} absent"; fi
     done
-    cg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/launches/$4"
+    cg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/launches/$3/$4"
     if [ -d "$cg" ]; then
       echo "cgroup present"
       procs="$(find "$cg" -name cgroup.procs -exec cat {} + | tr '\n' ' ')"
@@ -432,8 +432,8 @@ case "${1:-}" in
       echo "cgroup absent"; echo "processes none"
     fi ;;
   await-enabled)
-    unit="$(aud "$2")"; [[ "${3:-}" =~ ^[0-9a-f]{32}$ ]] || fail "not an invocation: ${3:-}"
-    cg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/launches/$3"
+    unit="$(aud "$2")"; caller_uid "$3"; [[ "${4:-}" =~ ^[0-9a-f]{32}$ ]] || fail "not an invocation: ${4:-}"
+    cg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/launches/$3/$4"
     end=$((SECONDS + 60))
     until [ -s "$cg/cgroup.subtree_control" ] || [ -n "$(cat "$cg/cgroup.subtree_control" 2>/dev/null)" ]; do
       [ "$SECONDS" -lt "$end" ] || fail "$cg never enabled its controllers"
@@ -510,9 +510,20 @@ except OSError as e:
     fi
     wait "$ran" ;;
   bounds)
-    unit="$(aud "$2")"; [[ "${3:-}" =~ ^[0-9a-f]{32}$ ]] || fail "not an invocation: ${3:-}"
+    unit="$(aud "$2")"; caller_uid "$3"
     cg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/launches/$3"
-    for f in memory.max cpu.max pids.max; do echo "$f $(cat "$cg/$f")"; done ;;
+    if [ -n "${4:-}" ]; then [[ "$4" =~ ^[0-9a-f]{32}$ ]] || fail "not an invocation: $4"; cg="$cg/$4"; fi
+    for f in memory.max cpu.max pids.max; do echo "$f $(cat "$cg/$f")"; done
+    echo "oom_kill $(awk '$1 == "oom_kill" { print $2 }' "$cg/memory.events")" ;;
+  oom-kills)
+    for a in people agents; do
+      top="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$(aud "$a")")/launches"
+      [ -d "$top" ] || continue
+      for cg in "$top"/*/; do
+        [ -f "$cg/memory.events" ] || continue
+        echo "$a/$(basename "$cg") $(awk '$1 == "oom_kill" { print $2 }' "$cg/memory.events")"
+      done
+    done ;;
   unit)
     unit="$(aud "$2")"
     echo "pid $(systemctl show -p MainPID --value "$unit")"
