@@ -12,8 +12,8 @@ use maknae_io::{Anchor, AnchorRequired, StrategyPref};
 use maknae_launch::boot::{self, CONTROLLERS};
 use maknae_launch::podman::conf::SpawnDirs;
 use maknae_launch::podman::layout::{
-    relay_context, AudienceTrees, LaunchStore, PullLock, Relays, RootfulLayout, SocketLabel,
-    LAUNCHES_CGROUP, RUNNER_LEAF,
+    relay_context, uid_cgroup, AudienceTrees, LaunchStore, PullLock, Relays, RootfulLayout,
+    SocketLabel, LAUNCHES_CGROUP, RUNNER_LEAF,
 };
 use maknae_launch::podman::render::TOOL_RUN_LABEL;
 use maknae_launch::podman::runtime::{self, RuntimeRefusal};
@@ -282,9 +282,9 @@ pub fn rm_spec(
     }
 }
 
-/// Kills what a previous run left in the launches cgroup, has root's Podman forget each launch's
-/// containers, then unlinks the per-launch state and zeroes and unlinks every runtime directory
-/// under each uid.
+/// Kills and removes each uid's cgroup a previous run left in the launches cgroup, has root's
+/// Podman forget each launch's containers, then unlinks the per-launch state and zeroes and
+/// unlinks every runtime directory under each uid.
 /// Only this audience's trees are walked, and only root-owned directories in them.
 pub async fn sweep(
     exec: &dyn Exec,
@@ -439,8 +439,17 @@ pub fn targets(
             locks.for_uid(caller.uid),
         )
         .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Podman::on(host.clone(), layout, site()))
-            as Arc<dyn maknae_launch::target::Target>)
+        let uid = uid_cgroup(&*host.cgroup, caller.uid).map_err(|e| {
+            format!(
+                "uid {}'s launches cgroup cannot be bounded: {e}",
+                caller.uid
+            )
+        })?;
+        let host = PodmanHost {
+            cgroup: Arc::from(uid),
+            ..host.clone()
+        };
+        Ok(Arc::new(Podman::on(host, layout, site())) as Arc<dyn maknae_launch::target::Target>)
     })
 }
 
@@ -612,6 +621,7 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
 mod tests {
     use super::*;
     use maknae_io::cgroup::{CgroupCall, CgroupOp, RecordingCgroup};
+    use maknae_launch::podman::layout::LAUNCH_LIMITS;
     use maknae_launch::podman::seam::{ExecOutput, RecordingExec, FAKE_PID};
     use std::os::unix::fs::PermissionsExt;
 
@@ -942,7 +952,7 @@ mod tests {
         let p = planted();
         let exec = answering();
         let launches = RecordingCgroup::new(&format!("{UNIT}/launches"));
-        launches.set_children(&[INV]);
+        launches.set_children(&[&ANN.to_string()]);
         let warnings = sweep(&exec, &launches, &p.trees(Audience::People), &dirs()).await;
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
@@ -992,7 +1002,7 @@ mod tests {
         assert!(p.uid_state("people").join("images/kept").exists());
         assert!(p.run.join("people").join(PROBE).exists());
         let calls = launches.calls();
-        let stray = format!("{UNIT}/launches/{INV}");
+        let stray = format!("{UNIT}/launches/{ANN}");
         let kill = calls
             .iter()
             .position(|c| *c == CgroupCall::Kill(stray.clone()));
@@ -1383,10 +1393,11 @@ mod tests {
     fn a_launch_target_is_built_in_its_callers_own_trees() {
         let p = planted();
         let exec: Arc<dyn Exec> = Arc::new(RecordingExec::new(|_| unreachable!()));
+        let launches = RecordingCgroup::new("l");
         let host = PodmanHost {
             exec,
             proc: Arc::new(maknae_launch::podman::target::RecordingProc::default()),
-            cgroup: Arc::new(RecordingCgroup::new("l")),
+            cgroup: Arc::new(launches.clone()),
             runtime: maknae_config::RuntimePaths::default(),
             drop_ins: p.at.join("d"),
             root_owner: 0,
@@ -1412,6 +1423,10 @@ mod tests {
             label: Vec::new(),
         };
         assert!(built(&caller(bob)).is_ok());
+        let uid = format!("l/{bob}");
+        assert!(launches
+            .calls()
+            .contains(&CgroupCall::Limit(uid.clone(), LAUNCH_LIMITS)));
         for made in ["launches", "images", "volumes"] {
             assert!(
                 p.uid_state("people")
@@ -1423,6 +1438,9 @@ mod tests {
         }
         std::fs::write(p.state.join("people").join((bob + 1).to_string()), b"").unwrap();
         assert!(built(&caller(bob + 1)).is_err());
+        launches.fail(CgroupOp::Limit);
+        assert!(built(&caller(bob)).is_err());
+        assert!(!launches.calls().contains(&CgroupCall::RemoveSubtree(uid)));
     }
 
     #[test]

@@ -36,14 +36,24 @@ pub const LAUNCHES_CGROUP: &str = "launches";
 pub const RELAY_SOCKET_TYPE: &str = "maknae_tool_relay_sock_t";
 pub const IMAGES: &str = "images";
 pub const PULL_CGROUP: &str = "pull";
-/// The helper unit's `MemoryMax=4G`, `CPUQuota=200%` and `TasksMax=4096`, on each rootful
-/// launch's own cgroup.
+/// The helper unit's `MemoryMax=4G`, `CPUQuota=200%` and `TasksMax=4096`, on each uid's
+/// rootful launches together and on each of them.
 pub const LAUNCH_LIMITS: Limits = Limits {
     memory_bytes: 4 << 30,
     cpu_quota_us: 200_000,
     cpu_period_us: 100_000,
     pids: 4096,
 };
+
+/// `launches/<uid>`, bounded by [`LAUNCH_LIMITS`] over every launch of the uid. It is never
+/// removed while the runner runs, so no launch is made beneath one being removed; the start-up
+/// sweep removes it.
+pub fn uid_cgroup(launches: &dyn CgroupOps, uid: u32) -> io::Result<Box<dyn CgroupOps>> {
+    let made = launches.child(&uid.to_string())?;
+    made.limit(&LAUNCH_LIMITS)?;
+    made.enable_controllers(&crate::boot::CONTROLLERS)?;
+    Ok(made)
+}
 
 pub struct LaunchDirs {
     pub run: Placement,
@@ -605,5 +615,59 @@ impl LaunchLayout for RootfulLayout {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boot::CONTROLLERS;
+    use maknae_io::cgroup::{CgroupCall, CgroupOp, RecordingCgroup};
+
+    #[test]
+    fn a_uids_launches_share_one_bounded_cgroup_that_holds_no_process() {
+        let launches = RecordingCgroup::new("/r.service/launches");
+        let uid = uid_cgroup(&launches, 1001).unwrap();
+        let at = "/r.service/launches/1001".to_owned();
+        assert_eq!(uid.relative(), at);
+        assert_eq!(
+            launches.calls(),
+            [
+                CgroupCall::Child(at.clone()),
+                CgroupCall::Limit(at.clone(), LAUNCH_LIMITS),
+                CgroupCall::Enable(
+                    at.clone(),
+                    CONTROLLERS.iter().map(|c| (*c).to_owned()).collect()
+                ),
+            ]
+        );
+        uid_cgroup(&launches, 1001).unwrap();
+        assert_eq!(
+            launches
+                .calls()
+                .iter()
+                .filter(|c| **c == CgroupCall::Limit(at.clone(), LAUNCH_LIMITS))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_uid_cgroup_that_cannot_be_bounded_refuses_and_is_left_in_place() {
+        for op in [CgroupOp::Child, CgroupOp::Limit, CgroupOp::Enable] {
+            let launches = RecordingCgroup::new("/r.service/launches");
+            launches.fail(op);
+            assert!(uid_cgroup(&launches, 1001).is_err(), "{op:?}");
+            let calls = launches.calls();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| matches!(c, CgroupCall::RemoveSubtree(_) | CgroupCall::Kill(_))),
+                "{op:?}: {calls:?}"
+            );
+            if op == CgroupOp::Limit {
+                assert!(!calls.iter().any(|c| matches!(c, CgroupCall::Enable(..))));
+            }
+        }
     }
 }
