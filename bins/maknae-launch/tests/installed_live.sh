@@ -170,7 +170,8 @@ rule_active() {
 
 # stdin: audit records. Fails on a denial that touches a maknae type unless $1 dontaudits
 # exactly that source, target, class and permission, or it is the direct-connection probe's
-# refusal: a tool's own tcp_socket bind or name_connect.
+# refusal: a tool's own tcp_socket bind or name_connect, or the swapped workspace's symlink
+# the runner is refused.
 avc_check() {
   local pol="$1" fail=0 line st tt cls perms p rule out l
   while IFS= read -r line; do
@@ -194,6 +195,11 @@ avc_check() {
     for p in $perms; do
       if [ "$st $cls" = "maknae_tool_t tcp_socket" ] && { [ "$p" = bind ] || [ "$p" = name_connect ]; }; then
         echo "probe: $st $tt:$cls $p"
+        continue
+      fi
+      if [ "$st $cls $p" = "maknae_tool_run_t lnk_file read" ] && { [ "$tt" = user_home_t ] || [ "$tt" = maknae_agent_home_t ]; } \
+        && [[ "$line" =~ \ name=\"[0-9a-f]{32}\"\  ]]; then
+        echo "swap: $st $tt:$cls $p"
         continue
       fi
       out="$(sesearch "$pol" --dontaudit -s "$st" -t "$tt" -c "$cls" -p "$p" 2>&1)" || {
@@ -417,6 +423,13 @@ case "${1:-}" in
     else
       echo "cgroup absent"; echo "processes none"
     fi ;;
+  await-enabled)
+    unit="$(aud "$2")"; [[ "${3:-}" =~ ^[0-9a-f]{32}$ ]] || fail "not an invocation: ${3:-}"
+    cg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/launches/$3"
+    end=$((SECONDS + 60))
+    until [ -s "$cg/cgroup.subtree_control" ] || [ -n "$(cat "$cg/cgroup.subtree_control" 2>/dev/null)" ]; do
+      [ "$SECONDS" -lt "$end" ] || fail "$cg never enabled its controllers"
+    done ;;
   relays)
     caller_uid "$2"
     left="$(pgrep -u "$2" -a -f 'maknae-confine|maknae-launch relay' || :)"

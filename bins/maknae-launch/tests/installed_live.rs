@@ -1373,19 +1373,19 @@ mod rootful {
         let launch = RLaunch::plain("echo ran > out; ls > listed");
         let ws = launch.ws.clone();
         let (_h, launched, ran) = launch.start().await;
+        observe(&["await-enabled", caller().aud.name(), &ran.hex()]);
         let aside = ws.with_extension("aside");
         fs::rename(&ws, &aside).unwrap();
         std::os::unix::fs::symlink(&target, &ws).unwrap();
         let exit = ended(launched).await;
         fs::remove_file(&ws).unwrap();
         fs::rename(&aside, &ws).unwrap();
-        assert!(
-            matches!(
-                exit,
-                LaunchExit::NotStarted(LaunchRefusalCode::Mount | LaunchRefusalCode::Render)
-            ),
-            "{exit:?}"
-        );
+        eprintln!("the swapped launch ended {exit:?}");
+        let refused_by = match fs::read_to_string("/sys/fs/selinux/enforce").as_deref() {
+            Ok("1") => LaunchRefusalCode::Runtime,
+            _ => LaunchRefusalCode::Mount,
+        };
+        assert_eq!(exit, LaunchExit::NotStarted(refused_by));
         assert_eq!(ran.out("out"), "");
         let foreign = observe(&["foreign"]);
         assert_eq!(
@@ -1563,6 +1563,20 @@ mod rootful {
         h.stop_all().await;
         assert_eq!(ended(launched).await, LaunchExit::Stopped);
         ran.assert_gone();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "holds MAKNAE_845_HOLD launches open, for timing the runner's start sweep"]
+    async fn held_launches_for_the_sweep_timing() {
+        let Ok(n) = std::env::var("MAKNAE_845_HOLD") else {
+            return;
+        };
+        let mut held = Vec::new();
+        for _ in 0..n.parse::<usize>().unwrap() {
+            held.push(RLaunch::new(VIA_PROXY, "exec sleep 600").start().await);
+        }
+        println!("HELD {}", held.len());
+        tokio::time::sleep(Duration::from_secs(600)).await;
     }
 
     #[test]
