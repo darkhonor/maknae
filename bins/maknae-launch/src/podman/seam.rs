@@ -393,6 +393,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn placing_names_its_cgroup_on_every_spawn_and_run() {
+        let exec = Arc::new(RecordingExec::new(|_| Ok(ExecOutput::default())));
+        let placing = Placing {
+            exec: Arc::clone(&exec) as Arc<dyn Exec>,
+            cgroup: "sentinel-845/podman".into(),
+        };
+        placing.output(spec("output"), Limited(())).await.unwrap();
+        placing.spawn(spec("spawn")).unwrap();
+        placing.spawn_reporting(spec("reporting")).unwrap();
+        let (given, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        placing
+            .spawn_reporting_from(spec("from"), given.into())
+            .unwrap();
+        let seen: Vec<_> = exec
+            .calls()
+            .into_iter()
+            .map(|s| (s.args[0].to_string_lossy().into_owned(), s.cgroup))
+            .collect();
+        let placed = Some("sentinel-845/podman".to_owned());
+        assert_eq!(
+            seen,
+            ["output", "spawn", "reporting", "from"].map(|a| (a.to_owned(), placed.clone()))
+        );
+    }
+
+    #[tokio::test]
     async fn the_recording_exec_records_and_answers() {
         let exec = RecordingExec::new(|s| match s.args[0].to_str() {
             Some("ok") => Ok(ExecOutput {
