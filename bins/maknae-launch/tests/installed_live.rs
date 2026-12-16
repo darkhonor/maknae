@@ -1580,24 +1580,26 @@ mod rootful {
             count(&after, &own, "local_max") > count(&before, &own, "local_max"),
             "{own}'s own bound was never reached: {after:?}"
         );
-        let swaps = count(&after, "host", "swap_total") > 0
-            && after
+        assert_eq!(
+            after
                 .get(&(own.clone(), "swap_max".to_owned()))
-                .map(String::as_str)
-                != Some("0");
-        if swaps {
-            eprintln!("the host swaps and {own} may, so the bound reclaimed instead of killing");
-        } else {
+                .map(String::as_str),
+            Some("0"),
+            "{own} may not swap"
+        );
+        eprintln!(
+            "the host's swap is {} kB",
+            count(&after, "host", "swap_total")
+        );
+        assert!(
+            rcs.iter().any(|rc| rc == "137\n"),
+            "neither allocation was killed: {rcs:?}"
+        );
+        for field in ["local_oom", "oom_kill"] {
             assert!(
-                rcs.iter().any(|rc| rc == "137\n"),
-                "neither allocation was killed: {rcs:?}"
+                count(&after, &own, field) > count(&before, &own, field),
+                "{own}'s {field} did not rise: {after:?}"
             );
-            for field in ["local_oom", "oom_kill"] {
-                assert!(
-                    count(&after, &own, field) > count(&before, &own, field),
-                    "{own}'s {field} did not rise: {after:?}"
-                );
-            }
         }
         for (key, value) in after
             .iter()
@@ -1642,6 +1644,7 @@ mod rootful {
         for bounds in [bounds(Some(&held)), bounds(None)] {
             for (file, want) in [
                 ("memory.max", "4294967296"),
+                ("memory.swap.max", "0"),
                 ("cpu.max", "200000 100000"),
                 ("pids.max", "4096"),
             ] {
@@ -1652,6 +1655,11 @@ mod rootful {
                 );
             }
         }
+        assert_eq!(
+            observe(&["helper-swap", caller().aud.name()]).trim(),
+            "0",
+            "the helper's unit applied MemorySwapMax=0"
+        );
         let (exit, hog) =
             RLaunch::plain("dd if=/dev/zero of=/dev/null bs=256M count=1; echo $? > rc")
                 .with("resources.memory", s("64Mi"))

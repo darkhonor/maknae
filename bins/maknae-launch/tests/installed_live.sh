@@ -513,7 +513,7 @@ except OSError as e:
     unit="$(aud "$2")"; caller_uid "$3"
     cg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/launches/$3"
     if [ -n "${4:-}" ]; then [[ "$4" =~ ^[0-9a-f]{32}$ ]] || fail "not an invocation: $4"; cg="$cg/$4"; fi
-    for f in memory.max cpu.max pids.max; do echo "$f $(cat "$cg/$f")"; done
+    for f in memory.max memory.swap.max cpu.max pids.max; do echo "$f $(cat "$cg/$f")"; done
     echo "oom_kill $(awk '$1 == "oom_kill" { print $2 }' "$cg/memory.events")" ;;
   uid-events)
     echo "host swap_total $(awk '$1 == "SwapTotal:" { print $2 }' /proc/meminfo)"
@@ -567,6 +567,9 @@ while time.monotonic() < until:
         print("%s\t%s\t%s\t%s\t%s" % (cg, comm, rss, threads, args[:400]), flush=True)
     time.sleep(0.01)
 ' "$main" "$3" ;;
+  helper-swap)
+    aud "$2" >/dev/null; cg="$(helper_cg "$2")"; [ -n "$cg" ] || fail "the $2 helper has no cgroup"
+    cat "/sys/fs/cgroup$cg/memory.swap.max" ;;
   unit)
     unit="$(aud "$2")"
     echo "pid $(systemctl show -p MainPID --value "$unit")"
