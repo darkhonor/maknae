@@ -58,7 +58,7 @@ pub enum BootError {
     PersonConfig(PathBuf, String),
     Runtime(RuntimeRefusal),
     Cgroup(io::Error),
-    Swap(String),
+    Swap(Swap),
     ProbeDir(PlacementError),
     Sweep(IoError),
     Dir(&'static str, IoError),
@@ -134,9 +134,13 @@ impl std::fmt::Display for BootError {
                 f,
                 "the helper's cgroup cannot be set up ({e}); run it as a systemd service with Delegate=yes on a cgroup v2 host"
             ),
-            BootError::Swap(why) => write!(
+            BootError::Swap(Swap::Shown(shown)) => write!(
                 f,
-                "the helper's unit lets its launches swap ({why}); its unit sets MemorySwapMax=0, which this host's systemd or kernel did not apply"
+                "the helper's unit lets its launches swap (memory.swap.max is {shown:?}); its unit sets MemorySwapMax=0, which this host's systemd or kernel did not apply"
+            ),
+            BootError::Swap(Swap::Unread(e)) => write!(
+                f,
+                "the helper's unit's memory.swap.max cannot be read ({e}); without swap accounting nothing shows that its launches cannot swap"
             ),
             BootError::ProbeDir(e) => write!(
                 f,
@@ -257,13 +261,18 @@ pub fn cgroups_beside(own: &dyn CgroupOps, leaf: &str) -> Result<(), BootError> 
 }
 
 /// The unit's `MemorySwapMax=0` holds in its cgroup, so no launch beneath it can swap.
-pub fn no_swap(own: &dyn CgroupOps) -> Result<(), BootError> {
+/// Why a unit's cgroup does not show `memory.swap.max` as 0.
+#[derive(Debug)]
+pub enum Swap {
+    Shown(String),
+    Unread(io::Error),
+}
+
+pub fn no_swap(own: &dyn CgroupOps) -> Result<(), Swap> {
     match own.swap_max() {
         Ok(shown) if shown == "0" => Ok(()),
-        Ok(shown) => Err(BootError::Swap(format!("memory.swap.max is {shown:?}"))),
-        Err(e) => Err(BootError::Swap(format!(
-            "memory.swap.max cannot be read: {e}"
-        ))),
+        Ok(shown) => Err(Swap::Shown(shown)),
+        Err(e) => Err(Swap::Unread(e)),
     }
 }
 
@@ -421,7 +430,7 @@ async fn rootless(
     runtime::user_namespaces(host.user_namespaces).map_err(BootError::Runtime)?;
     runtime::runtime_paths(&site.runtime, host.root_owner, host.keys_from)
         .map_err(BootError::Runtime)?;
-    no_swap(host.own)?;
+    no_swap(host.own).map_err(BootError::Swap)?;
     cgroups(host.own)?;
     let made = probe_dir(runtime_dir, &site.runtime)?;
     let drop_ins = runtime::DropIns {
@@ -2219,8 +2228,17 @@ mod tests {
             .await
             .unwrap_err();
             let said = refused.to_string();
-            assert!(matches!(refused, BootError::Swap(_)), "{shown:?}: {said}");
-            assert!(said.contains("MemorySwapMax=0"), "{said}");
+            match (&refused, fails) {
+                (BootError::Swap(Swap::Unread(_)), true) => {
+                    assert!(said.contains("memory.swap.max cannot be read"), "{said}");
+                    assert!(!said.contains("lets its launches swap"), "{said}");
+                }
+                (BootError::Swap(Swap::Shown(seen)), false) => {
+                    assert_eq!(seen, shown);
+                    assert!(said.contains("MemorySwapMax=0"), "{said}");
+                }
+                _ => panic!("{shown:?}: {said}"),
+            }
             untouched(&exec, &own, &dir, &launches);
         }
     }

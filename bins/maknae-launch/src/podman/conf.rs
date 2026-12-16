@@ -152,7 +152,7 @@ fn engine_conf(paths: &RuntimePaths, image_copy_tmp_dir: &str) -> String {
 
 pub fn storage_conf(roots: &Roots) -> String {
     format!(
-        "[storage]\ndriver = \"overlay\"\ngraphroot = {}\nrunroot = {}\n",
+        "[storage]\ndriver = \"overlay\"\ngraphroot = {}\nrunroot = {}\ntransient_store = true\n",
         path_str(&roots.root),
         path_str(&roots.runroot),
     )
@@ -502,13 +502,15 @@ mod tests {
     }
 
     #[test]
-    fn storage_conf_names_the_launch_root_and_no_additional_store() {
+    fn storage_conf_names_the_launch_root_keeps_container_state_in_the_runroot_and_no_additional_store(
+    ) {
         let text = storage_conf(&layout());
         assert_eq!(
             text,
             "[storage]\ndriver = \"overlay\"\n\
              graphroot = \"/run/maknae-launch/1000/l-1/root\"\n\
-             runroot = \"/run/maknae-launch/1000/l-1/runroot\"\n"
+             runroot = \"/run/maknae-launch/1000/l-1/runroot\"\n\
+             transient_store = true\n"
         );
         assert!(!text.contains("additionalimagestore"));
         assert!(!text.contains("/var/lib/maknae-launch/1000/storage"));

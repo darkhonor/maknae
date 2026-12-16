@@ -13,7 +13,7 @@ use maknae_launch::boot::{self, CONTROLLERS};
 use maknae_launch::podman::conf::SpawnDirs;
 use maknae_launch::podman::layout::{
     relay_context, uid_cgroup, AudienceTrees, LaunchStore, PullLock, Relays, RootfulLayout,
-    SocketLabel, LAUNCHES_CGROUP, RUNNER_LEAF,
+    SocketLabel, KEPT_CLEARED, LAUNCHES_CGROUP, RUNNER_LEAF,
 };
 use maknae_launch::podman::render::TOOL_RUN_LABEL;
 use maknae_launch::podman::runtime::{self, RuntimeRefusal};
@@ -228,10 +228,48 @@ fn children(dir: &Path) -> Result<(Anchor, Vec<String>), String> {
     Ok((anchor, names))
 }
 
-/// Clears each child of `dir`; one named in `kept` loses only what was placed in it.
+/// The launches of one uid whose stores the sweep keeps.
+#[derive(Default)]
+enum Kept {
+    #[default]
+    None,
+    Named(BTreeSet<String>),
+    /// The uid's launches could not be listed, so every one of its launch directories is kept.
+    All,
+}
+
+impl Kept {
+    fn holds(&self, name: &str) -> bool {
+        match self {
+            Kept::None => false,
+            Kept::Named(names) => names.contains(name),
+            Kept::All => true,
+        }
+    }
+}
+
+/// Podman's records of a launch's containers in its root, which a build before
+/// `transient_store` wrote with the tool's environment; zeroed before the root is unlinked.
+pub const STATE_RECORDS: [&str; 4] = [
+    "root/db.sql",
+    "root/bolt_state.db",
+    "root/libpod",
+    "root/overlay-containers",
+];
+
+fn remove_state(mut held: Placement) -> WipeReport {
+    let mut report = held.clear(&STATE_RECORDS);
+    let removed = held.remove();
+    report.files += removed.files;
+    report.dirs += removed.dirs;
+    report.failed.extend(removed.failed);
+    report
+}
+
+/// Clears each child of `dir`; one `kept` holds loses only what [`KEPT_CLEARED`] names.
 fn clear_children(
     dir: &Path,
-    kept: &BTreeSet<String>,
+    kept: &Kept,
     clear: fn(Placement) -> WipeReport,
     warnings: &mut Vec<String>,
 ) {
@@ -242,9 +280,13 @@ fn clear_children(
     for name in names {
         let at = dir.join(&name);
         match adopt(&anchor, &name) {
-            Ok(held) => {
-                let left = match kept.contains(&name) {
-                    true => held.clear_placed(),
+            Ok(mut held) => {
+                let left = match kept.holds(&name) {
+                    true => {
+                        let left = held.clear(&KEPT_CLEARED);
+                        held.release();
+                        left
+                    }
                     false => clear(held),
                 }
                 .failed;
@@ -337,7 +379,7 @@ pub async fn sweep(
     }
     let killed: Vec<&dyn CgroupOps> = stray.iter().map(|c| &**c).collect();
     drained(&killed).await;
-    let mut kept: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    let mut kept: BTreeMap<u32, Kept> = BTreeMap::new();
     for (uid, uid_state) in uids(&trees.state_path) {
         let uid_run = trees.run_path.join(uid.to_string());
         let launches_dir = uid_state.join(boot::LAUNCHES);
@@ -345,10 +387,11 @@ pub async fn sweep(
             Ok((_, names)) => names,
             Err(why) => {
                 warnings.push(why);
+                kept.insert(uid, Kept::All);
                 continue;
             }
         };
-        let uid_kept = kept.entry(uid).or_default();
+        let mut uid_kept = BTreeSet::new();
         for inv in &names {
             let rm = rm_spec(trees.audience, &uid_state, &uid_run, inv, dirs);
             if let Err(failed) = rm_retried(exec, rm).await {
@@ -359,7 +402,13 @@ pub async fn sweep(
                 uid_kept.insert(inv.clone());
             }
         }
-        clear_children(&launches_dir, uid_kept, Placement::remove, &mut warnings);
+        clear_children(
+            &launches_dir,
+            &Kept::Named(uid_kept.clone()),
+            remove_state,
+            &mut warnings,
+        );
+        kept.insert(uid, Kept::Named(uid_kept));
     }
     for (uid, uid_run) in uids(&trees.run_path) {
         let uid_kept = kept.remove(&uid).unwrap_or_default();
@@ -400,11 +449,14 @@ pub async fn prepare(
     let site = checks.site;
     runtime::runtime_paths(&site.runtime, checks.root_owner, checks.keys_from).map_err(refused)?;
     boot::no_swap(checks.own).map_err(|e| match e {
-        boot::BootError::Swap(why) => format!(
-            "the runner's unit lets what it writes swap ({why}); its unit sets MemorySwapMax=0, \
-             which this host's systemd or kernel did not apply"
+        boot::Swap::Shown(shown) => format!(
+            "the runner's unit lets what it writes swap (memory.swap.max is {shown:?}); its unit \
+             sets MemorySwapMax=0, which this host's systemd or kernel did not apply"
         ),
-        e => e.to_string(),
+        boot::Swap::Unread(e) => format!(
+            "the runner's unit's memory.swap.max cannot be read ({e}); without swap accounting \
+             nothing shows that what the runner writes cannot swap"
+        ),
     })?;
     let run = trees.run_path.display();
     match (checks.tmpfs)(&trees.run) {
@@ -647,7 +699,7 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
         label: peer_label(selinux, audience),
         locks: Arc::new(maknae_io::RamLocks::process().clone()),
         receive: maknae_io::credential::LaunchCredentials::receive,
-        say: |line| eprintln!("{line}"),
+        say: Arc::new(|line: &str| eprintln!("{line}")),
         pre_read: crate::serve::PRE_READ_WITHIN,
     });
     let listener = listenfd::ListenFd::from_env()
@@ -1115,7 +1167,12 @@ mod tests {
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[0].starts_with("the launches cgroup cannot be listed: "));
         assert!(warnings[1].starts_with(&format!("{} cannot be swept: ", other_writable.display())));
-        assert!(!p.uid_run("people").join(INV).exists());
+        let run = p.uid_run("people").join(INV);
+        assert!(
+            run.join("runroot").exists(),
+            "a store the sweep could not list is kept"
+        );
+        assert!(!run.join("env").exists());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1236,9 +1293,25 @@ mod tests {
         std::os::unix::fs::symlink(&outside, layer.with_file_name("planted")).unwrap();
         let env_link = p.at.join("env-link");
         std::fs::hard_link(p.uid_run("people").join(INV).join("env"), &env_link).unwrap();
+        let root = layer.parent().unwrap().parent().unwrap();
+        let userdata = root.join("overlay-containers/c1/userdata");
+        std::fs::create_dir_all(&userdata).unwrap();
+        let records = [root.join("db.sql"), userdata.join("config.json")];
+        let open: Vec<std::fs::File> = records
+            .iter()
+            .map(|r| {
+                std::fs::write(r, b"GH_TOKEN=sentinel-845-record").unwrap();
+                std::fs::File::open(r).unwrap()
+            })
+            .collect();
         let launches = RecordingCgroup::new("l");
         let warnings = sweep(&answering(), &launches, &p.trees(Audience::People), &dirs()).await;
         assert!(!p.uid_state("people").join("launches").join(INV).exists());
+        for (mut f, r) in open.into_iter().zip(&records) {
+            let mut seen = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut seen).unwrap();
+            assert!(seen.iter().all(|b| *b == 0), "{r:?} was not zeroed");
+        }
         assert_eq!(std::fs::read(&layer_link).unwrap(), b"sentinel-845-layer");
         assert_eq!(std::fs::read(outside.join("kept")).unwrap(), b"kept");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -1458,7 +1531,12 @@ mod tests {
         let s = starting();
         s.own.fail(CgroupOp::SwapMax);
         let why = s.prepare().await.err().unwrap();
-        assert!(why.contains("memory.swap.max cannot be read"), "{why}");
+        assert!(
+            why.starts_with("the runner's unit's memory.swap.max cannot be read (")
+                && why.contains("injected cgroup failure")
+                && !why.contains("lets what it writes swap"),
+            "{why}"
+        );
         assert!(s.own.calls().is_empty());
         refused(&s);
 

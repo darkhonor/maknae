@@ -56,6 +56,17 @@ pub fn uid_cgroup(launches: &dyn CgroupOps, uid: u32) -> io::Result<Box<dyn Cgro
     Ok(made)
 }
 
+/// What a kept launch directory loses: the placed files and the registry logins a pull wrote.
+pub const KEPT_CLEARED: [&str; 7] = [
+    maknae_io::placement::PLACED[0],
+    maknae_io::placement::PLACED[1],
+    maknae_io::placement::PLACED[2],
+    maknae_io::placement::PLACED[3],
+    maknae_io::placement::PLACED[4],
+    "config/auth.json",
+    "config/docker/config.json",
+];
+
 pub struct LaunchDirs {
     pub run: Placement,
     run_parent: Arc<Anchor>,
@@ -73,16 +84,19 @@ impl LaunchDirs {
         left
     }
 
-    /// After a failed `podman rm`: a launch whose store is its own keeps it, so the runner's next
-    /// start can remove the container, and loses only what was placed for the tool.
+    /// After a failed `podman rm`, a rootful launch keeps its own store, so the runner's next
+    /// start can remove the container, and loses what was placed for the tool and the pull's
+    /// registry logins ([`KEPT_CLEARED`]); a rootless launch's store is the helper's, and its
+    /// directory is wiped whole. True when the store was kept.
     pub fn keep_store(self) -> (bool, Vec<PathBuf>) {
-        if self.state.is_none() {
-            return (false, self.wipe());
-        }
-        let mut left = self.run.clear_placed().failed;
-        if let Some((state, _)) = self.state {
-            left.extend(state.clear_placed().failed);
-        }
+        let Some((state, _)) = self.state else {
+            let hex = self.hex;
+            return (false, wiped(self.run, || adopt(&self.run_parent, &hex)));
+        };
+        let mut run = self.run;
+        let left = run.clear(&KEPT_CLEARED).failed;
+        run.release();
+        state.release();
         (true, left)
     }
 }

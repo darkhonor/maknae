@@ -28,7 +28,8 @@ const CARGO_PROVIDER: &[u8] = b"CARGO_REGISTRY_CREDENTIAL_PROVIDER=cargo:token";
 const ZEROS: [u8; 8192] = [0; 8192];
 const PROXY_ENV: [&str; 2] = ["HTTPS_PROXY", "https_proxy"];
 const MAX_WIPE_DEPTH: usize = 64;
-const PLACED: [&str; 5] = ["env", "credentials", "netrc", "stdin", "inputs"];
+/// What [`Placement::fill`] places.
+pub const PLACED: [&str; 5] = ["env", "credentials", "netrc", "stdin", "inputs"];
 
 #[derive(Debug)]
 pub enum PlacementError {
@@ -790,10 +791,10 @@ impl Placement {
             .unwrap_or_default()
     }
 
-    /// Zeroes, syncs and unlinks what [`Placement::fill`] placed (`env`, `credentials`, `netrc`,
-    /// `stdin`, `inputs`) and leaves everything else, the directory included, where it is.
-    pub fn clear_placed(mut self) -> WipeReport {
-        let Some(held) = self.held.take() else {
+    /// Zeroes, syncs and unlinks each of `rels` beneath, file or directory, that exists, and
+    /// leaves everything else where it is. A component on another device is not entered.
+    pub fn clear(&mut self, rels: &[&str]) -> WipeReport {
+        let Some(held) = self.held.as_ref() else {
             return WipeReport::default();
         };
         let mut wiper = Wiper {
@@ -812,17 +813,31 @@ impl Placement {
                 return wiper.report;
             }
         }
-        for name in PLACED.map(OsStr::new) {
-            match crate::syscall::fstatat_nofollow(&held.dir, name) {
-                Ok(st) => {
-                    let kind = crate::dir::kind_of_mode(crate::syscall::mode_bits(st.st_mode));
-                    wiper.entry(&held.dir, name, kind, Path::new(name));
+        for rel in rels {
+            let at = Path::new(rel);
+            match cleared_parent(&held.dir, at, wiper.device) {
+                Ok(Some((parent, last))) => {
+                    let parent = parent.as_ref().unwrap_or(&held.dir);
+                    match crate::syscall::fstatat_nofollow(parent, last) {
+                        Ok(st) => {
+                            let kind =
+                                crate::dir::kind_of_mode(crate::syscall::mode_bits(st.st_mode));
+                            wiper.entry(parent, OsStr::new(last), kind, at);
+                        }
+                        Err(nix::errno::Errno::ENOENT) => {}
+                        Err(_) => wiper.report.failed.push(at.to_path_buf()),
+                    }
                 }
-                Err(nix::errno::Errno::ENOENT) => {}
-                Err(_) => wiper.report.failed.push(PathBuf::from(name)),
+                Ok(None) => {}
+                Err(()) => wiper.report.failed.push(at.to_path_buf()),
             }
         }
         wiper.report
+    }
+
+    /// Lets the directory go without wiping it.
+    pub fn release(mut self) {
+        self.held = None;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -959,6 +974,30 @@ impl Wiper<'_> {
     }
 }
 
+/// The directory holding `rel`'s last component beneath `root` (`None` for `root` itself) and
+/// that component; `Ok(None)` when an intermediate directory does not exist.
+fn cleared_parent<'a>(
+    root: &OwnedFd,
+    rel: &'a Path,
+    device: u64,
+) -> Result<Option<(Option<OwnedFd>, &'a str)>, ()> {
+    let parts = components(rel).map_err(drop)?;
+    let (last, dirs) = parts.split_last().ok_or(())?;
+    let mut opened: Option<OwnedFd> = None;
+    for part in dirs {
+        let next = match crate::syscall::open_dir_at(opened.as_ref().unwrap_or(root), part) {
+            Ok(next) => next,
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        if dir_id(&next).map_err(drop)?.0 != device {
+            return Err(());
+        }
+        opened = Some(next);
+    }
+    Ok(Some((opened, last)))
+}
+
 fn unlink(dir: &OwnedFd, name: &OsStr, flags: UnlinkatFlags) -> nix::Result<()> {
     nix::unistd::unlinkat(dir, name, flags)
 }
@@ -1093,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn clearing_a_placement_zeroes_what_was_placed_and_keeps_the_rest() {
+    fn clearing_a_placement_zeroes_what_is_named_and_keeps_the_rest() {
         use std::io::Read;
         let (t, a) = fixture();
         let mut p = place(
@@ -1112,34 +1151,56 @@ mod tests {
         p.add_dir(Path::new("runroot")).unwrap();
         p.add_file(Path::new("runroot/kept"), b"kept").unwrap();
         let launch = p.view().dir;
+        p.add_dir(Path::new("config")).unwrap();
+        p.add_file(Path::new("config/auth.json"), b"sentinel-807-auth")
+            .unwrap();
         let held = std::fs::File::open(launch.join("env")).unwrap();
-        let report = p.clear_placed();
+        let mut rels = PLACED.to_vec();
+        rels.extend(["config/auth.json", "config/absent.json", "absent/nested"]);
+        let report = p.clear(&rels);
+        p.release();
         assert_eq!(
             report,
             WipeReport {
-                files: 5,
+                files: 6,
                 dirs: 2,
                 failed: Vec::new()
             }
         );
-        for gone in ["env", "credentials", "netrc", "stdin", "inputs"] {
+        for gone in PLACED.iter().chain(&["config/auth.json"]) {
             assert!(!launch.join(gone).exists(), "{gone}");
         }
+        assert!(launch.join("config").exists());
         assert_eq!(read(&launch.join("runroot/kept")), b"kept");
         let mut seen = Vec::new();
         (&held).read_to_end(&mut seen).unwrap();
         assert!(!seen.is_empty() && seen.iter().all(|b| *b == 0), "{seen:?}");
 
-        let empty = create(&a, "empty").unwrap();
-        assert_eq!(empty.clear_placed(), WipeReport::default());
+        let mut empty = create(&a, "empty").unwrap();
+        assert_eq!(empty.clear(&PLACED), WipeReport::default());
+        empty.release();
         assert!(t.path().join("empty").exists());
 
-        let shut = create(&a, "shut").unwrap();
+        let mut shut = create(&a, "shut").unwrap();
         let at = shut.view().dir;
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let failed = shut.clear_placed().failed;
+        let failed = shut.clear(&["env", "config/auth.json"]).failed;
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(failed, PLACED.map(PathBuf::from), "{failed:?}");
+        shut.release();
+        assert_eq!(
+            failed,
+            [PathBuf::from("env"), PathBuf::from("config/auth.json")],
+            "{failed:?}"
+        );
+        assert!(at.exists());
+
+        let mut odd = create(&a, "odd").unwrap();
+        assert_eq!(
+            odd.clear(&["../launch"]).failed,
+            [PathBuf::from("../launch")]
+        );
+        drop(odd);
+        assert!(launch.exists());
     }
 
     #[test]

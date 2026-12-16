@@ -1676,7 +1676,7 @@ mod tests {
     use crate::boot::LAUNCH_CGROUP;
     use crate::podman::layout::{
         abort_uncleared, AudienceTrees, Relays, RootfulLayout, SocketLabel, Uncleared,
-        LAUNCHES_CGROUP, LAUNCH_LIMITS, RELAY_SOCKET_TYPE, RUNNER_LEAF,
+        KEPT_CLEARED, LAUNCHES_CGROUP, LAUNCH_LIMITS, RELAY_SOCKET_TYPE, RUNNER_LEAF,
     };
     use crate::podman::network::{network_name, GATEWAY, READY_WITHIN, SUBNET};
     use crate::podman::render::{Baseline, CONTAINER_CREDENTIALS, CONTAINER_HOME};
@@ -5158,6 +5158,10 @@ mod tests {
         let mut running = b.start(&r).await.unwrap();
         let (state, run) = (f.state_dir(), f.uid_run().join(b.hex()));
         assert!(run.join("env").exists() && state.exists());
+        std::fs::create_dir_all(run.join(CONFIG_DIR).join("docker")).unwrap();
+        for login in [AUTH_FILE, COSIGN_AUTH_FILE] {
+            std::fs::write(run.join(CONFIG_DIR).join(login), b"sentinel-845-login").unwrap();
+        }
         *b.fail.lock().unwrap() = Some("rm");
         running.kill().await;
         let want = format!(
@@ -5168,10 +5172,10 @@ mod tests {
         let said = said_for(&b.hex());
         assert!(said.iter().any(|l| l.starts_with(&want)), "{said:?}");
         assert!(state.exists());
-        for placed in ["env", "credentials", "netrc", "stdin", "inputs"] {
-            assert!(!run.join(placed).exists(), "{placed}");
+        for cleared in KEPT_CLEARED {
+            assert!(!run.join(cleared).exists(), "{cleared}");
         }
-        assert!(std::fs::read_dir(&run).unwrap().next().is_some());
+        assert!(run.join("config/containers/storage.conf").exists());
     }
 
     #[tokio::test(start_paused = true)]
