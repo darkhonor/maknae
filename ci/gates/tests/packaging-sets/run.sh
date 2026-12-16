@@ -117,6 +117,11 @@ for pair in "maknae-tool-run:people" "maknae-tool-run-agent:agents"; do
   grep -q '^RestrictSUIDSGID=' "$lt/$u.service" && bad "$u.service sets RestrictSUIDSGID: an image with a setgid directory cannot be unpacked" \
     || ok "$u.service leaves RestrictSUIDSGID unset"
 done
+for u in "$lt/maknae-launch@.service" "$lt/user/maknae-launch.service"; do
+  for line in MemoryMax=4G MemorySwapMax=0 CPUQuota=200% TasksMax=4096 Delegate=yes; do
+    key "$u" "$line"
+  done
+done
 [ -e "$lt/deb/maknae-tool-run-crun.conf" ] && bad "deb/maknae-tool-run-crun.conf still exists" || ok "no Debian runner drop-in"
 px="$repo/packaging/deb/apparmor/usr.bin.maknae-proxy"
 for line in '@{PROC}/@{pid}/net/' '@{PROC}/@{pid}/net/tcp' '@{PROC}/@{pid}/net/tcp6'; do

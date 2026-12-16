@@ -5149,12 +5149,28 @@ mod tests {
 
     #[test]
     fn the_rootful_launch_bound_is_the_helper_units() {
-        let unit = include_str!("../../../../packaging/launch/maknae-launch@.service");
+        let agent = include_str!("../../../../packaging/launch/maknae-launch@.service");
+        let person = include_str!("../../../../packaging/launch/user/maknae-launch.service");
+        for key in ["MemoryMax=", "MemorySwapMax=", "CPUQuota=", "TasksMax="] {
+            let set = |unit: &str| -> Vec<String> {
+                unit.lines()
+                    .filter_map(|l| l.strip_prefix(key))
+                    .map(str::to_owned)
+                    .collect()
+            };
+            assert_eq!(set(agent), set(person), "{key}");
+        }
         let key = |k: &str| {
-            unit.lines()
+            agent
+                .lines()
                 .find_map(|l| l.strip_prefix(k))
                 .unwrap_or_else(|| panic!("no {k}"))
         };
+        assert_eq!(key("MemorySwapMax="), "0");
+        assert_eq!(
+            LAUNCH_LIMITS.files()[1],
+            ("memory.swap.max", "0".to_owned())
+        );
         assert_eq!(key("MemoryMax="), "4G");
         assert_eq!(LAUNCH_LIMITS.memory_bytes, 4 << 30);
         assert_eq!(key("CPUQuota="), "200%");

@@ -13,6 +13,7 @@ TimeoutStartSec=120
 Delegate=yes
 OOMPolicy=continue
 MemoryMax=4G
+MemorySwapMax=0
 CPUQuota=200%
 TasksMax=4096
 LimitCORE=0

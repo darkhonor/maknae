@@ -58,6 +58,7 @@ pub enum BootError {
     PersonConfig(PathBuf, String),
     Runtime(RuntimeRefusal),
     Cgroup(io::Error),
+    Swap(String),
     ProbeDir(PlacementError),
     Sweep(IoError),
     Dir(&'static str, IoError),
@@ -132,6 +133,10 @@ impl std::fmt::Display for BootError {
             BootError::Cgroup(e) => write!(
                 f,
                 "the helper's cgroup cannot be set up ({e}); run it as a systemd service with Delegate=yes on a cgroup v2 host"
+            ),
+            BootError::Swap(why) => write!(
+                f,
+                "the helper's unit lets its launches swap ({why}); its unit sets MemorySwapMax=0, which this host's systemd or kernel did not apply"
             ),
             BootError::ProbeDir(e) => write!(
                 f,
@@ -249,6 +254,17 @@ pub fn cgroups_beside(own: &dyn CgroupOps, leaf: &str) -> Result<(), BootError> 
     own.enter_leaf(leaf).map_err(BootError::Cgroup)?;
     own.enable_controllers(&CONTROLLERS)
         .map_err(BootError::Cgroup)
+}
+
+/// The unit's `MemorySwapMax=0` holds in its cgroup, so no launch beneath it can swap.
+pub fn no_swap(own: &dyn CgroupOps) -> Result<(), BootError> {
+    match own.swap_max() {
+        Ok(shown) if shown == "0" => Ok(()),
+        Ok(shown) => Err(BootError::Swap(format!("memory.swap.max is {shown:?}"))),
+        Err(e) => Err(BootError::Swap(format!(
+            "memory.swap.max cannot be read: {e}"
+        ))),
+    }
 }
 
 pub struct ProbeDir {
@@ -405,6 +421,7 @@ async fn rootless(
     runtime::user_namespaces(host.user_namespaces).map_err(BootError::Runtime)?;
     runtime::runtime_paths(&site.runtime, host.root_owner, host.keys_from)
         .map_err(BootError::Runtime)?;
+    no_swap(host.own)?;
     cgroups(host.own)?;
     let made = probe_dir(runtime_dir, &site.runtime)?;
     let drop_ins = runtime::DropIns {
@@ -2180,6 +2197,32 @@ mod tests {
             "{refused}"
         );
         untouched(&exec, &own, &dir, &launches);
+    }
+
+    #[tokio::test]
+    async fn a_rootless_helper_whose_unit_may_swap_never_starts() {
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        for (shown, fails) in [("max", false), ("1073741824", false), ("", true)] {
+            let exec = never();
+            let own = RecordingCgroup::new(UNIT);
+            own.set_swap_max(shown);
+            if fails {
+                own.fail(CgroupOp::SwapMax);
+            }
+            let refused = prepare(
+                &launch_site(false, &dir),
+                &dir,
+                &anchor,
+                host(&exec, &own, &dir, Path::new("/nonexistent")),
+            )
+            .await
+            .unwrap_err();
+            let said = refused.to_string();
+            assert!(matches!(refused, BootError::Swap(_)), "{shown:?}: {said}");
+            assert!(said.contains("MemorySwapMax=0"), "{said}");
+            untouched(&exec, &own, &dir, &launches);
+        }
     }
 
     #[tokio::test]

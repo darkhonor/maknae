@@ -398,6 +398,12 @@ impl CgroupOps for Cgroupfs {
         Ok(())
     }
 
+    fn swap_max(&self) -> io::Result<String> {
+        Ok(read_attr(&self.dir, "memory.swap.max")?
+            .trim_end()
+            .to_owned())
+    }
+
     fn children(&self) -> io::Result<Vec<String>> {
         subdirs(&self.dir)
     }
@@ -469,8 +475,8 @@ mod tests {
     #[test]
     fn a_limit_writes_each_bound_and_stops_at_the_first_it_cannot() {
         let t = tempfile::tempdir().unwrap();
-        for f in ["memory.max", "cpu.max", "pids.max"] {
-            std::fs::write(t.path().join(f), b"max").unwrap();
+        for f in ["memory.max", "memory.swap.max", "cpu.max", "pids.max"] {
+            std::fs::write(t.path().join(f), b"").unwrap();
         }
         let cg = Cgroupfs {
             dir: crate::syscall::open_parent_by_path(t.path()).unwrap(),
@@ -479,6 +485,7 @@ mod tests {
         };
         let limits = Limits {
             memory_bytes: 4 << 30,
+            swap_bytes: 0,
             cpu_quota_us: 200_000,
             cpu_period_us: 100_000,
             pids: 4096,
@@ -486,6 +493,8 @@ mod tests {
         cg.limit(&limits).unwrap();
         let read = |f: &str| std::fs::read_to_string(t.path().join(f)).unwrap();
         assert_eq!(read("memory.max"), "4294967296");
+        assert_eq!(read("memory.swap.max"), "0");
+        assert_eq!(cg.swap_max().unwrap(), "0");
         assert_eq!(read("cpu.max"), "200000 100000");
         assert_eq!(read("pids.max"), "4096");
         std::fs::remove_file(t.path().join("cpu.max")).unwrap();
@@ -495,6 +504,14 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert_eq!(read("pids.max"), "max");
+        std::fs::write(t.path().join("cpu.max"), b"max").unwrap();
+        std::fs::remove_file(t.path().join("memory.swap.max")).unwrap();
+        assert_eq!(
+            cg.limit(&limits).unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+            "a host without swap accounting refuses the bound"
+        );
+        assert_eq!(read("cpu.max"), "max");
     }
 
     #[test]

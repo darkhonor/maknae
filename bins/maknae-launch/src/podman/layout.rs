@@ -36,10 +36,11 @@ pub const LAUNCHES_CGROUP: &str = "launches";
 pub const RELAY_SOCKET_TYPE: &str = "maknae_tool_relay_sock_t";
 pub const IMAGES: &str = "images";
 pub const PULL_CGROUP: &str = "pull";
-/// The helper unit's `MemoryMax=4G`, `CPUQuota=200%` and `TasksMax=4096`, on each uid's
-/// rootful launches together and on each of them.
+/// The helper unit's `MemoryMax=4G`, `MemorySwapMax=0`, `CPUQuota=200%` and `TasksMax=4096`,
+/// on each uid's rootful launches together and on each of them.
 pub const LAUNCH_LIMITS: Limits = Limits {
     memory_bytes: 4 << 30,
+    swap_bytes: 0,
     cpu_quota_us: 200_000,
     cpu_period_us: 100_000,
     pids: 4096,

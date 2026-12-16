@@ -19,6 +19,8 @@ pub trait CgroupOps: Send + Sync {
     fn enable_controllers(&self, controllers: &[&str]) -> io::Result<()>;
     /// Bounds everything beneath this cgroup together.
     fn limit(&self, limits: &Limits) -> io::Result<()>;
+    /// This cgroup's own `memory.swap.max`, as the kernel shows it.
+    fn swap_max(&self) -> io::Result<String>;
     fn children(&self) -> io::Result<Vec<String>>;
     fn populated(&self) -> io::Result<bool>;
     /// Signals every process in every `cgroup.procs` beneath, this cgroup's own included; a
@@ -33,19 +35,22 @@ pub trait CgroupOps: Send + Sync {
     fn relative(&self) -> &str;
 }
 
-/// `memory.max`, `cpu.max` (quota over period, in microseconds) and `pids.max`.
+/// `memory.max`, `memory.swap.max`, `cpu.max` (quota over period, in microseconds) and
+/// `pids.max`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub memory_bytes: u64,
+    pub swap_bytes: u64,
     pub cpu_quota_us: u64,
     pub cpu_period_us: u64,
     pub pids: u64,
 }
 
 impl Limits {
-    pub fn files(&self) -> [(&'static str, String); 3] {
+    pub fn files(&self) -> [(&'static str, String); 4] {
         [
             ("memory.max", self.memory_bytes.to_string()),
+            ("memory.swap.max", self.swap_bytes.to_string()),
             (
                 "cpu.max",
                 format!("{} {}", self.cpu_quota_us, self.cpu_period_us),
@@ -317,10 +322,12 @@ mod fake {
         Kill,
         Adopt,
         RemoveSubtree,
+        SwapMax,
     }
 
     #[derive(Default)]
     struct State {
+        swap_max: Option<String>,
         calls: Vec<CgroupCall>,
         children: Vec<String>,
         populated: bool,
@@ -364,6 +371,11 @@ mod fake {
 
         pub fn set_signalled(&self, signalled: usize) {
             self.with(|s| s.signalled = signalled);
+        }
+
+        /// What `swap_max` answers; `0` until set.
+        pub fn set_swap_max(&self, value: &str) {
+            self.with(|s| s.swap_max = Some(value.to_owned()));
         }
 
         pub fn fail(&self, op: CgroupOp) {
@@ -420,6 +432,13 @@ mod fake {
                 CgroupOp::Limit,
                 CgroupCall::Limit(self.relative.clone(), *limits),
             )
+        }
+
+        fn swap_max(&self) -> io::Result<String> {
+            self.with(|s| match s.failing.contains(&CgroupOp::SwapMax) {
+                true => Err(io::Error::other("injected cgroup failure")),
+                false => Ok(s.swap_max.clone().unwrap_or_else(|| "0".to_owned())),
+            })
         }
 
         fn children(&self) -> io::Result<Vec<String>> {
@@ -798,6 +817,7 @@ mod tests {
 
     const LIMITS: Limits = Limits {
         memory_bytes: 4 << 30,
+        swap_bytes: 0,
         cpu_quota_us: 200_000,
         cpu_period_us: 100_000,
         pids: 4096,
@@ -809,6 +829,7 @@ mod tests {
             LIMITS.files(),
             [
                 ("memory.max", "4294967296".to_owned()),
+                ("memory.swap.max", "0".to_owned()),
                 ("cpu.max", "200000 100000".to_owned()),
                 ("pids.max", "4096".to_owned()),
             ]
@@ -880,10 +901,18 @@ mod tests {
                 CgroupOp::Kill => c.kill().is_err(),
                 CgroupOp::Adopt => c.adopt(7).is_err(),
                 CgroupOp::RemoveSubtree => c.remove_subtree().is_err(),
+                CgroupOp::SwapMax => unreachable!("not recorded"),
             };
             assert!(failed, "{op:?}");
             assert_eq!(c.calls().len(), 1, "{op:?}");
         }
+        let c = RecordingCgroup::new("/c");
+        assert_eq!(c.swap_max().unwrap(), "0");
+        c.set_swap_max("max");
+        assert_eq!(c.swap_max().unwrap(), "max");
+        c.fail(CgroupOp::SwapMax);
+        assert!(c.swap_max().is_err());
+        assert_eq!(c.calls(), []);
     }
 
     #[test]
