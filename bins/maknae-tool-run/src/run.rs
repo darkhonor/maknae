@@ -826,8 +826,11 @@ mod tests {
         let tls = at.join("etc/tls");
         dir(&at.join("etc"), 0o755);
         dir(&tls, 0o755);
-        std::fs::write(tls.join("maknae-root-ca.crt"), ca.pem()).unwrap();
-        std::fs::write(tls.join("maknae-int-ca.crt"), ca.pem()).unwrap();
+        for file in CA_FILES {
+            let pin = at.join("etc").join(file);
+            std::fs::write(&pin, ca.pem()).unwrap();
+            std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         let me = maknae_io::effective_uid();
         assert!(trust_bundle(&at.join("etc"), me, &at).is_ok());
         let other = trust_bundle(&at.join("etc"), me + 1, &at).err().unwrap();

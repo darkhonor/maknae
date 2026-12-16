@@ -1086,6 +1086,7 @@ mod tests {
     fn the_runner_socket_must_exist_and_be_a_socket() {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().canonicalize().unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let sock = dir.join("run.sock");
         let me = maknae_io::effective_uid();
         let refused = |path: &Path| match runner_socket(path, me) {
