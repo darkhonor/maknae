@@ -76,6 +76,17 @@ pub fn mode(file: &Path) -> Result<&'static str, String> {
     Ok(mode_name(site.as_ref()))
 }
 
+/// Writes `mode`'s answer for `file` to `out`, or its refusal to `err`; the exit status.
+pub fn report_mode(file: &Path, out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> u8 {
+    match mode(file) {
+        Ok(mode) => writeln!(out, "{mode}").map_or(1, |()| 0),
+        Err(why) => {
+            let _ = writeln!(err, "maknae-tool-run: {why}");
+            1
+        }
+    }
+}
+
 fn mode_name(site: Option<&maknae_config::LaunchFile>) -> &'static str {
     match site.map(|s| s.mode) {
         Some(maknae_config::RuntimeMode::Rootful) => "rootful",
@@ -158,6 +169,47 @@ mod tests {
             assert_eq!(mode_name(Some(&site)), want, "{yaml:?}");
         }
         assert_eq!(mode_name(None), "rootless");
+    }
+
+    #[test]
+    fn the_mode_goes_to_stdout_and_a_refusal_to_stderr_with_its_status() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let file = dir.path().join("launch.yaml");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(report_mode(&file, &mut out, &mut err), 0);
+        assert_eq!(
+            (out.as_slice(), err.as_slice()),
+            (&b"rootless\n"[..], &b""[..])
+        );
+        std::fs::write(&file, "schema_version: 1\n").unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(report_mode(&file, &mut out, &mut err), 1);
+        assert!(out.is_empty());
+        let said = String::from_utf8(err).unwrap();
+        assert!(
+            said.starts_with(&format!(
+                "maknae-tool-run: {} cannot be read: ",
+                file.display()
+            )) && said.ends_with('\n'),
+            "{said}"
+        );
+        assert_eq!(report_mode(&file, &mut Full, &mut Full), 1);
+        assert_eq!(
+            report_mode(&dir.path().join("absent"), &mut Full, &mut Vec::new()),
+            1
+        );
+    }
+
+    struct Full;
+
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
