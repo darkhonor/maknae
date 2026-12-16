@@ -4,6 +4,7 @@
 //! more. A write-side close, or the signed deadline, stops the launch.
 use crate::admit::{
     admit_uid, helper_unit, in_helper_unit, Bounded, Bounds, Connection, Gates, RunnerRefusal,
+    PER_SOCKET,
 };
 use crate::Audience;
 use maknae_io::RamLocks;
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::MissedTickBehavior;
 
 /// The code the helper ends its launch with: a uid this socket does not serve is `NotMine`,
@@ -366,7 +367,11 @@ fn closed(mut watched: UnixStream) {
     let _ = watched.read(&mut byte);
 }
 
-async fn connection(runner: Arc<Runner>, stream: tokio::net::UnixStream) {
+async fn connection(
+    runner: Arc<Runner>,
+    stream: tokio::net::UnixStream,
+    _permit: OwnedSemaphorePermit,
+) {
     let Ok(stream) = blocking(stream) else {
         return;
     };
@@ -426,21 +431,40 @@ async fn connection(runner: Arc<Runner>, stream: tokio::net::UnixStream) {
 
 /// Serves until the socket fails, and returns how.
 pub async fn serve(listener: UnixListener, runner: Arc<Runner>) -> ServeError {
+    let permits = Arc::new(Semaphore::new(PER_SOCKET));
+    let mut unread = 0usize;
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
-                    tokio::spawn(connection(Arc::clone(&runner), stream));
-                }
+                Ok((stream, _)) => match Arc::clone(&permits).try_acquire_owned() {
+                    Ok(permit) => {
+                        tokio::spawn(connection(Arc::clone(&runner), stream, permit));
+                    }
+                    Err(_) => {
+                        drop(stream);
+                        unread += 1;
+                    }
+                },
                 Err(e) => match accept_step(&e) {
                     AcceptStep::Retry => {}
                     AcceptStep::BackOff => tokio::time::sleep(ACCEPT_BACKOFF).await,
                     AcceptStep::Fatal => return ServeError(e),
                 },
             },
-            _ = ticks.tick() => runner.gates.tick(),
+            _ = ticks.tick() => {
+                runner.gates.tick();
+                if unread > 0 {
+                    let s = if unread == 1 { "" } else { "s" };
+                    (runner.say)(&format!(
+                        "maknae-tool-run: {}: {unread} connection{s} closed unread; {PER_SOCKET} \
+                         were being served",
+                        runner.audience.name()
+                    ));
+                    unread = 0;
+                }
+            }
         }
     }
 }
@@ -1270,6 +1294,71 @@ mod tests {
             let _ = release.send(());
         }
         drop(waiting);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_past_the_sockets_permits_is_closed_before_any_work() {
+        static PEERS: AtomicUsize = AtomicUsize::new(0);
+        let (release, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let mut o = options(ANN);
+        o.peer = Arc::new(move |_| {
+            PEERS.fetch_add(1, Ordering::SeqCst);
+            let _ = held.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            Ok(ANN)
+        });
+        let served = Arc::new(serving(o).await);
+        let open: Vec<UnixStream> = (0..PER_SOCKET).map(|_| served.connect()).collect();
+        let began = Instant::now();
+        while PEERS.load(Ordering::SeqCst) < PER_SOCKET {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the permits are not all taken"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut excess = served.connect();
+        let began = Instant::now();
+        let read = tokio::task::spawn_blocking(move || excess.read(&mut [0u8; 1]))
+            .await
+            .unwrap();
+        assert_eq!(read.unwrap(), 0, "the excess connection is closed unread");
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            began.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(PEERS.load(Ordering::SeqCst), PER_SOCKET);
+        let want = format!(
+            "maknae-tool-run: people: 1 connection closed unread; {PER_SOCKET} were being served"
+        );
+        let began = Instant::now();
+        while !SAID.lock().unwrap().contains(&want) {
+            assert!(began.elapsed() < Duration::from_secs(3), "{want}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(TICK + TICK / 2).await;
+        let said = SAID.lock().unwrap().clone();
+        assert_eq!(said.iter().filter(|l| **l == want).count(), 1, "{said:?}");
+        assert!(
+            !said.iter().any(|l| l.contains(": 0 connections")),
+            "{said:?}"
+        );
+        drop(release);
+        drop(open);
+        let began = Instant::now();
+        let _next = loop {
+            let next = served.connect();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if PEERS.load(Ordering::SeqCst) > PER_SOCKET {
+                break next;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "no permit is freed"
+            );
+        };
     }
 
     #[tokio::test(flavor = "multi_thread")]
