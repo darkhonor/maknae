@@ -84,6 +84,7 @@ pub fn relay_spec(owner: Owner, upstream: SocketAddrV4, profile: Option<&str>) -
         args,
         env: Vec::new(),
         stdin: None,
+        cgroup: None,
     }
 }
 
@@ -93,25 +94,15 @@ pub struct SetprivRelays {
     pub profile: Option<&'static str>,
 }
 
-/// Root moves the child into `into` as soon as it is spawned; one it cannot place is killed.
+/// The child joins `into` before it execs, so nothing it runs is ever outside it.
 pub fn spawn_placed(
     exec: &dyn Exec,
-    spec: ExecSpec,
+    mut spec: ExecSpec,
     stdin: OwnedFd,
     into: &dyn CgroupOps,
 ) -> io::Result<Box<dyn ExecChild>> {
-    let mut child = exec.spawn_reporting_from(spec, stdin)?;
-    let placed = child
-        .pid()
-        .ok_or_else(|| io::Error::other("the relay ended before it could be placed"))
-        .and_then(|pid| into.adopt(pid));
-    match placed {
-        Ok(()) => Ok(child),
-        Err(e) => {
-            let _ = child.kill();
-            Err(e)
-        }
-    }
+    spec.cgroup = Some(into.relative().to_owned());
+    exec.spawn_reporting_from(spec, stdin)
 }
 
 impl Relays for SetprivRelays {
@@ -279,6 +270,7 @@ pub fn rm_spec(
         args,
         env: maknae_launch::podman::conf::spawn_env(dirs),
         stdin: None,
+        cgroup: None,
     }
 }
 
@@ -688,12 +680,11 @@ mod tests {
         assert_eq!(relay.pid(), Some(FAKE_PID));
         assert_eq!(exec.stdins().len(), 1);
         assert_eq!(
-            leaf.calls(),
-            [CgroupCall::Adopt(
-                format!("{UNIT}/launches/{INV}/relay"),
-                FAKE_PID
-            )]
+            exec.calls()[0].cgroup.as_deref(),
+            Some(format!("{UNIT}/launches/{INV}/relay").as_str()),
+            "the relay joins its leaf before it execs"
         );
+        assert_eq!(leaf.calls(), [], "nothing is moved after it starts");
         assert_eq!(exec.kills(), 0);
     }
 
@@ -749,16 +740,6 @@ mod tests {
             .lines()
             .any(|l| l == format!("profile {RELAY_PROFILE} flags=(enforce) {{")));
         assert!(relay_profile(Path::new("relative/enabled")).is_err());
-    }
-
-    #[test]
-    fn a_relay_that_cannot_be_placed_is_killed() {
-        let exec = answering();
-        let leaf = RecordingCgroup::new("relay");
-        leaf.fail(CgroupOp::Adopt);
-        let spec = relay_spec(owner(), "127.0.0.1:1".parse().unwrap(), None);
-        assert!(spawn_placed(&exec, spec, listener(), &leaf).is_err());
-        assert_eq!(exec.kills(), 1);
     }
 
     #[test]
