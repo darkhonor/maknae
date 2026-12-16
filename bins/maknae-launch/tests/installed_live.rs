@@ -1495,6 +1495,8 @@ mod rootful {
     async fn one_uids_concurrent_launches_share_one_bound() {
         let c = caller();
         let own = format!("{}/{}", c.aud.name(), c.uid);
+        let (exit, _) = RLaunch::plain("exit 0").run().await;
+        assert_eq!(exit, LaunchExit::Code(0), "the runner is up");
         let unit_before = unit_facts();
         let kills_before = oom_kills();
         let hog = "touch running; (dd if=/dev/zero of=/dev/stdout bs=3072M count=1 \
