@@ -1136,7 +1136,7 @@ mod tests {
 
         let shut = create(&a, "shut").unwrap();
         let at = shut.view().dir;
-        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o000)).unwrap();
         let failed = shut.clear_placed().failed;
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(failed, PLACED.map(PathBuf::from), "{failed:?}");
