@@ -151,23 +151,7 @@ for p in usr.libexec.maknae.maknae-tool-run maknae-tool-relay; do
     grep -qF "$want" "$lt/deb/$f" && ok "deb/$f: $want" || bad "deb/$f does not run $want"
   done
 done
-rootful_fn='rootful() { awk '"'"'/^runtime:[[:space:]]*$/ { r = 1; next } /^[^[:space:]#]/ { r = 0 } r && /^[[:space:]]+mode:[[:space:]]*"?rootful"?[[:space:]]*(#.*)?$/ { f = 1 } END { exit !f }'"'"' /etc/maknae-launch/launch.yaml 2>/dev/null; }'
-rootful_at() { # $1=launch.yaml: what the scripts' rootful() answers for it
-  rootful_yaml="$1"
-  eval "${rootful_fn//\/etc\/maknae-launch\/launch.yaml/\"\$rootful_yaml\"}"
-  rootful
-}
-y="$scratch/launch.yaml"
-for case in "rootful:0:runtime:\n  mode: rootful" "quoted:0:runtime:\n  oci_runtime: crun\n  mode: \"rootful\"  # on" \
-    "rootless:1:runtime:\n  mode: rootless" "default:1:runtime:\n  oci_runtime: crun" \
-    "another key:1:images:\n  mode: rootful\nruntime:\n  mode: rootless" "commented:1:runtime:\n#  mode: rootful" \
-    "after the block:1:runtime:\n  oci_runtime: crun\nswap:\n  mode: rootful" "absent:1:"; do
-  IFS=: read -r name want body <<<"$case"
-  if [ "$name" = absent ]; then rm -f "$y"; else printf '%b\n' "$body" >"$y"; fi
-  got=0; rootful_at "$y" || got=1
-  [ "$got" = "$want" ] && ok "rootful(): $name is $([ "$want" = 0 ] && echo rootful || echo not rootful)" \
-    || bad "rootful(): $name answered $got, not $want"
-done
+rootful_fn='rootful() { [ "$(/usr/libexec/maknae/maknae-tool-run --mode)" = rootful ]; }'
 guarded() { # $1=script: the sockets are enabled only under rootful, and disabled otherwise
   awk -v fn="$rootful_fn" '
     { line = $0; sub(/^[[:space:]]+/, "", line) }
@@ -185,6 +169,8 @@ for f in "$lt/deb/postinst" "$spec"; do
 done
 sed 's/^\( *\)if rootful; then$/\1if true; then/' "$lt/deb/postinst" >"$scratch/postinst.unguarded"
 guarded "$scratch/postinst.unguarded" && bad "an unguarded enable passes the guard check" || ok "an unguarded enable fails the guard check"
+sed 's|^rootful() .*|rootful() { grep -q "mode: rootful" /etc/maknae-launch/launch.yaml; }|' "$lt/deb/postinst" >"$scratch/postinst.reader"
+guarded "$scratch/postinst.reader" && bad "a rootful() that does not ask the runner passes the guard check" || ok "a rootful() that does not ask the runner fails the guard check"
 
 : >"$t/packaging/launch/maknae-launch-extra.service"
 expect "an extra launch unit the subpackage does not ship fails, naming the package" fail "package maknae-launch" launch "$scratch/launch.list"

@@ -507,7 +507,7 @@ if selinuxenabled && ! semodule -l | grep -qx maknae_launch; then
 fi
 rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 9798 relay 2>/dev/null || rc=$?
 [ "$rc" -eq 0 ] || echo "maknae-launch: tcp/9798 is not labeled maknae_relay_port_t (exit $rc); a proxied launch cannot bind its relay until it is" >&2
-rootful() { awk '/^runtime:[[:space:]]*$/ { r = 1; next } /^[^[:space:]#]/ { r = 0 } r && /^[[:space:]]+mode:[[:space:]]*"?rootful"?[[:space:]]*(#.*)?$/ { f = 1 } END { exit !f }' /etc/maknae-launch/launch.yaml 2>/dev/null; }
+rootful() { [ "$(/usr/libexec/maknae/maknae-tool-run --mode)" = rootful ]; }
 systemctl daemon-reload || echo "maknae-launch: systemctl daemon-reload failed; run it by hand" >&2
 if rootful; then
     if [ ! -e /var/lib/maknae-tool-run/sockets-enabled ]; then

@@ -66,6 +66,23 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Audience, St
     }
 }
 
+pub const MODE_FLAG: &str = "--mode";
+
+/// What `maknae-tool-run --mode` prints: the `runtime.mode` the runner's own loader reads from
+/// `file`, so the package scripts enable its sockets exactly where it would serve.
+pub fn mode(file: &Path) -> Result<&'static str, String> {
+    let site = maknae_config::load_launch_file_if_present(file)
+        .map_err(|e| format!("{} cannot be read: {e}", file.display()))?;
+    Ok(mode_name(site.as_ref()))
+}
+
+fn mode_name(site: Option<&maknae_config::LaunchFile>) -> &'static str {
+    match site.map(|s| s.mode) {
+        Some(maknae_config::RuntimeMode::Rootful) => "rootful",
+        Some(maknae_config::RuntimeMode::Rootless) | None => "rootless",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     pub(crate) mod fixture;
@@ -111,6 +128,48 @@ mod tests {
         assert_eq!(
             Audience::Agents.state_root(),
             Path::new("/var/lib/maknae-tool-run/agents")
+        );
+    }
+
+    #[test]
+    fn the_mode_is_what_the_runners_own_loader_reads() {
+        for (yaml, want) in [
+            ("runtime:\n  mode: rootful\n", "rootful"),
+            ("runtime: {mode: rootful}\n", "rootful"),
+            ("runtime:  # the runner\n  mode: rootful\n", "rootful"),
+            (
+                "runtime:\n  oci_runtime: crun\n  mode: \"rootful\"  # on\n",
+                "rootful",
+            ),
+            ("runtime:\n  mode: rootless\n", "rootless"),
+            ("runtime: {mode: rootless}\n", "rootless"),
+            ("runtime:\n  oci_runtime: crun\n", "rootless"),
+            (
+                "runtime:\n  oci_runtime: crun\n#  mode: rootful\n",
+                "rootless",
+            ),
+            (
+                "images:\n  signature: true\n#runtime:\n#  mode: rootful\n",
+                "rootless",
+            ),
+        ] {
+            let site =
+                maknae_config::parse_launch_file(&format!("schema_version: 1\n{yaml}")).unwrap();
+            assert_eq!(mode_name(Some(&site)), want, "{yaml:?}");
+        }
+        assert_eq!(mode_name(None), "rootless");
+    }
+
+    #[test]
+    fn an_absent_file_is_rootless_and_one_the_loader_refuses_is_no_answer() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        assert_eq!(mode(&dir.path().join("launch.yaml")), Ok("rootless"));
+        let file = dir.path().join("launch.yaml");
+        std::fs::write(&file, "schema_version: 1\nruntime:\n  mode: rootful\n").unwrap();
+        let refused = mode(&file).unwrap_err();
+        assert!(
+            refused.starts_with(&format!("{} cannot be read: ", file.display())),
+            "{refused}"
         );
     }
 }

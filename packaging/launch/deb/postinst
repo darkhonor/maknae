@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-rootful() { awk '/^runtime:[[:space:]]*$/ { r = 1; next } /^[^[:space:]#]/ { r = 0 } r && /^[[:space:]]+mode:[[:space:]]*"?rootful"?[[:space:]]*(#.*)?$/ { f = 1 } END { exit !f }' /etc/maknae-launch/launch.yaml 2>/dev/null; }
+rootful() { [ "$(/usr/libexec/maknae/maknae-tool-run --mode)" = rootful ]; }
 
 case "$1" in
     configure)
