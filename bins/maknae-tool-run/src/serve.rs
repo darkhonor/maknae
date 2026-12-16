@@ -4,7 +4,7 @@
 //! more. A write-side close, or the signed deadline, stops the launch.
 use crate::admit::{
     admit_uid, helper_unit, in_helper_unit, Awaiting, AwaitingGuard, Bounded, Bounds, Connection,
-    Gates, RunnerRefusal, AWAITING_PER_UID, PER_SOCKET,
+    Gates, RunnerRefusal, PER_SOCKET,
 };
 use crate::Audience;
 use maknae_io::RamLocks;
@@ -498,6 +498,7 @@ pub async fn serve(listener: UnixListener, runner: Arc<Runner>) -> ServeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admit::AWAITING_PER_UID;
     use crate::tests::fixture::{runner, Fake, Runner as Fixture, ANN, BOB, DOMAIN};
     use maknae_io::credential::LaunchCredentials;
     use maknae_launch::target::{BoxFuture, LaunchRequest, Running, TargetError};
