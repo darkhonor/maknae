@@ -507,7 +507,7 @@ if selinuxenabled && ! semodule -l | grep -qx maknae_launch; then
 fi
 rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 9798 relay 2>/dev/null || rc=$?
 [ "$rc" -eq 0 ] || echo "maknae-launch: tcp/9798 is not labeled maknae_relay_port_t (exit $rc); a proxied launch cannot bind its relay until it is" >&2
-rootful() { [ "$(/usr/libexec/maknae/maknae-tool-run --mode)" = rootful ]; }
+rootful() { mode="$(/usr/libexec/maknae/maknae-tool-run --mode)" || mode=; [ "$mode" = rootful ]; }
 systemctl daemon-reload || echo "maknae-launch: systemctl daemon-reload failed; run it by hand" >&2
 if rootful; then
     if [ ! -e /var/lib/maknae-tool-run/sockets-enabled ]; then
@@ -518,7 +518,8 @@ if rootful; then
         fi
     fi
 else
-    systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || echo "maknae-launch: runtime.mode is not rootful, but the runner sockets could not be disabled: run systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+    why="runtime.mode is $mode"; [ -n "$mode" ] || why="maknae-tool-run --mode gave no answer"
+    systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || echo "maknae-launch: $why, but the runner sockets could not be disabled: run systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
     rm -f /var/lib/maknae-tool-run/sockets-enabled
 fi
 restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch %{_libexecdir}/maknae/maknae-confine %{_libexecdir}/maknae/maknae-tool-run /run/maknae-tool /run/maknae-tool-run %{_localstatedir}/lib/maknae-tool-run 2>/dev/null || :

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-rootful() { [ "$(/usr/libexec/maknae/maknae-tool-run --mode)" = rootful ]; }
+rootful() { mode="$(/usr/libexec/maknae/maknae-tool-run --mode)" || mode=; [ "$mode" = rootful ]; }
 
 case "$1" in
     configure)
@@ -19,7 +19,8 @@ case "$1" in
                 fi
             fi
         else
-            systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || echo "maknae-launch: runtime.mode is not rootful, but the runner sockets could not be disabled: run systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+            why="runtime.mode is $mode"; [ -n "$mode" ] || why="maknae-tool-run --mode gave no answer"
+            systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || echo "maknae-launch: $why, but the runner sockets could not be disabled: run systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
             rm -f /var/lib/maknae-tool-run/sockets-enabled
         fi
         if [ -n "${2:-}" ]; then
