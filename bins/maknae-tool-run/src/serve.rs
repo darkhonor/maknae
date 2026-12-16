@@ -94,9 +94,9 @@ pub fn peer_uid() -> PeerUid {
     Arc::new(|stream| maknae_io::peercred::capture(stream).map(|creds| creds.uid))
 }
 
-/// The connection's peer, held by `SO_PEERPIDFD`; by `SO_PEERCRED`'s pid only where `by_pid`
-/// (an SELinux host, whose peer label is checked too) and the kernel lacks `SO_PEERPIDFD`.
-pub fn peer_process(by_pid: bool) -> PeerProcess {
+/// The connection's peer, held by `SO_PEERPIDFD`; by `SO_PEERCRED`'s pid only where the kernel
+/// lacks `SO_PEERPIDFD` and `by_pid`, asked for this connection, allows it.
+pub fn peer_process(by_pid: fn() -> io::Result<bool>) -> PeerProcess {
     Arc::new(move |stream| {
         Ok(Box::new(maknae_io::cgroup::PeerProcess::of(stream, by_pid)?) as Box<dyn Pinned>)
     })
@@ -889,9 +889,9 @@ mod tests {
         let (a, _b) = UnixStream::pair().unwrap();
         let own = std::fs::read_to_string("/proc/self/cgroup").unwrap();
         let own = own.lines().find_map(|l| l.strip_prefix("0::")).unwrap();
-        let held = peer_process(true)(&a).unwrap();
+        let held = peer_process(|| Ok(true))(&a).unwrap();
         assert_eq!(held.cgroup(&a).unwrap(), own);
-        match peer_process(false)(&a) {
+        match peer_process(|| Ok(false))(&a) {
             Ok(held) => assert_eq!(held.cgroup(&a).unwrap(), own),
             Err(e) => assert_eq!(e.kind(), io::ErrorKind::Unsupported),
         }

@@ -242,23 +242,31 @@ enum Held {
 
 impl PeerProcess {
     /// Holds the peer of `socket`. Without `SO_PEERPIDFD` it is held by pid only when
-    /// `by_pid` allows it, and refused otherwise.
-    pub fn of<Fd: AsFd>(socket: &Fd, by_pid: bool) -> io::Result<Self> {
+    /// `by_pid` allows it, and refused otherwise; `by_pid` is asked only then.
+    pub fn of<Fd: AsFd>(
+        socket: &Fd,
+        by_pid: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<Self> {
         match nix::sys::socket::getsockopt(socket, nix::sys::socket::sockopt::PeerPidfd) {
             Ok(pidfd) => Ok(Self {
                 pidfd,
                 held: Held::Peer,
             }),
-            Err(nix::errno::Errno::ENOPROTOOPT) if by_pid => {
-                let pid = crate::peercred::capture(socket)?
-                    .pid
-                    .ok_or_else(|| io::Error::other("the peer has no pid"))?;
-                Self::by_pid(pid)
-            }
-            Err(nix::errno::Errno::ENOPROTOOPT) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "this kernel has no SO_PEERPIDFD, which the peer check needs on this host",
-            )),
+            Err(nix::errno::Errno::ENOPROTOOPT) => match by_pid() {
+                Ok(true) => {
+                    let pid = crate::peercred::capture(socket)?
+                        .pid
+                        .ok_or_else(|| io::Error::other("the peer has no pid"))?;
+                    Self::by_pid(pid)
+                }
+                Ok(false) => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this kernel has no SO_PEERPIDFD, and without it the peer is held only while SELinux is enforcing",
+                )),
+                Err(e) => Err(io::Error::other(format!(
+                    "this kernel has no SO_PEERPIDFD, and whether SELinux is enforcing cannot be read: {e}"
+                ))),
+            },
             Err(e) => Err(errno(e)),
         }
     }
@@ -522,17 +530,26 @@ mod tests {
         match peerpidfd {
             Ok(_) => {
                 for by_pid in [false, true] {
-                    let held = PeerProcess::of(&a, by_pid).unwrap();
+                    let held = PeerProcess::of(&a, || Ok(by_pid)).unwrap();
                     assert_eq!(held.held, Held::Peer);
                     assert_eq!(held.cgroup(&a).unwrap(), own);
                 }
+                let unasked = PeerProcess::of(&a, || panic!("by_pid was asked")).unwrap();
+                assert_eq!(unasked.held, Held::Peer);
             }
             Err(nix::errno::Errno::ENOPROTOOPT) => {
-                assert_eq!(
-                    PeerProcess::of(&a, false).unwrap_err().kind(),
-                    io::ErrorKind::Unsupported
+                let refused = PeerProcess::of(&a, || Ok(false)).unwrap_err();
+                assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+                assert!(
+                    refused.to_string().contains("SELinux is enforcing"),
+                    "{refused}"
                 );
-                let held = PeerProcess::of(&a, true).unwrap();
+                let unread = PeerProcess::of(&a, || Err(io::Error::other("sentinel-845-enforce")));
+                assert!(unread
+                    .unwrap_err()
+                    .to_string()
+                    .contains("sentinel-845-enforce"));
+                let held = PeerProcess::of(&a, || Ok(true)).unwrap();
                 assert!(matches!(held.held, Held::ByPid(s) if s.pid == std::process::id()));
                 assert_eq!(held.cgroup(&a).unwrap(), own);
             }

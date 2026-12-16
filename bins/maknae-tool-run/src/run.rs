@@ -121,6 +121,25 @@ impl Relays for SetprivRelays {
     }
 }
 
+/// Without `SO_PEERPIDFD` a peer is held by pid only while SELinux enforces its socket rules,
+/// read for each connection, since `setenforce` changes it at run time.
+pub fn by_pid(enforce: &Path) -> io::Result<bool> {
+    if !maknae_io::presence(enforce)? {
+        return Ok(false);
+    }
+    let shown =
+        maknae_io::read_kernel_attribute(enforce, maknae_io::TargetRequired::OS_DAC_REGULAR, 16)
+            .map_err(|e| io::Error::other(format!("{} cannot be read: {e}", enforce.display())))?;
+    match shown.trim_ascii_end() {
+        b"1" => Ok(true),
+        b"0" => Ok(false),
+        _ => Err(io::Error::other(format!(
+            "{} is neither 0 nor 1",
+            enforce.display()
+        ))),
+    }
+}
+
 /// The relays' sockets take the relay socket type, in the runner's own user, role and level.
 pub fn socket_label(selinux: bool, own: &Path) -> Result<SocketLabel, String> {
     if !selinux {
@@ -587,7 +606,7 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
             profile,
         ),
         peer: peer_uid(),
-        process: peer_process(selinux),
+        process: peer_process(|| by_pid(Path::new(maknae_io::SELINUX_ENFORCE))),
         label: peer_label(selinux, audience),
         locks: Arc::new(maknae_io::RamLocks::process().clone()),
         receive: maknae_io::credential::LaunchCredentials::receive,
@@ -767,6 +786,21 @@ mod tests {
             unread.starts_with("the runner's SELinux context cannot be read: "),
             "{unread}"
         );
+    }
+
+    #[test]
+    fn a_peer_is_held_by_pid_only_while_selinux_enforces() {
+        let (_t, at) = base();
+        let enforce = at.join("enforce");
+        assert!(!by_pid(&enforce).unwrap(), "no SELinux");
+        for (shown, want) in [("1", true), ("1\n", true), ("0", false), ("0\n", false)] {
+            std::fs::write(&enforce, shown).unwrap();
+            assert_eq!(by_pid(&enforce).unwrap(), want, "{shown:?}");
+        }
+        for garbage in ["", "2", "enforcing"] {
+            std::fs::write(&enforce, garbage).unwrap();
+            assert!(by_pid(&enforce).is_err(), "{garbage:?}");
+        }
     }
 
     #[test]
