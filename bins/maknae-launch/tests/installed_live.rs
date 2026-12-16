@@ -1883,6 +1883,43 @@ mod rootful {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn an_env_credential_never_reaches_the_persistent_state_tree() {
+        const NEEDLE: &str = "sentinel-845-env-credential";
+        let c = caller();
+        let mut launch = RLaunch::plain("printenv GH_TOKEN > env; touch running; exec sleep 600")
+            .with(
+                "credential.delivery",
+                WireAttr::Set(vec!["env:GH_TOKEN".into()]),
+            );
+        MaknaeSecretBytes::new(Zeroizing::new(NEEDLE.as_bytes().to_vec()))
+            .unwrap()
+            .into_delivered()
+            .deliver_to(
+                &mut launch.credentials,
+                maknae_io::credential::CredentialSlot::env_var("GH_TOKEN").unwrap(),
+            )
+            .unwrap();
+        let (mut h, launched, ran) = launch.start().await;
+        ran.wait_for("running").await;
+        assert_eq!(ran.out("env").trim(), NEEDLE, "the tool has its credential");
+        let held = observe(&["holds", c.aud.name(), &c.uid.to_string(), NEEDLE]);
+        let state = format!("/var/lib/maknae-tool-run/{}/{}/", c.aud.name(), c.uid);
+        let on_disk: Vec<&str> = held.lines().filter(|l| l.starts_with(&state)).collect();
+        assert!(
+            held.lines().any(|l| l.starts_with("/run/maknae-tool-run/")),
+            "the credential is not found even on tmpfs, so the search proves nothing: {held}"
+        );
+        assert!(
+            on_disk.is_empty(),
+            "the credential is on persistent disk: {on_disk:?}"
+        );
+        h.stop_all().await;
+        assert_eq!(ended(launched).await, LaunchExit::Stopped);
+        ran.assert_gone();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
     async fn a_file_credential_and_an_input_are_the_callers_tools_alone() {
         let digest = maknae_crypto::sha256(b"sentinel-845-input");
         let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();

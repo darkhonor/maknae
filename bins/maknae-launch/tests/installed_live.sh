@@ -468,6 +468,11 @@ except OSError as e:
     print(e)' "$p" ;;
   other-read) p="$(under "$2")"; as_other cat -- "$p" 2>&1 || : ;;
   ls) p="$(under "$2")"; ls -lanR -- "$p" ;;
+  holds)
+    aud "$2" >/dev/null; caller_uid "$3"; [[ "${4:-}" =~ ^sentinel-845-[a-z0-9-]+$ ]] || fail "not a sentinel: ${4:-}"
+    for tree in "/var/lib/maknae-tool-run/$2/$3" "/run/maknae-tool-run/$2/$3"; do
+      grep -rlaF -- "$4" "$tree" 2>/dev/null || :
+    done ;;
   restart) systemctl restart "$(aud "$2")" ;;
   group)
     if [ "${3:-}" = "$person" ] && [ "${4:-}" = maknae ]; then :
