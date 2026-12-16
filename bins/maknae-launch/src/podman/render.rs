@@ -605,10 +605,22 @@ pub fn global_args(layout: &Layout) -> Result<Vec<OsString>, RenderRefusal> {
 pub const TOOL_LABEL: &str = "--security-opt=label=type:maknae_tool_t";
 
 /// The container label for a helper whose own SELinux context is `context`: an agent's helper
-/// (`system_u`) labels by type alone; a person's keeps their SELinux user and role, and a
-/// single-level range without categories, so the tool never runs outside the person's clearance.
-/// An agent's helper runs in `maknae_launch_t`, a person's in `maknae_launch_user_t` (#833).
+/// (`system_u`) labels by type alone; a person's keeps their SELinux user and role. A rootless
+/// tool runs at the range's low level unless at least two categories lie between it and the high
+/// level, in which case Podman picks the container's pair. An agent's helper runs in
+/// `maknae_launch_t`, a person's in `maknae_launch_user_t` (#833).
 pub fn tool_label(context: &str, agent: bool) -> Result<Vec<String>, String> {
+    labelled(context, agent, None)
+}
+
+/// [`tool_label`] for one rootful launch: the tool runs at the range's low level plus a pair of
+/// the categories above it chosen by `seed`, or at the low level alone where fewer than two lie
+/// above it.
+pub fn launch_label(context: &str, agent: bool, seed: [u8; 16]) -> Result<Vec<String>, String> {
+    labelled(context, agent, Some(seed))
+}
+
+fn labelled(context: &str, agent: bool, seed: Option<[u8; 16]>) -> Result<Vec<String>, String> {
     let domain = if agent {
         "maknae_launch_t"
     } else {
@@ -631,16 +643,69 @@ pub fn tool_label(context: &str, agent: bool) -> Result<Vec<String>, String> {
     if user == "system_u" {
         return Ok(vec![TOOL_LABEL.into()]);
     }
+    let (low, high) = range.split_once('-').unwrap_or((range, range));
+    let (sens, low_cats) = categories(low).ok_or_else(bad)?;
+    let (_, high_cats) = categories(high).ok_or_else(bad)?;
+    let above: Vec<u16> = high_cats.difference(&low_cats).copied().collect();
     let mut label = vec![
         format!("--security-opt=label=user:{user}"),
         format!("--security-opt=label=role:{role}"),
         TOOL_LABEL.into(),
     ];
-    if !range.contains(':') {
-        let low = range.split('-').next().unwrap_or(range);
-        label.push(format!("--security-opt=label=level:{low}"));
-    }
+    let level = match (seed, above.len()) {
+        (None, 2..) => None,
+        (Some(seed), 2..) => {
+            let mut cats = low_cats;
+            cats.extend(pair(&above, seed));
+            Some(level_of(sens, &cats))
+        }
+        _ => Some(low.to_owned()),
+    };
+    label.extend(level.map(|l| format!("--security-opt=label=level:{l}")));
     Ok(label)
+}
+
+const MAX_CATEGORY: u16 = 1023;
+
+/// A level's sensitivity and its categories, at most `c0` to `c1023`.
+fn categories(level: &str) -> Option<(&str, std::collections::BTreeSet<u16>)> {
+    let (sens, cats) = level.split_once(':').unwrap_or((level, ""));
+    let number = |c: &str| {
+        c.strip_prefix('c')?
+            .parse::<u16>()
+            .ok()
+            .filter(|n| *n <= MAX_CATEGORY)
+    };
+    let mut set = std::collections::BTreeSet::new();
+    for run in cats.split(',').filter(|r| !r.is_empty()) {
+        match run.split_once('.') {
+            Some((a, b)) => set.extend(number(a)?..=number(b)?),
+            None => {
+                set.insert(number(run)?);
+            }
+        }
+    }
+    Some((sens, set))
+}
+
+fn pair(above: &[u16], seed: [u8; 16]) -> [u16; 2] {
+    let draw = |bytes: &[u8]| {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(bytes);
+        u64::from_le_bytes(word)
+    };
+    let n = above.len() as u64;
+    let first = draw(&seed[..8]) % n;
+    let mut second = draw(&seed[8..]) % (n - 1);
+    if second >= first {
+        second += 1;
+    }
+    [above[first as usize], above[second as usize]]
+}
+
+fn level_of(sens: &str, cats: &std::collections::BTreeSet<u16>) -> String {
+    let list: Vec<String> = cats.iter().map(|c| format!("c{c}")).collect();
+    format!("{sens}:{}", list.join(","))
 }
 
 fn mls_range(range: &str) -> bool {
@@ -1418,6 +1483,86 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn a_rootful_launch_takes_a_category_pair_from_within_the_persons_range() {
+        let level = |context: &str, seed: [u8; 16]| {
+            launch_label(context, false, seed)
+                .unwrap()
+                .into_iter()
+                .find_map(|a| {
+                    a.strip_prefix("--security-opt=label=level:")
+                        .map(str::to_owned)
+                })
+        };
+        let staff = "staff_u:staff_r:maknae_launch_user_t:s0-s0:c0.c1023";
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..64u8 {
+            let mut seed = [0u8; 16];
+            seed[0] = i;
+            seed[8] = i.wrapping_mul(37);
+            let got = level(staff, seed).expect("a level");
+            let (sens, cats) = got.split_once(':').unwrap();
+            assert_eq!(sens, "s0", "{got}");
+            let cats: Vec<u32> = cats
+                .split(',')
+                .map(|c| c.strip_prefix('c').unwrap().parse().unwrap())
+                .collect();
+            assert_eq!(cats.len(), 2, "{got}");
+            assert!(cats[0] < cats[1] && cats[1] <= 1023, "{got}");
+            seen.insert(got);
+        }
+        assert!(seen.len() > 32, "the pair follows the seed: {seen:?}");
+        let narrow = "staff_u:staff_r:maknae_launch_user_t:s0-s0:c5,c7.c9";
+        for i in 0..32u8 {
+            let got = level(narrow, [i; 16]).unwrap();
+            let cats: Vec<&str> = got.strip_prefix("s0:").unwrap().split(',').collect();
+            assert_eq!(cats.len(), 2, "{got}");
+            for c in cats {
+                assert!(
+                    ["c5", "c7", "c8", "c9"].contains(&c),
+                    "{got} is outside the range"
+                );
+            }
+        }
+        assert_eq!(
+            level(
+                "staff_u:staff_r:maknae_launch_user_t:s0:c1-s0:c1,c2,c3",
+                [0; 16]
+            )
+            .unwrap(),
+            "s0:c1,c2,c3"
+        );
+        for (range, want) in [
+            ("s0", "s0"),
+            ("s1-s2", "s1"),
+            ("s0:c1-s1:c1", "s0:c1"),
+            ("s0-s0:c4", "s0"),
+        ] {
+            let context = format!("user_u:user_r:maknae_launch_user_t:{range}");
+            assert_eq!(level(&context, [9; 16]).as_deref(), Some(want), "{range}");
+        }
+        assert_eq!(
+            launch_label("system_u:system_r:maknae_launch_t:s0", true, [1; 16]),
+            Ok(vec![TOOL_LABEL.to_owned()])
+        );
+        assert!(launch_label(
+            "staff_u:staff_r:maknae_launch_user_t:s0-s0:c0.c2000",
+            false,
+            [0; 16]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_rootless_tool_runs_at_the_low_level_unless_podman_can_pick_a_pair_above_it() {
+        assert_eq!(
+            tool_label("user_u:user_r:maknae_launch_user_t:s0:c1-s1:c1", false)
+                .unwrap()
+                .last(),
+            Some(&"--security-opt=label=level:s0:c1".to_owned())
+        );
     }
 
     #[test]

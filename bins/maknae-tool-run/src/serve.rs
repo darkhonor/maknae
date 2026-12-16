@@ -109,9 +109,13 @@ pub fn peer_label(selinux: bool, audience: Audience) -> PeerLabel {
         if !selinux {
             return Ok(Vec::new());
         }
+        let mut seed = [0u8; 16];
+        maknae_crypto::random::fill(&mut seed)
+            .map_err(|_| "the launch's category pair cannot be drawn".to_owned())?;
         label_for(
             maknae_io::peer_identity::peer_security_context(stream),
             audience,
+            seed,
         )
     })
 }
@@ -121,6 +125,7 @@ pub fn peer_label(selinux: bool, audience: Audience) -> PeerLabel {
 pub fn label_for(
     context: io::Result<Option<String>>,
     audience: Audience,
+    seed: [u8; 16],
 ) -> Result<Vec<String>, String> {
     let context = context
         .map_err(|e| format!("the peer's SELinux context cannot be read: {e}"))?
@@ -129,7 +134,7 @@ pub fn label_for(
         Audience::Agents => true,
         Audience::People => false,
     };
-    maknae_launch::podman::render::tool_label(&context, agent)
+    maknae_launch::podman::render::launch_label(&context, agent, seed)
 }
 
 /// Which of the admission and its deadline came first; whichever claims it, the other yields.
@@ -1276,18 +1281,35 @@ mod tests {
     fn the_tool_label_follows_the_audience_of_the_helper() {
         let person = || Ok(Some("staff_u:staff_r:maknae_launch_user_t:s0".to_owned()));
         let agent = || Ok(Some("system_u:system_r:maknae_launch_t:s0".to_owned()));
-        assert!(label_for(person(), Audience::People).is_ok());
-        assert!(label_for(agent(), Audience::Agents).is_ok());
-        assert!(label_for(person(), Audience::Agents).is_err());
-        assert!(label_for(agent(), Audience::People).is_err());
+        let seed = [3; 16];
+        assert!(label_for(person(), Audience::People, seed).is_ok());
+        assert!(label_for(agent(), Audience::Agents, seed).is_ok());
+        assert!(label_for(person(), Audience::Agents, seed).is_err());
+        assert!(label_for(agent(), Audience::People, seed).is_err());
         assert_eq!(
-            label_for(Ok(None), Audience::People),
+            label_for(Ok(None), Audience::People, seed),
             Err("the peer has no SELinux context".into())
         );
         assert_eq!(
-            label_for(Err(io::Error::other("sentinel-845-sec")), Audience::People),
+            label_for(
+                Err(io::Error::other("sentinel-845-sec")),
+                Audience::People,
+                seed
+            ),
             Err("the peer's SELinux context cannot be read: sentinel-845-sec".into())
         );
+        let staff = || {
+            Ok(Some(
+                "staff_u:staff_r:maknae_launch_user_t:s0-s0:c0.c1023".to_owned(),
+            ))
+        };
+        let a = label_for(staff(), Audience::People, [1; 16]).unwrap();
+        let b = label_for(staff(), Audience::People, [2; 16]).unwrap();
+        assert_ne!(a.last(), b.last(), "each launch draws its own pair");
+        assert!(a
+            .last()
+            .unwrap()
+            .starts_with("--security-opt=label=level:s0:c"));
     }
 
     #[test]
