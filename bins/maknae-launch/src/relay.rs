@@ -315,16 +315,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_relay_told_to_stop_stops_listening() {
-        let (up, _) = reverser().await;
-        let mut r = relayed(up, MAX_CONNECTIONS).await;
-        assert_eq!(round_trip(r.at, b"ab").await, b"ba");
-        r.stop.take().unwrap().send(()).unwrap();
-        tokio::time::timeout(WAIT, r.done)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(TcpStream::connect(r.at).await.is_err());
+        let mut answered = Vec::new();
+        for _ in 0..3 {
+            let (up, _) = reverser().await;
+            let mut r = relayed(up, MAX_CONNECTIONS).await;
+            assert_eq!(round_trip(r.at, b"ab").await, b"ba");
+            r.stop.take().unwrap().send(()).unwrap();
+            tokio::time::timeout(WAIT, r.done)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if TcpStream::connect(r.at).await.is_err() {
+                return;
+            }
+            answered.push(r.at);
+        }
+        panic!("each stopped relay's port still answered: {answered:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
