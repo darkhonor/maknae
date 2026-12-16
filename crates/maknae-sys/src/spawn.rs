@@ -9,12 +9,15 @@ use std::process::Command;
 /// kernel refuses fails the spawn, and the program never runs.
 #[allow(unsafe_code)]
 pub fn join_cgroup_before_exec(cmd: &mut Command, procs: OwnedFd) {
-    let procs = File::from(procs);
-    let join = move || join(&procs);
+    let join = hook(File::from(procs));
     // SAFETY: `pre_exec` requires its closure to be safe to run in the forked child before exec,
     // which means async-signal-safe. `join` writes one byte to a descriptor it owns and builds its
     // error from the errno or a constant; it takes no lock and allocates nothing.
     unsafe { cmd.pre_exec(join) };
+}
+
+fn hook(procs: File) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
+    move || join(&procs)
 }
 
 fn join(mut procs: &File) -> io::Result<()> {
@@ -44,7 +47,7 @@ mod tests {
     #[test]
     fn a_join_writes_0_once_and_refuses_what_the_kernel_refuses() {
         let (mut ours, theirs) = UnixStream::pair().unwrap();
-        join(&File::from(OwnedFd::from(theirs))).unwrap();
+        hook(File::from(OwnedFd::from(theirs)))().unwrap();
         let mut got = [0u8; 2];
         assert_eq!(ours.read(&mut got).unwrap(), 1);
         assert_eq!(&got[..1], b"0");
