@@ -611,6 +611,7 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
         locks: Arc::new(maknae_io::RamLocks::process().clone()),
         receive: maknae_io::credential::LaunchCredentials::receive,
         say: |line| eprintln!("{line}"),
+        pre_read: crate::serve::PRE_READ_WITHIN,
     });
     let listener = listenfd::ListenFd::from_env()
         .take_unix_listener(0)

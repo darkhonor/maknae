@@ -79,7 +79,12 @@ pub struct Runner {
     pub locks: Arc<RamLocks>,
     pub receive: ReceiveCredentials,
     pub say: fn(&str),
+    /// How long a connection may take before its first frame is read.
+    pub pre_read: Duration,
 }
+
+/// The three bounded lookups before the first read, and as long again for the rest.
+pub const PRE_READ_WITHIN: Duration = Duration::from_secs(4 * crate::admit::LOOKUP_BOUND.as_secs());
 
 #[derive(Debug)]
 pub struct ServeError(pub io::Error);
@@ -372,18 +377,23 @@ async fn connection(runner: Arc<Runner>, stream: tokio::net::UnixStream) {
     let claimed = Arc::clone(&admitting);
     let (reading, read_from) = oneshot::channel();
     let mut admit = tokio::task::spawn_blocking(move || admitter.admit(stream, reading, &claimed));
+    let pre_read = runner.pre_read;
     let read_by = async {
-        match read_from.await {
-            Ok(()) => tokio::time::sleep(LAUNCH_IO_TIMEOUT).await,
-            Err(_) => std::future::pending().await,
+        match tokio::time::timeout(pre_read, read_from).await {
+            Ok(Ok(())) => {
+                tokio::time::sleep(LAUNCH_IO_TIMEOUT).await;
+                std::net::Shutdown::Read
+            }
+            Ok(Err(_)) => std::future::pending().await,
+            Err(_) => std::net::Shutdown::Both,
         }
     };
     let admitted = tokio::select! {
         biased;
         admitted = &mut admit => admitted,
-        () = read_by => {
+        how = read_by => {
             if admitting.expire() {
-                let _ = watched.shutdown(std::net::Shutdown::Read);
+                let _ = watched.shutdown(how);
             }
             admit.await
         }
@@ -570,6 +580,7 @@ mod tests {
         targets: Option<Targets>,
         does: fn(u8) -> Does,
         locks: RamLocks,
+        pre_read: Duration,
     }
 
     fn options(uid: u32) -> Options {
@@ -584,6 +595,7 @@ mod tests {
                 id => Does::Exit(i32::from(id)),
             },
             locks: RamLocks::traced(None).0,
+            pre_read: PRE_READ_WITHIN,
         }
     }
 
@@ -619,6 +631,7 @@ mod tests {
             locks: Arc::new(o.locks),
             receive: LaunchCredentials::receive_for_test,
             say: said,
+            pre_read: o.pre_read,
         });
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let socket = dir.path().join("run.sock");
@@ -1087,8 +1100,8 @@ mod tests {
         );
         let unread = 3 * crate::admit::LOOKUP_BOUND;
         assert!(
-            unread < maknae_launch::forward::RUNNER_WRITE_WITHIN,
-            "{unread:?} of lookups before the first read is not inside the helper's write bound"
+            unread < PRE_READ_WITHIN && PRE_READ_WITHIN < maknae_launch::forward::RUNNER_WRITE_WITHIN,
+            "{unread:?} of lookups, then {PRE_READ_WITHIN:?} before the first read, is not inside the helper's write bound"
         );
     }
 
@@ -1102,6 +1115,27 @@ mod tests {
         assert!(expired.expire());
         assert!(!expired.accept());
         assert!(!expired.expire());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_stalled_before_its_first_read_is_closed_at_its_own_deadline() {
+        let mut o = options(ANN);
+        o.pre_read = Duration::from_secs(1);
+        o.targets = Some(Arc::new(|_: &Caller| {
+            std::thread::sleep(Duration::from_secs(5));
+            Err("sentinel-845-late".into())
+        }));
+        let served = serving(o).await;
+        let mut s = served.connect();
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let began = Instant::now();
+        let down = tokio::task::spawn_blocking(move || exit(&mut s))
+            .await
+            .unwrap();
+        let took = began.elapsed();
+        assert_eq!(down, None, "no reply after the deadline");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(served.seen.lock().unwrap().started.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
