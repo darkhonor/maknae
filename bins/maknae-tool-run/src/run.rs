@@ -473,6 +473,18 @@ pub fn proxy_uid(lookup: impl FnOnce(&str) -> io::Result<Option<u32>>) -> Result
     }
 }
 
+/// The runner serves only a host whose `launch.yaml` sets `runtime.mode: rootful`; on any other
+/// a connection must not start a root runtime.
+pub fn rootful_only(site: &LaunchFile, file: &Path) -> Result<(), String> {
+    match site.mode {
+        maknae_config::RuntimeMode::Rootful => Ok(()),
+        maknae_config::RuntimeMode::Rootless => Err(format!(
+            "runtime.mode in {} is rootless; the runner serves only a host set to rootful",
+            file.display()
+        )),
+    }
+}
+
 /// Reads what the runner trusts, checks the host and serves its socket until it fails.
 pub fn main(
     args: impl IntoIterator<Item = String>,
@@ -499,6 +511,7 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
     let site = maknae_config::load_launch_file_if_present(&site_file).map_err(|e| e.to_string())?;
     let existed = site.is_some();
     let site = site.unwrap_or_default();
+    rootful_only(&site, &site_file)?;
     let proxy_uid = proxy_uid(|name| {
         maknae_io::user_by_name(name)
             .map(|user| user.map(|user| user.uid.as_raw()))
@@ -1409,6 +1422,22 @@ mod tests {
         }
         std::fs::write(p.state.join("people").join((bob + 1).to_string()), b"").unwrap();
         assert!(built(&caller(bob + 1)).is_err());
+    }
+
+    #[test]
+    fn only_a_host_set_to_rootful_is_served() {
+        let file = Path::new("/etc/maknae-launch/launch.yaml");
+        let why = rootful_only(&LaunchFile::default(), file).unwrap_err();
+        assert_eq!(
+            why,
+            "runtime.mode in /etc/maknae-launch/launch.yaml is rootless; the runner serves only \
+             a host set to rootful"
+        );
+        let rootful = LaunchFile {
+            mode: maknae_config::RuntimeMode::Rootful,
+            ..LaunchFile::default()
+        };
+        assert_eq!(rootful_only(&rootful, file), Ok(()));
     }
 
     #[test]
