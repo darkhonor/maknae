@@ -409,6 +409,11 @@ seinfo "$pol" -a process_user_target -x | grep -qw maknae_tool_t \
 tt="$(sesearch "$pol" -T -s maknae_tool_run_t -t maknae_tool_run_var_lib_t -c dir | tr -d '"' | awk '{print $NF, $(NF-1)}' | sort | tr '\n' ' ')"
 [ "$tt" = 'images; container_var_lib_t root; container_var_lib_t volumes; maknae_tool_run_volume_t ' ] \
   && ok "in its state tree the runner names exactly images, root and volumes" || bad "the runner's named transitions in its state tree are '$tt'"
+tt="$(sesearch "$pol" -T -s maknae_tool_run_t -t maknae_tool_run_runtime_t -c dir | tr -d '"' | awk '{print $NF, $(NF-1)}' | sort | tr '\n' ' ')"
+[ "$tt" = 'root; container_var_lib_t runroot; container_var_run_t ' ] \
+  && ok "in its runtime tree the runner names exactly root and runroot, so the probe's store is container storage" \
+  || bad "the runner's named transitions in its runtime tree are '$tt'"
+never maknae_tool_run_t maknae_tool_run_runtime_t chr_file create
 tt="$(sesearch "$pol" -T -s maknae_tool_run_t -t maknae_tool_run_volume_t)"
 [ -z "$tt" ] && ok "no name a caller gives a volume changes its label" || bad "a volume's name changes its label: '$tt'"
 for a in can_change_process_identity can_change_process_role can_change_object_identity; do

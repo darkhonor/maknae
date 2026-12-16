@@ -488,6 +488,7 @@ type_transition maknae_tool_run_t maknae_tool_run_var_lib_t:dir container_var_li
 type_transition maknae_tool_run_t maknae_tool_run_var_lib_t:dir container_var_lib_t "root";
 type_transition maknae_tool_run_t maknae_tool_run_var_lib_t:dir maknae_tool_run_volume_t "volumes";
 type_transition maknae_tool_run_t maknae_tool_run_runtime_t:dir container_var_run_t "runroot";
+type_transition maknae_tool_run_t maknae_tool_run_runtime_t:dir container_var_lib_t "root";
 container_filetrans_named_content(maknae_tool_run_t)
 
 container_manage_lib_dirs(maknae_tool_run_t)
@@ -501,7 +502,6 @@ manage_fifo_files_pattern(maknae_tool_run_t, { container_var_lib_t container_fil
 manage_sock_files_pattern(maknae_tool_run_t, { container_var_lib_t container_file_t container_var_run_t }, { container_var_lib_t container_file_t container_var_run_t })
 manage_chr_files_pattern(maknae_tool_run_t, { container_var_lib_t container_ro_file_t container_file_t }, { container_var_lib_t container_ro_file_t container_file_t })
 dontaudit maknae_tool_run_t { container_var_lib_t container_ro_file_t container_file_t }:blk_file create;
-dontaudit maknae_tool_run_t maknae_tool_run_runtime_t:chr_file create;
 files_manage_generic_locks(maknae_tool_run_t)
 allow maknae_tool_run_t { container_var_lib_t container_ro_file_t container_file_t container_var_run_t container_runtime_tmpfs_t }:{ dir file lnk_file chr_file fifo_file sock_file } { relabelfrom relabelto };
 allow maknae_tool_run_t { container_var_lib_t container_ro_file_t container_file_t container_var_run_t container_runtime_tmpfs_t }:{ dir file } mounton;
