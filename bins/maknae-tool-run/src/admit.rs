@@ -22,6 +22,7 @@ pub const LOOKUP_BOUND: Duration = Duration::from_secs(5);
 pub const LOOKUPS_IN_FLIGHT: usize = 8;
 pub const PER_UID: usize = MAX_CONCURRENT_LAUNCHES;
 pub const PER_SOCKET: usize = 4 * MAX_CONCURRENT_LAUNCHES;
+pub const AWAITING_PER_UID: usize = 4;
 pub const GATE_DIR: &str = "gate";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +246,52 @@ impl Drop for BoundGuard {
             *n -= 1;
             if *n == 0 {
                 counts.per_uid.remove(&self.uid);
+            }
+        }
+    }
+}
+
+/// The connections each uid has awaiting admission on one socket, at most [`AWAITING_PER_UID`].
+#[derive(Default)]
+pub struct Awaiting {
+    counts: Arc<Mutex<BTreeMap<u32, usize>>>,
+}
+
+pub struct AwaitingGuard {
+    counts: Arc<Mutex<BTreeMap<u32, usize>>>,
+    uid: u32,
+}
+
+impl Awaiting {
+    pub fn enter(&self, uid: u32) -> Option<AwaitingGuard> {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let mine = counts.entry(uid).or_default();
+        if *mine >= AWAITING_PER_UID {
+            return None;
+        }
+        *mine += 1;
+        Some(AwaitingGuard {
+            counts: Arc::clone(&self.counts),
+            uid,
+        })
+    }
+
+    #[cfg(test)]
+    fn uids(&self) -> usize {
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+impl Drop for AwaitingGuard {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = counts.get_mut(&self.uid) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(&self.uid);
             }
         }
     }
@@ -642,11 +689,28 @@ mod tests {
     }
 
     #[test]
+    fn each_uid_has_its_own_few_connections_awaiting_admission() {
+        let awaiting = Awaiting::default();
+        let mut mine: Vec<AwaitingGuard> = (0..AWAITING_PER_UID)
+            .map(|_| awaiting.enter(ANN).unwrap())
+            .collect();
+        assert!(awaiting.enter(ANN).is_none());
+        let other = awaiting.enter(BOB).unwrap();
+        assert_eq!(awaiting.uids(), 2);
+        mine.pop();
+        let again = awaiting.enter(ANN).unwrap();
+        assert!(awaiting.enter(ANN).is_none());
+        drop((mine, again, other));
+        assert_eq!(awaiting.uids(), 0);
+    }
+
+    #[test]
     fn the_bounds_are_the_rulings_numbers() {
         assert_eq!(LOOKUP_BOUND, Duration::from_secs(5));
         assert_eq!(LOOKUPS_IN_FLIGHT, 8);
         assert_eq!(PER_UID, 16);
         assert_eq!(PER_SOCKET, 64);
+        assert_eq!(AWAITING_PER_UID, 4);
         assert_eq!(
             io::Error::other(Saturated).to_string(),
             "8 lookups are already in flight"
