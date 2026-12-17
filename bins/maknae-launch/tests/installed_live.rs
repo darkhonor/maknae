@@ -2057,6 +2057,8 @@ mod rootful {
             await_cgroup(&want);
         }
         let signed: WireObligation = decoded(&unhex(&ob));
+        let own = fs::read_to_string("/proc/self/attr/current").unwrap_or_default();
+        println!("LABEL {}", own.trim_end_matches(['\0', '\n']));
         let down = to_runner_here(aud, &signed, &pull_only(id));
         println!("DIRECT {}", hex(&encode_frame(&down).unwrap()));
     }
