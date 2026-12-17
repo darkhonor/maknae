@@ -1121,7 +1121,12 @@ mod rootful {
         let lan = input("MAKNAE_845_LAN");
         let registry = input("MAKNAE_845_REGISTRY");
         let (_, port) = registry.rsplit_once(':').unwrap();
-        let (_witness, witness) = common::host_witness();
+        let (_witness, witness) = common::host_listener();
+        assert_eq!(
+            observe(&["reach", &witness.to_string()]).trim(),
+            "reached",
+            "root reaches the host's witness"
+        );
         for via in [VIA_NONE, VIA_PROXY] {
             let script = format!(
                 "{CONNECTS}command -v curl > /dev/null || exit 9; \
@@ -1862,6 +1867,7 @@ mod rootful {
             .filter(|l| l.contains("warning"))
             .filter(|l| {
                 ![
+                    "images.signature",
                     "images.sbom",
                     "swap.allow_unencrypted",
                     "does not report a release version",

@@ -470,6 +470,13 @@ import socket, sys
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 10)
 s.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (sys.argv[2], sys.argv[2])).encode())
 print(s.recv(4096).decode(errors="replace").splitlines()[0])' "$2" "$3" ;;
+  reach)
+    [[ "${2:-}" =~ ^[0-9.]+:[0-9]+$ ]] || fail "not an address: ${2:-}"
+    /usr/bin/python3 -c '
+import socket, sys
+host, port = sys.argv[1].rsplit(":", 1)
+socket.create_connection((host, int(port)), 3).close()
+print("reached")' "$2" ;;
   other-connect)
     p="$(under "$2")"
     as_other /usr/bin/python3 -c '
