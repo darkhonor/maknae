@@ -5,8 +5,10 @@ use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -17,6 +19,8 @@ pub struct ExecSpec {
     pub args: Vec<OsString>,
     pub env: Vec<(&'static str, OsString)>,
     pub stdin: Option<PathBuf>,
+    /// The cgroup, below the root, the child joins before it execs.
+    pub cgroup: Option<String>,
 }
 
 /// The environment carries the launch's proxy credential, so only its keys are shown.
@@ -28,6 +32,7 @@ impl fmt::Debug for ExecSpec {
             .field("args", &self.args)
             .field("env", &keys)
             .field("stdin", &self.stdin)
+            .field("cgroup", &self.cgroup)
             .finish()
     }
 }
@@ -51,6 +56,8 @@ pub trait ExecChild: Send {
     /// Standard output up to and including its first newline, at most [`MAX_LINE`] bytes;
     /// empty for a child spawned by [`Exec::spawn`].
     fn line(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>>;
+    /// The child's pid while it may still run.
+    fn pid(&self) -> Option<u32>;
 }
 
 pub const MAX_LINE: usize = 64;
@@ -74,9 +81,50 @@ pub trait Exec: Send + Sync {
     fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>>;
     /// `spawn`, with standard output kept for [`ExecChild::line`].
     fn spawn_reporting(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>>;
+    /// `spawn_reporting`, with `stdin` as the child's standard input; `spec.stdin` must be unset.
+    fn spawn_reporting_from(
+        &self,
+        spec: ExecSpec,
+        stdin: OwnedFd,
+    ) -> io::Result<Box<dyn ExecChild>>;
 }
 
 pub const MAX_STDOUT: usize = 1 << 20;
+
+/// Every child `exec` starts joins `cgroup` before it execs.
+pub struct Placing {
+    pub exec: Arc<dyn Exec>,
+    pub cgroup: String,
+}
+
+impl Placing {
+    fn placed(&self, mut spec: ExecSpec) -> ExecSpec {
+        spec.cgroup = Some(self.cgroup.clone());
+        spec
+    }
+}
+
+impl Exec for Placing {
+    fn output(&self, spec: ExecSpec, limited: Limited) -> BoxFuture<'_, io::Result<ExecOutput>> {
+        self.exec.output(self.placed(spec), limited)
+    }
+
+    fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
+        self.exec.spawn(self.placed(spec))
+    }
+
+    fn spawn_reporting(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
+        self.exec.spawn_reporting(self.placed(spec))
+    }
+
+    fn spawn_reporting_from(
+        &self,
+        spec: ExecSpec,
+        stdin: OwnedFd,
+    ) -> io::Result<Box<dyn ExecChild>> {
+        self.exec.spawn_reporting_from(self.placed(spec), stdin)
+    }
+}
 
 #[derive(Debug)]
 pub enum Bounded {
@@ -112,7 +160,7 @@ pub async fn output_within(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub use fake::RecordingExec;
+pub use fake::{RecordingExec, FAKE_PID};
 
 #[cfg(any(test, feature = "test-support"))]
 mod fake {
@@ -132,6 +180,7 @@ mod fake {
         kills: Arc<AtomicUsize>,
         respond: Arc<Respond>,
         delay: Duration,
+        stdins: Arc<Mutex<Vec<OwnedFd>>>,
     }
 
     struct Running {
@@ -156,6 +205,7 @@ mod fake {
                 kills: Arc::default(),
                 respond: Arc::new(respond),
                 delay: Duration::ZERO,
+                stdins: Arc::default(),
             }
         }
 
@@ -168,6 +218,11 @@ mod fake {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
+        }
+
+        /// The standard inputs `spawn_reporting_from` was given, in order.
+        pub fn stdins(&self) -> Vec<OwnedFd> {
+            std::mem::take(&mut *self.stdins.lock().unwrap_or_else(PoisonError::into_inner))
         }
 
         pub fn kills(&self) -> usize {
@@ -183,6 +238,8 @@ mod fake {
             out
         }
     }
+
+    pub const FAKE_PID: u32 = 4545;
 
     struct FakeChild {
         code: Option<i32>,
@@ -216,6 +273,10 @@ mod fake {
                 let end = first.len().min(MAX_LINE);
                 Ok(self.stdout.drain(..end).collect())
             })
+        }
+
+        fn pid(&self) -> Option<u32> {
+            (!self.killed).then_some(FAKE_PID)
         }
     }
 
@@ -251,6 +312,21 @@ mod fake {
                 stdout: out.stdout,
             }))
         }
+
+        fn spawn_reporting_from(
+            &self,
+            spec: ExecSpec,
+            stdin: OwnedFd,
+        ) -> io::Result<Box<dyn ExecChild>> {
+            if spec.stdin.is_some() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            self.stdins
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(stdin);
+            self.spawn_reporting(spec)
+        }
     }
 }
 
@@ -264,6 +340,7 @@ mod tests {
             args: vec![arg.into()],
             env: vec![("PATH", "/usr/bin".into())],
             stdin: None,
+            cgroup: None,
         }
     }
 
@@ -284,6 +361,60 @@ mod tests {
         assert!(
             shown.contains("\"pull\"") && shown.contains("Podman"),
             "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_child_spawned_from_a_given_stdin_keeps_it_and_reports_its_pid_until_killed() {
+        let exec = RecordingExec::new(|_| {
+            Ok(ExecOutput {
+                code: None,
+                stdout: Vec::new(),
+            })
+        });
+        let (given, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        use std::os::fd::AsRawFd;
+        let given = OwnedFd::from(given);
+        let want = given.as_raw_fd();
+        let mut child = exec.spawn_reporting_from(spec("relay"), given).unwrap();
+        assert_eq!(child.pid(), Some(FAKE_PID));
+        let kept = exec.stdins();
+        assert_eq!(
+            kept.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>(),
+            [want]
+        );
+        child.kill().unwrap();
+        assert_eq!(child.pid(), None);
+        let mut piped = spec("relay");
+        piped.stdin = Some("/dev/null".into());
+        let (other, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(exec.spawn_reporting_from(piped, other.into()).is_err());
+        assert!(exec.stdins().is_empty());
+    }
+
+    #[tokio::test]
+    async fn placing_names_its_cgroup_on_every_spawn_and_run() {
+        let exec = Arc::new(RecordingExec::new(|_| Ok(ExecOutput::default())));
+        let placing = Placing {
+            exec: Arc::clone(&exec) as Arc<dyn Exec>,
+            cgroup: "sentinel-845/podman".into(),
+        };
+        placing.output(spec("output"), Limited(())).await.unwrap();
+        placing.spawn(spec("spawn")).unwrap();
+        placing.spawn_reporting(spec("reporting")).unwrap();
+        let (given, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        placing
+            .spawn_reporting_from(spec("from"), given.into())
+            .unwrap();
+        let seen: Vec<_> = exec
+            .calls()
+            .into_iter()
+            .map(|s| (s.args[0].to_string_lossy().into_owned(), s.cgroup))
+            .collect();
+        let placed = Some("sentinel-845/podman".to_owned());
+        assert_eq!(
+            seen,
+            ["output", "spawn", "reporting", "from"].map(|a| (a.to_owned(), placed.clone()))
         );
     }
 

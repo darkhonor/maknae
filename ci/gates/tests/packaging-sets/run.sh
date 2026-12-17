@@ -33,6 +33,12 @@ deb_stage() { # the launch DEB payload as build-deb.sh stages it, in $d
   cp "$l/user/maknae-launch.service" "$d/usr/lib/systemd/user/"
   cp "$l/user-delegate.conf" "$d/usr/lib/systemd/system/user@.service.d/50-maknae-launch.conf"
   cp "$l/deb/launch.yaml" "$d/etc/maknae-launch/launch.yaml"
+  : >"$d/usr/libexec/maknae/maknae-tool-run"
+  for u in maknae-tool-run maknae-tool-run-agent; do
+    cp "$l/$u.socket" "$l/$u.service" "$d/usr/lib/systemd/system/" 2>/dev/null || :
+  done
+  mkdir -p "$d/etc/apparmor.d"
+  cp "$l/deb/apparmor/usr.libexec.maknae.maknae-tool-run" "$l/deb/apparmor/maknae-tool-relay" "$d/etc/apparmor.d/" 2>/dev/null || :
 }
 deb_list() { (cd "$d" && find . \( -type f -o -type l \) | sed 's|^\.||') >"$1"; }
 main()   { package_set_check "$1" "$t/packaging/common" "$t/packaging/common/packaged-binaries.txt"; }
@@ -58,6 +64,207 @@ expect "shipped: the main RPM matches packaging/common" pass "set check: maknae 
 expect "shipped: the launch RPM matches packaging/launch" pass "set check: maknae-launch ships" launch "$scratch/launch.list"
 expect "shipped: the launch DEB matches packaging/launch and ships deb/" pass "set check: maknae-launch ships" launch "$scratch/deb.list" deb
 expect "DEB-only: the RPM check does not ask for deb/launch.yaml's variant" pass "set check: maknae-launch ships" launch "$scratch/launch.list"
+
+runner_units="maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service"
+for l in "$scratch/launch.list" "$scratch/deb.list"; do
+  grep -qx /usr/libexec/maknae/maknae-tool-run "$l" && ok "${l##*/}: ships /usr/libexec/maknae/maknae-tool-run" \
+    || bad "${l##*/}: no /usr/libexec/maknae/maknae-tool-run"
+  grep -qx /usr/libexec/maknae/maknae-confine "$l" && ok "${l##*/}: ships /usr/libexec/maknae/maknae-confine" \
+    || bad "${l##*/}: no /usr/libexec/maknae/maknae-confine"
+  for u in $runner_units; do
+    grep -qx "/usr/lib/systemd/system/$u" "$l" && ok "${l##*/}: ships $u" || bad "${l##*/}: no $u"
+  done
+done
+for u in maknae-tool-run maknae-tool-run-agent; do
+  grep -q "^/usr/lib/systemd/system/$u.service.d/" "$scratch/deb.list" \
+    && bad "deb.list: $u.service takes a drop-in" || ok "deb.list: $u.service takes no drop-in"
+done
+for p in usr.libexec.maknae.maknae-tool-run maknae-tool-relay; do
+  grep -qx "/etc/apparmor.d/$p" "$scratch/deb.list" \
+    && ok "deb.list: ships the AppArmor profile $p" || bad "deb.list: no /etc/apparmor.d/$p"
+done
+grep -v '^%{_libexecdir}/maknae/maknae-tool-run$' "$spec" >"$scratch/spec.norunner"
+spec_files "$scratch/spec.norunner" maknae-launch >"$scratch/launch.norunner.list"
+expect "a launch %files without maknae-tool-run fails" fail "/usr/libexec/maknae/maknae-tool-run" launch "$scratch/launch.norunner.list"
+for u in $runner_units; do
+  grep -v "^%{_unitdir}/$u\$" "$spec" >"$scratch/spec.no-$u"
+  spec_files "$scratch/spec.no-$u" maknae-launch >"$scratch/launch.no-$u.list"
+  expect "a launch %files without $u fails" fail "$u" launch "$scratch/launch.no-$u.list"
+  grep -vx "/usr/lib/systemd/system/$u" "$scratch/deb.list" >"$scratch/deb.no-$u.list"
+  expect "a DEB without $u fails" fail "$u" launch "$scratch/deb.no-$u.list" deb
+done
+
+key() { # $1=unit file $2=Key=value line: present exactly once
+  [ "$(grep -cxF -- "$2" "$1")" = 1 ] && [ "$(grep -c -- "^${2%%=*}=" "$1")" = 1 ] && ok "${1##*/}: $2" || bad "${1##*/}: not exactly one '$2'"
+}
+lt="$t/packaging/launch"
+for pair in "maknae-tool-run:/run/maknae-tool/run.sock:maknae" "maknae-tool-run-agent:/run/maknae-tool/agent.sock:maknae-agents"; do
+  IFS=: read -r u sock group <<<"$pair"
+  for line in "ListenStream=$sock" SocketUser=root "SocketGroup=$group" SocketMode=0660 Accept=no RemoveOnStop=yes WantedBy=sockets.target; do
+    key "$lt/$u.socket" "$line"
+  done
+done
+for pair in "maknae-tool-run:people" "maknae-tool-run-agent:agents"; do
+  IFS=: read -r u aud <<<"$pair"
+  for line in "ExecStart=/usr/libexec/maknae/maknae-tool-run --audience $aud" Type=notify "Requires=$u.socket" \
+      ProtectSystem=full PrivateTmp=yes NoNewPrivileges=yes LimitCORE=0 \
+      "StateDirectory=maknae-tool-run/$aud" StateDirectoryMode=0711 "RuntimeDirectory=maknae-tool-run/$aud" \
+      RuntimeDirectoryMode=0711 RuntimeDirectoryPreserve=yes Delegate=yes Restart=always \
+      OOMPolicy=continue TimeoutStopSec=30 TasksMax=infinity MemoryMax=infinity MemorySwapMax=0; do
+    key "$lt/$u.service" "$line"
+  done
+  grep -qE '^(User|DynamicUser)=' "$lt/$u.service" && bad "$u.service sets a User=: the runner is root" || ok "$u.service runs as root"
+  grep -q '^RestrictSUIDSGID=' "$lt/$u.service" && bad "$u.service sets RestrictSUIDSGID: an image with a setgid directory cannot be unpacked" \
+    || ok "$u.service leaves RestrictSUIDSGID unset"
+done
+for u in "$lt/maknae-launch@.service" "$lt/user/maknae-launch.service"; do
+  for line in MemoryMax=4G MemorySwapMax=0 CPUQuota=200% TasksMax=4096 Delegate=yes; do
+    key "$u" "$line"
+  done
+done
+requirements() { # $1=requirements page: its per-uid table names each bound the helper units set, and the launch limit
+  local page="$1" k v n
+  for k in MemoryMax MemorySwapMax CPUQuota TasksMax; do
+    v="$(awk -F= -v k="$k" '$1 == k { print $2; exit }' "$lt/maknae-launch@.service")"
+    [ -n "$v" ] || { echo "the agents' unit sets no $k"; return 1; }
+    grep -qF "| \`$k=$v\` |" "$page" || { echo "the requirements page does not state $k=$v"; return 1; }
+  done
+  n="$(sed -n 's/^pub const MAX_CONCURRENT_LAUNCHES: usize = \([0-9]*\);$/\1/p' "$repo/crates/maknae-launch-gate/src/lib.rs")"
+  [ -n "$n" ] && grep -qF "| \`MAX_CONCURRENT_LAUNCHES\` ($n) |" "$page" || { echo "the requirements page does not state MAX_CONCURRENT_LAUNCHES ($n)"; return 1; }
+}
+why="$(requirements "$repo/docs/requirements.md")" && ok "the requirements page states the helper units' bounds and the launch limit" || bad "$why"
+sed 's/`MemorySwapMax=0`/`MemorySwapMax=1G`/' "$repo/docs/requirements.md" >"$scratch/requirements.md"
+requirements "$scratch/requirements.md" >/dev/null && bad "a requirements page with another swap bound passes" || ok "a requirements page with another swap bound fails"
+[ -e "$lt/deb/maknae-tool-run-crun.conf" ] && bad "deb/maknae-tool-run-crun.conf still exists" || ok "no Debian runner drop-in"
+px="$repo/packaging/deb/apparmor/usr.bin.maknae-proxy"
+for line in '@{PROC}/@{pid}/net/' '@{PROC}/@{pid}/net/tcp' '@{PROC}/@{pid}/net/tcp6'; do
+  awk '{$1=$1};1' "$px" | grep -qxF "$line r," \
+    && ok "the proxy's profile reads $line" || bad "$px does not grant '$line r'"
+done
+aa="$lt/deb/apparmor/usr.libexec.maknae.maknae-tool-run"
+grep -qxF 'profile maknae-tool-run /usr/libexec/maknae/maknae-tool-run flags=(unconfined) {' "$aa" \
+  && ok "the runner's profile attaches to the runner in unconfined mode" || bad "$aa does not attach maknae-tool-run in flags=(unconfined)"
+grep -qxF 'profile maknae-tool-run /usr/libexec/maknae/maknae-tool-run flags=(unconfined) {' "$aa" && [ "$(grep -cvE '^(abi |include |profile |\}|$)' "$aa")" = 0 ] \
+  && ok "the runner's profile grants nothing beyond unconfined mode" || bad "$aa holds rules besides its profile line"
+ra="$lt/deb/apparmor/maknae-tool-relay"
+grep -qxF 'profile maknae-tool-relay flags=(enforce) {' "$ra" \
+  && ok "the relay's profile is named, unattached and enforced" || bad "$ra is not 'profile maknae-tool-relay flags=(enforce) {'"
+relay_rules='/usr/bin/maknae-launch mr,
+network inet stream,
+unix (accept, receive, send, getattr, getopt, setopt, shutdown) type=stream,
+signal (receive) set=(kill, term) peer=maknae-tool-run,
+deny capability,
+deny network inet6,
+deny network inet dgram,
+deny network inet raw,
+deny /** w,
+deny /** x,
+deny ptrace,
+deny mount,'
+[ "$(grep -vE '^(abi <abi/4\.0>,|include <tunables/global>|profile maknae-tool-relay flags=\(enforce\) \{|  include <abstractions/base>|\})$|^$' "$ra" | sed 's/^  //')" = "$relay_rules" ] \
+  && ok "maknae-tool-relay holds exactly its pinned rules" || bad "maknae-tool-relay's rules are not exactly the pinned set"
+for p in usr.libexec.maknae.maknae-tool-run maknae-tool-relay; do
+  for f in postinst prerm; do
+    case "$f" in postinst) want="apparmor_parser -r /etc/apparmor.d/$p " ;; prerm) want="apparmor_parser -R /etc/apparmor.d/$p " ;; esac
+    grep -qF "$want" "$lt/deb/$f" && ok "deb/$f: $want" || bad "deb/$f does not run $want"
+  done
+done
+rootful_fn='rootful() { mode="$(/usr/libexec/maknae/maknae-tool-run --mode)" || mode=; [ "$mode" = rootful ]; }'
+guarded() { # $1=script: the sockets are enabled only under rootful, and disabled otherwise
+  awk -v fn="$rootful_fn" '
+    { line = $0; sub(/^[[:space:]]+/, "", line) }
+    $0 == fn { defined = 1 }
+    line == "if rootful; then" { depth = 1; ind = index($0, "i"); branch = "yes"; next }
+    depth && line == "else" && index($0, "e") == ind { branch = "no"; next }
+    depth && line == "fi" && index($0, "f") == ind { depth = 0; branch = ""; next }
+    /^[[:space:]]*(if )?systemctl enable .*maknae-tool-run/ { enables++; if (branch != "yes") stray = 1 }
+    /^[[:space:]]*systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket / { if (branch == "no") disables++ }
+    END { exit !(defined && enables == 1 && !stray && disables == 1) }' "$1"
+}
+for f in "$lt/deb/postinst" "$spec"; do
+  guarded "$f" && ok "${f##*/} enables the runner sockets only when runtime.mode is rootful, and disables them otherwise" \
+    || bad "${f##*/} does not enable the runner sockets under rootful() alone and disable them otherwise"
+done
+sed 's/^\( *\)if rootful; then$/\1if true; then/' "$lt/deb/postinst" >"$scratch/postinst.unguarded"
+guarded "$scratch/postinst.unguarded" && bad "an unguarded enable passes the guard check" || ok "an unguarded enable fails the guard check"
+sed 's|^rootful() .*|rootful() { grep -q "mode: rootful" /etc/maknae-launch/launch.yaml; }|' "$lt/deb/postinst" >"$scratch/postinst.reader"
+guarded "$scratch/postinst.reader" && bad "a rootful() that does not ask the runner passes the guard check" || ok "a rootful() that does not ask the runner fails the guard check"
+disabled_reason() { # $1=script $2=--mode stub body, or absent; the else branch's message when disable fails
+  local b="$scratch/branch" m="$scratch/branch/mode"
+  rm -rf -- "${b:?}"; mkdir -p "$b/bin"
+  printf '#!/bin/sh\nexit 1\n' >"$b/bin/systemctl"; printf '#!/bin/sh\n:\n' >"$b/bin/rm"
+  if [ "$2" = absent ]; then m="$b/absent"; else printf '#!/bin/sh\n%s\n' "$2" >"$m"; chmod 0755 "$m"; fi
+  chmod 0755 "$b/bin/systemctl" "$b/bin/rm"
+  awk '/^ *rootful\(\) \{/ { print }
+    /^ *if rootful; then$/ { on = 1; ind = index($0, "i") }
+    on { print }
+    on && /^ *fi$/ && index($0, "f") == ind { on = 0 }' "$1" | sed "s|/usr/libexec/maknae/maknae-tool-run|$m|" >"$b/run.sh"
+  PATH="$b/bin:/usr/bin:/bin" bash "$b/run.sh" 2>&1 >/dev/null | grep '^maknae-launch:' || :
+}
+for f in "$lt/deb/postinst" "$spec"; do
+  for c in "echo rootless|runtime.mode is rootless, but" \
+           "echo refused >&2; exit 1|maknae-tool-run --mode gave no answer, but" \
+           "absent|maknae-tool-run --mode gave no answer, but"; do
+    got="$(disabled_reason "$f" "${c%%|*}")"
+    [[ "$got" == "maknae-launch: ${c#*|}"* ]] && ok "${f##*/}: --mode '${c%%|*}' is reported as '${c#*|}'" \
+      || bad "${f##*/}: --mode '${c%%|*}' is reported as '$got'"
+  done
+done
+
+removal() { # $1=deb|rpm $2=stuck|stopped: run the launch removal script; print the runner calls and whether the marker is left
+  local b="$scratch/removal" helpers=""
+  rm -rf -- "${b:?}"; mkdir -p "$b/bin" "$b/state"
+  [ "$2" = stuck ] && helpers='maknae-launch@1000.service loaded active running'
+  : >"$b/state/sockets-enabled"
+  cat >"$b/bin/systemctl" <<STUB
+#!/bin/bash
+echo "\$*" >>"$b/calls"
+case "\$*" in
+  "show -P LoadState maknae-launch@0.service") echo masked ;;
+  *"list-units"*"maknae-launch@*.service"*) echo "$helpers" ;;
+  *"list-units"*) : ;;
+esac
+STUB
+  chmod 0755 "$b/bin/systemctl"
+  case "$1" in
+    deb) sed "s|/var/lib/maknae-tool-run/sockets-enabled|$b/state/sockets-enabled|g" "$lt/deb/prerm" >"$b/run.sh"; set -- remove ;;
+    rpm) awk '$0 == "%preun -n maknae-launch" { on = 1; next } on && /^%(pre|post|preun|postun|posttrans|files|changelog|package|description)( |$)/ { on = 0 } on' "$spec" \
+           | sed -e 's/%%/%/g' -e "s|/var/lib/maknae-tool-run/sockets-enabled|$b/state/sockets-enabled|g" >"$b/run.sh"; set -- 0 ;;
+  esac
+  PATH="$b/bin:/usr/bin:/bin" bash "$b/run.sh" "$@" >/dev/null 2>&1 && echo "exit 0" || echo "exit $?"
+  grep 'maknae-tool-run' "$b/calls" || :
+  [ -e "$b/state/sockets-enabled" ] && echo "marker left" || echo "marker gone"
+}
+for pkg in deb rpm; do
+  got="$(removal "$pkg" stuck)"
+  case "$got" in
+    *"exit 1"*"marker left"*) grep -q '^disable --now maknae-tool-run' <<<"$got" \
+        && bad "$pkg: an aborted removal disables the runner sockets: ${got//$'\n'/; }" \
+        || ok "$pkg: an aborted removal leaves the runner sockets and their marker" ;;
+    *) bad "$pkg: an aborted removal is not aborted with the marker left: ${got//$'\n'/; }" ;;
+  esac
+  got="$(removal "$pkg" stopped)"
+  [[ "$got" == *"exit 0"*"disable --now maknae-tool-run.socket"*"marker gone"* ]] \
+    && ok "$pkg: a removal whose helpers stop disables the runner sockets and removes the marker" \
+    || bad "$pkg: a completed removal leaves the runner sockets: ${got//$'\n'/; }"
+done
+before_rootful() { # $1=script $2=the start of a line that must come before the rootful block
+  W="$2" awk 'index($0, ENVIRON["W"]) == 1 && !at { at = NR } /^ *if rootful; then$/ && !seen { seen = NR } END { exit !(at && seen && at < seen) }' "$1"
+}
+post="$scratch/post.rpm"; awk '$0 == "%post -n maknae-launch" { on = 1; next } on && /^%(pre|post|preun|postun|posttrans|files|changelog|package|description)( |$)/ { on = 0 } on' "$spec" >"$post"
+relabel='restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch %{_libexecdir}/maknae/maknae-confine %{_libexecdir}/maknae/maknae-tool-run /run/maknae-tool /run/maknae-tool-run %{_localstatedir}/lib/maknae-tool-run '
+before_rootful "$post" "$relabel" && ok "the RPM relabels the runner and its trees before it can start the runner sockets" \
+  || bad "the RPM's %post enables the runner sockets before restorecon relabels the runner"
+W="$relabel" awk '$0 == "mkdir -p /var/lib/maknae-tool-run" && !m { m = NR } index($0, ENVIRON["W"]) == 1 && !r { r = NR } END { exit !(m && r && m < r) }' "$post" \
+  && ok "the RPM makes the runner's state tree before restorecon labels it" || bad "the RPM's %post does not make /var/lib/maknae-tool-run before the relabel"
+grep -q 'mkdir -p /var/lib/maknae-tool-run &&' "$post" && bad "the RPM still makes the state tree after the sockets start" \
+  || ok "the RPM makes no runner tree after the sockets start"
+before_rootful "$lt/deb/postinst" '            apparmor_parser -r /etc/apparmor.d/usr.libexec.maknae.maknae-tool-run ' \
+  && ok "the DEB loads the runner's AppArmor profile before it can start the runner sockets" \
+  || bad "the DEB's postinst enables the runner sockets before the runner's profile is loaded"
+grep -vF "$relabel" "$post" >"$scratch/post.late"; grep -F "$relabel" "$post" >>"$scratch/post.late" || :
+before_rootful "$scratch/post.late" "$relabel" \
+  && bad "a restorecon after the rootful block passes the order check" || ok "a restorecon after the rootful block fails the order check"
 
 : >"$t/packaging/launch/maknae-launch-extra.service"
 expect "an extra launch unit the subpackage does not ship fails, naming the package" fail "package maknae-launch" launch "$scratch/launch.list"

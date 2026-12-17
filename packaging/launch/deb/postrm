@@ -4,6 +4,7 @@ set -e
 case "$1" in
     purge)
         rm -rf --one-file-system /var/lib/maknae-launch || echo "maknae-launch: /var/lib/maknae-launch was not fully removed; remove it by hand" >&2
+        rm -rf --one-file-system /var/lib/maknae-tool-run || echo "maknae-launch: /var/lib/maknae-tool-run was not fully removed; remove it by hand" >&2
         rmdir /run/maknae-launch 2>/dev/null || :
         systemctl daemon-reload 2>/dev/null || :
         ;;

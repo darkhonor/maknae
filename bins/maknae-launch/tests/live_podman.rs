@@ -25,6 +25,7 @@ use maknae_launch::podman::conf::{
 };
 use maknae_launch::podman::confine::compile;
 use maknae_launch::podman::exec::{HostExec, HostProc};
+use maknae_launch::podman::layout::RootlessLayout;
 use maknae_launch::podman::network::PASTA_CGROUP;
 use maknae_launch::podman::render::{Baseline, PIDS_LIMIT};
 use maknae_launch::podman::runtime::{cosign_version, CosignFound, REGISTRY_DROP_INS};
@@ -748,6 +749,15 @@ impl Exec for Recorder {
         self.0.lock().unwrap().push(spec.clone());
         HOST.spawn_reporting(spec)
     }
+
+    fn spawn_reporting_from(
+        &self,
+        spec: ExecSpec,
+        stdin: std::os::fd::OwnedFd,
+    ) -> std::io::Result<Box<dyn ExecChild>> {
+        self.0.lock().unwrap().push(spec.clone());
+        HOST.spawn_reporting_from(spec, stdin)
+    }
 }
 
 /// After each `podman rm`, the container state dirs any OCI runtime left under `xdg`.
@@ -796,6 +806,14 @@ impl Exec for StateAfterRm {
 
     fn spawn_reporting(&self, spec: ExecSpec) -> std::io::Result<Box<dyn ExecChild>> {
         HOST.spawn_reporting(spec)
+    }
+
+    fn spawn_reporting_from(
+        &self,
+        spec: ExecSpec,
+        stdin: std::os::fd::OwnedFd,
+    ) -> std::io::Result<Box<dyn ExecChild>> {
+        HOST.spawn_reporting_from(spec, stdin)
     }
 }
 
@@ -861,8 +879,10 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         exec,
         proc: Arc::new(HostProc),
         cgroup: Arc::clone(&shared.cgroup) as Arc<dyn CgroupOps>,
-        places,
-        baseline: Baseline::new(rig.euid(), gid, true),
+        layout: RootlessLayout {
+            places,
+            baseline: Baseline::new(rig.euid(), gid),
+        },
         site: Site::fixed(site),
         runtime: runtime_paths(),
         cosign: Default::default(),
@@ -1999,6 +2019,9 @@ async fn a_dead_helpers_launch_is_swept_at_boot() {
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &shared.store,
         pause: &maknae_launch::podman::runtime::CATATONIT.map(PathBuf::from),
+        euid: maknae_io::effective_uid(),
+        user_namespaces: Path::new(maknae_launch::podman::runtime::USER_NAMESPACES),
+        runner_socket: maknae_launch::boot::runner_socket(false),
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -2121,6 +2144,9 @@ async fn a_dead_helpers_running_container_and_its_conmon_are_swept_at_boot() {
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &shared.store,
         pause: &maknae_launch::podman::runtime::CATATONIT.map(PathBuf::from),
+        euid: maknae_io::effective_uid(),
+        user_namespaces: Path::new(maknae_launch::podman::runtime::USER_NAMESPACES),
+        runner_socket: maknae_launch::boot::runner_socket(false),
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");

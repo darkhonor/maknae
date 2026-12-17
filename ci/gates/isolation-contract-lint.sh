@@ -69,5 +69,23 @@ if [ "$linted" -eq 0 ]; then
   echo "  examined, so 'every cell carries a check or deferred' is not a finding."
   exit 1
 fi
-[ "$fail" -eq 0 ] && echo "isolation-contract-lint: ok ($linted rows linted)"
+rows="$(awk '/^\| Property \|/ {on = 1; next} on && !/^\|/ {on = 0} on' "$f")"
+named=0
+launch="$root/packaging/launch"
+for unit in "$launch"/*.service "$launch"/*.socket; do
+  [ -f "$unit" ] || continue
+  names="${names:-}${unit##*/} "
+done
+if [ -f "$launch/packaged-binaries.txt" ]; then
+  names="${names:-}$(awk '!/^[[:space:]]*(#|$)/ {printf "%s ", $1}' "$launch/packaged-binaries.txt")"
+fi
+for name in ${names:-}; do
+  if grep -qF -- "\`$name\`" <<<"$rows"; then
+    named=$((named+1))
+  else
+    echo "FAIL: the launch package ships $name, and no property × profile row names it (\`$name\`)"
+    fail=1
+  fi
+done
+[ "$fail" -eq 0 ] && echo "isolation-contract-lint: ok ($linted rows linted, $named launch units and binaries named)"
 exit "$fail"

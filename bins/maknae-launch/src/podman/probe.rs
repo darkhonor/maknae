@@ -42,13 +42,17 @@ impl From<RuntimeError> for RuntimeRefusal {
 }
 
 pub fn podman(dirs: &SpawnDirs, roots: &Roots, args: &[&str]) -> ExecSpec {
-    let mut all = roots.args();
+    podman_in(dirs, roots.args(), args)
+}
+
+fn podman_in(dirs: &SpawnDirs, mut all: Vec<OsString>, args: &[&str]) -> ExecSpec {
     all.extend(args.iter().map(OsString::from));
     ExecSpec {
         program: Program::Podman,
         args: all,
         env: spawn_env(dirs),
         stdin: None,
+        cgroup: None,
     }
 }
 
@@ -58,6 +62,7 @@ fn cosign(dirs: &SpawnDirs) -> ExecSpec {
         args: vec!["version".into(), "--json".into()],
         env: spawn_env(dirs),
         stdin: None,
+        cgroup: None,
     }
 }
 
@@ -99,9 +104,36 @@ pub async fn probe(
     drop_ins: &DropIns<'_>,
     cosign: bool,
 ) -> Result<RuntimeFacts, RuntimeError> {
+    probe_with(exec, dirs, roots.args(), drop_ins, cosign).await
+}
+
+/// [`probe`] for the rootful runner, which names its own `--tmpdir` so Podman never uses
+/// `/run/libpod`.
+pub async fn probe_rootful(
+    exec: &dyn Exec,
+    dirs: &SpawnDirs,
+    roots: &Roots,
+    tmpdir: &std::path::Path,
+    drop_ins: &DropIns<'_>,
+    cosign: bool,
+) -> Result<RuntimeFacts, RuntimeError> {
+    let mut globals = roots.args();
+    let mut tmp = OsString::from("--tmpdir=");
+    tmp.push(tmpdir);
+    globals.push(tmp);
+    probe_with(exec, dirs, globals, drop_ins, cosign).await
+}
+
+async fn probe_with(
+    exec: &dyn Exec,
+    dirs: &SpawnDirs,
+    globals: Vec<OsString>,
+    drop_ins: &DropIns<'_>,
+    cosign: bool,
+) -> Result<RuntimeFacts, RuntimeError> {
     let version = run(
         exec,
-        podman(dirs, roots, &["version", "--format", "json"]),
+        podman_in(dirs, globals.clone(), &["version", "--format", "json"]),
         "podman version",
     )
     .await?;
@@ -109,7 +141,7 @@ pub async fn probe(
         podman_version(&version).ok_or(RuntimeError::Unreadable("podman version"))?;
     let info = run(
         exec,
-        podman(dirs, roots, &["info", "--format", "json"]),
+        podman_in(dirs, globals, &["info", "--format", "json"]),
         "podman info",
     )
     .await?;
@@ -206,6 +238,7 @@ mod tests {
             args,
             env: spawn_env(&dirs()),
             stdin: None,
+            cgroup: None,
         };
         assert_eq!(
             exec.calls(),
@@ -218,6 +251,27 @@ mod tests {
                 spec(Program::Cosign, vec!["version".into(), "--json".into()]),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_rootful_probe_names_its_own_tmpdir() {
+        let exec = RecordingExec::new(answer);
+        let tmp = Path::new("/run/maknae-tool-run/people/probe/tmp");
+        probe_rootful(&exec, &dirs(), &roots(), tmp, &absent(), false)
+            .await
+            .unwrap();
+        let globals: Vec<OsString> = vec![
+            "--root=/run/maknae-launch/1001/probe/root".into(),
+            "--runroot=/run/maknae-launch/1001/probe/runroot".into(),
+            "--tmpdir=/run/maknae-tool-run/people/probe/tmp".into(),
+        ];
+        let calls = exec.calls();
+        assert_eq!(calls.len(), 2);
+        for (call, verb) in calls.iter().zip(["version", "info"]) {
+            assert_eq!(call.args[..3], globals[..], "{verb}");
+            assert_eq!(call.args[3], verb);
+            assert_eq!(call.env, spawn_env(&dirs()));
+        }
     }
 
     #[tokio::test]

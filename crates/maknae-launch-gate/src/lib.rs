@@ -15,6 +15,9 @@ pub use gate::{
 pub use gate::{Observations, Pause};
 pub use records::STOP_RECORDS_MAX;
 
+/// The launches a helper runs at once, and the connections a rootful runner serves for one uid.
+pub const MAX_CONCURRENT_LAUNCHES: usize = 16;
+
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{InvocationId, TaskId, WireObligation};

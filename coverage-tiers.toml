@@ -586,6 +586,7 @@ files = [
   "bins/maknae-launch/src/serve.rs",
   "bins/maknae-launch/src/start.rs",
   "bins/maknae-launch/src/notify.rs",
+  "bins/maknae-launch/src/forward.rs",
   "bins/maknae-launch/src/target.rs",
   "bins/maknae-launch/src/target/scripted.rs",
   # #807: the Podman renderer and configuration writer. A defect renders a flag the sandbox
@@ -602,6 +603,10 @@ files = [
   # #807: the Podman target. A defect starts a container whose mounts were not checked,
   # misses a cut, or leaves a container, a process or a placed credential behind.
   "bins/maknae-launch/src/podman/target.rs",
+  # #845: where each launch's files, stores and processes are and whose they are. A defect gives
+  # the tool a directory, its env file or its ruleset, leaves a secret or volume the runner's, or
+  # skips the workspace or post-init mount check.
+  "bins/maknae-launch/src/podman/layout.rs",
   # #807: the image store and image checks. A defect runs an image whose signature or SBOM
   # the site or the entry requires unverified, or verifies against a key the site did not name.
   "bins/maknae-launch/src/podman/image.rs",
@@ -624,6 +629,21 @@ files = [
   # #811: the ruleset compiled from the signed obligation; a wrong arm grants a path or a port
   # the obligation did not sign.
   "bins/maknae-launch/src/podman/confine.rs",
+  # #845: the rootful runner's admission. A defect serves root, a uid outside the socket's group
+  # or of the other class, spends one uid's obligation as another's, or trusts a configuration a
+  # caller could write.
+  "bins/maknae-tool-run/src/admit.rs",
+  "bins/maknae-tool-run/src/trust.rs",
+  "bins/maknae-tool-run/src/lib.rs",
+  "bins/maknae-tool-run/src/main.rs",
+  "bins/maknae-tool-run/src/run.rs",
+  "bins/maknae-tool-run/src/serve.rs",
+  # #845: the peer's SELinux context, from which the rootful tool's label is derived; a wrong
+  # read labels the tool with another subject's user, role or level.
+  "crates/maknae-sys/src/peersec.rs",
+  # #845: a rootful launch's child joins its cgroup before it execs; a defect runs a pull, Podman
+  # or the relay outside the caller's bound.
+  "crates/maknae-sys/src/spawn.rs",
 ]
 # maknae-security request.rs is pure declarations (no executable production
 # regions) → T3, not T1. Mutation crates are listed by crate, not by tier,
@@ -632,7 +652,7 @@ files = [
 # critical crates whose fail-closed behavior must be provable to external
 # third parties. Zero missed mutants required.
 # It also carries the loop's decision code (maknae-agent), whose false-assurance surface is T1.
-mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy", "maknae-launch-gate", "maknae-launch", "maknae-confine"]
+mutants_crates = ["maknae-security", "maknae-config", "maknae-io", "maknae-kernel", "maknae-vault", "maknae-crypto", "maknae-proto", "maknae-audit-append", "maknae-msgs", "maknae-authz-basic", "maknae-classification-aus", "maknae-llm", "maknae-agent", "maknae-deputy", "maknae-sys", "maknae-seal", "maknae-graph", "maknae-state", "maknae-forge", "maknae-proxy", "maknae-launch-gate", "maknae-launch", "maknae-confine", "maknae-tool-run"]
 # Crates whose mutation run needs a non-default feature so feature-gated seam
 # code is LIVE (mutants in cfg'd-out code are unkillable-MISSED — the
 # 2026-08-27 main-red class; #77 generalized the maknae-config special case).
@@ -875,6 +895,14 @@ why = "#566: the fake maknaed and the captured journal shared by maknae-proxy's 
 [[t3]]
 path = "bins/maknae-egress/src/test_frames.rs"
 why = "#168: test-only frame fixtures shared by serve.rs's and minting.rs's test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared under `#[cfg(test)]` in main.rs, so it has no production regions"
+
+[[t3]]
+path = "bins/maknae-launch/src/fixture/runner.rs"
+why = "#845: the fake maknae-tool-run and the launch it is handed, shared by forward.rs's and podman/target.rs's test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared in fixture.rs, which is `#![cfg(test)]`, so it has no production regions"
+
+[[t3]]
+path = "bins/maknae-tool-run/src/tests/fixture.rs"
+why = "#845: the fake identity lookup and the signing runner rig, shared by admit.rs's and serve.rs's test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared inside lib.rs's `#[cfg(test)]` test module, so it has no production regions"
 
 [[t3]]
 path = "bins/maknae-launch/src/fixture.rs"
@@ -1471,6 +1499,21 @@ env_bound = "target_os:linux"
 why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
+path = "bins/maknae-launch/src/forward.rs"
+env_bound = "target_os:linux"
+why = "#845: the rootful helper's hand-off to maknae-tool-run is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-tool-run/src/run.rs"
+env_bound = "target_os:linux"
+why = "#845: the rootful runner serves only on Linux; on macOS the binary refuses to start (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "bins/maknae-tool-run/src/serve.rs"
+env_bound = "target_os:linux"
+why = "#845: the rootful runner serves only on Linux; on macOS the binary refuses to start (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
 path = "bins/maknae-launch/src/notify.rs"
 env_bound = "target_os:linux"
 why = "#809: the readiness notice is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
@@ -1491,6 +1534,11 @@ env_bound = "target_os:linux"
 why = "#807: the Podman target is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
+path = "bins/maknae-launch/src/podman/layout.rs"
+env_bound = "target_os:linux"
+why = "#845: the launch layouts are part of the Podman target, built only on Linux (#478), so a macOS coverage run has no regions for them. The Linux CI lane enforces their floor"
+
+[[env_bound_override]]
 path = "crates/maknae-io/src/container.rs"
 env_bound = "target_os:linux"
 why = "#807: reads /proc and opens pidfds, built only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
@@ -1509,6 +1557,16 @@ why = "#806: the tmpfs and swap checks read Linux kernel files and are built onl
 path = "bins/maknae-confine/src/apply.rs"
 env_bound = "target_os:linux"
 why = "#811: the Landlock, seccomp and exec path of the confine entrypoint compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "crates/maknae-sys/src/peersec.rs"
+env_bound = "target_os:linux"
+why = "#845: the SO_PEERSEC getsockopt (ADR-0027 decision 11) compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+
+[[env_bound_override]]
+path = "crates/maknae-sys/src/spawn.rs"
+env_bound = "target_os:linux"
+why = "#845: the pre_exec cgroup join (ADR-0027 decision 12) compiles only on Linux, so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
 path = "crates/maknae-sys/src/confine.rs"
@@ -1809,6 +1867,50 @@ why = "run returns Ok only when the helper has served and gone idle, which needs
 path = "bins/maknae-launch/src/relay.rs"
 anchor = "maknae_io::deny_core_dumps().map_err("
 why = "the relay subcommand's deny_core_dumps fails only when the kernel refuses this process's own setrlimit or prctl; its error mapping is a message. deny_core_dumps itself is tested in maknae-io"
+
+[[exception]]
+path = "bins/maknae-tool-run/src/run.rs"
+anchor = "maknae_io::deny_core_dumps().map_err("
+why = "deny_core_dumps fails only when the kernel refuses this process's own setrlimit or prctl; its error mapping is a message. deny_core_dumps itself is tested in maknae-io"
+
+[[exception]]
+path = "bins/maknae-tool-run/src/run.rs"
+anchor = "maknae_crypto::init().map_err("
+why = "maknae_crypto::init fails only when the module is not in FIPS mode or a provider other than the policy's is the process default, neither of which a test process can arrange beside the others; the mapping is a message. init's refusals are tested in maknae-crypto (policy_drift.rs) and the message in maknae-vault (refusal.rs)"
+
+[[exception]]
+path = "bins/maknae-tool-run/src/run.rs"
+anchor = "let trust = crate::trust::host_trust(etc)?;"
+end_anchor = "start(audience, trust)"
+why = "host_trust succeeds only on a host whose maknaed configuration is root-owned, and start then runs the runner; host_trust's reading and refusals are tested in trust.rs, and start's own refusals in this file"
+
+[[exception]]
+path = "bins/maknae-tool-run/src/run.rs"
+anchor = "return Err(RuntimeRefusal::RunnerNotRoot.to_string());"
+end_anchor = "Err(served.to_string())"
+why = "the production assembly, reached only as root under systemd: launch.yaml and the CA pin are root-owned host files, and SELinux, the unit's own cgroup, the host's Podman, the passwd entry of the proxy account and the socket systemd passes are the host's. Each decision it feeds is made and tested elsewhere: the root refusal by the_runner_refuses_to_start_unless_it_is_root, prepare (the cgroups, the probe, the runtime checks, the site keys and the sweep), trust_bundle, proxy_uid, socket_label and targets in this file, and admission and serving in serve.rs; start only reads and passes values"
+
+[[exception]]
+path = "bins/maknae-tool-run/src/serve.rs"
+anchor = "stream.set_nonblocking(false)?;"
+end_anchor = "stream.set_write_timeout(Some(LAUNCH_IO_TIMEOUT))?;"
+why = "setting an accepted socket's blocking mode and timeouts fails only on a descriptor that is not a socket, which accept never returns; each failure ends that connection unanswered"
+
+[[exception]]
+path = "bins/maknae-tool-run/src/serve.rs"
+anchor = "let reg = match connection.register(open.seq) {"
+end_anchor = "let (signed, credentials, inputs, workspace) = match frames(&mut stream, self.receive) {"
+why = "register refuses only a launcher that was dropped, and each connection's launcher is fresh and dropped only after Accepted, so this refusal is not reachable from a connection; it is kept so a refusal there still answers. register's refusal is tested in maknae-launch-gate"
+
+[[exception]]
+path = "bins/maknae-launch/src/forward.rs"
+anchor = "(Err(e), _) | (_, Err(e)) => return Err(refused(e.to_string())),"
+why = "try_clone fails only when the process is out of descriptors; the launch is then refused as not started"
+
+[[exception]]
+path = "bins/maknae-launch/src/forward.rs"
+anchor = "return Err(refused(\"the runner's reply was not read\".into()));"
+why = "the reply task ends with a JoinError only if read_blocking panics; the launch is then refused as not started. The reply read itself, its deadline and each reply are tested in this file"
 
 [[exception]]
 path = "bins/maknae-launch/src/start.rs"

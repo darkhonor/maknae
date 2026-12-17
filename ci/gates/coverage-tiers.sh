@@ -759,11 +759,15 @@ print("\n".join(sorted(crates)))' "$compiled_file" 2>/dev/null)"; }; then
     while IFS= read -r feat; do
       [ -n "$feat" ] && extra_mutants_flags+=(--features "$feat")
     done < <(toml_mutants_features_for "$cname")
-    if [ "$cname" = "maknae-io" ] || [ "$cname" = "maknae-sys" ] || [ "$cname" = "maknae-kernel" ] || [ "$cname" = "maknae-launch" ] || [ "$cname" = "maknae-confine" ]; then
+    if [ "$cname" = "maknae-io" ] || [ "$cname" = "maknae-sys" ] || [ "$cname" = "maknae-kernel" ] || [ "$cname" = "maknae-launch" ] || [ "$cname" = "maknae-confine" ] || [ "$cname" = "maknae-tool-run" ]; then
       if ! native_exclusion="$(bash "$here/mutation-platform.sh")"; then
         fail "cannot select native syscall mutants"; continue
       fi
       extra_mutants_flags+=(--exclude-re "$native_exclusion")
+      # cargo-mutants 27 matches --exclude-re against a struct-field deletion without its file.
+      while IFS= read -r inactive; do
+        extra_mutants_flags+=(--exclude "$inactive")
+      done < <(tr '|' '\n' <<<"$native_exclusion" | sed -nE 's/^\^([^:^]+):$/\1/p' | sed 's/\\\././g')
     fi
     run_env=(-u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR -u CARGO_BUILD_BUILD_DIR)
     if [ "$cname" = "maknae-io" ]; then

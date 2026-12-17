@@ -1877,9 +1877,18 @@ mod tests {
                 || h.starts_with("%filetrigger")
                 || h.starts_with("%transfiletrigger")
         };
+        let runner_sockets = [
+            "if systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket; then",
+            "echo \"maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket\" >&2",
+        ];
+        let runner_restore = "[ ! -e /var/lib/maknae-tool-run/sockets-enabled ] || systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket || echo \"maknae-launch: the runner sockets stay disabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket\" >&2";
         let mut section = "";
+        let mut launch = false;
         for l in spec.lines() {
             let head = l.split_whitespace().next().unwrap_or("");
+            if scriptlet(head) {
+                launch = l.split_whitespace().eq([head, "-n", "maknae-launch"]);
+            }
             if scriptlet(head)
                 || [
                     "%description",
@@ -1900,7 +1909,10 @@ mod tests {
                     "maknae.spec {section}"
                 );
             }
-            if scriptlet(section) {
+            let runner = launch
+                && ((section == "%post" && runner_sockets.contains(&l.trim()))
+                    || (section == "%preun" && l.trim() == runner_restore));
+            if scriptlet(section) && !runner {
                 assert!(
                     !(l.contains("systemctl") && (l.contains("enable") || l.contains("preset"))),
                     "maknae.spec {section}: {l}"

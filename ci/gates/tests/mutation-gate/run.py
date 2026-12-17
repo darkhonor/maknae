@@ -24,6 +24,13 @@ PIN = PIN["required"] if isinstance(PIN, dict) else PIN
 OTHER = ".".join(PIN.split(".")[:2] + [str(int(PIN.split(".")[2]) + 1)])
 
 
+def inactive_file_excludes(regex):
+    files = [m.group(1).replace("\\.", ".") for alt in regex.split("|")
+             if (m := re.fullmatch(r"\^([^:^]+):", alt))]
+    assert files, "the native filter names no inactive file"
+    return [a for f in files for a in ("--exclude", f)]
+
+
 class MutationGate(unittest.TestCase):
     def run_gate(self, crate, *, nextest=PIN, logs=None, total=None, reviewed=None,
                  path=None, fake_exit=0, litter=False, extra_env=None,
@@ -135,14 +142,14 @@ class MutationGate(unittest.TestCase):
     def test_gate_passes_native_filter_as_one_argument(self):
         expected = subprocess.check_output(["bash", str(SCRIPT)], text=True).strip()
         run = self.gate_argv("maknae-io", extra_env=AMBIENT)
-        self.assertEqual(run.argv[5:], ["--exclude-re", expected, "--minimum-test-timeout", "60",
-                                        "--test-tool", "nextest"])
+        self.assertEqual(run.argv[5:], ["--exclude-re", expected, *inactive_file_excludes(expected),
+                                        "--minimum-test-timeout", "60", "--test-tool", "nextest"])
         self.assertEqual(run.env, sorted(PINNED))
 
     def test_gate_passes_the_native_filter_to_maknae_sys(self):
         expected = subprocess.check_output(["bash", str(SCRIPT)], text=True).strip()
         run = self.gate_argv("maknae-sys", extra_env=AMBIENT)
-        self.assertEqual(run.argv[5:], ["--exclude-re", expected])
+        self.assertEqual(run.argv[5:], ["--exclude-re", expected, *inactive_file_excludes(expected)])
         self.assertEqual(Path(run.tmpdir[0]).parent, run.root / "tmp")
         self.assertEqual(run.leftover, [])
         self.assertEqual(run.env, sorted(f"{k}={v}" for k, v in AMBIENT.items()))

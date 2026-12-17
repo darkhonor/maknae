@@ -6,7 +6,8 @@ use crate::podman::runtime::{RuntimeRefusal, SITE_FILE};
 use crate::podman::seam::Exec;
 use crate::podman::target::{Proc, PAUSE_PID};
 use maknae_config::{
-    AgentClientConfig, AgentEnrollment, AgentId, ConfigError, LaunchFile, RuntimePaths, SectionSpec,
+    AgentClientConfig, AgentEnrollment, AgentId, ConfigError, LaunchFile, RuntimeMode,
+    RuntimePaths, SectionSpec,
 };
 use maknae_io::cgroup::CgroupOps;
 use maknae_io::placement::{Placement, PlacementError};
@@ -57,6 +58,7 @@ pub enum BootError {
     PersonConfig(PathBuf, String),
     Runtime(RuntimeRefusal),
     Cgroup(io::Error),
+    Swap(Swap),
     ProbeDir(PlacementError),
     Sweep(IoError),
     Dir(&'static str, IoError),
@@ -131,6 +133,14 @@ impl std::fmt::Display for BootError {
             BootError::Cgroup(e) => write!(
                 f,
                 "the helper's cgroup cannot be set up ({e}); run it as a systemd service with Delegate=yes on a cgroup v2 host"
+            ),
+            BootError::Swap(Swap::Shown(shown)) => write!(
+                f,
+                "the helper's unit lets its launches swap (memory.swap.max is {shown:?}); its unit sets MemorySwapMax=0, which this host's systemd or kernel did not apply"
+            ),
+            BootError::Swap(Swap::Unread(e)) => write!(
+                f,
+                "the helper's unit's memory.swap.max cannot be read ({e}); without swap accounting nothing shows that its launches cannot swap"
             ),
             BootError::ProbeDir(e) => write!(
                 f,
@@ -240,9 +250,30 @@ pub const RM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// The helper's own processes move to a leaf, so the unit's cgroup, the parent of every
 /// launch's, can take the domain controllers.
 pub fn cgroups(own: &dyn CgroupOps) -> Result<(), BootError> {
-    own.enter_leaf(HELPER_CGROUP).map_err(BootError::Cgroup)?;
+    cgroups_beside(own, HELPER_CGROUP)
+}
+
+/// [`cgroups`], with the process's own leaf named `leaf`.
+pub fn cgroups_beside(own: &dyn CgroupOps, leaf: &str) -> Result<(), BootError> {
+    own.enter_leaf(leaf).map_err(BootError::Cgroup)?;
     own.enable_controllers(&CONTROLLERS)
         .map_err(BootError::Cgroup)
+}
+
+/// The unit's `MemorySwapMax=0` holds in its cgroup, so no launch beneath it can swap.
+/// Why a unit's cgroup does not show `memory.swap.max` as 0.
+#[derive(Debug)]
+pub enum Swap {
+    Shown(String),
+    Unread(io::Error),
+}
+
+pub fn no_swap(own: &dyn CgroupOps) -> Result<(), Swap> {
+    match own.swap_max() {
+        Ok(shown) if shown == "0" => Ok(()),
+        Ok(shown) => Err(Swap::Shown(shown)),
+        Err(e) => Err(Swap::Unread(e)),
+    }
 }
 
 pub struct ProbeDir {
@@ -354,6 +385,16 @@ pub struct Host<'a> {
     pub drop_ins: &'a Path,
     pub image_store: &'a Path,
     pub pause: &'a [PathBuf],
+    pub euid: u32,
+    pub user_namespaces: &'a Path,
+    pub runner_socket: &'a Path,
+}
+
+pub fn runner_socket(is_agent: bool) -> &'static Path {
+    Path::new(match is_agent {
+        true => maknae_proto::launch::RUNNER_AGENT_SOCKET,
+        false => maknae_proto::launch::RUNNER_SOCKET,
+    })
 }
 
 pub async fn prepare(
@@ -362,9 +403,34 @@ pub async fn prepare(
     runtime_dir: &Anchor,
     host: Host<'_>,
 ) -> Result<Vec<String>, BootError> {
+    use crate::podman::runtime;
+    if host.euid == 0 {
+        return Err(BootError::Runtime(RuntimeRefusal::HelperIsRoot));
+    }
+    match site.mode {
+        RuntimeMode::Rootful => {
+            runtime::runner_socket(host.runner_socket, host.root_owner)
+                .map_err(BootError::Runtime)?;
+            Ok(std::iter::once(runtime::Warning::Rootful)
+                .chain(runtime::site_warnings(site))
+                .map(|w| w.to_string())
+                .collect())
+        }
+        RuntimeMode::Rootless => rootless(site, runtime_path, runtime_dir, host).await,
+    }
+}
+
+async fn rootless(
+    site: &LaunchFile,
+    runtime_path: &Path,
+    runtime_dir: &Anchor,
+    host: Host<'_>,
+) -> Result<Vec<String>, BootError> {
     use crate::podman::{probe, runtime};
+    runtime::user_namespaces(host.user_namespaces).map_err(BootError::Runtime)?;
     runtime::runtime_paths(&site.runtime, host.root_owner, host.keys_from)
         .map_err(BootError::Runtime)?;
+    no_swap(host.own).map_err(BootError::Swap)?;
     cgroups(host.own)?;
     let made = probe_dir(runtime_dir, &site.runtime)?;
     let drop_ins = runtime::DropIns {
@@ -1359,6 +1425,9 @@ mod tests {
             drop_ins: Path::new("/nonexistent"),
             image_store: Path::new(STORE),
             pause: pause(),
+            euid: HELPER_UID,
+            user_namespaces: userns_open(),
+            runner_socket: Path::new(NO_RUNNER),
         }
     }
 
@@ -1379,6 +1448,7 @@ mod tests {
             args,
             env: launch_env(dir),
             stdin: None,
+            cgroup: None,
         }
     }
 
@@ -1390,6 +1460,7 @@ mod tests {
             args,
             env: launch_env(dir),
             stdin: None,
+            cgroup: None,
         }
     }
 
@@ -1862,7 +1933,6 @@ mod tests {
         LaunchFile {
             allow_unencrypted_swap: swap,
             images: maknae_config::ImageChecks::default(),
-            rootful_acknowledged: false,
             runtime: planted(dir),
             ..LaunchFile::default()
         }
@@ -2011,7 +2081,296 @@ mod tests {
             pause: Box::leak(Box::new([planted(keys_from)
                 .oci_runtime_path
                 .with_file_name("catatonit")])),
+            euid: HELPER_UID,
+            user_namespaces: userns_open(),
+            runner_socket: Path::new(NO_RUNNER),
         }
+    }
+
+    const HELPER_UID: u32 = 1001;
+    const NO_RUNNER: &str = "/nonexistent-845/run.sock";
+
+    fn userns(body: &str) -> &'static Path {
+        let t = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let path = t.path().join("max_user_namespaces");
+        std::fs::write(&path, body).unwrap();
+        Box::leak(path.into_boxed_path())
+    }
+
+    fn userns_open() -> &'static Path {
+        static OPEN: std::sync::OnceLock<&'static Path> = std::sync::OnceLock::new();
+        OPEN.get_or_init(|| userns("63229\n"))
+    }
+
+    fn rootful(site: LaunchFile) -> LaunchFile {
+        LaunchFile {
+            mode: RuntimeMode::Rootful,
+            ..site
+        }
+    }
+
+    fn never() -> RecordingExec {
+        RecordingExec::new(|spec| panic!("sentinel-845-exec: {spec:?}"))
+    }
+
+    fn untouched(exec: &RecordingExec, own: &RecordingCgroup, dir: &Path, launches: &Path) {
+        assert!(exec.calls().is_empty(), "{:?}", exec.calls());
+        assert!(own.calls().is_empty(), "{:?}", own.calls());
+        assert!(!dir.join(PROBE).exists());
+        for name in ["0a1b", "2c3d"] {
+            assert!(launches.join(name).join("env").exists(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_helper_running_as_root_refuses_in_both_modes() {
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let runner = dir.join("run.sock");
+        let _listener = UnixListener::bind(&runner).unwrap();
+        for site in [launch_site(false, &dir), rootful(launch_site(false, &dir))] {
+            let exec = never();
+            let own = RecordingCgroup::new(UNIT);
+            let refused = prepare(
+                &site,
+                &dir,
+                &anchor,
+                Host {
+                    euid: 0,
+                    runner_socket: &runner,
+                    ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(refused, BootError::Runtime(RuntimeRefusal::HelperIsRoot)),
+                "{:?}: {refused}",
+                site.mode
+            );
+            untouched(&exec, &own, &dir, &launches);
+        }
+    }
+
+    #[tokio::test]
+    async fn rootless_prepare_on_a_host_without_user_namespaces_refuses_before_any_exec() {
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        for limit in [
+            userns("0\n"),
+            Path::new("/nonexistent-845/max_user_namespaces"),
+        ] {
+            let exec = never();
+            let own = RecordingCgroup::new(UNIT);
+            let refused = prepare(
+                &launch_site(false, &dir),
+                &dir,
+                &anchor,
+                Host {
+                    user_namespaces: limit,
+                    ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    refused,
+                    BootError::Runtime(RuntimeRefusal::NoUserNamespaces)
+                ),
+                "{}: {refused}",
+                limit.display()
+            );
+            assert_eq!(
+                refused.to_string(),
+                RuntimeRefusal::NoUserNamespaces.to_string()
+            );
+            untouched(&exec, &own, &dir, &launches);
+        }
+        let exec = never();
+        let own = RecordingCgroup::new(UNIT);
+        let unreadable = userns("sentinel-845-userns\n");
+        let refused = prepare(
+            &launch_site(false, &dir),
+            &dir,
+            &anchor,
+            Host {
+                user_namespaces: unreadable,
+                ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&refused, BootError::Runtime(RuntimeRefusal::Probe(why)) if why.contains(&unreadable.display().to_string())),
+            "{refused}"
+        );
+        untouched(&exec, &own, &dir, &launches);
+    }
+
+    #[tokio::test]
+    async fn a_rootless_helper_whose_unit_may_swap_never_starts() {
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        for (shown, fails) in [("max", false), ("1073741824", false), ("", true)] {
+            let exec = never();
+            let own = RecordingCgroup::new(UNIT);
+            own.set_swap_max(shown);
+            if fails {
+                own.fail(CgroupOp::SwapMax);
+            }
+            let refused = prepare(
+                &launch_site(false, &dir),
+                &dir,
+                &anchor,
+                host(&exec, &own, &dir, Path::new("/nonexistent")),
+            )
+            .await
+            .unwrap_err();
+            let said = refused.to_string();
+            match (&refused, fails) {
+                (BootError::Swap(Swap::Unread(_)), true) => {
+                    assert!(said.contains("memory.swap.max cannot be read"), "{said}");
+                    assert!(!said.contains("lets its launches swap"), "{said}");
+                }
+                (BootError::Swap(Swap::Shown(seen)), false) => {
+                    assert_eq!(seen, shown);
+                    assert!(said.contains("MemorySwapMax=0"), "{said}");
+                }
+                _ => panic!("{shown:?}: {said}"),
+            }
+            untouched(&exec, &own, &dir, &launches);
+        }
+    }
+
+    #[tokio::test]
+    async fn rootful_prepare_runs_no_podman() {
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let runner = dir.join("run.sock");
+        let _listener = UnixListener::bind(&runner).unwrap();
+        let exec = never();
+        let own = RecordingCgroup::new(UNIT);
+        let site = LaunchFile {
+            runtime: RuntimePaths {
+                conmon: dir.join("sentinel-845-absent-conmon"),
+                ..planted(&dir)
+            },
+            ..rootful(launch_site(true, &dir))
+        };
+        let warnings = prepare(
+            &site,
+            &dir,
+            &anchor,
+            Host {
+                user_namespaces: userns("0\n"),
+                runner_socket: &runner,
+                pause: &[],
+                ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            warnings,
+            [
+                crate::podman::runtime::Warning::Rootful.to_string(),
+                crate::podman::runtime::Warning::SwapOverride.to_string()
+            ]
+        );
+        untouched(&exec, &own, &dir, &launches);
+    }
+
+    #[tokio::test]
+    async fn a_rootful_start_warns_for_each_check_turned_off() {
+        use crate::podman::runtime::Warning;
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let runner = dir.join("run.sock");
+        let _listener = UnixListener::bind(&runner).unwrap();
+        let mut site = rootful(launch_site(true, &dir));
+        site.images.signature = false;
+        site.images.sbom = false;
+        site.registries = maknae_config::parse_launch_file(concat!(
+            "schema_version: 1\n",
+            "registries:\n",
+            "  mirrors:\n",
+            "    docker.io:\n",
+            "      endpoint: [\"http://sentinel-845.lab.example:8080\"]\n",
+        ))
+        .unwrap()
+        .registries;
+        for _ in 0..2 {
+            let exec = never();
+            let own = RecordingCgroup::new(UNIT);
+            let warnings = prepare(
+                &site,
+                &dir,
+                &anchor,
+                Host {
+                    runner_socket: &runner,
+                    ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                warnings,
+                [
+                    Warning::Rootful,
+                    Warning::CheckOff("signature"),
+                    Warning::CheckOff("sbom"),
+                    Warning::SwapOverride,
+                    Warning::InsecureRegistry("http://sentinel-845.lab.example:8080".into()),
+                ]
+                .map(|w| w.to_string())
+            );
+            untouched(&exec, &own, &dir, &launches);
+        }
+    }
+
+    #[tokio::test]
+    async fn rootful_prepare_refuses_when_the_runner_socket_is_missing() {
+        let (_t, dir, anchor) = runtime();
+        let launches = dead_helper(&dir);
+        let runner = dir.join("run.sock");
+        let plain = dir.join("sentinel-845-plain.sock");
+        std::fs::write(&plain, b"sentinel-845").unwrap();
+        for (at, why) in [
+            (runner.as_path(), "it does not exist"),
+            (plain.as_path(), "it is not a socket"),
+        ] {
+            let exec = never();
+            let own = RecordingCgroup::new(UNIT);
+            let refused = prepare(
+                &rootful(launch_site(false, &dir)),
+                &dir,
+                &anchor,
+                Host {
+                    runner_socket: at,
+                    ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &refused,
+                    BootError::Runtime(RuntimeRefusal::RunnerSocket(path, w)) if path == at && w == why
+                ),
+                "{refused}"
+            );
+            untouched(&exec, &own, &dir, &launches);
+        }
+    }
+
+    #[test]
+    fn each_channel_has_its_own_runner_socket() {
+        assert_eq!(runner_socket(false), Path::new("/run/maknae-tool/run.sock"));
+        assert_eq!(
+            runner_socket(true),
+            Path::new("/run/maknae-tool/agent.sock")
+        );
     }
 
     fn pause() -> &'static [PathBuf] {

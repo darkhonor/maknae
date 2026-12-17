@@ -22,7 +22,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::time::{Instant, MissedTickBehavior};
 
-pub const MAX_CONCURRENT_LAUNCHES: usize = 16;
+pub use maknae_launch_gate::MAX_CONCURRENT_LAUNCHES;
 pub const MAX_LIVE_LAUNCHERS: usize = 64;
 pub const MAX_LAUNCHERS: usize = 4096;
 pub const LAUNCH_IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,13 +50,13 @@ pub fn peer_uid() -> PeerUid {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum AcceptStep {
+pub enum AcceptStep {
     Retry,
     BackOff,
     Fatal,
 }
 
-fn accept_step(e: &io::Error) -> AcceptStep {
+pub fn accept_step(e: &io::Error) -> AcceptStep {
     let raw = e.raw_os_error();
     if raw == Some(rustix::io::Errno::MFILE.raw_os_error())
         || raw == Some(rustix::io::Errno::NFILE.raw_os_error())
@@ -180,16 +180,18 @@ enum First {
     Launch(LaunchOpen),
 }
 
-struct Accepted {
-    stream: std::os::unix::net::UnixStream,
-    admitted: Admitted,
-    signed: WireObligation,
-    credentials: LockedCredentials,
-    inputs: LaunchInputs,
-    workspace: Option<OwnedFd>,
+/// A launch the gate admitted and `Accepted` was said for; its exit goes back on `stream`.
+pub struct Accepted {
+    pub stream: std::os::unix::net::UnixStream,
+    pub open: LaunchOpen,
+    pub admitted: Admitted,
+    pub signed: WireObligation,
+    pub credentials: LockedCredentials,
+    pub inputs: LaunchInputs,
+    pub workspace: Option<OwnedFd>,
 }
 
-type Frames = (
+pub type Frames = (
     WireObligation,
     LaunchCredentials,
     LaunchInputs,
@@ -288,7 +290,7 @@ async fn write_async<T: Framed>(stream: &mut UnixStream, v: &T) -> io::Result<()
     stream.write_all(&frame).await
 }
 
-fn read_blocking<T: Framed>(stream: &mut std::os::unix::net::UnixStream) -> Option<T> {
+pub fn read_blocking<T: Framed>(stream: &mut std::os::unix::net::UnixStream) -> Option<T> {
     let mut prefix = [0u8; 4];
     stream.read_exact(&mut prefix).ok()?;
     let len = frame_len::<T>(prefix).ok()?;
@@ -298,18 +300,18 @@ fn read_blocking<T: Framed>(stream: &mut std::os::unix::net::UnixStream) -> Opti
     decode_frame::<T>(&frame).ok()
 }
 
-fn reply(stream: &mut std::os::unix::net::UnixStream, down: &LaunchDown) -> io::Result<()> {
+pub fn reply(stream: &mut std::os::unix::net::UnixStream, down: &LaunchDown) -> io::Result<()> {
     let frame = encode_frame(down).map_err(io::Error::other)?;
     stream.write_all(&frame)
 }
 
-fn refused(code: LaunchRefusalCode) -> LaunchDown {
+pub fn refused(code: LaunchRefusalCode) -> LaunchDown {
     LaunchDown::Refused { code }
 }
 
 /// The workspace marker, read only through `recv_delegated` so an attached descriptor is
 /// never dropped by a plain read.
-fn workspace(stream: &std::os::unix::net::UnixStream) -> Option<Option<OwnedFd>> {
+pub fn workspace(stream: &std::os::unix::net::UnixStream) -> Option<Option<OwnedFd>> {
     let mut marker = [0u8; 1];
     let mut got = maknae_io::recv_delegated(stream.as_fd(), &mut marker).ok()?;
     match (got.bytes, marker[0], got.fds.len()) {
@@ -319,7 +321,7 @@ fn workspace(stream: &std::os::unix::net::UnixStream) -> Option<Option<OwnedFd>>
     }
 }
 
-fn inputs_of(wire: LaunchInputsWire) -> LaunchInputs {
+pub fn inputs_of(wire: LaunchInputsWire) -> LaunchInputs {
     LaunchInputs {
         stdin: wire.stdin.map(|b| b.0),
         files: wire
@@ -461,7 +463,7 @@ impl Shared {
         let Ok(Some(accepted)) = accepted else {
             return;
         };
-        self.run(accepted).await;
+        run(&self.gate, &*self.target, accepted).await;
     }
 
     fn accept(
@@ -505,6 +507,7 @@ impl Shared {
         let _ = reply(&mut stream, &LaunchDown::Accepted);
         Some(Accepted {
             stream,
+            open,
             admitted,
             signed,
             credentials,
@@ -514,80 +517,90 @@ impl Shared {
     }
 
     fn frames(&self, stream: &mut std::os::unix::net::UnixStream) -> Result<Frames, Refusal> {
-        let signed = read_blocking::<WireObligation>(stream).ok_or(Refusal::Frame)?;
-        let credentials = self.receive(stream).map_err(|_| Refusal::Credentials)?;
-        let inputs = read_blocking::<LaunchInputsWire>(stream).ok_or(Refusal::Frame)?;
-        let workspace = workspace(stream).ok_or(Refusal::Frame)?;
-        Ok((signed, credentials, inputs_of(inputs), workspace))
-    }
-
-    fn receive(
-        &self,
-        stream: &mut std::os::unix::net::UnixStream,
-    ) -> Result<LaunchCredentials, ReceiveError> {
-        match self.receive {
-            Receive::Production => LaunchCredentials::receive(stream),
-            #[cfg(feature = "test-support")]
-            Receive::Test => LaunchCredentials::receive_for_test(stream),
-        }
-    }
-
-    /// The target starts the launch after `Accepted`; it runs until it exits or is cut, and the
-    /// launch connection's close does not stop it.
-    async fn run(&self, accepted: Accepted) {
-        let Accepted {
-            mut stream,
-            admitted,
-            signed,
-            credentials,
-            inputs,
-            workspace,
-        } = accepted;
-        let exit = match admitted.cut.now() {
-            Some(_) => LaunchExit::Stopped,
-            None => {
-                let started = self
-                    .target
-                    .start(LaunchRequest {
-                        admitted: &admitted,
-                        signed: &signed,
-                        credentials: &credentials,
-                        inputs: &inputs,
-                        workspace: workspace.as_ref(),
-                    })
-                    .await;
-                drop((credentials, inputs, workspace));
-                let ended = match started {
-                    Err(e) => e.exit(),
-                    Ok(mut running) => {
-                        let ended = tokio::select! {
-                            code = running.wait() => Some(code),
-                            _ = admitted.cut.wait() => None,
-                        };
-                        match ended {
-                            Some(Ok(code)) => LaunchExit::Code(code),
-                            Some(Err(e)) => e.exit(),
-                            None => {
-                                running.kill().await;
-                                LaunchExit::Stopped
-                            }
-                        }
-                    }
-                };
-                self.gate.finished(admitted.invocation, ended);
-                match admitted.cut.now() {
-                    Some(_) => LaunchExit::Stopped,
-                    None => ended,
-                }
-            }
-        };
-        let exit = wire_exit(exit);
-        let _ = tokio::task::spawn_blocking(move || reply(&mut stream, &LaunchDown::Exit { exit }))
-            .await;
+        frames(
+            stream,
+            match self.receive {
+                Receive::Production => LaunchCredentials::receive,
+                #[cfg(feature = "test-support")]
+                Receive::Test => LaunchCredentials::receive_for_test,
+            },
+        )
     }
 }
 
-fn wire_exit(exit: LaunchExit) -> WireExit {
+pub type ReceiveCredentials =
+    fn(&mut std::os::unix::net::UnixStream) -> Result<LaunchCredentials, ReceiveError>;
+
+/// The frames after a launch's open: the signed obligation, the credentials, the inputs and the
+/// workspace marker.
+pub fn frames(
+    stream: &mut std::os::unix::net::UnixStream,
+    receive: ReceiveCredentials,
+) -> Result<Frames, Refusal> {
+    let signed = read_blocking::<WireObligation>(stream).ok_or(Refusal::Frame)?;
+    let credentials = receive(stream).map_err(|_| Refusal::Credentials)?;
+    let inputs = read_blocking::<LaunchInputsWire>(stream).ok_or(Refusal::Frame)?;
+    let workspace = workspace(stream).ok_or(Refusal::Frame)?;
+    Ok((signed, credentials, inputs_of(inputs), workspace))
+}
+
+/// The target starts the launch after `Accepted`; it runs until it exits or is cut, and the
+/// launch connection's close does not stop it.
+pub async fn run(gate: &Gate, target: &dyn Target, accepted: Accepted) {
+    let Accepted {
+        mut stream,
+        open,
+        admitted,
+        signed,
+        credentials,
+        inputs,
+        workspace,
+    } = accepted;
+    let exit = match admitted.cut.now() {
+        Some(_) => LaunchExit::Stopped,
+        None => {
+            let started = target
+                .start(LaunchRequest {
+                    launcher: open.launcher,
+                    seq: open.seq,
+                    admitted: &admitted,
+                    signed: &signed,
+                    credentials: &credentials,
+                    inputs: &inputs,
+                    workspace: workspace.as_ref(),
+                })
+                .await;
+            drop((credentials, inputs, workspace));
+            let ended = match started {
+                Err(e) => e.exit(),
+                Ok(mut running) => {
+                    let ended = tokio::select! {
+                        code = running.wait() => Some(code),
+                        _ = admitted.cut.wait() => None,
+                    };
+                    match ended {
+                        Some(Ok(code)) => LaunchExit::Code(code),
+                        Some(Err(e)) => e.exit(),
+                        None => {
+                            running.kill().await;
+                            LaunchExit::Stopped
+                        }
+                    }
+                }
+            };
+            gate.finished(admitted.invocation, ended);
+            match admitted.cut.now() {
+                Some(_) => LaunchExit::Stopped,
+                None => ended,
+            }
+        }
+    };
+    let exit = wire_exit(exit);
+    let _ =
+        tokio::task::spawn_blocking(move || reply(&mut stream, &LaunchDown::Exit { exit })).await;
+}
+
+pub fn wire_exit(exit: LaunchExit) -> WireExit {
     match exit {
         LaunchExit::Code(code) => WireExit::Code(code),
         LaunchExit::Stopped => WireExit::Stopped,

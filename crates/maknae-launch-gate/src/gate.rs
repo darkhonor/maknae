@@ -142,6 +142,7 @@ pub struct Observations {
     pub unresolved_agents: Vec<String>,
     pub unheld_releases: Vec<StopScope>,
     pub dropped_launchers: usize,
+    pub launchers: usize,
 }
 
 #[derive(Default)]
@@ -610,6 +611,13 @@ impl Gate {
         st.journal.note(|o| o.dropped_launchers += 1);
     }
 
+    /// Forgets every dropped launcher. Dropping one cut each of its launches, so none has a live
+    /// record, and a launch still in flight from it is cut at admission as from a launcher the
+    /// gate does not know.
+    pub fn prune_dropped(&self) {
+        self.lock().launchers.retain(|_, l| !l.dropped);
+    }
+
     /// The kernel's control-plane order. A non-task stop holds until its `Release`; a task stop
     /// has none. A stop cuts even when it cannot be made durable.
     pub fn order(&self, notice: &Notice<HelperNotice>) -> Result<(), NotDurable> {
@@ -659,6 +667,7 @@ impl Gate {
         let st = self.lock();
         let mut seen = st.journal.seen.clone();
         seen.running = st.running.iter().map(|(id, r)| (*id, r.task)).collect();
+        seen.launchers = st.launchers.len();
         seen
     }
 
@@ -1168,6 +1177,30 @@ mod tests {
         assert!(cut_at_admission(&got), "a launch in flight when it dropped");
         let other = r.signed(2, None);
         assert!(go(&g, 2, 1, &other, &bare(&other)).is_ok());
+    }
+
+    #[test]
+    fn pruning_forgets_each_dropped_launcher_and_keeps_every_live_one() {
+        let r = rig();
+        let g = r.open_gate().unwrap();
+        let in_flight = g.register(launcher(1), LaunchSeq(1)).unwrap();
+        g.register(launcher(2), LaunchSeq(1)).unwrap();
+        g.register(launcher(3), LaunchSeq(1)).unwrap();
+        g.drop_launcher(launcher(1));
+        g.drop_launcher(launcher(3));
+        assert_eq!(g.observe().launchers, 3);
+        g.prune_dropped();
+        assert_eq!(g.observe().launchers, 1);
+        let ob = r.signed(1, None);
+        let got = g
+            .admit(&in_flight, &ob, &bare(&ob), &LaunchInputs::default(), None)
+            .unwrap();
+        assert!(
+            cut_at_admission(&got),
+            "a launch in flight when its launcher was pruned"
+        );
+        let other = r.signed(2, None);
+        assert!(ran(&g, &go(&g, 2, 2, &other, &bare(&other)).unwrap()));
     }
 
     fn credential(bytes: &[u8]) -> maknae_io::credential::DeliveredCredential {

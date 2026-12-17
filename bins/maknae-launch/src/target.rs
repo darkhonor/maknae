@@ -3,14 +3,17 @@
 use maknae_io::credential::LockedCredentials;
 use maknae_launch_gate::{Admitted, LaunchExit, LaunchInputs};
 use maknae_proto::launch_wire::LaunchRefusalCode;
-use maknae_proto::WireObligation;
+use maknae_proto::{LaunchSeq, LauncherId, WireObligation};
 use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// `launcher` and `seq` are the helper's own launch's, as `maknaed` opened it.
 pub struct LaunchRequest<'a> {
+    pub launcher: LauncherId,
+    pub seq: LaunchSeq,
     pub admitted: &'a Admitted,
     pub signed: &'a WireObligation,
     pub credentials: &'a LockedCredentials,
@@ -27,6 +30,7 @@ pub enum TargetError {
     Mount,
     Runtime,
     Stopped,
+    Refused(LaunchRefusalCode),
 }
 
 impl TargetError {
@@ -39,6 +43,7 @@ impl TargetError {
             TargetError::Mount => LaunchRefusalCode::Mount,
             TargetError::Runtime => LaunchRefusalCode::Runtime,
             TargetError::Stopped => return LaunchExit::Stopped,
+            TargetError::Refused(code) => code,
         };
         LaunchExit::NotStarted(code)
     }
@@ -51,8 +56,6 @@ pub trait Target: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Box<dyn Running>, TargetError>>;
 }
 
-/// `wait` and `kill` each end the launch whole: every process, the container and the placed
-/// files are gone when they return.
 pub trait Running: Send {
     fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>>;
     fn kill(&mut self) -> BoxFuture<'_, ()>;
@@ -82,6 +85,12 @@ mod tests {
             assert_eq!(e.exit(), LaunchExit::NotStarted(code), "{e:?}");
         }
         assert_eq!(TargetError::Stopped.exit(), LaunchExit::Stopped);
+        for code in [LaunchRefusalCode::NotMine, LaunchRefusalCode::Busy] {
+            assert_eq!(
+                TargetError::Refused(code).exit(),
+                LaunchExit::NotStarted(code)
+            );
+        }
     }
 
     #[cfg(all(feature = "test-support", target_os = "linux"))]

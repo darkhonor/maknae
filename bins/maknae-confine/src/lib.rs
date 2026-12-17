@@ -1,18 +1,31 @@
 //! The ruleset `maknae-confine` reads and the plan it applies (#811). The plan is also run
-//! host-side, so a launch the container would refuse is refused before it starts.
-use maknae_proto::launch::confine::{LandlockMode, RulesetSpec};
+//! host-side, so a launch the container would refuse is refused before it starts. The rootful
+//! proxy forwarder (#845) copies between a loopback port and the mounted proxy socket.
+use maknae_proto::launch::confine::{Forward, LandlockMode, RulesetSpec};
 use std::ffi::{CString, OsString};
 use std::fmt;
+use std::io::{self, ErrorKind};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::Path;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::time::Duration;
 
 #[cfg(all(target_os = "linux", feature = "apply"))]
 mod apply;
 #[cfg(all(target_os = "linux", feature = "apply"))]
-pub use apply::{confine, rules, run, run_with};
+pub use apply::{confine, rules, run, run_with, Forwarder};
 
 pub const REFUSED: u8 = 122;
 pub const MAX_RULESET_BYTES: usize = 64 * 1024;
+pub const FORWARD_ONLY: &str = "--forward-only";
+pub const READY: &[u8] = b"ready\n";
+pub const READY_WAIT: Duration = Duration::from_secs(2);
+pub const MAX_FORWARDS: usize = 256;
+pub const FORWARDER_READ: &str = "/.maknae";
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+const FORWARD_STACK: usize = 65_536;
 
 pub(crate) const LANDLOCK: (&str, u32) = ("landlock", 1);
 pub(crate) const REFER: (&str, u32) = ("refer", 2);
@@ -74,31 +87,57 @@ pub fn plan(spec: &RulesetSpec, abi: u32) -> Result<Applied, ConfineRefusal> {
 }
 
 fn check(spec: &RulesetSpec) -> Result<(), ConfineRefusal> {
-    if spec.forward.is_some() {
-        return Err(spec_err(
-            "the ruleset asks for the proxy forwarder, which is not built yet (#845)",
-        ));
+    if let Some(forward) = &spec.forward {
+        check_forward(forward)?;
     }
     let lists = [&spec.read_exec, &spec.write, &spec.read, &spec.devices];
-    for p in lists.iter().flat_map(|l| l.iter()) {
-        if !p.is_absolute() {
-            return Err(spec_err(format!(
-                "the ruleset path {} is not absolute",
-                p.display()
-            )));
-        }
-        if p.as_os_str()
-            .as_bytes()
-            .split(|b| *b == b'/')
-            .any(|c| c == b"." || c == b"..")
-        {
-            return Err(spec_err(format!(
-                "the ruleset path {} has a `.` or `..` component",
-                p.display()
-            )));
-        }
+    lists
+        .iter()
+        .flat_map(|l| l.iter())
+        .try_for_each(|p| check_path(p))
+}
+
+fn check_path(p: &Path) -> Result<(), ConfineRefusal> {
+    if !p.is_absolute() {
+        return Err(spec_err(format!(
+            "the ruleset path {} is not absolute",
+            p.display()
+        )));
+    }
+    if p.as_os_str()
+        .as_bytes()
+        .split(|b| *b == b'/')
+        .any(|c| c == b"." || c == b"..")
+    {
+        return Err(spec_err(format!(
+            "the ruleset path {} has a `.` or `..` component",
+            p.display()
+        )));
     }
     Ok(())
+}
+
+fn check_forward(forward: &Forward) -> Result<(), ConfineRefusal> {
+    if forward.listen_port == 0 {
+        return Err(spec_err("the proxy forwarder's port is 0"));
+    }
+    check_path(&forward.socket)
+}
+
+/// The ruleset the forwarder confines itself to (Ruling 14): no write, no exec, no TCP connect,
+/// and read only beneath [`FORWARDER_READ`]. The tool's own ruleset was planned first, so the
+/// forwarder applies what this kernel has.
+pub fn forwarder_ruleset() -> RulesetSpec {
+    RulesetSpec {
+        read_exec: Vec::new(),
+        write: Vec::new(),
+        read: vec![FORWARDER_READ.into()],
+        devices: Vec::new(),
+        tcp_connect: Vec::new(),
+        landlock: LandlockMode::Recorded,
+        forward: None,
+        abi_floor: 0,
+    }
 }
 
 /// The CBOR form of `spec`, refused unless [`decode`] reads it back as `spec`.
@@ -146,22 +185,24 @@ pub fn read_spec(path: &Path) -> Result<RulesetSpec, ConfineRefusal> {
     decode(&read.value)
 }
 
-/// The tool's argv: every argument after a leading `--`.
-pub fn tool_argv(args: impl IntoIterator<Item = OsString>) -> Result<Vec<CString>, ConfineRefusal> {
+pub enum Invocation {
+    Tool(Vec<CString>),
+    Forward(Forward),
+}
+
+const USAGE: &str = "usage: maknae-confine -- <argv...> | --forward-only <port> <socket>";
+
+/// `-- <argv...>`, the tool's argv, or `--forward-only <port> <socket>`, the forwarder's.
+pub fn invocation(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, ConfineRefusal> {
     let mut args = args.into_iter();
     match args.next() {
-        Some(a) if a == "--" => {}
-        Some(a) if a == "--forward-only" => {
-            return Err(spec_err(
-                "--forward-only: the proxy forwarder is not built yet (#845)",
-            ))
-        }
-        _ => {
-            return Err(spec_err(
-                "usage: maknae-confine -- <argv...> | --forward-only <port> <socket>",
-            ))
-        }
+        Some(a) if a == "--" => tool_argv(args).map(Invocation::Tool),
+        Some(a) if a == FORWARD_ONLY => forward_args(args).map(Invocation::Forward),
+        _ => Err(spec_err(USAGE)),
     }
+}
+
+fn tool_argv(args: impl Iterator<Item = OsString>) -> Result<Vec<CString>, ConfineRefusal> {
     let argv = args
         .map(|a| CString::new(a.into_vec()))
         .collect::<Result<Vec<_>, _>>()
@@ -170,4 +211,81 @@ pub fn tool_argv(args: impl IntoIterator<Item = OsString>) -> Result<Vec<CString
         return Err(spec_err("no tool argv follows --"));
     }
     Ok(argv)
+}
+
+fn forward_args(args: impl Iterator<Item = OsString>) -> Result<Forward, ConfineRefusal> {
+    let args: Vec<OsString> = args.collect();
+    let [port, socket] = args.as_slice() else {
+        return Err(spec_err(USAGE));
+    };
+    let listen_port = port
+        .to_str()
+        .and_then(|p| p.parse::<u16>().ok())
+        .ok_or_else(|| spec_err(format!("{FORWARD_ONLY}: {port:?} is not a port")))?;
+    let forward = Forward {
+        listen_port,
+        socket: PathBuf::from(socket),
+    };
+    check_forward(&forward)?;
+    Ok(forward)
+}
+
+struct Permit(SyncSender<()>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+
+fn forward_thread() -> std::thread::Builder {
+    std::thread::Builder::new().stack_size(FORWARD_STACK)
+}
+
+/// Copies between each connection `listener` accepts and a new connection to `socket`, with at
+/// most `cap` at once. It returns when `socket` is gone or refuses; any other failure to
+/// connect drops that one connection.
+pub fn forward(listener: &TcpListener, socket: &Path, cap: usize) -> io::Error {
+    let (give_back, permits) = sync_channel::<()>(cap);
+    for _ in 0..cap {
+        let _ = give_back.try_send(());
+    }
+    while permits.recv().is_ok() {
+        let permit = Permit(give_back.clone());
+        let Ok((tcp, _)) = listener.accept() else {
+            std::thread::sleep(ACCEPT_BACKOFF);
+            continue;
+        };
+        let unix = match UnixStream::connect(socket) {
+            Ok(unix) => unix,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                return e
+            }
+            Err(_) => {
+                drop(tcp);
+                std::thread::sleep(ACCEPT_BACKOFF);
+                continue;
+            }
+        };
+        let _ = forward_thread().spawn(move || {
+            let _permit = permit;
+            pipe(tcp, unix);
+        });
+    }
+    io::Error::other("the forwarder's permits are gone")
+}
+
+fn pipe(tcp: TcpStream, unix: UnixStream) {
+    let (Ok(tcp_in), Ok(unix_out)) = (tcp.try_clone(), unix.try_clone()) else {
+        return;
+    };
+    let Ok(up) = forward_thread().spawn(move || {
+        let _ = io::copy(&mut &tcp_in, &mut &unix_out);
+        let _ = unix_out.shutdown(Shutdown::Write);
+    }) else {
+        return;
+    };
+    let _ = io::copy(&mut &unix, &mut &tcp);
+    let _ = tcp.shutdown(Shutdown::Write);
+    let _ = up.join();
 }

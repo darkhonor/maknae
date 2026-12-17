@@ -18,6 +18,9 @@ pub const RESERVED_CONTAINER_PATHS: [&str; 8] = [
     "/.maknae",
 ];
 
+pub const RUNNER_SOCKET: &str = "/run/maknae-tool/run.sock";
+pub const RUNNER_AGENT_SOCKET: &str = "/run/maknae-tool/agent.sock";
+
 pub const LAUNCH_SIGNING_CONTEXT: &[u8] = b"maknae.tool.launch.v1\0";
 pub const LAUNCH_FRAME_MAX: usize = 1 << 20;
 /// The longest a signed launch may live, from its `issued` to its `deadline`. A helper keeps a

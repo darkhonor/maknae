@@ -7,10 +7,12 @@ Maintainer: Alex Ackerman <developer@maknae.io>
 Homepage: https://github.com/darkhonor/maknae
 Depends: maknae (= 0.1.0-1), podman (>= 5.4.0), crun, catatonit, passt, netavark, aardvark-dns, uidmap
 Recommends: cosign (>= 2.5.0)
-Description: per-uid tool launch helper for Maknae
+Description: per-uid tool launch helper and rootful tool runner for Maknae
  The launch helper runs as each person's and each agent's own uid and starts
- the tool containers Maknae admits, under rootless Podman. This package
- installs the helper, the system unit template an agent's helper runs as,
- the user unit a person's helper runs as in their own user manager, the
- cgroup controllers user managers delegate for it, and the site launch
- settings in /etc/maknae-launch.
+ the tool containers Maknae admits, under rootless Podman, or hands them to
+ the root tool runner, maknae-tool-run, on a host set to runtime.mode
+ rootful. This package installs the helper, the runner and its two sockets
+ and services, the confine entrypoint, the system unit template an agent's
+ helper runs as, the user unit a person's helper runs as in their own user
+ manager, the cgroup controllers user managers delegate for it, the runner's
+ AppArmor profile, and the site launch settings in /etc/maknae-launch.

@@ -15,8 +15,9 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
     use crate::boot::{self, GateInputs};
     use crate::podman::exec::HostExec;
     use crate::podman::exec::HostProc;
+    use crate::podman::layout::RootlessLayout;
     use crate::podman::render::{Baseline, CONFINE_BINARY};
-    use crate::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
+    use crate::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM, USER_NAMESPACES};
     use crate::podman::target::{Places, Podman, Site};
     use maknae_config::{LAUNCH_DIR, LAUNCH_FILE};
     use std::path::{Path, PathBuf};
@@ -109,32 +110,45 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         drop_ins: Path::new(REGISTRY_DROP_INS),
         image_store: &places.image_store,
         pause: &CATATONIT.map(PathBuf::from),
+        euid: uid,
+        user_namespaces: Path::new(USER_NAMESPACES),
+        runner_socket: boot::runner_socket(is_agent),
     };
     warn(
         &runtime
             .block_on(boot::prepare(&site, &dirs.runtime, &runtime_dir, host))
             .map_err(|e| e.to_string())?,
     );
-    let target = Arc::new(Podman {
-        exec: Arc::new(HostExec),
-        proc: Arc::new(HostProc),
-        cgroup: own,
-        places,
-        baseline: Baseline::for_helper(uid, account.primary_gid, label),
-        runtime: site.runtime.clone(),
-        site: Site::file(site_file, existed),
-        cosign: Default::default(),
-        drop_ins: REGISTRY_DROP_INS.into(),
-        root_owner: 0,
-        keys_from: SITE_KEYS_FROM.into(),
-        proxy_uid,
-        listener_owner: maknae_io::tcp_owner::listener_owner_uid,
-        say: |line| eprintln!("{line}"),
-        confine: CONFINE_BINARY.into(),
-        landlock_abi: maknae_io::landlock_abi,
-        #[cfg(feature = "test-support")]
-        switches: Default::default(),
-    });
+    let target = crate::podman::target::for_mode(
+        site.mode,
+        || Podman {
+            exec: Arc::new(HostExec),
+            proc: Arc::new(HostProc),
+            cgroup: own,
+            layout: RootlessLayout {
+                places,
+                baseline: Baseline::for_helper(uid, account.primary_gid, label),
+            },
+            runtime: site.runtime.clone(),
+            site: Site::file(site_file, existed),
+            cosign: Default::default(),
+            drop_ins: REGISTRY_DROP_INS.into(),
+            root_owner: 0,
+            keys_from: SITE_KEYS_FROM.into(),
+            proxy_uid,
+            listener_owner: maknae_io::tcp_owner::listener_owner_uid,
+            say: |line| eprintln!("{line}"),
+            confine: CONFINE_BINARY.into(),
+            landlock_abi: maknae_io::landlock_abi,
+            #[cfg(feature = "test-support")]
+            switches: Default::default(),
+        },
+        || {
+            crate::forward::Forwarding::to_runner(boot::runner_socket(is_agent).into(), |line| {
+                eprintln!("{line}")
+            })
+        },
+    );
     let idle = dirs.idle;
     let served = runtime.block_on(async move {
         use crate::serve;

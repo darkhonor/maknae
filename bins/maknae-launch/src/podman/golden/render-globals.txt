@@ -1,0 +1,6 @@
+--root=/run/maknae-launch/1000/l-1/root
+--runroot=/run/maknae-launch/1000/l-1/runroot
+--storage-opt=additionalimagestore=/var/lib/maknae-launch/1000/storage
+--cgroup-manager=cgroupfs
+--events-backend=none
+--default-mounts-file=/dev/null

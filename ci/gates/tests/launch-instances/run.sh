@@ -40,6 +40,13 @@ for a; do shift; [ "$a" = --one-file-system ] || set -- "$@" "$a"; done
 exec /bin/rm "$@"
 STUB
 printf '#!/bin/sh\nexit 1\n' >"$scratch/bin/selinuxenabled"
+# TR_MODE is the runtime.mode the runner reports (rootful when unset); fail makes it answer nothing.
+cat >"$scratch/bin/maknae-tool-run" <<'STUB'
+#!/bin/sh
+[ "$*" = --mode ] || exit 2
+[ "${TR_MODE-rootful}" = fail ] && exit 1
+printf '%s\n' "${TR_MODE-rootful}"
+STUB
 chmod 0755 "$scratch/bin/"*
 
 rpm_section() { # $1=spec $2=section header: its body, rendered, with its macro lines dropped
@@ -55,7 +62,7 @@ rooted() { sed -E "s#/(var|run)/#$root/\1/#g"; }
 # $1=script text $2..=its arguments. Every /var and /run path is moved into scratch first, and a
 # text that still names one is never run.
 run() {
-  local body; body="$(printf '%s\n' "$1" | rooted)"; shift
+  local body; body="$(printf '%s\n' "$1" | rooted | sed "s#/usr/libexec/maknae/maknae-tool-run --mode#maknae-tool-run --mode#g")"; shift
   if printf '%s\n' "$body" | sed "s#$root/##g" | grep -Eq '/(var|run)/'; then
     echo "FAIL: launch-instances: a script still names /var or /run after the rewrite; not run" >&2
     exit 1
@@ -283,6 +290,12 @@ deb_cases() { # $1=label $2=prerm $3=postinst $4=postrm
   [ "$rc" -eq 0 ] && [ ! -e "$root/var/lib/maknae-launch" ] && [ ! -e "$root/run/maknae-launch" ] && [ -e "$root/var/lib/maknae/keep" ] \
     && ok "$l: a purge removes /var/lib/maknae-launch and the empty /run/maknae-launch, and nothing else" \
     || bad "$l: purge -> rc=$rc left='$(cd "$root" && find . | tr '\n' ' ')' err='$(err)'"
+  rm -rf -- "${root:?}"; mkdir -p "$root/var/lib/maknae-tool-run/people/1000/images" "$root/var/lib/maknae"
+  : >"$root/var/lib/maknae-tool-run/people/1000/images/layer"; : >"$root/var/lib/maknae/keep"
+  rc=0; run "$4" purge || rc=$?
+  [ "$rc" -eq 0 ] && [ ! -e "$root/var/lib/maknae-tool-run" ] && [ -e "$root/var/lib/maknae/keep" ] \
+    && ok "$l: a purge removes /var/lib/maknae-tool-run" \
+    || bad "$l: runner purge -> rc=$rc left='$(cd "$root" && find . | tr '\n' ' ')' err='$(err)'"
   rm -rf -- "${root:?}"; mkdir -p "$root/var/lib/maknae-launch/1000" "$root/run/maknae-launch/1000"
   rc=0; run "$4" purge || rc=$?
   [ "$rc" -eq 0 ] && [ ! -e "$root/var/lib/maknae-launch" ] && [ -d "$root/run/maknae-launch/1000" ] \
@@ -303,7 +316,63 @@ deb_cases() { # $1=label $2=prerm $3=postinst $4=postrm
   rm -rf -- "${root:?}"
 }
 
+sockets='enable --now maknae-tool-run.socket maknae-tool-run-agent.socket'
+runners='try-restart maknae-tool-run.service maknae-tool-run-agent.service'
+unrun='disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service'
+# $1=label $2=erase-time script $3=its erase argument $4=install-time script $5=its first-install
+# argument $6=its upgrade argument $7=upgrade-time script $8..=its upgrade arguments
+runner() {
+  local l="$1" s="$2" erase="$3" inst="$4" first="$5" again="$6" post="$7" rc; shift 7
+  local up=(); for a in "$@"; do [ "$a" = - ] && up+=("") || up+=("$a"); done
+  rm -rf -- "${root:?}/var/lib/maknae-tool-run"
+  rc=0; run "$inst" $first || rc=$?
+  [ "$rc" -eq 0 ] && called "$sockets" \
+    && ok "$l: a first install enables both runner sockets" || bad "$l: runner sockets -> rc=$rc calls='$(calls)' err='$(err)'"
+  rc=0; run "$inst" $again || rc=$?
+  [ "$rc" -eq 0 ] && ! called "$sockets" \
+    && ok "$l: an upgrade leaves the runner sockets as the site set them" || bad "$l: upgrade sockets -> rc=$rc calls='$(calls)'"
+  rm -rf -- "${root:?}/var/lib/maknae-tool-run"
+  rc=0; run "$inst" $again || rc=$?
+  [ "$rc" -eq 0 ] && called "$sockets" \
+    && ok "$l: an upgrade from a version without the runner enables both runner sockets" || bad "$l: pre-runner upgrade sockets -> rc=$rc calls='$(calls)' err='$(err)'"
+  rm -rf -- "${root:?}/var/lib/maknae-tool-run"
+  rc=0; SC_FAIL="$sockets" run "$inst" $first || rc=$?
+  [ "$rc" -eq 0 ] && grep -q 'runner sockets are not enabled' "$scratch/err" \
+    && ok "$l: sockets that do not enable are named and do not fail the install" || bad "$l: failed sockets -> rc=$rc err='$(err)'"
+  rc=0; run "$inst" $again || rc=$?
+  [ "$rc" -eq 0 ] && called "$sockets" \
+    && ok "$l: the next upgrade enables the sockets that did not enable" || bad "$l: failed sockets retried -> rc=$rc calls='$(calls)'"
+  rc=0; run "$post" "${up[@]}" || rc=$?
+  [ "$rc" -eq 0 ] && called "$runners" \
+    && ok "$l: an upgrade try-restarts both runners" || bad "$l: runner upgrade -> rc=$rc calls='$(calls)' err='$(err)'"
+  rc=0; SC_FAIL="$runners" run "$post" "${up[@]}" || rc=$?
+  [ "$rc" -eq 0 ] && grep -q 'tool runners did not restart' "$scratch/err" \
+    && ok "$l: a runner that does not restart is named and does not fail the upgrade" || bad "$l: failed runner restart -> rc=$rc err='$(err)'"
+  rc=0; run "$s" "$erase" || rc=$?
+  [ "$rc" -eq 0 ] && called "$unrun" \
+    && ok "$l: erase stops and disables both runners and their sockets" || bad "$l: runner erase -> rc=$rc calls='$(calls)' err='$(err)'"
+  rc=0; run "$inst" $again || rc=$?
+  [ "$rc" -eq 0 ] && called "$sockets" \
+    && ok "$l: a reinstall after a remove enables both runner sockets" || bad "$l: reinstall sockets -> rc=$rc calls='$(calls)' err='$(err)'"
+  rc=0; SC_FAIL="$unrun" run "$s" "$erase" || rc=$?
+  [ "$rc" -ne 0 ] && grep -q 'did not stop' "$scratch/err" \
+    && ok "$l: a runner that does not stop aborts the erase" || bad "$l: failed runner stop -> rc=$rc calls='$(calls)' err='$(err)'"
+  mkdir -p "$root/var/lib/maknae-tool-run" && : >"$root/var/lib/maknae-tool-run/sockets-enabled"
+  rc=0; TR_MODE=rootless run "$inst" $again || rc=$?
+  [ "$rc" -eq 0 ] && called "$unrun" && ! called "$sockets" && [ ! -e "$root/var/lib/maknae-tool-run/sockets-enabled" ] \
+    && ok "$l: a rootless host disables both runners and forgets the sockets" || bad "$l: rootless sockets -> rc=$rc calls='$(calls)' err='$(err)'"
+  rc=0; TR_MODE=fail run "$inst" $first || rc=$?
+  [ "$rc" -eq 0 ] && called "$unrun" && ! called "$sockets" \
+    && ok "$l: a runner that names no mode is treated as rootless" || bad "$l: no mode answer -> rc=$rc calls='$(calls)' err='$(err)'"
+  rc=0; TR_MODE=rootless SC_FAIL="$unrun" run "$inst" $first || rc=$?
+  [ "$rc" -eq 0 ] && grep -q 'runner sockets could not be disabled' "$scratch/err" \
+    && ok "$l: a rootless disable that fails is named and does not fail the install" || bad "$l: failed rootless disable -> rc=$rc err='$(err)'"
+}
+
 both() { # $1=label $2=spec $3=prerm $4=postinst $5=postrm
+  runner "$1 rpm" "$(rpm_section "$2" '%preun -n maknae-launch')" 0 "$(rpm_section "$2" '%post -n maknae-launch')" 1 2 \
+    "$(rpm_section "$2" '%postun -n maknae-launch')" 1
+  runner "$1 deb" "$(cat "$3")" remove "$(cat "$4")" configure "configure 0.0.1-1" "$(cat "$4")" configure 0.0.1-1
   table "$1 rpm" "$(rpm_section "$2" '%preun -n maknae-launch')" 0 1 "$(rpm_section "$2" '%postun -n maknae-launch')" 1
   rpm_postun_erase "$1 rpm" "$(rpm_section "$2" '%postun -n maknae-launch')"
   persons "$1 rpm" "$(rpm_section "$2" '%preun -n maknae-launch')" 0 "$(rpm_section "$2" '%postun -n maknae-launch')" 1
@@ -395,6 +464,19 @@ mutant no-person-mask-unmask '/if \[ -n "\$unmasked" \]; then/,/exit 1/{/--globa
 mutant no-person-mask-template-unmask "/if \[ -n \"\$unmasked\" \]; then/,/exit 1/{/systemctl unmask --runtime 'maknae-launch@.service'/d;}" 'unmasked person unit'
 mutant no-person-mask-reload '/if \[ -n "\$unmasked" \]; then/,/exit 1/{/daemon-reload || :/d;}' 'unmasked person unit'
 mutant no-person-probe-reload '/^ *unmasked=""$/,/^ *done$/{/daemon-reload || rc=1/d;}' 'person mask probe'
+mutant no-runner-sockets 's/systemctl enable --now maknae-tool-run.socket/: enable/' 'runner sockets'
+mutant sockets-on-upgrade 's/if \[ ! -e \/var\/lib\/maknae-tool-run\/sockets-enabled \]; then/if true; then/' 'upgrade sockets'
+mutant no-sockets-marker 's/: >\/var\/lib\/maknae-tool-run\/sockets-enabled/:/' 'upgrade sockets'
+mutant marker-kept-on-erase 's/rm -f \/var\/lib\/maknae-tool-run\/sockets-enabled/:/' 'reinstall sockets'
+mutant marker-on-failed-enable 's/if systemctl enable --now \(.*\); then/systemctl enable --now \1 || :; if true; then/' 'failed sockets retried'
+mutant sockets-on-first-only 's/if \[ ! -e \/var\/lib\/maknae-tool-run\/sockets-enabled \]; then/if [ -z "${2:-}" ] \&\& [ "${1:-}" != 2 ]; then/' 'pre-runner upgrade sockets'
+mutant rootful-always 's/\[ "\$mode" = rootful \]/true/' 'rootless sockets'
+mutant no-answer-is-rootful 's/|| mode=;/|| mode=rootful;/' 'no mode answer'
+mutant rootless-marker-kept 's/^\( *\)rm -f \/var\/lib\/maknae-tool-run\/sockets-enabled$/\1:/' 'rootless sockets'
+mutant no-runner-restart 's/systemctl try-restart maknae-tool-run.service/: try-restart/' 'runner upgrade'
+mutant no-runner-stop 's/systemctl disable --now maknae-tool-run.socket/: disable/' 'runner erase'
+mutant swallowed-runner-stop 's/if ! systemctl disable --now \(.*-agent\.service\); then/systemctl disable --now \1 || :; if false; then/' 'failed runner stop'
+mutant no-runner-purge 's#rm -rf --one-file-system /var/lib/maknae-tool-run#:#' 'runner purge' deb
 mutant manager-listing-fails-upgrade 's/|| echo "maknae-launch: the user managers cannot be listed/|| exit 1; echo "x/' 'failed manager listing on upgrade'
 
 echo "PASS: launch-instances: $cases cases, and $muts mutants each fail their own case"

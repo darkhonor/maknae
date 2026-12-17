@@ -130,6 +130,18 @@ crates/maknae-io/src/host_memory/linux.rs|open_anchor_resolved(&dir, AnchorRequi
 # #809 /proc/self/attr/current is the helper's own SELinux context, a procfs attribute of its own process; the answer is parsed and refused unless it is <user>:<role>:maknae_launch_t:<range>.
 bins/maknae-launch/src/boot.rs|maknae_io::read_kernel_attribute(attr, maknae_io::TargetRequired::OS_DAC_REGULAR, 4096)
 
+# #845 /proc/sys/user/max_user_namespaces is a world-readable sysctl; the answer is parsed as a count and only 0 or a parse failure changes anything, both refusals.
+bins/maknae-launch/src/podman/runtime.rs|TargetRequired::OS_DAC_REGULAR,
+
+# #845 /proc/self/attr/current is the runner's own SELinux context, a procfs attribute of its own process; only its user, role and level are taken, for the relay socket's context, and an unparsable answer refuses the relay.
+bins/maknae-tool-run/src/run.rs|maknae_io::read_kernel_attribute(own, maknae_io::TargetRequired::OS_DAC_REGULAR, 4096)
+
+# #845 /sys/module/apparmor/parameters/enabled is a world-readable sysfs parameter; only an exact Y sets the relay's AppArmor profile, and any other answer starts the relay with none, as on a host without AppArmor.
+bins/maknae-tool-run/src/run.rs|maknae_io::read_kernel_attribute(enabled, maknae_io::TargetRequired::OS_DAC_REGULAR, 16)
+
+# #845 /sys/fs/selinux/enforce is a world-readable selinuxfs attribute, read per connection; only 1 admits a peer held by pid, 0 refuses it, and any other answer refuses the connection.
+bins/maknae-tool-run/src/run.rs|maknae_io::read_kernel_attribute(enforce, maknae_io::TargetRequired::OS_DAC_REGULAR, 16)
+
 # #823 /proc/self/mountinfo is the helper's own mount table, a world-readable procfs file; only its device numbers are read, to refuse a container tmpfs the helper's namespace holds.
 crates/maknae-io/src/container.rs|let table = read_kernel_attribute(table, TargetRequired::OS_DAC_REGULAR, MAX_MOUNTINFO)
 
@@ -145,6 +157,10 @@ crates/maknae-io/src/audit_append.rs|use std::fs::File;
 # #490: maknae-sys's append-only flag query takes the opened File it reads the flag from;
 # a type-only import, no filesystem call.
 crates/maknae-sys/src/flags.rs|use std::fs::File;
+# #845: maknae-sys's pre-exec cgroup join wraps the cgroup.procs descriptor its caller opened
+# through maknae-io in a File to write one byte; a type conversion, no path is opened.
+crates/maknae-sys/src/spawn.rs|let join = hook(File::from(procs));
+crates/maknae-sys/src/spawn.rs|use std::fs::File;
 crates/maknae-io/src/audit_append.rs|let parent = File::from(syscall::open_parent_by_path(&parent_path).map_err(io::Error::from)?);
 crates/maknae-io/src/audit_append.rs|.map(File::from)
 

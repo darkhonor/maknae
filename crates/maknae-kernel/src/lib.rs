@@ -69,7 +69,7 @@ pub use board_store::{
 pub use board_verbs::{BoardSwitches, ConfiguredSwitches};
 #[cfg(any(test, feature = "hermetic-test-seam"))]
 pub use board_verbs::{FixedSwitches, READ_ROUNDS};
-pub use boot::{boot, read_files, BootConfig};
+pub use boot::{boot, boot_specs, read_files, BootConfig};
 #[cfg(any(test, feature = "hermetic-test-seam"))]
 pub use boot::{boot_as_owner, read_files_as_owner};
 pub use boot_gate::{

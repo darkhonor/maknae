@@ -16,6 +16,8 @@ pub const COSIGN_MAJORS: [u32; 2] = [2, 3];
 pub const SITE_FILE: &str = "/etc/maknae-launch/launch.yaml";
 pub const REGISTRY_DROP_INS: &str = "/etc/containers/registries.conf.d";
 pub const SITE_KEYS_FROM: &str = "/";
+pub const USER_NAMESPACES: &str = "/proc/sys/user/max_user_namespaces";
+const MAX_USER_NAMESPACES_BYTES: usize = 64;
 const MAX_KEY_BYTES: u64 = 1 << 20;
 const MAX_DROP_IN_BYTES: u64 = 1 << 20;
 const DROP_IN_SUFFIX: &[u8] = b".conf";
@@ -75,7 +77,10 @@ pub enum Warning {
 pub enum RuntimeRefusal {
     NoRuntime,
     RuntimeTooOld(Version, bool),
-    Rootful,
+    HelperIsRoot,
+    RunnerNotRoot,
+    NoUserNamespaces,
+    RunnerSocket(PathBuf, String),
     NoSubordinateIds,
     NoCatatonit,
     CgroupV1,
@@ -103,7 +108,7 @@ impl std::fmt::Display for Warning {
         match self {
             Warning::Rootful => write!(
                 f,
-                "Podman runs rootful; runtime.rootful_acknowledged in {SITE_FILE} admits it"
+                "runtime.mode is rootful: tool containers are started by maknae-tool-run as root, each as the caller's uid"
             ),
             Warning::CheckOff(check) => write!(
                 f,
@@ -140,9 +145,22 @@ impl std::fmt::Display for RuntimeRefusal {
                 dotted(TESTED_FROM),
                 dotted(TESTED_FROM)
             ),
-            RuntimeRefusal::Rootful => write!(
+            RuntimeRefusal::HelperIsRoot => write!(
                 f,
-                "Podman runs rootful or the helper runs as root; run the helper as its own uid with rootless Podman, or set runtime.rootful_acknowledged in {SITE_FILE}"
+                "the helper runs as root or its Podman reports rootful; run the helper as its own uid, and to run tools under rootful Podman set runtime.mode: rootful in {SITE_FILE}"
+            ),
+            RuntimeRefusal::RunnerNotRoot => write!(
+                f,
+                "maknae-tool-run runs as root with rootful Podman; start it as maknae-tool-run.service or maknae-tool-run-agent.service"
+            ),
+            RuntimeRefusal::NoUserNamespaces => write!(
+                f,
+                "user.max_user_namespaces is 0 on this host, so rootless Podman cannot run; set runtime.mode: rootful in {SITE_FILE}"
+            ),
+            RuntimeRefusal::RunnerSocket(path, why) => write!(
+                f,
+                "runtime.mode is rootful in {SITE_FILE}, but the runner socket {} cannot be used ({why}); enable maknae-tool-run.socket for people and maknae-tool-run-agent.socket for agents",
+                path.display()
             ),
             RuntimeRefusal::NoSubordinateIds => write!(
                 f,
@@ -248,23 +266,87 @@ pub fn runtime_paths(paths: &RuntimePaths, owner: u32, from: &Path) -> Result<()
     Ok(())
 }
 
-pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, RuntimeRefusal> {
-    let mut warnings = Vec::new();
+/// A kernel built without user namespaces has no `max_user_namespaces`.
+pub fn user_namespaces(path: &Path) -> Result<(), RuntimeRefusal> {
+    let probe = |why: String| RuntimeRefusal::Probe(format!("{}: {why}", path.display()));
+    let raw = match maknae_io::read_kernel_attribute(
+        path,
+        TargetRequired::OS_DAC_REGULAR,
+        MAX_USER_NAMESPACES_BYTES,
+    ) {
+        Err(IoError::Io {
+            kind: IoKind::NotFound,
+            ..
+        }) => return Err(RuntimeRefusal::NoUserNamespaces),
+        Err(e) => return Err(probe(e.to_string())),
+        Ok(raw) => raw,
+    };
+    let limit = std::str::from_utf8(&raw)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .ok_or_else(|| probe("not a count".into()))?;
+    match limit {
+        0 => Err(RuntimeRefusal::NoUserNamespaces),
+        _ => Ok(()),
+    }
+}
+
+/// The entry itself must be a socket, in a directory `owner` owns and no group or other user
+/// can write; a symlink to one is refused.
+pub fn runner_socket(path: &Path, owner: u32) -> Result<(), RuntimeRefusal> {
+    let refused = |why: String| RuntimeRefusal::RunnerSocket(path.to_path_buf(), why);
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(refused("it is not a file path".into()));
+    };
+    let owned = AnchorRequired {
+        owner: Some(owner),
+        mode_mask: Some(0o022),
+    };
+    let anchor = maknae_io::open_anchor(dir, owned, StrategyPref::Auto)
+        .map_err(|e| refused(e.to_string()))?;
+    match anchor.entry_identity(name) {
+        Ok(Some(entry)) if entry.socket => Ok(()),
+        Ok(Some(_)) => Err(refused("it is not a socket".into())),
+        Ok(None) => Err(refused("it does not exist".into())),
+        Err(e) => Err(refused(e.to_string())),
+    }
+}
+
+fn version_floor(facts: &RuntimeFacts) -> Result<(), RuntimeRefusal> {
     if facts.version < TESTED_FROM || (facts.prerelease && facts.version == TESTED_FROM) {
         return Err(RuntimeRefusal::RuntimeTooOld(
             facts.version,
             facts.prerelease,
         ));
     }
+    Ok(())
+}
+
+pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, RuntimeRefusal> {
+    version_floor(facts)?;
     if !facts.rootless || facts.euid == 0 {
-        if !site.rootful_acknowledged {
-            return Err(RuntimeRefusal::Rootful);
-        }
-        warnings.push(Warning::Rootful);
+        return Err(RuntimeRefusal::HelperIsRoot);
     }
-    if facts.rootless && !facts.subordinate_ids {
+    if !facts.subordinate_ids {
         return Err(RuntimeRefusal::NoSubordinateIds);
     }
+    host_checks(facts, site)
+}
+
+/// The rootful runner's checks: the helper's, for a root process whose Podman is rootful.
+pub fn check_rootful(
+    facts: &RuntimeFacts,
+    site: &LaunchFile,
+) -> Result<Vec<Warning>, RuntimeRefusal> {
+    version_floor(facts)?;
+    if facts.rootless || facts.euid != 0 {
+        return Err(RuntimeRefusal::RunnerNotRoot);
+    }
+    host_checks(facts, site)
+}
+
+fn host_checks(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, RuntimeRefusal> {
+    let mut warnings = Vec::new();
     if !facts.cgroup_v2 {
         return Err(RuntimeRefusal::CgroupV1);
     }
@@ -272,18 +354,7 @@ pub fn check(facts: &RuntimeFacts, site: &LaunchFile) -> Result<Vec<Warning>, Ru
         return Err(RuntimeRefusal::RegistryDropIns(file.clone(), why.clone()));
     }
     warnings.extend(cosign_check(&site.images, facts.cosign)?);
-    for (on, name) in [
-        (site.images.signature, "signature"),
-        (site.images.sbom, "sbom"),
-    ] {
-        if !on {
-            warnings.push(Warning::CheckOff(name));
-        }
-    }
-    if site.allow_unencrypted_swap {
-        warnings.push(Warning::SwapOverride);
-    }
-    warnings.extend(launch_warnings(site));
+    warnings.extend(site_warnings(site));
     Ok(warnings)
 }
 
@@ -336,6 +407,23 @@ pub fn cosign_check(
 ) -> Result<Option<Warning>, RuntimeRefusal> {
     cosign_gate(images, cosign)?;
     Ok((cosign == CosignFound::Unreadable).then_some(Warning::CosignUnreadable))
+}
+
+/// The warnings `launch.yaml` alone gives, in either mode.
+pub fn site_warnings(site: &LaunchFile) -> Vec<Warning> {
+    let mut warnings: Vec<Warning> = [
+        (site.images.signature, "signature"),
+        (site.images.sbom, "sbom"),
+    ]
+    .into_iter()
+    .filter(|(on, _)| !on)
+    .map(|(_, name)| Warning::CheckOff(name))
+    .collect();
+    if site.allow_unencrypted_swap {
+        warnings.push(Warning::SwapOverride);
+    }
+    warnings.extend(launch_warnings(site));
+    warnings
 }
 
 pub fn launch_warnings(site: &LaunchFile) -> Vec<Warning> {
@@ -824,7 +912,6 @@ mod tests {
         LaunchFile {
             allow_unencrypted_swap: false,
             images: ImageChecks::default(),
-            rootful_acknowledged: false,
             ..LaunchFile::default()
         }
     }
@@ -888,26 +975,145 @@ mod tests {
     }
 
     #[test]
-    fn rootful_is_refused_unless_acknowledged() {
+    fn a_root_euid_or_a_rootful_podman_is_refused_by_the_rootless_check() {
         for rootful in [with(|f| f.rootless = false), with(|f| f.euid = 0)] {
-            assert_eq!(check(&rootful, &site()), Err(RuntimeRefusal::Rootful));
+            assert_eq!(check(&rootful, &site()), Err(RuntimeRefusal::HelperIsRoot));
         }
-        assert!(RuntimeRefusal::Rootful
-            .to_string()
-            .contains("runtime.rootful_acknowledged"));
+        assert_eq!(
+            RuntimeRefusal::HelperIsRoot.to_string(),
+            "the helper runs as root or its Podman reports rootful; run the helper as its own uid, and to run tools under rootful Podman set runtime.mode: rootful in /etc/maknae-launch/launch.yaml"
+        );
+        assert_eq!(
+            Warning::Rootful.to_string(),
+            "runtime.mode is rootful: tool containers are started by maknae-tool-run as root, each as the caller's uid"
+        );
     }
 
     #[test]
-    fn an_acknowledged_rootful_runtime_warns() {
-        let acknowledged = LaunchFile {
-            rootful_acknowledged: true,
-            ..site()
+    fn the_runner_check_wants_root_and_rootful_podman_and_the_helpers_other_checks() {
+        let root = |f: &mut RuntimeFacts| {
+            f.rootless = false;
+            f.euid = 0;
+            f.subordinate_ids = false;
         };
-        for rootful in [with(|f| f.rootless = false), with(|f| f.euid = 0)] {
-            assert_eq!(check(&rootful, &acknowledged), Ok(vec![Warning::Rootful]));
+        assert_eq!(check_rootful(&with(root), &site()), Ok(vec![]));
+        for not_root in [with(|f| f.euid = 0), with(|f| f.rootless = false), facts()] {
+            assert_eq!(
+                check_rootful(&not_root, &site()),
+                Err(RuntimeRefusal::RunnerNotRoot)
+            );
         }
-        assert_eq!(check(&facts(), &acknowledged), Ok(vec![]));
-        assert!(Warning::Rootful.to_string().contains("rootful"));
+        let old = with(|f| {
+            root(f);
+            f.version = (5, 3, 9);
+        });
+        assert_eq!(
+            check_rootful(&old, &site()),
+            Err(RuntimeRefusal::RuntimeTooOld((5, 3, 9), false))
+        );
+        let v1 = with(|f| {
+            root(f);
+            f.cgroup_v2 = false;
+        });
+        assert_eq!(check_rootful(&v1, &site()), Err(RuntimeRefusal::CgroupV1));
+        assert_eq!(
+            RuntimeRefusal::RunnerNotRoot.to_string(),
+            "maknae-tool-run runs as root with rootful Podman; start it as maknae-tool-run.service or maknae-tool-run-agent.service"
+        );
+    }
+
+    fn userns_file(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("max_user_namespaces");
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn rootless_podman_needs_user_namespaces() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        for body in ["0\n", "0", " 0 \n"] {
+            assert_eq!(
+                user_namespaces(&userns_file(&dir, body)),
+                Err(RuntimeRefusal::NoUserNamespaces),
+                "{body:?}"
+            );
+        }
+        for body in ["1\n", "63229\n", "4294967296\n"] {
+            assert_eq!(
+                user_namespaces(&userns_file(&dir, body)),
+                Ok(()),
+                "{body:?}"
+            );
+        }
+        assert_eq!(
+            user_namespaces(&dir.join("sentinel-845-absent")),
+            Err(RuntimeRefusal::NoUserNamespaces)
+        );
+        for body in ["", "sentinel-845-userns\n", "-1\n", "1 2\n"] {
+            let path = userns_file(&dir, body);
+            match user_namespaces(&path) {
+                Err(RuntimeRefusal::Probe(why)) => {
+                    assert!(why.contains(&path.display().to_string()), "{why}")
+                }
+                other => panic!("{body:?}: {other:?}"),
+            }
+        }
+        assert_eq!(USER_NAMESPACES, "/proc/sys/user/max_user_namespaces");
+        assert_eq!(
+            RuntimeRefusal::NoUserNamespaces.to_string(),
+            "user.max_user_namespaces is 0 on this host, so rootless Podman cannot run; set runtime.mode: rootful in /etc/maknae-launch/launch.yaml"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_hosts_user_namespace_limit_is_readable() {
+        assert!(
+            !matches!(
+                user_namespaces(Path::new(USER_NAMESPACES)),
+                Err(RuntimeRefusal::Probe(_))
+            ),
+            "{USER_NAMESPACES}"
+        );
+    }
+
+    fn refused_by(got: Result<(), RuntimeRefusal>, at: &Path) -> bool {
+        matches!(got, Err(RuntimeRefusal::RunnerSocket(path, why)) if path == at && why != "it does not exist")
+    }
+
+    #[test]
+    fn the_runner_socket_must_exist_and_be_a_socket() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.join("run.sock");
+        let me = maknae_io::effective_uid();
+        let refused = |path: &Path| match runner_socket(path, me) {
+            Err(RuntimeRefusal::RunnerSocket(at, why)) => {
+                assert_eq!(at, path);
+                why
+            }
+            other => panic!("{}: {other:?}", path.display()),
+        };
+        assert_eq!(refused(&sock), "it does not exist");
+        assert!(!refused(&dir.join("sentinel-845-gone/run.sock")).is_empty());
+        std::fs::write(&sock, b"sentinel-845-file").unwrap();
+        assert_eq!(refused(&sock), "it is not a socket");
+        std::fs::remove_file(&sock).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert_eq!(runner_socket(&sock, me), Ok(()));
+        assert!(refused_by(runner_socket(&sock, me.wrapping_add(1)), &sock));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(refused_by(runner_socket(&sock, me), &sock));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&sock, &link).unwrap();
+        assert_eq!(refused(&link), "it is not a socket");
+        assert_eq!(
+            RuntimeRefusal::RunnerSocket("/run/maknae-tool/run.sock".into(), "it does not exist".into()).to_string(),
+            "runtime.mode is rootful in /etc/maknae-launch/launch.yaml, but the runner socket /run/maknae-tool/run.sock cannot be used (it does not exist); enable maknae-tool-run.socket for people and maknae-tool-run-agent.socket for agents"
+        );
     }
 
     #[test]
@@ -1191,7 +1397,9 @@ mod tests {
         let refusals = [
             RuntimeRefusal::NoRuntime,
             RuntimeRefusal::RuntimeTooOld((5, 0, 0), false),
-            RuntimeRefusal::Rootful,
+            RuntimeRefusal::HelperIsRoot,
+            RuntimeRefusal::NoUserNamespaces,
+            RuntimeRefusal::RunnerSocket("/x".into(), "y".into()),
             RuntimeRefusal::NoSubordinateIds,
             RuntimeRefusal::NoCatatonit,
             RuntimeRefusal::CgroupV1,
@@ -1217,7 +1425,7 @@ mod tests {
             .chain(&warnings)
             .filter(|m| m.contains("launch.yaml"))
             .collect();
-        assert_eq!(named.len(), 8, "{named:?}");
+        assert_eq!(named.len(), 9, "{named:?}");
         for message in named {
             assert!(
                 message.contains("/etc/maknae-launch/launch.yaml"),
@@ -1338,7 +1546,6 @@ mod tests {
                 sbom: false,
                 ..ImageChecks::default()
             },
-            rootful_acknowledged: false,
             ..LaunchFile::default()
         };
         let want = vec![
@@ -1348,7 +1555,9 @@ mod tests {
         ];
         for _ in 0..2 {
             assert_eq!(check(&facts(), &all_off), Ok(want.clone()));
+            assert_eq!(site_warnings(&all_off), want);
         }
+        assert_eq!(site_warnings(&site()), vec![]);
         let signature_off = LaunchFile {
             images: ImageChecks {
                 signature: false,
@@ -1375,18 +1584,6 @@ mod tests {
             check(&with(|f| f.subordinate_ids = false), &site()),
             Err(RuntimeRefusal::NoSubordinateIds)
         );
-        let rootful = LaunchFile {
-            rootful_acknowledged: true,
-            ..site()
-        };
-        let got = check(
-            &with(|f| {
-                f.rootless = false;
-                f.subordinate_ids = false;
-            }),
-            &rootful,
-        );
-        assert_eq!(got, Ok(vec![Warning::Rootful]));
         assert_eq!(
             check(
                 &with(|f| {
@@ -1864,7 +2061,8 @@ mod tests {
             Warning::InsecureRegistry("http://cache.lab.example:8080".into()),
             Warning::InsecureRegistry("http://plain.lab.example".into()),
         ];
-        assert_eq!(check(&facts(), &insecure), Ok(want));
+        assert_eq!(check(&facts(), &insecure), Ok(want.clone()));
+        assert_eq!(site_warnings(&insecure), want);
         assert_eq!(check(&facts(), &site()), Ok(vec![]));
         assert_eq!(
             Warning::InsecureRegistry("http://cache.lab.example:8080".into()).to_string(),

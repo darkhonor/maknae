@@ -169,6 +169,7 @@ async fn the_host_exec_feeds_stdin_and_kills() {
         args: vec!["version".into()],
         env: spawn_env(&made.dirs),
         stdin: Some(dir.join("missing")),
+        cgroup: None,
     };
     let got = output_within(&HostExec, missing, LIMIT).await;
     assert!(
@@ -232,6 +233,9 @@ async fn a_dead_helpers_container_is_swept_from_the_test_host() {
         drop_ins: Path::new("/nonexistent"),
         image_store: &dir.join("storage"),
         pause: &maknae_launch::podman::runtime::CATATONIT.map(std::path::PathBuf::from),
+        euid: maknae_io::effective_uid(),
+        user_namespaces: Path::new(maknae_launch::podman::runtime::USER_NAMESPACES),
+        runner_socket: maknae_launch::boot::runner_socket(false),
     };
     let warnings = sweep(&host, &dir, &made.dirs).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");

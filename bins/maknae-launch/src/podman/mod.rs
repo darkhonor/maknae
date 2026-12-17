@@ -4,6 +4,8 @@ pub mod confine;
 #[cfg(target_os = "linux")]
 pub mod exec;
 pub mod image;
+#[cfg(target_os = "linux")]
+pub mod layout;
 pub mod network;
 #[cfg(target_os = "linux")]
 pub mod probe;

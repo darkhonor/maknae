@@ -4,6 +4,8 @@ pub mod boot;
 #[cfg(test)]
 mod fixture;
 #[cfg(target_os = "linux")]
+pub mod forward;
+#[cfg(target_os = "linux")]
 pub mod notify;
 pub mod podman;
 pub mod relay;
@@ -12,3 +14,11 @@ pub mod serve;
 #[cfg(target_os = "linux")]
 pub mod start;
 pub mod target;
+
+#[cfg(target_os = "linux")]
+pub use podman::layout::{
+    relay_context, AudienceTrees, LaunchLayout, Relays, RootfulLayout, RootlessLayout, SocketLabel,
+    LAUNCHES_CGROUP, RUNNER_LEAF,
+};
+#[cfg(target_os = "linux")]
+pub use podman::target::Podman;

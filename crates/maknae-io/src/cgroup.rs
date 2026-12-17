@@ -5,7 +5,7 @@ use std::io;
 #[cfg(target_os = "linux")]
 mod cgroupfs;
 #[cfg(target_os = "linux")]
-pub use cgroupfs::{join, Cgroupfs};
+pub use cgroupfs::{join, spawn_within, Cgroupfs, PeerProcess};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
@@ -17,6 +17,10 @@ pub trait CgroupOps: Send + Sync {
     fn enter_leaf(&self, name: &str) -> io::Result<()>;
     fn child(&self, name: &str) -> io::Result<Box<dyn CgroupOps>>;
     fn enable_controllers(&self, controllers: &[&str]) -> io::Result<()>;
+    /// Bounds everything beneath this cgroup together.
+    fn limit(&self, limits: &Limits) -> io::Result<()>;
+    /// This cgroup's own `memory.swap.max`, as the kernel shows it.
+    fn swap_max(&self) -> io::Result<String>;
     fn children(&self) -> io::Result<Vec<String>>;
     fn populated(&self) -> io::Result<bool>;
     /// Signals every process in every `cgroup.procs` beneath, this cgroup's own included; a
@@ -29,6 +33,31 @@ pub trait CgroupOps: Send + Sync {
     fn remove_subtree(&self) -> io::Result<()>;
     /// The path below the cgroup root, as `--cgroup-parent` takes it.
     fn relative(&self) -> &str;
+}
+
+/// `memory.max`, `memory.swap.max`, `cpu.max` (quota over period, in microseconds) and
+/// `pids.max`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub memory_bytes: u64,
+    pub swap_bytes: u64,
+    pub cpu_quota_us: u64,
+    pub cpu_period_us: u64,
+    pub pids: u64,
+}
+
+impl Limits {
+    pub fn files(&self) -> [(&'static str, String); 4] {
+        [
+            ("memory.max", self.memory_bytes.to_string()),
+            ("memory.swap.max", self.swap_bytes.to_string()),
+            (
+                "cpu.max",
+                format!("{} {}", self.cpu_quota_us, self.cpu_period_us),
+            ),
+            ("pids.max", self.pids.to_string()),
+        ]
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -113,6 +142,71 @@ pub(crate) fn populated_in(events: &str) -> io::Result<bool> {
         Some("1") => Ok(true),
         _ => Err(invalid("no populated line in cgroup.events")),
     }
+}
+
+/// The pid a held peer has, and for one held by pid its start time (`/proc/<pid>/stat` field 22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct Sighting {
+    pub pid: u32,
+    pub start: Option<u64>,
+}
+
+/// The cgroup read between `before` and `after` is the peer's only if the peer was still alive
+/// after the read and neither its pid nor its start time moved.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn confirmed(
+    before: Sighting,
+    cgroup: String,
+    alive: bool,
+    after: Sighting,
+) -> io::Result<String> {
+    if !alive {
+        return Err(io::Error::other(
+            "the process exited while its cgroup was read",
+        ));
+    }
+    if after.pid != before.pid {
+        return Err(io::Error::other(format!(
+            "the peer's pid moved from {} to {} while its cgroup was read",
+            before.pid, after.pid
+        )));
+    }
+    if after.start != before.start {
+        return Err(io::Error::other(format!(
+            "pid {} is another process than the one held",
+            before.pid
+        )));
+    }
+    Ok(cgroup)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn pid_in_fdinfo(text: &str) -> io::Result<u32> {
+    let field = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Pid:"))
+        .ok_or_else(|| io::Error::other("the pidfd's fdinfo has no Pid"))?;
+    match field.trim().parse::<i64>() {
+        Ok(pid) if pid > 0 => u32::try_from(pid).map_err(|_| io::Error::other("not a pid")),
+        Ok(_) => Err(io::Error::other(
+            "the held process has exited or is outside this pid namespace",
+        )),
+        Err(_) => Err(io::Error::other("the pidfd's Pid is not a number")),
+    }
+}
+
+/// Field 22 of `/proc/<pid>/stat`; the command name in field 2 may hold spaces and `)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn start_in_stat(text: &str) -> io::Result<u64> {
+    let (_, after) = text
+        .rsplit_once(')')
+        .ok_or_else(|| io::Error::other("the stat line has no command name"))?;
+    after
+        .split_whitespace()
+        .nth(19)
+        .and_then(|f| f.parse().ok())
+        .ok_or_else(|| io::Error::other("the stat line has no start time"))
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -207,6 +301,7 @@ mod fake {
         EnterLeaf(String),
         Child(String),
         Enable(String, Vec<String>),
+        Limit(String, Limits),
         Children(String),
         Populated(String),
         Signal(String, Signal),
@@ -220,16 +315,19 @@ mod fake {
         EnterLeaf,
         Child,
         Enable,
+        Limit,
         Children,
         Populated,
         Signal,
         Kill,
         Adopt,
         RemoveSubtree,
+        SwapMax,
     }
 
     #[derive(Default)]
     struct State {
+        swap_max: Option<String>,
         calls: Vec<CgroupCall>,
         children: Vec<String>,
         populated: bool,
@@ -273,6 +371,11 @@ mod fake {
 
         pub fn set_signalled(&self, signalled: usize) {
             self.with(|s| s.signalled = signalled);
+        }
+
+        /// What `swap_max` answers; `0` until set.
+        pub fn set_swap_max(&self, value: &str) {
+            self.with(|s| s.swap_max = Some(value.to_owned()));
         }
 
         pub fn fail(&self, op: CgroupOp) {
@@ -322,6 +425,20 @@ mod fake {
                     controllers.iter().map(|c| (*c).to_owned()).collect(),
                 ),
             )
+        }
+
+        fn limit(&self, limits: &Limits) -> io::Result<()> {
+            self.record(
+                CgroupOp::Limit,
+                CgroupCall::Limit(self.relative.clone(), *limits),
+            )
+        }
+
+        fn swap_max(&self) -> io::Result<String> {
+            self.with(|s| match s.failing.contains(&CgroupOp::SwapMax) {
+                true => Err(io::Error::other("injected cgroup failure")),
+                false => Ok(s.swap_max.clone().unwrap_or_else(|| "0".to_owned())),
+            })
         }
 
         fn children(&self) -> io::Result<Vec<String>> {
@@ -392,6 +509,61 @@ pub use fake::{CgroupCall, CgroupOp, RecordingCgroup};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_whose_pid_or_start_time_moved_during_the_read_is_refused() {
+        let at = |pid, start| Sighting { pid, start };
+        let read = || "/system.slice/x.service".to_owned();
+        assert_eq!(
+            confirmed(at(7, Some(5)), read(), true, at(7, Some(5))).unwrap(),
+            read()
+        );
+        assert_eq!(
+            confirmed(at(7, None), read(), true, at(7, None)).unwrap(),
+            read()
+        );
+        for (alive, after, why) in [
+            (
+                false,
+                at(7, Some(5)),
+                "the process exited while its cgroup was read",
+            ),
+            (
+                true,
+                at(8, Some(5)),
+                "the peer's pid moved from 7 to 8 while its cgroup was read",
+            ),
+            (
+                true,
+                at(7, Some(6)),
+                "pid 7 is another process than the one held",
+            ),
+            (
+                true,
+                at(7, None),
+                "pid 7 is another process than the one held",
+            ),
+        ] {
+            let e = confirmed(at(7, Some(5)), read(), alive, after).unwrap_err();
+            assert_eq!(e.to_string(), why);
+        }
+    }
+
+    #[test]
+    fn fdinfo_and_stat_are_parsed_as_the_kernel_writes_them() {
+        assert_eq!(
+            pid_in_fdinfo("pos:\t0\nflags:\t02000002\nPid:\t4242\n").unwrap(),
+            4242
+        );
+        for gone in ["Pid:\t-1\n", "Pid:\t0\n", "Pid:\tx\n", "pos:\t0\n"] {
+            assert!(pid_in_fdinfo(gone).is_err(), "{gone:?}");
+        }
+        let fields: Vec<String> = (3..=52).map(|n| n.to_string()).collect();
+        let line = format!("42 (a b) c) {}\n", fields.join(" "));
+        assert_eq!(start_in_stat(&line).unwrap(), 22);
+        assert!(start_in_stat("42 (x) S 1 2").is_err());
+        assert!(start_in_stat("no name").is_err());
+    }
 
     #[test]
     fn the_own_cgroup_is_the_unified_line() {
@@ -643,6 +815,27 @@ mod tests {
         assert!(remove_walk(&t, &"a1", MAX_TREE_DEPTH + 1).is_err());
     }
 
+    const LIMITS: Limits = Limits {
+        memory_bytes: 4 << 30,
+        swap_bytes: 0,
+        cpu_quota_us: 200_000,
+        cpu_period_us: 100_000,
+        pids: 4096,
+    };
+
+    #[test]
+    fn limits_are_written_as_the_cgroup_files_take_them() {
+        assert_eq!(
+            LIMITS.files(),
+            [
+                ("memory.max", "4294967296".to_owned()),
+                ("memory.swap.max", "0".to_owned()),
+                ("cpu.max", "200000 100000".to_owned()),
+                ("pids.max", "4096".to_owned()),
+            ]
+        );
+    }
+
     #[test]
     fn the_recording_cgroup_records_and_injects() {
         let own = RecordingCgroup::new("/system.slice/u.service");
@@ -661,6 +854,7 @@ mod tests {
         launch.remove_subtree().unwrap();
         assert!(own.child("../x").is_err());
         assert!(own.enable_controllers(&["bad name"]).is_err());
+        launch.limit(&LIMITS).unwrap();
         own.fail(CgroupOp::Kill);
         assert!(launch.kill().is_err());
         let l = "/system.slice/u.service/launch-1".to_owned();
@@ -679,6 +873,7 @@ mod tests {
                 CgroupCall::Kill(l.clone()),
                 CgroupCall::Populated(l.clone()),
                 CgroupCall::RemoveSubtree(l.clone()),
+                CgroupCall::Limit(l.clone(), LIMITS),
                 CgroupCall::Kill(l),
             ]
         );
@@ -686,6 +881,7 @@ mod tests {
             CgroupOp::EnterLeaf,
             CgroupOp::Child,
             CgroupOp::Enable,
+            CgroupOp::Limit,
             CgroupOp::Children,
             CgroupOp::Populated,
             CgroupOp::Signal,
@@ -698,16 +894,25 @@ mod tests {
                 CgroupOp::EnterLeaf => c.enter_leaf("h").is_err(),
                 CgroupOp::Child => c.child("h").is_err(),
                 CgroupOp::Enable => c.enable_controllers(&["cpu"]).is_err(),
+                CgroupOp::Limit => c.limit(&LIMITS).is_err(),
                 CgroupOp::Children => c.children().is_err(),
                 CgroupOp::Populated => c.populated().is_err(),
                 CgroupOp::Signal => c.signal_subtree(Signal::Kill).is_err(),
                 CgroupOp::Kill => c.kill().is_err(),
                 CgroupOp::Adopt => c.adopt(7).is_err(),
                 CgroupOp::RemoveSubtree => c.remove_subtree().is_err(),
+                CgroupOp::SwapMax => unreachable!("not recorded"),
             };
             assert!(failed, "{op:?}");
             assert_eq!(c.calls().len(), 1, "{op:?}");
         }
+        let c = RecordingCgroup::new("/c");
+        assert_eq!(c.swap_max().unwrap(), "0");
+        c.set_swap_max("max");
+        assert_eq!(c.swap_max().unwrap(), "max");
+        c.fail(CgroupOp::SwapMax);
+        assert!(c.swap_max().is_err());
+        assert_eq!(c.calls(), []);
     }
 
     #[test]

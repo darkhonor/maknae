@@ -152,7 +152,7 @@ pub fn read_files_as_owner(config_dir: &Path) -> Result<Document, ConfigError> {
 /// The sections the daemon registers, as literal blocks: the disclosure drift
 /// gate reads each registration's `name:` operand from this file, so the list
 /// is never built by a loop (and this comment never spells the block's opener).
-fn boot_specs() -> [SectionSpec; 12] {
+pub fn boot_specs() -> [SectionSpec; 12] {
     [
         SectionSpec {
             name: LAKE_SECTION.to_string(),

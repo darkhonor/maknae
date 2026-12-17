@@ -50,6 +50,11 @@ Source33:       maknae_launch.fc
 Source34:       maknae_launch.if
 Source35:       user-delegate.conf
 Source36:       maknae-confine
+Source37:       maknae-tool-run
+Source38:       maknae-tool-run.socket
+Source39:       maknae-tool-run-agent.socket
+Source40:       maknae-tool-run.service
+Source41:       maknae-tool-run-agent.service
 
 ExclusiveArch:  x86_64
 
@@ -92,7 +97,7 @@ daemon credential and the operator principal (the daemon refuses to start
 until then). See the install guide.
 
 %package -n maknae-launch
-Summary:        Per-uid tool launch helper for Maknae
+Summary:        Per-uid tool launch helper and rootful tool runner for Maknae
 Requires:       maknae = %{version}-%{release}
 Requires:       podman >= 5.4.0
 Requires:       crun
@@ -110,8 +115,10 @@ Recommends:     cosign >= 2.5.0
 
 %description -n maknae-launch
 The launch helper runs as each person's and each agent's own uid and starts
-the tool containers Maknae admits, under rootless Podman. This package
-installs the helper, the system unit template an agent's helper runs as, the
+the tool containers Maknae admits, under rootless Podman, or hands them to the
+root tool runner, maknae-tool-run, on a host set to runtime.mode rootful. This
+package installs the helper, the runner and its two sockets and services, the
+confine entrypoint, the system unit template an agent's helper runs as, the
 user unit a person's helper runs as in their own user manager, the cgroup
 controllers user managers delegate for it, and the site launch settings in
 /etc/maknae-launch.
@@ -180,6 +187,11 @@ install -d -m 0755 %{buildroot}%{_localstatedir}/lib/maknae-agents
 
 install -D -m 0755 %{SOURCE27} %{buildroot}%{_bindir}/maknae-launch
 install -D -m 0755 %{SOURCE36} %{buildroot}%{_libexecdir}/maknae/maknae-confine
+install -D -m 0755 %{SOURCE37} %{buildroot}%{_libexecdir}/maknae/maknae-tool-run
+install -D -m 0644 %{SOURCE38} %{buildroot}%{_unitdir}/maknae-tool-run.socket
+install -D -m 0644 %{SOURCE39} %{buildroot}%{_unitdir}/maknae-tool-run-agent.socket
+install -D -m 0644 %{SOURCE40} %{buildroot}%{_unitdir}/maknae-tool-run.service
+install -D -m 0644 %{SOURCE41} %{buildroot}%{_unitdir}/maknae-tool-run-agent.service
 install -D -m 0644 %{SOURCE28} %{buildroot}%{_unitdir}/maknae-launch@.service
 install -D -m 0644 %{SOURCE29} %{buildroot}%{_userunitdir}/maknae-launch.service
 install -D -m 0644 %{SOURCE35} %{buildroot}%{_unitdir}/user@.service.d/50-maknae-launch.conf
@@ -484,6 +496,15 @@ if [ $1 -eq 0 ]; then
         echo "maknae-launch: the launch helpers did not stop (${left:-the stop or the listing failed}); the erase is aborted" >&2
         exit 1
     fi
+    if ! systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service; then
+        [ ! -e /var/lib/maknae-tool-run/sockets-enabled ] || systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket || echo "maknae-launch: the runner sockets stay disabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+        systemctl unmask --runtime 'maknae-launch@.service' || echo "maknae-launch: the launch helpers stay masked: run systemctl unmask --runtime maknae-launch@.service" >&2
+        systemctl --global unmask --runtime maknae-launch.service || echo "maknae-launch: the persons' helpers stay masked: run systemctl --global unmask --runtime maknae-launch.service" >&2
+        for u in $managers; do systemctl --user -M "$u@" daemon-reload || :; done
+        echo "maknae-launch: the tool runners did not stop; the erase is aborted" >&2
+        exit 1
+    fi
+    rm -f /var/lib/maknae-tool-run/sockets-enabled
 fi
 
 %post -n maknae-launch
@@ -493,12 +514,29 @@ if selinuxenabled && ! semodule -l | grep -qx maknae_launch; then
 fi
 rc=0; %{_libexecdir}/maknae/maknae-selinux-ports.sh add 9798 relay 2>/dev/null || rc=$?
 [ "$rc" -eq 0 ] || echo "maknae-launch: tcp/9798 is not labeled maknae_relay_port_t (exit $rc); a proxied launch cannot bind its relay until it is" >&2
-restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch %{_libexecdir}/maknae/maknae-confine 2>/dev/null || :
+rootful() { mode="$(/usr/libexec/maknae/maknae-tool-run --mode)" || mode=; [ "$mode" = rootful ]; }
+systemctl daemon-reload || echo "maknae-launch: systemctl daemon-reload failed; run it by hand" >&2
+mkdir -p /var/lib/maknae-tool-run
+restorecon -R %{_sysconfdir}/maknae-launch /run/maknae-launch %{_localstatedir}/lib/maknae-launch %{_bindir}/maknae-launch %{_libexecdir}/maknae/maknae-confine %{_libexecdir}/maknae/maknae-tool-run /run/maknae-tool /run/maknae-tool-run %{_localstatedir}/lib/maknae-tool-run 2>/dev/null || :
+if rootful; then
+    if [ ! -e /var/lib/maknae-tool-run/sockets-enabled ]; then
+        if systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket; then
+            : >/var/lib/maknae-tool-run/sockets-enabled
+        else
+            echo "maknae-launch: the runner sockets are not enabled: run systemctl enable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+        fi
+    fi
+else
+    why="runtime.mode is $mode"; [ -n "$mode" ] || why="maknae-tool-run --mode gave no answer"
+    systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || echo "maknae-launch: $why, but the runner sockets could not be disabled: run systemctl disable --now maknae-tool-run.socket maknae-tool-run-agent.socket" >&2
+    rm -f /var/lib/maknae-tool-run/sockets-enabled
+fi
 
 %postun -n maknae-launch
 if [ $1 -ge 1 ]; then
     systemctl daemon-reload || echo "maknae-launch: systemctl daemon-reload failed; run it by hand" >&2
     systemctl try-restart 'maknae-launch@*.service' || echo "maknae-launch: the launch helpers did not restart onto the new binary: run systemctl restart 'maknae-launch@*.service'" >&2
+    systemctl try-restart maknae-tool-run.service maknae-tool-run-agent.service || echo "maknae-launch: the tool runners did not restart onto the new binary: run systemctl restart maknae-tool-run.service maknae-tool-run-agent.service" >&2
     managers="$(systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'user@*.service')" || echo "maknae-launch: the user managers cannot be listed; each person's helper keeps the old binary until it restarts" >&2
     for u in $(printf '%%s\n' "$managers" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^user@[1-9][0-9]*[.]service$/) {gsub(/[^0-9]/, "", $i); print $i; break}}'); do
         { systemctl --user -M "$u@" daemon-reload && systemctl --user -M "$u@" try-restart maknae-launch.service; } || echo "maknae-launch: the launch helper of uid $u did not restart onto the new binary: run systemctl --user restart maknae-launch.service as that user" >&2
@@ -525,7 +563,12 @@ fi
 %{_bindir}/maknae-launch
 %dir %{_libexecdir}/maknae
 %{_libexecdir}/maknae/maknae-confine
+%{_libexecdir}/maknae/maknae-tool-run
 %{_unitdir}/maknae-launch@.service
+%{_unitdir}/maknae-tool-run.socket
+%{_unitdir}/maknae-tool-run-agent.socket
+%{_unitdir}/maknae-tool-run.service
+%{_unitdir}/maknae-tool-run-agent.service
 %{_userunitdir}/maknae-launch.service
 %{_unitdir}/user@.service.d/50-maknae-launch.conf
 %dir %attr(0755,root,root) %{_sysconfdir}/maknae-launch

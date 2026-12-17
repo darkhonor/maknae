@@ -1,0 +1,43 @@
+[package]
+name = "maknae-tool-run"
+publish.workspace = true
+description = "The rootful tool runner (#845): a root service behind two group-gated sockets that admits each launch by its peer's uid, live group and class, re-verifies it through a per-uid gate, and starts the tool container as that uid."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "maknae-tool-run"
+path = "src/main.rs"
+
+[dependencies]
+maknae-config = { path = "../../crates/maknae-config" }
+maknae-crypto = { path = "../../crates/maknae-crypto" }
+maknae-io = { path = "../../crates/maknae-io" }
+maknae-kernel = { path = "../../crates/maknae-kernel" }
+maknae-launch-gate = { path = "../../crates/maknae-launch-gate" }
+maknae-proto = { path = "../../crates/maknae-proto" }
+maknae-vault = { path = "../../crates/maknae-vault" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+maknae-launch = { path = "../maknae-launch" }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+# The version maknae-egress pins: it hands back the socket systemd passes as an owned listener.
+listenfd = "=1.0.2"
+
+[dev-dependencies]
+maknae-io = { path = "../../crates/maknae-io", features = ["test-support"] }
+maknae-config = { path = "../../crates/maknae-config", features = ["hermetic-test-seam"] }
+maknae-crypto = { path = "../../crates/maknae-crypto", features = ["test-support"] }
+maknae-launch-gate = { path = "../../crates/maknae-launch-gate", features = ["test-support"] }
+maknae-vault = { path = "../../crates/maknae-vault", features = ["test-support"] }
+tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+maknae-launch = { path = "../maknae-launch", features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }

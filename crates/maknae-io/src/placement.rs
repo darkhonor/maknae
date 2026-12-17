@@ -28,6 +28,8 @@ const CARGO_PROVIDER: &[u8] = b"CARGO_REGISTRY_CREDENTIAL_PROVIDER=cargo:token";
 const ZEROS: [u8; 8192] = [0; 8192];
 const PROXY_ENV: [&str; 2] = ["HTTPS_PROXY", "https_proxy"];
 const MAX_WIPE_DEPTH: usize = 64;
+/// What [`Placement::fill`] places.
+pub const PLACED: [&str; 5] = ["env", "credentials", "netrc", "stdin", "inputs"];
 
 #[derive(Debug)]
 pub enum PlacementError {
@@ -77,6 +79,12 @@ pub struct WipeReport {
     pub failed: Vec<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
 /// An owner-only directory holding a launch's placed files. Dropping it wipes it.
 #[derive(Debug)]
 pub struct Placement {
@@ -89,6 +97,7 @@ struct Held {
     name: String,
     dir: OwnedFd,
     view: PlacementView,
+    owner: Option<Owner>,
 }
 
 type Observer<'a> = Option<&'a mut dyn FnMut(&Path, &[u8])>;
@@ -307,6 +316,44 @@ fn write_file<F: AsFd>(dir: &F, name: &str, bytes: &[u8], at: &Path) -> Result<(
     write_file_mode(dir, name, bytes, at, NixMode::from_bits_truncate(0o600))
 }
 
+fn chown_fd(fd: &OwnedFd, owner: Owner, at: &Path) -> Result<(), PlacementError> {
+    nix::unistd::fchown(
+        fd.as_fd(),
+        Some(nix::unistd::Uid::from_raw(owner.uid)),
+        Some(nix::unistd::Gid::from_raw(owner.gid)),
+    )
+    .map_err(errno_at(at))
+}
+
+fn write_secret<F: AsFd>(
+    dir: &F,
+    name: &str,
+    bytes: &[u8],
+    at: &Path,
+    owner: Option<Owner>,
+) -> Result<(), PlacementError> {
+    let Some(owner) = owner else {
+        return write_file(dir, name, bytes, at);
+    };
+    let fd = written(dir, name, bytes, at, NixMode::S_IRUSR)?;
+    chown_fd(&fd, owner, at)
+}
+
+/// `0711` when owned, so the tool reaches its own files and cannot list or replace any.
+fn secret_dir<F: AsFd>(
+    parent: &F,
+    name: &str,
+    at: &Path,
+    owner: Option<Owner>,
+) -> Result<OwnedFd, PlacementError> {
+    let fd = make_dir(parent, name, at)?;
+    if owner.is_some() {
+        nix::sys::stat::fchmod(fd.as_fd(), NixMode::from_bits_truncate(0o711))
+            .map_err(errno_at(at))?;
+    }
+    Ok(fd)
+}
+
 fn write_file_mode<F: AsFd>(
     dir: &F,
     name: &str,
@@ -314,10 +361,21 @@ fn write_file_mode<F: AsFd>(
     at: &Path,
     mode: NixMode,
 ) -> Result<(), PlacementError> {
+    written(dir, name, bytes, at, mode).map(drop)
+}
+
+fn written<F: AsFd>(
+    dir: &F,
+    name: &str,
+    bytes: &[u8],
+    at: &Path,
+    mode: NixMode,
+) -> Result<OwnedFd, PlacementError> {
     let fd = crate::syscall::open_temp_excl(dir, name, Mode(0o600)).map_err(errno_at(at))?;
     nix::sys::stat::fchmod(fd.as_fd(), NixMode::from_bits_truncate(0o600)).map_err(errno_at(at))?;
     crate::write::write_all(&fd, bytes).map_err(errno_at(at))?;
-    nix::sys::stat::fchmod(fd.as_fd(), mode).map_err(errno_at(at))
+    nix::sys::stat::fchmod(fd.as_fd(), mode).map_err(errno_at(at))?;
+    Ok(fd)
 }
 
 /// Whether `Placement::fill` would refuse these credentials and inputs, without writing any.
@@ -366,7 +424,13 @@ fn held_at(dir: &Anchor, name: &str) -> Result<(PathBuf, OwnedFd), PlacementErro
     Ok((root, parent))
 }
 
-fn holding(parent: OwnedFd, name: &str, dir: OwnedFd, root: PathBuf) -> Placement {
+fn holding(
+    parent: OwnedFd,
+    name: &str,
+    dir: OwnedFd,
+    root: PathBuf,
+    owner: Option<Owner>,
+) -> Placement {
     Placement {
         held: Some(Held {
             parent,
@@ -376,6 +440,7 @@ fn holding(parent: OwnedFd, name: &str, dir: OwnedFd, root: PathBuf) -> Placemen
                 dir: root,
                 ..PlacementView::default()
             },
+            owner,
         }),
     }
 }
@@ -384,7 +449,55 @@ fn holding(parent: OwnedFd, name: &str, dir: OwnedFd, root: PathBuf) -> Placemen
 pub fn create(dir: &Anchor, name: &str) -> Result<Placement, PlacementError> {
     let (root, parent) = held_at(dir, name)?;
     let fd = make_dir(&parent, name, &root)?;
-    Ok(holding(parent, name, fd, root))
+    Ok(holding(parent, name, fd, root, None))
+}
+
+/// As [`create`], for a tool that runs as `owner`: the directory and every directory beneath
+/// stay the placing process's, `0711`; the credential, netrc and input files are `owner`'s,
+/// `0400`; the env file stays the placing process's, `0400`.
+pub fn create_for(dir: &Anchor, name: &str, owner: Owner) -> Result<Placement, PlacementError> {
+    let (root, parent) = held_at(dir, name)?;
+    let fd = secret_dir(&parent, name, &root, Some(owner))?;
+    Ok(holding(parent, name, fd, root, Some(owner)))
+}
+
+pub fn traversable_dir(dir: &Anchor, name: &str) -> Result<Anchor, PlacementError> {
+    let (root, parent) = held_at(dir, name)?;
+    match crate::syscall::mkdir_at(&parent, name) {
+        Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+        Err(e) => return Err(errno_at(&root)(e)),
+    }
+    let fd = crate::syscall::open_dir_at(&parent, name).map_err(errno_at(&root))?;
+    let st = crate::syscall::fstat(&fd).map_err(errno_at(&root))?;
+    crate::checks::check_owner_mode(&st, &root, Some(crate::effective_uid()), Some(0o022))
+        .map_err(PlacementError::Io)?;
+    nix::sys::stat::fchmod(fd.as_fd(), NixMode::from_bits_truncate(0o711))
+        .map_err(errno_at(&root))?;
+    let held = crate::checks::AnchorRequired {
+        owner: Some(crate::effective_uid()),
+        mode_mask: Some(0o066),
+    };
+    crate::anchor::open_anchor(&root, held, crate::anchor::StrategyPref::Auto)
+        .map_err(PlacementError::Io)
+}
+
+/// Refuses a directory already there that is not `owner`'s.
+pub fn owned_dir(dir: &Anchor, name: &str, owner: Owner) -> Result<PathBuf, PlacementError> {
+    let (root, parent) = held_at(dir, name)?;
+    let made = match crate::syscall::mkdir_at(&parent, name) {
+        Ok(()) => true,
+        Err(nix::errno::Errno::EEXIST) => false,
+        Err(e) => return Err(errno_at(&root)(e)),
+    };
+    let fd = crate::syscall::open_dir_at(&parent, name).map_err(errno_at(&root))?;
+    if made {
+        chown_fd(&fd, owner, &root)?;
+    }
+    let st = crate::syscall::fstat(&fd).map_err(errno_at(&root))?;
+    crate::checks::check_owner_mode(&st, &root, Some(owner.uid), None)
+        .map_err(PlacementError::Io)?;
+    nix::sys::stat::fchmod(fd.as_fd(), NixMode::S_IRWXU).map_err(errno_at(&root))?;
+    Ok(root)
 }
 
 pub fn private_dir(dir: &Anchor, name: &str) -> Result<Anchor, PlacementError> {
@@ -409,7 +522,7 @@ pub fn adopt(dir: &Anchor, name: &str) -> Result<Placement, PlacementError> {
     let st = crate::syscall::fstat(&fd).map_err(errno_at(&root))?;
     crate::checks::check_owner_mode(&st, &root, Some(crate::effective_uid()), None)
         .map_err(PlacementError::Io)?;
-    Ok(holding(parent, name, fd, root))
+    Ok(holding(parent, name, fd, root, None))
 }
 
 fn fill(
@@ -419,22 +532,27 @@ fn fill(
     stdin: Option<&[u8]>,
     files: &[(&str, &[u8])],
 ) -> Result<(), PlacementError> {
+    let owner = held.owner;
     if !planned.env.is_empty() {
         let at = root.join("env");
-        write_file(&held.dir, "env", &planned.env, &at)?;
+        let mode = match owner {
+            Some(_) => NixMode::S_IRUSR,
+            None => NixMode::from_bits_truncate(0o600),
+        };
+        write_file_mode(&held.dir, "env", &planned.env, &at, mode)?;
         held.view.env = Some(at);
     }
     if !planned.credentials.is_empty() {
         let at = root.join("credentials");
-        let creds = make_dir(&held.dir, "credentials", &at)?;
+        let creds = secret_dir(&held.dir, "credentials", &at, owner)?;
         for (name, bytes) in &planned.credentials {
-            write_file(&creds, name, bytes, &at.join(name))?;
+            write_secret(&creds, name, bytes, &at.join(name), owner)?;
         }
         held.view.credentials = Some(at);
     }
     if let Some(bytes) = &planned.netrc {
         let at = root.join("netrc");
-        write_file(&held.dir, "netrc", bytes, &at)?;
+        write_secret(&held.dir, "netrc", bytes, &at, owner)?;
         held.view.netrc = Some(at);
     }
     if let Some(bytes) = stdin {
@@ -444,14 +562,14 @@ fn fill(
     }
     if !files.is_empty() {
         let at = root.join("inputs");
-        let inputs = make_dir(&held.dir, "inputs", &at)?;
+        let inputs = secret_dir(&held.dir, "inputs", &at, owner)?;
         let mut placed: Vec<(&str, &[u8])> = Vec::new();
         for &(digest, bytes) in files {
             match placed.iter().find(|(d, _)| *d == digest) {
                 Some((_, earlier)) if *earlier == bytes => {}
                 Some(_) => return Err(PlacementError::BadDigest),
                 None => {
-                    write_file(&inputs, digest, bytes, &at.join(digest))?;
+                    write_secret(&inputs, digest, bytes, &at.join(digest), owner)?;
                     placed.push((digest, bytes));
                 }
             }
@@ -509,15 +627,108 @@ impl Placement {
         self.add(rel, |parent, name, at| write_file(parent, name, bytes, at))
     }
 
-    /// As [`Placement::add_file`], but the file is left readable by its owner only (`0400`).
+    /// As [`Placement::add_file`], but the file is left readable by its owner only (`0400`),
+    /// or, in a placement for another owner, kept ours and readable by that owner's group
+    /// (`0440`).
     pub fn add_read_only_file(
         &mut self,
         rel: &Path,
         bytes: &[u8],
     ) -> Result<PathBuf, PlacementError> {
+        let Some(owner) = self.owner() else {
+            return self.add(rel, |parent, name, at| {
+                write_file_mode(parent, name, bytes, at, NixMode::S_IRUSR)
+            });
+        };
         self.add(rel, |parent, name, at| {
-            write_file_mode(parent, name, bytes, at, NixMode::from_bits_truncate(0o400))
+            let fd = written(parent, name, bytes, at, NixMode::from_bits_truncate(0o440))?;
+            nix::unistd::fchown(
+                fd.as_fd(),
+                None,
+                Some(nix::unistd::Gid::from_raw(owner.gid)),
+            )
+            .map_err(errno_at(at))
         })
+    }
+
+    /// As [`Placement::add_dir`], but readable and searchable by anyone (`0555`) in a placement
+    /// for another owner.
+    pub fn add_visible_dir(&mut self, rel: &Path) -> Result<PathBuf, PlacementError> {
+        let mode = self.shared_mode(
+            NixMode::from_bits_truncate(0o700),
+            NixMode::from_bits_truncate(0o555),
+        );
+        self.add(rel, |parent, name, at| {
+            let fd = make_dir(parent, name, at)?;
+            nix::sys::stat::fchmod(fd.as_fd(), mode).map_err(errno_at(at))
+        })
+    }
+
+    /// As [`Placement::add_file`], but readable by anyone (`0444`) in a placement for another
+    /// owner.
+    pub fn add_visible_file(
+        &mut self,
+        rel: &Path,
+        bytes: &[u8],
+    ) -> Result<PathBuf, PlacementError> {
+        let mode = self.shared_mode(
+            NixMode::from_bits_truncate(0o600),
+            NixMode::from_bits_truncate(0o444),
+        );
+        self.add(rel, |parent, name, at| {
+            write_file_mode(parent, name, bytes, at, mode)
+        })
+    }
+
+    /// A listening Unix socket `name` directly beneath, its path `0600` and the owner's: set
+    /// through the placement's directory without following a link, because the path, not the
+    /// socket's own inode, is what `connect` checks.
+    pub fn add_socket(&mut self, name: &str) -> Result<OwnedFd, PlacementError> {
+        let held = self
+            .held
+            .as_ref()
+            .ok_or(PlacementError::Io(IoError::EmptyRemainder))?;
+        if !one_component(name) {
+            return Err(PlacementError::Io(IoError::EscapesAnchor {
+                path: PathBuf::from(name),
+            }));
+        }
+        let at = held.view.dir.join(name);
+        let bound = crate::syscall::bind_path(&held.dir, name, &at);
+        let listener = std::os::unix::net::UnixListener::bind(bound).map_err(|e| {
+            errno_at(&at)(nix::errno::Errno::from_raw(
+                e.raw_os_error().unwrap_or(nix::libc::EINVAL),
+            ))
+        })?;
+        if let Some(owner) = held.owner {
+            nix::unistd::fchownat(
+                &held.dir,
+                name,
+                Some(nix::unistd::Uid::from_raw(owner.uid)),
+                Some(nix::unistd::Gid::from_raw(owner.gid)),
+                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+            )
+            .map_err(errno_at(&at))?;
+        }
+        nix::sys::stat::fchmodat(
+            &held.dir,
+            name,
+            NixMode::from_bits_truncate(0o600),
+            nix::sys::stat::FchmodatFlags::NoFollowSymlink,
+        )
+        .map_err(errno_at(&at))?;
+        Ok(OwnedFd::from(listener))
+    }
+
+    pub fn owner(&self) -> Option<Owner> {
+        self.held.as_ref().and_then(|h| h.owner)
+    }
+
+    fn shared_mode(&self, own: NixMode, shared: NixMode) -> NixMode {
+        match self.owner() {
+            Some(_) => shared,
+            None => own,
+        }
     }
 
     /// Zeroes the regular file `rel` beneath to its length, syncs and unlinks it.
@@ -566,15 +777,74 @@ impl Placement {
     pub fn wipe(mut self) -> WipeReport {
         self.held
             .take()
-            .map(|h| wipe_held(h, None))
+            .map(|h| walk_held(h, Clear::Zero(None)))
             .unwrap_or_default()
+    }
+
+    /// Unlinks every entry beneath without zeroing, then the placement's own directory. As
+    /// with [`Placement::wipe`], a link is unlinked and not followed, and a directory on another
+    /// device is left.
+    pub fn remove(mut self) -> WipeReport {
+        self.held
+            .take()
+            .map(|h| walk_held(h, Clear::Unlink))
+            .unwrap_or_default()
+    }
+
+    /// Zeroes, syncs and unlinks each of `rels` beneath, file or directory, that exists, and
+    /// leaves everything else where it is. A component on another device is not entered.
+    pub fn clear(&mut self, rels: &[&str]) -> WipeReport {
+        let Some(held) = self.held.as_ref() else {
+            return WipeReport::default();
+        };
+        let mut wiper = Wiper {
+            report: WipeReport::default(),
+            clear: Clear::Zero(None),
+            device: 0,
+            ancestors: Vec::new(),
+        };
+        match dir_id(&held.parent).and_then(|p| Ok((p, dir_id(&held.dir)?))) {
+            Ok((parent, root)) => {
+                wiper.device = root.0;
+                wiper.ancestors = vec![parent, root];
+            }
+            Err(_) => {
+                wiper.report.failed.push(PathBuf::new());
+                return wiper.report;
+            }
+        }
+        for rel in rels {
+            let at = Path::new(rel);
+            match cleared_parent(&held.dir, at, wiper.device) {
+                Ok(Some((parent, last))) => {
+                    let parent = parent.as_ref().unwrap_or(&held.dir);
+                    match crate::syscall::fstatat_nofollow(parent, last) {
+                        Ok(st) => {
+                            let kind =
+                                crate::dir::kind_of_mode(crate::syscall::mode_bits(st.st_mode));
+                            wiper.entry(parent, OsStr::new(last), kind, at);
+                        }
+                        Err(nix::errno::Errno::ENOENT) => {}
+                        Err(_) => wiper.report.failed.push(at.to_path_buf()),
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => wiper.report.failed.push(at.to_path_buf()),
+            }
+        }
+        wiper.report
+    }
+
+    /// Lets the directory go without wiping it.
+    pub fn release(mut self) {
+        self.held = None;
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn wipe_observed(mut self, observe: &mut dyn FnMut(&Path, &[u8])) -> WipeReport {
         self.held
             .take()
-            .map(|h| wipe_held(h, Some(observe)))
+            .map(|h| walk_held(h, Clear::Zero(Some(observe))))
             .unwrap_or_default()
     }
 }
@@ -582,7 +852,7 @@ impl Placement {
 impl Drop for Placement {
     fn drop(&mut self) {
         if let Some(held) = self.held.take() {
-            let _ = wipe_held(held, None);
+            let _ = walk_held(held, Clear::Zero(None));
         }
     }
 }
@@ -612,18 +882,23 @@ fn file_flags() -> OFlag {
         .union(OFlag::O_CLOEXEC)
 }
 
+enum Clear<'a> {
+    Zero(Observer<'a>),
+    Unlink,
+}
+
 struct Wiper<'a> {
     report: WipeReport,
-    observe: Observer<'a>,
+    clear: Clear<'a>,
     device: u64,
     ancestors: Vec<DirId>,
 }
 
-fn wipe_held(held: Held, observe: Observer<'_>) -> WipeReport {
+fn walk_held(held: Held, clear: Clear<'_>) -> WipeReport {
     let ids = dir_id(&held.parent).and_then(|p| Ok((p, dir_id(&held.dir)?)));
     let mut wiper = Wiper {
         report: WipeReport::default(),
-        observe,
+        clear,
         device: 0,
         ancestors: Vec::new(),
     };
@@ -654,23 +929,27 @@ impl Wiper<'_> {
             if name == OsStr::new(".") || name == OsStr::new("..") {
                 continue;
             }
-            let at = rel.join(name);
-            let removed = match entry.kind {
-                Kind::Dir => self.subdir(dir, name, &at),
-                Kind::File => {
-                    let zeroed = zero_file(dir, name, &at, &mut self.observe).is_ok();
-                    unlink(dir, name, UnlinkatFlags::NoRemoveDir).is_ok() && zeroed
-                }
-                Kind::Symlink | Kind::Other => {
-                    unlink(dir, name, UnlinkatFlags::NoRemoveDir).is_ok()
-                }
-            };
-            match (removed, entry.kind) {
-                (true, Kind::Dir) => self.report.dirs += 1,
-                (true, Kind::File) => self.report.files += 1,
-                (true, _) => {}
-                (false, _) => self.report.failed.push(at),
+            self.entry(dir, name, entry.kind, &rel.join(name));
+        }
+    }
+
+    fn entry(&mut self, dir: &OwnedFd, name: &OsStr, kind: Kind, at: &Path) {
+        let removed = match kind {
+            Kind::Dir => self.subdir(dir, name, at),
+            Kind::File => {
+                let zeroed = match &mut self.clear {
+                    Clear::Zero(observe) => zero_file(dir, name, at, observe).is_ok(),
+                    Clear::Unlink => true,
+                };
+                unlink(dir, name, UnlinkatFlags::NoRemoveDir).is_ok() && zeroed
             }
+            Kind::Symlink | Kind::Other => unlink(dir, name, UnlinkatFlags::NoRemoveDir).is_ok(),
+        };
+        match (removed, kind) {
+            (true, Kind::Dir) => self.report.dirs += 1,
+            (true, Kind::File) => self.report.files += 1,
+            (true, _) => {}
+            (false, _) => self.report.failed.push(at.to_path_buf()),
         }
     }
 
@@ -693,6 +972,30 @@ impl Wiper<'_> {
         drop(sub);
         unlink(dir, name, UnlinkatFlags::RemoveDir).is_ok()
     }
+}
+
+/// The directory holding `rel`'s last component beneath `root` (`None` for `root` itself) and
+/// that component; `Ok(None)` when an intermediate directory does not exist.
+fn cleared_parent<'a>(
+    root: &OwnedFd,
+    rel: &'a Path,
+    device: u64,
+) -> Result<Option<(Option<OwnedFd>, &'a str)>, ()> {
+    let parts = components(rel).map_err(drop)?;
+    let (last, dirs) = parts.split_last().ok_or(())?;
+    let mut opened: Option<OwnedFd> = None;
+    for part in dirs {
+        let next = match crate::syscall::open_dir_at(opened.as_ref().unwrap_or(root), part) {
+            Ok(next) => next,
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        if dir_id(&next).map_err(drop)?.0 != device {
+            return Err(());
+        }
+        opened = Some(next);
+    }
+    Ok(Some((opened, last)))
 }
 
 fn unlink(dir: &OwnedFd, name: &OsStr, flags: UnlinkatFlags) -> nix::Result<()> {
@@ -826,6 +1129,78 @@ mod tests {
         );
         assert_eq!(v.netrc, None);
         assert_eq!(v.stdin, None);
+    }
+
+    #[test]
+    fn clearing_a_placement_zeroes_what_is_named_and_keeps_the_rest() {
+        use std::io::Read;
+        let (t, a) = fixture();
+        let mut p = place(
+            &a,
+            "launch",
+            &creds(&[
+                (env("GH_TOKEN"), SENTINEL),
+                (CredentialSlot::GitCredentialHelper, b"git-807"),
+                (CredentialSlot::Netrc, b"netrc-807"),
+            ]),
+            Some("github.com"),
+            Some(b"stdin-807"),
+            &[(DIGEST, b"test")],
+        )
+        .unwrap();
+        p.add_dir(Path::new("runroot")).unwrap();
+        p.add_file(Path::new("runroot/kept"), b"kept").unwrap();
+        let launch = p.view().dir;
+        p.add_dir(Path::new("config")).unwrap();
+        p.add_file(Path::new("config/auth.json"), b"sentinel-807-auth")
+            .unwrap();
+        let held = std::fs::File::open(launch.join("env")).unwrap();
+        let mut rels = PLACED.to_vec();
+        rels.extend(["config/auth.json", "config/absent.json", "absent/nested"]);
+        let report = p.clear(&rels);
+        p.release();
+        assert_eq!(
+            report,
+            WipeReport {
+                files: 6,
+                dirs: 2,
+                failed: Vec::new()
+            }
+        );
+        for gone in PLACED.iter().chain(&["config/auth.json"]) {
+            assert!(!launch.join(gone).exists(), "{gone}");
+        }
+        assert!(launch.join("config").exists());
+        assert_eq!(read(&launch.join("runroot/kept")), b"kept");
+        let mut seen = Vec::new();
+        (&held).read_to_end(&mut seen).unwrap();
+        assert!(!seen.is_empty() && seen.iter().all(|b| *b == 0), "{seen:?}");
+
+        let mut empty = create(&a, "empty").unwrap();
+        assert_eq!(empty.clear(&PLACED), WipeReport::default());
+        empty.release();
+        assert!(t.path().join("empty").exists());
+
+        let mut shut = create(&a, "shut").unwrap();
+        let at = shut.view().dir;
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let failed = shut.clear(&["env", "config/auth.json"]).failed;
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o700)).unwrap();
+        shut.release();
+        assert_eq!(
+            failed,
+            [PathBuf::from("env"), PathBuf::from("config/auth.json")],
+            "{failed:?}"
+        );
+        assert!(at.exists());
+
+        let mut odd = create(&a, "odd").unwrap();
+        assert_eq!(
+            odd.clear(&["../launch"]).failed,
+            [PathBuf::from("../launch")]
+        );
+        drop(odd);
+        assert!(launch.exists());
     }
 
     #[test]
@@ -1699,5 +2074,265 @@ mod tests {
         assert_eq!((report.files, report.dirs), (1, 3));
         assert!(!left.exists());
         assert_eq!(read(&outside.join("kept")), b"kept");
+    }
+
+    #[test]
+    fn an_adopted_directory_is_removed_without_zeroing_and_a_link_is_not_followed() {
+        let (_t, a) = fixture();
+        let left = a.path().join("dead");
+        std::fs::create_dir_all(left.join("root/overlay/diff")).unwrap();
+        std::fs::write(left.join("root/overlay/diff/layer"), SENTINEL).unwrap();
+        let outside = a.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), b"kept").unwrap();
+        std::fs::hard_link(left.join("root/overlay/diff/layer"), outside.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&outside, left.join("root/planted")).unwrap();
+
+        let report = adopt(&a, "dead").unwrap().remove();
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!((report.files, report.dirs), (1, 4));
+        assert!(!left.exists());
+        assert_eq!(read(&outside.join("linked")), SENTINEL);
+        assert_eq!(read(&outside.join("kept")), b"kept");
+    }
+
+    fn gid_of(p: &Path) -> u32 {
+        std::os::unix::fs::MetadataExt::gid(&std::fs::symlink_metadata(p).unwrap())
+    }
+
+    fn uid_of(p: &Path) -> u32 {
+        std::os::unix::fs::MetadataExt::uid(&std::fs::symlink_metadata(p).unwrap())
+    }
+
+    /// The tool's account for these tests: another uid when run as root; otherwise this uid
+    /// with a group a new file here does not get, so a placed file shows by its group whether
+    /// it was given to the tool.
+    fn tool_owner(beside: &Path) -> Owner {
+        let euid = crate::effective_uid();
+        if euid == 0 {
+            return Owner {
+                uid: 4242,
+                gid: 4343,
+            };
+        }
+        let probe = beside.join("sentinel-845-probe");
+        std::fs::write(&probe, b"").unwrap();
+        let default = gid_of(&probe);
+        std::fs::remove_file(&probe).unwrap();
+        let groups = std::iter::once(nix::unistd::getegid().as_raw());
+        #[cfg(target_os = "linux")]
+        let groups = groups.chain(
+            nix::unistd::getgroups()
+                .unwrap()
+                .into_iter()
+                .map(|g| g.as_raw()),
+        );
+        let gid = groups
+            .into_iter()
+            .find(|g| *g != default)
+            .expect("a group of this uid that a new file here does not get");
+        Owner { uid: euid, gid }
+    }
+
+    fn given(p: &Path, owner: Owner) -> bool {
+        (uid_of(p), gid_of(p)) == (owner.uid, owner.gid)
+    }
+
+    fn kept(p: &Path, owner: Owner) -> bool {
+        uid_of(p) == crate::effective_uid() && gid_of(p) != owner.gid
+    }
+
+    fn owned_fixture() -> (tempfile::TempDir, Anchor, Owner, Placement) {
+        let (t, a) = fixture();
+        let owner = tool_owner(a.path());
+        let mut p = create_for(&a, "launch", owner).unwrap();
+        p.fill(
+            &creds(&[
+                (env("GH_TOKEN"), SENTINEL),
+                (CredentialSlot::file("t").unwrap(), b"sentinel-845-file"),
+                (CredentialSlot::Netrc, b"sentinel-845-netrc"),
+            ]),
+            Some("h"),
+            Some(b"sentinel-845-stdin"),
+            &[(DIGEST, b"test")],
+            Some(&Zeroizing::new(
+                "http://maknae:sentinel-845-identity@127.0.0.1:9798".to_owned(),
+            )),
+        )
+        .unwrap();
+        (t, a, owner, p)
+    }
+
+    #[test]
+    fn an_owned_placements_secrets_are_the_tools_own_and_0400() {
+        let (_t, _a, owner, p) = owned_fixture();
+        let v = p.view();
+        assert_eq!(p.owner(), Some(owner));
+        let creds_dir = v.credentials.clone().unwrap();
+        for f in [
+            creds_dir.join("t"),
+            v.netrc.clone().unwrap(),
+            v.inputs[0].1.clone(),
+        ] {
+            assert_eq!(mode(&f), 0o400, "{f:?}");
+            assert!(given(&f, owner), "{f:?}");
+        }
+        assert_eq!(read(&creds_dir.join("t")), b"sentinel-845-file");
+    }
+
+    #[test]
+    fn an_owned_placements_directories_env_and_stdin_stay_the_placers() {
+        let (_t, _a, owner, p) = owned_fixture();
+        let v = p.view();
+        for d in [
+            v.dir.clone(),
+            v.credentials.clone().unwrap(),
+            v.dir.join("inputs"),
+        ] {
+            assert_eq!(mode(&d), 0o711, "{d:?}");
+            assert!(kept(&d, owner), "{d:?}");
+        }
+        let env = v.env.clone().unwrap();
+        assert_eq!(mode(&env), 0o400);
+        assert!(kept(&env, owner));
+        assert!(String::from_utf8(read(&env))
+            .unwrap()
+            .contains("HTTPS_PROXY=http://maknae:sentinel-845-identity@127.0.0.1:9798\n"));
+        let stdin = v.stdin.clone().unwrap();
+        assert_eq!(mode(&stdin), 0o600);
+        assert!(kept(&stdin, owner));
+    }
+
+    #[test]
+    fn an_owned_placements_shared_files_are_readable_by_its_owner_and_writable_by_none() {
+        let (_t, _a, owner, mut p) = owned_fixture();
+        let ruleset = p
+            .add_read_only_file(Path::new("confine"), b"sentinel-845-ruleset")
+            .unwrap();
+        let empty = p.add_visible_file(Path::new("empty"), b"").unwrap();
+        let empty_dir = p.add_visible_dir(Path::new("empty.d")).unwrap();
+        let config = p.add_dir(Path::new("config")).unwrap();
+        let auth = p.add_file(Path::new("config/auth.json"), b"{}").unwrap();
+        assert_eq!(mode(&ruleset), 0o440);
+        assert_eq!(uid_of(&ruleset), crate::effective_uid());
+        assert_eq!(gid_of(&ruleset), owner.gid);
+        for (path, want) in [
+            (&empty, 0o444),
+            (&empty_dir, 0o555),
+            (&config, 0o700),
+            (&auth, 0o600),
+        ] {
+            assert_eq!(mode(path), want, "{path:?}");
+            assert!(kept(path, owner), "{path:?}");
+        }
+        let root = p.view().dir;
+        let report = p.wipe();
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_placement_of_ones_own_keeps_the_owner_only_modes() {
+        let (_t, a) = fixture();
+        let mut p = create(&a, "probe").unwrap();
+        assert_eq!(p.owner(), None);
+        let empty = p.add_visible_file(Path::new("empty"), b"").unwrap();
+        let empty_dir = p.add_visible_dir(Path::new("empty.d")).unwrap();
+        assert_eq!((mode(&empty), mode(&empty_dir)), (0o600, 0o700));
+        let sock = p.add_socket("proxy.sock").unwrap();
+        let at = p.view().dir.join("proxy.sock");
+        assert_eq!(mode(&at), 0o600);
+        assert_eq!(uid_of(&at), crate::effective_uid());
+        assert!(crate::peer_identity::socket_listening(&sock).unwrap());
+    }
+
+    #[test]
+    fn an_owned_socket_path_is_the_tools_own_and_0600() {
+        let (_t, _a, owner, mut p) = owned_fixture();
+        let sock = p.add_socket("proxy.sock").unwrap();
+        let at = p.view().dir.join("proxy.sock");
+        let st = std::fs::symlink_metadata(&at).unwrap();
+        assert!(std::os::unix::fs::FileTypeExt::is_socket(&st.file_type()));
+        assert_eq!(mode(&at), 0o600);
+        assert!(given(&at, owner));
+        assert!(crate::peer_identity::socket_listening(&sock).unwrap());
+        assert!(p.add_socket("proxy.sock").is_err());
+        for bad in ["", "..", "a/b", "/abs"] {
+            assert!(p.add_socket(bad).is_err(), "{bad}");
+        }
+        let root = p.view().dir;
+        let report = p.wipe();
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(!root.exists());
+        let mut empty = Placement { held: None };
+        assert!(empty.add_socket("proxy.sock").is_err());
+        assert_eq!(empty.owner(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_is_bound_in_the_held_directory_even_after_its_path_is_replaced() {
+        let (_t, a) = fixture();
+        let mut p = create(&a, "held").unwrap();
+        let shown = p.view().dir;
+        let moved = shown.with_file_name("moved");
+        std::fs::rename(&shown, &moved).unwrap();
+        std::fs::create_dir(&shown).unwrap();
+        let _sock = p.add_socket("proxy.sock").unwrap();
+        let st = std::fs::symlink_metadata(moved.join("proxy.sock")).unwrap();
+        assert!(std::os::unix::fs::FileTypeExt::is_socket(&st.file_type()));
+        assert!(!shown.join("proxy.sock").exists());
+        assert_eq!(mode(&moved.join("proxy.sock")), 0o600);
+    }
+
+    #[test]
+    fn a_traversable_dir_is_the_placers_and_0711() {
+        let (_t, a) = fixture();
+        let made = traversable_dir(&a, "sentinel-845-tree").unwrap();
+        assert_eq!(mode(made.path()), 0o711);
+        assert_eq!(uid_of(made.path()), crate::effective_uid());
+        std::fs::set_permissions(made.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let again = traversable_dir(&a, "sentinel-845-tree").unwrap();
+        assert_eq!(mode(again.path()), 0o711);
+        std::fs::set_permissions(made.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(
+            traversable_dir(&a, "sentinel-845-tree"),
+            Err(PlacementError::Io(IoError::InsecurePermissions { .. }))
+        ));
+        std::os::unix::fs::symlink(made.path(), a.path().join("sentinel-845-link")).unwrap();
+        assert!(traversable_dir(&a, "sentinel-845-link").is_err());
+        for bad in ["", "..", "a/b"] {
+            assert!(traversable_dir(&a, bad).is_err(), "{bad}");
+        }
+        std::fs::write(a.path().join("sentinel-845-file"), b"").unwrap();
+        assert!(traversable_dir(&a, "sentinel-845-file").is_err());
+        assert!(traversable_dir(&a, "sentinel-845-absent/below").is_err());
+    }
+
+    #[test]
+    fn an_owned_dir_is_given_to_the_tool_0700_and_another_owners_is_refused() {
+        let (_t, a) = fixture();
+        let owner = tool_owner(a.path());
+        let at = owned_dir(&a, "sentinel-845-volume", owner).unwrap();
+        assert_eq!(at, a.path().join("sentinel-845-volume"));
+        assert_eq!(mode(&at), 0o700);
+        assert!(given(&at, owner));
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(owned_dir(&a, "sentinel-845-volume", owner).unwrap(), at);
+        assert_eq!(mode(&at), 0o700);
+        let other = Owner {
+            uid: owner.uid + 1,
+            gid: owner.gid,
+        };
+        assert!(matches!(
+            owned_dir(&a, "sentinel-845-volume", other),
+            Err(PlacementError::Io(IoError::NotOwned { .. }))
+        ));
+        std::os::unix::fs::symlink(&at, a.path().join("sentinel-845-link")).unwrap();
+        assert!(owned_dir(&a, "sentinel-845-link", owner).is_err());
+        for bad in ["", "..", "a/b"] {
+            assert!(owned_dir(&a, bad, owner).is_err(), "{bad}");
+        }
+        assert!(owned_dir(&a, "sentinel-845-absent/below", owner).is_err());
     }
 }

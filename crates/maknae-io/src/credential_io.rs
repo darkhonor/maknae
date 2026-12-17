@@ -55,6 +55,12 @@ impl LaunchCredentials {
     /// writes the signed obligation's frame first, then this one. A failed send leaves the
     /// stream mid-frame, so the caller closes it.
     pub fn send(self, stream: &mut UnixStream) -> io::Result<()> {
+        self.send_ref(stream)
+    }
+
+    /// [`Self::send`], for a holder that keeps the credentials, such as a forwarder whose
+    /// credentials are pinned and wiped by their owner. The frame is built in a zeroizing buffer.
+    pub fn send_ref(&self, stream: &mut UnixStream) -> io::Result<()> {
         let budget = match stream.write_timeout() {
             Ok(Some(budget)) if blocking(stream) => budget,
             _ => {
@@ -234,6 +240,25 @@ mod tests {
         let got = LaunchCredentials::receive(&mut b).unwrap();
         assert_eq!(got.invocation(), [9; 16]);
         assert_eq!(got.slots().count(), 1);
+    }
+
+    #[test]
+    fn the_credentials_are_forwarded_by_reference_through_the_zeroizing_encoder() {
+        let (mut a, mut b) = pair();
+        let kept = one();
+        kept.send_ref(&mut a).unwrap();
+        let got = LaunchCredentials::receive(&mut b).unwrap();
+        assert_eq!(got.encode().as_slice(), kept.encode().as_slice());
+        let _: &Zeroizing<Vec<u8>> = &kept.encode();
+        kept.send_ref(&mut a).unwrap();
+        let again = LaunchCredentials::receive(&mut b).unwrap();
+        assert_eq!(again.invocation(), [9; 16]);
+        assert_eq!(again.slots().count(), 1);
+        a.set_nonblocking(true).unwrap();
+        assert_eq!(
+            kept.send_ref(&mut a).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

@@ -37,6 +37,7 @@ members = [
   "bins/maknaed",
   "bins/maknae",
   "bins/maknae-spifc",
+  "bins/maknae-tool-run",
 ]
 # NO default-members — spec §3. A virtual workspace with 2021+ members silently
 # defaults to resolver v1 without the resolver line above.

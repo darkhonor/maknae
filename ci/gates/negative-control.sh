@@ -311,6 +311,21 @@ expect_reject_because "isolation-contract/zero-rows-linted-is-refused" \
   "linted ZERO rows" \
   "$here/isolation-contract-lint.sh" "$(ic_fixture '| seccomp | ✓ | ✓ | ✓ |')"
 
+fx_ic="$(ic_fixture '| runner | `maknae-tool-run.socket` ✓ | ✓ | deferred | ✓ |')"
+mkdir -p "$fx_ic/packaging/launch"
+: >"$fx_ic/packaging/launch/maknae-tool-run.socket"
+expect_accept "isolation-contract/a-named-launch-unit-passes" "1 launch units and binaries named" \
+  "$here/isolation-contract-lint.sh" "$fx_ic"
+: >"$fx_ic/packaging/launch/maknae-tool-run-agent.service"
+expect_reject_because "isolation-contract/an-unnamed-launch-unit-is-refused" \
+  "ships maknae-tool-run-agent.service, and no property × profile row names it" \
+  "$here/isolation-contract-lint.sh" "$fx_ic"
+rm -f "$fx_ic/packaging/launch/maknae-tool-run-agent.service"
+printf '%s\n' '# comment' 'maknae-tool-run /usr/libexec/maknae' >"$fx_ic/packaging/launch/packaged-binaries.txt"
+expect_reject_because "isolation-contract/an-unnamed-launch-binary-is-refused" \
+  "ships maknae-tool-run, and no property × profile row names it" \
+  "$here/isolation-contract-lint.sh" "$fx_ic"
+
 # REJECT: the contract is present but UNREADABLE. `done < "$f"` made bash print
 # its own `Permission denied` and exit 1 with no FAIL line -- a mute failure,
 # and unprobeable by `expect_reject` until the root override above made this
@@ -695,7 +710,7 @@ frp_fixture() {
   cat > "$root/Cargo.toml" <<'EOF_G'
 [workspace]
 resolver = "3"
-members = ["crates/maknae-config", "crates/maknae-vault", "crates/maknae-crypto", "crates/maknae-loop", "crates/maknae-audit-append", "crates/maknae-io", "crates/maknae-kernel", "crates/maknae-launch-gate", "bins/maknaed", "bins/maknae", "bins/maknae-agentd", "bins/maknae-egress", "bins/maknae-proxy", "bins/maknae-spifc", "bins/maknae-launch"]
+members = ["crates/maknae-config", "crates/maknae-vault", "crates/maknae-crypto", "crates/maknae-loop", "crates/maknae-audit-append", "crates/maknae-io", "crates/maknae-kernel", "crates/maknae-launch-gate", "bins/maknaed", "bins/maknae", "bins/maknae-agentd", "bins/maknae-egress", "bins/maknae-proxy", "bins/maknae-spifc", "bins/maknae-launch", "bins/maknae-tool-run"]
 EOF_G
   for crate in maknae-config maknae-vault maknae-crypto maknae-loop maknae-audit-append maknae-io maknae-kernel maknae-launch-gate; do
     mkdir -p "$root/crates/$crate/src"
@@ -710,7 +725,7 @@ hermetic-test-seam = []
 test-support = []
 EOF_G
   done
-  for bin in maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc maknae-launch; do
+  for bin in maknaed maknae maknae-agentd maknae-egress maknae-proxy maknae-spifc maknae-launch maknae-tool-run; do
     mkdir -p "$root/bins/$bin/src"
     echo 'fn main() {}' > "$root/bins/$bin/src/main.rs"
     {
@@ -730,6 +745,8 @@ expect_reject_because "feature-resolution-pin/normal-dep-enables-seam" "enables 
   "$here/feature-resolution-pin.sh" "$(frp_fixture maknaed maknae-config hermetic-test-seam)"
 expect_reject_because "feature-resolution-pin/normal-dep-enables-vault-test-support" "enables maknae-vault/test-support" \
   "$here/feature-resolution-pin.sh" "$(frp_fixture maknaed maknae-vault test-support)"
+expect_reject_because "feature-resolution-pin/tool-run-enables-seam" "maknae-tool-run's normal resolution enables hermetic-test-seam" \
+  "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-tool-run maknae-config hermetic-test-seam)"
 expect_reject_because "feature-resolution-pin/egress-enables-crypto-test-support" "enables maknae-crypto/test-support" \
   "$here/feature-resolution-pin.sh" "$(frp_fixture maknae-egress maknae-crypto test-support)"
 expect_reject_because "feature-resolution-pin/agentd-enables-loop-test-support" "maknae-agentd's normal resolution enables maknae-loop/test-support" \
@@ -5287,6 +5304,23 @@ expect_no_leak "leak/feature-resolution-pin"  "$here/feature-resolution-pin.sh"
 expect_no_leak "leak/packaged-binaries"       "$here/packaged-binaries.sh"
 expect_no_leak "leak/packaging-sets"          bash "$here/tests/packaging-sets/run.sh"
 expect_no_leak "leak/launch-instances"        bash "$here/tests/launch-instances/run.sh"
+
+# REJECT: a type selinux-launch-policy queries is missing from the policy; `set -e` used to end
+# the run there with no FAIL line. Needs root: the gate builds into a copy of the host's store.
+if [ "$(id -u)" -ne 0 ] || ! command -v sesearch >/dev/null 2>&1 || [ ! -f /usr/share/selinux/devel/Makefile ]; then
+  echo "neg-skip: [selinux-launch-policy/a-missing-type-is-named] needs root, sesearch and selinux-policy-devel"
+  skipped=$((skipped+1))
+else
+  fx_sl="$(mktemp -d -p "$NC_TMP")"
+  mkdir -p "$fx_sl/ci/gates/tests/selinux-launch-policy" "$fx_sl/packaging/common" "$fx_sl/packaging/launch"
+  cp "$here/tests/selinux-launch-policy/run.sh" "$fx_sl/ci/gates/tests/selinux-launch-policy/"
+  for f in common/maknae.te common/maknae.fc launch/maknae_launch.te launch/maknae_launch.fc launch/maknae_launch.if; do
+    sed 's/maknae_tool_relay_t/maknae_tool_relayx_t/g' "$here/../../packaging/$f" >"$fx_sl/packaging/$f"
+  done
+  expect_reject_because "selinux-launch-policy/a-missing-type-is-named" \
+    "maknae_tool_relay_t:process transition; a type, class or permission is missing from the policy" \
+    bash "$fx_sl/ci/gates/tests/selinux-launch-policy/run.sh"
+fi
 
 # ---- mutation-oracle: the mutation run's oracle beyond its exit status -------
 # #301: an all-unviable `cargo mutants` run exits 0, so coverage-tiers.sh — whose

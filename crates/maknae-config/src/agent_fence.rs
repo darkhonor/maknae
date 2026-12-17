@@ -13,6 +13,9 @@ pub struct FenceInputs {
     pub resolvers: Vec<IpAddr>,
 }
 
+const ROOT_LOOPBACK_MARK: &str =
+    "oifname \"lo\" meta skuid 0 ct state 0x8 ct mark set ct mark | 0x00800000";
+
 pub fn table_name(uid: u32) -> String {
     format!("maknae_agent_{uid}")
 }
@@ -73,7 +76,8 @@ fn agent_rules(f: &FenceInputs) -> Vec<String> {
                 .collect::<Vec<_>>(),
         )
     };
-    let mut rules = Vec::new();
+    let mut rules =
+        vec!["oifname \"lo\" ct direction 1 ct mark & 0x00800000 == 0x00800000 accept".to_string()];
     for (ip, port) in endpoints(&f.proxy).into_iter().chain(endpoints(&f.vault)) {
         rules.push(format!(
             "{} daddr {ip} tcp dport {port} accept",
@@ -102,6 +106,7 @@ pub fn transaction(f: &FenceInputs) -> String {
             "add chain {t} output {{ type filter hook output priority filter; policy accept; }}"
         ),
         format!("add chain {t} agent"),
+        format!("add rule {t} output {ROOT_LOOPBACK_MARK}"),
         format!(
             "add rule {t} output meta skuid {} jump agent",
             skuid_match(f)
@@ -153,6 +158,7 @@ pub fn expected_listing(f: &FenceInputs) -> Vec<String> {
         format!("comment \"maknae agent {}\"", f.agent.as_str()),
         "chain output {".to_string(),
         "type filter hook output priority 0; policy accept;".to_string(),
+        ROOT_LOOPBACK_MARK.to_string(),
         format!("meta skuid {} jump agent", skuid_match(f)),
         "}".to_string(),
         "chain agent {".to_string(),
@@ -198,8 +204,9 @@ mod tests {
         assert!(t.contains("type filter hook output priority filter; policy accept;"));
         assert_eq!(
             t.matches("add rule inet maknae_agent_990 output ").count(),
-            1
+            2
         );
+        assert_eq!(t.matches("jump agent").count(), 1);
     }
 
     #[test]
@@ -218,6 +225,31 @@ mod tests {
         let tcp = pos(&t, "ip daddr 127.0.0.53 tcp dport 53 accept");
         let drop = pos(&t, "counter drop");
         assert!(proxy < vault && vault < udp && udp < tcp && tcp < drop);
+    }
+
+    #[test]
+    fn only_a_reply_on_a_loopback_connection_root_opened_needs_no_endpoint() {
+        let t = transaction(&inputs());
+        let mark = pos(
+            &t,
+            "add rule inet maknae_agent_990 output oifname \"lo\" meta skuid 0 ct state 0x8 ct mark set ct mark | 0x00800000",
+        );
+        assert!(mark < pos(&t, "output meta skuid { 990"));
+        let reply = pos(
+            &t,
+            "add rule inet maknae_agent_990 agent oifname \"lo\" ct direction 1 ct mark & 0x00800000 == 0x00800000 accept",
+        );
+        assert!(reply < pos(&t, "ip daddr 127.0.0.1 tcp dport 9797 accept"));
+        assert_eq!(t.matches("ct direction").count(), 1);
+        assert_eq!(t.matches("ct mark set").count(), 1);
+        let listed = expected_listing(&inputs());
+        assert!(listed.contains(
+            &"oifname \"lo\" meta skuid 0 ct state 0x8 ct mark set ct mark | 0x00800000"
+                .to_string()
+        ));
+        assert!(listed.contains(
+            &"oifname \"lo\" ct direction 1 ct mark & 0x00800000 == 0x00800000 accept".to_string()
+        ));
     }
 
     #[test]
@@ -360,10 +392,12 @@ mod tests {
         \tcomment \"maknae agent coder\"\n\
         \tchain output {\n\
         \t\ttype filter hook output priority 0; policy accept;\n\
+        \t\toifname \"lo\" meta skuid 0 ct state 0x8 ct mark set ct mark | 0x00800000\n\
         \t\tmeta skuid { 990, 100000-165535 } jump agent\n\
         \t}\n\
         \n\
         \tchain agent {\n\
+        \t\toifname \"lo\" ct direction 1 ct mark & 0x00800000 == 0x00800000 accept\n\
         \t\tip daddr 127.0.0.1 tcp dport 9797 accept\n\
         \t\tip6 daddr ::1 tcp dport 9797 accept\n\
         \t\tip daddr 192.0.2.10 tcp dport 8200 accept\n\
@@ -378,10 +412,12 @@ mod tests {
         \tcomment \"maknae agent coder\"\n\
         \tchain output {\n\
         \t\ttype filter hook output priority 0; policy accept;\n\
+        \t\toifname \"lo\" meta skuid 0 ct state 0x8 ct mark set ct mark | 0x00800000\n\
         \t\tmeta skuid { 990, 100000-165600, 300000 } jump agent\n\
         \t}\n\
         \n\
         \tchain agent {\n\
+        \t\toifname \"lo\" ct direction 1 ct mark & 0x00800000 == 0x00800000 accept\n\
         \t\tip daddr 127.0.0.1 tcp dport 9797 accept\n\
         \t\tip6 daddr ::1 tcp dport 9797 accept\n\
         \t\tip daddr 192.0.2.10 tcp dport 8200 accept\n\
@@ -396,10 +432,12 @@ mod tests {
         \tcomment \"maknae agent coder\"\n\
         \tchain output {\n\
         \t\ttype filter hook output priority 0; policy accept;\n\
+        \t\toifname \"lo\" meta skuid 0 ct state 0x8 ct mark set ct mark | 0x00800000\n\
         \t\tmeta skuid 990 jump agent\n\
         \t}\n\
         \n\
         \tchain agent {\n\
+        \t\toifname \"lo\" ct direction 1 ct mark & 0x00800000 == 0x00800000 accept\n\
         \t\tip daddr 127.0.0.1 tcp dport 9797 accept\n\
         \t\tip6 daddr ::1 tcp dport 9797 accept\n\
         \t\tip daddr 192.0.2.10 tcp dport 8200 accept\n\
@@ -414,10 +452,12 @@ mod tests {
         \tcomment \"maknae agent coder\"\n\
         \tchain output {\n\
         \t\ttype filter hook output priority 0; policy accept;\n\
+        \t\toifname \"lo\" meta skuid 0 ct state 0x8 ct mark set ct mark | 0x00800000\n\
         \t\tmeta skuid 100000-165535 jump agent\n\
         \t}\n\
         \n\
         \tchain agent {\n\
+        \t\toifname \"lo\" ct direction 1 ct mark & 0x00800000 == 0x00800000 accept\n\
         \t\tip daddr 127.0.0.1 tcp dport 9797 accept\n\
         \t\tip6 daddr ::1 tcp dport 9797 accept\n\
         \t\tip daddr 192.0.2.10 tcp dport 8200 accept\n\
@@ -487,7 +527,7 @@ mod tests {
 
     #[test]
     fn a_known_agent_renders_exactly() {
-        const WANT: &str = "add table inet maknae_agent_990 { comment \"maknae agent coder\"; }; flush table inet maknae_agent_990; add chain inet maknae_agent_990 output { type filter hook output priority filter; policy accept; }; add chain inet maknae_agent_990 agent; add rule inet maknae_agent_990 output meta skuid { 990, 100000-165535 } jump agent; add rule inet maknae_agent_990 agent ip daddr 127.0.0.1 tcp dport 9797 accept; add rule inet maknae_agent_990 agent ip6 daddr ::1 tcp dport 9797 accept; add rule inet maknae_agent_990 agent ip daddr 192.0.2.10 tcp dport 8200 accept; add rule inet maknae_agent_990 agent ip daddr 127.0.0.53 udp dport 53 accept; add rule inet maknae_agent_990 agent ip daddr 127.0.0.53 tcp dport 53 accept; add rule inet maknae_agent_990 agent counter drop";
+        const WANT: &str = "add table inet maknae_agent_990 { comment \"maknae agent coder\"; }; flush table inet maknae_agent_990; add chain inet maknae_agent_990 output { type filter hook output priority filter; policy accept; }; add chain inet maknae_agent_990 agent; add rule inet maknae_agent_990 output oifname \"lo\" meta skuid 0 ct state 0x8 ct mark set ct mark | 0x00800000; add rule inet maknae_agent_990 output meta skuid { 990, 100000-165535 } jump agent; add rule inet maknae_agent_990 agent oifname \"lo\" ct direction 1 ct mark & 0x00800000 == 0x00800000 accept; add rule inet maknae_agent_990 agent ip daddr 127.0.0.1 tcp dport 9797 accept; add rule inet maknae_agent_990 agent ip6 daddr ::1 tcp dport 9797 accept; add rule inet maknae_agent_990 agent ip daddr 192.0.2.10 tcp dport 8200 accept; add rule inet maknae_agent_990 agent ip daddr 127.0.0.53 udp dport 53 accept; add rule inet maknae_agent_990 agent ip daddr 127.0.0.53 tcp dport 53 accept; add rule inet maknae_agent_990 agent counter drop";
         assert_eq!(transaction(&inputs()), WANT);
     }
 
