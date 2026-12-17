@@ -1468,16 +1468,18 @@ async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
         .deliver_as_proxy_identity(&mut credentials);
     let registry = &stand_in().registry;
     let port = stand_in().addr.port();
+    let (_witness, witness) = common::host_witness();
     let script = format!(
-        "env | grep -c -E '^(HTTPS_PROXY|https_proxy)=' > proxy_vars; \
+        "{CONNECTS}env | grep -c -E '^(HTTPS_PROXY|https_proxy)=' > proxy_vars; \
         gw=${{HTTPS_PROXY##*@}}; echo \"$gw\" > relay_at; host=${{gw%:*}}; \
         curl -sS -i --max-time 20 --proxytunnel -x \"$HTTPS_PROXY\" http://{registry}/v2/ > through; \
-        nc -w 3 169.254.1.3 {port} < /dev/null && echo open > loopback; \
-        nc -w 3 \"$host\" 3129 < /dev/null && echo open > other_port; \
-        nc -w 3 {registry_host} {registry_port} < /dev/null && echo open > direct; \
+        connects \"$gw\" || echo shut > relay_shut; \
+        connects 169.254.1.3:{port} && echo open > loopback; \
+        connects \"$host:3129\" && echo open > other_port; \
+        connects {registry} && echo open > direct; \
+        connects {witness} && echo open > witness; \
         touch probed; while [ ! -e go ]; do sleep 0.1; done; exit 0",
-        registry_host = registry.split(':').next().unwrap(),
-        registry_port = registry.rsplit(':').next().unwrap(),
+        CONNECTS = common::CONNECTS,
     );
     let mut launch = h.launch(67, &script, &[]);
     launch
@@ -1525,7 +1527,12 @@ async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
         Some(h.rig.euid()),
         "the peer check reads the subject's uid through the relay"
     );
-    for refused in ["loopback", "other_port", "direct"] {
+    assert_eq!(
+        h.out("relay_shut"),
+        "",
+        "the relay did not accept a connection"
+    );
+    for refused in ["loopback", "other_port", "direct", "witness"] {
         assert_eq!(
             h.out(refused),
             "",

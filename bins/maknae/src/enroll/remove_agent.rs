@@ -37,6 +37,7 @@ pub struct RemoveAgentArgs {
 pub(crate) trait RemoveOps: AgentVaultOps {
     fn stop_agent(&self, agent: &AgentId) -> Result<(), EnrollError>;
     fn revoke_access(&self, agent: &AgentId) -> Result<(), EnrollError>;
+    fn retire_uid(&self, agent: &AgentId, uid: u32) -> Result<(), EnrollError>;
     fn remove_enrollment(&self, agent: &AgentId) -> Result<(), EnrollError>;
     async fn remove_sealed_secret(&self, agent: &AgentId) -> Result<(), EnrollError>;
     fn remove_state(&self, agent: &AgentId) -> Result<(), EnrollError>;
@@ -99,11 +100,17 @@ pub(crate) async fn remove_with_record<O: RemoveOps>(
 pub(crate) async fn remove_agent<O: RemoveOps>(
     ops: &O,
     agent: &AgentId,
-    state: AgentState,
+    mut state: AgentState,
 ) -> Result<RemoveOutcome, EnrollError> {
     let fence_uid = state.uid;
     ops.stop_agent(agent)?;
     ops.revoke_access(agent)?;
+    super::agent::retire_recorded_uids(
+        &mut state,
+        None,
+        |uid| ops.retire_uid(agent, uid),
+        |s| ops.write_state(agent, s),
+    )?;
     ops.remove_enrollment(agent)?;
 
     let mount = state.approle_mount.clone();
@@ -290,6 +297,32 @@ impl HasVault for RealRemoveOps {
 }
 
 impl RemoveOps for RealRemoveOps {
+    #[cfg(not(target_os = "macos"))]
+    fn retire_uid(&self, agent: &AgentId, uid: u32) -> Result<(), EnrollError> {
+        let others = super::agent::other_agents(&self.agents, agent, uid)?;
+        super::agent::retire_uid_on_host(
+            &*self.runner,
+            &self.root,
+            &self.agents,
+            agent,
+            &agent_access::Account {
+                name: self
+                    .owner
+                    .as_ref()
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default(),
+                uid,
+            },
+            &others,
+            |uid| maknae_io::user_by_uid(uid).map(|u| u.map(|u| u.name)),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn retire_uid(&self, _agent: &AgentId, _uid: u32) -> Result<(), EnrollError> {
+        Ok(())
+    }
+
     #[cfg(not(target_os = "macos"))]
     fn stop_agent(&self, agent: &AgentId) -> Result<(), EnrollError> {
         agent_unit::remove_instance(
@@ -483,6 +516,13 @@ mod tests {
             self.check("revoke_access")
         }
 
+        fn retire_uid(&self, agent: &AgentId, uid: u32) -> Result<(), EnrollError> {
+            self.log
+                .borrow_mut()
+                .push(format!("retire_uid {} {uid}", agent.as_str()));
+            self.check("retire_uid")
+        }
+
         fn remove_enrollment(&self, _agent: &AgentId) -> Result<(), EnrollError> {
             self.log.borrow_mut().push("remove_enrollment".into());
             self.check("remove_enrollment")
@@ -526,6 +566,7 @@ mod tests {
             pending: strings(pending),
             retiring: strings(retiring),
             uid: Some(990),
+            retired_uids: Vec::new(),
         }
     }
 
@@ -1515,5 +1556,29 @@ mod tests {
         let cli = Cli::try_parse_from(["maknae", "hobi"]).unwrap();
         let got = run_remove_agent(&cli.args, Locale::EnUs).await;
         assert!(matches!(got, Err(EnrollError::NotRoot)), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn removal_retires_every_recorded_old_uid_before_the_enrollment_goes() {
+        let fake = Fake::default();
+        let mut s = state(&["a"], &[], &[]);
+        s.retired_uids = vec![610];
+        remove_agent(&fake, &hobi(), s).await.unwrap();
+        let log = fake.log();
+        let at = |l: &str| log.iter().position(|x| x == l).unwrap();
+        assert!(at("revoke_access") < at("retire_uid hobi 610"), "{log:?}");
+        assert!(
+            at("retire_uid hobi 610") < at("remove_enrollment"),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removal_whose_retire_fails_keeps_the_enrollment_and_the_old_uid() {
+        let fake = Fake::failing(&["retire_uid"]);
+        let mut s = state(&["a"], &[], &[]);
+        s.retired_uids = vec![610];
+        remove_agent(&fake, &hobi(), s).await.unwrap_err();
+        assert!(!fake.log().contains(&"remove_enrollment".to_string()));
     }
 }

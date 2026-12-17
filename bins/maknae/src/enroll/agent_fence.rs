@@ -157,6 +157,16 @@ pub(crate) fn remove_drop_ins(
     let rules = drop_in_dir(agent);
     remove_if_present(units, &Path::new(&rules).join(RULES_FILE))?;
     remove_if_empty(units, &rules)?;
+    remove_user_drop_ins(units, agent, None)
+}
+
+/// Removes the agent's drop-in from every user manager but `keep`'s.
+pub(crate) fn remove_user_drop_ins(
+    units: &maknae_io::Anchor,
+    agent: &AgentId,
+    keep: Option<u32>,
+) -> Result<(), EnrollError> {
+    let kept = keep.map(user_drop_in_dir);
     let entries = units
         .enumerate(Path::new(""), None)
         .map_err(|e| io_error(Path::new(UNIT_DIR), e))?
@@ -167,6 +177,7 @@ pub(crate) fn remove_drop_ins(
             continue;
         };
         if e.kind == maknae_io::Kind::Dir
+            && kept.as_deref() != Some(name)
             && name.starts_with("user@")
             && name.ends_with(".service.d")
             && remove_if_present(units, &Path::new(name).join(&file))?
@@ -875,6 +886,26 @@ pub(crate) mod tests {
         }
         assert!(elsewhere.join(user_drop_in_file(&hobi())).exists());
         remove_drop_ins(&units, &hobi()).unwrap();
+    }
+
+    #[test]
+    fn a_start_keeps_only_the_current_uids_user_manager_drop_in() {
+        let (dir, units) = super::super::agent::tests::scratch_anchor("fence-keep-current");
+        for uid in [610, 614] {
+            let d = dir.join(user_drop_in_dir(uid));
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(d.join(user_drop_in_file(&hobi())), "").unwrap();
+        }
+        let jin = dir.join(user_drop_in_dir(609));
+        std::fs::create_dir(&jin).unwrap();
+        std::fs::write(jin.join("maknae-fence-jin.conf"), "").unwrap();
+        remove_user_drop_ins(&units, &hobi(), Some(614)).unwrap();
+        assert!(!dir.join(user_drop_in_dir(610)).exists());
+        assert!(dir
+            .join(user_drop_in_dir(614))
+            .join(user_drop_in_file(&hobi()))
+            .exists());
+        assert!(jin.join("maknae-fence-jin.conf").exists());
     }
 
     #[test]

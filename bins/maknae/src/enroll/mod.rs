@@ -271,6 +271,13 @@ pub enum EnrollError {
     AgentFenceUidUnknown {
         agent: String,
     },
+    #[cfg(not(target_os = "macos"))]
+    AgentOldUidLeft {
+        agent: String,
+        uid: u32,
+        holder: agent::UidHolder,
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for EnrollError {
@@ -528,6 +535,36 @@ impl std::fmt::Display for EnrollError {
                 f,
                 "agent {agent} was enrolled for account {account} with uid {recorded}, but {account} now has uid {current}; nothing was granted. Restore the account, or remove the agent and enroll it again"
             ),
+            #[cfg(not(target_os = "macos"))]
+            EnrollError::AgentOldUidLeft {
+                agent,
+                uid,
+                holder,
+                detail,
+            } => {
+                write!(
+                    f,
+                    "what agent {agent}'s old uid {uid} held is not all removed ({detail}). The state file keeps uid {uid}, and enroll retries it: `sudo maknae enroll agent {agent} --refresh-access`, or `maknae enroll remove-agent` again while removing the agent. To remove it by hand: "
+                )?;
+                let own = format!("`setfacl -x u:{uid}` on /etc/maknae/agents/{agent} and each file in it that `getfacl` shows with `user:{uid}`");
+                let shared = format!("`setfacl -x u:{uid}` on each path under /etc/maknae that `getfacl -R /etc/maknae` shows with `user:{uid}`");
+                let table = format!("`nft delete table inet maknae_agent_{uid}` once `pgrep -u {uid}` lists nothing");
+                match holder {
+                    agent::UidHolder::Agent(id) => write!(
+                        f,
+                        "{own}. Uid {uid} now belongs to agent {id}: its other grants and its fence table are {id}'s, so leave them"
+                    ),
+                    agent::UidHolder::Account(name) => write!(
+                        f,
+                        "{shared}. Uid {uid} now belongs to account {name}, so the fence table limits {name}'s egress: run {table} only once {name} need not be held to it"
+                    ),
+                    agent::UidHolder::Free => write!(f, "{shared}, and {table}"),
+                    agent::UidHolder::Unknown(_) => write!(
+                        f,
+                        "first check with `getent passwd {uid}` and the other agents' enrollment.yaml that nothing else has uid {uid}, then {shared}, and {table}"
+                    ),
+                }
+            }
             EnrollError::AgentFenceLeft { agent, uid, detail } => {
                 write!(
                     f,
