@@ -510,7 +510,8 @@ except OSError as e:
     if [ -e /sys/fs/selinux/enforce ]; then props+=(-p SELinuxContext=system_u:system_r:maknae_launch_t:s0)
     elif [ "$1" = outside ] && grep -q '^maknae-agentd ' /sys/kernel/security/apparmor/profiles 2>/dev/null; then props+=(-p AppArmorProfile=maknae-agentd); fi
     env=(-E MAKNAE_845_AUDIENCE=agents -E MAKNAE_845_DIRECT_OB="$2" -E MAKNAE_845_DIRECT_ID="$3")
-    if [ "$1" = direct ]; then env+=(-E MAKNAE_845_DIRECT_IN="$cg"); else env+=(-E MAKNAE_845_DIRECT_HOLD=1); fi
+    held="/system.slice/$unit.service/labelled"
+    if [ "$1" = direct ]; then env+=(-E MAKNAE_845_DIRECT_IN="$cg"); else env+=(-E MAKNAE_845_DIRECT_HOLD="$held"); fi
     systemd-run --quiet --wait --pipe --collect --unit="$unit" "${props[@]}" "${env[@]}" \
       "$direct" --ignored --exact rootful::serve_the_direct_client --nocapture --test-threads=1 </dev/null &
     ran=$!
@@ -526,8 +527,8 @@ except OSError as e:
     if [ "$1" = direct ]; then
       echo "$pid" >"/sys/fs/cgroup$cg/cgroup.procs"
     else
-      held="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/labelled"
-      mkdir "$held"; echo "$pid" >"$held/cgroup.procs"
+      [ "$(systemctl show -p ControlGroup --value "$unit")/labelled" = "$held" ] || fail "$unit is not in /system.slice"
+      mkdir "/sys/fs/cgroup$held"; echo "$pid" >"/sys/fs/cgroup$held/cgroup.procs"
     fi
     wait "$ran" ;;
   bounds)
