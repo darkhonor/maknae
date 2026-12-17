@@ -2053,10 +2053,13 @@ mod rootful {
             await_cgroup(&want);
         }
         let signed: WireObligation = decoded(&unhex(&ob));
-        let own = fs::read_to_string("/proc/self/attr/current").unwrap_or_default();
-        println!("LABEL {}", own.trim_end_matches(['\0', '\n']));
         let down = to_runner_here(aud, &signed, &pull_only(id));
         println!("DIRECT {}", hex(&encode_frame(&down).unwrap()));
+        if std::env::var_os("MAKNAE_845_DIRECT_HOLD").is_some() {
+            let own = fs::read_to_string("/proc/self/cgroup").unwrap();
+            let own = own.lines().find_map(|l| l.strip_prefix("0::")).unwrap();
+            await_cgroup(&format!("{own}/labelled"));
+        }
     }
 
     /// Signs whatever it is sent with a test CA's kernel identity, for the run's callers and

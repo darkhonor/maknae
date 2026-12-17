@@ -510,7 +510,7 @@ except OSError as e:
     if [ -e /sys/fs/selinux/enforce ]; then props+=(-p SELinuxContext=system_u:system_r:maknae_launch_t:s0)
     elif [ "$1" = outside ] && grep -q '^maknae-agentd ' /sys/kernel/security/apparmor/profiles 2>/dev/null; then props+=(-p AppArmorProfile=maknae-agentd); fi
     env=(-E MAKNAE_845_AUDIENCE=agents -E MAKNAE_845_DIRECT_OB="$2" -E MAKNAE_845_DIRECT_ID="$3")
-    [ "$1" = direct ] && env+=(-E MAKNAE_845_DIRECT_IN="$cg")
+    if [ "$1" = direct ]; then env+=(-E MAKNAE_845_DIRECT_IN="$cg"); else env+=(-E MAKNAE_845_DIRECT_HOLD=1); fi
     systemd-run --quiet --wait --pipe --collect --unit="$unit" "${props[@]}" "${env[@]}" \
       "$direct" --ignored --exact rootful::serve_the_direct_client --nocapture --test-threads=1 </dev/null &
     ran=$!
@@ -521,11 +521,13 @@ except OSError as e:
       kill -0 "$ran" 2>/dev/null || break
       sleep 0.05
     done
-    if [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$direct" ]; then
-      [ "$1" = direct ] && echo "$pid" >"/sys/fs/cgroup$cg/cgroup.procs"
-      echo "LABEL $(tr -d '\0' <"/proc/$pid/attr/current" 2>/dev/null || :)"
-    elif [ "$1" = direct ]; then
-      fail "the direct client never started"
+    [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$direct" ] || fail "the $1 client never started"
+    echo "LABEL $(tr -d '\0' <"/proc/$pid/attr/current")"
+    if [ "$1" = direct ]; then
+      echo "$pid" >"/sys/fs/cgroup$cg/cgroup.procs"
+    else
+      held="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$unit")/labelled"
+      mkdir "$held"; echo "$pid" >"$held/cgroup.procs"
     fi
     wait "$ran" ;;
   bounds)
