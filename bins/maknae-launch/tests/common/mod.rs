@@ -14,6 +14,25 @@ pub type Env = Vec<(&'static str, OsString)>;
 
 pub const PAUSE: &str = "libpod/tmp/pause.pid";
 
+/// Defines `connects`, which succeeds only if a TCP connection to `$1` completed, whatever curl
+/// makes of the reply. Unlike `nc` it binds no port first, which Landlock refuses; Landlock also
+/// refuses a connect to any port but 9798, so only a 9798 probe speaks for the network.
+/// Holds a listener on the host's default-route address at the one port Landlock lets a tool
+/// connect to, so a container's failure to reach it is the network's refusal.
+pub fn host_witness() -> (std::net::TcpListener, std::net::SocketAddr) {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("192.0.2.1:9").unwrap();
+    let ip = probe.local_addr().unwrap().ip();
+    assert!(!ip.is_loopback(), "the host has no default route");
+    let listener = std::net::TcpListener::bind((ip, 9798)).unwrap();
+    let at = listener.local_addr().unwrap();
+    std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_secs(3))
+        .expect("the host reaches its own witness");
+    (listener, at)
+}
+
+pub const CONNECTS: &str = "connects() { [ \"$(curl -s -o /dev/null --connect-timeout 3 --max-time 5 -w '%{time_connect}' \"http://$1/\" </dev/null)\" != 0.000000 ]; }\n";
+
 pub fn scratch() -> &'static Path {
     static SCRATCH: OnceLock<PathBuf> = OnceLock::new();
     SCRATCH.get_or_init(|| {

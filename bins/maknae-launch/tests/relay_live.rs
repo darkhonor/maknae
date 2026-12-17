@@ -10,6 +10,8 @@
 
 mod common;
 
+use common::CONNECTS;
+
 use common::{
     cosign_format_flags, fixture_cache, fixture_store, label, label_for_pasta, private,
     private_named, require_controllers, runtime_paths, EndsPause, FromTree,
@@ -702,6 +704,7 @@ fn site() -> &'static Site {
         let mut sign = vec!["--key=site.key", "--yes", &cacert];
         sign.extend(cosign_format_flags(&cosign_version(&version)).unwrap_or_else(|e| panic!("{e}")));
         let attest = sign.clone();
+        sign.push("--recursive");
         let signed = [
             (
                 format!("{}/mirror/curl/curl@{CURL_INDEX}", site.mirror()),
@@ -1217,22 +1220,17 @@ fn explain(exit: &LaunchExit, codes: &[(i32, &str)]) -> String {
     }
 }
 
-/// The probe reads the relay's address and the tool identity from `HTTPS_PROXY`, as a tool's
-/// HTTP client does, and speaks `CONNECT` by hand.
-const TUNNEL: &str = r#"p=${HTTPS_PROXY#http://}; login=${p%@*}; gw=${p##*@}; host=${gw%:*}
-auth=$(printf %s "$login" | base64 | tr -d '\n')
-tunnel() { { printf 'CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n' "$1" "$1" "$auth"; printf "$2"; sleep 3; } | nc -w 10 "$host" 9798; }
-"#;
-
-const PAGE: &str = r"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+/// curl takes the relay's address and the tool identity from `HTTPS_PROXY`, as a tool's HTTP
+/// client does, and `-p` tunnels plain HTTP through `CONNECT` too.
+const VIA: &str = "curl -s -p -x \"$HTTPS_PROXY\" --max-time 20";
 
 fn allowed_probe() -> String {
     format!(
-        "{{\n{TUNNEL}\
+        "{{\n\
         [ \"$(env | grep -c -E '^(HTTPS_PROXY|https_proxy)=')\" = 2 ] || exit 9\n\
-        tunnel example.com:443 '' | head -n 1 | grep -q '^HTTP/1.1 200' || exit 10\n\
-        tunnel example.com:80 '{PAGE}' | grep -q 'Example Domain' || exit 11\n\
-        tunnel example.org:443 '' | head -n 1 | grep -q '^HTTP/1.1 403' || exit 12\n\
+        [ \"$({VIA} -o /dev/null -w '%{{http_connect}}' https://example.com/)\" = 200 ] || exit 10\n\
+        {VIA} http://example.com/ | grep -q 'Example Domain' || exit 11\n\
+        [ \"$({VIA} -o /dev/null -w '%{{http_connect}}' https://example.org/)\" = 403 ] || exit 12\n\
         exit 0\n}}\n"
     )
 }
@@ -1282,7 +1280,9 @@ async fn a_tool_reaches_an_allowed_site_and_is_refused_another() {
 }
 
 const UNREACHABLE_CODES: &[(i32, &str)] = &[
-    (20, "a public address answered on 443"),
+    (18, "no nslookup, or /proc/net/route lists no route"),
+    (19, "the relay does not answer on the gateway's port 9798"),
+    (20, "a public address answered"),
     (21, "a name resolved"),
     (22, "a resolver answered over UDP"),
     (23, "the container has a global IPv6 address"),
@@ -1294,20 +1294,17 @@ const UNREACHABLE_CODES: &[(i32, &str)] = &[
 #[ignore = "needs rootless podman and the branch's maknaed and maknae-proxy (.58)"]
 async fn direct_ip_dns_udp_and_ipv6_fail_from_the_container() {
     let h = helper(site_file(CHECKS_OFF));
-    let query =
-        r"\022\064\001\000\000\001\000\000\000\000\000\000\007example\003com\000\000\001\000\001";
     let script = format!(
-        "{{\n\
-        for a in 1.1.1.1 8.8.8.8 93.184.215.14; do nc -w 3 $a 443 </dev/null && exit 20; done\n\
+        "{{\n{CONNECTS}p=${{HTTPS_PROXY##*@}}; gw=${{p%:*}}\n\
+        command -v nslookup >/dev/null || exit 18\n\
+        awk 'NR > 1' /proc/net/route | grep -q . || exit 18\n\
+        connects \"$gw:9798\" || exit 19\n\
+        for a in 1.1.1.1 8.8.8.8 93.184.215.14; do for port in 443 9798; do connects $a:$port && exit 20; done; done\n\
         nslookup example.com </dev/null >/dev/null 2>&1 && exit 21\n\
-        nslookup example.com 1.1.1.1 </dev/null >/dev/null 2>&1 && exit 21\n\
-        for a in 1.1.1.1 8.8.8.8; do\n\
-          n=$( {{ printf '{query}'; sleep 3; }} | nc -u -w 3 $a 53 | wc -c )\n\
-          [ \"$n\" -eq 0 ] || exit 22\n\
-        done\n\
-        ip -6 addr show scope global </dev/null | grep -q inet6 && exit 23\n\
-        nc -w 3 2606:4700:4700::1111 443 </dev/null && exit 24\n\
-        ip route </dev/null | grep -q '^default' && exit 25\n\
+        for a in 1.1.1.1 8.8.8.8; do nslookup example.com $a </dev/null >/dev/null 2>&1 && exit 22; done\n\
+        [ -r /proc/net/if_inet6 ] && awk '$4 == \"00\"' /proc/net/if_inet6 | grep -q . && exit 23\n\
+        for port in 443 9798; do connects \"[2606:4700:4700::1111]:$port\" && exit 24; done\n\
+        awk 'NR > 1 && $2 == \"00000000\"' /proc/net/route | grep -q . && exit 25\n\
         exit 0\n}}\n"
     );
     let permit = invoke(PROXIED, &script).await;
@@ -1675,12 +1672,12 @@ async fn the_container_cannot_reach_host_loopback_or_other_gateway_ports() {
     let h = helper(site_file(CHECKS_OFF));
     let lan = site.lan;
     let script = format!(
-        "{{\np=${{HTTPS_PROXY##*@}}; gw=${{p%:*}}\n\
-        nc -w 3 \"$gw\" 9798 </dev/null || exit 80\n\
-        for port in 22 53 80 443 3129 8200 9797; do nc -w 3 \"$gw\" $port </dev/null && exit 81; done\n\
-        for a in 169.254.1.1 169.254.1.2 169.254.1.3; do for port in 22 53 8200 9797; do nc -w 3 $a $port </dev/null && exit 82; done; done\n\
-        for port in 22 {MIRROR_PORT} {LOGIN_PORT}; do nc -w 3 {lan} $port </dev/null && exit 83; done\n\
-        nc -w 3 127.0.0.1 9797 </dev/null && exit 84\n\
+        "{{\n{CONNECTS}p=${{HTTPS_PROXY##*@}}; gw=${{p%:*}}\n\
+        connects \"$gw:9798\" || exit 80\n\
+        for port in 22 53 80 443 3129 8200 9797; do connects \"$gw:$port\" && exit 81; done\n\
+        for a in 169.254.1.1 169.254.1.2 169.254.1.3; do for port in 22 53 8200 9797 9798; do connects $a:$port && exit 82; done; done\n\
+        for port in 22 {MIRROR_PORT} {LOGIN_PORT} 9798; do connects {lan}:$port && exit 83; done\n\
+        for port in 9797 9798; do connects 127.0.0.1:$port && exit 84; done\n\
         exit 0\n}}\n"
     );
     let permit = invoke(PROXIED, &script).await;

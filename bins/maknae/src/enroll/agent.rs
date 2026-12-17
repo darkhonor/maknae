@@ -291,6 +291,7 @@ pub(crate) struct AgentState {
     pub pending: Vec<String>,
     pub retiring: Vec<String>,
     pub uid: Option<u32>,
+    pub retired_uids: Vec<u32>,
 }
 
 impl AgentState {
@@ -304,6 +305,17 @@ impl AgentState {
         ];
         if let Some(uid) = self.uid {
             pairs.push(("uid", Yaml::Integer(i64::from(uid))));
+        }
+        if !self.retired_uids.is_empty() {
+            pairs.push((
+                "retired_uids",
+                Yaml::Array(
+                    self.retired_uids
+                        .iter()
+                        .map(|u| Yaml::Integer(i64::from(*u)))
+                        .collect(),
+                ),
+            ));
         }
         emit_yaml(yaml_map(pairs))
     }
@@ -324,6 +336,24 @@ impl AgentState {
                         .map_err(|_| EnrollError::State(format!("{WHAT}: uid is not a uid")))?,
                 ),
                 Some(_) => return Err(EnrollError::State(format!("{WHAT}: uid is not a uid"))),
+            },
+            retired_uids: match field(&doc, "retired_uids") {
+                None => Vec::new(),
+                Some(Value::Seq(items)) => items
+                    .iter()
+                    .map(|i| match i {
+                        Value::Int(n) => u32::try_from(*n).ok(),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<u32>>>()
+                    .ok_or_else(|| {
+                        EnrollError::State(format!("{WHAT}: retired_uids is not a list of uids"))
+                    })?,
+                Some(_) => {
+                    return Err(EnrollError::State(format!(
+                        "{WHAT}: retired_uids is not a list of uids"
+                    )))
+                }
             },
         })
     }
@@ -495,6 +525,7 @@ pub(crate) trait AgentOps: AgentVaultOps {
         account: &agent_unit::ServiceAccount,
         fence: &agent_fence::Fence,
     ) -> Result<(), EnrollError>;
+    fn retire_uid(&self, agent: &AgentId, old: &agent_access::Account) -> Result<(), EnrollError>;
 }
 
 pub(crate) fn has_alias_on(entity: &maknae_vault::EntityFacts, mount: &str, role_id: &str) -> bool {
@@ -592,10 +623,21 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
             })
         }
     };
+    let mut retired_uids = prior_state.retired_uids.clone();
+    for old in [prior_record.map(|r| r.uid), prior_state.uid]
+        .into_iter()
+        .flatten()
+    {
+        if !retired_uids.contains(&old) {
+            retired_uids.push(old);
+        }
+    }
+    retired_uids.retain(|u| *u != plan.uid);
     let base = AgentState {
         approle_mount: plan.mount.clone(),
         role: role.clone(),
         uid: Some(plan.uid),
+        retired_uids,
         ..prior_state
     };
     let fence = ops.gather_fence(&plan.agent, &plan.account, plan.uid, &host.vault_addr)?;
@@ -630,7 +672,7 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
     };
     ops.write_state(&plan.agent, &live)?;
 
-    let (_, failures) = secret_slot::retire(&slot, live).await?;
+    let (mut settled, failures) = secret_slot::retire(&slot, live).await?;
     let retired = retiring.len() - failures.len();
     if reenable && failures.is_empty() {
         ops.set_entity_disabled(&entity, false).await?;
@@ -662,7 +704,42 @@ pub(crate) async fn enroll_agent<O: AgentOps>(
         },
         &fence,
     )?;
+    retire_recorded_uids(
+        &mut settled,
+        Some(plan.uid),
+        |uid| {
+            ops.retire_uid(
+                &plan.agent,
+                &agent_access::Account {
+                    name: plan.account.clone(),
+                    uid,
+                },
+            )
+        },
+        |s| ops.write_state(&plan.agent, s),
+    )?;
     Ok(AgentOutcome { record, retired })
+}
+
+/// Each uid leaves the state file only once what it held is gone, so a failure is retried by
+/// the next enroll or `--refresh-access`. `current`, the uid the agent runs under, is dropped
+/// unretired.
+pub(crate) fn retire_recorded_uids(
+    state: &mut AgentState,
+    current: Option<u32>,
+    mut retire: impl FnMut(u32) -> Result<(), EnrollError>,
+    mut write: impl FnMut(&AgentState) -> Result<(), EnrollError>,
+) -> Result<(), EnrollError> {
+    if let Some(current) = current.filter(|u| state.retired_uids.contains(u)) {
+        state.retired_uids.retain(|u| *u != current);
+        write(state)?;
+    }
+    while let Some(&old) = state.retired_uids.first() {
+        retire(old)?;
+        state.retired_uids.remove(0);
+        write(state)?;
+    }
+    Ok(())
 }
 
 struct AgentSlot<'a, O> {
@@ -1067,6 +1144,149 @@ impl AgentOps for RealAgentOps {
     ) -> Result<(), EnrollError> {
         start_instance(&*self.runner, agent, account, fence)
     }
+
+    #[cfg(not(target_os = "macos"))]
+    fn retire_uid(&self, agent: &AgentId, old: &agent_access::Account) -> Result<(), EnrollError> {
+        let others = other_agents(&self.agents, agent, old.uid)?;
+        retire_uid_on_host(
+            &*self.runner,
+            &self.root,
+            &self.agents,
+            agent,
+            old,
+            &others,
+            |uid| maknae_io::user_by_uid(uid).map(|u| u.map(|u| u.name)),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn retire_uid(
+        &self,
+        _agent: &AgentId,
+        _old: &agent_access::Account,
+    ) -> Result<(), EnrollError> {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UidHolder {
+    Free,
+    Agent(String),
+    Account(String),
+    Unknown(String),
+}
+
+#[cfg(not(target_os = "macos"))]
+fn uid_holder(
+    uid: u32,
+    others: &[OtherAgent],
+    account: Result<Option<String>, nix::errno::Errno>,
+) -> UidHolder {
+    if let Some((id, _)) = others.iter().find(|(_, u)| *u == uid) {
+        return UidHolder::Agent(id.clone());
+    }
+    match account {
+        Ok(Some(name)) => UidHolder::Account(name),
+        Ok(None) => UidHolder::Free,
+        Err(e) => UidHolder::Unknown(e.to_string()),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn old_uid_left(agent: &AgentId, uid: u32, holder: UidHolder, e: EnrollError) -> EnrollError {
+    let detail = match e {
+        EnrollError::AgentFenceLeft { detail, .. } => detail,
+        EnrollError::AgentAccess {
+            path,
+            entry,
+            detail,
+            ..
+        } => format!("removing `{entry}` from {}: {detail}", path.display()),
+        EnrollError::AgentOldUidLeft { detail, .. } => detail,
+        e => e.to_string(),
+    };
+    EnrollError::AgentOldUidLeft {
+        agent: agent.as_str().to_string(),
+        uid,
+        holder,
+        detail,
+    }
+}
+
+/// The agent's own directory and files are only ever its own, so `u:<old>` leaves them
+/// whoever holds the uid now; the shared entries and the fence table are another enrolled
+/// agent's when it holds the uid, and deleting the table stops every process of that uid.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn retire_uid_on_host(
+    r: &dyn agent_access::Run,
+    root: &Path,
+    agents: &maknae_io::Anchor,
+    agent: &AgentId,
+    old: &agent_access::Account,
+    others: &[OtherAgent],
+    lookup: impl FnOnce(u32) -> Result<Option<String>, nix::errno::Errno>,
+) -> Result<(), EnrollError> {
+    let holder = uid_holder(old.uid, others, lookup(old.uid));
+    retire_old_uid(r, root, agents, agent, old, &holder)
+        .map_err(|e| old_uid_left(agent, old.uid, holder, e))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn other_agents(
+    agents: &maknae_io::Anchor,
+    agent: &AgentId,
+    uid: u32,
+) -> Result<Vec<OtherAgent>, EnrollError> {
+    read_records(agents, agent)
+        .map(|(_, others)| others)
+        .map_err(|e| old_uid_left(agent, uid, UidHolder::Unknown(e.to_string()), e))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn retire_old_uid(
+    r: &dyn agent_access::Run,
+    root: &Path,
+    agents: &maknae_io::Anchor,
+    agent: &AgentId,
+    old: &agent_access::Account,
+    holder: &UidHolder,
+) -> Result<(), EnrollError> {
+    let present = present_own_files(agents, agent)?;
+    let own = root.join(maknae_config::AGENTS_DIR).join(agent.as_str());
+    let entries: Vec<agent_access::Entry> = agent_access::revoke_entries(root, agent, &present)
+        .into_iter()
+        .filter(|e| !matches!(holder, UidHolder::Agent(_)) || e.path.starts_with(&own))
+        .collect();
+    agent_access::revoke(r, agent_access::Platform::Linux, agent, old, true, &entries)?;
+    let table = maknae_config::table_name(old.uid);
+    match holder {
+        UidHolder::Free => agent_fence::delete_table(r, agent, old.uid),
+        UidHolder::Agent(id) => {
+            errln!(
+                "maknae: uid {} that agent {} ran as now belongs to agent {id}, so the read grants for u:{} outside {} and the fence table inet {table} are {id}'s and stay",
+                old.uid,
+                agent.as_str(),
+                old.uid,
+                own.display()
+            );
+            Ok(())
+        }
+        UidHolder::Account(name) => {
+            errln!(
+                "maknae: uid {} that agent {} ran as now belongs to account {name}, so the fence table inet {table} stays: deleting it means stopping every process of {name}. Once {name} need not be held to agent {}'s egress, run `nft delete table inet {table}`",
+                old.uid,
+                agent.as_str(),
+                agent.as_str()
+            );
+            Ok(())
+        }
+        UidHolder::Unknown(why) => Err(EnrollError::State(format!(
+            "cannot tell whether an account holds uid {} ({why}), so the fence table inet {table} was not deleted",
+            old.uid
+        ))),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1160,6 +1380,7 @@ fn start_instance_in(
             &agent_fence::user_drop_in_file(agent),
             &maknae_config::user_manager_drop_in(agent),
         )?;
+        agent_fence::remove_user_drop_ins(units, agent, Some(fence.uid))?;
         write(
             &agent_unit::drop_in_dir(agent),
             agent_unit::DROP_IN_FILE,
@@ -1872,6 +2093,26 @@ async fn run_refresh_access(
         &account,
         || start_instance(&agent_access::Host, agent, &service, &fence),
     )?;
+    #[cfg(not(target_os = "macos"))]
+    retire_recorded_uids(
+        &mut read_state(&private, agent)?,
+        Some(account.uid),
+        |uid| {
+            retire_uid_on_host(
+                &agent_access::Host,
+                Path::new(ETC_DIR),
+                &agents,
+                agent,
+                &agent_access::Account {
+                    name: account.name.clone(),
+                    uid,
+                },
+                &others,
+                |uid| maknae_io::user_by_uid(uid).map(|u| u.map(|u| u.name)),
+            )
+        },
+        |s| write_state_file(&private, agent, s),
+    )?;
     Ok(msg(locale, MsgId::EnrollAgentAccessRefreshed)
         .replace("{agent}", agent.as_str())
         .replace("{account}", &account.name))
@@ -2286,6 +2527,20 @@ pub(crate) mod tests {
             ));
             self.check("start")
         }
+
+        fn retire_uid(
+            &self,
+            agent: &AgentId,
+            old: &agent_access::Account,
+        ) -> Result<(), EnrollError> {
+            self.log.borrow_mut().push(format!(
+                "retire_uid {} {}:{}",
+                agent.as_str(),
+                old.name,
+                old.uid
+            ));
+            self.check("retire_uid")
+        }
     }
 
     pub(crate) const MOUNT: &str = "maknae-agent-approle";
@@ -2408,6 +2663,7 @@ pub(crate) mod tests {
                 pending: strings(pending),
                 retiring: strings(retiring),
                 uid: None,
+                retired_uids: Vec::new(),
             },
         )
     }
@@ -2420,6 +2676,7 @@ pub(crate) mod tests {
             pending: strings(pending),
             retiring: strings(retiring),
             uid: Some(990),
+            retired_uids: Vec::new(),
         }
     }
 
@@ -2647,6 +2904,144 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(out.retired, 3);
+    }
+
+    async fn rotate_from_uid(fake: &Fake, uid: u32) -> Result<AgentOutcome, EnrollError> {
+        let (mut r, s) = prior(&["a"], &[], &[]);
+        r.uid = uid;
+        enroll_agent(fake, &plan(true), &host(), Some(&r), s).await
+    }
+
+    #[tokio::test]
+    async fn rotate_under_a_new_uid_records_the_old_uid_then_retires_it_once_the_agent_has_started()
+    {
+        let fake = Fake::default();
+        rotate_from_uid(&fake, 610).await.unwrap();
+        let log = fake.log();
+        let record = log.iter().position(|l| l == "record").unwrap();
+        let first_state = log.iter().position(|l| l == "state").unwrap();
+        assert!(first_state < record, "{log:?}");
+        assert_eq!(fake.states()[0].retired_uids, vec![610]);
+        assert_eq!(
+            log[log.len() - 3..],
+            strings(&[
+                "start hobi 990:991 /home/hobi-svc",
+                "retire_uid hobi hobi-svc:610",
+                "state",
+            ])
+        );
+        let last = fake.states().last().cloned().unwrap();
+        assert!(last.retired_uids.is_empty(), "{last:?}");
+        assert_eq!(last.uid, Some(990));
+    }
+
+    #[tokio::test]
+    async fn a_failed_retire_keeps_the_old_uid_and_the_next_enroll_retries_it() {
+        let failed = Fake::failing(&["retire_uid"]);
+        let e = rotate_from_uid(&failed, 610).await.unwrap_err();
+        assert!(e.to_string().contains("retire_uid failed"), "{e}");
+        let kept = failed.states().last().cloned().unwrap();
+        assert_eq!(kept.retired_uids, vec![610]);
+
+        let fake = Fake::default();
+        enroll_agent(&fake, &plan(true), &host(), Some(&record()), kept)
+            .await
+            .unwrap();
+        assert!(fake
+            .log()
+            .contains(&"retire_uid hobi hobi-svc:610".to_string()));
+        assert!(fake.states().last().unwrap().retired_uids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_state_uid_other_than_the_plans_is_retired_too() {
+        let fake = Fake::default();
+        let (r, mut s) = prior(&["a"], &[], &[]);
+        s.uid = Some(611);
+        enroll_agent(&fake, &plan(true), &host(), Some(&r), s)
+            .await
+            .unwrap();
+        assert!(fake
+            .log()
+            .contains(&"retire_uid hobi hobi-svc:611".to_string()));
+    }
+
+    #[test]
+    fn retire_recorded_uids_stops_at_the_first_failure_without_writing() {
+        let mut state = AgentState {
+            retired_uids: vec![610, 611],
+            ..AgentState::default()
+        };
+        let mut writes = Vec::new();
+        let e = retire_recorded_uids(
+            &mut state,
+            None,
+            |uid| {
+                if uid == 611 {
+                    Err(EnrollError::State("no".into()))
+                } else {
+                    Ok(())
+                }
+            },
+            |s| {
+                writes.push(s.retired_uids.clone());
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(e, EnrollError::State(_)));
+        assert_eq!(writes, vec![vec![611]]);
+        assert_eq!(state.retired_uids, vec![611]);
+    }
+
+    #[test]
+    fn the_uid_the_agent_runs_under_leaves_the_list_unretired() {
+        let mut state = AgentState {
+            retired_uids: vec![610, 611],
+            ..AgentState::default()
+        };
+        let mut retired = Vec::new();
+        let mut writes = Vec::new();
+        retire_recorded_uids(
+            &mut state,
+            Some(610),
+            |uid| {
+                retired.push(uid);
+                Ok(())
+            },
+            |s| {
+                writes.push(s.retired_uids.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(retired, vec![611]);
+        assert_eq!(writes, vec![vec![611], vec![]]);
+    }
+
+    #[test]
+    fn refresh_access_never_retires_the_admitted_uid() {
+        let src = include_str!("agent.rs");
+        let body = &src[src.find("async fn run_refresh_access(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let call = &body[body.find("retire_recorded_uids(").unwrap()..];
+        assert!(call.contains("Some(account.uid),"), "{call}");
+    }
+
+    #[test]
+    fn the_state_file_round_trips_its_retired_uids() {
+        let mut s = state(&["a"], &[], &[]);
+        assert!(!s.to_yaml().contains("retired_uids"));
+        assert_eq!(AgentState::parse(&s.to_yaml()).unwrap(), s);
+        s.retired_uids = vec![610, 614];
+        assert_eq!(AgentState::parse(&s.to_yaml()).unwrap(), s);
+        for bad in ["[-1]", "[\"610\"]", "610"] {
+            let text = format!(
+                "approle_mount: m\nrole: r\nlive: []\npending: []\nretiring: []\nretired_uids: {bad}\n"
+            );
+            let e = AgentState::parse(&text).unwrap_err();
+            assert!(e.to_string().contains("retired_uids"), "{bad}: {e}");
+        }
     }
 
     #[tokio::test]
@@ -4234,7 +4629,17 @@ pub(crate) mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn starting_an_instance_writes_every_drop_in_before_daemon_reload() {
-        let (dir, log) = started_in("start-launch", true, |_| {});
+        let stale = agent_fence::user_drop_in_dir(610);
+        let (dir, log) = started_in("start-launch", true, |d| {
+            std::fs::create_dir(d.join(&stale)).unwrap();
+            std::fs::write(
+                d.join(&stale)
+                    .join(agent_fence::user_drop_in_file(&hobi_id())),
+                "",
+            )
+            .unwrap();
+        });
+        assert!(!dir.join(&stale).exists());
         let fence = super::super::agent_fence::tests::inputs();
         let account = agent_unit::ServiceAccount {
             name: "hobi-svc".into(),
@@ -4559,6 +4964,246 @@ pub(crate) mod tests {
         );
         ops.grant_access(&hobi_id(), &account).unwrap();
         assert_eq!(host.calls().len(), 2 * 9 + 2 * 10);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn retired_on(
+        tag: &str,
+        others: &[OtherAgent],
+        lookup: Result<Option<String>, nix::errno::Errno>,
+        refuse: fn(&Path) -> Option<String>,
+    ) -> (Scratch, Result<(), EnrollError>, Vec<String>) {
+        let ([d, _], ops, host) = real_ops_with(tag);
+        std::fs::create_dir(d.join("hobi")).unwrap();
+        let old = agent_access::Account {
+            name: "hobi-svc".into(),
+            uid: 990,
+        };
+        ops.grant_access(&hobi_id(), &old).unwrap();
+        let granted = host.calls().len();
+        if let Some(call) = refuse(&d) {
+            host.refuse(&call);
+        }
+        let got = retire_uid_on_host(&*host, &d, &ops.agents, &hobi_id(), &old, others, |uid| {
+            assert_eq!(uid, 990);
+            lookup
+        });
+        let calls = host.calls()[granted..].to_vec();
+        (d, got, calls)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn removals(calls: &[String]) -> Vec<String> {
+        calls
+            .iter()
+            .filter(|c| c.contains(" -x | u:990 | "))
+            .map(|c| c.rsplit(" | ").next().unwrap().to_string())
+            .collect()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    const FENCE_DELETE: [&str; 4] = [
+        "/usr/bin/systemctl stop | user@990.service",
+        "/usr/bin/pgrep -u | 990",
+        "/usr/sbin/nft list | table | inet | maknae_agent_990",
+        "/usr/sbin/nft delete | table | inet | maknae_agent_990",
+    ];
+
+    #[cfg(not(target_os = "macos"))]
+    const NO_ACCOUNT_UID: u32 = 2_147_000_123;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn uid_holder_names_the_agent_that_has_the_uid() {
+        let others = vec![("jin".to_string(), 989), ("tae".to_string(), 990)];
+        assert_eq!(
+            uid_holder(990, &others, Ok(Some("alice".into()))),
+            UidHolder::Agent("tae".into())
+        );
+        assert_eq!(uid_holder(991, &others, Ok(None)), UidHolder::Free);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn other_agents_reads_the_records_and_an_unreadable_one_keeps_the_uid_recorded() {
+        let (d, agents) = scratch_anchor("other-agents");
+        for (id, uid) in [("hobi", 990), ("jin", 991)] {
+            std::fs::create_dir(d.join(id)).unwrap();
+            let mut r = record();
+            r.agent_id = id.into();
+            r.uid = uid;
+            write_0640(
+                &d.join(id).join(maknae_config::ENROLLMENT_FILE),
+                &r.to_yaml(),
+            );
+        }
+        let got = other_agents(&agents, &hobi_id(), 610);
+        if running_as_root() {
+            assert_eq!(got.unwrap(), vec![("jin".to_string(), 991)]);
+        } else {
+            assert!(
+                matches!(
+                    &got,
+                    Err(EnrollError::AgentOldUidLeft {
+                        uid: 610,
+                        holder: UidHolder::Unknown(_),
+                        ..
+                    })
+                ),
+                "{got:?}"
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_real_retire_deletes_the_fence_table_of_a_uid_no_one_holds() {
+        let ([d, _p], ops, host) = real_ops_with("real-retire");
+        std::fs::create_dir(d.join("hobi")).unwrap();
+        assert_eq!(maknae_io::user_by_uid(NO_ACCOUNT_UID).unwrap(), None);
+        ops.retire_uid(
+            &hobi_id(),
+            &agent_access::Account {
+                name: "hobi-svc".into(),
+                uid: NO_ACCOUNT_UID,
+            },
+        )
+        .unwrap();
+        let stop = format!("/usr/bin/systemctl stop | user@{NO_ACCOUNT_UID}.service");
+        assert!(host.calls().contains(&stop), "{:?}", host.calls());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_free_old_uid_loses_every_grant_and_its_fence_table() {
+        let (d, got, calls) = retired_on("retire-free", &[], Ok(None), |_| None);
+        got.unwrap();
+        let entries = agent_access::revoke_entries(&d, &hobi_id(), &[]);
+        let want: Vec<String> = entries
+            .iter()
+            .map(|e| e.path.display().to_string())
+            .collect();
+        assert_eq!(removals(&calls), want);
+        assert_eq!(calls[calls.len() - 4..], strings(&FENCE_DELETE));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn an_old_uid_another_agent_holds_loses_only_the_agents_own_grants() {
+        let others = vec![("jin".to_string(), 989), ("tae".to_string(), 990)];
+        let (d, got, calls) = retired_on("retire-agent", &others, Ok(None), |_| None);
+        got.unwrap();
+        let own = d.join("agents").join("hobi").display().to_string();
+        let removed = removals(&calls);
+        assert!(!removed.is_empty());
+        assert!(removed.iter().all(|p| p.starts_with(&own)), "{removed:?}");
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("nft") || c.contains("systemctl")),
+            "{calls:?}"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn an_old_uid_a_live_account_holds_loses_every_grant_but_keeps_its_fence_table() {
+        let (d, got, calls) = retired_on("retire-account", &[], Ok(Some("alice".into())), |_| None);
+        got.unwrap();
+        assert_eq!(
+            removals(&calls).len(),
+            agent_access::revoke_entries(&d, &hobi_id(), &[]).len()
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("nft") || c.contains("systemctl")),
+            "{calls:?}"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn refused_as_old_uid(e: &EnrollError) {
+        let text = e.to_string();
+        assert!(
+            matches!(e, EnrollError::AgentOldUidLeft { uid: 990, .. }),
+            "{e:?}"
+        );
+        for wrong in [
+            "was removed",
+            "nothing has been removed",
+            "systemctl disable",
+            "maknae-agent-fence@",
+        ] {
+            assert!(!text.contains(wrong), "{wrong}: {text}");
+        }
+        assert!(
+            text.contains("nft delete table inet maknae_agent_990"),
+            "{text}"
+        );
+        assert!(text.contains("--refresh-access"), "{text}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_hand_removal_names_only_what_the_old_uid_held_for_this_agent() {
+        let left = |holder| {
+            EnrollError::AgentOldUidLeft {
+                agent: "hobi".into(),
+                uid: 990,
+                holder,
+                detail: "d".into(),
+            }
+            .to_string()
+        };
+        let agent = left(UidHolder::Agent("tae".into()));
+        assert!(agent.contains("/etc/maknae/agents/hobi"), "{agent}");
+        assert!(!agent.contains("nft delete"), "{agent}");
+        assert!(!agent.contains("getfacl -R"), "{agent}");
+        let account = left(UidHolder::Account("alice".into()));
+        assert!(
+            account.contains("only once alice need not be held"),
+            "{account}"
+        );
+        let free = left(UidHolder::Free);
+        assert!(free.contains("getfacl -R /etc/maknae"), "{free}");
+        assert!(
+            free.contains("nft delete table inet maknae_agent_990"),
+            "{free}"
+        );
+        let unknown = left(UidHolder::Unknown("EIO".into()));
+        assert!(unknown.contains("getent passwd 990"), "{unknown}");
+        for text in [&agent, &account, &free, &unknown] {
+            assert!(!text.contains("runs under"), "{text}");
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn an_old_uid_no_lookup_can_rule_out_keeps_its_table_and_stays_recorded() {
+        let (_d, got, calls) =
+            retired_on("retire-unknown", &[], Err(nix::errno::Errno::EIO), |_| None);
+        refused_as_old_uid(&got.unwrap_err());
+        assert!(!removals(&calls).is_empty());
+        assert!(!calls.iter().any(|c| c.contains("nft")), "{calls:?}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_retire_that_fails_says_the_agent_runs_and_never_points_at_removal() {
+        let (_d, got, _) = retired_on("retire-fence-fails", &[], Ok(None), |_| {
+            Some("/usr/sbin/nft list | table | inet | maknae_agent_990".into())
+        });
+        refused_as_old_uid(&got.unwrap_err());
+        let (_d, got, _) = retired_on("retire-acl-fails", &[], Ok(None), |d| {
+            Some(format!(
+                "/usr/bin/setfacl -P | -n | -x | u:990 | {}",
+                d.display()
+            ))
+        });
+        let e = got.unwrap_err();
+        refused_as_old_uid(&e);
+        assert!(e.to_string().contains("removing `u:990`"), "{e}");
     }
 
     #[test]

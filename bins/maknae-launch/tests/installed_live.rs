@@ -364,7 +364,7 @@ async fn a_launch_through_maknae_proxy_reaches_the_registry() {
     let (host, port) = registry.rsplit_once(':').unwrap();
     let script = format!(
         "curl -sS -k -i --http1.1 --max-time 30 -x \"$HTTPS_PROXY\" https://{registry}/v2/ > through 2> through.err; \
-        echo $? > rc; nc -w 3 {host} {port} < /dev/null 2> direct.err; echo $? > direct; exit 0"
+        echo $? > rc; curl -sv -o /dev/null --connect-timeout 3 --max-time 5 http://{host}:{port}/ < /dev/null 2> direct.err; echo $? > direct; exit 0"
     );
     let mut launch = Launch::new(&input("MAKNAE_828_IMAGE"), VIA_PROXY, &script);
     MaknaeSecretBytes::new(Zeroizing::new(TOOL_IDENTITY.as_bytes().to_vec()))
@@ -1073,10 +1073,6 @@ mod rootful {
             .unwrap_or_else(|| panic!("no {field} in {status}"))
     }
 
-    fn refused_here(said: &str) -> bool {
-        !matches!(said.trim(), "" | "0" | "126" | "127")
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
     async fn rootful_tool_runs_as_the_caller() {
@@ -1125,20 +1121,25 @@ mod rootful {
         let lan = input("MAKNAE_845_LAN");
         let registry = input("MAKNAE_845_REGISTRY");
         let (_, port) = registry.rsplit_once(':').unwrap();
+        let (_witness, witness) = common::host_witness();
         for via in [VIA_NONE, VIA_PROXY] {
             let script = format!(
-                "nc -w 3 {lan} {port} < /dev/null 2> lan.err; echo $? > lan; \
-                 nc -w 3 {lan} 22 < /dev/null 2> ssh.err; echo $? > ssh; \
-                 nc -w 3 127.0.0.1 9797 < /dev/null 2> proxy.err; echo $? > proxy; exit 0"
+                "{CONNECTS}command -v curl > /dev/null || exit 9; \
+                 for t in lan:{lan}:{port} ssh:{lan}:22 proxy:127.0.0.1:9797 witness:{witness}; do \
+                 connects ${{t#*:}} && echo open > ${{t%%:*}}; done; exit 0",
+                CONNECTS = common::CONNECTS,
             );
             let (exit, ran) = RLaunch::new(via, &script).run().await;
-            assert_eq!(exit, LaunchExit::Code(0), "{via}");
-            for name in ["lan", "ssh", "proxy"] {
-                let said = ran.out(name);
-                assert!(
-                    refused_here(&said),
-                    "{via}: {name} was reached or never tried: {said:?} {}",
-                    ran.out(&format!("{name}.err"))
+            assert_eq!(
+                exit,
+                LaunchExit::Code(0),
+                "{via}: 9 means the image has no curl"
+            );
+            for name in ["lan", "ssh", "proxy", "witness"] {
+                assert_eq!(
+                    ran.out(name),
+                    "",
+                    "{via}: {name} is reachable from the container"
                 );
             }
         }

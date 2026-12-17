@@ -428,6 +428,11 @@ pub(crate) mod tests {
             self.calls.borrow().clone()
         }
 
+        #[cfg(not(target_os = "macos"))]
+        pub(crate) fn refuse(&self, call: &str) {
+            self.refuse.borrow_mut().insert(call.into());
+        }
+
         pub(crate) fn refusing(self, call: &str) -> Self {
             self.refuse.borrow_mut().insert(call.into());
             self
