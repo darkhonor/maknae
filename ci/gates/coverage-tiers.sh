@@ -764,6 +764,10 @@ print("\n".join(sorted(crates)))' "$compiled_file" 2>/dev/null)"; }; then
         fail "cannot select native syscall mutants"; continue
       fi
       extra_mutants_flags+=(--exclude-re "$native_exclusion")
+      # cargo-mutants 27 matches --exclude-re against a struct-field deletion without its file.
+      while IFS= read -r inactive; do
+        extra_mutants_flags+=(--exclude "$inactive")
+      done < <(tr '|' '\n' <<<"$native_exclusion" | sed -nE 's/^\^([^:^]+):$/\1/p' | sed 's/\\\././g')
     fi
     run_env=(-u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR -u CARGO_BUILD_BUILD_DIR)
     if [ "$cname" = "maknae-io" ]; then

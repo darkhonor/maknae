@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Native filters checked against cargo-mutants' actual source inventory."""
 import importlib.util
+import platform
 from pathlib import Path
 import re
 import subprocess
@@ -89,7 +90,7 @@ class PlatformSelection(unittest.TestCase):
         linux, darwin = self.exclusion("Linux"), self.exclusion("Darwin")
         macos_file = [m for m in SYS_INVENTORY if m.startswith("crates/maknae-sys/src/macos.rs:")]
         linux_files = ("crates/maknae-sys/src/linux.rs:", "crates/maknae-sys/src/confine.rs:",
-                       "crates/maknae-sys/src/peersec.rs:")
+                       "crates/maknae-sys/src/peersec.rs:", "crates/maknae-sys/src/spawn.rs:")
         linux_file = [m for m in SYS_INVENTORY if m.startswith(linux_files)]
         portable = [m for m in SYS_INVENTORY
                     if m.startswith(("crates/maknae-sys/src/reply.rs:", "crates/maknae-sys/src/flags.rs:",
@@ -106,7 +107,7 @@ class PlatformSelection(unittest.TestCase):
         for mutant in linux_file:
             self.assertRegex(mutant, darwin)
             self.assertNotRegex(mutant, linux)
-            self.assertNotRegex(re.sub(r"src/(linux|confine|peersec)\.rs:", "src/other.rs:", mutant), darwin)
+            self.assertNotRegex(re.sub(r"src/(linux|confine|peersec|spawn)\.rs:", "src/other.rs:", mutant), darwin)
         root_only = [m for m in portable if any(re.search(alt, m) for alt in PLATFORMS_ROOT_ONLY["macos"])]
         self.assertEqual([m.split(": ", 1)[1] for m in root_only],
                          ["replace is_append_only -> io::Result<bool> with Ok(false)"])
@@ -123,6 +124,20 @@ class PlatformSelection(unittest.TestCase):
             matched = [m for lines in CRATE_INVENTORY.values() for m in lines if re.search(alt, m)]
             self.assertEqual(len(matched), 1, alt)
             self.assertNotRegex(matched[0], self.exclusion("Linux"))
+
+    def test_the_gates_flags_leave_no_mutant_in_an_inactive_file_on_this_host(self):
+        host = next(p for p, u in platform_gated.UNAME.items() if u == platform.system())
+        regex = self.exclusion(platform.system())
+        files = sorted(m.group(1).replace("\\.", ".") for alt in regex.split("|")
+                       if (m := re.fullmatch(r"\^([^:^]+):", alt)))
+        self.assertEqual(set(files), platform_gated.filter_lists(ROOT)[host][1])
+        flags = ["--exclude-re", regex] + [a for f in files for a in ("--exclude", f)]
+        for crate in FILTERED:
+            listed = subprocess.check_output(["cargo", "mutants", "--no-config", "-p", crate, "--list", *flags],
+                                             cwd=ROOT, text=True).splitlines()
+            self.assertTrue(listed, crate)
+            leaked = [m for m in listed if m.split(":", 1)[0] in files]
+            self.assertEqual(leaked, [], crate)
 
     def test_unknown_fails(self):
         result = subprocess.run(["bash", str(SCRIPT), "Plan9"], text=True, capture_output=True)
