@@ -258,12 +258,12 @@ pub const STATE_RECORDS: [&str; 4] = [
 ];
 
 fn remove_state(mut held: Placement) -> WipeReport {
-    let mut report = held.clear(&STATE_RECORDS);
-    let removed = held.remove();
-    report.files += removed.files;
-    report.dirs += removed.dirs;
-    report.failed.extend(removed.failed);
-    report
+    let mut failed = held.clear(&STATE_RECORDS).failed;
+    failed.extend(held.remove().failed);
+    WipeReport {
+        failed,
+        ..WipeReport::default()
+    }
 }
 
 /// Clears each child of `dir`; one `kept` holds loses only what [`KEPT_CLEARED`] names.
@@ -1173,6 +1173,22 @@ mod tests {
             "a store the sweep could not list is kept"
         );
         assert!(!run.join("env").exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_state_record_that_cannot_be_zeroed_is_warned_of() {
+        let p = planted();
+        let at = p.uid_state("people").join("launches").join(INV);
+        let record = at.join("root/db.sql");
+        std::fs::write(&record, b"GH_TOKEN=sentinel-845-record").unwrap();
+        let link = p.at.join("db-link");
+        std::fs::hard_link(&record, &link).unwrap();
+        let launches = RecordingCgroup::new("l");
+        let warnings = sweep(&answering(), &launches, &p.trees(Audience::People), &dirs()).await;
+        let want = format!("{at:?} was not wholly removed; left: ");
+        let state: Vec<&String> = warnings.iter().filter(|w| w.starts_with(&want)).collect();
+        assert_eq!(state.len(), 1, "{warnings:?}");
+        assert!(state[0].contains("root/db.sql"), "{}", state[0]);
     }
 
     #[tokio::test(start_paused = true)]

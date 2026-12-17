@@ -746,6 +746,21 @@ mod tests {
     }
 
     #[test]
+    fn a_uids_lookup_slots_are_counted_until_its_last_is_freed() {
+        let per_uid = Arc::<PerUid>::default();
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let first = per_uid.take(ANN, deadline).unwrap();
+        let rest: Vec<UidSlot> = (1..LOOKUPS_IN_FLIGHT_PER_UID)
+            .map(|_| per_uid.take(ANN, deadline).unwrap())
+            .collect();
+        drop(first);
+        let count = || per_uid.held.lock().unwrap().get(&ANN).copied();
+        assert_eq!(count(), Some(LOOKUPS_IN_FLIGHT_PER_UID - 1));
+        drop(rest);
+        assert_eq!(count(), None);
+    }
+
+    #[test]
     fn one_uid_at_its_lookups_in_flight_waits_for_its_own_and_another_uid_still_looks_up() {
         struct Split(Fake, Fake);
         impl Split {
