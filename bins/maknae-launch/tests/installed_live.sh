@@ -370,6 +370,7 @@ down() {
 r_state=/var/lib/installed-live-845
 r_libexec=/usr/local/libexec/installed-live-845
 r_run=/run/installed-live-845
+r_exec_log=/run/maknae-tool-run/installed-live-845.exec
 r_person="${MAKNAE_845_PERSON:-byeori}"
 r_agent=hobi
 r_other=t845o
@@ -388,6 +389,18 @@ r_podman() { podman --root "$r_state/store" --runroot "$r_state/runroot" --tmpdi
 r_anchor() { if el; then echo /etc/pki/ca-trust/source/anchors/installed-live-845.pem; else echo /usr/local/share/ca-certificates/installed-live-845.crt; fi; }
 r_update_trust() { if el; then update-ca-trust; else update-ca-certificates >/dev/null; fi; }
 r_runner() { case "$1" in people) echo maknae-tool-run.service ;; agents) echo maknae-tool-run-agent.service ;; *) die "no audience $1" ;; esac; }
+
+# Logs each podman and cosign the runner starts, with the cgroup it runs in, then runs it.
+r_exec_watch() {
+  cat <<WATCH
+#!/bin/sh
+n="\${0##*/}"
+line="\$(sed -n 's/^0:://p' /proc/self/cgroup)	\$n"
+for a in "\$@"; do line="\$line \$a"; done
+printf '%s\\n' "\$line" >>$r_exec_log
+exec "$r_libexec/real-\$n" "\$@"
+WATCH
+}
 
 r_observe() {
   cat <<OBS
@@ -534,47 +547,7 @@ except OSError as e:
         echo "$k swap_max $(cat "$cg/memory.swap.max")"
       done
     done ;;
-  watch)
-    unit="$(aud "$2")"; num "$3"
-    main="$(systemctl show -p MainPID --value "$unit")"; num "$main"; [ "$main" != 0 ] || fail "$unit is not running"
-    /usr/bin/python3 -c '
-import os, sys, time
-main, until = sys.argv[1], time.monotonic() + int(sys.argv[2])
-seen = set()
-def read(p, f):
-    try:
-        with open("/proc/%s/%s" % (p, f), "rb") as h:
-            return h.read()
-    except OSError:
-        return None
-while time.monotonic() < until:
-    parent = {}
-    for p in os.listdir("/proc"):
-        if p.isdigit():
-            stat = read(p, "stat")
-            if stat:
-                parent[p] = stat.rsplit(b")", 1)[1].split()[1].decode()
-    for p in parent:
-        q, chain = p, 0
-        while q in parent and q != main and chain < 64:
-            q, chain = parent[q], chain + 1
-        if q != main or p == main:
-            continue
-        comm = (read(p, "comm") or b"").decode(errors="replace").strip()
-        if not comm or comm.startswith("maknae-tool-r") or (p, comm) in seen:
-            continue
-        cg = read(p, "cgroup")
-        if cg is None:
-            continue
-        cg = next((l[3:] for l in cg.decode(errors="replace").splitlines() if l.startswith("0::")), "?")
-        args = (read(p, "cmdline") or b"").replace(b"\0", b" ").decode(errors="replace")
-        status = (read(p, "status") or b"").decode(errors="replace")
-        rss = next((l.split()[1] for l in status.splitlines() if l.startswith("VmRSS:")), "0")
-        threads = next((l.split()[1] for l in status.splitlines() if l.startswith("Threads:")), "0")
-        seen.add((p, comm))
-        print("%s\t%s\t%s\t%s\t%s" % (cg, comm, rss, threads, args), flush=True)
-    time.sleep(0.01)
-' "$main" "$3" ;;
+  execlog) cat /run/maknae-tool-run/installed-live-845.exec ;;
   helper-swap)
     aud "$2" >/dev/null; cg="$(helper_cg "$2")"; [ -n "$cg" ] || fail "the $2 helper has no cgroup"
     cat "/sys/fs/cgroup$cg/memory.swap.max" ;;
@@ -631,6 +604,9 @@ r_up() {
   install -m 0755 "$bin" "$r_libexec/kernel"
   install -m 0755 "$bin" "$r_libexec/direct"
   r_observe >"$r_libexec/observe"; chmod 0755 "$r_libexec/observe"
+  install -m 0755 /usr/bin/podman "$r_libexec/real-podman"
+  install -m 0755 /usr/bin/cosign "$r_libexec/real-cosign"
+  r_exec_watch >"$r_libexec/exec-watch"; chmod 0755 "$r_libexec/exec-watch"
   r_podman pull -q "$registry_image" >/dev/null
   r_podman pull -q "$curl_image" >/dev/null
   c="$(r_podman create -q "$registry_image")"
@@ -642,6 +618,8 @@ r_up() {
     restorecon -R "$r_libexec"
     chcon -t maknaed_exec_t "$r_libexec/kernel"
     chcon -t maknae_launch_exec_t "$r_libexec/direct"
+    chcon --reference=/usr/bin/podman "$r_libexec/real-podman"
+    chcon --reference="$(readlink -f /usr/bin/cosign)" "$r_libexec/real-cosign"
     if systemctl is-active --quiet fapolicyd; then
       fapolicyd-cli --file add "$r_libexec" --trust-file installed-live-845 && fapolicyd-cli --update
       touch "$r_state/fapolicyd"
@@ -752,6 +730,16 @@ r_up() {
   for u in maknae-tool-run.socket maknae-tool-run-agent.socket; do
     systemctl -q is-active "$u" || echo "$u" >>"$r_state/sockets-started"
   done
+  for u in maknae-tool-run.service maknae-tool-run-agent.service; do
+    [ -d "/etc/systemd/system/$u.d" ] || { install -d -m 0755 "/etc/systemd/system/$u.d"; echo "$u" >>"$r_state/runner-dropin-dirs"; }
+    printf '[Service]\nBindReadOnlyPaths=%s:/usr/bin/podman %s:/usr/bin/cosign\n' "$r_libexec/exec-watch" "$r_libexec/exec-watch" \
+      >"/etc/systemd/system/$u.d/installed-live-845.conf"
+  done
+  touch "$r_state/runner-dropin"
+  systemctl daemon-reload
+  install -d -m 0755 /run/maknae-tool-run
+  install -m 0600 /dev/null "$r_exec_log"
+  if el; then restorecon "$r_exec_log"; fi
   systemctl start maknae-tool-run.socket maknae-tool-run-agent.socket
   if [ ! -d "/etc/systemd/system/maknae-launch@$uid.service.d" ]; then
     install -d -m 0755 "/etc/systemd/system/maknae-launch@$uid.service.d"
@@ -839,6 +827,12 @@ r_down() {
     done
   fi
   systemctl stop maknae-tool-run.service maknae-tool-run-agent.service 2>/dev/null || :
+  if [ -f "$r_state/runner-dropin" ]; then
+    rm -f /etc/systemd/system/maknae-tool-run.service.d/installed-live-845.conf /etc/systemd/system/maknae-tool-run-agent.service.d/installed-live-845.conf
+    [ -f "$r_state/runner-dropin-dirs" ] && { while IFS= read -r u; do rmdir "/etc/systemd/system/$u.d" || :; done <"$r_state/runner-dropin-dirs"; }
+    systemctl daemon-reload
+  fi
+  rm -f "$r_exec_log"
   [ -f "$r_state/sockets-started" ] && { xargs -r systemctl stop <"$r_state/sockets-started" || :; }
   if el; then restorecon -RF /etc/maknae "$site" 2>/dev/null || :; fi
   [ -f "$r_state/fapolicyd" ] && { fapolicyd-cli --file delete "$r_libexec" --trust-file installed-live-845 || :; rm -f /etc/fapolicyd/trust.d/installed-live-845; fapolicyd-cli --update || :; }

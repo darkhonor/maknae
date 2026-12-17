@@ -1503,84 +1503,80 @@ mod rootful {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
-    async fn every_process_the_runner_starts_for_a_launch_is_in_the_launchs_cgroup() {
+    async fn every_podman_and_cosign_the_runner_starts_runs_in_its_cgroup() {
         let c = caller();
         let (exit, _) = RLaunch::plain("exit 0").run().await;
         assert_eq!(exit, LaunchExit::Code(0), "the runner is up");
-        let aud = c.aud.name();
-        let watch = std::thread::spawn(move || observe(&["watch", aud, "25"]));
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before = observe(&["execlog"]).lines().count();
         let (mut h, launched, ran) = RLaunch::new(VIA_PROXY, "touch running; exec sleep 600")
             .start()
             .await;
         ran.wait_for("running").await;
-        tokio::time::sleep(Duration::from_secs(3)).await;
         h.stop_all().await;
         assert_eq!(ended(launched).await, LaunchExit::Stopped);
         let (exit, exited) = RLaunch::plain("exit 3").run().await;
         assert_eq!(exit, LaunchExit::Code(3));
-        let seen = watch.join().unwrap();
-        eprintln!("the runner's children:\n{seen}");
-        let launch = format!("/launches/{}/{}/", c.uid, ran.hex());
-        let rows: Vec<Vec<&str>> = seen
+        let log = observe(&["execlog"]);
+        let rows: Vec<(&str, &str)> = log
             .lines()
-            .map(|l| l.split('\t').collect::<Vec<_>>())
-            .filter(|r| !r[4].starts_with("/usr/libexec/maknae/maknae-tool-run "))
+            .skip(before)
+            .map(|l| {
+                l.split_once('\t')
+                    .unwrap_or_else(|| panic!("not a row: {l:?}"))
+            })
             .collect();
-        let other = format!("/launches/{}/{}/", c.uid, exited.hex());
-        let leaf = |row: &Vec<&str>| row[0].split_once(&launch).map(|(_, l)| l.to_owned());
-        let pulls: Vec<_> = rows
-            .iter()
-            .filter(|r| r[4].contains(" pull ") && r[4].contains(&format!("/{}/images", c.uid)))
-            .collect();
-        assert!(
-            pulls.iter().any(|r| r[4].contains(&ran.hex())),
-            "no pull of the launch was seen"
+        eprintln!(
+            "the runner's podman and cosign:\n{}",
+            log.lines().skip(before).collect::<Vec<_>>().join("\n")
         );
-        let attach: Vec<_> = rows
-            .iter()
-            .filter(|r| r[4].contains(" start --attach ") && r[4].contains(&ran.hex()))
-            .collect();
-        assert!(!attach.is_empty(), "no podman start --attach was seen");
-        let teardown = |r: &Vec<&str>| {
-            [ran.hex(), exited.hex()]
-                .iter()
-                .any(|h| r[4].contains(h.as_str()))
-                && (r[4].contains(" rm --force ") || r[4].contains(" {{.State.Status}} "))
-        };
-        let removals: Vec<_> = rows.iter().filter(|r| teardown(r)).collect();
+        let (one, two) = (ran.hex(), exited.hex());
+        let teardown =
+            |cmd: &str| cmd.contains(" rm --force ") || cmd.contains(" {{.State.Status}} ");
         for (h, what) in [
-            (ran.hex(), " rm --force "),
-            (exited.hex(), " rm --force "),
-            (exited.hex(), " {{.State.Status}} "),
+            (&one, " rm --force "),
+            (&two, " rm --force "),
+            (&two, " {{.State.Status}} "),
+            (&one, " pull "),
+            (&one, " start --attach "),
         ] {
             assert!(
-                removals
-                    .iter()
-                    .any(|r| r[4].contains(&h) && r[4].contains(what)),
-                "no{what}of launch {h} was seen"
+                rows.iter()
+                    .any(|(_, cmd)| cmd.contains(h.as_str()) && cmd.contains(what)),
+                "no podman{what}of launch {h} was logged"
             );
         }
-        for row in &removals {
-            assert!(row[0].ends_with("/runner"), "{row:?}");
-        }
+        assert!(
+            rows.iter().any(|(_, cmd)| cmd.starts_with("cosign ")),
+            "no cosign was logged"
+        );
         let uid = format!("/launches/{}/", c.uid);
-        for row in rows.iter().filter(|r| !teardown(r)) {
-            let inside = match (row[4].contains(&ran.hex()), row[4].contains(&exited.hex())) {
-                (true, _) => leaf(row).is_some(),
-                (_, true) => row[0].contains(&other),
-                _ => row[0].contains(&uid),
+        for (cg, cmd) in &rows {
+            let inv = [&one, &two].into_iter().find(|h| cmd.contains(h.as_str()));
+            let leaf = inv.and_then(|h| cg.split_once(&format!("{uid}{h}/")).map(|(_, l)| l));
+            let want = match (cmd.split(' ').next(), inv) {
+                (_, _) if teardown(cmd) => {
+                    assert!(cg.ends_with("/runner"), "{cmd} runs in {cg}");
+                    continue;
+                }
+                (Some("cosign"), _) => {
+                    assert!(
+                        cg.contains(&uid) && cg.ends_with("/pull"),
+                        "{cmd} runs in {cg}"
+                    );
+                    continue;
+                }
+                (_, None) => {
+                    assert!(cg.contains(&uid), "{cmd} runs in {cg}");
+                    continue;
+                }
+                _ if cmd.contains(" pull ") => Some("pull"),
+                _ if cmd.contains(" start --attach ") => Some("podman"),
+                _ => None,
             };
-            assert!(inside, "{} ({}) runs in {}", row[1], row[4], row[0]);
-        }
-        for row in &pulls {
-            let at = row[0]
-                .split_once(&launch)
-                .or_else(|| row[0].split_once(&other));
-            assert_eq!(at.map(|(_, l)| l), Some("pull"), "{row:?}");
-        }
-        for row in &attach {
-            assert_eq!(leaf(row).as_deref(), Some("podman"), "{row:?}");
+            assert!(leaf.is_some(), "{cmd} runs in {cg}, outside its launch");
+            if let Some(want) = want {
+                assert_eq!(leaf, Some(want), "{cmd} runs in {cg}");
+            }
         }
         ran.assert_gone();
     }
