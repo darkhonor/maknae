@@ -5010,6 +5010,70 @@ pub(crate) mod tests {
     ];
 
     #[cfg(not(target_os = "macos"))]
+    const NO_ACCOUNT_UID: u32 = 2_147_000_123;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn uid_holder_names_the_agent_that_has_the_uid() {
+        let others = vec![("jin".to_string(), 989), ("tae".to_string(), 990)];
+        assert_eq!(
+            uid_holder(990, &others, Ok(Some("alice".into()))),
+            UidHolder::Agent("tae".into())
+        );
+        assert_eq!(uid_holder(991, &others, Ok(None)), UidHolder::Free);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn other_agents_reads_the_records_and_an_unreadable_one_keeps_the_uid_recorded() {
+        let (d, agents) = scratch_anchor("other-agents");
+        for (id, uid) in [("hobi", 990), ("jin", 991)] {
+            std::fs::create_dir(d.join(id)).unwrap();
+            let mut r = record();
+            r.agent_id = id.into();
+            r.uid = uid;
+            write_0640(
+                &d.join(id).join(maknae_config::ENROLLMENT_FILE),
+                &r.to_yaml(),
+            );
+        }
+        let got = other_agents(&agents, &hobi_id(), 610);
+        if running_as_root() {
+            assert_eq!(got.unwrap(), vec![("jin".to_string(), 991)]);
+        } else {
+            assert!(
+                matches!(
+                    &got,
+                    Err(EnrollError::AgentOldUidLeft {
+                        uid: 610,
+                        holder: UidHolder::Unknown(_),
+                        ..
+                    })
+                ),
+                "{got:?}"
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_real_retire_deletes_the_fence_table_of_a_uid_no_one_holds() {
+        let ([d, _p], ops, host) = real_ops_with("real-retire");
+        std::fs::create_dir(d.join("hobi")).unwrap();
+        assert_eq!(maknae_io::user_by_uid(NO_ACCOUNT_UID).unwrap(), None);
+        ops.retire_uid(
+            &hobi_id(),
+            &agent_access::Account {
+                name: "hobi-svc".into(),
+                uid: NO_ACCOUNT_UID,
+            },
+        )
+        .unwrap();
+        let stop = format!("/usr/bin/systemctl stop | user@{NO_ACCOUNT_UID}.service");
+        assert!(host.calls().contains(&stop), "{:?}", host.calls());
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_free_old_uid_loses_every_grant_and_its_fence_table() {
         let (d, got, calls) = retired_on("retire-free", &[], Ok(None), |_| None);

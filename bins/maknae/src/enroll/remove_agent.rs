@@ -1478,6 +1478,30 @@ mod tests {
     }
 
     #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_real_removal_deletes_the_fence_table_of_a_retired_uid_no_one_holds() {
+        use super::super::agent::tests::{scratch_anchor, unreachable_vault};
+        let (agents_dir, agents) = scratch_anchor("rm-retire-agents");
+        let (_private_dir, private) = scratch_anchor("rm-retire-private");
+        let host = std::rc::Rc::new(agent_access::tests::FakeHost::default());
+        let ops = RealRemoveOps {
+            vault: unreachable_vault("rm-retire", private),
+            agents,
+            root: agents_dir.to_path_buf(),
+            runner: Box::new(host.clone()),
+            owner: None,
+            units: no_units(),
+            units_owner: nix::unistd::geteuid().as_raw(),
+        };
+        std::fs::create_dir(agents_dir.join("hobi")).unwrap();
+        let uid = 2_147_000_123;
+        assert_eq!(maknae_io::user_by_uid(uid).unwrap(), None);
+        ops.retire_uid(&hobi(), uid).unwrap();
+        let stop = format!("/usr/bin/systemctl stop | user@{uid}.service");
+        assert!(host.calls().contains(&stop), "{:?}", host.calls());
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn sealed_leaf() -> PathBuf {
         PathBuf::from(super::super::agent::cred_path(&hobi()).file_name().unwrap())
     }
