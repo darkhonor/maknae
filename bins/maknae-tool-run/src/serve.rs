@@ -1494,7 +1494,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn five_of_one_uids_launches_awaiting_admission_are_all_admitted() {
+    async fn five_of_one_uids_launches_awaiting_admission_all_reach_admission() {
         static HELD: AtomicUsize = AtomicUsize::new(0);
         let (release, held) = mpsc::channel::<()>();
         let held = Arc::new(Mutex::new(held));

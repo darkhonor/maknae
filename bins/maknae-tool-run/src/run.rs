@@ -197,21 +197,20 @@ impl Trees {
     }
 }
 
-fn uids(dir: &Path) -> Vec<(u32, PathBuf)> {
-    let Ok(anchor) = maknae_io::open_anchor(dir, root_owned(), StrategyPref::Auto) else {
-        return Vec::new();
-    };
-    let Ok(entries) = anchor.enumerate(Path::new(""), None) else {
-        return Vec::new();
-    };
-    entries
+fn uids(dir: &Path) -> Result<Vec<(u32, PathBuf)>, String> {
+    let anchor = maknae_io::open_anchor(dir, root_owned(), StrategyPref::Auto)
+        .map_err(|e| format!("{} cannot be swept: {e}", dir.display()))?;
+    let entries = anchor
+        .enumerate(Path::new(""), None)
+        .map_err(|e| format!("{} cannot be listed: {e}", dir.display()))?;
+    Ok(entries
         .value
         .into_iter()
         .filter_map(|e| {
             let uid = e.name.to_str()?.parse::<u32>().ok()?;
             Some((uid, dir.join(&e.name)))
         })
-        .collect()
+        .collect())
 }
 
 fn children(dir: &Path) -> Result<(Anchor, Vec<String>), String> {
@@ -229,9 +228,7 @@ fn children(dir: &Path) -> Result<(Anchor, Vec<String>), String> {
 }
 
 /// The launches of one uid whose stores the sweep keeps.
-#[derive(Default)]
 enum Kept {
-    #[default]
     None,
     Named(BTreeSet<String>),
     /// The uid's launches could not be listed, so every one of its launch directories is kept.
@@ -380,7 +377,14 @@ pub async fn sweep(
     let killed: Vec<&dyn CgroupOps> = stray.iter().map(|c| &**c).collect();
     drained(&killed).await;
     let mut kept: BTreeMap<u32, Kept> = BTreeMap::new();
-    for (uid, uid_state) in uids(&trees.state_path) {
+    let (state_uids, state_listed) = match uids(&trees.state_path) {
+        Ok(found) => (found, true),
+        Err(why) => {
+            warnings.push(why);
+            (Vec::new(), false)
+        }
+    };
+    for (uid, uid_state) in state_uids {
         let uid_run = trees.run_path.join(uid.to_string());
         let launches_dir = uid_state.join(boot::LAUNCHES);
         let names = match children(&launches_dir) {
@@ -410,9 +414,17 @@ pub async fn sweep(
         );
         kept.insert(uid, Kept::Named(uid_kept));
     }
-    for (uid, uid_run) in uids(&trees.run_path) {
-        let uid_kept = kept.remove(&uid).unwrap_or_default();
-        clear_children(&uid_run, &uid_kept, Placement::wipe, &mut warnings);
+    match uids(&trees.run_path) {
+        Ok(run_uids) => {
+            for (uid, uid_run) in run_uids {
+                let uid_kept = kept.remove(&uid).unwrap_or(match state_listed {
+                    true => Kept::None,
+                    false => Kept::All,
+                });
+                clear_children(&uid_run, &uid_kept, Placement::wipe, &mut warnings);
+            }
+        }
+        Err(why) => warnings.push(why),
     }
     for cgroup in &stray {
         if let Err(e) = cgroup.remove_subtree() {
@@ -1173,6 +1185,47 @@ mod tests {
             "a store the sweep could not list is kept"
         );
         assert!(!run.join("env").exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_audience_whose_state_cannot_be_listed_keeps_every_runroot() {
+        let p = planted();
+        let people = p.state.join("people");
+        let trees = p.trees(Audience::People);
+        std::fs::set_permissions(&people, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let exec = answering();
+        let launches = RecordingCgroup::new("l");
+        let warnings = sweep(&exec, &launches, &trees, &dirs()).await;
+        std::fs::set_permissions(&people, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(exec.calls().is_empty(), "{:?}", exec.calls());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(&format!("{} cannot be swept: ", people.display())),
+            "{}",
+            warnings[0]
+        );
+        let run = p.uid_run("people").join(INV);
+        assert!(run.join("runroot").exists(), "{run:?} lost its runroot");
+        assert!(!run.join("env").exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_audience_whose_run_tree_cannot_be_listed_is_warned_of() {
+        let p = planted();
+        let people = p.run.join("people");
+        let trees = p.trees(Audience::People);
+        std::fs::set_permissions(&people, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let launches = RecordingCgroup::new("l");
+        let warnings = sweep(&answering(), &launches, &trees, &dirs()).await;
+        std::fs::set_permissions(&people, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| w.starts_with(&format!("{} cannot be swept: ", people.display())))
+                .count(),
+            1,
+            "{warnings:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
