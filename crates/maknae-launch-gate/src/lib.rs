@@ -19,7 +19,7 @@ pub use records::STOP_RECORDS_MAX;
 pub const MAX_CONCURRENT_LAUNCHES: usize = 16;
 
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
-use maknae_proto::launch_wire::LaunchRefusalCode;
+use maknae_proto::launch_wire::{LaunchRefusalCode, OutputStream};
 use maknae_proto::{InvocationId, TaskId, WireObligation};
 use std::future::Future;
 use std::os::fd::OwnedFd;
@@ -61,6 +61,73 @@ pub enum LaunchExit {
     NotStarted(LaunchRefusalCode),
 }
 
+/// What the front end keeps of a tool's stdout and stderr, in total at most [`TOOL_OUTPUT_MAX`];
+/// `cut` says bytes past that were dropped.
+pub const TOOL_OUTPUT_MAX: usize = 1 << 20;
+
+#[derive(PartialEq, Eq)]
+pub struct ToolOutput {
+    pub stdout: Zeroizing<Vec<u8>>,
+    pub stderr: Zeroizing<Vec<u8>>,
+    pub cut: bool,
+}
+
+impl ToolOutput {
+    pub fn empty() -> Self {
+        Self {
+            stdout: Zeroizing::new(Vec::new()),
+            stderr: Zeroizing::new(Vec::new()),
+            cut: false,
+        }
+    }
+
+    /// Both buffers allocated at [`TOOL_OUTPUT_MAX`], so [`ToolOutput::append`] never grows them.
+    pub fn preallocated() -> Self {
+        Self {
+            stdout: Zeroizing::new(Vec::with_capacity(TOOL_OUTPUT_MAX)),
+            stderr: Zeroizing::new(Vec::with_capacity(TOOL_OUTPUT_MAX)),
+            cut: false,
+        }
+    }
+
+    /// Keeps what fits in [`TOOL_OUTPUT_MAX`] across both streams and sets `cut` for the rest.
+    pub fn append(&mut self, stream: OutputStream, chunk: &[u8]) {
+        let room = TOOL_OUTPUT_MAX.saturating_sub(self.stdout.len() + self.stderr.len());
+        let kept = chunk.len().min(room);
+        let into = match stream {
+            OutputStream::Stdout => &mut self.stdout,
+            OutputStream::Stderr => &mut self.stderr,
+        };
+        into.extend_from_slice(&chunk[..kept]);
+        self.cut |= kept < chunk.len();
+    }
+}
+
+impl std::fmt::Debug for ToolOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolOutput")
+            .field("stdout", &format_args!("<{} bytes>", self.stdout.len()))
+            .field("stderr", &format_args!("<{} bytes>", self.stderr.len()))
+            .field("cut", &self.cut)
+            .finish()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LaunchEnd {
+    pub exit: LaunchExit,
+    pub output: ToolOutput,
+}
+
+impl From<LaunchExit> for LaunchEnd {
+    fn from(exit: LaunchExit) -> Self {
+        Self {
+            exit,
+            output: ToolOutput::empty(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchError {
     NoHelper,
@@ -68,21 +135,21 @@ pub enum LaunchError {
     Lost,
 }
 
-/// A launch the helper accepted; [`Launched::exit`] waits for how it ended.
+/// A launch the helper accepted; [`Launched::end`] waits for how it ended.
 #[derive(Debug)]
 pub struct Launched {
     pub invocation: InvocationId,
-    exit: oneshot::Receiver<LaunchExit>,
+    end: oneshot::Receiver<LaunchEnd>,
 }
 
 impl Launched {
-    pub fn new(invocation: InvocationId, exit: oneshot::Receiver<LaunchExit>) -> Self {
-        Self { invocation, exit }
+    pub fn new(invocation: InvocationId, end: oneshot::Receiver<LaunchEnd>) -> Self {
+        Self { invocation, end }
     }
 
     /// `Lost` when the helper dropped the launch without saying how it ended.
-    pub async fn exit(self) -> Result<LaunchExit, LaunchError> {
-        self.exit.await.map_err(|_| LaunchError::Lost)
+    pub async fn end(self) -> Result<LaunchEnd, LaunchError> {
+        self.end.await.map_err(|_| LaunchError::Lost)
     }
 }
 
@@ -139,19 +206,35 @@ mod tests {
         drop(tx);
         let gone = Launched::new(InvocationId([3; 16]), rx);
         assert_eq!(gone.invocation, InvocationId([3; 16]));
-        assert_eq!(gone.exit().await, Err(LaunchError::Lost));
+        assert_eq!(gone.end().await, Err(LaunchError::Lost));
         for exit in [
             LaunchExit::Code(4),
             LaunchExit::Stopped,
             LaunchExit::NotStarted(LaunchRefusalCode::Mount),
         ] {
             let (tx, rx) = oneshot::channel();
-            tx.send(exit).unwrap();
+            tx.send(exit.into()).unwrap();
             assert_eq!(
-                Launched::new(InvocationId([3; 16]), rx).exit().await,
-                Ok(exit)
+                Launched::new(InvocationId([3; 16]), rx).end().await,
+                Ok(exit.into())
             );
         }
+    }
+
+    #[test]
+    fn output_is_kept_up_to_one_cap_across_both_streams() {
+        let mut out = ToolOutput::preallocated();
+        let (so, se) = (out.stdout.as_ptr(), out.stderr.as_ptr());
+        out.append(OutputStream::Stdout, &vec![b'o'; TOOL_OUTPUT_MAX - 3]);
+        out.append(OutputStream::Stderr, b"ab");
+        assert!(!out.cut);
+        out.append(OutputStream::Stderr, b"cde");
+        assert!(out.cut);
+        assert_eq!(out.stderr.as_slice(), b"abc");
+        out.append(OutputStream::Stdout, b"x");
+        assert_eq!(out.stdout.len() + out.stderr.len(), TOOL_OUTPUT_MAX);
+        assert_eq!((out.stdout.as_ptr(), out.stderr.as_ptr()), (so, se));
+        assert!(!format!("{out:?}").contains("abc"));
     }
 
     #[test]

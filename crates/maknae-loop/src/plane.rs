@@ -2217,7 +2217,7 @@ mod tests {
         struct Recording {
             exit: Option<Result<LaunchExit, ()>>,
             exit_after: Option<(std::time::Duration, LaunchExit)>,
-            held: Vec<tokio::sync::oneshot::Sender<LaunchExit>>,
+            held: Vec<tokio::sync::oneshot::Sender<maknae_launch_gate::LaunchEnd>>,
             log: Arc<Mutex<Vec<String>>>,
             stop_alls: Arc<AtomicUsize>,
         }
@@ -2241,12 +2241,12 @@ mod tests {
                 if let Some((after, exit)) = self.exit_after {
                     tokio::spawn(async move {
                         tokio::time::sleep(after).await;
-                        let _ = tx.send(exit);
+                        let _ = tx.send(exit.into());
                     });
                     return Ok(Launched::new(id, rx));
                 }
                 match self.exit {
-                    Some(Ok(exit)) => tx.send(exit).unwrap(),
+                    Some(Ok(exit)) => tx.send(exit.into()).unwrap(),
                     Some(Err(())) => drop(tx),
                     None => self.held.push(tx),
                 }

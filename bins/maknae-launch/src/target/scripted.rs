@@ -45,7 +45,8 @@ pub(super) fn refusal(code: LaunchRefusalCode) -> TargetError {
         | LaunchRefusalCode::NoRuntime
         | LaunchRefusalCode::Busy
         | LaunchRefusalCode::Clock
-        | LaunchRefusalCode::Full => unreachable!("{code:?} is the gate's, not a target's"),
+        | LaunchRefusalCode::Full
+        | LaunchRefusalCode::Confine => unreachable!("{code:?} is the gate's, not a target's"),
     }
 }
 
@@ -99,10 +100,12 @@ impl Target for ScriptedTarget {
                 .unwrap_or_else(PoisonError::into_inner);
             match behaviour {
                 Behaviour::NotStarted(code) => Err(refusal(code)),
-                Behaviour::Exit(_) | Behaviour::Run => Ok(Box::new(Scripted {
-                    behaviour,
-                    kills: Arc::clone(&self.kills),
-                }) as Box<dyn Running>),
+                Behaviour::Exit(_) | Behaviour::Prints { .. } | Behaviour::Run => {
+                    Ok(Box::new(Scripted {
+                        behaviour,
+                        kills: Arc::clone(&self.kills),
+                    }) as Box<dyn Running>)
+                }
             }
         })
     }
@@ -112,7 +115,7 @@ impl Running for Scripted {
     fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>> {
         Box::pin(async move {
             match self.behaviour {
-                Behaviour::Exit(code) => Ok(code),
+                Behaviour::Exit(code) | Behaviour::Prints { code, .. } => Ok(code),
                 Behaviour::Run | Behaviour::NotStarted(_) => std::future::pending().await,
             }
         })

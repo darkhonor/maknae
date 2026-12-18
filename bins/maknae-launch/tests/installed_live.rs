@@ -253,7 +253,7 @@ impl Launch {
 
     async fn run(self) -> (LaunchExit, Ran) {
         let (_l, launched, ran) = self.start().await;
-        let exit = tokio::time::timeout(WAIT, launched.exit())
+        let exit = tokio::time::timeout(WAIT, maknae_launch_gate::suite::exit_only(launched))
             .await
             .expect("the launch ends within its bound")
             .expect("the launch has an exit");
@@ -425,7 +425,7 @@ async fn a_stop_ends_the_launch_and_cleans_up() {
     let cgroup = helper_cgroup().join(format!("{LAUNCH_CGROUP}{hex}"));
     assert!(cgroup.exists(), "{} while it runs", cgroup.display());
     l.stop_all().await;
-    let exit = tokio::time::timeout(WAIT, launched.exit())
+    let exit = tokio::time::timeout(WAIT, maknae_launch_gate::suite::exit_only(launched))
         .await
         .unwrap()
         .unwrap();
@@ -906,7 +906,7 @@ mod rootful {
     }
 
     async fn ended(launched: maknae_launch_gate::Launched) -> LaunchExit {
-        tokio::time::timeout(WAIT, launched.exit())
+        tokio::time::timeout(WAIT, maknae_launch_gate::suite::exit_only(launched))
             .await
             .expect("the launch ends within its bound")
             .expect("the launch has an exit")

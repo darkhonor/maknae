@@ -93,7 +93,7 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
     };
     let ended = tokio::select! {
         biased;
-        got = launched.exit() => Some(got),
+        got = launched.end() => Some(got.map(|end| end.exit)),
         () = stop_requested(stop) => None,
     };
     match ended {
@@ -297,7 +297,7 @@ mod tests {
         refuse: Option<LaunchError>,
         acknowledged: Option<Duration>,
         after: Option<(Duration, LaunchExit)>,
-        held: Vec<oneshot::Sender<LaunchExit>>,
+        held: Vec<oneshot::Sender<maknae_launch_gate::LaunchEnd>>,
         launched: Vec<InvocationId>,
         placed: Vec<Placed>,
         identities: Vec<(bool, bool)>,
@@ -359,12 +359,12 @@ mod tests {
             if let Some((after, exit)) = self.after {
                 tokio::spawn(async move {
                     tokio::time::sleep(after).await;
-                    let _ = tx.send(exit);
+                    let _ = tx.send(exit.into());
                 });
                 return Ok(Launched::new(id, rx));
             }
             match self.exit {
-                Some(Ok(exit)) => tx.send(exit).unwrap(),
+                Some(Ok(exit)) => tx.send(exit.into()).unwrap(),
                 Some(Err(_)) => drop(tx),
                 None => self.held.push(tx),
             }

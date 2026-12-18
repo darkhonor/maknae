@@ -224,9 +224,11 @@ impl Target for Forwarding {
                 }
                 (_, Some(e)) => return Err(refused(lost(e))),
                 (Some(LaunchDown::Accepted), None) => {}
-                (Some(LaunchDown::Exit { .. }) | None, None) => {
-                    return Err(refused("maknae-tool-run did not accept it".into()))
-                }
+                (
+                    Some(LaunchDown::Exit { .. } | LaunchDown::Output { .. } | LaunchDown::Cut)
+                    | None,
+                    None,
+                ) => return Err(refused("maknae-tool-run did not accept it".into())),
             }
             reading
                 .set_read_timeout(None)

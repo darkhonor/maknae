@@ -3,10 +3,11 @@
 use crate::launch::{LaunchError, LaunchExit, LaunchInputs, Launched, Launcher};
 use maknae_io::credential::LaunchCredentials;
 use maknae_io::Zeroizing;
-use maknae_launch_gate::invocation_of;
+use maknae_launch_gate::{invocation_of, LaunchEnd, ToolOutput};
 use maknae_proto::launch_wire::{
     decode_frame, encode_frame, frame_len, ControlDown, ControlUp, Framed, LaunchDown,
-    LaunchInputsWire, LaunchOpen, LaunchRefusalCode, WireExit, NO_WORKSPACE, WORKSPACE_ATTACHED,
+    LaunchInputsWire, LaunchOpen, LaunchRefusalCode, WireExit, NO_WORKSPACE, OUTPUT_CHUNK_MAX,
+    WORKSPACE_ATTACHED,
 };
 use maknae_proto::{Bytes, LaunchSeq, LauncherId, TaskId, WireObligation};
 use nix::errno::Errno;
@@ -189,7 +190,7 @@ impl Launcher for HelperLauncher {
             match reply {
                 Ok(Ok(LaunchDown::Accepted)) => {
                     let (tx, rx) = oneshot::channel();
-                    tokio::spawn(exit_of(stream, tx));
+                    tokio::spawn(end_of(stream, tx));
                     Ok(Launched::new(invocation, rx))
                 }
                 Ok(Ok(LaunchDown::Refused {
@@ -199,7 +200,11 @@ impl Launcher for HelperLauncher {
                     Err(LaunchError::Lost)
                 }
                 Ok(Ok(LaunchDown::Refused { .. })) => Err(LaunchError::Refused),
-                Ok(Ok(LaunchDown::Exit { .. }) | Err(_)) | Err(_) => Err(LaunchError::Lost),
+                Ok(
+                    Ok(LaunchDown::Exit { .. } | LaunchDown::Output { .. } | LaunchDown::Cut)
+                    | Err(_),
+                )
+                | Err(_) => Err(LaunchError::Lost),
             }
         }
     }
@@ -290,20 +295,28 @@ fn write_frames(
     }
 }
 
-async fn exit_of(mut stream: UnixStream, tx: oneshot::Sender<LaunchExit>) {
-    let exit = match read_async::<LaunchDown>(&mut stream).await {
-        Ok(LaunchDown::Exit {
-            exit: WireExit::Code(code),
-        }) => LaunchExit::Code(code),
-        Ok(LaunchDown::Exit {
-            exit: WireExit::Stopped,
-        }) => LaunchExit::Stopped,
-        Ok(LaunchDown::Exit {
-            exit: WireExit::NotStarted { code },
-        }) => LaunchExit::NotStarted(code),
-        Ok(LaunchDown::Accepted | LaunchDown::Refused { .. }) | Err(_) => return,
+async fn end_of(mut stream: UnixStream, tx: oneshot::Sender<LaunchEnd>) {
+    let mut output = ToolOutput::preallocated();
+    let exit = loop {
+        match read_async::<LaunchDown>(&mut stream).await {
+            Ok(LaunchDown::Output { stream, bytes }) if bytes.0.len() <= OUTPUT_CHUNK_MAX => {
+                output.append(stream, &bytes.0);
+            }
+            Ok(LaunchDown::Cut) => output.cut = true,
+            Ok(LaunchDown::Exit {
+                exit: WireExit::Code(code),
+            }) => break LaunchExit::Code(code),
+            Ok(LaunchDown::Exit {
+                exit: WireExit::Stopped,
+            }) => break LaunchExit::Stopped,
+            Ok(LaunchDown::Exit {
+                exit: WireExit::NotStarted { code },
+            }) => break LaunchExit::NotStarted(code),
+            Ok(LaunchDown::Accepted | LaunchDown::Refused { .. } | LaunchDown::Output { .. })
+            | Err(_) => return,
+        }
     };
-    let _ = tx.send(exit);
+    let _ = tx.send(LaunchEnd { exit, output });
 }
 
 pub(crate) async fn read_async<T: Framed>(stream: &mut UnixStream) -> io::Result<T> {
@@ -324,7 +337,8 @@ pub(crate) async fn write_async<T: Framed>(stream: &mut UnixStream, v: &T) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maknae_proto::launch_wire::CONTROL_FRAME_MAX;
+    use maknae_launch_gate::TOOL_OUTPUT_MAX;
+    use maknae_proto::launch_wire::{OutputStream, OUTPUT_FRAME_MAX};
     use maknae_proto::{InvocationId, WireAttr};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -678,7 +692,7 @@ mod tests {
         ] {
             let launched = launch(&mut l, signed(n)).await.unwrap();
             assert_eq!(launched.invocation, InvocationId([n; 16]));
-            assert_eq!(launched.exit().await, want, "{n}");
+            assert_eq!(launched.end().await.map(|e| e.exit), want, "{n}");
         }
         assert_eq!(
             launch(&mut l, signed(6)).await.unwrap_err(),
@@ -688,6 +702,106 @@ mod tests {
             launch(&mut l, signed(6)).await.unwrap_err(),
             LaunchError::Lost
         );
+    }
+
+    fn out(stream: OutputStream, bytes: &[u8]) -> LaunchDown {
+        LaunchDown::Output {
+            stream,
+            bytes: Bytes::new(Zeroizing::new(bytes.to_vec())),
+        }
+    }
+
+    fn chunks(stream: OutputStream, n: usize) -> impl Iterator<Item = LaunchDown> {
+        (0..n.div_ceil(OUTPUT_CHUNK_MAX)).map(move |i| {
+            out(
+                stream,
+                &vec![b'o'; OUTPUT_CHUNK_MAX.min(n - i * OUTPUT_CHUNK_MAX)],
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn the_helper_launcher_collects_output_then_the_exit() {
+        let exit = |exit| LaunchDown::Exit { exit };
+        let f = fake(
+            Some(ControlDown::Ready),
+            Some(ControlDown::Done),
+            vec![
+                downs([
+                    LaunchDown::Accepted,
+                    out(OutputStream::Stdout, b"one "),
+                    out(OutputStream::Stderr, b"err"),
+                    out(OutputStream::Stdout, b"two"),
+                    exit(WireExit::Code(2)),
+                ]),
+                downs([LaunchDown::Accepted, out(OutputStream::Stdout, b"x")]),
+            ],
+        );
+        let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
+        let end = launch(&mut l, signed(1))
+            .await
+            .unwrap()
+            .end()
+            .await
+            .unwrap();
+        assert_eq!(end.exit, LaunchExit::Code(2));
+        assert_eq!(end.output.stdout.as_slice(), b"one two");
+        assert_eq!(end.output.stderr.as_slice(), b"err");
+        assert!(!end.output.cut);
+        assert_eq!(end.output.stdout.capacity(), TOOL_OUTPUT_MAX);
+        assert_eq!(end.output.stderr.capacity(), TOOL_OUTPUT_MAX);
+        let lost = launch(&mut l, signed(2)).await.unwrap().end().await;
+        assert_eq!(lost, Err(LaunchError::Lost));
+    }
+
+    #[tokio::test]
+    async fn bytes_past_the_cap_set_cut_and_are_dropped() {
+        let exit = LaunchDown::Exit {
+            exit: WireExit::Code(0),
+        };
+        let mut over = vec![LaunchDown::Accepted];
+        over.extend(chunks(OutputStream::Stdout, TOOL_OUTPUT_MAX - 10));
+        over.push(out(OutputStream::Stderr, b"0123456789abcdef"));
+        over.push(out(OutputStream::Stdout, b"more"));
+        over.push(exit);
+        let mut flagged = vec![LaunchDown::Accepted, out(OutputStream::Stdout, b"a")];
+        flagged.extend([
+            LaunchDown::Cut,
+            LaunchDown::Exit {
+                exit: WireExit::Code(0),
+            },
+        ]);
+        let mut oversized = vec![LaunchDown::Accepted];
+        oversized.push(out(OutputStream::Stdout, &vec![b'o'; OUTPUT_CHUNK_MAX + 1]));
+        oversized.push(LaunchDown::Exit {
+            exit: WireExit::Code(0),
+        });
+        let f = fake(
+            Some(ControlDown::Ready),
+            Some(ControlDown::Done),
+            vec![downs(over), downs(flagged), downs(oversized)],
+        );
+        let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
+        let end = launch(&mut l, signed(1))
+            .await
+            .unwrap()
+            .end()
+            .await
+            .unwrap();
+        assert!(end.output.cut);
+        assert_eq!(end.output.stdout.len(), TOOL_OUTPUT_MAX - 10);
+        assert_eq!(end.output.stderr.as_slice(), b"0123456789");
+        assert_eq!(end.output.stdout.capacity(), TOOL_OUTPUT_MAX);
+        let end = launch(&mut l, signed(2))
+            .await
+            .unwrap()
+            .end()
+            .await
+            .unwrap();
+        assert!(end.output.cut);
+        assert_eq!(end.output.stdout.as_slice(), b"a");
+        let lost = launch(&mut l, signed(3)).await.unwrap().end().await;
+        assert_eq!(lost, Err(LaunchError::Lost));
     }
 
     fn short(l: &mut HelperLauncher) {
@@ -938,7 +1052,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_longer_than_its_cap_is_lost_before_its_body_is_read() {
-        let over = (CONTROL_FRAME_MAX as u32 + 1).to_be_bytes().to_vec();
+        let over = (OUTPUT_FRAME_MAX as u32 + 1).to_be_bytes().to_vec();
         let f = fake(
             Some(ControlDown::Ready),
             Some(ControlDown::Done),
@@ -954,10 +1068,10 @@ mod tests {
             LaunchError::Lost
         );
         let launched = launch(&mut l, signed(2)).await.unwrap();
-        let exit = tokio::time::timeout(Duration::from_secs(2), launched.exit())
+        let end = tokio::time::timeout(Duration::from_secs(2), launched.end())
             .await
             .expect("the exit is refused without waiting for a body");
-        assert_eq!(exit, Err(LaunchError::Lost));
+        assert_eq!(end, Err(LaunchError::Lost));
         assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
     }
 }

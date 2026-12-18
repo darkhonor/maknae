@@ -1109,7 +1109,7 @@ impl Helper {
             .launch(permit.signed.clone(), credentials, inputs, None)
             .await
             .unwrap();
-        tokio::time::timeout(WAIT, launched.exit())
+        tokio::time::timeout(WAIT, maknae_launch_gate::suite::exit_only(launched))
             .await
             .unwrap()
             .unwrap()
