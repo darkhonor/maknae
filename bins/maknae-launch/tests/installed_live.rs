@@ -696,6 +696,57 @@ mod rootful {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
+    struct Witness {
+        child: std::process::Child,
+        said: std::io::BufReader<std::process::ChildStdout>,
+        at: String,
+    }
+
+    impl Witness {
+        fn line(&mut self) -> String {
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut self.said, &mut line).unwrap();
+            line.trim().to_owned()
+        }
+
+        fn assert_alive(&mut self) {
+            std::io::Write::write_all(self.child.stdin.as_mut().unwrap(), b"\n")
+                .expect("the witness outlived the probes");
+            assert_eq!(self.line(), "alive", "the witness outlived the probes");
+        }
+    }
+
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            drop(self.child.stdin.take());
+            let _ = self.child.wait();
+        }
+    }
+
+    fn witness() -> Witness {
+        let mut child = Command::new("/usr/bin/sudo")
+            .arg("-n")
+            .arg(OBSERVE)
+            .arg("witness")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut held = Witness {
+            child,
+            said,
+            at: String::new(),
+        };
+        held.at = held.line();
+        assert!(
+            held.at.ends_with(":9798"),
+            "root holds no witness: {:?}",
+            held.at
+        );
+        held
+    }
+
     fn try_sign(ob: WireObligation) -> Option<WireObligation> {
         let mut stream = UnixStream::connect(SIGNER).unwrap();
         stream.write_all(&encode_frame(&ob).unwrap()).unwrap();
@@ -1121,7 +1172,8 @@ mod rootful {
         let lan = input("MAKNAE_845_LAN");
         let registry = input("MAKNAE_845_REGISTRY");
         let (_, port) = registry.rsplit_once(':').unwrap();
-        let (_witness, witness) = common::host_witness();
+        let mut held = witness();
+        let witness = held.at.clone();
         for via in [VIA_NONE, VIA_PROXY] {
             let script = format!(
                 "{CONNECTS}command -v curl > /dev/null || exit 9; \
@@ -1143,6 +1195,7 @@ mod rootful {
                 );
             }
         }
+        held.assert_alive();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1862,7 +1915,8 @@ mod rootful {
             .filter(|l| l.contains("warning"))
             .filter(|l| {
                 ![
-                    "images.sbom",
+                    "the image signature check is off",
+                    "the image sbom check is off",
                     "swap.allow_unencrypted",
                     "does not report a release version",
                 ]

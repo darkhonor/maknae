@@ -14,9 +14,6 @@ pub type Env = Vec<(&'static str, OsString)>;
 
 pub const PAUSE: &str = "libpod/tmp/pause.pid";
 
-/// Defines `connects`, which succeeds only if a TCP connection to `$1` completed, whatever curl
-/// makes of the reply. Unlike `nc` it binds no port first, which Landlock refuses; Landlock also
-/// refuses a connect to any port but 9798, so only a 9798 probe speaks for the network.
 /// Holds a listener on the host's default-route address at the one port Landlock lets a tool
 /// connect to, so a container's failure to reach it is the network's refusal.
 pub fn host_witness() -> (std::net::TcpListener, std::net::SocketAddr) {
@@ -31,6 +28,9 @@ pub fn host_witness() -> (std::net::TcpListener, std::net::SocketAddr) {
     (listener, at)
 }
 
+/// Defines `connects`, which succeeds only if a TCP connection to `$1` completed, whatever curl
+/// makes of the reply. Unlike `nc` it binds no port first, which Landlock refuses; Landlock also
+/// refuses a connect to any port but 9798, so only a 9798 probe speaks for the network.
 pub const CONNECTS: &str = "connects() { [ \"$(curl -s -o /dev/null --connect-timeout 3 --max-time 5 -w '%{time_connect}' \"http://$1/\" </dev/null)\" != 0.000000 ]; }\n";
 
 pub fn scratch() -> &'static Path {
