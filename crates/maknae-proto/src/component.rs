@@ -21,21 +21,14 @@ impl ReportText {
     /// The head of `bytes`, scrubbed.
     pub fn scrub(bytes: &[u8]) -> Self {
         let mut text = scrubbed(bytes);
-        let mut end = text.len().min(REPORT_TEXT_MAX);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
+        text.truncate(text.floor_char_boundary(REPORT_TEXT_MAX));
         ReportText(text)
     }
 
     /// The tail of `bytes`, scrubbed before it is cut.
     pub fn from_tail(bytes: &[u8]) -> Self {
         let text = scrubbed(bytes);
-        let mut start = text.len().saturating_sub(REPORT_TEXT_MAX);
-        while !text.is_char_boundary(start) {
-            start += 1;
-        }
+        let start = text.ceil_char_boundary(text.len().saturating_sub(REPORT_TEXT_MAX));
         ReportText(text[start..].to_owned())
     }
 

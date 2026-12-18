@@ -720,7 +720,7 @@ impl Launch {
     }
 }
 
-const CAPTURE_CHUNK: usize = 16 * 1024;
+const CAPTURE_CHUNK: usize = 16_384;
 
 /// Reads `pipe` to its end, keeping what still fits in `into`.
 async fn captured(mut pipe: Pipe, stream: OutputStream, into: Arc<Mutex<ToolOutput>>) {
@@ -732,7 +732,8 @@ async fn captured(mut pipe: Pipe, stream: OutputStream, into: Arc<Mutex<ToolOutp
     }
 }
 
-/// The tool's two streams, read at once into one buffer of [`maknae_launch_gate::TOOL_OUTPUT_MAX`] in all.
+/// The tool's two streams, read at once into one buffer of
+/// [`maknae_launch_gate::TOOL_OUTPUT_MAX`] in all.
 struct Capture {
     output: Arc<Mutex<ToolOutput>>,
     readers: Vec<tokio::task::JoinHandle<()>>,
@@ -741,6 +742,10 @@ struct Capture {
 impl Capture {
     fn of(child: &mut dyn ExecChild) -> Option<Self> {
         let (stdout, stderr) = child.pipes()?;
+        Some(Self::reading(stdout, stderr))
+    }
+
+    fn reading(stdout: Pipe, stderr: Pipe) -> Self {
         let output = Arc::new(Mutex::new(ToolOutput::preallocated()));
         let readers = [
             (stdout, OutputStream::Stdout),
@@ -749,7 +754,7 @@ impl Capture {
         .into_iter()
         .map(|(pipe, stream)| tokio::spawn(captured(pipe, stream, Arc::clone(&output))))
         .collect();
-        Some(Capture { output, readers })
+        Capture { output, readers }
     }
 
     async fn drained(&mut self) {
@@ -2991,6 +2996,22 @@ mod tests {
         let mut running = b.start(&r).await.unwrap();
         running.kill().await;
         assert_eq!(running.output(), ToolOutput::empty());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_capture_stops_reading_and_frees_its_buffer() {
+        let (stdout, _held_out) = tokio::io::duplex(64);
+        let (stderr, _held_err) = tokio::io::duplex(64);
+        let capture = Capture::reading(Box::new(stdout), Box::new(stderr));
+        let output = Arc::downgrade(&capture.output);
+        drop(capture);
+        for _ in 0..100 {
+            if output.upgrade().is_none() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("a reader still holds the capture");
     }
 
     #[tokio::test]
