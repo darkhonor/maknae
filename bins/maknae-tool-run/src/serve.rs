@@ -545,7 +545,10 @@ mod tests {
     use maknae_io::credential::LaunchCredentials;
     use maknae_launch::target::{BoxFuture, LaunchRequest, Running, TargetError};
     use maknae_launch_gate::suite::{self, MINUTE};
-    use maknae_proto::launch_wire::{encode_frame, LaunchInputsWire, WireExit, NO_WORKSPACE};
+    use maknae_launch_gate::ToolOutput;
+    use maknae_proto::launch_wire::{
+        encode_frame, LaunchInputsWire, OutputStream, WireExit, NO_WORKSPACE,
+    };
     use maknae_proto::{LaunchSeq, LauncherId, WireObligation};
     use std::collections::BTreeMap;
     use std::io::Write;
@@ -559,6 +562,7 @@ mod tests {
     enum Does {
         Exit(i32),
         Run,
+        Prints(i32),
     }
 
     #[derive(Default)]
@@ -608,13 +612,23 @@ mod tests {
         fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>> {
             Box::pin(async move {
                 match self.does {
-                    Does::Exit(code) => {
+                    Does::Exit(code) | Does::Prints(code) => {
                         self.running.fetch_sub(1, Ordering::SeqCst);
                         Ok(code)
                     }
                     Does::Run => std::future::pending().await,
                 }
             })
+        }
+
+        fn output(&mut self) -> ToolOutput {
+            let mut output = ToolOutput::preallocated();
+            if let Does::Prints(_) = self.does {
+                output.append(OutputStream::Stdout, b"sentinel-767-runner-out");
+                output.append(OutputStream::Stderr, b"sentinel-767-runner-err");
+                output.cut = true;
+            }
+            output
         }
 
         fn kill(&mut self) -> BoxFuture<'_, ()> {
@@ -715,6 +729,7 @@ mod tests {
             targets: None,
             does: |id| match id {
                 0x10..=0x1f => Does::Run,
+                0x2e => Does::Prints(7),
                 id => Does::Exit(i32::from(id)),
             },
             locks: RamLocks::traced(None).0,
@@ -889,6 +904,33 @@ mod tests {
         assert_eq!(
             served.seen.lock().unwrap().started,
             [(ANN, 0x21, LaunchSeq(9))]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_runner_sends_a_launchs_output_before_its_exit() {
+        let served = Arc::new(serving(options(ANN)).await);
+        let (mut s, reply) = launched(&served, 0x2e, 1).await;
+        assert_eq!(reply, Some(LaunchDown::Accepted));
+        let bytes = |b: &[u8]| maknae_proto::Bytes::new(maknae_io::Zeroizing::new(b.to_vec()));
+        let frames =
+            tokio::task::spawn_blocking(move || (0..4).map(|_| exit(&mut s)).collect::<Vec<_>>())
+                .await
+                .unwrap();
+        assert_eq!(
+            frames,
+            [
+                Some(LaunchDown::Output {
+                    stream: OutputStream::Stdout,
+                    bytes: bytes(b"sentinel-767-runner-out"),
+                }),
+                Some(LaunchDown::Output {
+                    stream: OutputStream::Stderr,
+                    bytes: bytes(b"sentinel-767-runner-err"),
+                }),
+                Some(LaunchDown::Cut),
+                code(7),
+            ]
         );
     }
 

@@ -188,6 +188,7 @@ mod tests {
         Ok(ExecOutput {
             code: Some(0),
             stdout: stdout.to_vec(),
+            stderr: Vec::new(),
         })
     }
 
@@ -402,6 +403,7 @@ mod tests {
                 true => Ok(ExecOutput {
                     code,
                     stdout: INFO.to_vec(),
+                    stderr: Vec::new(),
                 }),
                 false => answer(s),
             }
@@ -442,6 +444,7 @@ mod tests {
                 Program::Cosign => Ok(ExecOutput {
                     code: Some(1),
                     stdout: COSIGN.to_vec(),
+                    stderr: Vec::new(),
                 }),
                 _ => answer(s),
             })

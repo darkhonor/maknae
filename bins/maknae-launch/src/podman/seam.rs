@@ -37,11 +37,12 @@ impl fmt::Debug for ExecSpec {
     }
 }
 
-/// Standard error is never kept.
+/// `stderr` is at most the last [`STDERR_TAIL`] bytes the child wrote there.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecOutput {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
 impl ExecOutput {
@@ -58,9 +59,14 @@ pub trait ExecChild: Send {
     fn line(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>>;
     /// The child's pid while it may still run.
     fn pid(&self) -> Option<u32>;
+    /// Standard output and standard error of a child started by [`Exec::spawn`], once.
+    fn pipes(&mut self) -> Option<(Pipe, Pipe)>;
 }
 
+pub type Pipe = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
+
 pub const MAX_LINE: usize = 64;
+pub const STDERR_TAIL: usize = maknae_proto::component::REPORT_TEXT_MAX;
 
 /// Only [`output_within`] can make one, so every run of [`Exec::output`] is bounded.
 ///
@@ -77,7 +83,9 @@ pub const MAX_LINE: usize = 64;
 pub struct Limited(());
 
 pub trait Exec: Send + Sync {
+    /// Reads standard output and standard error at once, each to its end.
     fn output(&self, spec: ExecSpec, limited: Limited) -> BoxFuture<'_, io::Result<ExecOutput>>;
+    /// Standard output and standard error are piped, for [`ExecChild::pipes`].
     fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>>;
     /// `spawn`, with standard output kept for [`ExecChild::line`].
     fn spawn_reporting(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>>;
@@ -246,6 +254,7 @@ mod fake {
         killed: bool,
         kills: Arc<AtomicUsize>,
         stdout: Vec<u8>,
+        pipes: Option<(Vec<u8>, Vec<u8>)>,
     }
 
     impl ExecChild for FakeChild {
@@ -278,6 +287,14 @@ mod fake {
         fn pid(&self) -> Option<u32> {
             (!self.killed).then_some(FAKE_PID)
         }
+
+        fn pipes(&mut self) -> Option<(Pipe, Pipe)> {
+            let (stdout, stderr) = self.pipes.take()?;
+            Some((
+                Box::new(io::Cursor::new(stdout)),
+                Box::new(io::Cursor::new(stderr)),
+            ))
+        }
     }
 
     impl Exec for RecordingExec {
@@ -300,6 +317,7 @@ mod fake {
                 killed: false,
                 kills: Arc::clone(&self.kills),
                 stdout: Vec::new(),
+                pipes: Some((out.stdout, out.stderr)),
             }))
         }
 
@@ -310,6 +328,7 @@ mod fake {
                 killed: false,
                 kills: Arc::clone(&self.kills),
                 stdout: out.stdout,
+                pipes: None,
             }))
         }
 
@@ -370,6 +389,7 @@ mod tests {
             Ok(ExecOutput {
                 code: None,
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         });
         let (given, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -424,10 +444,12 @@ mod tests {
             Some("ok") => Ok(ExecOutput {
                 code: Some(0),
                 stdout: b"sentinel-807".to_vec(),
+                stderr: Vec::new(),
             }),
             Some("seven") => Ok(ExecOutput {
                 code: Some(7),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             }),
             _ => Err(io::Error::from(io::ErrorKind::NotFound)),
         });
@@ -471,6 +493,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: vec![b'x'; bytes],
+                stderr: Vec::new(),
             })
         })
     }

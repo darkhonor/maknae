@@ -3,10 +3,11 @@
 use crate::serve::read_blocking;
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
 use maknae_io::Zeroizing;
-use maknae_launch_gate::LaunchInputs;
+use maknae_launch_gate::{LaunchInputs, ToolOutput};
+use maknae_proto::component::RuntimeStep;
 use maknae_proto::launch_wire::{
     encode_frame, Framed, LaunchDown, LaunchInputsWire, LaunchOpen, WireExit, NO_WORKSPACE,
-    WORKSPACE_ATTACHED,
+    OUTPUT_CHUNK_MAX, WORKSPACE_ATTACHED,
 };
 use maknae_proto::Bytes;
 use std::io::{self, Write};
@@ -113,6 +114,10 @@ impl Forwarding {
     }
 }
 
+fn lost() -> TargetError {
+    TargetError::runtime(RuntimeStep::Runner)
+}
+
 fn exit_of(down: Option<LaunchDown>) -> Result<i32, TargetError> {
     match down {
         Some(LaunchDown::Exit {
@@ -124,36 +129,78 @@ fn exit_of(down: Option<LaunchDown>) -> Result<i32, TargetError> {
         Some(LaunchDown::Exit {
             exit: WireExit::NotStarted { code },
         }) => Err(TargetError::Refused(code)),
-        _ => Err(TargetError::Runtime),
+        Some(
+            LaunchDown::Accepted
+            | LaunchDown::Refused { .. }
+            | LaunchDown::Output { .. }
+            | LaunchDown::Cut,
+        )
+        | None => Err(lost()),
     }
 }
+
+/// The runner's frames up to its `Exit`; once its output begins, the rest must all arrive
+/// within `within`.
+fn forwarded(reading: &mut UnixStream, within: Duration) -> (Option<LaunchDown>, ToolOutput) {
+    let mut output = ToolOutput::preallocated();
+    let mut deadline = None;
+    loop {
+        let down = read_blocking::<LaunchDown>(reading);
+        match down {
+            Some(LaunchDown::Output { stream, bytes }) if bytes.0.len() <= OUTPUT_CHUNK_MAX => {
+                output.append(stream, &bytes.0);
+            }
+            Some(LaunchDown::Cut) => output.cut = true,
+            Some(LaunchDown::Exit { .. }) => return (down, output),
+            Some(LaunchDown::Accepted | LaunchDown::Refused { .. } | LaunchDown::Output { .. })
+            | None => return (None, ToolOutput::empty()),
+        }
+        let left = deadline
+            .get_or_insert_with(|| std::time::Instant::now() + within)
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero());
+        match left.map(|left| reading.set_read_timeout(Some(left))) {
+            Some(Ok(())) => {}
+            Some(Err(_)) | None => return (None, ToolOutput::empty()),
+        }
+    }
+}
+
+type Ended = (Option<LaunchDown>, ToolOutput);
 
 struct Forwarded {
     hex: String,
     say: fn(&str),
     stop_wait: Duration,
     stream: UnixStream,
-    exit: Option<JoinHandle<Option<LaunchDown>>>,
+    exit: Option<JoinHandle<Ended>>,
     ended: Option<Result<i32, TargetError>>,
+    output: Option<ToolOutput>,
 }
 
 impl Forwarded {
     async fn ended(&mut self) -> Result<i32, TargetError> {
-        if let Some(ended) = self.ended {
-            return ended;
+        if let Some(ended) = &self.ended {
+            return ended.clone();
         }
-        let read = match self.exit.as_mut() {
-            Some(exit) => exit.await.ok().flatten(),
-            None => None,
+        let (read, output) = match self.exit.as_mut() {
+            Some(exit) => exit.await.unwrap_or((None, ToolOutput::empty())),
+            None => (None, ToolOutput::empty()),
         };
         self.exit = None;
-        *self.ended.insert(exit_of(read))
+        let ended = exit_of(read);
+        self.output = ended.is_ok().then_some(output);
+        self.ended.insert(ended).clone()
     }
 }
 
 impl Running for Forwarded {
     fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>> {
         Box::pin(self.ended())
+    }
+
+    fn output(&mut self) -> ToolOutput {
+        self.output.take().unwrap_or_else(ToolOutput::empty)
     }
 
     fn kill(&mut self) -> BoxFuture<'_, ()> {
@@ -181,7 +228,7 @@ impl Target for Forwarding {
             let hex = req.admitted.invocation.to_hex();
             let refused = |why: String| {
                 (self.say)(&format!("maknae-launch: launch {hex} refused: {why}"));
-                TargetError::Runtime
+                lost()
             };
             let lost = |e: io::Error| {
                 format!(
@@ -233,8 +280,8 @@ impl Target for Forwarding {
             reading
                 .set_read_timeout(None)
                 .map_err(|e| refused(e.to_string()))?;
-            let exit =
-                tokio::task::spawn_blocking(move || read_blocking::<LaunchDown>(&mut reading));
+            let within = self.reply_within;
+            let exit = tokio::task::spawn_blocking(move || forwarded(&mut reading, within));
             Ok(Box::new(Forwarded {
                 hex,
                 say: self.say,
@@ -242,6 +289,7 @@ impl Target for Forwarding {
                 stream,
                 exit: Some(exit),
                 ended: None,
+                output: None,
             }) as Box<dyn Running>)
         })
     }
@@ -254,7 +302,7 @@ mod tests {
         fake_runner, forwarding, launch, launch_carrying, said, Answer, LAUNCHER, SAID,
     };
     use maknae_launch_gate::LaunchExit;
-    use maknae_proto::launch_wire::LaunchRefusalCode;
+    use maknae_proto::launch_wire::{LaunchRefusalCode, OutputStream};
     use maknae_proto::{InvocationId, LaunchSeq};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixListener;
@@ -358,11 +406,150 @@ mod tests {
             let mut running = forwarding(&runner).start(l.request()).await.unwrap();
             assert_eq!(running.wait().await.unwrap_err().exit(), want);
         }
-        assert_eq!(exit_of(None), Err(TargetError::Runtime));
+        for down in [
+            None,
+            Some(LaunchDown::Accepted),
+            Some(LaunchDown::Refused {
+                code: LaunchRefusalCode::Busy,
+            }),
+            Some(LaunchDown::Cut),
+            Some(out(OutputStream::Stdout, b"x")),
+        ] {
+            assert_eq!(
+                exit_of(down),
+                Err(TargetError::Runtime {
+                    step: RuntimeStep::Runner,
+                    stderr: Default::default(),
+                })
+            );
+        }
+    }
+
+    fn out(stream: OutputStream, bytes: &[u8]) -> LaunchDown {
+        LaunchDown::Output {
+            stream,
+            bytes: Bytes::new(Zeroizing::new(bytes.to_vec())),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_runner_forwards_output_frames_unchanged() {
+        let runner = fake_runner(Answer::Frames(
+            || {
+                vec![
+                    out(OutputStream::Stdout, b"sentinel-767-out"),
+                    out(OutputStream::Stderr, b"sentinel-767-err"),
+                    out(OutputStream::Stdout, b"-more"),
+                    LaunchDown::Cut,
+                    LaunchDown::Exit {
+                        exit: WireExit::Code(5),
+                    },
+                ]
+            },
+            Duration::ZERO,
+        ));
+        let l = launch(0x4d);
+        let mut running = forwarding(&runner).start(l.request()).await.unwrap();
+        assert_eq!(running.wait().await, Ok(5));
+        let output = running.output();
+        assert_eq!(output.stdout.as_slice(), b"sentinel-767-out-more");
+        assert_eq!(output.stderr.as_slice(), b"sentinel-767-err");
+        assert!(output.cut);
+        assert_eq!(running.output(), ToolOutput::empty());
+        assert_eq!(running.wait().await, Ok(5));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_runners_output_is_dropped_when_its_launch_did_not_run_to_an_exit() {
+        let runner = fake_runner(Answer::Frames(
+            || {
+                vec![
+                    out(OutputStream::Stdout, b"sentinel-833-out"),
+                    LaunchDown::Exit {
+                        exit: WireExit::NotStarted {
+                            code: LaunchRefusalCode::Mount,
+                        },
+                    },
+                ]
+            },
+            Duration::ZERO,
+        ));
+        let l = launch(0x4e);
+        let mut running = forwarding(&runner).start(l.request()).await.unwrap();
         assert_eq!(
-            exit_of(Some(LaunchDown::Accepted)),
-            Err(TargetError::Runtime)
+            running.wait().await,
+            Err(TargetError::Refused(LaunchRefusalCode::Mount))
         );
+        assert_eq!(running.output(), ToolOutput::empty());
+        let runner = fake_runner(Answer::Frames(
+            || {
+                vec![
+                    out(OutputStream::Stderr, b"sentinel-833-err"),
+                    LaunchDown::Exit {
+                        exit: WireExit::Stopped,
+                    },
+                ]
+            },
+            Duration::ZERO,
+        ));
+        let l = launch(0x4f);
+        let mut running = forwarding(&runner).start(l.request()).await.unwrap();
+        assert_eq!(running.wait().await, Err(TargetError::Stopped));
+        assert_eq!(running.output(), ToolOutput::empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_runner_that_stops_mid_output_or_oversends_is_lost() {
+        let runner = fake_runner(Answer::Frames(
+            || vec![out(OutputStream::Stdout, b"sentinel-767-half")],
+            Duration::ZERO,
+        ));
+        let l = launch(0x50);
+        let mut f = forwarding(&runner);
+        f.reply_within = Duration::from_millis(300);
+        let mut running = f.start(l.request()).await.unwrap();
+        let began = Instant::now();
+        assert_eq!(running.wait().await, Err(lost()));
+        assert!(
+            began.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(running.output(), ToolOutput::empty());
+        let runner = fake_runner(Answer::Frames(
+            || {
+                let mut frames = vec![out(OutputStream::Stdout, b"d"); 6];
+                frames.push(LaunchDown::Exit {
+                    exit: WireExit::Code(0),
+                });
+                frames
+            },
+            Duration::from_millis(100),
+        ));
+        let l = launch(0x52);
+        let mut f = forwarding(&runner);
+        f.reply_within = Duration::from_millis(300);
+        let mut running = f.start(l.request()).await.unwrap();
+        assert_eq!(
+            running.wait().await,
+            Err(lost()),
+            "one deadline for all the output"
+        );
+        let runner = fake_runner(Answer::Frames(
+            || {
+                vec![
+                    out(OutputStream::Stdout, &[b'o'; OUTPUT_CHUNK_MAX + 1]),
+                    LaunchDown::Exit {
+                        exit: WireExit::Code(0),
+                    },
+                ]
+            },
+            Duration::ZERO,
+        ));
+        let l = launch(0x51);
+        let mut running = forwarding(&runner).start(l.request()).await.unwrap();
+        assert_eq!(running.wait().await, Err(lost()));
+        assert_eq!(running.output(), ToolOutput::empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -410,7 +597,7 @@ mod tests {
             stop_wait: RUNNER_STOP_WAIT,
             reply_within: RUNNER_REPLY_WITHIN,
         };
-        assert_eq!(f.start(l.request()).await.err(), Some(TargetError::Runtime));
+        assert_eq!(f.start(l.request()).await.err(), Some(lost()));
         closing.join().unwrap();
         let want = format!(
             "maknae-launch: launch {} refused: it cannot be handed to maknae-tool-run on {}: ",
@@ -430,7 +617,7 @@ mod tests {
         let mut f = forwarding(&runner);
         f.reply_within = Duration::from_millis(400);
         let began = Instant::now();
-        assert_eq!(f.start(l.request()).await.err(), Some(TargetError::Runtime));
+        assert_eq!(f.start(l.request()).await.err(), Some(lost()));
         assert!(
             began.elapsed() < Duration::from_millis(400 + 400),
             "{:?}",
@@ -475,7 +662,7 @@ mod tests {
         let l = launch(0x46);
         let mut f = forwarding(&runner);
         f.runner_uid = maknae_io::effective_uid().wrapping_add(1);
-        assert_eq!(f.start(l.request()).await.err(), Some(TargetError::Runtime));
+        assert_eq!(f.start(l.request()).await.err(), Some(lost()));
         assert!(runner.heard.join().unwrap().is_none(), "no byte reached it");
         let want = format!(
             "maknae-launch: launch {} refused: the runner socket {} is served by uid {}, not by uid {}",
@@ -499,7 +686,7 @@ mod tests {
             stop_wait: RUNNER_STOP_WAIT,
             reply_within: RUNNER_REPLY_WITHIN,
         };
-        assert_eq!(f.start(l.request()).await.err(), Some(TargetError::Runtime));
+        assert_eq!(f.start(l.request()).await.err(), Some(lost()));
         let want = format!(
             "maknae-launch: launch {} refused: it cannot be handed to maknae-tool-run on {}",
             InvocationId([0x47; 16]).to_hex(),
@@ -542,6 +729,6 @@ mod tests {
             InvocationId([0x49; 16]).to_hex()
         );
         assert!(SAID.lock().unwrap().contains(&want), "{want}");
-        assert_eq!(running.wait().await, Err(TargetError::Runtime));
+        assert_eq!(running.wait().await, Err(lost()));
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use maknae_launch_gate::suite::Behaviour;
+use maknae_proto::launch_wire::OutputStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::oneshot;
@@ -9,6 +10,7 @@ pub struct ScriptedTarget {
     held: Mutex<Option<oneshot::Receiver<()>>>,
     starts: AtomicUsize,
     kills: Arc<AtomicUsize>,
+    ends_with: Mutex<Option<TargetError>>,
 }
 
 impl Default for ScriptedTarget {
@@ -18,6 +20,7 @@ impl Default for ScriptedTarget {
             held: Mutex::default(),
             starts: AtomicUsize::new(0),
             kills: Arc::default(),
+            ends_with: Mutex::default(),
         }
     }
 }
@@ -29,7 +32,7 @@ pub(super) fn refusal(code: LaunchRefusalCode) -> TargetError {
         LaunchRefusalCode::Mask => TargetError::Mask,
         LaunchRefusalCode::Image => TargetError::Image,
         LaunchRefusalCode::Mount => TargetError::Mount,
-        LaunchRefusalCode::Runtime => TargetError::Runtime,
+        LaunchRefusalCode::Runtime => TargetError::runtime(RuntimeStep::Create),
         LaunchRefusalCode::BadSignature
         | LaunchRefusalCode::Replayed
         | LaunchRefusalCode::Expired
@@ -65,6 +68,14 @@ impl ScriptedTarget {
         release
     }
 
+    /// Every later launch that starts ends with `error` from its wait, its output still held.
+    pub fn end_with(&self, error: TargetError) {
+        *self
+            .ends_with
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(error);
+    }
+
     pub fn starts(&self) -> usize {
         self.starts.load(Ordering::SeqCst)
     }
@@ -77,6 +88,7 @@ impl ScriptedTarget {
 struct Scripted {
     behaviour: Behaviour,
     kills: Arc<AtomicUsize>,
+    ends_with: Option<TargetError>,
 }
 
 impl Target for ScriptedTarget {
@@ -104,6 +116,11 @@ impl Target for ScriptedTarget {
                     Ok(Box::new(Scripted {
                         behaviour,
                         kills: Arc::clone(&self.kills),
+                        ends_with: self
+                            .ends_with
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone(),
                     }) as Box<dyn Running>)
                 }
             }
@@ -114,11 +131,23 @@ impl Target for ScriptedTarget {
 impl Running for Scripted {
     fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>> {
         Box::pin(async move {
+            if let Some(error) = self.ends_with.clone() {
+                return Err(error);
+            }
             match self.behaviour {
                 Behaviour::Exit(code) | Behaviour::Prints { code, .. } => Ok(code),
                 Behaviour::Run | Behaviour::NotStarted(_) => std::future::pending().await,
             }
         })
+    }
+
+    fn output(&mut self) -> ToolOutput {
+        let mut output = ToolOutput::preallocated();
+        if let Behaviour::Prints { stdout, stderr, .. } = self.behaviour {
+            output.append(OutputStream::Stdout, stdout);
+            output.append(OutputStream::Stderr, stderr);
+        }
+        output
     }
 
     fn kill(&mut self) -> BoxFuture<'_, ()> {

@@ -1,7 +1,8 @@
 //! Where an admitted launch runs. The helper has already said `Accepted`; a target that does
 //! not start the tool ends the launch `NotStarted`, or `Stopped` when it was cut.
 use maknae_io::credential::LockedCredentials;
-use maknae_launch_gate::{Admitted, LaunchExit, LaunchInputs};
+use maknae_launch_gate::{Admitted, LaunchExit, LaunchInputs, ToolOutput};
+use maknae_proto::component::{ReportText, RuntimeStep};
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{LaunchSeq, LauncherId, WireObligation};
 use std::future::Future;
@@ -21,19 +22,30 @@ pub struct LaunchRequest<'a> {
     pub workspace: Option<&'a OwnedFd>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetError {
     Render,
     Placement,
     Mask,
     Image,
     Mount,
-    Runtime,
+    Runtime {
+        step: RuntimeStep,
+        stderr: ReportText,
+    },
     Stopped,
     Refused(LaunchRefusalCode),
 }
 
 impl TargetError {
+    /// A runtime failure at `step` with nothing from Podman to say.
+    pub fn runtime(step: RuntimeStep) -> Self {
+        TargetError::Runtime {
+            step,
+            stderr: ReportText::default(),
+        }
+    }
+
     pub fn exit(self) -> LaunchExit {
         let code = match self {
             TargetError::Render => LaunchRefusalCode::Render,
@@ -41,7 +53,7 @@ impl TargetError {
             TargetError::Mask => LaunchRefusalCode::Mask,
             TargetError::Image => LaunchRefusalCode::Image,
             TargetError::Mount => LaunchRefusalCode::Mount,
-            TargetError::Runtime => LaunchRefusalCode::Runtime,
+            TargetError::Runtime { .. } => LaunchRefusalCode::Runtime,
             TargetError::Stopped => return LaunchExit::Stopped,
             TargetError::Refused(code) => code,
         };
@@ -58,6 +70,8 @@ pub trait Target: Send + Sync + 'static {
 
 pub trait Running: Send {
     fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>>;
+    /// What the tool wrote, once `wait` has returned its exit code.
+    fn output(&mut self) -> ToolOutput;
     fn kill(&mut self) -> BoxFuture<'_, ()>;
 }
 
@@ -79,10 +93,16 @@ mod tests {
             (TargetError::Mask, LaunchRefusalCode::Mask),
             (TargetError::Image, LaunchRefusalCode::Image),
             (TargetError::Mount, LaunchRefusalCode::Mount),
-            (TargetError::Runtime, LaunchRefusalCode::Runtime),
+            (
+                TargetError::Runtime {
+                    step: RuntimeStep::Create,
+                    stderr: ReportText::scrub(b"Error: sentinel-831"),
+                },
+                LaunchRefusalCode::Runtime,
+            ),
         ];
         for (e, code) in pairs {
-            assert_eq!(e.exit(), LaunchExit::NotStarted(code), "{e:?}");
+            assert_eq!(e.clone().exit(), LaunchExit::NotStarted(code), "{e:?}");
         }
         assert_eq!(TargetError::Stopped.exit(), LaunchExit::Stopped);
         for code in [LaunchRefusalCode::NotMine, LaunchRefusalCode::Busy] {

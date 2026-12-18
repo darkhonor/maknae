@@ -26,6 +26,8 @@ pub(crate) enum Answer {
     Silent,
     DribbleReply,
     Stall(Duration),
+    /// `Accepted`, these frames with the gap before each, then the connection held open a while.
+    Frames(fn() -> Vec<LaunchDown>, Duration),
 }
 
 pub(crate) struct Heard {
@@ -96,6 +98,16 @@ pub(crate) fn fake_runner(answer: Answer) -> FakeRunner {
                 reply(&mut s, LaunchDown::Exit { exit });
             }
             Answer::Refuse(code) => reply(&mut s, LaunchDown::Refused { code }),
+            Answer::Frames(frames, gap) => {
+                reply(&mut s, LaunchDown::Accepted);
+                for down in frames() {
+                    std::thread::sleep(gap);
+                    if s.write_all(&encode_frame(&down).unwrap()).is_err() {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
             Answer::RefuseUnread(_) | Answer::Stall(_) => unreachable!(),
             Answer::StopOnClose(after) => {
                 reply(&mut s, LaunchDown::Accepted);

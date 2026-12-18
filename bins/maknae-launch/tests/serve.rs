@@ -20,17 +20,20 @@ mod linux {
     use maknae_io::{MaknaeSecretBytes, RamLocks, SwapDevice, SwapKind, Zeroizing};
     use maknae_launch::boot::{boot, BootError, Booted, GateInputs, SOCKET};
     use maknae_launch::serve::{
-        peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches, IDLE_EXIT,
+        not_started, peer_uid, serve, serve_for_test, PeerUid, ServeError, Switches, IDLE_EXIT,
         MAX_LIVE_LAUNCHERS,
     };
-    use maknae_launch::target::{ScriptedTarget, Target};
+    use maknae_launch::target::{ScriptedTarget, Target, TargetError};
     use maknae_launch_gate::suite::{notice, rig, task, Behaviour, Rig, MINUTE};
-    use maknae_launch_gate::{invocation_of, Gate, GateError, LaunchExit, Refusal};
+    use maknae_launch_gate::{
+        invocation_of, Gate, GateError, LaunchExit, Refusal, TOOL_OUTPUT_MAX,
+    };
+    use maknae_proto::component::RuntimeStep;
     use maknae_proto::launch::LAUNCH_FRAME_MAX;
     use maknae_proto::launch_wire::{
         decode_frame, encode_frame, frame_len, ControlDown, ControlUp, Framed, LaunchDown,
-        LaunchInputsWire, LaunchOpen, LaunchRefusalCode, WireExit, NO_WORKSPACE,
-        WORKSPACE_ATTACHED,
+        LaunchInputsWire, LaunchOpen, LaunchRefusalCode, OutputStream, WireExit, NO_WORKSPACE,
+        OUTPUT_CHUNK_MAX, WORKSPACE_ATTACHED,
     };
     use maknae_proto::Bytes;
     use maknae_proto::{LaunchSeq, LauncherId, StopScope, TaskId, WireAttr, WireObligation};
@@ -724,6 +727,117 @@ mod linux {
                 invocation(&ob),
                 LaunchExit::NotStarted(LaunchRefusalCode::Runtime)
             )]
+        );
+    }
+
+    /// Every frame after `Accepted`, through the exit.
+    fn through_exit(l: &mut UnixStream) -> Vec<LaunchDown> {
+        let mut frames = Vec::new();
+        loop {
+            let down = answer(l);
+            let done = matches!(down, LaunchDown::Exit { .. });
+            frames.push(down);
+            if done {
+                return frames;
+            }
+        }
+    }
+
+    fn out(stream: OutputStream, bytes: &[u8]) -> LaunchDown {
+        LaunchDown::Output {
+            stream,
+            bytes: Bytes::new(Zeroizing::new(bytes.to_vec())),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_helper_streams_stdout_and_stderr_before_the_exit() {
+        let h = start();
+        h.scripted.set(Behaviour::Prints {
+            stdout: b"sentinel-767-out",
+            stderr: b"sentinel-767-err",
+            code: 3,
+        });
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let mut l = accepted(&h, 1, 1, &ob);
+        assert_eq!(
+            through_exit(&mut l),
+            [
+                out(OutputStream::Stdout, b"sentinel-767-out"),
+                out(OutputStream::Stderr, b"sentinel-767-err"),
+                LaunchDown::Exit {
+                    exit: WireExit::Code(3)
+                },
+            ]
+        );
+        assert!(closed(&mut l));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tool_that_fills_both_streams_is_cut_and_still_exits() {
+        let h = start();
+        let flood: &'static [u8] = Box::leak(vec![b'f'; 2 << 20].into_boxed_slice());
+        h.scripted.set(Behaviour::Prints {
+            stdout: flood,
+            stderr: flood,
+            code: 0,
+        });
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let mut l = accepted(&h, 1, 1, &ob);
+        let frames = through_exit(&mut l);
+        let (last, rest) = frames.split_last().unwrap();
+        assert_eq!(
+            *last,
+            LaunchDown::Exit {
+                exit: WireExit::Code(0)
+            }
+        );
+        let (cut, outputs) = rest.split_last().unwrap();
+        assert_eq!(*cut, LaunchDown::Cut);
+        let mut total = 0;
+        for down in outputs {
+            let LaunchDown::Output { bytes, .. } = down else {
+                panic!("not an output frame: {down:?}");
+            };
+            assert!(!bytes.0.is_empty() && bytes.0.len() <= OUTPUT_CHUNK_MAX);
+            total += bytes.0.len();
+        }
+        assert_eq!(total, TOOL_OUTPUT_MAX);
+        assert_eq!(outputs.len(), TOOL_OUTPUT_MAX / OUTPUT_CHUNK_MAX);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_not_started_launch_sends_no_output_frames() {
+        let h = start();
+        h.scripted.set(Behaviour::Prints {
+            stdout: b"sentinel-767-out",
+            stderr: b"sentinel-767-err",
+            code: 0,
+        });
+        let _c = hello(&h, 1);
+        for (n, (error, exit)) in [
+            (
+                TargetError::runtime(RuntimeStep::Start),
+                WireExit::NotStarted {
+                    code: LaunchRefusalCode::Runtime,
+                },
+            ),
+            (TargetError::Stopped, WireExit::Stopped),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            h.scripted.end_with(error);
+            let n = n as u8 + 1;
+            let ob = h.rig.signed(n, None);
+            let mut l = accepted(&h, 1, u64::from(n), &ob);
+            assert_eq!(through_exit(&mut l), [LaunchDown::Exit { exit }]);
+        }
+        assert_eq!(
+            not_started("ab01", LaunchRefusalCode::Runtime),
+            "maknae-launch: launch ab01 not started: Runtime; queued"
         );
     }
 

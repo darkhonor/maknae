@@ -1,7 +1,8 @@
 //! The real `Exec`: each spec is spawned by `command_clean`, so the child gets exactly the
-//! spec's environment. Standard error is never read.
+//! spec's environment.
 use super::seam::{
-    BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited, MAX_LINE, MAX_STDOUT,
+    BoxFuture, Exec, ExecChild, ExecOutput, ExecSpec, Limited, Pipe, MAX_LINE, MAX_STDOUT,
+    STDERR_TAIL,
 };
 use super::target::{Proc, PAUSE_COMM};
 use maknae_io::cgroup::CgroupOps;
@@ -133,6 +134,49 @@ impl ExecChild for HostChild {
     fn pid(&self) -> Option<u32> {
         self.0.id()
     }
+
+    fn pipes(&mut self) -> Option<(Pipe, Pipe)> {
+        self.0.stderr.as_ref()?;
+        let stdout = self.0.stdout.take()?;
+        let stderr = self.0.stderr.take()?;
+        Some((Box::new(stdout), Box::new(stderr)))
+    }
+}
+
+const DRAIN_CHUNK: usize = 8192;
+
+/// Keeps the first `keep` bytes and reads on to the end; the count is everything read.
+async fn head(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    keep: usize,
+) -> io::Result<(Vec<u8>, usize)> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; DRAIN_CHUNK];
+    let mut total = 0;
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok((kept, total));
+        }
+        total += n;
+        let room = keep.saturating_sub(kept.len()).min(n);
+        kept.extend_from_slice(&chunk[..room]);
+    }
+}
+
+/// Reads to the end and keeps the last `keep` bytes.
+async fn tail(mut pipe: impl tokio::io::AsyncRead + Unpin, keep: usize) -> io::Result<Vec<u8>> {
+    let mut kept = Vec::with_capacity(keep + DRAIN_CHUNK);
+    let mut chunk = [0u8; DRAIN_CHUNK];
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(kept);
+        }
+        kept.extend_from_slice(&chunk[..n]);
+        let over = kept.len().saturating_sub(keep);
+        kept.drain(..over);
+    }
 }
 
 impl Exec for HostExec {
@@ -140,27 +184,30 @@ impl Exec for HostExec {
         Box::pin(async move {
             let stdin = stdin_bytes(&spec)?;
             let mut cmd = command(&spec)?;
-            cmd.stdout(Stdio::piped());
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut child = start(cmd, stdin)?;
-            let mut stdout = Vec::new();
-            if let Some(pipe) = child.stdout.take() {
-                pipe.take(MAX_STDOUT as u64 + 1)
-                    .read_to_end(&mut stdout)
-                    .await?;
-            }
-            if stdout.len() > MAX_STDOUT {
+            let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            };
+            let ((stdout, printed), stderr) =
+                tokio::try_join!(head(out, MAX_STDOUT), tail(err, STDERR_TAIL))?;
+            let code = child.wait().await?.code();
+            if printed > MAX_STDOUT {
                 return Err(io::Error::from(io::ErrorKind::FileTooLarge));
             }
             Ok(ExecOutput {
-                code: child.wait().await?.code(),
+                code,
                 stdout,
+                stderr,
             })
         })
     }
 
     fn spawn(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
         let stdin = stdin_bytes(&spec)?;
-        Ok(Box::new(HostChild(start(command(&spec)?, stdin)?)))
+        let mut cmd = command(&spec)?;
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        Ok(Box::new(HostChild(start(cmd, stdin)?)))
     }
 
     fn spawn_reporting(&self, spec: ExecSpec) -> io::Result<Box<dyn ExecChild>> {
@@ -181,5 +228,78 @@ impl Exec for HostExec {
         let mut cmd = command(&spec)?;
         cmd.stdin(Stdio::from(stdin)).stdout(Stdio::piped());
         Ok(Box::new(HostChild(cmd.spawn()?)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::podman::seam::{output_within, Bounded};
+    use maknae_io::program::Program;
+    use std::time::Duration;
+
+    fn shell(script: &str) -> ExecSpec {
+        ExecSpec {
+            program: Program::Env,
+            args: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            env: Vec::new(),
+            stdin: None,
+            cgroup: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_podman_step_that_floods_stderr_does_not_deadlock() {
+        let flood =
+            "head -c 4194304 /dev/zero >&2; printf 'Error: sentinel-831 last line' >&2; echo out";
+        let out = output_within(&HostExec, shell(flood), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(out.code, Some(0));
+        assert_eq!(out.stdout, b"out\n");
+        assert_eq!(out.stderr.len(), STDERR_TAIL);
+        assert!(out.stderr.ends_with(b"Error: sentinel-831 last line"));
+    }
+
+    #[tokio::test]
+    async fn stdout_past_its_cap_is_drained_then_refused() {
+        let flood = "head -c 2097152 /dev/zero; printf 'sentinel-831-err' >&2; exit 3";
+        let at = std::time::Instant::now();
+        let refused = output_within(&HostExec, shell(flood), Duration::from_secs(30)).await;
+        assert!(matches!(refused, Err(Bounded::TooLarge)), "{refused:?}");
+        assert!(at.elapsed() < Duration::from_secs(30));
+        let short = output_within(
+            &HostExec,
+            shell("printf ok; printf e >&2; exit 4"),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (short.code, short.stdout, short.stderr),
+            (Some(4), b"ok".to_vec(), b"e".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_spawned_child_gives_both_pipes_once() {
+        let mut child = HostExec
+            .spawn(shell(
+                "printf sentinel-767-out; printf sentinel-767-err >&2",
+            ))
+            .unwrap();
+        let (mut out, mut err) = child.pipes().unwrap();
+        assert!(child.pipes().is_none());
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        out.read_to_end(&mut o).await.unwrap();
+        err.read_to_end(&mut e).await.unwrap();
+        assert_eq!(
+            (o.as_slice(), e.as_slice()),
+            (&b"sentinel-767-out"[..], &b"sentinel-767-err"[..])
+        );
+        assert_eq!(child.wait().await.unwrap(), Some(0));
+        let mut reporting = HostExec.spawn_reporting(shell("echo ready")).unwrap();
+        assert!(reporting.pipes().is_none());
+        assert_eq!(reporting.line().await.unwrap(), b"ready\n");
     }
 }

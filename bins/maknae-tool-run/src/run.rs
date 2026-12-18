@@ -1047,6 +1047,7 @@ mod tests {
                 Ok(ExecOutput {
                     code: Some(0),
                     stdout: b.to_vec(),
+                    stderr: Vec::new(),
                 })
             };
             match (
@@ -1275,6 +1276,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(125),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         });
         let launches = RecordingCgroup::new("l");
@@ -1571,6 +1573,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: body.to_vec(),
+                stderr: Vec::new(),
             })
         });
         assert_eq!(
@@ -1591,6 +1594,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: body.to_vec(),
+                stderr: Vec::new(),
             })
         });
         assert_eq!(

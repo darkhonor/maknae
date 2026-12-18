@@ -379,8 +379,12 @@ pub async fn end_of(launched: Launched) -> LaunchEnd {
         .expect("the launch has an exit")
 }
 
-pub async fn exit_only(launched: Launched) -> Result<LaunchExit, LaunchError> {
-    launched.end().await.map(|end| end.exit)
+/// The launch's exit, which must come within `within`.
+pub async fn exit_only(launched: Launched, within: Duration) -> Result<LaunchExit, LaunchError> {
+    tokio::time::timeout(within, launched.end())
+        .await
+        .expect("the launch ends within its bound")
+        .map(|end| end.exit)
 }
 
 pub async fn exit_of(launched: Launched) -> LaunchExit {

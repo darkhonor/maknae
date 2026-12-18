@@ -278,6 +278,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(if fails(&text(spec)) { 1 } else { 0 }),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         })
     }
@@ -635,6 +636,7 @@ mod tests {
                     Program::Cosign => vec![b'x'; crate::podman::seam::MAX_STDOUT + 1],
                     _ => Vec::new(),
                 },
+                stderr: Vec::new(),
             })
         });
         assert_eq!(

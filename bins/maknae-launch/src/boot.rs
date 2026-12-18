@@ -1518,6 +1518,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         });
 
@@ -1597,6 +1598,7 @@ mod tests {
                     true => Ok(ExecOutput {
                         code: Some(125),
                         stdout: Vec::new(),
+                        stderr: Vec::new(),
                     }),
                     false => Err(io::Error::other("sentinel-807-spawn")),
                 },
@@ -1649,6 +1651,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         });
         let proc = RecordingProc::default().with_live_pause();
@@ -1683,6 +1686,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         });
         let before = tokio::time::Instant::now();
@@ -1731,6 +1735,7 @@ mod tests {
                 Ok(ExecOutput {
                     code: Some(if again { 0 } else { 125 }),
                     stdout: Vec::new(),
+                    stderr: Vec::new(),
                 })
             })
         };
@@ -1754,6 +1759,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(125),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         });
         let warnings = sweep(
@@ -1789,6 +1795,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         })
         .delayed(RM_TIMEOUT + std::time::Duration::from_secs(1));
@@ -1914,6 +1921,7 @@ mod tests {
                 Ok(ExecOutput {
                     code: Some(0),
                     stdout: b.to_vec(),
+                    stderr: Vec::new(),
                 })
             };
             match (
@@ -2533,6 +2541,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: stdout.to_vec(),
+                stderr: Vec::new(),
             })
         });
         let sbom_off_with_a_cosign_key = LaunchFile {

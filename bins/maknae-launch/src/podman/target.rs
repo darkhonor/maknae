@@ -22,7 +22,7 @@ use super::runtime::{
     cosign_check, cosign_probed, launch_warnings, registry_drop_in, required, site_key, Checks,
     CosignFound, DropIns, RuntimeRefusal, SITE_FILE,
 };
-use super::seam::{output_within, Bounded, Exec, ExecChild, ExecOutput, ExecSpec, Placing};
+use super::seam::{output_within, Bounded, Exec, ExecChild, ExecOutput, ExecSpec, Pipe, Placing};
 use crate::boot::{CONTROLLERS, LAUNCHES, RM_TIMEOUT};
 use crate::relay::READY;
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
@@ -34,9 +34,11 @@ use maknae_io::mask_walk::{MaskSet, MAX_WALK_ENTRIES};
 use maknae_io::placement::{Placement, PlacementError};
 use maknae_io::program::Program;
 use maknae_io::{Anchor, IoError, IoKind, Zeroizing};
-use maknae_launch_gate::CutHandle;
+use maknae_launch_gate::{CutHandle, ToolOutput};
+use maknae_proto::component::{ReportText, RuntimeStep};
 use maknae_proto::launch::confine::{Forward, PROXY_SOCKET};
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
+use maknae_proto::launch_wire::OutputStream;
 use maknae_proto::{WireAttr, WireObligation};
 use maknae_security::tool_launch;
 use std::collections::BTreeSet;
@@ -47,6 +49,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 pub const POPULATED_POLL: Duration = Duration::from_millis(100);
@@ -557,13 +560,13 @@ fn pid_of(out: &ExecOutput) -> Result<u32, TargetError> {
         .ok()
         .and_then(|t| t.trim().parse::<u32>().ok())
         .filter(|p| *p > 0)
-        .ok_or(TargetError::Runtime)
+        .ok_or(TargetError::runtime(RuntimeStep::Inspect))
 }
 
 fn exit_of(out: &ExecOutput) -> Result<i32, TargetError> {
     let text = std::str::from_utf8(&out.stdout).unwrap_or_default();
     match text.split_whitespace().collect::<Vec<_>>()[..] {
-        [_, "true", _] => Err(TargetError::Runtime),
+        [_, "true", _] => Err(TargetError::runtime(RuntimeStep::Start)),
         ["exited", "false", code] => Ok(code.parse().unwrap_or(UNKNOWN_EXIT)),
         _ => Ok(UNKNOWN_EXIT),
     }
@@ -595,13 +598,22 @@ impl Runner {
         }
     }
 
-    async fn run(&self, cut: &CutHandle, spec: ExecSpec) -> Result<ExecOutput, TargetError> {
+    async fn run(
+        &self,
+        cut: &CutHandle,
+        step: RuntimeStep,
+        spec: ExecSpec,
+    ) -> Result<ExecOutput, TargetError> {
         tokio::select! {
             biased;
             _ = cut.wait() => Err(TargetError::Stopped),
             out = output_within(&*self.exec, spec, STEP_TIMEOUT) => match out {
                 Ok(out) if out.success() => Ok(out),
-                _ => Err(TargetError::Runtime),
+                Ok(out) => Err(TargetError::Runtime {
+                    step,
+                    stderr: ReportText::from_tail(&out.stderr),
+                }),
+                Err(_) => Err(TargetError::runtime(step)),
             },
         }
     }
@@ -610,6 +622,7 @@ impl Runner {
         let out = self
             .run(
                 cut,
+                RuntimeStep::Inspect,
                 self.spec(&["inspect", "--format", "{{.State.Pid}}", &self.name]),
             )
             .await?;
@@ -707,8 +720,68 @@ impl Launch {
     }
 }
 
+const CAPTURE_CHUNK: usize = 16 * 1024;
+
+/// Reads `pipe` to its end, keeping what still fits in `into`.
+async fn captured(mut pipe: Pipe, stream: OutputStream, into: Arc<Mutex<ToolOutput>>) {
+    let mut chunk = Zeroizing::new([0u8; CAPTURE_CHUNK]);
+    while let Ok(n @ 1..) = pipe.read(&mut chunk[..]).await {
+        into.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .append(stream, &chunk[..n]);
+    }
+}
+
+/// The tool's two streams, read at once into one buffer of [`maknae_launch_gate::TOOL_OUTPUT_MAX`] in all.
+struct Capture {
+    output: Arc<Mutex<ToolOutput>>,
+    readers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Capture {
+    fn of(child: &mut dyn ExecChild) -> Option<Self> {
+        let (stdout, stderr) = child.pipes()?;
+        let output = Arc::new(Mutex::new(ToolOutput::preallocated()));
+        let readers = [
+            (stdout, OutputStream::Stdout),
+            (stderr, OutputStream::Stderr),
+        ]
+        .into_iter()
+        .map(|(pipe, stream)| tokio::spawn(captured(pipe, stream, Arc::clone(&output))))
+        .collect();
+        Some(Capture { output, readers })
+    }
+
+    async fn drained(&mut self) {
+        for reader in &mut self.readers {
+            if tokio::time::timeout(EXIT_WINDOW, &mut *reader)
+                .await
+                .is_err()
+            {
+                reader.abort();
+            }
+        }
+    }
+
+    fn taken(&self) -> ToolOutput {
+        std::mem::replace(
+            &mut *self.output.lock().unwrap_or_else(PoisonError::into_inner),
+            ToolOutput::empty(),
+        )
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        for reader in &self.readers {
+            reader.abort();
+        }
+    }
+}
+
 struct Started {
     launch: Launch,
+    capture: Option<Capture>,
 }
 
 impl Running for Started {
@@ -717,13 +790,27 @@ impl Running for Started {
             if let Some(mut child) = self.launch.child.take() {
                 let _ = child.wait().await;
             }
+            if let Some(capture) = &mut self.capture {
+                capture.drained().await;
+            }
             let exit = self.launch.podman.exit().await;
+            if exit.is_err() {
+                self.capture = None;
+            }
             self.launch.end().await;
             exit
         })
     }
 
+    fn output(&mut self) -> ToolOutput {
+        match self.capture.take() {
+            Some(capture) => capture.taken(),
+            None => ToolOutput::empty(),
+        }
+    }
+
     fn kill(&mut self) -> BoxFuture<'_, ()> {
+        self.capture = None;
         Box::pin(self.launch.end())
     }
 }
@@ -858,7 +945,7 @@ async fn ready(relay: &mut Box<dyn ExecChild>, cut: &CutHandle) -> Result<(), Ta
         _ = cut.wait() => Err(TargetError::Stopped),
         line = tokio::time::timeout(READY_WITHIN, relay.line()) => match line {
             Ok(Ok(line)) if line == READY => Ok(()),
-            _ => Err(TargetError::Runtime),
+            _ => Err(TargetError::runtime(RuntimeStep::Relay)),
         },
     }
 }
@@ -1000,7 +1087,7 @@ impl<L: LaunchLayout> Podman<L> {
         resolution: &Resolution,
         roots: &Roots,
     ) -> Result<(), TargetError> {
-        let failed = |_| TargetError::Runtime;
+        let failed = |_| TargetError::runtime(RuntimeStep::Configure);
         for rel in [CONFIG_DIR, XDG_DIR, PAUSE_DIRS[0], PAUSE_DIRS[1], TMP_DIR] {
             placement.add_dir(Path::new(rel)).map_err(failed)?;
         }
@@ -1139,7 +1226,7 @@ impl<L: LaunchLayout> Podman<L> {
         let mut pull = self
             .layout
             .pull_proxy(proxy, &mut pull_leaf)
-            .map_err(|_| TargetError::Runtime)?;
+            .map_err(|_| TargetError::runtime(RuntimeStep::Relay))?;
         let exec = self.placed(pull.cgroup.as_deref());
         let readied = match pull.relay.as_mut() {
             Some(relay) => ready(relay, cut).await,
@@ -1267,7 +1354,7 @@ impl<L: LaunchLayout> Podman<L> {
             compile(signed, site.landlock, proxied, forward).map_err(|_| TargetError::Render)?;
         let refused = |why: String| {
             (self.say)(&format!("maknae-launch: launch {hex} refused: {why}"));
-            TargetError::Runtime
+            TargetError::runtime(RuntimeStep::Ruleset)
         };
         let abi = (self.landlock_abi)()
             .map_err(|e| refused(format!("the kernel's Landlock ABI cannot be read: {e}")))?;
@@ -1304,53 +1391,62 @@ impl<L: LaunchLayout> Podman<L> {
         cut: &CutHandle,
     ) -> Result<Ipv4Addr, TargetError> {
         let name = held.insert(network_name(hex)).as_str();
+        let step = RuntimeStep::Network;
         podman
-            .run(cut, podman.spec_of(create_args(name, None)))
+            .run(cut, step, podman.spec_of(create_args(name, None)))
             .await?;
         let chosen = podman
-            .run(cut, podman.spec_of(inspect_args(name, SUBNET)))
+            .run(cut, step, podman.spec_of(inspect_args(name, SUBNET)))
             .await?;
-        let chosen = allocated(&chosen.stdout).ok_or(TargetError::Runtime)?;
-        podman.run(cut, podman.spec_of(remove_args(name))).await?;
+        let chosen = allocated(&chosen.stdout).ok_or(TargetError::runtime(step))?;
         podman
-            .run(cut, podman.spec_of(create_args(name, Some(&chosen))))
+            .run(cut, step, podman.spec_of(remove_args(name)))
+            .await?;
+        podman
+            .run(cut, step, podman.spec_of(create_args(name, Some(&chosen))))
             .await?;
         let gateway = podman
-            .run(cut, podman.spec_of(inspect_args(name, GATEWAY)))
+            .run(cut, step, podman.spec_of(inspect_args(name, GATEWAY)))
             .await?;
         match gateway_is(&gateway.stdout, chosen.gateway) {
             true => Ok(chosen.gateway),
-            false => Err(TargetError::Runtime),
+            false => Err(TargetError::runtime(step)),
         }
     }
 
     /// conmon starts in the cgroup of the `podman init` that forks it and runs `podman container
     /// cleanup` when the container exits; in its own leaf, `end` waits for both before the wipe.
     fn conmon(&self, launch: &Launch) -> Result<(), TargetError> {
-        let cgroup = launch.cgroup.as_ref().ok_or(TargetError::Runtime)?;
+        let cgroup = launch
+            .cgroup
+            .as_ref()
+            .ok_or(TargetError::runtime(RuntimeStep::Cgroup))?;
         let leaf = cgroup
             .child(CONMON_CGROUP)
-            .map_err(|_| TargetError::Runtime)?;
+            .map_err(|_| TargetError::runtime(RuntimeStep::Cgroup))?;
         match self
             .proc
             .adopt_named(&launch.layout.conmon_pid, &CONMON_COMMS, &*leaf)
         {
             Ok(true) => Ok(()),
-            _ => Err(TargetError::Runtime),
+            _ => Err(TargetError::runtime(RuntimeStep::Cgroup)),
         }
     }
 
     /// pasta starts in the cgroup of whoever ran `podman init`; moving it beneath the launch's
     /// cgroup puts it under the launch's `cgroup.kill`.
     fn pasta(&self, launch: &Launch) -> Result<(), TargetError> {
-        let cgroup = launch.cgroup.as_ref().ok_or(TargetError::Runtime)?;
+        let cgroup = launch
+            .cgroup
+            .as_ref()
+            .ok_or(TargetError::runtime(RuntimeStep::Cgroup))?;
         let leaf = cgroup
             .child(PASTA_CGROUP)
-            .map_err(|_| TargetError::Runtime)?;
+            .map_err(|_| TargetError::runtime(RuntimeStep::Cgroup))?;
         let pid_file = launch.layout.runroot.join(PASTA_PID);
         match self.proc.adopt_named(&pid_file, &PASTA_COMMS, &*leaf) {
             Ok(true) => Ok(()),
-            _ => Err(TargetError::Runtime),
+            _ => Err(TargetError::runtime(RuntimeStep::Cgroup)),
         }
     }
 
@@ -1363,10 +1459,13 @@ impl<L: LaunchLayout> Podman<L> {
         proxy_port: u16,
         cut: &CutHandle,
     ) -> Result<(), TargetError> {
-        let cgroup = launch.cgroup.as_ref().ok_or(TargetError::Runtime)?;
+        let cgroup = launch
+            .cgroup
+            .as_ref()
+            .ok_or(TargetError::runtime(RuntimeStep::Cgroup))?;
         let leaf = cgroup
             .child(RELAY_CGROUP)
-            .map_err(|_| TargetError::Runtime)?;
+            .map_err(|_| TargetError::runtime(RuntimeStep::Cgroup))?;
         let spec = launch
             .podman
             .spec_of(relay_args(gateway, proxy_port, leaf.relative()));
@@ -1375,7 +1474,7 @@ impl<L: LaunchLayout> Podman<L> {
                 .podman
                 .exec
                 .spawn_reporting(spec)
-                .map_err(|_| TargetError::Runtime)?,
+                .map_err(|_| TargetError::runtime(RuntimeStep::Relay))?,
         );
         ready(relay, cut).await
     }
@@ -1386,15 +1485,21 @@ impl<L: LaunchLayout> Podman<L> {
         upstream: SocketAddrV4,
         cut: &CutHandle,
     ) -> Result<(), TargetError> {
-        let cgroup = launch.cgroup.as_ref().ok_or(TargetError::Runtime)?;
+        let cgroup = launch
+            .cgroup
+            .as_ref()
+            .ok_or(TargetError::runtime(RuntimeStep::Cgroup))?;
         let leaf = cgroup
             .child(RELAY_CGROUP)
-            .map_err(|_| TargetError::Runtime)?;
-        let listener = launch.listener.take().ok_or(TargetError::Runtime)?;
+            .map_err(|_| TargetError::runtime(RuntimeStep::Cgroup))?;
+        let listener = launch
+            .listener
+            .take()
+            .ok_or(TargetError::runtime(RuntimeStep::Relay))?;
         let relay = launch.relay.insert(
             self.layout
                 .tool_relay(listener, upstream, &*leaf)
-                .map_err(|_| TargetError::Runtime)?,
+                .map_err(|_| TargetError::runtime(RuntimeStep::Relay))?,
         );
         ready(relay, cut).await
     }
@@ -1407,13 +1512,15 @@ impl<L: LaunchLayout> Podman<L> {
         }
         let made = match launch.cgroup.take() {
             Some(made) => made,
-            None => self.launch_cgroup(hex).map_err(|_| TargetError::Runtime)?,
+            None => self
+                .launch_cgroup(hex)
+                .map_err(|_| TargetError::runtime(RuntimeStep::Cgroup))?,
         };
         let leaf = launch
             .cgroup
             .insert(made)
             .child(PODMAN_CGROUP)
-            .map_err(|_| TargetError::Runtime)?;
+            .map_err(|_| TargetError::runtime(RuntimeStep::Cgroup))?;
         launch.podman.exec = self.placed(Some(&*leaf));
         Ok(())
     }
@@ -1446,7 +1553,7 @@ impl<L: LaunchLayout> Podman<L> {
         for rel in volume_dirs(signed).map_err(|_| TargetError::Render)? {
             self.layout
                 .make_volume(&rel)
-                .map_err(|_| TargetError::Runtime)?;
+                .map_err(|_| TargetError::runtime(RuntimeStep::Volumes))?;
         }
         Ok(())
     }
@@ -1467,7 +1574,7 @@ impl<L: LaunchLayout> Podman<L> {
         launch: &mut Launch,
         hex: &str,
         req: &LaunchRequest<'_>,
-    ) -> Result<(), TargetError> {
+    ) -> Result<Capture, TargetError> {
         let cut = &req.admitted.cut;
         let site = self.site.load()?;
         for warning in launch_warnings(&site) {
@@ -1480,7 +1587,7 @@ impl<L: LaunchLayout> Podman<L> {
             owner: self.root_owner,
         };
         if registry_drop_in(&drop_ins).is_some() {
-            return Err(TargetError::Runtime);
+            return Err(TargetError::runtime(RuntimeStep::DropIn));
         }
         self.podman_leaf(launch, hex)?;
         self.at(Step::Place, cut).await?;
@@ -1526,7 +1633,7 @@ impl<L: LaunchLayout> Podman<L> {
                     (self.say)(&format!(
                         "maknae-launch: launch {hex} refused: the proxy socket cannot be placed: {e}"
                     ));
-                    TargetError::Runtime
+                    TargetError::runtime(RuntimeStep::Proxy)
                 })?);
                 let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, RELAY_PORT);
                 tool_proxy = Some(proxy_url(at, identity)?);
@@ -1563,21 +1670,23 @@ impl<L: LaunchLayout> Podman<L> {
             stdin: None,
             cgroup: None,
         };
-        launch.podman.run(cut, spec).await?;
+        launch.podman.run(cut, RuntimeStep::Create, spec).await?;
         self.at(Step::Created, cut).await?;
         let made = match launch.cgroup.take() {
             Some(made) => made,
-            None => self.launch_cgroup(hex).map_err(|_| TargetError::Runtime)?,
+            None => self
+                .launch_cgroup(hex)
+                .map_err(|_| TargetError::runtime(RuntimeStep::Cgroup))?,
         };
         let cgroup = launch.cgroup.insert(made);
         self.at(Step::Enable, cut).await?;
         cgroup
             .enable_controllers(&CONTROLLERS)
-            .map_err(|_| TargetError::Runtime)?;
+            .map_err(|_| TargetError::runtime(RuntimeStep::Cgroup))?;
         self.at(Step::Init, cut).await?;
         let podman = &launch.podman;
         podman
-            .run(cut, podman.spec(&["init", &podman.name]))
+            .run(cut, RuntimeStep::Init, podman.spec(&["init", &podman.name]))
             .await?;
         self.conmon(launch)?;
         self.at(Step::Relay, cut).await?;
@@ -1598,7 +1707,7 @@ impl<L: LaunchLayout> Podman<L> {
             (self.say)(&format!(
                 "maknae-launch: launch {hex} refused: the mount table cannot be read: {e}"
             ));
-            TargetError::Runtime
+            TargetError::runtime(RuntimeStep::Inspect)
         })?;
         let inspected = Mounts {
             proc: &*self.proc,
@@ -1620,14 +1729,14 @@ impl<L: LaunchLayout> Podman<L> {
             None => podman.spec(&["start", "--attach", &podman.name]),
         };
         start.stdin = view.stdin;
-        launch.child = Some(
+        let child = launch.child.insert(
             launch
                 .podman
                 .exec
                 .spawn(start)
-                .map_err(|_| TargetError::Runtime)?,
+                .map_err(|_| TargetError::runtime(RuntimeStep::Start))?,
         );
-        Ok(())
+        Capture::of(&mut **child).ok_or(TargetError::runtime(RuntimeStep::Start))
     }
 }
 
@@ -1659,7 +1768,10 @@ impl<L: LaunchLayout> Target for Podman<L> {
             let hex = req.admitted.invocation.to_hex();
             let mut launch = self.launch(&hex)?;
             match self.steps(&mut launch, &hex, &req).await {
-                Ok(()) => Ok(Box::new(Started { launch }) as Box<dyn Running>),
+                Ok(capture) => Ok(Box::new(Started {
+                    launch,
+                    capture: Some(capture),
+                }) as Box<dyn Running>),
                 Err(e) => {
                     launch.end().await;
                     Err(e)
@@ -1733,9 +1845,19 @@ mod tests {
         keys: PathBuf,
         site: Arc<Mutex<LaunchFile>>,
         cosign_out: Arc<Mutex<&'static str>>,
+        /// A verb's stdout and stderr in place of the bench's own answer.
+        printed: Printed,
+        /// The verb whose stderr is its own argv, as Podman's errors quote it.
+        echo: Arc<Mutex<Option<&'static str>>>,
         id: u8,
         podman: Podman<L>,
         keep: Vec<tempfile::TempDir>,
+    }
+
+    type Printed = Arc<Mutex<Vec<(&'static str, Vec<u8>, Vec<u8>)>>>;
+
+    fn rt(step: RuntimeStep) -> TargetError {
+        TargetError::runtime(step)
     }
 
     const KEY: &[u8] = b"-----BEGIN PUBLIC KEY-----\nsentinel-807-key\n-----END PUBLIC KEY-----\n";
@@ -1861,7 +1983,11 @@ mod tests {
         let cosign_out: Arc<Mutex<&'static str>> =
             Arc::new(Mutex::new(r#"{"gitVersion":"v3.1.6"}"#));
         let cgroup = RecordingCgroup::new(UNIT);
+        let printed: Printed = Arc::default();
+        let echo: Arc<Mutex<Option<&'static str>>> = Arc::default();
         let exec = {
+            let printed = Arc::clone(&printed);
+            let echo = Arc::clone(&echo);
             let (created, pids, fail, seen_conf) = (
                 Arc::clone(&created),
                 Arc::clone(&pids),
@@ -1943,9 +2069,21 @@ mod tests {
                     _ => "",
                 };
                 let hung = hang.lock().unwrap().is_some_and(|at| at == verb);
+                let (stdout, stderr) = match printed.lock().unwrap().iter().find(|p| p.0 == verb) {
+                    Some((_, out, err)) => (out.clone(), err.clone()),
+                    None => (stdout.as_bytes().to_vec(), Vec::new()),
+                };
+                let stderr = match *echo.lock().unwrap() == Some(verb.as_str()) {
+                    true => spec
+                        .args
+                        .join(std::ffi::OsStr::new(" "))
+                        .into_encoded_bytes(),
+                    false => stderr,
+                };
                 Ok(ExecOutput {
                     code: (!hung).then_some(if failed { 125 } else { 0 }),
-                    stdout: stdout.as_bytes().to_vec(),
+                    stdout,
+                    stderr,
                 })
             })
             .delayed(delay)
@@ -2029,6 +2167,8 @@ mod tests {
             keys,
             site,
             cosign_out,
+            printed,
+            echo,
             id: 1,
             podman,
             keep: Vec::new(),
@@ -2513,10 +2653,10 @@ mod tests {
         let cases = [
             ("exited false 7\n", Ok(7)),
             ("exited false 0\n", Ok(0)),
-            ("created true 0\n", Err(TargetError::Runtime)),
-            ("exited true 0\n", Err(TargetError::Runtime)),
+            ("created true 0\n", Err(rt(RuntimeStep::Start))),
+            ("exited true 0\n", Err(rt(RuntimeStep::Start))),
             ("running false 0\n", Ok(UNKNOWN_EXIT)),
-            ("stopped true 0\n", Err(TargetError::Runtime)),
+            ("stopped true 0\n", Err(rt(RuntimeStep::Start))),
             ("exited false x\n", Ok(UNKNOWN_EXIT)),
             ("exited false\n", Ok(UNKNOWN_EXIT)),
             ("\n", Ok(UNKNOWN_EXIT)),
@@ -2750,6 +2890,137 @@ mod tests {
     type Setup = fn(&Bench) -> Request;
 
     #[tokio::test(start_paused = true)]
+    async fn a_failed_create_carries_podmans_stderr_capped_and_scrubbed() {
+        let b = bench();
+        let mut said = vec![b'w'; 2000];
+        said.extend_from_slice(b"Error: \x1b[1msentinel-831\x07 create failed\n");
+        b.printed
+            .lock()
+            .unwrap()
+            .push(("create", Vec::new(), said.clone()));
+        *b.fail.lock().unwrap() = Some("create");
+        let r = b.request(&[], true);
+        let TargetError::Runtime { step, stderr } = refused(&b, &r).await else {
+            panic!("not a runtime refusal");
+        };
+        assert_eq!(step, RuntimeStep::Create);
+        assert_eq!(stderr, ReportText::from_tail(&said));
+        assert_eq!(stderr.as_str().len(), 512);
+        assert!(stderr
+            .as_str()
+            .ends_with("Error: \u{fffd}[1msentinel-831\u{fffd} create failed\u{fffd}"));
+        assert!(!stderr.as_str().chars().any(char::is_control));
+        b.assert_made("create", made(Step::Created));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runtime_text_keeps_the_last_512_bytes() {
+        let b = bench();
+        let mut said = vec![b'a'; 600];
+        said.extend_from_slice(&[0x01; 20]);
+        said.extend_from_slice(b"end");
+        b.printed.lock().unwrap().push(("init", Vec::new(), said));
+        *b.fail.lock().unwrap() = Some("init");
+        let r = b.request(&[], true);
+        let want = format!("{}{}end", "a".repeat(449), "\u{fffd}".repeat(20));
+        assert_eq!(
+            refused(&b, &r).await,
+            TargetError::Runtime {
+                step: RuntimeStep::Init,
+                stderr: ReportText::from_tail(want.as_bytes()),
+            }
+        );
+        assert_eq!(want.len(), 512);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_credential_in_a_placed_file_never_reaches_the_runtime_text() {
+        let b = bench();
+        *b.echo.lock().unwrap() = Some("create");
+        *b.fail.lock().unwrap() = Some("create");
+        let r = b.request(&[], true);
+        let TargetError::Runtime { step, stderr } = refused(&b, &r).await else {
+            panic!("not a runtime refusal");
+        };
+        assert_eq!(step, RuntimeStep::Create);
+        let token = std::str::from_utf8(TOKEN).unwrap();
+        assert!(stderr.as_str().contains("credentials"), "{stderr}");
+        assert!(!stderr.as_str().contains(token), "{stderr}");
+        let argv = b.call("create").args;
+        assert!(argv.iter().all(|a| !a.to_string_lossy().contains(token)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_tools_output_is_read_from_both_pipes_and_kept_only_for_an_exit() {
+        let b = bench();
+        b.printed.lock().unwrap().push((
+            "start",
+            b"sentinel-767-out".to_vec(),
+            b"sentinel-767-err".to_vec(),
+        ));
+        let r = b.request(&[], true);
+        let mut running = b.start(&r).await.unwrap();
+        assert_eq!(running.wait().await, Ok(7));
+        let output = running.output();
+        assert_eq!(output.stdout.as_slice(), b"sentinel-767-out");
+        assert_eq!(output.stderr.as_slice(), b"sentinel-767-err");
+        assert!(!output.cut);
+        assert_eq!(
+            output.stdout.capacity(),
+            maknae_launch_gate::TOOL_OUTPUT_MAX
+        );
+        assert_eq!(running.output(), ToolOutput::empty());
+
+        let b = bench();
+        b.printed
+            .lock()
+            .unwrap()
+            .push(("start", b"sentinel-767-out".to_vec(), Vec::new()));
+        *b.state.lock().unwrap() = "created true 0\n";
+        let r = b.request(&[], true);
+        let mut running = b.start(&r).await.unwrap();
+        assert_eq!(running.wait().await, Err(rt(RuntimeStep::Start)));
+        assert_eq!(running.output(), ToolOutput::empty());
+
+        let b = bench();
+        b.printed
+            .lock()
+            .unwrap()
+            .push(("start", b"sentinel-767-out".to_vec(), Vec::new()));
+        let r = b.request(&[], true);
+        let mut running = b.start(&r).await.unwrap();
+        running.kill().await;
+        assert_eq!(running.output(), ToolOutput::empty());
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_fills_both_streams_is_cut_and_drained() {
+        let b = bench();
+        let flood = vec![b'f'; 2 << 20];
+        b.printed
+            .lock()
+            .unwrap()
+            .push(("start", flood.clone(), flood));
+        let r = b.request(&[], true);
+        let mut running = b.start(&r).await.unwrap();
+        assert_eq!(running.wait().await, Ok(7));
+        let output = running.output();
+        assert!(output.cut);
+        assert_eq!(
+            output.stdout.len() + output.stderr.len(),
+            maknae_launch_gate::TOOL_OUTPUT_MAX
+        );
+        assert_eq!(
+            output.stdout.capacity(),
+            maknae_launch_gate::TOOL_OUTPUT_MAX
+        );
+        assert_eq!(
+            output.stderr.capacity(),
+            maknae_launch_gate::TOOL_OUTPUT_MAX
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn start_cleans_up_when_a_later_step_fails() {
         let cases: [(&str, Setup, TargetError, Step); 18] = [
             (
@@ -2764,7 +3035,7 @@ mod tests {
                     .unwrap();
                     b.request(&[], true)
                 },
-                TargetError::Runtime,
+                rt(RuntimeStep::DropIn),
                 Step::DropIn,
             ),
             (
@@ -2782,7 +3053,7 @@ mod tests {
                     });
                     b.request(&[], true)
                 },
-                TargetError::Runtime,
+                rt(RuntimeStep::Configure),
                 Step::Configure,
             ),
             (
@@ -2843,7 +3114,7 @@ mod tests {
                     std::fs::write(volumes.join("task-0a1b"), b"sentinel-807").unwrap();
                     b.request(&[], true)
                 },
-                TargetError::Runtime,
+                rt(RuntimeStep::Volumes),
                 Step::Volumes,
             ),
             (
@@ -2852,7 +3123,7 @@ mod tests {
                     *b.fail.lock().unwrap() = Some("create");
                     b.request(&[], true)
                 },
-                TargetError::Runtime,
+                rt(RuntimeStep::Create),
                 Step::Created,
             ),
             (
@@ -2861,7 +3132,7 @@ mod tests {
                     b.cgroup.fail(CgroupOp::Child);
                     b.request(&[], true)
                 },
-                TargetError::Runtime,
+                rt(RuntimeStep::Cgroup),
                 Step::Created,
             ),
             (
@@ -2870,7 +3141,7 @@ mod tests {
                     b.cgroup.fail(CgroupOp::Enable);
                     b.request(&[], true)
                 },
-                TargetError::Runtime,
+                rt(RuntimeStep::Cgroup),
                 Step::Enable,
             ),
             (
@@ -2879,7 +3150,7 @@ mod tests {
                     *b.fail.lock().unwrap() = Some("init");
                     b.request(&[], true)
                 },
-                TargetError::Runtime,
+                rt(RuntimeStep::Init),
                 Step::Init,
             ),
             (
@@ -2888,7 +3159,7 @@ mod tests {
                     *b.fail.lock().unwrap() = Some("inspect");
                     b.request(&[], true)
                 },
-                TargetError::Runtime,
+                rt(RuntimeStep::Inspect),
                 Step::Pid,
             ),
             (
@@ -2918,7 +3189,7 @@ mod tests {
                     *b.fail.lock().unwrap() = Some("start");
                     b.request(&[], true)
                 },
-                TargetError::Runtime,
+                rt(RuntimeStep::Start),
                 Step::Start,
             ),
         ];
@@ -2977,12 +3248,12 @@ mod tests {
         let b = bench();
         let r = b.request(&[], false);
         *b.pids.lock().unwrap() = vec![PID, "x\n"];
-        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert_eq!(refused(&b, &r).await, rt(RuntimeStep::Inspect));
         b.assert_ended();
         let b = bench();
         let r = b.request(&[], false);
         *b.pids.lock().unwrap() = vec!["0\n"];
-        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert_eq!(refused(&b, &r).await, rt(RuntimeStep::Inspect));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2996,7 +3267,7 @@ mod tests {
         )
         .unwrap();
         let r = b.request(&[], false);
-        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert_eq!(refused(&b, &r).await, rt(RuntimeStep::DropIn));
         assert!(b.exec.calls().is_empty());
         assert!(!b.dir().exists());
     }
@@ -3120,7 +3391,7 @@ mod tests {
             b.id = 83;
             b.podman.landlock_abi = stub;
             let r = b.request(&[], true);
-            assert_eq!(refused(&b, &r).await, TargetError::Runtime, "{abi}");
+            assert_eq!(refused(&b, &r).await, rt(RuntimeStep::Ruleset), "{abi}");
             assert_eq!(b.exec.calls(), [], "{abi}");
             assert!(!b.dir().exists(), "{abi}");
             let line = format!("maknae-launch: launch {} refused: this kernel's Landlock ABI {abi} lacks {feature}, which the ruleset requires", b.hex());
@@ -3134,7 +3405,7 @@ mod tests {
         b.id = 84;
         b.podman.landlock_abi = || Err(io::Error::other("sentinel-811-abi"));
         let r = b.request(&[], false);
-        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert_eq!(refused(&b, &r).await, rt(RuntimeStep::Ruleset));
         assert_eq!(b.exec.calls(), []);
         let line = format!(
             "maknae-launch: launch {} refused: the kernel's Landlock ABI cannot be read: sentinel-811-abi",
@@ -3195,7 +3466,7 @@ mod tests {
             .collect();
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
         let r = b.request(&[(tool_launch::EPHEMERAL_PATH, l(&paths))], false);
-        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert_eq!(refused(&b, &r).await, rt(RuntimeStep::Ruleset));
         assert_eq!(b.exec.calls(), []);
         assert!(!b.dir().exists());
         let prefix = format!("maknae-launch: launch {} refused: the ruleset is ", b.hex());
@@ -3212,7 +3483,7 @@ mod tests {
         let b = bench();
         b.proc.fail_mount_devices();
         let r = b.request(&[], true);
-        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert_eq!(refused(&b, &r).await, rt(RuntimeStep::Inspect));
         assert!(!b.verbs().iter().any(|v| v == "start"));
         b.assert_ended();
         let line = format!(
@@ -3708,7 +3979,7 @@ mod tests {
             let mut b = bench();
             b.podman.listener_owner = owner;
             let r = b.request(&[], true);
-            assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+            assert_eq!(refused(&b, &r).await, rt(RuntimeStep::Proxy));
             assert!(b.exec.calls().is_empty(), "{:?}", b.verbs());
             b.assert_made("listener", made(Step::Image));
         }
@@ -4197,24 +4468,26 @@ mod tests {
         b.assert_ended();
 
         type Fault = fn(&Bench);
-        let faults: [(&str, Fault, Step); 2] = [
+        let faults: [(&str, Fault, Step, RuntimeStep); 2] = [
             (
                 "silent relay",
                 |b| *b.fail.lock().unwrap() = Some("unshare"),
                 Step::Relay,
+                RuntimeStep::Relay,
             ),
             (
                 "network",
                 |b| *b.fail.lock().unwrap() = Some("network"),
                 Step::Network,
+                RuntimeStep::Network,
             ),
         ];
-        for (what, fault, step) in faults {
+        for (what, fault, step, failed) in faults {
             let b = bench();
             fault(&b);
             let r = b.request(&proxied(), false);
             let before = tokio::time::Instant::now();
-            assert_eq!(refused(&b, &r).await, TargetError::Runtime, "{what}");
+            assert_eq!(refused(&b, &r).await, rt(failed), "{what}");
             assert!(!b.verbs().iter().any(|v| v == "start"), "{what}");
             assert!(b.network_removals() >= 1, "{what}");
             b.assert_made(what, made(step));
@@ -4253,7 +4526,7 @@ mod tests {
         let mut b = bench();
         b.podman.listener_owner = |_| Ok(1000);
         let r = b.request(&proxied(), false);
-        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert_eq!(refused(&b, &r).await, rt(RuntimeStep::Proxy));
         assert!(b.exec.calls().is_empty(), "{:?}", b.verbs());
         assert_eq!(b.network_removals(), 0);
     }
@@ -4283,7 +4556,7 @@ mod tests {
         let mut b = bench();
         b.podman.proc = Arc::new(RecordingProc::default().without_pasta());
         let r = b.request(&proxied(), false);
-        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert_eq!(refused(&b, &r).await, rt(RuntimeStep::Cgroup));
         assert!(b.verbs().iter().any(|v| v == "init"));
         assert!(
             !b.relay_spawned(),
@@ -4320,7 +4593,7 @@ mod tests {
         let mut b = bench();
         b.podman.proc = Arc::new(RecordingProc::default().without_conmon());
         let r = b.request(&[], false);
-        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert_eq!(refused(&b, &r).await, rt(RuntimeStep::Cgroup));
         assert!(b.verbs().iter().any(|v| v == "init"));
         assert!(!b.verbs().iter().any(|v| v == "start"));
         assert!(!b.dir().exists());
@@ -4457,7 +4730,7 @@ mod tests {
             .switches
             .on(Step::Relay, || OWNER.with(|o| o.set(PROXY_UID + 1)));
         let r = b.request(&proxied(), false);
-        assert_eq!(refused(&b, &r).await, TargetError::Runtime);
+        assert_eq!(refused(&b, &r).await, rt(RuntimeStep::Proxy));
         assert!(b.verbs().iter().any(|v| v == "init"));
         assert!(!b.relay_spawned());
         assert_eq!(b.network_removals(), 2);
@@ -4609,6 +4882,10 @@ mod tests {
         }
 
         fn pid(&self) -> Option<u32> {
+            None
+        }
+
+        fn pipes(&mut self) -> Option<(Pipe, Pipe)> {
             None
         }
 
@@ -4815,6 +5092,8 @@ mod tests {
             keys,
             site,
             cosign_out,
+            printed,
+            echo,
             id,
             podman,
             mut keep,
@@ -4879,6 +5158,8 @@ mod tests {
             keys,
             site,
             cosign_out,
+            printed,
+            echo,
             id,
             podman,
             keep,
@@ -5225,7 +5506,7 @@ mod tests {
         let b = &f.b;
         b.cgroup.fail(CgroupOp::Limit);
         let r = b.request(&[], false);
-        assert_eq!(b.start(&r).await.err(), Some(TargetError::Runtime));
+        assert_eq!(b.start(&r).await.err(), Some(rt(RuntimeStep::Cgroup)));
         let parent = format!("{UNIT}/{LAUNCHES_CGROUP}/{}", b.hex());
         assert!(b
             .cgroup
@@ -5528,7 +5809,7 @@ mod tests {
         let mut f = rootful_bench(100);
         f.b.podman.layout.relays = Arc::new(Silent);
         let r = f.b.request(&[], false);
-        assert_eq!(refused(&f.b, &r).await, TargetError::Runtime);
+        assert_eq!(refused(&f.b, &r).await, rt(RuntimeStep::Relay));
         assert!(!f.b.verbs().iter().any(|v| v == "pull"));
         assert!(!f.b.dir().exists() && !f.state_dir().exists());
     }
@@ -5864,7 +6145,7 @@ mod tests {
             std::fs::write(&squat, b"sentinel-845-squat").unwrap();
         });
         let r = f.b.request(&proxied(), false);
-        assert_eq!(refused(&f.b, &r).await, TargetError::Runtime);
+        assert_eq!(refused(&f.b, &r).await, rt(RuntimeStep::Proxy));
         let want = format!(
             "maknae-launch: launch {} refused: the proxy socket cannot be placed: ",
             f.b.hex()
@@ -5976,7 +6257,7 @@ mod tests {
                 false => f.b.podman.layout.sockcreate = refusing_sockcreate,
             }
             let r = f.b.request(&[], false);
-            assert_eq!(refused(&f.b, &r).await, TargetError::Runtime, "{relay}");
+            assert_eq!(refused(&f.b, &r).await, rt(RuntimeStep::Relay), "{relay}");
             assert!(!f.b.verbs().iter().any(|v| v == "pull"), "{relay}");
             assert!(!f.b.dir().exists() && !f.state_dir().exists(), "{relay}");
         }

@@ -6,12 +6,13 @@ use crate::target::{LaunchRequest, Target};
 use maknae_io::credential::{LaunchCredentials, LockedCredentials, ReceiveError};
 use maknae_io::RamLocks;
 use maknae_io::Zeroizing;
-use maknae_launch_gate::{Admitted, Gate, LaunchExit, LaunchInputs, Refusal};
+use maknae_launch_gate::{Admitted, Gate, LaunchExit, LaunchInputs, Refusal, ToolOutput};
 use maknae_proto::launch_wire::{
     decode_frame, encode_frame, frame_len, ControlDown, ControlUp, Framed, LaunchDown,
-    LaunchInputsWire, LaunchOpen, LaunchRefusalCode, WireExit, NO_WORKSPACE, WORKSPACE_ATTACHED,
+    LaunchInputsWire, LaunchOpen, LaunchRefusalCode, OutputStream, WireExit, NO_WORKSPACE,
+    OUTPUT_CHUNK_MAX, WORKSPACE_ATTACHED,
 };
-use maknae_proto::{LauncherId, WireObligation};
+use maknae_proto::{Bytes, LauncherId, WireObligation};
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -545,7 +546,8 @@ pub fn frames(
 }
 
 /// The target starts the launch after `Accepted`; it runs until it exits or is cut, and the
-/// launch connection's close does not stop it.
+/// launch connection's close does not stop it. Only a launch that ran to an exit code sends
+/// its output, before the exit.
 pub async fn run(gate: &Gate, target: &dyn Target, accepted: Accepted) {
     let Accepted {
         mut stream,
@@ -556,6 +558,7 @@ pub async fn run(gate: &Gate, target: &dyn Target, accepted: Accepted) {
         inputs,
         workspace,
     } = accepted;
+    let mut output = ToolOutput::empty();
     let exit = match admitted.cut.now() {
         Some(_) => LaunchExit::Stopped,
         None => {
@@ -579,7 +582,10 @@ pub async fn run(gate: &Gate, target: &dyn Target, accepted: Accepted) {
                         _ = admitted.cut.wait() => None,
                     };
                     match ended {
-                        Some(Ok(code)) => LaunchExit::Code(code),
+                        Some(Ok(code)) => {
+                            output = running.output();
+                            LaunchExit::Code(code)
+                        }
                         Some(Err(e)) => e.exit(),
                         None => {
                             running.kill().await;
@@ -595,9 +601,47 @@ pub async fn run(gate: &Gate, target: &dyn Target, accepted: Accepted) {
             }
         }
     };
+    if let LaunchExit::NotStarted(code) = exit {
+        eprintln!("{}", not_started(&admitted.invocation.to_hex(), code));
+    }
+    let frames = match exit {
+        LaunchExit::Code(_) => output_frames(output),
+        LaunchExit::Stopped | LaunchExit::NotStarted(_) => Vec::new(),
+    };
     let exit = wire_exit(exit);
-    let _ =
-        tokio::task::spawn_blocking(move || reply(&mut stream, &LaunchDown::Exit { exit })).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        stream.set_write_timeout(Some(LAUNCH_IO_TIMEOUT))?;
+        for down in &frames {
+            reply(&mut stream, down)?;
+        }
+        reply(&mut stream, &LaunchDown::Exit { exit })
+    })
+    .await;
+}
+
+pub fn not_started(hex: &str, code: LaunchRefusalCode) -> String {
+    format!("maknae-launch: launch {hex} not started: {code:?}; queued")
+}
+
+/// Each stream in chunks of at most [`OUTPUT_CHUNK_MAX`], stdout first, then `Cut` if the
+/// capture was cut.
+pub fn output_frames(output: ToolOutput) -> Vec<LaunchDown> {
+    let mut frames = Vec::new();
+    for (stream, bytes) in [
+        (OutputStream::Stdout, &output.stdout),
+        (OutputStream::Stderr, &output.stderr),
+    ] {
+        for chunk in bytes.chunks(OUTPUT_CHUNK_MAX) {
+            frames.push(LaunchDown::Output {
+                stream,
+                bytes: Bytes::new(Zeroizing::new(chunk.to_vec())),
+            });
+        }
+    }
+    if output.cut {
+        frames.push(LaunchDown::Cut);
+    }
+    frames
 }
 
 pub fn wire_exit(exit: LaunchExit) -> WireExit {

@@ -190,7 +190,7 @@ impl Launcher for HelperLauncher {
             match reply {
                 Ok(Ok(LaunchDown::Accepted)) => {
                     let (tx, rx) = oneshot::channel();
-                    tokio::spawn(end_of(stream, tx));
+                    tokio::spawn(end_of(stream, tx, bounds.write));
                     Ok(Launched::new(invocation, rx))
                 }
                 Ok(Ok(LaunchDown::Refused {
@@ -295,10 +295,22 @@ fn write_frames(
     }
 }
 
-async fn end_of(mut stream: UnixStream, tx: oneshot::Sender<LaunchEnd>) {
+/// The helper sends a launch's output only once the tool has exited, so from its first frame
+/// the rest, through the exit, must arrive within `within`.
+async fn end_of(mut stream: UnixStream, tx: oneshot::Sender<LaunchEnd>, within: Duration) {
     let mut output = ToolOutput::preallocated();
+    let mut deadline = None;
     let exit = loop {
-        match read_async::<LaunchDown>(&mut stream).await {
+        let read = read_async::<LaunchDown>(&mut stream);
+        let down = match deadline {
+            None => read.await,
+            Some(by) => match tokio::time::timeout_at(by, read).await {
+                Ok(down) => down,
+                Err(_) => return,
+            },
+        };
+        deadline.get_or_insert_with(|| tokio::time::Instant::now() + within);
+        match down {
             Ok(LaunchDown::Output { stream, bytes }) if bytes.0.len() <= OUTPUT_CHUNK_MAX => {
                 output.append(stream, &bytes.0);
             }
@@ -752,6 +764,40 @@ mod tests {
         assert_eq!(end.output.stderr.capacity(), TOOL_OUTPUT_MAX);
         let lost = launch(&mut l, signed(2)).await.unwrap().end().await;
         assert_eq!(lost, Err(LaunchError::Lost));
+    }
+
+    #[tokio::test]
+    async fn output_that_stops_short_of_its_exit_is_lost_at_the_write_bound() {
+        let f = fake(
+            Some(ControlDown::Ready),
+            Some(ControlDown::Done),
+            vec![
+                held(vec![
+                    Reply::Down(LaunchDown::Accepted),
+                    Reply::Down(out(OutputStream::Stdout, b"half")),
+                ]),
+                held(vec![Reply::Down(LaunchDown::Accepted)]),
+            ],
+        );
+        let mut l = HelperLauncher::connect(&f.socket).await.unwrap();
+        short(&mut l);
+        let launched = launch(&mut l, signed(1)).await.unwrap();
+        let at = std::time::Instant::now();
+        let end = tokio::time::timeout(Duration::from_secs(5), launched.end())
+            .await
+            .expect("the bound ends it");
+        assert_eq!(end, Err(LaunchError::Lost));
+        assert!(
+            at.elapsed() >= Duration::from_millis(200),
+            "{:?}",
+            at.elapsed()
+        );
+        let running = launch(&mut l, signed(2)).await.unwrap();
+        let waiting = tokio::time::timeout(Duration::from_millis(600), running.end()).await;
+        assert!(
+            waiting.is_err(),
+            "a running tool's first frame has no bound"
+        );
     }
 
     #[tokio::test]
