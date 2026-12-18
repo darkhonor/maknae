@@ -12645,7 +12645,7 @@ where
     Ok(crate::handler::after_drain(outcome, drained))
 }
 
-/// A component socket's serve task (ADR-0041), or `None` with the reason journaled when it is
+/// A component socket's serve task (#772), or `None` with the reason journaled when it is
 /// not bound. Only Linux has launch helpers to report.
 #[allow(clippy::too_many_arguments)]
 fn serve_component_socket<B: maknae_authz_basic::Baseline>(

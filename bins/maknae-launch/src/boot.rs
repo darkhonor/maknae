@@ -397,7 +397,7 @@ pub fn runner_socket(is_agent: bool) -> &'static Path {
     })
 }
 
-/// The component socket `maknaed` hears this helper's reports on (ADR-0041).
+/// The component socket `maknaed` hears this helper's reports on (#772).
 pub fn component_socket(is_agent: bool) -> &'static Path {
     Path::new(match is_agent {
         true => maknae_proto::component::COMPONENT_AGENT_SOCKET,

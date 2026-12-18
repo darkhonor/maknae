@@ -1,5 +1,5 @@
 //! What a TCB component reports about a launch it ran (#831, #848), on the component socket
-//! (ADR-0041).
+//! (#772).
 use crate::launch_wire::{Framed, LaunchRefusalCode};
 use crate::InvocationId;
 use serde::{de, Deserialize, Deserializer, Serialize};

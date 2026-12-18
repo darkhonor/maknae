@@ -1,4 +1,4 @@
-//! A component's reporter (ADR-0041): what a launch helper or the runner tells `maknaed` about a
+//! A component's reporter (#772): what a launch helper or the runner tells `maknaed` about a
 //! launch that did not start. Sending never waits: a report is queued, a background task delivers
 //! it, and an unacknowledged report is sent again on the next connection. The queue is bounded,
 //! and a report dropped from it is journaled with its text.

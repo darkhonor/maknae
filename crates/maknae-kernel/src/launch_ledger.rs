@@ -1,5 +1,5 @@
 //! The launches the kernel signed, held in memory so a component's report about one can be bound
-//! to the uid it was signed for (ADR-0041). Nothing is persisted: after a restart every earlier
+//! to the uid it was signed for (#772). Nothing is persisted: after a restart every earlier
 //! invocation is unknown, and its report is recorded unbound.
 
 use std::collections::{HashMap, VecDeque};

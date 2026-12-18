@@ -384,7 +384,3 @@ Dated as-built amendment; rides [#566](https://github.com/darkhonor/maknae/issue
 - `query_bytes`: on a search, the query's length in bytes.
 
 **4. What is never recorded.** The proxy identity, the URL's path and query, the query's text, and fetched content. The path, the query and the query's text are what the model chose to say, so the trail records where a call went, not what it asked for; that is a named residual (ADR-0036's W7), not an omission. Widths are not measured here; a record over the macOS mirror line is mirrored as the degraded marker of the 2026-09-10 amendment.
-
-## Amendment (2026-12-18, #848, #831) — `launch.report` records
-
-Recorded by [ADR-0041](ADR-0041-the-component-control-interface.md) decision 6. A component's report is a `request` record with action `launch.report`, the invocation as its object, the reporting peer's uid as its source, and the launch's conversation. Its `launch` block carries `invocation`, `seq`, `peer` (`helper` or `runner`), `code`, `cause` (`confine` or `runtime`), `step` (on a runtime cause), `text` (the scrubbed cause text, at most 512 bytes), `bound`, `decided` and `launch_uid` (absent when the launch is not held). An unbound report's outcome is `recorded`, posture `unbound`; a report about another uid's launch is `deny`.

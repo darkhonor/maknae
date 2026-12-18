@@ -100,9 +100,9 @@ pub const ADMISSION_AUDIT_TIMEOUT_MS: u64 = 5_000;
 pub struct TransportConfig {
     pub socket_path: PathBuf,
     pub agent_socket_path: PathBuf,
-    /// Where people's launch helpers and the runner report to `maknaed` (ADR-0041).
+    /// Where people's launch helpers and the runner report to `maknaed` (#772).
     pub component_socket_path: PathBuf,
-    /// Where agents' launch helpers report to `maknaed` (ADR-0041).
+    /// Where agents' launch helpers report to `maknaed` (#772).
     pub agent_component_socket_path: PathBuf,
     pub max_connections: u32,
     pub prompt_max_bytes: usize,

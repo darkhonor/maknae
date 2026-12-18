@@ -73,7 +73,7 @@ logging_log_file(maknae_audit_t)
 type maknae_runtime_t;
 files_pid_file(maknae_runtime_t)
 # #488: the kernel graph store (/var/lib/maknae).
-# ADR-0041: the component sockets, which the launch helpers and the runner may reach and
+# #772: the component sockets, which the launch helpers and the runner may reach and
 # nothing else of maknaed's.
 type maknae_component_sock_t;
 files_type(maknae_component_sock_t)

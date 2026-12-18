@@ -611,7 +611,7 @@ selinux_validate_context(maknae_tool_run_t)
 allow maknae_tool_run_t security_t:dir search;
 allow maknae_tool_run_t security_t:file { getattr open read };
 
-# ADR-0041: the helpers and the runner report NotStarted causes on maknaed's component sockets.
+# #772: the helpers and the runner report NotStarted causes on maknaed's component sockets.
 allow { maknae_launch_domain maknae_tool_run_t } { maknae_runtime_t var_run_t }:dir search;
 allow { maknae_launch_domain maknae_tool_run_t } maknae_component_sock_t:sock_file { getattr write };
 allow { maknae_launch_domain maknae_tool_run_t } maknaed_t:unix_stream_socket connectto;

@@ -81,7 +81,7 @@ pub struct Runner {
     pub locks: Arc<RamLocks>,
     pub receive: ReceiveCredentials,
     pub say: Say,
-    /// Where the causes of the Podman steps this runner ran are reported (ADR-0041).
+    /// Where the causes of the Podman steps this runner ran are reported (#772).
     pub reporter: Option<Arc<maknae_launch_gate::report::Reporter>>,
     /// How long a connection may take before its first frame is read.
     pub pre_read: Duration,

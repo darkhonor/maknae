@@ -74,10 +74,10 @@ files = [
   # #566: the proxy channel's net.connect decision and ticket table; a wrong arm admits a
   # connection the grant never allowed.
   "crates/maknae-kernel/src/proxy_socket.rs",
-  # ADR-0041: the component socket's admission, binding and launch.report decision; a wrong arm
+  # #772: the component socket's admission, binding and launch.report decision; a wrong arm
   # binds one uid's report to another's launch or admits a peer outside the helpers' domains.
   "crates/maknae-kernel/src/component_socket.rs",
-  # ADR-0041: the signed launches a report binds to; a wrong arm binds a report to the wrong uid.
+  # #772: the signed launches a report binds to; a wrong arm binds a report to the wrong uid.
   "crates/maknae-kernel/src/launch_ledger.rs",
   # #566 part 4: the web verbs' decision and identity mint; a wrong arm hands an identity for a
   # site web.sites never named.
@@ -280,7 +280,7 @@ files = [
   "crates/maknae-proto/src/launch.rs",
   # #806: the launch helper's protocol; a defect admits an oversized or trailing frame.
   "crates/maknae-proto/src/launch_wire.rs",
-  # ADR-0041: the component report and its scrubbed text; a defect lets unscrubbed text or an
+  # #772: the component report and its scrubbed text; a defect lets unscrubbed text or an
   # oversized frame through.
   "crates/maknae-proto/src/component.rs",
   # #806: the launch helper's gate. Every check a signed launch passes, the seen ids, the
@@ -290,7 +290,7 @@ files = [
   "crates/maknae-launch-gate/src/records.rs",
   # #806: the launcher interface both sides share.
   "crates/maknae-launch-gate/src/lib.rs",
-  # ADR-0041: the reporter's bounded queue and resend; a defect loses a report silently.
+  # #772: the reporter's bounded queue and resend; a defect loses a report silently.
   "crates/maknae-launch-gate/src/report.rs",
   # #240a D3-A: the PURE peer-identity decision. It is a separate file from
   # peercred.rs because that one is whole-file mutation-excluded (syscall I/O),

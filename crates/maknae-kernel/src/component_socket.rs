@@ -1,4 +1,4 @@
-//! The component socket (ADR-0041): a launch helper or the root runner reports why a launch it
+//! The component socket (#772): a launch helper or the root runner reports why a launch it
 //! accepted did not start. Each report is bound to a launch the kernel signed, decided as the
 //! channel action `launch.report` on that launch's own subject, recorded, and acknowledged. A
 //! report informs the audit and nothing acts on it.

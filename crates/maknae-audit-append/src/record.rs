@@ -341,7 +341,7 @@ pub struct WebAudit {
     pub query_bytes: Option<u64>,
 }
 
-/// The launch block of a `launch.report` record (ADR-0041): what a TCB component said about a
+/// The launch block of a `launch.report` record (#772): what a TCB component said about a
 /// launch that did not start, which peer said it, and whether the kernel bound and decided it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchReportAudit {

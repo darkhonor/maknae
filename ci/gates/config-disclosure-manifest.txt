@@ -54,8 +54,8 @@ disclose	proxy.max_identities	the bound on the proxy identity map — deployment
 disclose	proxy.max_identities_per_subject	the bound on one subject's proxy identities — deployment shape, never a credential (#784)
 disclose	transport.socket_path	the socket the daemon is listening on
 disclose	transport.agent_socket_path	the socket the daemon accepts agents on
-disclose	transport.component_socket_path	the socket people's launch helpers and the runner report on — deployment shape, never a credential (ADR-0041)
-disclose	transport.agent_component_socket_path	the socket agents' launch helpers report on — deployment shape, never a credential (ADR-0041)
+disclose	transport.component_socket_path	the socket people's launch helpers and the runner report on — deployment shape, never a credential (#772)
+disclose	transport.agent_component_socket_path	the socket agents' launch helpers report on — deployment shape, never a credential (#772)
 disclose	transport.max_connections	transport shape
 disclose	transport.prompt_max_bytes	transport shape
 disclose	transport.handshake_timeout_ms	transport shape

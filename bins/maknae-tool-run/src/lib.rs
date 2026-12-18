@@ -47,7 +47,7 @@ impl Audience {
         }
     }
 
-    /// The component socket `maknaed` hears this runner's reports on (ADR-0041).
+    /// The component socket `maknaed` hears this runner's reports on (#772).
     pub fn component_socket(self) -> &'static str {
         match self {
             Audience::People => maknae_proto::component::COMPONENT_SOCKET,

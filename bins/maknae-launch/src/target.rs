@@ -50,7 +50,7 @@ impl TargetError {
     }
 
     /// What `maknaed` is told of a launch that did not start: a runtime or confine failure
-    /// only (ADR-0041).
+    /// only (#772).
     pub fn cause(&self) -> Option<NotStartedCause> {
         match self {
             TargetError::Runtime { step, stderr } => Some(NotStartedCause::Runtime {
