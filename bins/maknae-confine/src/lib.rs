@@ -15,7 +15,7 @@ use std::time::Duration;
 #[cfg(all(target_os = "linux", feature = "apply"))]
 mod apply;
 #[cfg(all(target_os = "linux", feature = "apply"))]
-pub use apply::{confine, rules, run, run_with, Forwarder};
+pub use apply::{confine, rules, run, run_with, start, start_with, Forwarder};
 
 pub const REFUSED: u8 = 122;
 pub const MAX_RULESET_BYTES: usize = 64 * 1024;

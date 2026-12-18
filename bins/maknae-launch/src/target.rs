@@ -35,6 +35,9 @@ pub enum TargetError {
     },
     Stopped,
     Refused(LaunchRefusalCode),
+    Confine {
+        reason: ReportText,
+    },
 }
 
 impl TargetError {
@@ -56,6 +59,7 @@ impl TargetError {
             TargetError::Runtime { .. } => LaunchRefusalCode::Runtime,
             TargetError::Stopped => return LaunchExit::Stopped,
             TargetError::Refused(code) => code,
+            TargetError::Confine { .. } => LaunchRefusalCode::Confine,
         };
         LaunchExit::NotStarted(code)
     }
@@ -100,6 +104,12 @@ mod tests {
                 },
                 LaunchRefusalCode::Runtime,
             ),
+            (
+                TargetError::Confine {
+                    reason: ReportText::scrub(b"sentinel-848"),
+                },
+                LaunchRefusalCode::Confine,
+            ),
         ];
         for (e, code) in pairs {
             assert_eq!(e.clone().exit(), LaunchExit::NotStarted(code), "{e:?}");
@@ -123,6 +133,7 @@ mod tests {
             LaunchRefusalCode::Image,
             LaunchRefusalCode::Mount,
             LaunchRefusalCode::Runtime,
+            LaunchRefusalCode::Confine,
         ] {
             assert_eq!(scripted::refusal(code).exit(), LaunchExit::NotStarted(code));
         }

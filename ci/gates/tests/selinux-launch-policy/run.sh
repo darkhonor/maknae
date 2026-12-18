@@ -50,7 +50,7 @@ out="$(install "$scratch/clean" 0)" || die "the module does not install into the
 pol="$(ls "$root/etc/selinux/$store/policy/policy."* | sort -V | tail -1)"
 [ -f "$pol" ] || die "the scratch store wrote no binary policy"
 
-want_types='maknae_confine_exec_t maknae_launch_etc_t maknae_launch_exec_t maknae_launch_runtime_t maknae_launch_sock_t maknae_launch_state_t maknae_launch_t maknae_launch_tmpfs_t maknae_launch_user_runtime_t maknae_launch_user_sock_t maknae_launch_user_state_t maknae_launch_user_t maknae_relay_port_t maknae_tool_relay_sock_t maknae_tool_relay_t maknae_tool_run_agent_sock_t maknae_tool_run_exec_t maknae_tool_run_runtime_t maknae_tool_run_sock_t maknae_tool_run_t maknae_tool_run_var_lib_t maknae_tool_run_volume_t'
+want_types='maknae_confine_exec_t maknae_launch_etc_t maknae_launch_exec_t maknae_launch_runtime_t maknae_launch_sock_t maknae_launch_state_t maknae_launch_status_t maknae_launch_t maknae_launch_tmpfs_t maknae_launch_user_runtime_t maknae_launch_user_sock_t maknae_launch_user_state_t maknae_launch_user_t maknae_relay_port_t maknae_tool_relay_sock_t maknae_tool_relay_t maknae_tool_run_agent_sock_t maknae_tool_run_exec_t maknae_tool_run_runtime_t maknae_tool_run_sock_t maknae_tool_run_t maknae_tool_run_var_lib_t maknae_tool_run_volume_t'
 got_types="$(seinfo "$pol" -t | awk '$1 ~ /^maknae_(launch|relay|confine|tool_run|tool_relay)/ {print $1}' | sort | tr '\n' ' ' | sed 's/ $//')"
 [ "$got_types" = "$want_types" ] && ok "the module declares exactly: $want_types" \
   || bad "the module's types are '$got_types', not '$want_types'"
@@ -84,6 +84,24 @@ for p in open read search getattr; do has maknae_launch_t maknae_agent_home_t di
 for c in file lnk_file sock_file fifo_file; do has maknae_launch_t maknae_agent_home_t "$c" getattr; done
 has init_t maknae_launch_sock_t sock_file unlink
 has maknae_tool_t maknae_relay_port_t tcp_socket name_connect
+for p in getattr open append; do has maknae_tool_t maknae_launch_status_t file "$p"; done
+for p in write create setattr unlink rename link relabelfrom relabelto; do never maknae_tool_t maknae_launch_status_t file "$p"; done
+for H in maknae_launch_t maknae_launch_user_t maknae_tool_run_t; do
+  for p in create getattr setattr open read write unlink mounton; do has "$H" maknae_launch_status_t file "$p"; done
+done
+while read -r H R; do
+  tt="$(sesearch "$pol" -T -s "$H" -t "$R" -c file -D maknae_launch_status_t)"
+  grep -Eq "^type_transition $H $R:file maknae_launch_status_t \"?status\"?;\$" <<<"$tt" \
+    && ok "$H creates a status file under $R as maknae_launch_status_t" \
+    || bad "no $H $R:file transition to maknae_launch_status_t named status: '$tt'"
+done <<'DOMAINS'
+maknae_launch_t maknae_launch_runtime_t
+maknae_launch_user_t maknae_launch_user_runtime_t
+maknae_tool_run_t maknae_tool_run_runtime_t
+DOMAINS
+seinfo "$pol" -a maknae_launch_runtime_type -x | grep -qw maknae_launch_status_t \
+  && bad "maknae_launch_status_t is a maknae_launch_runtime_type" \
+  || ok "maknae_launch_status_t is outside maknae_launch_runtime_type"
 for p in open read search getattr; do has maknaed_t maknae_launch_etc_t dir "$p"; done
 for p in read open getattr; do has maknaed_t maknae_launch_etc_t file "$p"; done
 for p in add_name write; do has init_t maknae_launch_state_t dir "$p"; done
@@ -385,6 +403,10 @@ done <<'PATHS'
 /run/maknae-launch maknae_launch_runtime_t
 /run/maknae-launch/1000/launch.sock maknae_launch_sock_t
 /run/maknae-launch/1000/launches/ab/root/overlay-containers/c/userdata/attach maknae_launch_runtime_t
+/run/maknae-launch/1000/launches/ab/status maknae_launch_status_t
+/run/maknae-launch/1000/launches/ab/root/status maknae_launch_runtime_t
+/run/maknae-tool-run/people/1000/inv/status maknae_launch_status_t
+/run/maknae-tool-run/people/1000/inv/runroot/status container_var_run_t
 /var/lib/maknae-launch maknae_launch_state_t
 /var/lib/maknae-launch/1000/storage maknae_launch_state_t
 /etc/maknae maknae_etc_t
@@ -556,6 +578,7 @@ violation runner-transition 'gen_require(` type unconfined_t; '"'"') allow makna
 violation relay-connect "$require allow maknae_tool_relay_t http_port_t:tcp_socket name_connect;" maknae_tool_relay_t tcp_socket
 violation runner-load-policy 'allow maknae_tool_run_t security_t:security load_policy;' maknae_tool_run_t security
 violation tool-person-helper-sock 'allow maknae_tool_t maknae_launch_user_sock_t:sock_file write;' maknae_tool_t sock_file
+violation tool-status-write 'allow maknae_tool_t maknae_launch_status_t:file write;' maknae_tool_t file
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
 
 bare="$scratch/bare"

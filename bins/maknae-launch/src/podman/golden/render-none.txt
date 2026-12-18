@@ -29,6 +29,7 @@ create
 --conmon-pidfile=/run/maknae-launch/1000/l-1/conmon.pid
 --volume=/usr/libexec/maknae/maknae-confine:/.maknae/maknae-confine:ro
 --volume=/run/maknae-launch/1000/l-1/placed/confine:/.maknae/confine:ro
+--volume=/run/maknae-launch/1000/l-1/placed/status:/.maknae/status:rw,noexec,nosuid,nodev
 --workdir=/home/maknae
 reg.example/rust@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 --

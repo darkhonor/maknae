@@ -4,7 +4,7 @@ use super::conf::{RUNROOT, TMP_DIR};
 use super::image::Store;
 use super::render::{
     Baseline, Layout, RenderRefusal, Rootful, CONTAINER_CREDENTIALS, CONTAINER_HOME,
-    CONTAINER_NETRC, PROXY_SOCKET_FILE, RULESET_FILE,
+    CONTAINER_NETRC, PROXY_SOCKET_FILE, RULESET_FILE, STATUS_FILE,
 };
 use super::seam::ExecChild;
 use super::target::{
@@ -20,7 +20,7 @@ use maknae_io::placement::{
     PlacementError, PlacementView,
 };
 use maknae_io::{Anchor, SockCreateError};
-use maknae_proto::launch::confine::{CONFINE_PATH, PROXY_SOCKET, RULESET_PATH};
+use maknae_proto::launch::confine::{CONFINE_PATH, PROXY_SOCKET, RULESET_PATH, STATUS_PATH};
 use maknae_proto::launch::VIA_PROXY;
 use maknae_proto::WireObligation;
 use maknae_security::tool_launch;
@@ -229,10 +229,12 @@ pub fn checked(m: &Mounts<'_>, view: &PlacementView) -> io::Result<bool> {
         }
     }
     let ruleset = view.dir.join(RULESET_FILE);
+    let status = view.dir.join(STATUS_FILE);
     for (placed, at) in [
         (view.credentials.as_deref(), CONTAINER_CREDENTIALS),
         (view.netrc.as_deref(), CONTAINER_NETRC),
         (Some(ruleset.as_path()), RULESET_PATH),
+        (m.layout.status.then_some(status.as_path()), STATUS_PATH),
         (Some(m.layout.confine.as_path()), CONFINE_PATH),
     ] {
         if let Some(placed) = placed {
@@ -293,6 +295,7 @@ impl LaunchLayout for RootlessLayout {
             conmon_pid: dir.join(CONMON_PID),
             host_dirs: self.places.host_dirs(),
             confine,
+            status: true,
             rootful: None,
         }
     }
@@ -521,6 +524,7 @@ impl LaunchLayout for RootfulLayout {
             conmon_pid: dir.join(CONMON_PID),
             host_dirs: self.host_dirs.clone(),
             confine,
+            status: true,
             rootful: Some(Rootful {
                 audience: self.audience.clone(),
                 tmpdir: store.tmpdir,

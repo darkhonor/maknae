@@ -875,6 +875,51 @@ mod linux {
         );
     }
 
+    static EMPTY_STATUS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn exit_122_is_journalled_as_an_empty_confine_status() {
+        let h = start();
+        h.switches
+            .journal_to(|line| EMPTY_STATUS.lock().unwrap().push(line.to_owned()));
+        h.scripted.set(Behaviour::Exit(122));
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let mut l = accepted(&h, 1, 1, &ob);
+        assert_eq!(exit(&mut l), WireExit::Code(122));
+        let want = format!(
+            "maknae-launch: launch {} exited 122 with an empty confine status",
+            invocation(&ob).to_hex()
+        );
+        assert_eq!(*EMPTY_STATUS.lock().unwrap(), [want]);
+        for (n, code) in [(2, 0), (3, 121), (4, 123)] {
+            h.scripted.set(Behaviour::Exit(code));
+            let ob = h.rig.signed(n, None);
+            let mut l = accepted(&h, 1, u64::from(n), &ob);
+            assert_eq!(exit(&mut l), WireExit::Code(code));
+        }
+        assert_eq!(
+            EMPTY_STATUS.lock().unwrap().len(),
+            1,
+            "only 122 is journalled"
+        );
+        h.scripted
+            .set(Behaviour::NotStarted(LaunchRefusalCode::Confine));
+        let ob = h.rig.signed(5, None);
+        let mut l = accepted(&h, 1, 5, &ob);
+        assert_eq!(
+            exit(&mut l),
+            WireExit::NotStarted {
+                code: LaunchRefusalCode::Confine
+            }
+        );
+        let want = format!(
+            "maknae-launch: launch {} not started: Confine; queued",
+            invocation(&ob).to_hex()
+        );
+        assert_eq!(EMPTY_STATUS.lock().unwrap()[1], want);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn accepted_is_sent_before_runtime_work() {
         let h = start();

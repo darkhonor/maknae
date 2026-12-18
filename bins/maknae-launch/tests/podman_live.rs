@@ -119,6 +119,7 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
         conmon_pid: at("conmon.pid"),
         host_dirs: vec![at("root"), at("runroot"), fixture_store(), at("volumes")],
         confine: confine_in(&at("libexec")),
+        status: true,
         rootful: None,
     };
     let dirs = SpawnDirs {
@@ -207,6 +208,9 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
     let spec = compile(&signed, Default::default(), false, None).unwrap();
     fs::write(&ruleset, maknae_confine::encode(&spec).unwrap()).unwrap();
     fs::set_permissions(&ruleset, fs::Permissions::from_mode(0o400)).unwrap();
+    let status = at("placed/status");
+    fs::write(&status, b"").unwrap();
+    fs::set_permissions(&status, fs::Permissions::from_mode(0o600)).unwrap();
     label(&at("placed"), "container_file_t");
     let placement = PlacementView {
         dir: at("placed"),
@@ -253,6 +257,7 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
     );
     assert!(!out.contains("sentinel-807-entrypoint"), "{out}");
     assert!(!out.contains("sentinel-807-cmd"), "{out}");
+    assert_eq!(fs::read(&status).unwrap(), b"");
 }
 
 #[test]

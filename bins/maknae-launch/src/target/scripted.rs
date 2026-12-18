@@ -33,6 +33,9 @@ pub(super) fn refusal(code: LaunchRefusalCode) -> TargetError {
         LaunchRefusalCode::Image => TargetError::Image,
         LaunchRefusalCode::Mount => TargetError::Mount,
         LaunchRefusalCode::Runtime => TargetError::runtime(RuntimeStep::Create),
+        LaunchRefusalCode::Confine => TargetError::Confine {
+            reason: ReportText::default(),
+        },
         LaunchRefusalCode::BadSignature
         | LaunchRefusalCode::Replayed
         | LaunchRefusalCode::Expired
@@ -48,8 +51,7 @@ pub(super) fn refusal(code: LaunchRefusalCode) -> TargetError {
         | LaunchRefusalCode::NoRuntime
         | LaunchRefusalCode::Busy
         | LaunchRefusalCode::Clock
-        | LaunchRefusalCode::Full
-        | LaunchRefusalCode::Confine => unreachable!("{code:?} is the gate's, not a target's"),
+        | LaunchRefusalCode::Full => unreachable!("{code:?} is the gate's, not a target's"),
     }
 }
 

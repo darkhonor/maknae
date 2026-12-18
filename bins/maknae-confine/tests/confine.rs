@@ -927,8 +927,8 @@ mod linux {
             a_malformed_invocation_refuses_before_reading_the_ruleset,
         ),
         (
-            "the_binary_refuses_without_its_ruleset",
-            the_binary_refuses_without_its_ruleset,
+            "the_binary_reports_on_stderr_without_its_status_file",
+            the_binary_reports_on_stderr_without_its_status_file,
         ),
         (
             "each_abi_handles_only_what_it_knows",
@@ -976,6 +976,26 @@ mod linux {
         (
             "a_confined_tool_gets_the_default_sigpipe",
             a_confined_tool_gets_the_default_sigpipe,
+        ),
+        (
+            "a_refusal_writes_its_reason_to_the_status_file",
+            a_refusal_writes_its_reason_to_the_status_file,
+        ),
+        (
+            "eloop_on_the_ruleset_is_reported_in_the_status_file",
+            eloop_on_the_ruleset_is_reported_in_the_status_file,
+        ),
+        (
+            "an_unreadable_ruleset_is_reported_in_the_status_file",
+            an_unreadable_ruleset_is_reported_in_the_status_file,
+        ),
+        (
+            "the_tool_cannot_write_the_status_file_under_landlock",
+            the_tool_cannot_write_the_status_file_under_landlock,
+        ),
+        (
+            "a_status_file_that_cannot_be_opened_is_reported_on_stderr",
+            a_status_file_that_cannot_be_opened_is_reported_on_stderr,
         ),
     ];
 
@@ -1067,6 +1087,15 @@ mod linux {
                 eprintln!("{REFUSAL}{refusal}");
                 std::process::exit(i32::from(maknae_confine::REFUSED));
             }
+            "--status-child" => {
+                let code = maknae_confine::start_with(
+                    Path::new(&args[2]),
+                    Path::new(&args[3]),
+                    stage_forwarder(),
+                    args[4..].to_vec(),
+                );
+                std::process::exit(i32::from(code));
+            }
             "--probe" => {
                 let answer = probe(&args[2..]);
                 let mut out = std::io::stdout().lock();
@@ -1096,6 +1125,15 @@ mod linux {
                     .open(arg(1))
                     .and_then(|mut f| f.write_all(b"sentinel-811")),
             ),
+            "status" => {
+                let opened = errno(std::fs::OpenOptions::new().append(true).open(arg(1)));
+                let held = std::fs::read_dir("/proc/self/fd")
+                    .unwrap()
+                    .filter_map(|e| std::fs::read_link(e.unwrap().path()).ok())
+                    .filter(|l| l == Path::new(arg(1)))
+                    .count();
+                format!("open {opened} held {held}")
+            }
             "udp" => errno(std::net::UdpSocket::bind("127.0.0.1:0")),
             "connect" => errno(std::net::TcpStream::connect((
                 "127.0.0.1",
@@ -1650,14 +1688,214 @@ mod linux {
         }
     }
 
-    fn the_binary_refuses_without_its_ruleset() {
+    fn the_binary_reports_on_stderr_without_its_status_file() {
         let out = Command::new(env!("CARGO_BIN_EXE_maknae-confine"))
             .args(["--", "/bin/true"])
             .output()
             .unwrap();
         let err = refused(&out);
-        assert!(err.starts_with("maknae-confine: "), "{err}");
-        assert!(err.contains("/.maknae/confine"), "{err}");
+        assert!(
+            err.starts_with("maknae-confine: ")
+                && err.contains("; the status file \"/.maknae/status\" cannot be opened: "),
+            "{err}"
+        );
+    }
+
+    struct Reported {
+        out: Output,
+        status: String,
+    }
+
+    fn reported(test: &str, ruleset: Option<RulesetSpec>, tool: &[OsString]) -> Reported {
+        let dir = scratch(&format!("{test}-status"));
+        let status = place(&dir, "status", b"", 0o600);
+        let path = match ruleset {
+            Some(mut ruleset) => {
+                ruleset.write.extend(profile_dir());
+                place(&dir, "ruleset", &cbor(&ruleset), 0o444)
+            }
+            None => dir.join("sentinel-848-absent-ruleset"),
+        };
+        let out = Command::new(me())
+            .arg("--status-child")
+            .arg(&status)
+            .arg(&path)
+            .args(tool)
+            .output()
+            .unwrap();
+        Reported {
+            out,
+            status: std::fs::read_to_string(&status).unwrap(),
+        }
+    }
+
+    fn line(reason: &str) -> String {
+        format!(
+            "{}\n",
+            maknae_proto::component::ReportText::scrub(reason.as_bytes()).as_str()
+        )
+    }
+
+    fn refused_silently(r: &Reported) {
+        assert_eq!(
+            r.out.status.code(),
+            Some(i32::from(maknae_confine::REFUSED)),
+            "{}",
+            String::from_utf8_lossy(&r.out.stderr)
+        );
+        assert!(r.out.stderr.is_empty(), "{:?}", r.out);
+        assert!(!String::from_utf8_lossy(&r.out.stdout).contains(PROBE));
+    }
+
+    fn a_refusal_writes_its_reason_to_the_status_file() {
+        let test = "a_refusal_writes_its_reason_to_the_status_file";
+        let abi = landlock_abi().unwrap();
+        let s = RulesetSpec {
+            abi_floor: u32::MAX,
+            ..spec(LandlockMode::Recorded)
+        };
+        let r = reported(test, Some(s), &os(&["--", "/bin/true"]));
+        refused_silently(&r);
+        assert_eq!(
+            r.status,
+            line(&format!(
+                "this kernel's Landlock ABI {abi} is below {}, the ABI the helper planned the launch on",
+                u32::MAX
+            ))
+        );
+        let r = reported(
+            test,
+            Some(spec(LandlockMode::Recorded)),
+            &os(&["sentinel-848"]),
+        );
+        refused_silently(&r);
+        assert_eq!(
+            r.status,
+            line("usage: maknae-confine -- <argv...> | --forward-only <port> <socket>")
+        );
+        let long = format!("/sentinel-848{}", "/l".repeat(300));
+        let r = reported(
+            test,
+            Some(spec(LandlockMode::Recorded)),
+            &os(&["--", &long]),
+        );
+        refused_silently(&r);
+        assert_eq!(
+            r.status,
+            line(&format!(
+                "cannot exec {:?}: ENOENT: No such file or directory",
+                CString::new(long.as_bytes()).unwrap()
+            ))
+        );
+        assert_eq!(r.status.len(), 513);
+    }
+
+    fn eloop_on_the_ruleset_is_reported_in_the_status_file() {
+        let test = "eloop_on_the_ruleset_is_reported_in_the_status_file";
+        if !landlock_or_skip(test, 1) {
+            return;
+        }
+        let (_dir, _target, link) = linked(test);
+        let s = RulesetSpec {
+            write: vec![link.clone()],
+            ..spec(LandlockMode::Recorded)
+        };
+        let r = reported(test, Some(s), &os(&["--", "/bin/true"]));
+        refused_silently(&r);
+        assert_eq!(
+            r.status,
+            line(&format!(
+                "the ruleset path {link:?} is or passes through a symbolic link"
+            ))
+        );
+    }
+
+    fn an_unreadable_ruleset_is_reported_in_the_status_file() {
+        let test = "an_unreadable_ruleset_is_reported_in_the_status_file";
+        let r = reported(test, None, &os(&["--", "/bin/true"]));
+        refused_silently(&r);
+        assert!(
+            r.status.starts_with("cannot read the ruleset \""),
+            "{:?}",
+            r.status
+        );
+        assert!(
+            r.status.contains("sentinel-848-absent-ruleset"),
+            "{:?}",
+            r.status
+        );
+        assert!(r.status.ends_with('\n') && r.status.lines().count() == 1);
+    }
+
+    fn the_tool_cannot_write_the_status_file_under_landlock() {
+        let test = "the_tool_cannot_write_the_status_file_under_landlock";
+        if !landlock_or_skip(test, 1) {
+            return;
+        }
+        let dir = scratch(test);
+        let status = place(&dir, "status", b"", 0o600);
+        let mut ruleset = spec(LandlockMode::Recorded);
+        ruleset.write.extend(profile_dir());
+        let path = place(&dir, "ruleset", &cbor(&ruleset), 0o444);
+        let out = Command::new(me())
+            .arg("--status-child")
+            .arg(&status)
+            .arg(&path)
+            .arg("--")
+            .arg(me())
+            .arg("--probe")
+            .arg("status")
+            .arg(&status)
+            .output()
+            .unwrap();
+        assert_eq!(
+            answer(&out),
+            format!("open errno {} held 0", nix::libc::EACCES)
+        );
+        assert_eq!(std::fs::read(&status).unwrap(), b"");
+        assert_eq!(
+            unconfined(&["status", status.to_str().unwrap()]),
+            "open ok held 0"
+        );
+    }
+
+    fn a_status_file_that_cannot_be_opened_is_reported_on_stderr() {
+        let test = "a_status_file_that_cannot_be_opened_is_reported_on_stderr";
+        let dir = scratch(test);
+        let real = place(&dir, "real", b"", 0o600);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let absent = dir.join("absent");
+        for status in [&absent, &link] {
+            let out = Command::new(me())
+                .arg("--status-child")
+                .arg(status)
+                .arg("/sentinel-848-unread")
+                .args(["--", "/bin/true"])
+                .output()
+                .unwrap();
+            let err = refused(&out);
+            assert!(
+                err.starts_with("maknae-confine: cannot read the ruleset ")
+                    && err.contains(&format!("; the status file {status:?} cannot be opened: ")),
+                "{err}"
+            );
+            assert!(err.ends_with('\n') && err.lines().count() == 1, "{err}");
+        }
+        assert!(!absent.exists());
+        assert_eq!(std::fs::read(&real).unwrap(), b"");
+        let mut ruleset = spec(LandlockMode::Recorded);
+        ruleset.write.extend(profile_dir());
+        let path = place(&dir, "ruleset", &cbor(&ruleset), 0o444);
+        let out = Command::new(me())
+            .arg("--status-child")
+            .arg(&absent)
+            .arg(&path)
+            .args(["--", "/bin/true"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(!absent.exists());
     }
 
     fn each_abi_handles_only_what_it_knows() {

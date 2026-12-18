@@ -614,8 +614,13 @@ pub async fn run(
             }
         }
     };
-    if let LaunchExit::NotStarted(code) = exit {
-        say(&not_started(&admitted.invocation.to_hex(), code));
+    match exit {
+        LaunchExit::NotStarted(code) => say(&not_started(&admitted.invocation.to_hex(), code)),
+        LaunchExit::Code(code) if code == i32::from(maknae_confine::REFUSED) => say(&format!(
+            "maknae-launch: launch {} exited {code} with an empty confine status",
+            admitted.invocation.to_hex()
+        )),
+        LaunchExit::Code(_) | LaunchExit::Stopped => {}
     }
     let frames = match exit {
         LaunchExit::Code(_) => output_frames(output),

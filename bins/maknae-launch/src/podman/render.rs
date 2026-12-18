@@ -7,7 +7,7 @@ use maknae_config::{
 };
 use maknae_io::mask_walk::MaskSet;
 use maknae_io::placement::PlacementView;
-use maknae_proto::launch::confine::{CONFINE_PATH, PROXY_SOCKET, RULESET_PATH};
+use maknae_proto::launch::confine::{CONFINE_PATH, PROXY_SOCKET, RULESET_PATH, STATUS_PATH};
 use maknae_proto::launch::{VIA_NONE, VIA_PROXY};
 use maknae_proto::{WireAttr, WireObligation};
 use maknae_security::tool_launch;
@@ -23,6 +23,7 @@ pub const CONTAINER_CREDENTIALS: &str = "/run/maknae/credentials";
 pub const CONTAINER_NETRC: &str = "/home/maknae/.netrc";
 pub const CONFINE_BINARY: &str = "/usr/libexec/maknae/maknae-confine";
 pub const RULESET_FILE: &str = "confine";
+pub const STATUS_FILE: &str = "status";
 pub const PROXY_SOCKET_FILE: &str = "proxy.sock";
 pub const TOOL_RUN_LABEL: &str = "maknae.tool-run";
 const NO_NETWORK: &str = "none";
@@ -136,6 +137,7 @@ pub struct Layout {
     pub conmon_pid: PathBuf,
     pub host_dirs: Vec<PathBuf>,
     pub confine: PathBuf,
+    pub status: bool,
     pub rootful: Option<Rootful>,
 }
 
@@ -767,23 +769,32 @@ fn baseline_args(base: &Baseline, layout: &Layout, name: &str, network: &str) ->
     args
 }
 
-/// `maknae-confine` and the launch's placed ruleset, each bound read-only under `/.maknae`.
+/// `maknae-confine` and the launch's placed ruleset, each bound read-only under `/.maknae`, and
+/// when [`Layout::status`] is set the status file confine reports a refusal in.
 fn confine_args(
     layout: &Layout,
     placement: &PlacementView,
-) -> Result<[OsString; 2], RenderRefusal> {
+) -> Result<Vec<OsString>, RenderRefusal> {
     let absolute = |p: &Path| p.to_str().is_some_and(plain_absolute);
     if !absolute(&layout.confine) || !absolute(&placement.dir) {
         return Err(RenderRefusal::Malformed("confine"));
     }
-    Ok([
+    let mut args = vec![
         bind(&layout.confine, Path::new(CONFINE_PATH), "ro")?,
         bind(
             &placement.dir.join(RULESET_FILE),
             Path::new(RULESET_PATH),
             "ro",
         )?,
-    ])
+    ];
+    if layout.status {
+        args.push(bind(
+            &placement.dir.join(STATUS_FILE),
+            Path::new(STATUS_PATH),
+            "rw,noexec,nosuid,nodev",
+        )?);
+    }
+    Ok(args)
 }
 
 /// The `--network` value, and for a proxied rootful tool the bind of its proxy socket.
@@ -946,6 +957,7 @@ mod tests {
             conmon_pid: "/run/maknae-launch/1000/l-1/conmon.pid".into(),
             host_dirs: HOST_DIRS.iter().map(PathBuf::from).collect(),
             confine: CONFINE_BINARY.into(),
+            status: true,
             rootful: None,
         }
     }
@@ -966,6 +978,7 @@ mod tests {
             conmon_pid: run("conmon.pid"),
             host_dirs: vec![RUN.into(), STATE.into()],
             confine: CONFINE_BINARY.into(),
+            status: true,
             rootful: Some(Rootful {
                 audience: "people".into(),
                 tmpdir: run("tmp"),
@@ -1092,7 +1105,7 @@ mod tests {
             .collect()
     }
 
-    /// The binds of the launch itself, without the two under `/.maknae` every render carries.
+    /// The binds of the launch itself, without the three under `/.maknae` every render carries.
     fn volumes(args: &[String]) -> Vec<&str> {
         all_volumes(args)
             .into_iter()
@@ -1239,6 +1252,7 @@ mod tests {
             [
                 "--volume=/usr/libexec/maknae/maknae-confine:/.maknae/maknae-confine:ro",
                 "--volume=/run/maknae-launch/1000/l-1/placed/confine:/.maknae/confine:ro",
+                "--volume=/run/maknae-launch/1000/l-1/placed/status:/.maknae/status:rw,noexec,nosuid,nodev",
                 "--volume=/home/alice/ws:/home/alice/ws:rw,noexec,nosuid,nodev",
                 "--workdir=/home/alice/ws",
                 &image(),
@@ -1295,6 +1309,7 @@ mod tests {
             [
                 "--volume=/usr/libexec/maknae/maknae-confine:/.maknae/maknae-confine:ro",
                 "--volume=/run/maknae-launch/1000/l-1/placed/confine:/.maknae/confine:ro",
+                "--volume=/run/maknae-launch/1000/l-1/placed/status:/.maknae/status:rw,noexec,nosuid,nodev",
                 "--interactive",
                 "--volume=/home/alice/ws:/home/alice/ws:rw,noexec,nosuid,nodev",
                 "--volume=/run/maknae-launch/1000/empty.d:/home/alice/ws/secrets:ro",
@@ -1334,13 +1349,17 @@ mod tests {
             assert_eq!(entry, ["--entrypoint=/.maknae/maknae-confine"]);
             let binary = "/usr/libexec/maknae/maknae-confine:/.maknae/maknae-confine:ro";
             let ruleset = format!("{}/confine:/.maknae/confine:ro", placement.dir.display());
+            let status = format!(
+                "{}/status:/.maknae/status:rw,noexec,nosuid,nodev",
+                placement.dir.display()
+            );
             let mounted = all_volumes(&got);
             assert_eq!(
                 mounted
                     .iter()
                     .filter(|v| v.contains(":/.maknae"))
                     .collect::<Vec<_>>(),
-                [&binary, &ruleset.as_str()]
+                [&binary, &ruleset.as_str(), &status.as_str()]
             );
             let at = got.iter().position(|a| *a == image()).unwrap();
             let mut tool = vec!["--".to_string()];
@@ -1709,7 +1728,7 @@ mod tests {
         let mut expected = none.clone();
         let at = expected
             .iter()
-            .position(|a| a.contains(":/.maknae/confine:"))
+            .position(|a| a.contains(":/.maknae/status:"))
             .unwrap();
         expected.insert(at + 1, socket.into());
         assert_eq!(got, expected, "only the socket differs");
