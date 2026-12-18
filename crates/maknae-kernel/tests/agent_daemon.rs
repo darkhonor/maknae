@@ -488,6 +488,7 @@ fn admission(
         proxies: Arc::new(maknae_kernel::ProxyIdentities::new(64, 64)),
         web: None,
         pulls: maknae_kernel::AgentAdmission::none().pulls,
+        launches: std::sync::Arc::default(),
     }
 }
 

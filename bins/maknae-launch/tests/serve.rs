@@ -24,11 +24,14 @@ mod linux {
         MAX_LIVE_LAUNCHERS,
     };
     use maknae_launch::target::{ScriptedTarget, Target, TargetError};
+    use maknae_launch_gate::report::Reporter;
     use maknae_launch_gate::suite::{notice, rig, task, Behaviour, Rig, MINUTE};
     use maknae_launch_gate::{
         invocation_of, Gate, GateError, LaunchExit, Refusal, TOOL_OUTPUT_MAX,
     };
-    use maknae_proto::component::RuntimeStep;
+    use maknae_proto::component::{
+        ComponentEvent, NotStartedCause, ReportText, Resource, RuntimeStep,
+    };
     use maknae_proto::launch::LAUNCH_FRAME_MAX;
     use maknae_proto::launch_wire::{
         decode_frame, encode_frame, frame_len, ControlDown, ControlUp, Framed, LaunchDown,
@@ -36,6 +39,7 @@ mod linux {
         OUTPUT_CHUNK_MAX, WORKSPACE_ATTACHED,
     };
     use maknae_proto::Bytes;
+    use maknae_proto::InvocationId;
     use maknae_proto::{LaunchSeq, LauncherId, StopScope, TaskId, WireAttr, WireObligation};
     use std::collections::BTreeMap;
     use std::io::{self, Read, Write};
@@ -129,6 +133,7 @@ mod linux {
                 locks,
                 peer,
                 idle,
+                None,
             )),
         };
         Helper {
@@ -838,6 +843,109 @@ mod linux {
         assert_eq!(
             not_started("ab01", LaunchRefusalCode::Runtime),
             "maknae-launch: launch ab01 not started: Runtime; queued"
+        );
+    }
+
+    fn reporting(h: &Helper) -> (Arc<Reporter>, tempfile::TempDir) {
+        let dir = private_dir();
+        let reporter = Arc::new(Reporter::connect(
+            dir.path().join("absent-component.sock"),
+            Arc::new(|_: &str| {}),
+        ));
+        h.switches.report_to(Arc::clone(&reporter));
+        (reporter, dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_launch_never_waits_on_the_reporter() {
+        let h = start();
+        let (reporter, _dir) = reporting(&h);
+        h.scripted
+            .set(Behaviour::NotStarted(LaunchRefusalCode::Runtime));
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let began = Instant::now();
+        let mut l = accepted(&h, 1, 1, &ob);
+        assert_eq!(
+            exit(&mut l),
+            WireExit::NotStarted {
+                code: LaunchRefusalCode::Runtime
+            }
+        );
+        assert!(began.elapsed() < IO, "{:?}", began.elapsed());
+        let held = reporter.unacknowledged();
+        assert_eq!(held.len(), 1, "queued, never sent: the socket is absent");
+        assert_eq!(held[0].resource, Resource::Launch(invocation(&ob)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_helper_reports_only_a_runtime_or_confine_cause() {
+        let h = start();
+        let (reporter, _dir) = reporting(&h);
+        let _c = hello(&h, 1);
+        let mut sent = Vec::new();
+        for (n, behaviour) in [
+            (1, Behaviour::NotStarted(LaunchRefusalCode::Mount)),
+            (2, Behaviour::Exit(0)),
+            (3, Behaviour::NotStarted(LaunchRefusalCode::Confine)),
+            (4, Behaviour::NotStarted(LaunchRefusalCode::Image)),
+            (5, Behaviour::NotStarted(LaunchRefusalCode::Runtime)),
+        ] {
+            h.scripted.set(behaviour);
+            let ob = h.rig.signed(n, None);
+            let mut l = accepted(&h, 1, u64::from(n), &ob);
+            exit(&mut l);
+            sent.push(invocation(&ob));
+        }
+        h.scripted.set(Behaviour::Exit(0));
+        h.scripted.end_with(TargetError::Runtime {
+            step: RuntimeStep::Runner,
+            stderr: ReportText::scrub(b"sentinel-831-lost"),
+        });
+        let ob = h.rig.signed(6, None);
+        let mut l = accepted(&h, 1, 6, &ob);
+        exit(&mut l);
+        let held: Vec<(InvocationId, ComponentEvent)> = reporter
+            .unacknowledged()
+            .into_iter()
+            .map(|r| {
+                let Resource::Launch(id) = r.resource;
+                (id, r.body)
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [
+                (
+                    sent[2],
+                    ComponentEvent::LaunchNotStarted {
+                        code: LaunchRefusalCode::Confine,
+                        cause: NotStartedCause::Confine {
+                            reason: ReportText::default()
+                        },
+                    }
+                ),
+                (
+                    sent[4],
+                    ComponentEvent::LaunchNotStarted {
+                        code: LaunchRefusalCode::Runtime,
+                        cause: NotStartedCause::Runtime {
+                            step: RuntimeStep::Create,
+                            stderr: ReportText::default()
+                        },
+                    }
+                ),
+                (
+                    invocation(&ob),
+                    ComponentEvent::LaunchNotStarted {
+                        code: LaunchRefusalCode::Runtime,
+                        cause: NotStartedCause::Runtime {
+                            step: RuntimeStep::Runner,
+                            stderr: ReportText::scrub(b"sentinel-831-lost")
+                        },
+                    }
+                ),
+            ]
         );
     }
 

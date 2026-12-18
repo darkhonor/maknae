@@ -9,9 +9,11 @@ use std::path::PathBuf;
 pub const TRANSPORT_SECTION: &str = "transport";
 
 /// #210: the keys this section's parser reads — the closed vocabulary.
-pub(crate) const TRANSPORT_KEYS: [&str; 6] = [
+pub(crate) const TRANSPORT_KEYS: [&str; 8] = [
     "socket_path",
     "agent_socket_path",
+    "component_socket_path",
+    "agent_component_socket_path",
     "max_connections",
     "prompt_max_bytes",
     "handshake_timeout_ms",
@@ -98,6 +100,10 @@ pub const ADMISSION_AUDIT_TIMEOUT_MS: u64 = 5_000;
 pub struct TransportConfig {
     pub socket_path: PathBuf,
     pub agent_socket_path: PathBuf,
+    /// Where people's launch helpers and the runner report to `maknaed` (ADR-0041).
+    pub component_socket_path: PathBuf,
+    /// Where agents' launch helpers report to `maknaed` (ADR-0041).
+    pub agent_component_socket_path: PathBuf,
     pub max_connections: u32,
     pub prompt_max_bytes: usize,
     pub handshake_timeout_ms: u64,
@@ -109,6 +115,10 @@ impl Default for TransportConfig {
         TransportConfig {
             socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
             agent_socket_path: PathBuf::from(DEFAULT_AGENT_SOCKET_PATH),
+            component_socket_path: PathBuf::from(maknae_proto::component::COMPONENT_SOCKET),
+            agent_component_socket_path: PathBuf::from(
+                maknae_proto::component::COMPONENT_AGENT_SOCKET,
+            ),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             prompt_max_bytes: DEFAULT_PROMPT_MAX_BYTES,
             handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
@@ -278,6 +288,40 @@ pub fn transport_from_section(v: Option<&Value>) -> Result<TransportConfig, Conf
             ),
         ));
     }
+    let component_socket_path = socket_path_of(
+        section,
+        "component_socket_path",
+        maknae_proto::component::COMPONENT_SOCKET,
+    )?;
+    let agent_component_socket_path = socket_path_of(
+        section,
+        "agent_component_socket_path",
+        maknae_proto::component::COMPONENT_AGENT_SOCKET,
+    )?;
+    let taken = [
+        &socket_path,
+        &agent_socket_path,
+        &control_socket_path(&agent_socket_path),
+    ];
+    for (field, path, other) in [
+        (
+            "component_socket_path",
+            &component_socket_path,
+            &agent_component_socket_path,
+        ),
+        (
+            "agent_component_socket_path",
+            &agent_component_socket_path,
+            &component_socket_path,
+        ),
+    ] {
+        if taken.contains(&path) || path == other {
+            return Err(err(
+                field,
+                format!("{} is another socket's path", path.display()),
+            ));
+        }
+    }
     let max_connections = bounded_u32(
         section,
         "max_connections",
@@ -306,6 +350,8 @@ pub fn transport_from_section(v: Option<&Value>) -> Result<TransportConfig, Conf
     Ok(TransportConfig {
         socket_path,
         agent_socket_path,
+        component_socket_path,
+        agent_component_socket_path,
         max_connections,
         prompt_max_bytes,
         handshake_timeout_ms,
@@ -597,6 +643,8 @@ mod tests {
             ("prompt_max_bytes".into(), Value::Null),
             ("handshake_timeout_ms".into(), Value::Null),
             ("read_timeout_ms".into(), Value::Null),
+            ("component_socket_path".into(), Value::Null),
+            ("agent_component_socket_path".into(), Value::Null),
         ]);
         let e = transport_from_section(Some(&v));
         assert!(
@@ -712,8 +760,83 @@ mod tests {
     }
 
     #[test]
+    fn the_component_sockets_default_to_the_helpers_paths() {
+        let d = TransportConfig::default();
+        assert_eq!(
+            d.component_socket_path,
+            PathBuf::from(maknae_proto::component::COMPONENT_SOCKET)
+        );
+        assert_eq!(
+            d.agent_component_socket_path,
+            PathBuf::from(maknae_proto::component::COMPONENT_AGENT_SOCKET)
+        );
+        let parsed = transport_from_section(Some(&Value::Map(Vec::new()))).unwrap();
+        assert_eq!(parsed.component_socket_path, d.component_socket_path);
+        assert_eq!(
+            parsed.agent_component_socket_path,
+            d.agent_component_socket_path
+        );
+        let v = Value::Map(vec![
+            (
+                "component_socket_path".into(),
+                Value::Str("/srv/m/c.sock".into()),
+            ),
+            (
+                "agent_component_socket_path".into(),
+                Value::Str("/srv/a/c.sock".into()),
+            ),
+        ]);
+        let parsed = transport_from_section(Some(&v)).unwrap();
+        assert_eq!(parsed.component_socket_path, PathBuf::from("/srv/m/c.sock"));
+        assert_eq!(
+            parsed.agent_component_socket_path,
+            PathBuf::from("/srv/a/c.sock")
+        );
+    }
+
+    #[test]
+    fn a_component_socket_on_another_sockets_path_is_refused() {
+        for (field, path) in [
+            ("component_socket_path", "/run/maknae/maknaed.sock"),
+            ("component_socket_path", "/run/maknae-agent/component.sock"),
+            (
+                "agent_component_socket_path",
+                "/run/maknae-agent/maknaed.sock",
+            ),
+            (
+                "agent_component_socket_path",
+                "/run/maknae-agent/control.sock",
+            ),
+        ] {
+            let mut entries = vec![
+                (
+                    "socket_path".to_string(),
+                    Value::Str("/run/maknae/maknaed.sock".into()),
+                ),
+                (
+                    "agent_socket_path".to_string(),
+                    Value::Str("/run/maknae-agent/maknaed.sock".into()),
+                ),
+            ];
+            entries.push((field.to_string(), Value::Str(path.into())));
+            match transport_from_section(Some(&Value::Map(entries))) {
+                Err(ConfigError::InvalidTransport(why)) => {
+                    assert!(why.contains(&format!("transport.{field}")), "{why}");
+                    assert!(why.contains("is another socket's path"), "{why}");
+                }
+                other => panic!("{field}={path}: expected InvalidTransport, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn a_socket_path_that_is_relative_or_climbs_refuses() {
-        for field in ["socket_path", "agent_socket_path"] {
+        for field in [
+            "socket_path",
+            "agent_socket_path",
+            "component_socket_path",
+            "agent_component_socket_path",
+        ] {
             for bad in [
                 "maknae-agent/maknaed.sock",
                 "./maknaed.sock",

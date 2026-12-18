@@ -674,6 +674,7 @@ mod tests {
             board: None,
             connection: None,
             web: None,
+            launch: None,
             notices: Vec::new(),
             conversation: None,
             graph: None,

@@ -4,6 +4,7 @@
 //! end share one definition of it.
 mod gate;
 mod records;
+pub mod report;
 #[cfg(any(test, feature = "test-support"))]
 pub mod suite;
 

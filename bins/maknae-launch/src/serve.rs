@@ -6,7 +6,9 @@ use crate::target::{LaunchRequest, Target};
 use maknae_io::credential::{LaunchCredentials, LockedCredentials, ReceiveError};
 use maknae_io::RamLocks;
 use maknae_io::Zeroizing;
+use maknae_launch_gate::report::Reporter;
 use maknae_launch_gate::{Admitted, Gate, LaunchExit, LaunchInputs, Refusal, ToolOutput};
+use maknae_proto::component::{ComponentEvent, ComponentReport, Resource};
 use maknae_proto::launch_wire::{
     decode_frame, encode_frame, frame_len, ControlDown, ControlUp, Framed, LaunchDown,
     LaunchInputsWire, LaunchOpen, LaunchRefusalCode, OutputStream, WireExit, NO_WORKSPACE,
@@ -96,8 +98,10 @@ pub async fn serve(
     locks: Arc<RamLocks>,
     peer: PeerUid,
     idle: Option<Duration>,
+    reporter: Option<Arc<Reporter>>,
 ) -> Result<(), ServeError> {
-    let shared = Shared::new(gate, target, locks, peer, Receive::Production);
+    let mut shared = Shared::new(gate, target, locks, peer, Receive::Production);
+    shared.reporter = reporter;
     accept_until_idle(listener, shared, idle).await
 }
 
@@ -157,6 +161,7 @@ struct Shared {
     slots: Arc<Semaphore>,
     active: watch::Sender<usize>,
     receive: Receive,
+    reporter: Option<Arc<Reporter>>,
     #[cfg(feature = "test-support")]
     switches: Switches,
 }
@@ -359,6 +364,7 @@ impl Shared {
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LAUNCHES)),
             active: watch::Sender::new(0),
             receive,
+            reporter: None,
             #[cfg(feature = "test-support")]
             switches: Switches::default(),
         }
@@ -370,6 +376,14 @@ impl Shared {
             return said(line);
         }
         eprintln!("{line}");
+    }
+
+    fn reporter(&self) -> Option<Arc<Reporter>> {
+        #[cfg(feature = "test-support")]
+        if let Some(reporter) = self.switches.reporter() {
+            return Some(reporter);
+        }
+        self.reporter.clone()
     }
 
     fn read_window(&self) -> Duration {
@@ -472,7 +486,16 @@ impl Shared {
         let Ok(Some(accepted)) = accepted else {
             return;
         };
-        run(&self.gate, &*self.target, accepted, &|line| self.say(line)).await;
+        let reporter = self.reporter();
+        let say = |line: &str| self.say(line);
+        run(
+            &self.gate,
+            &*self.target,
+            accepted,
+            &say,
+            reporter.as_deref(),
+        )
+        .await;
     }
 
     fn accept(
@@ -561,6 +584,7 @@ pub async fn run(
     target: &dyn Target,
     accepted: Accepted,
     say: &(dyn Fn(&str) + Sync),
+    reporter: Option<&Reporter>,
 ) {
     let Accepted {
         mut stream,
@@ -587,8 +611,23 @@ pub async fn run(
                 })
                 .await;
             drop((credentials, inputs, workspace));
+            let report = |e: &crate::target::TargetError| {
+                if let (Some(reporter), Some(cause)) = (reporter, e.cause()) {
+                    let LaunchExit::NotStarted(code) = e.clone().exit() else {
+                        return;
+                    };
+                    reporter.send(ComponentReport {
+                        seq: 0,
+                        resource: Resource::Launch(admitted.invocation),
+                        body: ComponentEvent::LaunchNotStarted { code, cause },
+                    });
+                }
+            };
             let ended = match started {
-                Err(e) => e.exit(),
+                Err(e) => {
+                    report(&e);
+                    e.exit()
+                }
                 Ok(mut running) => {
                     let ended = tokio::select! {
                         code = running.wait() => Some(code),
@@ -599,7 +638,10 @@ pub async fn run(
                             output = running.output();
                             LaunchExit::Code(code)
                         }
-                        Some(Err(e)) => e.exit(),
+                        Some(Err(e)) => {
+                            report(&e);
+                            e.exit()
+                        }
                         None => {
                             running.kill().await;
                             LaunchExit::Stopped
@@ -694,9 +736,22 @@ mod switches {
         accept_errors: Arc<Mutex<VecDeque<io::Error>>>,
         read_window: Arc<Mutex<Option<Duration>>>,
         journal: Arc<Mutex<Option<Journal>>>,
+        reporter: Arc<Mutex<Option<Arc<maknae_launch_gate::report::Reporter>>>>,
     }
 
     impl Switches {
+        /// Each later launch's reports go to `reporter`.
+        pub fn report_to(&self, reporter: Arc<maknae_launch_gate::report::Reporter>) {
+            *self.reporter.lock().unwrap_or_else(PoisonError::into_inner) = Some(reporter);
+        }
+
+        pub(super) fn reporter(&self) -> Option<Arc<maknae_launch_gate::report::Reporter>> {
+            self.reporter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
         /// The next connection whose peer is admitted waits, before its first frame is read,
         /// until the pause is released.
         pub fn pause_next_connection(&self) -> Pause {

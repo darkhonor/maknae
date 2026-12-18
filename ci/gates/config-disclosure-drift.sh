@@ -42,7 +42,7 @@ MANIFEST=ci/gates/config-disclosure-manifest.txt
 # per entry answers it: a dropped field, a dropped entry, or a field the
 # extractor cannot see all change a number a human must edit deliberately.
 SURFACE=(
-  "crates/maknae-config/src/transport.rs|TransportConfig|transport|6|config"
+  "crates/maknae-config/src/transport.rs|TransportConfig|transport|8|config"
   # The `egress` section (#240): the deputy's socket, the provider deadline and the reach deadline (#168).
   "crates/maknae-config/src/egress_cfg.rs|EgressConfig|egress|3|config"
   # The `proxy` section (#566): the socket maknae-proxy asks, and the listener a pull is sent to (#808).

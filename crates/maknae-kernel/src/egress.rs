@@ -1292,6 +1292,7 @@ mod tests {
             board: None,
             connection: None,
             web: None,
+            launch: None,
             notices: Vec::new(),
             outcome: Outcome {
                 result: "permit".into(),

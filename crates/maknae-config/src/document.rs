@@ -359,6 +359,8 @@ const DISCLOSABLE: &[&str] = &[
     "proxy.max_identities_per_subject",
     "transport.socket_path",
     "transport.agent_socket_path",
+    "transport.component_socket_path",
+    "transport.agent_component_socket_path",
     "transport.max_connections",
     "transport.prompt_max_bytes",
     "transport.handshake_timeout_ms",
@@ -817,6 +819,19 @@ pub fn effective_view(
             (
                 "agent_socket_path",
                 Some(r.transport.agent_socket_path.display().to_string()),
+            ),
+            (
+                "component_socket_path",
+                Some(r.transport.component_socket_path.display().to_string()),
+            ),
+            (
+                "agent_component_socket_path",
+                Some(
+                    r.transport
+                        .agent_component_socket_path
+                        .display()
+                        .to_string(),
+                ),
             ),
             (
                 "max_connections",
@@ -1368,6 +1383,14 @@ mod tests {
         assert_eq!(
             v["transport"]["agent_socket_path"],
             transport.agent_socket_path.display().to_string()
+        );
+        assert_eq!(
+            v["transport"]["component_socket_path"],
+            "/run/maknae/component.sock"
+        );
+        assert_eq!(
+            v["transport"]["agent_component_socket_path"],
+            "/run/maknae-agent/component.sock"
         );
     }
 

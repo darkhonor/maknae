@@ -385,6 +385,8 @@ done <<'PATHS'
 /usr/libexec/maknae/maknae-tool-run maknae_tool_run_exec_t
 /run/maknae-tool/run.sock maknae_tool_run_sock_t
 /run/maknae-tool/agent.sock maknae_tool_run_agent_sock_t
+/run/maknae/component.sock maknae_component_sock_t
+/run/maknae-agent/component.sock maknae_component_sock_t
 /run/maknae-tool-run maknae_tool_run_runtime_t
 /run/maknae-tool-run/people/1000/inv/placed maknae_tool_run_runtime_t
 /run/maknae-tool-run/agents/1001/inv/runroot/overlay container_var_run_t
@@ -495,6 +497,18 @@ has maknae_tool_t maknae_relay_port_t tcp_socket name_bind
 has maknae_tool_t maknae_tool_run_runtime_t file read
 has maknae_tool_t maknae_tool_run_var_lib_t file write
 never maknae_tool_t maknae_tool_run_t unix_stream_socket connectto
+for d in maknae_launch_t maknae_launch_user_t maknae_tool_run_t; do
+  has "$d" maknaed_t unix_stream_socket connectto
+  has "$d" maknae_component_sock_t sock_file write
+  never "$d" maknae_runtime_t sock_file write
+done
+has maknaed_t maknae_component_sock_t sock_file create
+never maknae_tool_t maknaed_t unix_stream_socket connectto
+never maknae_tool_t maknae_component_sock_t sock_file write
+tt="$(sesearch "$pol" -T -s maknaed_t -t maknae_runtime_t -c sock_file 2>&1)"
+grep -Eq 'maknae_component_sock_t "?component\.sock"?;' <<<"$tt" \
+  && ok "maknaed_t names its component.sock maknae_component_sock_t" \
+  || bad "no maknaed_t maknae_runtime_t:sock_file transition to maknae_component_sock_t named component.sock: '$tt'"
 never maknae_tool_t maknae_tool_run_sock_t sock_file write
 never maknae_tool_t maknae_tool_run_agent_sock_t sock_file write
 never maknae_tool_t maknae_tool_run_runtime_t file write
@@ -579,6 +593,8 @@ violation relay-connect "$require allow maknae_tool_relay_t http_port_t:tcp_sock
 violation runner-load-policy 'allow maknae_tool_run_t security_t:security load_policy;' maknae_tool_run_t security
 violation tool-person-helper-sock 'allow maknae_tool_t maknae_launch_user_sock_t:sock_file write;' maknae_tool_t sock_file
 violation tool-status-write 'allow maknae_tool_t maknae_launch_status_t:file write;' maknae_tool_t file
+violation tool-component-connectto 'allow maknae_tool_t maknaed_t:unix_stream_socket connectto;' maknae_tool_t unix_stream_socket
+violation tool-component-sock 'allow maknae_tool_t maknae_component_sock_t:sock_file write;' maknae_tool_t sock_file
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
 
 bare="$scratch/bare"

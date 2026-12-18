@@ -7,6 +7,8 @@ gen_require(`
     type auth_port_t;
     type maknae_tool_t;
     type maknaed_t;
+    type maknae_runtime_t;
+    type maknae_component_sock_t;
     type maknae_agentd_t;
     type maknae_proxy_port_t;
     type maknae_etc_t;
@@ -609,6 +611,11 @@ selinux_validate_context(maknae_tool_run_t)
 allow maknae_tool_run_t security_t:dir search;
 allow maknae_tool_run_t security_t:file { getattr open read };
 
+# ADR-0041: the helpers and the runner report NotStarted causes on maknaed's component sockets.
+allow { maknae_launch_domain maknae_tool_run_t } { maknae_runtime_t var_run_t }:dir search;
+allow { maknae_launch_domain maknae_tool_run_t } maknae_component_sock_t:sock_file { getattr write };
+allow { maknae_launch_domain maknae_tool_run_t } maknaed_t:unix_stream_socket connectto;
+
 allow maknae_launch_user_t maknae_tool_run_t:unix_stream_socket connectto;
 allow maknae_launch_user_t maknae_tool_run_sock_t:sock_file { getattr write };
 allow maknae_launch_t maknae_tool_run_t:unix_stream_socket connectto;
@@ -658,6 +665,8 @@ neverallow maknae_agentd_t { maknae_tool_run_sock_t maknae_tool_run_agent_sock_t
 neverallow maknae_agentd_t { maknae_tool_run_sock_t maknae_tool_run_agent_sock_t }:{ file lnk_file } { create write append unlink rename setattr link read open };
 neverallow maknae_agentd_t maknae_tool_relay_sock_t:unix_stream_socket connectto;
 neverallow maknae_tool_t maknae_tool_run_t:unix_stream_socket connectto;
+neverallow maknae_tool_t maknaed_t:unix_stream_socket connectto;
+neverallow maknae_tool_t maknae_component_sock_t:sock_file { write append };
 neverallow maknae_tool_t { maknae_tool_run_sock_t maknae_tool_run_agent_sock_t }:sock_file write;
 neverallow maknae_tool_t maknae_tool_run_runtime_t:{ dir file lnk_file } { create write append setattr unlink rename link };
 neverallow maknae_launch_domain maknae_tool_run_t:process { ptrace signal sigkill sigstop transition dyntransition setexec };

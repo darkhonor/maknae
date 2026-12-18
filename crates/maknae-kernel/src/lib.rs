@@ -14,6 +14,7 @@ mod boot;
 mod boot_gate;
 mod ceiling_authz;
 pub mod classification;
+mod component_socket;
 mod composition;
 mod containment;
 mod control;
@@ -29,6 +30,7 @@ mod host_env;
 pub mod identity_report;
 #[cfg(feature = "test-support")]
 mod launch_for_test;
+pub mod launch_ledger;
 mod listing;
 pub mod live;
 mod membership;

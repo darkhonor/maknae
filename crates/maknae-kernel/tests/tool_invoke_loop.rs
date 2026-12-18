@@ -863,6 +863,22 @@ async fn a_granted_configured_call_answers_a_signed_launch_and_is_recorded() {
         ob.params.get("conversation"),
         Some(&WireAttr::Str(common::CONV.into()))
     );
+    let Some(WireAttr::Str(invocation)) = ob.params.get("invocation.id") else {
+        panic!("no invocation: {ob:?}");
+    };
+    let invocation = maknae_proto::InvocationId::parse_hex(invocation).unwrap();
+    let held = fx
+        .launches()
+        .lookup(&invocation, std::time::SystemTime::now())
+        .expect("a signed launch is held for its reports");
+    assert_eq!(held.uid, fx.peer_uid);
+    assert_eq!(held.conversation.as_deref(), Some(common::CONV));
+    assert_eq!(
+        held.deadline,
+        std::time::UNIX_EPOCH + Duration::from_millis(deadline as u64)
+    );
+    assert_eq!(held.stamp, maknae_kernel::GrantStamp::Client);
+    assert_eq!(held.lane, maknae_security::Lane::Local);
     let (_, recs) = raw_answer(
         &fx,
         in_conversation(argv_call("sentinel-771-nope", &["build"])),

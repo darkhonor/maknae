@@ -20,7 +20,7 @@ maknae-config = { path = "../maknae-config" }
 maknae-io = { path = "../maknae-io" }
 maknae-vault = { path = "../maknae-vault" }
 maknae-crypto = { path = "../maknae-crypto" }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "rt", "net", "time", "io-util"] }
 ciborium = { workspace = true }
 zeroize = "1"
 tempfile = { version = "3", optional = true }

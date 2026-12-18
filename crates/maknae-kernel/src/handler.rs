@@ -511,7 +511,7 @@ use std::time::Duration;
 pub const KERNEL_ACTIONS: [&str; 2] = ["kernel.contain", "kernel.session.terminate"];
 
 /// Actions decided on a channel of their own rather than for a `Verb`; the drift gate reads it.
-pub const CHANNEL_ACTIONS: &[&str] = &["net.connect"];
+pub const CHANNEL_ACTIONS: &[&str] = &["net.connect", "launch.report"];
 
 pub fn verb_to_action(verb: &Verb) -> &'static str {
     match verb {
@@ -3378,7 +3378,7 @@ mod tests {
 
     #[test]
     fn a_channel_action_is_no_verbs_and_has_a_closed_class() {
-        assert_eq!(CHANNEL_ACTIONS, ["net.connect"]);
+        assert_eq!(CHANNEL_ACTIONS, ["net.connect", "launch.report"]);
         for a in CHANNEL_ACTIONS {
             assert!(all_verbs().iter().all(|v| verb_to_action(v) != *a), "{a}");
             assert!(!KERNEL_ACTIONS.contains(a), "{a}");

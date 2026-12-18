@@ -81,6 +81,8 @@ pub struct Runner {
     pub locks: Arc<RamLocks>,
     pub receive: ReceiveCredentials,
     pub say: Say,
+    /// Where the causes of the Podman steps this runner ran are reported (ADR-0041).
+    pub reporter: Option<Arc<maknae_launch_gate::report::Reporter>>,
     /// How long a connection may take before its first frame is read.
     pub pre_read: Duration,
 }
@@ -420,7 +422,15 @@ async fn connection(
         closed(watched);
         gate.drop_launcher(launcher);
     });
-    run(connection.gate(), &*target, accepted, &*runner.say).await;
+    let reporter = runner.reporter.as_deref();
+    run(
+        connection.gate(),
+        &*target,
+        accepted,
+        &*runner.say,
+        reporter,
+    )
+    .await;
     let _ = ending.shutdown(std::net::Shutdown::Both);
     let _ = watch.await;
     drop(connection);
@@ -563,6 +573,7 @@ mod tests {
         Exit(i32),
         Run,
         Prints(i32),
+        Fails,
     }
 
     #[derive(Default)]
@@ -617,6 +628,15 @@ mod tests {
                         Ok(code)
                     }
                     Does::Run => std::future::pending().await,
+                    Does::Fails => {
+                        self.running.fetch_sub(1, Ordering::SeqCst);
+                        Err(TargetError::Runtime {
+                            step: maknae_proto::component::RuntimeStep::Start,
+                            stderr: maknae_proto::component::ReportText::from_tail(
+                                b"sentinel-831-runner",
+                            ),
+                        })
+                    }
                 }
             })
         }
@@ -718,6 +738,7 @@ mod tests {
         does: fn(u8) -> Does,
         locks: RamLocks,
         pre_read: Duration,
+        reporter: Option<Arc<maknae_launch_gate::report::Reporter>>,
     }
 
     fn options(uid: u32) -> Options {
@@ -730,10 +751,12 @@ mod tests {
             does: |id| match id {
                 0x10..=0x1f => Does::Run,
                 0x2e => Does::Prints(7),
+                0x3c => Does::Fails,
                 id => Does::Exit(i32::from(id)),
             },
             locks: RamLocks::traced(None).0,
             pre_read: PRE_READ_WITHIN,
+            reporter: None,
         }
     }
 
@@ -778,6 +801,7 @@ mod tests {
                         .push(line.to_owned())
                 })
             },
+            reporter: o.reporter,
             pre_read: o.pre_read,
         });
         let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -904,6 +928,64 @@ mod tests {
         assert_eq!(
             served.seen.lock().unwrap().started,
             [(ANN, 0x21, LaunchSeq(9))]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_runner_reports_the_cause_of_a_podman_step_it_ran() {
+        use maknae_proto::component::{ComponentEvent, ComponentReport, NotStartedCause};
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("component.sock");
+        let kernel = tokio::net::UnixListener::bind(&path).unwrap();
+        let mut o = options(ANN);
+        o.reporter = Some(Arc::new(maknae_launch_gate::report::Reporter::connect(
+            path,
+            Arc::new(|_: &str| {}),
+        )));
+        let served = Arc::new(serving(o).await);
+        let (mut s, reply) = launched(&served, 0x21, 1).await;
+        assert_eq!(reply, Some(LaunchDown::Accepted));
+        assert_eq!(exit(&mut s), code(0x21));
+        let (mut s, reply) = launched(&served, 0x3c, 2).await;
+        assert_eq!(reply, Some(LaunchDown::Accepted));
+        assert_eq!(
+            exit(&mut s),
+            Some(LaunchDown::Exit {
+                exit: WireExit::NotStarted {
+                    code: LaunchRefusalCode::Runtime
+                }
+            })
+        );
+        let (mut conn, _) = tokio::time::timeout(Duration::from_secs(4), kernel.accept())
+            .await
+            .expect("the runner reports")
+            .unwrap();
+        let mut prefix = [0u8; 4];
+        tokio::io::AsyncReadExt::read_exact(&mut conn, &mut prefix)
+            .await
+            .unwrap();
+        let len = maknae_proto::launch_wire::frame_len::<ComponentReport>(prefix).unwrap();
+        let mut frame = vec![0u8; 4 + len];
+        frame[..4].copy_from_slice(&prefix);
+        tokio::io::AsyncReadExt::read_exact(&mut conn, &mut frame[4..])
+            .await
+            .unwrap();
+        let report = maknae_proto::launch_wire::decode_frame::<ComponentReport>(&frame).unwrap();
+        let id = maknae_launch_gate::invocation_of(&served.signed(0x3c)).unwrap();
+        assert_eq!(report.seq, 1, "the exit-coded launch sent no report");
+        assert_eq!(
+            report.resource,
+            maknae_proto::component::Resource::Launch(id)
+        );
+        assert_eq!(
+            report.body,
+            ComponentEvent::LaunchNotStarted {
+                code: LaunchRefusalCode::Runtime,
+                cause: NotStartedCause::Runtime {
+                    step: maknae_proto::component::RuntimeStep::Start,
+                    stderr: maknae_proto::component::ReportText::from_tail(b"sentinel-831-runner"),
+                },
+            }
         );
     }
 

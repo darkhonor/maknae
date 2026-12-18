@@ -160,6 +160,10 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         let listener =
             tokio::net::UnixListener::from_std(booted.listener).map_err(|e| e.to_string())?;
         let locks = Arc::new(maknae_io::RamLocks::process().clone());
+        let reporter = Arc::new(maknae_launch_gate::report::Reporter::connect(
+            boot::component_socket(is_agent).into(),
+            Arc::new(|line: &str| eprintln!("maknae-launch: {line}")),
+        ));
         crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
             .map_err(|e| format!("systemd cannot be told the helper is ready: {e}"))?;
         Ok::<_, String>(
@@ -170,6 +174,7 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
                 locks,
                 serve::peer_uid(),
                 idle,
+                Some(reporter),
             )
             .await,
         )

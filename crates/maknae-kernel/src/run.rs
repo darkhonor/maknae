@@ -741,6 +741,7 @@ pub(crate) fn make_record(
         board: None,
         connection: None,
         web: None,
+        launch: None,
         notices: Vec::new(),
         conversation: None,
         graph: None,
@@ -1406,6 +1407,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 forges: Arc::clone(live.forges()),
                 proxies: Arc::clone(&agents.proxies),
                 pulls: agents.pulls.clone(),
+                launches: Arc::clone(&agents.launches),
             };
             crate::tool_invoke::serve_tool_invoke(
                 &mut stream,
@@ -6431,6 +6433,7 @@ pub struct AgentAdmission {
     pub proxies: Arc<crate::proxy_identity::ProxyIdentities>,
     pub web: Option<Arc<maknae_config::WebConfig>>,
     pub pulls: Pulls,
+    pub launches: Arc<crate::launch_ledger::LaunchLedger>,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -6476,6 +6479,7 @@ impl AgentAdmission {
                 launch: LaunchSite::default(),
                 proxy: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 3128))),
             },
+            launches: Arc::default(),
         }
     }
 }
@@ -8421,6 +8425,7 @@ where
                 launch: Arc::clone(&self.launch),
                 proxy: proxy.address,
             },
+            launches: Arc::default(),
         }
     }
 
@@ -12521,6 +12526,25 @@ where
         &session_ids,
         &transport,
     );
+    let components: Vec<tokio::task::JoinHandle<()>> = [
+        Some((transport.component_socket_path.clone(), gid)),
+        agents_gid.map(|g| (transport.agent_component_socket_path.clone(), g)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|(path, gid)| {
+        serve_component_socket(
+            &path,
+            gid,
+            &authorizer,
+            &agents,
+            sink,
+            &wctx,
+            &session_ids,
+            &transport,
+        )
+    })
+    .collect();
     let sweep_stop = Arc::new(tokio::sync::Notify::new());
     let mut sweeper = tokio::spawn(sweep_tasks(
         agents.clone(),
@@ -12600,6 +12624,9 @@ where
     if let Some(proxy) = proxy {
         proxy.stop().await;
     }
+    for component in components {
+        component.abort();
+    }
     let stop_seq = Seq::new();
     let stop_ctx = BootCtx {
         event: "task",
@@ -12616,6 +12643,55 @@ where
     );
     let drained = *drain.borrow();
     Ok(crate::handler::after_drain(outcome, drained))
+}
+
+/// A component socket's serve task (ADR-0041), or `None` with the reason journaled when it is
+/// not bound. Only Linux has launch helpers to report.
+#[allow(clippy::too_many_arguments)]
+fn serve_component_socket<B: maknae_authz_basic::Baseline>(
+    path: &Path,
+    gid: nix::unistd::Gid,
+    authorizer: &Arc<crate::composition::Composition<B>>,
+    agents: &AgentAdmission,
+    sink: &Arc<maknae_audit_append::AuditSink>,
+    wctx: &WhereCtx,
+    session_ids: &Arc<SessionIds>,
+    transport: &maknae_config::TransportConfig,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let listener = match maknae_vault::bind_group_gated_uds(path, Some(gid)) {
+        Ok(listener) => listener,
+        Err(e) => {
+            journal(crate::component_socket::not_bound(path, &e.to_string()));
+            return None;
+        }
+    };
+    let channel = Arc::new(crate::component_socket::ComponentChannel::new(
+        Arc::clone(authorizer),
+        Arc::clone(&agents.launches),
+        crate::handler::AUTHZ_DECIDE_TIMEOUT,
+    ));
+    let trail = Arc::new(crate::component_socket::ComponentTrail {
+        emit: Arc::clone(sink),
+        host: wctx.host.clone(),
+        socket: path.display().to_string(),
+        au3_1: wctx.au3_1.clone(),
+        session_ids: Arc::clone(session_ids),
+        append_bound: AUDIT_APPEND_TIMEOUT,
+    });
+    Some(tokio::spawn(crate::component_socket::serve_component(
+        listener,
+        channel,
+        trail,
+        crate::component_socket::peer_of_socket(),
+        crate::component_socket::Bounds {
+            idle: crate::component_socket::IDLE,
+            io: Duration::from_millis(transport.read_timeout_ms),
+        },
+        transport.max_connections as usize,
+    )))
 }
 
 /// The proxy socket's serve task, or `None` with the reason journaled when it is not bound.

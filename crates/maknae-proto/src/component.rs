@@ -1,7 +1,15 @@
-//! What a TCB component reports about a launch it ran (#831, #848).
+//! What a TCB component reports about a launch it ran (#831, #848), on the component socket
+//! (ADR-0041).
+use crate::launch_wire::{Framed, LaunchRefusalCode};
+use crate::InvocationId;
 use serde::{de, Deserialize, Deserializer, Serialize};
 
 pub const REPORT_TEXT_MAX: usize = 512;
+pub const COMPONENT_FRAME_MAX: usize = 1024;
+/// People's helpers and the root runner report here.
+pub const COMPONENT_SOCKET: &str = "/run/maknae/component.sock";
+/// Agents' helpers and the root runner report here.
+pub const COMPONENT_AGENT_SOCKET: &str = "/run/maknae-agent/component.sock";
 
 /// At most [`REPORT_TEXT_MAX`] bytes with no control character; it renders `{:?}`.
 #[derive(Clone, Default, PartialEq, Eq, Serialize)]
@@ -78,9 +86,148 @@ pub enum RuntimeStep {
     Runner,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentReport {
+    pub seq: u64,
+    pub resource: Resource,
+    pub body: ComponentEvent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Resource {
+    Launch(InvocationId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ComponentEvent {
+    LaunchNotStarted {
+        code: LaunchRefusalCode,
+        cause: NotStartedCause,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum NotStartedCause {
+    Confine {
+        reason: ReportText,
+    },
+    Runtime {
+        step: RuntimeStep,
+        stderr: ReportText,
+    },
+}
+
+impl NotStartedCause {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            NotStartedCause::Confine { .. } => "confine",
+            NotStartedCause::Runtime { .. } => "runtime",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ComponentReply {
+    Received { through: u64 },
+}
+
+impl Framed for ComponentReport {
+    const NAME: &'static str = "component report";
+    const MAX: usize = COMPONENT_FRAME_MAX;
+}
+
+impl Framed for ComponentReply {
+    const NAME: &'static str = "component reply";
+    const MAX: usize = COMPONENT_FRAME_MAX;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch_wire::{decode_frame, encode_frame, frame_len};
+
+    fn widest() -> ComponentReport {
+        ComponentReport {
+            seq: u64::MAX,
+            resource: Resource::Launch(InvocationId([0xff; 16])),
+            body: ComponentEvent::LaunchNotStarted {
+                code: LaunchRefusalCode::WorkspaceMismatch,
+                cause: NotStartedCause::Runtime {
+                    step: RuntimeStep::Configure,
+                    stderr: ReportText::scrub(&[b'x'; REPORT_TEXT_MAX]),
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn the_widest_report_fits_its_frame_and_round_trips() {
+        assert_eq!(COMPONENT_FRAME_MAX, 1024);
+        let report = widest();
+        let frame = encode_frame(&report).unwrap();
+        assert!(frame.len() - 4 <= COMPONENT_FRAME_MAX, "{}", frame.len());
+        assert!(frame.len() - 4 > REPORT_TEXT_MAX);
+        assert_eq!(decode_frame::<ComponentReport>(&frame).unwrap(), report);
+        let confine = ComponentReport {
+            seq: 1,
+            resource: Resource::Launch(InvocationId([1; 16])),
+            body: ComponentEvent::LaunchNotStarted {
+                code: LaunchRefusalCode::Confine,
+                cause: NotStartedCause::Confine {
+                    reason: ReportText::scrub(b"sentinel-848"),
+                },
+            },
+        };
+        let frame = encode_frame(&confine).unwrap();
+        assert_eq!(decode_frame::<ComponentReport>(&frame).unwrap(), confine);
+        let reply = ComponentReply::Received { through: u64::MAX };
+        let frame = encode_frame(&reply).unwrap();
+        assert_eq!(decode_frame::<ComponentReply>(&frame).unwrap(), reply);
+    }
+
+    #[test]
+    fn a_frame_over_its_cap_is_refused_before_it_is_read() {
+        let over = u32::try_from(COMPONENT_FRAME_MAX + 1)
+            .unwrap()
+            .to_be_bytes();
+        assert!(frame_len::<ComponentReport>(over).is_err());
+        assert!(frame_len::<ComponentReply>(over).is_err());
+        let at = u32::try_from(COMPONENT_FRAME_MAX).unwrap().to_be_bytes();
+        assert_eq!(
+            frame_len::<ComponentReport>(at).unwrap(),
+            COMPONENT_FRAME_MAX
+        );
+        assert_eq!(
+            frame_len::<ComponentReply>(at).unwrap(),
+            COMPONENT_FRAME_MAX
+        );
+    }
+
+    #[test]
+    fn a_report_with_unscrubbed_text_is_refused() {
+        let mut body = Vec::new();
+        ciborium::into_writer(&widest(), &mut body).unwrap();
+        let at = body.windows(4).position(|w| w == b"xxxx").unwrap();
+        body[at] = b'\n';
+        assert!(ciborium::from_reader::<ComponentReport, _>(body.as_slice()).is_err());
+    }
+
+    #[test]
+    fn a_cause_names_its_kind() {
+        let confine = NotStartedCause::Confine {
+            reason: ReportText::default(),
+        };
+        let runtime = NotStartedCause::Runtime {
+            step: RuntimeStep::Start,
+            stderr: ReportText::default(),
+        };
+        assert_eq!((confine.kind(), runtime.kind()), ("confine", "runtime"));
+    }
 
     #[test]
     fn report_text_is_capped_and_scrubbed() {

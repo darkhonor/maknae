@@ -2,7 +2,7 @@
 //! not start the tool ends the launch `NotStarted`, or `Stopped` when it was cut.
 use maknae_io::credential::LockedCredentials;
 use maknae_launch_gate::{Admitted, LaunchExit, LaunchInputs, ToolOutput};
-use maknae_proto::component::{ReportText, RuntimeStep};
+use maknae_proto::component::{NotStartedCause, ReportText, RuntimeStep};
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{LaunchSeq, LauncherId, WireObligation};
 use std::future::Future;
@@ -46,6 +46,27 @@ impl TargetError {
         TargetError::Runtime {
             step,
             stderr: ReportText::default(),
+        }
+    }
+
+    /// What `maknaed` is told of a launch that did not start: a runtime or confine failure
+    /// only (ADR-0041).
+    pub fn cause(&self) -> Option<NotStartedCause> {
+        match self {
+            TargetError::Runtime { step, stderr } => Some(NotStartedCause::Runtime {
+                step: *step,
+                stderr: stderr.clone(),
+            }),
+            TargetError::Confine { reason } => Some(NotStartedCause::Confine {
+                reason: reason.clone(),
+            }),
+            TargetError::Render
+            | TargetError::Placement
+            | TargetError::Mask
+            | TargetError::Image
+            | TargetError::Mount
+            | TargetError::Stopped
+            | TargetError::Refused(_) => None,
         }
     }
 
@@ -115,6 +136,38 @@ mod tests {
             assert_eq!(e.clone().exit(), LaunchExit::NotStarted(code), "{e:?}");
         }
         assert_eq!(TargetError::Stopped.exit(), LaunchExit::Stopped);
+        for e in [
+            TargetError::Render,
+            TargetError::Placement,
+            TargetError::Mask,
+            TargetError::Image,
+            TargetError::Mount,
+            TargetError::Stopped,
+            TargetError::Refused(LaunchRefusalCode::Runtime),
+            TargetError::Refused(LaunchRefusalCode::Confine),
+        ] {
+            assert_eq!(e.cause(), None, "{e:?}");
+        }
+        assert_eq!(
+            TargetError::Runtime {
+                step: RuntimeStep::Runner,
+                stderr: ReportText::scrub(b"sentinel-831"),
+            }
+            .cause(),
+            Some(NotStartedCause::Runtime {
+                step: RuntimeStep::Runner,
+                stderr: ReportText::scrub(b"sentinel-831"),
+            })
+        );
+        assert_eq!(
+            TargetError::Confine {
+                reason: ReportText::scrub(b"sentinel-848"),
+            }
+            .cause(),
+            Some(NotStartedCause::Confine {
+                reason: ReportText::scrub(b"sentinel-848"),
+            })
+        );
         for code in [LaunchRefusalCode::NotMine, LaunchRefusalCode::Busy] {
             assert_eq!(
                 TargetError::Refused(code).exit(),

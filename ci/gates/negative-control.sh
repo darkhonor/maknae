@@ -774,8 +774,9 @@ expect_accept "feature-resolution-pin/clean" "feature-resolution-pin: ok" \
 # has been OBSERVED failing, and that observation must be re-run on every PR.
 VOCAB_DEFAULT='pub(crate) const ACTION_VOCABULARY: [&str; 1] = ["admin.status"];'
 VOCAB_ROW='action-vocab	admin.status	subject-limitable	a `subjects:` actions list may limit it; it never grants'
-CHANNEL_DEFAULT='pub const CHANNEL_ACTIONS: &[&str] = &["net.connect"];'
-CHANNEL_ROW="channel-action	net.connect	grant-action	decided on its own channel, never for a Verb; permitted only on the role's grant of the action the proxy grant was minted for"
+CHANNEL_DEFAULT='pub const CHANNEL_ACTIONS: &[&str] = &["net.connect", "launch.report"];'
+CHANNEL_ROW="channel-action	net.connect	grant-action	decided on its own channel, never for a Verb; permitted only on the role's grant of the action the proxy grant was minted for
+channel-action	launch.report	launch-grant	decided on its own channel, never for a Verb; permitted only on the role's tool.invoke grant, for a report bound to a launch the kernel signed"
 # Every fixture carries this vocabulary line and its row together (#608), and the channel
 # line and its row (#566).
 vocab_fixture() { # <manifest-body> — builds a minimal repo the gate can read
@@ -892,7 +893,7 @@ capability	Read	granted	the only grammar capability
 grantable	admin.status	grantable-not-granted	operator MAY grant per-role via `roles:`
 '
 fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];')"
-expect_accept "verb-vocabulary-drift/clean-fixture-passes" ": 7 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
+expect_accept "verb-vocabulary-drift/clean-fixture-passes" ": 8 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
 # #165 test 18: a kernel-action row with no constant behind it.
 fx="$(vocab_fixture "${CLEAN_VOCAB}kernel-action	kernel.retired	not-granted	no Verb variant
 " 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];')"
@@ -914,7 +915,7 @@ expect_reject_because "verb-vocabulary-drift/grantable-term-with-no-grantable-ro
 fx="$(vocab_fixture "${CLEAN_VOCAB}${PROMPT_ACTION_ROW}
 ${PROMPT_GRANTABLE_ROW}
 " "$PROMPT_CONST" "$PROMPT_ARM")"
-expect_accept "verb-vocabulary-drift/prompt-rows-consistent" ": 9 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
+expect_accept "verb-vocabulary-drift/prompt-rows-consistent" ": 10 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
 
 # REJECT (#181, durable): a row whose disposition and rationale DISAGREE — the
 # rationale lacks its (kind, disposition) clause. The one-time capture of the
@@ -979,15 +980,15 @@ expect_reject_because "verb-vocabulary-drift/vocabulary-term-with-no-row" \
   "+action-vocab	fs.read" "$fx/ci/gates/verb-vocabulary-drift.sh"
 fx="$(vocab_fixture "${CLEAN_VOCAB}${FS_VOCAB_ROW}
 " 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "$FS_VOCAB")"
-expect_accept "verb-vocabulary-drift/vocabulary-rows-consistent" ": 8 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
+expect_accept "verb-vocabulary-drift/vocabulary-rows-consistent" ": 9 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
 fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "")"
 expect_reject_because "verb-vocabulary-drift/no-vocabulary-line" \
   "no ACTION_VOCABULARY terms read" "$fx/ci/gates/verb-vocabulary-drift.sh"
 
 # #566: the channel actions are a sixth inventory. A second channel action with no row rejects;
-# the clean fixture (one channel action and its row) accepts above; no line at all rejects on
+# the clean fixture (the channel actions and their rows) accepts above; no line at all rejects on
 # the floor.
-fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "$VOCAB_DEFAULT" 'pub const CHANNEL_ACTIONS: &[&str] = &["net.connect", "net.listen"];')"
+fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "$VOCAB_DEFAULT" 'pub const CHANNEL_ACTIONS: &[&str] = &["net.connect", "launch.report", "net.listen"];')"
 expect_reject_because "verb-vocabulary-drift/channel-action-with-no-row" \
   "+channel-action	net.listen" "$fx/ci/gates/verb-vocabulary-drift.sh"
 fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "$VOCAB_DEFAULT" "")"
@@ -1011,7 +1012,7 @@ roles:
       - "admin.status"
 '
 fx="$(vocab_fixture "$SHIPPED_VOCAB" "$SHIPPED_CONST" "" "$SHIPPED_FILE")"
-expect_accept "verb-vocab/shipped-grants-match" ": 7 terms, manifest exact, 1 shipped grants" "$fx/ci/gates/verb-vocabulary-drift.sh"
+expect_accept "verb-vocab/shipped-grants-match" ": 8 terms, manifest exact, 1 shipped grants" "$fx/ci/gates/verb-vocabulary-drift.sh"
 
 fx="$(vocab_fixture "$SHIPPED_VOCAB" "$SHIPPED_CONST" "" "${SHIPPED_FILE}      - \"admin.config.show\"
 ")"
@@ -1044,7 +1045,7 @@ USER_FILE="${SHIPPED_FILE}      - \"session.task\"
 "
 fx="$(vocab_fixture "$USER_VOCAB" "$USER_CONST" "$USER_ARM" "$USER_FILE")"
 expect_accept "verb-vocab/user-grant-with-the-admin-and-user-disposition" \
-  ": 9 terms, manifest exact, 2 shipped grants" "$fx/ci/gates/verb-vocabulary-drift.sh"
+  ": 10 terms, manifest exact, 2 shipped grants" "$fx/ci/gates/verb-vocabulary-drift.sh"
 
 fx="$(vocab_fixture "$USER_VOCAB" "$USER_CONST" "$USER_ARM" "${USER_FILE}      - \"admin.status\"
 ")"
@@ -1540,6 +1541,8 @@ FIX
 pub struct TransportConfig {
     pub socket_path: PathBuf,
     pub agent_socket_path: PathBuf,
+    pub component_socket_path: PathBuf,
+    pub agent_component_socket_path: PathBuf,
     pub max_connections: u32,
     pub prompt_max_bytes: usize,
     pub handshake_timeout_ms: u64,
@@ -1869,7 +1872,7 @@ mask	lake	the Knowledge Lake schema, not ours
 # the whole loop kept finding, and the shape the regex extraction could not see.
 fx="$(cfg_fixture "$CFG_OK" 'pub debug_core_dump_path: PathBuf,')"
 expect_reject_because "config-disclosure-drift/config-struct-field-changes-the-count" \
-  "yielded 7 field(s), expected 6" "$fx/ci/gates/config-disclosure-drift.sh"
+  "yielded 9 field(s), expected 8" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # REJECT: check 4b -- a counted field with no manifest decision. Named
 # `struct-field-with-no-decision` and probed by APPENDING a field, this fired on
@@ -1880,16 +1883,16 @@ expect_reject_because "config-disclosure-drift/config-struct-field-changes-the-c
 # config surface, while the harness printed neg-ok. Bump the SURFACE count so
 # the field is legitimately counted, and decide the transport fields
 # INDIVIDUALLY (as the real manifest does) so the new one is genuinely undecided.
-fx="$(cfg_fixture "$(printf '%s' "$CFG_OK" | sed "s|^disclose${TABCH}transport${TABCH}.*|disclose${TABCH}transport.socket_path${TABCH}shape\ndisclose${TABCH}transport.agent_socket_path${TABCH}shape\ndisclose${TABCH}transport.max_connections${TABCH}shape\ndisclose${TABCH}transport.prompt_max_bytes${TABCH}shape\ndisclose${TABCH}transport.handshake_timeout_ms${TABCH}shape\ndisclose${TABCH}transport.read_timeout_ms${TABCH}shape|")" \
+fx="$(cfg_fixture "$(printf '%s' "$CFG_OK" | sed "s|^disclose${TABCH}transport${TABCH}.*|disclose${TABCH}transport.socket_path${TABCH}shape\ndisclose${TABCH}transport.agent_socket_path${TABCH}shape\ndisclose${TABCH}transport.component_socket_path${TABCH}shape\ndisclose${TABCH}transport.agent_component_socket_path${TABCH}shape\ndisclose${TABCH}transport.max_connections${TABCH}shape\ndisclose${TABCH}transport.prompt_max_bytes${TABCH}shape\ndisclose${TABCH}transport.handshake_timeout_ms${TABCH}shape\ndisclose${TABCH}transport.read_timeout_ms${TABCH}shape|")" \
   'pub debug_core_dump_path: PathBuf,')"
 python3 - "$fx" <<'PY'
 import pathlib, sys
 root = pathlib.Path(sys.argv[1])
 g = root / "ci/gates/config-disclosure-drift.sh"
 s = g.read_text()
-old = "TransportConfig|transport|6|config"
+old = "TransportConfig|transport|8|config"
 assert s.count(old) == 1, "fixture count anchor moved"
-g.write_text(s.replace(old, "TransportConfig|transport|7|config"))
+g.write_text(s.replace(old, "TransportConfig|transport|9|config"))
 # The CODE side must itemize too, or check 3 (DISCLOSABLE-vs-manifest
 # agreement) fires first and 4b is again never reached.
 d = root / "crates/maknae-config/src/document.rs"
@@ -1897,7 +1900,8 @@ t = d.read_text()
 assert t.count('    "transport",\n') == 1, "fixture DISCLOSABLE anchor moved"
 d.write_text(t.replace('    "transport",\n', "".join(
     '    "transport.%s",\n' % f for f in
-    ("socket_path", "agent_socket_path", "max_connections", "prompt_max_bytes",
+    ("socket_path", "agent_socket_path", "component_socket_path",
+     "agent_component_socket_path", "max_connections", "prompt_max_bytes",
      "handshake_timeout_ms", "read_timeout_ms"))))
 PY
 expect_reject_because "config-disclosure-drift/struct-field-with-no-decision" \
@@ -1963,13 +1967,13 @@ expect_reject "config-disclosure-drift/registered-section-with-no-surface-entry"
 # while the count stayed put.
 fx="$(cfg_fixture "$CFG_OK" 'pub(crate) session_token_path: PathBuf,')"
 expect_reject_because "config-disclosure-drift/pub-crate-field-not-counted" \
-  "yielded 7 field(s), expected 6" "$fx/ci/gates/config-disclosure-drift.sh"
+  "yielded 9 field(s), expected 8" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # REJECT: a raw-identifier field. `type` is a Rust keyword and an entirely
 # ordinary YAML key.
 fx="$(cfg_fixture "$CFG_OK" 'pub r#type: String,')"
 expect_reject_because "config-disclosure-drift/raw-identifier-field-not-counted" \
-  "yielded 7 field(s), expected 6" "$fx/ci/gates/config-disclosure-drift.sh"
+  "yielded 9 field(s), expected 8" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # REJECT: a SectionSpec registered with a STRING LITERAL name. boot.rs's own
 # grammar accepts it, and keying the cross-check on `[A-Z_]+_SECTION` const
@@ -1990,7 +1994,7 @@ expect_reject "config-disclosure-drift/string-literal-section-registration" "$fx
 # the two are the same property, one keyword apart.
 fx="$(cfg_fixture "$CFG_OK" 'session_token_path: PathBuf,')"
 expect_reject_because "config-disclosure-drift/private-field-not-counted" \
-  "yielded 7 field(s), expected 6" "$fx/ci/gates/config-disclosure-drift.sh"
+  "yielded 9 field(s), expected 8" "$fx/ci/gates/config-disclosure-drift.sh"
 
 # REJECT: a scalar field turned into a config STRUCT. The silent variant of
 # the depth-blind tally: the field count does not change, so nothing else in

@@ -712,6 +712,13 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
         locks: Arc::new(maknae_io::RamLocks::process().clone()),
         receive: maknae_io::credential::LaunchCredentials::receive,
         say: Arc::new(|line: &str| eprintln!("{line}")),
+        reporter: Some({
+            let _entered = runtime.enter();
+            Arc::new(maknae_launch_gate::report::Reporter::connect(
+                audience.component_socket().into(),
+                Arc::new(|line: &str| eprintln!("maknae-tool-run: {line}")),
+            ))
+        }),
         pre_read: crate::serve::PRE_READ_WITHIN,
     });
     let listener = listenfd::ListenFd::from_env()

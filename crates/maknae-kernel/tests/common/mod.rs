@@ -583,6 +583,9 @@ impl Fixture {
     pub fn proxies(&self) -> Arc<maknae_kernel::ProxyIdentities> {
         Arc::clone(&self.daemon.proxies)
     }
+    pub fn launches(&self) -> Arc<maknae_kernel::launch_ledger::LaunchLedger> {
+        Arc::clone(&self.daemon.launches)
+    }
     pub fn with_signer(mut self, signer: Arc<dyn maknae_kernel::TaskSigner>) -> Self {
         self.signer = Some(signer);
         self

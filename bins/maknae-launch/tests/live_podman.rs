@@ -905,6 +905,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         Arc::new(RamLocks::process().clone()),
         peer_uid(),
         Some(LONG),
+        None,
     ));
     Live {
         socket: runtime.path().join(SOCKET),
