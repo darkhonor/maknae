@@ -698,7 +698,22 @@ mod rootful {
 
     struct Witness {
         child: std::process::Child,
+        said: std::io::BufReader<std::process::ChildStdout>,
         at: String,
+    }
+
+    impl Witness {
+        fn line(&mut self) -> String {
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut self.said, &mut line).unwrap();
+            line.trim().to_owned()
+        }
+
+        fn assert_alive(&mut self) {
+            std::io::Write::write_all(self.child.stdin.as_mut().unwrap(), b"\n")
+                .expect("the witness outlived the probes");
+            assert_eq!(self.line(), "alive", "the witness outlived the probes");
+        }
     }
 
     impl Drop for Witness {
@@ -717,15 +732,19 @@ mod rootful {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let mut line = String::new();
-        std::io::BufRead::read_line(
-            &mut std::io::BufReader::new(child.stdout.take().unwrap()),
-            &mut line,
-        )
-        .unwrap();
-        let at = line.trim().to_owned();
-        assert!(at.ends_with(":9798"), "root holds no witness: {line:?}");
-        Witness { child, at }
+        let said = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut held = Witness {
+            child,
+            said,
+            at: String::new(),
+        };
+        held.at = held.line();
+        assert!(
+            held.at.ends_with(":9798"),
+            "root holds no witness: {:?}",
+            held.at
+        );
+        held
     }
 
     fn try_sign(ob: WireObligation) -> Option<WireObligation> {
@@ -1153,8 +1172,8 @@ mod rootful {
         let lan = input("MAKNAE_845_LAN");
         let registry = input("MAKNAE_845_REGISTRY");
         let (_, port) = registry.rsplit_once(':').unwrap();
-        let held = witness();
-        let witness = &held.at;
+        let mut held = witness();
+        let witness = held.at.clone();
         for via in [VIA_NONE, VIA_PROXY] {
             let script = format!(
                 "{CONNECTS}command -v curl > /dev/null || exit 9; \
@@ -1176,6 +1195,7 @@ mod rootful {
                 );
             }
         }
+        held.assert_alive();
     }
 
     #[tokio::test(flavor = "multi_thread")]
