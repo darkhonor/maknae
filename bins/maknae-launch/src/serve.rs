@@ -364,6 +364,14 @@ impl Shared {
         }
     }
 
+    fn say(&self, line: &str) {
+        #[cfg(feature = "test-support")]
+        if let Some(said) = self.switches.journal() {
+            return said(line);
+        }
+        eprintln!("{line}");
+    }
+
     fn read_window(&self) -> Duration {
         #[cfg(feature = "test-support")]
         if let Some(window) = self.switches.read_window() {
@@ -464,7 +472,7 @@ impl Shared {
         let Ok(Some(accepted)) = accepted else {
             return;
         };
-        run(&self.gate, &*self.target, accepted).await;
+        run(&self.gate, &*self.target, accepted, &|line| self.say(line)).await;
     }
 
     fn accept(
@@ -548,7 +556,12 @@ pub fn frames(
 /// The target starts the launch after `Accepted`; it runs until it exits or is cut, and the
 /// launch connection's close does not stop it. Only a launch that ran to an exit code sends
 /// its output, before the exit.
-pub async fn run(gate: &Gate, target: &dyn Target, accepted: Accepted) {
+pub async fn run(
+    gate: &Gate,
+    target: &dyn Target,
+    accepted: Accepted,
+    say: &(dyn Fn(&str) + Sync),
+) {
     let Accepted {
         mut stream,
         open,
@@ -602,7 +615,7 @@ pub async fn run(gate: &Gate, target: &dyn Target, accepted: Accepted) {
         }
     };
     if let LaunchExit::NotStarted(code) = exit {
-        eprintln!("{}", not_started(&admitted.invocation.to_hex(), code));
+        say(&not_started(&admitted.invocation.to_hex(), code));
     }
     let frames = match exit {
         LaunchExit::Code(_) => output_frames(output),
@@ -664,6 +677,8 @@ mod switches {
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
+    type Journal = fn(&str);
+
     const PAUSE_MAX: Duration = Duration::from_secs(5);
 
     type Hook = (Sender<()>, Receiver<()>);
@@ -673,6 +688,7 @@ mod switches {
         pause: Arc<Mutex<Option<Hook>>>,
         accept_errors: Arc<Mutex<VecDeque<io::Error>>>,
         read_window: Arc<Mutex<Option<Duration>>>,
+        journal: Arc<Mutex<Option<Journal>>>,
     }
 
     impl Switches {
@@ -702,6 +718,15 @@ mod switches {
                 .read_window
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(window);
+        }
+
+        /// The helper's journal lines go to `said` instead of standard error.
+        pub fn journal_to(&self, said: Journal) {
+            *self.journal.lock().unwrap_or_else(PoisonError::into_inner) = Some(said);
+        }
+
+        pub(super) fn journal(&self) -> Option<Journal> {
+            *self.journal.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
         pub(super) fn injected_accept_error(&self) -> Option<io::Error> {

@@ -841,6 +841,40 @@ mod linux {
         );
     }
 
+    static JOURNAL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_not_started_launch_is_journalled_as_queued() {
+        let h = start();
+        h.switches
+            .journal_to(|line| JOURNAL.lock().unwrap().push(line.to_owned()));
+        h.scripted
+            .set(Behaviour::NotStarted(LaunchRefusalCode::Mount));
+        let _c = hello(&h, 1);
+        let ob = h.rig.signed(1, None);
+        let mut l = accepted(&h, 1, 1, &ob);
+        assert_eq!(
+            exit(&mut l),
+            WireExit::NotStarted {
+                code: LaunchRefusalCode::Mount
+            }
+        );
+        let want = format!(
+            "maknae-launch: launch {} not started: Mount; queued",
+            invocation(&ob).to_hex()
+        );
+        assert_eq!(*JOURNAL.lock().unwrap(), [want]);
+        h.scripted.set(Behaviour::Exit(0));
+        let ob = h.rig.signed(2, None);
+        let mut l = accepted(&h, 1, 2, &ob);
+        assert_eq!(exit(&mut l), WireExit::Code(0));
+        assert_eq!(
+            JOURNAL.lock().unwrap().len(),
+            1,
+            "an exit is not journalled"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn accepted_is_sent_before_runtime_work() {
         let h = start();

@@ -757,13 +757,17 @@ impl Capture {
         Capture { output, readers }
     }
 
+    /// Both readers share one [`EXIT_WINDOW`]; one still reading at its end is stopped and the
+    /// capture is cut.
     async fn drained(&mut self) {
+        let by = tokio::time::Instant::now() + EXIT_WINDOW;
         for reader in &mut self.readers {
-            if tokio::time::timeout(EXIT_WINDOW, &mut *reader)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(by, &mut *reader).await.is_err() {
                 reader.abort();
+                self.output
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .cut = true;
             }
         }
     }
@@ -2996,6 +3000,26 @@ mod tests {
         let mut running = b.start(&r).await.unwrap();
         running.kill().await;
         assert_eq!(running.output(), ToolOutput::empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readers_that_never_end_share_one_window_and_cut_the_capture() {
+        let (stdout, _held_out) = tokio::io::duplex(64);
+        let (stderr, _held_err) = tokio::io::duplex(64);
+        let mut capture = Capture::reading(Box::new(stdout), Box::new(stderr));
+        let at = tokio::time::Instant::now();
+        capture.drained().await;
+        assert!(at.elapsed() >= EXIT_WINDOW, "{:?}", at.elapsed());
+        assert!(at.elapsed() < EXIT_WINDOW * 2, "{:?}", at.elapsed());
+        assert!(capture.taken().cut);
+        let mut ended = Capture::reading(
+            Box::new(io::Cursor::new(b"sentinel-767-out".to_vec())),
+            Box::new(io::Cursor::new(Vec::new())),
+        );
+        ended.drained().await;
+        let output = ended.taken();
+        assert!(!output.cut);
+        assert_eq!(output.stdout.as_slice(), b"sentinel-767-out");
     }
 
     #[tokio::test]

@@ -164,6 +164,15 @@ async fn head(
     }
 }
 
+/// Both pipes read at once, each to its own end whatever the other does.
+async fn both(
+    out: impl tokio::io::AsyncRead + Unpin,
+    err: impl tokio::io::AsyncRead + Unpin,
+) -> io::Result<((Vec<u8>, usize), Vec<u8>)> {
+    let (out, err) = tokio::join!(head(out, MAX_STDOUT), tail(err, STDERR_TAIL));
+    Ok((out?, err?))
+}
+
 /// Reads to the end and keeps the last `keep` bytes.
 async fn tail(mut pipe: impl tokio::io::AsyncRead + Unpin, keep: usize) -> io::Result<Vec<u8>> {
     let mut kept = Vec::with_capacity(keep + DRAIN_CHUNK);
@@ -189,8 +198,7 @@ impl Exec for HostExec {
             let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
                 return Err(io::ErrorKind::BrokenPipe.into());
             };
-            let ((stdout, printed), stderr) =
-                tokio::try_join!(head(out, MAX_STDOUT), tail(err, STDERR_TAIL))?;
+            let ((stdout, printed), stderr) = both(out, err).await?;
             let code = child.wait().await?.code();
             if printed > MAX_STDOUT {
                 return Err(io::Error::from(io::ErrorKind::FileTooLarge));
@@ -279,6 +287,36 @@ mod tests {
             (short.code, short.stdout, short.stderr),
             (Some(4), b"ok".to_vec(), b"e".to_vec())
         );
+    }
+
+    struct Failing;
+
+    impl tokio::io::AsyncRead for Failing {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Err(io::Error::other("sentinel-831-read")))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_on_one_pipe_still_drains_the_other_to_its_end() {
+        use tokio::io::AsyncWriteExt;
+        for stdout_fails in [true, false] {
+            let (reader, mut writer) = tokio::io::duplex(1024);
+            let writing = tokio::spawn(async move { writer.write_all(&vec![b'e'; 1 << 20]).await });
+            let read = match stdout_fails {
+                true => both(Failing, reader).await.map(drop),
+                false => both(reader, Failing).await.map(drop),
+            };
+            assert_eq!(read.unwrap_err().to_string(), "sentinel-831-read");
+            writing
+                .await
+                .unwrap()
+                .expect("the other pipe was read to its end");
+        }
     }
 
     #[tokio::test]

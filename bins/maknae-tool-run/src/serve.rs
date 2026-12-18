@@ -420,7 +420,7 @@ async fn connection(
         closed(watched);
         gate.drop_launcher(launcher);
     });
-    run(connection.gate(), &*target, accepted).await;
+    run(connection.gate(), &*target, accepted, &*runner.say).await;
     let _ = ending.shutdown(std::net::Shutdown::Both);
     let _ = watch.await;
     drop(connection);

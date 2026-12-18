@@ -35,7 +35,7 @@ use maknae_launch::podman::target::{
 };
 use maknae_launch::serve::{peer_uid, serve, ServeError};
 use maknae_launch_gate::suite::{rig_in, Rig, MINUTE};
-use maknae_launch_gate::{LaunchExit, LaunchInputs, Launched, Launcher};
+use maknae_launch_gate::{LaunchExit, LaunchInputs, Launched, Launcher, TOOL_OUTPUT_MAX};
 use maknae_loop::helper::HelperLauncher;
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{InvocationId, WireAttr, WireObligation};
@@ -1081,6 +1081,52 @@ async fn a_signed_stdin_reaches_the_tool() {
     assert_eq!(exit, LaunchExit::Code(0));
     assert_eq!(fs::read(h.ws.join("got-stdin")).unwrap(), body);
     h.assert_clean(61);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn the_tools_stdout_and_stderr_come_back_from_the_attach_pipes() {
+    let h = live();
+    let (_l, launched) = h
+        .started(h.launch(
+            76,
+            "printf sentinel-767-out; printf sentinel-767-err >&2; exit 5",
+            &[],
+        ))
+        .await;
+    let end = tokio::time::timeout(WAIT, launched.end())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(end.exit, LaunchExit::Code(5));
+    assert_eq!(end.output.stdout.as_slice(), b"sentinel-767-out");
+    assert_eq!(end.output.stderr.as_slice(), b"sentinel-767-err");
+    assert!(!end.output.cut);
+    h.assert_clean(76);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn a_tool_printing_past_a_mebibyte_is_cut_and_still_exits() {
+    let h = live();
+    let (_l, launched) = h
+        .started(h.launch(
+            77,
+            "yes o | head -c 1100000; yes e | head -c 100000 >&2; exit 4",
+            &[],
+        ))
+        .await;
+    let end = tokio::time::timeout(WAIT, launched.end())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(end.exit, LaunchExit::Code(4));
+    let output = end.output;
+    assert!(output.cut);
+    assert_eq!(output.stdout.len() + output.stderr.len(), TOOL_OUTPUT_MAX);
+    assert!(output.stdout.chunks(2).all(|c| c == b"o\n" || c == b"o"));
+    assert!(output.stderr.chunks(2).all(|c| c == b"e\n" || c == b"e"));
+    h.assert_clean(77);
 }
 
 /// In the host's mount namespace, since this unit's `/usr` is read-only. Not through
