@@ -221,6 +221,7 @@ fn spec(landlock: LandlockMode) -> RulesetSpec {
         landlock,
         forward: None,
         abi_floor: 0,
+        status: false,
     }
 }
 
@@ -462,6 +463,7 @@ fn the_forwarder_reads_only_under_maknae_and_writes_nothing() {
             landlock: LandlockMode::Recorded,
             forward: None,
             abi_floor: 0,
+            status: false,
         }
     );
     assert_eq!(READY, b"ready\n");
@@ -994,8 +996,8 @@ mod linux {
             the_tool_cannot_write_the_status_file_under_landlock,
         ),
         (
-            "a_status_file_that_cannot_be_opened_is_reported_on_stderr",
-            a_status_file_that_cannot_be_opened_is_reported_on_stderr,
+            "a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off",
+            a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off,
         ),
     ];
 
@@ -1712,6 +1714,7 @@ mod linux {
         let path = match ruleset {
             Some(mut ruleset) => {
                 ruleset.write.extend(profile_dir());
+                ruleset.status = true;
                 place(&dir, "ruleset", &cbor(&ruleset), 0o444)
             }
             None => dir.join("sentinel-848-absent-ruleset"),
@@ -1836,6 +1839,7 @@ mod linux {
         let status = place(&dir, "status", b"", 0o600);
         let mut ruleset = spec(LandlockMode::Recorded);
         ruleset.write.extend(profile_dir());
+        ruleset.status = true;
         let path = place(&dir, "ruleset", &cbor(&ruleset), 0o444);
         let out = Command::new(me())
             .arg("--status-child")
@@ -1859,8 +1863,8 @@ mod linux {
         );
     }
 
-    fn a_status_file_that_cannot_be_opened_is_reported_on_stderr() {
-        let test = "a_status_file_that_cannot_be_opened_is_reported_on_stderr";
+    fn a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off() {
+        let test = "a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off";
         let dir = scratch(test);
         let real = place(&dir, "real", b"", 0o600);
         let link = dir.join("link");
@@ -1884,18 +1888,42 @@ mod linux {
         }
         assert!(!absent.exists());
         assert_eq!(std::fs::read(&real).unwrap(), b"");
-        let mut ruleset = spec(LandlockMode::Recorded);
-        ruleset.write.extend(profile_dir());
-        let path = place(&dir, "ruleset", &cbor(&ruleset), 0o444);
-        let out = Command::new(me())
-            .arg("--status-child")
-            .arg(&absent)
-            .arg(&path)
-            .args(["--", "/bin/true"])
-            .output()
-            .unwrap();
+        let marker = dir.join("sentinel-848-ran");
+        let ruleset = |on: bool| {
+            let mut ruleset = spec(LandlockMode::Recorded);
+            ruleset.write.extend(profile_dir());
+            ruleset.write.push(dir.to_path_buf());
+            ruleset.status = on;
+            place(&dir, &format!("ruleset-{on}"), &cbor(&ruleset), 0o444)
+        };
+        let (on, off) = (ruleset(true), ruleset(false));
+        let touch = |status: &Path, ruleset: &Path| {
+            Command::new(me())
+                .arg("--status-child")
+                .arg(status)
+                .arg(ruleset)
+                .arg("--")
+                .arg("/bin/touch")
+                .arg(&marker)
+                .output()
+                .unwrap()
+        };
+        for status in [&absent, &link] {
+            let err = refused(&touch(status, &on));
+            assert_eq!(err.lines().count(), 1, "{err}");
+            assert!(
+                err.starts_with(&format!(
+                    "maknae-confine: cannot open the status file {status:?}: "
+                )),
+                "{err}"
+            );
+            assert!(!marker.exists(), "the tool ran without its status file");
+        }
+        let out = touch(&absent, &off);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(marker.exists());
         assert!(!absent.exists());
+        assert_eq!(std::fs::read(&real).unwrap(), b"");
     }
 
     fn each_abi_handles_only_what_it_knows() {

@@ -1266,6 +1266,16 @@ mod rootful {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
+    async fn a_confine_refusal_ends_the_launch_not_started() {
+        let (exit, _ran) = RLaunch::plain("exit 0")
+            .with("program", s("sentinel-848-absent"))
+            .run()
+            .await;
+        assert_eq!(exit, LaunchExit::NotStarted(LaunchRefusalCode::Confine));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "drives the installed runner; run through installed_live.sh rootful-run"]
     async fn an_ordinary_shell_pipeline_runs_under_confine() {
         let (exit, ran) = RLaunch::plain(
             "echo sentinel-845-pipeline | tr a-z A-Z | sed s/PIPELINE/PIPE/ | tee piped | wc -c > count; \

@@ -29,7 +29,7 @@ const FORWARD_STACK: usize = 65_536;
 
 pub(crate) const LANDLOCK: (&str, u32) = ("landlock", 1);
 pub(crate) const REFER: (&str, u32) = ("refer", 2);
-pub(crate) const TRUNCATE: (&str, u32) = ("truncate", 3);
+pub const TRUNCATE: (&str, u32) = ("truncate", 3);
 pub(crate) const TCP: (&str, u32) = ("tcp", 4);
 pub(crate) const IOCTL_DEV: (&str, u32) = ("ioctl_dev", 5);
 pub(crate) const SCOPING: (&str, u32) = ("scoping", 6);
@@ -133,6 +133,7 @@ pub fn forwarder_ruleset() -> RulesetSpec {
         landlock: LandlockMode::Recorded,
         forward: None,
         abi_floor: 0,
+        status: false,
     }
 }
 

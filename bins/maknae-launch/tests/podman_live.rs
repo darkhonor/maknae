@@ -15,6 +15,7 @@ use maknae_launch::boot::CONTROLLERS;
 use maknae_launch::podman::conf::{config_tree, spawn_env, ConfigEntry, SpawnDirs};
 use maknae_launch::podman::confine::compile;
 use maknae_launch::podman::render::{render, Baseline, Layout};
+use maknae_proto::launch::confine::RulesetSpec;
 use maknae_proto::{WireAttr, WireObligation};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -95,6 +96,41 @@ fn ok(out: std::process::Output, what: &str) -> String {
 #[test]
 #[ignore = "needs rootless podman (.58)"]
 fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
+    let (started, status) = live(0);
+    let out = ok(started, "start");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["sentinel-807-signed", "/home/maknae"],
+        "{out}"
+    );
+    assert!(!out.contains("sentinel-807-entrypoint"), "{out}");
+    assert!(!out.contains("sentinel-807-cmd"), "{out}");
+    assert_eq!(status, b"");
+}
+
+#[test]
+#[ignore = "needs rootless podman (.58)"]
+fn a_confine_refusal_reaches_the_status_file() {
+    let (started, status) = live(u32::MAX);
+    assert_eq!(started.status.code(), Some(122), "{started:?}");
+    assert!(!String::from_utf8_lossy(&started.stdout).contains("sentinel-807-signed"));
+    let status = String::from_utf8(status).unwrap();
+    assert!(
+        status.starts_with("this kernel's Landlock ABI ")
+            && status.ends_with(&format!(
+                " is below {}, the ABI the helper planned the launch on\n",
+                u32::MAX
+            )),
+        "{status:?} {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+}
+
+/// Creates and starts the signed program's container under a ruleset planned on `abi_floor`;
+/// the start's output and what the status file holds after it.
+fn live(abi_floor: u32) -> (std::process::Output, Vec<u8>) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
     let cgroup = delegated_cgroup();
     let dir = private();
     let b = dir.path().to_path_buf();
@@ -205,7 +241,11 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
         signature: None,
     };
     let ruleset = at("placed/confine");
-    let spec = compile(&signed, Default::default(), false, None).unwrap();
+    let spec = RulesetSpec {
+        status: true,
+        abi_floor,
+        ..compile(&signed, Default::default(), false, None).unwrap()
+    };
     fs::write(&ruleset, maknae_confine::encode(&spec).unwrap()).unwrap();
     fs::set_permissions(&ruleset, fs::Permissions::from_mode(0o400)).unwrap();
     let status = at("placed/status");
@@ -242,22 +282,12 @@ fn the_signed_program_runs_and_the_image_entrypoint_never_does() {
             .unwrap(),
         "create",
     );
-    let out = ok(
-        command_clean(Program::Podman, &env)
-            .args(&scratch.global)
-            .args(["start", "--attach", NAME])
-            .output()
-            .unwrap(),
-        "start",
-    );
-    assert_eq!(
-        out.lines().collect::<Vec<_>>(),
-        ["sentinel-807-signed", "/home/maknae"],
-        "{out}"
-    );
-    assert!(!out.contains("sentinel-807-entrypoint"), "{out}");
-    assert!(!out.contains("sentinel-807-cmd"), "{out}");
-    assert_eq!(fs::read(&status).unwrap(), b"");
+    let started = command_clean(Program::Podman, &env)
+        .args(&scratch.global)
+        .args(["start", "--attach", NAME])
+        .output()
+        .unwrap();
+    (started, fs::read(&status).unwrap())
 }
 
 #[test]

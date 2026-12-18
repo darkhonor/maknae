@@ -69,13 +69,17 @@ const DEVICE: u64 = union(&[
     LANDLOCK_ACCESS_FS_IOCTL_DEV,
 ]);
 const PROC_STATUS: &str = "/proc/self/status";
-const STATUS: maknae_io::TargetRequired = maknae_io::TargetRequired {
-    owner: None,
-    mode_mask: Some(0o077),
-    nlink_exactly_one: true,
-    regular_file: true,
-    max_bytes: None,
-};
+
+/// The helper places the status file for the uid the tool runs as.
+fn status_required() -> maknae_io::TargetRequired {
+    maknae_io::TargetRequired {
+        owner: Some(maknae_io::effective_uid()),
+        mode_mask: Some(0o077),
+        nlink_exactly_one: true,
+        regular_file: true,
+        max_bytes: None,
+    }
+}
 
 fn handled_fs(abi: u32) -> u64 {
     let mut fs = FS_V1;
@@ -234,8 +238,9 @@ pub fn start(args: impl IntoIterator<Item = OsString>) -> u8 {
 }
 
 /// Opens the status file at `status` first, then [`run_with`], and appends the refusal to it as
-/// one bounded line. Without a status file it still confines and runs the tool, and a refusal,
-/// like the forwarder's own, goes to standard error. It returns only to refuse, with [`REFUSED`].
+/// one bounded line. When the status file cannot be opened it refuses on standard error, without
+/// running the tool, unless the ruleset turns the status channel off; the forwarder's refusal
+/// goes to standard error too. It returns only to refuse, with [`REFUSED`].
 pub fn start_with(
     status: &Path,
     ruleset: &Path,
@@ -247,17 +252,22 @@ pub fn start_with(
         eprintln!("maknae-confine: {}", run_with(ruleset, forwarder, args));
         return REFUSED;
     }
-    let opened = maknae_io::open_append_absolute(status, &STATUS);
-    let refusal = run_with(ruleset, forwarder, args).to_string();
-    let mut file = match opened {
+    let mut file = match maknae_io::open_append_absolute(status, &status_required()) {
         Ok(file) => file,
         Err(e) => {
-            eprintln!(
-                "maknae-confine: {refusal}; the status file {status:?} cannot be opened: {e}"
-            );
+            match read_spec(ruleset) {
+                Ok(spec) if !spec.status => {
+                    eprintln!("maknae-confine: {}", run_with(ruleset, forwarder, args));
+                }
+                Ok(_) => eprintln!("maknae-confine: cannot open the status file {status:?}: {e}"),
+                Err(refusal) => eprintln!(
+                    "maknae-confine: {refusal}; the status file {status:?} cannot be opened: {e}"
+                ),
+            }
             return REFUSED;
         }
     };
+    let refusal = run_with(ruleset, forwarder, args).to_string();
     let mut line = ReportText::scrub(refusal.as_bytes()).as_str().to_owned();
     line.push('\n');
     if let Err(e) = file.write_all(line.as_bytes()) {

@@ -171,5 +171,3 @@ crates/maknae-io/src/anchor.rs|Ok(File::from(fd))
 bins/maknae-confine/src/apply.rs|maknae_io::TargetRequired::OS_DAC_REGULAR,
 # #811 the confine ruleset's owner differs by runtime (root in a rootful container, the helper's uid rootless); the target still refuses any write bit, a non-regular file and more than 64 KiB.
 bins/maknae-confine/src/lib.rs|owner: None,
-# #848 the status file's owner, seen inside the container, differs by runtime as the ruleset's does; the target still requires a singly-linked regular file with no group or other bit.
-bins/maknae-confine/src/apply.rs|owner: None,

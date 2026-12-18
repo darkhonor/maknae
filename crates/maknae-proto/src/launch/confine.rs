@@ -30,6 +30,7 @@ pub struct RulesetSpec {
     pub landlock: LandlockMode,
     pub forward: Option<Forward>,
     pub abi_floor: u32,
+    pub status: bool,
 }
 
 #[cfg(test)]
@@ -50,6 +51,7 @@ mod tests {
                 socket: PROXY_SOCKET.into(),
             }),
             abi_floor: 4,
+            status: true,
         };
         let mut bytes = Vec::new();
         ciborium::into_writer(&spec, &mut bytes).unwrap();
@@ -58,6 +60,7 @@ mod tests {
         let none = RulesetSpec {
             forward: None,
             landlock: LandlockMode::Required,
+            status: false,
             ..spec
         };
         let mut bytes = Vec::new();

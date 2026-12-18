@@ -1404,6 +1404,7 @@ impl<L: LaunchLayout> Podman<L> {
         let abi = (self.landlock_abi)()
             .map_err(|e| refused(format!("the kernel's Landlock ABI cannot be read: {e}")))?;
         spec.abi_floor = abi;
+        spec.status = abi >= maknae_confine::TRUNCATE.1;
         match maknae_confine::plan(&spec, abi) {
             Ok(Applied::Full) => {}
             Ok(Applied::Recorded { missing, abi }) => (self.say)(&format!(
@@ -1416,14 +1417,13 @@ impl<L: LaunchLayout> Podman<L> {
                 )))
             }
         }
-        let status = abi > 0;
-        if !status {
+        if !spec.status {
             (self.say)(&format!(
-                "maknae-launch: launch {hex}: Landlock is not enforced, so its confine status channel is off and an exit 122 is the tool's own"
+                "maknae-launch: launch {hex}: this kernel's Landlock ABI {abi} does not cover the confine status file, so its status channel is off and an exit 122 is the tool's own"
             ));
         }
         let ruleset = maknae_confine::encode(&spec).map_err(|e| refused(e.to_string()))?;
-        Ok((ruleset, status))
+        Ok((ruleset, spec.status))
     }
 
     fn proxied(signed: &WireObligation) -> Result<bool, TargetError> {
@@ -3529,6 +3529,7 @@ mod tests {
             let placed = maknae_confine::decode(&std::fs::read(&at).unwrap()).unwrap();
             let want = RulesetSpec {
                 abi_floor: 6,
+                status: true,
                 ..compile(&r.signed, LandlockMode::Required, proxied, None).unwrap()
             };
             assert_eq!(placed, want);
@@ -3563,36 +3564,44 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn without_landlock_the_status_channel_is_off() {
+    async fn below_landlock_abi_3_the_status_channel_is_off() {
+        type Abi = fn() -> io::Result<u32>;
+        let off: [(Abi, u32, u8); 2] = [(|| Ok(0), 0, 91), (|| Ok(2), 2, 92)];
+        for (stub, abi, id) in off {
+            let mut b = bench();
+            b.id = id;
+            b.podman.landlock_abi = stub;
+            b.site().landlock = LandlockMode::Recorded;
+            let r = b.request(&[], false);
+            let mut running = b.start(&r).await.unwrap();
+            let at = b.dir().join(STATUS_FILE);
+            assert!(std::fs::symlink_metadata(&at).is_err(), "{abi}");
+            let placed = std::fs::read(b.dir().join(RULESET_FILE)).unwrap();
+            assert!(!maknae_confine::decode(&placed).unwrap().status, "{abi}");
+            let create = b.call("create").args;
+            assert!(!mounts_of(&create).contains_key(Path::new(STATUS_PATH)));
+            assert!(!create
+                .iter()
+                .any(|a| a.to_string_lossy().contains(STATUS_PATH)));
+            let line = format!(
+                "maknae-launch: launch {}: this kernel's Landlock ABI {abi} does not cover the confine status file, so its status channel is off and an exit 122 is the tool's own",
+                b.hex()
+            );
+            assert!(SAID.lock().unwrap().contains(&line), "{abi}");
+            std::fs::write(&at, b"sentinel-848-untrusted\n").unwrap();
+            *b.state.lock().unwrap() = "exited false 122\n";
+            assert_eq!(running.wait().await, Ok(122), "{abi}");
+            b.assert_ended();
+        }
         let mut b = bench();
-        b.id = 91;
-        b.podman.landlock_abi = || Ok(0);
-        b.site().landlock = LandlockMode::Recorded;
-        let r = b.request(&[], false);
-        let mut running = b.start(&r).await.unwrap();
-        let at = b.dir().join(STATUS_FILE);
-        assert!(std::fs::symlink_metadata(&at).is_err());
-        let create = b.call("create").args;
-        assert!(!mounts_of(&create).contains_key(Path::new(STATUS_PATH)));
-        assert!(!create
-            .iter()
-            .any(|a| a.to_string_lossy().contains(STATUS_PATH)));
-        let line = format!(
-            "maknae-launch: launch {}: Landlock is not enforced, so its confine status channel is off and an exit 122 is the tool's own",
-            b.hex()
-        );
-        assert!(SAID.lock().unwrap().contains(&line));
-        std::fs::write(&at, b"sentinel-848-untrusted\n").unwrap();
-        *b.state.lock().unwrap() = "exited false 122\n";
-        assert_eq!(running.wait().await, Ok(122));
-        b.assert_ended();
-        let mut b = bench();
-        b.id = 92;
-        b.podman.landlock_abi = || Ok(1);
+        b.id = 93;
+        b.podman.landlock_abi = || Ok(3);
         b.site().landlock = LandlockMode::Recorded;
         let r = b.request(&[], false);
         let _running = b.start(&r).await.unwrap();
         assert!(b.dir().join(STATUS_FILE).is_file());
+        let placed = std::fs::read(b.dir().join(RULESET_FILE)).unwrap();
+        assert!(maknae_confine::decode(&placed).unwrap().status);
         let create = b.call("create").args;
         assert!(mounts_of(&create).contains_key(Path::new(STATUS_PATH)));
         let hex = b.hex();
