@@ -2084,7 +2084,7 @@ mod tests {
                 .oci_runtime_path
                 .with_file_name("catatonit")])),
             euid: HELPER_UID,
-            user_namespaces: user_namespaces,
+            user_namespaces,
             runner_socket: Path::new(NO_RUNNER),
         }
     }
@@ -2146,7 +2146,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_helper_running_as_root_refuses_in_both_modes() {
-        let zero_ns = userns("0\n");
         let ns = userns("63229\n");
         let (_t, dir, anchor) = runtime();
         let launches = dead_helper(&dir);
@@ -2309,8 +2308,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_rootful_start_warns_for_each_check_turned_off() {
-        let ns = userns("63229\n");
         use crate::podman::runtime::Warning;
+        let ns = userns("63229\n");
         let (_t, dir, anchor) = runtime();
         let launches = dead_helper(&dir);
         let runner = dir.join("run.sock");
@@ -2358,7 +2357,6 @@ mod tests {
 
     #[tokio::test]
     async fn rootful_prepare_refuses_when_the_runner_socket_is_missing() {
-        let zero_ns = userns("0\n");
         let ns = userns("63229\n");
         let (_t, dir, anchor) = runtime();
         let launches = dead_helper(&dir);

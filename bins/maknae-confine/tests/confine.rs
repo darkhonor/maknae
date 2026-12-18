@@ -41,6 +41,10 @@ const PORTABLE: &[Test] = &[
         a_refusal_names_the_feature_and_the_abi,
     ),
     (
+        "an_unreadable_ruleset_path_is_escaped_in_the_refusal",
+        an_unreadable_ruleset_path_is_escaped_in_the_refusal,
+    ),
+    (
         "a_forward_plans_once_its_port_and_socket_are_checked",
         a_forward_plans_once_its_port_and_socket_are_checked,
     ),
@@ -363,6 +367,14 @@ fn forwarded_spec(mode: LandlockMode, listen_port: u16, socket: &str) -> Ruleset
         }),
         ..spec(mode)
     }
+}
+
+fn an_unreadable_ruleset_path_is_escaped_in_the_refusal() {
+    let why = spec_reason(read_spec(Path::new("/sentinel-811-absent\nruleset")));
+    assert!(
+        !why.contains('\n') && why.contains("absent\\nruleset"),
+        "{why}"
+    );
 }
 
 fn a_forward_plans_once_its_port_and_socket_are_checked() {
@@ -858,6 +870,7 @@ mod linux {
     use super::*;
     use maknae_confine::{rules, Forwarder};
     use maknae_sys::confine::*;
+    use std::os::unix::ffi::OsStringExt;
     use std::process::{Command, Output, Stdio};
 
     pub const TESTS: &[Test] = &[
@@ -956,6 +969,10 @@ mod linux {
             a_threaded_process_refuses_to_confine,
         ),
         ("a_missing_tool_refuses", a_missing_tool_refuses),
+        (
+            "linux_refusals_escape_a_planted_newline",
+            linux_refusals_escape_a_planted_newline,
+        ),
         (
             "a_confined_tool_gets_the_default_sigpipe",
             a_confined_tool_gets_the_default_sigpipe,
@@ -1951,6 +1968,66 @@ mod linux {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    fn linux_refusals_escape_a_planted_newline() {
+        let escaped = |why: &str, name: &str| {
+            assert!(
+                !why.trim_end().contains('\n') && why.contains(name),
+                "{why}"
+            );
+        };
+
+        let unopenable = PathBuf::from(OsString::from_vec(b"/sentinel-811-open\n\0x".to_vec()));
+        let s = RulesetSpec {
+            write: vec![unopenable],
+            ..spec(LandlockMode::Recorded)
+        };
+        let why = spec_reason(rules(&s, 6).map(|_| ()));
+        assert!(why.starts_with("cannot open "), "{why}");
+        escaped(&why, "sentinel-811-open\\n");
+
+        let (dir, _target, _link) = linked("newline-link");
+        let newline_link = dir.join("ln\nk");
+        std::os::unix::fs::symlink(dir.join("target"), &newline_link).unwrap();
+        let s = RulesetSpec {
+            write: vec![newline_link],
+            ..spec(LandlockMode::Recorded)
+        };
+        let why = spec_reason(rules(&s, 6).map(|_| ()));
+        escaped(&why, "ln\\nk");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let tool = [OsString::from("/sentinel-811-absent\ntool")];
+        let out = confined(
+            "newline-exec",
+            spec(LandlockMode::Recorded),
+            "--confine-child",
+            &tool,
+        );
+        escaped(&refused(&out), "sentinel-811-absent\\ntool");
+
+        let (free, port) = loopback();
+        drop(free);
+        let mut forwarder = Command::new(env!("CARGO_BIN_EXE_maknae-confine"))
+            .arg("--forward-only")
+            .arg(port.to_string())
+            .arg("/sentinel-845-absent\nsocket")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0u8; 6];
+        forwarder
+            .stdout
+            .take()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(&ready, READY);
+        drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        let err = refused(&exited(forwarder));
+        escaped(&err, "sentinel-845-absent\\nsocket");
     }
 
     fn a_missing_tool_refuses() {
