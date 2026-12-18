@@ -25804,7 +25804,7 @@ mod reload_tests {
         let fx = fixture("unsynced", AUTHZ, Some(ROOT_ADMIN)).await;
         fx.write_bindings(ROOT_ADVERSARY);
         fx.reloader.dir.fail_next_directory_sync();
-        let cause = "published, but the directory sync failed (Other { raw: 5 }): kernel.graph";
+        let cause = "published, but the directory sync failed (Other { raw: 5 }): \"kernel.graph\"";
         let applied = bounded(fx.reloader.run()).await.unwrap();
         assert_eq!(
             applied,

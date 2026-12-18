@@ -349,7 +349,7 @@ mod tests {
                 limit: 8
             }
             .to_string(),
-            format!("more than 8 symlinks to follow: {}", looped.display())
+            format!("more than 8 symlinks to follow: {looped:?}")
         );
     }
 
@@ -465,7 +465,7 @@ mod tests {
                 want: 8
             }
             .to_string(),
-            format!("owned by 7, require root or 8: {}", r.display())
+            format!("owned by 7, require root or 8: {r:?}")
         );
         chmod(&mine, 0o770);
         assert_eq!(

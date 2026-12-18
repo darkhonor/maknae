@@ -99,10 +99,7 @@ fn check(spec: &RulesetSpec) -> Result<(), ConfineRefusal> {
 
 fn check_path(p: &Path) -> Result<(), ConfineRefusal> {
     if !p.is_absolute() {
-        return Err(spec_err(format!(
-            "the ruleset path {} is not absolute",
-            p.display()
-        )));
+        return Err(spec_err(format!("the ruleset path {p:?} is not absolute")));
     }
     if p.as_os_str()
         .as_bytes()
@@ -110,8 +107,7 @@ fn check_path(p: &Path) -> Result<(), ConfineRefusal> {
         .any(|c| c == b"." || c == b"..")
     {
         return Err(spec_err(format!(
-            "the ruleset path {} has a `.` or `..` component",
-            p.display()
+            "the ruleset path {p:?} has a `.` or `..` component"
         )));
     }
     Ok(())
@@ -181,7 +177,7 @@ pub fn read_spec(path: &Path) -> Result<RulesetSpec, ConfineRefusal> {
         max_bytes: Some(MAX_RULESET_BYTES as u64),
     };
     let read = maknae_io::read_absolute(path, target, maknae_io::StrategyPref::Auto)
-        .map_err(|e| spec_err(format!("cannot read the ruleset {}: {e}", path.display())))?;
+        .map_err(|e| spec_err(format!("cannot read the ruleset {path:?}: {e}")))?;
     decode(&read.value)
 }
 

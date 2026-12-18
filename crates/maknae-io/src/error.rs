@@ -211,52 +211,40 @@ impl std::fmt::Display for IoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::DeadlineElapsed { path } => {
-                write!(f, "mutation deadline elapsed: {}", path.display())
+                write!(f, "mutation deadline elapsed: {path:?}")
             }
             Self::InvalidMutationPath { path } => {
-                write!(f, "invalid mutation path: {}", path.display())
+                write!(f, "invalid mutation path: {path:?}")
             }
             Self::MutationPathChanged { path } => {
-                write!(f, "mutation path changed: {}", path.display())
+                write!(f, "mutation path changed: {path:?}")
             }
             Self::StaleBase { path } => {
-                write!(
-                    f,
-                    "not the version the write was based on: {}",
-                    path.display()
-                )
+                write!(f, "not the version the write was based on: {path:?}")
             }
             Self::DifferentFilesystem { path } => {
-                write!(f, "different filesystem refused: {}", path.display())
+                write!(f, "different filesystem refused: {path:?}")
             }
-            Self::Symlink { path } => write!(f, "symlink refused: {}", path.display()),
-            Self::NotRegularFile { path } => write!(f, "not a regular file: {}", path.display()),
+            Self::Symlink { path } => write!(f, "symlink refused: {path:?}"),
+            Self::NotRegularFile { path } => write!(f, "not a regular file: {path:?}"),
             Self::InsecurePermissions { path, mode } => {
-                write!(f, "insecure permissions {mode:o}: {}", path.display())
+                write!(f, "insecure permissions {mode:o}: {path:?}")
             }
             Self::NotOwned { path, uid, want } => {
-                write!(f, "owned by {uid}, require {want}: {}", path.display())
+                write!(f, "owned by {uid}, require {want}: {path:?}")
             }
             Self::NotOwnedByRootOr { path, uid, want } => {
-                write!(
-                    f,
-                    "owned by {uid}, require root or {want}: {}",
-                    path.display()
-                )
+                write!(f, "owned by {uid}, require root or {want}: {path:?}")
             }
             Self::MultiplyLinked { path, nlink } => {
-                write!(f, "hard-linked (nlink={nlink}): {}", path.display())
+                write!(f, "hard-linked (nlink={nlink}): {path:?}")
             }
             Self::TargetTooLarge {
                 path,
                 limit,
                 actual,
             } => {
-                write!(
-                    f,
-                    "too large ({actual} bytes, limit {limit}): {}",
-                    path.display()
-                )
+                write!(f, "too large ({actual} bytes, limit {limit}): {path:?}")
             }
             Self::SizeChanged {
                 path,
@@ -264,35 +252,28 @@ impl std::fmt::Display for IoError {
                 got,
             } => write!(
                 f,
-                "size changed under the read (expected {expected} bytes, got {got}): {}",
-                path.display()
+                "size changed under the read (expected {expected} bytes, got {got}): {path:?}"
             ),
-            Self::RelativeAnchor { path } => write!(f, "anchor is relative: {}", path.display()),
+            Self::RelativeAnchor { path } => write!(f, "anchor is relative: {path:?}"),
             Self::NonUtf8Component { path } => {
-                write!(f, "path component is not valid UTF-8: {}", path.display())
+                write!(f, "path component is not valid UTF-8: {path:?}")
             }
             Self::RootAnchor => write!(f, "anchor is the filesystem root"),
             Self::AnchorEndsInDotDot { path } => {
-                write!(f, "anchor's final component is `..`: {}", path.display())
+                write!(f, "anchor's final component is `..`: {path:?}")
             }
-            Self::EscapesAnchor { path } => write!(f, "escapes the anchor: {}", path.display()),
+            Self::EscapesAnchor { path } => write!(f, "escapes the anchor: {path:?}"),
             Self::EmptyRemainder => write!(f, "empty relative remainder"),
             Self::NoDescendantForRequirement { rel } => {
-                write!(
-                    f,
-                    "descendant requirement names no directory: {}",
-                    rel.display()
-                )
+                write!(f, "descendant requirement names no directory: {rel:?}")
             }
-            Self::Io { path, kind } => write!(f, "io error {kind:?}: {}", path.display()),
+            Self::Io { path, kind } => write!(f, "io error {kind:?}: {path:?}"),
             Self::NotRegularOrLink { path } => {
-                write!(f, "not a regular file or a symlink: {}", path.display())
+                write!(f, "not a regular file or a symlink: {path:?}")
             }
             Self::LinkTargetMismatch { path, target } => write!(
                 f,
-                "symlink target {} is not the vendor path: {}",
-                target.display(),
-                path.display()
+                "symlink target {target:?} is not the vendor path: {path:?}"
             ),
             Self::NotAMemberName { name } => {
                 write!(f, "not a single path component: {name:?}")
@@ -304,32 +285,22 @@ impl std::fmt::Display for IoError {
                 )
             }
             Self::AccessBearingDescriptor { path } => {
-                write!(
-                    f,
-                    "descriptor confers access beyond location: {}",
-                    path.display()
-                )
+                write!(f, "descriptor confers access beyond location: {path:?}")
             }
-            Self::Locked { path } => write!(f, "locked by another holder: {}", path.display()),
+            Self::Locked { path } => write!(f, "locked by another holder: {path:?}"),
             Self::PublishedNotDurable { path, kind } => write!(
                 f,
-                "published, but the directory sync failed ({kind:?}): {}",
-                path.display()
+                "published, but the directory sync failed ({kind:?}): {path:?}"
             ),
             Self::RemovedNotDurable { path, kind } => write!(
                 f,
-                "removed, but the directory sync failed ({kind:?}): {}",
-                path.display()
+                "removed, but the directory sync failed ({kind:?}): {path:?}"
             ),
             Self::TooManyLinks { path, limit } => {
-                write!(
-                    f,
-                    "more than {limit} symlinks to follow: {}",
-                    path.display()
-                )
+                write!(f, "more than {limit} symlinks to follow: {path:?}")
             }
             Self::Unusable { path, line } => {
-                write!(f, "unusable entry at line {line}: {}", path.display())
+                write!(f, "unusable entry at line {line}: {path:?}")
             }
         }
     }
@@ -352,19 +323,36 @@ mod tests {
     /// These are also the strings PR B renders for operators, which is why the payloads
     /// are contract.
     #[test]
+    fn io_error_display_escapes_a_newline_in_a_path() {
+        let shown = IoError::Io {
+            path: PathBuf::from("/tmp/a\nb"),
+            kind: IoKind::NotFound,
+        }
+        .to_string();
+        assert!(!shown.contains('\n'), "{shown}");
+        assert!(shown.contains("a\\nb"), "{shown}");
+        let shown = IoError::LinkTargetMismatch {
+            path: PathBuf::from("/x\ny"),
+            target: PathBuf::from("/t\nu"),
+        }
+        .to_string();
+        assert!(!shown.contains('\n'), "{shown}");
+    }
+
+    #[test]
     fn display_strings_the_crate_reasons_about() {
         let p = PathBuf::from("/etc/maknae/cfg");
         assert_eq!(
             IoError::DeadlineElapsed { path: p.clone() }.to_string(),
-            "mutation deadline elapsed: /etc/maknae/cfg"
+            "mutation deadline elapsed: \"/etc/maknae/cfg\""
         );
         assert_eq!(
             IoError::Symlink { path: p.clone() }.to_string(),
-            "symlink refused: /etc/maknae/cfg"
+            "symlink refused: \"/etc/maknae/cfg\""
         );
         assert_eq!(
             IoError::NotRegularOrLink { path: p.clone() }.to_string(),
-            "not a regular file or a symlink: /etc/maknae/cfg"
+            "not a regular file or a symlink: \"/etc/maknae/cfg\""
         );
         assert_eq!(
             IoError::LinkTargetMismatch {
@@ -372,7 +360,7 @@ mod tests {
                 target: PathBuf::from("../x"),
             }
             .to_string(),
-            "symlink target ../x is not the vendor path: /etc/maknae/cfg"
+            "symlink target \"../x\" is not the vendor path: \"/etc/maknae/cfg\""
         );
         assert_eq!(
             IoError::NotAMemberName {
@@ -387,7 +375,7 @@ mod tests {
                 kind: IoKind::Other { raw: 5 },
             }
             .to_string(),
-            "published, but the directory sync failed (Other { raw: 5 }): /etc/maknae/cfg"
+            "published, but the directory sync failed (Other { raw: 5 }): \"/etc/maknae/cfg\""
         );
         assert_eq!(
             IoError::RemovedNotDurable {
@@ -395,7 +383,7 @@ mod tests {
                 kind: IoKind::Other { raw: 5 },
             }
             .to_string(),
-            "removed, but the directory sync failed (Other { raw: 5 }): /etc/maknae/cfg"
+            "removed, but the directory sync failed (Other { raw: 5 }): \"/etc/maknae/cfg\""
         );
         assert_eq!(
             IoError::Unusable {
@@ -403,7 +391,7 @@ mod tests {
                 line: 3,
             }
             .to_string(),
-            "unusable entry at line 3: /etc/maknae/cfg"
+            "unusable entry at line 3: \"/etc/maknae/cfg\""
         );
         assert_eq!(
             IoError::SizeChanged {
@@ -412,11 +400,11 @@ mod tests {
                 got: 4,
             }
             .to_string(),
-            "size changed under the read (expected 4096 bytes, got 4): /etc/maknae/cfg"
+            "size changed under the read (expected 4096 bytes, got 4): \"/etc/maknae/cfg\""
         );
         assert_eq!(
             IoError::NonUtf8Component { path: p.clone() }.to_string(),
-            "path component is not valid UTF-8: /etc/maknae/cfg"
+            "path component is not valid UTF-8: \"/etc/maknae/cfg\""
         );
         // The three the payload-convention paragraph calls out as saying something
         // FALSE about a non-UTF-8 path — the reason NonUtf8Component exists at all.
@@ -425,7 +413,7 @@ mod tests {
                 path: PathBuf::from("/etc/maknae/..")
             }
             .to_string(),
-            "anchor's final component is `..`: /etc/maknae/.."
+            "anchor's final component is `..`: \"/etc/maknae/..\""
         );
         assert_eq!(
             IoError::EmptyRemainder.to_string(),
@@ -450,18 +438,18 @@ mod tests {
         );
         assert_eq!(
             IoError::AccessBearingDescriptor { path: p.clone() }.to_string(),
-            "descriptor confers access beyond location: /etc/maknae/cfg"
+            "descriptor confers access beyond location: \"/etc/maknae/cfg\""
         );
         assert_eq!(
             IoError::EscapesAnchor {
                 path: PathBuf::from("../x")
             }
             .to_string(),
-            "escapes the anchor: ../x"
+            "escapes the anchor: \"../x\""
         );
         assert_eq!(
             IoError::Locked { path: p.clone() }.to_string(),
-            "locked by another holder: /etc/maknae/cfg"
+            "locked by another holder: \"/etc/maknae/cfg\""
         );
         // Mode renders OCTAL — a decimal here would misreport permissions to an operator.
         assert_eq!(
@@ -470,7 +458,7 @@ mod tests {
                 mode: 0o666,
             }
             .to_string(),
-            "insecure permissions 666: /etc/maknae/cfg"
+            "insecure permissions 666: \"/etc/maknae/cfg\""
         );
     }
 }

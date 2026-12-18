@@ -2311,7 +2311,7 @@ async fn commit_with_a_failing_checkpoint_still_publishes_and_reports_it() {
 }
 
 const NOT_DURABLE: &str =
-    "published, but the directory sync failed (Other { raw: 5 }): kernel.graph";
+    "published, but the directory sync failed (Other { raw: 5 }): \"kernel.graph\"";
 
 #[tokio::test]
 async fn a_commit_whose_directory_sync_fails_is_committed_and_advances_the_floor() {

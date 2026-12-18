@@ -88,11 +88,10 @@ fn open(path: &Path) -> Result<Option<(OwnedFd, bool)>, ConfineRefusal> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
             return Err(spec_err(format!(
-                "the ruleset path {} is or passes through a symbolic link",
-                path.display()
+                "the ruleset path {path:?} is or passes through a symbolic link"
             )))
         }
-        Err(e) => return os(&format!("cannot open {}", path.display()), Err(e)),
+        Err(e) => return os(&format!("cannot open {path:?}"), Err(e)),
     };
     Ok(Some((fd, kind == maknae_io::Kind::Dir)))
 }
@@ -339,8 +338,8 @@ fn forward_only(fwd: &Forward, ruleset: &RulesetSpec) -> ConfineRefusal {
     drop(out);
     let e = forward(&listener, &fwd.socket, MAX_FORWARDS);
     spec_err(format!(
-        "cannot reach the proxy socket {}: {e}",
-        fwd.socket.display()
+        "cannot reach the proxy socket {:?}: {e}",
+        fwd.socket
     ))
 }
 
@@ -350,7 +349,7 @@ fn forward_only(fwd: &Forward, ruleset: &RulesetSpec) -> ConfineRefusal {
 )]
 fn exec(argv: &[CString]) -> ConfineRefusal {
     let Err(e) = nix::unistd::execvp(&argv[0], argv);
-    spec_err(format!("cannot exec {}: {e}", argv[0].to_string_lossy()))
+    spec_err(format!("cannot exec {:?}: {e}", argv[0]))
 }
 
 #[cfg(test)]

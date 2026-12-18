@@ -375,16 +375,18 @@ fn a_forward_plans_once_its_port_and_socket_are_checked() {
             spec_reason(plan(&forwarded_spec(mode, 0, PROXY_SOCKET), 6)),
             "the proxy forwarder's port is 0"
         );
+        let shown = spec_reason(plan(&forwarded_spec(mode, 9798, "a\nb"), 6));
+        assert!(!shown.contains('\n') && shown.contains("a\\nb"), "{shown}");
         assert_eq!(
             spec_reason(plan(&forwarded_spec(mode, 9798, "sentinel-845.sock"), 6)),
-            "the ruleset path sentinel-845.sock is not absolute"
+            "the ruleset path \"sentinel-845.sock\" is not absolute"
         );
         assert_eq!(
             spec_reason(plan(
                 &forwarded_spec(mode, 9798, "/.maknae/../sentinel-845"),
                 6
             )),
-            "the ruleset path /.maknae/../sentinel-845 has a `.` or `..` component"
+            "the ruleset path \"/.maknae/../sentinel-845\" has a `.` or `..` component"
         );
     }
 }
@@ -424,7 +426,7 @@ fn the_forward_only_mode_takes_a_port_and_an_absolute_socket() {
     );
     assert_eq!(
         spec_reason(forward_of(&["--forward-only", "9798", "sentinel-845.sock"])),
-        "the ruleset path sentinel-845.sock is not absolute"
+        "the ruleset path \"sentinel-845.sock\" is not absolute"
     );
     assert_eq!(
         spec_reason(forward_of(&[
@@ -432,7 +434,7 @@ fn the_forward_only_mode_takes_a_port_and_an_absolute_socket() {
             "9798",
             "/.maknae/./proxy.sock"
         ])),
-        "the ruleset path /.maknae/./proxy.sock has a `.` or `..` component"
+        "the ruleset path \"/.maknae/./proxy.sock\" has a `.` or `..` component"
     );
 }
 
@@ -708,7 +710,7 @@ fn a_dot_or_dot_dot_path_refuses() {
             let why = spec_reason(plan(&shape, 6));
             assert_eq!(
                 why,
-                format!("the ruleset path {path} has a `.` or `..` component")
+                format!("the ruleset path {path:?} has a `.` or `..` component")
             );
         }
     }
@@ -1353,8 +1355,8 @@ mod linux {
         let err = refused(&out);
         assert!(
             err.contains(&format!(
-                "maknae-confine: cannot reach the proxy socket {}: ",
-                up.sock.display()
+                "maknae-confine: cannot reach the proxy socket {:?}: ",
+                up.sock
             )),
             "{err}"
         );
@@ -1374,10 +1376,7 @@ mod linux {
         assert_eq!(answer(&run.out), "deyaler-548-lenitnes", "{}", run.stderr());
         up.done.join().unwrap();
         drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
-        let ended = format!(
-            "{REFUSAL}cannot reach the proxy socket {}: ",
-            up.sock.display()
-        );
+        let ended = format!("{REFUSAL}cannot reach the proxy socket {:?}: ", up.sock);
         until("the forwarder ends once the socket refuses", || {
             run.stderr().contains(&ended)
         });
@@ -1752,7 +1751,7 @@ mod linux {
         let why = spec_reason(rules(&s, 6).map(|_| ()));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        let open = format!("cannot open {}: ", inside.display());
+        let open = format!("cannot open {inside:?}: ");
         let eacces = format!("(os error {})", nix::libc::EACCES);
         assert!(
             why.starts_with(&open) && why.ends_with(&eacces),
@@ -1795,10 +1794,7 @@ mod linux {
                 let why = spec_reason(rules(&shape, abi).map(|_| ()));
                 assert_eq!(
                     why,
-                    format!(
-                        "the ruleset path {} is or passes through a symbolic link",
-                        link.display()
-                    )
+                    format!("the ruleset path {link:?} is or passes through a symbolic link")
                 );
             }
         }
@@ -1811,8 +1807,8 @@ mod linux {
         assert_eq!(
             why,
             format!(
-                "the ruleset path {} is or passes through a symbolic link",
-                link.join("sentinel-811-below").display()
+                "the ruleset path {:?} is or passes through a symbolic link",
+                link.join("sentinel-811-below")
             )
         );
         let plain = RulesetSpec {
@@ -1844,8 +1840,7 @@ mod linux {
             let err = refused(&confined(test, s, "--confine-child", &tool));
             assert!(
                 err.contains(&format!(
-                    "{REFUSAL}the ruleset path {} is or passes through a symbolic link",
-                    link.display()
+                    "{REFUSAL}the ruleset path {link:?} is or passes through a symbolic link"
                 )),
                 "{mode:?}: {err}"
             );
@@ -1964,7 +1959,7 @@ mod linux {
         let out = confined(test, spec(LandlockMode::Recorded), "--confine-child", &tool);
         let err = refused(&out);
         assert!(
-            err.contains("cannot exec /sentinel-811-absent-tool"),
+            err.contains("cannot exec \"/sentinel-811-absent-tool\""),
             "{err}"
         );
     }

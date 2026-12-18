@@ -522,8 +522,7 @@ mod tests {
             assert_eq!(
                 got,
                 Err(ConfigError::Io(format!(
-                    "owned by {owner}, require 0: {}",
-                    p.display()
+                    "owned by {owner}, require 0: {p:?}"
                 )))
             );
         }
