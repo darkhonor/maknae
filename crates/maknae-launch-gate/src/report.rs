@@ -121,8 +121,12 @@ async fn deliver_forever(path: PathBuf, shared: Arc<Shared>) {
             continue;
         }
         tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(BACKOFF_MAX);
+        backoff = next_backoff(backoff);
     }
+}
+
+fn next_backoff(backoff: Duration) -> Duration {
+    (backoff * 2).min(BACKOFF_MAX)
 }
 
 /// Sends every queued report and reads acknowledgements until nothing is held. `false` when the
@@ -241,6 +245,14 @@ mod tests {
         assert_eq!(REPORT_IO_TIMEOUT, Duration::from_secs(5));
     }
 
+    #[test]
+    fn the_backoff_doubles_up_to_its_bound() {
+        assert_eq!(next_backoff(BACKOFF_MIN), Duration::from_millis(200));
+        assert_eq!(next_backoff(Duration::from_secs(2)), Duration::from_secs(4));
+        assert_eq!(next_backoff(Duration::from_secs(4)), BACKOFF_MAX);
+        assert_eq!(next_backoff(BACKOFF_MAX), BACKOFF_MAX);
+    }
+
     #[tokio::test]
     async fn the_reporter_keeps_at_most_64_and_journals_each_drop() {
         let dir = tempfile::tempdir().unwrap();
@@ -306,6 +318,26 @@ mod tests {
         let mut rest = Vec::new();
         conn.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty(), "nothing held: the connection is closed");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_reporter_stops_delivering() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("component.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (say, _) = recording();
+        let reporter = Reporter::connect(path, say);
+        reporter.send(report(1));
+        let mut conn = accepted(&listener).await;
+        assert_eq!(read_report(&mut conn).await.unwrap().seq, 1);
+        drop(reporter);
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(REPORT_IO_TIMEOUT / 2, conn.read_to_end(&mut rest));
+        assert!(
+            closed.await.is_ok(),
+            "the delivery task ended with its reporter"
+        );
+        assert!(rest.is_empty());
     }
 
     #[tokio::test]

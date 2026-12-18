@@ -62,7 +62,7 @@ impl Held {
                 false
             }
         });
-        while order.len() > PER_UID_MAX {
+        if order.len() > PER_UID_MAX {
             if let Some(oldest) = order.pop_front() {
                 entries.remove(&oldest);
             }

@@ -169,7 +169,7 @@ impl Seen {
         if self.keys.insert(key) {
             self.order.push_back(key);
         }
-        while self.order.len() > SEEN_MAX {
+        if self.order.len() > SEEN_MAX {
             if let Some(oldest) = self.order.pop_front() {
                 self.keys.remove(&oldest);
             }
@@ -1041,6 +1041,38 @@ mod tests {
             [3, 3, 3, 7].map(|through| ComponentReply::Received { through })
         );
         assert_eq!(records(&t).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_listener_serves_each_connection_it_accepts() {
+        let Fixture {
+            _guard, channel, ..
+        } = fixture();
+        let t = Arc::new(trail(Recorder::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("component.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let served = tokio::spawn(serve_component(
+            listener,
+            Arc::new(channel),
+            Arc::clone(&t),
+            as_helper(nobody()),
+            bounds(),
+            1,
+        ));
+        for seq in [1, 2] {
+            let mut ours = UnixStream::connect(&path).await.unwrap();
+            ours.write_all(&encode_frame(&confine(seq, inv(seq as u8))).unwrap())
+                .await
+                .unwrap();
+            ours.shutdown().await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(10), replies(&mut ours))
+                .await
+                .expect("the listener answered the connection");
+            assert_eq!(got, [ComponentReply::Received { through: seq }]);
+        }
+        served.abort();
+        assert_eq!(records(&t).len(), 2);
     }
 
     #[tokio::test]
