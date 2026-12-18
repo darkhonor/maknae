@@ -470,13 +470,22 @@ import socket, sys
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 10)
 s.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (sys.argv[2], sys.argv[2])).encode())
 print(s.recv(4096).decode(errors="replace").splitlines()[0])' "$2" "$3" ;;
-  reach)
-    [[ "${2:-}" =~ ^[0-9.]+:[0-9]+$ ]] || fail "not an address: ${2:-}"
-    /usr/bin/python3 -c '
-import socket, sys
-host, port = sys.argv[1].rsplit(":", 1)
-socket.create_connection((host, int(port)), 3).close()
-print("reached")' "$2" ;;
+  witness)
+    [ "$#" = 1 ] || fail "witness takes no arguments"
+    ip="$(ip -4 route get 192.0.2.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')"
+    [ -n "$ip" ] || fail "no default-route address"
+    exec /usr/bin/python3 -c '
+import os, select, socket, sys, time
+s = socket.create_server((sys.argv[1], 9798))
+socket.create_connection((sys.argv[1], 9798), 3).close()
+print("%s:9798" % sys.argv[1], flush=True)
+end = time.monotonic() + 300
+while time.monotonic() < end:
+    r = select.select([s, 0], [], [], 5)[0]
+    if 0 in r and not os.read(0, 1):
+        break
+    if s in r:
+        s.accept()[0].close()' "$ip" ;;
   other-connect)
     p="$(under "$2")"
     as_other /usr/bin/python3 -c '
@@ -727,7 +736,7 @@ r_up() {
   chmod 0440 /etc/sudoers.d/installed-live-845
   visudo -cq -f /etc/sudoers.d/installed-live-845 || die "the sudoers drop-in does not parse"
   for refused in "group add $r_person $r_other" "group add $r_agent maknae" \
-      "relays 0" "pull-port 0" "ls /etc" "other-read /run/maknae-tool-run/../../etc/shadow"; do
+      "relays 0" "pull-port 0" "witness 192.0.2.1" "ls /etc" "other-read /run/maknae-tool-run/../../etc/shadow"; do
     # shellcheck disable=SC2086
     if runuser -u "$r_person" -- sudo -n "$r_libexec/observe" $refused >/dev/null 2>&1; then
       die "observe accepted '$refused' from $r_person"

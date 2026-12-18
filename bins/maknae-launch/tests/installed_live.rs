@@ -696,6 +696,38 @@ mod rootful {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
+    struct Witness {
+        child: std::process::Child,
+        at: String,
+    }
+
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            drop(self.child.stdin.take());
+            let _ = self.child.wait();
+        }
+    }
+
+    fn witness() -> Witness {
+        let mut child = Command::new("/usr/bin/sudo")
+            .arg("-n")
+            .arg(OBSERVE)
+            .arg("witness")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let at = line.trim().to_owned();
+        assert!(at.ends_with(":9798"), "root holds no witness: {line:?}");
+        Witness { child, at }
+    }
+
     fn try_sign(ob: WireObligation) -> Option<WireObligation> {
         let mut stream = UnixStream::connect(SIGNER).unwrap();
         stream.write_all(&encode_frame(&ob).unwrap()).unwrap();
@@ -1121,12 +1153,8 @@ mod rootful {
         let lan = input("MAKNAE_845_LAN");
         let registry = input("MAKNAE_845_REGISTRY");
         let (_, port) = registry.rsplit_once(':').unwrap();
-        let (_witness, witness) = common::host_listener();
-        assert_eq!(
-            observe(&["reach", &witness.to_string()]).trim(),
-            "reached",
-            "root reaches the host's witness"
-        );
+        let held = witness();
+        let witness = &held.at;
         for via in [VIA_NONE, VIA_PROXY] {
             let script = format!(
                 "{CONNECTS}command -v curl > /dev/null || exit 9; \
@@ -1867,8 +1895,8 @@ mod rootful {
             .filter(|l| l.contains("warning"))
             .filter(|l| {
                 ![
-                    "images.signature",
-                    "images.sbom",
+                    "the image signature check is off",
+                    "the image sbom check is off",
                     "swap.allow_unencrypted",
                     "does not report a release version",
                 ]
