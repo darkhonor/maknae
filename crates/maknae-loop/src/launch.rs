@@ -833,8 +833,11 @@ mod tests {
             fake.placed,
             [Placed {
                 slots: vec![gh_token(), CredentialSlot::GitCredentialHelper],
-                masked: vec![Source::Slot(gh_token())],
-                skipped: 1,
+                masked: vec![
+                    Source::Slot(gh_token()),
+                    Source::Slot(CredentialSlot::GitCredentialHelper)
+                ],
+                skipped: 0,
             }]
         );
 
