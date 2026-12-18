@@ -86,6 +86,27 @@ pub enum RuntimeStep {
     Runner,
 }
 
+impl RuntimeStep {
+    /// The step's stable name, for audit records.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuntimeStep::Ruleset => "ruleset",
+            RuntimeStep::DropIn => "drop-in",
+            RuntimeStep::Configure => "configure",
+            RuntimeStep::Cgroup => "cgroup",
+            RuntimeStep::Proxy => "proxy",
+            RuntimeStep::Network => "network",
+            RuntimeStep::Volumes => "volumes",
+            RuntimeStep::Create => "create",
+            RuntimeStep::Init => "init",
+            RuntimeStep::Relay => "relay",
+            RuntimeStep::Inspect => "inspect",
+            RuntimeStep::Start => "start",
+            RuntimeStep::Runner => "runner",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComponentReport {
@@ -205,6 +226,33 @@ mod tests {
         assert_eq!(
             frame_len::<ComponentReply>(at).unwrap(),
             COMPONENT_FRAME_MAX
+        );
+    }
+
+    #[test]
+    fn each_runtime_step_has_its_stable_name() {
+        use RuntimeStep::*;
+        let steps = [
+            Ruleset, DropIn, Configure, Cgroup, Proxy, Network, Volumes, Create, Init, Relay,
+            Inspect, Start, Runner,
+        ];
+        assert_eq!(
+            steps.map(RuntimeStep::as_str),
+            [
+                "ruleset",
+                "drop-in",
+                "configure",
+                "cgroup",
+                "proxy",
+                "network",
+                "volumes",
+                "create",
+                "init",
+                "relay",
+                "inspect",
+                "start",
+                "runner",
+            ]
         );
     }
 

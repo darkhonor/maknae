@@ -105,6 +105,37 @@ pub enum LaunchRefusalCode {
     Confine,
 }
 
+impl LaunchRefusalCode {
+    /// The code's stable name, for audit records and the renderer.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LaunchRefusalCode::BadSignature => "bad-signature",
+            LaunchRefusalCode::Replayed => "replayed",
+            LaunchRefusalCode::Expired => "expired",
+            LaunchRefusalCode::Issued => "issued",
+            LaunchRefusalCode::Seen => "seen",
+            LaunchRefusalCode::Stops => "stops",
+            LaunchRefusalCode::Frame => "frame",
+            LaunchRefusalCode::Credentials => "credentials",
+            LaunchRefusalCode::NotMine => "not-mine",
+            LaunchRefusalCode::WorkspaceMismatch => "workspace-mismatch",
+            LaunchRefusalCode::Inputs => "inputs",
+            LaunchRefusalCode::UnknownLauncher => "unknown-launcher",
+            LaunchRefusalCode::NoRuntime => "no-runtime",
+            LaunchRefusalCode::Busy => "busy",
+            LaunchRefusalCode::Clock => "clock",
+            LaunchRefusalCode::Full => "full",
+            LaunchRefusalCode::Render => "render",
+            LaunchRefusalCode::Placement => "placement",
+            LaunchRefusalCode::Mask => "mask",
+            LaunchRefusalCode::Image => "image",
+            LaunchRefusalCode::Mount => "mount",
+            LaunchRefusalCode::Runtime => "runtime",
+            LaunchRefusalCode::Confine => "confine",
+        }
+    }
+}
+
 impl Framed for ControlUp {
     const NAME: &'static str = "control";
     const MAX: usize = CONTROL_FRAME_MAX;
@@ -233,6 +264,39 @@ mod tests {
         for (i, a) in all.iter().enumerate() {
             assert!(!all[i + 1..].contains(a), "{a:?}");
         }
+    }
+
+    #[test]
+    fn each_refusal_code_has_its_stable_name() {
+        let names: Vec<&str> = codes().into_iter().map(LaunchRefusalCode::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "bad-signature",
+                "replayed",
+                "expired",
+                "issued",
+                "seen",
+                "stops",
+                "frame",
+                "credentials",
+                "not-mine",
+                "workspace-mismatch",
+                "inputs",
+                "unknown-launcher",
+                "no-runtime",
+                "busy",
+                "clock",
+                "full",
+                "render",
+                "placement",
+                "mask",
+                "image",
+                "mount",
+                "runtime",
+                "confine",
+            ]
+        );
     }
 
     fn launcher() -> LauncherId {

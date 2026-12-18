@@ -120,7 +120,7 @@ pub(crate) struct Recorded {
     pub(crate) role: Option<&'static str>,
     pub(crate) rule: Option<RuleCitation>,
     pub(crate) conversation: Option<String>,
-    seen: Option<(InvocationId, &'static str)>,
+    seen: Option<SeenKey>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -133,21 +133,39 @@ pub(crate) const ANOTHER_UIDS: &str = "launch.report: the launch is another uid'
 pub(crate) const UNBOUND: &str = "launch.report: the launch is not held; recorded unbound";
 const UNDECIDABLE: &str = "launch.report: the decision could not be made";
 
-fn audit_of(
-    peer: Peer,
-    report: &ComponentReport,
-) -> ((InvocationId, &'static str), LaunchReportAudit) {
+/// A permit holds only when every obligation it carries is discharged, as for `net.connect`.
+fn outcome_of(decision: Decision) -> (&'static str, String, &'static str) {
+    match decision {
+        Decision::Deny { reason } => ("deny", reason, "unauthorized"),
+        Decision::Permit { obligations } => match crate::handler::discharge_plan(&obligations) {
+            Ok(()) => ("permit", "authorized".to_owned(), "authorized"),
+            Err(u) => (
+                "deny",
+                format!("unhonorable obligation: {}", u.0),
+                "unauthorized",
+            ),
+        },
+    }
+}
+
+/// A report's dedup key: its invocation, cause kind and peer kind, so one peer's report never
+/// suppresses another's.
+type SeenKey = (InvocationId, &'static str, &'static str);
+
+fn audit_of(peer: Peer, report: &ComponentReport) -> (SeenKey, LaunchReportAudit) {
     let Resource::Launch(invocation) = report.resource;
     let ComponentEvent::LaunchNotStarted { code, cause } = &report.body;
     let (step, text) = match cause {
         NotStartedCause::Confine { reason } => (None, reason.as_str()),
-        NotStartedCause::Runtime { step, stderr } => (Some(format!("{step:?}")), stderr.as_str()),
+        NotStartedCause::Runtime { step, stderr } => {
+            (Some(step.as_str().to_owned()), stderr.as_str())
+        }
     };
     let audit = LaunchReportAudit {
         invocation: invocation.to_hex(),
         seq: report.seq,
         peer: peer.as_str().into(),
-        code: format!("{code:?}"),
+        code: code.as_str().into(),
         cause: cause.kind().into(),
         step,
         text: text.into(),
@@ -155,17 +173,17 @@ fn audit_of(
         decided: false,
         launch_uid: None,
     };
-    ((invocation, cause.kind()), audit)
+    ((invocation, cause.kind(), peer.as_str()), audit)
 }
 
 #[derive(Default)]
 struct Seen {
-    keys: HashSet<(InvocationId, &'static str)>,
-    order: VecDeque<(InvocationId, &'static str)>,
+    keys: HashSet<SeenKey>,
+    order: VecDeque<SeenKey>,
 }
 
 impl Seen {
-    fn mark(&mut self, key: (InvocationId, &'static str)) {
+    fn mark(&mut self, key: SeenKey) {
         if self.keys.insert(key) {
             self.order.push_back(key);
         }
@@ -291,10 +309,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ComponentChannel<P> {
             }));
         };
         audit.decided = true;
-        let (result, reason, posture) = match finalize(combine(vec![decided.verdict])) {
-            Decision::Permit { .. } => ("permit", "authorized".to_owned(), "authorized"),
-            Decision::Deny { reason } => ("deny", reason, "unauthorized"),
-        };
+        let (result, reason, posture) = outcome_of(finalize(combine(vec![decided.verdict])));
         Answer::Record(Box::new(Recorded {
             audit,
             result,
@@ -824,9 +839,9 @@ mod tests {
         assert_eq!(launch.launch_uid, None);
         assert_eq!(launch.invocation, inv(7).to_hex());
         assert_eq!(launch.seq, 9);
-        assert_eq!(launch.code, "Runtime");
+        assert_eq!(launch.code, "runtime");
         assert_eq!(launch.cause, "runtime");
-        assert_eq!(launch.step.as_deref(), Some("Create"));
+        assert_eq!(launch.step.as_deref(), Some("create"));
         assert_eq!(launch.text, "sentinel-848-cause");
     }
 
@@ -856,17 +871,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_repeated_report_is_dropped_and_counted() {
+    async fn a_repeat_from_the_same_peer_is_dropped_and_counted() {
         let f = fixture();
         f.ledger
             .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
         let t = trail(Recorder::default());
         for (peer, report) in [
             (Peer::Helper(nobody()), confine(1, inv(1))),
-            (Peer::Runner, confine(5, inv(1))),
             (Peer::Helper(nobody()), confine(2, inv(1))),
             (Peer::Helper(nobody()), runtime(3, inv(1))),
-            (Peer::Runner, runtime(4, inv(1))),
             (Peer::Runner, runtime(1, inv(2))),
             (Peer::Runner, runtime(2, inv(2))),
         ] {
@@ -874,14 +887,78 @@ mod tests {
             f.channel.settle(a, &t, 0).await.unwrap();
         }
         assert_eq!(records(&t).len(), 3);
-        assert_eq!(f.channel.repeats(), 4);
-        assert_eq!(f.channel.count_repeat().as_deref(), None);
+        assert_eq!(f.channel.repeats(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_helpers_report_never_suppresses_the_runners() {
+        let f = fixture();
+        f.ledger
+            .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
+        let t = trail(Recorder::default());
+        for (peer, report) in [
+            (Peer::Helper(nobody()), runtime(1, inv(1))),
+            (Peer::Runner, runtime(1, inv(1))),
+            (Peer::Runner, runtime(2, inv(1))),
+            (Peer::Helper(nobody()), runtime(2, inv(1))),
+        ] {
+            let a = f.channel.answer(peer, &report, at(1_000)).await;
+            f.channel.settle(a, &t, 0).await.unwrap();
+        }
+        let peers: Vec<String> = records(&t)
+            .into_iter()
+            .map(|r| r.launch.unwrap().peer)
+            .collect();
+        assert_eq!(peers, ["helper", "runner"]);
+        assert_eq!(f.channel.repeats(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refused_report_never_suppresses_the_owners() {
+        let f = fixture();
+        f.ledger
+            .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
+        let t = trail(Recorder::default());
+        for (peer, report) in [
+            (Peer::Helper(HOBI_UID), runtime(1, inv(1))),
+            (Peer::Helper(nobody()), runtime(1, inv(1))),
+        ] {
+            let a = f.channel.answer(peer, &report, at(1_000)).await;
+            f.channel.settle(a, &t, 0).await.unwrap();
+        }
+        let results: Vec<String> = records(&t).into_iter().map(|r| r.outcome.result).collect();
+        assert_eq!(results, ["deny", "permit"]);
+        assert_eq!(f.channel.repeats(), 0);
+    }
+
+    #[test]
+    fn a_permit_holds_only_when_its_obligations_are_discharged() {
+        let ob = |id: &str| maknae_security::Obligation {
+            id: id.into(),
+            params: Attributes::new(),
+        };
         assert_eq!(
-            f.channel.count_repeat().as_deref(),
-            None,
-            "only a power of two is journalled"
+            outcome_of(Decision::Permit {
+                obligations: vec![ob("audit")]
+            }),
+            ("permit", "authorized".to_owned(), "authorized")
         );
-        assert_eq!(f.channel.repeats(), 6);
+        assert_eq!(
+            outcome_of(Decision::Permit {
+                obligations: vec![ob("audit"), ob("sentinel-848-obligation")]
+            }),
+            (
+                "deny",
+                "unhonorable obligation: sentinel-848-obligation".to_owned(),
+                "unauthorized"
+            )
+        );
+        assert_eq!(
+            outcome_of(Decision::Deny {
+                reason: "sentinel-848-deny".into()
+            }),
+            ("deny", "sentinel-848-deny".to_owned(), "unauthorized")
+        );
     }
 
     #[tokio::test]
@@ -907,19 +984,25 @@ mod tests {
         for i in 0..=n {
             let mut raw = [0; 16];
             raw[..4].copy_from_slice(&i.to_be_bytes());
-            seen.mark((InvocationId(raw), "confine"));
+            seen.mark((InvocationId(raw), "confine", "helper"));
         }
-        seen.mark((InvocationId([0xff; 16]), "confine"));
-        seen.mark((InvocationId([0xff; 16]), "confine"));
+        seen.mark((InvocationId([0xff; 16]), "confine", "helper"));
+        seen.mark((InvocationId([0xff; 16]), "confine", "helper"));
         assert_eq!(seen.order.len(), SEEN_MAX);
         assert_eq!(seen.keys.len(), SEEN_MAX);
-        assert!(!seen.keys.contains(&(InvocationId([0; 16]), "confine")));
+        assert!(!seen
+            .keys
+            .contains(&(InvocationId([0; 16]), "confine", "helper")));
         let mut one = [0; 16];
         one[..4].copy_from_slice(&1u32.to_be_bytes());
-        assert!(!seen.keys.contains(&(InvocationId(one), "confine")));
+        assert!(!seen
+            .keys
+            .contains(&(InvocationId(one), "confine", "helper")));
         let mut two = [0; 16];
         two[..4].copy_from_slice(&2u32.to_be_bytes());
-        assert!(seen.keys.contains(&(InvocationId(two), "confine")));
+        assert!(seen
+            .keys
+            .contains(&(InvocationId(two), "confine", "helper")));
     }
 
     #[test]
@@ -1010,7 +1093,7 @@ mod tests {
                 invocation: inv(1).to_hex(),
                 seq: 1,
                 peer: "helper".into(),
-                code: "Confine".into(),
+                code: "confine".into(),
                 cause: "confine".into(),
                 step: None,
                 text: "sentinel-848-cause".into(),

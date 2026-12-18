@@ -501,14 +501,17 @@ for d in maknae_launch_t maknae_launch_user_t maknae_tool_run_t; do
   has "$d" maknaed_t unix_stream_socket connectto
   has "$d" maknae_component_sock_t sock_file write
   never "$d" maknae_runtime_t sock_file write
+  never "$d" var_run_t sock_file write
 done
 has maknaed_t maknae_component_sock_t sock_file create
 never maknae_tool_t maknaed_t unix_stream_socket connectto
 never maknae_tool_t maknae_component_sock_t sock_file write
-tt="$(sesearch "$pol" -T -s maknaed_t -t maknae_runtime_t -c sock_file 2>&1)"
-grep -Eq 'maknae_component_sock_t "?component\.sock"?;' <<<"$tt" \
-  && ok "maknaed_t names its component.sock maknae_component_sock_t" \
-  || bad "no maknaed_t maknae_runtime_t:sock_file transition to maknae_component_sock_t named component.sock: '$tt'"
+for parent in maknae_runtime_t var_run_t; do
+  tt="$(sesearch "$pol" -T -s maknaed_t -t "$parent" -c sock_file 2>&1)"
+  grep -Eq 'maknae_component_sock_t "?component\.sock"?;' <<<"$tt" \
+    && ok "maknaed_t names its component.sock maknae_component_sock_t under $parent" \
+    || bad "no maknaed_t $parent:sock_file transition to maknae_component_sock_t named component.sock: '$tt'"
+done
 never maknae_tool_t maknae_tool_run_sock_t sock_file write
 never maknae_tool_t maknae_tool_run_agent_sock_t sock_file write
 never maknae_tool_t maknae_tool_run_runtime_t file write
