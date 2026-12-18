@@ -238,6 +238,19 @@ mod tests {
     }
 
     #[test]
+    fn tool_output_debug_names_sizes_and_the_cut_never_bytes() {
+        let out = ToolOutput {
+            stdout: Zeroizing::new(b"sentinel-767-out".to_vec()),
+            stderr: Zeroizing::new(Vec::new()),
+            cut: true,
+        };
+        assert_eq!(
+            format!("{out:?}"),
+            "ToolOutput { stdout: <16 bytes>, stderr: <0 bytes>, cut: true }"
+        );
+    }
+
+    #[test]
     fn an_agents_helper_socket_is_under_run_and_a_persons_under_their_runtime_dir() {
         assert_eq!(
             agent_helper_socket(990),

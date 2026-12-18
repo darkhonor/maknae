@@ -321,6 +321,7 @@ mod tests {
         let at_cap = encode_frame(&output(OutputStream::Stderr, OUTPUT_CHUNK_MAX)).unwrap();
         assert!(at_cap.len() - 4 <= OUTPUT_FRAME_MAX);
         assert_eq!(OUTPUT_FRAME_MAX, OUTPUT_CHUNK_MAX + 64);
+        assert_eq!((OUTPUT_CHUNK_MAX, OUTPUT_FRAME_MAX), (65_536, 65_600));
     }
 
     #[test]
