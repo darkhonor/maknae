@@ -4594,121 +4594,120 @@ mod tests {
             }
         }
     }
-}
 
-#[cfg(test)]
-mod append_tests {
-    use super::*;
-    use crate::error::IoKind;
-    use std::io::{Seek, SeekFrom, Write};
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    mod append_tests {
+        use super::super::*;
+        use crate::error::IoKind;
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::fs::{symlink, PermissionsExt};
 
-    const REGULAR: TargetRequired = TargetRequired {
-        owner: None,
-        mode_mask: Some(0o077),
-        nlink_exactly_one: true,
-        regular_file: true,
-        max_bytes: None,
-    };
-
-    fn real() -> (tempfile::TempDir, PathBuf) {
-        let d = tempfile::tempdir().unwrap();
-        let at = std::fs::canonicalize(d.path()).unwrap();
-        std::fs::create_dir(at.join("dot")).unwrap();
-        (d, at)
-    }
-
-    fn placed(at: &Path, bytes: &[u8]) -> PathBuf {
-        let status = at.join("dot").join("status");
-        std::fs::write(&status, bytes).unwrap();
-        std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o600)).unwrap();
-        status
-    }
-
-    #[test]
-    fn an_append_open_writes_after_what_is_there_and_closes_on_exec() {
-        let (_d, at) = real();
-        let status = placed(&at, b"sentinel-848-");
-        let mut file = open_append_absolute(&status, &REGULAR).unwrap();
-        file.seek(SeekFrom::Start(0)).unwrap();
-        file.write_all(b"after").unwrap();
-        assert_eq!(std::fs::read(&status).unwrap(), b"sentinel-848-after");
-        let flags = nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_GETFD).unwrap();
-        assert_ne!(flags & nix::libc::FD_CLOEXEC, 0);
-        let fl = nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_GETFL).unwrap();
-        assert_eq!(fl & nix::libc::O_ACCMODE, nix::libc::O_WRONLY);
-    }
-
-    #[test]
-    fn an_append_open_creates_nothing() {
-        let (_d, at) = real();
-        let status = at.join("dot").join("status");
-        let e = open_append_absolute(&status, &REGULAR).unwrap_err();
-        assert!(
-            matches!(&e, IoError::Io { path, kind: IoKind::NotFound } if *path == status),
-            "{e:?}"
-        );
-        assert!(!status.exists());
-    }
-
-    #[test]
-    fn an_append_open_refuses_a_symbolic_link_at_any_component() {
-        let (_d, at) = real();
-        let status = placed(&at, b"");
-        symlink(at.join("dot"), at.join("linked")).unwrap();
-        let through = at.join("linked").join("status");
-        let e = open_append_absolute(&through, &REGULAR).unwrap_err();
-        assert!(matches!(e, IoError::Symlink { .. }), "{e:?}");
-        symlink(&status, at.join("dot").join("leaf")).unwrap();
-        let e = open_append_absolute(&at.join("dot").join("leaf"), &REGULAR).unwrap_err();
-        assert!(matches!(e, IoError::Symlink { .. }), "{e:?}");
-        assert_eq!(std::fs::read(&status).unwrap(), b"");
-    }
-
-    #[test]
-    fn an_append_open_checks_the_target() {
-        let (_d, at) = real();
-        let status = placed(&at, b"");
-        std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o620)).unwrap();
-        let e = open_append_absolute(&status, &REGULAR).unwrap_err();
-        assert!(matches!(e, IoError::InsecurePermissions { .. }), "{e:?}");
-        let e = open_append_absolute(&at.join("dot"), &REGULAR).unwrap_err();
-        assert!(matches!(e, IoError::Io { .. }), "{e:?}");
-    }
-
-    #[test]
-    fn an_append_open_does_not_block_on_a_fifo() {
-        crate::testutil::isolated(
-            "anchor::append_tests::an_append_open_does_not_block_on_a_fifo",
-            || {
-                let (_d, at) = real();
-                let fifo = at.join("dot").join("status");
-                nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
-                    .unwrap();
-                assert!(open_append_absolute(&fifo, &REGULAR).is_err());
-            },
-        );
-    }
-
-    #[test]
-    fn an_append_open_needs_an_absolute_path() {
-        let e = open_append_absolute(Path::new("dot/status"), &REGULAR).unwrap_err();
-        assert!(matches!(e, IoError::RelativeAnchor { .. }), "{e:?}");
-    }
-
-    #[test]
-    fn an_append_open_beneath_an_anchor_takes_a_file_directly_in_it() {
-        let (_d, at) = real();
-        placed(&at, b"in-");
-        let fd = syscall::open_parent_by_path(&at.join("dot")).unwrap();
-        let anchor = Anchor {
-            fd,
-            path: at.join("dot"),
-            pref: StrategyPref::ForcePortable,
-            probed: Strategy::Portable,
+        const REGULAR: TargetRequired = TargetRequired {
+            owner: None,
+            mode_mask: Some(0o077),
+            nlink_exactly_one: true,
+            regular_file: true,
+            max_bytes: None,
         };
-        let mut file = anchor.open_append(Path::new("status"), &REGULAR).unwrap();
-        file.write_all(b"anchor").unwrap();
-        assert_eq!(std::fs::read(at.join("dot/status")).unwrap(), b"in-anchor");
+
+        fn real() -> (tempfile::TempDir, PathBuf) {
+            let d = tempfile::tempdir().unwrap();
+            let at = std::fs::canonicalize(d.path()).unwrap();
+            std::fs::create_dir(at.join("dot")).unwrap();
+            (d, at)
+        }
+
+        fn placed(at: &Path, bytes: &[u8]) -> PathBuf {
+            let status = at.join("dot").join("status");
+            std::fs::write(&status, bytes).unwrap();
+            std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o600)).unwrap();
+            status
+        }
+
+        #[test]
+        fn an_append_open_writes_after_what_is_there_and_closes_on_exec() {
+            let (_d, at) = real();
+            let status = placed(&at, b"sentinel-848-");
+            let mut file = open_append_absolute(&status, &REGULAR).unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.write_all(b"after").unwrap();
+            assert_eq!(std::fs::read(&status).unwrap(), b"sentinel-848-after");
+            let flags = nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+            assert_ne!(flags & nix::libc::FD_CLOEXEC, 0);
+            let fl = nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_GETFL).unwrap();
+            assert_eq!(fl & nix::libc::O_ACCMODE, nix::libc::O_WRONLY);
+        }
+
+        #[test]
+        fn an_append_open_creates_nothing() {
+            let (_d, at) = real();
+            let status = at.join("dot").join("status");
+            let e = open_append_absolute(&status, &REGULAR).unwrap_err();
+            assert!(
+                matches!(&e, IoError::Io { path, kind: IoKind::NotFound } if *path == status),
+                "{e:?}"
+            );
+            assert!(!status.exists());
+        }
+
+        #[test]
+        fn an_append_open_refuses_a_symbolic_link_at_any_component() {
+            let (_d, at) = real();
+            let status = placed(&at, b"");
+            symlink(at.join("dot"), at.join("linked")).unwrap();
+            let through = at.join("linked").join("status");
+            let e = open_append_absolute(&through, &REGULAR).unwrap_err();
+            assert!(matches!(e, IoError::Symlink { .. }), "{e:?}");
+            symlink(&status, at.join("dot").join("leaf")).unwrap();
+            let e = open_append_absolute(&at.join("dot").join("leaf"), &REGULAR).unwrap_err();
+            assert!(matches!(e, IoError::Symlink { .. }), "{e:?}");
+            assert_eq!(std::fs::read(&status).unwrap(), b"");
+        }
+
+        #[test]
+        fn an_append_open_checks_the_target() {
+            let (_d, at) = real();
+            let status = placed(&at, b"");
+            std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o620)).unwrap();
+            let e = open_append_absolute(&status, &REGULAR).unwrap_err();
+            assert!(matches!(e, IoError::InsecurePermissions { .. }), "{e:?}");
+            let e = open_append_absolute(&at.join("dot"), &REGULAR).unwrap_err();
+            assert!(matches!(e, IoError::Io { .. }), "{e:?}");
+        }
+
+        #[test]
+        fn an_append_open_does_not_block_on_a_fifo() {
+            crate::testutil::isolated(
+                "anchor::tests::append_tests::an_append_open_does_not_block_on_a_fifo",
+                || {
+                    let (_d, at) = real();
+                    let fifo = at.join("dot").join("status");
+                    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
+                        .unwrap();
+                    assert!(open_append_absolute(&fifo, &REGULAR).is_err());
+                },
+            );
+        }
+
+        #[test]
+        fn an_append_open_needs_an_absolute_path() {
+            let e = open_append_absolute(Path::new("dot/status"), &REGULAR).unwrap_err();
+            assert!(matches!(e, IoError::RelativeAnchor { .. }), "{e:?}");
+        }
+
+        #[test]
+        fn an_append_open_beneath_an_anchor_takes_a_file_directly_in_it() {
+            let (_d, at) = real();
+            placed(&at, b"in-");
+            let fd = syscall::open_parent_by_path(&at.join("dot")).unwrap();
+            let anchor = Anchor {
+                fd,
+                path: at.join("dot"),
+                pref: StrategyPref::ForcePortable,
+                probed: Strategy::Portable,
+            };
+            let mut file = anchor.open_append(Path::new("status"), &REGULAR).unwrap();
+            file.write_all(b"anchor").unwrap();
+            assert_eq!(std::fs::read(at.join("dot/status")).unwrap(), b"in-anchor");
+        }
     }
 }

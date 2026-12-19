@@ -64,3 +64,18 @@ pub(crate) fn every_refusal_after_a_list_or_stat() -> Vec<Result<WireOutcome, St
     sent.push(Ok(WireOutcome::Payload(Payload::ListContinue)));
     sent
 }
+
+pub(crate) fn status_only_exit(code: i32) -> crate::plane::ConfiguredOutcome {
+    crate::plane::ConfiguredOutcome::Exited {
+        code,
+        released: None,
+        meta: maknae_proto::LaunchResultMeta {
+            invocation: maknae_proto::InvocationId([0x67; 16]),
+            exit: maknae_proto::MetaExit::Code(code),
+            captured: 0,
+            released: 0,
+            cut: false,
+            withheld: maknae_proto::Withheld::StatusOnly,
+        },
+    }
+}

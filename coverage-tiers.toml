@@ -958,6 +958,10 @@ path = "crates/maknae-loop/src/lib.rs"
 why = "#470: module declarations only, as crates/maknae-agent/src/lib.rs"
 
 [[t3]]
+path = "crates/maknae-loop/src/testutil.rs"
+why = "test-only helper shared between the launch and plane test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out a test-only item in launch.rs); it builds a fixture and decides nothing"
+
+[[t3]]
 path = "crates/maknae-loop/src/web_testing.rs"
 why = "#566: test-only fixtures (a fake proxy, a permit, a base64 encoder) shared by web.rs and plane.rs tests; compiled only under cfg(test)"
 

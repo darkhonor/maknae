@@ -1371,7 +1371,7 @@ mod tests {
             if self.halts_at(HaltAt::Call("configured")) {
                 std::future::pending::<()>().await;
             }
-            crate::plane::status_only_exit(0)
+            crate::testutil::status_only_exit(0)
         }
         async fn open(
             &mut self,

@@ -434,7 +434,7 @@ mod tests {
         ) -> crate::plane::ConfiguredOutcome {
             let cwd = cwd.map_or("-".into(), |c| c.display().to_string());
             self.log.push(format!("configured {} {cwd}", call.entry));
-            crate::plane::status_only_exit(0)
+            crate::testutil::status_only_exit(0)
         }
         async fn open(
             &mut self,

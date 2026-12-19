@@ -257,22 +257,6 @@ impl std::fmt::Debug for ConfiguredOutcome {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn status_only_exit(code: i32) -> ConfiguredOutcome {
-    ConfiguredOutcome::Exited {
-        code,
-        released: None,
-        meta: maknae_proto::LaunchResultMeta {
-            invocation: maknae_proto::InvocationId([0x67; 16]),
-            exit: maknae_proto::MetaExit::Code(code),
-            captured: 0,
-            released: 0,
-            cut: false,
-            withheld: maknae_proto::Withheld::StatusOnly,
-        },
-    }
-}
-
 /// A web call's model-bound text, already wrapped as untrusted and masked, or one refusal.
 #[derive(Clone, PartialEq, Eq)]
 pub enum WebOutcome {

@@ -304,25 +304,10 @@ pub(crate) fn launch_inputs(catalog: Option<&Graph>, call: &ConfiguredCall) -> L
 }
 
 #[cfg(test)]
-pub(crate) fn status_only(invocation: &str, code: i32) -> ConfiguredOutcome {
-    ConfiguredOutcome::Exited {
-        code,
-        released: None,
-        meta: LaunchResultMeta {
-            invocation: InvocationId::parse_hex(invocation).unwrap(),
-            exit: MetaExit::Code(code),
-            captured: 0,
-            released: 0,
-            cut: false,
-            withheld: Withheld::StatusOnly,
-        },
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::own_credentials::{NoOwnCredentials, OwnCredentialError};
+    use crate::testutil::status_only;
     use maknae_io::credential::CredentialSlot;
     use maknae_io::filter::Source;
     use std::collections::BTreeMap;

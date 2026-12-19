@@ -3245,7 +3245,7 @@ mod tests {
             done(),
         ]);
         p.catalog = vec!["gh"];
-        p.configured_outcome = crate::plane::status_only_exit(0);
+        p.configured_outcome = crate::testutil::status_only_exit(0);
         let mut t = Transcript::new("conv", "q");
         let mut b = budget();
         b.max_steps = 5;
@@ -3378,7 +3378,7 @@ mod tests {
             done(),
         ]);
         p.catalog = vec!["gh"];
-        p.configured_outcome = crate::plane::status_only_exit(3);
+        p.configured_outcome = crate::testutil::status_only_exit(3);
         let mut t = Transcript::new("conv", "q");
         let out = drive_in(&mut p, &mut t, Some(Path::new("/w"))).await;
         assert_eq!(out.stopped, None);
@@ -3387,7 +3387,7 @@ mod tests {
             "exit status 3; the output is withheld\n\nsteps remaining: 3"
         );
         let crate::plane::ConfiguredOutcome::Exited { meta, .. } =
-            crate::plane::status_only_exit(3)
+            crate::testutil::status_only_exit(3)
         else {
             unreachable!()
         };
