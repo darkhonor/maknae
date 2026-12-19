@@ -299,6 +299,9 @@ files = [
   "crates/maknae-launch-gate/src/lib.rs",
   # #772: the reporter's bounded queue and resend; a defect loses a report silently.
   "crates/maknae-launch-gate/src/report.rs",
+  # #767: what the model is given of a launch's output, and the screen over it; a wrong arm
+  # releases output that holds a delivered credential.
+  "crates/maknae-launch-gate/src/shape.rs",
   # #240a D3-A: the PURE peer-identity decision. It is a separate file from
   # peercred.rs because that one is whole-file mutation-excluded (syscall I/O),
   # which would make a T1 tier there vacuous — zero mutants, zero missed.
@@ -759,8 +762,9 @@ files = [
   "crates/maknae-loop/src/agent.rs",
   # #771: the launch-helper interface, NoHelper, a call's stdin and file inputs and the stop
   # race (run_permitted: no launch once the stop is set, the exit raced against the stop flag
-  # every LAUNCH_STOP_POLL, stop_all when the stop wins). T2: it carries no verdict, since the
-  # helper verifies the kernel's signature; a defect leaves a launch running until its deadline.
+  # every LAUNCH_STOP_POLL, stop_all when the stop wins). T2: the helper verifies the kernel's
+  # signature, and what the model is given of the output is decided in maknae-launch-gate's
+  # shape.rs (T1); a defect here leaves a launch running until its deadline.
   # #768: an own-forge permit's token is read once and copied into each delivery slot; any
   # unplaceable permit launches nothing (an_unknown_delivery_launches_nothing).
   "crates/maknae-loop/src/launch.rs",

@@ -227,6 +227,7 @@ pub struct ValueFilter {
     values: usize,
     distinct: usize,
     skipped: usize,
+    too_short: usize,
 }
 
 struct Found {
@@ -458,6 +459,12 @@ impl ValueFilter {
         self.skipped
     }
 
+    /// The given values too short to index, which the screen cannot find; values passed over
+    /// unread are not among them.
+    pub fn too_short(&self) -> usize {
+        self.too_short
+    }
+
     pub fn is_empty(&self) -> bool {
         self.index.forms.is_empty()
     }
@@ -584,6 +591,7 @@ impl<'a> ValueFilterBuilder<'a> {
             values: kept,
             distinct: kept_sources.len(),
             skipped: values.len() - kept + self.skipped,
+            too_short: values.len() - kept,
         })
     }
 }
@@ -1257,7 +1265,7 @@ mod tests {
     fn a_value_under_eight_bytes_is_skipped_and_counted() {
         let tiny: [&[u8]; 4] = [b"k", b"ke", b"key", b"keyword"];
         let f = filter_of(&tiny);
-        assert_eq!(f.skipped(), 4);
+        assert_eq!((f.skipped(), f.too_short()), (4, 4));
         assert!(f.is_empty());
         assert_eq!(format!("{f:?}"), "ValueFilter(0 values)");
         let buf = b"k ke key keyword\n".to_vec();
@@ -1268,7 +1276,14 @@ mod tests {
         let eight = b"Pa55w0rd";
         let fifteen = &b"Fifteen:bytes!!"[..];
         let f = filter_of(&[b"k", eight, fifteen]);
-        assert_eq!(f.skipped(), 1);
+        assert_eq!((f.skipped(), f.too_short()), (1, 1));
+        let unread = ValueFilter::builder()
+            .source(Source::Label("v1"), b"k")
+            .skip()
+            .skip()
+            .build()
+            .unwrap();
+        assert_eq!((unread.skipped(), unread.too_short()), (3, 1));
         assert!(!f.is_empty());
         for (v, label) in [(&eight[..], "v1"), (fifteen, "v2")] {
             let (out, found) = masked(&f, &embed(v));

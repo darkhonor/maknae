@@ -18,9 +18,7 @@ use zeroize::Zeroizing;
 pub const LAUNCH_STOP_POLL: Duration = Duration::from_millis(100);
 
 use maknae_agent::render::release;
-use maknae_config::OutputToModel;
-use maknae_io::credential::CredentialSlot;
-use maknae_io::filter::{LeakHook, Screened, Source, ValueFilter};
+use maknae_launch_gate::shape::Shaping;
 use maknae_launch_gate::{delivery_slot, invocation_of, LaunchEnd, ToolOutput};
 pub use maknae_launch_gate::{LaunchError, LaunchExit, LaunchInputs, Launched, Launcher};
 use maknae_proto::{LaunchResultMeta, MetaExit, Withheld};
@@ -85,7 +83,13 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
             return ConfiguredOutcome::NotAvailable;
         }
     };
-    let shaping = shaping(&credentials, &signed);
+    let shaping = Shaping::of(&credentials, &filter, &signed);
+    if shaping == Shaping::Unscreenable {
+        diagnostics.push(
+            "maknae: a delivered credential is too short to screen for; the tool's output is withheld"
+                .into(),
+        );
+    }
     if stop.load(Ordering::Acquire) {
         return ConfiguredOutcome::Stopped;
     }
@@ -119,7 +123,10 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
         Some(Ok(LaunchEnd {
             exit: LaunchExit::Code(code),
             output,
-        })) => shaping.shape(id, code, output, &filter),
+        })) => {
+            let withheld = shaping.screen(&output, &filter);
+            shaped(id, code, output, withheld)
+        }
         Some(Ok(LaunchEnd {
             exit: LaunchExit::Stopped,
             ..
@@ -142,102 +149,31 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
     }
 }
 
-fn shaping(credentials: &LaunchCredentials, signed: &WireObligation) -> Shaping {
-    match credentials.delivers_file() {
-        true => Shaping::FileCredential,
-        false => Shaping::of(signed),
-    }
-}
-
-/// What the model may be given of a launch's output, decided before the launch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shaping {
-    StatusOnly,
-    FileCredential,
-    Redacted,
-}
-
-impl Shaping {
-    fn of(signed: &WireObligation) -> Self {
-        match signed.params.get(key::OUTPUT_TO_MODEL) {
-            Some(WireAttr::Str(to))
-                if OutputToModel::parse(to) == Some(OutputToModel::Redacted) =>
-            {
-                Shaping::Redacted
-            }
-            _ => Shaping::StatusOnly,
+/// The exit and what the model reads of the output: released only when nothing is withheld.
+fn shaped(
+    invocation: InvocationId,
+    code: i32,
+    output: ToolOutput,
+    withheld: Withheld,
+) -> ConfiguredOutcome {
+    let (released, count) = match withheld {
+        Withheld::None => {
+            let (text, count) = release(&output.stdout, &output.stderr, output.cut);
+            (Some(text), count)
         }
-    }
-
-    /// The whole capture is screened as one buffer, so a value in either stream, or past the
-    /// release cut, withholds both streams.
-    fn shape(
-        self,
-        invocation: InvocationId,
-        code: i32,
-        output: ToolOutput,
-        filter: &ValueFilter,
-    ) -> ConfiguredOutcome {
-        let captured = output.stdout.len() + output.stderr.len();
-        let meta = |released: usize, withheld: Withheld| LaunchResultMeta {
+        Withheld::Credential(_) | Withheld::FileCredential | Withheld::StatusOnly => (None, 0),
+    };
+    ConfiguredOutcome::Exited {
+        code,
+        released,
+        meta: LaunchResultMeta {
             invocation,
             exit: MetaExit::Code(code),
-            captured: captured as u32,
-            released: released as u32,
+            captured: (output.stdout.len() + output.stderr.len()) as u32,
+            released: count,
             cut: output.cut,
             withheld,
-        };
-        let withheld = match self {
-            Shaping::StatusOnly => Withheld::StatusOnly,
-            Shaping::FileCredential => Withheld::FileCredential,
-            Shaping::Redacted => {
-                let mut whole = Zeroizing::new(Vec::with_capacity(captured));
-                whole.extend_from_slice(&output.stdout);
-                whole.extend_from_slice(&output.stderr);
-                let mut matched = Matched::default();
-                match filter.screen(whole, &mut matched) {
-                    Screened::Withheld { .. } => Withheld::Credential(matched.0),
-                    Screened::Clean(_) => {
-                        let (text, released) = release(&output.stdout, &output.stderr, output.cut);
-                        return ConfiguredOutcome::Exited {
-                            code,
-                            released: Some(text),
-                            meta: meta(released as usize, Withheld::None),
-                        };
-                    }
-                }
-            }
-        };
-        ConfiguredOutcome::Exited {
-            code,
-            released: None,
-            meta: meta(0, withheld),
-        }
-    }
-}
-
-/// The labels of the delivered values a screen matched, each once.
-#[derive(Default)]
-struct Matched(Vec<String>);
-
-impl LeakHook for Matched {
-    fn leaked(&mut self, sources: &[Source]) {
-        for source in sources {
-            let label = match source {
-                Source::Slot(slot) => match slot {
-                    CredentialSlot::EnvVar(_) => "env",
-                    CredentialSlot::GitCredentialHelper => "git-credential-helper",
-                    CredentialSlot::CargoCredentialProvider => "cargo-credential-provider",
-                    CredentialSlot::Netrc => "netrc",
-                    CredentialSlot::File(_) => "file",
-                    CredentialSlot::ImagePull => "image-pull",
-                },
-                Source::Label(label) => label,
-            };
-            if !self.0.iter().any(|l| l == label) {
-                self.0.push(label.to_owned());
-            }
-        }
+        },
     }
 }
 
@@ -776,43 +712,29 @@ mod tests {
         }
     }
 
-    fn file_credentials() -> LaunchCredentials {
-        let mut credentials = LaunchCredentials::new([7; 16]);
-        MaknaeSecretBytes::new(exact_copy(TOKEN_768.as_bytes()))
-            .unwrap()
-            .into_delivered()
-            .deliver_to(&mut credentials, CredentialSlot::file("token").unwrap())
-            .unwrap();
-        credentials
-    }
-
     #[test]
-    fn a_file_credential_releases_the_status_alone() {
-        let credentials = file_credentials();
-        assert_eq!(
-            shaping(&credentials, &redacted(permitted(INVOCATION))),
-            Shaping::FileCredential
-        );
-        assert_eq!(
-            shaping(
-                &LaunchCredentials::new([7; 16]),
-                &redacted(permitted(INVOCATION))
-            ),
-            Shaping::Redacted
-        );
-        assert_eq!(
-            shaping(&credentials, &permitted(INVOCATION)),
-            Shaping::FileCredential
-        );
-        let filter = credentials.value_filter().unwrap();
+    fn nothing_but_withheld_none_releases_the_output() {
         let id = InvocationId::parse_hex(INVOCATION).unwrap();
-        let got = Shaping::FileCredential.shape(id, 3, output(b"clean", b"e"), &filter);
+        for withheld in [
+            Withheld::FileCredential,
+            Withheld::StatusOnly,
+            Withheld::Credential(vec!["env".into()]),
+        ] {
+            assert_eq!(
+                shaped(id, 3, output(b"clean", b"e"), withheld.clone()),
+                ConfiguredOutcome::Exited {
+                    code: 3,
+                    released: None,
+                    meta: meta(6, 0, false, withheld),
+                }
+            );
+        }
         assert_eq!(
-            got,
+            shaped(id, 3, output(b"clean", b"e"), Withheld::None),
             ConfiguredOutcome::Exited {
                 code: 3,
-                released: None,
-                meta: meta(6, 0, false, Withheld::FileCredential),
+                released: Some(Zeroizing::new("clean\nstderr:\ne".into())),
+                meta: meta(6, 6, false, Withheld::None),
             }
         );
     }
@@ -868,33 +790,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_hook_names_each_slot_kind_once() {
-        let mut matched = Matched::default();
-        let env = |n: &str| Source::Slot(CredentialSlot::env_var(n).unwrap());
-        matched.leaked(&[
-            env("GH_TOKEN"),
-            env("GITHUB_TOKEN"),
-            Source::Slot(CredentialSlot::GitCredentialHelper),
-            Source::Slot(CredentialSlot::CargoCredentialProvider),
-            Source::Slot(CredentialSlot::Netrc),
-            Source::Slot(CredentialSlot::file("token").unwrap()),
-            Source::Slot(CredentialSlot::ImagePull),
-            Source::Label("proxy-basic"),
-        ]);
-        matched.leaked(&[Source::Label("proxy-basic"), env("GH_TOKEN")]);
+    const SHORT_LOGINS: &[(&str, &str)] = &[(FORGE_A, "s767tok")];
+
+    #[tokio::test]
+    async fn a_credential_too_short_to_screen_withholds_a_redacted_output() {
+        let stop = AtomicBool::new(false);
+        let mut fake = exits_with(3, output(b"x s767tok x", b""));
+        let mut own = OwnFake::knowing(SHORT_LOGINS);
+        let signed = redacted(own_forge(FORGE_A, &["env:GH_TOKEN"]));
+        let (got, diagnostics) = run_own(&mut fake, &mut own, signed, &stop).await;
         assert_eq!(
-            matched.0,
-            [
-                "env",
-                "git-credential-helper",
-                "cargo-credential-provider",
-                "netrc",
-                "file",
-                "image-pull",
-                "proxy-basic"
-            ]
+            got,
+            ConfiguredOutcome::Exited {
+                code: 3,
+                released: None,
+                meta: meta(11, 0, false, Withheld::StatusOnly),
+            }
         );
+        assert_eq!(
+            diagnostics,
+            ["maknae: a delivered credential is too short to screen for; the tool's output is withheld"]
+        );
+        let mut fake = exits_with(3, output(b"clean", b""));
+        let mut own = OwnFake::knowing(SHORT_LOGINS);
+        let signed = own_forge(FORGE_A, &["env:GH_TOKEN"]);
+        let (got, diagnostics) = run_own(&mut fake, &mut own, signed, &stop).await;
+        assert_eq!(withheld_of(&got), (&Withheld::StatusOnly, false));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     #[tokio::test]

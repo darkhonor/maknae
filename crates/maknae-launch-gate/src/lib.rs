@@ -5,6 +5,7 @@
 mod gate;
 mod records;
 pub mod report;
+pub mod shape;
 #[cfg(any(test, feature = "test-support"))]
 pub mod suite;
 

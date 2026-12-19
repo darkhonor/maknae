@@ -1171,7 +1171,11 @@ mod tests {
             CredentialSlot::ImagePull,
             b"pullSECRET00000000pull",
         );
-        assert_eq!(lc.value_filter().unwrap().skipped(), 1);
+        let f = lc.value_filter().unwrap();
+        assert_eq!((f.skipped(), f.too_short()), (1, 0));
+        deliver(&mut lc, CredentialSlot::Netrc, b"s767tok");
+        let f = lc.value_filter().unwrap();
+        assert_eq!((f.skipped(), f.too_short()), (2, 1));
     }
 
     #[test]
