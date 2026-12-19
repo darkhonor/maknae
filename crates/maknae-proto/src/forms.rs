@@ -101,6 +101,7 @@ pub enum Unofferable {
     Name,
     KernelTool,
     Field,
+    Slot,
 }
 
 /// Whether a menu form can be offered and called. The kernel's menu filter and the
@@ -112,7 +113,28 @@ pub fn offerable(form: &Form) -> Result<FormRef, Unofferable> {
     if crate::tool::KernelTool::from_entry(&form.name).is_some() {
         return Err(Unofferable::KernelTool);
     }
-    FormRef::of(form).ok_or(Unofferable::Field)
+    let r = FormRef::of(form).ok_or(Unofferable::Field)?;
+    match slots_ok(form, r.argv) {
+        true => Ok(r),
+        false => Err(Unofferable::Slot),
+    }
+}
+
+/// Each slot name once, read by the deputy as its kind: an argv form's one slot is `argv`, and
+/// `binding` is only ever a shape form's binding slot.
+fn slots_ok(form: &Form, argv: bool) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let named = |s: &FormSlot| match (&s.kind, argv) {
+        (FormSlotKind::Argv, true) => s.name == crate::tool::ARGV_SLOT,
+        (FormSlotKind::Binding, false) => s.name == BINDING_FORM_SLOT,
+        (FormSlotKind::Text | FormSlotKind::Enum(_), false) => s.name != BINDING_FORM_SLOT,
+        (FormSlotKind::Argv, false)
+        | (FormSlotKind::Binding | FormSlotKind::Text | FormSlotKind::Enum(_), true) => false,
+    };
+    form.slots
+        .iter()
+        .all(|s| seen.insert(s.name.as_str()) && named(s))
+        && (!argv || form.slots.len() == 1)
 }
 
 /// `^[a-z0-9_-]{1,64}$`, the function-name rule every provider accepts.
@@ -312,6 +334,90 @@ mod tests {
                 ("kernel name", Some(Unofferable::KernelTool)),
                 ("menu tool", Some(Unofferable::KernelTool)),
                 ("web tool", Some(Unofferable::KernelTool)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_form_is_offerable_only_when_its_slots_read_as_the_deputy_reads_them() {
+        let slot = |name: &str, kind: FormSlotKind| FormSlot {
+            name: name.into(),
+            kind,
+            required: true,
+            description: "d".into(),
+        };
+        let argv = || slot(crate::tool::ARGV_SLOT, FormSlotKind::Argv);
+        let binding = || slot(BINDING_FORM_SLOT, FormSlotKind::Binding);
+        let text = |name: &str| slot(name, FormSlotKind::Text);
+        let of = |shape: &str, slots: Vec<FormSlot>| {
+            let mut f = form("gh__x", "");
+            f.shape = shape.into();
+            f.slots = slots;
+            offerable(&f).err()
+        };
+        let argv_shape = crate::tool::ARGV_SHAPE;
+        let rows: Vec<(&str, Option<Unofferable>)> = vec![
+            ("shape", of("issue.edit", vec![text("state")])),
+            (
+                "shape, bound",
+                of("issue.edit", vec![text("state"), binding()]),
+            ),
+            ("argv", of(argv_shape, vec![argv()])),
+            (
+                "enum named binding",
+                of(
+                    "issue.edit",
+                    vec![slot(
+                        BINDING_FORM_SLOT,
+                        FormSlotKind::Enum(vec!["a".into()]),
+                    )],
+                ),
+            ),
+            (
+                "text named binding",
+                of("issue.edit", vec![text(BINDING_FORM_SLOT)]),
+            ),
+            (
+                "text named binding, bound",
+                of("issue.edit", vec![text(BINDING_FORM_SLOT), binding()]),
+            ),
+            (
+                "repeated",
+                of("issue.edit", vec![text("state"), text("state")]),
+            ),
+            (
+                "binding misnamed",
+                of("issue.edit", vec![slot("which", FormSlotKind::Binding)]),
+            ),
+            ("argv in a shape", of("issue.edit", vec![argv()])),
+            (
+                "argv misnamed",
+                of(argv_shape, vec![slot("args", FormSlotKind::Argv)]),
+            ),
+            ("argv, bound", of(argv_shape, vec![argv(), binding()])),
+            (
+                "argv with text",
+                of(argv_shape, vec![argv(), text("state")]),
+            ),
+            ("argv without argv", of(argv_shape, vec![])),
+        ];
+        let refused = Some(Unofferable::Slot);
+        assert_eq!(
+            rows,
+            vec![
+                ("shape", None),
+                ("shape, bound", None),
+                ("argv", None),
+                ("enum named binding", refused),
+                ("text named binding", refused),
+                ("text named binding, bound", refused),
+                ("repeated", refused),
+                ("binding misnamed", refused),
+                ("argv in a shape", refused),
+                ("argv misnamed", refused),
+                ("argv, bound", refused),
+                ("argv with text", refused),
+                ("argv without argv", refused),
             ]
         );
     }

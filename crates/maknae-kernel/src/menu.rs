@@ -15,6 +15,7 @@ pub enum DropCause {
     Name,
     Collision,
     Field,
+    Slot,
     Cap,
     Binding,
 }
@@ -25,6 +26,7 @@ impl DropCause {
             Self::Name => "name",
             Self::Collision => "collision",
             Self::Field => "field",
+            Self::Slot => "slot",
             Self::Cap => "cap",
             Self::Binding => "binding",
         }
@@ -221,6 +223,7 @@ fn menu_of(input: &CatalogInput, loaded: &[String]) -> Menu {
             Err(Unofferable::Name) => DropCause::Name,
             Err(Unofferable::KernelTool) => DropCause::Collision,
             Err(Unofferable::Field) => DropCause::Field,
+            Err(Unofferable::Slot) => DropCause::Slot,
         };
         dropped.push(Dropped {
             form: f.name.clone(),
@@ -735,6 +738,42 @@ mod tests {
             "{:?}",
             listing(&cat, &none())
         );
+    }
+
+    #[test]
+    fn a_shape_slot_named_binding_drops_its_form_bound_or_not() {
+        let edit = || {
+            shape(
+                "issue.edit",
+                vec![slot(maknae_proto::forms::BINDING_FORM_SLOT, &[])],
+            )
+        };
+        let mut unbound = entry("plain");
+        unbound.shapes = vec![("gh".into(), vec![edit(), shape("pr.view", vec![])])];
+        let mut bound = entry("site");
+        bound.binds = vec!["git".into()];
+        bound.shapes = vec![("gh".into(), vec![edit(), shape("pr.view", vec![])])];
+        let cat = catalog(vec![unbound, bound]);
+        let menu = menu_for(&cat, &loaded(&["plain", "site"]), &git());
+        assert_eq!(names(&menu), ["plain__pr_view", "site__pr_view"]);
+        assert_eq!(
+            menu.dropped,
+            [
+                Dropped {
+                    form: "plain__issue_edit".into(),
+                    cause: DropCause::Slot,
+                },
+                Dropped {
+                    form: "site__issue_edit".into(),
+                    cause: DropCause::Slot,
+                },
+            ]
+        );
+        assert_eq!(DropCause::Slot.as_str(), "slot");
+        let Load::Offered { forms, .. } = load(&cat, &[], "site", &git()) else {
+            panic!("site is granted and bound")
+        };
+        assert_eq!(forms, ["site__pr_view"]);
     }
 
     #[test]
