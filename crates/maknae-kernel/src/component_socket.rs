@@ -770,6 +770,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_report_that_cannot_be_decided_is_denied_unavailable_and_not_seen() {
+        let f = fixture();
+        f.ledger
+            .insert(inv(5), entry(nobody(), GrantStamp::Client), at(1_000));
+        for _ in 0..crate::blocking_guard::BLOCKING_BREAKER_MAX_IN_FLIGHT {
+            f.channel
+                .deciding
+                .lock()
+                .await
+                .begin_attempt_at(std::time::Instant::now());
+        }
+        for seq in [1, 2] {
+            let r = answered(&f, Peer::Helper(nobody()), &confine(seq, inv(5))).await;
+            assert_eq!(
+                (r.result, r.reason.as_str(), r.posture),
+                ("deny", UNDECIDABLE, "unavailable"),
+                "{r:?}"
+            );
+            assert!(r.audit.bound && !r.audit.decided);
+            assert_eq!(r.audit.launch_uid, Some(nobody()));
+            assert_eq!((r.role, r.rule), (None, None));
+            assert_eq!(r.conversation.as_deref(), Some("sentinel-848-conversation"));
+            assert_eq!(r.seen, None, "an undecided report is answered again");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_socket_peer_is_this_process() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let (uid, context) = peer_of_socket()(&ours).unwrap();
+        assert_eq!(uid, nix::unistd::geteuid().as_raw());
+        assert_eq!(
+            context.unwrap(),
+            maknae_io::peer_identity::peer_security_context(&ours).unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn a_report_from_an_agents_helper_is_decided_with_the_stored_stamp() {
         let f = fixture();
         let agent = maknae_config::AgentId::parse("hobi").unwrap();
