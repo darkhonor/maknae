@@ -656,7 +656,8 @@ impl Runner {
 
 impl Launch {
     /// After exit 122, the reason `maknae-confine` wrote to the status file; an empty file, one
-    /// over [`STATUS_READ_MAX`], or no status channel is the tool's own exit.
+    /// over [`STATUS_READ_MAX`], one that cannot be read, or no status channel is the tool's own
+    /// exit.
     fn confine_refusal(&mut self) -> Option<TargetError> {
         if !self.layout.status {
             return None;
@@ -677,7 +678,11 @@ impl Launch {
             }
             Ok(head) => ReportText::scrub(head.strip_suffix(b"\n").unwrap_or(&head)),
             Err(e) => {
-                ReportText::scrub(format!("the confine status cannot be read: {e}").as_bytes())
+                (self.say)(&format!(
+                    "maknae-launch: launch {}: its confine status cannot be read ({e}); read as the tool's own exit",
+                    self.podman.name.trim_start_matches("maknae-")
+                ));
+                return None;
             }
         };
         Some(TargetError::Confine { reason })
@@ -3712,21 +3717,33 @@ mod tests {
             "only exit 122 reads the status"
         );
         b.assert_ended();
-        let b = bench();
+        let mut b = bench();
+        b.id = 94;
         let r = b.request(&[], false);
         let mut running = b.start(&r).await.unwrap();
         std::fs::remove_file(b.dir().join(STATUS_FILE)).unwrap();
         *b.state.lock().unwrap() = "exited false 122\n";
-        let Err(TargetError::Confine { reason }) = running.wait().await else {
-            panic!("an unreadable status after exit 122 is a confine refusal");
-        };
-        assert!(
-            reason
-                .as_str()
-                .starts_with("the confine status cannot be read: "),
-            "{reason:?}"
+        assert_eq!(
+            running.wait().await,
+            Ok(122),
+            "an unreadable status after exit 122 is the tool's own exit"
         );
         b.assert_ended();
+        let hex = b.hex();
+        let said: Vec<String> = SAID
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains(&hex))
+            .cloned()
+            .collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with(&format!(
+                "maknae-launch: launch {hex}: its confine status cannot be read ("
+            )) && said[0].ends_with("); read as the tool's own exit"),
+            "{said:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
