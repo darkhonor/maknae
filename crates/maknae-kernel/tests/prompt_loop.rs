@@ -990,6 +990,7 @@ async fn non_text_content_and_a_bad_conversation_id_are_refused_before_any_decis
                         reasoning: None,
                         content: vec![],
                         tool_calls: vec![ProposedToolCall {
+                            form: None,
                             name: "read_file".into(),
                             call_id: "c1".into(),
                             arguments: SecretText::from(maknae_io::Zeroizing::new(
@@ -1850,6 +1851,7 @@ async fn a_reply_over_the_cap_only_because_of_its_reasoning_is_delivered_without
 
 fn plain_call(name: &str, id: &str) -> ProposedToolCall {
     ProposedToolCall {
+        form: None,
         name: name.into(),
         call_id: id.into(),
         arguments: SecretText::from(maknae_io::Zeroizing::new("{}".into())),
@@ -1859,6 +1861,7 @@ fn plain_call(name: &str, id: &str) -> ProposedToolCall {
 
 fn stub_call(name: &str, id: &str, bytes: u64) -> ProposedToolCall {
     ProposedToolCall {
+        form: None,
         name: name.into(),
         call_id: id.into(),
         arguments: SecretText::from(maknae_io::Zeroizing::new(String::new())),

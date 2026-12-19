@@ -258,17 +258,7 @@ pub async fn fulfil<O: KeyOpener>(
         .await
         .map_err(FulfilError::Open)?;
 
-    // #264: the trusted preamble and the baseline tool definitions. Both are
-    // compiled into `maknae-llm` from reviewable text files under its
-    // `prompt/` directory; this deputy holds neither of them and decides
-    // nothing about them -- it cannot build a provider request without them
-    // because this is the only construction site in production (tests build
-    // their own), and the preamble is applied
-    // here rather than by the client, which has no system-role field at all.
-    let advertised = maknae_llm::advertise(&maknae_llm::catalog(req.web_tools));
-    // DERIVED, never passed in: what a reply may name is exactly what was
-    // advertised. Tracking the two separately is how a model gets refused for
-    // a tool we published, or accepted for one we never offered.
+    let advertised = maknae_llm::advertise(&maknae_llm::catalog(req.web_tools, &req.menu));
     let offered = maknae_llm::offered_names(&advertised);
     let chat = maknae_llm::ChatRequest {
         model: &req.model,
@@ -809,6 +799,7 @@ mod tests {
                 reasoning: None,
                 content: vec![],
                 tool_calls: vec![maknae_proto::ProposedToolCall {
+                    form: None,
                     name: "read_file".into(),
                     call_id: "c1".into(),
                     arguments: maknae_proto::SecretText::from(zeroize::Zeroizing::new(
@@ -1177,6 +1168,7 @@ mod tests {
             maknae_proto::Turn::Assistant {
                 content: vec![],
                 tool_calls: vec![maknae_proto::ProposedToolCall {
+                    form: None,
                     name: "read_file".into(),
                     call_id: "c1".into(),
                     arguments: maknae_proto::SecretText::from(zeroize::Zeroizing::new(
@@ -1231,6 +1223,7 @@ mod tests {
                 content: vec![],
                 tool_calls: vec![
                     maknae_proto::ProposedToolCall {
+                        form: None,
                         name: "write_file".into(),
                         call_id: "c1".into(),
                         arguments: args(""),
@@ -1239,6 +1232,7 @@ mod tests {
                         }),
                     },
                     maknae_proto::ProposedToolCall {
+                        form: None,
                         name: "read_file".into(),
                         call_id: "c2".into(),
                         arguments: args(r#"{"path":"SENTINEL-426-a"}"#),
@@ -1331,15 +1325,15 @@ mod tests {
             runs.push((r, h.await.unwrap()));
         }
         for (r, sent) in &runs[..2] {
-            assert!(
-                matches!(
-                    r,
-                    Err(FulfilError::Unusable {
-                        defect: maknae_proto::ReplyDefect::UnknownTool,
-                        ..
-                    })
+            let Ok(EgressFrameReply::Reply(reply)) = r else {
+                panic!("{r:?}");
+            };
+            assert_eq!(
+                (
+                    reply.tool_calls[0].name.as_str(),
+                    reply.tool_calls[0].refused
                 ),
-                "{r:?}"
+                ("web_fetch", Some(maknae_proto::CallRefusal::NotOffered))
             );
             assert!(!sent.contains("\"web_fetch\""), "sent:\n{sent}");
         }
@@ -1351,6 +1345,109 @@ mod tests {
         assert_eq!(reply.tool_calls[0].name, "web_fetch");
         assert!(sent.contains("\"web_fetch\""), "sent:\n{sent}");
         assert!(!sent.contains("\"web_search\""), "sent:\n{sent}");
+    }
+
+    fn gh_form() -> maknae_proto::forms::Form {
+        maknae_proto::forms::Form {
+            name: "gh__issue_list".into(),
+            entry: "gh".into(),
+            program: Some("gh".into()),
+            shape: "issue.list".into(),
+            description: "Lists issues.".into(),
+            slots: vec![],
+            credential_provided: false,
+        }
+    }
+
+    async fn form_call_against(
+        f: maknae_proto::EgressFrameRequest,
+    ) -> (maknae_proto::PromptReply, String) {
+        const FORM_CALL: &str = r#"{"choices":[{"message":{"tool_calls":[
+            {"id":"c9","function":{"name":"gh__issue_list","arguments":"{\"state\":\"open\"}"}}]}}]}"#;
+        fips();
+        let (url, h) = provider("200 OK", FORM_CALL).await;
+        let f = maknae_proto::EgressFrameRequest { endpoint: url, ..f };
+        let b = bounds();
+        let admitted = crate::handle::decide(&f, &b).unwrap();
+        let r = fulfil(
+            &admitted,
+            &Fixed("sk-test-not-real"),
+            CallBounds::default(),
+            &mut |_| {},
+        )
+        .await;
+        let Ok(EgressFrameReply::Reply(reply)) = r else {
+            panic!("{r:?}");
+        };
+        (reply, h.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_form_on_the_menu_is_offered_and_its_call_carries_the_form_ref() {
+        let mut f = frame();
+        f.menu = maknae_proto::forms::MenuFrame {
+            index: vec![maknae_proto::forms::IndexLine::Entry("gh".into())],
+            forms: vec![gh_form()],
+        };
+        let (reply, sent) = form_call_against(f).await;
+        assert!(sent.contains("\"gh__issue_list\""), "sent:\n{sent}");
+        assert!(sent.contains("Granted: gh."), "sent:\n{sent}");
+        let call = &reply.tool_calls[0];
+        assert_eq!(call.name, "gh__issue_list");
+        assert_eq!(call.arguments.expose(), r#"{"state":"open"}"#);
+        assert_eq!(
+            call.form,
+            Some(maknae_proto::forms::FormRef {
+                entry: "gh".into(),
+                program: "gh".into(),
+                shape: "issue.list".into(),
+                argv: false,
+            })
+        );
+        assert_eq!(call.refused, None);
+    }
+
+    #[tokio::test]
+    async fn the_front_end_cannot_add_a_form() {
+        let echoed = maknae_proto::ProposedToolCall {
+            name: "gh__issue_list".into(),
+            call_id: "c1".into(),
+            arguments: maknae_proto::SecretText::from(Zeroizing::new("{}".into())),
+            refused: None,
+            form: maknae_proto::forms::FormRef::of(&gh_form()),
+        };
+        let mut f = frame();
+        f.turns.extend([
+            maknae_proto::Turn::Assistant {
+                content: vec![],
+                tool_calls: vec![echoed],
+                reasoning: None,
+            },
+            maknae_proto::Turn::Tool {
+                call_id: "c1".into(),
+                content: vec![txt("listed")],
+                launch: None,
+            },
+        ]);
+        let (reply, sent) = form_call_against(f).await;
+        let tools = sent
+            .split("\"tools\"")
+            .nth(1)
+            .expect("tools on the request");
+        assert!(
+            !tools.contains("\"name\":\"gh__issue_list\""),
+            "sent:\n{sent}"
+        );
+        let call = &reply.tool_calls[0];
+        assert_eq!(
+            (call.name.as_str(), call.refused, &call.form),
+            (
+                "gh__issue_list",
+                Some(maknae_proto::CallRefusal::NotOffered),
+                &None
+            )
+        );
+        assert!(call.arguments.expose().is_empty());
     }
 
     #[tokio::test]

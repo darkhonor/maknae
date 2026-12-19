@@ -9,11 +9,11 @@ use crate::send::{send_stamped, send_via, write_request, Carry, SendFailure, Sen
 use maknae_agent::call::{ConfiguredCall, ConfiguredForm};
 use maknae_agent::plane::{
     ConfiguredOutcome, DeleteOutcome, ListOutcome, MkdirOutcome, OpenScope, Opened, Plane,
-    PlaneError, ReadBasis, ReadOutcome, StatOutcome, WebOutcome, WriteOutcome,
+    PlaneError, ReadBasis, ReadOutcome, StatOutcome, ToolFormsOutcome, WebOutcome, WriteOutcome,
 };
 use maknae_agent::wire::{
-    check_for, close_outcome, list_outcome, open_outcome, prompt_outcome, read_outcome,
-    stat_outcome, write_outcome, WireOutcome,
+    check_for, close_outcome, forms_outcome, list_outcome, open_outcome, prompt_outcome,
+    read_outcome, stat_outcome, write_outcome, WireOutcome,
 };
 use maknae_config::AgentId;
 use maknae_config::TransportConfig;
@@ -933,6 +933,23 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> Plane for LoopPlane<K,
         self.removed(path, recursive, Some(conversation), Carry::ToolInvoke)
             .await
             .into()
+    }
+    async fn tool_forms(&mut self, conversation: &str, entry: Option<&str>) -> ToolFormsOutcome {
+        let diagnostics = &mut self.diagnostics;
+        forms_outcome(
+            self.link
+                .invoke(
+                    Verb::ToolForms {
+                        entry: entry.map(str::to_string),
+                        conversation: Some(conversation.to_string()),
+                    },
+                    None,
+                    crate::mutation::WriteCheck::Unchecked,
+                    &mut |l| diagnostics.push(l),
+                )
+                .await
+                .map(WireOutcome::from),
+        )
     }
     async fn web_fetch(&mut self, conversation: &str, url: &str, stop: &AtomicBool) -> WebOutcome {
         let verb = Verb::WebFetch {
@@ -1930,7 +1947,7 @@ mod tests {
                 "for LoopPlane"
             ))
             .unwrap()..];
-        assert_eq!(body.matches(concat!("diagnostics", ".push(l)")).count(), 6);
+        assert_eq!(body.matches(concat!("diagnostics", ".push(l)")).count(), 7);
         assert!(body.contains(concat!(
             "fn take_diagnostics(&mut self) -> Vec<String> {\n",
             "        std::mem::take(&mut self.diagnostics)"

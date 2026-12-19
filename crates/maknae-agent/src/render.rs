@@ -50,6 +50,7 @@ pub enum ToolOutcome {
     BadCall(String),
     TaskAgent(TaskAgentOutcome),
     Configured(ConfiguredOutcome),
+    ToolForms(crate::plane::ToolFormsOutcome),
 }
 
 /// Redacting, by hand — the crate convention (`call.rs`'s `ToolRequest`,
@@ -95,6 +96,7 @@ impl std::fmt::Debug for ToolOutcome {
             ToolOutcome::BadCall(why) => f.debug_tuple("BadCall").field(why).finish(),
             ToolOutcome::TaskAgent(got) => f.debug_tuple("TaskAgent").field(got).finish(),
             ToolOutcome::Configured(got) => f.debug_tuple("Configured").field(got).finish(),
+            ToolOutcome::ToolForms(got) => f.debug_tuple("ToolForms").field(got).finish(),
         }
     }
 }
@@ -558,6 +560,12 @@ pub fn render(outcome: &ToolOutcome, steps_remaining: u32) -> Zeroizing<String> 
         }
         ToolOutcome::Configured(ConfiguredOutcome::NotStarted(code)) => {
             Zeroizing::new(format!("the tool did not start ({})", code.as_str()))
+        }
+        ToolOutcome::ToolForms(crate::plane::ToolFormsOutcome::Reply(reply)) => {
+            Zeroizing::new(reply.text())
+        }
+        ToolOutcome::ToolForms(crate::plane::ToolFormsOutcome::Unavailable) => {
+            Zeroizing::new(UNAVAILABLE.to_string())
         }
     };
     // The live step count rides HERE, in per-turn content — never in the

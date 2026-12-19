@@ -1366,6 +1366,61 @@ mod tests {
         r
     }
 
+    fn widest_menu() -> maknae_proto::forms::MenuFrame {
+        use maknae_proto::forms::{
+            menu_encoded_len, menu_is_acceptable, Form, FormSlot, FormSlotKind, IndexLine,
+            MenuFrame, MENU_BYTES_MAX, MENU_FORMS_MAX,
+        };
+        let form = |i: usize, description: String| Form {
+            name: format!("e{i}__f"),
+            entry: format!("e{i}"),
+            program: Some("p".into()),
+            shape: "s".into(),
+            description,
+            slots: vec![FormSlot {
+                name: "a".into(),
+                kind: FormSlotKind::Text,
+                required: true,
+                description: "A.".into(),
+            }],
+            credential_provided: false,
+        };
+        let mut menu = MenuFrame {
+            index: vec![IndexLine::Entry("e0".into())],
+            forms: (0..MENU_FORMS_MAX)
+                .map(|i| form(i, String::new()))
+                .collect(),
+        };
+        let per = (MENU_BYTES_MAX - menu_encoded_len(&menu)) / MENU_FORMS_MAX - 2;
+        for f in &mut menu.forms {
+            f.description = "d".repeat(per);
+        }
+        let short = MENU_BYTES_MAX - menu_encoded_len(&menu);
+        menu.forms[0].description.push_str(&"d".repeat(short));
+        assert_eq!(menu_encoded_len(&menu), MENU_BYTES_MAX);
+        assert!(menu_is_acceptable(&menu));
+        menu
+    }
+
+    #[test]
+    fn a_full_menu_and_the_largest_prompt_fit_the_request_frame() {
+        let mut r = req();
+        r.menu = widest_menu();
+        r.turns = vec![turn_of(maknae_proto::prompt_request_cap(
+            maknae_config::PROMPT_MAX_CEILING,
+        ))];
+        let len = tagged_len(&r);
+        assert!(
+            len <= crate::egress::EGRESS_MAX_REQUEST_FRAME_BYTES,
+            "{len} over {}",
+            crate::egress::EGRESS_MAX_REQUEST_FRAME_BYTES
+        );
+        r.turns = vec![turn_of(1)];
+        let menu_only = tagged_len(&r);
+        r.menu = maknae_proto::forms::MenuFrame::default();
+        assert!(menu_only - tagged_len(&r) >= maknae_proto::forms::MENU_BYTES_MAX - 16);
+    }
+
     #[test]
     fn the_cap_counts_the_tagged_frame() {
         let cap = crate::egress::EGRESS_MAX_REQUEST_FRAME_BYTES;

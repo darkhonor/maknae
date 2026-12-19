@@ -328,6 +328,7 @@ mod tests {
     }
     fn call(id: &str, name: &str, args: &str) -> ProposedToolCall {
         ProposedToolCall {
+            form: None,
             name: name.into(),
             call_id: id.into(),
             arguments: SecretText::from(Zeroizing::new(args.into())),
@@ -402,6 +403,9 @@ mod tests {
         }
     }
     impl Plane for Fake {
+        async fn tool_forms(&mut self, _: &str, _: Option<&str>) -> crate::plane::ToolFormsOutcome {
+            crate::plane::ToolFormsOutcome::Unavailable
+        }
         async fn web_fetch(
             &mut self,
             _: &str,
@@ -630,7 +634,7 @@ mod tests {
             "c",
             &"q".repeat(1_700),
             budget(),
-            ContextBudget::new(3_832, None).unwrap(),
+            ContextBudget::new(4_408, None).unwrap(),
             None,
         );
         let mut p = fake(vec![answer("one"), answer("two")]);

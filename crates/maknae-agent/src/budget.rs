@@ -11,7 +11,7 @@ pub struct ContextBudget {
 
 impl ContextBudget {
     /// `context_tokens` ≤ `MAX_CONTEXT_TOKENS`, `output_tokens` in `1..context_tokens`, and
-    /// the prompt budget must exceed `PREAMBLE_ALLOWANCE_TOKENS`, so the floor is 3,137.
+    /// the prompt budget must exceed `PREAMBLE_ALLOWANCE_TOKENS`, so the floor is 3,713.
     pub fn new(context_tokens: u64, output_tokens: Option<u64>) -> Result<Self, String> {
         if context_tokens > MAX_CONTEXT_TOKENS {
             return Err(format!(
@@ -66,6 +66,8 @@ pub struct Meter {
     budget: ContextBudget,
     first: Option<(u64, u64)>,
     last: Option<(u64, u64)>,
+    menu: u64,
+    menu_at_last: u64,
     warned_80: bool,
     warned_95: bool,
 }
@@ -76,9 +78,17 @@ impl Meter {
             budget,
             first: None,
             last: None,
+            menu: 0,
+            menu_at_last: 0,
             warned_80: false,
             warned_95: false,
         }
+    }
+
+    /// The kernel's size of the forms the next turn carries (#764 ruling 26): from every
+    /// `session.prompt` reply and every `tool_forms` reply.
+    pub fn menu(&mut self, menu_bytes: u32) {
+        self.menu = u64::from(menu_bytes);
     }
 
     pub fn record(&mut self, bytes_sent: u64, usage: Option<Usage>) {
@@ -88,6 +98,7 @@ impl Meter {
         let m = (bytes_sent, u.prompt_tokens.min(MAX_CONTEXT_TOKENS));
         self.first.get_or_insert(m);
         self.last = Some(m);
+        self.menu_at_last = self.menu;
     }
 
     fn ratio(&self) -> u128 {
@@ -102,12 +113,18 @@ impl Meter {
 
     /// A measured projection never falls below the bytes at the default ratio,
     /// so a provider that under-reports usage cannot switch the meter off.
+    /// The menu counts at three bytes a token, and a measured usage already holds the
+    /// menu it was measured with, so only the growth since is added to it.
     fn projected(&self, bytes: u64) -> (u128, bool) {
-        let floor = u128::from(bytes).div_ceil(u128::from(DEFAULT_BYTES_PER_TOKEN));
+        let menu = |b: u64| u128::from(b).div_ceil(3);
+        let floor =
+            u128::from(bytes).div_ceil(u128::from(DEFAULT_BYTES_PER_TOKEN)) + menu(self.menu);
         match self.last {
             Some((bl, tl)) => (
-                (u128::from(tl) + u128::from(bytes.saturating_sub(bl)).div_ceil(self.ratio()))
-                    .max(floor),
+                (u128::from(tl)
+                    + u128::from(bytes.saturating_sub(bl)).div_ceil(self.ratio())
+                    + menu(self.menu.saturating_sub(self.menu_at_last)))
+                .max(floor),
                 false,
             ),
             None => (u128::from(PREAMBLE_ALLOWANCE_TOKENS) + floor, true),
@@ -167,28 +184,75 @@ mod tests {
 
     #[test]
     fn a_context_budget_is_validated() {
+        assert_eq!(PREAMBLE_ALLOWANCE_TOKENS, 3_712);
         assert!(ContextBudget::new(1_023, None).is_err());
         assert!(ContextBudget::new(PREAMBLE_ALLOWANCE_TOKENS, None).is_err());
         let b = ContextBudget::new(PREAMBLE_ALLOWANCE_TOKENS + 1, None).unwrap();
         assert_eq!(
             (b.context_tokens(), b.output_tokens(), b.prompt_budget()),
-            (3_137, None, 3_137)
+            (3_713, None, 3_713)
         );
         assert!(ContextBudget::new(MAX_CONTEXT_TOKENS, None).is_ok());
         assert!(ContextBudget::new(MAX_CONTEXT_TOKENS + 1, None).is_err());
-        assert!(ContextBudget::new(4_096, Some(4_096)).is_err());
-        assert!(ContextBudget::new(4_096, Some(5_000)).is_err());
-        assert!(ContextBudget::new(4_096, Some(0)).is_err());
-        assert!(ContextBudget::new(4_096, Some(2_600)).is_err());
-        assert!(ContextBudget::new(4_096, Some(2_000)).is_err());
-        assert!(ContextBudget::new(4_096, Some(1_000)).is_err());
-        let o = ContextBudget::new(4_096, Some(900)).unwrap();
+        assert!(ContextBudget::new(5_000, Some(5_000)).is_err());
+        assert!(ContextBudget::new(5_000, Some(6_000)).is_err());
+        assert!(ContextBudget::new(5_000, Some(0)).is_err());
+        assert!(ContextBudget::new(5_000, Some(1_288)).is_err());
+        assert!(ContextBudget::new(5_000, Some(2_000)).is_err());
+        let o = ContextBudget::new(5_000, Some(900)).unwrap();
         assert_eq!(
             (o.context_tokens(), o.output_tokens(), o.prompt_budget()),
-            (4_096, Some(900), 3_196)
+            (5_000, Some(900), 4_100)
         );
-        let edge = ContextBudget::new(4_096, Some(4_096 - 3_137)).unwrap();
-        assert_eq!(edge.prompt_budget(), 3_137);
+        let edge = ContextBudget::new(5_000, Some(5_000 - 3_713)).unwrap();
+        assert_eq!(edge.prompt_budget(), 3_713);
+    }
+
+    #[test]
+    fn the_menu_counts_at_three_bytes_a_token_and_only_its_growth_after_a_measurement() {
+        let mut m = meter(10_000, None);
+        m.menu(3 * 6_000);
+        assert_eq!(
+            m.gate(4 * 288),
+            Gate::Send(Some(Notice {
+                percent: 100,
+                tokens: 10_000,
+                budget: 10_000,
+                estimated: true
+            }))
+        );
+        assert_eq!(m.gate(4 * 289), Gate::Stop);
+        let mut m = meter(10_000, None);
+        m.menu(3 * 6_000 - 2);
+        assert_eq!(
+            warns(m.gate(4 * 288)),
+            Some((100, 10_000, true)),
+            "a partial token rounds up"
+        );
+
+        let mut m = meter(10_000, None);
+        m.menu(3 * 1_000);
+        measured(&mut m, 4_000, 5_000);
+        assert_eq!(
+            m.gate(4_000),
+            Gate::Send(None),
+            "the measured usage already holds the menu"
+        );
+        m.menu(3 * 4_000);
+        assert_eq!(warns(m.gate(4_000)), Some((80, 8_000, false)));
+        m.menu(3 * 6_000);
+        assert_eq!(warns(m.gate(4_000)), Some((100, 10_000, false)));
+        m.menu(3 * 6_001);
+        assert_eq!(m.gate(4_000), Gate::Stop);
+
+        let mut m = meter(10_000, None);
+        m.menu(3 * 9_000);
+        measured(&mut m, 0, 1);
+        assert_eq!(
+            warns(m.gate(4 * 999)),
+            Some((99, 9_999, false)),
+            "a low measurement cannot hide the menu from the floor"
+        );
     }
 
     #[test]
@@ -349,7 +413,7 @@ mod tests {
     fn a_provider_without_usage_is_estimated_throughout() {
         let mut m = meter(10_000, None);
         m.record(40_000, None);
-        assert_eq!(warns(m.gate(4 * 6_552)), Some((96, 9_688, true)));
+        assert_eq!(warns(m.gate(4 * 5_976)), Some((96, 9_688, true)));
     }
 
     #[test]
@@ -368,7 +432,7 @@ mod tests {
         assert_eq!(m.gate(u64::MAX), Gate::Stop);
         let mut z = meter(10_000, None);
         measured(&mut z, 100, 0);
-        assert_eq!(warns(z.gate(4 * 6_552)), Some((96, 9_688, true)));
+        assert_eq!(warns(z.gate(4 * 5_976)), Some((96, 9_688, true)));
         let mut f = meter(10_000, None);
         measured(&mut f, 100, 1_000);
         measured(&mut f, 5, 2_000);

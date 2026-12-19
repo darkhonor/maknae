@@ -439,6 +439,13 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> Plane for Tool<'_, P, C> {
             .configured(conversation, Some(Path::new(self.cwd)), stop, call)
             .await
     }
+    async fn tool_forms(
+        &mut self,
+        conversation: &str,
+        entry: Option<&str>,
+    ) -> crate::plane::ToolFormsOutcome {
+        self.plane.tool_forms(conversation, entry).await
+    }
     async fn web_fetch(
         &mut self,
         conversation: &str,
@@ -1330,6 +1337,9 @@ mod tests {
     }
 
     impl Plane for Fake {
+        async fn tool_forms(&mut self, _: &str, _: Option<&str>) -> crate::plane::ToolFormsOutcome {
+            crate::plane::ToolFormsOutcome::Unavailable
+        }
         async fn web_fetch(
             &mut self,
             _: &str,
@@ -1683,6 +1693,7 @@ mod tests {
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![ProposedToolCall {
+                form: None,
                 name: name.into(),
                 call_id: call_id.into(),
                 arguments: st(arguments),

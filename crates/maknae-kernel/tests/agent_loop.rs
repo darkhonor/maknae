@@ -56,6 +56,7 @@ fn text(s: &str) -> ContentBlock {
 }
 fn call(id: &str, name: &str, args: &str) -> ProposedToolCall {
     ProposedToolCall {
+        form: None,
         name: name.into(),
         call_id: id.into(),
         arguments: SecretText::from(Zeroizing::new(args.into())),
@@ -161,6 +162,22 @@ impl FixturePlane {
     }
 }
 impl Plane for FixturePlane {
+    async fn tool_forms(
+        &mut self,
+        conversation: &str,
+        entry: Option<&str>,
+    ) -> maknae_agent::plane::ToolFormsOutcome {
+        let verb = Verb::ToolForms {
+            entry: entry.map(str::to_string),
+            conversation: Some(conversation.into()),
+        };
+        match self.verb(verb, None).await.result {
+            RespResult::Ok(Payload::ToolForms(r)) => {
+                maknae_agent::plane::ToolFormsOutcome::Reply(r)
+            }
+            _ => maknae_agent::plane::ToolFormsOutcome::Unavailable,
+        }
+    }
     async fn web_fetch(
         &mut self,
         _: &str,
@@ -1961,6 +1978,7 @@ async fn an_over_bound_write_is_a_tool_error_its_sibling_read_runs_and_the_trail
     std::fs::write(&target, "SENTINEL-426-body").unwrap();
     let egress = Arc::new(Scripted::default());
     let stub = ProposedToolCall {
+        form: None,
         name: "write_file".into(),
         call_id: "c1".into(),
         arguments: SecretText::from(Zeroizing::new(String::new())),

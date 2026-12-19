@@ -132,6 +132,7 @@ struct Model {
     agent: &'static str,
     replies: Mutex<VecDeque<Result<PromptReply, maknae_kernel::EgressFailure>>>,
     seen: Mutex<Vec<Vec<Turn>>>,
+    menus: Mutex<Vec<maknae_proto::forms::MenuFrame>>,
     on_prompt: Mutex<Option<Hook<usize>>>,
     deadline: Option<Duration>,
 }
@@ -178,6 +179,7 @@ impl maknae_kernel::Egress for Model {
         let n = {
             let mut seen = self.seen.lock().unwrap();
             seen.push(r.turns.clone());
+            self.menus.lock().unwrap().push(r.menu.clone());
             seen.len()
         };
         if let Some(hook) = self.on_prompt.lock().unwrap().as_mut() {
@@ -209,6 +211,7 @@ fn tool(name: &str, call: &str, args: String) -> PromptReply {
         reasoning: None,
         blocks: vec![],
         tool_calls: vec![ProposedToolCall {
+            form: None,
             name: name.into(),
             call_id: call.into(),
             arguments: secret(&args),
@@ -2458,6 +2461,91 @@ fn cargo_call(call: &str, argv: &[&str]) -> PromptReply {
         call,
         serde_json::json!({ "program": "cargo", "argv": argv }).to_string(),
     )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loaded_form_is_called_by_its_form_ref_and_its_output_reaches_the_transcript() {
+    let _one = ONE_DAEMON.lock().await;
+    let w = tool_world(
+        "tool764-forms",
+        Behaviour::Prints {
+            stdout: b"sentinel-764-stdout",
+            stderr: b"",
+            code: 0,
+        },
+    );
+    let id = w.submit("sentinel-764-forms-prompt").await;
+    let form = maknae_proto::forms::FormRef {
+        entry: "sentinel-771-open".into(),
+        program: "cargo".into(),
+        shape: maknae_proto::tool::ARGV_SHAPE.into(),
+        argv: true,
+    };
+    let form_call = PromptReply {
+        tool_calls: vec![ProposedToolCall {
+            form: Some(form.clone()),
+            ..tool(
+                "sentinel-771-open__argv",
+                "c2",
+                serde_json::json!({ "argv": ["build", "x"] }).to_string(),
+            )
+            .tool_calls
+            .remove(0)
+        }],
+        ..tool("unused", "c2", String::new())
+    };
+    let model = Model::script(vec![
+        tool(
+            "tool_forms",
+            "c1",
+            serde_json::json!({ "entry": "sentinel-771-open" }).to_string(),
+        ),
+        form_call,
+        answer("sentinel-764-answer"),
+    ]);
+    let d = start(&w, &model);
+    d.until("the report", |d| d.ended(&id)).await;
+    let endings = d.endings();
+    d.stop().await;
+    assert_eq!(endings, vec![(Some(id), Ending::Answered)]);
+    let prompts = model.prompts();
+    let menus = model.menus.lock().unwrap().clone();
+    assert_eq!((prompts.len(), menus.len()), (3, 3));
+    assert!(menus[0].forms.is_empty(), "{:?}", menus[0]);
+    assert!(
+        menus[0]
+            .index
+            .contains(&maknae_proto::forms::IndexLine::Entry(
+                "sentinel-771-open".into()
+            )),
+        "{:?}",
+        menus[0].index
+    );
+    let offered: Vec<_> = menus[1]
+        .forms
+        .iter()
+        .map(|f| (f.name.as_str(), maknae_proto::forms::FormRef::of(f)))
+        .collect();
+    assert_eq!(offered, [("sentinel-771-open__argv", Some(form))]);
+    assert!(
+        tool_results(&prompts[1])[0]
+            .starts_with("offered from your next turn: sentinel-771-open__argv"),
+        "{:?}",
+        tool_results(&prompts[1])
+    );
+    let results = tool_results(&prompts[2]);
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(results[1].contains("sentinel-764-stdout"), "{results:?}");
+    let names: Vec<_> = prompts[2]
+        .iter()
+        .filter_map(|t| match t {
+            Turn::Assistant { tool_calls, .. } => tool_calls.first().map(|c| c.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["tool_forms", "sentinel-771-open__argv"]);
+    let launches = w.stand_in.launches();
+    assert_eq!(launches.len(), 1, "{:?}", w.stand_in.refusals());
 }
 
 fn tool_invokes(w: &World) -> Vec<maknae_audit_append::AuditRecord> {

@@ -13,6 +13,7 @@ pub const MENU_BYTES_MAX: usize = 48 * 1024;
 pub const FORM_NAME_MAX: usize = 64;
 pub const FORM_ARGV_MAX: usize = crate::tool::TOOL_ARGS_MAX;
 pub const BINDING_FORM_SLOT: &str = "binding";
+pub const FORM_REF_FIELD_MAX: usize = 64;
 
 pub const LOAD_HINT: &str =
     "no granted form matches this call; call `tool_forms` with the entry to load its forms";
@@ -62,6 +63,34 @@ impl MenuFrame {
     pub fn is_empty(&self) -> bool {
         self.index.is_empty() && self.forms.is_empty()
     }
+}
+
+/// Which form a model's call named, from the turn's name table (#764): the model's own
+/// name and arguments ride beside it unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormRef {
+    pub entry: String,
+    pub program: String,
+    pub shape: String,
+    pub argv: bool,
+}
+
+impl FormRef {
+    pub fn of(form: &Form) -> Option<FormRef> {
+        let r = FormRef {
+            entry: form.entry.clone(),
+            program: form.program.clone()?,
+            shape: form.shape.clone(),
+            argv: form.shape == crate::tool::ARGV_SHAPE,
+        };
+        form_ref_is_acceptable(&r).then_some(r)
+    }
+}
+
+pub fn form_ref_is_acceptable(r: &FormRef) -> bool {
+    [&r.entry, &r.program, &r.shape]
+        .iter()
+        .all(|s| (1..=FORM_REF_FIELD_MAX).contains(&s.len()))
 }
 
 /// `^[a-z0-9_-]{1,64}$`, the function-name rule every provider accepts.
@@ -172,9 +201,10 @@ mod tests {
                 MENU_FORMS_MAX,
                 MENU_BYTES_MAX,
                 FORM_NAME_MAX,
-                FORM_ARGV_MAX
+                FORM_ARGV_MAX,
+                FORM_REF_FIELD_MAX
             ),
-            (32, 32, 1024, 160, 64, 8, 64, 49_152, 64, 64)
+            (32, 32, 1024, 160, 64, 8, 64, 49_152, 64, 64, 64)
         );
         assert_eq!(
             LOAD_HINT,
@@ -208,6 +238,41 @@ mod tests {
             assert_eq!(menu_bytes(&menu) as usize, menu_encoded_len(&menu));
             assert!(menu_bytes(&menu) > 1);
         }
+    }
+
+    #[test]
+    fn a_form_ref_names_its_form_and_each_field_is_bounded() {
+        let mut f = form("gh__issue_list", "");
+        assert_eq!(
+            FormRef::of(&f),
+            Some(FormRef {
+                entry: "gh".into(),
+                program: "gh".into(),
+                shape: "issue_list".into(),
+                argv: false,
+            })
+        );
+        f.shape = crate::tool::ARGV_SHAPE.into();
+        assert!(FormRef::of(&f).unwrap().argv);
+        f.program = None;
+        assert_eq!(FormRef::of(&f), None);
+        let ok = FormRef {
+            entry: "e".repeat(FORM_REF_FIELD_MAX),
+            program: "p".repeat(FORM_REF_FIELD_MAX),
+            shape: "s".repeat(FORM_REF_FIELD_MAX),
+            argv: false,
+        };
+        assert!(form_ref_is_acceptable(&ok));
+        for i in 0..3 {
+            for bad in [String::new(), "x".repeat(FORM_REF_FIELD_MAX + 1)] {
+                let mut r = ok.clone();
+                *[&mut r.entry, &mut r.program, &mut r.shape][i] = bad;
+                assert!(!form_ref_is_acceptable(&r), "{r:?}");
+            }
+        }
+        let mut long = form("gh__x", "");
+        long.shape = "s".repeat(FORM_REF_FIELD_MAX + 1);
+        assert_eq!(FormRef::of(&long), None);
     }
 
     #[test]

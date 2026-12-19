@@ -83,7 +83,7 @@ pub async fn chat_completion(
     endpoint: &str,
     api_key: &MaknaeSecret,
     req: &ChatRequest<'_>,
-    offered: &[String],
+    offered: &[crate::OfferedTool],
     timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<Completion, CallError> {

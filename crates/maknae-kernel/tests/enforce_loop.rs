@@ -3607,6 +3607,7 @@ async fn a_second_users_tilde_grant_does_not_reach_the_enrolled_home() {
 fn routed_home_path(home: &std::path::Path, tilde: &str) -> std::path::PathBuf {
     let home = maknae_io::canonical_home(home).expect("the second home resolves");
     let call = maknae_proto::ProposedToolCall {
+        form: None,
         name: "read_file".into(),
         call_id: "c1".into(),
         arguments: maknae_proto::SecretText::from(maknae_io::Zeroizing::new(format!(

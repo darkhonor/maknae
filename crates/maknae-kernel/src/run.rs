@@ -15551,6 +15551,7 @@ mod record_widths {
             blocks: vec![],
             tool_calls: (0..most)
                 .map(|_| maknae_proto::ProposedToolCall {
+                    form: None,
                     name: name.clone(),
                     call_id: id.clone(),
                     arguments: maknae_proto::SecretText::from(maknae_io::Zeroizing::new(

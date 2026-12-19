@@ -432,6 +432,7 @@ mod tests {
         };
         let user = |c: Vec<ContentBlock>| Turn::User { content: c };
         let call = || maknae_proto::ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: "c1".into(),
             arguments: SecretText::from(zeroize::Zeroizing::new("{}".into())),

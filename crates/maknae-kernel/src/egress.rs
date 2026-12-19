@@ -812,6 +812,8 @@ pub const TOOL_CALL_ENVELOPE: usize = 64;
 
 pub const CALL_REFUSAL_ENVELOPE: usize = 64;
 
+pub const FORM_REF_ENVELOPE: usize = 64;
+
 /// CBOR overhead for a reply's reasoning: its key and a text-string header.
 pub const REASONING_ENVELOPE: usize = 32;
 
@@ -857,6 +859,9 @@ pub fn reply_capacity(reply: &PromptReply) -> usize {
                     } else {
                         0
                     }
+                    + c.form.as_ref().map_or(0, |f| {
+                        f.entry.len() + f.program.len() + f.shape.len() + FORM_REF_ENVELOPE
+                    })
             })
             .sum::<usize>()
         + if reply.usage.is_some() { USAGE_ENVELOPE } else { 0 }
@@ -906,15 +911,15 @@ pub fn refused_tool_calls(reply: &PromptReply) -> Vec<maknae_audit_append::Refus
         .tool_calls
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| {
-            c.refused.as_ref().map(|r| {
-                let maknae_proto::CallRefusal::ArgumentsOverBound { bytes } = r;
-                maknae_audit_append::RefusedToolCall {
+        .filter_map(|(i, c)| match c.refused? {
+            maknae_proto::CallRefusal::ArgumentsOverBound { bytes } => {
+                Some(maknae_audit_append::RefusedToolCall {
                     index: i as u64,
                     name: c.name.clone(),
-                    arguments_bytes: *bytes,
-                }
-            })
+                    arguments_bytes: bytes,
+                })
+            }
+            maknae_proto::CallRefusal::NotOffered => None,
         })
         .collect()
 }
@@ -971,6 +976,7 @@ mod tests {
 
     fn tc(args_len: usize) -> maknae_proto::ProposedToolCall {
         maknae_proto::ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: "call_1".into(),
             arguments: maknae_proto::SecretText::from(maknae_io::Zeroizing::new(
@@ -1066,6 +1072,7 @@ mod tests {
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![maknae_proto::ProposedToolCall {
+                form: None,
                 name: "a".into(),
                 call_id: "b".into(),
                 arguments: maknae_proto::SecretText::from(maknae_io::Zeroizing::new("c".into())),
@@ -1083,6 +1090,7 @@ mod tests {
             blocks: vec![],
             tool_calls: vec![
                 maknae_proto::ProposedToolCall {
+                    form: None,
                     name: "a".into(),
                     call_id: "b".into(),
                     arguments: maknae_proto::SecretText::from(maknae_io::Zeroizing::new(
@@ -1091,6 +1099,7 @@ mod tests {
                     refused: None,
                 },
                 maknae_proto::ProposedToolCall {
+                    form: None,
                     name: "a".into(),
                     call_id: "b".into(),
                     arguments: maknae_proto::SecretText::from(maknae_io::Zeroizing::new(
@@ -1167,6 +1176,7 @@ mod tests {
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![maknae_proto::ProposedToolCall {
+                form: None,
                 name: "n".repeat(maknae_proto::MAX_TOOL_CALL_NAME_BYTES),
                 call_id: "i".repeat(maknae_proto::MAX_TOOL_CALL_ID_BYTES),
                 arguments: maknae_proto::SecretText::from(maknae_io::Zeroizing::new(
@@ -1921,6 +1931,7 @@ mod tests {
 
     fn call(id: &str, args: &str) -> ProposedToolCall {
         ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: id.into(),
             arguments: SecretText::from(maknae_io::Zeroizing::new(args.into())),
@@ -2773,6 +2784,7 @@ mod tests {
 
     fn stub_at(id: &str, bytes: u64) -> ProposedToolCall {
         ProposedToolCall {
+            form: None,
             name: "w".repeat(maknae_proto::MAX_TOOL_CALL_NAME_BYTES),
             call_id: id.into(),
             arguments: SecretText::from(maknae_io::Zeroizing::new(String::new())),
@@ -2826,6 +2838,74 @@ mod tests {
         assert_eq!(buf.capacity(), cap);
     }
 
+    fn widest_form() -> maknae_proto::forms::FormRef {
+        let w = "f".repeat(maknae_proto::forms::FORM_REF_FIELD_MAX);
+        maknae_proto::forms::FormRef {
+            entry: w.clone(),
+            program: w.clone(),
+            shape: w,
+            argv: true,
+        }
+    }
+
+    #[test]
+    fn a_form_ref_fits_inside_its_envelope_and_is_charged_per_call() {
+        let id = "i".repeat(maknae_proto::MAX_TOOL_CALL_ID_BYTES);
+        let plain = ProposedToolCall {
+            refused: None,
+            arguments: SecretText::from(maknae_io::Zeroizing::new("{}".into())),
+            ..stub_at(&id, 0)
+        };
+        let formed = ProposedToolCall {
+            form: Some(widest_form()),
+            ..plain.clone()
+        };
+        let len = |c: &ProposedToolCall| {
+            maknae_proto::encode_response(&maknae_proto::Response::new(
+                maknae_proto::PROTOCOL_VERSION,
+                maknae_proto::RespResult::Ok(maknae_proto::Payload::PromptReply(reply_of(vec![
+                    c.clone()
+                ]))),
+                None,
+            ))
+            .unwrap()
+            .len()
+        };
+        assert!(len(&formed) - len(&plain) <= 3 * 64 + FORM_REF_ENVELOPE);
+        assert_eq!(
+            reply_capacity(&reply_of(vec![formed.clone(), formed.clone()]))
+                - reply_capacity(&reply_of(vec![plain.clone(), plain])),
+            2 * (3 * 64 + 64)
+        );
+        let reply = reply_of((0..64).map(|_| formed.clone()).collect());
+        let cap = reply_capacity(&reply);
+        let r = maknae_proto::Response::new(
+            maknae_proto::PROTOCOL_VERSION,
+            maknae_proto::RespResult::Ok(maknae_proto::Payload::PromptReply(reply)),
+            None,
+        );
+        let buf = maknae_proto::encode_response_zeroizing(&r, cap).unwrap();
+        assert_eq!(buf.capacity(), cap);
+    }
+
+    #[test]
+    fn a_not_offered_stub_is_admitted_and_is_not_an_argument_bound_refusal() {
+        let not_offered = ProposedToolCall {
+            refused: Some(maknae_proto::CallRefusal::NotOffered),
+            ..stub_at("n", 0)
+        };
+        let reply = reply_of(vec![not_offered, stub_at("b", 70_001)]);
+        assert!(admitted_reply(&reply).is_ok());
+        assert_eq!(
+            refused_tool_calls(&reply),
+            vec![maknae_audit_append::RefusedToolCall {
+                index: 1,
+                name: "w".repeat(maknae_proto::MAX_TOOL_CALL_NAME_BYTES),
+                arguments_bytes: 70_001
+            }]
+        );
+    }
+
     #[test]
     fn reply_capacity_counts_the_refusal_envelope_per_stub() {
         let plain = reply_of(vec![ProposedToolCall {
@@ -2839,6 +2919,7 @@ mod tests {
     #[test]
     fn refused_tool_calls_lists_each_stub_by_position_in_reply_order() {
         let ok = |id: &str| ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: id.into(),
             arguments: SecretText::from(maknae_io::Zeroizing::new("{}".into())),

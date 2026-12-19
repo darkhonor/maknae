@@ -56,7 +56,7 @@ pub fn page_request_is_acceptable(p: &PageRequest) -> bool {
 
 pub const MAX_CONTEXT_TOKENS: u64 = 16_777_216;
 pub const DEFAULT_BYTES_PER_TOKEN: u64 = 4;
-pub const PREAMBLE_ALLOWANCE_TOKENS: u64 = 3_136;
+pub const PREAMBLE_ALLOWANCE_TOKENS: u64 = 3_712;
 
 pub fn output_tokens_is_acceptable(n: u64) -> bool {
     (1..=MAX_CONTEXT_TOKENS).contains(&n)
@@ -206,12 +206,15 @@ pub struct ProposedToolCall {
     pub arguments: SecretText,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<CallRefusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<crate::forms::FormRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CallRefusal {
     ArgumentsOverBound { bytes: u64 },
+    NotOffered,
 }
 
 /// Shape-only admission for a proposed tool call. Every field is bounded: the
@@ -221,11 +224,15 @@ pub fn proposed_tool_call_is_acceptable(c: &ProposedToolCall) -> bool {
         && c.name.len() <= MAX_TOOL_CALL_NAME_BYTES
         && !c.call_id.is_empty()
         && c.call_id.len() <= MAX_TOOL_CALL_ID_BYTES
+        && c.form
+            .as_ref()
+            .is_none_or(crate::forms::form_ref_is_acceptable)
         && match c.refused {
             None => c.arguments.0.len() <= MAX_TOOL_CALL_ARGS_BYTES,
             Some(CallRefusal::ArgumentsOverBound { bytes }) => {
                 c.arguments.0.is_empty() && bytes > MAX_TOOL_CALL_ARGS_BYTES as u64
             }
+            Some(CallRefusal::NotOffered) => c.arguments.0.is_empty() && c.form.is_none(),
         }
 }
 
@@ -3318,6 +3325,7 @@ mod tests {
     #[test]
     fn a_proposed_tool_call_debug_redacts_its_arguments() {
         let c = ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: "call_1".into(),
             arguments: SecretText(zeroize::Zeroizing::new(
@@ -3352,6 +3360,7 @@ mod tests {
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![ProposedToolCall {
+                form: None,
                 name: "read_file".into(),
                 call_id: "call_1".into(),
                 arguments: SecretText(zeroize::Zeroizing::new("{}".into())),
@@ -3368,6 +3377,7 @@ mod tests {
     #[test]
     fn a_tool_call_over_the_arg_bound_is_refused() {
         let c = ProposedToolCall {
+            form: None,
             name: "x".into(),
             call_id: "c".into(),
             arguments: SecretText(zeroize::Zeroizing::new(
@@ -3387,6 +3397,7 @@ mod tests {
 
     fn stub(bytes: u64, args: &str) -> ProposedToolCall {
         ProposedToolCall {
+            form: None,
             name: "write_file".into(),
             call_id: "c".into(),
             arguments: SecretText(zeroize::Zeroizing::new(args.into())),
@@ -3414,8 +3425,68 @@ mod tests {
     }
 
     #[test]
+    fn a_not_offered_stub_carries_no_arguments_and_no_form_and_a_form_is_bounded() {
+        let form = crate::forms::FormRef {
+            entry: "gh".into(),
+            program: "gh".into(),
+            shape: "issue.list".into(),
+            argv: false,
+        };
+        let call = |args: &str, refused, form| ProposedToolCall {
+            name: "gh__issue_list".into(),
+            call_id: "c".into(),
+            arguments: SecretText(zeroize::Zeroizing::new(args.into())),
+            refused,
+            form,
+        };
+        let not_offered = Some(CallRefusal::NotOffered);
+        assert!(proposed_tool_call_is_acceptable(&call(
+            "",
+            not_offered,
+            None
+        )));
+        assert!(!proposed_tool_call_is_acceptable(&call(
+            "{}",
+            not_offered,
+            None
+        )));
+        assert!(!proposed_tool_call_is_acceptable(&call(
+            "",
+            not_offered,
+            Some(form.clone())
+        )));
+        assert!(proposed_tool_call_is_acceptable(&call(
+            "{}",
+            None,
+            Some(form.clone())
+        )));
+        let wide = crate::forms::FormRef {
+            shape: "s".repeat(crate::forms::FORM_REF_FIELD_MAX + 1),
+            ..form.clone()
+        };
+        assert!(!proposed_tool_call_is_acceptable(&call(
+            "{}",
+            None,
+            Some(wide)
+        )));
+        let stub = call("", not_offered, None);
+        let mut buf = Vec::new();
+        ciborium::into_writer(&stub, &mut buf).unwrap();
+        assert!(buf.windows(11).any(|w| w == b"not-offered"));
+        assert!(!buf.windows(4).any(|w| w == b"form"));
+        let back: ProposedToolCall = ciborium::from_reader(&buf[..]).unwrap();
+        assert_eq!(back, stub);
+        let formed = call("{}", None, Some(form));
+        let mut buf = Vec::new();
+        ciborium::into_writer(&formed, &mut buf).unwrap();
+        let back: ProposedToolCall = ciborium::from_reader(&buf[..]).unwrap();
+        assert_eq!(back, formed);
+    }
+
+    #[test]
     fn an_unmarked_call_encodes_without_a_refused_key_and_a_stub_round_trips() {
         let plain = ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: "c".into(),
             arguments: SecretText(zeroize::Zeroizing::new("{}".into())),
@@ -3451,6 +3522,7 @@ mod tests {
 
     fn t_call(id: &str) -> ProposedToolCall {
         ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: id.into(),
             arguments: SecretText(zeroize::Zeroizing::new("{}".into())),
@@ -3520,6 +3592,7 @@ mod tests {
         // Client-supplied tool calls are bounded HERE, on the prompt leg —
         // the loop is untrusted and this is the first predicate that sees them.
         let over = ProposedToolCall {
+            form: None,
             name: "x".repeat(MAX_TOOL_CALL_NAME_BYTES + 1),
             call_id: "c1".into(),
             arguments: SecretText(zeroize::Zeroizing::new("{}".into())),

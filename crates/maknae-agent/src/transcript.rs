@@ -140,6 +140,7 @@ mod tests {
     }
     fn call(id: &str) -> ProposedToolCall {
         ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: id.into(),
             arguments: SecretText::from(Zeroizing::new("{}".into())),
@@ -222,6 +223,7 @@ mod tests {
             reasoning: None,
             blocks: vec![text("abc")],
             tool_calls: vec![ProposedToolCall {
+                form: None,
                 name: "read_file".into(),
                 call_id: "c1".into(),
                 arguments: SecretText::from(Zeroizing::new("{\"p\":1}".into())),

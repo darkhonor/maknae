@@ -289,6 +289,13 @@ impl std::fmt::Debug for WebOutcome {
     }
 }
 
+/// A `tool_forms` call's answer, or one refusal for every failure to get one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolFormsOutcome {
+    Reply(maknae_proto::forms::ToolFormsReply),
+    Unavailable,
+}
+
 /// What a conversation is opened with.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OpenScope {
@@ -360,6 +367,11 @@ pub trait Plane {
         stop: &AtomicBool,
         call: crate::call::ConfiguredCall,
     ) -> impl Future<Output = ConfiguredOutcome> + Send;
+    fn tool_forms(
+        &mut self,
+        conversation: &str,
+        entry: Option<&str>,
+    ) -> impl Future<Output = ToolFormsOutcome> + Send;
     /// Setting `stop` ends a fetch the call waits on.
     fn web_fetch(
         &mut self,

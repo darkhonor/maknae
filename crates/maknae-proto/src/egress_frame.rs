@@ -1114,6 +1114,7 @@ mod tests {
     #[test]
     fn a_frame_whose_turn_fails_shape_admission_is_refused() {
         let over = crate::ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: "c1".into(),
             arguments: crate::SecretText::from(zeroize::Zeroizing::new(
@@ -1298,6 +1299,7 @@ mod tests {
     #[test]
     fn a_stub_crosses_the_egress_frame_reply_intact() {
         let stub = crate::ProposedToolCall {
+            form: None,
             name: "write_file".into(),
             call_id: "c".into(),
             arguments: crate::SecretText::from(zeroize::Zeroizing::new(String::new())),

@@ -120,7 +120,7 @@ fn candidates(entry: &CatalogEntry) -> Vec<Form> {
         program: Some(program.to_owned()),
         shape: shape.to_owned(),
         description,
-        slots: with_binding(slots, bound),
+        slots: with_binding(slots, bound && shape != ARGV_SHAPE),
         credential_provided: bound,
     };
     let mut forms = Vec::new();
@@ -618,18 +618,33 @@ mod tests {
         };
         for form in &menu.frame.forms {
             let bound = form.entry != "plain";
+            let selects = bound && form.shape != ARGV_SHAPE;
             assert_eq!(form.credential_provided, bound, "{}", form.name);
-            assert_eq!(form.slots.last() == Some(&binding), bound, "{}", form.name);
+            assert_eq!(
+                form.slots.last() == Some(&binding),
+                selects,
+                "{}",
+                form.name
+            );
             assert_eq!(
                 form.slots
                     .iter()
                     .filter(|s| s.kind == FormSlotKind::Binding)
                     .count(),
-                usize::from(bound),
+                usize::from(selects),
                 "{}",
                 form.name
             );
         }
+        assert_eq!(
+            menu.frame
+                .forms
+                .iter()
+                .filter(|f| f.credential_provided && f.shape == ARGV_SHAPE)
+                .count(),
+            1,
+            "an open call takes the one binding and selects none"
+        );
         assert_eq!(menu.frame.forms[0].slots.len(), 2);
         assert_eq!(menu.frame.forms.len(), 5);
     }
