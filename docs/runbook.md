@@ -1632,6 +1632,10 @@ systemctl show -p MemoryMax,TasksMax maknae-launch@$(id -u).service
 
 A tool call the kernel permits then runs in a container under that unit; on an SELinux host, `ps -eZ | grep maknae_tool_t` shows it while it runs.
 
+What the model reads back from the launch is set by the entry's `output_to_model` (configuration reference, `tools.yaml`). The helper sends the tool's stdout and stderr, at most 1 MiB in all, to the front end, which screens them for every credential value delivered to the launch before it releases any of them.
+
+**What the trail shows.** The front end reports each launch's result with the conversation's next `session.prompt`, and `maknaed` writes it as a `session.prompt` record with a `launch_result` block: `invocation`, the exit `code`, the `captured` and `released` byte counts, `cut`, `withheld` (`none`, `credential` with the matched slot kinds in `labels`, such as `env` or `netrc`, `file-credential` or `status-only`), and `bound`. The block is the front end's account, checked only against the launches `maknaed` signed. A launch `maknaed` holds for the subject is recorded with the reason `launch: the result is recorded`, `bound` true and `launch_uid`; one it does not hold, such as one signed before a restart, is recorded with `launch: the launch is not held; the result is recorded unbound`. A result naming another uid's launch, or another conversation's, refuses the prompt with `launch: the invocation is another uid's` or `launch: the invocation is another conversation's`, answered `not authorized`. A launch that was stopped, or never started, has no result block.
+
 ### 13. Rootful tool runs
 
 With `runtime.mode: rootful` (step 7) each helper keeps running unprivileged and forwards every launch it admits to a root runner, `maknae-tool-run`, one per channel. Use it on a host where rootless Podman cannot run, such as a STIG'd host with `user.max_user_namespaces` set to `0`. The tool still runs as the caller's uid, never as root: what runs as root is the runner, Podman and the image pulls.
