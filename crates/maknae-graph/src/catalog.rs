@@ -413,7 +413,7 @@ pub fn decode(bytes: &[u8]) -> Result<Graph, FormatError> {
     }
 }
 
-fn input_of(g: &Graph) -> Option<CatalogInput> {
+pub fn input_of(g: &Graph) -> Option<CatalogInput> {
     let mut input = CatalogInput::default();
     for n in g.nodes().iter().filter(|n| n.kind == ENTRY) {
         let description = match n.attrs.get(ATTR_DESCRIPTION) {

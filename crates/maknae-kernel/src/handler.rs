@@ -125,6 +125,8 @@ pub enum Dispatch {
     TaskRequested,
     /// The peer asked for its own tool catalog. No datum: the catalog is the installed snapshot's.
     ToolCatalogRequested,
+    /// A `tool_forms` listing or load; decided as `tool.catalog`, over the cited conversation.
+    ToolFormsRequested,
     /// A `board.post`, `board.read` or `board.manage`.
     BoardRequested,
     /// A `web.fetch` or `web.search`; the arm stamps the target and mints the identity.
@@ -208,6 +210,7 @@ pub fn dispatch_verb(verb: &Verb) -> Dispatch {
         | Verb::ToolInvoke { .. } => Dispatch::NoBehaviour,
         Verb::WebFetch { .. } | Verb::WebSearch { .. } => Dispatch::WebRequested,
         Verb::ToolCatalog {} => Dispatch::ToolCatalogRequested,
+        Verb::ToolForms { .. } => Dispatch::ToolFormsRequested,
         Verb::BoardPost { .. }
         | Verb::BoardRead { .. }
         | Verb::BoardManage { .. }
@@ -313,7 +316,8 @@ pub fn board_op(verb: &Verb) -> Option<&'static str> {
         | Verb::McpSamplingCreate
         | Verb::ToolInvoke { .. }
         | Verb::WebFetch { .. }
-        | Verb::WebSearch { .. } => None,
+        | Verb::WebSearch { .. }
+        | Verb::ToolForms { .. } => None,
     }
 }
 
@@ -397,7 +401,8 @@ pub fn task_op(verb: &Verb) -> Option<&'static str> {
         | Verb::McpSamplingCreate
         | Verb::ToolInvoke { .. }
         | Verb::WebFetch { .. }
-        | Verb::WebSearch { .. } => None,
+        | Verb::WebSearch { .. }
+        | Verb::ToolForms { .. } => None,
     }
 }
 
@@ -593,6 +598,7 @@ pub fn verb_to_action(verb: &Verb) -> &'static str {
         Verb::ToolInvoke { .. } => "tool.invoke",
         Verb::WebFetch { .. } => "web.fetch",
         Verb::WebSearch { .. } => "web.search",
+        Verb::ToolForms { .. } => "tool.catalog",
     }
 }
 
@@ -3114,6 +3120,10 @@ mod tests {
                 query: maknae_proto::SecretText::new("q"),
                 conversation: None,
             },
+            Verb::ToolForms {
+                entry: Some("gh".into()),
+                conversation: None,
+            },
         ]
     }
 
@@ -3283,7 +3293,7 @@ mod tests {
         let terms: std::collections::BTreeSet<&str> =
             all_verbs().iter().map(verb_to_action).collect();
         assert_eq!(terms.len(), 66);
-        assert_eq!(all_verbs().len(), 81);
+        assert_eq!(all_verbs().len(), 82);
     }
 
     /// Two terms sharing an action string would be decided as one another —
@@ -3314,6 +3324,14 @@ mod tests {
         let (read, rest): (Vec<Verb>, Vec<Verb>) = rest
             .into_iter()
             .partition(|v| verb_to_action(v) == "board.read");
+        let (catalog, rest): (Vec<Verb>, Vec<Verb>) = rest
+            .into_iter()
+            .partition(|v| verb_to_action(v) == "tool.catalog");
+        assert_eq!(
+            names(&catalog),
+            ["ToolCatalog", "ToolForms"],
+            "only the catalog and its forms share tool.catalog"
+        );
         assert_eq!(
             names(&read),
             ["BoardRead", "BoardList"],

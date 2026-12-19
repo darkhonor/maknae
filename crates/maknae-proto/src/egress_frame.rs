@@ -64,6 +64,9 @@ pub struct EgressFrameRequest {
     /// Set by `maknaed` from its own `web:` configuration, never from the loop.
     #[serde(default, skip_serializing_if = "WebTools::is_off")]
     pub web_tools: WebTools,
+    /// Set by `maknaed` per prompt from the conversation's loaded entries (#764).
+    #[serde(default, skip_serializing_if = "crate::forms::MenuFrame::is_empty")]
+    pub menu: crate::forms::MenuFrame,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +112,14 @@ impl std::fmt::Debug for EgressFrameRequest {
             .field("conversation", &self.conversation)
             .field("turns", &format_args!("<{} turns>", self.turns.len()))
             .field("web_tools", &self.web_tools)
+            .field(
+                "menu",
+                &format_args!(
+                    "<{} index lines, {} forms>",
+                    self.menu.index.len(),
+                    self.menu.forms.len()
+                ),
+            )
             .finish()
     }
 }
@@ -780,6 +791,7 @@ pub fn egress_frame_request_is_acceptable(r: &EgressFrameRequest) -> bool {
         && (r.output_tokens_field.is_none() || r.output_tokens.is_some())
         && !r.turns.is_empty()
         && r.turns.iter().all(crate::turn_is_acceptable)
+        && crate::forms::menu_is_acceptable(&r.menu)
 }
 
 #[cfg(test)]
@@ -866,6 +878,7 @@ mod tests {
             output_tokens: None,
             output_tokens_field: None,
             web_tools: WebTools::default(),
+            menu: crate::forms::MenuFrame::default(),
         }
     }
 
@@ -1041,6 +1054,51 @@ mod tests {
                 "{r:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_menu_rides_the_frame_is_omitted_when_empty_and_is_admitted_by_its_caps() {
+        use crate::forms::{Form, IndexLine, MenuFrame, MENU_FORMS_MAX};
+        let mut r = req(
+            "conv1",
+            vec![crate::Turn::User {
+                content: vec![text("x")],
+            }],
+        );
+        let mut old = Vec::new();
+        ciborium::into_writer(&r, &mut old).unwrap();
+        let v: ciborium::Value = ciborium::from_reader(&old[..]).unwrap();
+        assert!(!v
+            .as_map()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k.as_text() == Some("menu")));
+        let back: EgressFrameRequest = ciborium::from_reader(&old[..]).unwrap();
+        assert_eq!(back.menu, MenuFrame::default());
+        let form = |i: usize| Form {
+            name: format!("gh__f{i}"),
+            entry: "gh".into(),
+            program: Some("gh".into()),
+            shape: format!("f{i}"),
+            description: String::new(),
+            slots: vec![],
+            credential_provided: false,
+        };
+        r.menu = MenuFrame {
+            index: vec![IndexLine::Entry("gh".into())],
+            forms: (0..MENU_FORMS_MAX).map(form).collect(),
+        };
+        assert!(egress_frame_request_is_acceptable(&r));
+        let mut buf = Vec::new();
+        ciborium::into_writer(&r, &mut buf).unwrap();
+        let back: EgressFrameRequest = ciborium::from_reader(&buf[..]).unwrap();
+        assert_eq!(back.menu, r.menu);
+        assert!(
+            format!("{r:?}").contains("menu: <1 index lines, 64 forms>"),
+            "{r:?}"
+        );
+        r.menu.forms.push(form(MENU_FORMS_MAX));
+        assert!(!egress_frame_request_is_acceptable(&r));
     }
 
     #[test]

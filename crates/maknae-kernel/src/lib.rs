@@ -35,6 +35,7 @@ pub(crate) mod launch_meta;
 mod listing;
 pub mod live;
 mod membership;
+mod menu;
 mod mutation;
 mod mutation_exchange;
 mod notice;

@@ -978,9 +978,17 @@ pub(crate) fn decide_loaded_cited(
             decide_session(lp, req, role.key(), uid)
         }
         Role::Admin | Role::User if req.action.0 == "tool.catalog" => {
-            match granted(lp, role.key(), "tool.catalog") {
-                Ok(source) => grant_permit(role.key(), source),
-                Err(decision) => decision,
+            match (
+                granted(lp, role.key(), "tool.catalog"),
+                conversation(req, uid),
+            ) {
+                (Err(decision), _) => decision,
+                (Ok(source), Some(Conversation::Absent | Conversation::Active { owned: true })) => {
+                    grant_permit(role.key(), source)
+                }
+                (Ok(_), Some(Conversation::Active { owned: false })) => refused(FOREIGN),
+                (Ok(_), Some(Conversation::Unknown)) => refused(NOT_ACTIVE),
+                (Ok(_), None) => (Verdict::Indeterminate, None),
             }
         }
         Role::Admin | Role::User
@@ -4978,6 +4986,44 @@ mod tests {
     fn deny(reason: &str) -> Verdict {
         Verdict::Deny {
             reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn tool_catalog_citing_a_conversation_is_held_to_its_owner() {
+        let lp = lp_170(
+            "catalog-owner",
+            "roles:\n  admin:\n    allow: [\"tool.catalog\"]\n  user:\n    allow: [\"tool.catalog\"]\n",
+        );
+        for uid in [S170_ADMIN, S170_USER] {
+            let decide = |r: &SecRequest| decide_loaded(&lp, &principal(), r);
+            assert_eq!(
+                decide(&request(Some(uid.into()), "tool.catalog", None)),
+                permit_with_audit(),
+                "{uid}"
+            );
+            assert_eq!(
+                decide(&conv(uid, "tool.catalog", CONVERSATION_ACTIVE, uid.into())),
+                permit_with_audit(),
+                "{uid}"
+            );
+            assert_eq!(
+                decide(&conv(uid, "tool.catalog", CONVERSATION_ACTIVE, 4242)),
+                deny(FOREIGN),
+                "{uid}"
+            );
+            assert_eq!(
+                decide(&conv(uid, "tool.catalog", CONVERSATION_UNKNOWN, uid.into())),
+                deny(NOT_ACTIVE),
+                "{uid}"
+            );
+            assert!(
+                matches!(
+                    decide(&conv(uid, "tool.catalog", "error", uid.into())),
+                    Verdict::Indeterminate
+                ),
+                "{uid}"
+            );
         }
     }
 

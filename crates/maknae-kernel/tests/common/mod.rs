@@ -290,6 +290,7 @@ pub fn open_record(id: &str, owner: u32, cwd: &str) -> maknae_kernel::Conversati
         sensitive: Vec::new(),
         bindings: Vec::new(),
         forges: Vec::new(),
+        loaded: Vec::new(),
     }
 }
 

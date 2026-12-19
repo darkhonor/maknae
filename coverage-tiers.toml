@@ -88,6 +88,8 @@ files = [
   # #161: fs.list's per-entry decisions, bounds and order; a wrong arm releases a
   # withheld name.
   "crates/maknae-kernel/src/listing.rs",
+  # #764: the tool menu's forms, caps and name rule; a wrong arm offers an ungranted form.
+  "crates/maknae-kernel/src/menu.rs",
   # Intake reach (#168): what a task is sealed able to reach, and the refusals.
   "crates/maknae-kernel/src/reach.rs",
   # The reload's ordering, plan choice, turn and stop, and the vocabulary given to
@@ -263,6 +265,8 @@ files = [
   # #240's own declaration; its Debug redaction is what keeps prompt content
   # and the provider key path out of operator-visible error strings.
   "crates/maknae-proto/src/egress_frame.rs",
+  # #764: the menu frame's caps, admitted at the egress frame.
+  "crates/maknae-proto/src/forms.rs",
   # #566: the proxy decision frames; the identity's construction and decode refusals and its redacting Debug are the control.
   "crates/maknae-proto/src/proxy_frame.rs",
   "crates/maknae-proto/src/conversation.rs",

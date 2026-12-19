@@ -1234,6 +1234,12 @@ fn parse_entry(
                 .to_string(),
         );
     }
+    if name.len() > maknae_proto::forms::ENTRY_NAME_MAX {
+        return Err(format!(
+            "the entry name must be at most {} bytes",
+            maknae_proto::forms::ENTRY_NAME_MAX
+        ));
+    }
     let map = fields(
         v,
         "the entry",
@@ -2871,6 +2877,28 @@ mod tests {
         assert!(c.entry(SENTINEL).is_none());
         assert!(c.entry("off").is_none());
         assert!(c.entry("good").is_some());
+    }
+
+    #[test]
+    fn an_entry_name_past_32_bytes_is_disabled_at_load() {
+        let at = "a".repeat(maknae_proto::forms::ENTRY_NAME_MAX);
+        let over = "b".repeat(maknae_proto::forms::ENTRY_NAME_MAX + 1);
+        for name in [&at, &over] {
+            let body = GOOD.replacen("  good:", &format!("  {name}:"), 1);
+            let c = catalog(&doc("  {}\n", &body));
+            assert_eq!(c.entry(name).is_some(), name.len() == 32, "{name}");
+            assert!(c.entry("good").is_some(), "{name}");
+        }
+        assert_eq!(
+            reason(
+                &catalog(&doc(
+                    "  {}\n",
+                    &GOOD.replacen("  good:", &format!("  {over}:"), 1)
+                )),
+                &over
+            ),
+            "the entry name must be at most 32 bytes"
+        );
     }
 
     #[test]

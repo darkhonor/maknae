@@ -881,6 +881,14 @@ pub enum Verb {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
     },
+    /// Lists the subject's granted entries, or loads one entry's forms into the conversation's
+    /// menu (#764). Decided as `tool.catalog`.
+    ToolForms {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -946,6 +954,8 @@ pub enum Payload {
     HeldReleased(crate::ReleasePage),
     /// The requesting subject's catalog, released only on the `tool.catalog` Permit.
     ToolCatalog(ToolCatalogReply),
+    /// A `tool_forms` listing or load (#764).
+    ToolForms(crate::forms::ToolFormsReply),
     BoardPosted(crate::PostId),
     BoardPage(crate::BoardPage),
     /// A person's own board settings, after a permitted `board.manage` read or write.
@@ -1546,7 +1556,8 @@ pub fn takes_task_request_cap(verb: &Verb) -> bool {
         | Verb::BoardManage { .. }
         | Verb::BoardList { .. }
         | Verb::WebFetch { .. }
-        | Verb::WebSearch { .. } => false,
+        | Verb::WebSearch { .. }
+        | Verb::ToolForms { .. } => false,
     }
 }
 
@@ -1593,6 +1604,7 @@ pub fn class_of(verb: &Verb) -> FrameClass {
         Verb::Ping
         | Verb::Whoami
         | Verb::ToolCatalog {}
+        | Verb::ToolForms { .. }
         | Verb::AdminStatus
         | Verb::AdminConfigShow
         | Verb::AdminAuditTail
@@ -4549,6 +4561,13 @@ mod tests {
                     .unwrap(),
                     FrameClass::Attempt,
                 ),
+                (
+                    Verb::ToolForms {
+                        entry: Some("e".repeat(crate::forms::ENTRY_NAME_MAX)),
+                        conversation: Some("c".repeat(crate::MAX_CONVERSATION_ID_BYTES)),
+                    },
+                    FrameClass::Control,
+                ),
             ]
         }
 
@@ -4626,7 +4645,7 @@ mod tests {
         #[test]
         fn class_of_pins_every_verb() {
             let all = every_verb();
-            assert_eq!(all.len(), 71);
+            assert_eq!(all.len(), 72);
             let configured = Verb::ToolInvoke {
                 call: crate::ToolCall {
                     entry: "sentinel-771-tool".into(),

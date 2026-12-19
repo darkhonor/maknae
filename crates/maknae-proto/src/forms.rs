@@ -1,0 +1,303 @@
+//! The progressive tool menu (#764): the index `tool_forms` describes, and the forms of the
+//! entries a conversation has loaded.
+use serde::{Deserialize, Serialize};
+
+pub const ENTRY_NAME_MAX: usize = 32;
+pub const INDEX_NAMES_MAX: usize = 32;
+pub const INDEX_BYTES_MAX: usize = 1024;
+pub const FORMS_LINE_MAX: usize = 160;
+pub const FORMS_LINES_MAX: usize = 64;
+pub const LOADED_MAX: usize = 8;
+pub const MENU_FORMS_MAX: usize = 64;
+pub const MENU_BYTES_MAX: usize = 48 * 1024;
+pub const FORM_NAME_MAX: usize = 64;
+pub const FORM_ARGV_MAX: usize = crate::tool::TOOL_ARGS_MAX;
+pub const BINDING_FORM_SLOT: &str = "binding";
+
+pub const LOAD_HINT: &str =
+    "no granted form matches this call; call `tool_forms` with the entry to load its forms";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexLine {
+    Entry(String),
+    More(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Form {
+    pub name: String,
+    pub entry: String,
+    pub program: Option<String>,
+    pub shape: String,
+    pub description: String,
+    pub slots: Vec<FormSlot>,
+    pub credential_provided: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormSlot {
+    pub name: String,
+    pub kind: FormSlotKind,
+    pub required: bool,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormSlotKind {
+    Text,
+    Enum(Vec<String>),
+    Argv,
+    Binding,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MenuFrame {
+    pub index: Vec<IndexLine>,
+    pub forms: Vec<Form>,
+}
+
+impl MenuFrame {
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty() && self.forms.is_empty()
+    }
+}
+
+/// `^[a-z0-9_-]{1,64}$`, the function-name rule every provider accepts.
+pub fn form_name_ok(name: &str) -> bool {
+    (1..=FORM_NAME_MAX).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+pub fn menu_encoded_len(menu: &MenuFrame) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    match ciborium::into_writer(menu, &mut counter) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+pub fn menu_is_acceptable(menu: &MenuFrame) -> bool {
+    menu.forms.len() <= MENU_FORMS_MAX
+        && menu.index.len() <= INDEX_NAMES_MAX + 1
+        && menu.forms.iter().all(|f| form_name_ok(&f.name))
+        && menu_encoded_len(menu) <= MENU_BYTES_MAX
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolFormsAnswer {
+    Listed(Vec<String>),
+    Loaded(Vec<String>),
+    NotGranted,
+    AtLimit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolFormsReply {
+    pub answer: ToolFormsAnswer,
+    pub menu_bytes: u32,
+}
+
+impl ToolFormsReply {
+    pub fn text(&self) -> String {
+        match &self.answer {
+            ToolFormsAnswer::Listed(lines) if lines.is_empty() => "no tools are granted".into(),
+            ToolFormsAnswer::Listed(lines) => lines.join("\n"),
+            ToolFormsAnswer::Loaded(forms) if forms.is_empty() => {
+                "loaded, but none of its forms can be offered".into()
+            }
+            ToolFormsAnswer::Loaded(forms) => {
+                format!("offered from your next turn: {}", forms.join(", "))
+            }
+            ToolFormsAnswer::NotGranted => LOAD_HINT.into(),
+            ToolFormsAnswer::AtLimit => format!(
+                "not loaded: a conversation loads at most {LOADED_MAX} tools, and this one has {LOADED_MAX}"
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(name: &str, description: &str) -> Form {
+        Form {
+            name: name.into(),
+            entry: "gh".into(),
+            program: Some("gh".into()),
+            shape: "issue_list".into(),
+            description: description.into(),
+            slots: vec![FormSlot {
+                name: "state".into(),
+                kind: FormSlotKind::Enum(vec!["open".into(), "closed".into()]),
+                required: true,
+                description: "Which issues.".into(),
+            }],
+            credential_provided: true,
+        }
+    }
+
+    #[test]
+    fn the_menu_caps_are_pinned_by_value() {
+        assert_eq!(
+            (
+                ENTRY_NAME_MAX,
+                INDEX_NAMES_MAX,
+                INDEX_BYTES_MAX,
+                FORMS_LINE_MAX,
+                FORMS_LINES_MAX,
+                LOADED_MAX,
+                MENU_FORMS_MAX,
+                MENU_BYTES_MAX,
+                FORM_NAME_MAX,
+                FORM_ARGV_MAX
+            ),
+            (32, 32, 1024, 160, 64, 8, 64, 49_152, 64, 64)
+        );
+        assert_eq!(
+            LOAD_HINT,
+            "no granted form matches this call; call `tool_forms` with the entry to load its forms"
+        );
+    }
+
+    #[test]
+    fn a_form_name_is_lowercase_digits_underscore_or_dash_and_at_most_64() {
+        for ok in ["a", "gh__issue_list", "x-1_2", &"a".repeat(64)] {
+            assert!(form_name_ok(ok), "{ok}");
+        }
+        for bad in ["", "Gh", "gh.x", "gh x", "g+", "é", &"a".repeat(65)] {
+            assert!(!form_name_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_menu_round_trips_and_an_old_frame_has_none() {
+        let menu = MenuFrame {
+            index: vec![IndexLine::Entry("gh".into()), IndexLine::More(3)],
+            forms: vec![form("gh__issue_list", "Lists issues.")],
+        };
+        let mut buf = Vec::new();
+        ciborium::into_writer(&menu, &mut buf).unwrap();
+        assert_eq!(menu_encoded_len(&menu), buf.len());
+        let back: MenuFrame = ciborium::from_reader(&buf[..]).unwrap();
+        assert_eq!(back, menu);
+        assert!(!menu.is_empty());
+        assert!(MenuFrame::default().is_empty());
+        assert!(!MenuFrame {
+            index: vec![],
+            forms: vec![form("a", "")],
+        }
+        .is_empty());
+    }
+
+    #[test]
+    fn menu_admission_holds_the_form_count_the_index_names_and_the_bytes() {
+        let at = |n: usize, description: &str| MenuFrame {
+            index: vec![],
+            forms: (0..n)
+                .map(|i| form(&format!("f{i}"), description))
+                .collect(),
+        };
+        assert!(menu_is_acceptable(&MenuFrame::default()));
+        assert!(menu_is_acceptable(&at(MENU_FORMS_MAX, "")));
+        assert!(!menu_is_acceptable(&at(MENU_FORMS_MAX + 1, "")));
+        let mut named = at(1, "");
+        named.forms[0].name = "Bad".into();
+        assert!(!menu_is_acceptable(&named));
+        let mut index = MenuFrame {
+            index: vec![IndexLine::Entry("e".into()); INDEX_NAMES_MAX + 1],
+            forms: vec![],
+        };
+        assert!(menu_is_acceptable(&index));
+        index.index.push(IndexLine::More(1));
+        assert!(!menu_is_acceptable(&index));
+        let mut big = at(1, "");
+        let base = menu_encoded_len(&big);
+        big.forms[0].description = "d".repeat(MENU_BYTES_MAX - base);
+        let fitted = menu_encoded_len(&big);
+        big.forms[0].description = "d".repeat(MENU_BYTES_MAX - base - (fitted - MENU_BYTES_MAX));
+        assert_eq!(menu_encoded_len(&big), MENU_BYTES_MAX);
+        assert!(menu_is_acceptable(&big));
+        big.forms[0].description.push('d');
+        assert!(!menu_is_acceptable(&big));
+    }
+
+    #[test]
+    fn the_widest_listing_fits_a_control_response() {
+        let reply = ToolFormsReply {
+            answer: ToolFormsAnswer::Listed(vec![
+                "é".repeat(FORMS_LINE_MAX / 2);
+                FORMS_LINES_MAX + 1
+            ]),
+            menu_bytes: u32::MAX,
+        };
+        let bytes = crate::encode_response(&crate::Response::new(
+            crate::PROTOCOL_VERSION,
+            crate::RespResult::Ok(crate::Payload::ToolForms(reply.clone())),
+            None,
+        ))
+        .unwrap();
+        assert!(
+            bytes.len() <= crate::frame::CONTROL_RESPONSE_MAX,
+            "{}",
+            bytes.len()
+        );
+        let back = crate::decode_response(&bytes).unwrap();
+        assert_eq!(
+            back.result,
+            crate::RespResult::Ok(crate::Payload::ToolForms(reply))
+        );
+    }
+
+    #[test]
+    fn each_answer_reads_as_one_short_text() {
+        let reply = |answer| ToolFormsReply {
+            answer,
+            menu_bytes: 0,
+        };
+        assert_eq!(
+            reply(ToolFormsAnswer::Listed(vec![])).text(),
+            "no tools are granted"
+        );
+        assert_eq!(
+            reply(ToolFormsAnswer::Listed(vec![
+                "a: x (1 form)".into(),
+                "b (2 forms)".into()
+            ]))
+            .text(),
+            "a: x (1 form)\nb (2 forms)"
+        );
+        assert_eq!(
+            reply(ToolFormsAnswer::Loaded(vec![])).text(),
+            "loaded, but none of its forms can be offered"
+        );
+        assert_eq!(
+            reply(ToolFormsAnswer::Loaded(vec![
+                "gh__a".into(),
+                "gh__b".into()
+            ]))
+            .text(),
+            "offered from your next turn: gh__a, gh__b"
+        );
+        assert_eq!(reply(ToolFormsAnswer::NotGranted).text(), LOAD_HINT);
+        assert_eq!(
+            reply(ToolFormsAnswer::AtLimit).text(),
+            "not loaded: a conversation loads at most 8 tools, and this one has 8"
+        );
+    }
+}

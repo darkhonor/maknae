@@ -732,6 +732,7 @@ fn payload_kind(p: &Payload) -> &'static str {
         Payload::HeldTasks(_) => "held task list",
         Payload::HeldReleased(_) => "held task release",
         Payload::ToolCatalog(_) => "tool catalog",
+        Payload::ToolForms(_) => "tool forms",
         Payload::BoardPosted(_) => "board post",
         Payload::BoardPage(_) => "board page",
         Payload::BoardSettings(_) => "board settings",
@@ -1781,6 +1782,7 @@ pub(crate) fn print_payload_for_verb(verb: Verb, payload: Payload) -> Result<(),
         | (v, p @ Payload::HeldTasks(_))
         | (v, p @ Payload::HeldReleased(_))
         | (v, p @ Payload::ToolCatalog(_))
+        | (v, p @ Payload::ToolForms(_))
         | (v, p @ Payload::BoardPosted(_))
         | (v, p @ Payload::BoardPage(_))
         | (v, p @ Payload::BoardSettings(_))

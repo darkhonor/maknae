@@ -40,6 +40,8 @@ pub struct ConversationRecord {
     pub bindings: Vec<Binding>,
     #[serde(default)]
     pub forges: Vec<PersonalForge>,
+    #[serde(default)]
+    pub loaded: Vec<String>,
 }
 
 pub fn mint_id() -> Result<ConversationId, StoreError> {
@@ -73,6 +75,7 @@ pub fn opened(
         sensitive: Vec::new(),
         bindings: Vec::new(),
         forges: Vec::new(),
+        loaded: Vec::new(),
     }
 }
 
@@ -324,6 +327,7 @@ mod tests {
                 sensitive: Vec::new(),
                 bindings: Vec::new(),
                 forges: Vec::new(),
+                loaded: Vec::new(),
             }
         );
     }
@@ -356,7 +360,29 @@ mod tests {
         rec.last_reply = Some([9u8; 32]);
         rec.fence = 4;
         rec.provenance.sources.push("src".into());
+        rec.loaded = vec!["gh".into()];
         rec
+    }
+
+    #[test]
+    fn a_record_written_before_the_menu_decodes_with_nothing_loaded() {
+        let rec = sample();
+        let mut value: ciborium::Value = ciborium::from_reader(&encode(&rec).unwrap()[..]).unwrap();
+        value
+            .as_map_mut()
+            .unwrap()
+            .retain(|(k, _)| k.as_text() != Some("loaded"));
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&value, &mut bytes).unwrap();
+        let old = decode(&bytes, &rec.id).unwrap();
+        assert!(old.loaded.is_empty());
+        assert_eq!(
+            ConversationRecord {
+                loaded: rec.loaded.clone(),
+                ..old
+            },
+            rec
+        );
     }
 
     #[test]

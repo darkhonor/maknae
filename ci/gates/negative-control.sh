@@ -1232,6 +1232,7 @@ pub enum Payload {
     HeldTasks(crate::HeldPage),
     HeldReleased(crate::ReleasePage),
     ToolCatalog(ToolCatalogReply),
+    ToolForms(crate::forms::ToolFormsReply),
     BoardPosted(crate::PostId),
     BoardPage(crate::BoardPage),
     BoardSettings(crate::BoardSettings),

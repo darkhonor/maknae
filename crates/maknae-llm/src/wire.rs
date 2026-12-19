@@ -535,7 +535,7 @@ pub fn baseline_catalog() -> Vec<ToolDef> {
         .get_or_init(|| {
             KernelTool::ALL
                 .into_iter()
-                .filter(|tool| !tool.is_web())
+                .filter(|tool| !tool.is_web() && *tool != KernelTool::ToolForms)
                 .map(|tool| tool_def(tool.signature()))
                 .collect()
         })

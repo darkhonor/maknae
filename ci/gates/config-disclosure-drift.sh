@@ -446,6 +446,7 @@ PAYLOAD_DISPOSITIONS=(
   "HeldTasks|struct:HeldPage"
   "HeldReleased|struct:ReleasePage"
   "ToolCatalog|bytes"   # #674: the subject's own catalog, released only on the tool.catalog Permit
+  "ToolForms|bytes"   # #764: lines and form names from the subject's own catalog, released only on the tool.catalog Permit
   "BoardPosted|bytes"   # #695: the id of the caller's own post, 16 opaque random bytes, released only on its board.post Permit
   "BoardPage|bytes"   # #695: posts released only on the board.read Permit of each post
   "BoardSettings|struct:BoardSettings"   # #698: the caller's own board settings, on its board.manage Permit

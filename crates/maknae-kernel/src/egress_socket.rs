@@ -549,6 +549,7 @@ fn frame_of(
         output_tokens: req.output_tokens,
         output_tokens_field: req.output_tokens_field,
         web_tools,
+        menu: req.menu,
     }
 }
 
@@ -583,6 +584,10 @@ mod tests {
                     )),
                 }],
             }],
+            menu: maknae_proto::forms::MenuFrame {
+                index: vec![maknae_proto::forms::IndexLine::Entry("gh".into())],
+                forms: vec![],
+            },
         }
     }
 
@@ -605,6 +610,7 @@ mod tests {
         assert_eq!(f.reasoning_effort.as_deref(), Some("none"));
         assert_eq!(f.conversation, r.conversation);
         assert_eq!(f.turns, r.turns);
+        assert_eq!(f.menu, r.menu);
         assert_eq!(f.output_tokens, Some(4_096));
         assert_eq!(
             f.output_tokens_field,

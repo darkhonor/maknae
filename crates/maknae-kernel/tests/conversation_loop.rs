@@ -84,6 +84,7 @@ struct Script {
     replies: Mutex<VecDeque<Result<PromptReply, maknae_kernel::EgressFailure>>>,
     sends: AtomicUsize,
     sleep: Option<Duration>,
+    menus: Mutex<Vec<maknae_proto::forms::MenuFrame>>,
 }
 impl Script {
     fn of(
@@ -107,9 +108,10 @@ impl maknae_kernel::Egress for Script {
     fn send(
         &self,
         _: &maknae_kernel::DurableEgressIntent,
-        _: maknae_kernel::EgressRequest,
+        req: maknae_kernel::EgressRequest,
     ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
         self.sends.fetch_add(1, Ordering::SeqCst);
+        self.menus.lock().unwrap().push(req.menu);
         if let Some(d) = self.sleep {
             std::thread::sleep(d);
         }
@@ -2077,5 +2079,137 @@ async fn a_second_open_leaves_the_first_conversations_scope() {
     assert_eq!(
         of(&second.conversation),
         vec![kept(SITE_HOST, "sentinel-768/beta")]
+    );
+}
+
+const FORMS_POLICY: &str = "schema_version: 1\npermissions:\n  allow: [\"Read(~/**)\", \"Tool(rust-build cargo build *)\"]\n  deny: []\nroles:\n  user:\n    allow: [\"session.new\", \"session.prompt\", \"tool.catalog\"]\ndestinations:\n  user:\n    allow: [\"provider:openai\"]\n";
+
+fn forms_rig(tag: &str) -> Rig {
+    let rig = catalog_rig(tag, "user", HOMELAB_TOOLS);
+    common::write_0640(&rig.fx.paths().authz, FORMS_POLICY);
+    rig
+}
+
+fn forms(entry: Option<&str>, conversation: Option<&str>) -> Verb {
+    Verb::ToolForms {
+        entry: entry.map(str::to_owned),
+        conversation: conversation.map(str::to_owned),
+    }
+}
+
+fn forms_answer(resp: &Response) -> maknae_proto::forms::ToolFormsReply {
+    match &resp.result {
+        RespResult::Ok(Payload::ToolForms(r)) => r.clone(),
+        other => panic!("expected a tool_forms answer: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn tool_forms_on_another_subjects_conversation_is_refused() {
+    let rig = forms_rig("forms-foreign");
+    rig.seed(common::open_record(FOREIGN_ID, FOREIGN_UID, "/home/other"));
+    for entry in [Some("rust-build"), None] {
+        let records = Records::new(0);
+        let resp = rig
+            .control(forms(entry, Some(FOREIGN_ID)), &records)
+            .await
+            .unwrap();
+        refused_with(&resp, ProtoErrCode::Unauthorized);
+        assert_eq!(
+            last_of(&records, "tool.catalog").outcome.reason,
+            "conversation belongs to another subject",
+            "{entry:?}"
+        );
+    }
+    assert!(rig.store().get(&id(FOREIGN_ID)).unwrap().loaded.is_empty());
+    let records = Records::new(0);
+    let resp = rig
+        .control(forms(Some("rust-build"), Some(&"a".repeat(32))), &records)
+        .await
+        .unwrap();
+    refused_with(&resp, ProtoErrCode::Unauthorized);
+    assert_eq!(
+        last_of(&records, "tool.catalog").outcome.reason,
+        "conversation not active"
+    );
+    let records = Records::new(0);
+    let resp = rig
+        .control(forms(Some("rust-build"), None), &records)
+        .await
+        .unwrap();
+    refused_with(&resp, ProtoErrCode::BadRequest);
+    assert_eq!(
+        last_of(&records, "tool.catalog").outcome.reason,
+        "tool forms fails operand pre-gate: loading needs a conversation"
+    );
+}
+
+#[tokio::test]
+async fn a_loaded_entry_rides_the_next_prompts_frame() {
+    use maknae_proto::forms::{IndexLine, ToolFormsAnswer};
+    let rig = forms_rig("forms-load");
+    let conv = rig.open().await;
+    let listed = forms_answer(
+        &rig.control(forms(None, Some(&conv)), &Records::new(0))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        listed.answer,
+        ToolFormsAnswer::Listed(vec![
+            "rust-build: Build, check, lint and test a workspace with no network. (1 form)".into()
+        ])
+    );
+    let records = Records::new(0);
+    let refused = forms_answer(
+        &rig.control(forms(Some("sentinel-764-absent"), Some(&conv)), &records)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(refused.answer, ToolFormsAnswer::NotGranted);
+    assert_eq!(
+        last_of(&records, "tool.catalog").outcome.reason,
+        "tool forms: entry not granted"
+    );
+    let before = rig.store().get(&id(&conv)).unwrap();
+    assert!(before.loaded.is_empty());
+    let records = Records::new(0);
+    let loaded = forms_answer(
+        &rig.control(forms(Some("rust-build"), Some(&conv)), &records)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        loaded.answer,
+        ToolFormsAnswer::Loaded(vec!["rust-build__argv".into()])
+    );
+    assert!(
+        loaded.menu_bytes > listed.menu_bytes,
+        "{loaded:?} {listed:?}"
+    );
+    let rec = last_of(&records, "tool.catalog");
+    assert_eq!(
+        (rec.outcome.result.as_str(), rec.outcome.reason.as_str()),
+        ("permit", "authorized")
+    );
+    let after = rig.store().get(&id(&conv)).unwrap();
+    assert_eq!(after.loaded, ["rust-build"]);
+    assert_eq!(after.fence, before.fence + 1);
+    let eg = Script::of([Ok(reply("ok"))]);
+    delivered(&rig.ask(&conv, vec![user("a")], &eg).await);
+    let menus = eg.menus.lock().unwrap().clone();
+    assert_eq!(menus.len(), 1);
+    assert_eq!(menus[0].index, [IndexLine::Entry("rust-build".into())]);
+    assert_eq!(
+        menus[0]
+            .forms
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["rust-build__argv"]
+    );
+    assert_eq!(
+        maknae_proto::forms::menu_encoded_len(&menus[0]),
+        loaded.menu_bytes as usize
     );
 }

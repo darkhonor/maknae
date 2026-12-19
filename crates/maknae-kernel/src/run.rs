@@ -1296,6 +1296,17 @@ pub async fn handle_with_attempt_caps<S, E, P>(
         }
         .err()
         .map(|reason| ("prompt", reason)),
+        Verb::ToolForms {
+            conversation: Some(c),
+            ..
+        } if !maknae_proto::conversation_id_is_acceptable(c) => Some((
+            "tool forms",
+            "conversation identifier not acceptable".to_string(),
+        )),
+        Verb::ToolForms {
+            entry: Some(_),
+            conversation: None,
+        } => Some(("tool forms", "loading needs a conversation".to_string())),
         _ if matches!(
             citing,
             Some((_, Some(c))) if !maknae_proto::conversation_id_is_acceptable(c)
@@ -1752,6 +1763,53 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 }
             }
         }
+        Verb::ToolForms {
+            conversation: Some(cited),
+            ..
+        } => {
+            let (store, cited) = (Arc::clone(&conversations), cited.clone());
+            match crate::mutation::blocking(peer_uid, authz_decide_timeout, move || {
+                crate::conversation::facts::gather(&*store, peer_uid, Some(&cited), None)
+            })
+            .await
+            {
+                Ok(gathered) => gathered,
+                Err(why) => {
+                    let appended = emit_request_outcome(
+                        &emit,
+                        &host,
+                        &socket,
+                        peer_uid,
+                        peer_uri.as_deref(),
+                        peer_user.as_deref(),
+                        None,
+                        None,
+                        session_id,
+                        seq.next(),
+                        verb_to_action(&request.verb),
+                        None,
+                        None,
+                        "deny",
+                        &format!("conversation facts unavailable: {why}"),
+                        "unauthorized",
+                        &au3_1,
+                    )
+                    .await;
+                    if may_respond(appended) {
+                        write_error_bounded(
+                            &mut stream,
+                            &cfg,
+                            class,
+                            ProtoErrCode::Unauthorized,
+                            "not authorized",
+                        )
+                        .await;
+                    }
+                    close_bounded(&mut stream).await;
+                    return;
+                }
+            }
+        }
         _ => None,
     };
     let sec_req = build_authz_request(
@@ -2023,6 +2081,181 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                         &au3_1,
                     )
                     .await
+                }
+            }
+            close_bounded(&mut stream).await;
+            return;
+        }
+        Dispatch::ToolFormsRequested => {
+            use maknae_proto::forms::{ToolFormsAnswer, ToolFormsReply};
+            let Verb::ToolForms { entry, .. } = &request.verb else {
+                unreachable!("dispatch keyed on the verb")
+            };
+            let action = verb_to_action(&request.verb);
+            let record = gathered.and_then(|(_, rec)| rec);
+            let answered = match authorizer.catalog_now(peer_uid, live.forges()) {
+                Err(_) => Err(crate::conversation::answer::Answer {
+                    reason: "tool catalog unavailable".into(),
+                    posture: "unavailable",
+                    code: ProtoErrCode::Internal,
+                    message: "tool catalog unavailable",
+                }),
+                Ok(catalog) => {
+                    let held = record.as_ref().map_or(&[][..], |r| r.loaded.as_slice());
+                    let reply = |answer, menu_bytes| ToolFormsReply { answer, menu_bytes };
+                    let now = crate::menu::menu_bytes(&catalog, held);
+                    match (entry, &record) {
+                        (None, _) => Ok((
+                            reply(ToolFormsAnswer::Listed(crate::menu::listing(&catalog)), now),
+                            "authorized",
+                            catalog.digest,
+                        )),
+                        (Some(_), None) => Err(crate::conversation::answer::Answer {
+                            reason: "tool forms permitted without an active conversation".into(),
+                            posture: "unauthorized",
+                            code: ProtoErrCode::Unauthorized,
+                            message: "not authorized",
+                        }),
+                        (Some(entry), Some(rec)) => {
+                            match crate::menu::load(&catalog, &rec.loaded, entry) {
+                                crate::menu::Load::NotGranted => Ok((
+                                    reply(ToolFormsAnswer::NotGranted, now),
+                                    "tool forms: entry not granted",
+                                    catalog.digest,
+                                )),
+                                crate::menu::Load::AtLimit => Ok((
+                                    reply(ToolFormsAnswer::AtLimit, now),
+                                    "tool forms: loaded entry limit",
+                                    catalog.digest,
+                                )),
+                                crate::menu::Load::Offered {
+                                    loaded,
+                                    forms,
+                                    menu_bytes,
+                                } => store_loaded(
+                                    &conversations,
+                                    peer_uid,
+                                    authz_decide_timeout,
+                                    rec,
+                                    loaded,
+                                )
+                                .await
+                                .map(|()| {
+                                    (
+                                        reply(ToolFormsAnswer::Loaded(forms), menu_bytes),
+                                        "authorized",
+                                        catalog.digest,
+                                    )
+                                }),
+                            }
+                        }
+                    }
+                }
+            };
+            match answered {
+                Err(refused) => {
+                    let appended = emit_request_outcome(
+                        &emit,
+                        &host,
+                        &socket,
+                        peer_uid,
+                        peer_uri.as_deref(),
+                        peer_user.as_deref(),
+                        decided_role,
+                        decided_rule.as_ref(),
+                        session_id,
+                        seq.next(),
+                        action,
+                        None,
+                        None,
+                        "deny",
+                        &refused.reason,
+                        refused.posture,
+                        &au3_1,
+                    )
+                    .await;
+                    if may_respond(appended) {
+                        write_error_bounded(
+                            &mut stream,
+                            &cfg,
+                            class,
+                            refused.code,
+                            refused.message,
+                        )
+                        .await;
+                    }
+                }
+                Ok((reply, reason, digest)) => {
+                    let appended = emit_request_outcome(
+                        &emit,
+                        &host,
+                        &socket,
+                        peer_uid,
+                        peer_uri.as_deref(),
+                        peer_user.as_deref(),
+                        decided_role,
+                        decided_rule.as_ref(),
+                        session_id,
+                        seq.next(),
+                        action,
+                        Some(&lower_hex(&digest.0)),
+                        None,
+                        "permit",
+                        reason,
+                        "authorized",
+                        &au3_1,
+                    )
+                    .await;
+                    if may_respond(appended) {
+                        let response = Response::new(
+                            PROTOCOL_VERSION,
+                            RespResult::Ok(Payload::ToolForms(reply)),
+                            None,
+                        );
+                        match encode_response(&response) {
+                            Ok(bytes) => {
+                                write_frame_bounded(
+                                    &mut stream,
+                                    &cfg,
+                                    class,
+                                    &bytes,
+                                    &emit,
+                                    &host,
+                                    &socket,
+                                    peer_uid,
+                                    peer_uri.as_deref(),
+                                    peer_user.as_deref(),
+                                    decided_role,
+                                    decided_rule.as_ref(),
+                                    session_id,
+                                    seq,
+                                    action,
+                                    &au3_1,
+                                )
+                                .await;
+                            }
+                            Err(_) => {
+                                refuse_unencodable_bounded(
+                                    &mut stream,
+                                    &cfg,
+                                    class,
+                                    &emit,
+                                    &host,
+                                    &socket,
+                                    peer_uid,
+                                    peer_uri.as_deref(),
+                                    peer_user.as_deref(),
+                                    decided_role,
+                                    decided_rule.as_ref(),
+                                    session_id,
+                                    seq,
+                                    action,
+                                    &au3_1,
+                                )
+                                .await
+                            }
+                        }
+                    }
                 }
             }
             close_bounded(&mut stream).await;
@@ -2532,6 +2765,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 Dispatch::NoBehaviour
                 | Dispatch::ToolInvokeRequested
                 | Dispatch::ToolCatalogRequested
+                | Dispatch::ToolFormsRequested
                 | Dispatch::BoardRequested
                 | Dispatch::WebRequested
                 | Dispatch::MutationRequested
@@ -2794,6 +3028,20 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             // #240a: admitted BEFORE the spawn, matching its siblings.
             // `run.rs` handed #240 this obligation by name; the ordering is the
             // whole control, not the presence of a breaker.
+            let menu = match authorizer.catalog_now(peer_uid, live.forges()) {
+                Ok(catalog) => {
+                    let menu = crate::menu::menu_for(&catalog, &advanced.loaded);
+                    for d in &menu.dropped {
+                        eprintln!(
+                            "maknaed: tool form {} left off the menu: {} (peer_uid={peer_uid} session_id={session_id})",
+                            d.form,
+                            d.cause.as_str()
+                        );
+                    }
+                    menu.frame
+                }
+                Err(_) => maknae_proto::forms::MenuFrame::default(),
+            };
             let egress_breaker = egress_send_breaker();
             let egress_admission = { egress_breaker.lock().await.begin_attempt_at(Instant::now()) };
             let sent = match egress_admission {
@@ -2828,13 +3076,14 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 BreakerAdmission::Admit => {
                     let egress = Arc::clone(&egress);
                     let intent = Arc::clone(&intent);
-                    let req = crate::egress::EgressRequest::for_choice(
+                    let mut req = crate::egress::EgressRequest::for_choice(
                         chosen,
                         destination.clone(),
                         conversation.clone(),
                         turns.clone(),
                         *output_tokens,
                     );
+                    req.menu = menu;
                     let deadline = egress.deadline();
                     let sent = tokio::time::timeout(
                         deadline,
@@ -5809,6 +6058,33 @@ async fn advance_conversation(
     })
     .await
     .unwrap_or_else(|b| Err(StepFailure::Blocked(b)))
+}
+
+async fn store_loaded(
+    store: &Arc<dyn ConversationStore>,
+    uid: u32,
+    timeout: Duration,
+    rec: &crate::conversation::record::ConversationRecord,
+    loaded: Vec<String>,
+) -> Result<(), crate::conversation::answer::Answer> {
+    use crate::conversation::answer::{effect_answer, EffectFailure};
+    if rec.loaded == loaded {
+        return Ok(());
+    }
+    let (store, id, fence) = (Arc::clone(store), rec.id.clone(), rec.fence);
+    crate::mutation::blocking(uid, timeout, move || {
+        store
+            .update(&id, fence, &mut |r| r.loaded.clone_from(&loaded))
+            .map(drop)
+            .map_err(EffectFailure::Store)
+    })
+    .await
+    .unwrap_or_else(|b| Err(EffectFailure::Blocked(b)))
+    .map_err(|f| {
+        let mut answer = effect_answer(&f);
+        answer.reason = format!("tool forms: {}", answer.reason);
+        answer
+    })
 }
 
 async fn bind_reply(

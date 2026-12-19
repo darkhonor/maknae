@@ -503,6 +503,7 @@ pub fn parse(call: &ProposedToolCall, home: Option<&str>) -> Result<ToolRequest,
             call_id,
             query: Zeroizing::new(a.text("query")?),
         }),
+        KernelTool::ToolForms => Err(CallError::UnknownTool(call.name.clone())),
     }
 }
 

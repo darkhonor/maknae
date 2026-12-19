@@ -32,6 +32,7 @@ pub struct EgressRequest {
     pub output_tokens_field: Option<maknae_proto::OutputTokensField>,
     pub conversation: String,
     pub turns: Vec<Turn>,
+    pub menu: maknae_proto::forms::MenuFrame,
 }
 
 impl EgressRequest {
@@ -59,6 +60,7 @@ impl EgressRequest {
             output_tokens_field,
             conversation,
             turns: crate::launch_meta::without_meta(turns),
+            menu: maknae_proto::forms::MenuFrame::default(),
         }
     }
 }
@@ -77,6 +79,7 @@ impl std::fmt::Debug for EgressRequest {
             .field("output_tokens_field", &self.output_tokens_field)
             .field("conversation", &self.conversation)
             .field("turns", &format_args!("<{} turns>", self.turns.len()))
+            .field("menu", &format_args!("<{} forms>", self.menu.forms.len()))
             .finish()
     }
 }
@@ -1348,6 +1351,7 @@ mod tests {
             turns: vec![Turn::User {
                 content: vec![text("a")],
             }],
+            menu: maknae_proto::forms::MenuFrame::default(),
         }
     }
 
@@ -1426,6 +1430,7 @@ mod tests {
                 output_tokens_field: None,
                 conversation: "c".into(),
                 turns,
+                menu: maknae_proto::forms::MenuFrame::default(),
             }
         );
     }
@@ -2565,7 +2570,7 @@ mod tests {
     fn an_egress_request_debug_omits_the_key_location_and_the_sealed_key() {
         assert_eq!(
             format!("{:?}", req()),
-            r#"EgressRequest { destination: "provider:x", endpoint: "https://api.example.test/v1", model: "m", key_vault_path: "<omitted>", key_field: "<omitted>", sealed_key: "<omitted>", reasoning_effort: None, output_tokens: None, output_tokens_field: None, conversation: "c", turns: <1 turns> }"#
+            r#"EgressRequest { destination: "provider:x", endpoint: "https://api.example.test/v1", model: "m", key_vault_path: "<omitted>", key_field: "<omitted>", sealed_key: "<omitted>", reasoning_effort: None, output_tokens: None, output_tokens_field: None, conversation: "c", turns: <1 turns>, menu: <0 forms> }"#
         );
     }
 

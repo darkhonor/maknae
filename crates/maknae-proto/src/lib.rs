@@ -6,6 +6,7 @@ mod control;
 mod conversation;
 mod egress_frame;
 mod error;
+pub mod forms;
 mod frame;
 mod host;
 pub mod launch;

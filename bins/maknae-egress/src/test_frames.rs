@@ -50,6 +50,7 @@ pub(crate) fn request(key: &str) -> EgressFrameRequest {
         output_tokens: None,
         output_tokens_field: None,
         web_tools: maknae_proto::WebTools::default(),
+        menu: maknae_proto::forms::MenuFrame::default(),
         sealed_key: maknae_proto::SealedKey::new(vec![7u8; maknae_proto::SEALED_KEY_MIN_BYTES])
             .unwrap(),
     }
