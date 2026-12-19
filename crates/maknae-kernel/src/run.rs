@@ -742,6 +742,7 @@ pub(crate) fn make_record(
         connection: None,
         web: None,
         launch: None,
+        launch_result: None,
         notices: Vec::new(),
         conversation: None,
         graph: None,
@@ -2661,6 +2662,67 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             let refuse_turn = |reason: &str, posture: &str| {
                 prompt_refusal_record(&facts(seq.next()), reason, posture)
             };
+            let fresh = crate::launch_meta::fresh(
+                gathered.as_ref().and_then(|(facts, _)| facts.extends),
+                gathered
+                    .as_ref()
+                    .and_then(|(_, rec)| rec.as_ref().map(|rec| rec.turns)),
+                turns,
+            );
+            let recorded = Box::pin(async {
+                match crate::launch_meta::check(
+                    &agents.launches,
+                    peer_uid,
+                    conversation,
+                    fresh,
+                    std::time::SystemTime::now(),
+                ) {
+                    crate::launch_meta::Checked::Refused { reason, audit } => {
+                        let mut rec = refuse_turn(reason, "unauthorized");
+                        rec.launch_result = Some(Box::new(audit));
+                        if may_respond(
+                            emit_or_report(
+                                &emit,
+                                &rec,
+                                "launch result refusal",
+                                peer_uid,
+                                session_id,
+                            )
+                            .await,
+                        ) {
+                            write_error_bounded(
+                                &mut stream,
+                                &cfg,
+                                class,
+                                ProtoErrCode::Unauthorized,
+                                "not authorized",
+                            )
+                            .await;
+                        }
+                        close_bounded(&mut stream).await;
+                        false
+                    }
+                    crate::launch_meta::Checked::Recorded(audits) => {
+                        for audit in audits {
+                            let (reason, posture) = crate::launch_meta::outcome_of(&audit);
+                            let mut rec = refuse_turn(reason, posture);
+                            rec.outcome.result = "recorded".into();
+                            rec.launch_result = Some(Box::new(audit));
+                            if !emit_or_report(&emit, &rec, "launch result", peer_uid, session_id)
+                                .await
+                            {
+                                close_bounded(&mut stream).await;
+                                return false;
+                            }
+                        }
+                        true
+                    }
+                }
+            })
+            .await;
+            if !recorded {
+                return;
+            }
             let advanced = match advance_conversation(
                 &conversations,
                 peer_uid,

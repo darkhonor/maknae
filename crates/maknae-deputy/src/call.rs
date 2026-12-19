@@ -819,6 +819,7 @@ mod tests {
             maknae_proto::Turn::Tool {
                 call_id: "c1".into(),
                 content: vec![text("omega-tool")],
+                launch: None,
             },
         ];
         let b = bounds();
@@ -1189,6 +1190,7 @@ mod tests {
             maknae_proto::Turn::Tool {
                 call_id: "c1".into(),
                 content: vec![text("file")],
+                launch: None,
             },
         ];
         let b = bounds();
@@ -1247,10 +1249,12 @@ mod tests {
             maknae_proto::Turn::Tool {
                 call_id: "c1".into(),
                 content: vec![text("tool error")],
+                launch: None,
             },
             maknae_proto::Turn::Tool {
                 call_id: "c2".into(),
                 content: vec![text("file")],
+                launch: None,
             },
         ];
         let b = bounds();

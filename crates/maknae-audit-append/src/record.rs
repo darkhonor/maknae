@@ -360,6 +360,24 @@ pub struct LaunchReportAudit {
     pub launch_uid: Option<u32>,
 }
 
+/// The launch block of a `session.prompt` record for a tool turn's launch meta (#767): what an
+/// untrusted front end says it released, and whether the kernel holds the launch it names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchResultAudit {
+    pub invocation: String,
+    pub code: i32,
+    pub captured: u32,
+    pub released: u32,
+    pub cut: bool,
+    pub withheld: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    pub bound: bool,
+    /// The uid the kernel signed the launch for, when it holds the launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_uid: Option<u32>,
+}
+
 impl EgressAudit {
     pub fn is_intent(&self) -> bool {
         self.status == EgressStatus::IntentOnly
@@ -567,7 +585,9 @@ pub struct AuditRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch: Option<LaunchReportAudit>,
+    pub launch: Option<Box<LaunchReportAudit>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_result: Option<Box<LaunchResultAudit>>,
     /// The notices a control poll returned: id, kind and task only, never a body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<NoticeAudit>,
@@ -699,6 +719,7 @@ mod tests {
             connection: None,
             web: None,
             launch: None,
+            launch_result: None,
             notices: Vec::new(),
             conversation: None,
             graph: None,
@@ -1439,6 +1460,7 @@ mod tests {
                 connection: None,
                 web: None,
                 launch: None,
+                launch_result: None,
                 notices: Vec::new(),
                 conversation: None,
                 graph: None,

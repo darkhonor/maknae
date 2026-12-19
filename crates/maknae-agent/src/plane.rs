@@ -221,11 +221,56 @@ pub enum TaskAgentOutcome {
 }
 
 /// How a configured tool call ended. `NotAvailable` is every refusal and every failed launch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `released` is the shaped output the model reads, present only when `meta` withholds nothing.
+#[derive(Clone, PartialEq, Eq)]
 pub enum ConfiguredOutcome {
     NotAvailable,
-    Exited(i32),
+    Exited {
+        code: i32,
+        released: Option<zeroize::Zeroizing<String>>,
+        meta: maknae_proto::LaunchResultMeta,
+    },
     Stopped,
+    NotStarted(maknae_proto::launch_wire::LaunchRefusalCode),
+}
+
+impl std::fmt::Debug for ConfiguredOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfiguredOutcome::NotAvailable => f.write_str("NotAvailable"),
+            ConfiguredOutcome::Exited {
+                code,
+                released,
+                meta,
+            } => f
+                .debug_struct("Exited")
+                .field("code", code)
+                .field(
+                    "released",
+                    &released.as_ref().map(|r| format!("<{} bytes>", r.len())),
+                )
+                .field("meta", meta)
+                .finish(),
+            ConfiguredOutcome::Stopped => f.write_str("Stopped"),
+            ConfiguredOutcome::NotStarted(code) => f.debug_tuple("NotStarted").field(code).finish(),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn status_only_exit(code: i32) -> ConfiguredOutcome {
+    ConfiguredOutcome::Exited {
+        code,
+        released: None,
+        meta: maknae_proto::LaunchResultMeta {
+            invocation: maknae_proto::InvocationId([0x67; 16]),
+            exit: maknae_proto::MetaExit::Code(code),
+            captured: 0,
+            released: 0,
+            cut: false,
+            withheld: maknae_proto::Withheld::StatusOnly,
+        },
+    }
 }
 
 /// A web call's model-bound text, already wrapped as untrusted and masked, or one refusal.

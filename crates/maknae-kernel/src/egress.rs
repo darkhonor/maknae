@@ -58,7 +58,7 @@ impl EgressRequest {
             output_tokens,
             output_tokens_field,
             conversation,
-            turns,
+            turns: crate::launch_meta::without_meta(turns),
         }
     }
 }
@@ -1293,6 +1293,7 @@ mod tests {
             connection: None,
             web: None,
             launch: None,
+            launch_result: None,
             notices: Vec::new(),
             outcome: Outcome {
                 result: "permit".into(),
@@ -1912,6 +1913,7 @@ mod tests {
         let tool = |s: &str| Turn::Tool {
             call_id: "c1".into(),
             content: vec![text(s)],
+            launch: None,
         };
         let asst = || Turn::Assistant {
             reasoning: None,
@@ -1959,6 +1961,7 @@ mod tests {
         let tool_img = Turn::Tool {
             call_id: "c1".into(),
             content: vec![img_b()],
+            launch: None,
         };
         assert_eq!(
             admitted_turns(&[u("q"), asst(), tool_img]).unwrap_err(),
@@ -1998,6 +2001,7 @@ mod tests {
             Turn::Tool {
                 call_id: "c1".into(),
                 content: vec![text("cd")],
+                launch: None,
             },
         ];
         let m = content_measure(&turns);
@@ -2690,6 +2694,7 @@ mod tests {
             Turn::Tool {
                 call_id: "c1".into(),
                 content: vec![text("cd")],
+                launch: None,
             },
         ];
         let m = content_measure(&turns);

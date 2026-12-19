@@ -1094,10 +1094,12 @@ mod tests {
                 crate::Turn::Tool {
                     call_id: "c1".into(),
                     content: vec![text(&big)],
+                    launch: None,
                 },
                 crate::Turn::Tool {
                     call_id: "c2".into(),
                     content: vec![text(&big)],
+                    launch: None,
                 },
             ],
         ));
@@ -1149,6 +1151,7 @@ mod tests {
                 vec![crate::Turn::Tool {
                     call_id: "c1".into(),
                     content: vec![text(&"x".repeat(n))],
+                    launch: None,
                 }],
             ));
             let counted = crate::egress_frame_encoded_len(&r).unwrap();

@@ -482,7 +482,18 @@ pub async fn drive_session<P: Plane>(
                             web_outcome(got)
                         }
                     };
-                    transcript.push_tool_result(&call.call_id, &render(&outcome, steps_remaining));
+                    let launch = match &outcome {
+                        ToolOutcome::Configured(crate::plane::ConfiguredOutcome::Exited {
+                            meta,
+                            ..
+                        }) => Some(meta.clone()),
+                        _ => None,
+                    };
+                    transcript.push_tool_result_with(
+                        &call.call_id,
+                        &render(&outcome, steps_remaining),
+                        launch,
+                    );
                 }
                 if hook.after_step(plane, transcript).await == StepControl::Stop {
                     return Outcome {
@@ -741,7 +752,7 @@ mod tests {
                 self.sessions_flag.push(std::ptr::eq(stop, handle.flag()));
                 handle.stop();
             }
-            self.configured_outcome
+            self.configured_outcome.clone()
         }
         async fn open(
             &mut self,
@@ -3041,13 +3052,26 @@ mod tests {
             done(),
         ]);
         p.catalog = vec!["gh"];
-        p.configured_outcome = ConfiguredOutcome::Exited(3);
+        p.configured_outcome = crate::plane::status_only_exit(3);
         let mut t = Transcript::new("conv", "q");
         let out = drive_in(&mut p, &mut t, Some(Path::new("/w"))).await;
         assert_eq!(out.stopped, None);
         assert_eq!(
             tool_text(&t.turns()[2]),
             "exit status 3; the output is withheld\n\nsteps remaining: 3"
+        );
+        let crate::plane::ConfiguredOutcome::Exited { meta, .. } =
+            crate::plane::status_only_exit(3)
+        else {
+            unreachable!()
+        };
+        assert!(
+            matches!(&t.turns()[2], Turn::Tool { launch: Some(m), .. } if *m == meta),
+            "the launch's meta rides its tool turn"
+        );
+        assert!(
+            matches!(&t.turns()[4], Turn::Tool { launch: None, .. }),
+            "a call that never launched carries none"
         );
         assert_eq!(p.configured, vec!["conv gh gh /w".to_string()]);
         assert!(
@@ -3072,7 +3096,7 @@ mod tests {
         ] {
             let mut p = scripted(vec![one("c1", "gh", GH_CALL), done()]);
             p.catalog = vec!["gh"];
-            p.configured_outcome = got;
+            p.configured_outcome = got.clone();
             let mut t = Transcript::new("conv", "q");
             drive_in(&mut p, &mut t, None).await;
             assert_eq!(

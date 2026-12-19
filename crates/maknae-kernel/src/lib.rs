@@ -31,6 +31,7 @@ pub mod identity_report;
 #[cfg(feature = "test-support")]
 mod launch_for_test;
 pub mod launch_ledger;
+pub(crate) mod launch_meta;
 mod listing;
 pub mod live;
 mod membership;

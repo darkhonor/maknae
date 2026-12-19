@@ -27,10 +27,10 @@ pub use error::AuditError;
 pub use record::{
     canonical_json, AuditRecord, BoardAudit, ByteRangeAudit, CategoryAudit, ConnectionAudit,
     ConnectionStatus, EgressAudit, EgressStatus, GraphAudit, Integrity, LabelAudit,
-    LaunchReportAudit, LineSpanAudit, MutationAudit, MutationEffectKind, MutationEffectRecord,
-    MutationOperation, MutationOrigin, MutationPhase, MutationStatus, NoticeAudit, Outcome,
-    PageAudit, ProvenanceAudit, RefusedToolCall, RuleAudit, Source, Subject, TierAudit, WebAudit,
-    Where, NO_PEER_UID,
+    LaunchReportAudit, LaunchResultAudit, LineSpanAudit, MutationAudit, MutationEffectKind,
+    MutationEffectRecord, MutationOperation, MutationOrigin, MutationPhase, MutationStatus,
+    NoticeAudit, Outcome, PageAudit, ProvenanceAudit, RefusedToolCall, RuleAudit, Source, Subject,
+    TierAudit, WebAudit, Where, NO_PEER_UID,
 };
 pub use record::{BindingKind, ReachBasis, ReachWhy, RecordAgentReach, RecordBinding, RecordReach};
 pub use scan::ScanResult;

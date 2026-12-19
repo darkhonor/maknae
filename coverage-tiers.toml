@@ -79,6 +79,9 @@ files = [
   "crates/maknae-kernel/src/component_socket.rs",
   # #772: the signed launches a report binds to; a wrong arm binds a report to the wrong uid.
   "crates/maknae-kernel/src/launch_ledger.rs",
+  # #767: a tool turn's launch meta, bound to the ledger; a wrong arm records one uid's launch
+  # result against another's, or sends the meta on to the deputy.
+  "crates/maknae-kernel/src/launch_meta.rs",
   # #566 part 4: the web verbs' decision and identity mint; a wrong arm hands an identity for a
   # site web.sites never named.
   "crates/maknae-kernel/src/web_verb.rs",

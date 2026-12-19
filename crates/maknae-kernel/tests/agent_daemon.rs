@@ -2498,12 +2498,26 @@ async fn an_agents_granted_configured_call_is_launched_and_reported() {
     let results = tool_results(&prompts[1]);
     assert_eq!(results.len(), 1, "{results:?}");
     assert!(
-        results[0].starts_with("exit status 0; the output is withheld"),
+        results[0].starts_with("exit status 0\n\nsteps remaining: "),
         "{results:?}"
     );
     assert_eq!(
         w.collected().await,
         vec![(id, None, "sentinel-771-answer".to_string())]
+    );
+    let metas: Vec<_> = w
+        .snapshot()
+        .into_iter()
+        .filter_map(|r| r.launch_result)
+        .collect();
+    assert_eq!(metas.len(), 1, "{metas:?}");
+    assert_eq!(
+        (
+            metas[0].bound,
+            metas[0].launch_uid,
+            metas[0].withheld.as_str()
+        ),
+        (true, Some(HOBI_UID), "none")
     );
     let launches = w.stand_in.launches();
     assert_eq!(launches.len(), 1, "{:?}", w.stand_in.refusals());

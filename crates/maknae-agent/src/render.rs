@@ -127,8 +127,103 @@ pub const SUB_OUTCOME_UNKNOWN: &str =
 pub const ON_HOLD: &str = "on hold — its agent or tasker was contained";
 pub const WAIT_ENDED: &str =
     "the wait ended; the other agent's task may still run until it is closed; do not retry it";
-/// A configured tool's result is its exit status alone until its output is screened (#767).
 pub const STOPPED_BEFORE_EXIT: &str = "stopped before it exited; the output is withheld";
+/// The most of a launch's output the model reads (#767).
+pub const TOOL_OUTPUT_TO_MODEL_MAX: usize = 16 * 1024;
+pub const WITHHELD_CREDENTIAL: &str = "the output is withheld: it contained a credential";
+pub const WITHHELD_FILE_CREDENTIAL: &str =
+    "the output is withheld: this tool's credential is a file";
+pub const STDERR_LABEL: &str = "stderr:\n";
+const RELEASE_MARKER_ROOM: usize = 96;
+const EXIT_LINE_ROOM: usize = 32;
+
+/// The output the model reads: stdout, then `stderr:` and stderr, decoded with invalid UTF-8
+/// replaced, at most [`TOOL_OUTPUT_TO_MODEL_MAX`] bytes cut on a character boundary, and a
+/// marker naming the cut when anything is left out. Allocated once, never grown. The count is
+/// the streams' bytes it holds.
+pub fn release(stdout: &[u8], stderr: &[u8], capture_cut: bool) -> (Zeroizing<String>, u32) {
+    let mut out = Zeroizing::new(String::with_capacity(
+        TOOL_OUTPUT_TO_MODEL_MAX + RELEASE_MARKER_ROOM,
+    ));
+    let mut taken = 0;
+    let whole =
+        push_lossy(&mut out, stdout, &mut taken) & push_stderr(&mut out, stderr, &mut taken);
+    if !whole || capture_cut {
+        let total = stdout.len() + stderr.len();
+        let more = if capture_cut { "more than " } else { "" };
+        out.push_str(&format!(
+            "\n[the output is cut: {taken} of {more}{total} bytes are shown]"
+        ));
+    }
+    (out, taken as u32)
+}
+
+/// A cut stdout leaves less room than the label, so stderr never follows a cut.
+fn push_stderr(out: &mut String, stderr: &[u8], taken: &mut usize) -> bool {
+    if stderr.is_empty() {
+        return true;
+    }
+    let sep = match out.is_empty() || out.ends_with('\n') {
+        true => "",
+        false => "\n",
+    };
+    if sep.len() + STDERR_LABEL.len() > TOOL_OUTPUT_TO_MODEL_MAX - out.len() {
+        return false;
+    }
+    out.push_str(sep);
+    out.push_str(STDERR_LABEL);
+    push_lossy(out, stderr, taken)
+}
+
+fn push_lossy(out: &mut String, bytes: &[u8], taken: &mut usize) -> bool {
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        let room = TOOL_OUTPUT_TO_MODEL_MAX - out.len();
+        if valid.len() > room {
+            let end = valid.floor_char_boundary(room);
+            out.push_str(&valid[..end]);
+            *taken += end;
+            return false;
+        }
+        out.push_str(valid);
+        *taken += valid.len();
+        if !chunk.invalid().is_empty() {
+            if TOOL_OUTPUT_TO_MODEL_MAX - out.len() < char::REPLACEMENT_CHARACTER.len_utf8() {
+                return false;
+            }
+            out.push(char::REPLACEMENT_CHARACTER);
+            *taken += chunk.invalid().len();
+        }
+    }
+    true
+}
+
+fn exited_text(
+    code: i32,
+    released: Option<&str>,
+    withheld: &maknae_proto::Withheld,
+) -> Zeroizing<String> {
+    use maknae_proto::Withheld;
+    let line = match (withheld, released) {
+        (Withheld::None, Some(text)) => {
+            let mut out = Zeroizing::new(String::with_capacity(
+                EXIT_LINE_ROOM + text.len() + SUFFIX_HEADROOM,
+            ));
+            out.push_str(&format!("exit status {code}"));
+            if !text.is_empty() {
+                out.push('\n');
+                out.push_str(text);
+            }
+            return out;
+        }
+        (Withheld::Credential(_), _) => WITHHELD_CREDENTIAL,
+        (Withheld::FileCredential, _) => WITHHELD_FILE_CREDENTIAL,
+        (Withheld::StatusOnly | Withheld::None, _) => {
+            return Zeroizing::new(format!("exit status {code}; the output is withheld"))
+        }
+    };
+    Zeroizing::new(format!("exit status {code}\n{line}"))
+}
 pub const REPORT_HEAD_BYTES: usize = 4096;
 pub const CUT_MARKER: &str = "[cut here — read the rest with read_file]";
 pub const NOT_STORED: &str = "the rest of the report could not be stored and is not shown";
@@ -453,11 +548,16 @@ pub fn render(outcome: &ToolOutcome, steps_remaining: u32) -> Zeroizing<String> 
         ToolOutcome::Configured(ConfiguredOutcome::NotAvailable) => {
             Zeroizing::new(UNAVAILABLE.to_string())
         }
-        ToolOutcome::Configured(ConfiguredOutcome::Exited(code)) => {
-            Zeroizing::new(format!("exit status {code}; the output is withheld"))
-        }
+        ToolOutcome::Configured(ConfiguredOutcome::Exited {
+            code,
+            released,
+            meta,
+        }) => exited_text(*code, released.as_ref().map(|r| r.as_str()), &meta.withheld),
         ToolOutcome::Configured(ConfiguredOutcome::Stopped) => {
             Zeroizing::new(STOPPED_BEFORE_EXIT.to_string())
+        }
+        ToolOutcome::Configured(ConfiguredOutcome::NotStarted(code)) => {
+            Zeroizing::new(format!("the tool did not start ({})", code.as_str()))
         }
     };
     // The live step count rides HERE, in per-turn content — never in the
@@ -506,29 +606,219 @@ mod tests {
         );
     }
 
+    fn exited(
+        code: i32,
+        released: Option<&str>,
+        withheld: maknae_proto::Withheld,
+    ) -> ConfiguredOutcome {
+        ConfiguredOutcome::Exited {
+            code,
+            released: released.map(|r| Zeroizing::new(r.to_owned())),
+            meta: maknae_proto::LaunchResultMeta {
+                invocation: maknae_proto::InvocationId([7; 16]),
+                exit: maknae_proto::MetaExit::Code(code),
+                captured: 0,
+                released: 0,
+                cut: false,
+                withheld,
+            },
+        }
+    }
+
     #[test]
-    fn a_configured_outcomes_text_never_carries_output() {
+    fn a_configured_outcomes_text_follows_the_release_table() {
         use crate::plane::ConfiguredOutcome as C;
+        use maknae_proto::Withheld as W;
+        let sentinel = "sentinel-767-released";
         for (got, said) in [
-            (C::NotAvailable, "unavailable — do not retry"),
-            (C::Exited(3), "exit status 3; the output is withheld"),
-            (C::Exited(-9), "exit status -9; the output is withheld"),
+            (C::NotAvailable, "unavailable — do not retry".to_string()),
+            (
+                exited(3, None, W::StatusOnly),
+                "exit status 3; the output is withheld".into(),
+            ),
+            (
+                exited(-9, Some(sentinel), W::StatusOnly),
+                "exit status -9; the output is withheld".into(),
+            ),
+            (
+                exited(3, None, W::None),
+                "exit status 3; the output is withheld".into(),
+            ),
+            (
+                exited(0, Some(sentinel), W::None),
+                format!("exit status 0\n{sentinel}"),
+            ),
+            (exited(5, Some(""), W::None), "exit status 5".into()),
+            (
+                exited(1, Some(sentinel), W::Credential(vec!["env".into()])),
+                "exit status 1\nthe output is withheld: it contained a credential".into(),
+            ),
+            (
+                exited(2, Some(sentinel), W::FileCredential),
+                "exit status 2\nthe output is withheld: this tool's credential is a file".into(),
+            ),
             (
                 C::Stopped,
-                "stopped before it exited; the output is withheld",
+                "stopped before it exited; the output is withheld".into(),
             ),
         ] {
             assert_eq!(
-                *render(&ToolOutcome::Configured(got), 4),
+                *render(&ToolOutcome::Configured(got.clone()), 4),
                 format!("{said}\n\nsteps remaining: 4"),
                 "{got:?}"
             );
         }
-        assert_eq!(
-            format!("{:?}", ToolOutcome::Configured(C::Exited(3))),
-            "Configured(Exited(3))"
+        let shown = format!(
+            "{:?}",
+            ToolOutcome::Configured(exited(3, Some(sentinel), W::None))
+        );
+        assert!(!shown.contains(sentinel), "{shown}");
+        assert!(
+            shown.starts_with("Configured(Exited { code: 3, released: Some(\"<21 bytes>\")"),
+            "{shown}"
         );
     }
+
+    #[test]
+    fn a_released_render_is_built_once_with_room_for_the_suffix() {
+        let text = "x".repeat(TOOL_OUTPUT_TO_MODEL_MAX);
+        let out = render(
+            &ToolOutcome::Configured(exited(0, Some(&text), maknae_proto::Withheld::None)),
+            u32::MAX,
+        );
+        assert!(out.ends_with(&format!("{text}\n\nsteps remaining: {}", u32::MAX)));
+        assert!(
+            out.capacity() <= EXIT_LINE_ROOM + text.len() + SUFFIX_HEADROOM,
+            "it grew"
+        );
+    }
+
+    #[test]
+    fn a_not_started_launch_renders_the_code_only() {
+        use maknae_proto::launch_wire::LaunchRefusalCode as R;
+        for code in [R::Confine, R::Image, R::NoRuntime] {
+            assert_eq!(
+                *render(
+                    &ToolOutcome::Configured(ConfiguredOutcome::NotStarted(code)),
+                    2
+                ),
+                format!(
+                    "the tool did not start ({})\n\nsteps remaining: 2",
+                    code.as_str()
+                )
+            );
+        }
+        assert_eq!(
+            *render(
+                &ToolOutcome::Configured(ConfiguredOutcome::NotStarted(R::Image)),
+                1
+            ),
+            "the tool did not start (image)\n\nsteps remaining: 1"
+        );
+        assert_eq!(
+            format!("{:?}", ConfiguredOutcome::NotStarted(R::Image)),
+            "NotStarted(Image)"
+        );
+    }
+
+    #[test]
+    fn release_shows_stdout_then_stderr_under_its_label() {
+        for (stdout, stderr, want) in [
+            (&b"out\n"[..], &b"err\n"[..], "out\nstderr:\nerr\n"),
+            (b"out", b"err", "out\nstderr:\nerr"),
+            (b"", b"err", "stderr:\nerr"),
+            (b"out", b"", "out"),
+            (b"", b"", ""),
+            (b"a\xffb", b"", "a\u{fffd}b"),
+        ] {
+            let (text, taken) = release(stdout, stderr, false);
+            assert_eq!(*text, want);
+            assert_eq!(taken as usize, stdout.len() + stderr.len());
+        }
+    }
+
+    #[test]
+    fn release_cuts_at_the_cap_on_a_character_boundary_with_a_marker() {
+        let max = TOOL_OUTPUT_TO_MODEL_MAX;
+        assert_eq!(max, 16_384);
+        let (text, taken) = release(&vec![b'a'; max], b"", false);
+        assert_eq!(
+            (text.len(), taken as usize),
+            (max, max),
+            "exactly the cap is whole"
+        );
+        let (text, taken) = release(&vec![b'a'; max + 1], b"", false);
+        assert_eq!(taken as usize, max);
+        assert_eq!(
+            &text[max..],
+            format!(
+                "\n[the output is cut: {max} of {} bytes are shown]",
+                max + 1
+            )
+        );
+        let mut wide = vec![b'a'; max - 1];
+        wide.extend_from_slice("é".as_bytes());
+        let (text, taken) = release(&wide, b"", false);
+        assert_eq!(taken as usize, max - 1);
+        assert!(text.starts_with(&"a".repeat(max - 1)));
+        assert_eq!(&text[max - 1..max], "\n");
+        let mut bad = vec![b'a'; max - 2];
+        bad.push(0xff);
+        let (text, taken) = release(&bad, b"", false);
+        assert_eq!(taken as usize, max - 2);
+        assert!(text[max - 2..].starts_with("\n[the output is cut"));
+        let mut fits = vec![b'a'; max - 3];
+        fits.push(0xff);
+        let (text, taken) = release(&fits, b"", false);
+        assert_eq!((text.len(), taken as usize), (max, max - 2));
+        assert!(text.ends_with('\u{fffd}'));
+        let label = STDERR_LABEL.len();
+        let (text, taken) = release(&vec![b'a'; max - label - 1], b"e", false);
+        assert_eq!(taken as usize, max - label - 1);
+        assert_eq!(
+            &text[max - label - 1..],
+            format!(
+                "\n{STDERR_LABEL}\n[the output is cut: {} of {} bytes are shown]",
+                max - label - 1,
+                max - label
+            )
+        );
+        let (text, _) = release(&vec![b'a'; max - label], b"e", false);
+        assert!(
+            !text.contains(STDERR_LABEL),
+            "no room for the label and its line break"
+        );
+        let mut ended = vec![b'a'; max - label - 1];
+        ended.push(b'\n');
+        let (text, _) = release(&ended, b"e", false);
+        assert!(
+            text[..max].ends_with(&format!("a\n{STDERR_LABEL}")),
+            "the label fits exactly"
+        );
+        let (text, taken) = release(&vec![b'a'; max - label - 2], b"e", false);
+        assert_eq!(
+            (text.len(), taken as usize),
+            (max, max - label - 1),
+            "both whole at the cap"
+        );
+        assert!(text.capacity() <= max + RELEASE_MARKER_ROOM);
+    }
+
+    #[test]
+    fn a_capture_cut_is_named_even_when_all_of_it_is_shown() {
+        let (text, taken) = release(b"out", b"err", true);
+        assert_eq!(taken, 6);
+        assert_eq!(
+            *text,
+            "out\nstderr:\nerr\n[the output is cut: 6 of more than 6 bytes are shown]"
+        );
+        let longest = format!(
+            "\n[the output is cut: {0} of more than {0} bytes are shown]",
+            u32::MAX
+        );
+        assert!(longest.len() <= RELEASE_MARKER_ROOM);
+    }
+
     #[test]
     fn task_agents_fixed_outcomes_are_the_strings_its_description_names() {
         use crate::plane::TaskAgentOutcome as T;

@@ -34,6 +34,7 @@ pub const OWN_FORGE: &str = "own-forge";
 pub const IMAGE_CREDENTIAL: &str = "image.credential";
 pub const IMAGE_CREDENTIAL_DELIVERY: &str = "image.credential.delivery";
 pub const PULL: &str = "pull";
+pub const OUTPUT_TO_MODEL: &str = "output_to_model";
 pub const NETWORK_VIA: &str = "network.via";
 pub const VIA_PROXY: &str = "maknae-proxy";
 pub const VIA_NONE: &str = "none";

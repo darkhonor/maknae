@@ -256,11 +256,53 @@ pub enum Turn {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning: Option<SecretText>,
     },
-    /// A tool result answering `call_id` from the preceding assistant turn.
+    /// A tool result answering `call_id` from the preceding assistant turn. `launch` is the
+    /// front end's own account of a configured launch: the kernel checks and records it, and
+    /// never sends it on.
     Tool {
         call_id: String,
         content: Vec<ContentBlock>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch: Option<LaunchResultMeta>,
     },
+}
+
+/// What the front end released of one configured launch (#767).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchResultMeta {
+    pub invocation: crate::InvocationId,
+    pub exit: MetaExit,
+    pub captured: u32,
+    pub released: u32,
+    pub cut: bool,
+    pub withheld: Withheld,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MetaExit {
+    Code(i32),
+}
+
+/// Why nothing of a launch's output reached the model; `Credential` names what matched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Withheld {
+    None,
+    Credential(Vec<String>),
+    FileCredential,
+    StatusOnly,
+}
+
+pub const MAX_WITHHELD_LABELS: usize = 16;
+pub const MAX_WITHHELD_LABEL_BYTES: usize = 32;
+
+pub fn launch_meta_is_acceptable(m: &LaunchResultMeta) -> bool {
+    match &m.withheld {
+        Withheld::Credential(labels) => {
+            labels.len() <= MAX_WITHHELD_LABELS
+                && labels.iter().all(|l| l.len() <= MAX_WITHHELD_LABEL_BYTES)
+        }
+        Withheld::None | Withheld::FileCredential | Withheld::StatusOnly => true,
+    }
 }
 
 /// Shape-only admission for one turn — every field bounded before anything
@@ -280,8 +322,15 @@ pub fn turn_is_acceptable(t: &Turn) -> bool {
                 && tool_calls.iter().all(proposed_tool_call_is_acceptable)
                 && reasoning_is_acceptable(reasoning)
         }
-        Turn::Tool { call_id, content } => {
-            !call_id.is_empty() && call_id.len() <= MAX_TOOL_CALL_ID_BYTES && !content.is_empty()
+        Turn::Tool {
+            call_id,
+            content,
+            launch,
+        } => {
+            !call_id.is_empty()
+                && call_id.len() <= MAX_TOOL_CALL_ID_BYTES
+                && !content.is_empty()
+                && launch.as_ref().is_none_or(launch_meta_is_acceptable)
         }
     }
 }
@@ -3372,6 +3421,7 @@ mod tests {
             Turn::Tool {
                 call_id: "c1".into(),
                 content: vec![text("contents")],
+                launch: None,
             },
         ];
         let v = Verb::SessionPrompt {
@@ -3431,16 +3481,96 @@ mod tests {
         }));
         assert!(turn_is_acceptable(&Turn::Tool {
             call_id: "c1".into(),
-            content: vec![text("r")]
+            content: vec![text("r")],
+            launch: None,
         }));
         assert!(!turn_is_acceptable(&Turn::Tool {
             call_id: "".into(),
-            content: vec![text("r")]
+            content: vec![text("r")],
+            launch: None,
         }));
         assert!(!turn_is_acceptable(&Turn::Tool {
             call_id: "c".repeat(MAX_TOOL_CALL_ID_BYTES + 1),
-            content: vec![text("r")]
+            content: vec![text("r")],
+            launch: None,
         }));
+    }
+
+    fn meta(withheld: Withheld) -> LaunchResultMeta {
+        LaunchResultMeta {
+            invocation: crate::InvocationId([0x67; 16]),
+            exit: MetaExit::Code(3),
+            captured: 11,
+            released: 11,
+            cut: false,
+            withheld,
+        }
+    }
+
+    fn tool_with(launch: Option<LaunchResultMeta>) -> Turn {
+        Turn::Tool {
+            call_id: "c1".into(),
+            content: vec![text("r")],
+            launch,
+        }
+    }
+
+    #[test]
+    fn a_tool_turns_launch_meta_round_trips_and_its_absence_encodes_as_before() {
+        for withheld in [
+            Withheld::None,
+            Withheld::Credential(vec!["env".into(), "proxy-basic".into()]),
+            Withheld::FileCredential,
+            Withheld::StatusOnly,
+        ] {
+            let turn = tool_with(Some(meta(withheld)));
+            let mut buf = Vec::new();
+            ciborium::ser::into_writer(&turn, &mut buf).unwrap();
+            let back: Turn = ciborium::de::from_reader(&buf[..]).unwrap();
+            assert_eq!(back, turn);
+        }
+        #[derive(Serialize)]
+        enum Before {
+            Tool {
+                call_id: String,
+                content: Vec<ContentBlock>,
+            },
+        }
+        let mut before = Vec::new();
+        ciborium::ser::into_writer(
+            &Before::Tool {
+                call_id: "c1".into(),
+                content: vec![text("r")],
+            },
+            &mut before,
+        )
+        .unwrap();
+        let mut now = Vec::new();
+        ciborium::ser::into_writer(&tool_with(None), &mut now).unwrap();
+        assert_eq!(now, before);
+        let back: Turn = ciborium::de::from_reader(&before[..]).unwrap();
+        assert_eq!(back, tool_with(None));
+    }
+
+    #[test]
+    fn withheld_labels_are_bounded_in_admission() {
+        let labels = |n: usize, len: usize| Withheld::Credential(vec!["l".repeat(len); n]);
+        for (withheld, ok) in [
+            (labels(MAX_WITHHELD_LABELS, MAX_WITHHELD_LABEL_BYTES), true),
+            (labels(MAX_WITHHELD_LABELS + 1, 1), false),
+            (labels(1, MAX_WITHHELD_LABEL_BYTES + 1), false),
+            (Withheld::None, true),
+            (Withheld::FileCredential, true),
+            (Withheld::StatusOnly, true),
+        ] {
+            let shown = format!("{withheld:?}");
+            assert_eq!(
+                turn_is_acceptable(&tool_with(Some(meta(withheld)))),
+                ok,
+                "{shown}"
+            );
+        }
+        assert_eq!((MAX_WITHHELD_LABELS, MAX_WITHHELD_LABEL_BYTES), (16, 32));
     }
 
     #[test]

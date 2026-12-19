@@ -428,7 +428,7 @@ mod tests {
         ) -> crate::plane::ConfiguredOutcome {
             let cwd = cwd.map_or("-".into(), |c| c.display().to_string());
             self.log.push(format!("configured {} {cwd}", call.entry));
-            crate::plane::ConfiguredOutcome::Exited(0)
+            crate::plane::status_only_exit(0)
         }
         async fn open(
             &mut self,
@@ -810,7 +810,9 @@ mod tests {
             .turns()
             .iter()
             .find_map(|t| match t {
-                Turn::Tool { call_id, content } if call_id == "w1" => match &content[0] {
+                Turn::Tool {
+                    call_id, content, ..
+                } if call_id == "w1" => match &content[0] {
                     ContentBlock::Text { text } => Some(text.expose().to_string()),
                     _ => None,
                 },
@@ -1073,7 +1075,9 @@ mod tests {
             .turns()
             .iter()
             .find_map(|t| match t {
-                Turn::Tool { call_id, content } if call_id == id => match &content[0] {
+                Turn::Tool {
+                    call_id, content, ..
+                } if call_id == id => match &content[0] {
                     ContentBlock::Text { text } => Some(text.expose().to_string()),
                     _ => None,
                 },

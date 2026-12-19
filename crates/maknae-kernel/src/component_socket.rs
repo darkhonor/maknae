@@ -374,7 +374,7 @@ impl<E: AuditEmit + Send + Sync> ComponentTrail<E> {
             &self.au3_1,
         );
         rec.conversation = recorded.conversation.clone();
-        rec.launch = Some(recorded.audit.clone());
+        rec.launch = Some(Box::new(recorded.audit.clone()));
         self.emit.emit_within(&rec, self.append_bound).await
     }
 }
@@ -1089,7 +1089,7 @@ mod tests {
         );
         assert_eq!(
             rec.launch,
-            Some(LaunchReportAudit {
+            Some(Box::new(LaunchReportAudit {
                 invocation: inv(1).to_hex(),
                 seq: 1,
                 peer: "helper".into(),
@@ -1100,7 +1100,7 @@ mod tests {
                 bound: true,
                 decided: true,
                 launch_uid: Some(nobody()),
-            })
+            }))
         );
     }
 

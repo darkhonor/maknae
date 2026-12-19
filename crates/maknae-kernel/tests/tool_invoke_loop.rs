@@ -1626,9 +1626,26 @@ async fn a_persons_granted_configured_call_is_launched_and_the_model_sees_its_ex
         argv_configured("sentinel-771-open", &["build", "x"]),
     )
     .await;
-    assert_eq!(got, ConfiguredOutcome::Exited(0));
     let launches = stand_in.launches();
     assert_eq!(launches.len(), 1, "{:?}", stand_in.refusals());
+    let Some(WireAttr::Str(invocation)) = launches[0].params.get("invocation.id") else {
+        panic!("{:?}", launches[0]);
+    };
+    assert_eq!(
+        got,
+        ConfiguredOutcome::Exited {
+            code: 0,
+            released: Some(maknae_io::Zeroizing::new(String::new())),
+            meta: maknae_proto::LaunchResultMeta {
+                invocation: maknae_proto::InvocationId::parse_hex(invocation).unwrap(),
+                exit: maknae_proto::MetaExit::Code(0),
+                captured: 0,
+                released: 0,
+                cut: false,
+                withheld: maknae_proto::Withheld::None,
+            },
+        }
+    );
     assert_eq!(
         launches[0].params.get("subject.uid"),
         Some(&WireAttr::Int(i64::from(nix::unistd::geteuid().as_raw())))

@@ -488,6 +488,7 @@ mod tests {
                     Turn::Tool {
                         call_id: "c1".into(),
                         content: vec![text("  ")],
+                        launch: None,
                     },
                 ],
                 Refusal::NoTextToSend,
@@ -503,6 +504,7 @@ mod tests {
                     Turn::Tool {
                         call_id: "c1".into(),
                         content: vec![text("r")],
+                        launch: None,
                     },
                 ],
                 Refusal::TranscriptShape,
@@ -531,6 +533,7 @@ mod tests {
                     Turn::Tool {
                         call_id: "c1".into(),
                         content: vec![image()],
+                        launch: None,
                     },
                 ],
                 Refusal::NonTextBlock,
@@ -572,6 +575,7 @@ mod tests {
                     Turn::Tool {
                         call_id: "c1".into(),
                         content: vec![text("r")],
+                        launch: None,
                     },
                 ],
             ),

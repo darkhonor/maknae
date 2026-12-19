@@ -82,9 +82,19 @@ impl Transcript {
         n as u64
     }
     pub fn push_tool_result(&mut self, call_id: &str, result: &str) {
+        self.push_tool_result_with(call_id, result, None);
+    }
+    /// A tool result carrying the front end's account of the launch that produced it.
+    pub fn push_tool_result_with(
+        &mut self,
+        call_id: &str,
+        result: &str,
+        launch: Option<maknae_proto::LaunchResultMeta>,
+    ) {
         self.turns.push(Turn::Tool {
             call_id: call_id.to_string(),
             content: vec![text(result)],
+            launch,
         });
     }
     /// Answers, with `result`, each call of the last assistant turn that has no
@@ -179,7 +189,25 @@ mod tests {
             t.turns()[2],
             Turn::Tool {
                 call_id: "c1".into(),
-                content: vec![text("the contents")]
+                content: vec![text("the contents")],
+                launch: None,
+            }
+        );
+        let meta = maknae_proto::LaunchResultMeta {
+            invocation: maknae_proto::InvocationId([0x67; 16]),
+            exit: maknae_proto::MetaExit::Code(0),
+            captured: 3,
+            released: 3,
+            cut: false,
+            withheld: maknae_proto::Withheld::None,
+        };
+        t.push_tool_result_with("c2", "exit status 0", Some(meta.clone()));
+        assert_eq!(
+            t.turns()[3],
+            Turn::Tool {
+                call_id: "c2".into(),
+                content: vec![text("exit status 0")],
+                launch: Some(meta),
             }
         );
     }
@@ -275,7 +303,9 @@ mod tests {
         t.push_assistant(&calls(&["call_0"]));
         assert!(t.close_unanswered("lost"));
         match t.turns().last() {
-            Some(Turn::Tool { call_id, content }) => {
+            Some(Turn::Tool {
+                call_id, content, ..
+            }) => {
                 assert_eq!(call_id, "call_0");
                 assert!(
                     matches!(&content[0], ContentBlock::Text { text } if text.expose() == "lost")
@@ -300,7 +330,9 @@ mod tests {
         let tools: Vec<(String, String)> = t.turns()[2..]
             .iter()
             .map(|turn| match turn {
-                Turn::Tool { call_id, content } => match &content[0] {
+                Turn::Tool {
+                    call_id, content, ..
+                } => match &content[0] {
                     ContentBlock::Text { text } => (call_id.clone(), text.expose().to_string()),
                     _ => panic!(),
                 },

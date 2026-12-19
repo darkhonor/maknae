@@ -17,8 +17,13 @@ use zeroize::Zeroizing;
 /// How often a call waiting on a launch looks at its session's stop flag.
 pub const LAUNCH_STOP_POLL: Duration = Duration::from_millis(100);
 
-use maknae_launch_gate::{delivery_slot, invocation_of};
+use maknae_agent::render::release;
+use maknae_config::OutputToModel;
+use maknae_io::credential::CredentialSlot;
+use maknae_io::filter::{LeakHook, Screened, Source, ValueFilter};
+use maknae_launch_gate::{delivery_slot, invocation_of, LaunchEnd, ToolOutput};
 pub use maknae_launch_gate::{LaunchError, LaunchExit, LaunchInputs, Launched, Launcher};
+use maknae_proto::{LaunchResultMeta, MetaExit, Withheld};
 
 /// No helper is installed: every launch is refused, and there is nothing to stop.
 #[derive(Debug, Default, Clone, Copy)]
@@ -71,6 +76,16 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
             return ConfiguredOutcome::NotAvailable;
         }
     };
+    let filter = match credentials.value_filter() {
+        Ok(filter) => filter,
+        Err(e) => {
+            diagnostics.push(format!(
+                "maknae: the permitted launch's credentials cannot be screened: {e}"
+            ));
+            return ConfiguredOutcome::NotAvailable;
+        }
+    };
+    let shaping = shaping(&credentials, &signed);
     if stop.load(Ordering::Acquire) {
         return ConfiguredOutcome::Stopped;
     }
@@ -93,7 +108,7 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
     };
     let ended = tokio::select! {
         biased;
-        got = launched.end() => Some(got.map(|end| end.exit)),
+        got = launched.end() => Some(got),
         () = stop_requested(stop) => None,
     };
     match ended {
@@ -101,18 +116,127 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
             launcher.stop_all().await;
             ConfiguredOutcome::Stopped
         }
-        Some(Ok(LaunchExit::Code(code))) => ConfiguredOutcome::Exited(code),
-        Some(Ok(LaunchExit::Stopped)) => ConfiguredOutcome::Stopped,
-        Some(Ok(LaunchExit::NotStarted(code))) => {
+        Some(Ok(LaunchEnd {
+            exit: LaunchExit::Code(code),
+            output,
+        })) => shaping.shape(id, code, output, &filter),
+        Some(Ok(LaunchEnd {
+            exit: LaunchExit::Stopped,
+            ..
+        })) => ConfiguredOutcome::Stopped,
+        Some(Ok(LaunchEnd {
+            exit: LaunchExit::NotStarted(code),
+            ..
+        })) => {
             diagnostics.push(format!(
-                "the launch helper did not start the tool: {code:?}"
+                "the launch helper did not start the tool: {}",
+                code.as_str()
             ));
-            ConfiguredOutcome::NotAvailable
+            ConfiguredOutcome::NotStarted(code)
         }
         Some(Err(LaunchError::NoHelper)) => ConfiguredOutcome::NotAvailable,
         Some(Err(LaunchError::Refused | LaunchError::Lost)) => {
             launcher.stop_all().await;
             ConfiguredOutcome::NotAvailable
+        }
+    }
+}
+
+fn shaping(credentials: &LaunchCredentials, signed: &WireObligation) -> Shaping {
+    match credentials.delivers_file() {
+        true => Shaping::FileCredential,
+        false => Shaping::of(signed),
+    }
+}
+
+/// What the model may be given of a launch's output, decided before the launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shaping {
+    StatusOnly,
+    FileCredential,
+    Redacted,
+}
+
+impl Shaping {
+    fn of(signed: &WireObligation) -> Self {
+        match signed.params.get(key::OUTPUT_TO_MODEL) {
+            Some(WireAttr::Str(to))
+                if OutputToModel::parse(to) == Some(OutputToModel::Redacted) =>
+            {
+                Shaping::Redacted
+            }
+            _ => Shaping::StatusOnly,
+        }
+    }
+
+    /// The whole capture is screened as one buffer, so a value in either stream, or past the
+    /// release cut, withholds both streams.
+    fn shape(
+        self,
+        invocation: InvocationId,
+        code: i32,
+        output: ToolOutput,
+        filter: &ValueFilter,
+    ) -> ConfiguredOutcome {
+        let captured = output.stdout.len() + output.stderr.len();
+        let meta = |released: usize, withheld: Withheld| LaunchResultMeta {
+            invocation,
+            exit: MetaExit::Code(code),
+            captured: captured as u32,
+            released: released as u32,
+            cut: output.cut,
+            withheld,
+        };
+        let withheld = match self {
+            Shaping::StatusOnly => Withheld::StatusOnly,
+            Shaping::FileCredential => Withheld::FileCredential,
+            Shaping::Redacted => {
+                let mut whole = Zeroizing::new(Vec::with_capacity(captured));
+                whole.extend_from_slice(&output.stdout);
+                whole.extend_from_slice(&output.stderr);
+                let mut matched = Matched::default();
+                match filter.screen(whole, &mut matched) {
+                    Screened::Withheld { .. } => Withheld::Credential(matched.0),
+                    Screened::Clean(_) => {
+                        let (text, released) = release(&output.stdout, &output.stderr, output.cut);
+                        return ConfiguredOutcome::Exited {
+                            code,
+                            released: Some(text),
+                            meta: meta(released as usize, Withheld::None),
+                        };
+                    }
+                }
+            }
+        };
+        ConfiguredOutcome::Exited {
+            code,
+            released: None,
+            meta: meta(0, withheld),
+        }
+    }
+}
+
+/// The labels of the delivered values a screen matched, each once.
+#[derive(Default)]
+struct Matched(Vec<String>);
+
+impl LeakHook for Matched {
+    fn leaked(&mut self, sources: &[Source]) {
+        for source in sources {
+            let label = match source {
+                Source::Slot(slot) => match slot {
+                    CredentialSlot::EnvVar(_) => "env",
+                    CredentialSlot::GitCredentialHelper => "git-credential-helper",
+                    CredentialSlot::CargoCredentialProvider => "cargo-credential-provider",
+                    CredentialSlot::Netrc => "netrc",
+                    CredentialSlot::File(_) => "file",
+                    CredentialSlot::ImagePull => "image-pull",
+                },
+                Source::Label(label) => label,
+            };
+            if !self.0.iter().any(|l| l == label) {
+                self.0.push(label.to_owned());
+            }
         }
     }
 }
@@ -244,6 +368,22 @@ pub(crate) fn launch_inputs(catalog: Option<&Graph>, call: &ConfiguredCall) -> L
 }
 
 #[cfg(test)]
+pub(crate) fn status_only(invocation: &str, code: i32) -> ConfiguredOutcome {
+    ConfiguredOutcome::Exited {
+        code,
+        released: None,
+        meta: LaunchResultMeta {
+            invocation: InvocationId::parse_hex(invocation).unwrap(),
+            exit: MetaExit::Code(code),
+            captured: 0,
+            released: 0,
+            cut: false,
+            withheld: Withheld::StatusOnly,
+        },
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::own_credentials::{NoOwnCredentials, OwnCredentialError};
@@ -298,6 +438,7 @@ mod tests {
         acknowledged: Option<Duration>,
         after: Option<(Duration, LaunchExit)>,
         held: Vec<oneshot::Sender<maknae_launch_gate::LaunchEnd>>,
+        output: Option<ToolOutput>,
         launched: Vec<InvocationId>,
         placed: Vec<Placed>,
         identities: Vec<(bool, bool)>,
@@ -364,7 +505,12 @@ mod tests {
                 return Ok(Launched::new(id, rx));
             }
             match self.exit {
-                Some(Ok(exit)) => tx.send(exit.into()).unwrap(),
+                Some(Ok(exit)) => tx
+                    .send(LaunchEnd {
+                        exit,
+                        output: self.output.take().unwrap_or_else(ToolOutput::empty),
+                    })
+                    .unwrap(),
                 Some(Err(_)) => drop(tx),
                 None => self.held.push(tx),
             }
@@ -441,7 +587,7 @@ mod tests {
         let mut fake = exits();
         let (got, diagnostics) =
             run_with(&mut fake, via("maknae-proxy"), Some(identity()), None).await;
-        assert_eq!(got, ConfiguredOutcome::Exited(0), "{diagnostics:?}");
+        assert_eq!(got, status_only(INVOCATION, 0), "{diagnostics:?}");
         assert_eq!(fake.identities, [(true, true)]);
     }
 
@@ -455,18 +601,18 @@ mod tests {
             Some(pull_identity()),
         )
         .await;
-        assert_eq!(got, ConfiguredOutcome::Exited(0), "{diagnostics:?}");
+        assert_eq!(got, status_only(INVOCATION, 0), "{diagnostics:?}");
         assert_eq!(fake.identities, [(true, true)]);
         assert_eq!(fake.pulls, [(true, false)]);
         let mut fake = exits();
         let (got, diagnostics) =
             run_with(&mut fake, via("none"), None, Some(pull_identity())).await;
-        assert_eq!(got, ConfiguredOutcome::Exited(0), "{diagnostics:?}");
+        assert_eq!(got, status_only(INVOCATION, 0), "{diagnostics:?}");
         assert_eq!(fake.identities, [(false, false)]);
         assert_eq!(fake.pulls, [(true, false)]);
         let mut fake = exits();
         let (got, _) = run_with(&mut fake, via("none"), None, None).await;
-        assert_eq!(got, ConfiguredOutcome::Exited(0));
+        assert_eq!(got, status_only(INVOCATION, 0));
         assert_eq!(fake.pulls, [(false, false)]);
     }
 
@@ -474,7 +620,7 @@ mod tests {
     async fn a_none_launch_carries_no_identity() {
         let mut fake = exits();
         let (got, _) = run_with(&mut fake, via("none"), None, None).await;
-        assert_eq!(got, ConfiguredOutcome::Exited(0));
+        assert_eq!(got, status_only(INVOCATION, 0));
         assert_eq!(fake.identities, [(false, false)]);
     }
 
@@ -497,7 +643,7 @@ mod tests {
     #[tokio::test]
     async fn a_permitted_launch_maps_its_exit() {
         for (exit, want) in [
-            (Ok(LaunchExit::Code(3)), ConfiguredOutcome::Exited(3)),
+            (Ok(LaunchExit::Code(3)), status_only(INVOCATION, 3)),
             (Ok(LaunchExit::Stopped), ConfiguredOutcome::Stopped),
             (Err(LaunchError::Lost), ConfiguredOutcome::NotAvailable),
         ] {
@@ -520,21 +666,302 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_launch_the_runtime_did_not_start_is_not_available_and_says_why() {
+    async fn a_launch_the_runtime_did_not_start_is_not_started_and_says_why() {
         let code = maknae_proto::launch_wire::LaunchRefusalCode::Image;
         let mut fake = Fake {
             exit: Some(Ok(LaunchExit::NotStarted(code))),
+            output: Some(output(b"sentinel-767-never", b"")),
             ..Fake::default()
         };
         let stop = AtomicBool::new(false);
-        let (got, diagnostics) = run(&mut fake, permitted(INVOCATION), &stop).await;
-        assert_eq!(got, ConfiguredOutcome::NotAvailable);
+        let (got, diagnostics) = run(&mut fake, redacted(permitted(INVOCATION)), &stop).await;
+        assert_eq!(got, ConfiguredOutcome::NotStarted(code));
         assert_eq!(
             diagnostics,
-            ["the launch helper did not start the tool: Image"]
+            ["the launch helper did not start the tool: image"]
         );
         assert_eq!(fake.launched.len(), 1);
         assert_eq!(fake.stop_alls, 0);
+    }
+
+    fn output(stdout: &[u8], stderr: &[u8]) -> ToolOutput {
+        let mut out = ToolOutput::preallocated();
+        out.append(maknae_proto::launch_wire::OutputStream::Stdout, stdout);
+        out.append(maknae_proto::launch_wire::OutputStream::Stderr, stderr);
+        out
+    }
+
+    fn redacted(mut signed: WireObligation) -> WireObligation {
+        signed
+            .params
+            .insert("output_to_model".into(), WireAttr::Str("redacted".into()));
+        signed
+    }
+
+    fn exits_with(code: i32, out: ToolOutput) -> Fake {
+        Fake {
+            exit: Some(Ok(LaunchExit::Code(code))),
+            output: Some(out),
+            ..Fake::default()
+        }
+    }
+
+    fn meta(captured: u32, released: u32, cut: bool, withheld: Withheld) -> LaunchResultMeta {
+        LaunchResultMeta {
+            invocation: InvocationId::parse_hex(INVOCATION).unwrap(),
+            exit: MetaExit::Code(3),
+            captured,
+            released,
+            cut,
+            withheld,
+        }
+    }
+
+    fn withheld_of(got: &ConfiguredOutcome) -> (&Withheld, bool) {
+        match got {
+            ConfiguredOutcome::Exited { meta, released, .. } => {
+                (&meta.withheld, released.is_some())
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_output_is_released_with_the_exit_status() {
+        let mut fake = exits_with(3, output(b"hello\n", b"warn\n"));
+        let stop = AtomicBool::new(false);
+        let (got, diagnostics) = run(&mut fake, redacted(permitted(INVOCATION)), &stop).await;
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(
+            got,
+            ConfiguredOutcome::Exited {
+                code: 3,
+                released: Some(Zeroizing::new("hello\nstderr:\nwarn\n".into())),
+                meta: meta(11, 11, false, Withheld::None),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn status_only_releases_the_status_alone() {
+        let stop = AtomicBool::new(false);
+        let mut status_only = permitted(INVOCATION);
+        status_only.params.insert(
+            "output_to_model".into(),
+            WireAttr::Str("status_only".into()),
+        );
+        let mut unknown = permitted(INVOCATION);
+        unknown.params.insert(
+            "output_to_model".into(),
+            WireAttr::Str("sentinel-767-unknown".into()),
+        );
+        let mut listed = permitted(INVOCATION);
+        listed.params.insert(
+            "output_to_model".into(),
+            WireAttr::List(vec!["redacted".into()]),
+        );
+        for signed in [status_only, permitted(INVOCATION), unknown, listed] {
+            let shown = format!("{:?}", signed.params);
+            let mut fake = exits_with(3, output(b"sentinel-767-out", b""));
+            let (got, _) = run(&mut fake, signed, &stop).await;
+            assert_eq!(
+                got,
+                ConfiguredOutcome::Exited {
+                    code: 3,
+                    released: None,
+                    meta: meta(16, 0, false, Withheld::StatusOnly),
+                },
+                "{shown}"
+            );
+        }
+    }
+
+    fn file_credentials() -> LaunchCredentials {
+        let mut credentials = LaunchCredentials::new([7; 16]);
+        MaknaeSecretBytes::new(exact_copy(TOKEN_768.as_bytes()))
+            .unwrap()
+            .into_delivered()
+            .deliver_to(&mut credentials, CredentialSlot::file("token").unwrap())
+            .unwrap();
+        credentials
+    }
+
+    #[test]
+    fn a_file_credential_releases_the_status_alone() {
+        let credentials = file_credentials();
+        assert_eq!(
+            shaping(&credentials, &redacted(permitted(INVOCATION))),
+            Shaping::FileCredential
+        );
+        assert_eq!(
+            shaping(
+                &LaunchCredentials::new([7; 16]),
+                &redacted(permitted(INVOCATION))
+            ),
+            Shaping::Redacted
+        );
+        assert_eq!(
+            shaping(&credentials, &permitted(INVOCATION)),
+            Shaping::FileCredential
+        );
+        let filter = credentials.value_filter().unwrap();
+        let id = InvocationId::parse_hex(INVOCATION).unwrap();
+        let got = Shaping::FileCredential.shape(id, 3, output(b"clean", b"e"), &filter);
+        assert_eq!(
+            got,
+            ConfiguredOutcome::Exited {
+                code: 3,
+                released: None,
+                meta: meta(6, 0, false, Withheld::FileCredential),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_planted_token_in_each_slot_kind_withholds_and_tells_the_hook() {
+        let stop = AtomicBool::new(false);
+        for (deliveries, label) in [
+            (&["env:GH_TOKEN"][..], "env"),
+            (&["git-credential-file"][..], "git-credential-helper"),
+        ] {
+            let mut fake = exits_with(3, output(format!("x {TOKEN_768} x").as_bytes(), b""));
+            let mut own = OwnFake::knowing(LOGINS);
+            let signed = redacted(own_forge(FORGE_A, deliveries));
+            let (got, _) = run_own(&mut fake, &mut own, signed, &stop).await;
+            assert_eq!(
+                got,
+                ConfiguredOutcome::Exited {
+                    code: 3,
+                    released: None,
+                    meta: meta(
+                        TOKEN_768.len() as u32 + 4,
+                        0,
+                        false,
+                        Withheld::Credential(vec![label.into()])
+                    ),
+                },
+                "{deliveries:?}"
+            );
+        }
+        let mut fake = exits_with(3, output(TOKEN_768.as_bytes(), b""));
+        let mut own = OwnFake::knowing(LOGINS);
+        let signed = redacted(own_forge(FORGE_A, &["env:GH_TOKEN", "git-credential-file"]));
+        let (got, _) = run_own(&mut fake, &mut own, signed, &stop).await;
+        assert_eq!(
+            withheld_of(&got),
+            (
+                &Withheld::Credential(vec!["env".into(), "git-credential-helper".into()]),
+                false
+            )
+        );
+        let mut fake = exits_with(3, output(PROXY_IDENTITY.as_bytes(), b""));
+        let (got, _) = run_with(
+            &mut fake,
+            redacted(via("maknae-proxy")),
+            Some(identity()),
+            None,
+        )
+        .await;
+        assert_eq!(
+            withheld_of(&got),
+            (&Withheld::Credential(vec!["proxy-identity".into()]), false)
+        );
+    }
+
+    #[test]
+    fn the_hook_names_each_slot_kind_once() {
+        let mut matched = Matched::default();
+        let env = |n: &str| Source::Slot(CredentialSlot::env_var(n).unwrap());
+        matched.leaked(&[
+            env("GH_TOKEN"),
+            env("GITHUB_TOKEN"),
+            Source::Slot(CredentialSlot::GitCredentialHelper),
+            Source::Slot(CredentialSlot::CargoCredentialProvider),
+            Source::Slot(CredentialSlot::Netrc),
+            Source::Slot(CredentialSlot::file("token").unwrap()),
+            Source::Slot(CredentialSlot::ImagePull),
+            Source::Label("proxy-basic"),
+        ]);
+        matched.leaked(&[Source::Label("proxy-basic"), env("GH_TOKEN")]);
+        assert_eq!(
+            matched.0,
+            [
+                "env",
+                "git-credential-helper",
+                "cargo-credential-provider",
+                "netrc",
+                "file",
+                "image-pull",
+                "proxy-basic"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_value_past_the_release_cut_still_withholds() {
+        let stop = AtomicBool::new(false);
+        let mut stdout = vec![b'a'; 20_000];
+        stdout.extend_from_slice(TOKEN_768.as_bytes());
+        let mut fake = exits_with(3, output(&stdout, b""));
+        let mut own = OwnFake::knowing(LOGINS);
+        let signed = redacted(own_forge(FORGE_A, &["env:GH_TOKEN"]));
+        let (got, _) = run_own(&mut fake, &mut own, signed, &stop).await;
+        assert_eq!(
+            withheld_of(&got),
+            (&Withheld::Credential(vec!["env".into()]), false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_value_in_stderr_withholds_stdout_too() {
+        let stop = AtomicBool::new(false);
+        let mut fake = exits_with(3, output(b"sentinel-767-clean", TOKEN_768.as_bytes()));
+        let mut own = OwnFake::knowing(LOGINS);
+        let signed = redacted(own_forge(FORGE_A, &["env:GH_TOKEN"]));
+        let (got, _) = run_own(&mut fake, &mut own, signed, &stop).await;
+        assert_eq!(
+            got,
+            ConfiguredOutcome::Exited {
+                code: 3,
+                released: None,
+                meta: meta(
+                    18 + TOKEN_768.len() as u32,
+                    0,
+                    false,
+                    Withheld::Credential(vec!["env".into()])
+                ),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_two_mib_output_is_released_at_sixteen_kib_with_the_marker() {
+        let mut out = ToolOutput::preallocated();
+        let chunk = vec![b'z'; 64 * 1024];
+        for _ in 0..32 {
+            out.append(maknae_proto::launch_wire::OutputStream::Stdout, &chunk);
+        }
+        let mut fake = exits_with(3, out);
+        let stop = AtomicBool::new(false);
+        let (got, _) = run(&mut fake, redacted(permitted(INVOCATION)), &stop).await;
+        let max = maknae_agent::render::TOOL_OUTPUT_TO_MODEL_MAX;
+        let ConfiguredOutcome::Exited {
+            code: 3,
+            released: Some(text),
+            meta: got_meta,
+        } = got
+        else {
+            panic!("{got:?}")
+        };
+        assert_eq!(got_meta, meta(1 << 20, max as u32, true, Withheld::None));
+        assert_eq!(&text[..max], "z".repeat(max));
+        assert_eq!(
+            &text[max..],
+            format!(
+                "\n[the output is cut: {max} of more than {} bytes are shown]",
+                1 << 20
+            )
+        );
     }
 
     #[tokio::test]
@@ -663,7 +1090,7 @@ mod tests {
         .await
         .expect("the launch was never answered");
         set.await.unwrap();
-        assert_eq!(got, ConfiguredOutcome::Exited(9));
+        assert_eq!(got, status_only(INVOCATION, 9));
         assert_eq!(fake.stop_alls, 0);
     }
 
@@ -681,7 +1108,7 @@ mod tests {
         )
         .await
         .expect("the launch's exit was never reported");
-        assert_eq!(got, ConfiguredOutcome::Exited(5));
+        assert_eq!(got, status_only(INVOCATION, 5));
         assert_eq!(fake.stop_alls, 0);
         assert!(
             started.elapsed() >= 3 * LAUNCH_STOP_POLL,
@@ -826,7 +1253,7 @@ mod tests {
         let mut own = OwnFake::knowing(LOGINS);
         let signed = own_forge(FORGE_A, &["env:GH_TOKEN", "git-credential-file"]);
         let (got, diagnostics) = run_own(&mut fake, &mut own, signed, &stop).await;
-        assert_eq!(got, ConfiguredOutcome::Exited(0));
+        assert_eq!(got, status_only(INVOCATION, 0));
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert_eq!(own.asked, [FORGE_A]);
         assert_eq!(
@@ -845,7 +1272,7 @@ mod tests {
         let mut own = OwnFake::knowing(LOGINS);
         let signed = own_forge(FORGE_A, &["env:GH_TOKEN", "env:GITHUB_TOKEN"]);
         let (got, _) = run_own(&mut fake, &mut own, signed, &stop).await;
-        assert_eq!(got, ConfiguredOutcome::Exited(0));
+        assert_eq!(got, status_only(INVOCATION, 0));
         let github = CredentialSlot::env_var("GITHUB_TOKEN").unwrap();
         assert_eq!(fake.placed[0].slots, [gh_token(), github.clone()]);
         assert_eq!(fake.placed[0].skipped, 0, "each slot holds its own copy");
@@ -879,7 +1306,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut fake = exits();
         for (server, want) in [
-            (FORGE_A, ConfiguredOutcome::Exited(0)),
+            (FORGE_A, status_only(INVOCATION, 0)),
             (FORGE_B, ConfiguredOutcome::NotAvailable),
         ] {
             let mut own = OwnFake::knowing(LOGINS);
@@ -1084,7 +1511,7 @@ mod tests {
             .params
             .remove(maknae_proto::launch::CREDENTIAL_SOURCE);
         let (got, diagnostics) = run_own(&mut fake, &mut own, signed, &stop).await;
-        assert_eq!(got, ConfiguredOutcome::Exited(0));
+        assert_eq!(got, status_only(INVOCATION, 0));
         assert!(diagnostics.is_empty());
         assert!(own.asked.is_empty());
         assert_eq!(

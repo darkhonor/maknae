@@ -2309,7 +2309,10 @@ mod tests {
         #[tokio::test]
         async fn a_permitted_call_hands_the_signed_launch_to_the_launcher_and_maps_its_exit() {
             for (exit, want) in [
-                (Ok(LaunchExit::Code(3)), ConfiguredOutcome::Exited(3)),
+                (
+                    Ok(LaunchExit::Code(3)),
+                    crate::launch::status_only(INVOCATION, 3),
+                ),
                 (Ok(LaunchExit::Stopped), ConfiguredOutcome::Stopped),
                 (Err(()), ConfiguredOutcome::NotAvailable),
             ] {
@@ -2371,7 +2374,7 @@ mod tests {
             assert!(plane.is_configured("gh").await);
             let stop = AtomicBool::new(false);
             let got = plane.configured("conv", None, &stop, shaped("gh")).await;
-            assert_eq!(got, ConfiguredOutcome::Exited(0));
+            assert_eq!(got, crate::launch::status_only(INVOCATION, 0));
             let line = log.lock().unwrap()[0].clone();
             assert!(
                 line.ends_with(r#"LaunchInputs { stdin: Some("<17 bytes>"), files: ["/run/maknae/slots/notes: <18 bytes>"] } false"#),
@@ -2673,7 +2676,7 @@ mod tests {
             )
             .await
             .expect("the launch's exit was never reported");
-            assert_eq!(got, ConfiguredOutcome::Exited(5));
+            assert_eq!(got, crate::launch::status_only(INVOCATION, 5));
             assert_eq!(stop_alls.load(Ordering::SeqCst), 0);
             assert!(
                 started.elapsed() >= 3 * LAUNCH_STOP_POLL,

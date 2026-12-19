@@ -28,7 +28,9 @@ impl<'a> From<&'a Turn> for TurnRef<'a> {
                 content,
                 tool_calls,
             },
-            Turn::Tool { call_id, content } => TurnRef::Tool { call_id, content },
+            Turn::Tool {
+                call_id, content, ..
+            } => TurnRef::Tool { call_id, content },
         }
     }
 }
@@ -252,6 +254,7 @@ mod tests {
         Turn::Tool {
             call_id: id.into(),
             content: vec![text(s)],
+            launch: None,
         }
     }
     fn assistant(s: &str) -> Turn {
