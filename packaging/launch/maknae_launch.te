@@ -393,6 +393,7 @@ neverallow maknae_tool_t ~maknae_relay_port_t:tcp_socket name_connect;
 neverallow { maknae_tool_t maknae_launch_domain maknae_agentd_t } maknae_confine_exec_t:file { write append setattr unlink rename link };
 neverallow maknae_tool_t maknae_launch_runtime_type:{ dir file lnk_file } { create write append setattr unlink rename link };
 neverallow maknae_tool_t maknae_launch_status_t:file { create write setattr unlink rename link relabelfrom relabelto };
+neverallow maknae_agentd_t maknae_launch_status_t:file { create open read write append setattr unlink rename link relabelfrom relabelto };
 neverallow maknae_tool_t maknae_launch_domain:unix_stream_socket connectto;
 neverallow maknae_tool_t { maknae_launch_sock_t maknae_launch_user_sock_t }:sock_file write;
 neverallow maknae_launch_domain security_t:security { load_policy setenforce setbool read_policy };

@@ -86,6 +86,7 @@ has init_t maknae_launch_sock_t sock_file unlink
 has maknae_tool_t maknae_relay_port_t tcp_socket name_connect
 for p in getattr open append; do has maknae_tool_t maknae_launch_status_t file "$p"; done
 for p in write create setattr unlink rename link relabelfrom relabelto; do never maknae_tool_t maknae_launch_status_t file "$p"; done
+for p in create open read write append setattr unlink rename link relabelfrom relabelto; do never maknae_agentd_t maknae_launch_status_t file "$p"; done
 for H in maknae_launch_t maknae_launch_user_t maknae_tool_run_t; do
   for p in create getattr setattr open read write unlink mounton; do has "$H" maknae_launch_status_t file "$p"; done
 done
@@ -596,6 +597,8 @@ violation relay-connect "$require allow maknae_tool_relay_t http_port_t:tcp_sock
 violation runner-load-policy 'allow maknae_tool_run_t security_t:security load_policy;' maknae_tool_run_t security
 violation tool-person-helper-sock 'allow maknae_tool_t maknae_launch_user_sock_t:sock_file write;' maknae_tool_t sock_file
 violation tool-status-write 'allow maknae_tool_t maknae_launch_status_t:file write;' maknae_tool_t file
+violation agentd-status-open 'allow maknae_agentd_t maknae_launch_status_t:file open;' maknae_agentd_t file
+violation agentd-status-setattr 'allow maknae_agentd_t maknae_launch_status_t:file setattr;' maknae_agentd_t file
 violation tool-component-connectto 'allow maknae_tool_t maknaed_t:unix_stream_socket connectto;' maknae_tool_t unix_stream_socket
 violation tool-component-sock 'allow maknae_tool_t maknae_component_sock_t:sock_file write;' maknae_tool_t sock_file
 [ "$fail_n" -eq 0 ] || die "$fail_n case(s) failed"
