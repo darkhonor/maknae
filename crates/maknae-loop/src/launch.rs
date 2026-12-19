@@ -122,9 +122,9 @@ pub(crate) async fn run_permitted<L: Launcher, O: OwnCredentials>(
         }
         Some(Ok(LaunchEnd {
             exit: LaunchExit::Code(code),
-            output,
+            mut output,
         })) => {
-            let withheld = shaping.screen(&output, &filter);
+            let withheld = shaping.release(code, &mut output, &filter);
             shaped(id, code, output, withheld)
         }
         Some(Ok(LaunchEnd {

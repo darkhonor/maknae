@@ -17,7 +17,7 @@ mod apply;
 #[cfg(all(target_os = "linux", feature = "apply"))]
 pub use apply::{confine, rules, run, run_with, start, start_with, Forwarder};
 
-pub const REFUSED: u8 = 122;
+pub const REFUSED: u8 = maknae_proto::launch_wire::CONFINE_REFUSED_EXIT;
 pub const MAX_RULESET_BYTES: usize = 64 * 1024;
 pub const FORWARD_ONLY: &str = "--forward-only";
 pub const READY: &[u8] = b"ready\n";

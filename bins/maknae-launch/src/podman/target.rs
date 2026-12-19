@@ -746,13 +746,20 @@ impl Launch {
 
 const CAPTURE_CHUNK: usize = 16_384;
 
-/// Reads `pipe` to its end, keeping what still fits in `into`.
+/// Reads `pipe` to its end, keeping what still fits in `into`; a failed read cuts the capture.
 async fn captured(mut pipe: Pipe, stream: OutputStream, into: Arc<Mutex<ToolOutput>>) {
     let mut chunk = Zeroizing::new([0u8; CAPTURE_CHUNK]);
-    while let Ok(n @ 1..) = pipe.read(&mut chunk[..]).await {
-        into.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .append(stream, &chunk[..n]);
+    loop {
+        let read = pipe.read(&mut chunk[..]).await;
+        let mut output = into.lock().unwrap_or_else(PoisonError::into_inner);
+        match read {
+            Ok(0) => return,
+            Ok(n) => output.append(stream, &chunk[..n]),
+            Err(_) => {
+                output.cut = true;
+                return;
+            }
+        }
     }
 }
 
@@ -3069,6 +3076,39 @@ mod tests {
         let output = ended.taken();
         assert!(!output.cut);
         assert_eq!(output.stdout.as_slice(), b"sentinel-767-out");
+    }
+
+    struct Failing;
+
+    impl tokio::io::AsyncRead for Failing {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Err(io::Error::other("sentinel-767-read")))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_capture_whose_read_fails_is_cut() {
+        use tokio::io::AsyncReadExt;
+        for failing_stdout in [true, false] {
+            let partial = || io::Cursor::new(b"sentinel-767-part".to_vec()).chain(Failing);
+            let whole = || io::Cursor::new(Vec::new());
+            let mut capture = match failing_stdout {
+                true => Capture::reading(Box::new(partial()), Box::new(whole())),
+                false => Capture::reading(Box::new(whole()), Box::new(partial())),
+            };
+            capture.drained().await;
+            let output = capture.taken();
+            assert!(output.cut, "{failing_stdout}");
+            let read = match failing_stdout {
+                true => output.stdout.as_slice(),
+                false => output.stderr.as_slice(),
+            };
+            assert_eq!(read, b"sentinel-767-part");
+        }
     }
 
     #[tokio::test]

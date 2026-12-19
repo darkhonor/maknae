@@ -5,6 +5,7 @@ use maknae_config::OutputToModel;
 use maknae_io::credential::{CredentialSlot, LaunchCredentials};
 use maknae_io::filter::{LeakHook, Screened, Source, ValueFilter};
 use maknae_proto::launch as key;
+use maknae_proto::launch_wire::CONFINE_REFUSED_EXIT;
 use maknae_proto::{WireAttr, WireObligation, Withheld};
 use zeroize::Zeroizing;
 
@@ -35,6 +36,31 @@ impl Shaping {
             (false, _) => Shaping::StatusOnly,
             (true, 0) => Shaping::Redacted,
             (true, _) => Shaping::Unscreenable,
+        }
+    }
+
+    /// What the model may read of a launch that exited `code`; `output` is left as it may be
+    /// released when this returns `Withheld::None`.
+    ///
+    /// An exit of [`CONFINE_REFUSED_EXIT`] may be `maknae-confine`'s refusal printed on stderr, so
+    /// only its status is released. A cut capture loses the tail of each stream, where a value's
+    /// prefix too short for the screen could stand at the cut.
+    pub fn release(self, code: i32, output: &mut ToolOutput, filter: &ValueFilter) -> Withheld {
+        match self {
+            Shaping::Redacted if code == i32::from(CONFINE_REFUSED_EXIT) => Withheld::StatusOnly,
+            Shaping::Redacted => {
+                if output.cut {
+                    let unseen = filter.longest_form().saturating_sub(1);
+                    for stream in [&mut output.stdout, &mut output.stderr] {
+                        let keep = stream.len().saturating_sub(unseen);
+                        stream.truncate(keep);
+                    }
+                }
+                self.screen(output, filter)
+            }
+            Shaping::StatusOnly | Shaping::FileCredential | Shaping::Unscreenable => {
+                self.screen(output, filter)
+            }
         }
     }
 
@@ -268,6 +294,113 @@ mod tests {
         let mut split = output(b"x sentinel-767-", b"");
         split.append(OutputStream::Stdout, b"token x");
         assert_eq!(Shaping::Redacted.screen(&split, &filter), env());
+    }
+
+    const REFUSED: i32 = maknae_proto::launch_wire::CONFINE_REFUSED_EXIT as i32;
+
+    fn flooded(first: OutputStream, then: OutputStream, value: &[u8]) -> ToolOutput {
+        let mut out = ToolOutput::preallocated();
+        out.append(
+            first,
+            &vec![b'f'; crate::TOOL_OUTPUT_MAX - (value.len() - 1)],
+        );
+        out.append(then, value);
+        assert!(out.cut);
+        out
+    }
+
+    fn holds_a_prefix(stream: &[u8], value: &[u8]) -> bool {
+        (1..value.len()).any(|n| stream.ends_with(&value[..n]))
+    }
+
+    #[test]
+    fn a_cut_stream_keeps_no_prefix_of_a_value_at_its_end() {
+        const SIXTEEN: &[u8] = b"sentinel-767-tok";
+        let credentials = with(&[(env(), SIXTEEN)]);
+        let filter = credentials.value_filter().unwrap();
+        for (first, then) in [
+            (OutputStream::Stderr, OutputStream::Stdout),
+            (OutputStream::Stdout, OutputStream::Stderr),
+        ] {
+            let mut out = flooded(first, then, SIXTEEN);
+            let cut_stream = |o: &ToolOutput| match then {
+                OutputStream::Stdout => o.stdout.to_vec(),
+                OutputStream::Stderr => o.stderr.to_vec(),
+            };
+            assert!(holds_a_prefix(&cut_stream(&out), SIXTEEN));
+            assert_eq!(
+                Shaping::Redacted.release(0, &mut out, &filter),
+                Withheld::None
+            );
+            assert!(out.cut);
+            assert!(!holds_a_prefix(&cut_stream(&out), SIXTEEN), "{then:?}");
+            let trim = filter.longest_form() - 1;
+            let flood = match first {
+                OutputStream::Stdout => out.stdout.len(),
+                OutputStream::Stderr => out.stderr.len(),
+            };
+            assert_eq!(
+                (flood, cut_stream(&out).len()),
+                (
+                    crate::TOOL_OUTPUT_MAX - (SIXTEEN.len() - 1) - trim,
+                    (SIXTEEN.len() - 1).saturating_sub(trim)
+                ),
+                "{then:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_capture_is_released_untrimmed() {
+        let credentials = with(&[(env(), TOKEN)]);
+        let filter = credentials.value_filter().unwrap();
+        let mut out = output(b"sentinel-767-clean sentinel-767-", b"warn sentinel-");
+        assert_eq!(
+            Shaping::Redacted.release(0, &mut out, &filter),
+            Withheld::None
+        );
+        assert_eq!(out.stdout.as_slice(), b"sentinel-767-clean sentinel-767-");
+        assert_eq!(out.stderr.as_slice(), b"warn sentinel-");
+        let none = with(&[]);
+        let mut cut = flooded(OutputStream::Stderr, OutputStream::Stdout, TOKEN);
+        assert_eq!(
+            Shaping::Redacted.release(0, &mut cut, &none.value_filter().unwrap()),
+            Withheld::None
+        );
+        assert_eq!(
+            cut.stdout.len() + cut.stderr.len(),
+            crate::TOOL_OUTPUT_MAX,
+            "nothing is trimmed with nothing to screen for"
+        );
+    }
+
+    #[test]
+    fn an_exit_122_releases_only_its_status() {
+        let credentials = with(&[(env(), TOKEN)]);
+        let filter = credentials.value_filter().unwrap();
+        let refusal = || output(b"", b"maknae-confine: cannot open the status file");
+        for shaping in [
+            Shaping::Redacted,
+            Shaping::StatusOnly,
+            Shaping::Unscreenable,
+        ] {
+            assert_eq!(
+                shaping.release(REFUSED, &mut refusal(), &filter),
+                Withheld::StatusOnly,
+                "{shaping:?}"
+            );
+        }
+        assert_eq!(
+            Shaping::FileCredential.release(REFUSED, &mut refusal(), &filter),
+            Withheld::FileCredential
+        );
+        for code in [0, 1, 121, 123, 125] {
+            assert_eq!(
+                Shaping::Redacted.release(code, &mut refusal(), &filter),
+                Withheld::None,
+                "{code}"
+            );
+        }
     }
 
     #[test]

@@ -12,6 +12,8 @@ pub const CONTROL_FRAME_MAX: usize = 256;
 pub const OUTPUT_CHUNK_MAX: usize = 64 * 1024;
 pub const OUTPUT_FRAME_MAX: usize = OUTPUT_CHUNK_MAX + 64;
 pub const OPEN_FRAME_MAX: usize = 64;
+/// The exit `maknae-confine` refuses with; Podman uses 125 to 127.
+pub const CONFINE_REFUSED_EXIT: u8 = 122;
 pub const NO_WORKSPACE: u8 = 0;
 pub const WORKSPACE_ATTACHED: u8 = 1;
 const SCRATCH: usize = 4096;
