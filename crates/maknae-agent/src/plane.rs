@@ -434,6 +434,31 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_outcome_prints_its_released_length_never_its_text() {
+        let mut exited = crate::testutil::status_only_exit(3);
+        if let ConfiguredOutcome::Exited { released, .. } = &mut exited {
+            *released = Some(zeroize::Zeroizing::new("sentinel-771-out".into()));
+        }
+        let printed = format!("{exited:?}");
+        assert!(printed.starts_with("Exited { code: 3, released: Some(\"<16 bytes>\"), meta: "));
+        assert!(!printed.contains("sentinel-771-out"), "{printed}");
+        assert_eq!(
+            format!("{:?}", ConfiguredOutcome::NotAvailable),
+            "NotAvailable"
+        );
+        assert_eq!(format!("{:?}", ConfiguredOutcome::Stopped), "Stopped");
+        assert_eq!(
+            format!(
+                "{:?}",
+                ConfiguredOutcome::NotStarted(
+                    maknae_proto::launch_wire::LaunchRefusalCode::Confine
+                )
+            ),
+            "NotStarted(Confine)"
+        );
+    }
+
+    #[test]
     fn a_watch_ends_on_an_expired_login_whatever_its_leaf() {
         for at in [Some(u64::MAX), Some(1061), Some(1060), Some(900), None] {
             assert_eq!(
