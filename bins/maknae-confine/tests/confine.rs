@@ -877,6 +877,10 @@ mod linux {
 
     pub const TESTS: &[Test] = &[
         (
+            "the_landlock_expectation_turns_a_skip_into_a_failure",
+            the_landlock_expectation_turns_a_skip_into_a_failure,
+        ),
+        (
             "the_forwarder_copies_bytes_to_the_socket",
             the_forwarder_copies_bytes_to_the_socket,
         ),
@@ -1149,21 +1153,73 @@ mod linux {
         }
     }
 
+    /// Set to an ABI, a host that cannot run a test needing at most that ABI fails it instead of
+    /// skipping it.
+    const EXPECT_LANDLOCK: &str = "MAKNAE_EXPECT_LANDLOCK";
+
     fn landlock_or_skip(test: &str, min_abi: u32) -> bool {
         let listed = std::fs::read_to_string("/sys/kernel/security/lsm")
             .map(|l| l.trim().split(',').any(|m| m == "landlock"))
             .unwrap_or(false);
-        if !listed {
-            eprintln!("skipping {test}: /sys/kernel/security/lsm does not list landlock");
-            return false;
+        let abi = match listed {
+            true => landlock_abi().unwrap(),
+            false => 0,
+        };
+        assert!(
+            !listed || abi >= 1,
+            "landlock is listed but its ABI is {abi}"
+        );
+        let expect = std::env::var(EXPECT_LANDLOCK).ok();
+        match landlock_verdict(abi, min_abi, expect.as_deref()) {
+            Ok(true) => true,
+            Ok(false) => {
+                eprintln!("skipping {test}: this host's Landlock ABI is {abi}, not {min_abi}");
+                false
+            }
+            Err(why) => panic!("{test}: {why}"),
         }
-        let abi = landlock_abi().unwrap();
-        assert!(abi >= 1, "landlock is listed but its ABI is {abi}");
-        if abi < min_abi {
-            eprintln!("skipping {test}: Landlock ABI {abi} is older than {min_abi}");
-            return false;
+    }
+
+    /// `abi` is 0 where `/sys/kernel/security/lsm` does not list landlock.
+    fn landlock_verdict(abi: u32, min_abi: u32, expect: Option<&str>) -> Result<bool, String> {
+        let expected = match expect {
+            None => 0,
+            Some(v) => v
+                .parse::<u32>()
+                .map_err(|_| format!("{EXPECT_LANDLOCK}={v:?} is not an ABI"))?,
+        };
+        match (abi >= min_abi, min_abi <= expected) {
+            (true, _) => Ok(true),
+            (false, false) => Ok(false),
+            (false, true) => Err(format!(
+                "{EXPECT_LANDLOCK}={expected} but this host's Landlock ABI is {abi}"
+            )),
         }
-        true
+    }
+
+    fn the_landlock_expectation_turns_a_skip_into_a_failure() {
+        assert_eq!(landlock_verdict(3, 1, None), Ok(true));
+        assert_eq!(landlock_verdict(0, 1, None), Ok(false));
+        assert_eq!(landlock_verdict(5, 6, None), Ok(false));
+        assert_eq!(landlock_verdict(3, 1, Some("1")), Ok(true));
+        assert_eq!(landlock_verdict(6, 6, Some("6")), Ok(true));
+        assert_eq!(landlock_verdict(5, 6, Some("1")), Ok(false));
+        assert_eq!(
+            landlock_verdict(0, 1, Some("1")),
+            Err(format!(
+                "{EXPECT_LANDLOCK}=1 but this host's Landlock ABI is 0"
+            ))
+        );
+        assert_eq!(
+            landlock_verdict(5, 6, Some("6")),
+            Err(format!(
+                "{EXPECT_LANDLOCK}=6 but this host's Landlock ABI is 5"
+            ))
+        );
+        assert_eq!(
+            landlock_verdict(3, 1, Some("yes")),
+            Err(format!("{EXPECT_LANDLOCK}=\"yes\" is not an ABI"))
+        );
     }
 
     fn me() -> PathBuf {
