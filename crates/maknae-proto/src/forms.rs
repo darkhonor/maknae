@@ -18,6 +18,9 @@ pub const FORM_REF_FIELD_MAX: usize = 64;
 pub const LOAD_HINT: &str =
     "no granted form matches this call; call `tool_forms` with the entry to load its forms";
 
+pub const NEEDS_BINDING: &str =
+    "not loaded: this tool needs a binding, such as a repository, that this task or conversation does not carry";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexLine {
@@ -159,6 +162,7 @@ pub enum ToolFormsAnswer {
     Loaded(Vec<String>),
     NotGranted,
     AtLimit,
+    Unbound,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +183,7 @@ impl ToolFormsReply {
                 format!("offered from your next turn: {}", forms.join(", "))
             }
             ToolFormsAnswer::NotGranted => LOAD_HINT.into(),
+            ToolFormsAnswer::Unbound => NEEDS_BINDING.into(),
             ToolFormsAnswer::AtLimit => format!(
                 "not loaded: a conversation loads at most {LOADED_MAX} tools, and this one has {LOADED_MAX}"
             ),
@@ -456,6 +461,10 @@ mod tests {
             "offered from your next turn: gh__a, gh__b"
         );
         assert_eq!(reply(ToolFormsAnswer::NotGranted).text(), LOAD_HINT);
+        assert_eq!(
+            reply(ToolFormsAnswer::Unbound).text(),
+            "not loaded: this tool needs a binding, such as a repository, that this task or conversation does not carry"
+        );
         assert_eq!(
             reply(ToolFormsAnswer::AtLimit).text(),
             "not loaded: a conversation loads at most 8 tools, and this one has 8"

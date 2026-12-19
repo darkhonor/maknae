@@ -2185,6 +2185,11 @@ async fn serve_connection<S, E, P>(
                                     "tool forms: entry not granted",
                                     catalog.digest,
                                 )),
+                                crate::menu::Load::Unbound => Ok((
+                                    reply(ToolFormsAnswer::Unbound, now),
+                                    "tool forms: entry needs a binding the work does not carry",
+                                    catalog.digest,
+                                )),
                                 crate::menu::Load::AtLimit => Ok((
                                     reply(ToolFormsAnswer::AtLimit, now),
                                     "tool forms: loaded entry limit",

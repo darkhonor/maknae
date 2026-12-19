@@ -2268,10 +2268,10 @@ async fn a_bound_entry_is_offered_only_to_a_conversation_carrying_its_binding() 
             .await
             .unwrap(),
     );
-    assert_eq!(refused.answer, ToolFormsAnswer::NotGranted);
+    assert_eq!(refused.answer, ToolFormsAnswer::Unbound);
     assert_eq!(
         last_of(&records, "tool.catalog").outcome.reason,
-        "tool forms: entry not granted"
+        "tool forms: entry needs a binding the work does not carry"
     );
     assert!(rig.store().get(&id(&bare)).unwrap().loaded.is_empty());
     let loaded = forms_answer(

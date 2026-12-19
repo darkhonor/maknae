@@ -51,6 +51,7 @@ pub enum Load {
         menu_bytes: u32,
     },
     NotGranted,
+    Unbound,
     AtLimit,
 }
 
@@ -325,8 +326,12 @@ pub fn load(
     entry: &str,
     kinds: &BTreeSet<String>,
 ) -> Load {
-    let input = offered(catalog, kinds).input;
-    let granted = |name: &str| input.entries.iter().any(|e| e.name == name);
+    let Offered { input, unbound } = offered(catalog, kinds);
+    let named = |name: &str, entries: &[CatalogEntry]| entries.iter().any(|e| e.name == name);
+    let granted = |name: &str| named(name, &input.entries) || named(name, &unbound);
+    if named(entry, &unbound) {
+        return Load::Unbound;
+    }
     if !granted(entry) {
         return Load::NotGranted;
     }
@@ -765,7 +770,7 @@ mod tests {
             listing(&cat, &none()),
             ["plain: plain does things. (1 form)"]
         );
-        assert_eq!(load(&cat, &[], "gh", &none()), Load::NotGranted);
+        assert_eq!(load(&cat, &[], "gh", &none()), Load::Unbound);
         let Load::Offered {
             loaded: kept,
             menu_bytes: after,
@@ -774,7 +779,7 @@ mod tests {
         else {
             panic!("plain binds nothing")
         };
-        assert_eq!(kept, ["plain"]);
+        assert_eq!(kept, held);
         assert_eq!(after, menu_bytes(&cat, &held, &none()));
 
         let carrying = menu_for(&cat, &held, &git());
@@ -812,8 +817,49 @@ mod tests {
         );
         assert_eq!(
             load(&cat, &[], "sentinel-764-runner", &git()),
+            Load::Unbound
+        );
+        assert_eq!(
+            load(&cat, &[], "sentinel-764-absent", &git()),
             Load::NotGranted
         );
+    }
+
+    #[test]
+    fn a_load_under_unbound_work_keeps_a_bound_entry_for_later_work() {
+        let mut bound = gh();
+        bound.binds = vec!["git".into()];
+        let cat = catalog(vec![bound, open("plain")]);
+        let Load::Offered { loaded: first, .. } = load(&cat, &[], "gh", &git()) else {
+            panic!("gh's binding is carried")
+        };
+        assert_eq!(first, ["gh"]);
+        let Load::Offered {
+            loaded: second,
+            forms,
+            menu_bytes,
+        } = load(&cat, &first, "plain", &none())
+        else {
+            panic!("plain binds nothing")
+        };
+        assert_eq!(second, ["gh", "plain"]);
+        assert_eq!(forms, ["plain__argv"]);
+        assert_eq!(menu_bytes, super::menu_bytes(&cat, &second, &none()));
+        assert_eq!(names(&menu_for(&cat, &second, &none())), ["plain__argv"]);
+        assert_eq!(
+            names(&menu_for(&cat, &second, &git())),
+            [
+                "gh__issue_comment",
+                "gh__issue_list",
+                "gh__pr_view",
+                "plain__argv"
+            ]
+        );
+        let eight: Vec<String> = (0..LOADED_MAX).map(|i| format!("e{i}")).collect();
+        let mut wide: Vec<CatalogEntry> =
+            (0..=LOADED_MAX).map(|i| open(&format!("e{i}"))).collect();
+        wide[0].binds = vec!["git".into()];
+        assert_eq!(load(&catalog(wide), &eight, "e8", &none()), Load::AtLimit);
     }
 
     #[test]

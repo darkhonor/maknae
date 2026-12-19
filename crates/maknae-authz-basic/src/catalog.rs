@@ -401,6 +401,16 @@ mod tests {
         cat::decode(&catalog(snap, uid).bytes).unwrap()
     }
 
+    fn bound_to(g: &Graph, kind: &str) -> Vec<String> {
+        cat::input_of(g)
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter(|e| e.binds.iter().any(|b| b == kind))
+            .map(|e| e.name)
+            .collect()
+    }
+
     fn sorted(mut v: Vec<&str>) -> Vec<&str> {
         v.sort_unstable();
         v
@@ -752,7 +762,7 @@ mod tests {
         let unbound = snap(&site(&["Tool(rust-build cargo build *)"], &[]), HOMELAB);
         let g = graph(&unbound, ALICE);
         assert_eq!(cat::forges(&g, "git"), [(FORGE_HOST, "github")]);
-        assert!(cat::entries_for_binding(&g, "git").is_empty());
+        assert!(bound_to(&g, "git").is_empty());
         let nothing = snap(&site(&[], &[]), HOMELAB);
         let g = graph(&nothing, ALICE);
         assert!(cat::entries(&g).is_empty());
@@ -760,7 +770,7 @@ mod tests {
         let bound = snap(&site(&["Tool(github-read gh:pr.view)"], &[]), HOMELAB);
         let g = graph(&bound, ALICE);
         assert_eq!(cat::forges(&g, "git"), [(FORGE_HOST, "github")]);
-        assert_eq!(cat::entries_for_binding(&g, "git"), ["github-read"]);
+        assert_eq!(bound_to(&g, "git"), ["github-read"]);
         for uid in [MALLORY, 4242] {
             assert_eq!(
                 input(unbound.loaded(), uid, PRINCIPAL, &forges(), usize::MAX),
@@ -869,7 +879,7 @@ mod tests {
             ["fetch --locked*"]
         );
         assert_eq!(
-            sorted(cat::entries_for_binding(&g, "git")),
+            sorted(bound_to(&g, "git").iter().map(String::as_str).collect()),
             ["github-issues-read", "github-post", "github-read"]
         );
         assert_eq!(cat::forges(&g, "git"), [(FORGE_HOST, "github")]);
