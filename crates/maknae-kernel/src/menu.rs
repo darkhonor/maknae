@@ -16,6 +16,7 @@ pub enum DropCause {
     Collision,
     Field,
     Cap,
+    Binding,
 }
 
 impl DropCause {
@@ -25,6 +26,7 @@ impl DropCause {
             Self::Collision => "collision",
             Self::Field => "field",
             Self::Cap => "cap",
+            Self::Binding => "binding",
         }
     }
 }
@@ -52,11 +54,21 @@ pub enum Load {
     AtLimit,
 }
 
-fn decoded(catalog: &SubjectCatalog) -> CatalogInput {
-    maknae_graph::catalog::decode(&catalog.bytes)
+struct Offered {
+    input: CatalogInput,
+    unbound: Vec<CatalogEntry>,
+}
+
+fn offered(catalog: &SubjectCatalog, kinds: &BTreeSet<String>) -> Offered {
+    let mut input = maknae_graph::catalog::decode(&catalog.bytes)
         .ok()
         .and_then(|g| maknae_graph::catalog::input_of(&g))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let (entries, unbound) = std::mem::take(&mut input.entries)
+        .into_iter()
+        .partition(|e| maknae_config::missing_binding(&e.binds, kinds).is_none());
+    input.entries = entries;
+    Offered { input, unbound }
 }
 
 fn label_ok(program: &str) -> bool {
@@ -254,12 +266,23 @@ fn bytes_of(frame: &MenuFrame) -> u32 {
     maknae_proto::forms::menu_bytes(frame)
 }
 
-pub fn menu_for(catalog: &SubjectCatalog, loaded: &[String]) -> Menu {
-    menu_of(&decoded(catalog), loaded)
+pub fn menu_for(catalog: &SubjectCatalog, loaded: &[String], kinds: &BTreeSet<String>) -> Menu {
+    let Offered { input, unbound } = offered(catalog, kinds);
+    let mut menu = menu_of(&input, loaded);
+    let withheld = unbound
+        .iter()
+        .filter(|e| loaded.contains(&e.name))
+        .flat_map(candidates)
+        .map(|f| Dropped {
+            form: f.name,
+            cause: DropCause::Binding,
+        });
+    menu.dropped.splice(0..0, withheld);
+    menu
 }
 
-pub fn menu_bytes(catalog: &SubjectCatalog, loaded: &[String]) -> u32 {
-    bytes_of(&menu_for(catalog, loaded).frame)
+pub fn menu_bytes(catalog: &SubjectCatalog, loaded: &[String], kinds: &BTreeSet<String>) -> u32 {
+    bytes_of(&menu_for(catalog, loaded, kinds).frame)
 }
 
 fn line(entry: &CatalogEntry) -> String {
@@ -279,8 +302,8 @@ fn line(entry: &CatalogEntry) -> String {
     format!("{}…{suffix}", &head[..cut])
 }
 
-pub fn listing(catalog: &SubjectCatalog) -> Vec<String> {
-    let input = decoded(catalog);
+pub fn listing(catalog: &SubjectCatalog, kinds: &BTreeSet<String>) -> Vec<String> {
+    let input = offered(catalog, kinds).input;
     let mut lines: Vec<String> = input
         .entries
         .iter()
@@ -296,8 +319,13 @@ pub fn listing(catalog: &SubjectCatalog) -> Vec<String> {
     lines
 }
 
-pub fn load(catalog: &SubjectCatalog, loaded: &[String], entry: &str) -> Load {
-    let input = decoded(catalog);
+pub fn load(
+    catalog: &SubjectCatalog,
+    loaded: &[String],
+    entry: &str,
+    kinds: &BTreeSet<String>,
+) -> Load {
+    let input = offered(catalog, kinds).input;
     let granted = |name: &str| input.entries.iter().any(|e| e.name == name);
     if !granted(entry) {
         return Load::NotGranted;
@@ -396,6 +424,14 @@ mod tests {
         }
     }
 
+    fn none() -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    fn git() -> BTreeSet<String> {
+        ["git".to_owned()].into()
+    }
+
     fn names(menu: &Menu) -> Vec<&str> {
         menu.frame.forms.iter().map(|f| f.name.as_str()).collect()
     }
@@ -407,7 +443,7 @@ mod tests {
     #[test]
     fn the_index_lists_each_granted_entry_capped() {
         let small: Vec<CatalogEntry> = (0..40).map(|i| open(&format!("e{i:02}"))).collect();
-        let menu = menu_for(&catalog(small.clone()), &[]);
+        let menu = menu_for(&catalog(small.clone()), &[], &none());
         let mut want: Vec<IndexLine> = (0..32)
             .map(|i| IndexLine::Entry(format!("e{i:02}")))
             .collect();
@@ -416,13 +452,13 @@ mod tests {
         assert!(menu.frame.forms.is_empty());
         let exact: Vec<CatalogEntry> = (0..32).map(|i| open(&format!("e{i:02}"))).collect();
         assert_eq!(
-            menu_for(&catalog(exact), &[]).frame.index.last(),
+            menu_for(&catalog(exact), &[], &none()).frame.index.last(),
             Some(&IndexLine::Entry("e31".into()))
         );
         let long: Vec<CatalogEntry> = (0..40)
             .map(|i| open(&format!("{i:02}{}", "x".repeat(30))))
             .collect();
-        let index = menu_for(&catalog(long), &[]).frame.index;
+        let index = menu_for(&catalog(long), &[], &none()).frame.index;
         assert_eq!(
             index.len(),
             31,
@@ -446,36 +482,41 @@ mod tests {
                 ))
             })
             .collect();
-        let index = menu_for(&catalog(exact), &[]).frame.index;
+        let index = menu_for(&catalog(exact), &[], &none()).frame.index;
         assert_eq!(
             index.len(),
             32,
             "31 names filling exactly 1,024 bytes with separators all fit"
         );
         assert_eq!(index[31], IndexLine::More(2));
-        assert_eq!(menu_for(&catalog(vec![]), &[]).frame, MenuFrame::default());
+        assert_eq!(
+            menu_for(&catalog(vec![]), &[], &none()).frame,
+            MenuFrame::default()
+        );
 
         let mut wordy = gh();
         wordy.description = Some("é".repeat(200));
         let mut bare = open("bare");
         bare.description = None;
-        let lines = listing(&catalog(vec![bare, wordy, open("one")]));
+        let lines = listing(&catalog(vec![bare, wordy, open("one")]), &none());
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], "bare (1 form)");
         assert!(lines[1].starts_with("gh: éé"), "{}", lines[1]);
         assert!(lines[1].ends_with("… (3 forms)"), "{}", lines[1]);
         assert_eq!(lines[1].len(), FORMS_LINE_MAX - 1, "{}", lines[1]);
         assert_eq!(lines[2], "one: one does things. (1 form)");
-        let many = listing(&catalog(
-            (0..70).map(|i| open(&format!("e{i:02}"))).collect(),
-        ));
+        let many = listing(
+            &catalog((0..70).map(|i| open(&format!("e{i:02}"))).collect()),
+            &none(),
+        );
         assert_eq!(many.len(), 65);
         assert_eq!(many[63], "e63: e63 does things. (1 form)");
         assert_eq!(many[64], "… and 6 more");
         assert_eq!(
-            listing(&catalog(
-                (0..64).map(|i| open(&format!("e{i:02}"))).collect()
-            ))
+            listing(
+                &catalog((0..64).map(|i| open(&format!("e{i:02}"))).collect()),
+                &none()
+            )
             .len(),
             64
         );
@@ -488,7 +529,7 @@ mod tests {
             ("git2".into(), vec!["log *".into()]),
             ("x_y-z".into(), vec!["run *".into()]),
         ];
-        let menu = menu_for(&catalog(vec![pair]), &loaded(&["pair"]));
+        let menu = menu_for(&catalog(vec![pair]), &loaded(&["pair"]), &none());
         assert_eq!(
             menu.frame
                 .forms
@@ -516,7 +557,7 @@ mod tests {
         multi.open = vec!["g++".into(), "make".into()];
         multi.shapes = vec![("make".into(), vec![shape("all", vec![])])];
         let cat = catalog(vec![gh(), cargo, multi, open("other")]);
-        let menu = menu_for(&cat, &loaded(&["gh", "cargo", "multi"]));
+        let menu = menu_for(&cat, &loaded(&["gh", "cargo", "multi"]), &none());
         assert!(menu.dropped.is_empty(), "{:?}", menu.dropped);
         assert_eq!(
             names(&menu),
@@ -597,7 +638,7 @@ mod tests {
         let mut bare = open("bare");
         bare.description = None;
         assert_eq!(
-            menu_for(&catalog(vec![bare]), &loaded(&["bare"]))
+            menu_for(&catalog(vec![bare]), &loaded(&["bare"]), &none())
                 .frame
                 .forms[0]
                 .description,
@@ -614,6 +655,7 @@ mod tests {
         let menu = menu_for(
             &catalog(vec![bound, runner, open("plain")]),
             &loaded(&["gh", "runner", "plain"]),
+            &git(),
         );
         let binding = FormSlot {
             name: "binding".into(),
@@ -660,7 +702,7 @@ mod tests {
         let mut far = entry("far");
         far.open = vec![long.clone()];
         let cat = catalog(vec![far, open("near")]);
-        let menu = menu_for(&cat, &loaded(&["far", "near"]));
+        let menu = menu_for(&cat, &loaded(&["far", "near"]), &none());
         assert_eq!(names(&menu), ["near__argv"]);
         assert_eq!(
             menu.dropped,
@@ -670,23 +712,107 @@ mod tests {
             }]
         );
         assert_eq!(
-            menu_bytes(&cat, &loaded(&["far", "near"])),
-            menu_bytes(&cat, &loaded(&["near"]))
+            menu_bytes(&cat, &loaded(&["far", "near"]), &none()),
+            menu_bytes(&cat, &loaded(&["near"]), &none())
         );
         let Load::Offered {
             forms, menu_bytes, ..
-        } = load(&cat, &[], "far")
+        } = load(&cat, &[], "far", &none())
         else {
             panic!("far is granted")
         };
         assert!(forms.is_empty(), "{forms:?}");
-        assert_eq!(menu_bytes, super::menu_bytes(&cat, &[]));
+        assert_eq!(menu_bytes, super::menu_bytes(&cat, &[], &none()));
         assert!(
-            listing(&cat)
+            listing(&cat, &none())
                 .iter()
                 .any(|l| l == "far: far does things. (0 forms)"),
             "{:?}",
-            listing(&cat)
+            listing(&cat, &none())
+        );
+    }
+
+    #[test]
+    fn an_entry_binding_a_kind_the_work_lacks_is_never_offered() {
+        let mut bound = gh();
+        bound.binds = vec!["git".into()];
+        let mut runner = open("sentinel-764-runner");
+        runner.binds = vec!["git".into(), "sentinel-764-kind".into()];
+        let cat = catalog(vec![bound, open("plain"), runner]);
+        let held = loaded(&["gh", "plain", "sentinel-764-runner"]);
+
+        let lacking = menu_for(&cat, &held, &none());
+        assert_eq!(names(&lacking), ["plain__argv"]);
+        assert_eq!(lacking.frame.index, [IndexLine::Entry("plain".into())]);
+        assert_eq!(
+            lacking.dropped,
+            ["gh__issue_comment", "gh__issue_list", "gh__pr_view"]
+                .into_iter()
+                .chain(["sentinel-764-runner__argv"])
+                .map(|form| Dropped {
+                    form: form.into(),
+                    cause: DropCause::Binding,
+                })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(DropCause::Binding.as_str(), "binding");
+        let plain_only = catalog(vec![open("plain")]);
+        assert_eq!(
+            menu_bytes(&cat, &held, &none()),
+            menu_bytes(&plain_only, &loaded(&["plain"]), &none())
+        );
+        assert_eq!(
+            listing(&cat, &none()),
+            ["plain: plain does things. (1 form)"]
+        );
+        assert_eq!(load(&cat, &[], "gh", &none()), Load::NotGranted);
+        let Load::Offered {
+            loaded: kept,
+            menu_bytes: after,
+            ..
+        } = load(&cat, &held, "plain", &none())
+        else {
+            panic!("plain binds nothing")
+        };
+        assert_eq!(kept, ["plain"]);
+        assert_eq!(after, menu_bytes(&cat, &held, &none()));
+
+        let carrying = menu_for(&cat, &held, &git());
+        assert_eq!(
+            names(&carrying),
+            [
+                "gh__issue_comment",
+                "gh__issue_list",
+                "gh__pr_view",
+                "plain__argv"
+            ]
+        );
+        assert_eq!(
+            carrying.frame.index,
+            [
+                IndexLine::Entry("gh".into()),
+                IndexLine::Entry("plain".into())
+            ]
+        );
+        assert_eq!(
+            carrying.dropped,
+            [Dropped {
+                form: "sentinel-764-runner__argv".into(),
+                cause: DropCause::Binding,
+            }]
+        );
+        assert!(menu_bytes(&cat, &held, &git()) > menu_bytes(&cat, &held, &none()));
+        assert_eq!(listing(&cat, &git()).len(), 2);
+        let Load::Offered { forms, .. } = load(&cat, &[], "gh", &git()) else {
+            panic!("gh's binding is carried")
+        };
+        assert_eq!(
+            forms,
+            ["gh__issue_comment", "gh__issue_list", "gh__pr_view"]
+        );
+        assert_eq!(
+            load(&cat, &[], "sentinel-764-runner", &git()),
+            Load::NotGranted
         );
     }
 
@@ -695,7 +821,7 @@ mod tests {
         let all: Vec<CatalogEntry> = (0..10).map(|i| open(&format!("e{i}"))).collect();
         let cat = catalog(all);
         let eight: Vec<String> = (0..LOADED_MAX).map(|i| format!("e{i}")).collect();
-        assert_eq!(load(&cat, &eight, "e8"), Load::AtLimit);
+        assert_eq!(load(&cat, &eight, "e8", &none()), Load::AtLimit);
         assert_eq!(
             ToolFormsReply {
                 answer: ToolFormsAnswer::AtLimit,
@@ -708,7 +834,7 @@ mod tests {
             loaded: again,
             forms,
             ..
-        } = load(&cat, &eight, "e3")
+        } = load(&cat, &eight, "e3", &none())
         else {
             panic!("a loaded entry loads again")
         };
@@ -718,7 +844,7 @@ mod tests {
             loaded: grown,
             forms,
             menu_bytes,
-        } = load(&cat, seven, "e9")
+        } = load(&cat, seven, "e9", &none())
         else {
             panic!("an eighth load is admitted")
         };
@@ -727,14 +853,14 @@ mod tests {
         assert_eq!(forms, ["e9__argv"]);
         assert_eq!(
             menu_bytes as usize,
-            menu_encoded_len(&menu_for(&cat, &want).frame)
+            menu_encoded_len(&menu_for(&cat, &want, &none()).frame)
         );
-        assert_eq!(super::menu_bytes(&cat, &want), menu_bytes);
-        assert!(super::menu_bytes(&cat, &[]) > 1);
+        assert_eq!(super::menu_bytes(&cat, &want, &none()), menu_bytes);
+        assert!(super::menu_bytes(&cat, &[], &none()) > 1);
         assert_eq!(grown, want);
         let mut stale = eight.clone();
         stale[0] = "gone".into();
-        let Load::Offered { loaded: pruned, .. } = load(&cat, &stale, "e9") else {
+        let Load::Offered { loaded: pruned, .. } = load(&cat, &stale, "e9", &none()) else {
             panic!("an entry no longer granted does not count")
         };
         assert_eq!(pruned, [&eight[1..], &["e9".to_owned()]].concat());
@@ -744,7 +870,11 @@ mod tests {
     fn tool_forms_for_an_entry_outside_the_catalog_answers_the_hint() {
         let cat = catalog(vec![gh()]);
         for absent in ["nope", "", "GH", "gh__issue_list"] {
-            assert_eq!(load(&cat, &[], absent), Load::NotGranted, "{absent}");
+            assert_eq!(
+                load(&cat, &[], absent, &none()),
+                Load::NotGranted,
+                "{absent}"
+            );
         }
         assert_eq!(
             ToolFormsReply {
@@ -754,7 +884,7 @@ mod tests {
             .text(),
             LOAD_HINT
         );
-        let Load::Offered { loaded, forms, .. } = load(&cat, &[], "gh") else {
+        let Load::Offered { loaded, forms, .. } = load(&cat, &[], "gh", &none()) else {
             panic!("a granted entry loads")
         };
         assert_eq!(loaded, ["gh"]);
@@ -768,8 +898,8 @@ mod tests {
     fn an_entry_dropped_from_the_catalog_leaves_the_menu() {
         let both = catalog(vec![gh(), open("other")]);
         let held = loaded(&["gh", "other"]);
-        assert_eq!(menu_for(&both, &held).frame.forms.len(), 4);
-        let menu = menu_for(&catalog(vec![open("other")]), &held);
+        assert_eq!(menu_for(&both, &held, &none()).frame.forms.len(), 4);
+        let menu = menu_for(&catalog(vec![open("other")]), &held, &none());
         assert_eq!(names(&menu), ["other__argv"]);
         assert_eq!(menu.frame.index, [IndexLine::Entry("other".into())]);
         assert!(menu.dropped.is_empty());
@@ -777,9 +907,9 @@ mod tests {
             bytes: Arc::new(vec![0xff; 8]),
             digest: maknae_proto::CatalogDigest([0; 32]),
         };
-        assert_eq!(menu_for(&undecodable, &held), Menu::default());
-        assert!(listing(&undecodable).is_empty());
-        assert_eq!(load(&undecodable, &[], "gh"), Load::NotGranted);
+        assert_eq!(menu_for(&undecodable, &held, &none()), Menu::default());
+        assert!(listing(&undecodable, &none()).is_empty());
+        assert_eq!(load(&undecodable, &[], "gh", &none()), Load::NotGranted);
     }
 
     #[test]
@@ -803,7 +933,7 @@ mod tests {
         let mut odd = entry("odd");
         odd.shapes = vec![("p".into(), vec![shape("Up", vec![]), shape("ok", vec![])])];
         let cat = catalog(vec![ab, twin, long, odd]);
-        let menu = menu_for(&cat, &loaded(&["a", "a__b", &long_entry, "odd"]));
+        let menu = menu_for(&cat, &loaded(&["a", "a__b", &long_entry, "odd"]), &none());
         assert_eq!(
             names(&menu),
             [
@@ -845,7 +975,7 @@ mod tests {
             .map(DropCause::as_str),
             ["name", "collision", "field", "cap"]
         );
-        let Load::Offered { forms, .. } = load(&cat, &[], "a__b") else {
+        let Load::Offered { forms, .. } = load(&cat, &[], "a__b", &none()) else {
             panic!("a granted entry loads")
         };
         assert_eq!(forms, ["a__b__x"], "alone it collides with nothing");
@@ -863,7 +993,7 @@ mod tests {
                 })
                 .collect(),
         )];
-        let menu = menu_for(&catalog(vec![wide]), &loaded(&["wide"]));
+        let menu = menu_for(&catalog(vec![wide]), &loaded(&["wide"]), &none());
         assert_eq!(menu.frame.forms.len(), MENU_FORMS_MAX);
         assert_eq!(menu.dropped.len(), 6);
         assert!(menu.dropped.iter().all(|d| d.cause == DropCause::Cap));
@@ -878,7 +1008,7 @@ mod tests {
                 })
                 .collect(),
         )];
-        let menu = menu_for(&catalog(vec![heavy]), &loaded(&["heavy"]));
+        let menu = menu_for(&catalog(vec![heavy]), &loaded(&["heavy"]), &none());
         assert_eq!(menu.frame.forms.len(), 8);
         assert!(menu_encoded_len(&menu.frame) <= MENU_BYTES_MAX);
         assert_eq!(menu.dropped.len(), 4);

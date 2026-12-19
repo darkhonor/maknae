@@ -2154,11 +2154,21 @@ async fn serve_connection<S, E, P>(
                 }),
                 Ok(catalog) => {
                     let held = record.as_ref().map_or(&[][..], |r| r.loaded.as_slice());
+                    let kinds = crate::tool_call::Work::of(
+                        cited.as_ref(),
+                        record.as_ref(),
+                        peer_uid,
+                        &stamp,
+                    )
+                    .binding_kinds();
                     let reply = |answer, menu_bytes| ToolFormsReply { answer, menu_bytes };
-                    let now = crate::menu::menu_bytes(&catalog, held);
+                    let now = crate::menu::menu_bytes(&catalog, held, &kinds);
                     match (entry, &record) {
                         (None, _) => Ok((
-                            reply(ToolFormsAnswer::Listed(crate::menu::listing(&catalog)), now),
+                            reply(
+                                ToolFormsAnswer::Listed(crate::menu::listing(&catalog, &kinds)),
+                                now,
+                            ),
                             "authorized",
                             catalog.digest,
                         )),
@@ -2169,7 +2179,7 @@ async fn serve_connection<S, E, P>(
                             message: "not authorized",
                         }),
                         (Some(entry), Some(rec)) => {
-                            match crate::menu::load(&catalog, &rec.loaded, entry) {
+                            match crate::menu::load(&catalog, &rec.loaded, entry, &kinds) {
                                 crate::menu::Load::NotGranted => Ok((
                                     reply(ToolFormsAnswer::NotGranted, now),
                                     "tool forms: entry not granted",
@@ -3082,7 +3092,14 @@ async fn serve_connection<S, E, P>(
             // whole control, not the presence of a breaker.
             let menu = match authorizer.catalog_now(peer_uid, live.forges()) {
                 Ok(catalog) => {
-                    let menu = crate::menu::menu_for(&catalog, &advanced.loaded);
+                    let kinds = crate::tool_call::Work::of(
+                        cited.as_ref(),
+                        Some(&advanced),
+                        peer_uid,
+                        &stamp,
+                    )
+                    .binding_kinds();
+                    let menu = crate::menu::menu_for(&catalog, &advanced.loaded, &kinds);
                     for d in &menu.dropped {
                         eprintln!(
                             "maknaed: tool form {} left off the menu: {} (peer_uid={peer_uid} session_id={session_id})",

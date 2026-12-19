@@ -646,17 +646,27 @@ impl TaskStamp {
     }
 }
 
+pub(crate) fn binding_kinds(
+    bound: &crate::reach::WorkBound<'_>,
+) -> std::collections::BTreeSet<String> {
+    bound
+        .bindings
+        .iter()
+        .map(|binding| match binding {
+            maknae_proto::Binding::Git(_) => maknae_config::ForgeKind::Git.as_str().to_owned(),
+        })
+        .collect()
+}
+
 pub(crate) fn stamp_work_bindings(
     resource: &mut maknae_security::Attributes,
     bound: &crate::reach::WorkBound<'_>,
 ) {
     use maknae_security::{AttrValue, GitBoundValues};
-    let mut kinds = std::collections::BTreeSet::new();
     let mut git = Vec::new();
     for binding in bound.bindings.iter().copied() {
         match binding {
             maknae_proto::Binding::Git(b) => {
-                kinds.insert(maknae_config::ForgeKind::Git.as_str().to_owned());
                 git.push(GitBoundValues {
                     server: b.server.clone(),
                     base: b.base.clone(),
@@ -668,7 +678,7 @@ pub(crate) fn stamp_work_bindings(
     }
     resource.insert(
         maknae_security::RESOURCE_BINDING_KINDS,
-        AttrValue::Set(kinds),
+        AttrValue::Set(binding_kinds(bound)),
     );
     for (key, list) in maknae_security::encode_git_bound(&git) {
         resource.insert(key, list);

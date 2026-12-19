@@ -122,6 +122,23 @@ pub(crate) enum Work<'a> {
 }
 
 impl<'a> Work<'a> {
+    pub(crate) fn of(
+        cited: Option<&'a CitedTask>,
+        rec: Option<&'a ConversationRecord>,
+        uid: u32,
+        stamp: &Stamp<'_>,
+    ) -> Self {
+        match (cited, rec.filter(|rec| rec.owner == uid), stamp) {
+            (Some(task), _, _) => Work::Task(task),
+            (None, Some(rec), Stamp::Client) => Work::Conversation(rec),
+            (None, _, _) => Work::Uncited,
+        }
+    }
+
+    pub(crate) fn binding_kinds(self) -> BTreeSet<String> {
+        crate::handler::binding_kinds(&self.bound())
+    }
+
     fn bound(self) -> WorkBound<'a> {
         match self {
             Work::Uncited => WorkBound {
@@ -1594,6 +1611,28 @@ mod tests {
         assert!(
             assemble_launch(&launch(catalog.entry("lint").unwrap()), &per_call, &cited).is_ok()
         );
+    }
+
+    #[test]
+    fn the_work_is_the_cited_task_else_the_owners_own_conversation() {
+        let task = cited_task(vec![git("o/r", None)]);
+        let unbound = cited_task(Vec::new());
+        let rec = conversation(vec![git("o/r", None)]);
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let agent = Stamp::Agent {
+            agent: &hobi,
+            task: None,
+        };
+        let client = Stamp::Client;
+        let git: BTreeSet<String> = ["git".to_owned()].into();
+        let none = BTreeSet::new();
+        let kinds = |cited, rec, uid, stamp| Work::of(cited, rec, uid, stamp).binding_kinds();
+        assert_eq!(kinds(Some(&task), None, operator(), &agent), git);
+        assert_eq!(kinds(Some(&unbound), Some(&rec), operator(), &client), none);
+        assert_eq!(kinds(None, Some(&rec), operator(), &client), git);
+        assert_eq!(kinds(None, Some(&rec), operator() + 1, &client), none);
+        assert_eq!(kinds(None, Some(&rec), operator(), &agent), none);
+        assert_eq!(kinds(None, None, operator(), &client), none);
     }
 
     #[test]

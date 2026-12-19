@@ -1885,7 +1885,7 @@ fn tool_ceiling(
     if let Some(n) = maknae_config::first_denied(&command.deny_args, argv) {
         return deny(&format!("tool: denied argument {n} for {name}/{program}"));
     }
-    if let Some(kind) = entry.binds.iter().find(|k| !kinds.contains(*k)) {
+    if let Some(kind) = maknae_config::missing_binding(&entry.binds, kinds) {
         return deny(&format!("tool: missing binding {kind} for {name}"));
     }
     if let (true, Some(class)) = (task, entry.credential.as_deref()) {

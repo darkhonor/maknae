@@ -1014,6 +1014,17 @@ pub fn tool_entry_name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
+/// The first kind an entry binds that `kinds` does not carry.
+pub fn missing_binding<'a, K: AsRef<str> + 'a>(
+    binds: impl IntoIterator<Item = &'a K>,
+    kinds: &BTreeSet<String>,
+) -> Option<&'a str> {
+    binds
+        .into_iter()
+        .map(AsRef::as_ref)
+        .find(|kind| !kinds.contains(*kind))
+}
+
 pub fn tool_program_name_ok(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
         && name
@@ -1747,6 +1758,17 @@ mod tests {
     use super::*;
 
     use crate::first_denied;
+
+    #[test]
+    fn the_first_bound_kind_the_work_lacks_is_missing() {
+        let carried: BTreeSet<String> = ["git".to_owned()].into();
+        let none = BTreeSet::new();
+        let binds = vec!["git".to_owned(), "sentinel-764-kind".to_owned()];
+        assert_eq!(missing_binding(&binds, &carried), Some("sentinel-764-kind"));
+        assert_eq!(missing_binding(&binds, &none), Some("git"));
+        assert_eq!(missing_binding(&binds[..1], &carried), None);
+        assert_eq!(missing_binding(&Vec::<String>::new(), &none), None);
+    }
 
     const HOMELAB: &str = include_str!("../../../packaging/common/tools-homelab.yaml");
     const SENTINEL: &str = "sentinel-674-bad-entry";

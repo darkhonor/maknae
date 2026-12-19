@@ -248,7 +248,6 @@ pub struct LoopPlane<K: KeySupply + OwnCredentials, D: Dial = PlaneDial, L: Laun
     catalog: CatalogHolder,
     catalog_answered: bool,
     stamp: Option<CatalogDigest>,
-    bound_kinds: Vec<&'static str>,
     listener: crate::web::ListenerCheck,
 }
 
@@ -373,7 +372,6 @@ impl<K: KeySupply + OwnCredentials, D: Dial> LoopPlane<K, D> {
             catalog: CatalogHolder::default(),
             catalog_answered: false,
             stamp: None,
-            bound_kinds: Vec::new(),
             listener: crate::web::ListenerCheck::HOST,
         }
     }
@@ -400,7 +398,6 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
             catalog: self.catalog,
             catalog_answered: self.catalog_answered,
             stamp: self.stamp,
-            bound_kinds: self.bound_kinds,
             listener: self.listener,
         }
     }
@@ -719,14 +716,9 @@ fn wire_call(call: ConfiguredCall) -> ToolCall {
 impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> Plane for LoopPlane<K, D, L> {
     async fn is_configured(&mut self, entry: &str) -> bool {
         self.refresh_catalog().await;
-        let Some(g) = self.catalog.current() else {
-            return false;
-        };
-        if !maknae_graph::catalog::entries(&g).contains(&entry) {
-            return false;
-        }
-        self.bound_kinds.contains(&"git")
-            || !maknae_graph::catalog::entries_for_binding(&g, "git").contains(&entry)
+        self.catalog
+            .current()
+            .is_some_and(|g| maknae_graph::catalog::entries(&g).contains(&entry))
     }
     async fn configured(
         &mut self,
@@ -767,16 +759,7 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> Plane for LoopPlane<K,
             }
             _ => None,
         };
-        let opened = open_outcome(sent.map(|sent| WireOutcome::from(sent.outcome)));
-        self.bound_kinds = Vec::new();
-        if let Ok(opened) = &opened {
-            self.bound_kinds = opened
-                .bindings
-                .iter()
-                .map(|maknae_proto::Binding::Git(_)| "git")
-                .collect();
-        }
-        opened
+        open_outcome(sent.map(|sent| WireOutcome::from(sent.outcome)))
     }
     async fn close(
         &mut self,
@@ -2539,47 +2522,14 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_git_bound_entry_is_not_dispatched_without_a_git_binding() {
-            let mut plane = plane_opened("gh", &["git"], vec![]).await;
-            assert!(!plane.is_configured("gh").await);
-        }
-
-        #[tokio::test]
-        async fn a_git_bound_entry_is_dispatched_with_one() {
-            let mut plane = plane_opened("gh", &["git"], vec![kept_git()]).await;
-            assert!(plane.is_configured("gh").await);
-        }
-
-        #[tokio::test]
-        async fn a_failed_open_forgets_the_previous_conversations_bindings() {
-            let dir = tempfile::TempDir::new().unwrap();
-            let conversation = ConversationId::parse(&"a".repeat(32)).unwrap();
-            let cat = catalog_binding("gh", &["git"], vec![]);
-            let held = cat.digest;
-            let mut plane = plane_with(
-                vec![
-                    answered(
-                        opened_with(&conversation, dir.path(), vec![kept_git()]),
-                        Some(held),
-                    ),
-                    answered(RespResult::Ok(Payload::ToolCatalog(cat)), None),
-                    answered(fake::refused(), None),
-                ],
-                NoHelper,
-            );
-            assert!(plane.open(dir.path(), &OpenScope::default()).await.is_ok());
-            assert!(plane.is_configured("gh").await);
-            assert!(plane.open(dir.path(), &OpenScope::default()).await.is_err());
-            assert!(!plane.is_configured("gh").await);
-        }
-
-        #[tokio::test]
-        async fn an_entry_binding_nothing_is_dispatched_either_way() {
-            let mut without = plane_opened("gh", &[], vec![]).await;
-            assert!(without.is_configured("gh").await);
-            let mut with = plane_opened("gh", &[], vec![kept_git()]).await;
-            assert!(with.is_configured("gh").await);
-            assert!(!with.is_configured("nope").await);
+        async fn a_catalog_entry_is_dispatched_whatever_bindings_the_conversation_holds() {
+            for binds in [&[][..], &["git"][..]] {
+                for kept in [vec![], vec![kept_git()]] {
+                    let mut plane = plane_opened("gh", binds, kept).await;
+                    assert!(plane.is_configured("gh").await, "{binds:?}");
+                    assert!(!plane.is_configured("nope").await, "{binds:?}");
+                }
+            }
         }
 
         #[tokio::test]

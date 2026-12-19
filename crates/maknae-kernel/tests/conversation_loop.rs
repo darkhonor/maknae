@@ -2216,6 +2216,101 @@ async fn a_loaded_entry_rides_the_next_prompts_frame() {
 }
 
 #[tokio::test]
+async fn a_bound_entry_is_offered_only_to_a_conversation_carrying_its_binding() {
+    use maknae_proto::forms::{IndexLine, ToolFormsAnswer};
+    let rig = forms_rig("forms-bound");
+    common::write_0640(
+        &rig.fx.paths().authz,
+        &FORMS_POLICY.replace(
+            "\"Tool(rust-build cargo build *)\"",
+            "\"Tool(rust-build cargo build *)\", \"Tool(github-read gh:pr.view)\"",
+        ),
+    );
+    let bare = rig.open().await;
+    let bound = opened_view(
+        &rig.open_scoped(
+            vec![want(SITE_HOST, "sentinel-768/alpha")],
+            vec![],
+            &Records::new(0),
+        )
+        .await,
+    )
+    .conversation
+    .as_str()
+    .to_owned();
+    let listed = |conv: &str| {
+        let conv = conv.to_owned();
+        let rig = &rig;
+        async move {
+            forms_answer(
+                &rig.control(forms(None, Some(&conv)), &Records::new(0))
+                    .await
+                    .unwrap(),
+            )
+        }
+    };
+    let rust_build =
+        "rust-build: Build, check, lint and test a workspace with no network. (1 form)".to_owned();
+    assert_eq!(
+        listed(&bare).await.answer,
+        ToolFormsAnswer::Listed(vec![rust_build.clone()])
+    );
+    let ToolFormsAnswer::Listed(lines) = listed(&bound).await.answer else {
+        panic!("a listing")
+    };
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with("github-read: "), "{lines:?}");
+    assert_eq!(lines[1], rust_build);
+
+    let records = Records::new(0);
+    let refused = forms_answer(
+        &rig.control(forms(Some("github-read"), Some(&bare)), &records)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(refused.answer, ToolFormsAnswer::NotGranted);
+    assert_eq!(
+        last_of(&records, "tool.catalog").outcome.reason,
+        "tool forms: entry not granted"
+    );
+    assert!(rig.store().get(&id(&bare)).unwrap().loaded.is_empty());
+    let loaded = forms_answer(
+        &rig.control(forms(Some("github-read"), Some(&bound)), &Records::new(0))
+            .await
+            .unwrap(),
+    );
+    let ToolFormsAnswer::Loaded(offered) = &loaded.answer else {
+        panic!("github-read loads: {loaded:?}")
+    };
+    assert!(!offered.is_empty());
+
+    let eg = Script::of([Ok(reply("one")), Ok(reply("two"))]);
+    let first = delivered(&rig.ask(&bare, vec![user("a")], &eg).await);
+    let second = delivered(&rig.ask(&bound, vec![user("a")], &eg).await);
+    let menus = eg.menus.lock().unwrap().clone();
+    assert_eq!(menus.len(), 2);
+    assert_eq!(menus[0].index, [IndexLine::Entry("rust-build".into())]);
+    assert!(menus[0].forms.is_empty(), "{:?}", menus[0]);
+    assert_eq!(
+        menus[1].index,
+        [
+            IndexLine::Entry("github-read".into()),
+            IndexLine::Entry("rust-build".into())
+        ]
+    );
+    assert_eq!(
+        menus[1]
+            .forms
+            .iter()
+            .map(|f| f.name.clone())
+            .collect::<Vec<_>>(),
+        *offered
+    );
+    assert_eq!(first.menu_bytes, maknae_proto::forms::menu_bytes(&menus[0]));
+    assert_eq!(second.menu_bytes, loaded.menu_bytes);
+}
+
+#[tokio::test]
 async fn a_prompt_reply_reports_the_size_of_the_menu_its_frame_carried() {
     let rig = forms_rig("forms-meter");
     let conv = rig.open().await;

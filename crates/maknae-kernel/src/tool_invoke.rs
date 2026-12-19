@@ -442,15 +442,12 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
                 return;
             };
             let root = workspace.as_ref().map(|(root, _)| root.as_str());
-            let own = gathered
-                .as_ref()
-                .and_then(|(_, rec)| rec.as_ref())
-                .filter(|rec| rec.owner == uid);
-            let work = match (&cited, own, &stamp) {
-                (Some(task), _, _) => Work::Task(task),
-                (None, Some(rec), Stamp::Client) => Work::Conversation(rec),
-                (None, _, _) => Work::Uncited,
-            };
+            let work = Work::of(
+                cited.as_ref(),
+                gathered.as_ref().and_then(|(_, rec)| rec.as_ref()),
+                uid,
+                &stamp,
+            );
             decision = Some(decide_tool_call(
                 pinned.0,
                 &subject,
