@@ -613,18 +613,11 @@ fn form_def(form: &Form, r: FormRef) -> ToolDef {
             required.push(serde_json::Value::from(slot.name.clone()));
         }
     }
-    let description = match form.credential_provided {
-        true => format!(
-            "{} A credential is provided when it runs.",
-            form.description
-        ),
-        false => form.description.clone(),
-    };
     ToolDef {
         kind: "function".into(),
         function: ToolFn {
             name: form.name.clone(),
-            description,
+            description: maknae_proto::forms::form_description(form),
             parameters: parameters(properties, required),
         },
         form: Some(r),
@@ -813,6 +806,99 @@ mod tests {
                     credential_provided: false,
                 },
             ],
+        }
+    }
+
+    fn full_menu() -> MenuFrame {
+        use maknae_proto::forms::FormSlot;
+        let slot = |name: String, kind, required| FormSlot {
+            name,
+            kind,
+            required,
+            description: "The \"value\" \\ to\tuse,\nüber \u{1} all.".into(),
+        };
+        let forms = (0..maknae_proto::forms::MENU_FORMS_MAX)
+            .map(|i| {
+                let (shape, slots) = match i % 4 {
+                    0 => (
+                        maknae_proto::tool::ARGV_SHAPE.to_owned(),
+                        vec![slot("argv".into(), FormSlotKind::Argv, true)],
+                    ),
+                    1 => (
+                        format!("issue.e{i}"),
+                        vec![
+                            slot("state".into(), FormSlotKind::Text, true),
+                            slot(
+                                "kind".into(),
+                                FormSlotKind::Enum(vec!["a\"b".into(), "ç".into(), "\n".into()]),
+                                true,
+                            ),
+                            slot("binding".into(), FormSlotKind::Binding, false),
+                        ],
+                    ),
+                    2 => (
+                        format!("pr.v{i}"),
+                        (0..6)
+                            .map(|n| slot(format!("s{n}"), FormSlotKind::Text, n % 2 == 0))
+                            .collect(),
+                    ),
+                    _ => (format!("x{i}"), vec![]),
+                };
+                Form {
+                    name: format!("e{:02}__{}", i / 4, i % 4),
+                    entry: format!("e{:02}", i / 4),
+                    program: Some("gh".into()),
+                    shape,
+                    description: format!("Form {i}: \"quoted\" \\ é\n{}", "d".repeat(150)),
+                    slots,
+                    credential_provided: i % 2 == 1,
+                }
+            })
+            .collect();
+        MenuFrame {
+            index: (0..16)
+                .map(|i| IndexLine::Entry(format!("e{i:02}")))
+                .collect(),
+            forms,
+        }
+    }
+
+    fn rendered_forms(menu: &MenuFrame) -> usize {
+        let web = maknae_proto::WebTools::default();
+        let bare = MenuFrame {
+            index: menu.index.clone(),
+            forms: vec![],
+        };
+        serde_json::to_vec(&catalog(web, menu)).unwrap().len()
+            - serde_json::to_vec(&catalog(web, &bare)).unwrap().len()
+    }
+
+    #[test]
+    fn the_menu_charge_covers_the_forms_as_the_provider_receives_them() {
+        let menu = full_menu();
+        assert_eq!(menu.forms.len(), maknae_proto::forms::MENU_FORMS_MAX);
+        assert!(maknae_proto::forms::menu_is_acceptable(&menu));
+        assert_eq!(
+            catalog(maknae_proto::WebTools::default(), &menu).len(),
+            EIGHT.len() + maknae_proto::forms::MENU_FORMS_MAX
+        );
+        let rendered = rendered_forms(&menu);
+        let charged = u64::from(maknae_proto::forms::menu_bytes(&menu));
+        assert!(charged >= rendered as u64, "{charged} < {rendered}");
+        assert!(charged.div_ceil(3) >= rendered as u64 / 3);
+        let one = MenuFrame {
+            index: menu.index.clone(),
+            forms: menu.forms[..1].to_vec(),
+        };
+        assert!(u64::from(maknae_proto::forms::menu_bytes(&one)) >= rendered_forms(&one) as u64);
+        for form in &menu.forms {
+            let r = maknae_proto::forms::offerable(form).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&form_def(form, r)).unwrap().len(),
+                maknae_proto::forms::form_json_len(form),
+                "{}",
+                form.name
+            );
         }
     }
 

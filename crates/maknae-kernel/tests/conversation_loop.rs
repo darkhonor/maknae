@@ -2241,8 +2241,8 @@ async fn a_loaded_entry_rides_the_next_prompts_frame() {
         ["rust-build__argv"]
     );
     assert_eq!(
-        maknae_proto::forms::menu_encoded_len(&menus[0]),
-        loaded.menu_bytes as usize
+        maknae_proto::forms::menu_bytes(&menus[0]),
+        loaded.menu_bytes
     );
 }
 
@@ -2378,10 +2378,6 @@ async fn a_prompt_reply_reports_the_size_of_the_menu_its_frame_carried() {
     for (got, menu) in sizes.iter().zip(&menus) {
         assert_eq!(*got, maknae_proto::forms::menu_bytes(menu));
     }
-    assert_eq!(
-        sizes[0] as usize,
-        maknae_proto::forms::menu_encoded_len(&menus[0])
-    );
     assert!(sizes[1] > sizes[0] && sizes[0] > 1, "{sizes:?}");
     assert_eq!(sizes[2], 0);
 }

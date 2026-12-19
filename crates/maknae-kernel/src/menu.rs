@@ -937,8 +937,8 @@ mod tests {
         want.push("e9".into());
         assert_eq!(forms, ["e9__argv"]);
         assert_eq!(
-            menu_bytes as usize,
-            menu_encoded_len(&menu_for(&cat, &want, &none()).frame)
+            menu_bytes,
+            maknae_proto::forms::menu_bytes(&menu_for(&cat, &want, &none()).frame)
         );
         assert_eq!(super::menu_bytes(&cat, &want, &none()), menu_bytes);
         assert!(super::menu_bytes(&cat, &[], &none()) > 1);

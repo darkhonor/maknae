@@ -145,11 +145,70 @@ pub fn form_name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
-pub fn menu_bytes(menu: &MenuFrame) -> u32 {
-    match menu.is_empty() {
-        true => 0,
-        false => u32::try_from(menu_encoded_len(menu)).unwrap_or(u32::MAX),
+pub const CREDENTIAL_PROVIDED: &str = "A credential is provided when it runs.";
+
+/// The description a provider is given for `form`.
+pub fn form_description(form: &Form) -> String {
+    match form.credential_provided {
+        true => format!("{} {CREDENTIAL_PROVIDED}", form.description),
+        false => form.description.clone(),
     }
+}
+
+/// What the menu adds to a request as the provider receives it: each form's function definition
+/// and its separator, and each index line with its separator in `tool_forms`'s description.
+pub fn menu_bytes(menu: &MenuFrame) -> u32 {
+    let index: usize = menu
+        .index
+        .iter()
+        .map(|line| match line {
+            IndexLine::Entry(name) => escaped_len(name),
+            IndexLine::More(n) => format!("and {n} more").len(),
+        } + 2)
+        .sum();
+    let forms: usize = menu.forms.iter().map(|f| form_json_len(f) + 1).sum();
+    u32::try_from(index + forms).unwrap_or(u32::MAX)
+}
+
+/// The bytes of `form`'s function definition as `serde_json` writes it, compact: an upper bound
+/// when slot names repeat, since the rendering keeps one of each.
+pub fn form_json_len(form: &Form) -> usize {
+    let quoted = |s: &str| escaped_len(s) + 2;
+    let slot = |s: &FormSlot| {
+        let kind = match &s.kind {
+            FormSlotKind::Text => r#""type":"string","#.len(),
+            FormSlotKind::Enum(members) => {
+                r#""type":"string","enum":[],"#.len()
+                    + members.iter().map(|m| quoted(m)).sum::<usize>()
+                    + members.len().saturating_sub(1)
+            }
+            FormSlotKind::Argv => {
+                r#""type":"array","items":{"type":"string"},"maxItems":,"#.len()
+                    + FORM_ARGV_MAX.to_string().len()
+            }
+            FormSlotKind::Binding => r#""type":"integer","minimum":0,"#.len(),
+        };
+        quoted(&s.name) + r#":{"description":}"#.len() + quoted(&s.description) + kind
+    };
+    let required: Vec<&FormSlot> = form.slots.iter().filter(|s| s.required).collect();
+    r#"{"type":"function","function":{"name":,"description":,"parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}}"#.len()
+        + quoted(&form.name)
+        + quoted(&form_description(form))
+        + form.slots.iter().map(slot).sum::<usize>()
+        + form.slots.len().saturating_sub(1)
+        + required.iter().map(|s| quoted(&s.name)).sum::<usize>()
+        + required.len().saturating_sub(1)
+}
+
+/// A JSON string's body as `serde_json` escapes it.
+fn escaped_len(s: &str) -> usize {
+    s.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
 }
 
 pub fn menu_encoded_len(menu: &MenuFrame) -> usize {
@@ -268,22 +327,85 @@ mod tests {
         }
     }
 
-    #[test]
-    fn menu_bytes_is_the_encoded_length_and_nothing_for_an_empty_menu() {
-        assert_eq!(menu_bytes(&MenuFrame::default()), 0);
-        for menu in [
-            MenuFrame {
-                index: vec![IndexLine::Entry("gh".into())],
-                forms: vec![],
-            },
-            MenuFrame {
-                index: vec![],
-                forms: vec![form("gh__issue_list", "Lists issues.")],
-            },
-        ] {
-            assert_eq!(menu_bytes(&menu) as usize, menu_encoded_len(&menu));
-            assert!(menu_bytes(&menu) > 1);
+    fn slot(name: &str, kind: FormSlotKind, required: bool) -> FormSlot {
+        FormSlot {
+            name: name.into(),
+            kind,
+            required,
+            description: "d".into(),
         }
+    }
+
+    #[test]
+    fn a_forms_rendered_length_is_what_serde_json_writes() {
+        let mut list = form("gh__issue_list", "Lists \"issues\" \\ here.\n");
+        list.slots = vec![
+            slot(
+                "state",
+                FormSlotKind::Enum(vec!["open".into(), "closed".into()]),
+                true,
+            ),
+            slot("repo", FormSlotKind::Text, true),
+            slot(BINDING_FORM_SLOT, FormSlotKind::Binding, false),
+        ];
+        let rendered = r#"{"type":"function","function":{"name":"gh__issue_list","description":"Lists \"issues\" \\ here.\n A credential is provided when it runs.","parameters":{"type":"object","properties":{"state":{"type":"string","enum":["open","closed"],"description":"d"},"repo":{"type":"string","description":"d"},"binding":{"type":"integer","minimum":0,"description":"d"}},"required":["state","repo"],"additionalProperties":false}}}"#;
+        assert_eq!(form_json_len(&list), rendered.len());
+        let mut argv = form("gh__argv", "Runs\tgh\u{1}\u{8}\u{c}\r.");
+        argv.shape = crate::tool::ARGV_SHAPE.into();
+        argv.credential_provided = false;
+        argv.slots = vec![slot(crate::tool::ARGV_SLOT, FormSlotKind::Argv, true)];
+        let rendered = format!(
+            r#"{{"type":"function","function":{{"name":"gh__argv","description":"Runs\tgh\u0001\b\f\r.","parameters":{{"type":"object","properties":{{"argv":{{"type":"array","items":{{"type":"string"}},"maxItems":{FORM_ARGV_MAX},"description":"d"}}}},"required":["argv"],"additionalProperties":false}}}}}}"#
+        );
+        assert_eq!(form_json_len(&argv), rendered.len());
+        let mut bare = form("x__y", "über");
+        bare.credential_provided = false;
+        bare.slots = vec![];
+        let rendered = r#"{"type":"function","function":{"name":"x__y","description":"über","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}}"#;
+        assert_eq!(form_json_len(&bare), rendered.len());
+        let mut one = bare.clone();
+        one.slots = vec![slot("e", FormSlotKind::Enum(vec!["a".into()]), false)];
+        let rendered = r#"{"type":"function","function":{"name":"x__y","description":"über","parameters":{"type":"object","properties":{"e":{"type":"string","enum":["a"],"description":"d"}},"required":[],"additionalProperties":false}}}"#;
+        assert_eq!(form_json_len(&one), rendered.len());
+        one.slots[0].kind = FormSlotKind::Enum(vec![]);
+        assert_eq!(form_json_len(&one), rendered.len() - r#""a""#.len());
+    }
+
+    #[test]
+    fn menu_bytes_is_each_form_and_index_line_with_its_separator() {
+        assert_eq!(menu_bytes(&MenuFrame::default()), 0);
+        let forms = vec![
+            form("gh__issue_list", "Lists issues."),
+            form("gh__pr_view", "Views a \"pr\"."),
+        ];
+        let index = vec![
+            IndexLine::Entry("gh".into()),
+            IndexLine::Entry("rust-build".into()),
+            IndexLine::More(7),
+        ];
+        let rendered: usize = forms.iter().map(|f| form_json_len(f) + 1).sum();
+        assert_eq!(
+            menu_bytes(&MenuFrame {
+                index: vec![],
+                forms: forms.clone(),
+            }) as usize,
+            rendered
+        );
+        assert_eq!(
+            menu_bytes(&MenuFrame {
+                index: index.clone(),
+                forms: vec![],
+            }) as usize,
+            "gh, rust-build, and 7 more, ".len()
+        );
+        assert_eq!(
+            menu_bytes(&MenuFrame { index, forms }) as usize,
+            rendered + "gh, rust-build, and 7 more, ".len()
+        );
+        assert_eq!(
+            form_description(&form("a__b", "Does b.")),
+            "Does b. A credential is provided when it runs."
+        );
     }
 
     #[test]
