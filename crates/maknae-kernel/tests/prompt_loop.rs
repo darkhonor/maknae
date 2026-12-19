@@ -2129,6 +2129,66 @@ async fn launch_meta_is_recorded_and_never_sent_to_the_deputy() {
 }
 
 #[tokio::test]
+async fn meta_on_a_refused_advance_is_not_recorded_and_its_retry_records_it_once() {
+    let fx = Fixture::with_policy("prompt-767-refused-advance", "Read", GRANTED);
+    hold(&fx, 1, fx.peer_uid, Some(common::CONV));
+    let turns = answered_with(&fx, Some(launch_meta(1))).await;
+    let id = maknae_proto::ConversationId::parse(common::CONV).unwrap();
+    let full = |full: bool| {
+        let rec = fx.conversations.get(&id).unwrap();
+        fx.conversations
+            .update(&id, rec.fence, &mut |r| r.full = full)
+            .unwrap();
+    };
+    full(true);
+    let records = Records::new(0);
+    let eg = Arc::new(Recording::default());
+    let resp = fx
+        .roundtrip(
+            prompt_of(turns.clone()),
+            Arc::clone(&records),
+            Some("openai"),
+            eg.clone(),
+        )
+        .await
+        .expect("a refusal frame");
+    assert!(
+        matches!(resp.result, RespResult::Err(ref e) if e.code == ProtoErrCode::TooLarge),
+        "{resp:?}"
+    );
+    assert!(eg.calls().is_empty(), "nothing is sent: {:?}", eg.calls());
+    assert!(
+        launch_records(&records).is_empty(),
+        "a refused advance records no meta: {:?}",
+        launch_records(&records)
+    );
+    full(false);
+    let records = Records::new(0);
+    let resp = fx
+        .roundtrip(
+            prompt_of(turns),
+            Arc::clone(&records),
+            Some("openai"),
+            Arc::new(Recording::default()),
+        )
+        .await
+        .expect("a reply frame");
+    assert!(
+        matches!(resp.result, RespResult::Ok(Payload::PromptReply(_))),
+        "{resp:?}"
+    );
+    let recs = launch_records(&records);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(
+        (
+            recs[0].outcome.result.as_str(),
+            recs[0].outcome.posture.as_str()
+        ),
+        ("recorded", "bound")
+    );
+}
+
+#[tokio::test]
 async fn history_meta_is_not_re_recorded_on_the_next_prompt() {
     let fx = Fixture::with_policy("prompt-767-history", "Read", GRANTED);
     hold(&fx, 1, fx.peer_uid, Some(common::CONV));

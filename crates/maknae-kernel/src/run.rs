@@ -2970,7 +2970,7 @@ async fn serve_connection<S, E, P>(
                     .and_then(|(_, rec)| rec.as_ref().map(|rec| rec.turns)),
                 turns,
             );
-            let recorded = Box::pin(async {
+            let checked = Box::pin(async {
                 match crate::launch_meta::check(
                     &agents.launches,
                     peer_uid,
@@ -3001,29 +3001,15 @@ async fn serve_connection<S, E, P>(
                             .await;
                         }
                         close_bounded(&mut stream).await;
-                        false
+                        None
                     }
-                    crate::launch_meta::Checked::Recorded(audits) => {
-                        for audit in audits {
-                            let (reason, posture) = crate::launch_meta::outcome_of(&audit);
-                            let mut rec = refuse_turn(reason, posture);
-                            rec.outcome.result = "recorded".into();
-                            rec.launch_result = Some(Box::new(audit));
-                            if !emit_or_report(&emit, &rec, "launch result", peer_uid, session_id)
-                                .await
-                            {
-                                close_bounded(&mut stream).await;
-                                return false;
-                            }
-                        }
-                        true
-                    }
+                    crate::launch_meta::Checked::Recorded(audits) => Some(audits),
                 }
             })
             .await;
-            if !recorded {
+            let Some(audits) = checked else {
                 return;
-            }
+            };
             let advanced = match advance_conversation(
                 &conversations,
                 peer_uid,
@@ -3054,6 +3040,23 @@ async fn serve_connection<S, E, P>(
                     return;
                 }
             };
+            let recorded = Box::pin(async {
+                for audit in audits {
+                    let (reason, posture) = crate::launch_meta::outcome_of(&audit);
+                    let mut rec = refuse_turn(reason, posture);
+                    rec.outcome.result = "recorded".into();
+                    rec.launch_result = Some(Box::new(audit));
+                    if !emit_or_report(&emit, &rec, "launch result", peer_uid, session_id).await {
+                        close_bounded(&mut stream).await;
+                        return false;
+                    }
+                }
+                true
+            })
+            .await;
+            if !recorded {
+                return;
+            }
             // 1. readiness BEFORE any intent: a refusal is not a send.
             if let Err(_f) = egress.ready() {
                 let rec = backend_unavailable_record(&facts(seq.next()));
