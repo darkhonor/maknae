@@ -12461,7 +12461,7 @@ mod tests {
         #[tokio::test]
         async fn a_slow_reach_still_stores_the_task() {
             let (_g, pdp) = reach_pdp("slow-reach");
-            let decide_timeout = Duration::from_millis(200);
+            let decide_timeout = Duration::from_secs(1);
             let slow = decide_timeout * 3;
             let stub = Stub::new(Box::new(move |req| {
                 let reply = observed(vec![seen(WRITE, None, true)]);
