@@ -3856,6 +3856,7 @@ mod tests {
     const JIN: u32 = 2002;
     const SUGA: u32 = 2003;
     const HOBI_AGAIN: u32 = 2004;
+    const RM: u32 = 2005;
     const SESSION: u64 = 77;
     const BOUND: std::time::Duration = std::time::Duration::from_secs(5);
     type Breaker = Arc<tokio::sync::Mutex<BlockingBreaker>>;
@@ -5099,6 +5100,7 @@ mod tests {
         let name = match uid {
             HOBI | HOBI_AGAIN => "hobi-svc",
             JIN => "jin-svc",
+            RM => "rm-svc",
             SUGA => "suga-svc",
             _ => return Ok(None),
         };
@@ -12460,14 +12462,34 @@ mod tests {
 
         #[tokio::test]
         async fn a_slow_reach_still_stores_the_task() {
-            let (_g, pdp) = reach_pdp("slow-reach");
-            let decide_timeout = Duration::from_secs(1);
+            let (g, pdp) = reach_pdp("slow-reach");
+            crate::test_fixtures::write_agent(&g.0, "rm", "rm-svc", RM, "user");
+            crate::test_fixtures::write_agent_policy(
+                &g.0,
+                "rm",
+                &format!("schema_version: 1\npermissions:\n  allow: [\"{GRANT}\"]\n"),
+            );
+            crate::test_fixtures::write_agent_policy(
+                &g.0,
+                "jin",
+                &format!("schema_version: 1\ntaskers: [\"agent:rm\"]\npermissions:\n  allow: [\"{GRANT}\"]\n"),
+            );
+            pdp.baseline().reload_from_file().unwrap();
+            let decide_timeout = Duration::from_millis(200);
             let slow = decide_timeout * 3;
+            let slot = crate::mutation::store_slots(RM);
             let stub = Stub::new(Box::new(move |req| {
                 let reply = observed(vec![seen(WRITE, None, true)]);
                 let delay = match req.side() {
-                    ReachSide::Tasker { .. } => slow,
-                    ReachSide::Agent { .. } => Duration::ZERO,
+                    ReachSide::Agent { agent, .. } if agent == "rm" => {
+                        let held = Arc::clone(&slot).try_acquire_owned().unwrap();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(slow + decide_timeout / 2);
+                            drop(held);
+                        });
+                        slow
+                    }
+                    _ => Duration::ZERO,
                 };
                 (delay, Some(EgressSocketReply::Reach(reply)))
             }));
@@ -12479,12 +12501,15 @@ mod tests {
             let task = reaching
                 .submit(
                     &store,
-                    user(),
-                    (asking("hobi", vec![change(HOST, BASE, None)]), token(HOST)),
+                    agent("rm", RM, None),
+                    (
+                        asking("jin", vec![change(HOST, BASE, None)]),
+                        ForgeTokens::default(),
+                    ),
                     &Recorder::new(),
                 )
                 .await
-                .unwrap();
+                .expect("the store's deadline is re-armed after the reach");
             assert_eq!((stub.frames(), store.len()), (2, 1));
             assert_eq!(task.task.reach.len(), 1);
         }
