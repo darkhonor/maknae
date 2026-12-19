@@ -2366,7 +2366,7 @@ bound: github.com/o/r
 not bound: evil.example: unknown server
 ```
 
-`not bound` reasons are `unknown server` and `ambiguous forge` (a hostname that two forges share). `no forge list` is printed once when the site's forge list could not be fetched; only your personal forges are then offered. A checkout that cannot be read (not yours, unreadable or malformed) is said once and binds nothing. There is no model menu: the only control is the dispatch gate, and a call to a tool entry whose binding kinds the conversation does not carry is answered as an unknown tool.
+`not bound` reasons are `unknown server` and `ambiguous forge` (a hostname that two forges share). `no forge list` is printed once when the site's forge list could not be fetched; only your personal forges are then offered. A checkout that cannot be read (not yours, unreadable or malformed) is said once and binds nothing. The model is offered a tool entry that binds `git` only in a conversation that keeps a binding: elsewhere `tool_forms` does not list it or load it, and a call to it is refused.
 
 **Refusals at open.** The kernel validates every binding and every personal forge and refuses the whole `session.new` on one failure, naming the entry: for example `session.new: binding 0: server <host> is not the host of a git forge`, `session.new: personal forge name '<name>' is listed more than once`, or `session.new: binding 0: <base> is not a repository on <provider>`. An agent's `session.new` that carries a binding or a personal forge is refused: an agent's bindings come from its task.
 
