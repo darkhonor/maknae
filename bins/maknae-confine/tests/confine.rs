@@ -1003,6 +1003,18 @@ mod linux {
             "a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off",
             a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off,
         ),
+        (
+            "with_the_channel_off_a_tool_that_cannot_run_refuses_on_stderr",
+            with_the_channel_off_a_tool_that_cannot_run_refuses_on_stderr,
+        ),
+        (
+            "the_forwarder_refuses_on_stderr_and_never_writes_the_status_file",
+            the_forwarder_refuses_on_stderr_and_never_writes_the_status_file,
+        ),
+        (
+            "run_reads_the_ruleset_the_container_mounts",
+            run_reads_the_ruleset_the_container_mounts,
+        ),
     ];
 
     const PROBE: &str = "sentinel-811-probe:";
@@ -1980,6 +1992,60 @@ mod linux {
         assert!(marker.exists());
         assert!(!absent.exists());
         assert_eq!(std::fs::read(&real).unwrap(), b"");
+    }
+
+    fn with_the_channel_off_a_tool_that_cannot_run_refuses_on_stderr() {
+        let test = "with_the_channel_off_a_tool_that_cannot_run_refuses_on_stderr";
+        let dir = scratch(test);
+        let absent = dir.join("absent");
+        let mut ruleset = spec(LandlockMode::Recorded);
+        ruleset.write.extend(profile_dir());
+        let off = place(&dir, "ruleset", &cbor(&ruleset), 0o444);
+        let out = Command::new(me())
+            .arg("--status-child")
+            .arg(&absent)
+            .arg(&off)
+            .args(["--", "/sentinel-848-absent-tool"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            refused(&out),
+            "maknae-confine: cannot exec \"/sentinel-848-absent-tool\": ENOENT: No such file or directory\n"
+        );
+        assert!(!absent.exists());
+    }
+
+    fn the_forwarder_refuses_on_stderr_and_never_writes_the_status_file() {
+        let test = "the_forwarder_refuses_on_stderr_and_never_writes_the_status_file";
+        let dir = scratch(test);
+        let status = place(&dir, "status", b"", 0o600);
+        let out = Command::new(me())
+            .arg("--status-child")
+            .arg(&status)
+            .arg("/sentinel-848-unread")
+            .args([maknae_confine::FORWARD_ONLY, "sentinel-848"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            refused(&out),
+            "maknae-confine: usage: maknae-confine -- <argv...> | --forward-only <port> <socket>\n"
+        );
+        assert_eq!(std::fs::read(&status).unwrap(), b"");
+    }
+
+    fn run_reads_the_ruleset_the_container_mounts() {
+        let refusal = maknae_confine::run(os(&["--", "/bin/true"])).to_string();
+        assert!(
+            refusal.starts_with(&format!(
+                "cannot read the ruleset {:?}",
+                maknae_proto::launch::confine::RULESET_PATH
+            )),
+            "{refusal}"
+        );
+        assert_eq!(
+            maknae_confine::run(os(&["sentinel-848"])).to_string(),
+            "usage: maknae-confine -- <argv...> | --forward-only <port> <socket>"
+        );
     }
 
     fn each_abi_handles_only_what_it_knows() {
