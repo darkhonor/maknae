@@ -12941,8 +12941,16 @@ where
         &transport,
     );
     let components: Vec<tokio::task::JoinHandle<()>> = [
-        Some((transport.component_socket_path.clone(), gid)),
-        agents_gid.map(|g| (transport.agent_component_socket_path.clone(), g)),
+        Some((
+            std::path::PathBuf::from(maknae_proto::component::COMPONENT_SOCKET),
+            gid,
+        )),
+        agents_gid.map(|g| {
+            (
+                std::path::PathBuf::from(maknae_proto::component::COMPONENT_AGENT_SOCKET),
+                g,
+            )
+        }),
     ]
     .into_iter()
     .flatten()
