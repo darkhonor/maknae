@@ -422,6 +422,33 @@ mod tests {
             said(Err(Bounded::TimedOut(Duration::from_secs(30)))),
             Err(Bounded::TimedOut(Duration::from_secs(30)).to_string())
         );
+        assert_eq!(
+            Bounded::Io(io::Error::other("sentinel-848-io")).to_string(),
+            "sentinel-848-io"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_spawned_child_hands_over_its_pipes_once_and_a_reporting_one_has_none() {
+        use tokio::io::AsyncReadExt;
+        let exec = RecordingExec::new(|_| {
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: b"sentinel-848-out".to_vec(),
+                stderr: b"sentinel-848-err".to_vec(),
+            })
+        });
+        let mut child = exec.spawn(spec("pull")).unwrap();
+        let (mut out, mut err) = child.pipes().expect("a spawned child's pipes");
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        out.read_to_end(&mut o).await.unwrap();
+        err.read_to_end(&mut e).await.unwrap();
+        assert_eq!(
+            (o, e),
+            (b"sentinel-848-out".to_vec(), b"sentinel-848-err".to_vec())
+        );
+        assert!(child.pipes().is_none());
+        assert!(exec.spawn_reporting(spec("run")).unwrap().pipes().is_none());
     }
 
     #[test]
