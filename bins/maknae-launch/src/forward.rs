@@ -265,7 +265,8 @@ impl Target for Forwarding {
             match (reply, cut) {
                 (Some(LaunchDown::Refused { code }), _) => {
                     (self.say)(&format!(
-                        "maknae-launch: launch {hex} refused by maknae-tool-run: {code:?}"
+                        "maknae-launch: launch {hex} refused by maknae-tool-run: {}",
+                        code.as_str()
                     ));
                     return Err(TargetError::Refused(code));
                 }
@@ -564,7 +565,7 @@ mod tests {
         );
         assert!(runner.heard.join().unwrap().is_some());
         let want = format!(
-            "maknae-launch: launch {} refused by maknae-tool-run: Busy",
+            "maknae-launch: launch {} refused by maknae-tool-run: busy",
             InvocationId([0x44; 16]).to_hex()
         );
         assert!(SAID.lock().unwrap().contains(&want), "{want}");

@@ -219,8 +219,9 @@ impl Runner {
             None => "launch".to_owned(),
         };
         (self.say)(&format!(
-            "maknae-tool-run: {} {launch} from uid {uid} refused: {code:?}",
-            self.audience.name()
+            "maknae-tool-run: {} {launch} from uid {uid} refused: {}",
+            self.audience.name(),
+            code.as_str()
         ));
         let _ = reply(stream, &refused(code));
     }
@@ -1196,7 +1197,7 @@ mod tests {
                 "maknae-tool-run: people connection refused: uid {ANN}: its process is in /user.slice/user-4100000101.slice/session-1.scope, not in {}",
                 helper_unit(Audience::People, ANN)
             ),
-            format!("maknae-tool-run: people launch {id} from uid {ANN} refused: NotMine"),
+            format!("maknae-tool-run: people launch {id} from uid {ANN} refused: not-mine"),
         ] {
             assert!(said.contains(&want), "{want}");
         }
@@ -1349,8 +1350,8 @@ mod tests {
         let replayed = invocation_of(&served.signed(0x23)).unwrap().to_hex();
         let said = served.said();
         for want in [
-            format!("maknae-tool-run: people launch {replayed} from uid {ANN} refused: Replayed"),
-            format!("maknae-tool-run: people launch {foreign} from uid {ANN} refused: NotMine"),
+            format!("maknae-tool-run: people launch {replayed} from uid {ANN} refused: replayed"),
+            format!("maknae-tool-run: people launch {foreign} from uid {ANN} refused: not-mine"),
         ] {
             assert!(said.contains(&want), "{want}\n{said:?}");
         }

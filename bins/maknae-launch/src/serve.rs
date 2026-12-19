@@ -596,6 +596,7 @@ pub async fn run(
         workspace,
     } = accepted;
     let mut output = ToolOutput::empty();
+    let queued = std::sync::atomic::AtomicBool::new(false);
     let exit = match admitted.cut.now() {
         Some(_) => LaunchExit::Stopped,
         None => {
@@ -621,6 +622,7 @@ pub async fn run(
                         resource: Resource::Launch(admitted.invocation),
                         body: ComponentEvent::LaunchNotStarted { code, cause },
                     });
+                    queued.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             };
             let ended = match started {
@@ -657,7 +659,11 @@ pub async fn run(
         }
     };
     match exit {
-        LaunchExit::NotStarted(code) => say(&not_started(&admitted.invocation.to_hex(), code)),
+        LaunchExit::NotStarted(code) => say(&not_started(
+            &admitted.invocation.to_hex(),
+            code,
+            queued.load(std::sync::atomic::Ordering::Relaxed),
+        )),
         LaunchExit::Code(code) if code == i32::from(maknae_confine::REFUSED) => say(&format!(
             "maknae-launch: launch {} exited {code} with an empty confine status",
             admitted.invocation.to_hex()
@@ -679,8 +685,13 @@ pub async fn run(
     .await;
 }
 
-pub fn not_started(hex: &str, code: LaunchRefusalCode) -> String {
-    format!("maknae-launch: launch {hex} not started: {code:?}; queued")
+/// `queued` when a report of why was sent to `maknaed`.
+pub fn not_started(hex: &str, code: LaunchRefusalCode, queued: bool) -> String {
+    let code = code.as_str();
+    match queued {
+        true => format!("maknae-launch: launch {hex} not started: {code}; queued"),
+        false => format!("maknae-launch: launch {hex} not started: {code}"),
+    }
 }
 
 /// Each stream in chunks of at most [`OUTPUT_CHUNK_MAX`], stdout first, then `Cut` if the

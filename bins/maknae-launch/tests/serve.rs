@@ -841,8 +841,12 @@ mod linux {
             assert_eq!(through_exit(&mut l), [LaunchDown::Exit { exit }]);
         }
         assert_eq!(
-            not_started("ab01", LaunchRefusalCode::Runtime),
-            "maknae-launch: launch ab01 not started: Runtime; queued"
+            not_started("ab01", LaunchRefusalCode::Runtime, true),
+            "maknae-launch: launch ab01 not started: runtime; queued"
+        );
+        assert_eq!(
+            not_started("ab01", LaunchRefusalCode::Mount, false),
+            "maknae-launch: launch ab01 not started: mount"
         );
     }
 
@@ -952,7 +956,7 @@ mod linux {
     static JOURNAL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_not_started_launch_is_journalled_as_queued() {
+    async fn a_not_started_launch_with_nothing_to_report_is_journalled_unqueued() {
         let h = start();
         h.switches
             .journal_to(|line| JOURNAL.lock().unwrap().push(line.to_owned()));
@@ -968,7 +972,7 @@ mod linux {
             }
         );
         let want = format!(
-            "maknae-launch: launch {} not started: Mount; queued",
+            "maknae-launch: launch {} not started: mount",
             invocation(&ob).to_hex()
         );
         assert_eq!(*JOURNAL.lock().unwrap(), [want]);
@@ -1022,10 +1026,47 @@ mod linux {
             }
         );
         let want = format!(
-            "maknae-launch: launch {} not started: Confine; queued",
+            "maknae-launch: launch {} not started: confine",
             invocation(&ob).to_hex()
         );
         assert_eq!(EMPTY_STATUS.lock().unwrap()[1], want);
+    }
+
+    static QUEUED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_not_started_launch_is_journalled_queued_only_when_its_report_was_sent() {
+        let h = start();
+        let (reporter, _dir) = reporting(&h);
+        h.switches
+            .journal_to(|line| QUEUED.lock().unwrap().push(line.to_owned()));
+        let _c = hello(&h, 1);
+        let mut want = Vec::new();
+        for (n, code, queued) in [
+            (1, LaunchRefusalCode::Runtime, "; queued"),
+            (2, LaunchRefusalCode::Mount, ""),
+            (3, LaunchRefusalCode::Confine, "; queued"),
+            (4, LaunchRefusalCode::Image, ""),
+        ] {
+            h.scripted.set(Behaviour::NotStarted(code));
+            let ob = h.rig.signed(n, None);
+            let mut l = accepted(&h, 1, u64::from(n), &ob);
+            assert_eq!(exit(&mut l), WireExit::NotStarted { code });
+            want.push(format!(
+                "maknae-launch: launch {} not started: {}{queued}",
+                invocation(&ob).to_hex(),
+                code.as_str()
+            ));
+        }
+        let said: Vec<String> = QUEUED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains(" not started: "))
+            .cloned()
+            .collect();
+        assert_eq!(said, want);
+        assert_eq!(reporter.unacknowledged().len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
