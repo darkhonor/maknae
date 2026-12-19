@@ -157,15 +157,14 @@ fn unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
 
-fn percent_encoded_len(value: &[u8]) -> usize {
-    value
+/// The bytes a git credential is written as: the value percent-encoded for a URL's userinfo.
+pub(crate) fn git_placed(value: &[u8]) -> Zeroizing<Vec<u8>> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let len = value
         .iter()
         .map(|b| if unreserved(*b) { 1 } else { 3 })
-        .sum()
-}
-
-fn percent_encoded_into(out: &mut Zeroizing<Vec<u8>>, value: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        .sum();
+    let mut out = Zeroizing::new(Vec::with_capacity(len));
     for &b in value {
         if unreserved(b) {
             out.push(b);
@@ -173,14 +172,16 @@ fn percent_encoded_into(out: &mut Zeroizing<Vec<u8>>, value: &[u8]) {
             out.extend_from_slice(&[b'%', HEX[usize::from(b >> 4)], HEX[usize::from(b & 0xf)]]);
         }
     }
+    out
 }
 
 fn git_credentials(value: &[u8], server: &str) -> Zeroizing<Vec<u8>> {
+    let placed = git_placed(value);
     let mut out = Zeroizing::new(Vec::with_capacity(
-        GIT_URL.len() + percent_encoded_len(value) + 1 + server.len() + 1,
+        GIT_URL.len() + placed.len() + 1 + server.len() + 1,
     ));
     out.extend_from_slice(GIT_URL);
-    percent_encoded_into(&mut out, value);
+    out.extend_from_slice(&placed);
     out.push(b'@');
     out.extend_from_slice(server.as_bytes());
     out.push(b'\n');
@@ -1480,7 +1481,8 @@ mod tests {
         for (name, bytes) in &planned.credentials {
             assert_eq!(bytes.capacity(), bytes.len(), "{name}");
         }
-        assert_eq!(percent_encoded_len(b"a b/~"), 9);
+        let placed = git_placed(b"a b/~");
+        assert_eq!((placed.len(), placed.capacity()), (9, 9));
     }
 
     fn mode(p: &Path) -> u32 {

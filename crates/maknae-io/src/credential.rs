@@ -473,6 +473,14 @@ impl LaunchCredentials {
     }
 
     pub fn value_filter(&self) -> Result<ValueFilter, FilterError> {
+        let placed: Vec<(&CredentialSlot, Zeroizing<Vec<u8>>)> = self
+            .entries
+            .iter()
+            .filter(|(slot, _)| *slot == CredentialSlot::GitCredentialHelper)
+            .map(|(slot, c)| (slot, c.expose(), crate::placement::git_placed(c.expose())))
+            .filter(|(_, raw, placed)| *raw != placed.as_slice())
+            .map(|(slot, _, placed)| (slot, placed))
+            .collect();
         let mut builder = ValueFilter::builder();
         for (slot, credential) in &self.entries {
             builder = match slot {
@@ -484,6 +492,9 @@ impl LaunchCredentials {
                 }
                 CredentialSlot::File(_) | CredentialSlot::ImagePull => builder.skip(),
             };
+        }
+        for (slot, bytes) in &placed {
+            builder = builder.source(Source::Slot((*slot).clone()), bytes);
         }
         let basic = self
             .proxy_identity
@@ -1131,6 +1142,43 @@ mod tests {
                 b"machine example login u password netrcSECRET0003",
             ),
         ]
+    }
+
+    #[test]
+    fn a_git_credential_is_screened_as_it_is_placed_at_every_length() {
+        let long: Vec<u8> = b"a/".repeat(2100);
+        let long_placed = b"a%2F".repeat(2100);
+        for (value, placed) in [
+            (&b"ab/cdEFG"[..], &b"ab%2FcdEFG"[..]),
+            (b"p@ss:word/12", b"p%40ss%3Aword%2F12"),
+            (&long[..], &long_placed[..]),
+        ] {
+            let mut lc = LaunchCredentials::new([0; 16]);
+            deliver(&mut lc, CredentialSlot::GitCredentialHelper, value);
+            let f = lc.value_filter().unwrap();
+            assert_eq!((f.skipped(), f.too_short()), (0, 0), "{}", value.len());
+            let mut rec = Recorder::default();
+            let s = f.screen(output(&[b"https://maknae:", placed, b"@host\n"]), &mut rec);
+            assert!(matches!(s, Screened::Withheld { .. }), "{}", value.len());
+            assert_eq!(
+                rec.seen,
+                [Source::Slot(CredentialSlot::GitCredentialHelper)],
+                "{}",
+                value.len()
+            );
+            assert_eq!(
+                crate::placement::git_placed(value).as_slice(),
+                placed,
+                "the filter indexes what placement writes"
+            );
+        }
+        let mut lc = LaunchCredentials::new([0; 16]);
+        deliver(&mut lc, CredentialSlot::Netrc, b"ab/cdEFG");
+        let (s, _) = screened(&lc, output(&[b"ab%2FcdEFG"]));
+        assert!(
+            matches!(s, Screened::Clean(_)),
+            "only the git placement is percent-encoded"
+        );
     }
 
     #[test]
