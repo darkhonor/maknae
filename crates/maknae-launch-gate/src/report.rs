@@ -48,6 +48,10 @@ pub struct Reporter {
 impl Drop for Reporter {
     fn drop(&mut self) {
         self.task.abort();
+        let pending = std::mem::take(&mut self.shared.held().pending);
+        for gone in &pending {
+            (self.say)(&dropped(gone));
+        }
     }
 }
 
@@ -60,9 +64,10 @@ pub fn dropped(report: &ComponentReport) -> String {
         maknae_proto::component::NotStartedCause::Runtime { stderr, .. } => stderr.as_str(),
     };
     format!(
-        "launch {}: report {} ({code:?}, {}) dropped unsent: {text}",
+        "launch {}: report {} ({}, {}) dropped unsent: {text}",
         invocation.to_hex(),
         report.seq,
+        code.as_str(),
         cause.kind()
     )
 }
@@ -78,7 +83,7 @@ impl Reporter {
             }),
             queued: Notify::new(),
         });
-        let task = tokio::spawn(deliver_forever(path, Arc::clone(&shared)));
+        let task = tokio::spawn(deliver_forever(path, Arc::clone(&shared), Arc::clone(&say)));
         Self { shared, say, task }
     }
 
@@ -105,8 +110,10 @@ impl Reporter {
     }
 }
 
-async fn deliver_forever(path: PathBuf, shared: Arc<Shared>) {
+/// Journals the first connect failure after each delivery, not every retry.
+async fn deliver_forever(path: PathBuf, shared: Arc<Shared>, say: Say) {
     let mut backoff = BACKOFF_MIN;
+    let mut journaled = false;
     loop {
         while shared.held().pending.is_empty() {
             shared.queued.notified().await;
@@ -114,14 +121,31 @@ async fn deliver_forever(path: PathBuf, shared: Arc<Shared>) {
         let delivered =
             match tokio::time::timeout(REPORT_IO_TIMEOUT, UnixStream::connect(&path)).await {
                 Ok(Ok(stream)) => deliver(stream, &shared).await,
-                Ok(Err(_)) | Err(_) => false,
+                Ok(Err(e)) => {
+                    unconnected(&mut journaled, &say, &path, &e.to_string());
+                    false
+                }
+                Err(_) => {
+                    unconnected(&mut journaled, &say, &path, "timed out");
+                    false
+                }
             };
         if delivered {
             backoff = BACKOFF_MIN;
+            journaled = false;
             continue;
         }
         tokio::time::sleep(backoff).await;
         backoff = next_backoff(backoff);
+    }
+}
+
+fn unconnected(journaled: &mut bool, say: &Say, path: &std::path::Path, why: &str) {
+    if !std::mem::replace(journaled, true) {
+        say(&format!(
+            "reports to {} cannot be delivered: it cannot be connected to ({why}); retrying",
+            path.display()
+        ));
     }
 }
 
@@ -265,12 +289,18 @@ mod tests {
         assert_eq!(held.len(), REPORTS_HELD_MAX);
         assert_eq!(held.first(), Some(&7));
         assert_eq!(held.last(), Some(&70));
-        let lines = lines.lock().unwrap().clone();
+        let lines: Vec<String> = lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("dropped unsent"))
+            .cloned()
+            .collect();
         assert_eq!(lines.len(), 6);
         assert_eq!(
             lines[0],
             format!(
-                "launch {}: report 1 (Runtime, runtime) dropped unsent: sentinel-848-0",
+                "launch {}: report 1 (runtime, runtime) dropped unsent: sentinel-848-0",
                 InvocationId([0; 16]).to_hex()
             )
         );
@@ -290,7 +320,7 @@ mod tests {
         assert_eq!(
             dropped(&r),
             format!(
-                "launch {}: report 4 (Confine, confine) dropped unsent: sentinel-848-confine",
+                "launch {}: report 4 (confine, confine) dropped unsent: sentinel-848-confine",
                 InvocationId([9; 16]).to_hex()
             )
         );
@@ -338,6 +368,73 @@ mod tests {
             "the delivery task ended with its reporter"
         );
         assert!(rest.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_reporter_journals_each_report_it_still_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (say, lines) = recording();
+        let reporter = Reporter::connect(dir.path().join("absent.sock"), say);
+        reporter.send(report(1));
+        reporter.send(report(2));
+        drop(reporter);
+        let dropped: Vec<String> = lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("dropped unsent"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            dropped,
+            [1u8, 2].map(|n| format!(
+                "launch {}: report {n} (runtime, runtime) dropped unsent: sentinel-848-{n}",
+                InvocationId([n; 16]).to_hex()
+            ))
+        );
+    }
+
+    async fn said_within(lines: &Mutex<Vec<String>>, n: usize) {
+        for _ in 0..500 {
+            if lines.lock().unwrap().len() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("said {:?}, not {n} lines", lines.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_first_failed_connect_of_each_backoff_run_is_journaled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("component.sock");
+        let (say, lines) = recording();
+        let reporter = Reporter::connect(path.clone(), say);
+        reporter.send(report(1));
+        said_within(&lines, 1).await;
+        tokio::time::sleep(BACKOFF_MIN * 4).await;
+        let first = format!(
+            "reports to {} cannot be delivered: it cannot be connected to (",
+            path.display()
+        );
+        {
+            let said = lines.lock().unwrap();
+            assert_eq!(said.len(), 1, "one line per backoff run: {said:?}");
+            assert!(said[0].starts_with(&first), "{said:?}");
+            assert!(said[0].ends_with("); retrying"), "{said:?}");
+        }
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut conn = accepted(&listener).await;
+        assert_eq!(read_report(&mut conn).await.unwrap().seq, 1);
+        ack(&mut conn, 1).await;
+        settled(&reporter).await;
+        drop((conn, listener));
+        std::fs::remove_file(&path).unwrap();
+        reporter.send(report(2));
+        said_within(&lines, 2).await;
+        let said = lines.lock().unwrap().clone();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[1].starts_with(&first), "{said:?}");
     }
 
     #[tokio::test]
