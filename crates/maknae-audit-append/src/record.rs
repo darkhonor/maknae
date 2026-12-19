@@ -681,6 +681,18 @@ fn write_canonical(v: &serde_json::Value, out: &mut String) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_audit_record_stays_under_its_stack_ceiling() {
+        const CEILING: usize = 1944;
+        let size = std::mem::size_of::<AuditRecord>();
+        assert!(
+            size <= CEILING,
+            "AuditRecord is {size} bytes, over its {CEILING}-byte ceiling; the decision path \
+             holds many on the stack, so box the new field (`Option<Box<T>>`) and raise the \
+             ceiling by the pointer only"
+        );
+    }
+
     fn sample() -> AuditRecord {
         AuditRecord {
             ts: "2026-08-11T00:00:00.000Z".into(),

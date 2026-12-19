@@ -787,7 +787,7 @@ fn reject_reason_str(reason: &RejectReason) -> &'static str {
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-pub async fn handle<S, E, P>(
+pub fn handle<S, E, P>(
     stream: S,
     peer_uri: Option<String>,
     session: Arc<SessionRecord>,
@@ -807,7 +807,8 @@ pub async fn handle<S, E, P>(
     ops: Arc<dyn AdminOps>,
     conversations: Arc<dyn ConversationStore>,
     agents: AgentAdmission,
-) where
+) -> impl Future<Output = ()>
+where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     E: AuditEmit + Send + Sync + 'static,
     P: Authorizer + crate::SensitiveNow + crate::CatalogNow + Send + Sync + 'static,
@@ -834,7 +835,6 @@ pub async fn handle<S, E, P>(
         conversations,
         agents,
     )
-    .await
 }
 
 /// Serve exactly ONE request on an already-authenticated `stream`, then close
@@ -854,7 +854,59 @@ pub async fn handle<S, E, P>(
 ///    admission record (step 1) and the request record (step 4) must be durably
 ///    appended before any response frame is written.
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_with_attempt_caps<S, E, P>(
+pub fn handle_with_attempt_caps<S, E, P>(
+    stream: S,
+    peer_uri: Option<String>,
+    session: Arc<SessionRecord>,
+    gate: Arc<FactsGate>,
+    emit: Arc<E>,
+    cfg: TransportConfig,
+    au3_1: serde_json::Value,
+    authorizer: Arc<P>,
+    live: Arc<crate::live::LiveConfig>,
+    authz_backend_name: Arc<String>,
+    classification_policy_name: Arc<String>,
+    plane_key_name: Arc<String>,
+    kernel_graph: Arc<Option<KernelGraphStatus>>,
+    egress: Arc<dyn crate::egress::Egress>,
+    authz_decide_timeout: Duration,
+    delegated: maknae_io::DelegatedFds,
+    ops: Arc<dyn AdminOps>,
+    attempt_caps: crate::mutation::AttemptCaps,
+    conversations: Arc<dyn ConversationStore>,
+    agents: AgentAdmission,
+) -> std::pin::Pin<Box<impl Future<Output = ()>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: AuditEmit + Send + Sync + 'static,
+    P: Authorizer + crate::SensitiveNow + crate::CatalogNow + Send + Sync + 'static,
+{
+    Box::pin(serve_connection(
+        stream,
+        peer_uri,
+        session,
+        gate,
+        emit,
+        cfg,
+        au3_1,
+        authorizer,
+        live,
+        authz_backend_name,
+        classification_policy_name,
+        plane_key_name,
+        kernel_graph,
+        egress,
+        authz_decide_timeout,
+        delegated,
+        ops,
+        attempt_caps,
+        conversations,
+        agents,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_connection<S, E, P>(
     mut stream: S,
     peer_uri: Option<String>,
     // `session.user` (client channel) or `session.channel`'s agent id (agent channel) names
