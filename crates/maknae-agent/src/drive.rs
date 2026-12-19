@@ -576,6 +576,7 @@ mod tests {
     #[test]
     fn an_answer_never_prints_in_a_step_or_an_outcome() {
         let reply = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("sentinel-629-answer")],
             tool_calls: vec![],
@@ -645,12 +646,13 @@ mod tests {
     #[test]
     fn a_text_only_reply_is_the_answer() {
         assert!(
-            matches!(step(&PromptReply { reasoning: None,  blocks: vec![text("done")], tool_calls: vec![], usage: None, }, 3, &budget()), Next::Answer(s) if s.expose() == "done")
+            matches!(step(&PromptReply { menu_bytes: 0, reasoning: None,  blocks: vec![text("done")], tool_calls: vec![], usage: None, }, 3, &budget()), Next::Answer(s) if s.expose() == "done")
         );
     }
     #[test]
     fn tool_calls_are_executed_when_steps_remain_and_stop_when_none_do() {
         let r = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call("c1", "read_file", "{}")],
@@ -665,6 +667,7 @@ mod tests {
         // other row sits strictly off the boundary, so without this one the
         // `>` → `>=` mutant survives (measured: 27 mutants, 1 missed).
         let at_cap = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call("c1", "read_file", "{}"), call("c2", "read_file", "{}")],
@@ -675,6 +678,7 @@ mod tests {
     #[test]
     fn more_calls_than_the_cap_stop_the_whole_step_never_a_subset() {
         let r = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![
@@ -859,6 +863,7 @@ mod tests {
     #[tokio::test]
     async fn a_page_from_a_changed_file_is_flagged_and_the_agents_own_write_refreshes_it() {
         let read = |id: &str| PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call(id, "read_file", r#"{"path":"/w/a.txt"}"#)],
@@ -869,6 +874,7 @@ mod tests {
             read("c2"),
             read("c3"),
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call(
@@ -880,6 +886,7 @@ mod tests {
             },
             read("c5"),
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -927,6 +934,7 @@ mod tests {
 
     fn one(id: &str, name: &str, args: &str) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call(id, name, args)],
@@ -935,6 +943,7 @@ mod tests {
     }
     fn done() -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("done")],
             tool_calls: vec![],
@@ -1066,6 +1075,7 @@ mod tests {
     #[tokio::test]
     async fn a_write_that_was_not_applied_keeps_change_detection() {
         let read = |id: &str| PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call(id, "read_file", r#"{"path":"/w/a.txt"}"#)],
@@ -1075,6 +1085,7 @@ mod tests {
             let mut p = scripted(vec![
                 read("c1"),
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![],
                     tool_calls: vec![call(
@@ -1086,6 +1097,7 @@ mod tests {
                 },
                 read("c3"),
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![text("done")],
                     tool_calls: vec![],
@@ -1116,12 +1128,14 @@ mod tests {
         // Absolute paths throughout: `parse()` refuses relative ones.
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call("c1", "read_file", r#"{"path":"/w/a.txt"}"#)],
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call(
@@ -1132,6 +1146,7 @@ mod tests {
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("all done")],
                 tool_calls: vec![],
@@ -1161,6 +1176,7 @@ mod tests {
         // run does not cover this; only this row does.
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![
@@ -1170,6 +1186,7 @@ mod tests {
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("both read")],
                 tool_calls: vec![],
@@ -1199,12 +1216,14 @@ mod tests {
     async fn a_refused_read_reaches_the_model_as_unavailable_and_the_loop_continues() {
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call("c1", "read_file", r#"{"path":"/x/.ssh/id_rsa"}"#)],
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("I could not read that")],
                 tool_calls: vec![],
@@ -1228,6 +1247,7 @@ mod tests {
         };
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![
@@ -1241,6 +1261,7 @@ mod tests {
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("ok")],
                 tool_calls: vec![],
@@ -1289,6 +1310,7 @@ mod tests {
     }
     fn calls_reply(calls: Vec<ProposedToolCall>) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: calls,
@@ -1716,12 +1738,14 @@ mod tests {
     async fn a_protected_write_renders_protected() {
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call("c1", "write_file", r#"{"path":"/w/a","content":"x"}"#)],
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("ok")],
                 tool_calls: vec![],
@@ -1748,12 +1772,14 @@ mod tests {
         ] {
             let mut p = scripted(vec![
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![],
                     tool_calls: vec![call("c1", "write_file", r#"{"path":"/w/a","content":"x"}"#)],
                     usage: None,
                 },
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![text("ok")],
                     tool_calls: vec![],
@@ -1771,6 +1797,7 @@ mod tests {
     async fn the_step_budget_stops_a_model_that_never_answers() {
         // An absolute path, so this exercises a REAL read on every step, not the BadCall arm.
         let looping = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call("c", "read_file", r#"{"path":"/w/a"}"#)],
@@ -1817,6 +1844,7 @@ mod tests {
     async fn a_refused_call_is_a_tool_error_in_its_slot_and_its_siblings_run() {
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![
@@ -1827,6 +1855,7 @@ mod tests {
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -1858,6 +1887,7 @@ mod tests {
     #[tokio::test]
     async fn a_model_repeating_a_refused_call_stops_at_the_step_budget_with_nothing_run() {
         let looping = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![stub("c")],
@@ -1915,6 +1945,7 @@ mod tests {
         ] {
             let mut p = scripted(vec![
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![],
                     tool_calls: vec![if bad == REFUSED_STUB {
@@ -1925,6 +1956,7 @@ mod tests {
                     usage: None,
                 },
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![text("sorry")],
                     tool_calls: vec![],
@@ -1956,12 +1988,14 @@ mod tests {
         ] {
             let mut p = scripted(vec![
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![],
                     tool_calls: vec![call("c1", "read_file", &bad)],
                     usage: None,
                 },
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![text("sorry")],
                     tool_calls: vec![],
@@ -1982,6 +2016,7 @@ mod tests {
         // `admitted_reply` refuses non-text before it reaches the loop; this
         // pins `text_of`'s behaviour if that ever loosens.
         let r = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![
                 ContentBlock::Image {
@@ -2002,6 +2037,7 @@ mod tests {
         // zero budget safe if `agent_from_section`'s 1..=64 bound were ever
         // loosened. Covered so the guard is a tested property, not dead code.
         let mut p = scripted(vec![PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("never")],
             tool_calls: vec![],
@@ -2024,12 +2060,14 @@ mod tests {
     async fn an_unavailable_read_is_rendered_as_unavailable() {
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call("c1", "read_file", r#"{"path":"/a"}"#)],
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("ok")],
                 tool_calls: vec![],
@@ -2078,6 +2116,7 @@ mod tests {
 
     fn answer() -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("done")],
             tool_calls: vec![],
@@ -2153,6 +2192,7 @@ mod tests {
     async fn the_providers_usage_meters_the_next_turn() {
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call("c1", "read_file", r#"{"path":"/w/a.txt"}"#)],
@@ -2180,6 +2220,7 @@ mod tests {
 
     fn transcript_with_two_reasonings() -> Transcript {
         let reasoned = |id: &str, r: &str| PromptReply {
+            menu_bytes: 0,
             blocks: vec![],
             tool_calls: vec![call(id, "read_file", "{}")],
             usage: None,
@@ -2559,6 +2600,7 @@ mod tests {
     async fn a_stop_between_calls_runs_no_further_call_and_answers_each_skipped_one() {
         let stop = AtomicBool::new(false);
         let two_writes = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![
@@ -2693,6 +2735,7 @@ mod tests {
         let mut p = Diagnosing {
             inner: scripted(vec![
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![],
                     tool_calls: vec![
@@ -2900,6 +2943,7 @@ mod tests {
     }
     fn two_calls() -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![

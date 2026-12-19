@@ -61,6 +61,7 @@ fn said(r: &PromptReply) -> Turn {
 }
 fn reply(s: &str) -> PromptReply {
     PromptReply {
+        menu_bytes: 0,
         blocks: vec![text(s)],
         tool_calls: vec![],
         usage: None,
@@ -2212,4 +2213,49 @@ async fn a_loaded_entry_rides_the_next_prompts_frame() {
         maknae_proto::forms::menu_encoded_len(&menus[0]),
         loaded.menu_bytes as usize
     );
+}
+
+#[tokio::test]
+async fn a_prompt_reply_reports_the_size_of_the_menu_its_frame_carried() {
+    let rig = forms_rig("forms-meter");
+    let conv = rig.open().await;
+    let forged = |s: &str| PromptReply {
+        menu_bytes: 7_777,
+        ..reply(s)
+    };
+    let eg = Script::of([Ok(forged("one")), Ok(forged("two")), Ok(forged("three"))]);
+    let first = delivered(&rig.ask(&conv, vec![user("a")], &eg).await);
+    forms_answer(
+        &rig.control(forms(Some("rust-build"), Some(&conv)), &Records::new(0))
+            .await
+            .unwrap(),
+    );
+    let turns = vec![user("a"), said(&first), user("b")];
+    let second = delivered(&rig.ask(&conv, turns.clone(), &eg).await);
+    common::write_0640(
+        &rig.fx.paths().authz,
+        &FORMS_POLICY.replace(", \"Tool(rust-build cargo build *)\"", ""),
+    );
+    let mut turns = turns;
+    turns.extend([said(&second), user("c")]);
+    let third = delivered(&rig.ask(&conv, turns, &eg).await);
+    let menus = eg.menus.lock().unwrap().clone();
+    assert_eq!(menus.len(), 3);
+    assert!(
+        !menus[0].is_empty() && menus[0].forms.is_empty(),
+        "{:?}",
+        menus[0]
+    );
+    assert_eq!(menus[1].forms.len(), 1);
+    assert!(menus[2].is_empty(), "{:?}", menus[2]);
+    let sizes = [first.menu_bytes, second.menu_bytes, third.menu_bytes];
+    for (got, menu) in sizes.iter().zip(&menus) {
+        assert_eq!(*got, maknae_proto::forms::menu_bytes(menu));
+    }
+    assert_eq!(
+        sizes[0] as usize,
+        maknae_proto::forms::menu_encoded_len(&menus[0])
+    );
+    assert!(sizes[1] > sizes[0] && sizes[0] > 1, "{sizes:?}");
+    assert_eq!(sizes[2], 0);
 }

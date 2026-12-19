@@ -72,6 +72,13 @@ pub fn form_name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
+pub fn menu_bytes(menu: &MenuFrame) -> u32 {
+    match menu.is_empty() {
+        true => 0,
+        false => u32::try_from(menu_encoded_len(menu)).unwrap_or(u32::MAX),
+    }
+}
+
 pub fn menu_encoded_len(menu: &MenuFrame) -> usize {
     struct Counter(usize);
     impl std::io::Write for Counter {
@@ -182,6 +189,24 @@ mod tests {
         }
         for bad in ["", "Gh", "gh.x", "gh x", "g+", "é", &"a".repeat(65)] {
             assert!(!form_name_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn menu_bytes_is_the_encoded_length_and_nothing_for_an_empty_menu() {
+        assert_eq!(menu_bytes(&MenuFrame::default()), 0);
+        for menu in [
+            MenuFrame {
+                index: vec![IndexLine::Entry("gh".into())],
+                forms: vec![],
+            },
+            MenuFrame {
+                index: vec![],
+                forms: vec![form("gh__issue_list", "Lists issues.")],
+            },
+        ] {
+            assert_eq!(menu_bytes(&menu) as usize, menu_encoded_len(&menu));
+            assert!(menu_bytes(&menu) > 1);
         }
     }
 

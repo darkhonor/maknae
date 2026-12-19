@@ -241,6 +241,7 @@ mod tests {
             fresh: true,
         };
         let big_reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![maknae_proto::ContentBlock::Text {
                 text: text(&"y".repeat(over)),

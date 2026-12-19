@@ -31,6 +31,7 @@ impl maknae_kernel::Egress for Answer {
     ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
         Ok(maknae_kernel::EgressReply {
             reply: PromptReply {
+                menu_bytes: 0,
                 blocks: vec![text("bound")],
                 tool_calls: vec![],
                 usage: None,

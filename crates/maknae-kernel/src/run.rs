@@ -3042,6 +3042,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 }
                 Err(_) => maknae_proto::forms::MenuFrame::default(),
             };
+            let menu_bytes = maknae_proto::forms::menu_bytes(&menu);
             let egress_breaker = egress_send_breaker();
             let egress_admission = { egress_breaker.lock().await.begin_attempt_at(Instant::now()) };
             let sent = match egress_admission {
@@ -3146,6 +3147,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                         ),
                         Ok(()) => {
                             let mut reply = r.reply;
+                            reply.menu_bytes = menu_bytes;
                             if crate::egress::shed_reasoning_to_fit(
                                 &mut reply,
                                 cfg.prompt_max_bytes,
@@ -15492,6 +15494,7 @@ mod record_widths {
             .last()
             .expect("one refused call fits the body");
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: (0..most)

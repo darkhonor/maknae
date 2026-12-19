@@ -336,6 +336,7 @@ mod tests {
     }
     fn tool(id: &str, name: &str, args: &str) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call(id, name, args)],
@@ -344,6 +345,7 @@ mod tests {
     }
     fn answer(s: &str) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text(s)],
             tool_calls: vec![],
@@ -565,6 +567,7 @@ mod tests {
     async fn a_prompt_after_a_stop_is_refused() {
         let mut s = Session::new("c", "go", budget(), unmetered(), None);
         let mut p = fake(vec![PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![

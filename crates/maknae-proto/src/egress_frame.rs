@@ -1260,6 +1260,7 @@ mod tests {
         // request leg, and what a model echoing a read file produces here.
         let big = "y".repeat(9 * 1024);
         let r = EgressSocketReply::Prompt(EgressFrameReply::Reply(crate::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text(&big), text(&big)],
             tool_calls: vec![],
@@ -1303,6 +1304,7 @@ mod tests {
             refused: Some(crate::CallRefusal::ArgumentsOverBound { bytes: 70_000 }),
         };
         let r = EgressSocketReply::Prompt(EgressFrameReply::Reply(crate::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("ok")],
             tool_calls: vec![stub.clone()],
@@ -1320,6 +1322,7 @@ mod tests {
     #[test]
     fn the_reply_codec_round_trips_and_refuses_garbage() {
         let r = EgressSocketReply::Prompt(EgressFrameReply::Reply(crate::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("ok")],
             tool_calls: vec![],
@@ -1339,6 +1342,7 @@ mod tests {
         ciborium::into_writer(&"refused_before_send", &mut tag_only).unwrap();
         assert_eq!(&buf[..], &tag_only[..]);
         let reply = EgressSocketReply::Prompt(EgressFrameReply::Reply(crate::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![],

@@ -246,7 +246,7 @@ fn menu_of(input: &CatalogInput, loaded: &[String]) -> Menu {
 }
 
 fn bytes_of(frame: &MenuFrame) -> u32 {
-    u32::try_from(menu_encoded_len(frame)).unwrap_or(u32::MAX)
+    maknae_proto::forms::menu_bytes(frame)
 }
 
 pub fn menu_for(catalog: &SubjectCatalog, loaded: &[String]) -> Menu {

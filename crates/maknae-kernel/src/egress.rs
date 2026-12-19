@@ -799,6 +799,8 @@ pub fn outcome_for(
 /// CBOR envelope allowance for a reply's `usage` at its widest (#372).
 pub const USAGE_ENVELOPE: usize = 64;
 
+pub const MENU_BYTES_ENVELOPE: usize = 16;
+
 /// CBOR envelope allowance per content block (variant tag, map header, field
 /// name, text-string header): generous, and pinned by a test that encodes
 /// replies of many shapes and asserts the buffer never grew.
@@ -858,6 +860,11 @@ pub fn reply_capacity(reply: &PromptReply) -> usize {
             })
             .sum::<usize>()
         + if reply.usage.is_some() { USAGE_ENVELOPE } else { 0 }
+        + if reply.menu_bytes == 0 {
+            0
+        } else {
+            MENU_BYTES_ENVELOPE
+        }
         + reply
             .reasoning
             .as_ref()
@@ -982,6 +989,7 @@ mod tests {
     #[test]
     fn a_widest_legal_tool_call_reply_encodes_without_growing() {
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![tc(maknae_proto::MAX_TOOL_CALL_ARGS_BYTES)],
@@ -1043,6 +1051,7 @@ mod tests {
     fn reply_capacity_counts_every_operand() {
         // text only: 5 bytes of text, one block
         let text_only = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("hello")],
             tool_calls: vec![],
@@ -1053,6 +1062,7 @@ mod tests {
 
         // one minimal tool call: name 1, id 1, args 1, envelope 64, margin 512
         let one_call = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![maknae_proto::ProposedToolCall {
@@ -1068,6 +1078,7 @@ mod tests {
 
         // TWO calls: the per-call envelope is counted per call, not once.
         let two_calls = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![
@@ -1099,6 +1110,7 @@ mod tests {
     #[test]
     fn a_tool_call_only_reply_is_not_empty() {
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![tc(16)],
@@ -1107,6 +1119,7 @@ mod tests {
         assert_eq!(admitted_reply(&reply), Ok(()));
         assert_eq!(
             admitted_reply(&maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![],
@@ -1120,6 +1133,7 @@ mod tests {
     #[test]
     fn a_reply_whose_blocks_are_non_text_is_still_nontext() {
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![maknae_proto::ContentBlock::Image {
                 data: "x".into(),
@@ -1134,6 +1148,7 @@ mod tests {
     #[test]
     fn a_six_kilobyte_write_file_proposal_is_admitted() {
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![maknae_proto::ProposedToolCall {
@@ -1148,6 +1163,7 @@ mod tests {
     #[test]
     fn a_proposal_at_every_bound_fits_the_smallest_configurable_reply_frame() {
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![maknae_proto::ProposedToolCall {
@@ -1180,6 +1196,7 @@ mod tests {
     #[test]
     fn a_tool_call_over_the_arg_bound_is_refused_before_encoding() {
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![tc(maknae_proto::MAX_TOOL_CALL_ARGS_BYTES + 1)],
@@ -1247,6 +1264,7 @@ mod tests {
             self.calls.lock().unwrap().push("send");
             Ok(EgressReply {
                 reply: maknae_proto::PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     tool_calls: vec![],
                     blocks: vec![text("ok")],
@@ -2029,6 +2047,7 @@ mod tests {
             (0..50).map(|i| text(&"z".repeat(i * 100))).collect(),
         ] {
             let reply = maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 tool_calls: vec![],
                 blocks: blocks.clone(),
@@ -2062,6 +2081,7 @@ mod tests {
         // The non-text arm of reply_text_length is still a region: it contributes nothing.
         assert_eq!(
             reply_text_length(&maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 tool_calls: vec![],
                 blocks: vec![
@@ -2077,6 +2097,7 @@ mod tests {
         );
         assert_eq!(
             reply_capacity(&maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 tool_calls: vec![],
                 blocks: vec![],
@@ -2092,6 +2113,7 @@ mod tests {
         // defect, it refuses replies that fit.
         assert_eq!(
             reply_capacity(&maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 tool_calls: vec![],
                 blocks: vec![text("abc"), text("de")],
@@ -2104,6 +2126,7 @@ mod tests {
     #[test]
     fn a_reply_is_admitted_only_when_text_only_and_non_empty_and_the_refusal_is_named() {
         let ok = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             tool_calls: vec![],
             blocks: vec![text("a"), text("b")],
@@ -2112,6 +2135,7 @@ mod tests {
         assert_eq!(admitted_reply(&ok), Ok(()));
         assert_eq!(
             admitted_reply(&maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 tool_calls: vec![],
                 blocks: vec![],
@@ -2121,6 +2145,7 @@ mod tests {
         );
         assert_eq!(
             admitted_reply(&maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 tool_calls: vec![],
                 blocks: vec![
@@ -2211,6 +2236,7 @@ mod tests {
     #[test]
     fn a_usage_only_reply_has_an_exact_capacity() {
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![],
@@ -2243,6 +2269,7 @@ mod tests {
                     maknae_proto::PROTOCOL_VERSION,
                     maknae_proto::RespResult::Ok(maknae_proto::Payload::PromptReply(
                         maknae_proto::PromptReply {
+                            menu_bytes: 0,
                             reasoning: None,
                             blocks: vec![],
                             tool_calls: vec![],
@@ -2264,6 +2291,37 @@ mod tests {
             widest - encoded(None) <= USAGE_ENVELOPE,
             "{}",
             widest - encoded(None)
+        );
+    }
+
+    #[test]
+    fn the_menu_bytes_envelope_covers_the_widest_menu_bytes_and_is_charged_only_when_set() {
+        let reply = |menu_bytes| maknae_proto::PromptReply {
+            reasoning: None,
+            blocks: vec![],
+            tool_calls: vec![],
+            usage: None,
+            menu_bytes,
+        };
+        let encoded = |r: maknae_proto::PromptReply| {
+            maknae_proto::encode_response_zeroizing(
+                &maknae_proto::Response::new(
+                    maknae_proto::PROTOCOL_VERSION,
+                    maknae_proto::RespResult::Ok(maknae_proto::Payload::PromptReply(r)),
+                    None,
+                ),
+                1 << 16,
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(
+            encoded(reply(u32::MAX)) - encoded(reply(0)),
+            MENU_BYTES_ENVELOPE
+        );
+        assert_eq!(
+            reply_capacity(&reply(1)) - reply_capacity(&reply(0)),
+            MENU_BYTES_ENVELOPE
         );
     }
 
@@ -2592,6 +2650,7 @@ mod tests {
     #[test]
     fn a_reply_carrying_over_bound_reasoning_is_refused_as_reasoning() {
         let mut reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             blocks: vec![text("a")],
             tool_calls: vec![],
             usage: None,
@@ -2608,6 +2667,7 @@ mod tests {
     #[test]
     fn a_widest_legal_tool_call_reply_with_widest_reasoning_encodes_without_growing() {
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             blocks: vec![],
             tool_calls: vec![tc(maknae_proto::MAX_TOOL_CALL_ARGS_BYTES)],
             usage: None,
@@ -2624,6 +2684,7 @@ mod tests {
     #[test]
     fn reasoning_at_its_bound_with_a_minimal_answer_fits_the_smallest_reply_frame() {
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             blocks: vec![text("a")],
             tool_calls: vec![],
             usage: None,
@@ -2637,6 +2698,7 @@ mod tests {
     #[test]
     fn a_reply_over_the_cap_only_because_of_its_reasoning_is_delivered_without_it() {
         let mut reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             blocks: vec![text(&"a".repeat(4096))],
             tool_calls: vec![],
             usage: None,
@@ -2653,6 +2715,7 @@ mod tests {
     #[test]
     fn a_reply_that_fits_keeps_its_reasoning() {
         let mut reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             blocks: vec![text("a")],
             tool_calls: vec![],
             usage: None,
@@ -2666,6 +2729,7 @@ mod tests {
     #[test]
     fn a_reply_too_large_without_its_reasoning_does_not_fit() {
         let mut reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             blocks: vec![text(&"a".repeat(70_000))],
             tool_calls: vec![],
             usage: None,
@@ -2718,6 +2782,7 @@ mod tests {
 
     fn reply_of(tool_calls: Vec<ProposedToolCall>) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls,

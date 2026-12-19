@@ -1998,6 +1998,7 @@ mod tests {
         };
         let ok = |p| fake::Scripted::Answer(Box::new((maknae_proto::RespResult::Ok(p), None)));
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![maknae_proto::ContentBlock::Text {
                 text: maknae_proto::SecretText::from(zeroize::Zeroizing::new(

@@ -468,6 +468,7 @@ mod tests {
         assert_eq!(
             prompt_outcome(Ok(WireOutcome::Payload(Payload::PromptReply(
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![],
                     tool_calls: vec![],
@@ -475,6 +476,7 @@ mod tests {
                 }
             )))),
             Ok(PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![],

@@ -152,6 +152,7 @@ impl maknae_kernel::Egress for Recording {
         }
         Ok(maknae_kernel::EgressReply {
             reply: maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 tool_calls: self.reply_tool_calls.clone(),
                 blocks: vec![text("ok")],
@@ -359,6 +360,7 @@ async fn a_non_text_reply_is_refused_for_delivery_and_recorded_landed_undelivere
         ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
             Ok(maknae_kernel::EgressReply {
                 reply: maknae_proto::PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     tool_calls: vec![],
                     blocks: vec![
@@ -418,6 +420,7 @@ async fn a_non_text_reply_is_refused_for_delivery_and_recorded_landed_undelivere
         ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
             Ok(maknae_kernel::EgressReply {
                 reply: maknae_proto::PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     tool_calls: vec![],
                     blocks: vec![],
@@ -1595,6 +1598,7 @@ async fn an_oversize_reply_is_refused_as_too_large_never_truncated() {
         ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
             Ok(maknae_kernel::EgressReply {
                 reply: maknae_proto::PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     tool_calls: vec![],
                     blocks: vec![text(&"x".repeat(1 << 20))],
@@ -1809,6 +1813,7 @@ async fn a_reply_over_the_cap_only_because_of_its_reasoning_is_delivered_without
         ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
             Ok(maknae_kernel::EgressReply {
                 reply: maknae_proto::PromptReply {
+                    menu_bytes: 0,
                     blocks: vec![text(&"a".repeat(4096))],
                     tool_calls: vec![],
                     usage: None,

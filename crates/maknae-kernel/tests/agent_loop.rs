@@ -695,6 +695,7 @@ async fn read_then_write_then_answer_leaves_the_sequence_the_issue_names_in_the_
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call(
@@ -705,6 +706,7 @@ async fn read_then_write_then_answer_leaves_the_sequence_the_issue_names_in_the_
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call(
@@ -715,6 +717,7 @@ async fn read_then_write_then_answer_leaves_the_sequence_the_issue_names_in_the_
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("Edited.")],
                 tool_calls: vec![],
@@ -847,6 +850,7 @@ async fn a_denied_read_reaches_the_model_as_unavailable_and_is_a_deny_in_the_tra
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call(
@@ -857,6 +861,7 @@ async fn a_denied_read_reaches_the_model_as_unavailable_and_is_a_deny_in_the_tra
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("refused")],
                 tool_calls: vec![],
@@ -940,12 +945,14 @@ async fn a_protected_read_renders_the_same_bytes_whether_or_not_the_file_exists(
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![read("c1", &here), read("c2", &gone), read("c3", &locked)],
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -1048,12 +1055,14 @@ async fn refused_for_every_cause(tag: &str) -> Refusals {
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: calls,
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -1148,12 +1157,14 @@ async fn drive_one_step_in(
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: calls,
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -1890,12 +1901,14 @@ async fn a_write_without_read_is_refused_alike_whether_or_not_the_file_exists() 
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![write("c1", &here), write("c2", &gone)],
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -1957,6 +1970,7 @@ async fn an_over_bound_write_is_a_tool_error_its_sibling_read_runs_and_the_trail
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![
@@ -1970,6 +1984,7 @@ async fn an_over_bound_write_is_a_tool_error_its_sibling_read_runs_and_the_trail
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -2063,6 +2078,7 @@ async fn a_write_outside_the_allow_is_unavailable_to_the_model_and_a_deny_in_the
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call(
@@ -2073,6 +2089,7 @@ async fn a_write_outside_the_allow_is_unavailable_to_the_model_and_a_deny_in_the
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done?")],
                 tool_calls: vec![],
@@ -2125,6 +2142,7 @@ async fn the_step_budget_trips_and_no_further_prompt_reaches_the_kernel() {
     let fx = Fixture::with_rules("agent-budget", &["Read"], &[], GRANTED);
     let egress = Arc::new(Scripted::default());
     let looping = PromptReply {
+        menu_bytes: 0,
         reasoning: None,
         blocks: vec![],
         tool_calls: vec![call("c", "read_file", r#"{"path":"/nonexistent"}"#)],
@@ -2188,6 +2206,7 @@ async fn a_session_opens_converses_and_closes_one_kernel_conversation() {
     script(
         &egress,
         [PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("hello")],
             tool_calls: vec![],

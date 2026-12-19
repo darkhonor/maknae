@@ -352,6 +352,12 @@ pub struct PromptReply {
     pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<SecretText>,
+    #[serde(default, skip_serializing_if = "menu_bytes_absent")]
+    pub menu_bytes: u32,
+}
+
+fn menu_bytes_absent(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2289,6 +2295,7 @@ mod tests {
     #[test]
     fn a_reply_carries_usage_only_when_reported() {
         let r = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![],
@@ -2309,6 +2316,7 @@ mod tests {
         };
         assert_eq!(back, r);
         let none = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![],
@@ -2321,6 +2329,33 @@ mod tests {
         ))
         .unwrap();
         assert!(!bytes.windows(5).any(|w| w == b"usage"));
+    }
+
+    #[test]
+    fn a_reply_carries_menu_bytes_only_when_a_menu_rode_the_frame() {
+        let encode = |r: &PromptReply| {
+            encode_response(&Response::new(
+                PROTOCOL_VERSION,
+                RespResult::Ok(Payload::PromptReply(r.clone())),
+                None,
+            ))
+            .unwrap()
+        };
+        let mut r = PromptReply {
+            reasoning: None,
+            blocks: vec![],
+            tool_calls: vec![],
+            usage: None,
+            menu_bytes: 0,
+        };
+        assert!(!encode(&r).windows(10).any(|w| w == b"menu_bytes"));
+        r.menu_bytes = 4_242;
+        let RespResult::Ok(Payload::PromptReply(back)) =
+            decode_response(&encode(&r)).unwrap().result
+        else {
+            panic!()
+        };
+        assert_eq!(back, r);
     }
 
     #[test]
@@ -2831,6 +2866,7 @@ mod tests {
         let resp = Response::new(
             PROTOCOL_VERSION,
             RespResult::Ok(Payload::PromptReply(PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 tool_calls: vec![],
                 blocks: vec![text("hi there")],
@@ -3236,6 +3272,7 @@ mod tests {
             let r = Response::new(
                 PROTOCOL_VERSION,
                 RespResult::Ok(Payload::PromptReply(PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![ContentBlock::Text {
                         text: SecretText(zeroize::Zeroizing::new(content.clone())),
@@ -3299,6 +3336,7 @@ mod tests {
         );
         // The whole reply, as the CLI actually renders it.
         let reply = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![c],
@@ -3310,6 +3348,7 @@ mod tests {
     #[test]
     fn a_tool_call_reply_round_trips() {
         let reply = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![ProposedToolCall {
@@ -4816,6 +4855,7 @@ mod tests {
     #[test]
     fn reasoning_round_trips_and_its_absence_is_not_encoded() {
         let with = PromptReply {
+            menu_bytes: 0,
             blocks: one_text(),
             tool_calls: vec![],
             usage: None,

@@ -280,6 +280,7 @@ mod tests {
     }
     fn reply(s: &str) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             blocks: vec![text(s)],
             tool_calls: vec![call("read_file", "c1")],
             usage: None,
@@ -548,6 +549,7 @@ mod tests {
             "e267a98a75dda40cc0e3f6629ae073cdfefa8afdcacfd1991c8f907a18e5ebe3"
         );
         let empty = PromptReply {
+            menu_bytes: 0,
             blocks: vec![],
             tool_calls: vec![],
             usage: None,

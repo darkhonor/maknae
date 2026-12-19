@@ -1670,6 +1670,7 @@ mod tests {
     }
     fn answer(s: &str) -> Result<PromptReply, PlaneError> {
         Ok(PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![ContentBlock::Text { text: st(s) }],
             tool_calls: vec![],
@@ -1678,6 +1679,7 @@ mod tests {
     }
     fn call(name: &str, call_id: &str, arguments: &str) -> Result<PromptReply, PlaneError> {
         Ok(PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![ProposedToolCall {

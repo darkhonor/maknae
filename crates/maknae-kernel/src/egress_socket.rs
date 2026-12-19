@@ -904,6 +904,7 @@ mod tests {
     fn a_peer_with_the_expected_uid_completes_a_round_trip() {
         let d = tempfile::tempdir_in("/tmp").unwrap();
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![ContentBlock::Text {
                 text: SecretText::from(maknae_io::Zeroizing::new("ok".into())),
@@ -1579,6 +1580,7 @@ mod tests {
             )),
             EgressSocketReply::Revoke(maknae_proto::RevokeReply::Revoked),
             EgressSocketReply::Prompt(EgressFrameReply::Reply(maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![],

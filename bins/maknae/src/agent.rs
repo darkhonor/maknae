@@ -1704,6 +1704,7 @@ mod tests {
 
         fn reply(text: Option<&str>, calls: &[(&str, &str)]) -> PromptReply {
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: text
                     .map(|t| {

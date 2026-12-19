@@ -362,6 +362,7 @@ pub fn to_prompt_reply(resp: ChatResponse, offered: &[String]) -> Result<Complet
     };
     Ok(Completion {
         reply: maknae_proto::PromptReply {
+            menu_bytes: 0,
             blocks,
             tool_calls,
             usage,

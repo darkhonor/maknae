@@ -195,6 +195,7 @@ impl maknae_kernel::Egress for Model {
 
 fn answer(text: &str) -> PromptReply {
     PromptReply {
+        menu_bytes: 0,
         reasoning: None,
         blocks: vec![ContentBlock::Text { text: secret(text) }],
         tool_calls: vec![],
@@ -204,6 +205,7 @@ fn answer(text: &str) -> PromptReply {
 
 fn tool(name: &str, call: &str, args: String) -> PromptReply {
     PromptReply {
+        menu_bytes: 0,
         reasoning: None,
         blocks: vec![],
         tool_calls: vec![ProposedToolCall {

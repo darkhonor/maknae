@@ -4587,6 +4587,7 @@ impl maknae_kernel::Egress for KeyPaths {
         self.0.lock().unwrap().push(r.key_vault_path);
         Ok(maknae_kernel::EgressReply {
             reply: maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 tool_calls: vec![],
                 blocks: vec![maknae_proto::ContentBlock::Text { text: secret("ok") }],

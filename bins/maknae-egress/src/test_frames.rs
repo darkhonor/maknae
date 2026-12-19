@@ -15,6 +15,7 @@ pub(crate) fn canned(
     _a: &maknae_deputy::handle::Admitted<'_>,
 ) -> Result<EgressFrameReply, ServeError> {
     Ok(EgressFrameReply::Reply(maknae_proto::PromptReply {
+        menu_bytes: 0,
         reasoning: None,
         blocks: vec![],
         tool_calls: vec![],
@@ -74,6 +75,7 @@ pub(crate) fn prompt_frame() -> EgressFrame {
 
 pub(crate) fn canned_reply() -> EgressSocketReply {
     EgressSocketReply::Prompt(EgressFrameReply::Reply(maknae_proto::PromptReply {
+        menu_bytes: 0,
         reasoning: None,
         blocks: vec![],
         tool_calls: vec![],

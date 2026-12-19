@@ -823,6 +823,7 @@ mod tests {
         assert_eq!(
             reply,
             EgressSocketReply::Prompt(EgressFrameReply::Reply(maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![],
@@ -1262,6 +1263,7 @@ mod tests {
         std::thread::spawn(move || {
             let big = |_a: &maknae_deputy::handle::Admitted<'_>| {
                 Ok(EgressFrameReply::Reply(maknae_proto::PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![ContentBlock::Text {
                         text: SecretText::from(zeroize::Zeroizing::new("a".repeat(900_000))),

@@ -161,6 +161,7 @@ mod tests {
     fn the_models_reply_is_echoed_as_an_assistant_turn_with_its_tool_calls() {
         let mut t = Transcript::new("c", "q");
         t.push_assistant(&PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("thinking")],
             tool_calls: vec![call("c1"), call("c2")],
@@ -179,6 +180,7 @@ mod tests {
     fn a_tool_result_answers_its_call_id_as_a_tool_turn() {
         let mut t = Transcript::new("c", "q");
         t.push_assistant(&PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call("c1")],
@@ -216,6 +218,7 @@ mod tests {
         let mut t = Transcript::new("c", "12345");
         assert_eq!(t.bytes(), 5);
         t.push_assistant(&PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("abc")],
             tool_calls: vec![ProposedToolCall {
@@ -239,6 +242,7 @@ mod tests {
 
     fn reply_with_reasoning(id: &str, r: &str) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             blocks: vec![],
             tool_calls: vec![call(id)],
             usage: None,
@@ -264,6 +268,7 @@ mod tests {
     fn bytes_counts_reasoning() {
         let mut t = Transcript::new("c", "12345");
         t.push_assistant(&PromptReply {
+            menu_bytes: 0,
             blocks: vec![text("ab")],
             tool_calls: vec![],
             usage: None,
@@ -293,6 +298,7 @@ mod tests {
     fn a_call_id_reused_from_an_earlier_step_is_still_closed() {
         let mut t = Transcript::new("c", "q");
         let calls = |ids: &[&str]| PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: ids.iter().map(|id| call(id)).collect(),
@@ -320,6 +326,7 @@ mod tests {
         let mut t = Transcript::new("c", "q");
         assert!(!t.close_unanswered("lost"));
         t.push_assistant(&PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call("c1"), call("c2"), call("c3")],
@@ -350,6 +357,7 @@ mod tests {
         assert!(!t.close_unanswered("lost"));
         t.push_user("next");
         t.push_assistant(&PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("answer")],
             tool_calls: vec![],
