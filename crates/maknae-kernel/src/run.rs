@@ -2140,9 +2140,17 @@ async fn serve_connection<S, E, P>(
         }
         Dispatch::ToolFormsRequested => {
             use maknae_proto::forms::{ToolFormsAnswer, ToolFormsReply};
-            let Verb::ToolForms { entry, .. } = &request.verb else {
+            let Verb::ToolForms {
+                entry,
+                conversation: cited_conversation,
+            } = &request.verb
+            else {
                 unreachable!("dispatch keyed on the verb")
             };
+            let recorded_entry = entry
+                .as_ref()
+                .filter(|e| e.len() <= maknae_proto::forms::ENTRY_NAME_MAX)
+                .cloned();
             let action = verb_to_action(&request.verb);
             let record = gathered.and_then(|(_, rec)| rec);
             let answered = match authorizer.catalog_now(peer_uid, live.forges()) {
@@ -2219,10 +2227,9 @@ async fn serve_connection<S, E, P>(
                     }
                 }
             };
-            match answered {
-                Err(refused) => {
-                    let appended = emit_request_outcome(
-                        &emit,
+            let tool_forms_record =
+                |seq: u64, object: Option<&str>, (result, reason, posture): (&str, &str, &str)| {
+                    let mut rec = request_outcome_record(
                         &host,
                         &socket,
                         peer_uid,
@@ -2231,14 +2238,30 @@ async fn serve_connection<S, E, P>(
                         decided_role,
                         decided_rule.as_ref(),
                         session_id,
-                        seq.next(),
-                        action,
-                        None,
-                        None,
-                        "deny",
-                        &refused.reason,
-                        refused.posture,
+                        seq,
+                        (action, object, None),
+                        (result, reason, posture),
                         &au3_1,
+                    );
+                    rec.conversation.clone_from(cited_conversation);
+                    rec.entry.clone_from(&recorded_entry);
+                    rec
+                };
+            match answered {
+                Err(refused) => {
+                    let rec = tool_forms_record(
+                        seq.next(),
+                        None,
+                        ("deny", &refused.reason, refused.posture),
+                    );
+                    let appended = emit_outcome_record(
+                        &emit,
+                        &rec,
+                        action,
+                        "deny",
+                        peer_uid,
+                        peer_uri.as_deref(),
+                        session_id,
                     )
                     .await;
                     if may_respond(appended) {
@@ -2253,24 +2276,19 @@ async fn serve_connection<S, E, P>(
                     }
                 }
                 Ok((reply, reason, digest)) => {
-                    let appended = emit_request_outcome(
+                    let rec = tool_forms_record(
+                        seq.next(),
+                        Some(&lower_hex(&digest.0)),
+                        ("permit", reason, "authorized"),
+                    );
+                    let appended = emit_outcome_record(
                         &emit,
-                        &host,
-                        &socket,
+                        &rec,
+                        action,
+                        "permit",
                         peer_uid,
                         peer_uri.as_deref(),
-                        peer_user.as_deref(),
-                        decided_role,
-                        decided_rule.as_ref(),
                         session_id,
-                        seq.next(),
-                        action,
-                        Some(&lower_hex(&digest.0)),
-                        None,
-                        "permit",
-                        reason,
-                        "authorized",
-                        &au3_1,
                     )
                     .await;
                     if may_respond(appended) {
@@ -6625,7 +6643,19 @@ async fn emit_request_outcome<E: AuditEmit + Send + Sync>(
         (result, reason, posture),
         au3_1,
     );
-    match emit.emit_within(&rec, AUDIT_APPEND_TIMEOUT).await {
+    emit_outcome_record(emit, &rec, action, result, uid, peer_uri, session_id).await
+}
+
+async fn emit_outcome_record<E: AuditEmit + Send + Sync>(
+    emit: &Arc<E>,
+    rec: &AuditRecord,
+    action: &str,
+    result: &str,
+    uid: u32,
+    peer_uri: Option<&str>,
+    session_id: u64,
+) -> bool {
+    match emit.emit_within(rec, AUDIT_APPEND_TIMEOUT).await {
         Ok(()) => true,
         Err(e) => {
             eprintln!(

@@ -2168,9 +2168,36 @@ async fn a_loaded_entry_rides_the_next_prompts_frame() {
             .unwrap(),
     );
     assert_eq!(refused.answer, ToolFormsAnswer::NotGranted);
+    let rec = last_of(&records, "tool.catalog");
+    assert_eq!(rec.outcome.reason, "tool forms: entry not granted");
     assert_eq!(
-        last_of(&records, "tool.catalog").outcome.reason,
-        "tool forms: entry not granted"
+        (rec.conversation.as_deref(), rec.entry.as_deref()),
+        (Some(conv.as_str()), Some("sentinel-764-absent"))
+    );
+    let records = Records::new(0);
+    let long = "e".repeat(maknae_proto::forms::ENTRY_NAME_MAX + 1);
+    let refused = forms_answer(
+        &rig.control(forms(Some(&long), Some(&conv)), &records)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(refused.answer, ToolFormsAnswer::NotGranted);
+    let rec = last_of(&records, "tool.catalog");
+    assert_eq!(
+        (rec.conversation.as_deref(), rec.entry.as_deref()),
+        (Some(conv.as_str()), None),
+        "an entry longer than any entry name is not recorded"
+    );
+    let records = Records::new(0);
+    forms_answer(
+        &rig.control(forms(None, Some(&conv)), &records)
+            .await
+            .unwrap(),
+    );
+    let rec = last_of(&records, "tool.catalog");
+    assert_eq!(
+        (rec.conversation.as_deref(), rec.entry.as_deref()),
+        (Some(conv.as_str()), None)
     );
     let before = rig.store().get(&id(&conv)).unwrap();
     assert!(before.loaded.is_empty());
@@ -2192,6 +2219,10 @@ async fn a_loaded_entry_rides_the_next_prompts_frame() {
     assert_eq!(
         (rec.outcome.result.as_str(), rec.outcome.reason.as_str()),
         ("permit", "authorized")
+    );
+    assert_eq!(
+        (rec.conversation.as_deref(), rec.entry.as_deref()),
+        (Some(conv.as_str()), Some("rust-build"))
     );
     let after = rig.store().get(&id(&conv)).unwrap();
     assert_eq!(after.loaded, ["rust-build"]);
