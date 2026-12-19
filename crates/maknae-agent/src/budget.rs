@@ -85,8 +85,8 @@ impl Meter {
         }
     }
 
-    /// The kernel's size of the forms the next turn carries (#764 ruling 26): from every
-    /// `session.prompt` reply and every `tool_forms` reply.
+    /// The kernel's size of the forms the next turn carries, from every `session.prompt`
+    /// and `tool_forms` reply.
     pub fn menu(&mut self, menu_bytes: u32) {
         self.menu = u64::from(menu_bytes);
     }

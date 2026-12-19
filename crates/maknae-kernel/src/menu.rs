@@ -3,7 +3,7 @@
 use maknae_authz_basic::catalog::SubjectCatalog;
 use maknae_graph::catalog::{CatalogEntry, CatalogInput};
 use maknae_proto::forms::{
-    form_name_ok, menu_encoded_len, Form, FormSlot, FormSlotKind, IndexLine, MenuFrame,
+    menu_encoded_len, offerable, Form, FormSlot, FormSlotKind, IndexLine, MenuFrame, Unofferable,
     BINDING_FORM_SLOT, FORMS_LINES_MAX, FORMS_LINE_MAX, FORM_ARGV_MAX, INDEX_BYTES_MAX,
     INDEX_NAMES_MAX, LOADED_MAX, MENU_BYTES_MAX, MENU_FORMS_MAX,
 };
@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum DropCause {
     Name,
     Collision,
+    Field,
     Cap,
 }
 
@@ -22,6 +23,7 @@ impl DropCause {
         match self {
             Self::Name => "name",
             Self::Collision => "collision",
+            Self::Field => "field",
             Self::Cap => "cap",
         }
     }
@@ -201,14 +203,17 @@ fn menu_of(input: &CatalogInput, loaded: &[String]) -> Menu {
         .flat_map(candidates)
         .collect();
     forms.retain(|f| {
-        let ok = form_name_ok(&f.name);
-        if !ok {
-            dropped.push(Dropped {
-                form: f.name.clone(),
-                cause: DropCause::Name,
-            });
-        }
-        ok
+        let cause = match offerable(f) {
+            Ok(_) => return true,
+            Err(Unofferable::Name) => DropCause::Name,
+            Err(Unofferable::KernelTool) => DropCause::Collision,
+            Err(Unofferable::Field) => DropCause::Field,
+        };
+        dropped.push(Dropped {
+            form: f.name.clone(),
+            cause,
+        });
+        false
     });
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for f in &forms {
@@ -260,7 +265,7 @@ pub fn menu_bytes(catalog: &SubjectCatalog, loaded: &[String]) -> u32 {
 fn line(entry: &CatalogEntry) -> String {
     let n = candidates(entry)
         .iter()
-        .filter(|f| form_name_ok(&f.name))
+        .filter(|f| offerable(f).is_ok())
         .count();
     let suffix = format!(" ({n} form{})", if n == 1 { "" } else { "s" });
     let head = match entry.description.as_deref().filter(|d| !d.is_empty()) {
@@ -650,6 +655,42 @@ mod tests {
     }
 
     #[test]
+    fn a_form_the_deputy_cannot_address_is_dropped_and_never_counted_or_announced() {
+        let long = "p".repeat(maknae_proto::forms::FORM_REF_FIELD_MAX + 1);
+        let mut far = entry("far");
+        far.open = vec![long.clone()];
+        let cat = catalog(vec![far, open("near")]);
+        let menu = menu_for(&cat, &loaded(&["far", "near"]));
+        assert_eq!(names(&menu), ["near__argv"]);
+        assert_eq!(
+            menu.dropped,
+            [Dropped {
+                form: "far__argv".into(),
+                cause: DropCause::Field,
+            }]
+        );
+        assert_eq!(
+            menu_bytes(&cat, &loaded(&["far", "near"])),
+            menu_bytes(&cat, &loaded(&["near"]))
+        );
+        let Load::Offered {
+            forms, menu_bytes, ..
+        } = load(&cat, &[], "far")
+        else {
+            panic!("far is granted")
+        };
+        assert!(forms.is_empty(), "{forms:?}");
+        assert_eq!(menu_bytes, super::menu_bytes(&cat, &[]));
+        assert!(
+            listing(&cat)
+                .iter()
+                .any(|l| l == "far: far does things. (0 forms)"),
+            "{:?}",
+            listing(&cat)
+        );
+    }
+
+    #[test]
     fn a_ninth_load_is_refused_with_the_limit() {
         let all: Vec<CatalogEntry> = (0..10).map(|i| open(&format!("e{i}"))).collect();
         let cat = catalog(all);
@@ -795,8 +836,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            [DropCause::Name, DropCause::Collision, DropCause::Cap].map(DropCause::as_str),
-            ["name", "collision", "cap"]
+            [
+                DropCause::Name,
+                DropCause::Collision,
+                DropCause::Field,
+                DropCause::Cap
+            ]
+            .map(DropCause::as_str),
+            ["name", "collision", "field", "cap"]
         );
         let Load::Offered { forms, .. } = load(&cat, &[], "a__b") else {
             panic!("a granted entry loads")

@@ -65,8 +65,8 @@ impl MenuFrame {
     }
 }
 
-/// Which form a model's call named, from the turn's name table (#764): the model's own
-/// name and arguments ride beside it unchanged.
+/// Which form a model's call named: the model's own name and arguments ride beside it
+/// unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormRef {
     pub entry: String,
@@ -91,6 +91,25 @@ pub fn form_ref_is_acceptable(r: &FormRef) -> bool {
     [&r.entry, &r.program, &r.shape]
         .iter()
         .all(|s| (1..=FORM_REF_FIELD_MAX).contains(&s.len()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unofferable {
+    Name,
+    KernelTool,
+    Field,
+}
+
+/// Whether a menu form can be offered and called. The kernel's menu filter and the
+/// deputy's catalog both decide by this, so the menu carries only what the deputy offers.
+pub fn offerable(form: &Form) -> Result<FormRef, Unofferable> {
+    if !form_name_ok(&form.name) {
+        return Err(Unofferable::Name);
+    }
+    if crate::tool::KernelTool::from_entry(&form.name).is_some() {
+        return Err(Unofferable::KernelTool);
+    }
+    FormRef::of(form).ok_or(Unofferable::Field)
 }
 
 /// `^[a-z0-9_-]{1,64}$`, the function-name rule every provider accepts.
@@ -238,6 +257,58 @@ mod tests {
             assert_eq!(menu_bytes(&menu) as usize, menu_encoded_len(&menu));
             assert!(menu_bytes(&menu) > 1);
         }
+    }
+
+    #[test]
+    fn a_form_is_offerable_only_by_a_good_free_name_and_bounded_fields() {
+        let good = form("gh__issue_list", "");
+        assert_eq!(offerable(&good), Ok(FormRef::of(&good).unwrap()));
+        let with = |f: &dyn Fn(&mut Form)| {
+            let mut form = good.clone();
+            f(&mut form);
+            offerable(&form).err()
+        };
+        let long = "p".repeat(FORM_REF_FIELD_MAX + 1);
+        let rows: Vec<(&str, Option<Unofferable>)> = vec![
+            (
+                "at bound",
+                with(&|f| f.program = Some("p".repeat(FORM_REF_FIELD_MAX))),
+            ),
+            ("program over", with(&|f| f.program = Some(long.clone()))),
+            ("program empty", with(&|f| f.program = Some(String::new()))),
+            ("no program", with(&|f| f.program = None)),
+            ("entry over", with(&|f| f.entry = long.clone())),
+            ("entry empty", with(&|f| f.entry = String::new())),
+            ("shape over", with(&|f| f.shape = long.clone())),
+            ("shape empty", with(&|f| f.shape = String::new())),
+            ("bad name", with(&|f| f.name = "Gh".into())),
+            (
+                "long name",
+                with(&|f| f.name = "g".repeat(FORM_NAME_MAX + 1)),
+            ),
+            ("kernel name", with(&|f| f.name = "read_file".into())),
+            ("menu tool", with(&|f| f.name = "tool_forms".into())),
+            ("web tool", with(&|f| f.name = "web_fetch".into())),
+        ];
+        let field = Some(Unofferable::Field);
+        assert_eq!(
+            rows,
+            vec![
+                ("at bound", None),
+                ("program over", field),
+                ("program empty", field),
+                ("no program", field),
+                ("entry over", field),
+                ("entry empty", field),
+                ("shape over", field),
+                ("shape empty", field),
+                ("bad name", Some(Unofferable::Name)),
+                ("long name", Some(Unofferable::Name)),
+                ("kernel name", Some(Unofferable::KernelTool)),
+                ("menu tool", Some(Unofferable::KernelTool)),
+                ("web tool", Some(Unofferable::KernelTool)),
+            ]
+        );
     }
 
     #[test]

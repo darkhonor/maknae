@@ -561,11 +561,7 @@ pub fn catalog(web: maknae_proto::WebTools, menu: &MenuFrame) -> Vec<ToolDef> {
     );
     for form in &menu.forms {
         let taken = tools.iter().any(|t| t.function.name == form.name);
-        if let (false, true, Some(r)) = (
-            taken,
-            maknae_proto::forms::form_name_ok(&form.name),
-            FormRef::of(form),
-        ) {
+        if let (false, Ok(r)) = (taken, maknae_proto::forms::offerable(form)) {
             tools.push(form_def(form, r));
         }
     }
@@ -701,10 +697,10 @@ fn tool_def(sig: &Signature, description: String) -> ToolDef {
 /// Cooky advertises the whole catalog -- the SEAM is the point. Progressive
 /// disclosure later returns a subset plus a discovery tool at this same call
 /// site, without touching the request path. It is safe to vary freely, and the
-/// containment is TWO-LAYER: a reply naming an unadvertised tool is refused
-/// here at the wire by `to_prompt_reply` (`offered_names` derives that set from
-/// this one), and even if it got past that the decision is made on the VERB by
-/// the reference monitor, never on the advertisement. So advertisement is
+/// containment is TWO-LAYER: a call naming an unadvertised tool becomes a
+/// `NotOffered` stub with no arguments in `to_prompt_reply` (`offered_names`
+/// derives that set from this one), and even if it got past that the decision
+/// is made on the VERB by the reference monitor, never on the advertisement. So advertisement is
 /// purely an economics knob, with no authorization consequence either way.
 ///
 /// When selection is built it must be GATED ON MEASUREMENT, not assumption: a

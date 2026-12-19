@@ -802,7 +802,7 @@ impl<'de> Visitor<'de> for FormArgsSeed {
     }
 }
 
-/// A form call (#764): the arguments object is the form's own slots, built back into the
+/// A form call: the arguments object is the form's own slots, built back into the
 /// configured call its `FormRef` names.
 fn parse_form(
     call: &ProposedToolCall,

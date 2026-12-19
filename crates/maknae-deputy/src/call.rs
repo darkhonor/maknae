@@ -1294,7 +1294,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unoffered_web_call_is_refused_by_name() {
+    async fn an_unoffered_web_call_is_an_answered_reply_with_a_not_offered_stub() {
         const WEB_CALL: &str = r#"{"choices":[{"message":{"tool_calls":[
             {"id":"c1","function":{"name":"web_fetch","arguments":"{}"}}]}}]}"#;
         fips();
