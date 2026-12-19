@@ -16,7 +16,7 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 pub enum RuntimeError {
     NoRuntime,
     Run(&'static str, Bounded),
-    Failed(&'static str, Option<i32>),
+    Failed(&'static str, Option<i32>, Vec<u8>),
     Unreadable(&'static str),
 }
 
@@ -28,11 +28,12 @@ impl From<RuntimeError> for RuntimeRefusal {
                 RuntimeRefusal::Probe(format!("{what}: {e}"))
             }
             RuntimeError::Run(what, bound) => RuntimeRefusal::Probe(format!("{what} {bound}")),
-            RuntimeError::Failed(what, Some(code)) => {
-                RuntimeRefusal::Probe(format!("{what} exited {code}"))
-            }
-            RuntimeError::Failed(what, None) => {
-                RuntimeRefusal::Probe(format!("{what} was killed by a signal"))
+            RuntimeError::Failed(what, code, stderr) => {
+                let why = match code {
+                    Some(code) => format!("{what} exited {code}"),
+                    None => format!("{what} was killed by a signal"),
+                };
+                RuntimeRefusal::Probe(crate::podman::seam::with_stderr(why, &stderr))
             }
             RuntimeError::Unreadable(what) => {
                 RuntimeRefusal::Probe(format!("{what} printed nothing this helper can read"))
@@ -75,7 +76,7 @@ async fn run(exec: &dyn Exec, spec: ExecSpec, what: &'static str) -> Result<Vec<
         })?;
     match out.success() {
         true => Ok(out.stdout),
-        false => Err(RuntimeError::Failed(what, out.code)),
+        false => Err(RuntimeError::Failed(what, out.code, out.stderr)),
     }
 }
 
@@ -92,7 +93,7 @@ pub(crate) async fn cosign_present(
         Ok(out) => out,
     };
     if !out.success() {
-        return Err(RuntimeError::Failed(WHAT, out.code));
+        return Err(RuntimeError::Failed(WHAT, out.code, out.stderr));
     }
     Ok(cosign_version(&out.stdout))
 }
@@ -403,7 +404,7 @@ mod tests {
                 true => Ok(ExecOutput {
                     code,
                     stdout: INFO.to_vec(),
-                    stderr: Vec::new(),
+                    stderr: b"Error: sentinel-848-info\n".to_vec(),
                 }),
                 false => answer(s),
             }
@@ -414,14 +415,20 @@ mod tests {
                 .await
                 .unwrap_err(),
         );
-        assert_eq!(got, probe_said("podman info exited 125"));
+        assert_eq!(
+            got,
+            probe_said("podman info exited 125: Error: sentinel-848-info")
+        );
         let exec = RecordingExec::new(failing(None));
         let got = RuntimeRefusal::from(
             probe(&exec, &dirs(), &roots(), &absent(), true)
                 .await
                 .unwrap_err(),
         );
-        assert_eq!(got, probe_said("podman info was killed by a signal"));
+        assert_eq!(
+            got,
+            probe_said("podman info was killed by a signal: Error: sentinel-848-info")
+        );
 
         assert_eq!(
             refused(|s| match s.program {

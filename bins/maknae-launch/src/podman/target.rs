@@ -24,7 +24,7 @@ use super::runtime::{
     cosign_check, cosign_probed, launch_warnings, registry_drop_in, required, site_key, Checks,
     CosignFound, DropIns, RuntimeRefusal, SITE_FILE,
 };
-use super::seam::{output_within, Bounded, Exec, ExecChild, ExecOutput, ExecSpec, Pipe, Placing};
+use super::seam::{output_within, said, Exec, ExecChild, ExecOutput, ExecSpec, Pipe, Placing};
 use crate::boot::{CONTROLLERS, LAUNCHES, RM_TIMEOUT};
 use crate::relay::READY;
 use crate::target::{BoxFuture, LaunchRequest, Running, Target, TargetError};
@@ -309,18 +309,6 @@ pub async fn rm_retried(exec: &dyn Exec, rm: ExecSpec) -> Result<(), String> {
 
 pub async fn ran_within(exec: &dyn Exec, spec: ExecSpec) -> Result<(), String> {
     said(output_within(exec, spec, RM_TIMEOUT).await)
-}
-
-fn said(out: Result<ExecOutput, Bounded>) -> Result<(), String> {
-    match out {
-        Ok(out) => match out.code {
-            Some(0) => Ok(()),
-            Some(code) => Err(format!("exited {code}")),
-            None => Err("was killed by a signal".to_owned()),
-        },
-        Err(Bounded::Io(e)) => Err(format!("could not run: {e}")),
-        Err(bound) => Err(bound.to_string()),
-    }
 }
 
 fn left_behind_said(dir: &Path, left: &[PathBuf]) -> Option<String> {
@@ -1371,16 +1359,21 @@ impl<L: LaunchLayout> Podman<L> {
             None => Ok(()),
         };
         let cut = &req.admitted.cut;
+        let mut said = Vec::new();
         let done = match authorized {
             Ok(()) => tokio::select! {
                 biased;
                 _ = cut.wait() => Err(TargetError::Stopped),
-                done = ensure(exec, dir, &wanted, &store) => {
+                done = ensure(exec, dir, &wanted, &store, &mut said) => {
                     done.map_err(|_| TargetError::Image)
                 }
             },
             Err(e) => Err(e),
         };
+        let hex = req.admitted.invocation.to_hex();
+        for line in said {
+            (self.say)(&format!("maknae-launch: launch {hex}: {line}"));
+        }
         let cleared = match login {
             Some(_) => Self::deauthorize(placement),
             None => Ok(()),

@@ -3,7 +3,7 @@
 //! attestation verified with the site's cosign keys at each resolved endpoint (#807, #808).
 use super::conf::{cosign_env, policy_json, pull_env, Policy, Roots, SpawnDirs};
 use super::runtime::{keys_for, repository, Checks, ImageRefusal};
-use super::seam::{output_within, Exec, ExecSpec};
+use super::seam::{output_within, said, Exec, ExecSpec};
 use maknae_config::{Endpoint, KeyFormat, Resolution, Scheme, SiteKey};
 use maknae_io::program::Program;
 use maknae_io::Zeroizing;
@@ -81,8 +81,29 @@ fn joined(flag: &str, value: &Path) -> OsString {
     arg
 }
 
-async fn ran(exec: &dyn Exec, spec: ExecSpec, limit: Duration) -> bool {
-    matches!(output_within(exec, spec, limit).await, Ok(out) if out.success())
+/// `Ok` when the run succeeded; otherwise how it failed, with the pull identity's secret
+/// removed from what it printed.
+async fn ran(exec: &dyn Exec, spec: ExecSpec, limit: Duration, proxy: &str) -> Result<(), String> {
+    let out = output_within(exec, spec, limit).await.map(|mut out| {
+        out.stderr = without_identity(&out.stderr, proxy);
+        out
+    });
+    said(out)
+}
+
+fn without_identity(stderr: &[u8], proxy: &str) -> Vec<u8> {
+    let secret = proxy
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('@'))
+        .and_then(|(userinfo, _)| userinfo.split_once(':'))
+        .map(|(_, secret)| secret)
+        .filter(|secret| !secret.is_empty());
+    match secret {
+        None => stderr.to_vec(),
+        Some(secret) => String::from_utf8_lossy(stderr)
+            .replace(secret, "<pull identity>")
+            .into_bytes(),
+    }
 }
 
 fn pull(dirs: &SpawnDirs, store: &Store, policy: &Policy, wanted: &Wanted<'_>) -> ExecSpec {
@@ -144,18 +165,31 @@ pub async fn ensure(
     launch_dir: &Path,
     wanted: &Wanted<'_>,
     store: &Store,
+    said: &mut Vec<String>,
 ) -> Result<(), ImageRefusal> {
     keys_for(wanted.checks, wanted.keys)?;
     let refs = cosign_refs(wanted.resolution, wanted.image_ref).ok_or(ImageRefusal::Pull)?;
     let dirs = SpawnDirs::within(launch_dir);
     let mut pulled = false;
+    let mut failed = Vec::new();
     for policy in policies(wanted) {
-        if ran(exec, pull(&dirs, store, &policy, wanted), PULL_TIMEOUT).await {
-            pulled = true;
-            break;
+        match ran(
+            exec,
+            pull(&dirs, store, &policy, wanted),
+            PULL_TIMEOUT,
+            wanted.proxy,
+        )
+        .await
+        {
+            Ok(()) => {
+                pulled = true;
+                break;
+            }
+            Err(why) => failed.push(format!("podman pull with {} {why}", policy.file)),
         }
     }
     if !pulled {
+        said.extend(failed);
         return Err(match wanted.checks.signature {
             true => ImageRefusal::Signature,
             false => ImageRefusal::Pull,
@@ -173,12 +207,24 @@ pub async fn ensure(
                     key: &key.path,
                     kind,
                 };
-                if ran(exec, attestation(&dirs, wanted, &at), VERIFY_TIMEOUT).await {
-                    return Ok(());
+                match ran(
+                    exec,
+                    attestation(&dirs, wanted, &at),
+                    VERIFY_TIMEOUT,
+                    wanted.proxy,
+                )
+                .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(why) => failed.push(format!(
+                        "cosign verify-attestation --type {kind} of {target} with {} {why}",
+                        key.path.display()
+                    )),
                 }
             }
         }
     }
+    said.extend(failed);
     Err(ImageRefusal::Sbom)
 }
 
@@ -293,6 +339,16 @@ mod tests {
         keys: &[SiteKey],
         resolution: &Resolution,
     ) -> Result<(), ImageRefusal> {
+        go_said(exec, c, keys, resolution, &mut Vec::new()).await
+    }
+
+    async fn go_said(
+        exec: &RecordingExec,
+        c: Checks,
+        keys: &[SiteKey],
+        resolution: &Resolution,
+        said: &mut Vec<String>,
+    ) -> Result<(), ImageRefusal> {
         let image = image();
         let wanted = Wanted {
             image_ref: &image,
@@ -303,7 +359,7 @@ mod tests {
             #[cfg(feature = "test-support")]
             plain_http: false,
         };
-        ensure(exec, Path::new(LAUNCH), &wanted, &store()).await
+        ensure(exec, Path::new(LAUNCH), &wanted, &store(), said).await
     }
 
     fn policy_of(args: &[String]) -> Option<String> {
@@ -446,6 +502,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_pull_or_verify_says_what_podman_or_cosign_printed() {
+        let e = RecordingExec::new(|spec| {
+            Ok(ExecOutput {
+                code: Some(125),
+                stdout: Vec::new(),
+                stderr: match spec.program {
+                    Program::Podman => b"Error: sentinel-848-pull\n".to_vec(),
+                    _ => b"Error: sentinel-848-verify\n".to_vec(),
+                },
+            })
+        });
+        let mut said = Vec::new();
+        assert_eq!(
+            go_said(&e, checks(false, false), &[], &plain(), &mut said).await,
+            Err(ImageRefusal::Pull)
+        );
+        assert_eq!(
+            said,
+            [format!(
+                "podman pull with {POLICY} exited 125: Error: sentinel-848-pull"
+            )]
+        );
+        let e = RecordingExec::new(|spec| {
+            Ok(ExecOutput {
+                code: Some(match spec.program {
+                    Program::Podman => 0,
+                    _ => 1,
+                }),
+                stdout: Vec::new(),
+                stderr: b"Error: sentinel-848-verify\n".to_vec(),
+            })
+        });
+        let mut said = Vec::new();
+        assert_eq!(
+            go_said(&e, checks(false, true), &keys(), &plain(), &mut said).await,
+            Err(ImageRefusal::Sbom)
+        );
+        assert_eq!(said.len(), e.calls().len() - 1, "{said:?}");
+        assert!(
+            said.iter()
+                .all(|l| l.starts_with("cosign verify-attestation ")
+                    && l.ends_with(" exited 1: Error: sentinel-848-verify")),
+            "{said:?}"
+        );
+        let e = RecordingExec::new(|spec| {
+            let fails = spec
+                .args
+                .iter()
+                .any(|a| a.to_string_lossy().ends_with(POLICY_COSIGN));
+            Ok(ExecOutput {
+                code: Some(i32::from(fails)),
+                stdout: Vec::new(),
+                stderr: b"Error: sentinel-848-first\n".to_vec(),
+            })
+        });
+        let mut said = Vec::new();
+        assert_eq!(
+            go_said(&e, checks(true, false), &keys(), &plain(), &mut said).await,
+            Ok(())
+        );
+        assert!(
+            said.is_empty(),
+            "nothing is said when the image is in: {said:?}"
+        );
+        let e = RecordingExec::new(|_| {
+            Ok(ExecOutput {
+                code: Some(125),
+                stdout: Vec::new(),
+                stderr: format!("proxyconnect tcp: {} refused\n", *proxy()).into_bytes(),
+            })
+        });
+        let mut said = Vec::new();
+        assert_eq!(
+            go_said(&e, checks(false, false), &[], &plain(), &mut said).await,
+            Err(ImageRefusal::Pull)
+        );
+        assert_eq!(
+            said,
+            [format!(
+                "podman pull with {POLICY} exited 125: proxyconnect tcp: http://maknae:<pull identity>@127.0.0.1:9797 refused"
+            )]
+        );
+    }
+
+    #[tokio::test]
     async fn the_policy_is_per_launch() {
         let e = exec(|_| false);
         assert_eq!(go(&e, checks(true, false), &keys()).await, Ok(()));
@@ -492,7 +633,7 @@ mod tests {
         };
         let e = exec(|_| false);
         assert_eq!(
-            ensure(&e, Path::new(other), &wanted, &store()).await,
+            ensure(&e, Path::new(other), &wanted, &store(), &mut Vec::new()).await,
             Ok(())
         );
         let args = text(&e.calls()[0]);
@@ -665,7 +806,7 @@ mod tests {
         };
         let e = exec(|_| false);
         assert_eq!(
-            ensure(&e, Path::new(LAUNCH), &wanted, &store()).await,
+            ensure(&e, Path::new(LAUNCH), &wanted, &store(), &mut Vec::new()).await,
             Ok(())
         );
         let args = text(&e.calls()[1]);

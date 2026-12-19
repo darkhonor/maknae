@@ -167,6 +167,32 @@ pub async fn output_within(
     }
 }
 
+/// How a run failed, with the scrubbed tail of what it printed on standard error.
+pub fn said(out: Result<ExecOutput, Bounded>) -> Result<(), String> {
+    match out {
+        Ok(out) => {
+            let why = match out.code {
+                Some(0) => return Ok(()),
+                Some(code) => format!("exited {code}"),
+                None => "was killed by a signal".to_owned(),
+            };
+            Err(with_stderr(why, &out.stderr))
+        }
+        Err(Bounded::Io(e)) => Err(format!("could not run: {e}")),
+        Err(bound) => Err(bound.to_string()),
+    }
+}
+
+pub fn with_stderr(why: String, stderr: &[u8]) -> String {
+    match stderr.trim_ascii_end() {
+        [] => why,
+        tail => format!(
+            "{why}: {}",
+            maknae_proto::component::ReportText::from_tail(tail).as_str()
+        ),
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{RecordingExec, FAKE_PID};
 
@@ -361,6 +387,41 @@ mod tests {
             stdin: None,
             cgroup: None,
         }
+    }
+
+    #[test]
+    fn what_a_run_said_carries_its_stderr_tail() {
+        let out = |code, stderr: &[u8]| {
+            Ok(ExecOutput {
+                code,
+                stdout: b"sentinel-848-stdout".to_vec(),
+                stderr: stderr.to_vec(),
+            })
+        };
+        assert_eq!(said(out(Some(0), b"Warning: sentinel-848-ok\n")), Ok(()));
+        assert_eq!(said(out(Some(2), b"")), Err("exited 2".to_owned()));
+        assert_eq!(
+            said(out(Some(2), b"Error: sentinel-848-rm\n")),
+            Err("exited 2: Error: sentinel-848-rm".to_owned())
+        );
+        assert_eq!(
+            said(out(None, b"Error: \x1b[31msentinel-848-killed\n\n")),
+            Err("was killed by a signal: Error: \u{fffd}[31msentinel-848-killed".to_owned())
+        );
+        let mut long = vec![b'x'; 2000];
+        long.extend_from_slice(b"sentinel-848-tail");
+        let Err(why) = said(out(Some(1), &long)) else {
+            panic!("a failure")
+        };
+        assert!(why.ends_with("sentinel-848-tail"), "{why}");
+        assert_eq!(
+            why.len(),
+            "exited 1: ".len() + maknae_proto::component::REPORT_TEXT_MAX
+        );
+        assert_eq!(
+            said(Err(Bounded::TimedOut(Duration::from_secs(30)))),
+            Err(Bounded::TimedOut(Duration::from_secs(30)).to_string())
+        );
     }
 
     #[test]
