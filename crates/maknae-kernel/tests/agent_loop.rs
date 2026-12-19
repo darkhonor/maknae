@@ -15,10 +15,10 @@
 //! module (`create_reports_effect_then_distinct_completion_and_preserves_bytes`)
 //! and in `crates/maknae-kernel/tests/mutation_loop.rs`
 //! (`namespace_grant_requires_durable_intent_and_never_creates_as_daemon`).
-//! Second, the unknown-tool refusal is NOT audited and nothing here should be
-//! read as proving it is: `maknae-llm`'s `to_prompt_reply` refuses a reply
-//! naming an unadvertised tool inside the deputy, a process with no audit sink
-//! at all. Third, the egress backend here is a scripted in-process `Egress`;
+//! Second, a call to an unoffered tool is NOT audited where it is stubbed and
+//! nothing here should be read as proving it is: `maknae-llm`'s
+//! `to_prompt_reply` empties it to a `NotOffered` stub inside the deputy, a
+//! process with no audit sink at all. Third, the egress backend here is a scripted in-process `Egress`;
 //! the full chain — brain to kernel to `maknae-egress` to a provider in one
 //! process — is #242's evidence, not this file's. Fourth, and the widest:
 //! `FixturePlane` re-implements the CLI's `prompt_outcome` mapping and the
