@@ -2348,8 +2348,13 @@ mod linux {
             .unwrap();
         assert_eq!(&ready, READY);
         drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
-        let err = refused(&exited(forwarder));
-        escaped(&err, "sentinel-845-absent\\nsocket");
+        // A coverage build's forwarder cannot write its profile under its own ruleset.
+        let err: Vec<_> = refused(&exited(forwarder))
+            .lines()
+            .filter(|l| !l.starts_with("LLVM Profile Error"))
+            .map(str::to_owned)
+            .collect();
+        escaped(&err.join("\n"), "sentinel-845-absent\\nsocket");
     }
 
     fn a_missing_tool_refuses() {
