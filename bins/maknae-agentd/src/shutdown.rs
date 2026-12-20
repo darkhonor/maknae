@@ -285,12 +285,18 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             std::future::ready(PollAnswer::Notices(vec![]))
         }
+        fn wake(&mut self) -> impl Future<Output = ()> + Send {
+            std::future::pending()
+        }
     }
 
     struct Silent;
 
     impl ControlPlane for Silent {
         fn notice_poll(&mut self) -> impl Future<Output = PollAnswer> + Send {
+            std::future::pending()
+        }
+        fn wake(&mut self) -> impl Future<Output = ()> + Send {
             std::future::pending()
         }
     }

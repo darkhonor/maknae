@@ -1,10 +1,13 @@
-//! The agent's control-channel poller (#746): one notice poll every
-//! [`NOTICE_POLL_EVERY`], in every state. A `Stop` halts only the task it names; a
-//! refused poll halts whatever is worked; every other failure halts nothing.
+//! The agent's control-channel poller (#746, #772): one notice poll every
+//! [`NOTICE_POLL_EVERY`] in every state, and at once when the control plane wakes it. A
+//! `Stop` halts only the task it names; a refused poll halts whatever is worked; every
+//! other failure halts nothing.
 use crate::halt::HaltSender;
 use crate::task_driver::Clock;
 use maknae_proto::{AgentNotice, ControlResponse, Notice, ProtoErrCode};
 use std::future::Future;
+use std::pin::pin;
+use std::task::Poll;
 use std::time::Duration;
 
 pub const NOTICE_POLL_EVERY: Duration = Duration::from_secs(5);
@@ -88,6 +91,21 @@ impl PollLog {
 
 pub trait ControlPlane {
     fn notice_poll(&mut self) -> impl Future<Output = PollAnswer> + Send;
+    /// Resolves when a poll is due before the next tick. Cancel-safe: dropped unresolved,
+    /// it loses no wake.
+    fn wake(&mut self) -> impl Future<Output = ()> + Send;
+}
+
+async fn tick_or_wake<CP: ControlPlane, C: Clock>(plane: &mut CP, clock: &mut C) {
+    let mut tick = pin!(clock.sleep(NOTICE_POLL_EVERY));
+    let mut wake = pin!(plane.wake());
+    std::future::poll_fn(|cx| {
+        if tick.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        wake.as_mut().poll(cx)
+    })
+    .await
 }
 
 pub async fn poll_notices<CP: ControlPlane, C: Clock>(
@@ -121,7 +139,7 @@ pub async fn poll_notices<CP: ControlPlane, C: Clock>(
         if let Some(line) = line {
             log(line);
         }
-        clock.sleep(NOTICE_POLL_EVERY).await;
+        tick_or_wake(plane, clock).await;
     }
 }
 
@@ -150,7 +168,7 @@ mod tests {
         }
     }
 
-    /// Answers each poll with the next scripted answer, then never answers again.
+    /// Answers each poll with the next scripted answer, then never answers again; never wakes.
     struct Script {
         answers: VecDeque<PollAnswer>,
         log: Log,
@@ -166,6 +184,9 @@ mod tests {
                     None => std::future::pending().await,
                 }
             }
+        }
+        fn wake(&mut self) -> impl Future<Output = ()> + Send {
+            std::future::pending()
         }
     }
 
@@ -375,6 +396,9 @@ mod tests {
                     }
                 }
             }
+            fn wake(&mut self) -> impl Future<Output = ()> + Send {
+                std::future::pending()
+            }
         }
         let mut plane = Late {
             halts: &halts,
@@ -537,6 +561,113 @@ mod tests {
             let want: Vec<(String, bool)> = want.into_iter().map(|(l, h)| (l.into(), h)).collect();
             assert_eq!(seen, want);
         }
+    }
+
+    /// A clock whose tick never comes, so only a wake can start the next poll.
+    struct Stalled(Log);
+
+    impl Clock for Stalled {
+        fn now(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn sleep(&mut self, d: Duration) -> impl Future<Output = ()> + Send {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("sleep {}ms", d.as_millis()));
+            std::future::pending()
+        }
+    }
+
+    /// Answers polls as scripted and wakes once per entry in `wakes`, claiming the task it
+    /// names (if any) between the poll before and the poll it starts.
+    struct Waking<'a> {
+        answers: VecDeque<PollAnswer>,
+        wakes: VecDeque<Option<TaskId>>,
+        halts: &'a crate::halt::Halts,
+        claimed: Vec<Until<'a>>,
+        log: Log,
+    }
+
+    impl ControlPlane for Waking<'_> {
+        fn notice_poll(&mut self) -> impl Future<Output = PollAnswer> + Send {
+            self.log.lock().unwrap().push("poll".into());
+            let next = self.answers.pop_front();
+            async move {
+                match next {
+                    Some(answer) => answer,
+                    None => std::future::pending().await,
+                }
+            }
+        }
+        fn wake(&mut self) -> impl Future<Output = ()> + Send {
+            let woke = match self.wakes.pop_front() {
+                Some(claim) => {
+                    self.log.lock().unwrap().push("wake".into());
+                    if let Some(task) = claim {
+                        self.claimed.push(self.halts.until(task));
+                    }
+                    true
+                }
+                None => false,
+            };
+            async move {
+                if !woke {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wake_polls_at_once_with_a_mark_taken_after_it() {
+        let (sender, halts) = halts();
+        let log = Log::default();
+        let mut plane = Waking {
+            answers: vec![
+                PollAnswer::Notices(vec![]),
+                PollAnswer::Notices(vec![stop(Some(id(1)))]),
+            ]
+            .into(),
+            wakes: vec![Some(id(1))].into(),
+            halts: &halts,
+            claimed: vec![],
+            log: Arc::clone(&log),
+        };
+        let mut clock = Stalled(Arc::clone(&log));
+        let mut ignore = |_| {};
+        {
+            let mut cx = Context::from_waker(Waker::noop());
+            let polling = pin!(poll_notices(&mut plane, &mut clock, &sender, &mut ignore));
+            assert!(polling.poll(&mut cx).is_pending());
+        }
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["poll", "sleep 5000ms", "wake", "poll", "sleep 5000ms"]
+        );
+        let w = plane.claimed.pop().unwrap();
+        assert_eq!(taken(w), Poll::Ready(Halt::Stop));
+    }
+
+    #[test]
+    fn without_a_wake_the_next_poll_waits_for_the_tick() {
+        let (sender, halts) = halts();
+        let log = Log::default();
+        let mut plane = Waking {
+            answers: vec![PollAnswer::Notices(vec![]); 3].into(),
+            wakes: VecDeque::new(),
+            halts: &halts,
+            claimed: vec![],
+            log: Arc::clone(&log),
+        };
+        let mut clock = Stalled(Arc::clone(&log));
+        let mut ignore = |_| {};
+        {
+            let mut cx = Context::from_waker(Waker::noop());
+            let polling = pin!(poll_notices(&mut plane, &mut clock, &sender, &mut ignore));
+            assert!(polling.poll(&mut cx).is_pending());
+        }
+        assert_eq!(*log.lock().unwrap(), ["poll", "sleep 5000ms"]);
     }
 
     #[test]

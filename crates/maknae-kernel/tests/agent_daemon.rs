@@ -7,7 +7,7 @@ use common::Records;
 use maknae_agent::budget::ContextBudget;
 use maknae_agent::drive::Budget;
 use maknae_agent::halt::HaltSender;
-use maknae_agent::notice::{poll_notices, NOTICE_POLL_EVERY};
+use maknae_agent::notice::poll_notices;
 use maknae_agent::task_driver::{
     Clock, DriverConfig, DriverEvent, Ending, PersonaMode, ShutdownHandle, TaskDriver,
 };
@@ -632,41 +632,73 @@ struct Wiring {
 }
 
 #[derive(Default)]
-struct Tap(Mutex<Vec<(ChannelPlane, Written)>>);
+struct Tap(Mutex<TapLog>);
 
-type Written = Arc<Mutex<Vec<u8>>>;
+/// Each connection's plane, and every chunk written in the order it was written.
+#[derive(Default)]
+struct TapLog {
+    planes: Vec<ChannelPlane>,
+    chunks: Vec<(usize, Vec<u8>)>,
+}
 
-impl Tap {
-    fn open(&self, plane: ChannelPlane) -> Written {
-        let written = Arc::default();
-        self.0.lock().unwrap().push((plane, Arc::clone(&written)));
-        written
-    }
+struct Written {
+    tap: Arc<Tap>,
+    conn: usize,
+}
 
-    /// Each connection's plane and the task its first request cites.
-    async fn sent(&self) -> Vec<(ChannelPlane, Option<TaskId>)> {
-        let conns: Vec<_> = self
+impl Written {
+    fn record(&self, bytes: &[u8]) {
+        self.tap
             .0
             .lock()
             .unwrap()
-            .iter()
-            .map(|(plane, written)| (*plane, written.lock().unwrap().clone()))
-            .collect();
+            .chunks
+            .push((self.conn, bytes.to_vec()));
+    }
+}
+
+impl Tap {
+    fn open(self: &Arc<Self>, plane: ChannelPlane) -> Written {
+        let mut log = self.0.lock().unwrap();
+        log.planes.push(plane);
+        Written {
+            tap: Arc::clone(self),
+            conn: log.planes.len() - 1,
+        }
+    }
+
+    /// In the order each was written: every control poll, and each data connection's first
+    /// request with the task it cites.
+    async fn sent(&self) -> Vec<(ChannelPlane, Option<TaskId>)> {
+        let (planes, chunks) = {
+            let log = self.0.lock().unwrap();
+            (log.planes.clone(), log.chunks.clone())
+        };
         let caps = relay_caps();
+        let mut pending: Vec<Vec<u8>> = vec![Vec::new(); planes.len()];
+        let mut opened = vec![false; planes.len()];
         let mut sent = Vec::new();
-        for (plane, written) in conns {
-            let mut bytes = written.as_slice();
-            let task = match maknae_proto::read_frame_zeroizing(&mut bytes, &caps).await {
-                Err(_) => None,
-                Ok((_, body)) => match plane {
+        for (conn, chunk) in chunks {
+            pending[conn].extend_from_slice(&chunk);
+            loop {
+                let mut bytes = pending[conn].as_slice();
+                let Ok((_, body)) = maknae_proto::read_frame_zeroizing(&mut bytes, &caps).await
+                else {
+                    break;
+                };
+                let used = pending[conn].len() - bytes.len();
+                pending[conn].drain(..used);
+                let first = !std::mem::replace(&mut opened[conn], true);
+                let task = match planes[conn] {
+                    ChannelPlane::Data if !first => continue,
                     ChannelPlane::Data => maknae_proto::decode_request(&body).unwrap().task,
                     ChannelPlane::Control => {
                         maknae_proto::decode_control_request(&body).unwrap();
                         None
                     }
-                },
-            };
-            sent.push((plane, task));
+                };
+                sent.push((planes[conn], task));
+            }
         }
         sent
     }
@@ -743,7 +775,7 @@ impl tokio::io::AsyncWrite for Conn {
     ) -> Poll<std::io::Result<usize>> {
         let wrote = Pin::new(&mut self.stream).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &wrote {
-            self.tap.lock().unwrap().extend_from_slice(&buf[..*n]);
+            self.tap.record(&buf[..*n]);
         }
         wrote
     }
@@ -2168,7 +2200,7 @@ fn after(w: &World, from: usize) -> Vec<maknae_audit_append::AuditRecord> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tasker_stop_cuts_the_agents_step_within_one_poll_interval() {
+async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_tick() {
     let _one = ONE_DAEMON.lock().await;
     let w = world("notice-stop", HOBI_POLICY);
     let id = w.submit("sentinel-746-stopped-prompt").await;
@@ -2179,6 +2211,7 @@ async fn a_tasker_stop_cuts_the_agents_step_within_one_poll_interval() {
     let (d, p) = working_and_polled(&w, &model).await;
     assert_eq!(p.polls(), [Duration::ZERO]);
     assert!(d.endings().is_empty());
+    let asked = std::time::Instant::now();
     let stopped = w
         .ask(Verb::TaskStop {
             task: maknae_proto::TaskRef::from_id(&id),
@@ -2188,12 +2221,16 @@ async fn a_tasker_stop_cuts_the_agents_step_within_one_poll_interval() {
         matches!(stopped, RespResult::Ok(Payload::TaskAcknowledged(_))),
         "{stopped:?}"
     );
-    p.step();
     d.until("the stop ends the task", |d| !d.endings().is_empty())
         .await;
+    assert!(
+        asked.elapsed() < Duration::from_millis(w.cfg.read_timeout_ms),
+        "the stop waited {:?}, as long as the held session's idle end",
+        asked.elapsed()
+    );
     assert_eq!(d.endings(), [(Some(id), Ending::Gone)]);
     p.until_polls(2).await;
-    assert_eq!(p.polls(), [Duration::ZERO, NOTICE_POLL_EVERY]);
+    assert_eq!(p.polls(), [Duration::ZERO, Duration::ZERO]);
     drop(release);
     let next = w.submit("sentinel-746-next-prompt").await;
     d.until("the next task's report", |d| d.ended(&next)).await;
@@ -2326,10 +2363,8 @@ async fn a_stalled_loop_lapses_agent_lost_while_notice_polls_continue() {
         (rec.state, rec.close),
         (TaskState::Closed, Some(TaskClose::AgentLost))
     );
-    assert_eq!(p.polls().len(), 3);
+    p.until_polls(4).await;
     assert!(p.failures.lock().unwrap().is_empty());
-    assert!(d.endings().is_empty(), "the loop is stalled");
-    p.step();
     d.until("the lapse's Stop ends the task", |d| {
         !d.endings().is_empty()
     })
