@@ -2545,10 +2545,11 @@ A control session's `terminate` record names why it ended:
 | `displaced` | `permit` | A newer session of the same agent took its place, as after an agent restart. | Nothing. If it repeats every few seconds, two copies of the agent are running: stop one. |
 | `shutdown` | `permit` | `maknaed` stopped or drained. | Nothing. |
 | `disconnect` | `permit` | The agent closed the session, or `maknaed` closed it after refusing a poll or failing to read a frame; that poll's own record, just before, names why. | Nothing, unless the record before it is a `deny`. |
+| `stalled mid-frame` | `deny` | The agent sent part of a frame and then nothing for the idle window. | Check the agent process; a healthy agent never stops mid-frame. |
 | `revisit` | `permit` | The session reached its absolute lifetime ([Session checks](#session-checks)), so the agent reconnects on a fresh handshake. A held session normally ends this way, every few minutes. | Nothing. |
 | `leaf-expired` | `deny` | The agent's certificate expired. | Nothing, if a new session follows; otherwise check the agent's Vault login. |
 | `idle` | `deny` | A connection whose uid no longer maps to its agent sent nothing for `transport.read_timeout_ms`. It is never given the agent's session. | Check the agent's enrollment. |
-| `not-enrolled` | `deny` | The agent was unenrolled, or enrolled again under another uid. | Nothing, if that was intended. |
+| `not-enrolled` | `deny` | The agent was unenrolled, or enrolled again under another uid. A poll that arrived after the change is refused `agent <id> is no longer enrolled on uid <uid>` and releases no notice. | Nothing, if that was intended. |
 
 The kernel's own records are `event: task`, written by the boot, a reload or the sweeper, which runs at start, every 60 seconds and once more at stop:
 
@@ -2886,7 +2887,7 @@ No login session is required. A process of your own uid outside one, such as a p
 
 ### What the trail shows
 
-A session's records share its `session_id`.
+A session's records share its `session_id`. This table is the client channel's; the agents' control sessions end with their own reasons, listed under the agent control poll's records.
 
 | Record | `event` / `action` | `result` | `reason` |
 |---|---|---|---|
