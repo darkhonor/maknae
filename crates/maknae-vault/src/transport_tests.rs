@@ -910,6 +910,18 @@ mod accept_reject {
     }
 
     #[tokio::test]
+    async fn a_control_handshake_completes_under_a_p384_root_over_an_ml_dsa_87_intermediate() {
+        let p = control_pki_under(TestCa::root_on(&rcgen::PKCS_ECDSA_P384_SHA384));
+        let server = Server::serving("control-p384-root", ml(&p.int, KERNEL));
+        let client = control_client(&p, ml(&p.int, AGENT));
+        let got = server.attempt_control(&p.trust, client).await;
+        assert!(
+            matches!(&got, Ok(ChannelPeer::Agent { san, .. }) if san == AGENT),
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_data_listener_still_accepts_a_preferred_client() {
         let p = control_pki();
         let server = Server::serving("data-preferred", ml(&p.int, KERNEL));
@@ -939,8 +951,11 @@ struct ControlPki {
 }
 
 fn control_pki() -> ControlPki {
+    control_pki_under(TestCa::new(MLDSA87))
+}
+
+fn control_pki_under(root: TestCa) -> ControlPki {
     provider();
-    let root = TestCa::new(MLDSA87);
     let int = root.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
     let pin = root.pin_over(&int);
     let trust = ControlTrust::from_pin(&pin).unwrap();

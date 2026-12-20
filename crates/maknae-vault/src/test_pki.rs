@@ -20,9 +20,14 @@ pub type Years = (i32, i32);
 
 impl TestCa {
     pub fn new(alg: PlaneKey) -> Self {
+        Self::root_on(alg.rcgen_algorithm())
+    }
+
+    /// A self-signed root on any algorithm, plane key or not.
+    pub fn root_on(alg: &'static rcgen::SignatureAlgorithm) -> Self {
         let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let kp = rcgen::KeyPair::generate_for(alg.rcgen_algorithm()).unwrap();
+        let kp = rcgen::KeyPair::generate_for(alg).unwrap();
         let cert = params.self_signed(&kp).unwrap();
         TestCa {
             pem: cert.pem(),
