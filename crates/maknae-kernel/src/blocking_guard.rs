@@ -354,7 +354,10 @@ mod tests {
         finish.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while b.lock().await.in_flight() != 0 {
-            assert!(Instant::now() < deadline, "the cancelled caller kept its slot");
+            assert!(
+                Instant::now() < deadline,
+                "the cancelled caller kept its slot"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(b.lock().await.consecutive_timeouts, 0);
@@ -382,7 +385,10 @@ mod tests {
         let _ = caller.await;
         let deadline = Instant::now() + Duration::from_secs(5);
         while b.lock().await.in_flight() != 0 {
-            assert!(Instant::now() < deadline, "the cancelled caller kept its slot");
+            assert!(
+                Instant::now() < deadline,
+                "the cancelled caller kept its slot"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(b.lock().await.consecutive_timeouts, 1);

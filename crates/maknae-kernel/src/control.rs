@@ -18,7 +18,7 @@ use maknae_security::{finalize, Authorizer, Decision};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
-use crate::authz::{admission_facts, revalidate, DenyCause, Ending, Revalidation};
+use crate::authz::{admission_facts, ending_reason, revalidate, DenyCause, Ending, Revalidation};
 use crate::blocking_guard::BlockingBreaker;
 use crate::handler::{
     build_control_request, control_reply, discharge_plan, may_respond, ControlOutcome,
@@ -333,10 +333,13 @@ enum Phase {
 
 type Framed = Result<Option<(FrameClass, maknae_io::Zeroizing<Vec<u8>>)>, ProtoFrameError>;
 
+const NOT_WRITTEN: &str = "delivery failed: response not written";
+
 async fn undelivered<E: AuditEmit + Send + Sync, P>(
     session: &SessionRecord,
     ctx: &ControlCtx<'_, E, P>,
     out: Outgoing,
+    why: &str,
 ) {
     let (Ok(notices), Some((user, role))) = (out.result, out.undelivered) else {
         return;
@@ -348,11 +351,7 @@ async fn undelivered<E: AuditEmit + Send + Sync, P>(
         user.as_deref(),
         role,
         (session.session_id, session.seq.next()),
-        (
-            "permit",
-            "delivery failed: response not written",
-            "undelivered",
-        ),
+        ("permit", why, "undelivered"),
         &notices,
         ctx.au3_1,
     );
@@ -455,6 +454,20 @@ where
         ctx.timeout,
     )
     .await;
+    if let Some(ending) = session.expiry() {
+        record_ending(
+            ctx.emit,
+            (host, socket),
+            (session, user.as_deref()),
+            ctx.peer_uri,
+            action,
+            &ending,
+            au3_1,
+        )
+        .await;
+        session.end(end_as(seated, ending));
+        return Flow::End;
+    }
     let enrolled_now = agents.view.agent_uid(agent) == Some(uid);
     let reply = control_reply(&outcome, enrolled_now);
     let role = outcome_role(&outcome);
@@ -488,10 +501,17 @@ where
             if !may_respond(emit_or_report(ctx.emit, &rec, action, uid, session_id).await) {
                 return Flow::End;
             }
-            Outgoing {
+            let handed = Outgoing {
                 result: Ok(notices),
                 undelivered: Some((user.clone(), role)),
+            };
+            if let Some(ending) = session.expiry() {
+                let why = format!("delivery withheld: {}", ending_reason(&ending));
+                undelivered(session, ctx, handed, &why).await;
+                session.end(end_as(seated, ending));
+                return Flow::End;
             }
+            handed
         }
         ControlReply::Unauthorized => {
             let rec = record("deny", "unauthorized", &[]);
@@ -519,7 +539,7 @@ where
     match out.send(handed).await {
         Ok(()) => flow,
         Err(mpsc::error::SendError(handed)) => {
-            undelivered(session, ctx, handed).await;
+            undelivered(session, ctx, handed, NOT_WRITTEN).await;
             Flow::End
         }
     }
@@ -647,14 +667,21 @@ async fn closed(phase: &mut watch::Receiver<Phase>, at: impl Fn(Phase) -> bool) 
     }
 }
 
+/// Whether the lifeline ended it, rather than the phase.
 async fn halted(
     phase: &mut watch::Receiver<Phase>,
     at: impl Fn(Phase) -> bool,
     ends: &mut Lifeline,
-) {
+) -> bool {
     tokio::select! {
-        () = closed(phase, at) => {}
-        () = ends.ended() => {}
+        () = closed(phase, at) => false,
+        () = ends.ended() => true,
+    }
+}
+
+fn halt(session: &SessionRecord, stopped: bool) {
+    if stopped {
+        session.end(Ending::Shutdown);
     }
 }
 
@@ -690,7 +717,7 @@ async fn read_frames<R: AsyncRead + Unpin>(
     loop {
         let next = tokio::select! {
             biased;
-            () = halted(&mut phase, |p| p != Phase::Open, &mut ends) => return,
+            _ = halted(&mut phase, |p| p != Phase::Open, &mut ends) => return,
             next = maknae_proto::read_next_frame_zeroizing(r, &caps) => next,
         };
         r.mid.store(false, Ordering::SeqCst);
@@ -882,7 +909,10 @@ async fn write_frames<W, E, P>(
         if std::mem::take(&mut ring) {
             let still = tokio::select! {
                 biased;
-                () = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => break,
+                stopped = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => {
+                    halt(session, stopped);
+                    break;
+                }
                 still = seated_on(session, ctx.gate, ctx.agents) => still,
             };
             if let Err((_, ending)) = still {
@@ -891,7 +921,10 @@ async fn write_frames<W, E, P>(
             }
             let written = tokio::select! {
                 biased;
-                () = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => break,
+                stopped = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => {
+                    halt(session, stopped);
+                    break;
+                }
                 written = write_down(w, ctx.cfg, &ControlDown::Ring) => written,
             };
             if !written {
@@ -901,7 +934,10 @@ async fn write_frames<W, E, P>(
         }
         tokio::select! {
             biased;
-            () = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => break,
+            stopped = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => {
+                halt(session, stopped);
+                break;
+            }
             rung = rings.changed() => match rung {
                 Ok(()) => ring = true,
                 Err(_) => {
@@ -917,11 +953,14 @@ async fn write_frames<W, E, P>(
                     });
                     let written = tokio::select! {
                         biased;
-                        () = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => false,
+                        stopped = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => {
+                            halt(session, stopped);
+                            false
+                        }
                         written = write_down(w, ctx.cfg, &down) => written,
                     };
                     if !written {
-                        undelivered(session, ctx, next).await;
+                        undelivered(session, ctx, next, NOT_WRITTEN).await;
                         break;
                     }
                 }
@@ -932,7 +971,7 @@ async fn write_frames<W, E, P>(
     phase.send_replace(Phase::Closed);
     out.close();
     while let Ok(next) = out.try_recv() {
-        undelivered(session, ctx, next).await;
+        undelivered(session, ctx, next, NOT_WRITTEN).await;
     }
 }
 

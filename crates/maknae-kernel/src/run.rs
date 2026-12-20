@@ -30891,8 +30891,12 @@ mod agent_listener_tests {
 
     const HOBI_UID: u32 = 2001;
 
+    /// Records every append; the next permitted poll's append takes `1` ms when set.
     #[derive(Default)]
-    struct Recorder(std::sync::Mutex<Vec<AuditRecord>>);
+    struct Recorder(
+        std::sync::Mutex<Vec<AuditRecord>>,
+        std::sync::atomic::AtomicU64,
+    );
 
     impl Recorder {
         fn records(&self) -> Vec<AuditRecord> {
@@ -30906,7 +30910,16 @@ mod agent_listener_tests {
             record: &AuditRecord,
         ) -> impl Future<Output = Result<(), maknae_audit_append::AuditError>> + Send {
             self.0.lock().unwrap().push(record.clone());
-            async { Ok(()) }
+            let poll = record.subject.control_op.is_some() && record.outcome.result == "permit";
+            let hold = if poll {
+                self.1.swap(0, AtomicOrdering::SeqCst)
+            } else {
+                0
+            };
+            async move {
+                tokio::time::sleep(Duration::from_millis(hold)).await;
+                Ok(())
+            }
         }
     }
 
@@ -32761,6 +32774,50 @@ mod agent_listener_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_during_a_poll_ends_the_session_as_a_shutdown() {
+        let fx = enrolled_hobi("control-drain-poll").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let (drain, drained) = tokio::sync::watch::channel(Drain::Serving);
+        let lookups = Arc::new(HeldLookups::default());
+        let gate = Arc::new(FactsGate {
+            facts: Arc::clone(&lookups) as _,
+            breaker: Arc::default(),
+            bound: Duration::from_secs(10),
+        });
+        let agents = admission(&fx);
+        let transport = maknae_config::transport_from_section(None).unwrap();
+        let run = draining(
+            &fx,
+            &emit,
+            (door, gate),
+            agents.clone(),
+            (4, transport, Duration::MAX),
+            drained,
+        );
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        until("seated", || agents.control.sessions.seated().len() == 1).await;
+        lookups.armed.store(1, AtomicOrdering::SeqCst);
+        send_poll(&mut hobi).await;
+        until("the poll's lookup is held", || {
+            lookups.in_flight.load(AtomicOrdering::SeqCst) == 1
+        })
+        .await;
+        drain.send_replace(Drain::Begun);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        lookups.released.store(true, AtomicOrdering::SeqCst);
+        until("the session has ended", || endings(&emit).len() == 1).await;
+        stop_listening(run).await;
+        assert_eq!(
+            endings(&emit)
+                .into_iter()
+                .map(|(_, why)| why)
+                .collect::<Vec<_>>(),
+            [ending_reason(&Ending::Shutdown).into_owned()]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_held_session_ends_promptly_on_a_drain_with_its_termination_record() {
         let fx = enrolled_hobi("control-drain").await;
         let emit = Arc::new(Recorder::default());
@@ -33041,6 +33098,103 @@ mod agent_listener_tests {
             [
                 own("request", "lifetime", "deny"),
                 own("session", "revisit", "permit")
+            ]
+        );
+    }
+
+    fn polls_and_endings(emit: &Recorder) -> Vec<(String, String, String, usize)> {
+        control_records(emit)
+            .into_iter()
+            .filter(|r| r.event != "connection")
+            .map(|r| (r.event, r.outcome.reason, r.outcome.result, r.notices.len()))
+            .collect()
+    }
+
+    fn row(
+        event: &str,
+        why: &str,
+        result: &str,
+        notices: usize,
+    ) -> (String, String, String, usize) {
+        (event.into(), why.into(), result.into(), notices)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_poll_decided_across_the_visit_lifetime_releases_nothing() {
+        let fx = enrolled_hobi("control-lifetime-decide").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let agents = admission(&fx);
+        let lifetime = Duration::from_secs(2);
+        let transport = maknae_config::transport_from_section(None).unwrap();
+        let run = holding(&fx, &emit, door, agents.clone(), (4, transport, lifetime));
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        until("seated", || agents.control.sessions.seated().len() == 1).await;
+        stopped_for_hobi(&fx);
+        assert_eq!(
+            next_down(&mut hobi).await,
+            Some(maknae_proto::ControlDown::Ring)
+        );
+        let (held_tx, held) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel::<()>();
+        let pdp = Arc::clone(&fx.reloader.authorizer);
+        let holder = std::thread::spawn(move || {
+            let turn = loop {
+                if let Some(turn) = pdp.baseline().live_turn().try_take() {
+                    break turn;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            held_tx.send(()).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(8));
+            drop(turn);
+        });
+        held.recv_timeout(Duration::from_secs(5)).unwrap();
+        send_poll(&mut hobi).await;
+        tokio::time::sleep(lifetime + Duration::from_millis(500)).await;
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(next_down(&mut hobi).await, None);
+        until("the session has ended", || endings(&emit).len() == 1).await;
+        stop_listening(run).await;
+        assert_eq!(
+            polls_and_endings(&emit),
+            [
+                row("request", "lifetime", "deny", 0),
+                row("session", "revisit", "permit", 0)
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_poll_whose_record_lands_after_the_leaf_expires_releases_nothing() {
+        let fx = enrolled_hobi("control-leaf-append").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let agents = admission(&fx);
+        let run = held_by_default(&fx, &emit, door, agents.clone());
+        let leaf = Duration::from_secs(3);
+        let mut hobi = knock.with(leaf_of("hobi", leaf), HOBI_UID, 1 << 16);
+        until("seated", || agents.control.sessions.seated().len() == 1).await;
+        stopped_for_hobi(&fx);
+        assert_eq!(
+            next_down(&mut hobi).await,
+            Some(maknae_proto::ControlDown::Ring)
+        );
+        emit.1.store(
+            (leaf + Duration::from_millis(500)).as_millis() as u64,
+            AtomicOrdering::SeqCst,
+        );
+        send_poll(&mut hobi).await;
+        assert_eq!(next_down(&mut hobi).await, None);
+        until("the session has ended", || endings(&emit).len() == 1).await;
+        stop_listening(run).await;
+        assert_eq!(
+            polls_and_endings(&emit),
+            [
+                row("request", "authorized", "permit", 1),
+                row("request", "delivery withheld: leaf-expired", "permit", 1),
+                row("session", "leaf-expired", "deny", 0)
             ]
         );
     }
