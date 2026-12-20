@@ -190,6 +190,18 @@ fn outcome_role(outcome: &ControlOutcome) -> Option<&'static str> {
     }
 }
 
+fn permitted(outcome: &ControlOutcome) -> bool {
+    match outcome {
+        ControlOutcome::Decided { verdict, .. } => match verdict {
+            maknae_security::Verdict::Permit { .. } => true,
+            maknae_security::Verdict::Deny { .. }
+            | maknae_security::Verdict::NotApplicable { .. }
+            | maknae_security::Verdict::Indeterminate => false,
+        },
+        ControlOutcome::Unavailable { .. } => false,
+    }
+}
+
 fn refusal_posture(outcome: &ControlOutcome) -> &'static str {
     match outcome {
         ControlOutcome::Unavailable { .. } => "unavailable",
@@ -435,7 +447,13 @@ where
     let enrolled_now = agents.view.agent_uid(agent) == Some(uid);
     let reply = control_reply(&outcome, enrolled_now);
     let role = outcome_role(&outcome);
-    let reason = outcome_reason(&outcome);
+    let moved = !enrolled_now && permitted(&outcome);
+    let reason = if moved {
+        session.end(Ending::Denied(DenyCause::NotEnrolled));
+        format!("agent {} is no longer enrolled on uid {uid}", agent.as_str())
+    } else {
+        outcome_reason(&outcome)
+    };
     let record = |result, posture, notices: &[Notice<AgentNotice>]| {
         poll_record(
             (host, socket),

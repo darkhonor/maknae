@@ -911,7 +911,7 @@ pub(crate) enum ControlReply {
 }
 
 /// `Unauthorized` only for a refusal the agent must act on: it is contained, or it is no
-/// longer enrolled as the uid its leaf was admitted under.
+/// longer enrolled as the uid its leaf was admitted under, which a permit does not override.
 pub(crate) fn control_reply(outcome: &ControlOutcome, enrolled_now: bool) -> ControlReply {
     use maknae_security::Verdict;
     let (verdict, role) = match outcome {
@@ -919,6 +919,7 @@ pub(crate) fn control_reply(outcome: &ControlOutcome, enrolled_now: bool) -> Con
         ControlOutcome::Decided { verdict, role } => (verdict, *role),
     };
     match verdict {
+        Verdict::Permit { .. } if !enrolled_now => ControlReply::Unauthorized,
         Verdict::Permit { obligations } => match discharge_plan(obligations) {
             Ok(()) => ControlReply::Notices,
             Err(_) => ControlReply::None,
@@ -1150,20 +1151,23 @@ mod tests {
                 );
             }
         }
-        for enrolled in [true, false] {
+        for (enrolled, released, unhonorable) in [
+            (true, ControlReply::Notices, ControlReply::None),
+            (false, ControlReply::Unauthorized, ControlReply::Unauthorized),
+        ] {
             let audit = Verdict::Permit {
                 obligations: vec![ob("audit")],
             };
             assert_eq!(
                 control_reply(&decided(audit, Some("user")), enrolled),
-                ControlReply::Notices
+                released
             );
             let notify = Verdict::Permit {
                 obligations: vec![ob("notify")],
             };
             assert_eq!(
                 control_reply(&decided(notify, Some("user")), enrolled),
-                ControlReply::None
+                unhonorable
             );
             assert_eq!(
                 control_reply(&decided(deny(), Some("adversary")), enrolled),

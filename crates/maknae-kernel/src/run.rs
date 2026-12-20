@@ -32520,6 +32520,48 @@ mod agent_listener_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_permitted_poll_after_the_view_moves_releases_nothing() {
+        let fx = enrolled_hobi("control-poll-moved").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let switch = Arc::new(Switch(std::sync::atomic::AtomicBool::new(false)));
+        let agents = AgentAdmission {
+            view: Arc::clone(&switch) as _,
+            ..admission(&fx)
+        };
+        let run = held_by_default(&fx, &emit, door, agents.clone());
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        stopped_for_hobi(&fx);
+        assert_eq!(
+            next_down(&mut hobi).await,
+            Some(maknae_proto::ControlDown::Ring)
+        );
+        switch.0.store(true, AtomicOrdering::SeqCst);
+        let refused = poll_on(&mut hobi).await.unwrap_err();
+        assert_eq!(refused.code, maknae_proto::ProtoErrCode::Unauthorized);
+        assert_eq!(next_down(&mut hobi).await, None);
+        stop_listening(run).await;
+        let polls: Vec<_> = control_records(&emit)
+            .into_iter()
+            .filter(|r| r.event == "request")
+            .collect();
+        let last = polls.last().unwrap();
+        assert_eq!(
+            (&*last.outcome.result, &*last.outcome.reason),
+            ("deny", "agent hobi is no longer enrolled on uid 2001")
+        );
+        assert!(last.notices.is_empty(), "{:?}", last.notices);
+        assert_eq!(
+            endings(&emit)
+                .into_iter()
+                .map(|(_, why)| why)
+                .collect::<Vec<_>>(),
+            [ending_reason(&Ending::Denied(crate::authz::DenyCause::NotEnrolled)).into_owned()]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unenrolling_closes_an_idle_session() {
         let fx = enrolled_hobi("control-unenroll-idle").await;
         let emit = Arc::new(Recorder::default());
