@@ -3955,7 +3955,7 @@ mod tests {
 
     fn signer() -> &'static LeafSigner {
         static SIGNER: std::sync::OnceLock<LeafSigner> = std::sync::OnceLock::new();
-        SIGNER.get_or_init(|| LeafSigner::new(PlaneKey::EcdsaP384Sha384))
+        SIGNER.get_or_init(|| LeafSigner::new(PlaneKey::MlDsa87))
     }
 
     #[test]
@@ -4067,7 +4067,7 @@ mod tests {
 
     #[test]
     fn resign_if_stale_refuses_another_agents_or_uids_task_before_signing() {
-        let signing = LeafSigner::new(PlaneKey::EcdsaP384Sha384);
+        let signing = LeafSigner::new(PlaneKey::MlDsa87);
         let store = Arc::new(TaskStore::new());
         let v = view(&[("hobi", HOBI), ("jin", JIN)]);
         let hobis = store
@@ -4152,7 +4152,7 @@ mod tests {
 
     #[test]
     fn resign_if_stale_keeps_a_current_addendum_when_only_its_task_is_stale() {
-        let signing = LeafSigner::new(PlaneKey::EcdsaP384Sha384);
+        let signing = LeafSigner::new(PlaneKey::MlDsa87);
         let store = Arc::new(TaskStore::new());
         let task_id = hobi_task(&store, &signing);
         signing.rotate();
@@ -4172,7 +4172,7 @@ mod tests {
 
     #[test]
     fn resign_if_stale_re_signs_a_stale_addendum_with_its_task() {
-        let signing = LeafSigner::new(PlaneKey::EcdsaP384Sha384);
+        let signing = LeafSigner::new(PlaneKey::MlDsa87);
         let store = Arc::new(TaskStore::new());
         let task_id = hobi_task(&store, &signing);
         let added = one_binding_addendum(task_id);
@@ -4213,7 +4213,7 @@ mod tests {
 
     #[test]
     fn resign_if_stale_leaves_a_task_replaced_or_withdrawn_while_it_signed() {
-        let signing = LeafSigner::new(PlaneKey::EcdsaP384Sha384);
+        let signing = LeafSigner::new(PlaneKey::MlDsa87);
         let store = Arc::new(TaskStore::new());
         let v = view(&[("hobi", HOBI)]);
         let old = store
@@ -7609,7 +7609,7 @@ mod tests {
     fn a_queue_that_changes_during_a_claim_sets_no_back_off() {
         let (_blobs, store) = mem();
         let hobi = id("hobi");
-        let signing = LeafSigner::new(PlaneKey::EcdsaP384Sha384);
+        let signing = LeafSigner::new(PlaneKey::MlDsa87);
         let mut task = TaskObject::for_test("hobi", 1000);
         task.tasker = Tasker::Uid(1000);
         let task = store
@@ -7850,7 +7850,7 @@ mod tests {
     fn a_claim_under_a_rotated_leaf_is_signed_again_or_hands_out_nothing() {
         let (blobs, clock, store) = clocked();
         let hobi = id("hobi");
-        let signing = LeafSigner::new(PlaneKey::EcdsaP384Sha384);
+        let signing = LeafSigner::new(PlaneKey::MlDsa87);
         let mut task = TaskObject::for_test("hobi", 1000);
         task.tasker = Tasker::Uid(1000);
         let task = store
@@ -8074,7 +8074,7 @@ mod tests {
     fn a_hand_out_the_store_refuses_is_held_back_one_second_doubling_to_sixty() {
         let (blobs, clock, store) = clocked();
         let hobi = id("hobi");
-        let signing = LeafSigner::new(PlaneKey::EcdsaP384Sha384);
+        let signing = LeafSigner::new(PlaneKey::MlDsa87);
         let mut task = TaskObject::for_test("hobi", 1000);
         task.tasker = Tasker::Uid(1000);
         let task = store
@@ -10393,7 +10393,9 @@ mod tests {
         };
         file(
             "maknae.yaml",
-            &format!("core:\n  deployment_id: dev-01\nvault:\n  addr: {addr}\n  plane_key: ecdsa-p384-sha384\n"),
+            &format!(
+                "core:\n  deployment_id: dev-01\nvault:\n  addr: {addr}\n  plane_key: ml-dsa-87\n"
+            ),
         );
         file("tls/maknae-root-ca.crt", &root);
         file("tls/maknae-int-ca.crt", &int);

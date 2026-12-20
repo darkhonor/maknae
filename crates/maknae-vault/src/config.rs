@@ -544,10 +544,7 @@ mod tests {
             );
         }
         assert_eq!(
-            sign_refusal_detail(
-                "Vault returned 403: permission denied",
-                PlaneKey::EcdsaP384Sha384
-            ),
+            sign_refusal_detail("Vault returned 403: permission denied", PlaneKey::MlDsa87),
             "Vault returned 403: permission denied"
         );
     }
@@ -569,13 +566,14 @@ mod tests {
     }
 
     #[test]
-    fn the_short_names_are_refused_with_the_valid_list() {
-        for old in ["p384", "p521"] {
+    fn the_ecdsa_and_short_names_are_refused_naming_only_ml_dsa_87() {
+        for old in ["p384", "p521", "ecdsa-p384-sha384", "ecdsa-p521-sha512"] {
             match plane_key_of(&format!("  plane_key: {old}\n")) {
                 Err(e @ VaultError::InvalidPlaneKey(_)) => {
                     let m = e.to_string();
                     assert!(
-                        m.contains("ecdsa-p384-sha384") && m.contains("ml-dsa-87"),
+                        m.ends_with("is not one of ml-dsa-87")
+                            && !m.contains("is not one of ecdsa"),
                         "{m}"
                     );
                 }
@@ -593,8 +591,7 @@ mod tests {
             Err(e @ VaultError::InvalidPlaneKey(_)) => {
                 let m = e.to_string();
                 assert!(
-                    m.contains("p256")
-                        && m.contains("ml-dsa-87, ecdsa-p384-sha384, ecdsa-p521-sha512"),
+                    m.contains("p256") && m.ends_with("is not one of ml-dsa-87"),
                     "{m}"
                 );
             }

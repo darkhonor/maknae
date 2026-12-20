@@ -1235,8 +1235,8 @@ async fn an_addendum_is_sealed_signed_and_handed_to_the_agent_that_verifies_it()
     use maknae_crypto::plane_key::PlaneKey;
     const LAB: &str = "lab.sentinel-168c.example";
     let mut w = world("add-bound", "user", true);
-    let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::EcdsaP384Sha384);
-    w.agents.signer = Arc::new(CaSigner(ca.kernel(PlaneKey::EcdsaP384Sha384, None)));
+    let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+    w.agents.signer = Arc::new(CaSigner(ca.kernel(PlaneKey::MlDsa87, None)));
     w.forges = maknae_config::forges_from_section(Some(
         &maknae_config::load_str(&format!(
             "- {{ name: sentinel-168c-lab, kind: git, host: {LAB}, provider: gitlab }}\n"

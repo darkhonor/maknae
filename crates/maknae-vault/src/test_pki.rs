@@ -62,6 +62,17 @@ impl TestCa {
         )
     }
 
+    pub fn kernel_leaf_der_with_key(&self, alg: &'static rcgen::SignatureAlgorithm) -> Vec<u8> {
+        let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
+        p.distinguished_name = rcgen::DistinguishedName::new();
+        p.subject_alt_names = vec![rcgen::SanType::URI(
+            Plane::Kernel.uri_san(TRUST_DOMAIN).try_into().unwrap(),
+        )];
+        let kp = rcgen::KeyPair::generate_for(alg).unwrap();
+        let issuer = rcgen::Issuer::from_params(&self.params, &self.kp);
+        p.signed_by(&kp, &issuer).unwrap().der().to_vec()
+    }
+
     pub fn kernel(&self, alg: PlaneKey, years: Option<Years>) -> PlaneIdentity {
         self.leaf(&Plane::Kernel.uri_san(TRUST_DOMAIN), alg, years)
     }
@@ -83,7 +94,7 @@ mod tests {
 
     #[test]
     fn the_pem_is_the_ca_certificate() {
-        let ca = TestCa::new(PlaneKey::EcdsaP384Sha384);
+        let ca = TestCa::new(PlaneKey::MlDsa87);
         let der = CertificateDer::from_pem_slice(ca.pem().as_bytes()).unwrap();
         assert_eq!(der.as_ref(), ca.der.as_slice());
     }

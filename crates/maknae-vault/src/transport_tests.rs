@@ -29,11 +29,10 @@ impl Ca {
         rcgen::Issuer::from_params(&self.params, &self.kp)
     }
 }
-const P384: PlaneKey = PlaneKey::EcdsaP384Sha384;
 const MLDSA87: PlaneKey = PlaneKey::MlDsa87;
 
 fn mk_ca() -> Ca {
-    mk_ca_with(P384)
+    mk_ca_with(MLDSA87)
 }
 fn mk_ca_with(alg: PlaneKey) -> Ca {
     let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
@@ -49,7 +48,7 @@ fn mk_ca_with(alg: PlaneKey) -> Ca {
 
 /// Returns (chain=[leaf, ca], leaf_key_der). `expired=true` → not_after in the past.
 fn mk_leaf(ca: &Ca, uri: &str, expired: bool) -> (Vec<CertificateDer<'static>>, Vec<u8>) {
-    mk_leaf_with(ca, uri, expired, P384)
+    mk_leaf_with(ca, uri, expired, MLDSA87)
 }
 fn mk_leaf_with(
     ca: &Ca,
@@ -77,7 +76,7 @@ fn mk_leaf_with(
 
 /// A leaf carrying the plane URI PLUS a rogue DNS SAN (defense-in-depth negative).
 fn mk_leaf_extra_san(ca: &Ca, uri: &str) -> (Vec<CertificateDer<'static>>, Vec<u8>) {
-    mk_leaf_extra_san_with(ca, uri, P384)
+    mk_leaf_extra_san_with(ca, uri, MLDSA87)
 }
 fn mk_leaf_extra_san_with(
     ca: &Ca,
@@ -103,7 +102,7 @@ fn mk_leaf_extra_san_with(
 
 /// A real intermediate CA signed by `root` (for the root-only-anchor topology test).
 fn mk_intermediate(root: &Ca) -> Ca {
-    mk_intermediate_with(root, P384)
+    mk_intermediate_with(root, MLDSA87)
 }
 fn mk_intermediate_with(root: &Ca, alg: PlaneKey) -> Ca {
     let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
@@ -1285,32 +1284,6 @@ mod plane_key_algorithms {
                 "cli's CertificateVerify"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn a_p384_root_over_an_ml_dsa_87_intermediate_and_leaves_completes() {
-        provider();
-        let root = mk_ca_with(P384);
-        let int = mk_intermediate_with(&root, MLDSA87);
-        let cab = CaBundle {
-            root_der: root.der.clone(),
-            int_der: int.der.clone(),
-        };
-        let seen = mutual_tls(
-            &cab,
-            mk_leaf_with(&int, "spiffe://d/plane/kernel", false, MLDSA87),
-            mk_leaf_with(&int, "spiffe://d/plane/cli", false, MLDSA87),
-        )
-        .await
-        .expect("mixed chain");
-        assert_eq!(
-            *seen.by_client.lock().unwrap(),
-            vec![SignatureScheme::ML_DSA_87]
-        );
-        assert_eq!(
-            *seen.by_server.lock().unwrap(),
-            vec![SignatureScheme::ML_DSA_87]
-        );
     }
 
     #[tokio::test]

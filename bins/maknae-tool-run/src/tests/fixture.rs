@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::{mpsc, Mutex, PoisonError};
 
 pub(crate) const DOMAIN: &str = "sentinel-845-runner";
-pub(crate) const KEY: PlaneKey = PlaneKey::EcdsaP384Sha384;
+pub(crate) const KEY: PlaneKey = PlaneKey::MlDsa87;
 pub(crate) const ANN: u32 = 4_100_000_101;
 pub(crate) const BOB: u32 = 4_100_000_102;
 

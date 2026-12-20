@@ -1134,7 +1134,7 @@ cfg_fixture() { # <manifest> [extra-transport-field] [extra-disclosable-entry] [
   mkdir -p "$fixture/ci/gates" "$fixture/crates/maknae-config/src" \
            "$fixture/crates/maknae-vault/src" "$fixture/crates/maknae-kernel/src" \
            "$fixture/crates/maknae-proto/src" "$fixture/crates/maknae-crypto/src"
-  printf 'pub enum PlaneKey {\n    MlDsa87,\n    EcdsaP384Sha384,\n    EcdsaP521Sha512,\n}\n' > "$fixture/crates/maknae-crypto/src/plane_key.rs"
+  printf 'pub enum PlaneKey {\n    MlDsa87,\n}\n' > "$fixture/crates/maknae-crypto/src/plane_key.rs"
   # `StatusView` is the second disclosure surface (admin.status returns it
   # whole); the gate's SURFACE table names it, so a fixture needs it too.
   cat > "$fixture/crates/maknae-proto/src/wire.rs" <<FIX

@@ -63,7 +63,7 @@ mod tests {
     use maknae_proto::WireAttr;
     use std::collections::BTreeMap;
 
-    const KEY: PlaneKey = PlaneKey::EcdsaP384Sha384;
+    const KEY: PlaneKey = PlaneKey::MlDsa87;
 
     fn str_(v: &str) -> WireAttr {
         WireAttr::Str(v.to_string())
@@ -239,9 +239,11 @@ mod tests {
         let mut unknown = signed.clone();
         unknown.signature.as_mut().unwrap().alg = "ed25519".into();
         assert_eq!(verify(&ca, &unknown), Err(LaunchSignatureError::Algorithm));
-        let other = PlaneKey::ALL.into_iter().find(|k| *k != KEY).unwrap();
         let mut mismatched = signed.clone();
-        mismatched.signature.as_mut().unwrap().alg = other.as_str().into();
+        mismatched.signature.as_mut().unwrap().leaf = maknae_proto::Bytes(
+            ca.kernel_leaf_der_with_key(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384)
+                .into(),
+        );
         assert_eq!(
             verify(&ca, &mismatched),
             Err(LaunchSignatureError::KeyMismatch)
