@@ -64,7 +64,10 @@ where
     )
     .await
     .map_err(|_| PollFailure::Handshake)?
-    .map_err(|_| PollFailure::Dial)?;
+    .map_err(|e| match e {
+        maknae_vault::VaultError::PeerCertificate(_) => PollFailure::PeerCertificate,
+        _ => PollFailure::Dial,
+    })?;
     let (reader, writer) = tokio::io::split(stream);
     let (tx, downs) = mpsc::channel(2);
     Ok(Session {
@@ -206,6 +209,7 @@ mod tests {
     enum Dialled {
         Served(Reply),
         Refused,
+        OffProfile,
         NeverConnects,
         NeverReads,
         Gone,
@@ -243,6 +247,11 @@ mod tests {
                         path: "control.sock".into(),
                         source: std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
                     }))) as Connecting
+                }
+                Some(Dialled::OffProfile) => {
+                    return Box::pin(std::future::ready(Err(VaultError::PeerCertificate(
+                        "outside cnsa2".into(),
+                    ))))
                 }
                 Some(Dialled::NeverConnects) => return Box::pin(std::future::pending()),
                 Some(Dialled::NeverReads) => {
@@ -438,6 +447,15 @@ mod tests {
     async fn a_dial_failure_is_a_dial_failure() {
         let mut l = link(FakeControl::new(Dialled::Refused));
         assert_eq!(l.notice_poll().await, PollAnswer::Failed(PollFailure::Dial));
+    }
+
+    #[tokio::test]
+    async fn a_kernel_chain_outside_the_control_profile_is_its_own_failure() {
+        let mut l = link(FakeControl::new(Dialled::OffProfile));
+        assert_eq!(
+            l.notice_poll().await,
+            PollAnswer::Failed(PollFailure::PeerCertificate)
+        );
     }
 
     #[tokio::test(start_paused = true)]

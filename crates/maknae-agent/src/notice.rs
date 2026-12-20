@@ -15,6 +15,7 @@ pub const NOTICE_POLL_EVERY: Duration = maknae_proto::CONTROL_POLL_EVERY;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PollFailure {
     Dial,
+    PeerCertificate,
     Handshake,
     Timeout,
     Write,
@@ -26,6 +27,7 @@ impl PollFailure {
     pub fn class(&self) -> &'static str {
         match self {
             PollFailure::Dial => "dial",
+            PollFailure::PeerCertificate => "peer-certificate",
             PollFailure::Handshake => "handshake",
             PollFailure::Timeout => "timeout",
             PollFailure::Write => "write",
@@ -332,6 +334,7 @@ mod tests {
     fn a_failed_poll_halts_nothing_and_polls_again_next_tick() {
         let failures = [
             PollFailure::Dial,
+            PollFailure::PeerCertificate,
             PollFailure::Handshake,
             PollFailure::Timeout,
             PollFailure::Write,
