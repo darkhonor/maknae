@@ -33120,6 +33120,67 @@ mod agent_listener_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_the_writer_takes_after_the_expiry_is_withheld() {
+        use tokio::io::AsyncReadExt;
+        let fx = enrolled_hobi("control-writer-expiry").await;
+        let emit = Arc::new(Recorder::default());
+        let agents = admission(&fx);
+        stopped_for_hobi(&fx);
+        let notices = fx.reloader.tasks.notices_for(&hobi());
+        assert_eq!(notices.len(), 1);
+        let session = crate::session::SessionRecord::for_test(HOBI_UID, None)
+            .with_lifetime(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        let gate = agent_gate(Arc::default());
+        let cfg = maknae_config::transport_from_section(None).unwrap();
+        let ctx = crate::control::ControlCtx {
+            emit: &emit,
+            host: "h",
+            socket: "s",
+            peer_uri: None,
+            gate: &gate,
+            cfg: &cfg,
+            au3_1: &serde_json::Value::Null,
+            authorizer: &fx.reloader.authorizer,
+            live: fx.live_config(),
+            timeout: Duration::from_secs(5),
+            agents: &agents,
+        };
+        let (mut client, mut server) = tokio::io::duplex(1 << 16);
+        crate::control::write_reply_for_test(&mut server, &session, &ctx, notices).await;
+        drop(server);
+        let mut written = Vec::new();
+        client.read_to_end(&mut written).await.unwrap();
+        assert!(
+            written.is_empty(),
+            "{} bytes left after the expiry",
+            written.len()
+        );
+        let records: Vec<_> = emit
+            .records()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.outcome.result,
+                    r.outcome.reason,
+                    r.outcome.posture,
+                    r.notices.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            records,
+            [(
+                "permit".to_string(),
+                "delivery withheld: lifetime".to_string(),
+                "undelivered".to_string(),
+                1
+            )]
+        );
+        assert_eq!(session.ending(), Ending::Revisit);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_poll_decided_across_the_visit_lifetime_releases_nothing() {
         let fx = enrolled_hobi("control-lifetime-decide").await;
         let emit = Arc::new(Recorder::default());

@@ -313,6 +313,12 @@ impl SessionRecord {
         self.session_id = session_id;
         self
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_lifetime(mut self, lifetime: Duration) -> Self {
+        self.lifetime = lifetime;
+        self
+    }
 }
 
 #[cfg(test)]

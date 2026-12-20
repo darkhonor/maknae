@@ -892,6 +892,39 @@ async fn read_failed<E: AuditEmit + Send + Sync, P>(
 
 /// The session's one writer: at most one pending `Ring`, written ahead of any queued
 /// reply and only to a session still seated on its agent.
+/// A seated session's writer handed `notices` as one reply, until its queue is empty.
+#[cfg(test)]
+pub(crate) async fn write_reply_for_test<W, E, P>(
+    w: &mut W,
+    session: &SessionRecord,
+    ctx: &ControlCtx<'_, E, P>,
+    notices: Vec<Notice<AgentNotice>>,
+) where
+    W: AsyncWrite + Unpin,
+    E: AuditEmit + Send + Sync,
+    P: Authorizer + Send + Sync + 'static,
+{
+    let (out_tx, out_rx) = mpsc::channel(1);
+    out_tx
+        .send(Outgoing {
+            result: Ok(notices),
+            undelivered: Some((session.user.clone(), Some("user"))),
+        })
+        .await
+        .unwrap_or_else(|_| unreachable!("the receiver is held"));
+    drop(out_tx);
+    let (_ringer, rings) = watch::channel(0);
+    let phase = watch::channel(Phase::Open).0;
+    write_frames(
+        w,
+        (session, true),
+        ctx,
+        (out_rx, rings),
+        (&phase, Lifeline::detached()),
+    )
+    .await;
+}
+
 async fn write_frames<W, E, P>(
     w: &mut W,
     (session, seated): (&SessionRecord, bool),
@@ -947,6 +980,12 @@ async fn write_frames<W, E, P>(
             },
             next = out.recv() => match next {
                 Some(next) => {
+                    if let (Ok(_), Some(ending)) = (&next.result, session.expiry()) {
+                        let why = format!("delivery withheld: {}", ending_reason(&ending));
+                        undelivered(session, ctx, next, &why).await;
+                        session.end(end_as(seated, ending));
+                        break;
+                    }
                     let down = ControlDown::Reply(ControlResponse {
                         protocol_version: PROTOCOL_VERSION,
                         result: next.result.clone(),
