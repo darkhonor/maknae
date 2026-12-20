@@ -44,9 +44,9 @@ The maintainer's design rule, 2026-12-20: every cryptographic operation and ever
    - `TLS_AES_256_GCM_SHA384` only;
    - key exchange ML-KEM-1024 only (group `0x0202`), no hybrid group;
    - handshake signatures ML-DSA-87 only;
-   - every certificate in the peer's chain ML-DSA-87.
+   - the peer's chain ML-DSA-87 up to the configured intermediate anchor: the leaf, each certificate below the anchor, and the anchor's key. The anchor's own signature, made by the CA above it, is not checked, so an ML-DSA-87 intermediate under an ECDSA P-384 root serves the control plane.
 
-   The control listener (`PlaneListener::bind_control`) and connector (`PlaneConnector::connect_control`) in `maknae-vault` build on that policy through the strict builders. The non-strict builders refuse it (`StrictBuilderRequired`). Neither side resumes a session. A peer chain with any other algorithm is refused as `RejectReason::PeerCertificate` on the listener and `VaultError::PeerCertificate` on the connector. `control.sock` is bound only through `bind_control`. The kernel's listener and `maknae-agentd`'s `ControlDial` use them.
+   The control listener (`PlaneListener::bind_control`) and connector (`PlaneConnector::connect_control`) in `maknae-vault` build on that policy through the strict builders. The non-strict builders refuse it (`StrictBuilderRequired`). Neither side resumes a session. A peer chain with any other algorithm is refused as `RejectReason::PeerCertificate` on the listener and `VaultError::PeerCertificate` on the connector, which the agent's poller logs as `notice poll failed: peer-certificate`. `control.sock` is bound only through `bind_control`. The kernel's listener and `maknae-agentd`'s `ControlDial` use them.
    - *Failure it prevents:* a control connection negotiated down to a hybrid or classical group, or authenticated by an ML-DSA-44 leaf from an unenforced `pki/sign`, or by a chain with one ECDSA link.
    - *Asserted by:* `control_policy_is_cnsa2_with_the_chain_rule` and `control_policy_refuses_the_non_strict_builders` in `crates/maknae-crypto/src/policy.rs`. In `crates/maknae-vault/src/transport_tests.rs`:
      - `a_control_handshake_is_ml_kem_1024_and_aes_256`
@@ -65,9 +65,9 @@ The maintainer's design rule, 2026-12-20: every cryptographic operation and ever
    - `maknae_vault::ControlTrust` holds `tls/maknae-int-ca.crt` as its only anchor. It is a distinct type from the data plane's `TrustBundle`, so a data-plane anchor cannot reach a control listener.
    - It refuses an intermediate whose key is not ML-DSA-87 with `VaultError::ControlAnchor`, naming the key it found.
    - The kernel builds it only when it binds the agent listeners, so a deployment with no agents does not refuse to start over an intermediate it never uses for control. With agents, an intermediate that is not ML-DSA-87 stops start-up before any control bind. `maknae-agentd` builds it at start.
-   - The data plane keeps its anchor, which adds the root, so `load_ca_pin` still reads both files and an ECDSA P-384 root over an ML-DSA-87 intermediate (the HSM topology in `deploy/vault-pki/README.md`) still serves the data plane.
-   - *Failure it prevents:* a certificate from a sibling CA under the same root counting as a trust path into the control plane, even before the SAN rule refuses it.
-   - *Asserted by:* `control_trust_anchors_the_intermediate_alone`, `control_trust_refuses_an_ecdsa_intermediate` and `a_refused_control_replace_keeps_the_old_anchor` in `crates/maknae-vault/src/trust_bundle.rs`; `a_control_listener_does_not_trust_the_root` (a sibling ML-DSA-87 intermediate under the same root is refused) in `crates/maknae-vault/src/transport_tests.rs`.
+   - The data plane keeps its anchor, which adds the root, so `load_ca_pin` still reads both files and an ECDSA P-384 root over an ML-DSA-87 intermediate (the HSM topology in `deploy/vault-pki/README.md`) still serves the data plane. It serves the control plane too, which anchors only the intermediate (decision 1).
+   - *Failure it prevents:* a certificate from a sibling CA under the same root counting as a trust path into the control plane, even before the SAN rule refuses it. Measured on the maintainer's Vault, 2026-12-20: another issuing CA there chains to the same root as the planned Maknae post-quantum intermediate.
+   - *Asserted by:* `control_trust_anchors_the_intermediate_alone`, `control_trust_refuses_an_ecdsa_intermediate` and `a_refused_control_replace_keeps_the_old_anchor` in `crates/maknae-vault/src/trust_bundle.rs`; `a_control_listener_does_not_trust_the_root` (a sibling ML-DSA-87 intermediate under the same root is refused) and `a_control_handshake_completes_under_a_p384_root_over_an_ml_dsa_87_intermediate` in `crates/maknae-vault/src/transport_tests.rs`.
 
 4. **ML-DSA-87 is the only plane key.**
    - `maknae_crypto::plane_key::PlaneKey` has one variant, `MlDsa87`. The ECDSA P-384 and P-521 plane keys are removed.
@@ -81,9 +81,10 @@ The maintainer's design rule, 2026-12-20: every cryptographic operation and ever
 
 5. **Each agent holds one control session open, and the kernel rings it when it queues a `Stop`.** Approach chosen over a shorter poll, which only shrinks the wait and multiplies the records.
    - **The wire.** The kernel's frames on the session are `ControlDown { Reply, Ring }` (`maknae-proto`). This is an additive CBOR enum, and `PROTOCOL_VERSION` is unchanged. `Ring` carries nothing, and the agent answers it with a poll. Notices still travel only in poll replies, and a notice is offered on every poll until it is retired (ADR-0033, amendment 2026-11-28, statement 4). So the ring is the fast path and the poll is the guarantee: a ring that is lost costs only speed.
-   - **When it rings.** The `TaskStore` rings an agent after it queues a `Stop` for it: on a tasker's `stop`, and on each `Stop` the due pass queues for a working task: a close (stopped, dropped, lapsed, withdrawn or parent-ended), or a hold for the containment of its tasker or its chain's root. The agent's own containment queues nothing and rings nothing: its next poll is refused, within one poll interval.
+   - **When it rings.** The `TaskStore` rings an agent after it queues a `Stop` for it: on a tasker's `stop`, and on each `Stop` the due pass queues for a working task: a close (stopped, dropped, lapsed, withdrawn, parent-ended, or agent-gone while the agent is still enrolled), or a hold for the containment of its tasker or its chain's root. The agent's own containment queues nothing and rings nothing: its next poll is refused, within one poll interval.
    - **What it rings.** The session's single writer keeps at most one pending `Ring`, writes it ahead of any queued reply, and writes it only after checking again that the session is still seated on its agent: still admitted, and the enrollment view still maps the uid to the agent its leaf names.
    - **One seat per agent.** A session that passes admission and whose uid the enrollment view maps to its agent is seated. Seating displaces that agent's older session and releases the accept permit, so held sessions do not exhaust `transport.max_connections`. A connection that is admitted but not seated never displaces anyone (decision 6).
+   - **One frame in flight per agent.** Every live session of an agent, a displaced one included, takes the agent's one turn to serve a frame. A displaced session finishes the frame it is serving and then ends; a session waiting for the turn ends at once when it is displaced, its lifetime ends or the accept loop stops or drains. So an agent that reconnects in a loop never has more than one poll's lookup and decision running, however fast it reconnects. Without the turn, each displaced session's poll would run on without a seat or a permit, and an untrusted runtime could multiply its control work past `transport.max_connections` and trip the control breakers every agent shares.
    - **When it closes.** Unenrolling the agent, or enrolling it again under another uid, closes its subscription, and the session with it.
    - **The agent side.** `maknae-loop`'s `ControlLink` holds the session. A `Ring` read between polls, or during one, makes the next poll due at once. The poller races its 5 s tick against that wake.
    - **The kernel never dials an agent.** It writes on a connection the agent opened (ADR-0040, amendment 2026-12-21).
@@ -98,6 +99,7 @@ The maintainer's design rule, 2026-12-20: every cryptographic operation and ever
      - `a_second_session_from_the_same_agent_replaces_the_first`
      - `an_unadmitted_connection_never_closes_a_live_session`
      - `held_sessions_do_not_consume_accept_permits`
+     - `an_agent_that_keeps_reconnecting_has_one_control_request_in_flight`
      - `a_containment_hold_rings_the_agent`
 
      In `crates/maknae-loop/src/control.rs`: `a_ring_triggers_an_immediate_poll_and_the_stop_halts_the_task` and `a_ring_during_a_poll_triggers_a_second_poll`. End to end against the real kernel handler: `a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_tick` in `crates/maknae-kernel/tests/agent_daemon.rs`.
@@ -110,21 +112,22 @@ The maintainer's design rule, 2026-12-20: every cryptographic operation and ever
      - *Asserted by:* `a_seated_session_polling_at_the_cadence_outlives_a_short_read_timeout` and `an_idle_session_ends_with_one_termination_record_and_no_deny`.
    - **An unseated session serves at most one frame, and goes idle after one `read_timeout_ms`.** It keeps its accept permit, displaces no one, and ends `idle`. Its poll is refused `Unauthorized` as before.
      - *Failure it prevents:* permit hoarding. A connection that passes admission but whose uid no longer maps to its agent would otherwise hold a control permit for the seated window or longer.
-     - *Asserted by:* `an_unseated_connection_that_sends_nothing_is_closed_after_one_read_timeout`.
-   - **The visit clock still applies.** A held session ends at its absolute lifetime (the handler drain bound, [ADR-0006](ADR-0006-client-authentication-model.md) decision 4) or at its leaf's `not_after`, whichever is first. Then the agent reconnects.
+     - *Asserted by:* `an_unseated_connection_that_sends_nothing_is_closed_after_one_read_timeout` and `an_unseated_session_serves_one_frame_even_when_its_poll_is_answered`.
+   - **The visit clock still applies.** A held session ends at its absolute lifetime (the handler drain bound, [ADR-0006](ADR-0006-client-authentication-model.md) decision 4) or at its leaf's `not_after`, whichever is first. Then the agent reconnects. A seated session's lifetime end is recorded `revisit` (decision 7).
      - *Asserted by:* `the_session_closes_at_its_visit_lifetime_and_the_agent_reconnects` and `the_session_closes_when_the_peer_leaf_expires`.
    - **The agent's reconnect backoff** starts at `RECONNECT_FIRST` (100 ms) and doubles to `RECONNECT_MAX` (5 s), in `crates/maknae-loop/src/control.rs`. Only a notices reply on a session that has lasted at least `CONTROL_POLL_EVERY` resets it. A refused reply drops the session and waits `RECONNECT_MAX`.
      - *Failure it prevents:* seat fighting. Two copies of one agent would otherwise displace each other about ten times a second, each round writing a `connect` and a `terminate`. A contained agent would otherwise burst polls that are each a recorded deny.
      - *Asserted by:* `two_copies_of_one_agent_displace_each_other_at_most_once_per_poll_interval_each`, `the_reconnect_backoff_is_bounded_at_five_seconds`, `a_refused_reply_drops_the_stream_and_waits_a_whole_tick` and `after_the_kernel_restarts_the_agent_reconnects_and_polls`.
 
-7. **A held session's end names its own cause.** Ending a held session is not a refusal, so three new endings are recorded `permit`, posture `stopped`:
+7. **A held session's end names its own cause.** Ending a held session is not a refusal, so four new endings are recorded `permit`, posture `stopped`:
    - `quiet`: a seated session that went its whole idle window without a frame;
    - `displaced`: a newer session of the same agent took the seat;
-   - `shutdown`: the accept loop stopped or drained.
+   - `shutdown`: the accept loop stopped or drained;
+   - `revisit`: a seated session reached its visit lifetime. The agent reconnects on a fresh handshake, which verifies its chain again. The client channel's `lifetime` is unchanged.
 
-   The others are unchanged: `disconnect` (`permit`); `idle` (an unseated session), `lifetime` and `leaf-expired` (`deny`, `stopped`); and a revalidation's cause, such as `not-enrolled` when the agent is unenrolled (`deny`). A held session's ending stands over a later `disconnect`.
+   The others are unchanged: `disconnect` (`permit`); `idle` (an unseated session), `lifetime` (an unseated session's visit end) and `leaf-expired` (`deny`, `stopped`); and a revalidation's cause, such as `not-enrolled` when the agent is unenrolled (`deny`). `leaf-expired` stays a deny for a seated session too: its agent failed to renew in time. A held session's ending stands over a later `disconnect`. A session the kernel closes after refusing a poll, or after a frame it cannot read, ends `disconnect`; the request record before it carries the `deny` and its cause.
    - *Failure it prevents:* the routine end of a held session reading as a denial, and a displacement or a shutdown reading as the peer leaving.
-   - *Asserted by:* `each_ending_has_its_termination_reason_result_and_posture` in `crates/maknae-kernel/src/authz.rs`; `a_held_session_ending_stands_over_a_disconnect` in `crates/maknae-kernel/src/session.rs`; `a_held_session_ends_promptly_on_shutdown_with_its_termination_record` and `a_held_session_ends_promptly_on_a_drain_with_its_termination_record` in `crates/maknae-kernel/src/run.rs`.
+   - *Asserted by:* `each_ending_has_its_termination_reason_result_and_posture` in `crates/maknae-kernel/src/authz.rs`; `a_held_session_ending_stands_over_a_disconnect` in `crates/maknae-kernel/src/session.rs`; `a_held_session_ends_promptly_on_shutdown_with_its_termination_record`, `a_held_session_ends_promptly_on_a_drain_with_its_termination_record`, `the_session_closes_at_its_visit_lifetime_and_the_agent_reconnects` and `the_session_closes_when_the_peer_leaf_expires` in `crates/maknae-kernel/src/run.rs`.
 
 ## What phase 1a does not do
 

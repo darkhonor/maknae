@@ -15,7 +15,7 @@ This Terraform is one way to create the Vault objects Maknae uses, not a require
 
 ## What it stands up
 
-- **Root CA** (`maknae-pki-root`, `plane_key_algorithm`: ML-DSA-87 by default, ~10y) — signs exactly one thing: the
+- **Root CA** (`maknae-pki-root`, `plane_key_algorithm`: ML-DSA-87, ~10y) — signs exactly one thing: the
   Maknae intermediate. Dev-only; production would instead chain the intermediate
   under the operator's enterprise root.
 - **Intermediate CA** (`maknae-pki-int`, the same algorithm, ~5y) — issues all plane leaves.

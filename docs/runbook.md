@@ -195,8 +195,8 @@ Expected: `LIVE TRANSPORT OK: kernel<->cli certless client channel + peer-creds 
 Every TLS configuration except the agents' control socket offers `MLKEM1024`,
 `SECP384R1MLKEM1024`, `X25519MLKEM768`, `SECP256R1MLKEM768`, `SECP384R1` and `SECP256R1`,
 in that order, from the `preferred` profile of `crypto-profile`. Every connection, plane and
-external, is TLS 1.3 only, with AES-256-GCM then AES-128-GCM; a server that speaks only
-TLS 1.2 is refused. ML-KEM-1024
+external, is TLS 1.3 only; a server that speaks only TLS 1.2 is refused. Every one except
+`control.sock` offers AES-256-GCM then AES-128-GCM; `control.sock` allows AES-256-GCM alone. ML-KEM-1024
 (CNSSP 15) is offered first, not enforced: a server without it answers with one
 HelloRetryRequest, and the connection lands on a hybrid or a classical group, whichever
 the server chooses. `X25519MLKEM768` is there for broad interoperability (every measured
@@ -212,7 +212,7 @@ refused (#574).
 
 The agents' control socket, `control.sock`, is the control plane, and it uses the `Cnsa2`
 profile on both sides: TLS 1.3, `TLS_AES_256_GCM_SHA384` only, key exchange ML-KEM-1024 only,
-ML-DSA-87 signatures, and every certificate in the peer's chain ML-DSA-87. It trusts the
+ML-DSA-87 signatures, and the peer's chain ML-DSA-87 up to the intermediate it trusts. It trusts the
 Maknae intermediate (`tls/maknae-int-ca.crt`) alone, never the root above it, and resumes no
 session. A peer that offers anything else fails the handshake. `maknaed` with agents, and
 every `maknae-agentd`, refuse to start when the intermediate's key is not ML-DSA-87, naming
@@ -2544,8 +2544,8 @@ A control session's `terminate` record names why it ended:
 | `quiet` | `permit` | The agent kept the session open but sent no poll for `max(3 × transport.read_timeout_ms, 15 s)`. | Check the agent process if no new session follows: it may be stalled. |
 | `displaced` | `permit` | A newer session of the same agent took its place, as after an agent restart. | Nothing. If it repeats every few seconds, two copies of the agent are running: stop one. |
 | `shutdown` | `permit` | `maknaed` stopped or drained. | Nothing. |
-| `disconnect` | `permit` | The agent closed the session. | Nothing. |
-| `lifetime` | `deny` | The session reached its absolute lifetime ([Session checks](#session-checks)), so the agent reconnects. A held session normally ends this way, every few minutes. | Nothing. |
+| `disconnect` | `permit` | The agent closed the session, or `maknaed` closed it after refusing a poll or failing to read a frame; that poll's own record, just before, names why. | Nothing, unless the record before it is a `deny`. |
+| `revisit` | `permit` | The session reached its absolute lifetime ([Session checks](#session-checks)), so the agent reconnects on a fresh handshake. A held session normally ends this way, every few minutes. | Nothing. |
 | `leaf-expired` | `deny` | The agent's certificate expired. | Nothing, if a new session follows; otherwise check the agent's Vault login. |
 | `idle` | `deny` | A connection whose uid no longer maps to its agent sent nothing for `transport.read_timeout_ms`. It is never given the agent's session. | Check the agent's enrollment. |
 | `not-enrolled` | `deny` | The agent was unenrolled, or enrolled again under another uid. | Nothing, if that was intended. |
