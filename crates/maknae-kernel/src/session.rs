@@ -217,6 +217,7 @@ impl SessionRecord {
             Ending::Disconnect => {}
             Ending::Idle
             | Ending::Quiet
+            | Ending::Stalled
             | Ending::Displaced
             | Ending::Shutdown
             | Ending::Revisit

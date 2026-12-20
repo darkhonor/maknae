@@ -2,7 +2,10 @@
 //! notice poll like any request, answers only as `crate::handler::control_reply` allows,
 //! and rings the agent when a stop is queued for it.
 use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use maknae_audit_append::{AuditEmit, AuditRecord, NoticeAudit};
@@ -12,7 +15,7 @@ use maknae_proto::{
     ProtoErrCode, ProtoError, ProtoFrameError, CONTROL_REQUEST_MAX, PROTOCOL_VERSION,
 };
 use maknae_security::{finalize, Authorizer, Decision};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::authz::{admission_facts, revalidate, DenyCause, Ending, Revalidation};
@@ -570,7 +573,12 @@ pub(crate) async fn hold<S, E, P>(
         drop(lifeline.permit.take());
     }
     let seated = turn.is_some();
-    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (rd, mut wr) = tokio::io::split(stream);
+    let mid = Arc::new(AtomicBool::new(false));
+    let mut rd = Partial {
+        inner: rd,
+        mid: Arc::clone(&mid),
+    };
     let phase = watch::channel(Phase::Open).0;
     let (frames_tx, frames_rx) = mpsc::channel::<Framed>(1);
     let (out_tx, out_rx) = mpsc::channel::<Outgoing>(1);
@@ -581,7 +589,7 @@ pub(crate) async fn hold<S, E, P>(
             session,
             ctx,
             (&mut lifeline, displaced, turn.as_ref()),
-            frames_rx,
+            (frames_rx, &mid),
             out_tx,
             &phase
         ),
@@ -593,7 +601,7 @@ pub(crate) async fn hold<S, E, P>(
             (&phase, writing)
         ),
     );
-    let mut stream = rd.unsplit(wr);
+    let mut stream = rd.inner.unsplit(wr);
     close_bounded(&mut stream).await;
     if let Some(turn) = turn {
         seats.unseat(agent, session.session_id, turn);
@@ -608,6 +616,7 @@ fn seated_end(ending: Ending) -> Ending {
         Ending::Disconnect
         | Ending::Idle
         | Ending::Quiet
+        | Ending::Stalled
         | Ending::Displaced
         | Ending::Shutdown
         | Ending::Revisit
@@ -640,8 +649,30 @@ async fn halted(
     }
 }
 
+/// A frame reader that marks `mid` once a byte of a frame is read; the reader clears it at
+/// each whole frame.
+struct Partial<R> {
+    inner: R,
+    mid: Arc<AtomicBool>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Partial<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.mid.store(true, Ordering::SeqCst);
+        }
+        polled
+    }
+}
+
 async fn read_frames<R: AsyncRead + Unpin>(
-    r: &mut R,
+    r: &mut Partial<R>,
     frames: mpsc::Sender<Framed>,
     (phase, mut ends): (&watch::Sender<Phase>, Lifeline),
 ) {
@@ -653,6 +684,7 @@ async fn read_frames<R: AsyncRead + Unpin>(
             () = halted(&mut phase, |p| p != Phase::Open, &mut ends) => return,
             next = maknae_proto::read_next_frame_zeroizing(r, &caps) => next,
         };
+        r.mid.store(false, Ordering::SeqCst);
         if frames.send(next).await.is_err() {
             return;
         }
@@ -667,7 +699,7 @@ async fn conduct<E, P>(
         oneshot::Receiver<()>,
         Option<&Arc<Semaphore>>,
     ),
-    mut frames: mpsc::Receiver<Framed>,
+    (mut frames, mid): (mpsc::Receiver<Framed>, &AtomicBool),
     out: mpsc::Sender<Outgoing>,
     phase: &watch::Sender<Phase>,
 ) where
@@ -704,7 +736,11 @@ async fn conduct<E, P>(
             }
             () = closed(&mut watching, |p| p == Phase::Closed) => break Phase::Closed,
             () = tokio::time::sleep_until(quiet) => {
-                session.end(idled);
+                if mid.load(Ordering::SeqCst) {
+                    session.end(Ending::Stalled);
+                } else {
+                    session.end(idled);
+                }
                 break Phase::Closed;
             }
             framed = frames.recv() => match framed {

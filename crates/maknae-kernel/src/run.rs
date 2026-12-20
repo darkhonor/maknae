@@ -32951,6 +32951,48 @@ mod agent_listener_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seated_session_that_stalls_mid_frame_is_not_recorded_quiet() {
+        let fx = enrolled_hobi("control-stalled").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let run = holding(
+            &fx,
+            &emit,
+            door,
+            admission(&fx),
+            (4, quick(100), Duration::MAX),
+        );
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        tokio::io::AsyncWriteExt::write_all(&mut hobi, &[0, 0])
+            .await
+            .unwrap();
+        let caps = maknae_proto::FrameCaps {
+            control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
+            attempt: 0,
+            prompt: 0,
+        };
+        let closed = tokio::time::timeout(
+            maknae_proto::CONTROL_POLL_EVERY * 3 + Duration::from_secs(10),
+            maknae_proto::read_next_frame_zeroizing(&mut hobi, &caps),
+        )
+        .await
+        .expect("the close within the idle window and 10 s")
+        .expect("whole frames");
+        assert!(closed.is_none());
+        stop_listening(run).await;
+        let ends: Vec<_> = control_records(&emit)
+            .into_iter()
+            .filter(|r| r.event == "session")
+            .map(|r| (r.outcome.reason, r.outcome.result))
+            .collect();
+        assert_eq!(
+            ends,
+            [("stalled mid-frame".to_string(), "deny".to_string())]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_session_closes_at_its_visit_lifetime_and_the_agent_reconnects() {
         let fx = enrolled_hobi("control-lifetime").await;
         let emit = Arc::new(Recorder::default());
