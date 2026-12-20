@@ -450,7 +450,10 @@ where
     let moved = !enrolled_now && permitted(&outcome);
     let reason = if moved {
         session.end(Ending::Denied(DenyCause::NotEnrolled));
-        format!("agent {} is no longer enrolled on uid {uid}", agent.as_str())
+        format!(
+            "agent {} is no longer enrolled on uid {uid}",
+            agent.as_str()
+        )
     } else {
         outcome_reason(&outcome)
     };
@@ -528,7 +531,10 @@ pub(crate) async fn hold<S, E, P>(
     let admitted = match session.agent() {
         None => Err((session.user.clone(), Ending::Denied(DenyCause::NotEnrolled))),
         Some(agent) => {
-            let rings = ctx.agents.tasks.subscribe(agent);
+            let rings = ctx
+                .agents
+                .tasks
+                .subscribe(agent, session.uid, &*ctx.agents.view);
             still_admitted(session, ctx.gate)
                 .await
                 .map(|_| (agent, rings))
@@ -552,13 +558,15 @@ pub(crate) async fn hold<S, E, P>(
             return;
         }
     };
-    // Never seated, the session keeps its permit, displaces no one and serves one frame.
+    // Never seated, the session keeps its permit, displaces no one, is never rung and
+    // serves one frame.
     let seats = &ctx.agents.control.sessions;
     let (_unseated, mut displaced) = oneshot::channel();
+    let (_unrung, mut rung) = watch::channel(0);
     let mut turn = None;
-    if ctx.agents.view.agent_uid(agent) == Some(session.uid) {
+    if let Some(rings) = rings {
         let (closed, shared) = seats.seat(agent, session.session_id);
-        (displaced, turn) = (closed, Some(shared));
+        (displaced, turn, rung) = (closed, Some(shared), rings);
         drop(lifeline.permit.take());
     }
     let seated = turn.is_some();
@@ -581,7 +589,7 @@ pub(crate) async fn hold<S, E, P>(
             &mut wr,
             (session, seated),
             ctx,
-            (out_rx, rings),
+            (out_rx, rung),
             (&phase, writing)
         ),
     );

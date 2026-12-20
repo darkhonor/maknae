@@ -1153,7 +1153,11 @@ mod tests {
         }
         for (enrolled, released, unhonorable) in [
             (true, ControlReply::Notices, ControlReply::None),
-            (false, ControlReply::Unauthorized, ControlReply::Unauthorized),
+            (
+                false,
+                ControlReply::Unauthorized,
+                ControlReply::Unauthorized,
+            ),
         ] {
             let audit = Verdict::Permit {
                 obligations: vec![ob("audit")],

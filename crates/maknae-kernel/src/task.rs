@@ -768,7 +768,7 @@ pub struct Enrolled {
 /// so a reader never waits behind an fsync.
 pub struct TaskStore {
     held: Mutex<Held>,
-    rings: Mutex<BTreeMap<AgentId, tokio::sync::watch::Sender<u64>>>,
+    rings: Mutex<BTreeMap<AgentId, (u32, tokio::sync::watch::Sender<u64>)>>,
     writer: Mutex<()>,
     abandoned: Mutex<Vec<TaskId>>,
     #[cfg(test)]
@@ -929,20 +929,34 @@ impl TaskStore {
     // map is still consistent.
     fn rings(
         &self,
-    ) -> std::sync::MutexGuard<'_, BTreeMap<AgentId, tokio::sync::watch::Sender<u64>>> {
+    ) -> std::sync::MutexGuard<'_, BTreeMap<AgentId, (u32, tokio::sync::watch::Sender<u64>)>> {
         self.rings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Advanced for every stop queued for `agent`; closed when its enrollment ends or moves.
-    pub fn subscribe(&self, agent: &AgentId) -> tokio::sync::watch::Receiver<u64> {
-        self.rings()
+    /// Advanced for every stop queued for `agent` while `view` enrolls it at `uid`; closed
+    /// when its enrollment ends or moves. `None`, and nothing kept, when `view` does not
+    /// enroll it there. A subscription at a new uid closes the old uid's.
+    pub fn subscribe(
+        &self,
+        agent: &AgentId,
+        uid: u32,
+        view: &dyn EnrollmentView,
+    ) -> Option<tokio::sync::watch::Receiver<u64>> {
+        let mut rings = self.rings();
+        if view.agent_uid(agent) != Some(uid) {
+            return None;
+        }
+        let entry = rings
             .entry(agent.clone())
-            .or_insert_with(|| tokio::sync::watch::channel(0).0)
-            .subscribe()
+            .or_insert_with(|| (uid, tokio::sync::watch::channel(0).0));
+        if entry.0 != uid {
+            *entry = (uid, tokio::sync::watch::channel(0).0);
+        }
+        Some(entry.1.subscribe())
     }
 
     fn ring(&self, agent: &AgentId) {
-        if let Some(rings) = self.rings().get(agent) {
+        if let Some((_, rings)) = self.rings().get(agent) {
             rings.send_modify(|n| *n = n.wrapping_add(1));
         }
     }
@@ -1540,7 +1554,8 @@ impl TaskStore {
 
     /// Without the writer and without I/O: every agent whose (id, uid) the view no longer
     /// holds as last seen has its generation bumped, and each of its open tasks bound to
-    /// another uid is marked, due a close as `AgentGone`, and its ring subscription is closed.
+    /// another uid is marked, due a close as `AgentGone`. Every ring subscription at a uid
+    /// the view no longer enrolls its agent at is closed.
     /// Every task of a contained tasker, and every open task of a contained agent, is marked
     /// for a hold.
     pub fn mark_unenrolled(&self, view: &dyn EnrollmentView) {
@@ -1556,7 +1571,6 @@ impl TaskStore {
             .chain(enrolled.iter().map(|(agent, _)| agent))
             .cloned()
             .collect();
-        let mut moved = Vec::new();
         for agent in known {
             let now = view.agent_uid(&agent);
             let stale = held.enrolled.get(&agent).is_some_and(|u| now != Some(*u))
@@ -1568,9 +1582,6 @@ impl TaskStore {
                 });
             if stale {
                 held.unenroll(&agent, |t| now != Some(t.agent_uid));
-            }
-            if stale || now.is_none() {
-                moved.push(agent.clone());
             }
             match now {
                 Some(uid) => {
@@ -1584,10 +1595,8 @@ impl TaskStore {
         }
         held.hold_contained(view);
         drop(held);
-        let mut rings = self.rings();
-        for agent in moved {
-            rings.remove(&agent);
-        }
+        self.rings()
+            .retain(|agent, (uid, _)| view.agent_uid(agent) == Some(*uid));
     }
 
     #[cfg(any(test, feature = "hermetic-test-seam"))]
@@ -12924,12 +12933,23 @@ mod tests {
         rx.has_changed().map_err(|_| ())
     }
 
+    /// `agent` subscribed at its uid while hobi and jin are enrolled.
+    fn subscribed(store: &TaskStore, agent: &str) -> tokio::sync::watch::Receiver<u64> {
+        let uid = match agent {
+            "hobi" => HOBI,
+            _ => JIN,
+        };
+        store
+            .subscribe(&id(agent), uid, &view(&[("hobi", HOBI), ("jin", JIN)]))
+            .unwrap()
+    }
+
     #[test]
     fn a_tasker_stop_rings_its_agent_once_the_stop_is_queued() {
         let (_blobs, store) = mem();
         let me = Tasker::Uid(1000);
         let task = held_by(&store, me.clone());
-        let (hobi, jin) = (store.subscribe(&id("hobi")), store.subscribe(&id("jin")));
+        let (hobi, jin) = (subscribed(&store, "hobi"), subscribed(&store, "jin"));
         assert_eq!(store.stop(&task, &me), Err(TaskRefusal::NotWorking));
         assert_eq!(rung(&hobi), Ok(false), "a refused stop rings no one");
         store.start_for_test(&task);
@@ -12947,7 +12967,7 @@ mod tests {
         let task = held_by(&store, me.clone());
         store.start_for_test(&task);
         store.stop(&task, &me).unwrap();
-        let hobi = store.subscribe(&id("hobi"));
+        let hobi = subscribed(&store, "hobi");
         assert_eq!(rung(&hobi), Ok(false));
         assert_eq!(*hobi.borrow(), 0);
         one_stop(&store, "hobi", task);
@@ -12959,7 +12979,7 @@ mod tests {
         let parent = held_by(&store, Tasker::Uid(1000));
         store.start_for_test(&parent);
         let child = working_child(&store, parent);
-        let (hobi, jin) = (store.subscribe(&id("hobi")), store.subscribe(&id("jin")));
+        let (hobi, jin) = (subscribed(&store, "hobi"), subscribed(&store, "jin"));
         store.mark_unenrolled(&containing(&[1000]));
         assert_eq!((rung(&hobi), rung(&jin)), (Ok(false), Ok(false)));
         store.close_all_due();
@@ -12970,7 +12990,7 @@ mod tests {
         let (_blobs, clock, store) = clocked();
         let task = held_by(&store, Tasker::Uid(1000));
         store.start_for_test(&task);
-        let hobi = store.subscribe(&id("hobi"));
+        let hobi = subscribed(&store, "hobi");
         clock.set(1_001 + CLAIM_LEASE.as_secs() as i64);
         store.sweep();
         assert_eq!(rung(&hobi), Ok(true));
@@ -12982,7 +13002,7 @@ mod tests {
         let (_blobs, store) = mem();
         let task = held_by(&store, Tasker::Uid(1000));
         store.start_for_test(&task);
-        let hobi = store.subscribe(&id("hobi"));
+        let hobi = subscribed(&store, "hobi");
         store.mark_unenrolled(&containing(&[HOBI]));
         store.close_all_due();
         assert_eq!(store.record(&task).unwrap().state, TaskState::Held);
@@ -12992,22 +13012,48 @@ mod tests {
     #[test]
     fn unenrolling_or_moving_an_agent_closes_its_ring_and_a_new_subscription_opens_another() {
         let (_blobs, store) = mem();
-        store.mark_unenrolled(&view(&[("hobi", HOBI), ("jin", JIN)]));
-        let (hobi, jin) = (store.subscribe(&id("hobi")), store.subscribe(&id("jin")));
-        let suga = store.subscribe(&id("suga"));
-        store.mark_unenrolled(&view(&[("hobi", HOBI_AGAIN), ("jin", JIN)]));
+        let first = view(&[("hobi", HOBI), ("jin", JIN)]);
+        store.mark_unenrolled(&first);
+        let (hobi, jin) = (subscribed(&store, "hobi"), subscribed(&store, "jin"));
+        assert!(
+            store.subscribe(&id("suga"), 2003, &first).is_none(),
+            "an agent never enrolled is not subscribed"
+        );
+        let moved = view(&[("hobi", HOBI_AGAIN), ("jin", JIN)]);
+        store.mark_unenrolled(&moved);
         assert_eq!(rung(&hobi), Err(()), "re-enrolled under another uid");
         assert_eq!(rung(&jin), Ok(false));
-        assert_eq!(
-            rung(&suga),
-            Err(()),
-            "a subscriber never enrolled is closed"
-        );
-        let again = store.subscribe(&id("hobi"));
+        let again = store.subscribe(&id("hobi"), HOBI_AGAIN, &moved).unwrap();
         assert_eq!(rung(&again), Ok(false));
         store.mark_unenrolled(&view(&[("hobi", HOBI_AGAIN)]));
         assert_eq!(rung(&jin), Err(()), "unenrolled");
         assert_eq!(rung(&again), Ok(false));
+    }
+
+    #[test]
+    fn a_subscriber_at_the_moved_uid_keeps_its_ring_through_the_unenrollment_pass() {
+        let (_blobs, store) = mem();
+        let before = view(&[("hobi", HOBI)]);
+        let moved = view(&[("hobi", HOBI_AGAIN)]);
+        store.mark_unenrolled(&before);
+        let old = store.subscribe(&id("hobi"), HOBI, &before).unwrap();
+        let new = store.subscribe(&id("hobi"), HOBI_AGAIN, &moved).unwrap();
+        assert_eq!(rung(&old), Err(()), "the old uid's ring closes");
+        store.mark_unenrolled(&moved);
+        assert_eq!(rung(&new), Ok(false));
+        store.ring(&id("hobi"));
+        assert_eq!(rung(&new), Ok(true));
+    }
+
+    #[test]
+    fn a_subscribe_the_view_does_not_enroll_keeps_nothing_and_closes_no_one() {
+        let (_blobs, store) = mem();
+        let enrolled = view(&[("hobi", HOBI)]);
+        let seated = store.subscribe(&id("hobi"), HOBI, &enrolled).unwrap();
+        assert!(store.subscribe(&id("hobi"), 2999, &enrolled).is_none());
+        assert!(store.subscribe(&id("suga"), 2003, &enrolled).is_none());
+        assert_eq!(store.rings().len(), 1);
+        assert_eq!(rung(&seated), Ok(false));
     }
 
     #[test]
