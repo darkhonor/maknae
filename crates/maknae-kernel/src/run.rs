@@ -30891,16 +30891,15 @@ mod agent_listener_tests {
 
     const HOBI_UID: u32 = 2001;
 
-    /// Records every append; the next permitted poll's append takes `1` ms when set.
     #[derive(Default)]
-    struct Recorder(
-        std::sync::Mutex<Vec<AuditRecord>>,
-        std::sync::atomic::AtomicU64,
-    );
+    struct Recorder {
+        records: std::sync::Mutex<Vec<AuditRecord>>,
+        next_poll_hold_ms: std::sync::atomic::AtomicU64,
+    }
 
     impl Recorder {
         fn records(&self) -> Vec<AuditRecord> {
-            self.0.lock().unwrap().clone()
+            self.records.lock().unwrap().clone()
         }
     }
 
@@ -30909,10 +30908,10 @@ mod agent_listener_tests {
             &self,
             record: &AuditRecord,
         ) -> impl Future<Output = Result<(), maknae_audit_append::AuditError>> + Send {
-            self.0.lock().unwrap().push(record.clone());
+            self.records.lock().unwrap().push(record.clone());
             let poll = record.subject.control_op.is_some() && record.outcome.result == "permit";
             let hold = if poll {
-                self.1.swap(0, AtomicOrdering::SeqCst)
+                self.next_poll_hold_ms.swap(0, AtomicOrdering::SeqCst)
             } else {
                 0
             };
@@ -33242,7 +33241,7 @@ mod agent_listener_tests {
             next_down(&mut hobi).await,
             Some(maknae_proto::ControlDown::Ring)
         );
-        emit.1.store(
+        emit.next_poll_hold_ms.store(
             (leaf + Duration::from_millis(500)).as_millis() as u64,
             AtomicOrdering::SeqCst,
         );
