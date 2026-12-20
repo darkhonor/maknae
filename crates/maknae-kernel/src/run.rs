@@ -33182,6 +33182,13 @@ mod agent_listener_tests {
                 .await;
                 continue;
             }
+            if round == 2 {
+                until("the displaced second session has ended", || {
+                    endings(&emit).len() == 1
+                })
+                .await;
+            }
+            let held = agents.control.sessions.turn_refs(&hobi());
             lookups.armed.store(1, AtomicOrdering::SeqCst);
             send_poll(&mut client).await;
             if round == 0 {
@@ -33190,7 +33197,14 @@ mod agent_listener_tests {
                 })
                 .await;
             } else {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                until(
+                    "the poll waits on the turn, or a second lookup starts",
+                    || {
+                        agents.control.sessions.turn_refs(&hobi()) == held + 1
+                            || lookups.in_flight.load(AtomicOrdering::SeqCst) > 1
+                    },
+                )
+                .await;
             }
             clients.push(client);
         }

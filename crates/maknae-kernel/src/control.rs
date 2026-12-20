@@ -109,6 +109,13 @@ impl ControlSessions {
     pub(crate) fn entries(&self) -> usize {
         self.seats().len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn turn_refs(&self, agent: &AgentId) -> usize {
+        self.seats()
+            .get(agent)
+            .map_or(0, |seat| Arc::strong_count(&seat.turn))
+    }
 }
 
 /// What ends a held session from outside it, and the accept permit it holds until seated.
