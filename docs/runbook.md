@@ -2546,10 +2546,11 @@ A control session's `terminate` record names why it ended:
 | `shutdown` | `permit` | `maknaed` stopped or drained. | Nothing. |
 | `disconnect` | `permit` | The agent closed the session, or `maknaed` closed it after refusing a poll or failing to read a frame; that poll's own record, just before, names why. | Nothing, unless the record before it is a `deny`. |
 | `stalled mid-frame` | `deny` | The agent sent part of a frame and then nothing for the idle window. | Check the agent process; a healthy agent never stops mid-frame. |
-| `revisit` | `permit` | The session reached its absolute lifetime ([Session checks](#session-checks)), so the agent reconnects on a fresh handshake. A held session normally ends this way, every few minutes. | Nothing. |
+| `revisit` | `permit` | The session reached its absolute lifetime ([Session checks](#session-checks)), so the agent reconnects on a fresh handshake. A held session normally ends this way, every few minutes. If a poll was being decided when the lifetime passed, that poll's own record is a `lifetime` deny: it released nothing, and the agent's next poll on the new session gets the notices. | Nothing. |
+| `lifetime` | `deny` | A connection that never held the agent's session reached its absolute lifetime. | Check the agent's enrollment. |
 | `leaf-expired` | `deny` | The agent's certificate expired. | Nothing, if a new session follows; otherwise check the agent's Vault login. |
 | `idle` | `deny` | A connection whose uid no longer maps to its agent sent nothing for `transport.read_timeout_ms`. It is never given the agent's session. | Check the agent's enrollment. |
-| `not-enrolled` | `deny` | The agent was unenrolled, or enrolled again under another uid. A poll that arrived after the change is refused `agent <id> is no longer enrolled on uid <uid>` and releases no notice. | Nothing, if that was intended. |
+| `not-enrolled` | `deny` | The agent was unenrolled, or enrolled again under another uid. It ends this way when the change reaches the session between polls, or when a poll arrives after the change and the PDP still permits it: that poll is refused `agent <id> is no longer enrolled on uid <uid>` and releases no notice. If the PDP itself denies the poll, the poll's record carries the PDP's reason and the session ends `disconnect`. | Nothing, if that was intended. |
 
 The kernel's own records are `event: task`, written by the boot, a reload or the sweeper, which runs at start, every 60 seconds and once more at stop:
 
