@@ -31418,6 +31418,7 @@ mod agent_listener_tests {
             (
                 maknae_config::transport_from_section(None).unwrap(),
                 Duration::MAX,
+                baseline_stub::serving(),
             ),
         )
     }
@@ -31428,7 +31429,11 @@ mod agent_listener_tests {
         (class, wctx, ids): (ChannelClass, WhereCtx, Arc<SessionIds>),
         emit: &Arc<Recorder>,
         (gate, agents): (Arc<FactsGate>, AgentAdmission),
-        (transport, lifetime): (TransportConfig, Duration),
+        (transport, lifetime, drain): (
+            TransportConfig,
+            Duration,
+            tokio::sync::watch::Receiver<Drain>,
+        ),
     ) -> impl FnOnce(LoopRun) -> std::pin::Pin<Box<dyn Future<Output = ServeOutcome> + Send>> {
         let authorizer = Arc::clone(&fx.reloader.authorizer);
         let emit = Arc::clone(emit);
@@ -31451,7 +31456,7 @@ mod agent_listener_tests {
                 Arc::new(None),
                 crate::egress::unavailable_egress(),
                 baseline_stub::no_baseline(),
-                baseline_stub::serving(),
+                drain,
                 gate,
                 lifetime,
                 Arc::new(crate::conversation::mem_store::MemStore::default()),
@@ -32198,6 +32203,25 @@ mod agent_listener_tests {
         agents: AgentAdmission,
         (max_connections, transport, lifetime): (u32, TransportConfig, Duration),
     ) -> (Listening, tokio::sync::oneshot::Sender<()>) {
+        let drain = baseline_stub::serving();
+        draining(
+            fx,
+            emit,
+            door,
+            agents,
+            (max_connections, transport, lifetime),
+            drain,
+        )
+    }
+
+    fn draining(
+        fx: &Fx,
+        emit: &Arc<Recorder>,
+        door: Door,
+        agents: AgentAdmission,
+        (max_connections, transport, lifetime): (u32, TransportConfig, Duration),
+        drain: tokio::sync::watch::Receiver<Drain>,
+    ) -> (Listening, tokio::sync::oneshot::Sender<()>) {
         let wctx = WhereCtx {
             host: "h".into(),
             socket: "s".into(),
@@ -32219,7 +32243,7 @@ mod agent_listener_tests {
                     (control_socket(), wctx, Arc::new(SessionIds::new())),
                     emit,
                     (agent_gate(Arc::default()), agents),
-                    (transport, lifetime),
+                    (transport, lifetime, drain),
                 ),
             )),
         ));
@@ -32424,7 +32448,6 @@ mod agent_listener_tests {
         send_poll(&mut hobi).await;
         until("the second poll is recorded", || polls_recorded(&emit) == 2).await;
         let second = stopped_for_hobi(&fx);
-        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(stop_tasks(reply_on(&mut hobi).await), [Some(first)]);
         assert_eq!(
             next_down(&mut hobi).await,
@@ -32561,8 +32584,10 @@ mod agent_listener_tests {
             .map(|r| r.session_id)
             .collect();
         assert_eq!(seats[0].1, ids[1], "the newer session holds the seat");
-        assert_eq!(endings(&emit).len(), 1);
-        assert_eq!(endings(&emit)[0].0, ids[0]);
+        assert_eq!(
+            endings(&emit),
+            [(ids[0], ending_reason(&Ending::Displaced).into_owned())]
+        );
         stop_listening(run).await;
     }
 
@@ -32723,7 +32748,82 @@ mod agent_listener_tests {
                 .into_iter()
                 .map(|(_, why)| why)
                 .collect::<Vec<_>>(),
-            [ending_reason(&Ending::Disconnect).into_owned()]
+            [ending_reason(&Ending::Shutdown).into_owned()]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_session_ends_promptly_on_a_drain_with_its_termination_record() {
+        let fx = enrolled_hobi("control-drain").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let (drain, drained) = tokio::sync::watch::channel(Drain::Serving);
+        let transport = maknae_config::transport_from_section(None).unwrap();
+        let run = draining(
+            &fx,
+            &emit,
+            door,
+            admission(&fx),
+            (4, transport, Duration::MAX),
+            drained,
+        );
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        drain.send_replace(Drain::Begun);
+        let closed = tokio::time::timeout(Duration::from_secs(3), next_down(&mut hobi)).await;
+        assert_eq!(
+            closed,
+            Ok(None),
+            "closed without waiting out the idle window"
+        );
+        until("the session's end is recorded", || {
+            endings(&emit).len() == 1
+        })
+        .await;
+        assert_eq!(
+            endings(&emit)
+                .into_iter()
+                .map(|(_, why)| why)
+                .collect::<Vec<_>>(),
+            [ending_reason(&Ending::Shutdown).into_owned()]
+        );
+        stop_listening(run).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unseated_connection_that_sends_nothing_is_closed_after_one_read_timeout() {
+        let fx = enrolled_hobi("control-unseated-idle").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let view = Arc::new(Retired(std::sync::atomic::AtomicU32::new(2999)));
+        let agents = AgentAdmission {
+            view: Arc::clone(&view) as _,
+            ..admission(&fx)
+        };
+        let run = holding(
+            &fx,
+            &emit,
+            door,
+            agents.clone(),
+            (4, quick(300), Duration::MAX),
+        );
+        let opened = std::time::Instant::now();
+        let mut unseated = knock.as_agent("hobi", 2999);
+        assert_eq!(next_down(&mut unseated).await, None);
+        let held = opened.elapsed();
+        assert!(held >= Duration::from_millis(250), "{held:?}");
+        assert!(
+            held < Duration::from_millis(800),
+            "not three read timeouts: {held:?}"
+        );
+        assert!(agents.control.sessions.seated().is_empty());
+        stop_listening(run).await;
+        assert_eq!(
+            endings(&emit)
+                .into_iter()
+                .map(|(_, why)| why)
+                .collect::<Vec<_>>(),
+            [ending_reason(&Ending::Idle).into_owned()]
         );
     }
 
@@ -32766,10 +32866,10 @@ mod agent_listener_tests {
                 ("connection", "permit"),
                 ("request", "permit"),
                 ("request", "permit"),
-                ("session", ending_result(&Ending::Idle)),
+                ("session", "permit"),
             ]
         );
-        assert_eq!(endings(&emit)[0].1, ending_reason(&Ending::Idle));
+        assert_eq!(endings(&emit)[0].1, ending_reason(&Ending::Quiet));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

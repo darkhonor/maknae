@@ -215,7 +215,13 @@ impl SessionRecord {
     pub fn end(&self, e: Ending) {
         match e {
             Ending::Disconnect => {}
-            Ending::Idle | Ending::Lifetime | Ending::LeafExpired | Ending::Denied(_) => {
+            Ending::Idle
+            | Ending::Quiet
+            | Ending::Displaced
+            | Ending::Shutdown
+            | Ending::Lifetime
+            | Ending::LeafExpired
+            | Ending::Denied(_) => {
                 let _ = self.ending.set(e);
             }
         }
@@ -453,6 +459,16 @@ mod tests {
         s.end(Ending::Idle);
         s.end(Ending::Disconnect);
         assert_eq!(s.ending(), Ending::Denied(DenyCause::NotMember));
+    }
+
+    #[test]
+    fn a_held_session_ending_stands_over_a_disconnect() {
+        for e in [Ending::Quiet, Ending::Displaced, Ending::Shutdown] {
+            let s = SessionRecord::for_test(1, None);
+            s.end(e.clone());
+            s.end(Ending::Disconnect);
+            assert_eq!(s.ending(), e);
+        }
     }
 
     #[test]

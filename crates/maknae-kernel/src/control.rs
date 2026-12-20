@@ -503,10 +503,11 @@ pub(crate) async fn hold<S, E, P>(
             return;
         }
     };
-    // Never seated, the session keeps its permit and displaces no one.
+    // Never seated, the session keeps its permit, displaces no one and serves one frame.
     let seats = &ctx.agents.control.sessions;
     let (_unseated, mut displaced) = oneshot::channel();
-    if ctx.agents.view.agent_uid(agent) == Some(session.uid) {
+    let seated = ctx.agents.view.agent_uid(agent) == Some(session.uid);
+    if seated {
         displaced = seats.seat(agent, session.session_id);
         drop(lifeline.permit.take());
     }
@@ -520,7 +521,7 @@ pub(crate) async fn hold<S, E, P>(
         conduct(
             session,
             ctx,
-            (&mut lifeline, displaced),
+            (&mut lifeline, displaced, seated),
             frames_rx,
             out_tx,
             &phase
@@ -562,8 +563,7 @@ async fn read_frames<R: AsyncRead + Unpin>(
             () = halted(&mut phase, |p| p != Phase::Open, &mut ends) => return,
             next = maknae_proto::read_next_frame_zeroizing(r, &caps) => next,
         };
-        let last = !matches!(next, Ok(Some(_)));
-        if frames.send(next).await.is_err() || last {
+        if frames.send(next).await.is_err() {
             return;
         }
     }
@@ -572,7 +572,7 @@ async fn read_frames<R: AsyncRead + Unpin>(
 async fn conduct<E, P>(
     session: &SessionRecord,
     ctx: &ControlCtx<'_, E, P>,
-    (lifeline, displaced): (&mut Lifeline, oneshot::Receiver<()>),
+    (lifeline, displaced, seated): (&mut Lifeline, oneshot::Receiver<()>, bool),
     mut frames: mpsc::Receiver<Framed>,
     out: mpsc::Sender<Outgoing>,
     phase: &watch::Sender<Phase>,
@@ -581,7 +581,12 @@ async fn conduct<E, P>(
     P: Authorizer + Send + Sync + 'static,
 {
     let mut watching = phase.subscribe();
-    let idle = Duration::from_millis(ctx.cfg.read_timeout_ms).saturating_mul(3);
+    let read_timeout = Duration::from_millis(ctx.cfg.read_timeout_ms);
+    let (idle, idled) = if seated {
+        (read_timeout.saturating_mul(3), Ending::Quiet)
+    } else {
+        (read_timeout, Ending::Idle)
+    };
     let expires = session
         .expires_at()
         .map(|at| tokio::time::Instant::from_std(at) + Duration::from_millis(1));
@@ -590,23 +595,27 @@ async fn conduct<E, P>(
     let end = loop {
         tokio::select! {
             biased;
+            () = lifeline.ended() => {
+                session.end(Ending::Shutdown);
+                break Phase::Closed;
+            }
+            _ = &mut displaced => {
+                session.end(Ending::Displaced);
+                break Phase::Closed;
+            }
             () = closed(&mut watching, |p| p == Phase::Closed) => break Phase::Closed,
-            () = lifeline.ended() => break Phase::Closed,
-            _ = &mut displaced => break Phase::Closed,
             () = until(expires) => {
-                if let Some(ending) = session.expiry() {
-                    session.end(ending);
-                    break Phase::Closed;
-                }
+                session.end(session.expiry().unwrap_or(Ending::Lifetime));
+                break Phase::Closed;
             }
             () = tokio::time::sleep_until(quiet) => {
-                session.end(Ending::Idle);
+                session.end(idled);
                 break Phase::Closed;
             }
             framed = frames.recv() => match framed {
                 Some(Ok(Some((class, body)))) => {
                     quiet = tokio::time::Instant::now() + idle;
-                    if serve_control(session, (class, &body), ctx, &out).await == Flow::End {
+                    if serve_control(session, (class, &body), ctx, &out).await == Flow::End || !seated {
                         break Phase::Finishing;
                     }
                 }
