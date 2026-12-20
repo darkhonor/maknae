@@ -33146,7 +33146,8 @@ mod agent_listener_tests {
             agents: &agents,
         };
         let (mut client, mut server) = tokio::io::duplex(1 << 16);
-        crate::control::write_reply_for_test(&mut server, &session, &ctx, notices).await;
+        ctx.write_reply_for_test(&mut server, &session, notices)
+            .await;
         drop(server);
         let mut written = Vec::new();
         client.read_to_end(&mut written).await.unwrap();
