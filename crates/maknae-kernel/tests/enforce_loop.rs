@@ -478,7 +478,7 @@ where
         Arc::new(maknae_kernel::LiveConfig::new((*config_view).clone(), None)),
         backend_name,
         classification_policy,
-        std::sync::Arc::new("ecdsa-p521-sha512".to_string()),
+        std::sync::Arc::new("ml-dsa-87".to_string()),
         kernel_graph,
         maknae_kernel::unavailable_egress(),
         timeout,
@@ -1827,7 +1827,7 @@ async fn the_connection_future_is_a_pointer_on_the_callers_stack() {
         Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
         Arc::new("always-permit".to_string()),
         Arc::new("US".to_string()),
-        Arc::new("ecdsa-p521-sha512".to_string()),
+        Arc::new("ml-dsa-87".to_string()),
         Arc::new(None),
         maknae_kernel::unavailable_egress(),
         Duration::from_secs(5),
@@ -2110,7 +2110,7 @@ async fn a_granted_status_reports_real_posture_from_the_real_pdp() {
             // same package whose CARGO_PKG_VERSION `run.rs` expands, so the
             // distinguishing assertion is free.
             assert_eq!(s.version, env!("CARGO_PKG_VERSION"));
-            assert_eq!(s.plane_key.as_deref(), Some("ecdsa-p521-sha512"));
+            assert_eq!(s.plane_key.as_deref(), Some("ml-dsa-87"));
             assert_eq!(s.kernel_graph_revision, Some(41));
             assert_eq!(s.kernel_graph_anchor.as_deref(), Some("advanced"));
             assert_eq!(

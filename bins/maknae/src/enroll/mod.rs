@@ -764,7 +764,7 @@ pub struct EnrollArgs {
     /// The path under the KV mount that holds one folder per user.
     #[arg(long, default_value = "maknae/users")]
     pub user_prefix: String,
-    /// The plane identity key algorithm (`vault.plane_key`): ml-dsa-87, ecdsa-p384-sha384 or ecdsa-p521-sha512. Must
+    /// The plane identity key algorithm (`vault.plane_key`): ml-dsa-87 only. Must
     /// equal the key type of the Vault PKI roles.
     #[arg(long, default_value = "ml-dsa-87")]
     pub plane_key: String,
@@ -4019,7 +4019,7 @@ mod tests {
             "corp-userpass",
             "corp-kv",
             "corp/users",
-            "ecdsa-p521-sha512",
+            "ml-dsa-87",
             false,
         );
         let d = std::env::temp_dir().join(format!("maknae-enroll-cli-yaml-{}", std::process::id()));
@@ -4040,10 +4040,7 @@ mod tests {
         assert_eq!(vc.kv_mount.as_deref(), Some("corp-kv"));
         assert_eq!(vc.user_prefix.as_deref(), Some("corp/users"));
         assert_eq!(vc.pki_int_mount, "pm");
-        assert_eq!(
-            vc.plane_key,
-            maknae_crypto::plane_key::PlaneKey::EcdsaP521Sha512
-        );
+        assert_eq!(vc.plane_key, maknae_crypto::plane_key::PlaneKey::MlDsa87);
         assert!(!text.contains("approle_mount"), "{text}");
     }
 
@@ -4088,6 +4085,14 @@ mod tests {
         assert!(refused(|a| a.kv_mount = "maknae-kv/data".into()).starts_with("--kv-mount"));
         assert!(refused(|a| a.plane_key = "p256".into()).starts_with("--plane-key `p256`"));
         assert!(refused(|a| a.plane_key = "p384".into()).starts_with("--plane-key `p384`"));
+        assert_eq!(
+            refused(|a| a.plane_key = "ecdsa-p384-sha384".into()),
+            "--plane-key `ecdsa-p384-sha384` is not one of ml-dsa-87"
+        );
+        assert_eq!(
+            refused(|a| a.plane_key = "ecdsa-p521-sha512".into()),
+            "--plane-key `ecdsa-p521-sha512` is not one of ml-dsa-87"
+        );
         assert!(refused(|a| a.user_prefix = "/maknae/users".into()).starts_with("--user-prefix"));
         assert!(refused(|a| a.user_prefix = "maknae/../users".into()).starts_with("--user-prefix"));
         assert!(
@@ -4126,10 +4131,10 @@ mod tests {
             true,
             None,
             &op,
-            "ecdsa-p384-sha384",
+            "ml-dsa-87",
         );
         assert!(!linux.contains("transport"));
-        assert!(linux.contains("plane_key: ecdsa-p384-sha384"), "{linux}");
+        assert!(linux.contains("plane_key: ml-dsa-87"), "{linux}");
 
         let macos = build_daemon_yaml(
             "dev-01",
@@ -4143,7 +4148,7 @@ mod tests {
             false,
             Some(maknae_config::MACOS_DAEMON_SOCKET_PATH),
             &op,
-            "ecdsa-p384-sha384",
+            "ml-dsa-87",
         );
         assert!(macos.contains("transport"));
         assert!(macos.contains("socket_path"));
@@ -4170,7 +4175,7 @@ mod tests {
             !macos,
             macos.then_some(maknae_config::MACOS_DAEMON_SOCKET_PATH),
             &op,
-            "ecdsa-p384-sha384",
+            "ml-dsa-87",
         )
     }
 
@@ -4256,7 +4261,7 @@ mod tests {
                 userdb,
                 macos.then_some(maknae_config::MACOS_DAEMON_SOCKET_PATH),
                 &op,
-                "ecdsa-p384-sha384",
+                "ml-dsa-87",
             )
         };
         let with_userdbd = yaml(false, true);
@@ -4332,7 +4337,7 @@ mod tests {
             false,
             Some(maknae_config::MACOS_DAEMON_SOCKET_PATH),
             &op,
-            "ecdsa-p384-sha384",
+            "ml-dsa-87",
         ));
         let cli = |macos| {
             socket(build_cli_yaml(
@@ -4403,7 +4408,7 @@ mod tests {
             true,
             None,
             &op,
-            "ecdsa-p384-sha384",
+            "ml-dsa-87",
         );
         let v = maknae_config::load_str(&text).unwrap();
         match section(&v, "principal") {
@@ -4800,7 +4805,7 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
             userpass_mount: "corp-userpass".to_string(),
             kv_mount: "corp-kv".to_string(),
             user_prefix: "corp/users".to_string(),
-            plane_key: "ecdsa-p521-sha512".to_string(),
+            plane_key: "ml-dsa-87".to_string(),
             vault_ca_pem: "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n".to_string(),
             root_ca_pem: "-----BEGIN CERTIFICATE-----\nB\n-----END CERTIFICATE-----\n".to_string(),
             int_ca_pem: "-----BEGIN CERTIFICATE-----\nC\n-----END CERTIFICATE-----\n".to_string(),

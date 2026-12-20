@@ -83,8 +83,23 @@ pub async fn read_frame_zeroizing<R: AsyncRead + Unpin>(
     r: &mut R,
     caps: &FrameCaps,
 ) -> Result<(FrameClass, zeroize::Zeroizing<Vec<u8>>), ProtoFrameError> {
+    read_next_frame_zeroizing(r, caps)
+        .await?
+        .ok_or(ProtoFrameError::Truncated)
+}
+
+/// [`read_frame_zeroizing`], or `None` when the stream ends before a frame's first byte.
+pub async fn read_next_frame_zeroizing<R: AsyncRead + Unpin>(
+    r: &mut R,
+    caps: &FrameCaps,
+) -> Result<Option<(FrameClass, zeroize::Zeroizing<Vec<u8>>)>, ProtoFrameError> {
     let mut header = [0u8; 5];
-    r.read_exact(&mut header)
+    match r.read(&mut header[..1]).await {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(_) => return Err(ProtoFrameError::Truncated),
+    }
+    r.read_exact(&mut header[1..])
         .await
         .map_err(|_| ProtoFrameError::Truncated)?;
     let class = FrameClass::try_from(header[4])?;
@@ -97,7 +112,7 @@ pub async fn read_frame_zeroizing<R: AsyncRead + Unpin>(
     r.read_exact(&mut body)
         .await
         .map_err(|_| ProtoFrameError::Truncated)?;
-    Ok((class, body))
+    Ok(Some((class, body)))
 }
 
 pub async fn read_frame_of_class<R: AsyncRead + Unpin>(
@@ -385,6 +400,61 @@ mod tests {
         assert_eq!(
             read_frame_zeroizing(&mut b, &caps(1024)).await.unwrap_err(),
             ProtoFrameError::Truncated
+        );
+    }
+    #[tokio::test]
+    async fn a_stream_ending_between_frames_is_no_frame_and_mid_header_is_truncated() {
+        let (a, mut b) = tokio::io::duplex(64);
+        drop(a);
+        assert_eq!(
+            bounded(read_next_frame_zeroizing(&mut b, &caps(1024)))
+                .await
+                .unwrap(),
+            None
+        );
+        let (mut a, mut b) = tokio::io::duplex(64);
+        tokio::io::AsyncWriteExt::write_all(&mut a, &[0u8])
+            .await
+            .unwrap();
+        drop(a);
+        assert_eq!(
+            bounded(read_next_frame_zeroizing(&mut b, &caps(1024)))
+                .await
+                .unwrap_err(),
+            ProtoFrameError::Truncated
+        );
+        let (a, mut b) = tokio::io::duplex(64);
+        drop(a);
+        assert_eq!(
+            bounded(read_frame_zeroizing(&mut b, &caps(1024)))
+                .await
+                .unwrap_err(),
+            ProtoFrameError::Truncated
+        );
+    }
+    #[tokio::test]
+    async fn frames_are_read_one_after_another_until_the_stream_ends() {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        bounded(write_frame(&mut a, FrameClass::Control, &[1, 2]))
+            .await
+            .unwrap();
+        bounded(write_frame(&mut a, FrameClass::Attempt, &[3]))
+            .await
+            .unwrap();
+        drop(a);
+        let mut seen = Vec::new();
+        while let Some((class, body)) = bounded(read_next_frame_zeroizing(&mut b, &caps(1024)))
+            .await
+            .unwrap()
+        {
+            seen.push((class, body.to_vec()));
+        }
+        assert_eq!(
+            seen,
+            [
+                (FrameClass::Control, vec![1, 2]),
+                (FrameClass::Attempt, vec![3])
+            ]
         );
     }
     #[tokio::test]

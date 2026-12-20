@@ -1235,8 +1235,8 @@ async fn an_addendum_is_sealed_signed_and_handed_to_the_agent_that_verifies_it()
     use maknae_crypto::plane_key::PlaneKey;
     const LAB: &str = "lab.sentinel-168c.example";
     let mut w = world("add-bound", "user", true);
-    let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::EcdsaP384Sha384);
-    w.agents.signer = Arc::new(CaSigner(ca.kernel(PlaneKey::EcdsaP384Sha384, None)));
+    let ca = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+    w.agents.signer = Arc::new(CaSigner(ca.kernel(PlaneKey::MlDsa87, None)));
     w.forges = maknae_config::forges_from_section(Some(
         &maknae_config::load_str(&format!(
             "- {{ name: sentinel-168c-lab, kind: git, host: {LAB}, provider: gitlab }}\n"
@@ -10877,7 +10877,10 @@ mod control_plane {
             .expect("one control frame");
         assert_eq!(class, FrameClass::Control);
         assert!(cursor.is_empty(), "one frame only");
-        Some(maknae_proto::decode_control_response(&body).expect("a control reply"))
+        match maknae_proto::decode_control_down(&body).expect("a control frame") {
+            maknae_proto::ControlDown::Reply(reply) => Some(reply),
+            maknae_proto::ControlDown::Ring => panic!("a ring, not a reply"),
+        }
     }
 
     fn said(records: &Records) -> Vec<(String, String, String)> {
@@ -11082,14 +11085,10 @@ mod control_plane {
                 wiring.conversations,
                 self.agents.clone(),
             ));
-            match frame {
-                Some((class, body)) => {
-                    let _ = maknae_proto::write_frame(&mut client, class, &body).await;
-                }
-                None => tokio::io::AsyncWriteExt::shutdown(&mut client)
-                    .await
-                    .unwrap(),
+            if let Some((class, body)) = frame {
+                let _ = maknae_proto::write_frame(&mut client, class, &body).await;
             }
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut client).await;
             let mut received = Vec::new();
             let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut received))
                 .await

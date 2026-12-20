@@ -9,7 +9,7 @@ use maknae_audit_append::Seq;
 use maknae_vault::SenderVerdict;
 
 use crate::authz::Ending;
-use crate::blocking_guard::{BlockingBreaker, BreakerAdmission, BreakerTransition};
+use crate::blocking_guard::{settle_admitted, BlockingBreaker, BreakerAdmission};
 use crate::deployment::Platform;
 use crate::groupres::{AuthzError, Membership};
 use crate::handler::{Admission, ChannelPlane};
@@ -103,9 +103,10 @@ pub(crate) async fn gather(gate: &FactsGate, admission: Admission, uid: u32) -> 
         }
         BreakerAdmission::Admit => {
             let facts = Arc::clone(&gate.facts);
-            let looked_up = tokio::time::timeout(
+            let settled = settle_admitted(
+                Arc::clone(&gate.breaker),
                 gate.bound,
-                tokio::task::spawn_blocking(move || {
+                move || {
                     let membership = facts.membership(admission, uid);
                     let account = facts.account(uid);
                     Facts {
@@ -113,18 +114,16 @@ pub(crate) async fn gather(gate: &FactsGate, admission: Admission, uid: u32) -> 
                         account,
                         answered: true,
                     }
-                }),
+                },
+                |_| false,
             )
             .await;
-            match looked_up {
+            match settled.result {
                 Ok(joined) => {
-                    gate.breaker.lock().await.record_success();
                     joined.unwrap_or_else(|_| Facts::unanswered("session fact lookup failed"))
                 }
                 Err(_elapsed) => {
-                    if gate.breaker.lock().await.record_timeout_at(Instant::now())
-                        == BreakerTransition::Tripped
-                    {
+                    if settled.tripped {
                         eprintln!(
                             "maknaed: session fact lookup circuit breaker tripped after repeated {}ms blocking timeouts — failing closed without spawning more lookups",
                             gate.bound.as_millis()
@@ -215,7 +214,15 @@ impl SessionRecord {
     pub fn end(&self, e: Ending) {
         match e {
             Ending::Disconnect => {}
-            Ending::Idle | Ending::Lifetime | Ending::LeafExpired | Ending::Denied(_) => {
+            Ending::Idle
+            | Ending::Quiet
+            | Ending::Stalled
+            | Ending::Displaced
+            | Ending::Shutdown
+            | Ending::Revisit
+            | Ending::Lifetime
+            | Ending::LeafExpired
+            | Ending::Denied(_) => {
                 let _ = self.ending.set(e);
             }
         }
@@ -243,6 +250,16 @@ impl SessionRecord {
             (Some((v, visit)), Some((l, leaf))) => Some(if l < v { leaf } else { visit }),
             (one, other) => one.or(other).map(|(_, ending)| ending),
         }
+    }
+
+    /// When [`SessionRecord::expiry`] first answers once passed, if ever.
+    pub fn expires_at(&self) -> Option<Instant> {
+        let visit = self.opened_at.checked_add(self.lifetime);
+        let leaf = match &self.channel {
+            SessionChannel::Client => None,
+            SessionChannel::Agent { leaf_expires, .. } => Some(*leaf_expires),
+        };
+        visit.into_iter().chain(leaf).min()
     }
 
     pub(crate) fn cite(&self, task: &crate::handler::TaskStamp) {
@@ -294,6 +311,12 @@ impl SessionRecord {
     #[cfg(any(test, feature = "hermetic-test-seam"))]
     pub fn with_session_id(mut self, session_id: u64) -> Self {
         self.session_id = session_id;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_lifetime(mut self, lifetime: Duration) -> Self {
+        self.lifetime = lifetime;
         self
     }
 }
@@ -397,6 +420,29 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lookup_whose_caller_is_cancelled_still_gives_its_slot_back() {
+        let probe = Probe::new(Duration::from_millis(200), resolved("x"));
+        let g = gate(&probe, Duration::from_secs(5));
+        let asking = tokio::spawn({
+            let g = Arc::clone(&g);
+            async move { ask(&g).await }
+        });
+        while probe.calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        asking.abort();
+        assert!(asking.await.unwrap_err().is_cancelled());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while g.breaker.lock().await.in_flight() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the cancelled lookup kept its slot"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test]
     async fn a_full_worker_budget_refuses_before_spawning() {
         let probe = Probe::new(Duration::ZERO, resolved("x"));
@@ -446,6 +492,21 @@ mod tests {
     }
 
     #[test]
+    fn a_held_session_ending_stands_over_a_disconnect() {
+        for e in [
+            Ending::Quiet,
+            Ending::Displaced,
+            Ending::Shutdown,
+            Ending::Revisit,
+        ] {
+            let s = SessionRecord::for_test(1, None);
+            s.end(e.clone());
+            s.end(Ending::Disconnect);
+            assert_eq!(s.ending(), e);
+        }
+    }
+
+    #[test]
     fn a_session_expires_only_after_its_lifetime() {
         let mut s = SessionRecord::for_test(1, None).with_session_id(9);
         assert_eq!(s.session_id, 9);
@@ -455,6 +516,31 @@ mod tests {
         assert_eq!(s.expiry(), Some(Ending::Lifetime));
         s.lifetime = Duration::from_secs(3600);
         assert_eq!(s.expiry(), None);
+    }
+
+    #[test]
+    fn a_session_expires_at_its_visit_or_its_leaf_whichever_is_first() {
+        let mut s = SessionRecord::for_test(1, None);
+        assert_eq!(s.expires_at(), None);
+        s.lifetime = Duration::from_secs(60);
+        let visit = s.opened_at + Duration::from_secs(60);
+        assert_eq!(s.expires_at(), Some(visit));
+        let agent = maknae_config::AgentId::parse("hobi").unwrap();
+        for (leaf, first) in [
+            (
+                visit - Duration::from_secs(1),
+                visit - Duration::from_secs(1),
+            ),
+            (visit + Duration::from_secs(1), visit),
+        ] {
+            s.channel = SessionChannel::Agent {
+                agent: agent.clone(),
+                leaf_expires: leaf,
+            };
+            assert_eq!(s.expires_at(), Some(first));
+        }
+        s.lifetime = Duration::MAX;
+        assert_eq!(s.expires_at(), Some(visit + Duration::from_secs(1)));
     }
 
     #[test]

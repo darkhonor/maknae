@@ -204,7 +204,7 @@ pub(crate) struct ComponentChannel<P> {
     repeats: AtomicU64,
     refused: AtomicU64,
     decide_timeout: Duration,
-    deciding: tokio::sync::Mutex<BlockingBreaker>,
+    deciding: Arc<tokio::sync::Mutex<BlockingBreaker>>,
 }
 
 impl<P: DecidesPinned + Send + Sync + 'static> ComponentChannel<P> {
@@ -220,7 +220,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ComponentChannel<P> {
             repeats: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             decide_timeout,
-            deciding: tokio::sync::Mutex::default(),
+            deciding: Arc::default(),
         }
     }
 

@@ -64,21 +64,43 @@ pub fn csr_key_is(pem: &str, key: PlaneKey) -> bool {
     spki_is(&csr.certification_request_info.subject_pki, key)
 }
 
-/// True iff `spki` is exactly `key`'s algorithm (`PlaneKey::matches_spki`).
-pub(crate) fn spki_is(spki: &SubjectPublicKeyInfo<'_>, key: PlaneKey) -> bool {
-    let params = match &spki.algorithm.parameters {
+fn spki_params(spki: &SubjectPublicKeyInfo<'_>) -> SpkiParams {
+    match &spki.algorithm.parameters {
         None => SpkiParams::Absent,
         Some(p) => match p.as_oid() {
             Ok(oid) => SpkiParams::NamedCurve(oid.to_id_string()),
             Err(_) => SpkiParams::Other,
         },
-    };
+    }
+}
+
+/// True iff `spki` is exactly `key`'s algorithm (`PlaneKey::matches_spki`).
+pub(crate) fn spki_is(spki: &SubjectPublicKeyInfo<'_>, key: PlaneKey) -> bool {
     key.matches_spki(
         &spki.algorithm.algorithm.to_id_string(),
-        &params,
+        &spki_params(spki),
         spki.subject_public_key.data.len(),
         spki.subject_public_key.unused_bits,
     )
+}
+
+/// The name of the first signature algorithm whose key `spki` is, else its algorithm OID.
+pub(crate) fn spki_name(spki: &SubjectPublicKeyInfo<'_>) -> String {
+    let oid = spki.algorithm.algorithm.to_id_string();
+    let params = spki_params(spki);
+    maknae_crypto::SignatureAlgorithm::ALL
+        .iter()
+        .find(|a| {
+            maknae_crypto::signature::matches_spki(
+                **a,
+                &oid,
+                &params,
+                spki.subject_public_key.data.len(),
+                spki.subject_public_key.unused_bits,
+            )
+        })
+        .map(|a| a.as_str().to_string())
+        .unwrap_or(oid)
 }
 
 /// True iff the CSR matches the required plane-cert shape: empty subject, EXACTLY one
@@ -169,11 +191,7 @@ mod tests {
             rcgen::SanType::DnsName("evil.example".try_into().unwrap()),
         ]);
         assert!(!csr_single_uri_san(&mixed, want)); // second (DNS) SAN → reject
-        assert!(!csr_matches_plane_shape(
-            &mixed,
-            want,
-            PlaneKey::EcdsaP384Sha384
-        ));
+        assert!(!csr_matches_plane_shape(&mixed, want, PlaneKey::MlDsa87));
     }
 
     fn csr_with_key(key: &rcgen::KeyPair) -> String {
@@ -190,18 +208,8 @@ mod tests {
     }
 
     #[test]
-    fn each_plane_key_accepts_only_its_own_algorithm() {
-        let cases = [
-            (PlaneKey::MlDsa87, csr_for(&rcgen::PKCS_ML_DSA_87)),
-            (
-                PlaneKey::EcdsaP384Sha384,
-                csr_for(&rcgen::PKCS_ECDSA_P384_SHA384),
-            ),
-            (
-                PlaneKey::EcdsaP521Sha512,
-                csr_for(&rcgen::PKCS_ECDSA_P521_SHA512),
-            ),
-        ];
+    fn an_ml_dsa_87_csr_is_the_plane_key() {
+        let cases = [(PlaneKey::MlDsa87, csr_for(&rcgen::PKCS_ML_DSA_87))];
         for (want, pem) in &cases {
             for k in PlaneKey::ALL {
                 assert_eq!(csr_key_is(pem, k), k == *want, "{want:?} CSR against {k:?}");
@@ -218,6 +226,8 @@ mod tests {
             csr_for(&rcgen::PKCS_ML_DSA_44),
             csr_for(&rcgen::PKCS_ML_DSA_65),
             csr_for(&rcgen::PKCS_ECDSA_P256_SHA256),
+            csr_for(&rcgen::PKCS_ECDSA_P384_SHA384),
+            csr_for(&rcgen::PKCS_ECDSA_P521_SHA512),
             csr_for(&rcgen::PKCS_ED25519),
             csr_with_key(&rsa),
         ];
@@ -232,7 +242,7 @@ mod tests {
     fn malformed_pem_all_false() {
         assert!(!csr_has_empty_subject("garbage"));
         assert!(!csr_single_uri_san("garbage", "x"));
-        assert!(!csr_key_is("garbage", PlaneKey::EcdsaP384Sha384));
+        assert!(!csr_key_is("garbage", PlaneKey::MlDsa87));
     }
 
     #[test]
@@ -250,37 +260,20 @@ mod tests {
     #[test]
     fn matches_plane_shape_accepts_and_rejects_each_failure() {
         let want = "spiffe://d/plane/kernel";
-        // Good shape: empty subject, one URI-SAN == want, P-384.
-        let good = make_csr(None, &[want], &rcgen::PKCS_ECDSA_P384_SHA384);
-        assert!(csr_matches_plane_shape(
-            &good,
-            want,
-            PlaneKey::EcdsaP384Sha384
-        ));
-        assert!(!csr_matches_plane_shape(&good, want, PlaneKey::MlDsa87));
+        // Good shape: empty subject, one URI-SAN == want, ML-DSA-87.
+        let good = make_csr(None, &[want], &rcgen::PKCS_ML_DSA_87);
+        assert!(csr_matches_plane_shape(&good, want, PlaneKey::MlDsa87));
         // Each SINGLE failing dimension must flip it to false (this also kills the
         // `&&`->`||` mutants — with only one predicate false, `||` would still be true).
-        let cn = make_csr(Some("x"), &[want], &rcgen::PKCS_ECDSA_P384_SHA384); // subject not empty
-        assert!(!csr_matches_plane_shape(
-            &cn,
-            want,
-            PlaneKey::EcdsaP384Sha384
-        ));
-        let wrong_san = make_csr(
-            None,
-            &["spiffe://d/plane/cli"],
-            &rcgen::PKCS_ECDSA_P384_SHA384,
-        );
+        let cn = make_csr(Some("x"), &[want], &rcgen::PKCS_ML_DSA_87); // subject not empty
+        assert!(!csr_matches_plane_shape(&cn, want, PlaneKey::MlDsa87));
+        let wrong_san = make_csr(None, &["spiffe://d/plane/cli"], &rcgen::PKCS_ML_DSA_87);
         assert!(!csr_matches_plane_shape(
             &wrong_san,
             want,
-            PlaneKey::EcdsaP384Sha384
-        )); // SAN != want
-        let p256 = make_csr(None, &[want], &rcgen::PKCS_ECDSA_P256_SHA256); // not P-384
-        assert!(!csr_matches_plane_shape(
-            &p256,
-            want,
-            PlaneKey::EcdsaP384Sha384
+            PlaneKey::MlDsa87
         ));
+        let p384 = make_csr(None, &[want], &rcgen::PKCS_ECDSA_P384_SHA384);
+        assert!(!csr_matches_plane_shape(&p384, want, PlaneKey::MlDsa87));
     }
 }

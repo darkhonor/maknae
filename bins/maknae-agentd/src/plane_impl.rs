@@ -8,9 +8,9 @@ use maknae_crypto::plane_key::PlaneKey;
 use maknae_loop::agent::{AgentPlane, PersonaFiles, TaskTrust};
 use maknae_loop::control::ControlLink;
 use maknae_loop::keys::AgentKeys;
-use maknae_loop::plane::{LoopPlane, PlaneDial};
+use maknae_loop::plane::{ControlDial, LoopPlane, PlaneDial};
 use maknae_loop::reconnect::{agent_helper_socket, NoStart, ReconnectingLauncher};
-use maknae_vault::{AgentLogin, PlaneClient, TrustBundle, VaultError};
+use maknae_vault::{AgentLogin, ControlTrust, PlaneClient, TrustBundle, VaultError};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -92,7 +92,7 @@ pub fn task_trust(cfg: &AgentClientConfig, trust: Arc<TrustBundle>) -> TaskTrust
 
 pub struct Connected {
     pub plane: Plane,
-    pub control: ControlLink<PlaneDial>,
+    pub control: ControlLink<ControlDial>,
 }
 
 pub struct Assembly<'a> {
@@ -100,6 +100,7 @@ pub struct Assembly<'a> {
     pub cfg: &'a AgentClientConfig,
     pub client: Arc<PlaneClient>,
     pub trust: Arc<TrustBundle>,
+    pub control_trust: Arc<ControlTrust>,
     pub seal_key: maknae_seal::SealPublicKey,
     pub home: PathBuf,
     pub owner: u32,
@@ -133,10 +134,10 @@ pub fn connect(a: Assembly<'_>) -> Result<Connected, String> {
     );
     let output_tokens = cfg.provider.output_tokens;
     let control = ControlLink::new(
-        PlaneDial::new(
+        ControlDial::new(
             maknae_config::control_socket_path(&transport.agent_socket_path),
             Arc::clone(&a.client),
-            Arc::clone(&a.trust),
+            a.control_trust,
         ),
         transport.clone(),
     );

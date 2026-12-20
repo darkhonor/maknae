@@ -28,7 +28,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-const KEY: PlaneKey = PlaneKey::EcdsaP384Sha384;
+const KEY: PlaneKey = PlaneKey::MlDsa87;
 pub const MINUTE: u64 = 60_000;
 pub const WAIT: Duration = Duration::from_secs(5);
 /// How long a full launch frame may take to reach the helper.

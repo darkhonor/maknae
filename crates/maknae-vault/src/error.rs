@@ -81,6 +81,11 @@ pub enum VaultError {
     Handshake(String),
     /// The peer leaf's plane URI-SAN was wrong/absent/extra (wraps the T1 verifier error).
     PeerIdentity(crate::VerifyError),
+    /// A certificate in the peer's verified chain is outside the control plane's profile.
+    PeerCertificate(String),
+    /// The pinned Maknae intermediate's key, named, is not ML-DSA-87; the control plane
+    /// anchors nothing else.
+    ControlAnchor(String),
     /// An `OperatorClient` operation (client build, RoleID read, SecretID
     /// mint/destroy, CA-chain fetch) failed against Vault.
     Operator(String),
@@ -220,6 +225,11 @@ impl std::fmt::Display for VaultError {
             VaultError::PeerCred(msg) => write!(f, "peer-credential capture failed: {msg}"),
             VaultError::Handshake(msg) => write!(f, "TLS handshake failed: {msg}"),
             VaultError::PeerIdentity(e) => write!(f, "peer plane identity rejected: {e:?}"),
+            VaultError::PeerCertificate(m) => write!(f, "peer certificate refused: {m}"),
+            VaultError::ControlAnchor(key) => write!(
+                f,
+                "the control plane anchors the Maknae intermediate, whose key is {key}, not ml-dsa-87"
+            ),
             VaultError::Operator(msg) => write!(f, "operator Vault operation failed: {msg}"),
             VaultError::CredentialSource(msg) => write!(f, "credential source failed: {msg}"),
             VaultError::WrongAccount { expected, euid } => write!(
@@ -421,6 +431,8 @@ mod tests {
             VaultError::PeerCred("getsockopt failed".into()),
             VaultError::Handshake("bad cert".into()),
             VaultError::PeerIdentity(crate::VerifyError::NoUriSan),
+            VaultError::PeerCertificate("chain signature".into()),
+            VaultError::ControlAnchor("ecdsa-p384-sha384".into()),
             VaultError::Operator("issuer/default/json: connection refused".into()),
             VaultError::CredentialSource("no daemon SecretID source configured".into()),
             VaultError::WrongAccount {

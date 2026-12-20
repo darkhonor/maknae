@@ -15,7 +15,7 @@ This Terraform is one way to create the Vault objects Maknae uses, not a require
 
 ## What it stands up
 
-- **Root CA** (`maknae-pki-root`, `plane_key_algorithm`: ML-DSA-87 by default, ~10y) — signs exactly one thing: the
+- **Root CA** (`maknae-pki-root`, `plane_key_algorithm`: ML-DSA-87, ~10y) — signs exactly one thing: the
   Maknae intermediate. Dev-only; production would instead chain the intermediate
   under the operator's enterprise root.
 - **Intermediate CA** (`maknae-pki-int`, the same algorithm, ~5y) — issues all plane leaves.
@@ -81,9 +81,8 @@ This Terraform is one way to create the Vault objects Maknae uses, not a require
     -platform=linux_amd64 -platform=linux_arm64 \
     -platform=darwin_amd64 -platform=darwin_arm64
   ```
-- **Vault 2.2.0 or later** for the default `plane_key_algorithm = "ml-dsa-87"` (Vault's PKI
-  issues ML-DSA certificates from 2.2.0). Older Vault: set `ecdsa-p384-sha384` or `ecdsa-p521-sha512`
-  (see "Plane key algorithm").
+- **Vault 2.2.0 or later**: the plane key is ML-DSA-87 only, and Vault's PKI issues ML-DSA
+  certificates from 2.2.0.
 - A reachable Vault with a token that can create PKI and KV mounts, roles, policies, and
   AppRole and userpass auth mounts and users. Provide it via the environment — **never in
   code**:
@@ -94,22 +93,20 @@ This Terraform is one way to create the Vault objects Maknae uses, not a require
 
 ## Plane key algorithm
 
-`plane_key_algorithm` (`ml-dsa-87` by default, `ecdsa-p384-sha384`, `ecdsa-p521-sha512`) sets the key algorithm of the
+`plane_key_algorithm` (`ml-dsa-87`, the only value) sets the key algorithm of the
 root, the intermediate and both plane roles together, so a chain is never weaker than its
 leaves. It **must equal `vault.plane_key`** in the daemon's and every user's `maknae.yaml`; a
 mismatch fails closed at the first mint (Vault refuses the CSR's key type or size, and a refusal
 whose message concerns the key adds a hint naming both settings).
 
-- **The preferred setup** is the default: an all-ML-DSA-87 hierarchy (CNSA 2.0 signatures) on
-  Vault 2.2.0+ Community. ML-DSA on Vault Enterprise FIPS builds (BoringCrypto, CMVP #4735)
+- **The hierarchy** is all ML-DSA-87 (CNSA 2.0 signatures) on Vault 2.2.0+ Community. ML-DSA on Vault Enterprise FIPS builds (BoringCrypto, CMVP #4735)
   is unverified.
-- **Older Vault, or a regime that wants classical signatures** (BSI TR-02102 recommends
-  ML-DSA only in a hybrid, which nothing in the stack issues yet, #575): `ecdsa-p384-sha384` or `ecdsa-p521-sha512`.
 - **A role's ML-DSA `parameter_set` is not enforced on `pki/sign`** (measured on Vault
   2.2.1): a role set to ML-DSA-87 signs an ML-DSA-44 CSR. Maknae's planes refuse to generate
   anything but the configured algorithm, but any other holder of the sign policy (a CLI
-  user's own token) can obtain a weaker leaf. Narrowing which peer algorithms a plane accepts
-  is #574.
+  user's own token) can obtain a weaker leaf. The agents' control socket refuses it: every
+  certificate in a control peer's chain must be ML-DSA-87 (ADR-0041). The data plane still
+  accepts it; narrowing which peer algorithms the data plane accepts is #574.
 - **Chaining under an enterprise root** (the production note above) is an operator choice;
   the root's algorithm is then the operator's. Vault's PKCS#11 managed keys have no ML-DSA
   mechanism, so an HSM-held CA key cannot be ML-DSA: use an ECDSA root over an ML-DSA-87
@@ -122,11 +119,7 @@ algorithm would replace both, and every enrolled CA pin with them, so Terraform 
 plan instead. The guard also blocks any other change that replaces them (`ttl`,
 `common_name`, `issuer_name`) and `terraform destroy`; that is its purpose.
 
-- **To keep an existing EC P-384 hierarchy:** before the first apply after this change, set
-  `plane_key_algorithm = "ecdsa-p384-sha384"`, and pass `--plane-key ecdsa-p384-sha384` to every `maknae enroll` (which
-  writes `vault.plane_key` into `/etc/maknae/maknae.yaml` and each user's `maknae.yaml`), or set
-  it in those files by hand. An install that changes neither fails closed at mint.
-- **To move to ML-DSA-87:** a deliberate rebuild. Remove the guard (or stand up fresh mounts),
+- **An existing EC hierarchy cannot be kept.** Moving to ML-DSA-87 is a deliberate rebuild. Remove the guard (or stand up fresh mounts),
   apply, re-run `maknae enroll --plane-key ml-dsa-87` on every host to refresh the CA pins and
   write the key, and restart.
 
@@ -342,8 +335,7 @@ terraform test
 `terraform test` runs `tests/agents.tftest.hcl`, `tests/minting.tftest.hcl` and `tests/plane_key.tftest.hcl` under a
 mocked Vault provider: it needs `init` but no Vault. It pins the agent and egress minting policies byte for byte,
 the validations that guard the agent ids, prefix, mount and token lifetimes, and the key
-algorithm of the root, intermediate and roles for each `plane_key_algorithm` (with `ecdsa-p384-sha384`
-planning exactly the pre-#573 hierarchy). It does not exercise `prevent_destroy`, which needs
+algorithm of the root, intermediate and roles, and that any other `plane_key_algorithm` is refused. It does not exercise `prevent_destroy`, which needs
 existing state.
 
 No CI workflow runs this module; run these before pushing. They check provider-schema and

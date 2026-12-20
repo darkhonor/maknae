@@ -57,6 +57,14 @@ pub enum Revalidation {
 pub enum Ending {
     Disconnect,
     Idle,
+    /// A held control session that went a whole idle window without a frame.
+    Quiet,
+    /// A held control session that went its idle window partway through a frame.
+    Stalled,
+    Displaced,
+    Shutdown,
+    /// A seated control session that reached its visit lifetime.
+    Revisit,
     Lifetime,
     LeafExpired,
     Denied(DenyCause),
@@ -263,6 +271,11 @@ pub fn ending_reason(e: &Ending) -> std::borrow::Cow<'static, str> {
     match e {
         Ending::Disconnect => "disconnect".into(),
         Ending::Idle => "idle".into(),
+        Ending::Quiet => "quiet".into(),
+        Ending::Stalled => "stalled mid-frame".into(),
+        Ending::Displaced => "displaced".into(),
+        Ending::Shutdown => "shutdown".into(),
+        Ending::Revisit => "revisit".into(),
         Ending::Lifetime => "lifetime".into(),
         Ending::LeafExpired => "leaf-expired".into(),
         Ending::Denied(c) => cause_reason(c),
@@ -271,14 +284,30 @@ pub fn ending_reason(e: &Ending) -> std::borrow::Cow<'static, str> {
 
 pub fn ending_result(e: &Ending) -> &'static str {
     match e {
-        Ending::Disconnect => "permit",
-        Ending::Idle | Ending::Lifetime | Ending::LeafExpired | Ending::Denied(_) => "deny",
+        Ending::Disconnect
+        | Ending::Quiet
+        | Ending::Displaced
+        | Ending::Shutdown
+        | Ending::Revisit => "permit",
+        Ending::Idle
+        | Ending::Stalled
+        | Ending::Lifetime
+        | Ending::LeafExpired
+        | Ending::Denied(_) => "deny",
     }
 }
 
 pub fn ending_posture(e: &Ending) -> &'static str {
     match e {
-        Ending::Disconnect | Ending::Idle | Ending::Lifetime | Ending::LeafExpired => "stopped",
+        Ending::Disconnect
+        | Ending::Idle
+        | Ending::Quiet
+        | Ending::Stalled
+        | Ending::Displaced
+        | Ending::Shutdown
+        | Ending::Revisit
+        | Ending::Lifetime
+        | Ending::LeafExpired => "stopped",
         Ending::Denied(c) => cause_posture(c),
     }
 }
@@ -1629,7 +1658,13 @@ mod tests {
         for (ending, reason, result, posture) in [
             (Ending::Disconnect, "disconnect", "permit", "stopped"),
             (Ending::Idle, "idle", "deny", "stopped"),
+            (Ending::Quiet, "quiet", "permit", "stopped"),
+            (Ending::Stalled, "stalled mid-frame", "deny", "stopped"),
+            (Ending::Displaced, "displaced", "permit", "stopped"),
+            (Ending::Shutdown, "shutdown", "permit", "stopped"),
+            (Ending::Revisit, "revisit", "permit", "stopped"),
             (Ending::Lifetime, "lifetime", "deny", "stopped"),
+            (Ending::LeafExpired, "leaf-expired", "deny", "stopped"),
             (
                 Ending::Denied(DenyCause::NotMember),
                 "not-member",

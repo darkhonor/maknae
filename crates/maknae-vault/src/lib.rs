@@ -129,7 +129,7 @@ pub use token_store::{
     erase_user_token, load_user_token, observe_systemd_creds, read_user_token, store_user_token,
 };
 pub use transit::{parse_transit_signature, ServiceLogin, TRANSIT_SIGN_INPUT_MAX_BYTES};
-pub use trust_bundle::TrustBundle;
+pub use trust_bundle::{ControlTrust, TrustBundle};
 pub use user_login::{
     password, user_token, userpass_username_is_acceptable, UserLogin, MAX_PASSWORD_BYTES,
     MAX_USERNAME_BYTES,

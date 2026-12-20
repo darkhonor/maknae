@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn a_task_signature_never_verifies_an_addendum() {
-        let k = PlaneKey::EcdsaP384Sha384;
+        let k = PlaneKey::MlDsa87;
         let ca = TestCa::new(k);
         let id = ca.kernel(k, None);
         let added = addendum(TaskId([9; 16]));
@@ -514,18 +514,17 @@ mod tests {
 
     #[test]
     fn an_algorithm_that_is_not_the_leafs_key_fails() {
-        for k in PlaneKey::ALL {
-            let ca = TestCa::new(k);
-            let mut signed = sign_task(&ca.kernel(k, None), task("suga")).unwrap();
-            for other in PlaneKey::ALL.into_iter().filter(|o| *o != k) {
-                signed.signature.alg = other.as_str().into();
-                assert_eq!(
-                    verify(&ca, "suga", &signed),
-                    Err(TaskSignatureError::KeyMismatch),
-                    "{k:?} named {other:?}"
-                );
-            }
-        }
+        let k = PlaneKey::MlDsa87;
+        let ca = TestCa::new(k);
+        let mut signed = sign_task(&ca.kernel(k, None), task("suga")).unwrap();
+        signed.signature.leaf = maknae_proto::Bytes(
+            ca.kernel_leaf_der_with_key(&maknae_crypto::rcgen::PKCS_ECDSA_P384_SHA384)
+                .into(),
+        );
+        assert_eq!(
+            verify(&ca, "suga", &signed),
+            Err(TaskSignatureError::KeyMismatch)
+        );
     }
 
     #[test]
@@ -551,9 +550,9 @@ mod tests {
 
     #[test]
     fn the_identity_fingerprint_is_its_signatures_leaf_fingerprint() {
-        let ca = TestCa::new(PlaneKey::EcdsaP384Sha384);
-        let a = ca.kernel(PlaneKey::EcdsaP384Sha384, None);
-        let b = ca.kernel(PlaneKey::EcdsaP384Sha384, None);
+        let ca = TestCa::new(PlaneKey::MlDsa87);
+        let a = ca.kernel(PlaneKey::MlDsa87, None);
+        let b = ca.kernel(PlaneKey::MlDsa87, None);
         let signed = sign_task(&a, task("suga")).unwrap();
         let fa = identity_fingerprint(&a).unwrap();
         assert_eq!(fa, leaf_fingerprint(&signed.signature.leaf.0));
@@ -563,7 +562,7 @@ mod tests {
 
     #[test]
     fn a_task_over_the_signing_bound_is_neither_signed_nor_verified() {
-        let k = PlaneKey::EcdsaP384Sha384;
+        let k = PlaneKey::MlDsa87;
         let ca = TestCa::new(k);
         let id = ca.kernel(k, None);
         let mut big = task("suga");
@@ -582,7 +581,7 @@ mod tests {
 
     #[test]
     fn an_identity_with_a_malformed_leaf_signs_nothing() {
-        let k = PlaneKey::EcdsaP384Sha384;
+        let k = PlaneKey::MlDsa87;
         let good = TestCa::new(k).kernel(k, None);
         let bad = PlaneIdentity::from_parts_for_test(
             k,

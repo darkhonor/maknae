@@ -5,7 +5,7 @@
 //! the `pub(crate)` key accessor.
 use crate::peer_auth::SanIdentity;
 use crate::resolver::PlaneCertResolver;
-use crate::{PeerAuth, PlaneClient, PlaneIdentity, SanRule, TrustBundle, VaultError};
+use crate::{ControlTrust, PeerAuth, PlaneClient, PlaneIdentity, SanRule, TrustBundle, VaultError};
 use maknae_crypto::assert_fips_provider;
 use maknae_crypto::rustls::client::danger::ServerCertVerifier;
 use maknae_crypto::rustls::client::Resumption;
@@ -13,8 +13,8 @@ use maknae_crypto::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use maknae_crypto::rustls::server::danger::ClientCertVerifier;
 use maknae_crypto::rustls::server::NoServerSessionStorage;
 use maknae_crypto::rustls::sign::CertifiedKey;
-use maknae_crypto::rustls::{ClientConfig, ServerConfig};
-use maknae_crypto::tls::{ClientVerifierHandle, ServerVerifierHandle};
+use maknae_crypto::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use maknae_crypto::tls::{ClientVerifierHandle, Policy, ServerVerifierHandle};
 use std::sync::Arc;
 
 pub(crate) fn pem_chain_to_der(
@@ -37,17 +37,33 @@ pub(crate) fn client_verifier(
     trust: &TrustBundle,
     rule: SanRule,
 ) -> Result<Arc<ClientVerifierHandle>, VaultError> {
-    maknae_crypto::tls::client_cert_verifier_builder(trust.roots(), &maknae_crypto::policy()?.tls)?
-        .with_peer_identity(Arc::new(SanIdentity(rule)))
-        .build()
-        .map_err(|e| VaultError::Handshake(format!("client verifier: {e}")))
+    client_verifier_over(trust.roots(), &maknae_crypto::policy()?.tls, rule)
 }
 
 pub(crate) fn server_verifier(
     trust: &TrustBundle,
     rule: SanRule,
 ) -> Result<Arc<ServerVerifierHandle>, VaultError> {
-    maknae_crypto::tls::server_cert_verifier_builder(trust.roots(), &maknae_crypto::policy()?.tls)?
+    server_verifier_over(trust.roots(), &maknae_crypto::policy()?.tls, rule)
+}
+
+fn client_verifier_over(
+    roots: Arc<RootCertStore>,
+    p: &Policy,
+    rule: SanRule,
+) -> Result<Arc<ClientVerifierHandle>, VaultError> {
+    maknae_crypto::tls::client_cert_verifier_builder(roots, p)?
+        .with_peer_identity(Arc::new(SanIdentity(rule)))
+        .build()
+        .map_err(|e| VaultError::Handshake(format!("client verifier: {e}")))
+}
+
+fn server_verifier_over(
+    roots: Arc<RootCertStore>,
+    p: &Policy,
+    rule: SanRule,
+) -> Result<Arc<ServerVerifierHandle>, VaultError> {
+    maknae_crypto::tls::server_cert_verifier_builder(roots, p)?
         .with_peer_identity(Arc::new(SanIdentity(rule)))
         .build()
         .map_err(|e| VaultError::Handshake(format!("server verifier: {e}")))
@@ -101,6 +117,50 @@ pub(crate) fn client_config(
     let chain = pem_chain_to_der(&id)?;
     let key = PrivateKeyDer::Pkcs8(id.key_der().to_vec().into());
     Ok(Arc::new(plane_client_config(verifier, Some((chain, key)))?))
+}
+
+/// The control plane's server config: `cnsa2`, chain rule enforced, anchored at the
+/// Maknae intermediate alone (#772).
+pub(crate) fn control_server_config(
+    trust: &ControlTrust,
+    accept: SanRule,
+    resolver: Arc<PlaneCertResolver>,
+) -> Result<Arc<ServerConfig>, VaultError> {
+    assert_fips_provider()?;
+    let p = &maknae_crypto::control_policy()?.tls;
+    let verifier = client_verifier_over(trust.roots(), p, accept)?;
+    Ok(Arc::new(without_resumption(
+        maknae_crypto::tls::strict_server_builder(p, verifier)?.with_cert_resolver(resolver),
+    )))
+}
+
+pub(crate) fn control_client_config(
+    client: &PlaneClient,
+    trust: &ControlTrust,
+    accept: SanRule,
+) -> Result<Arc<ClientConfig>, VaultError> {
+    let id = client
+        .current_identity()
+        .ok_or_else(|| VaultError::Handshake("no minted identity".into()))?;
+    let chain = pem_chain_to_der(&id)?;
+    let key = PrivateKeyDer::Pkcs8(id.key_der().to_vec().into());
+    control_client_config_with(trust, accept, chain, key)
+}
+
+pub(crate) fn control_client_config_with(
+    trust: &ControlTrust,
+    accept: SanRule,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<ClientConfig>, VaultError> {
+    assert_fips_provider()?;
+    let p = &maknae_crypto::control_policy()?.tls;
+    let verifier = server_verifier_over(trust.roots(), p, accept)?;
+    let mut config = maknae_crypto::tls::strict_client_builder(p, verifier)?
+        .with_client_auth_cert(chain, key)
+        .map_err(|e| VaultError::Handshake(format!("client auth cert: {e}")))?;
+    config.resumption = Resumption::disabled();
+    Ok(Arc::new(config))
 }
 
 fn without_resumption(mut config: ServerConfig) -> ServerConfig {

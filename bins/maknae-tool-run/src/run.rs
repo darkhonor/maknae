@@ -947,9 +947,7 @@ mod tests {
     #[test]
     fn the_ca_pin_must_be_its_owners_all_the_way_down() {
         let (_t, at) = base();
-        let ca = maknae_vault::test_pki::TestCa::new(
-            maknae_crypto::plane_key::PlaneKey::EcdsaP384Sha384,
-        );
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
         let tls = at.join("etc/tls");
         dir(&at.join("etc"), 0o755);
         dir(&tls, 0o755);

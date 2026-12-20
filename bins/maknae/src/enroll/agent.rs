@@ -3792,12 +3792,8 @@ pub(crate) mod tests {
             (got.pki_int_mount.as_str(), got.plane_key.as_str()),
             ("maknae-pki-int", "ml-dsa-87")
         );
-        let p384 = text.replace("plane_key: ml-dsa-87", "plane_key: ecdsa-p384-sha384");
-        assert_eq!(
-            parse_host_enrollment(&p384).unwrap().plane_key,
-            "ecdsa-p384-sha384"
-        );
         for bad in [
+            text.replace("plane_key: ml-dsa-87", "plane_key: ecdsa-p384-sha384"),
             text.replace("plane_key: ml-dsa-87", "plane_key: p256"),
             text.replace("deployment_id: dev-01", "deployment_id: Dev 01"),
             text.replace("deployment_id:", "deployment_idx:"),

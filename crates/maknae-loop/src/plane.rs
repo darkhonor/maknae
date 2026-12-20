@@ -20,7 +20,8 @@ use maknae_config::TransportConfig;
 use maknae_proto::{CatalogDigest, SlotValue, ToolCall};
 use maknae_proto::{ConversationId, ConversationView, ProviderChoice, TaskId, Turn, Verb};
 use maknae_vault::{
-    AuthenticatedStream, PlaneClient, PlaneConnector, PlaneSubject, TrustBundle, VaultError,
+    AuthenticatedStream, ControlTrust, PlaneClient, PlaneConnector, PlaneSubject, TrustBundle,
+    VaultError,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -83,6 +84,30 @@ impl Dial for PlaneDial {
     type Stream = AuthenticatedStream;
     fn dial(&self) -> impl Future<Output = Result<AuthenticatedStream, VaultError>> + Send {
         PlaneConnector::connect(&self.socket, &self.client, &self.trust)
+    }
+}
+
+/// The dial to the kernel's control socket, over the control plane's own trust (#772).
+pub struct ControlDial {
+    socket: PathBuf,
+    client: Arc<PlaneClient>,
+    trust: Arc<ControlTrust>,
+}
+
+impl ControlDial {
+    pub fn new(socket: PathBuf, client: Arc<PlaneClient>, trust: Arc<ControlTrust>) -> Self {
+        Self {
+            socket,
+            client,
+            trust,
+        }
+    }
+}
+
+impl Dial for ControlDial {
+    type Stream = AuthenticatedStream;
+    fn dial(&self) -> impl Future<Output = Result<AuthenticatedStream, VaultError>> + Send {
+        PlaneConnector::connect_control(&self.socket, &self.client, &self.trust)
     }
 }
 
