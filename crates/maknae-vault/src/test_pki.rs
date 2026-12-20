@@ -3,6 +3,7 @@ use crate::agent_enroll::AgentId;
 use crate::{agent_uri_san, CaBundle, Plane, PlaneIdentity, TrustBundle};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen;
+use maknae_crypto::rustls::pki_types::pem::PemObject;
 use std::sync::Arc;
 
 pub const TRUST_DOMAIN: &str = "d";
@@ -44,6 +45,29 @@ impl TestCa {
     }
 
     pub fn leaf(&self, uri: &str, alg: PlaneKey, years: Option<Years>) -> PlaneIdentity {
+        let (leaf_pem, kp) = self.issue(uri, alg.rcgen_algorithm(), years);
+        PlaneIdentity::from_parts_for_test(
+            alg,
+            leaf_pem,
+            vec![self.pem.clone()],
+            maknae_io::MaknaeSecretBytes::new(kp.serialize_der().into()).unwrap(),
+        )
+    }
+
+    pub fn kernel_leaf_der_with_key(&self, alg: &'static rcgen::SignatureAlgorithm) -> Vec<u8> {
+        let uri = Plane::Kernel.uri_san(TRUST_DOMAIN);
+        let (pem, _) = self.issue(&uri, alg, None);
+        maknae_crypto::rustls::pki_types::CertificateDer::from_pem_slice(pem.as_bytes())
+            .unwrap()
+            .to_vec()
+    }
+
+    fn issue(
+        &self,
+        uri: &str,
+        alg: &'static rcgen::SignatureAlgorithm,
+        years: Option<Years>,
+    ) -> (String, rcgen::KeyPair) {
         let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
         p.distinguished_name = rcgen::DistinguishedName::new();
         p.subject_alt_names = vec![rcgen::SanType::URI(uri.try_into().unwrap())];
@@ -51,26 +75,9 @@ impl TestCa {
             p.not_before = rcgen::date_time_ymd(from, 1, 1);
             p.not_after = rcgen::date_time_ymd(to, 1, 1);
         }
-        let kp = rcgen::KeyPair::generate_for(alg.rcgen_algorithm()).unwrap();
-        let issuer = rcgen::Issuer::from_params(&self.params, &self.kp);
-        let leaf = p.signed_by(&kp, &issuer).unwrap();
-        PlaneIdentity::from_parts_for_test(
-            alg,
-            leaf.pem(),
-            vec![self.pem.clone()],
-            maknae_io::MaknaeSecretBytes::new(kp.serialize_der().into()).unwrap(),
-        )
-    }
-
-    pub fn kernel_leaf_der_with_key(&self, alg: &'static rcgen::SignatureAlgorithm) -> Vec<u8> {
-        let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
-        p.distinguished_name = rcgen::DistinguishedName::new();
-        p.subject_alt_names = vec![rcgen::SanType::URI(
-            Plane::Kernel.uri_san(TRUST_DOMAIN).try_into().unwrap(),
-        )];
         let kp = rcgen::KeyPair::generate_for(alg).unwrap();
         let issuer = rcgen::Issuer::from_params(&self.params, &self.kp);
-        p.signed_by(&kp, &issuer).unwrap().der().to_vec()
+        (p.signed_by(&kp, &issuer).unwrap().pem(), kp)
     }
 
     pub fn kernel(&self, alg: PlaneKey, years: Option<Years>) -> PlaneIdentity {

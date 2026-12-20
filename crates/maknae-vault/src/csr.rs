@@ -186,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn each_plane_key_accepts_only_its_own_algorithm() {
+    fn an_ml_dsa_87_csr_is_the_plane_key() {
         let cases = [(PlaneKey::MlDsa87, csr_for(&rcgen::PKCS_ML_DSA_87))];
         for (want, pem) in &cases {
             for k in PlaneKey::ALL {
@@ -250,8 +250,8 @@ mod tests {
             &wrong_san,
             want,
             PlaneKey::MlDsa87
-        )); // SAN != want
-        let p384 = make_csr(None, &[want], &rcgen::PKCS_ECDSA_P384_SHA384); // not ML-DSA-87
+        ));
+        let p384 = make_csr(None, &[want], &rcgen::PKCS_ECDSA_P384_SHA384);
         assert!(!csr_matches_plane_shape(&p384, want, PlaneKey::MlDsa87));
     }
 }

@@ -35,9 +35,12 @@ fn mk_ca() -> Ca {
     mk_ca_with(MLDSA87)
 }
 fn mk_ca_with(alg: PlaneKey) -> Ca {
+    mk_ca_rcgen(alg.rcgen_algorithm())
+}
+fn mk_ca_rcgen(alg: &'static rcgen::SignatureAlgorithm) -> Ca {
     let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
     p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let kp = rcgen::KeyPair::generate_for(alg.rcgen_algorithm()).unwrap();
+    let kp = rcgen::KeyPair::generate_for(alg).unwrap();
     let cert = p.self_signed(&kp).unwrap();
     Ca {
         der: cert.der().to_vec(),
@@ -1284,6 +1287,32 @@ mod plane_key_algorithms {
                 "cli's CertificateVerify"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_p384_root_over_an_ml_dsa_87_intermediate_and_leaves_completes() {
+        provider();
+        let root = mk_ca_rcgen(&rcgen::PKCS_ECDSA_P384_SHA384);
+        let int = mk_intermediate_with(&root, MLDSA87);
+        let cab = CaBundle {
+            root_der: root.der.clone(),
+            int_der: int.der.clone(),
+        };
+        let seen = mutual_tls(
+            &cab,
+            mk_leaf_with(&int, "spiffe://d/plane/kernel", false, MLDSA87),
+            mk_leaf_with(&int, "spiffe://d/plane/cli", false, MLDSA87),
+        )
+        .await
+        .expect("mixed chain");
+        assert_eq!(
+            *seen.by_client.lock().unwrap(),
+            vec![SignatureScheme::ML_DSA_87]
+        );
+        assert_eq!(
+            *seen.by_server.lock().unwrap(),
+            vec![SignatureScheme::ML_DSA_87]
+        );
     }
 
     #[tokio::test]
