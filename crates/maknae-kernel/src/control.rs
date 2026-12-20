@@ -1,35 +1,134 @@
-//! The agent control channel's exchange (#746): one notice poll per connection, decided
-//! like any request and answered only as `crate::handler::control_reply` allows.
+//! The agent control channel (#746, #772): one held session per agent, which serves each
+//! notice poll like any request, answers only as `crate::handler::control_reply` allows,
+//! and rings the agent when a stop is queued for it.
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use maknae_audit_append::{AuditEmit, AuditRecord, NoticeAudit};
-use maknae_config::TransportConfig;
+use maknae_config::{AgentId, TransportConfig};
 use maknae_proto::{
-    AgentNotice, ControlResponse, FrameCaps, FrameClass, Notice, NoticeBody, ProtoErrCode,
-    ProtoError, CONTROL_REQUEST_MAX, PROTOCOL_VERSION,
+    AgentNotice, ControlDown, ControlResponse, FrameCaps, FrameClass, Notice, NoticeBody,
+    ProtoErrCode, ProtoError, ProtoFrameError, CONTROL_REQUEST_MAX, PROTOCOL_VERSION,
 };
 use maknae_security::{finalize, Authorizer, Decision};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
 
 use crate::authz::{admission_facts, revalidate, DenyCause, Ending, Revalidation};
 use crate::blocking_guard::BlockingBreaker;
 use crate::handler::{
-    build_control_request, control_reply, discharge_plan, may_respond, ControlOutcome, ControlReply,
+    build_control_request, control_reply, discharge_plan, may_respond, ControlOutcome,
+    ControlReply, Drain,
 };
 use crate::run::{
-    close_bounded, decide_on, emit_or_report, emit_request_deny, end_session, report_unanswered,
+    close_bounded, decide_on, emit_or_report, emit_request_deny, record_ending, report_unanswered,
     request_outcome_record, AgentAdmission,
 };
 use crate::session::{gather, FactsGate, SessionRecord};
 
 type Breaker = Arc<tokio::sync::Mutex<BlockingBreaker>>;
 
-/// The control path's own breakers, so data-plane load can neither trip nor exhaust them.
+/// The control path's own breakers, so data-plane load can neither trip nor exhaust them,
+/// and its seated sessions.
 #[derive(Clone, Default)]
 pub struct ControlBreakers {
     pub(crate) decide: Breaker,
     pub(crate) lookup: Breaker,
+    pub(crate) sessions: Arc<ControlSessions>,
+}
+
+/// One seat per agent: the session holding it, and the sender whose drop closes it.
+#[derive(Default)]
+pub struct ControlSessions(std::sync::Mutex<HashMap<AgentId, (u64, oneshot::Sender<()>)>>);
+
+impl ControlSessions {
+    // Each entry is inserted or removed whole, so a poisoned map is still consistent.
+    fn seats(&self) -> std::sync::MutexGuard<'_, HashMap<AgentId, (u64, oneshot::Sender<()>)>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Seats `session_id` for `agent`; the session it displaces sees its receiver resolve.
+    fn seat(&self, agent: &AgentId, session_id: u64) -> oneshot::Receiver<()> {
+        let (closer, closed) = oneshot::channel();
+        let displaced = self.seats().insert(agent.clone(), (session_id, closer));
+        drop(displaced);
+        closed
+    }
+
+    fn unseat(&self, agent: &AgentId, session_id: u64) {
+        let mut seats = self.seats();
+        if seats.get(agent).is_some_and(|(id, _)| *id == session_id) {
+            seats.remove(agent);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seated(&self) -> Vec<(AgentId, u64)> {
+        let mut seated: Vec<_> = self
+            .seats()
+            .iter()
+            .map(|(agent, (id, _))| (agent.clone(), *id))
+            .collect();
+        seated.sort();
+        seated
+    }
+}
+
+/// What ends a held session from outside it, and the accept permit it holds until seated.
+pub(crate) struct Lifeline {
+    pub(crate) stop: watch::Receiver<bool>,
+    pub(crate) drain: watch::Receiver<Drain>,
+    pub(crate) permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Lifeline {
+    /// No accept loop: nothing stops the session from outside it.
+    pub(crate) fn detached() -> Self {
+        Lifeline {
+            stop: watch::channel(false).1,
+            drain: watch::channel(Drain::Serving).1,
+            permit: None,
+        }
+    }
+
+    fn watch(&self) -> Self {
+        Lifeline {
+            stop: self.stop.clone(),
+            drain: self.drain.clone(),
+            permit: None,
+        }
+    }
+
+    async fn ended(&mut self) {
+        let stop = async { self.stop.wait_for(|s| *s).await.map(|_| ()) };
+        let drain = async {
+            let draining = self.drain.wait_for(|d| !crate::handler::admits(*d));
+            draining.await.map(|_| ())
+        };
+        tokio::select! {
+            Ok(()) = stop => {}
+            Ok(()) = drain => {}
+            else => std::future::pending().await,
+        }
+    }
+}
+
+/// Everything a control session decides, audits and writes with.
+pub(crate) struct ControlCtx<'a, E, P> {
+    pub(crate) emit: &'a Arc<E>,
+    pub(crate) host: &'a str,
+    pub(crate) socket: &'a str,
+    pub(crate) peer_uri: Option<&'a str>,
+    pub(crate) gate: &'a FactsGate,
+    pub(crate) cfg: &'a TransportConfig,
+    pub(crate) au3_1: &'a serde_json::Value,
+    pub(crate) authorizer: &'a Arc<P>,
+    pub(crate) live: &'a Arc<crate::live::LiveConfig>,
+    pub(crate) timeout: Duration,
+    pub(crate) agents: &'a AgentAdmission,
 }
 
 pub(crate) fn control_request_caps() -> FrameCaps {
@@ -119,31 +218,11 @@ pub(crate) fn poll_record(
     rec
 }
 
-async fn write_reply<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    cfg: &TransportConfig,
-    result: Result<Vec<Notice<AgentNotice>>, ProtoError>,
-) -> bool {
-    let response = ControlResponse {
-        protocol_version: PROTOCOL_VERSION,
-        result,
-    };
-    let Ok(bytes) = maknae_proto::encode_control_response(&response) else {
-        return false;
-    };
-    let written = tokio::time::timeout(
-        Duration::from_millis(cfg.read_timeout_ms),
-        maknae_proto::write_frame(stream, FrameClass::Control, &bytes),
-    )
-    .await;
-    matches!(written, Ok(Ok(())))
-}
-
 /// The session checks the data plane makes before a decision, and the agent its leaf names.
 async fn still_admitted<'s>(
     session: &'s SessionRecord,
     gate: &FactsGate,
-) -> Result<(Option<String>, &'s maknae_config::AgentId), (Option<String>, Ending)> {
+) -> Result<(Option<String>, &'s AgentId), (Option<String>, Ending)> {
     if let Some(e) = session.expiry() {
         return Err((session.user.clone(), e));
     }
@@ -164,37 +243,113 @@ async fn still_admitted<'s>(
     }
 }
 
-/// Serves one control frame on an admitted control-plane session, then closes. Nothing is
-/// written except a notice list after its record lands, or `Unauthorized` per
-/// `control_reply`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn serve_control<S, E, P>(
-    stream: &mut S,
+/// [`still_admitted`], and the agent still enrolled under the session's uid.
+async fn seated_on<'s>(
+    session: &'s SessionRecord,
+    gate: &FactsGate,
+    agents: &AgentAdmission,
+) -> Result<(Option<String>, &'s AgentId), (Option<String>, Ending)> {
+    let (user, agent) = still_admitted(session, gate).await?;
+    match agents.view.agent_uid(agent) == Some(session.uid) {
+        true => Ok((user, agent)),
+        false => Err((user, Ending::Denied(DenyCause::NotEnrolled))),
+    }
+}
+
+/// A reply handed to the session's writer; `undelivered` names who the permit record
+/// was written for, so a reply that is never written is recorded as such.
+pub(crate) struct Outgoing {
+    result: Result<Vec<Notice<AgentNotice>>, ProtoError>,
+    undelivered: Option<(Option<String>, Option<&'static str>)>,
+}
+
+/// Whether the session reads another frame after this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flow {
+    Continue,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Open,
+    Finishing,
+    Closed,
+}
+
+type Framed = Result<Option<(FrameClass, maknae_io::Zeroizing<Vec<u8>>)>, ProtoFrameError>;
+
+async fn undelivered<E: AuditEmit + Send + Sync, P>(
+    session: &SessionRecord,
+    ctx: &ControlCtx<'_, E, P>,
+    out: Outgoing,
+) {
+    let (Ok(notices), Some((user, role))) = (out.result, out.undelivered) else {
+        return;
+    };
+    let rec = poll_record(
+        (ctx.host, ctx.socket),
+        session.uid,
+        ctx.peer_uri,
+        user.as_deref(),
+        role,
+        (session.session_id, session.seq.next()),
+        (
+            "permit",
+            "delivery failed: response not written",
+            "undelivered",
+        ),
+        &notices,
+        ctx.au3_1,
+    );
+    emit_or_report(
+        ctx.emit,
+        &rec,
+        maknae_security::ACTION_AGENT_CONTROL,
+        session.uid,
+        session.session_id,
+    )
+    .await;
+}
+
+async fn write_down<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    cfg: &TransportConfig,
+    down: &ControlDown<AgentNotice>,
+) -> bool {
+    let Ok(bytes) = maknae_proto::encode_control_down(down) else {
+        return false;
+    };
+    let written = tokio::time::timeout(
+        Duration::from_millis(cfg.read_timeout_ms),
+        maknae_proto::write_frame(w, FrameClass::Control, &bytes),
+    )
+    .await;
+    matches!(written, Ok(Ok(())))
+}
+
+/// Serves one control frame on a held session: decides and audits a poll and hands its
+/// reply to the writer. Nothing is handed over except a notice list after its record
+/// lands, or `Unauthorized` per `control_reply`; every refusal ends the session.
+pub(crate) async fn serve_control<E, P>(
     session: &SessionRecord,
     (class, body): (FrameClass, &[u8]),
-    emit: &Arc<E>,
-    (host, socket): (&str, &str),
-    peer_uri: Option<&str>,
-    gate: &FactsGate,
-    cfg: &TransportConfig,
-    au3_1: &serde_json::Value,
-    authorizer: &Arc<P>,
-    live: &Arc<crate::live::LiveConfig>,
-    timeout: Duration,
-    agents: &AgentAdmission,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    ctx: &ControlCtx<'_, E, P>,
+    out: &mpsc::Sender<Outgoing>,
+) -> Flow
+where
     E: AuditEmit + Send + Sync,
     P: Authorizer + Send + Sync + 'static,
 {
     let (uid, session_id) = (session.uid, session.session_id);
+    let (host, socket, au3_1) = (ctx.host, ctx.socket, ctx.au3_1);
     let refuse = |reason: String| async move {
         emit_request_deny(
-            emit,
+            ctx.emit,
             host,
             socket,
             uid,
-            peer_uri,
+            ctx.peer_uri,
             session.user.as_deref(),
             None,
             session_id,
@@ -208,100 +363,395 @@ pub(crate) async fn serve_control<S, E, P>(
     };
     if class != FrameClass::Control {
         refuse("frame class mismatch: the control plane takes Control".into()).await;
-        close_bounded(stream).await;
-        return;
+        return Flow::End;
     }
     let request = match maknae_proto::decode_control_request(body) {
         Ok(r) => r,
         Err(e) => {
             refuse(format!("malformed request: {}", e.category())).await;
-            close_bounded(stream).await;
-            return;
+            return Flow::End;
         }
     };
     let action = maknae_security::ACTION_AGENT_CONTROL;
-    let (user, agent) = match still_admitted(session, gate).await {
+    let (user, agent) = match still_admitted(session, ctx.gate).await {
         Ok(admitted) => admitted,
         Err((user, ending)) => {
-            end_session(
-                stream,
-                emit,
+            record_ending(
+                ctx.emit,
                 (host, socket),
                 (session, user.as_deref()),
-                peer_uri,
-                (cfg, class),
+                ctx.peer_uri,
                 action,
-                ending,
+                &ending,
                 au3_1,
             )
             .await;
-            return;
+            session.end(ending);
+            return Flow::End;
         }
     };
-    let (_, _, admitted_generation) = live.admission();
+    let agents = ctx.agents;
+    let (_, _, admitted_generation) = ctx.live.admission();
     let outcome = decide_control(
         &agents.control.decide,
-        authorizer,
-        live,
+        ctx.authorizer,
+        ctx.live,
         build_control_request(uid, agent, &request.verb, session.lane),
         admitted_generation,
-        timeout,
+        ctx.timeout,
     )
     .await;
     let enrolled_now = agents.view.agent_uid(agent) == Some(uid);
     let reply = control_reply(&outcome, enrolled_now);
     let role = outcome_role(&outcome);
     let reason = outcome_reason(&outcome);
-    let said = |(result, reason, posture): (&str, &str, &str), notices: &[Notice<AgentNotice>]| {
+    let record = |result, posture, notices: &[Notice<AgentNotice>]| {
         poll_record(
             (host, socket),
             uid,
-            peer_uri,
+            ctx.peer_uri,
             user.as_deref(),
             role,
             (session_id, session.seq.next()),
-            (result, reason, posture),
+            (result, &reason, posture),
             notices,
             au3_1,
         )
     };
-    let record = |result, posture, notices: &[Notice<AgentNotice>]| {
-        said((result, &reason, posture), notices)
-    };
-    match reply {
+    let handed = match reply {
         ControlReply::Notices => {
             let notices = agents.tasks.notices_for(agent);
             let rec = record("permit", "authorized", &notices);
-            if may_respond(emit_or_report(emit, &rec, action, uid, session_id).await)
-                && !write_reply(stream, cfg, Ok(notices.clone())).await
-            {
-                let undelivered = said(
-                    (
-                        "permit",
-                        "delivery failed: response not written",
-                        "undelivered",
-                    ),
-                    &notices,
-                );
-                emit_or_report(emit, &undelivered, action, uid, session_id).await;
+            if !may_respond(emit_or_report(ctx.emit, &rec, action, uid, session_id).await) {
+                return Flow::End;
+            }
+            Outgoing {
+                result: Ok(notices),
+                undelivered: Some((user.clone(), role)),
             }
         }
         ControlReply::Unauthorized => {
             let rec = record("deny", "unauthorized", &[]);
-            if may_respond(emit_or_report(emit, &rec, action, uid, session_id).await) {
-                let refused = ProtoError {
+            if !may_respond(emit_or_report(ctx.emit, &rec, action, uid, session_id).await) {
+                return Flow::End;
+            }
+            Outgoing {
+                result: Err(ProtoError {
                     code: ProtoErrCode::Unauthorized,
                     message: "not authorized".into(),
-                };
-                write_reply(stream, cfg, Err(refused)).await;
+                }),
+                undelivered: None,
             }
         }
         ControlReply::None => {
             let rec = record("deny", refusal_posture(&outcome), &[]);
-            emit_or_report(emit, &rec, action, uid, session_id).await;
+            emit_or_report(ctx.emit, &rec, action, uid, session_id).await;
+            return Flow::End;
+        }
+    };
+    let flow = match &handed.result {
+        Ok(_) => Flow::Continue,
+        Err(_) => Flow::End,
+    };
+    match out.send(handed).await {
+        Ok(()) => flow,
+        Err(mpsc::error::SendError(handed)) => {
+            undelivered(session, ctx, handed).await;
+            Flow::End
         }
     }
-    close_bounded(stream).await;
+}
+
+/// Holds an admitted control session until it ends: seats it as its agent's one session,
+/// releases the accept permit, then serves polls and rings until the peer leaves, a
+/// refusal, an idle wait of three read timeouts, the session's expiry, a newer session of
+/// the agent, the end of its enrollment, or the accept loop's stop or drain.
+pub(crate) async fn hold<S, E, P>(
+    mut stream: S,
+    session: &SessionRecord,
+    ctx: &ControlCtx<'_, E, P>,
+    mut lifeline: Lifeline,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: AuditEmit + Send + Sync,
+    P: Authorizer + Send + Sync + 'static,
+{
+    let admitted = match session.agent() {
+        None => Err((session.user.clone(), Ending::Denied(DenyCause::NotEnrolled))),
+        Some(agent) => {
+            let rings = ctx.agents.tasks.subscribe(agent);
+            still_admitted(session, ctx.gate)
+                .await
+                .map(|_| (agent, rings))
+        }
+    };
+    let (agent, rings) = match admitted {
+        Ok(admitted) => admitted,
+        Err((user, ending)) => {
+            record_ending(
+                ctx.emit,
+                (ctx.host, ctx.socket),
+                (session, user.as_deref()),
+                ctx.peer_uri,
+                maknae_security::ACTION_AGENT_CONTROL,
+                &ending,
+                ctx.au3_1,
+            )
+            .await;
+            session.end(ending);
+            close_bounded(&mut stream).await;
+            return;
+        }
+    };
+    // Never seated, the session keeps its permit and displaces no one.
+    let seats = &ctx.agents.control.sessions;
+    let (_unseated, mut displaced) = oneshot::channel();
+    if ctx.agents.view.agent_uid(agent) == Some(session.uid) {
+        displaced = seats.seat(agent, session.session_id);
+        drop(lifeline.permit.take());
+    }
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let phase = watch::channel(Phase::Open).0;
+    let (frames_tx, frames_rx) = mpsc::channel::<Framed>(1);
+    let (out_tx, out_rx) = mpsc::channel::<Outgoing>(1);
+    let (reading, writing) = (lifeline.watch(), lifeline.watch());
+    tokio::join!(
+        read_frames(&mut rd, frames_tx, (&phase, reading)),
+        conduct(
+            session,
+            ctx,
+            (&mut lifeline, displaced),
+            frames_rx,
+            out_tx,
+            &phase
+        ),
+        write_frames(&mut wr, session, ctx, (out_rx, rings), (&phase, writing)),
+    );
+    let mut stream = rd.unsplit(wr);
+    close_bounded(&mut stream).await;
+    seats.unseat(agent, session.session_id);
+}
+
+async fn closed(phase: &mut watch::Receiver<Phase>, at: impl Fn(Phase) -> bool) {
+    if phase.wait_for(|p| at(*p)).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn halted(
+    phase: &mut watch::Receiver<Phase>,
+    at: impl Fn(Phase) -> bool,
+    ends: &mut Lifeline,
+) {
+    tokio::select! {
+        () = closed(phase, at) => {}
+        () = ends.ended() => {}
+    }
+}
+
+async fn read_frames<R: AsyncRead + Unpin>(
+    r: &mut R,
+    frames: mpsc::Sender<Framed>,
+    (phase, mut ends): (&watch::Sender<Phase>, Lifeline),
+) {
+    let mut phase = phase.subscribe();
+    let caps = control_request_caps();
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = halted(&mut phase, |p| p != Phase::Open, &mut ends) => return,
+            next = maknae_proto::read_next_frame_zeroizing(r, &caps) => next,
+        };
+        let last = !matches!(next, Ok(Some(_)));
+        if frames.send(next).await.is_err() || last {
+            return;
+        }
+    }
+}
+
+async fn conduct<E, P>(
+    session: &SessionRecord,
+    ctx: &ControlCtx<'_, E, P>,
+    (lifeline, displaced): (&mut Lifeline, oneshot::Receiver<()>),
+    mut frames: mpsc::Receiver<Framed>,
+    out: mpsc::Sender<Outgoing>,
+    phase: &watch::Sender<Phase>,
+) where
+    E: AuditEmit + Send + Sync,
+    P: Authorizer + Send + Sync + 'static,
+{
+    let mut watching = phase.subscribe();
+    let idle = Duration::from_millis(ctx.cfg.read_timeout_ms).saturating_mul(3);
+    let expires = session
+        .expires_at()
+        .map(|at| tokio::time::Instant::from_std(at) + Duration::from_millis(1));
+    let mut quiet = tokio::time::Instant::now() + idle;
+    tokio::pin!(displaced);
+    let end = loop {
+        tokio::select! {
+            biased;
+            () = closed(&mut watching, |p| p == Phase::Closed) => break Phase::Closed,
+            () = lifeline.ended() => break Phase::Closed,
+            _ = &mut displaced => break Phase::Closed,
+            () = until(expires) => {
+                if let Some(ending) = session.expiry() {
+                    session.end(ending);
+                    break Phase::Closed;
+                }
+            }
+            () = tokio::time::sleep_until(quiet) => {
+                session.end(Ending::Idle);
+                break Phase::Closed;
+            }
+            framed = frames.recv() => match framed {
+                Some(Ok(Some((class, body)))) => {
+                    quiet = tokio::time::Instant::now() + idle;
+                    if serve_control(session, (class, &body), ctx, &out).await == Flow::End {
+                        break Phase::Finishing;
+                    }
+                }
+                Some(Ok(None)) | None => {
+                    read_failed(session, ctx, None).await;
+                    break Phase::Finishing;
+                }
+                Some(Err(e)) => {
+                    read_failed(session, ctx, Some(&e)).await;
+                    break Phase::Finishing;
+                }
+            },
+        }
+    };
+    drop(out);
+    phase.send_if_modified(|p| {
+        let moves = *p == Phase::Open;
+        if moves {
+            *p = end;
+        }
+        moves
+    });
+}
+
+async fn until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The record of a read that ended the session: a foreign sender's, or a frame error's.
+/// A peer that leaves between frames, as itself, is recorded by the session's end alone.
+async fn read_failed<E: AuditEmit + Send + Sync, P>(
+    session: &SessionRecord,
+    ctx: &ControlCtx<'_, E, P>,
+    e: Option<&ProtoFrameError>,
+) {
+    if session.sender.mismatched() {
+        let ending = Ending::Denied(DenyCause::SenderMismatch);
+        record_ending(
+            ctx.emit,
+            (ctx.host, ctx.socket),
+            (session, session.user.as_deref()),
+            ctx.peer_uri,
+            "read",
+            &ending,
+            ctx.au3_1,
+        )
+        .await;
+        session.end(ending);
+        return;
+    }
+    let Some(e) = e else {
+        return;
+    };
+    emit_request_deny(
+        ctx.emit,
+        ctx.host,
+        ctx.socket,
+        session.uid,
+        ctx.peer_uri,
+        session.user.as_deref(),
+        None,
+        session.session_id,
+        session.seq.next(),
+        "read",
+        &format!("frame read failed: {e}"),
+        "unauthorized",
+        ctx.au3_1,
+    )
+    .await;
+}
+
+/// The session's one writer: at most one pending `Ring`, written ahead of any queued
+/// reply and only to a session still seated on its agent.
+async fn write_frames<W, E, P>(
+    w: &mut W,
+    session: &SessionRecord,
+    ctx: &ControlCtx<'_, E, P>,
+    (mut out, mut rings): (mpsc::Receiver<Outgoing>, watch::Receiver<u64>),
+    (phase, mut ends): (&watch::Sender<Phase>, Lifeline),
+) where
+    W: AsyncWrite + Unpin,
+    E: AuditEmit + Send + Sync,
+    P: Authorizer + Send + Sync + 'static,
+{
+    let mut watching = phase.subscribe();
+    let mut ring = false;
+    loop {
+        if std::mem::take(&mut ring) {
+            let seated = tokio::select! {
+                biased;
+                () = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => break,
+                seated = seated_on(session, ctx.gate, ctx.agents) => seated,
+            };
+            if let Err((_, ending)) = seated {
+                session.end(ending);
+                break;
+            }
+            let written = tokio::select! {
+                biased;
+                () = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => break,
+                written = write_down(w, ctx.cfg, &ControlDown::Ring) => written,
+            };
+            if !written {
+                break;
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            () = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => break,
+            rung = rings.changed() => match rung {
+                Ok(()) => ring = true,
+                Err(_) => {
+                    session.end(Ending::Denied(DenyCause::NotEnrolled));
+                    break;
+                }
+            },
+            next = out.recv() => match next {
+                Some(next) => {
+                    let down = ControlDown::Reply(ControlResponse {
+                        protocol_version: PROTOCOL_VERSION,
+                        result: next.result.clone(),
+                    });
+                    let written = tokio::select! {
+                        biased;
+                        () = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => false,
+                        written = write_down(w, ctx.cfg, &down) => written,
+                    };
+                    if !written {
+                        undelivered(session, ctx, next).await;
+                        break;
+                    }
+                }
+                None => break,
+            },
+        }
+    }
+    phase.send_replace(Phase::Closed);
+    out.close();
+    while let Ok(next) = out.try_recv() {
+        undelivered(session, ctx, next).await;
+    }
 }
 
 #[cfg(test)]

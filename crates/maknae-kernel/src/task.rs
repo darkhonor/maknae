@@ -768,6 +768,7 @@ pub struct Enrolled {
 /// so a reader never waits behind an fsync.
 pub struct TaskStore {
     held: Mutex<Held>,
+    rings: Mutex<BTreeMap<AgentId, tokio::sync::watch::Sender<u64>>>,
     writer: Mutex<()>,
     abandoned: Mutex<Vec<TaskId>>,
     #[cfg(test)]
@@ -821,6 +822,7 @@ impl TaskStore {
         }
         Ok(Self {
             held: Mutex::new(held),
+            rings: Mutex::default(),
             writer: Mutex::new(()),
             abandoned: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -921,6 +923,26 @@ impl TaskStore {
 
     fn held(&self) -> std::sync::MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn rings(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<AgentId, tokio::sync::watch::Sender<u64>>> {
+        self.rings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Advanced for every stop queued for `agent`; closed when its enrollment ends or moves.
+    pub fn subscribe(&self, agent: &AgentId) -> tokio::sync::watch::Receiver<u64> {
+        self.rings()
+            .entry(agent.clone())
+            .or_insert_with(|| tokio::sync::watch::channel(0).0)
+            .subscribe()
+    }
+
+    fn ring(&self, agent: &AgentId) {
+        if let Some(rings) = self.rings().get(agent) {
+            rings.send_modify(|n| *n = n.wrapping_add(1));
+        }
     }
 
     /// A task id: the next scripted one in a test, else a fresh random draw.
@@ -1199,7 +1221,7 @@ impl TaskStore {
         let hold = REPORT_HOLD.as_secs() as i64;
         let (mut done, mut disk) = (0, true);
         for d in due {
-            let still = {
+            let (still, rings) = {
                 let mut held = self.held();
                 let lapsed = held.hot.get(&d.task).is_none_or(|h| h.lease_until < now);
                 let rec = held.live(&d.task);
@@ -1255,11 +1277,15 @@ impl TaskStore {
                     | DueFor::Hold(Contained::Tasker | Contained::Root) => true,
                     DueFor::Hold(Contained::Agent) | DueFor::Expiry | DueFor::Orphaned => false,
                 };
-                if still && working && !d.recorded && stop {
+                let rings = still && working && !d.recorded && stop;
+                if rings {
                     held.queue_stop(d.task, &d.agent, &d.tasker);
                 }
-                still
+                (still, rings)
             };
+            if rings {
+                self.ring(&d.agent);
+            }
             match (still, d.why, disk) {
                 (false, _, _) => {}
                 (true, DueFor::Close(TaskClose::ParentEnded) | DueFor::Orphaned, on_disk) => {
@@ -1512,18 +1538,23 @@ impl TaskStore {
 
     /// Without the writer and without I/O: every agent whose (id, uid) the view no longer
     /// holds as last seen has its generation bumped, and each of its open tasks bound to
-    /// another uid is marked, due a close as `AgentGone`. Staleness is read from open tasks
-    /// only. Every task of a contained tasker, and every open task of a contained agent, is
-    /// marked for a hold.
+    /// another uid is marked, due a close as `AgentGone`, and its ring subscription is closed.
+    /// Every task of a contained tasker, and every open task of a contained agent, is marked
+    /// for a hold.
     pub fn mark_unenrolled(&self, view: &dyn EnrollmentView) {
+        let subscribed: Vec<AgentId> = self.rings().keys().cloned().collect();
+        let enrolled = view.agents();
         let mut held = self.held();
         let known: BTreeSet<AgentId> = held
             .enrolled
             .keys()
             .chain(held.tasks.values().filter(|t| open(t)).map(|t| &t.agent))
             .chain(held.stops.agents())
+            .chain(&subscribed)
+            .chain(enrolled.iter().map(|(agent, _)| agent))
             .cloned()
             .collect();
+        let mut moved = Vec::new();
         for agent in known {
             let now = view.agent_uid(&agent);
             let stale = held.enrolled.get(&agent).is_some_and(|u| now != Some(*u))
@@ -1536,6 +1567,9 @@ impl TaskStore {
             if stale {
                 held.unenroll(&agent, |t| now != Some(t.agent_uid));
             }
+            if stale || now.is_none() {
+                moved.push(agent.clone());
+            }
             match now {
                 Some(uid) => {
                     held.enrolled.insert(agent, uid);
@@ -1547,6 +1581,11 @@ impl TaskStore {
             }
         }
         held.hold_contained(view);
+        drop(held);
+        let mut rings = self.rings();
+        for agent in moved {
+            rings.remove(&agent);
+        }
     }
 
     #[cfg(any(test, feature = "hermetic-test-seam"))]
@@ -2454,9 +2493,13 @@ impl TaskStore {
                 ) => Err(TaskRefusal::NotWorking),
             },
         )?;
-        let mut held = self.held();
-        held.queue_stop(*id, &next.agent, &next.tasker);
-        Ok(self.view_of(&held, &next))
+        let view = {
+            let mut held = self.held();
+            held.queue_stop(*id, &next.agent, &next.tasker);
+            self.view_of(&held, &next)
+        };
+        self.ring(&next.agent);
+        Ok(view)
     }
 
     /// Withdraws a queued task `by` reaches. Answered once the record is durably pending or
@@ -12873,6 +12916,96 @@ mod tests {
         assert_eq!(store.record(&task).unwrap().state, TaskState::Held);
         assert!(store.notices_for(&id("hobi")).is_empty());
         assert!(unqueued(&store.take_notices()).is_empty());
+    }
+
+    fn rung(rx: &tokio::sync::watch::Receiver<u64>) -> Result<bool, ()> {
+        rx.has_changed().map_err(|_| ())
+    }
+
+    #[test]
+    fn a_tasker_stop_rings_its_agent_once_the_stop_is_queued() {
+        let (_blobs, store) = mem();
+        let me = Tasker::Uid(1000);
+        let task = held_by(&store, me.clone());
+        let (hobi, jin) = (store.subscribe(&id("hobi")), store.subscribe(&id("jin")));
+        assert_eq!(store.stop(&task, &me), Err(TaskRefusal::NotWorking));
+        assert_eq!(rung(&hobi), Ok(false), "a refused stop rings no one");
+        store.start_for_test(&task);
+        store.stop(&task, &me).unwrap();
+        assert_eq!(rung(&hobi), Ok(true));
+        assert_eq!(*hobi.borrow(), 1);
+        one_stop(&store, "hobi", task);
+        assert_eq!(rung(&jin), Ok(false));
+    }
+
+    #[test]
+    fn a_stop_queued_before_the_agent_subscribes_rings_nothing_and_waits_for_its_poll() {
+        let (_blobs, store) = mem();
+        let me = Tasker::Uid(1000);
+        let task = held_by(&store, me.clone());
+        store.start_for_test(&task);
+        store.stop(&task, &me).unwrap();
+        let hobi = store.subscribe(&id("hobi"));
+        assert_eq!(rung(&hobi), Ok(false));
+        assert_eq!(*hobi.borrow(), 0);
+        one_stop(&store, "hobi", task);
+    }
+
+    #[test]
+    fn every_stop_the_due_sweep_queues_rings_its_agent() {
+        let (_blobs, store) = mem();
+        let parent = held_by(&store, Tasker::Uid(1000));
+        store.start_for_test(&parent);
+        let child = working_child(&store, parent);
+        let (hobi, jin) = (store.subscribe(&id("hobi")), store.subscribe(&id("jin")));
+        store.mark_unenrolled(&containing(&[1000]));
+        assert_eq!((rung(&hobi), rung(&jin)), (Ok(false), Ok(false)));
+        store.close_all_due();
+        assert_eq!((rung(&hobi), rung(&jin)), (Ok(true), Ok(true)));
+        one_stop(&store, "hobi", parent);
+        one_stop(&store, "jin", child);
+
+        let (_blobs, clock, store) = clocked();
+        let task = held_by(&store, Tasker::Uid(1000));
+        store.start_for_test(&task);
+        let hobi = store.subscribe(&id("hobi"));
+        clock.set(1_001 + CLAIM_LEASE.as_secs() as i64);
+        store.sweep();
+        assert_eq!(rung(&hobi), Ok(true));
+        one_stop(&store, "hobi", task);
+    }
+
+    #[test]
+    fn a_due_close_that_queues_no_stop_rings_nothing() {
+        let (_blobs, store) = mem();
+        let task = held_by(&store, Tasker::Uid(1000));
+        store.start_for_test(&task);
+        let hobi = store.subscribe(&id("hobi"));
+        store.mark_unenrolled(&containing(&[HOBI]));
+        store.close_all_due();
+        assert_eq!(store.record(&task).unwrap().state, TaskState::Held);
+        assert_eq!(rung(&hobi), Ok(false));
+    }
+
+    #[test]
+    fn unenrolling_or_moving_an_agent_closes_its_ring_and_a_new_subscription_opens_another() {
+        let (_blobs, store) = mem();
+        store.mark_unenrolled(&view(&[("hobi", HOBI), ("jin", JIN)]));
+        let (hobi, jin) = (store.subscribe(&id("hobi")), store.subscribe(&id("jin")));
+        let suga = store.subscribe(&id("suga"));
+        store.mark_unenrolled(&view(&[("hobi", HOBI_AGAIN), ("jin", JIN)]));
+        assert_eq!(rung(&hobi), Err(()), "re-enrolled under another uid");
+        assert_eq!(rung(&jin), Ok(false));
+        assert_eq!(
+            rung(&suga),
+            Err(()),
+            "a subscriber never enrolled is closed"
+        );
+        let again = store.subscribe(&id("hobi"));
+        assert_eq!(rung(&again), Ok(false));
+        store.mark_unenrolled(&view(&[("hobi", HOBI_AGAIN)]));
+        assert_eq!(rung(&jin), Err(()), "unenrolled");
+        assert_eq!(rung(&again), Ok(false));
     }
 
     #[test]

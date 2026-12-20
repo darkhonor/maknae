@@ -535,7 +535,8 @@ const HANDLER_DRAIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// patience (`TimeoutStopSec=`, launchd's `ExitTimeOut`), held to this sum at
 /// both ceilings by a test. A connection reads one request frame, so a submission's reach
 /// and the store steps after it (`maknae_config::task_reach_reply_ms`) replace the egress
-/// deadline when longer, never add to it.
+/// deadline when longer, never add to it. A held control session is waited on only until
+/// it sees the accept loop's stop (#772).
 fn handler_drain_bound(
     cfg: &TransportConfig,
     egress_deadline: Duration,
@@ -903,6 +904,7 @@ where
         attempt_caps,
         conversations,
         agents,
+        crate::control::Lifeline::detached(),
     ))
 }
 
@@ -943,6 +945,7 @@ async fn serve_connection<S, E, P>(
     attempt_caps: crate::mutation::AttemptCaps,
     conversations: Arc<dyn ConversationStore>,
     agents: AgentAdmission,
+    lifeline: crate::control::Lifeline,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     E: AuditEmit + Send + Sync + 'static,
@@ -1001,16 +1004,31 @@ async fn serve_connection<S, E, P>(
         return;
     }
 
+    match session.plane {
+        ChannelPlane::Data => {}
+        ChannelPlane::Control => {
+            let ctx = crate::control::ControlCtx {
+                emit: &emit,
+                host: &host,
+                socket: &socket,
+                peer_uri: peer_uri.as_deref(),
+                gate: &gate,
+                cfg: &cfg,
+                au3_1: &au3_1,
+                authorizer: &authorizer,
+                live: &live,
+                timeout: authz_decide_timeout,
+                agents: &agents,
+            };
+            crate::control::hold(stream, &session, &ctx, lifeline).await;
+            return;
+        }
+    }
+
     // 2. Read exactly one request frame, bounded by read_timeout + the frame cap.
     let read = tokio::time::timeout(
         Duration::from_millis(cfg.read_timeout_ms),
-        read_frame_zeroizing(
-            &mut stream,
-            &match session.plane {
-                ChannelPlane::Data => request_caps(&cfg, attempt_caps),
-                ChannelPlane::Control => crate::control::control_request_caps(),
-            },
-        ),
+        read_frame_zeroizing(&mut stream, &request_caps(&cfg, attempt_caps)),
     )
     .await;
     let body = match read {
@@ -1073,28 +1091,6 @@ async fn serve_connection<S, E, P>(
         Ok(Ok(frame)) => frame,
     };
     let (class, body) = body;
-    match session.plane {
-        ChannelPlane::Data => {}
-        ChannelPlane::Control => {
-            crate::control::serve_control(
-                &mut stream,
-                &session,
-                (class, &body),
-                &emit,
-                (&host, &socket),
-                peer_uri.as_deref(),
-                &gate,
-                &cfg,
-                &au3_1,
-                &authorizer,
-                &live,
-                authz_decide_timeout,
-                &agents,
-            )
-            .await;
-            return;
-        }
-    }
     let arrived = tokio::time::Instant::now();
 
     let mut request = match decode_request(&body) {
@@ -6719,23 +6715,13 @@ pub(crate) async fn end_session<S, E: AuditEmit + Send + Sync>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let appended = emit_request_outcome(
+    let appended = record_ending(
         emit,
-        host,
-        socket,
-        session.uid,
+        (host, socket),
+        (session, user),
         peer_uri,
-        user,
-        None,
-        None,
-        session.session_id,
-        session.seq.next(),
         action,
-        None,
-        None,
-        "deny",
-        &ending_reason(&ending),
-        ending_posture(&ending),
+        &ending,
         au3_1,
     )
     .await;
@@ -6751,6 +6737,38 @@ pub(crate) async fn end_session<S, E: AuditEmit + Send + Sync>(
     }
     session.end(ending);
     close_bounded(stream).await;
+}
+
+/// The deny record of a session ending before its request is decided; whether it landed.
+pub(crate) async fn record_ending<E: AuditEmit + Send + Sync>(
+    emit: &Arc<E>,
+    (host, socket): (&str, &str),
+    (session, user): (&SessionRecord, Option<&str>),
+    peer_uri: Option<&str>,
+    action: &str,
+    ending: &Ending,
+    au3_1: &serde_json::Value,
+) -> bool {
+    emit_request_outcome(
+        emit,
+        host,
+        socket,
+        session.uid,
+        peer_uri,
+        user,
+        None,
+        None,
+        session.session_id,
+        session.seq.next(),
+        action,
+        None,
+        None,
+        "deny",
+        &ending_reason(ending),
+        ending_posture(ending),
+        au3_1,
+    )
+    .await
 }
 
 /// A read after the request (the mutation report) fails closed on a foreign
@@ -7244,6 +7262,7 @@ where
 
     tokio::pin!(shutdown);
     tokio::pin!(supervisor);
+    let stopping = tokio::sync::watch::channel(false).0;
 
     let outcome = loop {
         if channel_mismatch {
@@ -7332,8 +7351,13 @@ where
                                 let conversations = Arc::clone(&conversations);
                                 let gate = Arc::clone(&gate);
                                 let agents = agents.clone();
+                                let (stop, drain) = (stopping.subscribe(), drain.clone());
                                 handlers.spawn(async move {
-                                    let _permit = permit; // held for the connection's life
+                                    // A control session releases its permit once seated (#772).
+                                    let (_permit, carried) = match class.plane {
+                                        ChannelPlane::Data => (Some(permit), None),
+                                        ChannelPlane::Control => (None, Some(permit)),
+                                    };
                                     let opened_at = Instant::now();
                                     // The bounded TLS handshake runs HERE, under the permit —
                                     // a stalled handshake occupies ONE slot for at most
@@ -7421,7 +7445,7 @@ where
                                                     // accepted-documented as ungated T3
                                                     // (value pinned in handler.rs, behavior
                                                     // proven in the handle() suite).
-                                                    handle(
+                                                    Box::pin(serve_connection(
                                                         stream,
                                                         peer_uri.clone(),
                                                         Arc::clone(&session),
@@ -7439,9 +7463,15 @@ where
                                                         AUTHZ_DECIDE_TIMEOUT,
                                                         delegated,
                                                         ops,
+                                                        crate::mutation::AttemptCaps::default(),
                                                         conversations,
                                                         agents,
-                                                    )
+                                                        crate::control::Lifeline {
+                                                            stop,
+                                                            drain,
+                                                            permit: carried,
+                                                        },
+                                                    ))
                                                     .await;
                                                     emit_termination(
                                                         &*emit,
@@ -7478,6 +7508,7 @@ where
         // Reap finished handlers so the set does not grow unbounded over the daemon's life.
         while handlers.try_join_next().is_some() {}
     };
+    stopping.send_replace(true);
 
     // #265 A1 (AU-2): the stop, with its reason. Bounded like the drains below.
     let (result, reason, posture) = match (&outcome, *drain.borrow()) {
@@ -13031,6 +13062,7 @@ where
         crate::control::ControlBreakers {
             decide: control_decide_breaker(),
             lookup: control_lookup_breaker(),
+            sessions: Arc::default(),
         },
     );
     let serve = |listener: PlaneListener,
@@ -31382,8 +31414,11 @@ mod agent_listener_tests {
             acceptor,
             (class, wctx, Arc::new(SessionIds::new())),
             emit,
-            gate,
-            agents,
+            (gate, agents),
+            (
+                maknae_config::transport_from_section(None).unwrap(),
+                Duration::MAX,
+            ),
         )
     }
 
@@ -31392,8 +31427,8 @@ mod agent_listener_tests {
         acceptor: A,
         (class, wctx, ids): (ChannelClass, WhereCtx, Arc<SessionIds>),
         emit: &Arc<Recorder>,
-        gate: Arc<FactsGate>,
-        agents: AgentAdmission,
+        (gate, agents): (Arc<FactsGate>, AgentAdmission),
+        (transport, lifetime): (TransportConfig, Duration),
     ) -> impl FnOnce(LoopRun) -> std::pin::Pin<Box<dyn Future<Output = ServeOutcome> + Send>> {
         let authorizer = Arc::clone(&fx.reloader.authorizer);
         let emit = Arc::clone(emit);
@@ -31403,7 +31438,7 @@ mod agent_listener_tests {
                 class,
                 emit,
                 ids,
-                maknae_config::transport_from_section(None).unwrap(),
+                transport,
                 run.capacity,
                 wctx,
                 run.shutdown,
@@ -31418,7 +31453,7 @@ mod agent_listener_tests {
                 baseline_stub::no_baseline(),
                 baseline_stub::serving(),
                 gate,
-                Duration::MAX,
+                lifetime,
                 Arc::new(crate::conversation::mem_store::MemStore::default()),
                 agents,
             ))
@@ -31764,6 +31799,7 @@ mod agent_listener_tests {
         })
         .unwrap();
         let _ = maknae_proto::write_frame(&mut client, FrameClass::Control, &body).await;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut client).await;
         let mut got = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut got))
             .await
@@ -31784,7 +31820,10 @@ mod agent_listener_tests {
             .expect("a reply frame");
         assert_eq!(class, FrameClass::Control);
         assert!(cursor.is_empty(), "one frame only");
-        maknae_proto::decode_control_response(&body).unwrap()
+        match maknae_proto::decode_control_down(&body).unwrap() {
+            maknae_proto::ControlDown::Reply(reply) => reply,
+            maknae_proto::ControlDown::Ring => panic!("a ring, not a reply"),
+        }
     }
 
     fn of_socket(emit: &Recorder, socket: &str) -> Vec<(String, String, String, String)> {
@@ -31986,6 +32025,7 @@ mod agent_listener_tests {
             control: crate::control::ControlBreakers {
                 decide: Arc::new(tokio::sync::Mutex::new(BlockingBreaker::new(0))),
                 lookup: Arc::default(),
+                sessions: Arc::default(),
             },
             ..admission(&fx)
         };
@@ -32061,6 +32101,721 @@ mod agent_listener_tests {
         assert!(records
             .iter()
             .all(|r| r.subject.agent.as_deref() == Some("hobi")));
+    }
+
+    type Knocked = (
+        maknae_vault::ChannelPeer,
+        PeerCreds,
+        tokio::io::DuplexStream,
+    );
+
+    /// Every connection handed in through its `Knock`, as the peer it comes with.
+    struct Door {
+        auth: PeerAuth,
+        queue: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Knocked>>,
+    }
+
+    #[derive(Clone)]
+    struct Knock(tokio::sync::mpsc::UnboundedSender<Knocked>);
+
+    fn door() -> (Door, Knock) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let door = Door {
+            auth: control_socket().peer_auth,
+            queue: tokio::sync::Mutex::new(rx),
+        };
+        (door, Knock(tx))
+    }
+
+    fn leaf_of(agent: &str, left: Duration) -> maknae_vault::ChannelPeer {
+        let agent = maknae_config::AgentId::parse(agent).unwrap();
+        maknae_vault::ChannelPeer::Agent {
+            san: maknae_vault::agent_uri_san("d", &agent),
+            agent,
+            not_after: std::time::SystemTime::now() + left,
+        }
+    }
+
+    impl Knock {
+        fn as_agent(&self, agent: &str, uid: u32) -> tokio::io::DuplexStream {
+            self.with(leaf_of(agent, Duration::from_secs(3600)), uid, 64 * 1024)
+        }
+
+        fn with(
+            &self,
+            peer: maknae_vault::ChannelPeer,
+            uid: u32,
+            buffer: usize,
+        ) -> tokio::io::DuplexStream {
+            let (client, server) = tokio::io::duplex(buffer);
+            let creds = PeerCreds {
+                uid,
+                gid: None,
+                pid: None,
+            };
+            self.0.send((peer, creds, server)).unwrap();
+            client
+        }
+    }
+
+    impl PlaneAccept for Door {
+        type Raw = (maknae_vault::ChannelPeer, tokio::io::DuplexStream);
+        type Stream = tokio::io::DuplexStream;
+
+        fn peer_auth(&self) -> &PeerAuth {
+            &self.auth
+        }
+
+        async fn accept_raw(&self) -> Result<(Self::Raw, PeerCreds), maknae_vault::RawAcceptError> {
+            let next = self.queue.lock().await.recv().await;
+            match next {
+                Some((peer, creds, stream)) => Ok(((peer, stream), creds)),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn finish_handshake(
+            &self,
+            (peer, stream): Self::Raw,
+            peer_creds: PeerCreds,
+            _handshake_timeout: Duration,
+        ) -> Result<Conn<tokio::io::DuplexStream>, AcceptRejection> {
+            Ok(Conn {
+                stream,
+                peer,
+                peer_uid: peer_creds.uid,
+                delegated: maknae_io::DelegatedFds::new(1),
+                sender: Default::default(),
+            })
+        }
+    }
+
+    /// The control listener behind `door`, under `max_connections`, `transport` and `lifetime`.
+    fn holding(
+        fx: &Fx,
+        emit: &Arc<Recorder>,
+        door: Door,
+        agents: AgentAdmission,
+        (max_connections, transport, lifetime): (u32, TransportConfig, Duration),
+    ) -> (Listening, tokio::sync::oneshot::Sender<()>) {
+        let wctx = WhereCtx {
+            host: "h".into(),
+            socket: "s".into(),
+            au3_1: serde_json::Value::Null,
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let served = tokio::spawn(serve_listeners(
+            max_connections,
+            async move {
+                let _ = stopped.await;
+            },
+            tokio::spawn(std::future::pending()),
+            serving(fx, idle(PeerAuth::Certless), client_socket(), emit),
+            Some((
+                serving(fx, idle(agent_socket().peer_auth), agent_socket(), emit),
+                serving_in(
+                    fx,
+                    door,
+                    (control_socket(), wctx, Arc::new(SessionIds::new())),
+                    emit,
+                    (agent_gate(Arc::default()), agents),
+                    (transport, lifetime),
+                ),
+            )),
+        ));
+        (served, stop)
+    }
+
+    fn held_by_default(
+        fx: &Fx,
+        emit: &Arc<Recorder>,
+        door: Door,
+        agents: AgentAdmission,
+    ) -> (Listening, tokio::sync::oneshot::Sender<()>) {
+        let transport = maknae_config::transport_from_section(None).unwrap();
+        holding(fx, emit, door, agents, (4, transport, Duration::MAX))
+    }
+
+    fn quick(read_timeout_ms: u64) -> TransportConfig {
+        let mut t = maknae_config::transport_from_section(None).unwrap();
+        t.read_timeout_ms = read_timeout_ms;
+        t
+    }
+
+    async fn send_poll(client: &mut tokio::io::DuplexStream) {
+        let body = maknae_proto::encode_control_request(&maknae_proto::ControlRequest {
+            protocol_version: PROTOCOL_VERSION,
+            verb: maknae_proto::ControlVerb::NoticePoll {},
+        })
+        .unwrap();
+        maknae_proto::write_frame(client, FrameClass::Control, &body)
+            .await
+            .unwrap();
+    }
+
+    type Down = maknae_proto::ControlDown<maknae_proto::AgentNotice>;
+
+    /// The next frame the session writes, or `None` once it closes; bounded at 10 s.
+    async fn next_down(client: &mut tokio::io::DuplexStream) -> Option<Down> {
+        let caps = maknae_proto::FrameCaps {
+            control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
+            attempt: 0,
+            prompt: 0,
+        };
+        let next = tokio::time::timeout(
+            Duration::from_secs(10),
+            maknae_proto::read_next_frame_zeroizing(client, &caps),
+        )
+        .await
+        .expect("a frame or the close within 10 s")
+        .expect("whole frames");
+        next.map(|(class, body)| {
+            assert_eq!(class, FrameClass::Control);
+            maknae_proto::decode_control_down(&body).unwrap()
+        })
+    }
+
+    type Polled =
+        Result<Vec<maknae_proto::Notice<maknae_proto::AgentNotice>>, maknae_proto::ProtoError>;
+
+    async fn reply_on(client: &mut tokio::io::DuplexStream) -> Polled {
+        match next_down(client).await {
+            Some(maknae_proto::ControlDown::Reply(reply)) => reply.result,
+            other => panic!("not a reply: {other:?}"),
+        }
+    }
+
+    async fn poll_on(client: &mut tokio::io::DuplexStream) -> Polled {
+        send_poll(client).await;
+        reply_on(client).await
+    }
+
+    fn stop_tasks(polled: Polled) -> Vec<Option<maknae_proto::TaskId>> {
+        polled
+            .expect("notices")
+            .into_iter()
+            .map(|n| n.task)
+            .collect()
+    }
+
+    /// A working task of hobi's, stopped by its tasker.
+    fn stopped_for_hobi(fx: &Fx) -> maknae_proto::TaskId {
+        let id = fx
+            .reloader
+            .tasks
+            .insert_for_test(signed_for_hobi(), HOBI_UID)
+            .task
+            .task_id;
+        fx.reloader.tasks.start_for_test(&id);
+        fx.reloader
+            .tasks
+            .stop(&id, &maknae_proto::Tasker::Uid(1002))
+            .unwrap();
+        id
+    }
+
+    fn control_records(emit: &Recorder) -> Vec<AuditRecord> {
+        emit.records()
+            .into_iter()
+            .filter(|r| r.where_.socket == CONTROL_SOCKET && r.event != "shutdown")
+            .collect()
+    }
+
+    fn polls_recorded(emit: &Recorder) -> usize {
+        control_records(emit)
+            .iter()
+            .filter(|r| r.event == "request")
+            .count()
+    }
+
+    fn endings(emit: &Recorder) -> Vec<(u64, String)> {
+        control_records(emit)
+            .into_iter()
+            .filter(|r| r.event == "session")
+            .map(|r| (r.session_id, r.outcome.reason))
+            .collect()
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn seated(agents: &AgentAdmission) -> Vec<String> {
+        agents
+            .control
+            .sessions
+            .seated()
+            .into_iter()
+            .map(|(agent, _)| agent.as_str().to_string())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queued_stop_rings_the_agent_without_waiting_for_a_poll() {
+        let fx = enrolled_hobi("control-rings").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let agents = admission(&fx);
+        let run = held_by_default(&fx, &emit, door, agents.clone());
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        until("seated", || seated(&agents) == ["hobi"]).await;
+        let id = stopped_for_hobi(&fx);
+        assert_eq!(
+            next_down(&mut hobi).await,
+            Some(maknae_proto::ControlDown::Ring)
+        );
+        assert_eq!(polls_recorded(&emit), 1, "a ring is not a poll");
+        assert_eq!(stop_tasks(poll_on(&mut hobi).await), [Some(id)]);
+        stop_listening(run).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_session_serves_many_polls() {
+        let fx = enrolled_hobi("control-many-polls").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let run = held_by_default(&fx, &emit, door, admission(&fx));
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        for n in 1..=3 {
+            send_poll(&mut hobi).await;
+            assert_eq!(reply_on(&mut hobi).await, Ok(Vec::new()));
+            assert_eq!(
+                polls_recorded(&emit),
+                n,
+                "the record lands before its reply"
+            );
+        }
+        drop(hobi);
+        stop_listening(run).await;
+        let records = control_records(&emit);
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| (r.event.as_str(), r.outcome.result.as_str(), r.seq))
+                .collect::<Vec<_>>(),
+            [
+                ("connection", "permit", 1),
+                ("request", "permit", 2),
+                ("request", "permit", 3),
+                ("request", "permit", 4),
+                ("session", "permit", 5),
+            ]
+        );
+        assert!(records
+            .iter()
+            .all(|r| r.session_id == records[0].session_id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ring_overtakes_a_queued_reply() {
+        let fx = enrolled_hobi("control-overtakes").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let run = held_by_default(&fx, &emit, door, admission(&fx));
+        let first = stopped_for_hobi(&fx);
+        let mut hobi = knock.with(leaf_of("hobi", Duration::from_secs(3600)), HOBI_UID, 16);
+        send_poll(&mut hobi).await;
+        until("the first poll is recorded", || polls_recorded(&emit) == 1).await;
+        send_poll(&mut hobi).await;
+        until("the second poll is recorded", || polls_recorded(&emit) == 2).await;
+        let second = stopped_for_hobi(&fx);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(stop_tasks(reply_on(&mut hobi).await), [Some(first)]);
+        assert_eq!(
+            next_down(&mut hobi).await,
+            Some(maknae_proto::ControlDown::Ring)
+        );
+        assert_eq!(stop_tasks(reply_on(&mut hobi).await), [Some(first)]);
+        assert_eq!(
+            stop_tasks(poll_on(&mut hobi).await),
+            [Some(first), Some(second)]
+        );
+        stop_listening(run).await;
+    }
+
+    /// Enrolls hobi alone until `unenrolled` is set; only `view` is told.
+    struct Switch(std::sync::atomic::AtomicBool);
+
+    impl crate::enrollment::EnrollmentView for Switch {
+        fn agent_uid(&self, id: &maknae_config::AgentId) -> Option<u32> {
+            (*id == hobi() && !self.0.load(AtomicOrdering::SeqCst)).then_some(HOBI_UID)
+        }
+        fn agents(&self) -> Vec<(maknae_config::AgentId, u32)> {
+            self.agent_uid(&hobi())
+                .map(|uid| (hobi(), uid))
+                .into_iter()
+                .collect()
+        }
+        fn is_enrolled(&self, uid: u32) -> bool {
+            self.agent_uid(&hobi()) == Some(uid)
+        }
+        fn contained(&self, _uid: u32) -> bool {
+            false
+        }
+        fn unresolved(&self, _uid: u32) -> bool {
+            false
+        }
+        fn board(&self, _agent: &maknae_config::AgentId) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ring_is_never_written_to_an_unenrolled_agent() {
+        let fx = enrolled_hobi("control-ring-unenrolled").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let switch = Arc::new(Switch(std::sync::atomic::AtomicBool::new(false)));
+        let agents = AgentAdmission {
+            view: Arc::clone(&switch) as _,
+            ..admission(&fx)
+        };
+        let run = held_by_default(&fx, &emit, door, agents.clone());
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        switch.0.store(true, AtomicOrdering::SeqCst);
+        stopped_for_hobi(&fx);
+        assert_eq!(
+            next_down(&mut hobi).await,
+            None,
+            "closed, and nothing written"
+        );
+        stop_listening(run).await;
+        assert_eq!(
+            endings(&emit)
+                .into_iter()
+                .map(|(_, why)| why)
+                .collect::<Vec<_>>(),
+            [ending_reason(&Ending::Denied(crate::authz::DenyCause::NotEnrolled)).into_owned()]
+        );
+        assert!(seated(&agents).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unenrolling_closes_an_idle_session() {
+        let fx = enrolled_hobi("control-unenroll-idle").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let agents = admission(&fx);
+        let run = held_by_default(&fx, &emit, door, agents.clone());
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        fx.remove_enrollment("hobi");
+        reload(&fx).await;
+        assert_eq!(next_down(&mut hobi).await, None);
+        until("unseated", || seated(&agents).is_empty()).await;
+        stop_listening(run).await;
+        assert_eq!(
+            endings(&emit)
+                .into_iter()
+                .map(|(_, why)| why)
+                .collect::<Vec<_>>(),
+            [ending_reason(&Ending::Denied(crate::authz::DenyCause::NotEnrolled)).into_owned()]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn re_enrolling_under_another_uid_closes_the_session() {
+        let fx = enrolled_hobi("control-reenroll").await;
+        fx.baseline().set_hosts(crate::test_fixtures::BTS_HOSTS);
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let run = held_by_default(&fx, &emit, door, admission(&fx));
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        fx.write_agent("hobi", "jin-svc", 2002, "user");
+        reload(&fx).await;
+        assert_eq!(fx.baseline().snapshot().agent_uid("hobi"), Some(2002));
+        assert_eq!(next_down(&mut hobi).await, None);
+        stop_listening(run).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_session_from_the_same_agent_replaces_the_first() {
+        let fx = enrolled_hobi("control-replaces").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let agents = admission(&fx);
+        let run = held_by_default(&fx, &emit, door, agents.clone());
+        let mut first = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut first).await, Ok(Vec::new()));
+        let mut second = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut second).await, Ok(Vec::new()));
+        assert_eq!(next_down(&mut first).await, None, "the first is closed");
+        let id = stopped_for_hobi(&fx);
+        assert_eq!(
+            next_down(&mut second).await,
+            Some(maknae_proto::ControlDown::Ring)
+        );
+        assert_eq!(stop_tasks(poll_on(&mut second).await), [Some(id)]);
+        let seats = agents.control.sessions.seated();
+        assert_eq!(seats.len(), 1);
+        let ids: Vec<u64> = control_records(&emit)
+            .iter()
+            .filter(|r| r.event == "connection")
+            .map(|r| r.session_id)
+            .collect();
+        assert_eq!(seats[0].1, ids[1], "the newer session holds the seat");
+        assert_eq!(endings(&emit).len(), 1);
+        assert_eq!(endings(&emit)[0].0, ids[0]);
+        stop_listening(run).await;
+    }
+
+    /// Hobi at its uid, except that the next answer after `retired` is set names that uid.
+    struct Retired(std::sync::atomic::AtomicU32);
+
+    impl crate::enrollment::EnrollmentView for Retired {
+        fn agent_uid(&self, id: &maknae_config::AgentId) -> Option<u32> {
+            let once = self.0.swap(0, AtomicOrdering::SeqCst);
+            (*id == hobi()).then_some(if once == 0 { HOBI_UID } else { once })
+        }
+        fn agents(&self) -> Vec<(maknae_config::AgentId, u32)> {
+            vec![(hobi(), HOBI_UID)]
+        }
+        fn is_enrolled(&self, uid: u32) -> bool {
+            uid == HOBI_UID
+        }
+        fn contained(&self, _uid: u32) -> bool {
+            false
+        }
+        fn unresolved(&self, _uid: u32) -> bool {
+            false
+        }
+        fn board(&self, _agent: &maknae_config::AgentId) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unadmitted_connection_never_closes_a_live_session() {
+        let fx = enrolled_hobi("control-unadmitted").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let view = Arc::new(Retired(std::sync::atomic::AtomicU32::new(0)));
+        let agents = AgentAdmission {
+            view: Arc::clone(&view) as _,
+            ..admission(&fx)
+        };
+        let run = held_by_default(&fx, &emit, door, agents.clone());
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        let held = agents.control.sessions.seated();
+        view.0.store(2999, AtomicOrdering::SeqCst);
+        let mut retired = knock.as_agent("hobi", 2999);
+        let refused = poll_on(&mut retired).await.unwrap_err();
+        assert_eq!(refused.code, maknae_proto::ProtoErrCode::Unauthorized);
+        assert_eq!(next_down(&mut retired).await, None);
+        assert_eq!(agents.control.sessions.seated(), held);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()), "still served");
+        let mut refused_at_connect = knock.as_agent("hobi", 2999);
+        assert_eq!(next_down(&mut refused_at_connect).await, None);
+        assert_eq!(agents.control.sessions.seated(), held);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()), "still served");
+        stop_listening(run).await;
+        let retired: Vec<_> = control_records(&emit)
+            .into_iter()
+            .filter(|r| r.source.uid == 2999)
+            .map(|r| (r.event, r.outcome.result))
+            .collect();
+        let s = |v: &str| v.to_string();
+        assert_eq!(
+            retired,
+            [
+                (s("connection"), s("permit")),
+                (s("request"), s("deny")),
+                (s("session"), s("permit")),
+                (s("connection"), s("deny")),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn held_sessions_do_not_consume_accept_permits() {
+        let fx = enrolling("control-permits").await;
+        fx.baseline().set_hosts(crate::test_fixtures::BTS_HOSTS);
+        for (agent, uid) in [("hobi", 2001), ("jin", 2002), ("suga", 2003)] {
+            fx.write_agent(agent, &format!("{agent}-svc"), uid, "user");
+        }
+        reload(&fx).await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let agents = admission(&fx);
+        let transport = maknae_config::transport_from_section(None).unwrap();
+        let run = holding(
+            &fx,
+            &emit,
+            door,
+            agents.clone(),
+            (1, transport, Duration::MAX),
+        );
+        let mut held = Vec::new();
+        for (agent, uid) in [("hobi", 2001), ("jin", 2002), ("suga", 2003)] {
+            let mut client = knock.as_agent(agent, uid);
+            assert_eq!(poll_on(&mut client).await, Ok(Vec::new()), "{agent}");
+            held.push(client);
+        }
+        assert_eq!(seated(&agents), ["hobi", "jin", "suga"]);
+        assert!(
+            control_records(&emit)
+                .iter()
+                .all(|r| r.outcome.reason != "at capacity"),
+            "{:?}",
+            control_records(&emit)
+        );
+        stop_listening(run).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_containment_hold_rings_the_agent() {
+        let fx = enrolled_hobi("control-hold-rings").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let run = held_by_default(&fx, &emit, door, admission(&fx));
+        let id = fx
+            .reloader
+            .tasks
+            .insert_for_test(signed_for_hobi(), HOBI_UID)
+            .task
+            .task_id;
+        fx.reloader.tasks.start_for_test(&id);
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        let containing = crate::enrollment::Containing(
+            crate::enrollment::FixedEnrollment(
+                [(maknae_config::AgentId::parse("hobi").unwrap(), HOBI_UID)]
+                    .into_iter()
+                    .collect(),
+            ),
+            [1002].into_iter().collect(),
+        );
+        fx.reloader.tasks.mark_unenrolled(&containing);
+        fx.reloader.tasks.close_all_due();
+        assert_eq!(
+            next_down(&mut hobi).await,
+            Some(maknae_proto::ControlDown::Ring)
+        );
+        assert_eq!(stop_tasks(poll_on(&mut hobi).await), [Some(id)]);
+        stop_listening(run).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_session_ends_promptly_on_shutdown_with_its_termination_record() {
+        let fx = enrolled_hobi("control-shutdown").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let run = held_by_default(&fx, &emit, door, admission(&fx));
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        let (served, stop) = run;
+        let _ = stop.send(());
+        tokio::time::timeout(Duration::from_secs(3), served)
+            .await
+            .expect("the listeners stop without waiting out the drain bound")
+            .unwrap();
+        assert_eq!(next_down(&mut hobi).await, None);
+        assert_eq!(
+            endings(&emit)
+                .into_iter()
+                .map(|(_, why)| why)
+                .collect::<Vec<_>>(),
+            [ending_reason(&Ending::Disconnect).into_owned()]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_session_ends_with_one_termination_record_and_no_deny() {
+        let fx = enrolled_hobi("control-idle").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let run = holding(
+            &fx,
+            &emit,
+            door,
+            admission(&fx),
+            (4, quick(100), Duration::MAX),
+        );
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        let opened = std::time::Instant::now();
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            poll_on(&mut hobi).await,
+            Ok(Vec::new()),
+            "200 ms is not idle"
+        );
+        let polled = std::time::Instant::now();
+        assert_eq!(next_down(&mut hobi).await, None);
+        assert!(
+            polled.elapsed() >= Duration::from_millis(290),
+            "{:?}",
+            polled.elapsed()
+        );
+        assert!(opened.elapsed() < Duration::from_secs(5));
+        stop_listening(run).await;
+        assert_eq!(
+            control_records(&emit)
+                .iter()
+                .map(|r| (r.event.as_str(), r.outcome.result.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("connection", "permit"),
+                ("request", "permit"),
+                ("request", "permit"),
+                ("session", ending_result(&Ending::Idle)),
+            ]
+        );
+        assert_eq!(endings(&emit)[0].1, ending_reason(&Ending::Idle));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_session_closes_at_its_visit_lifetime_and_the_agent_reconnects() {
+        let fx = enrolled_hobi("control-lifetime").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let transport = maknae_config::transport_from_section(None).unwrap();
+        let run = holding(
+            &fx,
+            &emit,
+            door,
+            admission(&fx),
+            (4, transport, Duration::from_millis(400)),
+        );
+        let mut first = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut first).await, Ok(Vec::new()));
+        assert_eq!(next_down(&mut first).await, None);
+        let mut again = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut again).await, Ok(Vec::new()));
+        assert_eq!(endings(&emit).len(), 1);
+        assert_eq!(endings(&emit)[0].1, ending_reason(&Ending::Lifetime));
+        stop_listening(run).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_session_closes_when_the_peer_leaf_expires() {
+        let fx = enrolled_hobi("control-leaf").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let run = held_by_default(&fx, &emit, door, admission(&fx));
+        let mut hobi = knock.with(
+            leaf_of("hobi", Duration::from_millis(600)),
+            HOBI_UID,
+            1 << 16,
+        );
+        assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
+        assert_eq!(next_down(&mut hobi).await, None);
+        stop_listening(run).await;
+        assert_eq!(
+            endings(&emit)
+                .into_iter()
+                .map(|(_, why)| why)
+                .collect::<Vec<_>>(),
+            [ending_reason(&Ending::LeafExpired).into_owned()]
+        );
     }
 
     #[test]

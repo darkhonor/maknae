@@ -6,8 +6,9 @@ use crate::send::class_wait;
 use maknae_agent::notice::{read_reply, ControlPlane, PollAnswer, PollFailure};
 use maknae_config::TransportConfig;
 use maknae_proto::{
-    control_reply_cap, decode_control_response, encode_control_request, read_frame_of_class,
-    write_frame, AgentNotice, ControlRequest, ControlVerb, FrameCaps, FrameClass, PROTOCOL_VERSION,
+    control_reply_cap, decode_control_down, encode_control_request, read_frame_of_class,
+    write_frame, AgentNotice, ControlDown, ControlRequest, ControlVerb, FrameCaps, FrameClass,
+    PROTOCOL_VERSION,
 };
 use std::time::Duration;
 
@@ -47,15 +48,20 @@ impl<D: Dial> ControlLink<D> {
             attempt: 0,
             prompt: 0,
         };
-        let reply = tokio::time::timeout(
-            class_wait(FrameClass::Control, t),
-            read_frame_of_class(&mut stream, FrameClass::Control, &caps),
-        )
+        let reply = tokio::time::timeout(class_wait(FrameClass::Control, t), async {
+            loop {
+                let frame = read_frame_of_class(&mut stream, FrameClass::Control, &caps)
+                    .await
+                    .map_err(|_| PollFailure::Undecodable)?;
+                match decode_control_down::<AgentNotice>(&frame) {
+                    Ok(ControlDown::Reply(reply)) => return Ok(reply),
+                    Ok(ControlDown::Ring) => {}
+                    Err(_) => return Err(PollFailure::Undecodable),
+                }
+            }
+        })
         .await
-        .map_err(|_| PollFailure::Timeout)?
-        .map_err(|_| PollFailure::Undecodable)?;
-        let reply =
-            decode_control_response::<AgentNotice>(&reply).map_err(|_| PollFailure::Undecodable)?;
+        .map_err(|_| PollFailure::Timeout)??;
         Ok(read_reply(reply))
     }
 }
@@ -76,6 +82,7 @@ mod tests {
 
     enum Reply {
         Answer(Box<maknae_proto::ControlResponse<AgentNotice>>),
+        RingFirst(Box<maknae_proto::ControlResponse<AgentNotice>>),
         Frame(FrameClass, Vec<u8>),
         Header(u32, FrameClass),
         Hold,
@@ -155,8 +162,15 @@ mod tests {
                 seen.lock().unwrap().push((class, request));
                 match reply {
                     Reply::Answer(r) => {
-                        let body = maknae_proto::encode_control_response(&r).unwrap();
+                        let body =
+                            maknae_proto::encode_control_down(&ControlDown::Reply(*r)).unwrap();
                         let _ = write_frame(&mut server, FrameClass::Control, &body).await;
+                    }
+                    Reply::RingFirst(r) => {
+                        for down in [ControlDown::Ring, ControlDown::Reply(*r)] {
+                            let body = maknae_proto::encode_control_down(&down).unwrap();
+                            let _ = write_frame(&mut server, FrameClass::Control, &body).await;
+                        }
                     }
                     Reply::Frame(class, body) => {
                         let _ = write_frame(&mut server, class, &body).await;
@@ -220,6 +234,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_ring_ahead_of_the_reply_is_passed_over() {
+        let notices = vec![stop(4)];
+        let mut link = link(FakeControl::serving(Reply::RingFirst(Box::new(
+            maknae_proto::ControlResponse {
+                protocol_version: PROTOCOL_VERSION,
+                result: Ok(notices.clone()),
+            },
+        ))));
+        assert_eq!(link.notice_poll().await, PollAnswer::Notices(notices));
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_control_frame_is_undecodable() {
+        let mut l = link(FakeControl::serving(Reply::Frame(
+            FrameClass::Control,
+            vec![0xff],
+        )));
+        assert_eq!(
+            l.notice_poll().await,
+            PollAnswer::Failed(PollFailure::Undecodable)
+        );
+    }
+
+    #[tokio::test]
     async fn a_refused_reply_is_mapped_by_read_reply() {
         let refused = |code| {
             answer(Err(ProtoError {
@@ -251,12 +289,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_of_another_class_is_undecodable() {
-        let body =
-            maknae_proto::encode_control_response(&maknae_proto::ControlResponse::<AgentNotice> {
+        let body = maknae_proto::encode_control_down(&ControlDown::Reply(
+            maknae_proto::ControlResponse::<AgentNotice> {
                 protocol_version: PROTOCOL_VERSION,
                 result: Ok(vec![stop(3)]),
-            })
-            .unwrap();
+            },
+        ))
+        .unwrap();
         for class in [FrameClass::Attempt, FrameClass::Prompt] {
             let mut l = link(FakeControl::serving(Reply::Frame(class, body.clone())));
             assert_eq!(

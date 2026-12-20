@@ -245,6 +245,16 @@ impl SessionRecord {
         }
     }
 
+    /// When [`SessionRecord::expiry`] first answers once passed, if ever.
+    pub fn expires_at(&self) -> Option<Instant> {
+        let visit = self.opened_at.checked_add(self.lifetime);
+        let leaf = match &self.channel {
+            SessionChannel::Client => None,
+            SessionChannel::Agent { leaf_expires, .. } => Some(*leaf_expires),
+        };
+        visit.into_iter().chain(leaf).min()
+    }
+
     pub(crate) fn cite(&self, task: &crate::handler::TaskStamp) {
         let _ = self.task.set((task.id.to_string(), task.tasker.clone()));
     }
@@ -455,6 +465,31 @@ mod tests {
         assert_eq!(s.expiry(), Some(Ending::Lifetime));
         s.lifetime = Duration::from_secs(3600);
         assert_eq!(s.expiry(), None);
+    }
+
+    #[test]
+    fn a_session_expires_at_its_visit_or_its_leaf_whichever_is_first() {
+        let mut s = SessionRecord::for_test(1, None);
+        assert_eq!(s.expires_at(), None);
+        s.lifetime = Duration::from_secs(60);
+        let visit = s.opened_at + Duration::from_secs(60);
+        assert_eq!(s.expires_at(), Some(visit));
+        let agent = maknae_config::AgentId::parse("hobi").unwrap();
+        for (leaf, first) in [
+            (
+                visit - Duration::from_secs(1),
+                visit - Duration::from_secs(1),
+            ),
+            (visit + Duration::from_secs(1), visit),
+        ] {
+            s.channel = SessionChannel::Agent {
+                agent: agent.clone(),
+                leaf_expires: leaf,
+            };
+            assert_eq!(s.expires_at(), Some(first));
+        }
+        s.lifetime = Duration::MAX;
+        assert_eq!(s.expires_at(), Some(visit + Duration::from_secs(1)));
     }
 
     #[test]
