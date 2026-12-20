@@ -1,64 +1,126 @@
-<svg width="900" height="654" viewBox="0 0 900 654" xmlns="http://www.w3.org/2000/svg" role="img">
+<svg width="808" height="1184" viewBox="0 0 808 1184" xmlns="http://www.w3.org/2000/svg" role="img">
   <title>Maknae trusted computing base</title>
-  <desc>UML component view of Maknae's TCB: privileged crates inside the trust plane, the untrusted client binary, and the non-privileged crates both link.</desc>
-  <rect x="0" y="0" width="900" height="654" fill="#FFFFFF"/>
+  <desc>UML component view of Maknae's TCB: the trusted-root binaries and the privileged crates each uses, the untrusted binaries, the binaries lib.sh does not classify, and the non-privileged crates each side reaches.</desc>
+  <rect x="0" y="0" width="808" height="1184" fill="#FFFFFF"/>
 <text x="40" y="44" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#2C2C2A">Trusted computing base — component view</text>
-  <text x="40" y="64" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5F5E5A">Membership derived from ci/gates/lib.sh, the list the P1 gate polices. Linkage from the built artifacts.</text>
-  <rect x="40" y="86" width="552" height="112" rx="16" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
-  <text x="56" y="110" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#26215C">Trust plane · maknaed</text>
-  <text x="225.6" y="110" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#534AB7">«trusted»</text>
-  <rect x="54" y="122" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="0.75"/>
-  <text x="63" y="135" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#26215C">maknae-audit-append</text>
-  <rect x="230" y="122" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="0.75"/>
-  <text x="239" y="135" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#26215C">maknae-authz-basic</text>
-  <rect x="406" y="122" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="0.75"/>
-  <text x="415" y="135" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#26215C">maknae-kernel</text>
-  <rect x="54" y="148" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="0.75"/>
-  <text x="63" y="161" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#26215C">maknae-subject-ctx-mint</text>
-  <text x="56" y="187" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#534AB7">the TCB — privileged crates, forbidden to the client binary</text>
-  <rect x="40" y="218" width="552" height="138" rx="16" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.75"/>
-  <text x="56" y="242" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#04342C">Trust plane · supporting</text>
-  <text x="248.39999999999998" y="242" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#0F6E56">«component»</text>
-  <rect x="54" y="254" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
-  <text x="63" y="267" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-audit</text>
-  <rect x="230" y="254" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
-  <text x="239" y="267" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-classification-aus</text>
-  <rect x="406" y="254" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
-  <text x="415" y="267" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-graph</text>
-  <rect x="54" y="280" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
-  <text x="63" y="293" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-mcp</text>
-  <rect x="230" y="280" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
-  <text x="239" y="293" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-spif</text>
-  <rect x="406" y="280" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
-  <text x="415" y="293" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-state</text>
-  <rect x="54" y="306" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
-  <text x="63" y="319" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-subject-ctx</text>
-  <text x="56" y="345" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#0F6E56">reachable from the daemon only — not privileged, so not in the TCB</text>
-  <rect x="40" y="376" width="552" height="138" rx="16" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="56" y="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#2C2C2A">Shared, non-privileged</text>
-  <text x="233.2" y="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">«component»</text>
-  <rect x="54" y="412" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="63" y="425" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-config</text>
-  <rect x="230" y="412" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="239" y="425" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-crypto</text>
-  <rect x="406" y="412" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="415" y="425" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-io</text>
-  <rect x="54" y="438" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="63" y="451" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-msgs</text>
-  <rect x="230" y="438" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="239" y="451" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-plane</text>
-  <rect x="406" y="438" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="415" y="451" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-proto</text>
-  <rect x="54" y="464" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="63" y="477" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-security</text>
-  <rect x="230" y="464" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="239" y="477" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-sys</text>
-  <rect x="406" y="464" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="415" y="477" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-vault</text>
-  <text x="56" y="503" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">reachable from BOTH planes — in the TCB of neither; the client needs these to connect and to delegate descriptors</text>
-  <rect x="40" y="534" width="552" height="60" rx="16" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.75" stroke-dasharray="5 4"/>
-  <text x="56" y="558" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#2C2C2A">Untrusted plane · maknae</text>
-  <text x="248.39999999999998" y="558" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">«untrusted»</text>
-  <text x="56" y="583" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">links NO privileged crate — refused by «gate:P1» in the manifests, witnessed in the built artifact by «gate:P2»</text>
-  <text x="24" y="638" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">generated from ci/gates/lib.sh + cargo metadata · inputs at e7b9b7cb · 2026-11-13</text><text x="876" y="638" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
+  <text x="40" y="64" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5F5E5A">Membership from the lists in ci/gates/lib.sh that the P1/P2 gates police. Reach from cargo metadata's resolve graph, normal edges, unioned</text>
+  <text x="40" y="80" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#5F5E5A">over the supported targets (aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu). «linux»: reached on Linux only.</text>
+  <rect x="40" y="100" width="728" height="172" rx="16" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
+  <text x="56" y="124" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#26215C">Trusted roots · TRUSTED_ROOTS</text>
+  <text x="286.4" y="124" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#534AB7">«trusted»</text>
+  <rect x="54" y="136" width="164" height="40" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="1.25"/>
+  <text x="63" y="151" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#26215C">maknaed</text>
+  <text x="63" y="167" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="400" fill="#534AB7">«use» maknae-kernel</text>
+  <rect x="230" y="136" width="164" height="40" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="1.25"/>
+  <text x="239" y="151" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#26215C">maknae-egress</text>
+  <text x="239" y="167" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="400" fill="#534AB7">«use» no privileged crate</text>
+  <rect x="406" y="136" width="164" height="40" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="1.25"/>
+  <text x="415" y="151" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#26215C">maknae-proxy</text>
+  <text x="415" y="167" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="400" fill="#534AB7">«use» no privileged crate</text>
+  <rect x="582" y="136" width="164" height="40" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="1.25"/>
+  <text x="591" y="151" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#26215C">maknae-spifc</text>
+  <text x="591" y="167" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="400" fill="#534AB7">«use» maknae-spif-compile</text>
+  <rect x="54" y="182" width="164" height="40" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="1.25"/>
+  <text x="63" y="197" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#26215C">maknae-tool-run</text>
+  <text x="63" y="213" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="400" fill="#534AB7">«use» maknae-kernel</text>
+  <text x="56" y="245" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#534AB7">the binaries P2-loop keeps off every LOOP_CRATES member; «use» is each one's direct privileged dependency, the only kind</text>
+  <text x="56" y="261" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#534AB7">TRUST_CONSUMER_ALLOW admits («gate:P1»)</text>
+  <rect x="40" y="292" width="728" height="132" rx="16" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.75"/>
+  <text x="56" y="316" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#26215C">TCB · PRIVILEGED_CRATES</text>
+  <text x="240.79999999999998" y="316" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#534AB7">«trusted»</text>
+  <rect x="54" y="328" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="0.75"/>
+  <text x="63" y="341" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#26215C">maknae-audit-append</text>
+  <rect x="230" y="328" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="0.75"/>
+  <text x="239" y="341" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#26215C">maknae-authz-basic</text>
+  <rect x="406" y="328" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="0.75"/>
+  <text x="415" y="341" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#26215C">maknae-kernel</text>
+  <rect x="582" y="328" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="0.75"/>
+  <text x="591" y="341" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#26215C">maknae-spif-compile</text>
+  <rect x="54" y="354" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#534AB7" stroke-width="0.75"/>
+  <text x="63" y="367" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#26215C">maknae-subject-ctx-mint</text>
+  <text x="56" y="397" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#534AB7">the TCB, refused to every untrusted binary. Reached: maknae-audit-append, maknae-authz-basic, maknae-kernel,</text>
+  <text x="56" y="413" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#534AB7">maknae-subject-ctx-mint by maknae-tool-run, maknaed; maknae-spif-compile by maknae-spifc</text>
+  <rect x="40" y="444" width="728" height="142" rx="16" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.75"/>
+  <text x="56" y="468" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#04342C">Trust plane · supporting</text>
+  <text x="248.39999999999998" y="468" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#0F6E56">«component»</text>
+  <rect x="54" y="480" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
+  <text x="63" y="493" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-audit</text>
+  <rect x="230" y="480" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
+  <text x="239" y="493" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-classification-aus</text>
+  <rect x="406" y="480" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
+  <text x="415" y="493" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-confine «linux»</text>
+  <rect x="582" y="480" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
+  <text x="591" y="493" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-deputy</text>
+  <rect x="54" y="506" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
+  <text x="63" y="519" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-launch «linux»</text>
+  <rect x="230" y="506" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
+  <text x="239" y="519" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-llm</text>
+  <rect x="406" y="506" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
+  <text x="415" y="519" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-mcp</text>
+  <rect x="582" y="506" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
+  <text x="591" y="519" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-spif</text>
+  <rect x="54" y="532" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
+  <text x="63" y="545" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-state</text>
+  <rect x="230" y="532" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#0F6E56" stroke-width="0.75"/>
+  <text x="239" y="545" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#04342C">maknae-subject-ctx</text>
+  <text x="56" y="575" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#0F6E56">reachable from a trusted root and from no untrusted binary — not privileged, so not in the TCB</text>
+  <rect x="40" y="606" width="728" height="184" rx="16" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="56" y="630" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#2C2C2A">Shared, non-privileged</text>
+  <text x="233.2" y="630" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">«component»</text>
+  <rect x="54" y="642" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="63" y="655" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-config</text>
+  <rect x="230" y="642" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="239" y="655" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-crypto</text>
+  <rect x="406" y="642" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="415" y="655" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-forge</text>
+  <rect x="582" y="642" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="591" y="655" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-graph</text>
+  <rect x="54" y="668" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="63" y="681" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-io</text>
+  <rect x="230" y="668" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="239" y="681" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-launch-gate</text>
+  <rect x="406" y="668" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="415" y="681" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-msgs</text>
+  <rect x="582" y="668" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="591" y="681" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-plane</text>
+  <rect x="54" y="694" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="63" y="707" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-proto</text>
+  <rect x="230" y="694" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="239" y="707" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-seal</text>
+  <rect x="406" y="694" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="415" y="707" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-security</text>
+  <rect x="582" y="694" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="591" y="707" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-sys</text>
+  <rect x="54" y="720" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="63" y="733" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-vault</text>
+  <text x="56" y="763" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">reachable from BOTH planes — in the TCB of neither. Only maknae-io, maknae-confine may depend on maknae-sys directly</text>
+  <text x="56" y="779" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">(SYS_CONSUMER_ALLOW, «gate:unsafe-confinement»)</text>
+  <rect x="40" y="810" width="728" height="152" rx="16" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.75" stroke-dasharray="5 4"/>
+  <text x="56" y="834" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#2C2C2A">Untrusted plane · UNTRUSTED_BINS</text>
+  <text x="309.2" y="834" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">«untrusted»</text>
+  <rect x="54" y="846" width="164" height="40" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="1.25"/>
+  <text x="63" y="861" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#2C2C2A">maknae</text>
+  <text x="63" y="877" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="400" fill="#5F5E5A">«use» no privileged crate</text>
+  <rect x="230" y="846" width="164" height="40" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="1.25"/>
+  <text x="239" y="861" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#2C2C2A">maknae-agentd</text>
+  <text x="239" y="877" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="400" fill="#5F5E5A">«use» no privileged crate</text>
+  <rect x="54" y="892" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="63" y="905" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-agent</text>
+  <rect x="230" y="892" width="164" height="19" rx="6" fill="#FFFFFF" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="239" y="905" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="500" fill="#2C2C2A">maknae-loop</text>
+  <text x="56" y="935" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">link NO privileged crate — refused by «gate:P1» in the manifests, by «gate:P2» in the resolve tree and the built artifact.</text>
+  <text x="56" y="951" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">LOOP_CRATES (maknae-loop, maknae-agent) are unreachable from every trusted root («gate:P2-loop»)</text>
+  <rect x="40" y="982" width="728" height="142" rx="16" fill="#FFFFFF" stroke="#B3452F" stroke-width="0.75" stroke-dasharray="2 3"/>
+  <text x="56" y="1006" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#2C2C2A">Not classified by lib.sh</text>
+  <text x="248.39999999999998" y="1006" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">«unclassified»</text>
+  <rect x="54" y="1018" width="164" height="40" rx="6" fill="#FFFFFF" stroke="#B3452F" stroke-width="1.25"/>
+  <text x="63" y="1033" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#2C2C2A">maknae-confine</text>
+  <text x="63" y="1049" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="400" fill="#B3452F">«use» no privileged crate</text>
+  <rect x="230" y="1018" width="164" height="40" rx="6" fill="#FFFFFF" stroke="#B3452F" stroke-width="1.25"/>
+  <text x="239" y="1033" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#2C2C2A">maknae-launch</text>
+  <text x="239" y="1049" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="400" fill="#B3452F">«use» no privileged crate</text>
+  <text x="56" y="1081" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">in neither TRUSTED_ROOTS nor UNTRUSTED_BINS, so no P2 gate checks what these binaries reach; P1 still refuses them a direct</text>
+  <text x="56" y="1097" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">privileged dependency. Linked as libraries: maknae-confine «linux» by maknae-tool-run; maknae-launch «linux» by</text>
+  <text x="56" y="1113" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">maknae-tool-run</text>
+  <text x="24" y="1168" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">generated from ci/gates/lib.sh + cargo metadata · inputs at 5dcfbf5a · 2026-12-20</text><text x="784" y="1168" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
 </svg>

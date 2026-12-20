@@ -1,0 +1,861 @@
+title = "The control plane (#772): the PDP and each component's PEP, out of band — PROPOSED design, NOT authoritative"
+subtitle = [
+  "The control plane is the out-of-band channel between maknaed, the sole PDP (ADR-0005), and the PEP in each component: decisions and orders go PDP → PEP; enforcement results, reports, acknowledgements and liveness go PEP → PDP.",
+  "Each row is marked PDP, PEP, deputy (acts on the PDP's frames), on (enforced on), or out of scope. What is enforced on (a person's CLI, the agent runtime, the model, the tool) reaches Maknae only by the normal request path:",
+  "the client and agent sockets, session.prompt, tool calls. Under #772 none is a party on a PEP's channel; the agent's own control.sock is an open decision in the messages diagram.",
+  "Each cell holds for TODAY and for PROPOSED under #772 alike, except: × is a right #772 removes; ⇅ and ↑ are rights only #772 adds. A «#772» footnote marks a trust gap, or the status file's hardening item. mTLS (CA source configurable) is a CANDIDATE control, not a chosen one.",
+  "\"Writes\" a channel means it can originate a frame on it; \"reads\" means it receives one; \"carries\" means it relays a frame it cannot alter. A heartbeat is data plane today (TaskClaim); #772 decision 3 decides which of its jobs move.",
+  "Drawn for the one topology built, a single node: local Unix sockets, peer uid and SELinux. Multi-system and Kubernetes carriage, where mTLS becomes the authentication, is an open decision in generated-control-plane-messages.svg.",
+  "The person is out of scope: what their own processes can do at their uid is their own right (ADR-0036 amendment 2026-12-11, ruling 14); the model acting for them is in scope.",
+  "A Dn here is that diagram's D entry. A deputy acts on the PDP's frames: the Egress Daemon is a PEP only under #772/#168 if ruled; maknaed enforces model turns.",
+]
+scope = "Out of scope: root on the host. The component sockets are Linux only (crates/maknae-kernel/src/run.rs); macOS, a production target, has no component channel yet (#478)."
+svg_title = "Maknae control-plane access matrix, today and as proposed under #772"
+svg_desc = "Lampson access-control matrix of which subject can read or write each control-plane channel (the component sockets, the confine status file, the agent control socket, the proposed component order endpoints, liveness and the audit trail), today and as proposed under #772, with the control for each cell and the three trust gaps and the hardening item marked."
+
+[[subject]]
+id = "kernel"
+label = "PDP · maknaed"
+
+[[subject]]
+id = "helper_p"
+label = "PEP · launch helper, a person's uid"
+
+[[subject]]
+id = "helper_a"
+label = "PEP · launch helper, an agent's uid"
+
+[[subject]]
+id = "runner"
+label = "PEP · root runner (maknae-tool-run)"
+
+[[subject]]
+id = "confine"
+label = "PEP · maknae-confine, before exec"
+
+[[subject]]
+id = "tool"
+label = "on · tool process, after exec"
+
+[[subject]]
+id = "agentd"
+label = "on · maknae-agentd and its children"
+
+[[subject]]
+id = "model"
+label = "on · model (provider)"
+
+[[subject]]
+id = "cli"
+label = "out of scope · a person's CLI, any process at their uid"
+
+[[subject]]
+id = "egress"
+label = "deputy · Egress Daemon"
+
+[[subject]]
+id = "proxy"
+label = "PEP · maknae-proxy"
+
+[[subject]]
+id = "image"
+label = "on · registry and image text"
+
+[[object]]
+id = "comp"
+label = "component.sock (people)"
+
+[[object]]
+id = "acomp"
+label = "component.sock (agents)"
+
+[[object]]
+id = "status"
+label = "confine status (file, then fd)"
+
+[[object]]
+id = "oblig"
+label = "signed launch obligation"
+
+[[object]]
+id = "ctl"
+label = "control.sock (agents)"
+
+[[object]]
+id = "orders"
+label = "component orders (#772 endpoints)"
+
+[[object]]
+id = "beat"
+label = "heartbeat, liveness"
+
+[[object]]
+id = "audit"
+label = "audit trail"
+
+[[right]]
+id = "rw"
+glyph = "rw"
+meaning = "reads and writes, today and under #772"
+
+[[right]]
+id = "w"
+glyph = "w"
+meaning = "writes, today and under #772"
+
+[[right]]
+id = "gap_w"
+glyph = "w×"
+meaning = "«#772» an untrusted subject the model can drive can write today; #772 closes it, by the means it settles (D4 is the mTLS candidate)"
+
+[[right]]
+id = "gap_i"
+glyph = "i×"
+meaning = "«#772» untrusted text rides a report today; none if D3 is ruled closed enums on the wire"
+
+[[right]]
+id = "own"
+glyph = "p"
+meaning = "the person's own right at their uid, out of scope (ADR-0036 amendment 2026-12-11, ruling 14); never a #772 gap"
+
+[[right]]
+id = "r"
+glyph = "r"
+meaning = "reads, today and under #772"
+
+[[right]]
+id = "carry"
+glyph = "c×"
+meaning = "carries a PDP → PEP decision it cannot alter (signature, replay ledger) today; carries nothing if D1 is ruled out of band, still carries it if D1 keeps it in band"
+
+[[right]]
+id = "recv_rw"
+glyph = "⇅°"
+meaning = "TODAY built, no production sender (Gate::order takes HelperNotice); under #772 reads its own projection and writes its acknowledgements"
+
+[[right]]
+id = "new_rw"
+glyph = "⇅"
+meaning = "none today; under #772 reads its own projection and writes its acknowledgements"
+
+[[right]]
+id = "new_w"
+glyph = "↑"
+meaning = "none today; under #772 sends liveness (its poll), a metric"
+
+[[right]]
+id = "none"
+glyph = "—"
+meaning = "none, today and under #772"
+
+# --- maknaed --------------------------------------------------------------
+
+[[cell]]
+subject = "kernel"
+object = "comp"
+right = "rw"
+control = "binds it _maknae:maknae 0660; reads ComponentReport, writes Received { through }. TODAY a report matching no held launch is recorded bound: false «#772 gap 3». PROPOSED: refuses it, binding each report to its launch (per-launch nonce or the signed obligation)"
+evidence = "crates/maknae-kernel/src/component_socket.rs · crates/maknae-kernel/src/run.rs · crates/maknae-proto/src/component.rs"
+test = "crates/maknae-kernel/src/component_socket.rs::a_report_for_an_unknown_invocation_is_recorded_unbound_and_undecided"
+
+[[cell]]
+subject = "kernel"
+object = "acomp"
+right = "rw"
+control = "binds it _maknae:maknae-agents 0660 (host mode only); same admission, binding and «#772 gap 3» as the people's socket"
+evidence = "crates/maknae-kernel/src/run.rs · crates/maknae-kernel/src/component_socket.rs"
+test = "crates/maknae-kernel/src/component_socket.rs::a_report_from_an_agents_helper_is_decided_with_the_stored_stamp"
+
+[[cell]]
+subject = "kernel"
+object = "status"
+right = "none"
+control = "never opens it; the helper or runner reads it and reports the reason on a component socket"
+evidence = "bins/maknae-launch/src/podman/target.rs"
+
+[[cell]]
+subject = "kernel"
+object = "oblig"
+right = "w"
+control = "signs it: tool.invoke seals one tool.launch obligation (deadline, subject uid, inputs, workspace, network) with the plane key. TODAY it hands it to the front end; PROPOSED (a D entry): delivers it to the PEP on the PEP's own endpoint"
+evidence = "crates/maknae-kernel/src/tool_invoke.rs"
+test = "crates/maknae-kernel/src/tool_invoke.rs::seal_folds_the_mask_and_binds_the_invocation_conversation_and_deadline"
+
+[[cell]]
+subject = "kernel"
+object = "ctl"
+right = "rw"
+control = "answers each 5 s poll; plane-leaf mTLS (SanRule::Agent) and enrolled-agent admission. TODAY the whole notice queue on every poll. PROPOSED: the agent's projection under its own generation"
+evidence = "crates/maknae-kernel/src/handler.rs · crates/maknae-kernel/src/control.rs · crates/maknae-vault/src/peer_auth.rs"
+
+[[cell]]
+subject = "kernel"
+object = "orders"
+right = "new_rw"
+control = "PROPOSED: writes each component's desired state (Stop by resource, and the helper's pull identity, in band today), reads received and applied; admission by SELinux type and peer credential, candidate: mTLS (CA source configurable). No kernel sender exists today"
+evidence = "#772 · crates/maknae-kernel/src/component_socket.rs"
+
+[[cell]]
+subject = "kernel"
+object = "beat"
+right = "rw"
+control = "TODAY reads the TaskClaim heartbeat on the agent data socket and answers follow-ups; audits each. PROPOSED: liveness from control polls as metrics (#753), progress stays on the data plane"
+evidence = "crates/maknae-kernel/src/control.rs · #772 · #753"
+test = "crates/maknae-kernel/tests/task_loop.rs::a_working_task_whose_loop_is_stalled_lapses_agent_lost_while_notice_polls_continue"
+
+[[cell]]
+subject = "kernel"
+object = "audit"
+right = "w"
+control = "appends only: maknae_audit_t grants maknaed_t read and append; file 0640, not group or world writable"
+evidence = "packaging/common/maknae.te · crates/maknae-audit-append/src/sink.rs"
+
+# --- a person's launch helper ----------------------------------------------
+
+[[cell]]
+subject = "helper_p"
+object = "comp"
+right = "rw"
+control = "writes reports, reads Received: group maknae, SO_PEERCRED uid ≠ 0, and where SELinux is on SO_PEERSEC maknae_launch_user_t. PROPOSED adds an identity beyond the uid; candidate: mTLS (CA source configurable)"
+evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/launch/maknae_launch.te · crates/maknae-launch-gate/src/report.rs"
+test = "crates/maknae-kernel/src/component_socket.rs::admission_takes_the_runner_at_uid_0_and_a_helper_at_its_own_uid"
+
+[[cell]]
+subject = "helper_p"
+object = "acomp"
+right = "none"
+control = "a person is not in maknae-agents (DAC 0660); it reports only on its own audience's socket"
+evidence = "packaging/common/maknae.sysusers · bins/maknae-launch/src/boot.rs"
+
+[[cell]]
+subject = "helper_p"
+object = "status"
+right = "rw"
+control = "rootless only: places the empty 0600 file at the launch uid in its runtime directory, reads it after exit 122, reports the Confine cause; maknae_launch_status_t. Rootful it gets only NotStarted(Confine) and reports nothing. PROPOSED: an fd it holds and closes in the child before exec"
+evidence = "bins/maknae-launch/src/podman/target.rs · packaging/launch/maknae_launch.te"
+test = "bins/maknae-launch/src/podman/target.rs::a_non_empty_status_file_ends_not_started_confine"
+
+[[cell]]
+subject = "helper_p"
+object = "oblig"
+right = "r"
+control = "the PEP verifies it before launching: verify_launch against the trust bundle, the deadline and issue span, the subject uid (NotMine), inputs, workspace and credentials, and the replay ledger (Replayed). TODAY received from the front end; PROPOSED out of band"
+evidence = "crates/maknae-launch-gate/src/gate.rs · crates/maknae-vault/src/launch_sig.rs"
+test = "bins/maknae-launch/tests/installed_live.rs::a_replayed_obligation_and_one_for_another_uid_are_refused_and_journalled"
+
+[[cell]]
+subject = "helper_p"
+object = "ctl"
+right = "none"
+control = "not in maknae-agents; admission needs an agent plane leaf"
+evidence = "crates/maknae-kernel/src/handler.rs · packaging/common/maknae.sysusers"
+
+[[cell]]
+subject = "helper_p"
+object = "orders"
+right = "recv_rw"
+control = "TODAY built, no production sender: Gate::order applies HelperNotice Stop or Release over Task, Agent, User or Site, holds a non-task stop until its Release, and records stops durably; no kernel sender, no transport. PROPOSED: its own endpoint; reads stops for what it launched and each launch's pull identity, writes received and applied; candidate: mTLS (CA source configurable), with its leaf key's custody to be decided"
+evidence = "crates/maknae-launch-gate/src/gate.rs · crates/maknae-proto/src/control.rs · #772 · #481"
+test = "crates/maknae-kernel/tests/agent_daemon.rs::a_kernel_stop_order_stops_the_work_when_the_agent_passes_nothing_on"
+
+[[cell]]
+subject = "helper_p"
+object = "beat"
+right = "new_w"
+control = "PROPOSED: its poll is its liveness; lost after B = 30 s, a metric and a status, never a halt (#772 decision 2)"
+evidence = "#772"
+
+[[cell]]
+subject = "helper_p"
+object = "audit"
+right = "none"
+control = "no type grant on maknae_audit_t; its reports become records only through maknaed's decision"
+evidence = "packaging/common/maknae.te"
+
+# --- an agent's launch helper ----------------------------------------------
+
+[[cell]]
+subject = "helper_a"
+object = "comp"
+right = "none"
+control = "an agent account is not in group maknae (DAC 0660)"
+evidence = "packaging/common/maknae.sysusers · bins/maknae-launch/src/boot.rs"
+
+[[cell]]
+subject = "helper_a"
+object = "acomp"
+right = "rw"
+control = "group maknae-agents, uid = the agent's, SO_PEERSEC maknae_launch_t where SELinux is on. PROPOSED adds an identity beyond the uid; candidate: mTLS (CA source configurable)"
+evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/launch/maknae_launch.te"
+test = "crates/maknae-kernel/src/component_socket.rs::a_peer_in_the_wrong_selinux_domain_is_refused"
+
+[[cell]]
+subject = "helper_a"
+object = "status"
+right = "rw"
+control = "rootless only, as the person's helper, at the agent's uid; PROPOSED: the fd"
+evidence = "bins/maknae-launch/src/podman/target.rs"
+test = "bins/maknae-launch/src/podman/target.rs::the_status_file_is_placed_empty_and_bound_writable_under_maknae"
+
+[[cell]]
+subject = "helper_a"
+object = "oblig"
+right = "r"
+control = "as the person's helper, at the agent's uid"
+evidence = "crates/maknae-launch-gate/src/gate.rs"
+
+[[cell]]
+subject = "helper_a"
+object = "ctl"
+right = "none"
+control = "never connects; the agent's control endpoint is the agent's, and no component takes its orders through another (#772)"
+evidence = "crates/maknae-kernel/src/handler.rs · #772"
+
+[[cell]]
+subject = "helper_a"
+object = "orders"
+right = "recv_rw"
+control = "TODAY as the person's helper: Gate::order is built, with no production sender. PROPOSED: its own endpoint, its own projection (#772, need to know); candidate: mTLS (CA source configurable)"
+evidence = "crates/maknae-launch-gate/src/gate.rs · #772 · #481"
+
+[[cell]]
+subject = "helper_a"
+object = "beat"
+right = "new_w"
+control = "PROPOSED: its poll is its liveness"
+evidence = "#772"
+
+[[cell]]
+subject = "helper_a"
+object = "audit"
+right = "none"
+control = "no type grant on maknae_audit_t"
+evidence = "packaging/common/maknae.te"
+
+# --- the root runner ------------------------------------------------------
+
+[[cell]]
+subject = "runner"
+object = "comp"
+right = "rw"
+control = "uid 0 and SO_PEERSEC maknae_tool_run_t where SELinux is on (people's runner); without SELinux any uid-0 process is admitted, root being out of scope"
+evidence = "crates/maknae-kernel/src/component_socket.rs · bins/maknae-tool-run/src/lib.rs"
+test = "bins/maknae-tool-run/src/serve.rs::the_runner_reports_the_cause_of_a_podman_step_it_ran"
+
+[[cell]]
+subject = "runner"
+object = "acomp"
+right = "rw"
+control = "the agents' runner instance (maknae-tool-run --audience agents), same admission"
+evidence = "bins/maknae-tool-run/src/lib.rs · packaging/launch/maknae-tool-run-agent.service"
+
+[[cell]]
+subject = "runner"
+object = "status"
+right = "rw"
+control = "in the rootful runtime the runner places the status file under /run/maknae-tool-run, reads it after exit 122 and reports the Confine cause (type_transition maknae_tool_run_t); PROPOSED: the fd"
+evidence = "packaging/launch/maknae_launch.te · packaging/launch/maknae_launch.fc · bins/maknae-launch/src/podman/target.rs · bins/maknae-launch/src/serve.rs"
+
+[[cell]]
+subject = "runner"
+object = "oblig"
+right = "r"
+control = "re-admits it through its own per-uid gate in the rootful runtime"
+evidence = "bins/maknae-tool-run/src/admit.rs"
+test = "bins/maknae-tool-run/src/admit.rs::a_signed_obligation_for_the_peer_is_admitted"
+
+[[cell]]
+subject = "runner"
+object = "ctl"
+right = "none"
+control = "never connects to an agent's control endpoint"
+evidence = "crates/maknae-kernel/src/handler.rs"
+
+[[cell]]
+subject = "runner"
+object = "orders"
+right = "new_rw"
+control = "PROPOSED: its own endpoint, stops for the launches it runs; candidate: mTLS (CA source configurable)"
+evidence = "#772"
+
+[[cell]]
+subject = "runner"
+object = "beat"
+right = "new_w"
+control = "PROPOSED: its poll is its liveness"
+evidence = "#772"
+
+[[cell]]
+subject = "runner"
+object = "audit"
+right = "none"
+control = "no type grant on maknae_audit_t"
+evidence = "packaging/common/maknae.te"
+
+# --- maknae-confine -------------------------------------------------------
+
+[[cell]]
+subject = "confine"
+object = "comp"
+right = "none"
+control = "no socket is mounted into the container; neverallow maknae_tool_t write on maknae_component_sock_t and connectto maknaed_t"
+evidence = "packaging/launch/maknae_launch.te"
+
+[[cell]]
+subject = "confine"
+object = "acomp"
+right = "none"
+control = "as the people's socket"
+evidence = "packaging/launch/maknae_launch.te"
+
+[[cell]]
+subject = "confine"
+object = "status"
+right = "w"
+control = "appends its reason, then exits 122; opened through maknae-io, fails closed; maknae_tool_t holds append only. PROPOSED: writes the inherited fd instead"
+evidence = "bins/maknae-confine/src/apply.rs · bins/maknae-confine/tests/confine.rs · packaging/launch/maknae_launch.te"
+
+[[cell]]
+subject = "confine"
+object = "oblig"
+right = "none"
+control = "never sees it; the helper renders its ruleset from it"
+evidence = "bins/maknae-launch/src/podman/render.rs"
+
+[[cell]]
+subject = "confine"
+object = "ctl"
+right = "none"
+control = "no socket in the container"
+evidence = "bins/maknae-launch/src/podman/render.rs"
+
+[[cell]]
+subject = "confine"
+object = "orders"
+right = "none"
+control = "not a control-plane peer; the launcher acts for it"
+evidence = "#772"
+
+[[cell]]
+subject = "confine"
+object = "beat"
+right = "none"
+control = "not a peer"
+evidence = "#772"
+
+[[cell]]
+subject = "confine"
+object = "audit"
+right = "none"
+control = "no type grant on maknae_audit_t; not mounted"
+evidence = "packaging/common/maknae.te"
+
+# --- the tool process -----------------------------------------------------
+
+[[cell]]
+subject = "tool"
+object = "comp"
+right = "none"
+control = "as confine: not mounted, neverallow maknae_tool_t"
+evidence = "packaging/launch/maknae_launch.te"
+
+[[cell]]
+subject = "tool"
+object = "acomp"
+right = "none"
+control = "as confine"
+evidence = "packaging/launch/maknae_launch.te"
+
+[[cell]]
+subject = "tool"
+object = "status"
+right = "none"
+control = "Landlock (ABI 3 or later) never grants the status path and the fd is close-on-exec; below ABI 3 the file is not placed. SELinux still grants maknae_tool_t append, so Landlock is the control. PROPOSED: the parent closes the fd before exec"
+evidence = "bins/maknae-launch/src/podman/target.rs · bins/maknae-confine/tests/confine.rs"
+
+[[cell]]
+subject = "tool"
+object = "oblig"
+right = "none"
+control = "never sees it"
+evidence = "bins/maknae-launch/src/podman/render.rs"
+
+[[cell]]
+subject = "tool"
+object = "ctl"
+right = "none"
+control = "no socket in the container"
+evidence = "bins/maknae-launch/src/podman/render.rs"
+
+[[cell]]
+subject = "tool"
+object = "orders"
+right = "none"
+control = "not a peer"
+evidence = "#772"
+
+[[cell]]
+subject = "tool"
+object = "beat"
+right = "none"
+control = "not a peer"
+evidence = "#772"
+
+[[cell]]
+subject = "tool"
+object = "audit"
+right = "none"
+control = "no type grant; not mounted"
+evidence = "packaging/common/maknae.te"
+
+# --- maknae-agentd --------------------------------------------------------
+
+[[cell]]
+subject = "agentd"
+object = "comp"
+right = "none"
+control = "an agent account is not in group maknae (DAC 0660)"
+evidence = "packaging/common/maknae.sysusers"
+
+[[cell]]
+subject = "agentd"
+object = "acomp"
+right = "gap_w"
+control = "«#772 gap 1» TODAY: in maknae-agents at the helper's own uid, so where SELinux is off it is admitted as that helper and can report first (on Debian 13 AppArmor does not bound the connect, #861), suppressing the helper's report of a cause on its own launch (never the runner's). With SELinux: SO_PEERSEC refuses maknae_agentd_t and no rule grants it the socket type. PROPOSED: none; candidate: mTLS (CA source configurable), only as strong as the leaf key's custody at that uid"
+evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/common/maknae.te · #772"
+test = "crates/maknae-kernel/src/component_socket.rs::a_helpers_report_never_suppresses_the_runners"
+
+[[cell]]
+subject = "agentd"
+object = "status"
+right = "none"
+control = "TODAY it cannot write the file. RPM: it lives under /run/maknae-launch/<uid>/launches/, which the unit's ProtectSystem=strict makes read-only; only ReadWritePaths=<home> is writable. Debian: it lives under /run/user/<uid>/maknae-launch/launches/, and a /run/user/<uid> tmpfs mounted after agentd starts is writable in its namespace (measured on Debian 13), but its AppArmor profile grants no write under /run/user. With SELinux also neverallow maknae_agentd_t maknae_launch_status_t. Rootful: under /run/maknae-tool-run/, read-only under ProtectSystem=strict too. «#772 hardening» No process the model drives can write the file today; the fd would make that structural. PROPOSED: an fd nothing at the uid holds"
+evidence = "packaging/isolation-contract.md · bins/maknae/src/enroll/agent_unit.rs · packaging/launch/maknae_launch.fc · packaging/launch/deb/maknae-launch-runtime.conf · packaging/deb/apparmor/usr.bin.maknae-agentd · packaging/launch/maknae_launch.te · #772"
+
+[[cell]]
+subject = "agentd"
+object = "oblig"
+right = "carry"
+control = "TODAY the agent's front end carries the kernel's signed launch to its helper, and beside it, not in it, the pull identity, until #772. It can withhold or delay it, not alter or replay it. PROPOSED (D1): delivered to the PEP out of band; the front end carries nothing"
+evidence = "crates/maknae-loop/src/launch.rs · crates/maknae-kernel/src/tool_invoke.rs · #772"
+test = "crates/maknae-loop/src/launch.rs::the_front_end_delivers_both_identities"
+
+[[cell]]
+subject = "agentd"
+object = "ctl"
+right = "rw"
+control = "an untrusted peer on its OWN endpoint: maknae-agents 0660, plane-leaf mTLS. TODAY polls notices. PROPOSED: reads its projection, writes received and applied (#773); what it reports informs and never authorizes, and no TCB channel takes its frames"
+evidence = "crates/maknae-kernel/src/handler.rs · crates/maknae-kernel/src/control.rs · #773"
+
+[[cell]]
+subject = "agentd"
+object = "orders"
+right = "none"
+control = "no component's orders travel through the agent (#772); the TCB endpoints admit no agent identity"
+evidence = "#772"
+
+[[cell]]
+subject = "agentd"
+object = "beat"
+right = "w"
+control = "TODAY: the TaskClaim heartbeat every 5 minutes on the data plane renews the lease. PROPOSED: liveness from its control poll, progress stays in the work loop (#772 decision 3)"
+evidence = "crates/maknae-kernel/src/control.rs · #772"
+
+[[cell]]
+subject = "agentd"
+object = "audit"
+right = "none"
+control = "neverallow maknae_agentd_t maknae_audit_t"
+evidence = "packaging/common/maknae.te"
+
+# --- the model ------------------------------------------------------------
+
+[[cell]]
+subject = "model"
+object = "comp"
+right = "gap_i"
+control = "«#772 gap 2» TODAY: reaches no socket, but a Podman error that quotes the rendered command can carry a slot value the model chose into Runtime { stderr } (scrubbed, 512 bytes). PROPOSED: none if D3 rules closed enums"
+evidence = "crates/maknae-proto/src/component.rs · bins/maknae-launch/src/podman/target.rs · #772"
+
+[[cell]]
+subject = "model"
+object = "acomp"
+right = "gap_i"
+control = "«#772 gap 2» as the people's socket, for agents' launches"
+evidence = "crates/maknae-proto/src/component.rs · #772"
+
+[[cell]]
+subject = "model"
+object = "status"
+right = "none"
+control = "reaches it only through the agent runtime it drives, which cannot write the file (the agentd row), or by a file request, which sensitive.yaml lists /run/maknae-launch/**, /run/user/*/** and /run/maknae-tool-run/** for every role; its path onto the control plane is gap 2, on the component sockets"
+evidence = "packaging/isolation-contract.md · packaging/deb/apparmor/usr.bin.maknae-agentd · packaging/common/sensitive.yaml"
+
+[[cell]]
+subject = "model"
+object = "oblig"
+right = "none"
+control = "asks for the call; the decision it gets back is the result, never the obligation"
+evidence = "crates/maknae-kernel/src/tool_invoke.rs"
+
+[[cell]]
+subject = "model"
+object = "ctl"
+right = "none"
+control = "the agent runtime composes each poll; nothing in a model turn is a control frame"
+evidence = "crates/maknae-kernel/src/control.rs"
+
+[[cell]]
+subject = "model"
+object = "orders"
+right = "none"
+control = "not a peer"
+evidence = "#772"
+
+[[cell]]
+subject = "model"
+object = "beat"
+right = "none"
+control = "not a peer"
+evidence = "#772"
+
+[[cell]]
+subject = "model"
+object = "audit"
+right = "none"
+control = "not a peer"
+evidence = "packaging/common/maknae.te"
+
+# --- a person's CLI and their processes -----------------------------------
+
+[[cell]]
+subject = "cli"
+object = "comp"
+right = "own"
+control = "the person's own right: in group maknae at their helper's uid, so where SELinux is off a process of theirs is admitted as their helper; with SELinux SO_PEERSEC must be maknae_launch_user_t. The model acting for them cannot: the front end never opens a component socket, and the model only emits tool calls through the kernel. PROPOSED: the client has no control-plane connection (#772)"
+evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/common/maknae.sysusers · #772"
+test = "crates/maknae-kernel/src/component_socket.rs::a_peer_in_the_wrong_selinux_domain_is_refused"
+
+[[cell]]
+subject = "cli"
+object = "acomp"
+right = "none"
+control = "a person is not in maknae-agents (DAC 0660)"
+evidence = "packaging/common/maknae.sysusers"
+
+[[cell]]
+subject = "cli"
+object = "status"
+right = "own"
+control = "the person's own right: 0600 at their uid in their own runtime directory, so a process of theirs can write it before the tool starts. The model acting for them cannot: the front end never opens it, and the kernel's fs verbs are denied /run/maknae-launch/**, /run/user/*/** and /run/maknae-tool-run/** for every role by sensitive.yaml. PROPOSED: the fd"
+evidence = "packaging/launch/maknae_launch.te · packaging/common/sensitive.yaml · crates/maknae-proto/src/component.rs"
+
+[[cell]]
+subject = "cli"
+object = "oblig"
+right = "own"
+control = "the person's own right: their front end (maknae) carries their launch as the agent's does, under the same signature and ledger; the model cannot alter it, only ask for the call. PROPOSED (D1): out of band"
+evidence = "crates/maknae-loop/src/launch.rs"
+
+[[cell]]
+subject = "cli"
+object = "ctl"
+right = "none"
+control = "not in maknae-agents; no agent plane leaf"
+evidence = "crates/maknae-kernel/src/handler.rs"
+
+[[cell]]
+subject = "cli"
+object = "orders"
+right = "none"
+control = "the client has no control-plane connection, for now; containment reaches a person from the kernel's side (#772)"
+evidence = "#772"
+
+[[cell]]
+subject = "cli"
+object = "beat"
+right = "none"
+control = "a tasker sends no heartbeat"
+evidence = "crates/maknae-kernel/src/control.rs"
+
+[[cell]]
+subject = "cli"
+object = "audit"
+right = "none"
+control = "no write: 0640, maknae_audit_t grants only maknaed_t"
+evidence = "crates/maknae-audit-append/src/sink.rs · packaging/common/maknae.te"
+
+# --- the Egress Daemon ----------------------------------------------------
+
+[[cell]]
+subject = "egress"
+object = "comp"
+right = "none"
+control = "_maknae-egress is in neither group"
+evidence = "packaging/common/maknae.sysusers"
+
+[[cell]]
+subject = "egress"
+object = "acomp"
+right = "none"
+control = "as the people's socket"
+evidence = "packaging/common/maknae.sysusers"
+
+[[cell]]
+subject = "egress"
+object = "status"
+right = "none"
+control = "no type grant on maknae_launch_status_t"
+evidence = "packaging/launch/maknae_launch.te"
+
+[[cell]]
+subject = "egress"
+object = "oblig"
+right = "none"
+control = "not in the launch path"
+evidence = "crates/maknae-kernel/src/tool_invoke.rs"
+
+[[cell]]
+subject = "egress"
+object = "ctl"
+right = "none"
+control = "not in maknae-agents"
+evidence = "packaging/common/maknae.sysusers"
+
+[[cell]]
+subject = "egress"
+object = "orders"
+right = "new_rw"
+control = "PROPOSED: its own endpoint; a Stop cuts model turns and outbound access and revokes the task's credentials; candidate: mTLS (CA source configurable)"
+evidence = "#772 · #168"
+
+[[cell]]
+subject = "egress"
+object = "beat"
+right = "new_w"
+control = "PROPOSED: its poll is its liveness"
+evidence = "#772"
+
+[[cell]]
+subject = "egress"
+object = "audit"
+right = "none"
+control = "neverallow maknae_egress_t maknae_audit_t"
+evidence = "packaging/common/maknae.te"
+
+# --- maknae-proxy ---------------------------------------------------------
+
+[[cell]]
+subject = "proxy"
+object = "comp"
+right = "none"
+control = "_maknae-proxy is in neither group"
+evidence = "packaging/common/maknae.sysusers"
+
+[[cell]]
+subject = "proxy"
+object = "acomp"
+right = "none"
+control = "as the people's socket"
+evidence = "packaging/common/maknae.sysusers"
+
+[[cell]]
+subject = "proxy"
+object = "status"
+right = "none"
+control = "no type grant"
+evidence = "packaging/launch/maknae_launch.te"
+
+[[cell]]
+subject = "proxy"
+object = "oblig"
+right = "none"
+control = "decides each CONNECT with the kernel; it never holds the obligation"
+evidence = "design/container-architecture.md"
+
+[[cell]]
+subject = "proxy"
+object = "ctl"
+right = "none"
+control = "not in maknae-agents"
+evidence = "packaging/common/maknae.sysusers"
+
+[[cell]]
+subject = "proxy"
+object = "orders"
+right = "new_rw"
+control = "a PEP in code today: it asks the kernel per CONNECT on its own socket, the data plane, and enforces the verdict. #772 names agentd, egress and the helper, not the proxy, so its endpoint is drawn per the PEP framing and is the maintainer's call"
+evidence = "design/container-architecture.md · #772"
+
+[[cell]]
+subject = "proxy"
+object = "beat"
+right = "new_w"
+control = "PROPOSED, if it gets an endpoint: its poll is its liveness"
+evidence = "#772"
+
+[[cell]]
+subject = "proxy"
+object = "audit"
+right = "none"
+control = "neverallow maknae_proxy_t maknae_audit_t"
+evidence = "packaging/common/maknae.te"
+
+# --- registry and image text ----------------------------------------------
+
+[[cell]]
+subject = "image"
+object = "comp"
+right = "gap_i"
+control = "«#772 gap 2» TODAY: Podman's stderr tail rides Runtime { stderr } (ReportText, scrubbed, 512 bytes), and a pull or start error can quote what the registry or image returned. It informs the audit and decides nothing. PROPOSED: no data-plane text on the control plane; content rules, not mTLS, close it"
+evidence = "crates/maknae-proto/src/component.rs · bins/maknae-launch/src/podman/target.rs · #772"
+test = "crates/maknae-kernel/src/component_socket.rs::a_confine_report_for_a_signed_invocation_is_audited"
+
+[[cell]]
+subject = "image"
+object = "acomp"
+right = "gap_i"
+control = "«#772 gap 2» as the people's socket, for agents' launches"
+evidence = "crates/maknae-proto/src/component.rs · #772"
+
+[[cell]]
+subject = "image"
+object = "status"
+right = "none"
+control = "the image's own code runs only after exec, under Landlock"
+evidence = "bins/maknae-confine/src/apply.rs"
+
+[[cell]]
+subject = "image"
+object = "oblig"
+right = "none"
+control = "not a party"
+evidence = "crates/maknae-kernel/src/tool_invoke.rs"
+
+[[cell]]
+subject = "image"
+object = "ctl"
+right = "none"
+control = "not a peer"
+evidence = "crates/maknae-kernel/src/handler.rs"
+
+[[cell]]
+subject = "image"
+object = "orders"
+right = "none"
+control = "not a peer"
+evidence = "#772"
+
+[[cell]]
+subject = "image"
+object = "beat"
+right = "none"
+control = "not a peer"
+evidence = "#772"
+
+[[cell]]
+subject = "image"
+object = "audit"
+right = "none"
+control = "reaches it only as report text, through maknaed (gap 2)"
+evidence = "crates/maknae-kernel/src/component_socket.rs"

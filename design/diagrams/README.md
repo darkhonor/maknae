@@ -26,11 +26,12 @@ python3 design/diagrams/generate.py generated-agentic-patterns.svg   # just one
 > **The code does not require a binary to map.** These diagrams map what the crates deliver
 > and where; that question is answered by `cargo metadata`'s resolve graph, from source.
 > `dep_closure()` walks `resolve.nodes` from each bin over normal-kind edges only, filtered to
-> the host triple. No compilation, no artifacts. **A diagram is not mission-critical code and
+> each supported target (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`,
+> `aarch64-unknown-linux-gnu`), so the output does not depend on the host. No compilation, no artifacts. **A diagram is not mission-critical code and
 > must never inherit its build.**
 >
 > **This is not the same closure the artifact read produced, and the wording that said so has
-> been struck (2026-09-14, second review).** A host-triple resolve is not the per-build
+> been struck (2026-09-14, second review).** A per-target resolve is not the per-build
 > resolution of a specific release artifact — features, target and profile can differ. It is the
 > *intended* source graph, which is what a diagram should show; it is not a substitute for
 > per-artifact evidence. See the note under the source-of-truth table for where that evidence
@@ -81,14 +82,14 @@ to `ci/gates/`. A stereotype is readable by anyone who knows UML; a bespoke glyp
 
 | File | Notation | Question it answers | Reader | Kind |
 |---|---|---|---|---|
-| `generated-tcb-components.svg` | UML component | *What is in the TCB and where does the boundary run?* | security assessor | generated |
+| `generated-tcb-components.svg` | UML component (per supported target, `«linux»` for target-specific reach) | *What is in the TCB and where does the boundary run?* | security assessor | generated |
 | `generated-crate-binary-matrix.svg` | UML deployment / DoDAF SV-6 matrix | *What can each shipped artifact reach through its dependency graph, and what do the gates refuse?* | security assessor, release reviewer | generated |
 | `generated-standards-profile.svg` | DoDAF StdV-1 | *Which technical standards does this claim, and what enforces each?* | security assessor, accreditor | generated |
 | `generated-workspace-packages.svg` | UML package | *How do the crates fit together, and what does each pull in?* | contributor, security assessor | generated |
 | `generated-read-path.svg` | UML sequence (≈ DoDAF SV-10c) | *Where does a read cross a trust boundary, and by what mechanism?* | security assessor, contributor | generated |
 | `generated-credential-path.svg` | UML sequence (≈ DoDAF SV-10c) | *What can each hop see of a user's model key on one turn, and what enforces it?* | security assessor, accreditor | generated |
-| `generated-tool-credentials.svg` | UML sequence (≈ DoDAF SV-10c) | *Who mints, stores or ever holds a tool's credential, by custody, and what crosses to the model?* Minted by egress or the front end, stored in the subject's own Vault tree, or brokered; each hop marked with what it sees | security assessor, accreditor | generated |
-| `generated-tool-invocation.svg` | UML sequence (≈ DoDAF SV-10c) | *Who decides one tool call, who launches it, what does its network reach, and what does the model see?* Any tool, the same steps for `maknae` and `maknae-agentd`; its credential is `generated-tool-credentials.svg`. Each step marked `«live»`, `«unreachable»` or `«#N»` | security assessor, contributor | generated |
+| `generated-tool-credentials.svg` | UML sequence (≈ DoDAF SV-10c) | *Who mints, stores or ever holds a tool's credential, by custody, and what crosses to the model?* Minted by egress or the front end, stored in the subject's own Vault tree, or brokered; placed by the launch helper or, rootful, the root runner; each hop marked with what it sees | security assessor, accreditor | generated |
+| `generated-tool-invocation.svg` | UML sequence (≈ DoDAF SV-10c) | *Who decides one tool call, who launches it, what does its network reach, what does the model see, and what is reported back to maknaed?* Any tool, the same steps for `maknae` and `maknae-agentd`, rootless or through the root runner; its credential is `generated-tool-credentials.svg`. Each step marked `«live»`, `«unreachable»` or `«#N»`; `«#772»` marks a control-plane trust gap or the status file's hardening item | security assessor, contributor | generated |
 | `generated-task-tool-lifecycle.svg` | UML sequence (≈ DoDAF SV-10c) | *How does an agent's task start, run and end: bindings and reach, the pull hand-off, the agentic loop and its optional exchanges, the outcome and the revoke?* Each step marked as above | security assessor, contributor | generated |
 | `generated-isolation-matrix.svg` | access-control matrix (Lampson 1974) | *Which subject can read, carry or unwrap which user's credential, and by what control?* | security assessor, accreditor | generated |
 | `generated-decision-cycle.svg` | UML activity (decision nodes) | *How does each `maknae-authz-*` backend layer into one decision, and in what order?* | security assessor, contributor | generated |
@@ -97,10 +98,12 @@ to `ci/gates/`. A stereotype is readable by anyone who knows UML; a bespoke glyp
 | `generated-operational-concept.svg` | DoDAF OV-1 | *What is this system for?* | stakeholder, newcomer | generated |
 | `generated-service-architecture.svg` | UML 2.5.1 deployment view | *What runs on the host, under which account, in which trust plane, and what may talk to what?* | contributor, security assessor | generated — solid is built, dashed is proposed or post-MVP, dotted is **vision: no ADR, no code** (see [below](#the-service-architecture-built-and-vision)) |
 | `generated-agentic-patterns.svg` | UML activity partitions | *For each published agentic pattern, what does the trust boundary insert — and where is the deny path the field's diagrams omit?* | contributor, reviewer new to the project | generated — **intent, NOT authoritative** (see [`../intent/`](../intent/)) |
-| `plane-architecture.svg` | UML component | *How do the three planes relate?* | onboarding, reviewer | authored |
+| `generated-control-plane-access.svg` | access-control matrix (Lampson 1974) | *On the control plane, who can read or write each channel and object today, and who could under #772? Which cells are the trust gaps and the hardening item, and what control decides each one?* | security assessor, maintainer | generated — **a proposed design, NOT authoritative** |
+| `generated-control-plane-messages.svg` | UML 2.5.1 sequence (≈ DoDAF SV-10c) | *Which messages cross the control plane, in which direction, carrying what, and what is still to decide?* | maintainer, security assessor, contributor | generated — **a proposed design, NOT authoritative** |
+| `plane-architecture.svg` | UML component | *How do the three planes relate?* | onboarding, reviewer | authored — solid is built, dashed is proposed (KLC target shape) |
 | `knowledge-lifecycle.svg` | conceptual | *By which route does knowledge enter, and where is it refused or held?* | onboarding | authored |
 | `knowledge-position-cards.svg` | bespoke, self-describing | *For a given document and subject: can the agent use it, who must follow it, how much should we believe it — and so what is it good for?* | maintainer, reviewer | authored — **exploratory, not a decision** |
-| `egress-and-tool-execution.svg` | UML component | *Under the egress design concept, which process would decide, enforce or carry each hop from a subject's tool, and which hops are built?* | security assessor, contributor | authored, a design concept and not authoritative — solid is built, dashed is proposed ([`../egress-and-tool-execution.md`](../egress-and-tool-execution.md)); the regions are partitions, and dashing marks status, not UML's dependency, as in the service architecture |
+| `egress-and-tool-execution.svg` | UML component | *Under the egress design concept, which process would decide, enforce or carry each hop from a subject's tool, and which hops are built?* | security assessor, contributor | authored, a design concept and not authoritative: solid is built (tool execution on Linux; macOS is #478), dashed is proposed ([`../egress-and-tool-execution.md`](../egress-and-tool-execution.md)); «#772» marks the control-plane trust gaps on the launch reports and the confine status file's hardening item; the regions are partitions, and dashing marks status, not UML's dependency, as in the service architecture |
 | `tier-state-machine.svg` | UML state machine | *How does an object enter, move between tiers and review hold, and leave?* | reviewer | authored |
 | `task-lifecycle.svg` | UML 2.5.1 state machine | *What states does an agent task pass through, from submission to collection, and what moves it between them, including hold and release?* | contributor, security assessor | authored |
 | `task-containment-holds.svg` | access-control matrix (Lampson 1974) | *When a person or an agent is contained, which of the tasks around them are held, and in which states?* | administrator, security assessor | authored |
@@ -112,9 +115,23 @@ to `ci/gates/`. A stereotype is readable by anyone who knows UML; a bespoke glyp
 
 Every node, artifact and flow carries a status, and its line style is that status:
 
-- **Solid, built:** the `maknae` CLI, `maknaed`, `maknae-egress`, the Agent Daemon (`maknae-agentd`, #629; ADR-0024 decision 6, ADR-0033) with its edges to `maknaed` and to Vault, Vault, `/etc/maknae` and the `/var/log/maknae` audit trail. The CLI is drawn «untrusted»: the same binary runs the MVP agent loop, `maknae -p`, and the agent session, `maknae agent <name>`, which tasks an enrolled agent through `maknaed`'s task verbs and collects its reports, under the operator's uid, who must be in the `maknae` group to reach the `0660` socket. `maknaed` logs in to Vault with its AppRole for its plane certificate; each user's CLI logs in with userpass (`maknae login`) and mints its cli leaf with the user's token (not requested by `maknaed`; removed by #116); the Egress Daemon has no Vault identity unless `/etc/maknae/egress/minting.yaml` is configured, and then an AppRole whose policy is Transit sign only. Shipped code still relays prompt content through `maknaed`, which forwards each `session.prompt` turn to `maknae-egress`.
-- **Dashed, proposed or post-MVP:** designed in an ADR, `design/container-architecture.md` or an issue, with no code: the gateway and remote tasker (#117), the lake, the dreamer, skills and lake data, and tool containers with their launch edges from the CLI and the Agent Daemon, each through the launch helper (ADR-0036, amendment 2026-11-27; #481) ([ADR-0036](../adr/ADR-0036-the-tool-model.md): decided, not built). The web UI is post-MVP. The OCI Dockerfiles in `packaging/oci` are a deferred stub (#81), not a deployment.
-- **Dotted, vision:** **no ADR and no code.** These elements are unratified: a direction for future capability, not a design that exists. They are a direct-model interactive TUI, direct prompt-content delivery to the Egress Daemon, and shared and dedicated modes. ADR-0023 (Proposed) decides that the loop is untrusted and is `maknae -p`, and that a separate Rust egress process under `_maknae-egress` makes the model call at the kernel's direction. None of its decisions ratifies a direct-model interactive TUI, direct prompt delivery, or shared/dedicated modes; tool containers are decided by ADR-0036 (not built). Per-tasker workspaces are not drawn: a task's work lies in its tasker's partition of the agent's home (ADR-0008's partition operand, ADR-0033).
+- **Solid, built:** the `maknae` CLI, `maknaed`, `maknae-egress`, `maknae-proxy`, the Agent Daemon (`maknae-agentd`, #629; ADR-0024 decision 6, ADR-0033) with its edges to `maknaed` and to Vault, Vault, `/etc/maknae` and the `/var/log/maknae` audit trail. Also built, on Linux, is tool execution ([ADR-0036](../adr/ADR-0036-the-tool-model.md)):
+  - **The launch helper** (`maknae-launch`, #755). There is one per uid, confined by `maknae_launch_t` (an agent's) or `maknae_launch_user_t` (a person's) on SELinux hosts. An agent's helper runs under systemd `maknae-launch@<uid>`; a person's runs as the user service `maknae-launch.service`. It starts a tool only from a kernel-signed obligation.
+  - **Two runtime modes.** With `runtime.mode: rootless` (the default in `/etc/maknae-launch/launch.yaml`), the helper starts each tool as a rootless Podman container. With `rootful`, for a host without user namespaces (#845), it hands each admitted launch to the root runner `maknae-tool-run`. The runner is socket-activated on `/run/maknae-tool/run.sock` (group `maknae`) and `/run/maknae-tool/agent.sock` (group `maknae-agents`), under `maknae_tool_run_t`. It checks the kernel's signature for the connecting uid and starts the container as that uid.
+  - **The tool container.** Either way the tool runs as `maknae_tool_t` (unconfined on AppArmor hosts), with `maknae-confine` (#811: Landlock and seccomp) as its entrypoint. Its only route out is a relay to `maknae-proxy`, and every image pull goes through the proxy.
+  - **The component control channel.** The helper and the runner report a launch that did not start (a confine or Podman cause) to `maknaed` on `/run/maknae/component.sock` (a person's helper, and the runner for a person's launch) or `/run/maknae-agent/component.sock` (an agent's helper, and the runner for an agent's launch). `maknaed` binds each report to a launch it signed, decides it as `launch.report`, and records it. Nothing acts on a report.
+  - **The CLI is drawn «untrusted».** The same binary runs the MVP agent loop, `maknae -p`, and the agent session, `maknae agent <name>`, which tasks an enrolled agent through `maknaed`'s task verbs and collects its reports. It runs under the operator's uid, who must be in the `maknae` group to reach the `0660` socket.
+  - **Vault identities.** `maknaed` logs in to Vault with its AppRole for its plane certificate. Each user's CLI logs in with userpass (`maknae login`) and mints its cli leaf with the user's token (not requested by `maknaed`; removed by #116). The Egress Daemon has no Vault identity unless `/etc/maknae/egress/minting.yaml` is configured, and then an AppRole whose policy is Transit sign only.
+  - **The prompt relay.** Shipped code still relays prompt content through `maknaed`, which forwards each `session.prompt` turn to `maknae-egress`.
+- **Built, with recorded gaps:** the component control channel is not yet a trusted path. The diagram marks three gaps and one hardening item «#772». A gap counts only where the model, or something it drives, can reach the channel; a person's own processes are out of scope (ADR-0036 amendment 2026-12-11, ruling 14):
+  - on the agents' socket, `maknae-agentd`, which the model drives, is admitted as its helper where SELinux is not enforcing (AppArmor does not stop the connect on Debian 13, #861). On the people's socket only the person's own processes could, which is out of scope;
+  - report text comes from untrusted sources (Podman's stderr, the tool's refusal), scrubbed and cut to 512 bytes;
+  - a report that matches no launch is recorded unbound, not refused;
+  - hardening, not a gap the model can exploit: no process the model drives can write the confine status file `/.maknae/status`. Landlock holds the tool off at ABI 3 or later, and the file is not placed below it; `ProtectSystem=strict` (RPM) or AppArmor (Debian) holds `maknae-agentd` off; `sensitive.yaml` refuses a model's file request. Its integrity rests on those controls rather than on the channel's construction.
+
+  Separately, the front end screens each tool's output before it reaches the model, and ADR-0036 records that this assumes an intact front end. That is a recorded residual, not a #772 item.
+- **Dashed, proposed or post-MVP:** designed in an ADR, `design/container-architecture.md` or an issue, with no code: the gateway and remote tasker (#117), the lake, the dreamer, and the skills and lake-data artifacts. The web UI is post-MVP. The OCI Dockerfiles in `packaging/oci` are a deferred stub (#81), not a deployment.
+- **Dotted, vision:** **no ADR and no code.** These elements are unratified: a direction for future capability, not a design that exists. They are a direct-model interactive TUI, direct delivery of prompt content to the Egress Daemon, and shared and dedicated modes. ADR-0023 (Proposed) decides that the loop is untrusted and is `maknae -p`, and that a separate Rust egress process under `_maknae-egress` makes the model call at the kernel's direction. None of its decisions ratifies the vision elements; tool containers are decided by ADR-0036. Per-tasker workspaces are not drawn: a task's work lies in its tasker's partition of the agent's home (ADR-0008's partition operand, ADR-0033).
 
 ### Planned
 
@@ -145,7 +162,7 @@ merely describes it:
 | Content | Source | Deliberately not |
 |---|---|---|
 | TCB membership | `ci/gates/lib.sh` — the list P1 polices | `packaging/isolation-contract.md`, a mirror that can agree with itself while both drift |
-| Binary dependency reachability | `cargo metadata`'s resolve graph — normal-kind edges, host triple, transitive | a hand-kept list, and `cargo depgraph`'s *declared* (non-transitive) edges |
+| Binary dependency reachability | `cargo metadata`'s resolve graph — normal-kind edges, per supported target, transitive | a hand-kept list, and `cargo depgraph`'s *declared* (non-transitive) edges |
 | Members, binaries | `cargo metadata` | a hardcoded list |
 | Standards claims | `standards-profile.toml` — curated, reviewable, every row citing evidence | prose scattered across ADRs |
 
@@ -187,7 +204,7 @@ merely describes it:
 > and optimization-proof *because* it is not a symbol table. So nothing in this repository asserts
 > linker retention as such. What `p2-artifact-witness.sh` adds over this matrix is that its
 > inventory belongs to **one specific built artifact**, with that build's features and target,
-> rather than a host-triple resolve. That is the real difference, and it is the reason the
+> rather than a per-target resolve. That is the real difference, and it is the reason the
 > per-artifact gate exists alongside the source-level ones. The earlier row in this table asserted
 > the opposite and
 > was wrong the moment the implementation changed; a source-of-truth table that disagrees with
@@ -201,16 +218,16 @@ is understood and accepted: `check_evidence` and byte-stable regeneration fire f
 whoever regenerates, so a stale diagram can be committed and no gate will object.
 Regenerate with the command above and commit the result; that is the whole contract.
 
-### Thirteen products are curated, not derived
+### Fifteen products are curated, not derived
 
 `standards-profile.toml`, `read-path.toml`, `credential-path.toml`, `isolation-matrix.toml`, `decision-cycle.toml`, `data-model.toml`,
-`system-interfaces.toml`, `operational-concept.toml`, `service-architecture.toml`, `agentic-patterns.toml`, `tool-credentials.toml`, `tool-invocation.toml` and `task-tool-lifecycle.toml` are hand-maintained inputs.
+`system-interfaces.toml`, `operational-concept.toml`, `service-architecture.toml`, `agentic-patterns.toml`, `tool-credentials.toml`, `tool-invocation.toml`, `task-tool-lifecycle.toml`, `control-plane-access.toml` and `control-plane-messages.toml` are hand-maintained inputs.
 A conformance claim, a call sequence, an access-control matrix, a precedence ladder, a normalization judgement,
 an interface register, a statement of intent and a deployment inventory are none of them readable out of a
-manifest, so all thirteen are kept as reviewable data files in which **every row names
+manifest, so all fifteen are kept as reviewable data files in which **every row names
 something a reader can check**.
 
-None of the thirteen is part of the provenance stamp, deliberately. The stamp names the last
+None of the fifteen is part of the provenance stamp, deliberately. The stamp names the last
 commit to touch an *enforcing* input (`ci/gates/lib.sh`, the manifests); a curated file
 travels in the same commit as the SVG it produces, so including it would make the stamp
 chase itself and break `regenerate → diff` — the failure [#202](https://github.com/darkhonor/maknae/pull/202)
@@ -241,8 +258,8 @@ no production caller), `decided` (in an ADR, not built) or `#N` (planned in that
 `check_status` fails generation when one step is marked and another is not, and when a
 mark lacks its citation: `live` and `unreachable` cite a source path under `crates/` or
 `bins/`, or a test, `decided` an ADR, `#N` that issue. It checks that the citation exists,
-not that the mark is true; that is the reviewer's job. `tool-credentials.toml`, `tool-invocation.toml` and `task-tool-lifecycle.toml` use it, so
-the three pictures show what the code does today beside what the ADRs and issues still owe.
+not that the mark is true; that is the reviewer's job. `tool-credentials.toml`, `tool-invocation.toml`, `task-tool-lifecycle.toml` and `control-plane-messages.toml` use it, so
+the four pictures show what the code does today beside what the ADRs and issues still owe.
 
 A step may also carry `decide`, a list of open decisions in context: a question, or a
 place where an ADR no longer matches the code, each with a recommendation. They are

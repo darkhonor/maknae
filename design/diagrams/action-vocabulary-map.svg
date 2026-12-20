@@ -1,14 +1,14 @@
-<svg width="1548" height="1151" viewBox="0 0 1548 1151" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="t d">
-  <title id="t">Maknae action vocabulary: the 61-term map, what is built, and what blocks what</title>
-  <desc id="d">Left-to-right dependency map of the action vocabulary: 61 terms, 59 client actions and 2 kernel action strings. Twenty-one terms are built, shown at the top grouped by the issue that built them: liveness.ping; admin.whoami; fs.read, moved to the client by issue 365; issue 158 fs.write, fs.delete and fs.mkdir; issue 161 fs.list and fs.stat, decided as fs.read; issue 162 admin.status, admin.config.show and admin.subject.list; issue 490 admin.baseline.show and admin.baseline.accept; issue 165 admin.contain, admin.release and kernel.contain; issue 170 session.new, session.close, session.list and session.delete; and issue 172 session.prompt. Below, 18 issues hold the 40 unbuilt terms by dependency depth; issue 610 builds session.task, which issue 609 already decides and which answers Unauthorized until it lands. Column 1, drawn across two columns, has no open blocker in this map; issue 175 waits on issue 477, the execution-isolation ADR, outside it. Column 2 waits on column 1, and column 3 on column 2. A fifth column, drawn neutral because its terms are outside the vocabulary, holds planned, proposed or superseded terms: fs.search (issue 373), fs.append (issue 405), ssh.exec, ssh.copy_to and ssh.copy_from (issue 458), agent.task (issue 475, superseded by session.task), issue 482 console verbs not yet named, and issue 168, which has no verb.</desc>
+<svg width="1548" height="1455" viewBox="0 0 1548 1455" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="t d">
+  <title id="t">Maknae action vocabulary: the 68-term map, what is built, and what blocks what</title>
+  <desc id="d">Left-to-right dependency map of the action vocabulary in ci/gates/verb-manifest.txt: 68 terms, 66 client actions and 2 kernel action strings, plus 2 channel actions decided on their own channels, outside the 68. Twenty-nine terms are built, shown at the top grouped by the issue that built them: liveness.ping; admin.whoami; fs.read, moved to the client by issue 365; issue 158 fs.write, fs.delete and fs.mkdir; issue 161 fs.list and fs.stat, decided as fs.read; issue 162 admin.status, admin.config.show and admin.subject.list; issue 490 admin.baseline.show and admin.baseline.accept; issue 165 admin.contain, admin.release and kernel.contain; issue 170 session.new, session.close, session.list and session.delete; issue 172 session.prompt; issue 628 session.task; issues 674, 771 and 764 tool.catalog and tool.invoke; issues 695 and 698 board.post, board.read and board.manage; and issue 566 web.fetch and web.search. The built channel actions are net.connect (issue 566) and launch.report (issues 848 and 831), whose class, launch, is ungrantable like kernel and liveness; launch.report carries three control-plane trust gaps and the status file's hardening item, all owned by issue 772. Below, 17 issues hold the 39 unbuilt terms by dependency depth. Column 1, drawn across two columns, has no open blocker in this map. Column 2 waits on column 1, and column 3 on column 2. A fifth column, drawn neutral because its terms are outside the vocabulary, holds planned or proposed terms: fs.search (issue 373), fs.append (issue 405), ssh.exec, ssh.copy_to and ssh.copy_from (issue 458), issue 168, which has no verb, and issue 772, whose control-plane orders, acknowledgement and heartbeat name no verb or class.</desc>
   <defs>
     <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M2 1L8 5L2 9" fill="none" stroke="#5F5E5A" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
   </defs>
   <rect x="0" y="0" width="1548" height="1151" fill="#FFFFFF"/>
-  <text x="30" y="34" font-family="Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#2C2C2A">The action vocabulary — 61 terms, what is built, and what blocks what</text>
-  <text x="30" y="55" font-family="Helvetica, Arial, sans-serif" font-size="12.5" fill="#5F5E5A">21 built, 40 enumerated-but-unbuilt across 18 issues. Tracked in epic #182; enumerated by #67. Columns run left to right by dependency depth. State as of #624.</text>
+  <text x="30" y="34" font-family="Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#2C2C2A">The action vocabulary — 68 terms, what is built, and what blocks what</text>
+  <text x="30" y="55" font-family="Helvetica, Arial, sans-serif" font-size="12.5" fill="#5F5E5A">29 built, 39 enumerated-but-unbuilt across 17 issues, and 2 built channel actions outside the 68. Tracked in epic #182; enumerated by #67; listed in ci/gates/verb-manifest.txt. Columns run left to right by dependency depth. State as of #872.</text>
   <text x="30" y="80" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#2C2C2A">Class</text>
   <rect x="74" y="70" width="12" height="12" rx="3" fill="#E4F0F2" stroke="#3A6E78" stroke-width="1"/>
   <text x="91" y="80" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#2C2C2A">liveness</text>
@@ -26,301 +26,362 @@
   <text x="613" y="80" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#2C2C2A">kernel action string — no Verb variant, not client-reachable</text>
   <line x1="943" y1="76" x2="965" y2="76" stroke="#5F5E5A" stroke-width="1.6" marker-end="url(#ar)"/>
   <text x="971" y="80" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#2C2C2A">blocks (previous column only; other blockers are named in each box)</text>
-  <text x="30" y="106" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2C2C2A">BUILT — decided, dispatched and serving today</text>
-  <text x="30" y="121" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#5F5E5A">21 terms. Grants: code arms for ping and whoami; authz.yaml permissions: for fs.*; authz.yaml roles: for the rest. Every unbuilt term of the 61 is enumerated and decided, and answers Unauthorized.</text>
-  <line x1="30" y1="130" x2="1518" y2="130" stroke="#5F5E5A" stroke-width="0.75"/>
+  <rect x="74" y="90" width="12" height="12" rx="3" fill="#EEF3E0" stroke="#66792A" stroke-width="1"/>
+  <text x="91" y="100" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#2C2C2A">tool</text>
+  <rect x="149" y="90" width="12" height="12" rx="3" fill="#F6E8F1" stroke="#8E3F78" stroke-width="1"/>
+  <text x="166" y="100" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#2C2C2A">board</text>
+  <rect x="231" y="90" width="12" height="12" rx="3" fill="#FFF4D6" stroke="#9A7B0A" stroke-width="1"/>
+  <text x="248" y="100" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#2C2C2A">web</text>
+  <rect x="299" y="90" width="12" height="12" rx="3" fill="#ECEAF0" stroke="#5E5873" stroke-width="1"/>
+  <text x="316" y="100" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#2C2C2A">net</text>
+  <rect x="367" y="90" width="12" height="12" rx="3" fill="#FCEFE6" stroke="#B0602A" stroke-width="1"/>
+  <text x="384" y="100" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#2C2C2A">launch</text>
+  <text x="469" y="100" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#B3452F">«#772»</text>
+  <text x="516" y="100" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#2C2C2A">a control-plane trust gap or hardening item #772 owns</text>
+  <text x="876" y="100" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#2C2C2A">ungrantable classes: kernel, liveness, launch — roles: and subjects: refuse them</text>
+  <text x="30" y="126" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2C2C2A">BUILT — decided, dispatched and serving today</text>
+  <text x="30" y="141" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#5F5E5A">29 terms. Grants: code arms for ping and whoami; authz.yaml permissions: for fs.*; authz.yaml roles: for the rest. Every unbuilt term of the 68 is enumerated and decided, and answers Unauthorized.</text>
+  <line x1="30" y1="150" x2="1518" y2="150" stroke="#5F5E5A" stroke-width="0.75"/>
   <g><title>liveness.ping — built</title>
-  <rect x="30" y="140" width="280" height="110" rx="9" fill="#E4F0F2" stroke="#3A6E78" stroke-width="2.2"/>
-  <text x="42" y="159" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#3A6E78">BUILT</text>
-  <text x="92" y="159" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1C3D43">Reachability, and nothing more</text>
-  <text x="48" y="178" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1C3D43">liveness.ping</text>
-  <text x="42" y="241" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3A6E78">every role but adversary</text>
+  <rect x="30" y="160" width="280" height="110" rx="9" fill="#E4F0F2" stroke="#3A6E78" stroke-width="2.2"/>
+  <text x="42" y="179" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#3A6E78">BUILT</text>
+  <text x="92" y="179" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1C3D43">Reachability, and nothing more</text>
+  <text x="48" y="198" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1C3D43">liveness.ping</text>
+  <text x="42" y="261" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3A6E78">every role but adversary</text>
   </g>
   <g><title>admin.whoami — built</title>
-  <rect x="332" y="140" width="280" height="110" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="2.2"/>
-  <text x="344" y="159" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#8A6A3A">BUILT</text>
-  <text x="394" y="159" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#4A3618">Identity, never entitlement</text>
-  <text x="350" y="178" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.whoami</text>
-  <text x="344" y="241" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">admin, and an enrolled agent</text>
+  <rect x="332" y="160" width="280" height="110" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="2.2"/>
+  <text x="344" y="179" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#8A6A3A">BUILT</text>
+  <text x="394" y="179" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#4A3618">Identity, never entitlement</text>
+  <text x="350" y="198" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.whoami</text>
+  <text x="344" y="261" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">admin, and an enrolled agent</text>
   </g>
   <g><title>fs.read — built</title>
-  <rect x="634" y="140" width="280" height="110" rx="9" fill="#E7EEF9" stroke="#3D6398" stroke-width="2.2"/>
-  <text x="646" y="159" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#3D6398">BUILT</text>
-  <text x="696" y="159" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1E3A5C">Content, through the grammar</text>
-  <text x="652" y="178" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1E3A5C">fs.read</text>
-  <text x="646" y="241" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3D6398">Read grant; a subject-side attempt (#365)</text>
+  <rect x="634" y="160" width="280" height="110" rx="9" fill="#E7EEF9" stroke="#3D6398" stroke-width="2.2"/>
+  <text x="646" y="179" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#3D6398">BUILT</text>
+  <text x="696" y="179" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1E3A5C">Content, through the grammar</text>
+  <text x="652" y="198" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1E3A5C">fs.read</text>
+  <text x="646" y="261" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3D6398">Read grant; a subject-side attempt (#365)</text>
   </g>
   <g><title>fs.write, fs.delete, fs.mkdir — built</title>
-  <rect x="936" y="140" width="280" height="110" rx="9" fill="#E7EEF9" stroke="#3D6398" stroke-width="2.2"/>
-  <text x="948" y="159" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#3D6398">BUILT</text>
-  <text x="998" y="159" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1E3A5C">#158 — Create and modify file content</text>
-  <text x="954" y="178" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1E3A5C">fs.write</text>
-  <text x="954" y="193" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1E3A5C">fs.delete</text>
-  <text x="954" y="208" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1E3A5C">fs.mkdir</text>
-  <text x="948" y="241" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3D6398">Write grant; subject-side attempts</text>
+  <rect x="936" y="160" width="280" height="110" rx="9" fill="#E7EEF9" stroke="#3D6398" stroke-width="2.2"/>
+  <text x="948" y="179" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#3D6398">BUILT</text>
+  <text x="998" y="179" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1E3A5C">#158 — Create and modify file content</text>
+  <text x="954" y="198" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1E3A5C">fs.write</text>
+  <text x="954" y="213" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1E3A5C">fs.delete</text>
+  <text x="954" y="228" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1E3A5C">fs.mkdir</text>
+  <text x="948" y="261" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3D6398">Write grant; subject-side attempts</text>
   </g>
   <g><title>fs.list, fs.stat — built</title>
-  <rect x="1238" y="140" width="280" height="110" rx="9" fill="#E7EEF9" stroke="#3D6398" stroke-width="2.2"/>
-  <text x="1250" y="159" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#3D6398">BUILT</text>
-  <text x="1300" y="159" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1E3A5C">#161 — Discovery is not an oracle</text>
-  <text x="1256" y="178" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1E3A5C">fs.list</text>
-  <text x="1256" y="193" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1E3A5C">fs.stat</text>
-  <text x="1250" y="241" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3D6398">decided as fs.read; not grantable on their own</text>
+  <rect x="1238" y="160" width="280" height="110" rx="9" fill="#E7EEF9" stroke="#3D6398" stroke-width="2.2"/>
+  <text x="1250" y="179" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#3D6398">BUILT</text>
+  <text x="1300" y="179" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1E3A5C">#161 — Discovery is not an oracle</text>
+  <text x="1256" y="198" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1E3A5C">fs.list</text>
+  <text x="1256" y="213" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1E3A5C">fs.stat</text>
+  <text x="1250" y="261" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3D6398">decided as fs.read; not grantable on their own</text>
   </g>
   <g><title>admin.status, admin.config.show, admin.subject.list — built</title>
-  <rect x="30" y="262" width="280" height="110" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="2.2"/>
-  <text x="42" y="281" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#8A6A3A">BUILT</text>
-  <text x="92" y="281" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#4A3618">#162 — Inspect trust-plane state</text>
-  <text x="48" y="300" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.status</text>
-  <text x="48" y="315" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.config.show</text>
-  <text x="48" y="330" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.subject.list</text>
-  <text x="42" y="363" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">config.show ships UNGRANTED; others to admin</text>
+  <rect x="30" y="282" width="280" height="110" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="2.2"/>
+  <text x="42" y="301" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#8A6A3A">BUILT</text>
+  <text x="92" y="301" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#4A3618">#162 — Inspect trust-plane state</text>
+  <text x="48" y="320" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.status</text>
+  <text x="48" y="335" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.config.show</text>
+  <text x="48" y="350" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.subject.list</text>
+  <text x="42" y="383" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">config.show ships UNGRANTED; others to admin</text>
   </g>
   <g><title>admin.baseline.show, admin.baseline.accept — built</title>
-  <rect x="332" y="262" width="280" height="110" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="2.2"/>
-  <text x="344" y="281" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#8A6A3A">BUILT</text>
-  <text x="394" y="281" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#4A3618">#490 — Accept a baseline change</text>
-  <text x="350" y="300" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.baseline.show</text>
-  <text x="350" y="315" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.baseline.accept</text>
-  <text x="344" y="363" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">granted to admin</text>
+  <rect x="332" y="282" width="280" height="110" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="2.2"/>
+  <text x="344" y="301" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#8A6A3A">BUILT</text>
+  <text x="394" y="301" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#4A3618">#490 — Accept a baseline change</text>
+  <text x="350" y="320" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.baseline.show</text>
+  <text x="350" y="335" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.baseline.accept</text>
+  <text x="344" y="383" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">granted to admin</text>
   </g>
   <g><title>admin.contain, admin.release, kernel.contain [K] — built</title>
-  <rect x="634" y="262" width="280" height="110" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="2.2"/>
-  <text x="646" y="281" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#8A6A3A">BUILT</text>
-  <text x="696" y="281" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#4A3618">#165 — Stop button and recovery</text>
-  <text x="652" y="300" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.contain</text>
-  <text x="652" y="315" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.release</text>
-  <text x="652" y="330" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">kernel.contain [K]</text>
-  <text x="646" y="363" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">contain ships UNGRANTED; release to admin</text>
+  <rect x="634" y="282" width="280" height="110" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="2.2"/>
+  <text x="646" y="301" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#8A6A3A">BUILT</text>
+  <text x="696" y="301" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#4A3618">#165 — Stop button and recovery</text>
+  <text x="652" y="320" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.contain</text>
+  <text x="652" y="335" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">admin.release</text>
+  <text x="652" y="350" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4A3618">kernel.contain [K]</text>
+  <text x="646" y="383" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">contain ships UNGRANTED; release to admin</text>
   </g>
   <g><title>session.new, session.close, session.list, session.delete — built</title>
-  <rect x="936" y="262" width="280" height="110" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="2.2"/>
-  <text x="948" y="281" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#3E7A44">BUILT</text>
-  <text x="998" y="281" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1F4A24">#170 — Conversation lifecycle</text>
-  <text x="954" y="300" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1F4A24">session.new</text>
-  <text x="954" y="315" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1F4A24">session.close</text>
-  <text x="954" y="330" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1F4A24">session.list</text>
-  <text x="954" y="345" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1F4A24">session.delete</text>
-  <text x="948" y="363" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">granted to admin and user</text>
+  <rect x="936" y="282" width="280" height="110" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="2.2"/>
+  <text x="948" y="301" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#3E7A44">BUILT</text>
+  <text x="998" y="301" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1F4A24">#170 — Conversation lifecycle</text>
+  <text x="954" y="320" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1F4A24">session.new</text>
+  <text x="954" y="335" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1F4A24">session.close</text>
+  <text x="954" y="350" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1F4A24">session.list</text>
+  <text x="954" y="365" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1F4A24">session.delete</text>
+  <text x="948" y="383" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">granted to admin and user</text>
   </g>
   <g><title>session.prompt — built</title>
-  <rect x="1238" y="262" width="280" height="110" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="2.2"/>
-  <text x="1250" y="281" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#3E7A44">BUILT</text>
-  <text x="1300" y="281" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1F4A24">#172 — The egress term</text>
-  <text x="1256" y="300" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1F4A24">session.prompt</text>
-  <text x="1250" y="363" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">admin and user, within destinations:</text>
+  <rect x="1238" y="282" width="280" height="110" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="2.2"/>
+  <text x="1250" y="301" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#3E7A44">BUILT</text>
+  <text x="1300" y="301" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1F4A24">#172 — The egress term</text>
+  <text x="1256" y="320" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1F4A24">session.prompt</text>
+  <text x="1250" y="383" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">admin and user, within destinations:</text>
   </g>
-  <text x="30" y="404" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2C2C2A">COLUMN 1 — Ready now</text>
-  <text x="30" y="419" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#5F5E5A">13 issues, 29 terms; no open blocker in this map</text>
-  <line x1="30" y1="428" x2="310" y2="428" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="332" y="404" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2C2C2A">COLUMN 1 (continued)</text>
-  <text x="332" y="419" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#5F5E5A">#171, #174, #175 and #177 unblock column 2</text>
-  <line x1="332" y1="428" x2="612" y2="428" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="634" y="404" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2C2C2A">COLUMN 2 — After column 1</text>
-  <text x="634" y="419" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#5F5E5A">4 issues, 8 terms</text>
-  <line x1="634" y1="428" x2="914" y2="428" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="936" y="404" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2C2C2A">COLUMN 3 — Last</text>
-  <text x="936" y="419" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#5F5E5A">1 issue, 3 terms</text>
-  <line x1="936" y1="428" x2="1216" y2="428" stroke="#5F5E5A" stroke-width="0.75"/>
-  <text x="1238" y="404" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2C2C2A">BEYOND THE 61</text>
-  <text x="1238" y="419" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#5F5E5A">planned, proposed or superseded terms, and #168</text>
-  <line x1="1238" y1="428" x2="1518" y2="428" stroke="#5F5E5A" stroke-width="0.75"/>
-  <path d="M612 680.0 C622.0 680.0 622.0 488.0 632 488.0" fill="none" stroke="#5F5E5A" stroke-width="1.4" opacity="0.75" marker-end="url(#ar)"/>
-  <path d="M612 798.5 C622.0 798.5 622.0 576.5 632 576.5" fill="none" stroke="#5F5E5A" stroke-width="1.4" opacity="0.75" marker-end="url(#ar)"/>
-  <path d="M612 998.0 C622.0 998.0 622.0 576.5 632 576.5" fill="none" stroke="#5F5E5A" stroke-width="1.4" opacity="0.75" marker-end="url(#ar)"/>
-  <path d="M612 902.0 C622.0 902.0 622.0 680.0 632 680.0" fill="none" stroke="#5F5E5A" stroke-width="1.4" opacity="0.75" marker-end="url(#ar)"/>
-  <path d="M612 998.0 C622.0 998.0 622.0 783.5 632 783.5" fill="none" stroke="#5F5E5A" stroke-width="1.4" opacity="0.75" marker-end="url(#ar)"/>
-  <path d="M914 488.0 C924.0 488.0 924.0 495.5 934 495.5" fill="none" stroke="#5F5E5A" stroke-width="1.4" opacity="0.75" marker-end="url(#ar)"/>
+  <g><title>session.task — built</title>
+  <rect x="30" y="404" width="280" height="110" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="2.2"/>
+  <text x="42" y="423" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#3E7A44">BUILT</text>
+  <text x="92" y="423" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1F4A24">#628 — Tasking an agent</text>
+  <text x="48" y="442" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#1F4A24">session.task</text>
+  <text x="42" y="492" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">submit, add, status, list, stop, drop, collect;</text>
+  <text x="42" y="505" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">claim and report on the agent channel</text>
+  </g>
+  <g><title>tool.catalog, tool.invoke — built</title>
+  <rect x="332" y="404" width="280" height="110" rx="9" fill="#EEF3E0" stroke="#66792A" stroke-width="2.2"/>
+  <text x="344" y="423" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#66792A">BUILT</text>
+  <text x="394" y="423" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#333D14">#674, #771, #764 — The tool path</text>
+  <text x="350" y="442" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#333D14">tool.catalog</text>
+  <text x="350" y="457" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#333D14">tool.invoke</text>
+  <text x="344" y="492" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#66792A">admin and user; a call also needs a tools.yaml</text>
+  <text x="344" y="505" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#66792A">entry and a Tool(...) grant</text>
+  </g>
+  <g><title>board.post, board.read, board.manage — built</title>
+  <rect x="634" y="404" width="280" height="110" rx="9" fill="#F6E8F1" stroke="#8E3F78" stroke-width="2.2"/>
+  <text x="646" y="423" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#8E3F78">BUILT</text>
+  <text x="696" y="423" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#47203C">#695, #698 — The agent message board</text>
+  <text x="652" y="442" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#47203C">board.post</text>
+  <text x="652" y="457" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#47203C">board.read</text>
+  <text x="652" y="472" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#47203C">board.manage</text>
+  <text x="646" y="505" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8E3F78">admin and user; an agent never manages a board</text>
+  </g>
+  <g><title>web.fetch, web.search — built</title>
+  <rect x="936" y="404" width="280" height="110" rx="9" fill="#FFF4D6" stroke="#9A7B0A" stroke-width="2.2"/>
+  <text x="948" y="423" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#9A7B0A">BUILT</text>
+  <text x="998" y="423" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#4D3D05">#566 — Web through maknae-proxy</text>
+  <text x="954" y="442" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4D3D05">web.fetch</text>
+  <text x="954" y="457" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#4D3D05">web.search</text>
+  <text x="948" y="505" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#9A7B0A">admin and user; reaches nothing without web:</text>
+  </g>
+  <g><title>net.connect — built channel action</title>
+  <rect x="1238" y="404" width="280" height="110" rx="9" fill="#ECEAF0" stroke="#5E5873" stroke-width="2.2"/>
+  <text x="1250" y="423" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#5E5873">BUILT</text>
+  <text x="1300" y="423" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#2F2C3A">#566 — channel action, not one of the 68</text>
+  <text x="1256" y="442" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#2F2C3A">net.connect</text>
+  <text x="1250" y="492" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#5E5873">proxy.sock, the _maknae-proxy uid only;</text>
+  <text x="1250" y="505" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#5E5873">on the grant of the call that minted it</text>
+  </g>
+  <g><title>launch.report — built channel action, with its #772 gaps and hardening item</title>
+  <rect x="30" y="526" width="582" height="150" rx="9" fill="#FCEFE6" stroke="#B0602A" stroke-width="2.2"/>
+  <text x="42" y="545" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#B0602A">BUILT</text>
+  <text x="92" y="545" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#582F14">#848, #831 — channel action, not one of the 68; its class, launch, is ungrantable</text>
+  <text x="48" y="564" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#582F14">launch.report</text>
+  <text x="48" y="588" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#B3452F">«#772»</text>
+  <text x="96" y="588" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#582F14">agents&#x27; socket: without SELinux, maknae-agentd is admitted as its helper (#861 on Debian)</text>
+  <text x="48" y="603" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#B3452F">«#772»</text>
+  <text x="96" y="603" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#582F14">report text (Podman&#x27;s stderr, the confine refusal) comes from untrusted sources</text>
+  <text x="48" y="618" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#B3452F">«#772»</text>
+  <text x="96" y="618" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#582F14">a report that matches no launch is recorded, not refused</text>
+  <text x="48" y="633" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#B3452F">«#772»</text>
+  <text x="96" y="633" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#582F14">hardening only: no process the model drives can write the confine status file</text>
+  <text x="42" y="667" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#B0602A">component.sock and the agent component.sock; decided on the launch&#x27;s own subject, stamp, lane and tool.invoke grant</text>
+  </g>
+  <text x="30" y="708" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2C2C2A">COLUMN 1 — Ready now</text>
+  <text x="30" y="723" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#5F5E5A">12 issues, 28 terms; no open blocker in this map</text>
+  <line x1="30" y1="732" x2="310" y2="732" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="332" y="708" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2C2C2A">COLUMN 1 (continued)</text>
+  <text x="332" y="723" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#5F5E5A">#171, #174, #175 and #177 unblock column 2</text>
+  <line x1="332" y1="732" x2="612" y2="732" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="634" y="708" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2C2C2A">COLUMN 2 — After column 1</text>
+  <text x="634" y="723" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#5F5E5A">4 issues, 8 terms</text>
+  <line x1="634" y1="732" x2="914" y2="732" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="936" y="708" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2C2C2A">COLUMN 3 — Last</text>
+  <text x="936" y="723" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#5F5E5A">1 issue, 3 terms</text>
+  <line x1="936" y1="732" x2="1216" y2="732" stroke="#5F5E5A" stroke-width="0.75"/>
+  <text x="1238" y="708" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2C2C2A">BEYOND THE 68</text>
+  <text x="1238" y="723" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#5F5E5A">planned or proposed terms, #168 and #772</text>
+  <line x1="1238" y1="732" x2="1518" y2="732" stroke="#5F5E5A" stroke-width="0.75"/>
+  <path d="M612 903.0 C622.0 903.0 622.0 792.0 632 792.0" fill="none" stroke="#5F5E5A" stroke-width="1.4" opacity="0.75" marker-end="url(#ar)"/>
+  <path d="M612 1021.5 C622.0 1021.5 622.0 880.5 632 880.5" fill="none" stroke="#5F5E5A" stroke-width="1.4" opacity="0.75" marker-end="url(#ar)"/>
+  <path d="M612 1221.0 C622.0 1221.0 622.0 880.5 632 880.5" fill="none" stroke="#5F5E5A" stroke-width="1.4" opacity="0.75" marker-end="url(#ar)"/>
+  <path d="M612 1125.0 C622.0 1125.0 622.0 984.0 632 984.0" fill="none" stroke="#5F5E5A" stroke-width="1.4" opacity="0.75" marker-end="url(#ar)"/>
+  <path d="M612 1221.0 C622.0 1221.0 622.0 1087.5 632 1087.5" fill="none" stroke="#5F5E5A" stroke-width="1.4" opacity="0.75" marker-end="url(#ar)"/>
+  <path d="M914 792.0 C924.0 792.0 924.0 799.5 934 799.5" fill="none" stroke="#5F5E5A" stroke-width="1.4" opacity="0.75" marker-end="url(#ar)"/>
   <g><title>Issue 159: No laundering by relocation</title>
-  <rect x="30" y="446" width="280" height="84" rx="9" fill="#E7EEF9" stroke="#3D6398" stroke-width="1.1"/>
-  <text x="42" y="465" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1E3A5C">#159</text>
-  <text x="80" y="465" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#1E3A5C">No laundering by relocation</text>
-  <text x="48" y="482" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1E3A5C">fs.move</text>
-  <text x="48" y="497" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1E3A5C">fs.link</text>
-  <text x="42" y="521" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3D6398">no open blockers — startable today</text>
+  <rect x="30" y="750" width="280" height="84" rx="9" fill="#E7EEF9" stroke="#3D6398" stroke-width="1.1"/>
+  <text x="42" y="769" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1E3A5C">#159</text>
+  <text x="80" y="769" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#1E3A5C">No laundering by relocation</text>
+  <text x="48" y="786" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1E3A5C">fs.move</text>
+  <text x="48" y="801" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1E3A5C">fs.link</text>
+  <text x="42" y="825" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3D6398">no open blockers — startable today</text>
   </g>
   <g><title>Issue 160: Metadata cannot undermine controls</title>
-  <rect x="30" y="542" width="280" height="84" rx="9" fill="#E7EEF9" stroke="#3D6398" stroke-width="1.1"/>
-  <text x="42" y="561" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1E3A5C">#160</text>
-  <text x="80" y="561" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#1E3A5C">Metadata cannot undermine controls</text>
-  <text x="48" y="578" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1E3A5C">fs.chmod</text>
-  <text x="48" y="593" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1E3A5C">fs.chown</text>
-  <text x="42" y="617" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3D6398">no open blockers — startable today</text>
+  <rect x="30" y="846" width="280" height="84" rx="9" fill="#E7EEF9" stroke="#3D6398" stroke-width="1.1"/>
+  <text x="42" y="865" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1E3A5C">#160</text>
+  <text x="80" y="865" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#1E3A5C">Metadata cannot undermine controls</text>
+  <text x="48" y="882" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1E3A5C">fs.chmod</text>
+  <text x="48" y="897" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1E3A5C">fs.chown</text>
+  <text x="42" y="921" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3D6398">no open blockers — startable today</text>
   </g>
   <g><title>Issue 163: Re-exports the audit trail</title>
-  <rect x="30" y="638" width="280" height="69" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="1.1"/>
-  <text x="42" y="657" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4A3618">#163</text>
-  <text x="80" y="657" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#4A3618">Re-exports the audit trail</text>
-  <text x="48" y="674" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.audit.tail</text>
-  <text x="42" y="698" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">no open blockers — startable today</text>
+  <rect x="30" y="942" width="280" height="69" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="1.1"/>
+  <text x="42" y="961" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4A3618">#163</text>
+  <text x="80" y="961" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#4A3618">Re-exports the audit trail</text>
+  <text x="48" y="978" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.audit.tail</text>
+  <text x="42" y="1002" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">no open blockers — startable today</text>
   </g>
   <g><title>Issue 164: Bindings change without restart</title>
-  <rect x="30" y="719" width="280" height="99" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="1.1"/>
-  <text x="42" y="738" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4A3618">#164</text>
-  <text x="80" y="738" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#4A3618">Bindings change without restart</text>
-  <text x="48" y="755" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.subject.bind</text>
-  <text x="48" y="770" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.subject.unbind</text>
-  <text x="48" y="785" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.policy.reload</text>
-  <text x="42" y="809" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">no open blockers — startable today</text>
+  <rect x="30" y="1023" width="280" height="99" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="1.1"/>
+  <text x="42" y="1042" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4A3618">#164</text>
+  <text x="80" y="1042" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#4A3618">Bindings change without restart</text>
+  <text x="48" y="1059" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.subject.bind</text>
+  <text x="48" y="1074" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.subject.unbind</text>
+  <text x="48" y="1089" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.policy.reload</text>
+  <text x="42" y="1113" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">no open blockers — startable today</text>
   </g>
   <g><title>Issue 166: Connection oversight</title>
-  <rect x="30" y="830" width="280" height="99" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="1.1"/>
-  <text x="42" y="849" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4A3618">#166</text>
-  <text x="80" y="849" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#4A3618">Connection oversight</text>
-  <text x="48" y="866" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.session.list</text>
-  <text x="48" y="881" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.session.terminate</text>
-  <text x="48" y="896" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">kernel.session.terminate [K]</text>
-  <text x="42" y="920" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">no open blockers — startable today (#115 landed)</text>
+  <rect x="30" y="1134" width="280" height="99" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="1.1"/>
+  <text x="42" y="1153" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4A3618">#166</text>
+  <text x="80" y="1153" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#4A3618">Connection oversight</text>
+  <text x="48" y="1170" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.session.list</text>
+  <text x="48" y="1185" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.session.terminate</text>
+  <text x="48" y="1200" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">kernel.session.terminate [K]</text>
+  <text x="42" y="1224" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">no open blockers — startable today (#115 landed)</text>
   </g>
   <g><title>Issue 167: Rotate the plane&#x27;s own identity</title>
-  <rect x="30" y="941" width="280" height="69" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="1.1"/>
-  <text x="42" y="960" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4A3618">#167</text>
-  <text x="80" y="960" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#4A3618">Rotate the plane&#x27;s own identity</text>
-  <text x="48" y="977" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.credential.rotate</text>
-  <text x="42" y="1001" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">no open blockers — startable today</text>
+  <rect x="30" y="1245" width="280" height="69" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="1.1"/>
+  <text x="42" y="1264" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4A3618">#167</text>
+  <text x="80" y="1264" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#4A3618">Rotate the plane&#x27;s own identity</text>
+  <text x="48" y="1281" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.credential.rotate</text>
+  <text x="42" y="1305" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">no open blockers — startable today</text>
   </g>
   <g><title>Issue 169: Govern where content goes</title>
-  <rect x="30" y="1022" width="280" height="99" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="1.1"/>
-  <text x="42" y="1041" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4A3618">#169</text>
-  <text x="80" y="1041" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#4A3618">Govern where content goes</text>
-  <text x="48" y="1058" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.provider.list</text>
-  <text x="48" y="1073" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.provider.set</text>
-  <text x="48" y="1088" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.provider.disable</text>
-  <text x="42" y="1112" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">no open blockers — startable today</text>
+  <rect x="30" y="1326" width="280" height="99" rx="9" fill="#F7EEDF" stroke="#8A6A3A" stroke-width="1.1"/>
+  <text x="42" y="1345" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4A3618">#169</text>
+  <text x="80" y="1345" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#4A3618">Govern where content goes</text>
+  <text x="48" y="1362" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.provider.list</text>
+  <text x="48" y="1377" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.provider.set</text>
+  <text x="48" y="1392" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4A3618">admin.provider.disable</text>
+  <text x="42" y="1416" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#8A6A3A">no open blockers — startable today</text>
   </g>
   <g><title>Issue 173: Second door to egress</title>
-  <rect x="332" y="446" width="280" height="84" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="1.1"/>
-  <text x="344" y="465" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1F4A24">#173</text>
-  <text x="382" y="465" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#1F4A24">Second door to egress</text>
-  <text x="350" y="482" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.set_config_option</text>
-  <text x="350" y="497" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.set_mode</text>
-  <text x="344" y="521" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">no open blockers — startable today</text>
-  </g>
-  <g><title>Issue 610: Agent tasking</title>
-  <rect x="332" y="542" width="280" height="69" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="1.1"/>
-  <text x="344" y="561" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1F4A24">#610</text>
-  <text x="382" y="561" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#1F4A24">Agent tasking</text>
-  <text x="350" y="578" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.task</text>
-  <text x="344" y="602" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">decided by #609, answers Unauthorized; startable today</text>
+  <rect x="332" y="750" width="280" height="84" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="1.1"/>
+  <text x="344" y="769" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1F4A24">#173</text>
+  <text x="382" y="769" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#1F4A24">Second door to egress</text>
+  <text x="350" y="786" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.set_config_option</text>
+  <text x="350" y="801" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.set_mode</text>
+  <text x="344" y="825" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">no open blockers — startable today</text>
   </g>
   <g><title>Issue 171: Continuity keeps provenance</title>
-  <rect x="332" y="623" width="280" height="114" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="1.1"/>
-  <text x="344" y="642" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1F4A24">#171</text>
-  <text x="382" y="642" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#1F4A24">Continuity keeps provenance</text>
-  <text x="350" y="659" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.resume</text>
-  <text x="350" y="674" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.load</text>
-  <text x="350" y="689" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.fork</text>
-  <text x="350" y="704" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.compact</text>
-  <text x="344" y="728" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">no open blockers — startable today</text>
+  <rect x="332" y="846" width="280" height="114" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="1.1"/>
+  <text x="344" y="865" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1F4A24">#171</text>
+  <text x="382" y="865" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#1F4A24">Continuity keeps provenance</text>
+  <text x="350" y="882" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.resume</text>
+  <text x="350" y="897" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.load</text>
+  <text x="350" y="912" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.fork</text>
+  <text x="350" y="927" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.compact</text>
+  <text x="344" y="951" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">no open blockers — startable today</text>
   </g>
   <g><title>Issue 174: Approval is never authorization</title>
-  <rect x="332" y="749" width="280" height="99" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="1.1"/>
-  <text x="344" y="768" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1F4A24">#174</text>
-  <text x="382" y="768" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#1F4A24">Approval is never authorization</text>
-  <text x="350" y="785" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.request_permission</text>
-  <text x="350" y="800" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.elicit.create</text>
-  <text x="350" y="815" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.elicit.complete</text>
-  <text x="344" y="839" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">no open blockers — startable today</text>
+  <rect x="332" y="972" width="280" height="99" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="1.1"/>
+  <text x="344" y="991" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1F4A24">#174</text>
+  <text x="382" y="991" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#1F4A24">Approval is never authorization</text>
+  <text x="350" y="1008" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.request_permission</text>
+  <text x="350" y="1023" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.elicit.create</text>
+  <text x="350" y="1038" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.elicit.complete</text>
+  <text x="344" y="1062" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">no open blockers — startable today</text>
   </g>
   <g><title>Issue 175: Arbitrary execution</title>
-  <rect x="332" y="860" width="280" height="84" rx="9" fill="#F8E9E7" stroke="#9A4B42" stroke-width="1.1"/>
-  <text x="344" y="879" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#5A2620">#175</text>
-  <text x="382" y="879" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#5A2620">Arbitrary execution</text>
-  <text x="350" y="896" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#5A2620">terminal.create</text>
-  <text x="350" y="911" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#5A2620">terminal.input</text>
-  <text x="344" y="935" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#9A4B42">blocked by #477, the execution-isolation ADR (outside)</text>
+  <rect x="332" y="1083" width="280" height="84" rx="9" fill="#F8E9E7" stroke="#9A4B42" stroke-width="1.1"/>
+  <text x="344" y="1102" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#5A2620">#175</text>
+  <text x="382" y="1102" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#5A2620">Arbitrary execution</text>
+  <text x="350" y="1119" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#5A2620">terminal.create</text>
+  <text x="350" y="1134" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#5A2620">terminal.input</text>
+  <text x="344" y="1158" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#9A4B42">no open blocker; ships off until it honors sensitive.yaml</text>
   </g>
   <g><title>Issue 177: Connect without brokering</title>
-  <rect x="332" y="956" width="280" height="84" rx="9" fill="#EEEDFE" stroke="#534AB7" stroke-width="1.1"/>
-  <text x="344" y="975" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#26215C">#177</text>
-  <text x="382" y="975" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Connect without brokering</text>
-  <text x="350" y="992" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.connect</text>
-  <text x="350" y="1007" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.disconnect</text>
-  <text x="344" y="1031" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#534AB7">no open blockers — startable today</text>
+  <rect x="332" y="1179" width="280" height="84" rx="9" fill="#EEEDFE" stroke="#534AB7" stroke-width="1.1"/>
+  <text x="344" y="1198" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#26215C">#177</text>
+  <text x="382" y="1198" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Connect without brokering</text>
+  <text x="350" y="1215" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.connect</text>
+  <text x="350" y="1230" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.disconnect</text>
+  <text x="344" y="1254" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#534AB7">no open blockers — startable today</text>
   </g>
   <g><title>Issue 172: The egress term (rest)</title>
-  <rect x="634" y="446" width="280" height="84" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="1.1"/>
-  <text x="646" y="465" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1F4A24">#172</text>
-  <text x="684" y="465" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#1F4A24">The egress term (rest)</text>
-  <text x="652" y="482" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.cancel</text>
-  <text x="652" y="497" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.update</text>
-  <text x="646" y="521" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">blocked by #171</text>
+  <rect x="634" y="750" width="280" height="84" rx="9" fill="#E6F1E5" stroke="#3E7A44" stroke-width="1.1"/>
+  <text x="646" y="769" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1F4A24">#172</text>
+  <text x="684" y="769" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#1F4A24">The egress term (rest)</text>
+  <text x="652" y="786" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.cancel</text>
+  <text x="652" y="801" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1F4A24">session.update</text>
+  <text x="646" y="825" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#3E7A44">blocked by #171</text>
   </g>
   <g><title>Issue 180: Egress on server initiative</title>
-  <rect x="634" y="542" width="280" height="69" rx="9" fill="#EEEDFE" stroke="#534AB7" stroke-width="1.1"/>
-  <text x="646" y="561" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#26215C">#180</text>
-  <text x="684" y="561" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Egress on server initiative</text>
-  <text x="652" y="578" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.sampling.create</text>
-  <text x="646" y="602" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#534AB7">blocked by #174, #177; maintainer decides whether to build</text>
+  <rect x="634" y="846" width="280" height="69" rx="9" fill="#EEEDFE" stroke="#534AB7" stroke-width="1.1"/>
+  <text x="646" y="865" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#26215C">#180</text>
+  <text x="684" y="865" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Egress on server initiative</text>
+  <text x="652" y="882" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.sampling.create</text>
+  <text x="646" y="906" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#534AB7">blocked by #174, #177; maintainer decides whether to build</text>
   </g>
   <g><title>Issue 176: Output never decided on</title>
-  <rect x="634" y="623" width="280" height="114" rx="9" fill="#F8E9E7" stroke="#9A4B42" stroke-width="1.1"/>
-  <text x="646" y="642" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#5A2620">#176</text>
-  <text x="684" y="642" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#5A2620">Output never decided on</text>
-  <text x="652" y="659" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#5A2620">terminal.output</text>
-  <text x="652" y="674" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#5A2620">terminal.wait_for_exit</text>
-  <text x="652" y="689" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#5A2620">terminal.kill</text>
-  <text x="652" y="704" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#5A2620">terminal.release</text>
-  <text x="646" y="728" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#9A4B42">blocked by #175</text>
+  <rect x="634" y="927" width="280" height="114" rx="9" fill="#F8E9E7" stroke="#9A4B42" stroke-width="1.1"/>
+  <text x="646" y="946" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#5A2620">#176</text>
+  <text x="684" y="946" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#5A2620">Output never decided on</text>
+  <text x="652" y="963" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#5A2620">terminal.output</text>
+  <text x="652" y="978" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#5A2620">terminal.wait_for_exit</text>
+  <text x="652" y="993" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#5A2620">terminal.kill</text>
+  <text x="652" y="1008" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#5A2620">terminal.release</text>
+  <text x="646" y="1032" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#9A4B42">blocked by #175</text>
   </g>
   <g><title>Issue 178: Verdict over the tool&#x27;s claims</title>
-  <rect x="634" y="749" width="280" height="69" rx="9" fill="#EEEDFE" stroke="#534AB7" stroke-width="1.1"/>
-  <text x="646" y="768" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#26215C">#178</text>
-  <text x="684" y="768" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Verdict over the tool&#x27;s claims</text>
-  <text x="652" y="785" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.tool.call</text>
-  <text x="646" y="809" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#534AB7">blocked by #177</text>
+  <rect x="634" y="1053" width="280" height="69" rx="9" fill="#EEEDFE" stroke="#534AB7" stroke-width="1.1"/>
+  <text x="646" y="1072" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#26215C">#178</text>
+  <text x="684" y="1072" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">Verdict over the tool&#x27;s claims</text>
+  <text x="652" y="1089" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.tool.call</text>
+  <text x="646" y="1113" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#534AB7">blocked by #177</text>
   </g>
   <g><title>Issue 179: The injection channel</title>
-  <rect x="936" y="446" width="280" height="99" rx="9" fill="#EEEDFE" stroke="#534AB7" stroke-width="1.1"/>
-  <text x="948" y="465" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#26215C">#179</text>
-  <text x="986" y="465" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">The injection channel</text>
-  <text x="954" y="482" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.resource.read</text>
-  <text x="954" y="497" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.prompt.get</text>
-  <text x="954" y="512" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.message</text>
-  <text x="948" y="536" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#534AB7">blocked by #172; also #177</text>
+  <rect x="936" y="750" width="280" height="99" rx="9" fill="#EEEDFE" stroke="#534AB7" stroke-width="1.1"/>
+  <text x="948" y="769" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#26215C">#179</text>
+  <text x="986" y="769" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#26215C">The injection channel</text>
+  <text x="954" y="786" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.resource.read</text>
+  <text x="954" y="801" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.prompt.get</text>
+  <text x="954" y="816" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#26215C">mcp.message</text>
+  <text x="948" y="840" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#534AB7">blocked by #172; also #177</text>
   </g>
   <g><title>Issue 373: Search is not an oracle</title>
-  <rect x="1238" y="446" width="280" height="69" rx="9" fill="#F3F2EF" stroke="#7A7873" stroke-width="1.1"/>
-  <text x="1250" y="465" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#3A3936">#373</text>
-  <text x="1288" y="465" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#3A3936">Search is not an oracle</text>
-  <text x="1256" y="482" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">fs.search</text>
-  <text x="1250" y="506" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">added by #373; manifest row when built — startable</text>
+  <rect x="1238" y="750" width="280" height="69" rx="9" fill="#F3F2EF" stroke="#7A7873" stroke-width="1.1"/>
+  <text x="1250" y="769" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#3A3936">#373</text>
+  <text x="1288" y="769" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#3A3936">Search is not an oracle</text>
+  <text x="1256" y="786" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">fs.search</text>
+  <text x="1250" y="810" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">added by #373; 4 decisions owed; manifest row when built</text>
   </g>
   <g><title>Issue 405: Append without reading</title>
-  <rect x="1238" y="527" width="280" height="69" rx="9" fill="#F3F2EF" stroke="#7A7873" stroke-width="1.1"/>
-  <text x="1250" y="546" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#3A3936">#405</text>
-  <text x="1288" y="546" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#3A3936">Append without reading</text>
-  <text x="1256" y="563" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">fs.append</text>
-  <text x="1250" y="587" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">awaits maintainer rulings (4 open decisions)</text>
+  <rect x="1238" y="831" width="280" height="69" rx="9" fill="#F3F2EF" stroke="#7A7873" stroke-width="1.1"/>
+  <text x="1250" y="850" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#3A3936">#405</text>
+  <text x="1288" y="850" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#3A3936">Append without reading</text>
+  <text x="1256" y="867" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">fs.append</text>
+  <text x="1250" y="891" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">awaits maintainer rulings (4 open decisions)</text>
   </g>
   <g><title>Issue 458: Remote execution and copy</title>
-  <rect x="1238" y="608" width="280" height="99" rx="9" fill="#F3F2EF" stroke="#7A7873" stroke-width="1.1"/>
-  <text x="1250" y="627" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#3A3936">#458</text>
-  <text x="1288" y="627" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#3A3936">Remote execution and copy</text>
-  <text x="1256" y="644" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">ssh.exec</text>
-  <text x="1256" y="659" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">ssh.copy_to</text>
-  <text x="1256" y="674" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">ssh.copy_from</text>
-  <text x="1250" y="698" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">blocked by #457, the maknae-ssh ADR</text>
-  </g>
-  <g><title>Issue 475: Task intake envelope</title>
-  <rect x="1238" y="719" width="280" height="69" rx="9" fill="#F3F2EF" stroke="#7A7873" stroke-width="1.1"/>
-  <text x="1250" y="738" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#3A3936">#475</text>
-  <text x="1288" y="738" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#3A3936">Task intake envelope</text>
-  <text x="1256" y="755" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">agent.task (superseded)</text>
-  <text x="1250" y="779" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">verb is session.task (ADR-0033); bindings and reach: ADR-0037</text>
-  </g>
-  <g><title>Issue 482: Console task status and results</title>
-  <rect x="1238" y="800" width="280" height="69" rx="9" fill="#F3F2EF" stroke="#7A7873" stroke-width="1.1"/>
-  <text x="1250" y="819" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#3A3936">#482</text>
-  <text x="1288" y="819" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#3A3936">Console task status and results</text>
-  <text x="1256" y="836" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">terms not yet named</text>
-  <text x="1250" y="860" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">blocked by #475, #476</text>
+  <rect x="1238" y="912" width="280" height="99" rx="9" fill="#F3F2EF" stroke="#7A7873" stroke-width="1.1"/>
+  <text x="1250" y="931" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#3A3936">#458</text>
+  <text x="1288" y="931" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#3A3936">Remote execution and copy</text>
+  <text x="1256" y="948" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">ssh.exec</text>
+  <text x="1256" y="963" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">ssh.copy_to</text>
+  <text x="1256" y="978" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">ssh.copy_from</text>
+  <text x="1250" y="1002" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">blocked by #457, the maknae-ssh ADR</text>
   </g>
   <g><title>Issue 168: Agent&#x27;s own outbound credential</title>
-  <rect x="1238" y="881" width="280" height="69" rx="9" fill="#F3F2EF" stroke="#7A7873" stroke-width="1.1"/>
-  <text x="1250" y="900" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#3A3936">#168</text>
-  <text x="1288" y="900" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#3A3936">Agent&#x27;s own outbound credential</text>
-  <text x="1256" y="917" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">no verb</text>
-  <text x="1250" y="941" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">slice 3 startable; slice 4 waits on #475</text>
+  <rect x="1238" y="1023" width="280" height="69" rx="9" fill="#F3F2EF" stroke="#7A7873" stroke-width="1.1"/>
+  <text x="1250" y="1042" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#3A3936">#168</text>
+  <text x="1288" y="1042" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#3A3936">Agent&#x27;s own outbound credential</text>
+  <text x="1256" y="1059" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">no verb</text>
+  <text x="1250" y="1083" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">closes with slice 4 PR C (#674 has landed)</text>
+  </g>
+  <g><title>Issue 772: Control-plane orders, acknowledgement and heartbeat</title>
+  <rect x="1238" y="1104" width="280" height="129" rx="9" fill="#F3F2EF" stroke="#7A7873" stroke-width="1.1"/>
+  <text x="1250" y="1123" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#3A3936">#772</text>
+  <text x="1288" y="1123" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#3A3936">Control-plane orders and status</text>
+  <text x="1256" y="1140" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#3A3936">no verb or class named</text>
+  <text x="1250" y="1158" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">notices: Stop built; BoardMessage #697; forge_auth #168</text>
+  <text x="1250" y="1171" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">acknowledgement (received, applied): undecided</text>
+  <text x="1250" y="1184" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">heartbeat: TaskClaim, decided as session.task;</text>
+  <text x="1250" y="1197" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">which jobs move off the data plane: undecided</text>
+  <text x="1250" y="1210" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">closes launch.report&#x27;s «#772» gaps and hardening item</text>
+  <text x="1250" y="1223" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#7A7873">open; no blocker in this map</text>
   </g>
 </svg>
