@@ -15,10 +15,10 @@
 //! module (`create_reports_effect_then_distinct_completion_and_preserves_bytes`)
 //! and in `crates/maknae-kernel/tests/mutation_loop.rs`
 //! (`namespace_grant_requires_durable_intent_and_never_creates_as_daemon`).
-//! Second, the unknown-tool refusal is NOT audited and nothing here should be
-//! read as proving it is: `maknae-llm`'s `to_prompt_reply` refuses a reply
-//! naming an unadvertised tool inside the deputy, a process with no audit sink
-//! at all. Third, the egress backend here is a scripted in-process `Egress`;
+//! Second, a call to an unoffered tool is NOT audited where it is stubbed and
+//! nothing here should be read as proving it is: `maknae-llm`'s
+//! `to_prompt_reply` empties it to a `NotOffered` stub inside the deputy, a
+//! process with no audit sink at all. Third, the egress backend here is a scripted in-process `Egress`;
 //! the full chain — brain to kernel to `maknae-egress` to a provider in one
 //! process — is #242's evidence, not this file's. Fourth, and the widest:
 //! `FixturePlane` re-implements the CLI's `prompt_outcome` mapping and the
@@ -56,6 +56,7 @@ fn text(s: &str) -> ContentBlock {
 }
 fn call(id: &str, name: &str, args: &str) -> ProposedToolCall {
     ProposedToolCall {
+        form: None,
         name: name.into(),
         call_id: id.into(),
         arguments: SecretText::from(Zeroizing::new(args.into())),
@@ -161,6 +162,22 @@ impl FixturePlane {
     }
 }
 impl Plane for FixturePlane {
+    async fn tool_forms(
+        &mut self,
+        conversation: &str,
+        entry: Option<&str>,
+    ) -> maknae_agent::plane::ToolFormsOutcome {
+        let verb = Verb::ToolForms {
+            entry: entry.map(str::to_string),
+            conversation: Some(conversation.into()),
+        };
+        match self.verb(verb, None).await.result {
+            RespResult::Ok(Payload::ToolForms(r)) => {
+                maknae_agent::plane::ToolFormsOutcome::Reply(r)
+            }
+            _ => maknae_agent::plane::ToolFormsOutcome::Unavailable,
+        }
+    }
     async fn web_fetch(
         &mut self,
         _: &str,
@@ -695,6 +712,7 @@ async fn read_then_write_then_answer_leaves_the_sequence_the_issue_names_in_the_
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call(
@@ -705,6 +723,7 @@ async fn read_then_write_then_answer_leaves_the_sequence_the_issue_names_in_the_
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call(
@@ -715,6 +734,7 @@ async fn read_then_write_then_answer_leaves_the_sequence_the_issue_names_in_the_
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("Edited.")],
                 tool_calls: vec![],
@@ -847,6 +867,7 @@ async fn a_denied_read_reaches_the_model_as_unavailable_and_is_a_deny_in_the_tra
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call(
@@ -857,6 +878,7 @@ async fn a_denied_read_reaches_the_model_as_unavailable_and_is_a_deny_in_the_tra
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("refused")],
                 tool_calls: vec![],
@@ -940,12 +962,14 @@ async fn a_protected_read_renders_the_same_bytes_whether_or_not_the_file_exists(
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![read("c1", &here), read("c2", &gone), read("c3", &locked)],
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -1048,12 +1072,14 @@ async fn refused_for_every_cause(tag: &str) -> Refusals {
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: calls,
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -1148,12 +1174,14 @@ async fn drive_one_step_in(
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: calls,
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -1890,12 +1918,14 @@ async fn a_write_without_read_is_refused_alike_whether_or_not_the_file_exists() 
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![write("c1", &here), write("c2", &gone)],
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -1948,6 +1978,7 @@ async fn an_over_bound_write_is_a_tool_error_its_sibling_read_runs_and_the_trail
     std::fs::write(&target, "SENTINEL-426-body").unwrap();
     let egress = Arc::new(Scripted::default());
     let stub = ProposedToolCall {
+        form: None,
         name: "write_file".into(),
         call_id: "c1".into(),
         arguments: SecretText::from(Zeroizing::new(String::new())),
@@ -1957,6 +1988,7 @@ async fn an_over_bound_write_is_a_tool_error_its_sibling_read_runs_and_the_trail
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![
@@ -1970,6 +2002,7 @@ async fn an_over_bound_write_is_a_tool_error_its_sibling_read_runs_and_the_trail
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -2063,6 +2096,7 @@ async fn a_write_outside_the_allow_is_unavailable_to_the_model_and_a_deny_in_the
         &egress,
         [
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call(
@@ -2073,6 +2107,7 @@ async fn a_write_outside_the_allow_is_unavailable_to_the_model_and_a_deny_in_the
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done?")],
                 tool_calls: vec![],
@@ -2125,6 +2160,7 @@ async fn the_step_budget_trips_and_no_further_prompt_reaches_the_kernel() {
     let fx = Fixture::with_rules("agent-budget", &["Read"], &[], GRANTED);
     let egress = Arc::new(Scripted::default());
     let looping = PromptReply {
+        menu_bytes: 0,
         reasoning: None,
         blocks: vec![],
         tool_calls: vec![call("c", "read_file", r#"{"path":"/nonexistent"}"#)],
@@ -2188,6 +2224,7 @@ async fn a_session_opens_converses_and_closes_one_kernel_conversation() {
     script(
         &egress,
         [PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("hello")],
             tool_calls: vec![],

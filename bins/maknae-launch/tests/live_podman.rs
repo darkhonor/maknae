@@ -35,7 +35,7 @@ use maknae_launch::podman::target::{
 };
 use maknae_launch::serve::{peer_uid, serve, ServeError};
 use maknae_launch_gate::suite::{rig_in, Rig, MINUTE};
-use maknae_launch_gate::{LaunchExit, LaunchInputs, Launched, Launcher};
+use maknae_launch_gate::{LaunchExit, LaunchInputs, Launched, Launcher, TOOL_OUTPUT_MAX};
 use maknae_loop::helper::HelperLauncher;
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{InvocationId, WireAttr, WireObligation};
@@ -905,6 +905,7 @@ fn live_on(exec: Arc<dyn Exec>, site: LaunchFile, fresh_store: bool) -> Live {
         Arc::new(RamLocks::process().clone()),
         peer_uid(),
         Some(LONG),
+        None,
     ));
     Live {
         socket: runtime.path().join(SOCKET),
@@ -969,7 +970,7 @@ impl Live {
 
     async fn run(&self, launch: Launch) -> LaunchExit {
         let (_l, launched) = self.started(launch).await;
-        tokio::time::timeout(WAIT, launched.exit())
+        tokio::time::timeout(WAIT, maknae_launch_gate::suite::exit_only(launched, WAIT))
             .await
             .unwrap()
             .unwrap()
@@ -1074,13 +1075,59 @@ async fn a_signed_stdin_reaches_the_tool() {
         files: Vec::new(),
     };
     let (_l, launched) = h.started_with(launch, inputs).await;
-    let exit = tokio::time::timeout(WAIT, launched.exit())
+    let exit = tokio::time::timeout(WAIT, maknae_launch_gate::suite::exit_only(launched, WAIT))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(exit, LaunchExit::Code(0));
     assert_eq!(fs::read(h.ws.join("got-stdin")).unwrap(), body);
     h.assert_clean(61);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn the_tools_stdout_and_stderr_come_back_from_the_attach_pipes() {
+    let h = live();
+    let (_l, launched) = h
+        .started(h.launch(
+            76,
+            "printf sentinel-767-out; printf sentinel-767-err >&2; exit 5",
+            &[],
+        ))
+        .await;
+    let end = tokio::time::timeout(WAIT, launched.end())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(end.exit, LaunchExit::Code(5));
+    assert_eq!(end.output.stdout.as_slice(), b"sentinel-767-out");
+    assert_eq!(end.output.stderr.as_slice(), b"sentinel-767-err");
+    assert!(!end.output.cut);
+    h.assert_clean(76);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs rootless podman (.58)"]
+async fn a_tool_printing_past_a_mebibyte_is_cut_and_still_exits() {
+    let h = live();
+    let (_l, launched) = h
+        .started(h.launch(
+            77,
+            "yes o | head -c 1100000; yes e | head -c 100000 >&2; exit 4",
+            &[],
+        ))
+        .await;
+    let end = tokio::time::timeout(WAIT, launched.end())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(end.exit, LaunchExit::Code(4));
+    let output = end.output;
+    assert!(output.cut);
+    assert_eq!(output.stdout.len() + output.stderr.len(), TOOL_OUTPUT_MAX);
+    assert!(output.stdout.chunks(2).all(|c| c == b"o\n" || c == b"o"));
+    assert!(output.stderr.chunks(2).all(|c| c == b"e\n" || c == b"e"));
+    h.assert_clean(77);
 }
 
 /// In the host's mount namespace, since this unit's `/usr` is read-only. Not through
@@ -1244,8 +1291,18 @@ async fn no_launch_process_inherits_the_helpers_directories() {
     let others = held_by_others(&targets);
     first.stop_all().await;
     second.stop_all().await;
-    assert_eq!(held.exit().await.unwrap(), LaunchExit::Stopped);
-    assert_eq!(listed.exit().await.unwrap(), LaunchExit::Stopped);
+    assert_eq!(
+        maknae_launch_gate::suite::exit_only(held, WAIT)
+            .await
+            .unwrap(),
+        LaunchExit::Stopped
+    );
+    assert_eq!(
+        maknae_launch_gate::suite::exit_only(listed, WAIT)
+            .await
+            .unwrap(),
+        LaunchExit::Stopped
+    );
     assert_eq!(tool, ["0", "1", "2", "3"], "the tool's descriptors");
     assert!(others.is_empty(), "{others:?}");
     h.assert_clean(64);
@@ -1497,7 +1554,9 @@ async fn a_proxied_launch_reaches_the_proxy_through_the_relay_as_the_subject() {
         "pasta is beneath the launch: {held:?}"
     );
     fs::write(h.ws.join("go"), b"").unwrap();
-    let exit = tokio::time::timeout(WAIT, launched.exit()).await.unwrap();
+    let exit = tokio::time::timeout(WAIT, maknae_launch_gate::suite::exit_only(launched, WAIT))
+        .await
+        .unwrap();
     assert_eq!(exit.unwrap(), LaunchExit::Code(0));
     assert_eq!(h.out("proxy_vars").trim(), "2");
     assert!(
@@ -1558,7 +1617,12 @@ async fn a_stop_terms_the_whole_subtree_then_kills_it() {
     h.wait_for("grandchild").await;
     let began = Instant::now();
     l.stop_all().await;
-    assert_eq!(launched.exit().await.unwrap(), LaunchExit::Stopped);
+    assert_eq!(
+        maknae_launch_gate::suite::exit_only(launched, WAIT)
+            .await
+            .unwrap(),
+        LaunchExit::Stopped
+    );
     assert_eq!(h.out("termed"), "term\n", "the shell had its TERM");
     assert!(
         began.elapsed() >= Duration::from_secs(9),
@@ -1577,7 +1641,9 @@ async fn the_deadline_kills_the_container() {
         .await;
     h.wait_for("running").await;
     h.rig.advance(2 * MINUTE);
-    let exit = tokio::time::timeout(WAIT, launched.exit()).await.unwrap();
+    let exit = tokio::time::timeout(WAIT, maknae_launch_gate::suite::exit_only(launched, WAIT))
+        .await
+        .unwrap();
     assert_eq!(exit.unwrap(), LaunchExit::Stopped);
     assert_eq!(h.out("finished"), "");
     h.assert_clean(4);
@@ -1597,7 +1663,12 @@ async fn a_stop_during_the_pull_never_starts_the_tool() {
     .unwrap();
     l.stop_all().await;
     pause.release.send(()).unwrap();
-    assert_eq!(launched.exit().await.unwrap(), LaunchExit::Stopped);
+    assert_eq!(
+        maknae_launch_gate::suite::exit_only(launched, WAIT)
+            .await
+            .unwrap(),
+        LaunchExit::Stopped
+    );
     assert_eq!(h.out("ran"), "");
     h.assert_clean(5);
 }
@@ -1620,7 +1691,9 @@ async fn a_workspace_swapped_before_start_is_never_started() {
     label(&h.ws);
     pause.release.send(()).unwrap();
     assert_eq!(
-        launched.exit().await.unwrap(),
+        maknae_launch_gate::suite::exit_only(launched, WAIT)
+            .await
+            .unwrap(),
         LaunchExit::NotStarted(LaunchRefusalCode::Mount)
     );
     assert!(!h.ws.join("ran").exists());
@@ -1655,7 +1728,9 @@ async fn a_mask_ancestor_swapped_before_start_is_never_started() {
     label(&h.ws);
     pause.release.send(()).unwrap();
     assert_eq!(
-        launched.exit().await.unwrap(),
+        maknae_launch_gate::suite::exit_only(launched, WAIT)
+            .await
+            .unwrap(),
         LaunchExit::NotStarted(LaunchRefusalCode::Mount)
     );
     assert!(!h.ws.join("ran").exists());
@@ -1931,7 +2006,12 @@ async fn the_workspace_is_kept_after_a_stop() {
         .await;
     h.wait_for("running").await;
     l.stop_all().await;
-    assert_eq!(launched.exit().await.unwrap(), LaunchExit::Stopped);
+    assert_eq!(
+        maknae_launch_gate::suite::exit_only(launched, WAIT)
+            .await
+            .unwrap(),
+        LaunchExit::Stopped
+    );
     assert_eq!(h.out("before"), "sentinel-807-before");
     assert_eq!(h.out("during"), "during\n");
     h.assert_clean(10);
@@ -2649,7 +2729,10 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
             .unwrap();
             while_running(id);
             pause.release.send(()).unwrap();
-            let exit = tokio::time::timeout(WAIT, launched.exit()).await.unwrap();
+            let exit =
+                tokio::time::timeout(WAIT, maknae_launch_gate::suite::exit_only(launched, WAIT))
+                    .await
+                    .unwrap();
             drop(l);
             exit.unwrap()
         }
@@ -2670,7 +2753,13 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
     h.wait_for("running-41").await;
     while_running(41);
     l.stop_all().await;
-    assert_eq!(launched.exit().await.unwrap(), LaunchExit::Stopped, "stop");
+    assert_eq!(
+        maknae_launch_gate::suite::exit_only(launched, WAIT)
+            .await
+            .unwrap(),
+        LaunchExit::Stopped,
+        "stop"
+    );
     after(41);
 
     let (l, launched) = h
@@ -2679,7 +2768,9 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
     h.wait_for("running-42").await;
     while_running(42);
     drop(l);
-    let exit = tokio::time::timeout(WAIT, launched.exit()).await.unwrap();
+    let exit = tokio::time::timeout(WAIT, maknae_launch_gate::suite::exit_only(launched, WAIT))
+        .await
+        .unwrap();
     assert_eq!(exit.unwrap(), LaunchExit::Stopped, "dead-man");
     after(42);
 
@@ -2703,7 +2794,9 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
         found(&everywhere)
     );
     pause.release.send(()).unwrap();
-    let exit = tokio::time::timeout(WAIT, launched.exit()).await.unwrap();
+    let exit = tokio::time::timeout(WAIT, maknae_launch_gate::suite::exit_only(launched, WAIT))
+        .await
+        .unwrap();
     drop(l);
     assert_eq!(exit.unwrap(), not_started_image(), "the image is refused");
     assert!(!h.ws.join("ran-43").exists());
@@ -2729,7 +2822,9 @@ async fn a_sentinel_credential_survives_no_end_path_live() {
     h.wait_for("running-44").await;
     while_running(44);
     h.rig.advance(2 * MINUTE);
-    let exit = tokio::time::timeout(WAIT, launched.exit()).await.unwrap();
+    let exit = tokio::time::timeout(WAIT, maknae_launch_gate::suite::exit_only(launched, WAIT))
+        .await
+        .unwrap();
     assert_eq!(exit.unwrap(), LaunchExit::Stopped, "deadline");
     after(44);
 

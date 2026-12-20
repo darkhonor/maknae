@@ -9,11 +9,11 @@ use crate::send::{send_stamped, send_via, write_request, Carry, SendFailure, Sen
 use maknae_agent::call::{ConfiguredCall, ConfiguredForm};
 use maknae_agent::plane::{
     ConfiguredOutcome, DeleteOutcome, ListOutcome, MkdirOutcome, OpenScope, Opened, Plane,
-    PlaneError, ReadBasis, ReadOutcome, StatOutcome, WebOutcome, WriteOutcome,
+    PlaneError, ReadBasis, ReadOutcome, StatOutcome, ToolFormsOutcome, WebOutcome, WriteOutcome,
 };
 use maknae_agent::wire::{
-    check_for, close_outcome, list_outcome, open_outcome, prompt_outcome, read_outcome,
-    stat_outcome, write_outcome, WireOutcome,
+    check_for, close_outcome, forms_outcome, list_outcome, open_outcome, prompt_outcome,
+    read_outcome, stat_outcome, write_outcome, WireOutcome,
 };
 use maknae_config::AgentId;
 use maknae_config::TransportConfig;
@@ -248,7 +248,6 @@ pub struct LoopPlane<K: KeySupply + OwnCredentials, D: Dial = PlaneDial, L: Laun
     catalog: CatalogHolder,
     catalog_answered: bool,
     stamp: Option<CatalogDigest>,
-    bound_kinds: Vec<&'static str>,
     listener: crate::web::ListenerCheck,
 }
 
@@ -373,7 +372,6 @@ impl<K: KeySupply + OwnCredentials, D: Dial> LoopPlane<K, D> {
             catalog: CatalogHolder::default(),
             catalog_answered: false,
             stamp: None,
-            bound_kinds: Vec::new(),
             listener: crate::web::ListenerCheck::HOST,
         }
     }
@@ -400,7 +398,6 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> LoopPlane<K, D, L> {
             catalog: self.catalog,
             catalog_answered: self.catalog_answered,
             stamp: self.stamp,
-            bound_kinds: self.bound_kinds,
             listener: self.listener,
         }
     }
@@ -719,14 +716,9 @@ fn wire_call(call: ConfiguredCall) -> ToolCall {
 impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> Plane for LoopPlane<K, D, L> {
     async fn is_configured(&mut self, entry: &str) -> bool {
         self.refresh_catalog().await;
-        let Some(g) = self.catalog.current() else {
-            return false;
-        };
-        if !maknae_graph::catalog::entries(&g).contains(&entry) {
-            return false;
-        }
-        self.bound_kinds.contains(&"git")
-            || !maknae_graph::catalog::entries_for_binding(&g, "git").contains(&entry)
+        self.catalog
+            .current()
+            .is_some_and(|g| maknae_graph::catalog::entries(&g).contains(&entry))
     }
     async fn configured(
         &mut self,
@@ -767,16 +759,7 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> Plane for LoopPlane<K,
             }
             _ => None,
         };
-        let opened = open_outcome(sent.map(|sent| WireOutcome::from(sent.outcome)));
-        self.bound_kinds = Vec::new();
-        if let Ok(opened) = &opened {
-            self.bound_kinds = opened
-                .bindings
-                .iter()
-                .map(|maknae_proto::Binding::Git(_)| "git")
-                .collect();
-        }
-        opened
+        open_outcome(sent.map(|sent| WireOutcome::from(sent.outcome)))
     }
     async fn close(
         &mut self,
@@ -933,6 +916,23 @@ impl<K: KeySupply + OwnCredentials, D: Dial, L: Launcher> Plane for LoopPlane<K,
         self.removed(path, recursive, Some(conversation), Carry::ToolInvoke)
             .await
             .into()
+    }
+    async fn tool_forms(&mut self, conversation: &str, entry: Option<&str>) -> ToolFormsOutcome {
+        let diagnostics = &mut self.diagnostics;
+        forms_outcome(
+            self.link
+                .invoke(
+                    Verb::ToolForms {
+                        entry: entry.map(str::to_string),
+                        conversation: Some(conversation.to_string()),
+                    },
+                    None,
+                    crate::mutation::WriteCheck::Unchecked,
+                    &mut |l| diagnostics.push(l),
+                )
+                .await
+                .map(WireOutcome::from),
+        )
     }
     async fn web_fetch(&mut self, conversation: &str, url: &str, stop: &AtomicBool) -> WebOutcome {
         let verb = Verb::WebFetch {
@@ -1930,7 +1930,7 @@ mod tests {
                 "for LoopPlane"
             ))
             .unwrap()..];
-        assert_eq!(body.matches(concat!("diagnostics", ".push(l)")).count(), 6);
+        assert_eq!(body.matches(concat!("diagnostics", ".push(l)")).count(), 7);
         assert!(body.contains(concat!(
             "fn take_diagnostics(&mut self) -> Vec<String> {\n",
             "        std::mem::take(&mut self.diagnostics)"
@@ -1998,6 +1998,7 @@ mod tests {
         };
         let ok = |p| fake::Scripted::Answer(Box::new((maknae_proto::RespResult::Ok(p), None)));
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![maknae_proto::ContentBlock::Text {
                 text: maknae_proto::SecretText::from(zeroize::Zeroizing::new(
@@ -2217,7 +2218,7 @@ mod tests {
         struct Recording {
             exit: Option<Result<LaunchExit, ()>>,
             exit_after: Option<(std::time::Duration, LaunchExit)>,
-            held: Vec<tokio::sync::oneshot::Sender<LaunchExit>>,
+            held: Vec<tokio::sync::oneshot::Sender<maknae_launch_gate::LaunchEnd>>,
             log: Arc<Mutex<Vec<String>>>,
             stop_alls: Arc<AtomicUsize>,
         }
@@ -2241,12 +2242,12 @@ mod tests {
                 if let Some((after, exit)) = self.exit_after {
                     tokio::spawn(async move {
                         tokio::time::sleep(after).await;
-                        let _ = tx.send(exit);
+                        let _ = tx.send(exit.into());
                     });
                     return Ok(Launched::new(id, rx));
                 }
                 match self.exit {
-                    Some(Ok(exit)) => tx.send(exit).unwrap(),
+                    Some(Ok(exit)) => tx.send(exit.into()).unwrap(),
                     Some(Err(())) => drop(tx),
                     None => self.held.push(tx),
                 }
@@ -2309,7 +2310,10 @@ mod tests {
         #[tokio::test]
         async fn a_permitted_call_hands_the_signed_launch_to_the_launcher_and_maps_its_exit() {
             for (exit, want) in [
-                (Ok(LaunchExit::Code(3)), ConfiguredOutcome::Exited(3)),
+                (
+                    Ok(LaunchExit::Code(3)),
+                    crate::testutil::status_only(INVOCATION, 3),
+                ),
                 (Ok(LaunchExit::Stopped), ConfiguredOutcome::Stopped),
                 (Err(()), ConfiguredOutcome::NotAvailable),
             ] {
@@ -2371,7 +2375,7 @@ mod tests {
             assert!(plane.is_configured("gh").await);
             let stop = AtomicBool::new(false);
             let got = plane.configured("conv", None, &stop, shaped("gh")).await;
-            assert_eq!(got, ConfiguredOutcome::Exited(0));
+            assert_eq!(got, crate::testutil::status_only(INVOCATION, 0));
             let line = log.lock().unwrap()[0].clone();
             assert!(
                 line.ends_with(r#"LaunchInputs { stdin: Some("<17 bytes>"), files: ["/run/maknae/slots/notes: <18 bytes>"] } false"#),
@@ -2518,47 +2522,14 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_git_bound_entry_is_not_dispatched_without_a_git_binding() {
-            let mut plane = plane_opened("gh", &["git"], vec![]).await;
-            assert!(!plane.is_configured("gh").await);
-        }
-
-        #[tokio::test]
-        async fn a_git_bound_entry_is_dispatched_with_one() {
-            let mut plane = plane_opened("gh", &["git"], vec![kept_git()]).await;
-            assert!(plane.is_configured("gh").await);
-        }
-
-        #[tokio::test]
-        async fn a_failed_open_forgets_the_previous_conversations_bindings() {
-            let dir = tempfile::TempDir::new().unwrap();
-            let conversation = ConversationId::parse(&"a".repeat(32)).unwrap();
-            let cat = catalog_binding("gh", &["git"], vec![]);
-            let held = cat.digest;
-            let mut plane = plane_with(
-                vec![
-                    answered(
-                        opened_with(&conversation, dir.path(), vec![kept_git()]),
-                        Some(held),
-                    ),
-                    answered(RespResult::Ok(Payload::ToolCatalog(cat)), None),
-                    answered(fake::refused(), None),
-                ],
-                NoHelper,
-            );
-            assert!(plane.open(dir.path(), &OpenScope::default()).await.is_ok());
-            assert!(plane.is_configured("gh").await);
-            assert!(plane.open(dir.path(), &OpenScope::default()).await.is_err());
-            assert!(!plane.is_configured("gh").await);
-        }
-
-        #[tokio::test]
-        async fn an_entry_binding_nothing_is_dispatched_either_way() {
-            let mut without = plane_opened("gh", &[], vec![]).await;
-            assert!(without.is_configured("gh").await);
-            let mut with = plane_opened("gh", &[], vec![kept_git()]).await;
-            assert!(with.is_configured("gh").await);
-            assert!(!with.is_configured("nope").await);
+        async fn a_catalog_entry_is_dispatched_whatever_bindings_the_conversation_holds() {
+            for binds in [&[][..], &["git"][..]] {
+                for kept in [vec![], vec![kept_git()]] {
+                    let mut plane = plane_opened("gh", binds, kept).await;
+                    assert!(plane.is_configured("gh").await, "{binds:?}");
+                    assert!(!plane.is_configured("nope").await, "{binds:?}");
+                }
+            }
         }
 
         #[tokio::test]
@@ -2673,7 +2644,7 @@ mod tests {
             )
             .await
             .expect("the launch's exit was never reported");
-            assert_eq!(got, ConfiguredOutcome::Exited(5));
+            assert_eq!(got, crate::testutil::status_only(INVOCATION, 5));
             assert_eq!(stop_alls.load(Ordering::SeqCst), 0);
             assert!(
                 started.elapsed() >= 3 * LAUNCH_STOP_POLL,

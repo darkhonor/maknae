@@ -439,6 +439,13 @@ impl<P: TaskPlane + Send, C: Clock + Send + Sync> Plane for Tool<'_, P, C> {
             .configured(conversation, Some(Path::new(self.cwd)), stop, call)
             .await
     }
+    async fn tool_forms(
+        &mut self,
+        conversation: &str,
+        entry: Option<&str>,
+    ) -> crate::plane::ToolFormsOutcome {
+        self.plane.tool_forms(conversation, entry).await
+    }
     async fn web_fetch(
         &mut self,
         conversation: &str,
@@ -1330,6 +1337,9 @@ mod tests {
     }
 
     impl Plane for Fake {
+        async fn tool_forms(&mut self, _: &str, _: Option<&str>) -> crate::plane::ToolFormsOutcome {
+            crate::plane::ToolFormsOutcome::Unavailable
+        }
         async fn web_fetch(
             &mut self,
             _: &str,
@@ -1361,7 +1371,7 @@ mod tests {
             if self.halts_at(HaltAt::Call("configured")) {
                 std::future::pending::<()>().await;
             }
-            crate::plane::ConfiguredOutcome::Exited(0)
+            crate::testutil::status_only_exit(0)
         }
         async fn open(
             &mut self,
@@ -1670,6 +1680,7 @@ mod tests {
     }
     fn answer(s: &str) -> Result<PromptReply, PlaneError> {
         Ok(PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![ContentBlock::Text { text: st(s) }],
             tool_calls: vec![],
@@ -1678,9 +1689,11 @@ mod tests {
     }
     fn call(name: &str, call_id: &str, arguments: &str) -> Result<PromptReply, PlaneError> {
         Ok(PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![ProposedToolCall {
+                form: None,
                 name: name.into(),
                 call_id: call_id.into(),
                 arguments: st(arguments),

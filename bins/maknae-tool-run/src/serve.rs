@@ -81,6 +81,8 @@ pub struct Runner {
     pub locks: Arc<RamLocks>,
     pub receive: ReceiveCredentials,
     pub say: Say,
+    /// Where the causes of the Podman steps this runner ran are reported (#772).
+    pub reporter: Option<Arc<maknae_launch_gate::report::Reporter>>,
     /// How long a connection may take before its first frame is read.
     pub pre_read: Duration,
 }
@@ -217,8 +219,9 @@ impl Runner {
             None => "launch".to_owned(),
         };
         (self.say)(&format!(
-            "maknae-tool-run: {} {launch} from uid {uid} refused: {code:?}",
-            self.audience.name()
+            "maknae-tool-run: {} {launch} from uid {uid} refused: {}",
+            self.audience.name(),
+            code.as_str()
         ));
         let _ = reply(stream, &refused(code));
     }
@@ -420,7 +423,15 @@ async fn connection(
         closed(watched);
         gate.drop_launcher(launcher);
     });
-    run(connection.gate(), &*target, accepted).await;
+    let reporter = runner.reporter.as_deref();
+    run(
+        connection.gate(),
+        &*target,
+        accepted,
+        &*runner.say,
+        reporter,
+    )
+    .await;
     let _ = ending.shutdown(std::net::Shutdown::Both);
     let _ = watch.await;
     drop(connection);
@@ -545,7 +556,10 @@ mod tests {
     use maknae_io::credential::LaunchCredentials;
     use maknae_launch::target::{BoxFuture, LaunchRequest, Running, TargetError};
     use maknae_launch_gate::suite::{self, MINUTE};
-    use maknae_proto::launch_wire::{encode_frame, LaunchInputsWire, WireExit, NO_WORKSPACE};
+    use maknae_launch_gate::ToolOutput;
+    use maknae_proto::launch_wire::{
+        encode_frame, LaunchInputsWire, OutputStream, WireExit, NO_WORKSPACE,
+    };
     use maknae_proto::{LaunchSeq, LauncherId, WireObligation};
     use std::collections::BTreeMap;
     use std::io::Write;
@@ -559,6 +573,8 @@ mod tests {
     enum Does {
         Exit(i32),
         Run,
+        Prints(i32),
+        Fails,
     }
 
     #[derive(Default)]
@@ -608,13 +624,32 @@ mod tests {
         fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>> {
             Box::pin(async move {
                 match self.does {
-                    Does::Exit(code) => {
+                    Does::Exit(code) | Does::Prints(code) => {
                         self.running.fetch_sub(1, Ordering::SeqCst);
                         Ok(code)
                     }
                     Does::Run => std::future::pending().await,
+                    Does::Fails => {
+                        self.running.fetch_sub(1, Ordering::SeqCst);
+                        Err(TargetError::Runtime {
+                            step: maknae_proto::component::RuntimeStep::Start,
+                            stderr: maknae_proto::component::ReportText::from_tail(
+                                b"sentinel-831-runner",
+                            ),
+                        })
+                    }
                 }
             })
+        }
+
+        fn output(&mut self) -> ToolOutput {
+            let mut output = ToolOutput::preallocated();
+            if let Does::Prints(_) = self.does {
+                output.append(OutputStream::Stdout, b"sentinel-767-runner-out");
+                output.append(OutputStream::Stderr, b"sentinel-767-runner-err");
+                output.cut = true;
+            }
+            output
         }
 
         fn kill(&mut self) -> BoxFuture<'_, ()> {
@@ -704,6 +739,7 @@ mod tests {
         does: fn(u8) -> Does,
         locks: RamLocks,
         pre_read: Duration,
+        reporter: Option<Arc<maknae_launch_gate::report::Reporter>>,
     }
 
     fn options(uid: u32) -> Options {
@@ -715,10 +751,13 @@ mod tests {
             targets: None,
             does: |id| match id {
                 0x10..=0x1f => Does::Run,
+                0x2e => Does::Prints(7),
+                0x3c => Does::Fails,
                 id => Does::Exit(i32::from(id)),
             },
             locks: RamLocks::traced(None).0,
             pre_read: PRE_READ_WITHIN,
+            reporter: None,
         }
     }
 
@@ -763,6 +802,7 @@ mod tests {
                         .push(line.to_owned())
                 })
             },
+            reporter: o.reporter,
             pre_read: o.pre_read,
         });
         let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -889,6 +929,91 @@ mod tests {
         assert_eq!(
             served.seen.lock().unwrap().started,
             [(ANN, 0x21, LaunchSeq(9))]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_runner_reports_the_cause_of_a_podman_step_it_ran() {
+        use maknae_proto::component::{ComponentEvent, ComponentReport, NotStartedCause};
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("component.sock");
+        let kernel = tokio::net::UnixListener::bind(&path).unwrap();
+        let mut o = options(ANN);
+        o.reporter = Some(Arc::new(maknae_launch_gate::report::Reporter::connect(
+            path,
+            Arc::new(|_: &str| {}),
+        )));
+        let served = Arc::new(serving(o).await);
+        let (mut s, reply) = launched(&served, 0x21, 1).await;
+        assert_eq!(reply, Some(LaunchDown::Accepted));
+        assert_eq!(exit(&mut s), code(0x21));
+        let (mut s, reply) = launched(&served, 0x3c, 2).await;
+        assert_eq!(reply, Some(LaunchDown::Accepted));
+        assert_eq!(
+            exit(&mut s),
+            Some(LaunchDown::Exit {
+                exit: WireExit::NotStarted {
+                    code: LaunchRefusalCode::Runtime
+                }
+            })
+        );
+        let (mut conn, _) = tokio::time::timeout(Duration::from_secs(4), kernel.accept())
+            .await
+            .expect("the runner reports")
+            .unwrap();
+        let mut prefix = [0u8; 4];
+        tokio::io::AsyncReadExt::read_exact(&mut conn, &mut prefix)
+            .await
+            .unwrap();
+        let len = maknae_proto::launch_wire::frame_len::<ComponentReport>(prefix).unwrap();
+        let mut frame = vec![0u8; 4 + len];
+        frame[..4].copy_from_slice(&prefix);
+        tokio::io::AsyncReadExt::read_exact(&mut conn, &mut frame[4..])
+            .await
+            .unwrap();
+        let report = maknae_proto::launch_wire::decode_frame::<ComponentReport>(&frame).unwrap();
+        let id = maknae_launch_gate::invocation_of(&served.signed(0x3c)).unwrap();
+        assert_eq!(report.seq, 1, "the exit-coded launch sent no report");
+        assert_eq!(
+            report.resource,
+            maknae_proto::component::Resource::Launch(id)
+        );
+        assert_eq!(
+            report.body,
+            ComponentEvent::LaunchNotStarted {
+                code: LaunchRefusalCode::Runtime,
+                cause: NotStartedCause::Runtime {
+                    step: maknae_proto::component::RuntimeStep::Start,
+                    stderr: maknae_proto::component::ReportText::from_tail(b"sentinel-831-runner"),
+                },
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_runner_sends_a_launchs_output_before_its_exit() {
+        let served = Arc::new(serving(options(ANN)).await);
+        let (mut s, reply) = launched(&served, 0x2e, 1).await;
+        assert_eq!(reply, Some(LaunchDown::Accepted));
+        let bytes = |b: &[u8]| maknae_proto::Bytes::new(maknae_io::Zeroizing::new(b.to_vec()));
+        let frames =
+            tokio::task::spawn_blocking(move || (0..4).map(|_| exit(&mut s)).collect::<Vec<_>>())
+                .await
+                .unwrap();
+        assert_eq!(
+            frames,
+            [
+                Some(LaunchDown::Output {
+                    stream: OutputStream::Stdout,
+                    bytes: bytes(b"sentinel-767-runner-out"),
+                }),
+                Some(LaunchDown::Output {
+                    stream: OutputStream::Stderr,
+                    bytes: bytes(b"sentinel-767-runner-err"),
+                }),
+                Some(LaunchDown::Cut),
+                code(7),
+            ]
         );
     }
 
@@ -1072,7 +1197,7 @@ mod tests {
                 "maknae-tool-run: people connection refused: uid {ANN}: its process is in /user.slice/user-4100000101.slice/session-1.scope, not in {}",
                 helper_unit(Audience::People, ANN)
             ),
-            format!("maknae-tool-run: people launch {id} from uid {ANN} refused: NotMine"),
+            format!("maknae-tool-run: people launch {id} from uid {ANN} refused: not-mine"),
         ] {
             assert!(said.contains(&want), "{want}");
         }
@@ -1225,8 +1350,8 @@ mod tests {
         let replayed = invocation_of(&served.signed(0x23)).unwrap().to_hex();
         let said = served.said();
         for want in [
-            format!("maknae-tool-run: people launch {replayed} from uid {ANN} refused: Replayed"),
-            format!("maknae-tool-run: people launch {foreign} from uid {ANN} refused: NotMine"),
+            format!("maknae-tool-run: people launch {replayed} from uid {ANN} refused: replayed"),
+            format!("maknae-tool-run: people launch {foreign} from uid {ANN} refused: not-mine"),
         ] {
             assert!(said.contains(&want), "{want}\n{said:?}");
         }

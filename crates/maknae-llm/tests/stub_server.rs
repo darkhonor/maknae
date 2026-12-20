@@ -72,7 +72,20 @@ fn key() -> maknae_io::MaknaeSecret {
     maknae_io::MaknaeSecret::new(Zeroizing::new("sk-test-not-a-real-key".to_string())).unwrap()
 }
 
-async fn call(url: &str, offered: &[String]) -> Result<maknae_proto::PromptReply, CallError> {
+fn offered(names: &[&str]) -> Vec<maknae_llm::OfferedTool> {
+    names
+        .iter()
+        .map(|n| maknae_llm::OfferedTool {
+            name: (*n).into(),
+            form: None,
+        })
+        .collect()
+}
+
+async fn call(
+    url: &str,
+    offered: &[maknae_llm::OfferedTool],
+) -> Result<maknae_proto::PromptReply, CallError> {
     fips();
     maknae_llm::chat_completion(
         url,
@@ -110,7 +123,7 @@ async fn a_tool_call_reply_arrives_as_a_proposal() {
         r#"{"choices":[{"message":{"tool_calls":[{"id":"c1","function":{"name":"read_file","arguments":"{}"}}]}}]}"#,
     )
     .await;
-    let reply = call(&url, &["read_file".to_string()]).await.unwrap();
+    let reply = call(&url, &offered(&["read_file"])).await.unwrap();
     assert_eq!(reply.tool_calls.len(), 1);
     assert_eq!(reply.tool_calls[0].call_id, "c1");
 }
@@ -148,11 +161,17 @@ async fn a_malformed_reply_is_a_refusal_not_an_empty_success() {
 
 #[tokio::test]
 async fn an_unusable_reply_renders_no_provider_text() {
-    let unknown = r#"{"choices":[{"message":{"tool_calls":[{"id":"c1","function":{"name":"SENTINEL-524-tool","arguments":"{}"}}]}}]}"#;
+    let over: &'static str = Box::leak(
+        format!(
+        r#"{{"choices":[{{"message":{{"tool_calls":[{{"id":"c1","function":{{"name":"SENTINEL-524-tool-{}","arguments":"{{}}"}}}}]}}}}]}}"#,
+            "x".repeat(maknae_proto::MAX_TOOL_CALL_NAME_BYTES)
+        )
+        .into_boxed_str(),
+    );
     let malformed = r#"{"choices":SENTINEL-524-body sk-test-not-a-real-key"#;
-    for (body, defect) in [(unknown, "unknown-tool"), (malformed, "malformed")] {
+    for (body, defect) in [(over, "over-bound"), (malformed, "malformed")] {
         let (url, _h) = stub("200 OK", body).await;
-        let e = call(&url, &["read_file".to_string()]).await.unwrap_err();
+        let e = call(&url, &offered(&["read_file"])).await.unwrap_err();
         for shown in [e.to_string(), format!("{e:?}")] {
             assert!(!shown.contains("SENTINEL"), "{shown}");
             assert!(!shown.contains("sk-test-not-a-real-key"), "{shown}");

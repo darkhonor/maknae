@@ -233,6 +233,8 @@ jobs:
           rustup target add x86_64-unknown-linux-musl
           ci/gates/confine-static.sh
       - name: Tests (workspace test IS permitted; does NOT establish isolation)
+        env:
+          MAKNAE_EXPECT_LANDLOCK: "1"
         run: cargo test --locked --workspace
       - name: cargo-deny
         run: cargo deny --locked check

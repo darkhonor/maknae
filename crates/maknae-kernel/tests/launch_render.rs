@@ -173,6 +173,7 @@ fn layout() -> Layout {
             "/var/lib/maknae-launch/2001".into(),
         ],
         confine: "/usr/libexec/maknae/maknae-confine".into(),
+        status: true,
         rootful: None,
     }
 }

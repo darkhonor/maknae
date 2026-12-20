@@ -1812,6 +1812,39 @@ async fn four_concurrent_healthy_decisions_do_not_trip_the_breaker() {
 }
 
 #[tokio::test]
+async fn the_connection_future_is_a_pointer_on_the_callers_stack() {
+    let (_client, server) = tokio::io::duplex(64);
+    let authorizer = Arc::new(AlwaysPermit);
+    let served = maknae_kernel::handle(
+        server,
+        None,
+        maknae_kernel::SessionRecord::for_test(0, None).into(),
+        maknae_kernel::FactsGate::allow_as(None, None),
+        RecEmit::new(),
+        maknae_config::transport_from_section(None).unwrap(),
+        serde_json::json!({}),
+        authorizer,
+        Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
+        Arc::new("always-permit".to_string()),
+        Arc::new("US".to_string()),
+        Arc::new("ecdsa-p521-sha512".to_string()),
+        Arc::new(None),
+        maknae_kernel::unavailable_egress(),
+        Duration::from_secs(5),
+        maknae_io::DelegatedFds::new(0),
+        common::no_baseline(),
+        common::conversations(),
+        maknae_kernel::AgentAdmission::none(),
+    );
+    let size = std::mem::size_of_val(&served);
+    assert!(
+        size <= std::mem::size_of::<usize>(),
+        "the connection future is {size} bytes on its caller's stack; keep it boxed at its \
+         boundary (`Box::pin` in `handle_with_attempt_caps`)"
+    );
+}
+
+#[tokio::test]
 async fn a_permit_outside_the_home_is_served() {
     let fx = Fixture::new("outside");
     let outside_dir =
@@ -3574,6 +3607,7 @@ async fn a_second_users_tilde_grant_does_not_reach_the_enrolled_home() {
 fn routed_home_path(home: &std::path::Path, tilde: &str) -> std::path::PathBuf {
     let home = maknae_io::canonical_home(home).expect("the second home resolves");
     let call = maknae_proto::ProposedToolCall {
+        form: None,
         name: "read_file".into(),
         call_id: "c1".into(),
         arguments: maknae_proto::SecretText::from(maknae_io::Zeroizing::new(format!(

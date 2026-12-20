@@ -41,6 +41,10 @@ const PORTABLE: &[Test] = &[
         a_refusal_names_the_feature_and_the_abi,
     ),
     (
+        "an_unreadable_ruleset_path_is_escaped_in_the_refusal",
+        an_unreadable_ruleset_path_is_escaped_in_the_refusal,
+    ),
+    (
         "a_forward_plans_once_its_port_and_socket_are_checked",
         a_forward_plans_once_its_port_and_socket_are_checked,
     ),
@@ -217,6 +221,7 @@ fn spec(landlock: LandlockMode) -> RulesetSpec {
         landlock,
         forward: None,
         abi_floor: 0,
+        status: false,
     }
 }
 
@@ -365,6 +370,14 @@ fn forwarded_spec(mode: LandlockMode, listen_port: u16, socket: &str) -> Ruleset
     }
 }
 
+fn an_unreadable_ruleset_path_is_escaped_in_the_refusal() {
+    let why = spec_reason(read_spec(Path::new("/sentinel-811-absent\nruleset")));
+    assert!(
+        !why.contains('\n') && why.contains("absent\\nruleset"),
+        "{why}"
+    );
+}
+
 fn a_forward_plans_once_its_port_and_socket_are_checked() {
     for mode in [LandlockMode::Required, LandlockMode::Recorded] {
         assert_eq!(
@@ -375,16 +388,18 @@ fn a_forward_plans_once_its_port_and_socket_are_checked() {
             spec_reason(plan(&forwarded_spec(mode, 0, PROXY_SOCKET), 6)),
             "the proxy forwarder's port is 0"
         );
+        let shown = spec_reason(plan(&forwarded_spec(mode, 9798, "a\nb"), 6));
+        assert!(!shown.contains('\n') && shown.contains("a\\nb"), "{shown}");
         assert_eq!(
             spec_reason(plan(&forwarded_spec(mode, 9798, "sentinel-845.sock"), 6)),
-            "the ruleset path sentinel-845.sock is not absolute"
+            "the ruleset path \"sentinel-845.sock\" is not absolute"
         );
         assert_eq!(
             spec_reason(plan(
                 &forwarded_spec(mode, 9798, "/.maknae/../sentinel-845"),
                 6
             )),
-            "the ruleset path /.maknae/../sentinel-845 has a `.` or `..` component"
+            "the ruleset path \"/.maknae/../sentinel-845\" has a `.` or `..` component"
         );
     }
 }
@@ -424,7 +439,7 @@ fn the_forward_only_mode_takes_a_port_and_an_absolute_socket() {
     );
     assert_eq!(
         spec_reason(forward_of(&["--forward-only", "9798", "sentinel-845.sock"])),
-        "the ruleset path sentinel-845.sock is not absolute"
+        "the ruleset path \"sentinel-845.sock\" is not absolute"
     );
     assert_eq!(
         spec_reason(forward_of(&[
@@ -432,7 +447,7 @@ fn the_forward_only_mode_takes_a_port_and_an_absolute_socket() {
             "9798",
             "/.maknae/./proxy.sock"
         ])),
-        "the ruleset path /.maknae/./proxy.sock has a `.` or `..` component"
+        "the ruleset path \"/.maknae/./proxy.sock\" has a `.` or `..` component"
     );
 }
 
@@ -448,6 +463,7 @@ fn the_forwarder_reads_only_under_maknae_and_writes_nothing() {
             landlock: LandlockMode::Recorded,
             forward: None,
             abi_floor: 0,
+            status: false,
         }
     );
     assert_eq!(READY, b"ready\n");
@@ -708,7 +724,7 @@ fn a_dot_or_dot_dot_path_refuses() {
             let why = spec_reason(plan(&shape, 6));
             assert_eq!(
                 why,
-                format!("the ruleset path {path} has a `.` or `..` component")
+                format!("the ruleset path {path:?} has a `.` or `..` component")
             );
         }
     }
@@ -856,9 +872,14 @@ mod linux {
     use super::*;
     use maknae_confine::{rules, Forwarder};
     use maknae_sys::confine::*;
+    use std::os::unix::ffi::OsStringExt;
     use std::process::{Command, Output, Stdio};
 
     pub const TESTS: &[Test] = &[
+        (
+            "the_landlock_expectation_turns_a_skip_into_a_failure",
+            the_landlock_expectation_turns_a_skip_into_a_failure,
+        ),
         (
             "the_forwarder_copies_bytes_to_the_socket",
             the_forwarder_copies_bytes_to_the_socket,
@@ -912,8 +933,8 @@ mod linux {
             a_malformed_invocation_refuses_before_reading_the_ruleset,
         ),
         (
-            "the_binary_refuses_without_its_ruleset",
-            the_binary_refuses_without_its_ruleset,
+            "the_binary_reports_on_stderr_without_its_status_file",
+            the_binary_reports_on_stderr_without_its_status_file,
         ),
         (
             "each_abi_handles_only_what_it_knows",
@@ -955,8 +976,44 @@ mod linux {
         ),
         ("a_missing_tool_refuses", a_missing_tool_refuses),
         (
+            "linux_refusals_escape_a_planted_newline",
+            linux_refusals_escape_a_planted_newline,
+        ),
+        (
             "a_confined_tool_gets_the_default_sigpipe",
             a_confined_tool_gets_the_default_sigpipe,
+        ),
+        (
+            "a_refusal_writes_its_reason_to_the_status_file",
+            a_refusal_writes_its_reason_to_the_status_file,
+        ),
+        (
+            "eloop_on_the_ruleset_is_reported_in_the_status_file",
+            eloop_on_the_ruleset_is_reported_in_the_status_file,
+        ),
+        (
+            "an_unreadable_ruleset_is_reported_in_the_status_file",
+            an_unreadable_ruleset_is_reported_in_the_status_file,
+        ),
+        (
+            "the_tool_cannot_write_the_status_file_under_landlock",
+            the_tool_cannot_write_the_status_file_under_landlock,
+        ),
+        (
+            "a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off",
+            a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off,
+        ),
+        (
+            "with_the_channel_off_a_tool_that_cannot_run_refuses_on_stderr",
+            with_the_channel_off_a_tool_that_cannot_run_refuses_on_stderr,
+        ),
+        (
+            "the_forwarder_refuses_on_stderr_and_never_writes_the_status_file",
+            the_forwarder_refuses_on_stderr_and_never_writes_the_status_file,
+        ),
+        (
+            "run_reads_the_ruleset_the_container_mounts",
+            run_reads_the_ruleset_the_container_mounts,
         ),
     ];
 
@@ -1048,6 +1105,15 @@ mod linux {
                 eprintln!("{REFUSAL}{refusal}");
                 std::process::exit(i32::from(maknae_confine::REFUSED));
             }
+            "--status-child" => {
+                let code = maknae_confine::start_with(
+                    Path::new(&args[2]),
+                    Path::new(&args[3]),
+                    stage_forwarder(),
+                    args[4..].to_vec(),
+                );
+                std::process::exit(i32::from(code));
+            }
             "--probe" => {
                 let answer = probe(&args[2..]);
                 let mut out = std::io::stdout().lock();
@@ -1077,6 +1143,15 @@ mod linux {
                     .open(arg(1))
                     .and_then(|mut f| f.write_all(b"sentinel-811")),
             ),
+            "status" => {
+                let opened = errno(std::fs::OpenOptions::new().append(true).open(arg(1)));
+                let held = std::fs::read_dir("/proc/self/fd")
+                    .unwrap()
+                    .filter_map(|e| std::fs::read_link(e.unwrap().path()).ok())
+                    .filter(|l| l == Path::new(arg(1)))
+                    .count();
+                format!("open {opened} held {held}")
+            }
             "udp" => errno(std::net::UdpSocket::bind("127.0.0.1:0")),
             "connect" => errno(std::net::TcpStream::connect((
                 "127.0.0.1",
@@ -1090,21 +1165,73 @@ mod linux {
         }
     }
 
+    /// Set to an ABI, a host that cannot run a test needing at most that ABI fails it instead of
+    /// skipping it.
+    const EXPECT_LANDLOCK: &str = "MAKNAE_EXPECT_LANDLOCK";
+
     fn landlock_or_skip(test: &str, min_abi: u32) -> bool {
         let listed = std::fs::read_to_string("/sys/kernel/security/lsm")
             .map(|l| l.trim().split(',').any(|m| m == "landlock"))
             .unwrap_or(false);
-        if !listed {
-            eprintln!("skipping {test}: /sys/kernel/security/lsm does not list landlock");
-            return false;
+        let abi = match listed {
+            true => landlock_abi().unwrap(),
+            false => 0,
+        };
+        assert!(
+            !listed || abi >= 1,
+            "landlock is listed but its ABI is {abi}"
+        );
+        let expect = std::env::var(EXPECT_LANDLOCK).ok();
+        match landlock_verdict(abi, min_abi, expect.as_deref()) {
+            Ok(true) => true,
+            Ok(false) => {
+                eprintln!("skipping {test}: this host's Landlock ABI is {abi}, not {min_abi}");
+                false
+            }
+            Err(why) => panic!("{test}: {why}"),
         }
-        let abi = landlock_abi().unwrap();
-        assert!(abi >= 1, "landlock is listed but its ABI is {abi}");
-        if abi < min_abi {
-            eprintln!("skipping {test}: Landlock ABI {abi} is older than {min_abi}");
-            return false;
+    }
+
+    /// `abi` is 0 where `/sys/kernel/security/lsm` does not list landlock.
+    fn landlock_verdict(abi: u32, min_abi: u32, expect: Option<&str>) -> Result<bool, String> {
+        let expected = match expect {
+            None => 0,
+            Some(v) => v
+                .parse::<u32>()
+                .map_err(|_| format!("{EXPECT_LANDLOCK}={v:?} is not an ABI"))?,
+        };
+        match (abi >= min_abi, min_abi <= expected) {
+            (true, _) => Ok(true),
+            (false, false) => Ok(false),
+            (false, true) => Err(format!(
+                "{EXPECT_LANDLOCK}={expected} but this host's Landlock ABI is {abi}"
+            )),
         }
-        true
+    }
+
+    fn the_landlock_expectation_turns_a_skip_into_a_failure() {
+        assert_eq!(landlock_verdict(3, 1, None), Ok(true));
+        assert_eq!(landlock_verdict(0, 1, None), Ok(false));
+        assert_eq!(landlock_verdict(5, 6, None), Ok(false));
+        assert_eq!(landlock_verdict(3, 1, Some("1")), Ok(true));
+        assert_eq!(landlock_verdict(6, 6, Some("6")), Ok(true));
+        assert_eq!(landlock_verdict(5, 6, Some("1")), Ok(false));
+        assert_eq!(
+            landlock_verdict(0, 1, Some("1")),
+            Err(format!(
+                "{EXPECT_LANDLOCK}=1 but this host's Landlock ABI is 0"
+            ))
+        );
+        assert_eq!(
+            landlock_verdict(5, 6, Some("6")),
+            Err(format!(
+                "{EXPECT_LANDLOCK}=6 but this host's Landlock ABI is 5"
+            ))
+        );
+        assert_eq!(
+            landlock_verdict(3, 1, Some("yes")),
+            Err(format!("{EXPECT_LANDLOCK}=\"yes\" is not an ABI"))
+        );
     }
 
     fn me() -> PathBuf {
@@ -1353,8 +1480,8 @@ mod linux {
         let err = refused(&out);
         assert!(
             err.contains(&format!(
-                "maknae-confine: cannot reach the proxy socket {}: ",
-                up.sock.display()
+                "maknae-confine: cannot reach the proxy socket {:?}: ",
+                up.sock
             )),
             "{err}"
         );
@@ -1374,10 +1501,7 @@ mod linux {
         assert_eq!(answer(&run.out), "deyaler-548-lenitnes", "{}", run.stderr());
         up.done.join().unwrap();
         drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
-        let ended = format!(
-            "{REFUSAL}cannot reach the proxy socket {}: ",
-            up.sock.display()
-        );
+        let ended = format!("{REFUSAL}cannot reach the proxy socket {:?}: ", up.sock);
         until("the forwarder ends once the socket refuses", || {
             run.stderr().contains(&ended)
         });
@@ -1634,14 +1758,294 @@ mod linux {
         }
     }
 
-    fn the_binary_refuses_without_its_ruleset() {
+    fn the_binary_reports_on_stderr_without_its_status_file() {
         let out = Command::new(env!("CARGO_BIN_EXE_maknae-confine"))
             .args(["--", "/bin/true"])
             .output()
             .unwrap();
         let err = refused(&out);
-        assert!(err.starts_with("maknae-confine: "), "{err}");
-        assert!(err.contains("/.maknae/confine"), "{err}");
+        assert!(
+            err.starts_with("maknae-confine: ")
+                && err.contains("; the status file \"/.maknae/status\" cannot be opened: "),
+            "{err}"
+        );
+    }
+
+    struct Reported {
+        out: Output,
+        status: String,
+    }
+
+    fn reported(test: &str, ruleset: Option<RulesetSpec>, tool: &[OsString]) -> Reported {
+        let dir = scratch(&format!("{test}-status"));
+        let status = place(&dir, "status", b"", 0o600);
+        let path = match ruleset {
+            Some(mut ruleset) => {
+                ruleset.write.extend(profile_dir());
+                ruleset.status = true;
+                place(&dir, "ruleset", &cbor(&ruleset), 0o444)
+            }
+            None => dir.join("sentinel-848-absent-ruleset"),
+        };
+        let out = Command::new(me())
+            .arg("--status-child")
+            .arg(&status)
+            .arg(&path)
+            .args(tool)
+            .output()
+            .unwrap();
+        Reported {
+            out,
+            status: std::fs::read_to_string(&status).unwrap(),
+        }
+    }
+
+    fn line(reason: &str) -> String {
+        format!(
+            "{}\n",
+            maknae_proto::component::ReportText::scrub(reason.as_bytes()).as_str()
+        )
+    }
+
+    fn refused_silently(r: &Reported) {
+        assert_eq!(
+            r.out.status.code(),
+            Some(i32::from(maknae_confine::REFUSED)),
+            "{}",
+            String::from_utf8_lossy(&r.out.stderr)
+        );
+        assert!(r.out.stderr.is_empty(), "{:?}", r.out);
+        assert!(!String::from_utf8_lossy(&r.out.stdout).contains(PROBE));
+    }
+
+    fn a_refusal_writes_its_reason_to_the_status_file() {
+        let test = "a_refusal_writes_its_reason_to_the_status_file";
+        let abi = landlock_abi().unwrap();
+        let s = RulesetSpec {
+            abi_floor: u32::MAX,
+            ..spec(LandlockMode::Recorded)
+        };
+        let r = reported(test, Some(s), &os(&["--", "/bin/true"]));
+        refused_silently(&r);
+        assert_eq!(
+            r.status,
+            line(&format!(
+                "this kernel's Landlock ABI {abi} is below {}, the ABI the helper planned the launch on",
+                u32::MAX
+            ))
+        );
+        let r = reported(
+            test,
+            Some(spec(LandlockMode::Recorded)),
+            &os(&["sentinel-848"]),
+        );
+        refused_silently(&r);
+        assert_eq!(
+            r.status,
+            line("usage: maknae-confine -- <argv...> | --forward-only <port> <socket>")
+        );
+        let long = format!("/sentinel-848{}", "/l".repeat(300));
+        let r = reported(
+            test,
+            Some(spec(LandlockMode::Recorded)),
+            &os(&["--", &long]),
+        );
+        refused_silently(&r);
+        assert_eq!(
+            r.status,
+            line(&format!(
+                "cannot exec {:?}: ENOENT: No such file or directory",
+                CString::new(long.as_bytes()).unwrap()
+            ))
+        );
+        assert_eq!(r.status.len(), 513);
+    }
+
+    fn eloop_on_the_ruleset_is_reported_in_the_status_file() {
+        let test = "eloop_on_the_ruleset_is_reported_in_the_status_file";
+        if !landlock_or_skip(test, 1) {
+            return;
+        }
+        let (_dir, _target, link) = linked(test);
+        let s = RulesetSpec {
+            write: vec![link.clone()],
+            ..spec(LandlockMode::Recorded)
+        };
+        let r = reported(test, Some(s), &os(&["--", "/bin/true"]));
+        refused_silently(&r);
+        assert_eq!(
+            r.status,
+            line(&format!(
+                "the ruleset path {link:?} is or passes through a symbolic link"
+            ))
+        );
+    }
+
+    fn an_unreadable_ruleset_is_reported_in_the_status_file() {
+        let test = "an_unreadable_ruleset_is_reported_in_the_status_file";
+        let r = reported(test, None, &os(&["--", "/bin/true"]));
+        refused_silently(&r);
+        assert!(
+            r.status.starts_with("cannot read the ruleset \""),
+            "{:?}",
+            r.status
+        );
+        assert!(
+            r.status.contains("sentinel-848-absent-ruleset"),
+            "{:?}",
+            r.status
+        );
+        assert!(r.status.ends_with('\n') && r.status.lines().count() == 1);
+    }
+
+    fn the_tool_cannot_write_the_status_file_under_landlock() {
+        let test = "the_tool_cannot_write_the_status_file_under_landlock";
+        if !landlock_or_skip(test, 1) {
+            return;
+        }
+        let dir = scratch(test);
+        let status = place(&dir, "status", b"", 0o600);
+        let mut ruleset = spec(LandlockMode::Recorded);
+        ruleset.write.extend(profile_dir());
+        ruleset.status = true;
+        let path = place(&dir, "ruleset", &cbor(&ruleset), 0o444);
+        let out = Command::new(me())
+            .arg("--status-child")
+            .arg(&status)
+            .arg(&path)
+            .arg("--")
+            .arg(me())
+            .arg("--probe")
+            .arg("status")
+            .arg(&status)
+            .output()
+            .unwrap();
+        assert_eq!(
+            answer(&out),
+            format!("open errno {} held 0", nix::libc::EACCES)
+        );
+        assert_eq!(std::fs::read(&status).unwrap(), b"");
+        assert_eq!(
+            unconfined(&["status", status.to_str().unwrap()]),
+            "open ok held 0"
+        );
+    }
+
+    fn a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off() {
+        let test = "a_status_file_that_cannot_be_opened_stops_the_tool_unless_the_channel_is_off";
+        let dir = scratch(test);
+        let real = place(&dir, "real", b"", 0o600);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let absent = dir.join("absent");
+        for status in [&absent, &link] {
+            let out = Command::new(me())
+                .arg("--status-child")
+                .arg(status)
+                .arg("/sentinel-848-unread")
+                .args(["--", "/bin/true"])
+                .output()
+                .unwrap();
+            let err = refused(&out);
+            assert!(
+                err.starts_with("maknae-confine: cannot read the ruleset ")
+                    && err.contains(&format!("; the status file {status:?} cannot be opened: ")),
+                "{err}"
+            );
+            assert!(err.ends_with('\n') && err.lines().count() == 1, "{err}");
+        }
+        assert!(!absent.exists());
+        assert_eq!(std::fs::read(&real).unwrap(), b"");
+        let marker = dir.join("sentinel-848-ran");
+        let ruleset = |on: bool| {
+            let mut ruleset = spec(LandlockMode::Recorded);
+            ruleset.write.extend(profile_dir());
+            ruleset.write.push(dir.to_path_buf());
+            ruleset.status = on;
+            place(&dir, &format!("ruleset-{on}"), &cbor(&ruleset), 0o444)
+        };
+        let (on, off) = (ruleset(true), ruleset(false));
+        let touch = |status: &Path, ruleset: &Path| {
+            Command::new(me())
+                .arg("--status-child")
+                .arg(status)
+                .arg(ruleset)
+                .arg("--")
+                .arg("/bin/touch")
+                .arg(&marker)
+                .output()
+                .unwrap()
+        };
+        for status in [&absent, &link] {
+            let err = refused(&touch(status, &on));
+            assert_eq!(err.lines().count(), 1, "{err}");
+            assert!(
+                err.starts_with(&format!(
+                    "maknae-confine: cannot open the status file {status:?}: "
+                )),
+                "{err}"
+            );
+            assert!(!marker.exists(), "the tool ran without its status file");
+        }
+        let out = touch(&absent, &off);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(marker.exists());
+        assert!(!absent.exists());
+        assert_eq!(std::fs::read(&real).unwrap(), b"");
+    }
+
+    fn with_the_channel_off_a_tool_that_cannot_run_refuses_on_stderr() {
+        let test = "with_the_channel_off_a_tool_that_cannot_run_refuses_on_stderr";
+        let dir = scratch(test);
+        let absent = dir.join("absent");
+        let mut ruleset = spec(LandlockMode::Recorded);
+        ruleset.write.extend(profile_dir());
+        let off = place(&dir, "ruleset", &cbor(&ruleset), 0o444);
+        let out = Command::new(me())
+            .arg("--status-child")
+            .arg(&absent)
+            .arg(&off)
+            .args(["--", "/sentinel-848-absent-tool"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            refused(&out),
+            "maknae-confine: cannot exec \"/sentinel-848-absent-tool\": ENOENT: No such file or directory\n"
+        );
+        assert!(!absent.exists());
+    }
+
+    fn the_forwarder_refuses_on_stderr_and_never_writes_the_status_file() {
+        let test = "the_forwarder_refuses_on_stderr_and_never_writes_the_status_file";
+        let dir = scratch(test);
+        let status = place(&dir, "status", b"", 0o600);
+        let out = Command::new(me())
+            .arg("--status-child")
+            .arg(&status)
+            .arg("/sentinel-848-unread")
+            .args([maknae_confine::FORWARD_ONLY, "sentinel-848"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            refused(&out),
+            "maknae-confine: usage: maknae-confine -- <argv...> | --forward-only <port> <socket>\n"
+        );
+        assert_eq!(std::fs::read(&status).unwrap(), b"");
+    }
+
+    fn run_reads_the_ruleset_the_container_mounts() {
+        let refusal = maknae_confine::run(os(&["--", "/bin/true"])).to_string();
+        assert!(
+            refusal.starts_with(&format!(
+                "cannot read the ruleset {:?}",
+                maknae_proto::launch::confine::RULESET_PATH
+            )),
+            "{refusal}"
+        );
+        assert_eq!(
+            maknae_confine::run(os(&["sentinel-848"])).to_string(),
+            "usage: maknae-confine -- <argv...> | --forward-only <port> <socket>"
+        );
     }
 
     fn each_abi_handles_only_what_it_knows() {
@@ -1752,7 +2156,7 @@ mod linux {
         let why = spec_reason(rules(&s, 6).map(|_| ()));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        let open = format!("cannot open {}: ", inside.display());
+        let open = format!("cannot open {inside:?}: ");
         let eacces = format!("(os error {})", nix::libc::EACCES);
         assert!(
             why.starts_with(&open) && why.ends_with(&eacces),
@@ -1795,10 +2199,7 @@ mod linux {
                 let why = spec_reason(rules(&shape, abi).map(|_| ()));
                 assert_eq!(
                     why,
-                    format!(
-                        "the ruleset path {} is or passes through a symbolic link",
-                        link.display()
-                    )
+                    format!("the ruleset path {link:?} is or passes through a symbolic link")
                 );
             }
         }
@@ -1811,8 +2212,8 @@ mod linux {
         assert_eq!(
             why,
             format!(
-                "the ruleset path {} is or passes through a symbolic link",
-                link.join("sentinel-811-below").display()
+                "the ruleset path {:?} is or passes through a symbolic link",
+                link.join("sentinel-811-below")
             )
         );
         let plain = RulesetSpec {
@@ -1844,8 +2245,7 @@ mod linux {
             let err = refused(&confined(test, s, "--confine-child", &tool));
             assert!(
                 err.contains(&format!(
-                    "{REFUSAL}the ruleset path {} is or passes through a symbolic link",
-                    link.display()
+                    "{REFUSAL}the ruleset path {link:?} is or passes through a symbolic link"
                 )),
                 "{mode:?}: {err}"
             );
@@ -1958,13 +2358,78 @@ mod linux {
         );
     }
 
+    fn linux_refusals_escape_a_planted_newline() {
+        let escaped = |why: &str, name: &str| {
+            assert!(
+                !why.trim_end().contains('\n') && why.contains(name),
+                "{why}"
+            );
+        };
+
+        let unopenable = PathBuf::from(OsString::from_vec(b"/sentinel-811-open\n\0x".to_vec()));
+        let s = RulesetSpec {
+            write: vec![unopenable],
+            ..spec(LandlockMode::Recorded)
+        };
+        let why = spec_reason(rules(&s, 6).map(|_| ()));
+        assert!(why.starts_with("cannot open "), "{why}");
+        escaped(&why, "sentinel-811-open\\n");
+
+        let (dir, _target, _link) = linked("newline-link");
+        let newline_link = dir.join("ln\nk");
+        std::os::unix::fs::symlink(dir.join("target"), &newline_link).unwrap();
+        let s = RulesetSpec {
+            write: vec![newline_link],
+            ..spec(LandlockMode::Recorded)
+        };
+        let why = spec_reason(rules(&s, 6).map(|_| ()));
+        escaped(&why, "ln\\nk");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let tool = [OsString::from("/sentinel-811-absent\ntool")];
+        let out = confined(
+            "newline-exec",
+            spec(LandlockMode::Recorded),
+            "--confine-child",
+            &tool,
+        );
+        escaped(&refused(&out), "sentinel-811-absent\\ntool");
+
+        let (free, port) = loopback();
+        drop(free);
+        let mut forwarder = Command::new(env!("CARGO_BIN_EXE_maknae-confine"))
+            .arg("--forward-only")
+            .arg(port.to_string())
+            .arg("/sentinel-845-absent\nsocket")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0u8; 6];
+        forwarder
+            .stdout
+            .take()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(&ready, READY);
+        drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        // A coverage build's forwarder cannot write its profile under its own ruleset.
+        let err: Vec<_> = refused(&exited(forwarder))
+            .lines()
+            .filter(|l| !l.starts_with("LLVM Profile Error"))
+            .map(str::to_owned)
+            .collect();
+        escaped(&err.join("\n"), "sentinel-845-absent\\nsocket");
+    }
+
     fn a_missing_tool_refuses() {
         let test = "a_missing_tool_refuses";
         let tool = [OsString::from("/sentinel-811-absent-tool")];
         let out = confined(test, spec(LandlockMode::Recorded), "--confine-child", &tool);
         let err = refused(&out);
         assert!(
-            err.contains("cannot exec /sentinel-811-absent-tool"),
+            err.contains("cannot exec \"/sentinel-811-absent-tool\""),
             "{err}"
         );
     }

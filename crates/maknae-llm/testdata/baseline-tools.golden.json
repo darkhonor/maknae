@@ -155,5 +155,23 @@
         "additionalProperties": false
       }
     }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "tool_forms",
+      "description": "Lists the tools granted here, one line each, or loads one tool's forms. With no `entry`, it lists them. With an `entry`, that tool's forms are offered as functions from your next turn. A conversation loads at most 8 tools. No tools are granted here.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string",
+            "description": "The tool to load, as listed. Omit it to list the tools."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
   }
 ]

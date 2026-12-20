@@ -156,6 +156,16 @@ pub fn stat_outcome(sent: Result<WireOutcome, String>) -> StatOutcome {
     }
 }
 
+/// The `tool_forms` half: the kernel's answer, or `Unavailable` for anything else.
+pub fn forms_outcome(sent: Result<WireOutcome, String>) -> crate::plane::ToolFormsOutcome {
+    match sent {
+        Ok(WireOutcome::Payload(Payload::ToolForms(reply))) => {
+            crate::plane::ToolFormsOutcome::Reply(reply)
+        }
+        _ => crate::plane::ToolFormsOutcome::Unavailable,
+    }
+}
+
 /// A `Protected` refusal, decided before `armed` is looked at: the kernel answers it on
 /// the asked path alone, so an unarmed request renders exactly as an armed one.
 fn protected(sent: &Result<WireOutcome, String>) -> Option<ProtectedBy> {
@@ -468,6 +478,7 @@ mod tests {
         assert_eq!(
             prompt_outcome(Ok(WireOutcome::Payload(Payload::PromptReply(
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![],
                     tool_calls: vec![],
@@ -475,6 +486,7 @@ mod tests {
                 }
             )))),
             Ok(PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![],
@@ -669,6 +681,41 @@ mod tests {
                 ListOutcome::Protected(by())
             );
         }
+    }
+
+    #[test]
+    fn tool_forms_answers_only_for_the_kernels_tool_forms_payload() {
+        use crate::plane::ToolFormsOutcome;
+        use maknae_proto::forms::{ToolFormsAnswer, ToolFormsReply};
+        let reply = ToolFormsReply {
+            answer: ToolFormsAnswer::Loaded(vec!["gh__issue_list".into()]),
+            menu_bytes: 77,
+        };
+        assert_eq!(
+            forms_outcome(Ok(WireOutcome::Payload(Payload::ToolForms(reply.clone())))),
+            ToolFormsOutcome::Reply(reply)
+        );
+        assert_eq!(
+            forms_outcome(Ok(WireOutcome::Payload(Payload::ListGrant(
+                maknae_proto::ListGrant {
+                    entries: vec![],
+                    truncated: false,
+                }
+            )))),
+            ToolFormsOutcome::Unavailable
+        );
+        for sent in crate::testutil::every_refusal_after_a_list_or_stat() {
+            let shown = format!("{sent:?}");
+            assert_eq!(
+                forms_outcome(sent),
+                ToolFormsOutcome::Unavailable,
+                "{shown}"
+            );
+        }
+        assert_eq!(
+            forms_outcome(protected_frame(true)),
+            ToolFormsOutcome::Unavailable
+        );
     }
 
     #[test]

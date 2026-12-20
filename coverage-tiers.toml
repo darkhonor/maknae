@@ -74,12 +74,22 @@ files = [
   # #566: the proxy channel's net.connect decision and ticket table; a wrong arm admits a
   # connection the grant never allowed.
   "crates/maknae-kernel/src/proxy_socket.rs",
+  # #772: the component socket's admission, binding and launch.report decision; a wrong arm
+  # binds one uid's report to another's launch or admits a peer outside the helpers' domains.
+  "crates/maknae-kernel/src/component_socket.rs",
+  # #772: the signed launches a report binds to; a wrong arm binds a report to the wrong uid.
+  "crates/maknae-kernel/src/launch_ledger.rs",
+  # #767: a tool turn's launch meta, bound to the ledger; a wrong arm records one uid's launch
+  # result against another's, or sends the meta on to the deputy.
+  "crates/maknae-kernel/src/launch_meta.rs",
   # #566 part 4: the web verbs' decision and identity mint; a wrong arm hands an identity for a
   # site web.sites never named.
   "crates/maknae-kernel/src/web_verb.rs",
   # #161: fs.list's per-entry decisions, bounds and order; a wrong arm releases a
   # withheld name.
   "crates/maknae-kernel/src/listing.rs",
+  # #764: the tool menu's forms, caps and name rule; a wrong arm offers an ungranted form.
+  "crates/maknae-kernel/src/menu.rs",
   # Intake reach (#168): what a task is sealed able to reach, and the refusals.
   "crates/maknae-kernel/src/reach.rs",
   # The reload's ordering, plan choice, turn and stop, and the vocabulary given to
@@ -255,6 +265,8 @@ files = [
   # #240's own declaration; its Debug redaction is what keeps prompt content
   # and the provider key path out of operator-visible error strings.
   "crates/maknae-proto/src/egress_frame.rs",
+  # #764: the menu frame's caps, admitted at the egress frame.
+  "crates/maknae-proto/src/forms.rs",
   # #566: the proxy decision frames; the identity's construction and decode refusals and its redacting Debug are the control.
   "crates/maknae-proto/src/proxy_frame.rs",
   "crates/maknae-proto/src/conversation.rs",
@@ -275,6 +287,9 @@ files = [
   "crates/maknae-proto/src/launch.rs",
   # #806: the launch helper's protocol; a defect admits an oversized or trailing frame.
   "crates/maknae-proto/src/launch_wire.rs",
+  # #772: the component report and its scrubbed text; a defect lets unscrubbed text or an
+  # oversized frame through.
+  "crates/maknae-proto/src/component.rs",
   # #806: the launch helper's gate. Every check a signed launch passes, the seen ids, the
   # stop records and every cut; a defect runs a launch the kernel never signed, a replay, or
   # a launch a stop must cut.
@@ -282,6 +297,11 @@ files = [
   "crates/maknae-launch-gate/src/records.rs",
   # #806: the launcher interface both sides share.
   "crates/maknae-launch-gate/src/lib.rs",
+  # #772: the reporter's bounded queue and resend; a defect loses a report silently.
+  "crates/maknae-launch-gate/src/report.rs",
+  # #767: what the model is given of a launch's output, and the screen over it; a wrong arm
+  # releases output that holds a delivered credential.
+  "crates/maknae-launch-gate/src/shape.rs",
   # #240a D3-A: the PURE peer-identity decision. It is a separate file from
   # peercred.rs because that one is whole-file mutation-excluded (syscall I/O),
   # which would make a T1 tier there vacuous — zero mutants, zero missed.
@@ -742,8 +762,9 @@ files = [
   "crates/maknae-loop/src/agent.rs",
   # #771: the launch-helper interface, NoHelper, a call's stdin and file inputs and the stop
   # race (run_permitted: no launch once the stop is set, the exit raced against the stop flag
-  # every LAUNCH_STOP_POLL, stop_all when the stop wins). T2: it carries no verdict, since the
-  # helper verifies the kernel's signature; a defect leaves a launch running until its deadline.
+  # every LAUNCH_STOP_POLL, stop_all when the stop wins). T2: the helper verifies the kernel's
+  # signature, and what the model is given of the output is decided in maknae-launch-gate's
+  # shape.rs (T1); a defect here leaves a launch running until its deadline.
   # #768: an own-forge permit's token is read once and copied into each delivery slot; any
   # unplaceable permit launches nothing (an_unknown_delivery_launches_nothing).
   "crates/maknae-loop/src/launch.rs",
@@ -935,6 +956,10 @@ why = "module declarations only; the loop logic is transcript.rs (T1) and the ot
 [[t3]]
 path = "crates/maknae-loop/src/lib.rs"
 why = "#470: module declarations only, as crates/maknae-agent/src/lib.rs"
+
+[[t3]]
+path = "crates/maknae-loop/src/testutil.rs"
+why = "test-only helper shared between the launch and plane test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out a test-only item in launch.rs); it builds a fixture and decides nothing"
 
 [[t3]]
 path = "crates/maknae-loop/src/web_testing.rs"

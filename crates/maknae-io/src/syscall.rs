@@ -626,6 +626,19 @@ pub(crate) fn open_append<F: AsFd>(
     )
 }
 
+pub(crate) fn open_append_existing<F: AsFd>(dirfd: &F, name: &str) -> nix::Result<OwnedFd> {
+    nix::fcntl::openat(
+        dirfd,
+        name,
+        OFlag::O_WRONLY
+            | OFlag::O_APPEND
+            | OFlag::O_NOFOLLOW
+            | OFlag::O_NONBLOCK
+            | OFlag::O_CLOEXEC,
+        NixMode::empty(),
+    )
+}
+
 pub(crate) fn sync_data<F: AsFd>(fd: &F) -> nix::Result<()> {
     nix::unistd::fdatasync(fd)
 }

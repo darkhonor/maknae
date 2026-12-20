@@ -125,6 +125,8 @@ pub enum Dispatch {
     TaskRequested,
     /// The peer asked for its own tool catalog. No datum: the catalog is the installed snapshot's.
     ToolCatalogRequested,
+    /// A `tool_forms` listing or load; decided as `tool.catalog`, over the cited conversation.
+    ToolFormsRequested,
     /// A `board.post`, `board.read` or `board.manage`.
     BoardRequested,
     /// A `web.fetch` or `web.search`; the arm stamps the target and mints the identity.
@@ -208,6 +210,7 @@ pub fn dispatch_verb(verb: &Verb) -> Dispatch {
         | Verb::ToolInvoke { .. } => Dispatch::NoBehaviour,
         Verb::WebFetch { .. } | Verb::WebSearch { .. } => Dispatch::WebRequested,
         Verb::ToolCatalog {} => Dispatch::ToolCatalogRequested,
+        Verb::ToolForms { .. } => Dispatch::ToolFormsRequested,
         Verb::BoardPost { .. }
         | Verb::BoardRead { .. }
         | Verb::BoardManage { .. }
@@ -313,7 +316,8 @@ pub fn board_op(verb: &Verb) -> Option<&'static str> {
         | Verb::McpSamplingCreate
         | Verb::ToolInvoke { .. }
         | Verb::WebFetch { .. }
-        | Verb::WebSearch { .. } => None,
+        | Verb::WebSearch { .. }
+        | Verb::ToolForms { .. } => None,
     }
 }
 
@@ -397,7 +401,8 @@ pub fn task_op(verb: &Verb) -> Option<&'static str> {
         | Verb::McpSamplingCreate
         | Verb::ToolInvoke { .. }
         | Verb::WebFetch { .. }
-        | Verb::WebSearch { .. } => None,
+        | Verb::WebSearch { .. }
+        | Verb::ToolForms { .. } => None,
     }
 }
 
@@ -511,7 +516,7 @@ use std::time::Duration;
 pub const KERNEL_ACTIONS: [&str; 2] = ["kernel.contain", "kernel.session.terminate"];
 
 /// Actions decided on a channel of their own rather than for a `Verb`; the drift gate reads it.
-pub const CHANNEL_ACTIONS: &[&str] = &["net.connect"];
+pub const CHANNEL_ACTIONS: &[&str] = &["net.connect", "launch.report"];
 
 pub fn verb_to_action(verb: &Verb) -> &'static str {
     match verb {
@@ -593,6 +598,7 @@ pub fn verb_to_action(verb: &Verb) -> &'static str {
         Verb::ToolInvoke { .. } => "tool.invoke",
         Verb::WebFetch { .. } => "web.fetch",
         Verb::WebSearch { .. } => "web.search",
+        Verb::ToolForms { .. } => "tool.catalog",
     }
 }
 
@@ -640,17 +646,27 @@ impl TaskStamp {
     }
 }
 
+pub(crate) fn binding_kinds(
+    bound: &crate::reach::WorkBound<'_>,
+) -> std::collections::BTreeSet<String> {
+    bound
+        .bindings
+        .iter()
+        .map(|binding| match binding {
+            maknae_proto::Binding::Git(_) => maknae_config::ForgeKind::Git.as_str().to_owned(),
+        })
+        .collect()
+}
+
 pub(crate) fn stamp_work_bindings(
     resource: &mut maknae_security::Attributes,
     bound: &crate::reach::WorkBound<'_>,
 ) {
     use maknae_security::{AttrValue, GitBoundValues};
-    let mut kinds = std::collections::BTreeSet::new();
     let mut git = Vec::new();
     for binding in bound.bindings.iter().copied() {
         match binding {
             maknae_proto::Binding::Git(b) => {
-                kinds.insert(maknae_config::ForgeKind::Git.as_str().to_owned());
                 git.push(GitBoundValues {
                     server: b.server.clone(),
                     base: b.base.clone(),
@@ -662,7 +678,7 @@ pub(crate) fn stamp_work_bindings(
     }
     resource.insert(
         maknae_security::RESOURCE_BINDING_KINDS,
-        AttrValue::Set(kinds),
+        AttrValue::Set(binding_kinds(bound)),
     );
     for (key, list) in maknae_security::encode_git_bound(&git) {
         resource.insert(key, list);
@@ -3114,6 +3130,10 @@ mod tests {
                 query: maknae_proto::SecretText::new("q"),
                 conversation: None,
             },
+            Verb::ToolForms {
+                entry: Some("gh".into()),
+                conversation: None,
+            },
         ]
     }
 
@@ -3283,7 +3303,7 @@ mod tests {
         let terms: std::collections::BTreeSet<&str> =
             all_verbs().iter().map(verb_to_action).collect();
         assert_eq!(terms.len(), 66);
-        assert_eq!(all_verbs().len(), 81);
+        assert_eq!(all_verbs().len(), 82);
     }
 
     /// Two terms sharing an action string would be decided as one another —
@@ -3314,6 +3334,14 @@ mod tests {
         let (read, rest): (Vec<Verb>, Vec<Verb>) = rest
             .into_iter()
             .partition(|v| verb_to_action(v) == "board.read");
+        let (catalog, rest): (Vec<Verb>, Vec<Verb>) = rest
+            .into_iter()
+            .partition(|v| verb_to_action(v) == "tool.catalog");
+        assert_eq!(
+            names(&catalog),
+            ["ToolCatalog", "ToolForms"],
+            "only the catalog and its forms share tool.catalog"
+        );
         assert_eq!(
             names(&read),
             ["BoardRead", "BoardList"],
@@ -3378,7 +3406,7 @@ mod tests {
 
     #[test]
     fn a_channel_action_is_no_verbs_and_has_a_closed_class() {
-        assert_eq!(CHANNEL_ACTIONS, ["net.connect"]);
+        assert_eq!(CHANNEL_ACTIONS, ["net.connect", "launch.report"]);
         for a in CHANNEL_ACTIONS {
             assert!(all_verbs().iter().all(|v| verb_to_action(v) != *a), "{a}");
             assert!(!KERNEL_ACTIONS.contains(a), "{a}");

@@ -72,7 +72,7 @@ fn store_capacity() -> Arc<Semaphore> {
 static STORE_SLOTS: OnceLock<std::sync::Mutex<std::collections::HashMap<u32, Arc<Semaphore>>>> =
     OnceLock::new();
 
-fn store_slots(uid: u32) -> Arc<Semaphore> {
+pub(crate) fn store_slots(uid: u32) -> Arc<Semaphore> {
     let mut slots = STORE_SLOTS
         .get_or_init(Default::default)
         .lock()

@@ -3,6 +3,7 @@
 use crate::target::TargetError;
 use maknae_io::credential::PROXY_USER;
 use maknae_io::Zeroizing;
+use maknae_proto::component::RuntimeStep;
 use maknae_proto::{WireAttr, WireObligation};
 use maknae_security::tool_launch;
 use std::io;
@@ -27,7 +28,7 @@ pub fn check_listener(
 ) -> Result<(), TargetError> {
     match owner(SocketAddr::V4(addr)) {
         Ok(uid) if uid == proxy_uid => Ok(()),
-        _ => Err(TargetError::Runtime),
+        _ => Err(TargetError::runtime(RuntimeStep::Proxy)),
     }
 }
 
@@ -103,11 +104,11 @@ mod tests {
         assert_eq!(check_listener(at(9797), |_| Ok(977), 977), Ok(()));
         assert_eq!(
             check_listener(at(9797), |_| Ok(1000), 977),
-            Err(TargetError::Runtime)
+            Err(TargetError::runtime(RuntimeStep::Proxy))
         );
         assert_eq!(
             check_listener(at(9797), |_| Ok(0), 977),
-            Err(TargetError::Runtime)
+            Err(TargetError::runtime(RuntimeStep::Proxy))
         );
     }
 
@@ -122,7 +123,7 @@ mod tests {
         assert_eq!(check_listener(at(9797), only_9797, 977), Ok(()));
         assert_eq!(
             check_listener(at(9798), only_9797, 977),
-            Err(TargetError::Runtime)
+            Err(TargetError::runtime(RuntimeStep::Proxy))
         );
     }
 
@@ -135,7 +136,7 @@ mod tests {
             };
             assert_eq!(
                 check_listener(at(9797), owner, 977),
-                Err(TargetError::Runtime)
+                Err(TargetError::runtime(RuntimeStep::Proxy))
             );
         }
     }

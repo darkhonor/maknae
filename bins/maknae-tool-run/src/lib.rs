@@ -47,6 +47,14 @@ impl Audience {
         }
     }
 
+    /// The component socket `maknaed` hears this runner's reports on (#772).
+    pub fn component_socket(self) -> &'static str {
+        match self {
+            Audience::People => maknae_proto::component::COMPONENT_SOCKET,
+            Audience::Agents => maknae_proto::component::COMPONENT_AGENT_SOCKET,
+        }
+    }
+
     pub fn state_root(self) -> PathBuf {
         Path::new(STATE_ROOT).join(self.name())
     }
@@ -132,6 +140,14 @@ mod tests {
         assert_eq!(Audience::Agents.group(), "maknae-agents");
         assert_eq!(Audience::People.socket(), "/run/maknae-tool/run.sock");
         assert_eq!(Audience::Agents.socket(), "/run/maknae-tool/agent.sock");
+        assert_eq!(
+            Audience::People.component_socket(),
+            "/run/maknae/component.sock"
+        );
+        assert_eq!(
+            Audience::Agents.component_socket(),
+            "/run/maknae-agent/component.sock"
+        );
         assert_eq!(
             Audience::People.state_root(),
             Path::new("/var/lib/maknae-tool-run/people")

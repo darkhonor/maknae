@@ -56,7 +56,7 @@ pub fn page_request_is_acceptable(p: &PageRequest) -> bool {
 
 pub const MAX_CONTEXT_TOKENS: u64 = 16_777_216;
 pub const DEFAULT_BYTES_PER_TOKEN: u64 = 4;
-pub const PREAMBLE_ALLOWANCE_TOKENS: u64 = 3_136;
+pub const PREAMBLE_ALLOWANCE_TOKENS: u64 = 3_712;
 
 pub fn output_tokens_is_acceptable(n: u64) -> bool {
     (1..=MAX_CONTEXT_TOKENS).contains(&n)
@@ -206,12 +206,15 @@ pub struct ProposedToolCall {
     pub arguments: SecretText,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<CallRefusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<crate::forms::FormRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CallRefusal {
     ArgumentsOverBound { bytes: u64 },
+    NotOffered,
 }
 
 /// Shape-only admission for a proposed tool call. Every field is bounded: the
@@ -221,11 +224,15 @@ pub fn proposed_tool_call_is_acceptable(c: &ProposedToolCall) -> bool {
         && c.name.len() <= MAX_TOOL_CALL_NAME_BYTES
         && !c.call_id.is_empty()
         && c.call_id.len() <= MAX_TOOL_CALL_ID_BYTES
+        && c.form
+            .as_ref()
+            .is_none_or(crate::forms::form_ref_is_acceptable)
         && match c.refused {
             None => c.arguments.0.len() <= MAX_TOOL_CALL_ARGS_BYTES,
             Some(CallRefusal::ArgumentsOverBound { bytes }) => {
                 c.arguments.0.is_empty() && bytes > MAX_TOOL_CALL_ARGS_BYTES as u64
             }
+            Some(CallRefusal::NotOffered) => c.arguments.0.is_empty() && c.form.is_none(),
         }
 }
 
@@ -256,11 +263,53 @@ pub enum Turn {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning: Option<SecretText>,
     },
-    /// A tool result answering `call_id` from the preceding assistant turn.
+    /// A tool result answering `call_id` from the preceding assistant turn. `launch` is the
+    /// front end's own account of a configured launch: the kernel checks and records it, and
+    /// never sends it on.
     Tool {
         call_id: String,
         content: Vec<ContentBlock>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch: Option<LaunchResultMeta>,
     },
+}
+
+/// What the front end released of one configured launch (#767).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchResultMeta {
+    pub invocation: crate::InvocationId,
+    pub exit: MetaExit,
+    pub captured: u32,
+    pub released: u32,
+    pub cut: bool,
+    pub withheld: Withheld,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MetaExit {
+    Code(i32),
+}
+
+/// Why nothing of a launch's output reached the model; `Credential` names what matched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Withheld {
+    None,
+    Credential(Vec<String>),
+    FileCredential,
+    StatusOnly,
+}
+
+pub const MAX_WITHHELD_LABELS: usize = 16;
+pub const MAX_WITHHELD_LABEL_BYTES: usize = 32;
+
+pub fn launch_meta_is_acceptable(m: &LaunchResultMeta) -> bool {
+    match &m.withheld {
+        Withheld::Credential(labels) => {
+            labels.len() <= MAX_WITHHELD_LABELS
+                && labels.iter().all(|l| l.len() <= MAX_WITHHELD_LABEL_BYTES)
+        }
+        Withheld::None | Withheld::FileCredential | Withheld::StatusOnly => true,
+    }
 }
 
 /// Shape-only admission for one turn — every field bounded before anything
@@ -280,8 +329,15 @@ pub fn turn_is_acceptable(t: &Turn) -> bool {
                 && tool_calls.iter().all(proposed_tool_call_is_acceptable)
                 && reasoning_is_acceptable(reasoning)
         }
-        Turn::Tool { call_id, content } => {
-            !call_id.is_empty() && call_id.len() <= MAX_TOOL_CALL_ID_BYTES && !content.is_empty()
+        Turn::Tool {
+            call_id,
+            content,
+            launch,
+        } => {
+            !call_id.is_empty()
+                && call_id.len() <= MAX_TOOL_CALL_ID_BYTES
+                && !content.is_empty()
+                && launch.as_ref().is_none_or(launch_meta_is_acceptable)
         }
     }
 }
@@ -303,6 +359,12 @@ pub struct PromptReply {
     pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<SecretText>,
+    #[serde(default, skip_serializing_if = "menu_bytes_absent")]
+    pub menu_bytes: u32,
+}
+
+fn menu_bytes_absent(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -832,6 +894,14 @@ pub enum Verb {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
     },
+    /// Lists the subject's granted entries, or loads one entry's forms into the conversation's
+    /// menu (#764). Decided as `tool.catalog`.
+    ToolForms {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -897,6 +967,8 @@ pub enum Payload {
     HeldReleased(crate::ReleasePage),
     /// The requesting subject's catalog, released only on the `tool.catalog` Permit.
     ToolCatalog(ToolCatalogReply),
+    /// A `tool_forms` listing or load (#764).
+    ToolForms(crate::forms::ToolFormsReply),
     BoardPosted(crate::PostId),
     BoardPage(crate::BoardPage),
     /// A person's own board settings, after a permitted `board.manage` read or write.
@@ -1497,7 +1569,8 @@ pub fn takes_task_request_cap(verb: &Verb) -> bool {
         | Verb::BoardManage { .. }
         | Verb::BoardList { .. }
         | Verb::WebFetch { .. }
-        | Verb::WebSearch { .. } => false,
+        | Verb::WebSearch { .. }
+        | Verb::ToolForms { .. } => false,
     }
 }
 
@@ -1544,6 +1617,7 @@ pub fn class_of(verb: &Verb) -> FrameClass {
         Verb::Ping
         | Verb::Whoami
         | Verb::ToolCatalog {}
+        | Verb::ToolForms { .. }
         | Verb::AdminStatus
         | Verb::AdminConfigShow
         | Verb::AdminAuditTail
@@ -2228,6 +2302,7 @@ mod tests {
     #[test]
     fn a_reply_carries_usage_only_when_reported() {
         let r = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![],
@@ -2248,6 +2323,7 @@ mod tests {
         };
         assert_eq!(back, r);
         let none = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![],
@@ -2260,6 +2336,33 @@ mod tests {
         ))
         .unwrap();
         assert!(!bytes.windows(5).any(|w| w == b"usage"));
+    }
+
+    #[test]
+    fn a_reply_carries_menu_bytes_only_when_a_menu_rode_the_frame() {
+        let encode = |r: &PromptReply| {
+            encode_response(&Response::new(
+                PROTOCOL_VERSION,
+                RespResult::Ok(Payload::PromptReply(r.clone())),
+                None,
+            ))
+            .unwrap()
+        };
+        let mut r = PromptReply {
+            reasoning: None,
+            blocks: vec![],
+            tool_calls: vec![],
+            usage: None,
+            menu_bytes: 0,
+        };
+        assert!(!encode(&r).windows(10).any(|w| w == b"menu_bytes"));
+        r.menu_bytes = 4_242;
+        let RespResult::Ok(Payload::PromptReply(back)) =
+            decode_response(&encode(&r)).unwrap().result
+        else {
+            panic!()
+        };
+        assert_eq!(back, r);
     }
 
     #[test]
@@ -2770,6 +2873,7 @@ mod tests {
         let resp = Response::new(
             PROTOCOL_VERSION,
             RespResult::Ok(Payload::PromptReply(PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 tool_calls: vec![],
                 blocks: vec![text("hi there")],
@@ -3175,6 +3279,7 @@ mod tests {
             let r = Response::new(
                 PROTOCOL_VERSION,
                 RespResult::Ok(Payload::PromptReply(PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![ContentBlock::Text {
                         text: SecretText(zeroize::Zeroizing::new(content.clone())),
@@ -3220,6 +3325,7 @@ mod tests {
     #[test]
     fn a_proposed_tool_call_debug_redacts_its_arguments() {
         let c = ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: "call_1".into(),
             arguments: SecretText(zeroize::Zeroizing::new(
@@ -3238,6 +3344,7 @@ mod tests {
         );
         // The whole reply, as the CLI actually renders it.
         let reply = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![c],
@@ -3249,9 +3356,11 @@ mod tests {
     #[test]
     fn a_tool_call_reply_round_trips() {
         let reply = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![ProposedToolCall {
+                form: None,
                 name: "read_file".into(),
                 call_id: "call_1".into(),
                 arguments: SecretText(zeroize::Zeroizing::new("{}".into())),
@@ -3268,6 +3377,7 @@ mod tests {
     #[test]
     fn a_tool_call_over_the_arg_bound_is_refused() {
         let c = ProposedToolCall {
+            form: None,
             name: "x".into(),
             call_id: "c".into(),
             arguments: SecretText(zeroize::Zeroizing::new(
@@ -3287,6 +3397,7 @@ mod tests {
 
     fn stub(bytes: u64, args: &str) -> ProposedToolCall {
         ProposedToolCall {
+            form: None,
             name: "write_file".into(),
             call_id: "c".into(),
             arguments: SecretText(zeroize::Zeroizing::new(args.into())),
@@ -3314,8 +3425,68 @@ mod tests {
     }
 
     #[test]
+    fn a_not_offered_stub_carries_no_arguments_and_no_form_and_a_form_is_bounded() {
+        let form = crate::forms::FormRef {
+            entry: "gh".into(),
+            program: "gh".into(),
+            shape: "issue.list".into(),
+            argv: false,
+        };
+        let call = |args: &str, refused, form| ProposedToolCall {
+            name: "gh__issue_list".into(),
+            call_id: "c".into(),
+            arguments: SecretText(zeroize::Zeroizing::new(args.into())),
+            refused,
+            form,
+        };
+        let not_offered = Some(CallRefusal::NotOffered);
+        assert!(proposed_tool_call_is_acceptable(&call(
+            "",
+            not_offered,
+            None
+        )));
+        assert!(!proposed_tool_call_is_acceptable(&call(
+            "{}",
+            not_offered,
+            None
+        )));
+        assert!(!proposed_tool_call_is_acceptable(&call(
+            "",
+            not_offered,
+            Some(form.clone())
+        )));
+        assert!(proposed_tool_call_is_acceptable(&call(
+            "{}",
+            None,
+            Some(form.clone())
+        )));
+        let wide = crate::forms::FormRef {
+            shape: "s".repeat(crate::forms::FORM_REF_FIELD_MAX + 1),
+            ..form.clone()
+        };
+        assert!(!proposed_tool_call_is_acceptable(&call(
+            "{}",
+            None,
+            Some(wide)
+        )));
+        let stub = call("", not_offered, None);
+        let mut buf = Vec::new();
+        ciborium::into_writer(&stub, &mut buf).unwrap();
+        assert!(buf.windows(11).any(|w| w == b"not-offered"));
+        assert!(!buf.windows(4).any(|w| w == b"form"));
+        let back: ProposedToolCall = ciborium::from_reader(&buf[..]).unwrap();
+        assert_eq!(back, stub);
+        let formed = call("{}", None, Some(form));
+        let mut buf = Vec::new();
+        ciborium::into_writer(&formed, &mut buf).unwrap();
+        let back: ProposedToolCall = ciborium::from_reader(&buf[..]).unwrap();
+        assert_eq!(back, formed);
+    }
+
+    #[test]
     fn an_unmarked_call_encodes_without_a_refused_key_and_a_stub_round_trips() {
         let plain = ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: "c".into(),
             arguments: SecretText(zeroize::Zeroizing::new("{}".into())),
@@ -3351,6 +3522,7 @@ mod tests {
 
     fn t_call(id: &str) -> ProposedToolCall {
         ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: id.into(),
             arguments: SecretText(zeroize::Zeroizing::new("{}".into())),
@@ -3372,6 +3544,7 @@ mod tests {
             Turn::Tool {
                 call_id: "c1".into(),
                 content: vec![text("contents")],
+                launch: None,
             },
         ];
         let v = Verb::SessionPrompt {
@@ -3419,6 +3592,7 @@ mod tests {
         // Client-supplied tool calls are bounded HERE, on the prompt leg —
         // the loop is untrusted and this is the first predicate that sees them.
         let over = ProposedToolCall {
+            form: None,
             name: "x".repeat(MAX_TOOL_CALL_NAME_BYTES + 1),
             call_id: "c1".into(),
             arguments: SecretText(zeroize::Zeroizing::new("{}".into())),
@@ -3431,16 +3605,96 @@ mod tests {
         }));
         assert!(turn_is_acceptable(&Turn::Tool {
             call_id: "c1".into(),
-            content: vec![text("r")]
+            content: vec![text("r")],
+            launch: None,
         }));
         assert!(!turn_is_acceptable(&Turn::Tool {
             call_id: "".into(),
-            content: vec![text("r")]
+            content: vec![text("r")],
+            launch: None,
         }));
         assert!(!turn_is_acceptable(&Turn::Tool {
             call_id: "c".repeat(MAX_TOOL_CALL_ID_BYTES + 1),
-            content: vec![text("r")]
+            content: vec![text("r")],
+            launch: None,
         }));
+    }
+
+    fn meta(withheld: Withheld) -> LaunchResultMeta {
+        LaunchResultMeta {
+            invocation: crate::InvocationId([0x67; 16]),
+            exit: MetaExit::Code(3),
+            captured: 11,
+            released: 11,
+            cut: false,
+            withheld,
+        }
+    }
+
+    fn tool_with(launch: Option<LaunchResultMeta>) -> Turn {
+        Turn::Tool {
+            call_id: "c1".into(),
+            content: vec![text("r")],
+            launch,
+        }
+    }
+
+    #[test]
+    fn a_tool_turns_launch_meta_round_trips_and_its_absence_encodes_as_before() {
+        for withheld in [
+            Withheld::None,
+            Withheld::Credential(vec!["env".into(), "proxy-basic".into()]),
+            Withheld::FileCredential,
+            Withheld::StatusOnly,
+        ] {
+            let turn = tool_with(Some(meta(withheld)));
+            let mut buf = Vec::new();
+            ciborium::ser::into_writer(&turn, &mut buf).unwrap();
+            let back: Turn = ciborium::de::from_reader(&buf[..]).unwrap();
+            assert_eq!(back, turn);
+        }
+        #[derive(Serialize)]
+        enum Before {
+            Tool {
+                call_id: String,
+                content: Vec<ContentBlock>,
+            },
+        }
+        let mut before = Vec::new();
+        ciborium::ser::into_writer(
+            &Before::Tool {
+                call_id: "c1".into(),
+                content: vec![text("r")],
+            },
+            &mut before,
+        )
+        .unwrap();
+        let mut now = Vec::new();
+        ciborium::ser::into_writer(&tool_with(None), &mut now).unwrap();
+        assert_eq!(now, before);
+        let back: Turn = ciborium::de::from_reader(&before[..]).unwrap();
+        assert_eq!(back, tool_with(None));
+    }
+
+    #[test]
+    fn withheld_labels_are_bounded_in_admission() {
+        let labels = |n: usize, len: usize| Withheld::Credential(vec!["l".repeat(len); n]);
+        for (withheld, ok) in [
+            (labels(MAX_WITHHELD_LABELS, MAX_WITHHELD_LABEL_BYTES), true),
+            (labels(MAX_WITHHELD_LABELS + 1, 1), false),
+            (labels(1, MAX_WITHHELD_LABEL_BYTES + 1), false),
+            (Withheld::None, true),
+            (Withheld::FileCredential, true),
+            (Withheld::StatusOnly, true),
+        ] {
+            let shown = format!("{withheld:?}");
+            assert_eq!(
+                turn_is_acceptable(&tool_with(Some(meta(withheld)))),
+                ok,
+                "{shown}"
+            );
+        }
+        assert_eq!((MAX_WITHHELD_LABELS, MAX_WITHHELD_LABEL_BYTES), (16, 32));
     }
 
     #[test]
@@ -4419,6 +4673,13 @@ mod tests {
                     .unwrap(),
                     FrameClass::Attempt,
                 ),
+                (
+                    Verb::ToolForms {
+                        entry: Some("e".repeat(crate::forms::ENTRY_NAME_MAX)),
+                        conversation: Some("c".repeat(crate::MAX_CONVERSATION_ID_BYTES)),
+                    },
+                    FrameClass::Control,
+                ),
             ]
         }
 
@@ -4496,7 +4757,7 @@ mod tests {
         #[test]
         fn class_of_pins_every_verb() {
             let all = every_verb();
-            assert_eq!(all.len(), 71);
+            assert_eq!(all.len(), 72);
             let configured = Verb::ToolInvoke {
                 call: crate::ToolCall {
                     entry: "sentinel-771-tool".into(),
@@ -4667,6 +4928,7 @@ mod tests {
     #[test]
     fn reasoning_round_trips_and_its_absence_is_not_encoded() {
         let with = PromptReply {
+            menu_bytes: 0,
             blocks: one_text(),
             tool_calls: vec![],
             usage: None,

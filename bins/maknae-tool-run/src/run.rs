@@ -712,6 +712,13 @@ pub fn start(audience: Audience, trust: HostTrust) -> Result<std::convert::Infal
         locks: Arc::new(maknae_io::RamLocks::process().clone()),
         receive: maknae_io::credential::LaunchCredentials::receive,
         say: Arc::new(|line: &str| eprintln!("{line}")),
+        reporter: Some({
+            let _entered = runtime.enter();
+            Arc::new(maknae_launch_gate::report::Reporter::connect(
+                audience.component_socket().into(),
+                Arc::new(|line: &str| eprintln!("maknae-tool-run: {line}")),
+            ))
+        }),
         pre_read: crate::serve::PRE_READ_WITHIN,
     });
     let listener = listenfd::ListenFd::from_env()
@@ -1047,6 +1054,7 @@ mod tests {
                 Ok(ExecOutput {
                     code: Some(0),
                     stdout: b.to_vec(),
+                    stderr: Vec::new(),
                 })
             };
             match (
@@ -1275,6 +1283,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(125),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         });
         let launches = RecordingCgroup::new("l");
@@ -1571,6 +1580,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: body.to_vec(),
+                stderr: Vec::new(),
             })
         });
         assert_eq!(
@@ -1591,6 +1601,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: body.to_vec(),
+                stderr: Vec::new(),
             })
         });
         assert_eq!(

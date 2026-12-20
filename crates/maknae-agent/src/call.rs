@@ -48,6 +48,10 @@ pub enum ToolRequest {
         call_id: String,
         query: Zeroizing<String>,
     },
+    ToolForms {
+        call_id: String,
+        entry: Option<String>,
+    },
 }
 
 /// Redacting by hand: a derived `Debug` would print the write content and the prompt.
@@ -124,6 +128,11 @@ impl std::fmt::Debug for ToolRequest {
                 .field("call_id", call_id)
                 .field("query", &format_args!("<{} bytes>", query.len()))
                 .finish(),
+            ToolRequest::ToolForms { call_id, entry } => f
+                .debug_struct("ToolForms")
+                .field("call_id", call_id)
+                .field("entry", entry)
+                .finish(),
         }
     }
 }
@@ -131,6 +140,7 @@ impl std::fmt::Debug for ToolRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallError {
     UnknownTool(String),
+    NotOffered,
     BadArguments(String),
     ArgumentsOverBound(u64),
     EmptyPath,
@@ -183,6 +193,7 @@ enum Arg {
     Cursor(Option<String>),
     Integer(u64),
     Bool(bool),
+    Absent,
 }
 
 /// The model's arguments, one per Model or Local slot, in slot order.
@@ -230,6 +241,13 @@ impl Args {
     fn boolean(&mut self, name: &str) -> Result<bool, CallError> {
         match self.take(name) {
             Some(Arg::Bool(b)) => Ok(b),
+            _ => Err(mismatch(name)),
+        }
+    }
+    fn optional_text(&mut self, name: &str) -> Result<Option<String>, CallError> {
+        match self.take(name) {
+            Some(Arg::Text(s)) => Ok(Some(s)),
+            Some(Arg::Absent) => Ok(None),
             _ => Err(mismatch(name)),
         }
     }
@@ -319,6 +337,14 @@ fn absent<E: de::Error>(slot: &Slot) -> Result<Arg, E> {
             },
             SlotKind::Cursor,
         ) => Ok(Arg::Cursor(None)),
+        (
+            Carriage::Model {
+                required: false,
+                fallback: None,
+                ..
+            },
+            SlotKind::Text,
+        ) => Ok(Arg::Absent),
         _ => Err(E::missing_field(slot.name)),
     }
 }
@@ -428,10 +454,18 @@ fn checked_path(p: String, home: Option<&str>) -> Result<String, CallError> {
     Ok(p)
 }
 
-pub fn parse(call: &ProposedToolCall, home: Option<&str>) -> Result<ToolRequest, CallError> {
-    if let Some(maknae_proto::CallRefusal::ArgumentsOverBound { bytes }) = call.refused {
-        return Err(CallError::ArgumentsOverBound(bytes));
+fn refusal(call: &ProposedToolCall) -> Result<(), CallError> {
+    match call.refused {
+        None => Ok(()),
+        Some(maknae_proto::CallRefusal::ArgumentsOverBound { bytes }) => {
+            Err(CallError::ArgumentsOverBound(bytes))
+        }
+        Some(maknae_proto::CallRefusal::NotOffered) => Err(CallError::NotOffered),
     }
+}
+
+pub fn parse(call: &ProposedToolCall, home: Option<&str>) -> Result<ToolRequest, CallError> {
+    refusal(call)?;
     let tool = KernelTool::from_entry(&call.name)
         .ok_or_else(|| CallError::UnknownTool(call.name.clone()))?;
     let args: &str = call.arguments.expose();
@@ -503,10 +537,15 @@ pub fn parse(call: &ProposedToolCall, home: Option<&str>) -> Result<ToolRequest,
             call_id,
             query: Zeroizing::new(a.text("query")?),
         }),
+        KernelTool::ToolForms => Ok(ToolRequest::ToolForms {
+            call_id,
+            entry: a.optional_text("entry")?,
+        }),
     }
 }
 
-/// A configured tool call: the entry is the model's tool name, until #764 names it otherwise.
+/// A configured tool call, named by its form's entry, or by the model's tool name when the
+/// call carries no form.
 pub struct ConfiguredCall {
     pub call_id: String,
     pub entry: String,
@@ -696,8 +735,9 @@ impl<'de> Deserialize<'de> for ConfiguredArgs {
 /// The model's call of a configured tool: `{"program", "argv"}`, or
 /// `{"program", "shape", "slots", "binding"?}`. Never a decision: the kernel decides it.
 pub fn parse_configured(call: &ProposedToolCall) -> Result<ConfiguredCall, CallError> {
-    if let Some(maknae_proto::CallRefusal::ArgumentsOverBound { bytes }) = call.refused {
-        return Err(CallError::ArgumentsOverBound(bytes));
+    refusal(call)?;
+    if let Some(form) = &call.form {
+        return parse_form(call, form);
     }
     let args: &str = call.arguments.expose();
     require_object(args)?;
@@ -713,6 +753,85 @@ pub fn parse_configured(call: &ProposedToolCall) -> Result<ConfiguredCall, CallE
     })
 }
 
+struct FormArgs {
+    argv: Option<Vec<maknae_proto::SecretText>>,
+    slots: std::collections::BTreeMap<String, maknae_proto::SecretText>,
+    binding: Option<u64>,
+}
+
+struct FormArgsSeed(bool);
+
+impl<'de> DeserializeSeed<'de> for FormArgsSeed {
+    type Value = FormArgs;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<FormArgs, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FormArgsSeed {
+    type Value = FormArgs;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FormArgs, A::Error> {
+        let mut got = FormArgs {
+            argv: None,
+            slots: std::collections::BTreeMap::new(),
+            binding: None,
+        };
+        while let Some(name) = map.next_key::<ZeroizingString>()? {
+            let name = plain(name);
+            let taken = match (self.0, name.as_str()) {
+                (true, maknae_proto::tool::ARGV_SLOT) => {
+                    got.argv.replace(map.next_value::<Argv>()?.0).is_some()
+                }
+                (true, _) => return Err(de::Error::unknown_field(&name, &["argv"])),
+                (false, maknae_proto::forms::BINDING_FORM_SLOT) => {
+                    got.binding.replace(map.next_value()?).is_some()
+                }
+                (false, _) => {
+                    let value = secret(map.next_value::<ZeroizingString>()?);
+                    got.slots.insert(name.clone(), value).is_some()
+                }
+            };
+            if taken {
+                return Err(de::Error::custom(format_args!("duplicate field `{name}`")));
+            }
+        }
+        Ok(got)
+    }
+}
+
+/// A form call: the arguments object is the form's own slots, built back into the
+/// configured call its `FormRef` names.
+fn parse_form(
+    call: &ProposedToolCall,
+    form: &maknae_proto::forms::FormRef,
+) -> Result<ConfiguredCall, CallError> {
+    let args: &str = call.arguments.expose();
+    require_object(args)?;
+    let mut de = serde_json::Deserializer::from_str(args);
+    let parsed = FormArgsSeed(form.argv)
+        .deserialize(&mut de)
+        .and_then(|parsed| de.end().map(|()| parsed))
+        .map_err(|e| CallError::BadArguments(e.to_string()))?;
+    let form_call = match (form.argv, parsed.argv) {
+        (true, Some(argv)) => ConfiguredForm::Argv(argv),
+        (true, None) => return Err(CallError::BadArguments("missing field `argv`".into())),
+        (false, _) => ConfiguredForm::Shape {
+            shape: form.shape.clone(),
+            slots: parsed.slots,
+            binding: parsed.binding,
+        },
+    };
+    Ok(ConfiguredCall {
+        call_id: call.call_id.clone(),
+        entry: form.entry.clone(),
+        program: form.program.clone(),
+        form: form_call,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,6 +839,7 @@ mod tests {
     use zeroize::Zeroizing;
     fn call(name: &str, args: &str) -> ProposedToolCall {
         ProposedToolCall {
+            form: None,
             name: name.into(),
             call_id: "c1".into(),
             arguments: SecretText::from(Zeroizing::new(args.into())),
@@ -1566,6 +1686,157 @@ mod tests {
             parse_configured(&call("e", &at_bound)).unwrap().form,
             ConfiguredForm::Argv(t) if t.len() == maknae_proto::tool::TOOL_ARGS_MAX
         ));
+    }
+
+    fn form_call(args: &str, shape: &str, argv: bool) -> ProposedToolCall {
+        ProposedToolCall {
+            form: Some(maknae_proto::forms::FormRef {
+                entry: "gh".into(),
+                program: "gh-cli".into(),
+                shape: shape.into(),
+                argv,
+            }),
+            ..call("gh__whatever", args)
+        }
+    }
+
+    #[test]
+    fn a_form_call_is_built_from_its_form_ref_and_its_own_slots() {
+        let shaped = parse_configured(&form_call(
+            r#"{"state":"open","repo":"a/b","binding":2}"#,
+            "issue.list",
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            (&shaped.call_id[..], &shaped.entry[..], &shaped.program[..]),
+            ("c1", "gh", "gh-cli")
+        );
+        match shaped.form {
+            ConfiguredForm::Shape {
+                shape,
+                slots,
+                binding,
+            } => {
+                assert_eq!((shape.as_str(), binding), ("issue.list", Some(2)));
+                assert_eq!(
+                    slots
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.expose()))
+                        .collect::<Vec<_>>(),
+                    [("repo", "a/b"), ("state", "open")]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let bare = parse_configured(&form_call("{}", "issue.list", false)).unwrap();
+        assert!(matches!(
+            bare.form,
+            ConfiguredForm::Shape { binding: None, ref slots, .. } if slots.is_empty()
+        ));
+        let argv =
+            parse_configured(&form_call(r#"{"argv":["issue","list"]}"#, ":argv", true)).unwrap();
+        assert_eq!((&argv.entry[..], &argv.program[..]), ("gh", "gh-cli"));
+        match argv.form {
+            ConfiguredForm::Argv(tokens) => assert_eq!(
+                tokens.iter().map(|t| t.expose()).collect::<Vec<_>>(),
+                ["issue", "list"]
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_form_call_refuses_each_malformed_object() {
+        let over = serde_json::json!({
+            "argv": vec!["x"; maknae_proto::tool::TOOL_ARGS_MAX + 1],
+        })
+        .to_string();
+        let rows: Vec<(&str, bool, String)> = vec![
+            (r#"{"argv":["a"],"binding":1}"#, true, "unknown field `binding`, expected `argv` at line 1 column 23".into()),
+            ("{}", true, "missing field `argv`".into()),
+            (r#"{"argv":["a"],"argv":["b"]}"#, true, "duplicate field `argv` at line 1 column 27".into()),
+            (r#"{"argv":"a"}"#, true, "invalid type: string \"a\", expected a list of at most 64 strings at line 1 column 11".into()),
+            (&over, true, "invalid length 65, expected a list of at most 64 strings at line 1 column 269".into()),
+            (r#"{"state":1}"#, false, "invalid type: integer `1`, expected a JSON string at line 1 column 10".into()),
+            (r#"{"state":"a","state":"b"}"#, false, "duplicate field `state` at line 1 column 25".into()),
+            (r#"{"binding":1,"binding":2}"#, false, "duplicate field `binding` at line 1 column 25".into()),
+            (r#"{"binding":"1"}"#, false, "invalid type: string \"1\", expected u64 at line 1 column 14".into()),
+            (r#"{"state":"a"} x"#, false, "trailing characters at line 1 column 15".into()),
+            ("[]", false, "tool arguments must be a JSON object".into()),
+        ];
+        for (args, argv, want) in rows {
+            let shape = if argv { ":argv" } else { "issue.list" };
+            match parse_configured(&form_call(args, shape, argv)) {
+                Err(CallError::BadArguments(got)) => assert_eq!(got, want, "{args}"),
+                other => panic!("{args}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn form_arguments_that_are_not_an_object_name_what_was_expected() {
+        for argv in [true, false] {
+            let mut de = serde_json::Deserializer::from_str("[1]");
+            match FormArgsSeed(argv).deserialize(&mut de) {
+                Err(e) => assert!(e.to_string().contains("expected a JSON object"), "{e}"),
+                Ok(_) => panic!("an array is not a form's arguments"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_not_offered_call_is_refused_by_its_marker_before_any_parse() {
+        let stub = ProposedToolCall {
+            refused: Some(maknae_proto::CallRefusal::NotOffered),
+            ..call("read_file", "")
+        };
+        assert!(matches!(parse(&stub, None), Err(CallError::NotOffered)));
+        assert!(matches!(
+            parse_configured(&stub),
+            Err(CallError::NotOffered)
+        ));
+        let formed = ProposedToolCall {
+            refused: Some(maknae_proto::CallRefusal::ArgumentsOverBound { bytes: 70_000 }),
+            ..form_call("", ":argv", true)
+        };
+        assert!(matches!(
+            parse_configured(&formed),
+            Err(CallError::ArgumentsOverBound(70_000))
+        ));
+    }
+
+    #[test]
+    fn tool_forms_takes_an_optional_entry() {
+        let entry = |args: &str| match parse(&call("tool_forms", args), None) {
+            Ok(ToolRequest::ToolForms { call_id, entry }) => {
+                assert_eq!(call_id, "c1");
+                Ok(entry)
+            }
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(entry(r#"{"entry":"gh"}"#), Ok(Some("gh".into())));
+        assert_eq!(entry("{}"), Ok(None));
+        assert!(matches!(
+            entry(r#"{"entry":null}"#),
+            Err(CallError::BadArguments(_))
+        ));
+        assert!(matches!(
+            entry(r#"{"entry":7}"#),
+            Err(CallError::BadArguments(_))
+        ));
+        assert!(matches!(
+            entry(r#"{"other":"x"}"#),
+            Err(CallError::BadArguments(_))
+        ));
+        assert_eq!(
+            format!(
+                "{:?}",
+                parse(&call("tool_forms", r#"{"entry":"gh"}"#), None).unwrap()
+            ),
+            r#"ToolForms { call_id: "c1", entry: Some("gh") }"#
+        );
     }
 
     #[test]

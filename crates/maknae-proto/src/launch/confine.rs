@@ -5,6 +5,7 @@ use std::path::PathBuf;
 pub const CONFINE_PATH: &str = "/.maknae/maknae-confine";
 pub const RULESET_PATH: &str = "/.maknae/confine";
 pub const PROXY_SOCKET: &str = "/.maknae/proxy.sock";
+pub const STATUS_PATH: &str = "/.maknae/status";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LandlockMode {
@@ -29,6 +30,7 @@ pub struct RulesetSpec {
     pub landlock: LandlockMode,
     pub forward: Option<Forward>,
     pub abi_floor: u32,
+    pub status: bool,
 }
 
 #[cfg(test)]
@@ -49,6 +51,7 @@ mod tests {
                 socket: PROXY_SOCKET.into(),
             }),
             abi_floor: 4,
+            status: true,
         };
         let mut bytes = Vec::new();
         ciborium::into_writer(&spec, &mut bytes).unwrap();
@@ -57,6 +60,7 @@ mod tests {
         let none = RulesetSpec {
             forward: None,
             landlock: LandlockMode::Required,
+            status: false,
             ..spec
         };
         let mut bytes = Vec::new();

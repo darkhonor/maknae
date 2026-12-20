@@ -15,6 +15,7 @@ pub(crate) fn canned(
     _a: &maknae_deputy::handle::Admitted<'_>,
 ) -> Result<EgressFrameReply, ServeError> {
     Ok(EgressFrameReply::Reply(maknae_proto::PromptReply {
+        menu_bytes: 0,
         reasoning: None,
         blocks: vec![],
         tool_calls: vec![],
@@ -50,6 +51,7 @@ pub(crate) fn request(key: &str) -> EgressFrameRequest {
         output_tokens: None,
         output_tokens_field: None,
         web_tools: maknae_proto::WebTools::default(),
+        menu: maknae_proto::forms::MenuFrame::default(),
         sealed_key: maknae_proto::SealedKey::new(vec![7u8; maknae_proto::SEALED_KEY_MIN_BYTES])
             .unwrap(),
     }
@@ -73,6 +75,7 @@ pub(crate) fn prompt_frame() -> EgressFrame {
 
 pub(crate) fn canned_reply() -> EgressSocketReply {
     EgressSocketReply::Prompt(EgressFrameReply::Reply(maknae_proto::PromptReply {
+        menu_bytes: 0,
         reasoning: None,
         blocks: vec![],
         tool_calls: vec![],

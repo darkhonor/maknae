@@ -103,7 +103,7 @@ pub enum AuthzBasicError {
     },
     /// A `subjects:` list names no family or term in the action vocabulary.
     UnknownAction(String),
-    /// A `subjects:` list names a `kernel` or `liveness` family or term.
+    /// A `subjects:` list names a `kernel`, `liveness` or `launch` family or term.
     UngrantableAction(String),
     /// A list names `fs.stat`, which is decided as `fs.read` (#161 M15).
     DecidedAsRead(String),
@@ -173,7 +173,7 @@ impl std::fmt::Display for AuthzBasicError {
             ),
             AuthzBasicError::UngrantableAction(a) => write!(
                 f,
-                "authz subjects: `{a}` is a kernel or liveness action and no list may name it"
+                "authz subjects: `{a}` is a kernel, liveness or launch action and no list may name it"
             ),
             AuthzBasicError::DuplicateSubjectUid { uid, names: (a, b) } => write!(
                 f,
@@ -5554,7 +5554,7 @@ mod tests {
         );
         assert_eq!(
             AuthzBasicError::UngrantableAction("kernel.*".into()).to_string(),
-            "authz subjects: `kernel.*` is a kernel or liveness action and no list may name it"
+            "authz subjects: `kernel.*` is a kernel, liveness or launch action and no list may name it"
         );
     }
 

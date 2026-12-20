@@ -259,6 +259,23 @@ pub fn transport_from_section(v: Option<&Value>) -> Result<TransportConfig, Conf
     let socket_path = socket_path_of(section, "socket_path", DEFAULT_SOCKET_PATH)?;
     let agent_socket_path =
         socket_path_of(section, "agent_socket_path", DEFAULT_AGENT_SOCKET_PATH)?;
+    for (field, path) in [
+        ("socket_path", &socket_path),
+        ("agent_socket_path", &agent_socket_path),
+    ] {
+        if [
+            maknae_proto::component::COMPONENT_SOCKET,
+            maknae_proto::component::COMPONENT_AGENT_SOCKET,
+        ]
+        .iter()
+        .any(|c| path.as_path() == std::path::Path::new(c))
+        {
+            return Err(err(
+                field,
+                format!("{} is a component socket's path", path.display()),
+            ));
+        }
+    }
     if names_the_control_socket(&agent_socket_path) {
         return Err(err(
             "agent_socket_path",
@@ -708,6 +725,47 @@ mod tests {
                 assert!(why.contains("transport.agent_socket_path"), "{why}");
             }
             other => panic!("expected InvalidTransport, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_component_socket_paths_are_not_keys() {
+        for key in ["component_socket_path", "agent_component_socket_path"] {
+            let v = Value::Map(vec![(key.into(), Value::Str("/srv/m/c.sock".into()))]);
+            match transport_from_section(Some(&v)) {
+                Err(ConfigError::UnknownKey { section, key: got }) => {
+                    assert_eq!((section.as_str(), got.as_str()), ("transport", key));
+                }
+                other => panic!("{key}: expected UnknownKey, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_socket_on_a_component_sockets_path_is_refused() {
+        for (field, path) in [
+            ("socket_path", maknae_proto::component::COMPONENT_SOCKET),
+            (
+                "socket_path",
+                maknae_proto::component::COMPONENT_AGENT_SOCKET,
+            ),
+            (
+                "agent_socket_path",
+                maknae_proto::component::COMPONENT_SOCKET,
+            ),
+            (
+                "agent_socket_path",
+                maknae_proto::component::COMPONENT_AGENT_SOCKET,
+            ),
+        ] {
+            let v = Value::Map(vec![(field.to_string(), Value::Str(path.into()))]);
+            match transport_from_section(Some(&v)) {
+                Err(ConfigError::InvalidTransport(why)) => {
+                    assert!(why.contains(&format!("transport.{field}")), "{why}");
+                    assert!(why.contains("is a component socket's path"), "{why}");
+                }
+                other => panic!("{field}={path}: expected InvalidTransport, got {other:?}"),
+            }
         }
     }
 

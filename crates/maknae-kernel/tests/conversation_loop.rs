@@ -61,6 +61,7 @@ fn said(r: &PromptReply) -> Turn {
 }
 fn reply(s: &str) -> PromptReply {
     PromptReply {
+        menu_bytes: 0,
         blocks: vec![text(s)],
         tool_calls: vec![],
         usage: None,
@@ -84,6 +85,7 @@ struct Script {
     replies: Mutex<VecDeque<Result<PromptReply, maknae_kernel::EgressFailure>>>,
     sends: AtomicUsize,
     sleep: Option<Duration>,
+    menus: Mutex<Vec<maknae_proto::forms::MenuFrame>>,
 }
 impl Script {
     fn of(
@@ -107,9 +109,10 @@ impl maknae_kernel::Egress for Script {
     fn send(
         &self,
         _: &maknae_kernel::DurableEgressIntent,
-        _: maknae_kernel::EgressRequest,
+        req: maknae_kernel::EgressRequest,
     ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
         self.sends.fetch_add(1, Ordering::SeqCst);
+        self.menus.lock().unwrap().push(req.menu);
         if let Some(d) = self.sleep {
             std::thread::sleep(d);
         }
@@ -2078,4 +2081,303 @@ async fn a_second_open_leaves_the_first_conversations_scope() {
         of(&second.conversation),
         vec![kept(SITE_HOST, "sentinel-768/beta")]
     );
+}
+
+const FORMS_POLICY: &str = "schema_version: 1\npermissions:\n  allow: [\"Read(~/**)\", \"Tool(rust-build cargo build *)\"]\n  deny: []\nroles:\n  user:\n    allow: [\"session.new\", \"session.prompt\", \"tool.catalog\"]\ndestinations:\n  user:\n    allow: [\"provider:openai\"]\n";
+
+fn forms_rig(tag: &str) -> Rig {
+    let rig = catalog_rig(tag, "user", HOMELAB_TOOLS);
+    common::write_0640(&rig.fx.paths().authz, FORMS_POLICY);
+    rig
+}
+
+fn forms(entry: Option<&str>, conversation: Option<&str>) -> Verb {
+    Verb::ToolForms {
+        entry: entry.map(str::to_owned),
+        conversation: conversation.map(str::to_owned),
+    }
+}
+
+fn forms_answer(resp: &Response) -> maknae_proto::forms::ToolFormsReply {
+    match &resp.result {
+        RespResult::Ok(Payload::ToolForms(r)) => r.clone(),
+        other => panic!("expected a tool_forms answer: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn tool_forms_on_another_subjects_conversation_is_refused() {
+    let rig = forms_rig("forms-foreign");
+    rig.seed(common::open_record(FOREIGN_ID, FOREIGN_UID, "/home/other"));
+    for entry in [Some("rust-build"), None] {
+        let records = Records::new(0);
+        let resp = rig
+            .control(forms(entry, Some(FOREIGN_ID)), &records)
+            .await
+            .unwrap();
+        refused_with(&resp, ProtoErrCode::Unauthorized);
+        assert_eq!(
+            last_of(&records, "tool.catalog").outcome.reason,
+            "conversation belongs to another subject",
+            "{entry:?}"
+        );
+    }
+    assert!(rig.store().get(&id(FOREIGN_ID)).unwrap().loaded.is_empty());
+    let records = Records::new(0);
+    let resp = rig
+        .control(forms(Some("rust-build"), Some(&"a".repeat(32))), &records)
+        .await
+        .unwrap();
+    refused_with(&resp, ProtoErrCode::Unauthorized);
+    assert_eq!(
+        last_of(&records, "tool.catalog").outcome.reason,
+        "conversation not active"
+    );
+    let records = Records::new(0);
+    let resp = rig
+        .control(forms(Some("rust-build"), None), &records)
+        .await
+        .unwrap();
+    refused_with(&resp, ProtoErrCode::BadRequest);
+    assert_eq!(
+        last_of(&records, "tool.catalog").outcome.reason,
+        "tool forms fails operand pre-gate: loading needs a conversation"
+    );
+}
+
+#[tokio::test]
+async fn a_loaded_entry_rides_the_next_prompts_frame() {
+    use maknae_proto::forms::{IndexLine, ToolFormsAnswer};
+    let rig = forms_rig("forms-load");
+    let conv = rig.open().await;
+    let listed = forms_answer(
+        &rig.control(forms(None, Some(&conv)), &Records::new(0))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        listed.answer,
+        ToolFormsAnswer::Listed(vec![
+            "rust-build: Build, check, lint and test a workspace with no network. (1 form)".into()
+        ])
+    );
+    let records = Records::new(0);
+    let refused = forms_answer(
+        &rig.control(forms(Some("sentinel-764-absent"), Some(&conv)), &records)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(refused.answer, ToolFormsAnswer::NotGranted);
+    let rec = last_of(&records, "tool.catalog");
+    assert_eq!(rec.outcome.reason, "tool forms: entry not granted");
+    assert_eq!(
+        (rec.conversation.as_deref(), rec.entry.as_deref()),
+        (Some(conv.as_str()), Some("sentinel-764-absent"))
+    );
+    let records = Records::new(0);
+    let long = "e".repeat(maknae_proto::forms::ENTRY_NAME_MAX + 1);
+    let refused = forms_answer(
+        &rig.control(forms(Some(&long), Some(&conv)), &records)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(refused.answer, ToolFormsAnswer::NotGranted);
+    let rec = last_of(&records, "tool.catalog");
+    assert_eq!(
+        (rec.conversation.as_deref(), rec.entry.as_deref()),
+        (Some(conv.as_str()), None),
+        "an entry longer than any entry name is not recorded"
+    );
+    let records = Records::new(0);
+    forms_answer(
+        &rig.control(forms(None, Some(&conv)), &records)
+            .await
+            .unwrap(),
+    );
+    let rec = last_of(&records, "tool.catalog");
+    assert_eq!(
+        (rec.conversation.as_deref(), rec.entry.as_deref()),
+        (Some(conv.as_str()), None)
+    );
+    let before = rig.store().get(&id(&conv)).unwrap();
+    assert!(before.loaded.is_empty());
+    let records = Records::new(0);
+    let loaded = forms_answer(
+        &rig.control(forms(Some("rust-build"), Some(&conv)), &records)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        loaded.answer,
+        ToolFormsAnswer::Loaded(vec!["rust-build__argv".into()])
+    );
+    assert!(
+        loaded.menu_bytes > listed.menu_bytes,
+        "{loaded:?} {listed:?}"
+    );
+    let rec = last_of(&records, "tool.catalog");
+    assert_eq!(
+        (rec.outcome.result.as_str(), rec.outcome.reason.as_str()),
+        ("permit", "authorized")
+    );
+    assert_eq!(
+        (rec.conversation.as_deref(), rec.entry.as_deref()),
+        (Some(conv.as_str()), Some("rust-build"))
+    );
+    let after = rig.store().get(&id(&conv)).unwrap();
+    assert_eq!(after.loaded, ["rust-build"]);
+    assert_eq!(after.fence, before.fence + 1);
+    let eg = Script::of([Ok(reply("ok"))]);
+    delivered(&rig.ask(&conv, vec![user("a")], &eg).await);
+    let menus = eg.menus.lock().unwrap().clone();
+    assert_eq!(menus.len(), 1);
+    assert_eq!(menus[0].index, [IndexLine::Entry("rust-build".into())]);
+    assert_eq!(
+        menus[0]
+            .forms
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["rust-build__argv"]
+    );
+    assert_eq!(
+        maknae_proto::forms::menu_bytes(&menus[0]),
+        loaded.menu_bytes
+    );
+}
+
+#[tokio::test]
+async fn a_bound_entry_is_offered_only_to_a_conversation_carrying_its_binding() {
+    use maknae_proto::forms::{IndexLine, ToolFormsAnswer};
+    let rig = forms_rig("forms-bound");
+    common::write_0640(
+        &rig.fx.paths().authz,
+        &FORMS_POLICY.replace(
+            "\"Tool(rust-build cargo build *)\"",
+            "\"Tool(rust-build cargo build *)\", \"Tool(github-read gh:pr.view)\"",
+        ),
+    );
+    let bare = rig.open().await;
+    let bound = opened_view(
+        &rig.open_scoped(
+            vec![want(SITE_HOST, "sentinel-768/alpha")],
+            vec![],
+            &Records::new(0),
+        )
+        .await,
+    )
+    .conversation
+    .as_str()
+    .to_owned();
+    let listed = |conv: &str| {
+        let conv = conv.to_owned();
+        let rig = &rig;
+        async move {
+            forms_answer(
+                &rig.control(forms(None, Some(&conv)), &Records::new(0))
+                    .await
+                    .unwrap(),
+            )
+        }
+    };
+    let rust_build =
+        "rust-build: Build, check, lint and test a workspace with no network. (1 form)".to_owned();
+    assert_eq!(
+        listed(&bare).await.answer,
+        ToolFormsAnswer::Listed(vec![rust_build.clone()])
+    );
+    let ToolFormsAnswer::Listed(lines) = listed(&bound).await.answer else {
+        panic!("a listing")
+    };
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with("github-read: "), "{lines:?}");
+    assert_eq!(lines[1], rust_build);
+
+    let records = Records::new(0);
+    let refused = forms_answer(
+        &rig.control(forms(Some("github-read"), Some(&bare)), &records)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(refused.answer, ToolFormsAnswer::Unbound);
+    assert_eq!(
+        last_of(&records, "tool.catalog").outcome.reason,
+        "tool forms: entry needs a binding the work does not carry"
+    );
+    assert!(rig.store().get(&id(&bare)).unwrap().loaded.is_empty());
+    let loaded = forms_answer(
+        &rig.control(forms(Some("github-read"), Some(&bound)), &Records::new(0))
+            .await
+            .unwrap(),
+    );
+    let ToolFormsAnswer::Loaded(offered) = &loaded.answer else {
+        panic!("github-read loads: {loaded:?}")
+    };
+    assert!(!offered.is_empty());
+
+    let eg = Script::of([Ok(reply("one")), Ok(reply("two"))]);
+    let first = delivered(&rig.ask(&bare, vec![user("a")], &eg).await);
+    let second = delivered(&rig.ask(&bound, vec![user("a")], &eg).await);
+    let menus = eg.menus.lock().unwrap().clone();
+    assert_eq!(menus.len(), 2);
+    assert_eq!(menus[0].index, [IndexLine::Entry("rust-build".into())]);
+    assert!(menus[0].forms.is_empty(), "{:?}", menus[0]);
+    assert_eq!(
+        menus[1].index,
+        [
+            IndexLine::Entry("github-read".into()),
+            IndexLine::Entry("rust-build".into())
+        ]
+    );
+    assert_eq!(
+        menus[1]
+            .forms
+            .iter()
+            .map(|f| f.name.clone())
+            .collect::<Vec<_>>(),
+        *offered
+    );
+    assert_eq!(first.menu_bytes, maknae_proto::forms::menu_bytes(&menus[0]));
+    assert_eq!(second.menu_bytes, loaded.menu_bytes);
+}
+
+#[tokio::test]
+async fn a_prompt_reply_reports_the_size_of_the_menu_its_frame_carried() {
+    let rig = forms_rig("forms-meter");
+    let conv = rig.open().await;
+    let forged = |s: &str| PromptReply {
+        menu_bytes: 7_777,
+        ..reply(s)
+    };
+    let eg = Script::of([Ok(forged("one")), Ok(forged("two")), Ok(forged("three"))]);
+    let first = delivered(&rig.ask(&conv, vec![user("a")], &eg).await);
+    forms_answer(
+        &rig.control(forms(Some("rust-build"), Some(&conv)), &Records::new(0))
+            .await
+            .unwrap(),
+    );
+    let turns = vec![user("a"), said(&first), user("b")];
+    let second = delivered(&rig.ask(&conv, turns.clone(), &eg).await);
+    common::write_0640(
+        &rig.fx.paths().authz,
+        &FORMS_POLICY.replace(", \"Tool(rust-build cargo build *)\"", ""),
+    );
+    let mut turns = turns;
+    turns.extend([said(&second), user("c")]);
+    let third = delivered(&rig.ask(&conv, turns, &eg).await);
+    let menus = eg.menus.lock().unwrap().clone();
+    assert_eq!(menus.len(), 3);
+    assert!(
+        !menus[0].is_empty() && menus[0].forms.is_empty(),
+        "{:?}",
+        menus[0]
+    );
+    assert_eq!(menus[1].forms.len(), 1);
+    assert!(menus[2].is_empty(), "{:?}", menus[2]);
+    let sizes = [first.menu_bytes, second.menu_bytes, third.menu_bytes];
+    for (got, menu) in sizes.iter().zip(&menus) {
+        assert_eq!(*got, maknae_proto::forms::menu_bytes(menu));
+    }
+    assert!(sizes[1] > sizes[0] && sizes[0] > 1, "{sizes:?}");
+    assert_eq!(sizes[2], 0);
 }

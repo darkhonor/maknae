@@ -28,7 +28,9 @@ impl<'a> From<&'a Turn> for TurnRef<'a> {
                 content,
                 tool_calls,
             },
-            Turn::Tool { call_id, content } => TurnRef::Tool { call_id, content },
+            Turn::Tool {
+                call_id, content, ..
+            } => TurnRef::Tool { call_id, content },
         }
     }
 }
@@ -252,6 +254,7 @@ mod tests {
         Turn::Tool {
             call_id: id.into(),
             content: vec![text(s)],
+            launch: None,
         }
     }
     fn assistant(s: &str) -> Turn {
@@ -263,6 +266,7 @@ mod tests {
     }
     fn call(name: &str, id: &str) -> ProposedToolCall {
         ProposedToolCall {
+            form: None,
             name: name.into(),
             call_id: id.into(),
             arguments: SecretText::from(Zeroizing::new("{}".into())),
@@ -277,6 +281,7 @@ mod tests {
     }
     fn reply(s: &str) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             blocks: vec![text(s)],
             tool_calls: vec![call("read_file", "c1")],
             usage: None,
@@ -384,6 +389,68 @@ mod tests {
         assert_ne!(
             reply_digest(&r).unwrap(),
             reply_digest(&reply("other")).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_three_turn_transcript_echoes_the_form_name_every_time() {
+        let form = maknae_proto::forms::FormRef {
+            entry: "gh".into(),
+            program: "gh".into(),
+            shape: "issue.list".into(),
+            argv: false,
+        };
+        let formed = |id: &str| PromptReply {
+            menu_bytes: 0,
+            blocks: vec![],
+            tool_calls: vec![ProposedToolCall {
+                form: Some(form.clone()),
+                ..call("gh__issue_list", id)
+            }],
+            usage: None,
+            reasoning: None,
+        };
+        let load = PromptReply {
+            tool_calls: vec![call("tool_forms", "c1")],
+            ..formed("c1")
+        };
+        let i = id('0');
+        let mut t = Transcript::new("c", "q");
+        let mut head = advance(&ChainHead::genesis(&i), t.turns()).unwrap();
+        let mut held = t.turns().len() as u64;
+        for (r, cid) in [(load, "c1"), (formed("c2"), "c2"), (formed("c3"), "c3")] {
+            let bound = reply_digest(&r).unwrap();
+            t.push_assistant(&r);
+            t.push_tool_result(cid, "result");
+            assert_eq!(
+                extends(&head, held, &i, Some(&bound), t.turns()).unwrap(),
+                Extends::Advance { new: 2 }
+            );
+            head = advance(&ChainHead::genesis(&i), t.turns()).unwrap();
+            held = t.turns().len() as u64;
+        }
+        let echoed: Vec<_> = t
+            .turns()
+            .iter()
+            .filter_map(|turn| match turn {
+                Turn::Assistant { tool_calls, .. } => Some(tool_calls[0].clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            echoed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["tool_forms", "gh__issue_list", "gh__issue_list"]
+        );
+        assert_eq!(echoed[0].form, None);
+        assert_eq!(echoed[1].form.as_ref(), Some(&form));
+        assert_eq!(echoed[2].form.as_ref(), Some(&form));
+        let bare = PromptReply {
+            tool_calls: vec![call("gh__issue_list", "c2")],
+            ..formed("c2")
+        };
+        assert_ne!(
+            reply_digest(&formed("c2")).unwrap(),
+            reply_digest(&bare).unwrap()
         );
     }
 
@@ -545,6 +612,7 @@ mod tests {
             "e267a98a75dda40cc0e3f6629ae073cdfefa8afdcacfd1991c8f907a18e5ebe3"
         );
         let empty = PromptReply {
+            menu_bytes: 0,
             blocks: vec![],
             tool_calls: vec![],
             usage: None,

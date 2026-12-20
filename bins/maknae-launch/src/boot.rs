@@ -397,6 +397,14 @@ pub fn runner_socket(is_agent: bool) -> &'static Path {
     })
 }
 
+/// The component socket `maknaed` hears this helper's reports on (#772).
+pub fn component_socket(is_agent: bool) -> &'static Path {
+    Path::new(match is_agent {
+        true => maknae_proto::component::COMPONENT_AGENT_SOCKET,
+        false => maknae_proto::component::COMPONENT_SOCKET,
+    })
+}
+
 pub async fn prepare(
     site: &LaunchFile,
     runtime_path: &Path,
@@ -1426,7 +1434,7 @@ mod tests {
             image_store: Path::new(STORE),
             pause: pause(),
             euid: HELPER_UID,
-            user_namespaces: userns_open(),
+            user_namespaces: Path::new(NO_USERNS),
             runner_socket: Path::new(NO_RUNNER),
         }
     }
@@ -1518,6 +1526,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         });
 
@@ -1597,6 +1606,7 @@ mod tests {
                     true => Ok(ExecOutput {
                         code: Some(125),
                         stdout: Vec::new(),
+                        stderr: Vec::new(),
                     }),
                     false => Err(io::Error::other("sentinel-807-spawn")),
                 },
@@ -1649,6 +1659,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         });
         let proc = RecordingProc::default().with_live_pause();
@@ -1683,6 +1694,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         });
         let before = tokio::time::Instant::now();
@@ -1731,6 +1743,7 @@ mod tests {
                 Ok(ExecOutput {
                     code: Some(if again { 0 } else { 125 }),
                     stdout: Vec::new(),
+                    stderr: Vec::new(),
                 })
             })
         };
@@ -1754,6 +1767,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(125),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         });
         let warnings = sweep(
@@ -1789,6 +1803,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: Vec::new(),
+                stderr: Vec::new(),
             })
         })
         .delayed(RM_TIMEOUT + std::time::Duration::from_secs(1));
@@ -1914,6 +1929,7 @@ mod tests {
                 Ok(ExecOutput {
                     code: Some(0),
                     stdout: b.to_vec(),
+                    stderr: Vec::new(),
                 })
             };
             match (
@@ -1962,6 +1978,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_start_up_sets_cgroups_probes_checks_then_sweeps() {
+        let ns = userns("63229\n");
         let (_t, dir, anchor) = runtime();
         let launches = dead_helper(&dir);
         std::fs::remove_file(launches.join("planted")).unwrap();
@@ -1979,7 +1996,7 @@ mod tests {
             &launch_site(true, &dir),
             &dir,
             &anchor,
-            host(&exec, &own, &dir, &shortnames),
+            host(ns.path(), &exec, &own, &dir, &shortnames),
         )
         .await
         .unwrap();
@@ -2045,7 +2062,7 @@ mod tests {
             &anchor,
             Host {
                 proc: &failing,
-                ..host(&exec, &own, &dir, &shortnames)
+                ..host(ns.path(), &exec, &own, &dir, &shortnames)
             },
         )
         .await
@@ -2065,6 +2082,7 @@ mod tests {
     }
 
     fn host<'a>(
+        user_namespaces: &'a Path,
         exec: &'a RecordingExec,
         own: &'a RecordingCgroup,
         keys_from: &'a Path,
@@ -2082,24 +2100,44 @@ mod tests {
                 .oci_runtime_path
                 .with_file_name("catatonit")])),
             euid: HELPER_UID,
-            user_namespaces: userns_open(),
+            user_namespaces,
             runner_socket: Path::new(NO_RUNNER),
         }
     }
 
     const HELPER_UID: u32 = 1001;
     const NO_RUNNER: &str = "/nonexistent-845/run.sock";
+    const NO_USERNS: &str = "/nonexistent-845/max_user_namespaces";
 
-    fn userns(body: &str) -> &'static Path {
-        let t = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-        let path = t.path().join("max_user_namespaces");
-        std::fs::write(&path, body).unwrap();
-        Box::leak(path.into_boxed_path())
+    struct UserNs {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
     }
 
-    fn userns_open() -> &'static Path {
-        static OPEN: std::sync::OnceLock<&'static Path> = std::sync::OnceLock::new();
-        OPEN.get_or_init(|| userns("63229\n"))
+    impl UserNs {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    fn userns(body: &str) -> UserNs {
+        userns_in(&std::env::temp_dir(), body)
+    }
+
+    fn userns_in(root: &Path, body: &str) -> UserNs {
+        let dir = tempfile::Builder::new().tempdir_in(root).unwrap();
+        let path = dir.path().join("max_user_namespaces");
+        std::fs::write(&path, body).unwrap();
+        UserNs { _dir: dir, path }
+    }
+
+    #[test]
+    fn the_userns_fixture_leaves_nothing_in_its_root() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = userns_in(root.path(), "63229\n");
+        assert_eq!(std::fs::read_to_string(fixture.path()).unwrap(), "63229\n");
+        drop(fixture);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
     fn rootful(site: LaunchFile) -> LaunchFile {
@@ -2124,6 +2162,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_helper_running_as_root_refuses_in_both_modes() {
+        let ns = userns("63229\n");
         let (_t, dir, anchor) = runtime();
         let launches = dead_helper(&dir);
         let runner = dir.join("run.sock");
@@ -2138,7 +2177,7 @@ mod tests {
                 Host {
                     euid: 0,
                     runner_socket: &runner,
-                    ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                    ..host(ns.path(), &exec, &own, &dir, Path::new("/nonexistent"))
                 },
             )
             .await
@@ -2154,12 +2193,11 @@ mod tests {
 
     #[tokio::test]
     async fn rootless_prepare_on_a_host_without_user_namespaces_refuses_before_any_exec() {
+        let ns = userns("63229\n");
         let (_t, dir, anchor) = runtime();
         let launches = dead_helper(&dir);
-        for limit in [
-            userns("0\n"),
-            Path::new("/nonexistent-845/max_user_namespaces"),
-        ] {
+        let zero = userns("0\n");
+        for limit in [zero.path(), Path::new(NO_USERNS)] {
             let exec = never();
             let own = RecordingCgroup::new(UNIT);
             let refused = prepare(
@@ -2168,7 +2206,7 @@ mod tests {
                 &anchor,
                 Host {
                     user_namespaces: limit,
-                    ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                    ..host(ns.path(), &exec, &own, &dir, Path::new("/nonexistent"))
                 },
             )
             .await
@@ -2195,14 +2233,14 @@ mod tests {
             &dir,
             &anchor,
             Host {
-                user_namespaces: unreadable,
-                ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                user_namespaces: unreadable.path(),
+                ..host(ns.path(), &exec, &own, &dir, Path::new("/nonexistent"))
             },
         )
         .await
         .unwrap_err();
         assert!(
-            matches!(&refused, BootError::Runtime(RuntimeRefusal::Probe(why)) if why.contains(&unreadable.display().to_string())),
+            matches!(&refused, BootError::Runtime(RuntimeRefusal::Probe(why)) if why.contains(&unreadable.path().display().to_string())),
             "{refused}"
         );
         untouched(&exec, &own, &dir, &launches);
@@ -2210,6 +2248,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rootless_helper_whose_unit_may_swap_never_starts() {
+        let ns = userns("63229\n");
         let (_t, dir, anchor) = runtime();
         let launches = dead_helper(&dir);
         for (shown, fails) in [("max", false), ("1073741824", false), ("", true)] {
@@ -2223,7 +2262,7 @@ mod tests {
                 &launch_site(false, &dir),
                 &dir,
                 &anchor,
-                host(&exec, &own, &dir, Path::new("/nonexistent")),
+                host(ns.path(), &exec, &own, &dir, Path::new("/nonexistent")),
             )
             .await
             .unwrap_err();
@@ -2245,6 +2284,8 @@ mod tests {
 
     #[tokio::test]
     async fn rootful_prepare_runs_no_podman() {
+        let zero_ns = userns("0\n");
+        let ns = userns("63229\n");
         let (_t, dir, anchor) = runtime();
         let launches = dead_helper(&dir);
         let runner = dir.join("run.sock");
@@ -2263,10 +2304,10 @@ mod tests {
             &dir,
             &anchor,
             Host {
-                user_namespaces: userns("0\n"),
+                user_namespaces: zero_ns.path(),
                 runner_socket: &runner,
                 pause: &[],
-                ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                ..host(ns.path(), &exec, &own, &dir, Path::new("/nonexistent"))
             },
         )
         .await
@@ -2284,6 +2325,7 @@ mod tests {
     #[tokio::test]
     async fn a_rootful_start_warns_for_each_check_turned_off() {
         use crate::podman::runtime::Warning;
+        let ns = userns("63229\n");
         let (_t, dir, anchor) = runtime();
         let launches = dead_helper(&dir);
         let runner = dir.join("run.sock");
@@ -2309,7 +2351,7 @@ mod tests {
                 &anchor,
                 Host {
                     runner_socket: &runner,
-                    ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                    ..host(ns.path(), &exec, &own, &dir, Path::new("/nonexistent"))
                 },
             )
             .await
@@ -2331,6 +2373,7 @@ mod tests {
 
     #[tokio::test]
     async fn rootful_prepare_refuses_when_the_runner_socket_is_missing() {
+        let ns = userns("63229\n");
         let (_t, dir, anchor) = runtime();
         let launches = dead_helper(&dir);
         let runner = dir.join("run.sock");
@@ -2348,7 +2391,7 @@ mod tests {
                 &anchor,
                 Host {
                     runner_socket: at,
-                    ..host(&exec, &own, &dir, Path::new("/nonexistent"))
+                    ..host(ns.path(), &exec, &own, &dir, Path::new("/nonexistent"))
                 },
             )
             .await
@@ -2373,12 +2416,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn each_channel_reports_on_its_own_component_socket() {
+        assert_eq!(
+            component_socket(false),
+            Path::new("/run/maknae/component.sock")
+        );
+        assert_eq!(
+            component_socket(true),
+            Path::new("/run/maknae-agent/component.sock")
+        );
+    }
+
     fn pause() -> &'static [PathBuf] {
         Box::leak(Box::new([std::env::current_exe().unwrap()]))
     }
 
     #[tokio::test]
     async fn a_start_up_rule_refuses_before_the_sweep() {
+        let ns = userns("63229\n");
         let (_t, dir, anchor) = runtime();
         let launches = dead_helper(&dir);
         let absent = Path::new("/nonexistent-807");
@@ -2388,7 +2444,7 @@ mod tests {
             &launch_site(false, &dir),
             &dir,
             &anchor,
-            host(&old, &own, &dir, absent),
+            host(ns.path(), &old, &own, &dir, absent),
         )
         .await
         .unwrap_err();
@@ -2406,7 +2462,7 @@ mod tests {
             &launch_site(false, &dir),
             &dir,
             &anchor,
-            host(&none, &own, &dir, absent),
+            host(ns.path(), &none, &own, &dir, absent),
         )
         .await
         .unwrap_err();
@@ -2417,7 +2473,7 @@ mod tests {
 
         let untrusted = runtime_answer(VERSION);
         let site = launch_site(false, &dir);
-        let planted_host = host(&untrusted, &own, &dir, absent);
+        let planted_host = host(ns.path(), &untrusted, &own, &dir, absent);
         let loose = dir.join("rt/podman");
         std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o775)).unwrap();
         let refused = prepare(&site, &dir, &anchor, planted_host)
@@ -2438,9 +2494,14 @@ mod tests {
             },
             ..launch_site(false, &dir)
         };
-        let refused = prepare(&conmon, &dir, &anchor, host(&untrusted, &own, &dir, absent))
-            .await
-            .unwrap_err();
+        let refused = prepare(
+            &conmon,
+            &dir,
+            &anchor,
+            host(ns.path(), &untrusted, &own, &dir, absent),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(
                 &refused,
@@ -2461,9 +2522,14 @@ mod tests {
             },
             ..launch_site(false, &dir)
         };
-        let refused = prepare(&keyed, &dir, &anchor, host(&good, &own, &dir, absent))
-            .await
-            .unwrap_err();
+        let refused = prepare(
+            &keyed,
+            &dir,
+            &anchor,
+            host(ns.path(), &good, &own, &dir, absent),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(
             refused,
             BootError::Runtime(RuntimeRefusal::KeyFile(..))
@@ -2477,7 +2543,7 @@ mod tests {
             &launch_site(false, &dir),
             &dir,
             &anchor,
-            host(&good, &own, &dir, &shortnames),
+            host(ns.path(), &good, &own, &dir, &shortnames),
         )
         .await
         .unwrap_err();
@@ -2495,6 +2561,7 @@ mod tests {
             Ok(ExecOutput {
                 code: Some(0),
                 stdout: stdout.to_vec(),
+                stderr: Vec::new(),
             })
         });
         let sbom_off_with_a_cosign_key = LaunchFile {
@@ -2512,7 +2579,7 @@ mod tests {
             &sbom_off_with_a_cosign_key,
             &dir,
             &anchor,
-            host(&old_cosign, &own, &dir, absent),
+            host(ns.path(), &old_cosign, &own, &dir, absent),
         )
         .await
         .unwrap_err();
@@ -2529,7 +2596,7 @@ mod tests {
             &launch_site(false, &dir),
             &dir,
             &anchor,
-            host(&unmapped, &own, &dir, absent),
+            host(ns.path(), &unmapped, &own, &dir, absent),
         )
         .await
         .unwrap_err();
@@ -2552,7 +2619,7 @@ mod tests {
             &anchor,
             Host {
                 pause: &[],
-                ..host(&paused, &own, &dir, absent)
+                ..host(ns.path(), &paused, &own, &dir, absent)
             },
         )
         .await
@@ -2572,7 +2639,7 @@ mod tests {
             &launch_site(false, &dir),
             &dir,
             &anchor,
-            host(&good, &broken, &dir, absent),
+            host(ns.path(), &good, &broken, &dir, absent),
         )
         .await
         .unwrap_err();

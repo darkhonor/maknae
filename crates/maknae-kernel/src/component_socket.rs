@@ -1,0 +1,1245 @@
+//! The component socket (#772): a launch helper or the root runner reports why a launch it
+//! accepted did not start. Each report is bound to a launch the kernel signed, decided as the
+//! channel action `launch.report` on that launch's own subject, recorded, and acknowledged. A
+//! report informs the audit and nothing acts on it.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use maknae_audit_append::{AuditEmit, AuditError, LaunchReportAudit, SessionIds};
+use maknae_proto::component::{
+    ComponentEvent, ComponentReply, ComponentReport, NotStartedCause, Resource,
+};
+use maknae_proto::launch_wire::{decode_frame, encode_frame, frame_len};
+use maknae_proto::InvocationId;
+use maknae_security::{
+    combine, finalize, Action, Attributes, Context, Decision, Request, RuleCitation,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+use crate::blocking_guard::{admit_blocking, BlockingBreaker};
+use crate::handler::{Stamp, CHANNEL_ACTIONS};
+use crate::launch_ledger::{Entry, LaunchLedger};
+use crate::proxy_identity::GrantStamp;
+use crate::workspace::DecidesPinned;
+
+pub(crate) const ACTION: &str = CHANNEL_ACTIONS[1];
+pub(crate) const RUNNER_DOMAIN: &str = "maknae_tool_run_t";
+pub(crate) const HELPER_DOMAINS: [&str; 2] = ["maknae_launch_t", "maknae_launch_user_t"];
+/// The (invocation, cause) pairs remembered for de-duplication.
+pub(crate) const SEEN_MAX: usize = 16_384;
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
+/// How long a reporter's connection may sit with no report before it is closed.
+pub(crate) const IDLE: Duration = Duration::from_secs(60);
+
+/// Who reported: the root runner, or a helper running as its uid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Peer {
+    Runner,
+    Helper(u32),
+}
+
+impl Peer {
+    fn as_str(self) -> &'static str {
+        match self {
+            Peer::Runner => "runner",
+            Peer::Helper(_) => "helper",
+        }
+    }
+}
+
+/// `context` is the peer's SELinux context, `None` where SELinux is off. A uid-0 peer is the
+/// runner; with SELinux on, the runner must be in its domain and a helper in one of theirs.
+pub(crate) fn admit(uid: u32, context: std::io::Result<Option<String>>) -> Result<Peer, String> {
+    let context = context.map_err(|e| format!("its SELinux context cannot be read: {e}"))?;
+    let peer = match uid {
+        0 => Peer::Runner,
+        uid => Peer::Helper(uid),
+    };
+    let Some(context) = context else {
+        return Ok(peer);
+    };
+    let domain = context.split(':').nth(2).unwrap_or_default();
+    let admitted = match peer {
+        Peer::Runner => domain == RUNNER_DOMAIN,
+        Peer::Helper(_) => HELPER_DOMAINS.contains(&domain),
+    };
+    match admitted {
+        true => Ok(peer),
+        false => Err(format!(
+            "uid {uid} in {context:?} is not a launch helper or the runner"
+        )),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Binding {
+    Bound(Entry),
+    Unbound,
+    Foreign(u32),
+}
+
+/// The runner may report any held launch; a helper only its own uid's.
+pub(crate) fn bind(peer: Peer, held: Option<Entry>) -> Binding {
+    match (peer, held) {
+        (_, None) => Binding::Unbound,
+        (Peer::Runner, Some(entry)) => Binding::Bound(entry),
+        (Peer::Helper(uid), Some(entry)) if entry.uid == uid => Binding::Bound(entry),
+        (Peer::Helper(_), Some(entry)) => Binding::Foreign(entry.uid),
+    }
+}
+
+/// The `launch.report` request: the subject, stamp and lane the launch was decided on, never
+/// anything the reporting peer says of itself.
+pub(crate) fn report_request(entry: &Entry) -> Request {
+    let stamp = match &entry.stamp {
+        GrantStamp::Client => Stamp::Client,
+        GrantStamp::Agent { agent, task } => Stamp::Agent {
+            agent,
+            task: task.as_ref(),
+        },
+    };
+    Request {
+        subject: crate::handler::stamp_subject(entry.uid, None, &stamp),
+        resource: maknae_security::Resource(Attributes::new()),
+        action: Action(ACTION.into()),
+        context: Context(crate::handler::lane_context(entry.lane)),
+    }
+}
+
+/// One record of a report: its launch block and the outcome it is recorded with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Recorded {
+    pub(crate) audit: LaunchReportAudit,
+    pub(crate) result: &'static str,
+    pub(crate) reason: String,
+    pub(crate) posture: &'static str,
+    pub(crate) role: Option<&'static str>,
+    pub(crate) rule: Option<RuleCitation>,
+    pub(crate) conversation: Option<String>,
+    seen: Option<SeenKey>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Record(Box<Recorded>),
+    Repeat,
+}
+
+pub(crate) const ANOTHER_UIDS: &str = "launch.report: the launch is another uid's";
+pub(crate) const UNBOUND: &str = "launch.report: the launch is not held; recorded unbound";
+const UNDECIDABLE: &str = "launch.report: the decision could not be made";
+
+/// A permit holds only when every obligation it carries is discharged, as for `net.connect`.
+fn outcome_of(decision: Decision) -> (&'static str, String, &'static str) {
+    match decision {
+        Decision::Deny { reason } => ("deny", reason, "unauthorized"),
+        Decision::Permit { obligations } => match crate::handler::discharge_plan(&obligations) {
+            Ok(()) => ("permit", "authorized".to_owned(), "authorized"),
+            Err(u) => (
+                "deny",
+                format!("unhonorable obligation: {}", u.0),
+                "unauthorized",
+            ),
+        },
+    }
+}
+
+/// A report's dedup key: its invocation, cause kind and peer kind, so one peer's report never
+/// suppresses another's.
+type SeenKey = (InvocationId, &'static str, &'static str);
+
+fn audit_of(peer: Peer, report: &ComponentReport) -> (SeenKey, LaunchReportAudit) {
+    let Resource::Launch(invocation) = report.resource;
+    let ComponentEvent::LaunchNotStarted { code, cause } = &report.body;
+    let (step, text) = match cause {
+        NotStartedCause::Confine { reason } => (None, reason.as_str()),
+        NotStartedCause::Runtime { step, stderr } => {
+            (Some(step.as_str().to_owned()), stderr.as_str())
+        }
+    };
+    let audit = LaunchReportAudit {
+        invocation: invocation.to_hex(),
+        seq: report.seq,
+        peer: peer.as_str().into(),
+        code: code.as_str().into(),
+        cause: cause.kind().into(),
+        step,
+        text: text.into(),
+        bound: false,
+        decided: false,
+        launch_uid: None,
+    };
+    ((invocation, cause.kind(), peer.as_str()), audit)
+}
+
+#[derive(Default)]
+struct Seen {
+    keys: HashSet<SeenKey>,
+    order: VecDeque<SeenKey>,
+}
+
+impl Seen {
+    fn mark(&mut self, key: SeenKey) {
+        if self.keys.insert(key) {
+            self.order.push_back(key);
+        }
+        if self.order.len() > SEEN_MAX {
+            if let Some(oldest) = self.order.pop_front() {
+                self.keys.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// The seen pairs are added and removed whole under one lock hold, so a holder that panicked
+/// leaves the set valid and the lock is recovered.
+pub(crate) struct ComponentChannel<P> {
+    authorizer: Arc<P>,
+    ledger: Arc<LaunchLedger>,
+    seen: Mutex<Seen>,
+    repeats: AtomicU64,
+    refused: AtomicU64,
+    decide_timeout: Duration,
+    deciding: tokio::sync::Mutex<BlockingBreaker>,
+}
+
+impl<P: DecidesPinned + Send + Sync + 'static> ComponentChannel<P> {
+    pub(crate) fn new(
+        authorizer: Arc<P>,
+        ledger: Arc<LaunchLedger>,
+        decide_timeout: Duration,
+    ) -> Self {
+        Self {
+            authorizer,
+            ledger,
+            seen: Mutex::default(),
+            repeats: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            decide_timeout,
+            deciding: tokio::sync::Mutex::default(),
+        }
+    }
+
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts a repeat and returns its journal line at each power of two.
+    fn count_repeat(&self) -> Option<String> {
+        let n = self.repeats.fetch_add(1, Ordering::Relaxed) + 1;
+        n.is_power_of_two()
+            .then(|| format!("maknaed: component: {n} repeated reports dropped"))
+    }
+
+    /// Counts a refused peer and returns its journal line at each power of two.
+    pub(crate) fn count_refused(&self, why: &str) -> Option<String> {
+        let n = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
+        n.is_power_of_two()
+            .then(|| format!("maknaed: component: {n} peers refused; the latest: {why}"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn repeats(&self) -> u64 {
+        self.repeats.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn answer(
+        &self,
+        peer: Peer,
+        report: &ComponentReport,
+        now: SystemTime,
+    ) -> Answer {
+        let (key, mut audit) = audit_of(peer, report);
+        let invocation = key.0;
+        let entry = match bind(peer, self.ledger.lookup(&invocation, now)) {
+            Binding::Foreign(owner) => {
+                audit.launch_uid = Some(owner);
+                return Answer::Record(Box::new(Recorded {
+                    audit,
+                    result: "deny",
+                    reason: ANOTHER_UIDS.into(),
+                    posture: "unauthorized",
+                    role: None,
+                    rule: None,
+                    conversation: None,
+                    seen: None,
+                }));
+            }
+            _ if self.seen().keys.contains(&key) => return Answer::Repeat,
+            Binding::Unbound => {
+                return Answer::Record(Box::new(Recorded {
+                    audit,
+                    result: "recorded",
+                    reason: UNBOUND.into(),
+                    posture: "unbound",
+                    role: None,
+                    rule: None,
+                    conversation: None,
+                    seen: Some(key),
+                }));
+            }
+            Binding::Bound(entry) => entry,
+        };
+        audit.bound = true;
+        audit.launch_uid = Some(entry.uid);
+        let conversation = entry.conversation.clone();
+        let authorizer = Arc::clone(&self.authorizer);
+        let req = report_request(&entry);
+        let decided = admit_blocking(
+            &self.deciding,
+            self.decide_timeout,
+            "component report decision",
+            move || authorizer.with_pinned(|pinned| pinned.decide(&req)),
+        )
+        .await;
+        let Ok(decided) = decided else {
+            return Answer::Record(Box::new(Recorded {
+                audit,
+                result: "deny",
+                reason: UNDECIDABLE.into(),
+                posture: "unavailable",
+                role: None,
+                rule: None,
+                conversation,
+                seen: None,
+            }));
+        };
+        audit.decided = true;
+        let (result, reason, posture) = outcome_of(finalize(combine(vec![decided.verdict])));
+        Answer::Record(Box::new(Recorded {
+            audit,
+            result,
+            reason,
+            posture,
+            role: decided.role,
+            rule: decided.rule,
+            conversation,
+            seen: Some(key),
+        }))
+    }
+
+    /// Appends the record; only a durable one marks its pair seen. A repeat is counted.
+    pub(crate) async fn settle<E: AuditEmit + Send + Sync>(
+        &self,
+        answer: Answer,
+        trail: &ComponentTrail<E>,
+        peer_uid: u32,
+    ) -> Result<(), AuditError> {
+        let recorded = match answer {
+            Answer::Repeat => {
+                if let Some(line) = self.count_repeat() {
+                    eprintln!("{line}");
+                }
+                return Ok(());
+            }
+            Answer::Record(recorded) => recorded,
+        };
+        trail.record(&recorded, peer_uid).await?;
+        if let Some(key) = recorded.seen {
+            self.seen().mark(key);
+        }
+        Ok(())
+    }
+}
+
+/// Where a component's records go, and what they say of the socket.
+pub(crate) struct ComponentTrail<E> {
+    pub(crate) emit: Arc<E>,
+    pub(crate) host: String,
+    pub(crate) socket: String,
+    pub(crate) au3_1: serde_json::Value,
+    pub(crate) session_ids: Arc<SessionIds>,
+    pub(crate) append_bound: Duration,
+}
+
+impl<E: AuditEmit + Send + Sync> ComponentTrail<E> {
+    async fn record(&self, recorded: &Recorded, peer_uid: u32) -> Result<(), AuditError> {
+        let seq = maknae_audit_append::Seq::new();
+        let mut rec = crate::run::request_outcome_record(
+            &self.host,
+            &self.socket,
+            peer_uid,
+            None,
+            None,
+            recorded.role,
+            recorded.rule.as_ref(),
+            self.session_ids.next_session(),
+            seq.next(),
+            (ACTION, Some(&recorded.audit.invocation), None),
+            (recorded.result, &recorded.reason, recorded.posture),
+            &self.au3_1,
+        );
+        rec.conversation = recorded.conversation.clone();
+        rec.launch = Some(Box::new(recorded.audit.clone()));
+        self.emit.emit_within(&rec, self.append_bound).await
+    }
+}
+
+/// The connection's peer: its uid, and its SELinux context or `None` where SELinux is off.
+pub(crate) type PeerOf = Arc<
+    dyn Fn(&UnixStream) -> std::io::Result<(u32, std::io::Result<Option<String>>)> + Send + Sync,
+>;
+
+pub(crate) fn peer_of_socket() -> PeerOf {
+    Arc::new(|stream| {
+        let uid = maknae_io::peercred::capture(stream)?.uid;
+        Ok((uid, maknae_io::peer_identity::peer_security_context(stream)))
+    })
+}
+
+/// How long a connection may sit between reports, and how long one frame may take.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bounds {
+    pub(crate) idle: Duration,
+    pub(crate) io: Duration,
+}
+
+async fn read_report(stream: &mut UnixStream, bounds: Bounds) -> Option<ComponentReport> {
+    let mut prefix = [0u8; 4];
+    tokio::time::timeout(bounds.idle, stream.read_exact(&mut prefix))
+        .await
+        .ok()?
+        .ok()?;
+    let len = frame_len::<ComponentReport>(prefix).ok()?;
+    let mut frame = vec![0u8; 4 + len];
+    frame[..4].copy_from_slice(&prefix);
+    tokio::time::timeout(bounds.io, stream.read_exact(&mut frame[4..]))
+        .await
+        .ok()?
+        .ok()?;
+    decode_frame::<ComponentReport>(&frame).ok()
+}
+
+async fn write_reply(
+    stream: &mut UnixStream,
+    reply: &ComponentReply,
+    bound: Duration,
+) -> Option<()> {
+    let frame = encode_frame(reply).ok()?;
+    tokio::time::timeout(bound, stream.write_all(&frame))
+        .await
+        .ok()?
+        .ok()
+}
+
+/// One connection: closed unread unless its peer is admitted, then reports until it closes, is
+/// idle past `bounds.idle`, sends a malformed frame, or a record cannot be appended. Each
+/// recorded report is answered `Received` through the highest seq seen on the connection.
+pub(crate) async fn serve_connection<P, E>(
+    mut stream: UnixStream,
+    channel: &ComponentChannel<P>,
+    trail: &ComponentTrail<E>,
+    peer_of: &PeerOf,
+    bounds: Bounds,
+) where
+    P: DecidesPinned + Send + Sync + 'static,
+    E: AuditEmit + Send + Sync,
+{
+    let Ok((uid, context)) = peer_of(&stream) else {
+        return;
+    };
+    let peer = match admit(uid, context) {
+        Ok(peer) => peer,
+        Err(why) => {
+            if let Some(line) = channel.count_refused(&why) {
+                eprintln!("{line}");
+            }
+            return;
+        }
+    };
+    let mut through = 0;
+    while let Some(report) = read_report(&mut stream, bounds).await {
+        let seq = report.seq;
+        let answer = channel.answer(peer, &report, SystemTime::now()).await;
+        if let Err(e) = channel.settle(answer, trail, uid).await {
+            eprintln!("maknaed: AUDIT WRITE FAILED on a component report: {e}");
+            return;
+        }
+        through = through.max(seq);
+        let reply = ComponentReply::Received { through };
+        if write_reply(&mut stream, &reply, bounds.io).await.is_none() {
+            return;
+        }
+    }
+}
+
+/// Serves `listener` until the task is aborted, at most `capacity` connections at once.
+pub(crate) async fn serve_component<P, E>(
+    listener: tokio::net::UnixListener,
+    channel: Arc<ComponentChannel<P>>,
+    trail: Arc<ComponentTrail<E>>,
+    peer_of: PeerOf,
+    bounds: Bounds,
+    capacity: usize,
+) where
+    P: DecidesPinned + Send + Sync + 'static,
+    E: AuditEmit + Send + Sync + 'static,
+{
+    let permits = Arc::new(tokio::sync::Semaphore::new(capacity));
+    loop {
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            return;
+        };
+        let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(ACCEPT_BACKOFF).await;
+            continue;
+        };
+        let (channel, trail, peer_of) = (
+            Arc::clone(&channel),
+            Arc::clone(&trail),
+            Arc::clone(&peer_of),
+        );
+        tokio::spawn(async move {
+            serve_connection(stream, &channel, &trail, &peer_of, bounds).await;
+            drop(permit);
+        });
+    }
+}
+
+pub(crate) fn not_bound(path: &std::path::Path, why: &str) -> String {
+    format!(
+        "maknaed: the component socket {:?} is not bound: {why}; launch helpers' reports are not received",
+        path
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures::{shipped_composition_with, DirGuard};
+    use maknae_audit_append::AuditRecord;
+    use maknae_authz_basic::HermeticAuthorizer;
+    use maknae_proto::component::{ReportText, RuntimeStep};
+    use maknae_proto::launch_wire::LaunchRefusalCode;
+    use maknae_security::Lane;
+    use std::time::UNIX_EPOCH;
+
+    type Pdp = crate::composition::Composition<HermeticAuthorizer>;
+
+    const USER_BINDINGS: &str = "schema_version: 1\nbindings:\n  user: [\"nobody\"]\n";
+    const SENTINEL: &[u8] = b"sentinel-848-cause";
+    const HOBI_UID: u32 = 2001;
+
+    fn nobody() -> u32 {
+        nix::unistd::User::from_name("nobody")
+            .unwrap()
+            .expect("the nobody account exists on every supported host")
+            .uid
+            .as_raw()
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn inv(n: u8) -> InvocationId {
+        InvocationId([n; 16])
+    }
+
+    fn entry(uid: u32, stamp: GrantStamp) -> Entry {
+        Entry {
+            uid,
+            conversation: Some("sentinel-848-conversation".into()),
+            deadline: at(2_000),
+            stamp,
+            lane: Lane::Local,
+        }
+    }
+
+    fn confine(seq: u64, invocation: InvocationId) -> ComponentReport {
+        ComponentReport {
+            seq,
+            resource: Resource::Launch(invocation),
+            body: ComponentEvent::LaunchNotStarted {
+                code: LaunchRefusalCode::Confine,
+                cause: NotStartedCause::Confine {
+                    reason: ReportText::scrub(SENTINEL),
+                },
+            },
+        }
+    }
+
+    fn runtime(seq: u64, invocation: InvocationId) -> ComponentReport {
+        ComponentReport {
+            seq,
+            resource: Resource::Launch(invocation),
+            body: ComponentEvent::LaunchNotStarted {
+                code: LaunchRefusalCode::Runtime,
+                cause: NotStartedCause::Runtime {
+                    step: RuntimeStep::Create,
+                    stderr: ReportText::from_tail(SENTINEL),
+                },
+            },
+        }
+    }
+
+    struct Fixture {
+        _guard: DirGuard,
+        ledger: Arc<LaunchLedger>,
+        channel: ComponentChannel<Pdp>,
+    }
+
+    fn fixture() -> Fixture {
+        let (guard, pdp) = shipped_composition_with("", Some(USER_BINDINGS));
+        let ledger = Arc::new(LaunchLedger::default());
+        let channel =
+            ComponentChannel::new(Arc::new(pdp), Arc::clone(&ledger), Duration::from_secs(5));
+        Fixture {
+            _guard: guard,
+            ledger,
+            channel,
+        }
+    }
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<AuditRecord>>);
+
+    impl AuditEmit for Recorder {
+        fn emit(
+            &self,
+            rec: &AuditRecord,
+        ) -> impl std::future::Future<Output = Result<(), AuditError>> + Send {
+            self.0.lock().unwrap().push(rec.clone());
+            async { Ok(()) }
+        }
+    }
+
+    struct Refuses;
+
+    impl AuditEmit for Refuses {
+        async fn emit(&self, _: &AuditRecord) -> Result<(), AuditError> {
+            Err(AuditError::WritePrimary("full".into()))
+        }
+    }
+
+    fn trail<E>(emit: E) -> ComponentTrail<E> {
+        ComponentTrail {
+            emit: Arc::new(emit),
+            host: "host-848".into(),
+            socket: "/run/maknae/component.sock".into(),
+            au3_1: serde_json::json!({}),
+            session_ids: Arc::new(SessionIds::new()),
+            append_bound: Duration::from_secs(5),
+        }
+    }
+
+    fn records(t: &ComponentTrail<Recorder>) -> Vec<AuditRecord> {
+        t.emit.0.lock().unwrap().clone()
+    }
+
+    fn recorded(a: Answer) -> Recorded {
+        match a {
+            Answer::Record(r) => *r,
+            Answer::Repeat => panic!("a repeat"),
+        }
+    }
+
+    async fn answered(f: &Fixture, peer: Peer, report: &ComponentReport) -> Recorded {
+        recorded(f.channel.answer(peer, report, at(1_000)).await)
+    }
+
+    #[test]
+    fn admission_takes_the_runner_at_uid_0_and_a_helper_at_its_own_uid() {
+        assert_eq!(admit(0, Ok(None)), Ok(Peer::Runner));
+        assert_eq!(admit(1001, Ok(None)), Ok(Peer::Helper(1001)));
+        let ctx = |t: &str| Ok(Some(format!("system_u:system_r:{t}:s0")));
+        assert_eq!(admit(0, ctx("maknae_tool_run_t")), Ok(Peer::Runner));
+        assert_eq!(admit(1001, ctx("maknae_launch_t")), Ok(Peer::Helper(1001)));
+        assert_eq!(
+            admit(1001, ctx("maknae_launch_user_t")),
+            Ok(Peer::Helper(1001))
+        );
+        assert_eq!(RUNNER_DOMAIN, "maknae_tool_run_t");
+        assert_eq!(HELPER_DOMAINS, ["maknae_launch_t", "maknae_launch_user_t"]);
+    }
+
+    #[test]
+    fn a_peer_in_the_wrong_selinux_domain_is_refused() {
+        let ctx = |t: &str| Ok(Some(format!("system_u:system_r:{t}:s0")));
+        for (uid, t) in [
+            (0, "maknae_launch_t"),
+            (0, "unconfined_t"),
+            (1001, "maknae_tool_run_t"),
+            (1001, "maknae_tool_t"),
+            (1001, "unconfined_t"),
+        ] {
+            let why = admit(uid, ctx(t)).unwrap_err();
+            assert!(why.contains(t), "{why}");
+        }
+        assert!(admit(1001, Ok(Some("maknae_launch_t".into()))).is_err());
+        let why = admit(0, Err(std::io::Error::other("sentinel-848-peersec"))).unwrap_err();
+        assert!(why.contains("sentinel-848-peersec"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_peer_refused_admission_is_answered_and_recorded_with_nothing() {
+        let f = fixture();
+        f.ledger
+            .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
+        let t = trail(Recorder::default());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let peer_of: PeerOf =
+            Arc::new(|_| Ok((0, Ok(Some("system_u:system_r:maknae_tool_t:s0".to_owned())))));
+        ours.write_all(&encode_frame(&confine(1, inv(1))).unwrap())
+            .await
+            .unwrap();
+        serve_connection(theirs, &f.channel, &t, &peer_of, bounds()).await;
+        assert!(drained(&mut ours).await.is_empty());
+        assert!(records(&t).is_empty());
+    }
+
+    #[test]
+    fn binding_follows_the_ledger_and_the_peer() {
+        let e = entry(1001, GrantStamp::Client);
+        assert_eq!(bind(Peer::Runner, None), Binding::Unbound);
+        assert_eq!(bind(Peer::Helper(1001), None), Binding::Unbound);
+        assert_eq!(
+            bind(Peer::Runner, Some(e.clone())),
+            Binding::Bound(e.clone())
+        );
+        assert_eq!(
+            bind(Peer::Helper(1001), Some(e.clone())),
+            Binding::Bound(e.clone())
+        );
+        assert_eq!(bind(Peer::Helper(1002), Some(e)), Binding::Foreign(1001));
+    }
+
+    #[test]
+    fn the_request_is_the_launchs_own_subject_and_lane() {
+        let mut e = entry(4242, GrantStamp::Client);
+        e.lane = Lane::Remote;
+        let r = report_request(&e);
+        assert_eq!(r.action.0, "launch.report");
+        assert_eq!(ACTION, "launch.report");
+        assert_eq!(
+            r.subject.0.get("uid"),
+            Some(&maknae_security::AttrValue::Int(4242))
+        );
+        assert_eq!(
+            r.subject.0.str(maknae_security::SUBJECT_CHANNEL),
+            Some(maknae_security::CHANNEL_CLIENT)
+        );
+        assert_eq!(r.subject.0.str(maknae_security::SUBJECT_PLANE), None);
+        assert_eq!(
+            r.context.0.str(maknae_security::CONTEXT_DAC_LANE),
+            Some("remote")
+        );
+        let agent = maknae_config::AgentId::parse("hobi").unwrap();
+        let r = report_request(&entry(HOBI_UID, GrantStamp::Agent { agent, task: None }));
+        assert_eq!(
+            r.subject.0.str(maknae_security::SUBJECT_CHANNEL),
+            Some(maknae_security::CHANNEL_AGENT)
+        );
+        assert_eq!(
+            r.subject.0.str(maknae_security::SUBJECT_AGENT),
+            Some("hobi")
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_report_is_decided_through_the_composition() {
+        let f = fixture();
+        f.ledger
+            .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
+        f.ledger
+            .insert(inv(2), entry(4242, GrantStamp::Client), at(1_000));
+        let permitted = answered(&f, Peer::Helper(nobody()), &confine(1, inv(1))).await;
+        assert_eq!(
+            (permitted.result, permitted.posture),
+            ("permit", "authorized")
+        );
+        assert_eq!(permitted.role, Some("user"));
+        assert!(permitted.audit.bound && permitted.audit.decided);
+        assert_eq!(permitted.audit.launch_uid, Some(nobody()));
+        assert_eq!(
+            permitted.conversation.as_deref(),
+            Some("sentinel-848-conversation")
+        );
+        let denied = answered(&f, Peer::Runner, &confine(2, inv(2))).await;
+        assert_eq!((denied.result, denied.posture), ("deny", "unauthorized"));
+        assert!(denied.audit.bound && denied.audit.decided);
+        assert_eq!(
+            denied.audit.text, "sentinel-848-cause",
+            "a Deny still records the cause"
+        );
+        assert_eq!(denied.role, None);
+    }
+
+    #[tokio::test]
+    async fn a_report_that_cannot_be_decided_is_denied_unavailable_and_not_seen() {
+        let f = fixture();
+        f.ledger
+            .insert(inv(5), entry(nobody(), GrantStamp::Client), at(1_000));
+        for _ in 0..crate::blocking_guard::BLOCKING_BREAKER_MAX_IN_FLIGHT {
+            f.channel
+                .deciding
+                .lock()
+                .await
+                .begin_attempt_at(std::time::Instant::now());
+        }
+        for seq in [1, 2] {
+            let r = answered(&f, Peer::Helper(nobody()), &confine(seq, inv(5))).await;
+            assert_eq!(
+                (r.result, r.reason.as_str(), r.posture),
+                ("deny", UNDECIDABLE, "unavailable"),
+                "{r:?}"
+            );
+            assert!(r.audit.bound && !r.audit.decided);
+            assert_eq!(r.audit.launch_uid, Some(nobody()));
+            assert_eq!((r.role, r.rule), (None, None));
+            assert_eq!(r.conversation.as_deref(), Some("sentinel-848-conversation"));
+            assert_eq!(r.seen, None, "an undecided report is answered again");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_socket_peer_is_this_process() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let (uid, context) = peer_of_socket()(&ours).unwrap();
+        assert_eq!(uid, nix::unistd::geteuid().as_raw());
+        assert_eq!(
+            context.unwrap(),
+            maknae_io::peer_identity::peer_security_context(&ours).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_report_from_an_agents_helper_is_decided_with_the_stored_stamp() {
+        let f = fixture();
+        let agent = maknae_config::AgentId::parse("hobi").unwrap();
+        f.ledger.insert(
+            inv(3),
+            entry(HOBI_UID, GrantStamp::Agent { agent, task: None }),
+            at(1_000),
+        );
+        let r = answered(&f, Peer::Helper(HOBI_UID), &runtime(1, inv(3))).await;
+        assert_eq!((r.result, r.posture), ("permit", "authorized"), "{r:?}");
+        assert_eq!(r.role, Some("user"));
+        f.ledger
+            .insert(inv(4), entry(HOBI_UID, GrantStamp::Client), at(1_000));
+        let off = answered(&f, Peer::Helper(HOBI_UID), &runtime(1, inv(4))).await;
+        assert_eq!(off.result, "deny", "{off:?}");
+    }
+
+    #[tokio::test]
+    async fn a_report_about_another_uids_launch_is_refused_and_audited() {
+        let f = fixture();
+        f.ledger
+            .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
+        let t = trail(Recorder::default());
+        let forged = f
+            .channel
+            .answer(Peer::Helper(4242), &confine(1, inv(1)), at(1_000))
+            .await;
+        let r = match &forged {
+            Answer::Record(r) => r.clone(),
+            Answer::Repeat => panic!("a repeat"),
+        };
+        assert_eq!((r.result, r.reason.as_str()), ("deny", ANOTHER_UIDS));
+        assert!(r.audit.bound.eq(&false) && !r.audit.decided);
+        assert_eq!(r.audit.launch_uid, Some(nobody()));
+        f.channel.settle(forged, &t, 4242).await.unwrap();
+        let real = f
+            .channel
+            .answer(Peer::Helper(nobody()), &confine(2, inv(1)), at(1_000))
+            .await;
+        assert!(
+            matches!(&real, Answer::Record(r) if r.result == "permit"),
+            "a forged report never suppresses the real one: {real:?}"
+        );
+        let rec = &records(&t)[0];
+        assert_eq!(rec.source.uid, 4242);
+        assert_eq!(rec.action, "launch.report");
+        assert_eq!(rec.outcome.result, "deny");
+        assert_eq!(rec.launch.as_ref().unwrap().peer, "helper");
+    }
+
+    #[tokio::test]
+    async fn a_report_for_an_unknown_invocation_is_recorded_unbound_and_undecided() {
+        let f = fixture();
+        let t = trail(Recorder::default());
+        let a = f
+            .channel
+            .answer(Peer::Helper(nobody()), &runtime(9, inv(7)), at(1_000))
+            .await;
+        f.channel.settle(a, &t, nobody()).await.unwrap();
+        let rec = &records(&t)[0];
+        assert_eq!(rec.outcome.result, "recorded");
+        assert_eq!(rec.outcome.reason, UNBOUND);
+        assert_eq!(rec.outcome.posture, "unbound");
+        assert_eq!(rec.conversation, None);
+        let launch = rec.launch.as_ref().unwrap();
+        assert!(!launch.bound && !launch.decided);
+        assert_eq!(launch.launch_uid, None);
+        assert_eq!(launch.invocation, inv(7).to_hex());
+        assert_eq!(launch.seq, 9);
+        assert_eq!(launch.code, "runtime");
+        assert_eq!(launch.cause, "runtime");
+        assert_eq!(launch.step.as_deref(), Some("create"));
+        assert_eq!(launch.text, "sentinel-848-cause");
+    }
+
+    #[tokio::test]
+    async fn a_report_after_a_restart_is_recorded_unbound() {
+        let before = fixture();
+        before
+            .ledger
+            .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
+        let r = answered(&before, Peer::Runner, &confine(1, inv(1))).await;
+        assert!(r.audit.bound);
+        let after = fixture();
+        let r = answered(&after, Peer::Runner, &confine(1, inv(1))).await;
+        assert_eq!((r.result, r.reason.as_str()), ("recorded", UNBOUND));
+        assert!(!r.audit.bound && !r.audit.decided);
+        let expired = fixture();
+        expired
+            .ledger
+            .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
+        let r = recorded(
+            expired
+                .channel
+                .answer(Peer::Runner, &confine(1, inv(1)), at(2_600))
+                .await,
+        );
+        assert!(!r.audit.bound);
+    }
+
+    #[tokio::test]
+    async fn a_repeat_from_the_same_peer_is_dropped_and_counted() {
+        let f = fixture();
+        f.ledger
+            .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
+        let t = trail(Recorder::default());
+        for (peer, report) in [
+            (Peer::Helper(nobody()), confine(1, inv(1))),
+            (Peer::Helper(nobody()), confine(2, inv(1))),
+            (Peer::Helper(nobody()), runtime(3, inv(1))),
+            (Peer::Runner, runtime(1, inv(2))),
+            (Peer::Runner, runtime(2, inv(2))),
+        ] {
+            let a = f.channel.answer(peer, &report, at(1_000)).await;
+            f.channel.settle(a, &t, 0).await.unwrap();
+        }
+        assert_eq!(records(&t).len(), 3);
+        assert_eq!(f.channel.repeats(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_helpers_report_never_suppresses_the_runners() {
+        let f = fixture();
+        f.ledger
+            .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
+        let t = trail(Recorder::default());
+        for (peer, report) in [
+            (Peer::Helper(nobody()), runtime(1, inv(1))),
+            (Peer::Runner, runtime(1, inv(1))),
+            (Peer::Runner, runtime(2, inv(1))),
+            (Peer::Helper(nobody()), runtime(2, inv(1))),
+        ] {
+            let a = f.channel.answer(peer, &report, at(1_000)).await;
+            f.channel.settle(a, &t, 0).await.unwrap();
+        }
+        let peers: Vec<String> = records(&t)
+            .into_iter()
+            .map(|r| r.launch.unwrap().peer)
+            .collect();
+        assert_eq!(peers, ["helper", "runner"]);
+        assert_eq!(f.channel.repeats(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refused_report_never_suppresses_the_owners() {
+        let f = fixture();
+        f.ledger
+            .insert(inv(1), entry(nobody(), GrantStamp::Client), at(1_000));
+        let t = trail(Recorder::default());
+        for (peer, report) in [
+            (Peer::Helper(HOBI_UID), runtime(1, inv(1))),
+            (Peer::Helper(nobody()), runtime(1, inv(1))),
+        ] {
+            let a = f.channel.answer(peer, &report, at(1_000)).await;
+            f.channel.settle(a, &t, 0).await.unwrap();
+        }
+        let results: Vec<String> = records(&t).into_iter().map(|r| r.outcome.result).collect();
+        assert_eq!(results, ["deny", "permit"]);
+        assert_eq!(f.channel.repeats(), 0);
+    }
+
+    #[test]
+    fn a_permit_holds_only_when_its_obligations_are_discharged() {
+        let ob = |id: &str| maknae_security::Obligation {
+            id: id.into(),
+            params: Attributes::new(),
+        };
+        assert_eq!(
+            outcome_of(Decision::Permit {
+                obligations: vec![ob("audit")]
+            }),
+            ("permit", "authorized".to_owned(), "authorized")
+        );
+        assert_eq!(
+            outcome_of(Decision::Permit {
+                obligations: vec![ob("audit"), ob("sentinel-848-obligation")]
+            }),
+            (
+                "deny",
+                "unhonorable obligation: sentinel-848-obligation".to_owned(),
+                "unauthorized"
+            )
+        );
+        assert_eq!(
+            outcome_of(Decision::Deny {
+                reason: "sentinel-848-deny".into()
+            }),
+            ("deny", "sentinel-848-deny".to_owned(), "unauthorized")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_record_that_is_not_appended_is_not_seen() {
+        let f = fixture();
+        let a = f
+            .channel
+            .answer(Peer::Runner, &confine(1, inv(1)), at(1_000))
+            .await;
+        assert!(f.channel.settle(a, &trail(Refuses), 0).await.is_err());
+        let again = f
+            .channel
+            .answer(Peer::Runner, &confine(1, inv(1)), at(1_000))
+            .await;
+        assert!(matches!(again, Answer::Record(_)));
+    }
+
+    #[test]
+    fn the_seen_set_keeps_its_newest_pairs() {
+        assert_eq!(SEEN_MAX, 16_384);
+        let mut seen = Seen::default();
+        let n = u32::try_from(SEEN_MAX).unwrap();
+        for i in 0..=n {
+            let mut raw = [0; 16];
+            raw[..4].copy_from_slice(&i.to_be_bytes());
+            seen.mark((InvocationId(raw), "confine", "helper"));
+        }
+        seen.mark((InvocationId([0xff; 16]), "confine", "helper"));
+        seen.mark((InvocationId([0xff; 16]), "confine", "helper"));
+        assert_eq!(seen.order.len(), SEEN_MAX);
+        assert_eq!(seen.keys.len(), SEEN_MAX);
+        assert!(!seen
+            .keys
+            .contains(&(InvocationId([0; 16]), "confine", "helper")));
+        let mut one = [0; 16];
+        one[..4].copy_from_slice(&1u32.to_be_bytes());
+        assert!(!seen
+            .keys
+            .contains(&(InvocationId(one), "confine", "helper")));
+        let mut two = [0; 16];
+        two[..4].copy_from_slice(&2u32.to_be_bytes());
+        assert!(seen
+            .keys
+            .contains(&(InvocationId(two), "confine", "helper")));
+    }
+
+    #[test]
+    fn a_refused_peer_is_journalled_at_each_power_of_two() {
+        let f = fixture();
+        let lines: Vec<Option<String>> = (0..4).map(|_| f.channel.count_refused("why")).collect();
+        assert_eq!(
+            lines,
+            [
+                Some("maknaed: component: 1 peers refused; the latest: why".into()),
+                Some("maknaed: component: 2 peers refused; the latest: why".into()),
+                None,
+                Some("maknaed: component: 4 peers refused; the latest: why".into()),
+            ]
+        );
+        assert_eq!(
+            f.channel.count_repeat().as_deref(),
+            Some("maknaed: component: 1 repeated reports dropped")
+        );
+    }
+
+    fn bounds() -> Bounds {
+        Bounds {
+            idle: Duration::from_secs(5),
+            io: Duration::from_secs(5),
+        }
+    }
+
+    fn as_helper(uid: u32) -> PeerOf {
+        Arc::new(move |_| Ok((uid, Ok(None))))
+    }
+
+    /// Every byte until the peer closed; a close with our bytes unread resets on Linux.
+    async fn drained(ours: &mut UnixStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        match ours.read_to_end(&mut out).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("{e}"),
+        }
+        out
+    }
+
+    async fn replies(ours: &mut UnixStream) -> Vec<ComponentReply> {
+        let out = drained(ours).await;
+        let mut got = Vec::new();
+        let mut at = 0;
+        while at < out.len() {
+            let len = frame_len::<ComponentReply>(out[at..at + 4].try_into().unwrap()).unwrap();
+            got.push(decode_frame::<ComponentReply>(&out[at..at + 4 + len]).unwrap());
+            at += 4 + len;
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn a_confine_report_for_a_signed_invocation_is_audited() {
+        let f = fixture();
+        let mut live = entry(nobody(), GrantStamp::Client);
+        live.deadline = SystemTime::now() + Duration::from_secs(3_600);
+        f.ledger.insert(inv(1), live, SystemTime::now());
+        let t = trail(Recorder::default());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        ours.write_all(&encode_frame(&confine(1, inv(1))).unwrap())
+            .await
+            .unwrap();
+        ours.shutdown().await.unwrap();
+        serve_connection(theirs, &f.channel, &t, &as_helper(nobody()), bounds()).await;
+        assert_eq!(
+            replies(&mut ours).await,
+            [ComponentReply::Received { through: 1 }]
+        );
+        let recs = records(&t);
+        assert_eq!(recs.len(), 1);
+        let rec = &recs[0];
+        assert_eq!(rec.action, "launch.report");
+        assert_eq!(rec.object.as_deref(), Some(inv(1).to_hex().as_str()));
+        assert_eq!(rec.source.uid, nobody());
+        assert_eq!(rec.subject.role.as_deref(), Some("user"));
+        assert_eq!(rec.outcome.result, "permit");
+        assert_eq!(
+            rec.conversation.as_deref(),
+            Some("sentinel-848-conversation")
+        );
+        assert_eq!(
+            rec.launch,
+            Some(Box::new(LaunchReportAudit {
+                invocation: inv(1).to_hex(),
+                seq: 1,
+                peer: "helper".into(),
+                code: "confine".into(),
+                cause: "confine".into(),
+                step: None,
+                text: "sentinel-848-cause".into(),
+                bound: true,
+                decided: true,
+                launch_uid: Some(nobody()),
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn received_acknowledges_through_the_highest_seq() {
+        let f = fixture();
+        let t = trail(Recorder::default());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        for r in [
+            confine(3, inv(1)),
+            runtime(2, inv(1)),
+            confine(3, inv(1)),
+            runtime(7, inv(2)),
+        ] {
+            ours.write_all(&encode_frame(&r).unwrap()).await.unwrap();
+        }
+        ours.shutdown().await.unwrap();
+        serve_connection(theirs, &f.channel, &t, &as_helper(nobody()), bounds()).await;
+        assert_eq!(
+            replies(&mut ours).await,
+            [3, 3, 3, 7].map(|through| ComponentReply::Received { through })
+        );
+        assert_eq!(records(&t).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_listener_serves_each_connection_it_accepts() {
+        let Fixture {
+            _guard, channel, ..
+        } = fixture();
+        let t = Arc::new(trail(Recorder::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("component.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let served = tokio::spawn(serve_component(
+            listener,
+            Arc::new(channel),
+            Arc::clone(&t),
+            as_helper(nobody()),
+            bounds(),
+            1,
+        ));
+        for seq in [1, 2] {
+            let mut ours = UnixStream::connect(&path).await.unwrap();
+            ours.write_all(&encode_frame(&confine(seq, inv(seq as u8))).unwrap())
+                .await
+                .unwrap();
+            ours.shutdown().await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(10), replies(&mut ours))
+                .await
+                .expect("the listener answered the connection");
+            assert_eq!(got, [ComponentReply::Received { through: seq }]);
+        }
+        served.abort();
+        assert_eq!(records(&t).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_report_whose_record_fails_is_never_acknowledged() {
+        let f = fixture();
+        let t = trail(Refuses);
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        ours.write_all(&encode_frame(&confine(1, inv(1))).unwrap())
+            .await
+            .unwrap();
+        ours.write_all(&encode_frame(&confine(2, inv(2))).unwrap())
+            .await
+            .unwrap();
+        ours.shutdown().await.unwrap();
+        serve_connection(theirs, &f.channel, &t, &as_helper(nobody()), bounds()).await;
+        assert!(replies(&mut ours).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_or_idle_connection_is_closed() {
+        let f = fixture();
+        let t = trail(Recorder::default());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        ours.write_all(&[0, 0, 0xff, 0xff]).await.unwrap();
+        serve_connection(theirs, &f.channel, &t, &as_helper(nobody()), bounds()).await;
+        assert!(replies(&mut ours).await.is_empty());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let idle = Bounds {
+            idle: Duration::from_millis(50),
+            io: Duration::from_secs(5),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_connection(theirs, &f.channel, &t, &as_helper(nobody()), idle),
+        )
+        .await
+        .expect("an idle connection is closed at its bound");
+        assert!(replies(&mut ours).await.is_empty());
+        assert!(records(&t).is_empty());
+    }
+
+    #[test]
+    fn an_unbound_socket_is_journalled_by_path() {
+        assert_eq!(
+            not_bound(std::path::Path::new("/run/x.sock"), "why"),
+            "maknaed: the component socket \"/run/x.sock\" is not bound: why; launch helpers' reports are not received"
+        );
+    }
+}

@@ -74,12 +74,14 @@ pub fn compile(
         landlock: mode,
         forward,
         abi_floor: 0,
+        status: false,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maknae_proto::launch::confine::STATUS_PATH;
     use maknae_proto::WireAttr;
     use std::collections::BTreeMap;
 
@@ -204,6 +206,40 @@ mod tests {
             false,
         );
         assert!(spec.write.contains(&PathBuf::from("/sentinel-811-eph")));
+    }
+
+    #[test]
+    fn the_ruleset_never_grants_the_status_path() {
+        let status = std::path::Path::new(STATUS_PATH);
+        let grants = |spec: &RulesetSpec| {
+            spec.write
+                .iter()
+                .chain(&spec.devices)
+                .any(|p| status.starts_with(p))
+        };
+        let mut built = 0;
+        for path in ["/", "/.maknae", STATUS_PATH, "/sentinel-848-ok"] {
+            let shapes = [
+                launch(&[("ephemeral.path", l(&[path]))]),
+                launch(&[("workspace.mode", s("rw")), ("workspace.root", s(path))]),
+                launch(&[
+                    ("task", s("sentinel-848-task")),
+                    ("volumes.name", l(&["cache"])),
+                    ("volumes.access", l(&["rw"])),
+                    ("volumes.scope", l(&["task"])),
+                    ("volumes.path", l(&[path])),
+                ]),
+            ];
+            for ob in shapes {
+                for proxied in [false, true] {
+                    if let Ok(spec) = compile(&ob, LandlockMode::Required, proxied, None) {
+                        assert!(!grants(&spec), "{path}: {spec:?}");
+                        built += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(built, 6, "only the path off /.maknae compiles");
     }
 
     #[test]
@@ -335,6 +371,7 @@ mod tests {
             conmon_pid: "/r/conmon.pid".into(),
             host_dirs: Vec::new(),
             confine: "/r/maknae-confine".into(),
+            status: true,
             rootful: None,
         };
         let args: Vec<String> = render(
@@ -372,6 +409,10 @@ mod tests {
             }
         }
 
+        assert!(
+            rw.remove(STATUS_PATH),
+            "the status file is bound rw: {rw:?}"
+        );
         let spec = go(&ob, false);
         let scratch: BTreeSet<&str> = SCRATCH.into_iter().collect();
         let write: BTreeSet<String> = spec

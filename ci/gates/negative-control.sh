@@ -774,8 +774,9 @@ expect_accept "feature-resolution-pin/clean" "feature-resolution-pin: ok" \
 # has been OBSERVED failing, and that observation must be re-run on every PR.
 VOCAB_DEFAULT='pub(crate) const ACTION_VOCABULARY: [&str; 1] = ["admin.status"];'
 VOCAB_ROW='action-vocab	admin.status	subject-limitable	a `subjects:` actions list may limit it; it never grants'
-CHANNEL_DEFAULT='pub const CHANNEL_ACTIONS: &[&str] = &["net.connect"];'
-CHANNEL_ROW="channel-action	net.connect	grant-action	decided on its own channel, never for a Verb; permitted only on the role's grant of the action the proxy grant was minted for"
+CHANNEL_DEFAULT='pub const CHANNEL_ACTIONS: &[&str] = &["net.connect", "launch.report"];'
+CHANNEL_ROW="channel-action	net.connect	grant-action	decided on its own channel, never for a Verb; permitted only on the role's grant of the action the proxy grant was minted for
+channel-action	launch.report	launch-grant	decided on its own channel, never for a Verb; permitted only on the role's tool.invoke grant, for a report bound to a launch the kernel signed"
 # Every fixture carries this vocabulary line and its row together (#608), and the channel
 # line and its row (#566).
 vocab_fixture() { # <manifest-body> — builds a minimal repo the gate can read
@@ -892,7 +893,7 @@ capability	Read	granted	the only grammar capability
 grantable	admin.status	grantable-not-granted	operator MAY grant per-role via `roles:`
 '
 fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];')"
-expect_accept "verb-vocabulary-drift/clean-fixture-passes" ": 7 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
+expect_accept "verb-vocabulary-drift/clean-fixture-passes" ": 8 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
 # #165 test 18: a kernel-action row with no constant behind it.
 fx="$(vocab_fixture "${CLEAN_VOCAB}kernel-action	kernel.retired	not-granted	no Verb variant
 " 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];')"
@@ -914,7 +915,7 @@ expect_reject_because "verb-vocabulary-drift/grantable-term-with-no-grantable-ro
 fx="$(vocab_fixture "${CLEAN_VOCAB}${PROMPT_ACTION_ROW}
 ${PROMPT_GRANTABLE_ROW}
 " "$PROMPT_CONST" "$PROMPT_ARM")"
-expect_accept "verb-vocabulary-drift/prompt-rows-consistent" ": 9 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
+expect_accept "verb-vocabulary-drift/prompt-rows-consistent" ": 10 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
 
 # REJECT (#181, durable): a row whose disposition and rationale DISAGREE — the
 # rationale lacks its (kind, disposition) clause. The one-time capture of the
@@ -979,15 +980,15 @@ expect_reject_because "verb-vocabulary-drift/vocabulary-term-with-no-row" \
   "+action-vocab	fs.read" "$fx/ci/gates/verb-vocabulary-drift.sh"
 fx="$(vocab_fixture "${CLEAN_VOCAB}${FS_VOCAB_ROW}
 " 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "$FS_VOCAB")"
-expect_accept "verb-vocabulary-drift/vocabulary-rows-consistent" ": 8 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
+expect_accept "verb-vocabulary-drift/vocabulary-rows-consistent" ": 9 terms," "$fx/ci/gates/verb-vocabulary-drift.sh"
 fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "")"
 expect_reject_because "verb-vocabulary-drift/no-vocabulary-line" \
   "no ACTION_VOCABULARY terms read" "$fx/ci/gates/verb-vocabulary-drift.sh"
 
 # #566: the channel actions are a sixth inventory. A second channel action with no row rejects;
-# the clean fixture (one channel action and its row) accepts above; no line at all rejects on
+# the clean fixture (the channel actions and their rows) accepts above; no line at all rejects on
 # the floor.
-fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "$VOCAB_DEFAULT" 'pub const CHANNEL_ACTIONS: &[&str] = &["net.connect", "net.listen"];')"
+fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "$VOCAB_DEFAULT" 'pub const CHANNEL_ACTIONS: &[&str] = &["net.connect", "launch.report", "net.listen"];')"
 expect_reject_because "verb-vocabulary-drift/channel-action-with-no-row" \
   "+channel-action	net.listen" "$fx/ci/gates/verb-vocabulary-drift.sh"
 fx="$(vocab_fixture "$CLEAN_VOCAB" 'pub(crate) const GRANTABLE_ACTIONS: [&str; 1] = ["admin.status"];' "" "" "$VOCAB_DEFAULT" "")"
@@ -1011,7 +1012,7 @@ roles:
       - "admin.status"
 '
 fx="$(vocab_fixture "$SHIPPED_VOCAB" "$SHIPPED_CONST" "" "$SHIPPED_FILE")"
-expect_accept "verb-vocab/shipped-grants-match" ": 7 terms, manifest exact, 1 shipped grants" "$fx/ci/gates/verb-vocabulary-drift.sh"
+expect_accept "verb-vocab/shipped-grants-match" ": 8 terms, manifest exact, 1 shipped grants" "$fx/ci/gates/verb-vocabulary-drift.sh"
 
 fx="$(vocab_fixture "$SHIPPED_VOCAB" "$SHIPPED_CONST" "" "${SHIPPED_FILE}      - \"admin.config.show\"
 ")"
@@ -1044,7 +1045,7 @@ USER_FILE="${SHIPPED_FILE}      - \"session.task\"
 "
 fx="$(vocab_fixture "$USER_VOCAB" "$USER_CONST" "$USER_ARM" "$USER_FILE")"
 expect_accept "verb-vocab/user-grant-with-the-admin-and-user-disposition" \
-  ": 9 terms, manifest exact, 2 shipped grants" "$fx/ci/gates/verb-vocabulary-drift.sh"
+  ": 10 terms, manifest exact, 2 shipped grants" "$fx/ci/gates/verb-vocabulary-drift.sh"
 
 fx="$(vocab_fixture "$USER_VOCAB" "$USER_CONST" "$USER_ARM" "${USER_FILE}      - \"admin.status\"
 ")"
@@ -1231,6 +1232,7 @@ pub enum Payload {
     HeldTasks(crate::HeldPage),
     HeldReleased(crate::ReleasePage),
     ToolCatalog(ToolCatalogReply),
+    ToolForms(crate::forms::ToolFormsReply),
     BoardPosted(crate::PostId),
     BoardPage(crate::BoardPage),
     BoardSettings(crate::BoardSettings),

@@ -35,8 +35,13 @@ pub struct Recording {
     /// #240: the backend states its own outer deadline; `None` is a
     /// generous default so only the deadline test sets one.
     pub deadline: Option<Duration>,
+    metas: Mutex<usize>,
 }
 impl Recording {
+    /// How many tool turns reached the backend carrying launch meta.
+    pub fn metas(&self) -> usize {
+        *self.metas.lock().unwrap()
+    }
     pub fn calls(&self) -> Vec<&'static str> {
         self.calls.lock().unwrap().clone()
     }
@@ -66,6 +71,19 @@ impl maknae_kernel::Egress for Recording {
         r: maknae_kernel::EgressRequest,
     ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
         self.calls.lock().unwrap().push("send");
+        *self.metas.lock().unwrap() += r
+            .turns
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t,
+                    Turn::Tool {
+                        launch: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count();
         self.requested
             .lock()
             .unwrap()
@@ -134,6 +152,7 @@ impl maknae_kernel::Egress for Recording {
         }
         Ok(maknae_kernel::EgressReply {
             reply: maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 tool_calls: self.reply_tool_calls.clone(),
                 blocks: vec![text("ok")],
@@ -341,6 +360,7 @@ async fn a_non_text_reply_is_refused_for_delivery_and_recorded_landed_undelivere
         ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
             Ok(maknae_kernel::EgressReply {
                 reply: maknae_proto::PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     tool_calls: vec![],
                     blocks: vec![
@@ -400,6 +420,7 @@ async fn a_non_text_reply_is_refused_for_delivery_and_recorded_landed_undelivere
         ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
             Ok(maknae_kernel::EgressReply {
                 reply: maknae_proto::PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     tool_calls: vec![],
                     blocks: vec![],
@@ -969,6 +990,7 @@ async fn non_text_content_and_a_bad_conversation_id_are_refused_before_any_decis
                         reasoning: None,
                         content: vec![],
                         tool_calls: vec![ProposedToolCall {
+                            form: None,
                             name: "read_file".into(),
                             call_id: "c1".into(),
                             arguments: SecretText::from(maknae_io::Zeroizing::new(
@@ -1577,6 +1599,7 @@ async fn an_oversize_reply_is_refused_as_too_large_never_truncated() {
         ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
             Ok(maknae_kernel::EgressReply {
                 reply: maknae_proto::PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     tool_calls: vec![],
                     blocks: vec![text(&"x".repeat(1 << 20))],
@@ -1791,6 +1814,7 @@ async fn a_reply_over_the_cap_only_because_of_its_reasoning_is_delivered_without
         ) -> Result<maknae_kernel::EgressReply, maknae_kernel::EgressFailure> {
             Ok(maknae_kernel::EgressReply {
                 reply: maknae_proto::PromptReply {
+                    menu_bytes: 0,
                     blocks: vec![text(&"a".repeat(4096))],
                     tool_calls: vec![],
                     usage: None,
@@ -1827,6 +1851,7 @@ async fn a_reply_over_the_cap_only_because_of_its_reasoning_is_delivered_without
 
 fn plain_call(name: &str, id: &str) -> ProposedToolCall {
     ProposedToolCall {
+        form: None,
         name: name.into(),
         call_id: id.into(),
         arguments: SecretText::from(maknae_io::Zeroizing::new("{}".into())),
@@ -1836,6 +1861,7 @@ fn plain_call(name: &str, id: &str) -> ProposedToolCall {
 
 fn stub_call(name: &str, id: &str, bytes: u64) -> ProposedToolCall {
     ProposedToolCall {
+        form: None,
         name: name.into(),
         call_id: id.into(),
         arguments: SecretText::from(maknae_io::Zeroizing::new(String::new())),
@@ -1924,6 +1950,7 @@ async fn a_forged_stub_in_the_history_is_admitted_and_never_reaches_the_trail() 
         Turn::Tool {
             call_id: "c0".into(),
             content: vec![text("refused")],
+            launch: None,
         },
         user("again"),
     ]);
@@ -1964,4 +1991,353 @@ fn sha256_hex(data: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+fn launch_meta(n: u8) -> maknae_proto::LaunchResultMeta {
+    maknae_proto::LaunchResultMeta {
+        invocation: maknae_proto::InvocationId([n; 16]),
+        exit: maknae_proto::MetaExit::Code(0),
+        captured: 22,
+        released: 22,
+        cut: false,
+        withheld: maknae_proto::Withheld::None,
+    }
+}
+
+fn hold(fx: &Fixture, n: u8, uid: u32, conversation: Option<&str>) {
+    fx.launches().insert(
+        maknae_proto::InvocationId([n; 16]),
+        maknae_kernel::launch_ledger::Entry {
+            uid,
+            conversation: conversation.map(str::to_owned),
+            deadline: std::time::SystemTime::now() + Duration::from_secs(60),
+            stamp: maknae_kernel::GrantStamp::Client,
+            lane: maknae_security::Lane::Local,
+        },
+        std::time::SystemTime::now(),
+    );
+}
+
+fn prompt_of(turns: Vec<Turn>) -> Verb {
+    Verb::SessionPrompt {
+        conversation: common::CONV.into(),
+        turns,
+        output_tokens: None,
+        choice: Some(common::test_choice()),
+    }
+}
+
+fn user(s: &str) -> Turn {
+    Turn::User {
+        content: vec![text(s)],
+    }
+}
+
+/// The first prompt's reply, echoed, and a tool turn answering it carrying `launch`.
+async fn answered_with(fx: &Fixture, launch: Option<maknae_proto::LaunchResultMeta>) -> Vec<Turn> {
+    let first = fx
+        .roundtrip(
+            prompt_of(vec![user("q")]),
+            Records::new(0),
+            Some("openai"),
+            Arc::new(Recording::default()),
+        )
+        .await
+        .expect("a reply frame");
+    let RespResult::Ok(Payload::PromptReply(reply)) = first.result else {
+        panic!("{first:?}")
+    };
+    vec![
+        user("q"),
+        Turn::Assistant {
+            reasoning: None,
+            content: reply.blocks,
+            tool_calls: reply.tool_calls,
+        },
+        Turn::Tool {
+            call_id: "c0".into(),
+            content: vec![text("exit status 0\nsentinel-767-out")],
+            launch,
+        },
+    ]
+}
+
+fn launch_records(records: &Records) -> Vec<maknae_audit_append::AuditRecord> {
+    records
+        .snapshot()
+        .into_iter()
+        .filter(|r| r.launch_result.is_some())
+        .collect()
+}
+
+#[tokio::test]
+async fn launch_meta_is_recorded_and_never_sent_to_the_deputy() {
+    let fx = Fixture::with_policy("prompt-767-meta", "Read", GRANTED);
+    hold(&fx, 1, fx.peer_uid, Some(common::CONV));
+    let turns = answered_with(&fx, Some(launch_meta(1))).await;
+    let records = Records::new(0);
+    let eg = Arc::new(Recording::default());
+    let resp = fx
+        .roundtrip(
+            prompt_of(turns),
+            Arc::clone(&records),
+            Some("openai"),
+            eg.clone(),
+        )
+        .await
+        .expect("a reply frame");
+    assert!(
+        matches!(resp.result, RespResult::Ok(Payload::PromptReply(_))),
+        "{resp:?}"
+    );
+    assert_eq!(eg.calls(), vec!["ready", "send"]);
+    assert_eq!(eg.metas(), 0, "the deputy never sees launch meta");
+    let recs = launch_records(&records);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let rec = &recs[0];
+    assert_eq!(
+        (
+            rec.action.as_str(),
+            rec.outcome.result.as_str(),
+            rec.outcome.reason.as_str(),
+            rec.outcome.posture.as_str()
+        ),
+        (
+            "session.prompt",
+            "recorded",
+            "launch: the result is recorded",
+            "bound"
+        )
+    );
+    assert_eq!(rec.conversation.as_deref(), Some(common::CONV));
+    assert_eq!(
+        rec.launch_result,
+        Some(Box::new(maknae_audit_append::LaunchResultAudit {
+            invocation: "01".repeat(16),
+            code: 0,
+            captured: 22,
+            released: 22,
+            cut: false,
+            withheld: "none".into(),
+            labels: vec![],
+            bound: true,
+            launch_uid: Some(fx.peer_uid),
+        }))
+    );
+    let trail = serde_json::to_string(&records.snapshot()).unwrap();
+    assert!(!trail.contains("sentinel-767-out"));
+}
+
+#[tokio::test]
+async fn meta_on_a_refused_advance_is_not_recorded_and_its_retry_records_it_once() {
+    let fx = Fixture::with_policy("prompt-767-refused-advance", "Read", GRANTED);
+    hold(&fx, 1, fx.peer_uid, Some(common::CONV));
+    let turns = answered_with(&fx, Some(launch_meta(1))).await;
+    let id = maknae_proto::ConversationId::parse(common::CONV).unwrap();
+    let full = |full: bool| {
+        let rec = fx.conversations.get(&id).unwrap();
+        fx.conversations
+            .update(&id, rec.fence, &mut |r| r.full = full)
+            .unwrap();
+    };
+    full(true);
+    let records = Records::new(0);
+    let eg = Arc::new(Recording::default());
+    let resp = fx
+        .roundtrip(
+            prompt_of(turns.clone()),
+            Arc::clone(&records),
+            Some("openai"),
+            eg.clone(),
+        )
+        .await
+        .expect("a refusal frame");
+    assert!(
+        matches!(resp.result, RespResult::Err(ref e) if e.code == ProtoErrCode::TooLarge),
+        "{resp:?}"
+    );
+    assert!(eg.calls().is_empty(), "nothing is sent: {:?}", eg.calls());
+    assert!(
+        launch_records(&records).is_empty(),
+        "a refused advance records no meta: {:?}",
+        launch_records(&records)
+    );
+    full(false);
+    let records = Records::new(0);
+    let resp = fx
+        .roundtrip(
+            prompt_of(turns),
+            Arc::clone(&records),
+            Some("openai"),
+            Arc::new(Recording::default()),
+        )
+        .await
+        .expect("a reply frame");
+    assert!(
+        matches!(resp.result, RespResult::Ok(Payload::PromptReply(_))),
+        "{resp:?}"
+    );
+    let recs = launch_records(&records);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(
+        (
+            recs[0].outcome.result.as_str(),
+            recs[0].outcome.posture.as_str()
+        ),
+        ("recorded", "bound")
+    );
+}
+
+#[tokio::test]
+async fn history_meta_is_not_re_recorded_on_the_next_prompt() {
+    let fx = Fixture::with_policy("prompt-767-history", "Read", GRANTED);
+    hold(&fx, 1, fx.peer_uid, Some(common::CONV));
+    let mut turns = answered_with(&fx, Some(launch_meta(1))).await;
+    let records = Records::new(0);
+    let second = fx
+        .roundtrip(
+            prompt_of(turns.clone()),
+            Arc::clone(&records),
+            Some("openai"),
+            Arc::new(Recording::default()),
+        )
+        .await
+        .expect("a reply frame");
+    let RespResult::Ok(Payload::PromptReply(reply)) = second.result else {
+        panic!("{second:?}")
+    };
+    assert_eq!(launch_records(&records).len(), 1);
+    turns.push(Turn::Assistant {
+        reasoning: None,
+        content: reply.blocks,
+        tool_calls: reply.tool_calls,
+    });
+    turns.push(user("again"));
+    let records = Records::new(0);
+    let eg = Arc::new(Recording::default());
+    let third = fx
+        .roundtrip(
+            prompt_of(turns),
+            Arc::clone(&records),
+            Some("openai"),
+            eg.clone(),
+        )
+        .await
+        .expect("a reply frame");
+    assert!(
+        matches!(third.result, RespResult::Ok(Payload::PromptReply(_))),
+        "{third:?}"
+    );
+    assert_eq!(eg.metas(), 0);
+    assert!(
+        launch_records(&records).is_empty(),
+        "{:?}",
+        launch_records(&records)
+    );
+}
+
+#[tokio::test]
+async fn meta_naming_another_uids_invocation_is_refused() {
+    for (tag, uid, conversation, reason) in [
+        (
+            "prompt-767-uid",
+            1,
+            Some(common::CONV),
+            "launch: the invocation is another uid's",
+        ),
+        (
+            "prompt-767-conv",
+            0,
+            Some("sentinel-767-other"),
+            "launch: the invocation is another conversation's",
+        ),
+    ] {
+        let fx = Fixture::with_policy(tag, "Read", GRANTED);
+        let owner = fx.peer_uid + uid;
+        hold(&fx, 1, owner, conversation);
+        let turns = answered_with(&fx, Some(launch_meta(1))).await;
+        let records = Records::new(0);
+        let eg = Arc::new(Recording::default());
+        let resp = fx
+            .roundtrip(
+                prompt_of(turns.clone()),
+                Arc::clone(&records),
+                Some("openai"),
+                eg.clone(),
+            )
+            .await
+            .expect("a refusal frame");
+        assert!(
+            matches!(resp.result, RespResult::Err(ref e) if e.code == ProtoErrCode::Unauthorized),
+            "{resp:?}"
+        );
+        assert!(eg.calls().is_empty(), "nothing is sent: {:?}", eg.calls());
+        let recs = launch_records(&records);
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(
+            (
+                recs[0].outcome.result.as_str(),
+                recs[0].outcome.reason.as_str(),
+                recs[0].outcome.posture.as_str()
+            ),
+            ("deny", reason, "unauthorized")
+        );
+        let audit = recs[0].launch_result.as_ref().unwrap();
+        assert_eq!((audit.bound, audit.launch_uid), (false, Some(owner)));
+        let mut stripped = turns;
+        if let Some(Turn::Tool { launch, .. }) = stripped.last_mut() {
+            *launch = None;
+        }
+        let resp = fx
+            .roundtrip(
+                prompt_of(stripped),
+                Records::new(0),
+                Some("openai"),
+                Arc::new(Recording::default()),
+            )
+            .await
+            .expect("a reply frame");
+        assert!(
+            matches!(resp.result, RespResult::Ok(Payload::PromptReply(_))),
+            "the refusal did not advance the conversation: {resp:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_meta_is_recorded_unbound() {
+    let fx = Fixture::with_policy("prompt-767-unbound", "Read", GRANTED);
+    let turns = answered_with(&fx, Some(launch_meta(2))).await;
+    let records = Records::new(0);
+    let eg = Arc::new(Recording::default());
+    let resp = fx
+        .roundtrip(
+            prompt_of(turns),
+            Arc::clone(&records),
+            Some("openai"),
+            eg.clone(),
+        )
+        .await
+        .expect("a reply frame");
+    assert!(
+        matches!(resp.result, RespResult::Ok(Payload::PromptReply(_))),
+        "{resp:?}"
+    );
+    assert_eq!((eg.calls().len(), eg.metas()), (2, 0));
+    let recs = launch_records(&records);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(
+        (
+            recs[0].outcome.result.as_str(),
+            recs[0].outcome.reason.as_str(),
+            recs[0].outcome.posture.as_str()
+        ),
+        (
+            "recorded",
+            "launch: the launch is not held; the result is recorded unbound",
+            "unbound"
+        )
+    );
+    let audit = recs[0].launch_result.as_ref().unwrap();
+    assert_eq!((audit.bound, audit.launch_uid), (false, None));
 }

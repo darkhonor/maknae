@@ -4,8 +4,8 @@
 use crate::gate::{invocation_of, sha256_hex};
 use crate::records::{span_ms, Stops, SEEN_FILE, STOPS_FILE};
 use crate::{
-    Admitted, Clock, CutHandle, Gate, GateError, LaunchError, LaunchExit, LaunchInputs, Launched,
-    Launcher, Refusal, StopRequest,
+    Admitted, Clock, CutHandle, Gate, GateError, LaunchEnd, LaunchError, LaunchExit, LaunchInputs,
+    Launched, Launcher, Refusal, StopRequest, ToolOutput,
 };
 use maknae_config::AgentId;
 use maknae_crypto::plane_key::PlaneKey;
@@ -52,36 +52,57 @@ pub enum Behaviour {
     /// Runs until it is stopped or its deadline passes.
     Run,
     NotStarted(LaunchRefusalCode),
+    /// Writes `stdout` and `stderr`, then exits with `code`.
+    Prints {
+        stdout: &'static [u8],
+        stderr: &'static [u8],
+        code: i32,
+    },
 }
 
-/// A scripted target's end of an admitted launch: its exit now, or `None` while it runs.
-pub fn script(gate: &Gate, admitted: &Admitted, behaviour: Behaviour) -> Option<LaunchExit> {
+/// A scripted target's end of an admitted launch: its end now, or `None` while it runs.
+pub fn script(gate: &Gate, admitted: &Admitted, behaviour: Behaviour) -> Option<LaunchEnd> {
     if admitted.cut.now().is_some() {
-        return Some(LaunchExit::Stopped);
+        return Some(LaunchExit::Stopped.into());
     }
-    let ended = match behaviour {
-        Behaviour::Exit(code) => LaunchExit::Code(code),
-        Behaviour::NotStarted(code) => LaunchExit::NotStarted(code),
+    let (ended, output) = match behaviour {
+        Behaviour::Exit(code) => (LaunchExit::Code(code), ToolOutput::empty()),
+        Behaviour::NotStarted(code) => (LaunchExit::NotStarted(code), ToolOutput::empty()),
+        Behaviour::Prints {
+            stdout,
+            stderr,
+            code,
+        } => (
+            LaunchExit::Code(code),
+            ToolOutput {
+                stdout: Zeroizing::new(stdout.to_vec()),
+                stderr: Zeroizing::new(stderr.to_vec()),
+                cut: false,
+            },
+        ),
         Behaviour::Run => return None,
     };
     gate.finished(admitted.invocation, ended);
     Some(match admitted.cut.now() {
-        Some(_) => LaunchExit::Stopped,
-        None => ended,
+        Some(_) => LaunchExit::Stopped.into(),
+        None => LaunchEnd {
+            exit: ended,
+            output,
+        },
     })
 }
 
-/// The launcher's view of a scripted launch: its exit, or `Stopped` once it is cut.
-pub fn exit_channel(ended: Option<LaunchExit>, cut: CutHandle) -> oneshot::Receiver<LaunchExit> {
+/// The launcher's view of a scripted launch: its end, or `Stopped` once it is cut.
+pub fn exit_channel(ended: Option<LaunchEnd>, cut: CutHandle) -> oneshot::Receiver<LaunchEnd> {
     let (tx, rx) = oneshot::channel();
     match ended {
-        Some(exit) => {
-            let _ = tx.send(exit);
+        Some(end) => {
+            let _ = tx.send(end);
         }
         None => {
             tokio::spawn(async move {
                 let _ = cut.wait().await;
-                let _ = tx.send(LaunchExit::Stopped);
+                let _ = tx.send(LaunchExit::Stopped.into());
             });
         }
     }
@@ -351,11 +372,23 @@ pub async fn launch<L: Launcher>(l: &mut L, ob: WireObligation) -> Result<Launch
     launch_with(l, ob, credentials(id.0), LaunchInputs::default(), None).await
 }
 
-pub async fn exit_of(launched: Launched) -> LaunchExit {
-    tokio::time::timeout(WAIT, launched.exit())
+pub async fn end_of(launched: Launched) -> LaunchEnd {
+    tokio::time::timeout(WAIT, launched.end())
         .await
         .expect("the launch ends within its bound")
         .expect("the launch has an exit")
+}
+
+/// The launch's exit, which must come within `within`.
+pub async fn exit_only(launched: Launched, within: Duration) -> Result<LaunchExit, LaunchError> {
+    tokio::time::timeout(within, launched.end())
+        .await
+        .expect("the launch ends within its bound")
+        .map(|end| end.exit)
+}
+
+pub async fn exit_of(launched: Launched) -> LaunchExit {
+    end_of(launched).await.exit
 }
 
 async fn until_running(h: &impl Harness, n: usize) {
@@ -1567,7 +1600,7 @@ mod direct {
         }
     }
 
-    type Served = Result<(Option<LaunchExit>, CutHandle), ()>;
+    type Served = Result<(Option<LaunchEnd>, CutHandle), ()>;
 
     fn serve(
         gate: &Gate,

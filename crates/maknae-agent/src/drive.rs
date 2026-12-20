@@ -242,6 +242,7 @@ pub async fn drive_session<P: Plane>(
         };
         let reply = match sent {
             Ok(r) => {
+                meter.menu(r.menu_bytes);
                 meter.record(transcript.bytes(), r.usage);
                 r
             }
@@ -481,8 +482,31 @@ pub async fn drive_session<P: Plane>(
                             }
                             web_outcome(got)
                         }
+                        Ok(ToolRequest::ToolForms { entry, .. }) => {
+                            let got = plane
+                                .tool_forms(transcript.conversation(), entry.as_deref())
+                                .await;
+                            for d in plane.take_diagnostics() {
+                                emit(LoopEvent::Diagnostic(d));
+                            }
+                            if let crate::plane::ToolFormsOutcome::Reply(r) = &got {
+                                meter.menu(r.menu_bytes);
+                            }
+                            ToolOutcome::ToolForms(got)
+                        }
                     };
-                    transcript.push_tool_result(&call.call_id, &render(&outcome, steps_remaining));
+                    let launch = match &outcome {
+                        ToolOutcome::Configured(crate::plane::ConfiguredOutcome::Exited {
+                            meta,
+                            ..
+                        }) => Some(meta.clone()),
+                        _ => None,
+                    };
+                    transcript.push_tool_result_with(
+                        &call.call_id,
+                        &render(&outcome, steps_remaining),
+                        launch,
+                    );
                 }
                 if hook.after_step(plane, transcript).await == StepControl::Stop {
                     return Outcome {
@@ -499,6 +523,7 @@ pub async fn drive_session<P: Plane>(
 pub(crate) fn call_error(e: CallError) -> ToolOutcome {
     match e {
         CallError::UnknownTool(n) => ToolOutcome::BadCall(format!("unknown tool {n}")),
+        CallError::NotOffered => ToolOutcome::BadCall(maknae_proto::forms::LOAD_HINT.into()),
         CallError::BadArguments(m) => ToolOutcome::BadCall(m),
         CallError::ArgumentsOverBound(n) => ToolOutcome::BadCall(format!(
             "arguments were {n} bytes, over the {max}-byte limit; nothing was run. A single call cannot carry more than {max} bytes; retrying the same content will be refused again.",
@@ -526,7 +551,8 @@ fn web_outcome(got: WebOutcome) -> ToolOutcome {
     }
 }
 
-/// A tool name that is no kernel tool: forwarded when the held catalog names it.
+/// A tool name that is no kernel tool: forwarded when the held catalog names its entry, the
+/// form's entry for a form call.
 async fn configured_call<P: Plane>(
     plane: &mut P,
     conversation: &str,
@@ -536,7 +562,11 @@ async fn configured_call<P: Plane>(
     name: String,
     emit: &mut impl FnMut(LoopEvent),
 ) -> ToolOutcome {
-    let outcome = match plane.is_configured(&name).await {
+    let entry = call
+        .form
+        .as_ref()
+        .map_or(name.as_str(), |f| f.entry.as_str());
+    let outcome = match plane.is_configured(entry).await {
         false => call_error(CallError::UnknownTool(name)),
         true => match parse_configured(call) {
             Ok(c) => ToolOutcome::Configured(plane.configured(conversation, cwd, stop, c).await),
@@ -565,6 +595,7 @@ mod tests {
     #[test]
     fn an_answer_never_prints_in_a_step_or_an_outcome() {
         let reply = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("sentinel-629-answer")],
             tool_calls: vec![],
@@ -599,6 +630,7 @@ mod tests {
 
     fn call(id: &str, name: &str, args: &str) -> ProposedToolCall {
         ProposedToolCall {
+            form: None,
             name: name.into(),
             call_id: id.into(),
             arguments: SecretText::from(Zeroizing::new(args.into())),
@@ -634,12 +666,13 @@ mod tests {
     #[test]
     fn a_text_only_reply_is_the_answer() {
         assert!(
-            matches!(step(&PromptReply { reasoning: None,  blocks: vec![text("done")], tool_calls: vec![], usage: None, }, 3, &budget()), Next::Answer(s) if s.expose() == "done")
+            matches!(step(&PromptReply { menu_bytes: 0, reasoning: None,  blocks: vec![text("done")], tool_calls: vec![], usage: None, }, 3, &budget()), Next::Answer(s) if s.expose() == "done")
         );
     }
     #[test]
     fn tool_calls_are_executed_when_steps_remain_and_stop_when_none_do() {
         let r = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call("c1", "read_file", "{}")],
@@ -654,6 +687,7 @@ mod tests {
         // other row sits strictly off the boundary, so without this one the
         // `>` → `>=` mutant survives (measured: 27 mutants, 1 missed).
         let at_cap = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call("c1", "read_file", "{}"), call("c2", "read_file", "{}")],
@@ -664,6 +698,7 @@ mod tests {
     #[test]
     fn more_calls_than_the_cap_stop_the_whole_step_never_a_subset() {
         let r = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![
@@ -705,8 +740,21 @@ mod tests {
         sessions_flag: Vec<bool>,
         webs: Vec<(&'static str, String, String, usize)>,
         web_outcomes: VecDeque<WebOutcome>,
+        forms: Vec<(String, Option<String>)>,
+        forms_outcomes: VecDeque<crate::plane::ToolFormsOutcome>,
+        configured_calls: Vec<String>,
     }
     impl Plane for Scripted {
+        async fn tool_forms(
+            &mut self,
+            c: &str,
+            entry: Option<&str>,
+        ) -> crate::plane::ToolFormsOutcome {
+            self.forms.push((c.into(), entry.map(str::to_string)));
+            self.forms_outcomes
+                .pop_front()
+                .unwrap_or(crate::plane::ToolFormsOutcome::Unavailable)
+        }
         async fn web_fetch(&mut self, c: &str, url: &str, stop: &AtomicBool) -> WebOutcome {
             self.webs
                 .push(("fetch", c.into(), url.into(), stop as *const _ as usize));
@@ -737,11 +785,12 @@ mod tests {
                 "{conversation} {} {} {cwd}",
                 call.entry, call.program
             ));
+            self.configured_calls.push(format!("{call:?}"));
             if let Some(handle) = &self.stops {
                 self.sessions_flag.push(std::ptr::eq(stop, handle.flag()));
                 handle.stop();
             }
-            self.configured_outcome
+            self.configured_outcome.clone()
         }
         async fn open(
             &mut self,
@@ -842,12 +891,16 @@ mod tests {
             sessions_flag: vec![],
             webs: vec![],
             web_outcomes: VecDeque::new(),
+            forms: vec![],
+            forms_outcomes: VecDeque::new(),
+            configured_calls: vec![],
         }
     }
 
     #[tokio::test]
     async fn a_page_from_a_changed_file_is_flagged_and_the_agents_own_write_refreshes_it() {
         let read = |id: &str| PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call(id, "read_file", r#"{"path":"/w/a.txt"}"#)],
@@ -858,6 +911,7 @@ mod tests {
             read("c2"),
             read("c3"),
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call(
@@ -869,6 +923,7 @@ mod tests {
             },
             read("c5"),
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -916,6 +971,7 @@ mod tests {
 
     fn one(id: &str, name: &str, args: &str) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call(id, name, args)],
@@ -924,6 +980,7 @@ mod tests {
     }
     fn done() -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("done")],
             tool_calls: vec![],
@@ -1055,6 +1112,7 @@ mod tests {
     #[tokio::test]
     async fn a_write_that_was_not_applied_keeps_change_detection() {
         let read = |id: &str| PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call(id, "read_file", r#"{"path":"/w/a.txt"}"#)],
@@ -1064,6 +1122,7 @@ mod tests {
             let mut p = scripted(vec![
                 read("c1"),
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![],
                     tool_calls: vec![call(
@@ -1075,6 +1134,7 @@ mod tests {
                 },
                 read("c3"),
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![text("done")],
                     tool_calls: vec![],
@@ -1105,12 +1165,14 @@ mod tests {
         // Absolute paths throughout: `parse()` refuses relative ones.
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call("c1", "read_file", r#"{"path":"/w/a.txt"}"#)],
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call(
@@ -1121,6 +1183,7 @@ mod tests {
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("all done")],
                 tool_calls: vec![],
@@ -1150,6 +1213,7 @@ mod tests {
         // run does not cover this; only this row does.
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![
@@ -1159,6 +1223,7 @@ mod tests {
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("both read")],
                 tool_calls: vec![],
@@ -1188,12 +1253,14 @@ mod tests {
     async fn a_refused_read_reaches_the_model_as_unavailable_and_the_loop_continues() {
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call("c1", "read_file", r#"{"path":"/x/.ssh/id_rsa"}"#)],
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("I could not read that")],
                 tool_calls: vec![],
@@ -1217,6 +1284,7 @@ mod tests {
         };
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![
@@ -1230,6 +1298,7 @@ mod tests {
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("ok")],
                 tool_calls: vec![],
@@ -1278,6 +1347,7 @@ mod tests {
     }
     fn calls_reply(calls: Vec<ProposedToolCall>) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: calls,
@@ -1705,12 +1775,14 @@ mod tests {
     async fn a_protected_write_renders_protected() {
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call("c1", "write_file", r#"{"path":"/w/a","content":"x"}"#)],
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("ok")],
                 tool_calls: vec![],
@@ -1737,12 +1809,14 @@ mod tests {
         ] {
             let mut p = scripted(vec![
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![],
                     tool_calls: vec![call("c1", "write_file", r#"{"path":"/w/a","content":"x"}"#)],
                     usage: None,
                 },
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![text("ok")],
                     tool_calls: vec![],
@@ -1760,6 +1834,7 @@ mod tests {
     async fn the_step_budget_stops_a_model_that_never_answers() {
         // An absolute path, so this exercises a REAL read on every step, not the BadCall arm.
         let looping = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call("c", "read_file", r#"{"path":"/w/a"}"#)],
@@ -1806,6 +1881,7 @@ mod tests {
     async fn a_refused_call_is_a_tool_error_in_its_slot_and_its_siblings_run() {
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![
@@ -1816,6 +1892,7 @@ mod tests {
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("done")],
                 tool_calls: vec![],
@@ -1847,6 +1924,7 @@ mod tests {
     #[tokio::test]
     async fn a_model_repeating_a_refused_call_stops_at_the_step_budget_with_nothing_run() {
         let looping = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![stub("c")],
@@ -1904,6 +1982,7 @@ mod tests {
         ] {
             let mut p = scripted(vec![
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![],
                     tool_calls: vec![if bad == REFUSED_STUB {
@@ -1914,6 +1993,7 @@ mod tests {
                     usage: None,
                 },
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![text("sorry")],
                     tool_calls: vec![],
@@ -1945,12 +2025,14 @@ mod tests {
         ] {
             let mut p = scripted(vec![
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![],
                     tool_calls: vec![call("c1", "read_file", &bad)],
                     usage: None,
                 },
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![text("sorry")],
                     tool_calls: vec![],
@@ -1971,6 +2053,7 @@ mod tests {
         // `admitted_reply` refuses non-text before it reaches the loop; this
         // pins `text_of`'s behaviour if that ever loosens.
         let r = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![
                 ContentBlock::Image {
@@ -1991,6 +2074,7 @@ mod tests {
         // zero budget safe if `agent_from_section`'s 1..=64 bound were ever
         // loosened. Covered so the guard is a tested property, not dead code.
         let mut p = scripted(vec![PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("never")],
             tool_calls: vec![],
@@ -2013,12 +2097,14 @@ mod tests {
     async fn an_unavailable_read_is_rendered_as_unavailable() {
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call("c1", "read_file", r#"{"path":"/a"}"#)],
                 usage: None,
             },
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![text("ok")],
                 tool_calls: vec![],
@@ -2067,6 +2153,7 @@ mod tests {
 
     fn answer() -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("done")],
             tool_calls: vec![],
@@ -2078,7 +2165,7 @@ mod tests {
     async fn the_loop_stops_before_sending_a_turn_past_the_budget() {
         let mut notices = vec![];
         let mut p = scripted(vec![answer()]);
-        let mut m = Meter::new(ContextBudget::new(4_100, None).unwrap());
+        let mut m = Meter::new(ContextBudget::new(4_676, None).unwrap());
         let mut t = Transcript::new("c", &"q".repeat(100));
         let out = drive(
             &mut p,
@@ -2095,7 +2182,7 @@ mod tests {
         );
 
         let mut p = scripted(vec![answer()]);
-        let mut m = Meter::new(ContextBudget::new(4_100, None).unwrap());
+        let mut m = Meter::new(ContextBudget::new(4_676, None).unwrap());
         let mut t = Transcript::new("c", &"q".repeat(5_000));
         let out = drive(
             &mut p,
@@ -2115,7 +2202,7 @@ mod tests {
     async fn a_turn_near_the_budget_is_sent_with_a_notice() {
         let mut notices = vec![];
         let mut p = scripted(vec![answer()]);
-        let mut m = Meter::new(ContextBudget::new(3_832, None).unwrap());
+        let mut m = Meter::new(ContextBudget::new(4_408, None).unwrap());
         let mut t = Transcript::new("c", &"q".repeat(2_700));
         let out = drive(
             &mut p,
@@ -2131,8 +2218,8 @@ mod tests {
             notices,
             vec![Notice {
                 percent: 99,
-                tokens: 3_811,
-                budget: 3_832,
+                tokens: 4_387,
+                budget: 4_408,
                 estimated: true
             }]
         );
@@ -2142,17 +2229,18 @@ mod tests {
     async fn the_providers_usage_meters_the_next_turn() {
         let mut p = scripted(vec![
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![call("c1", "read_file", r#"{"path":"/w/a.txt"}"#)],
                 usage: Some(maknae_proto::Usage {
-                    prompt_tokens: 3_438,
+                    prompt_tokens: 4_014,
                     completion_tokens: None,
                 }),
             },
             answer(),
         ]);
-        let mut m = Meter::new(ContextBudget::new(3_448, None).unwrap());
+        let mut m = Meter::new(ContextBudget::new(4_024, None).unwrap());
         let mut t = Transcript::new("c", "q");
         let out = drive(
             &mut p,
@@ -2169,6 +2257,7 @@ mod tests {
 
     fn transcript_with_two_reasonings() -> Transcript {
         let reasoned = |id: &str, r: &str| PromptReply {
+            menu_bytes: 0,
             blocks: vec![],
             tool_calls: vec![call(id, "read_file", "{}")],
             usage: None,
@@ -2326,6 +2415,9 @@ mod tests {
         stop: &'a AtomicBool,
     }
     impl Plane for StopOnWrite<'_> {
+        async fn tool_forms(&mut self, _: &str, _: Option<&str>) -> crate::plane::ToolFormsOutcome {
+            crate::plane::ToolFormsOutcome::Unavailable
+        }
         async fn web_fetch(
             &mut self,
             _: &str,
@@ -2415,6 +2507,9 @@ mod tests {
         stop: &'a AtomicBool,
     }
     impl Plane for StopOnFirstPrompt<'_> {
+        async fn tool_forms(&mut self, _: &str, _: Option<&str>) -> crate::plane::ToolFormsOutcome {
+            crate::plane::ToolFormsOutcome::Unavailable
+        }
         async fn web_fetch(
             &mut self,
             _: &str,
@@ -2504,7 +2599,7 @@ mod tests {
             &mut Transcript::new("c", &"q".repeat(1_800)),
             &mut Seen::new(),
             &budget(),
-            &mut Meter::new(ContextBudget::new(3_448, None).unwrap()),
+            &mut Meter::new(ContextBudget::new(4_024, None).unwrap()),
             &AtomicBool::new(true),
             &mut |e| events.push(e),
             None,
@@ -2526,7 +2621,7 @@ mod tests {
             &mut Transcript::new("c", &"q".repeat(1_800)),
             &mut Seen::new(),
             &budget(),
-            &mut Meter::new(ContextBudget::new(3_832, None).unwrap()),
+            &mut Meter::new(ContextBudget::new(4_408, None).unwrap()),
             &stop,
             &mut |e| {
                 if matches!(e, LoopEvent::Notice(_)) {
@@ -2548,6 +2643,7 @@ mod tests {
     async fn a_stop_between_calls_runs_no_further_call_and_answers_each_skipped_one() {
         let stop = AtomicBool::new(false);
         let two_writes = PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![
@@ -2610,6 +2706,9 @@ mod tests {
         queued: Vec<String>,
     }
     impl Plane for Diagnosing {
+        async fn tool_forms(&mut self, _: &str, _: Option<&str>) -> crate::plane::ToolFormsOutcome {
+            crate::plane::ToolFormsOutcome::Unavailable
+        }
         async fn web_fetch(&mut self, c: &str, url: &str, stop: &AtomicBool) -> WebOutcome {
             self.queued.push(self.on_web.into());
             self.inner.web_fetch(c, url, stop).await
@@ -2682,6 +2781,7 @@ mod tests {
         let mut p = Diagnosing {
             inner: scripted(vec![
                 PromptReply {
+                    menu_bytes: 0,
                     reasoning: None,
                     blocks: vec![],
                     tool_calls: vec![
@@ -2775,7 +2875,7 @@ mod tests {
             &mut Transcript::new("c", "q"),
             &mut Seen::new(),
             &budget(),
-            &mut Meter::new(ContextBudget::new(4_000, None).unwrap()),
+            &mut Meter::new(ContextBudget::new(4_720, None).unwrap()),
             &stop,
             &mut |e| events.push(e),
             None,
@@ -2807,7 +2907,7 @@ mod tests {
             &mut Transcript::new("c", "q"),
             &mut Seen::new(),
             &budget(),
-            &mut Meter::new(ContextBudget::new(4_000, None).unwrap()),
+            &mut Meter::new(ContextBudget::new(4_720, None).unwrap()),
             &stop,
             &mut |e| events.push(e),
             None,
@@ -2836,7 +2936,7 @@ mod tests {
             &mut Transcript::new("c", &"q".repeat(1_800)),
             &mut Seen::new(),
             &budget(),
-            &mut Meter::new(ContextBudget::new(3_832, None).unwrap()),
+            &mut Meter::new(ContextBudget::new(4_408, None).unwrap()),
             &stop,
             &mut |e| events.push(e),
             None,
@@ -2859,7 +2959,7 @@ mod tests {
             &mut Transcript::new("c", &"q".repeat(1_700)),
             &mut Seen::new(),
             &budget(),
-            &mut Meter::new(ContextBudget::new(3_832, None).unwrap()),
+            &mut Meter::new(ContextBudget::new(4_408, None).unwrap()),
             &AtomicBool::new(false),
             &mut |e| events.push(e),
             None,
@@ -2889,6 +2989,7 @@ mod tests {
     }
     fn two_calls() -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![
@@ -3019,6 +3120,242 @@ mod tests {
 
     const GH_CALL: &str = r#"{"program":"gh","shape":"issue.view","slots":{"number":"7"}}"#;
 
+    fn gh_form(shape: &str, argv: bool) -> maknae_proto::forms::FormRef {
+        maknae_proto::forms::FormRef {
+            entry: "gh".into(),
+            program: "gh".into(),
+            shape: shape.into(),
+            argv,
+        }
+    }
+
+    fn form_call(
+        id: &str,
+        name: &str,
+        form: maknae_proto::forms::FormRef,
+        args: &str,
+    ) -> PromptReply {
+        PromptReply {
+            tool_calls: vec![ProposedToolCall {
+                form: Some(form),
+                ..call(id, name, args)
+            }],
+            ..one(id, name, args)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unoffered_name_returns_the_hint_and_the_turn_continues() {
+        let mut p = scripted(vec![
+            PromptReply {
+                tool_calls: vec![
+                    ProposedToolCall {
+                        refused: Some(maknae_proto::CallRefusal::NotOffered),
+                        ..call("c1", "gh__issue_list", "")
+                    },
+                    call("c2", "read_file", r#"{"path":"/w/b"}"#),
+                ],
+                ..one("c1", "x", "")
+            },
+            done(),
+        ]);
+        p.catalog = vec!["gh"];
+        let mut t = Transcript::new("conv", "q");
+        let out = drive_in(&mut p, &mut t, Some(Path::new("/w"))).await;
+        assert_eq!(out.answer.as_ref().map(|a| a.expose()), Some("done"));
+        assert_eq!(
+            tool_text(&t.turns()[2]),
+            format!(
+                "tool error: {}\n\nsteps remaining: 3",
+                maknae_proto::forms::LOAD_HINT
+            )
+        );
+        assert_eq!(p.reads, vec!["/w/b"]);
+        assert!(p.asked.is_empty() && p.configured.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_forms_reaches_the_plane_with_its_entry_and_its_answer_reaches_the_model() {
+        use maknae_proto::forms::{ToolFormsAnswer, ToolFormsReply};
+        let mut p = scripted(vec![
+            one("c1", "tool_forms", r#"{"entry":"gh"}"#),
+            one("c2", "tool_forms", "{}"),
+            one("c3", "tool_forms", "{}"),
+            one("c4", "tool_forms", r#"{"entry":null}"#),
+            done(),
+        ]);
+        p.forms_outcomes = VecDeque::from([
+            crate::plane::ToolFormsOutcome::Reply(ToolFormsReply {
+                answer: ToolFormsAnswer::Loaded(vec!["gh__issue_list".into()]),
+                menu_bytes: 9,
+            }),
+            crate::plane::ToolFormsOutcome::Reply(ToolFormsReply {
+                answer: ToolFormsAnswer::Listed(vec!["gh: GitHub (1 form)".into()]),
+                menu_bytes: 9,
+            }),
+        ]);
+        let mut t = Transcript::new("conv", "q");
+        let mut b = budget();
+        b.max_steps = 6;
+        drive_unmetered(&mut p, &mut t, &b).await;
+        assert_eq!(
+            p.forms,
+            vec![
+                ("conv".to_string(), Some("gh".to_string())),
+                ("conv".to_string(), None),
+                ("conv".to_string(), None),
+            ]
+        );
+        assert_eq!(
+            [2, 4, 6].map(|i| tool_text(&t.turns()[i])),
+            [
+                "offered from your next turn: gh__issue_list\n\nsteps remaining: 5".to_string(),
+                "gh: GitHub (1 form)\n\nsteps remaining: 4".to_string(),
+                format!("{}\n\nsteps remaining: 3", crate::render::UNAVAILABLE),
+            ]
+        );
+        assert!(
+            tool_text(&t.turns()[8]).starts_with("tool error: "),
+            "{}",
+            tool_text(&t.turns()[8])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_form_call_is_routed_by_its_form_ref_and_keeps_its_name() {
+        let mut p = scripted(vec![
+            form_call(
+                "c1",
+                "gh__issue_list",
+                gh_form("issue.list", false),
+                r#"{"state":"open","binding":1}"#,
+            ),
+            form_call(
+                "c2",
+                "gh__argv",
+                gh_form(maknae_proto::tool::ARGV_SHAPE, true),
+                r#"{"argv":["issue","list"]}"#,
+            ),
+            form_call(
+                "c3",
+                "gh__argv",
+                gh_form(maknae_proto::tool::ARGV_SHAPE, true),
+                r#"{"argv":["x"],"binding":1}"#,
+            ),
+            done(),
+        ]);
+        p.catalog = vec!["gh"];
+        p.configured_outcome = crate::testutil::status_only_exit(0);
+        let mut t = Transcript::new("conv", "q");
+        let mut b = budget();
+        b.max_steps = 5;
+        let out = drive_session(
+            &mut p,
+            &mut t,
+            &mut Seen::new(),
+            &b,
+            &mut unmetered(),
+            &AtomicBool::new(false),
+            &mut |_| {},
+            None,
+            Some(Path::new("/w")),
+            &mut NoHook,
+        )
+        .await;
+        assert_eq!(out.answer.as_ref().map(|a| a.expose()), Some("done"));
+        assert_eq!(p.asked, vec!["gh".to_string(); 3]);
+        assert_eq!(
+            p.configured_calls,
+            vec![
+                r#"ConfiguredCall { call_id: "c1", entry: "gh", program: "gh", form: Shape { shape: "issue.list", slots: ["state"], binding: Some(1) } }"#.to_string(),
+                r#"ConfiguredCall { call_id: "c2", entry: "gh", program: "gh", form: Argv(<2 tokens>) }"#.to_string(),
+            ]
+        );
+        assert!(
+            tool_text(&t.turns()[6]).starts_with("tool error: unknown field `binding`"),
+            "{}",
+            tool_text(&t.turns()[6])
+        );
+        let names: Vec<_> = t
+            .turns()
+            .iter()
+            .filter_map(|turn| match turn {
+                Turn::Assistant { tool_calls, .. } => tool_calls.first().map(|c| c.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["gh__issue_list", "gh__argv", "gh__argv"]);
+    }
+
+    #[tokio::test]
+    async fn a_form_call_whose_entry_is_not_held_is_todays_bad_call() {
+        let mut p = scripted(vec![
+            form_call("c1", "gh__issue_list", gh_form("issue.list", false), "{}"),
+            done(),
+        ]);
+        let mut t = Transcript::new("conv", "q");
+        drive_in(&mut p, &mut t, Some(Path::new("/w"))).await;
+        assert_eq!(p.asked, vec!["gh".to_string()]);
+        assert_eq!(
+            tool_text(&t.turns()[2]),
+            "tool error: unknown tool gh__issue_list\n\nsteps remaining: 3"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_loaded_menu_counts_against_the_window() {
+        use maknae_proto::forms::{ToolFormsAnswer, ToolFormsReply};
+        let run = |menu_bytes: u32| async move {
+            let mut p = scripted(vec![one("c1", "tool_forms", r#"{"entry":"gh"}"#), done()]);
+            p.forms_outcomes =
+                VecDeque::from([crate::plane::ToolFormsOutcome::Reply(ToolFormsReply {
+                    answer: ToolFormsAnswer::Loaded(vec!["gh__issue_list".into()]),
+                    menu_bytes,
+                })]);
+            let mut m = Meter::new(ContextBudget::new(8_000, None).unwrap());
+            let mut t = Transcript::new("c", "q");
+            let out = drive(
+                &mut p,
+                &mut t,
+                &budget(),
+                &mut m,
+                &mut |_: &Notice| {},
+                None,
+            )
+            .await;
+            (out.stopped, p.prompts)
+        };
+        assert_eq!(run(3 * 1_000).await, (None, 2));
+        assert_eq!(run(3 * 5_000).await, (Some(StopReason::ContextBudget), 1));
+    }
+
+    #[tokio::test]
+    async fn a_prompt_replys_menu_bytes_counts_against_the_next_turn() {
+        let run = |menu_bytes: u32| async move {
+            let mut p = scripted(vec![
+                PromptReply {
+                    menu_bytes,
+                    ..one("c1", "read_file", r#"{"path":"/w/a"}"#)
+                },
+                done(),
+            ]);
+            let mut m = Meter::new(ContextBudget::new(8_000, None).unwrap());
+            let mut t = Transcript::new("c", "q");
+            let out = drive(
+                &mut p,
+                &mut t,
+                &budget(),
+                &mut m,
+                &mut |_: &Notice| {},
+                None,
+            )
+            .await;
+            (out.stopped, p.prompts)
+        };
+        assert_eq!(run(3 * 1_000).await, (None, 2));
+        assert_eq!(run(3 * 5_000).await, (Some(StopReason::ContextBudget), 1));
+    }
+
     #[tokio::test]
     async fn an_unknown_tool_not_in_the_catalog_is_todays_bad_call() {
         let mut p = scripted(vec![one("c1", "sentinel-771-nope", GH_CALL), done()]);
@@ -3041,13 +3378,26 @@ mod tests {
             done(),
         ]);
         p.catalog = vec!["gh"];
-        p.configured_outcome = ConfiguredOutcome::Exited(3);
+        p.configured_outcome = crate::testutil::status_only_exit(3);
         let mut t = Transcript::new("conv", "q");
         let out = drive_in(&mut p, &mut t, Some(Path::new("/w"))).await;
         assert_eq!(out.stopped, None);
         assert_eq!(
             tool_text(&t.turns()[2]),
             "exit status 3; the output is withheld\n\nsteps remaining: 3"
+        );
+        let crate::plane::ConfiguredOutcome::Exited { meta, .. } =
+            crate::testutil::status_only_exit(3)
+        else {
+            unreachable!()
+        };
+        assert!(
+            matches!(&t.turns()[2], Turn::Tool { launch: Some(m), .. } if *m == meta),
+            "the launch's meta rides its tool turn"
+        );
+        assert!(
+            matches!(&t.turns()[4], Turn::Tool { launch: None, .. }),
+            "a call that never launched carries none"
         );
         assert_eq!(p.configured, vec!["conv gh gh /w".to_string()]);
         assert!(
@@ -3072,7 +3422,7 @@ mod tests {
         ] {
             let mut p = scripted(vec![one("c1", "gh", GH_CALL), done()]);
             p.catalog = vec!["gh"];
-            p.configured_outcome = got;
+            p.configured_outcome = got.clone();
             let mut t = Transcript::new("conv", "q");
             drive_in(&mut p, &mut t, None).await;
             assert_eq!(

@@ -549,6 +549,7 @@ fn frame_of(
         output_tokens: req.output_tokens,
         output_tokens_field: req.output_tokens_field,
         web_tools,
+        menu: req.menu,
     }
 }
 
@@ -583,6 +584,10 @@ mod tests {
                     )),
                 }],
             }],
+            menu: maknae_proto::forms::MenuFrame {
+                index: vec![maknae_proto::forms::IndexLine::Entry("gh".into())],
+                forms: vec![],
+            },
         }
     }
 
@@ -605,6 +610,7 @@ mod tests {
         assert_eq!(f.reasoning_effort.as_deref(), Some("none"));
         assert_eq!(f.conversation, r.conversation);
         assert_eq!(f.turns, r.turns);
+        assert_eq!(f.menu, r.menu);
         assert_eq!(f.output_tokens, Some(4_096));
         assert_eq!(
             f.output_tokens_field,
@@ -898,6 +904,7 @@ mod tests {
     fn a_peer_with_the_expected_uid_completes_a_round_trip() {
         let d = tempfile::tempdir_in("/tmp").unwrap();
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![ContentBlock::Text {
                 text: SecretText::from(maknae_io::Zeroizing::new("ok".into())),
@@ -1359,6 +1366,61 @@ mod tests {
         r
     }
 
+    fn widest_menu() -> maknae_proto::forms::MenuFrame {
+        use maknae_proto::forms::{
+            menu_encoded_len, menu_is_acceptable, Form, FormSlot, FormSlotKind, IndexLine,
+            MenuFrame, MENU_BYTES_MAX, MENU_FORMS_MAX,
+        };
+        let form = |i: usize, description: String| Form {
+            name: format!("e{i}__f"),
+            entry: format!("e{i}"),
+            program: Some("p".into()),
+            shape: "s".into(),
+            description,
+            slots: vec![FormSlot {
+                name: "a".into(),
+                kind: FormSlotKind::Text,
+                required: true,
+                description: "A.".into(),
+            }],
+            credential_provided: false,
+        };
+        let mut menu = MenuFrame {
+            index: vec![IndexLine::Entry("e0".into())],
+            forms: (0..MENU_FORMS_MAX)
+                .map(|i| form(i, String::new()))
+                .collect(),
+        };
+        let per = (MENU_BYTES_MAX - menu_encoded_len(&menu)) / MENU_FORMS_MAX - 2;
+        for f in &mut menu.forms {
+            f.description = "d".repeat(per);
+        }
+        let short = MENU_BYTES_MAX - menu_encoded_len(&menu);
+        menu.forms[0].description.push_str(&"d".repeat(short));
+        assert_eq!(menu_encoded_len(&menu), MENU_BYTES_MAX);
+        assert!(menu_is_acceptable(&menu));
+        menu
+    }
+
+    #[test]
+    fn a_full_menu_and_the_largest_prompt_fit_the_request_frame() {
+        let mut r = req();
+        r.menu = widest_menu();
+        r.turns = vec![turn_of(maknae_proto::prompt_request_cap(
+            maknae_config::PROMPT_MAX_CEILING,
+        ))];
+        let len = tagged_len(&r);
+        assert!(
+            len <= crate::egress::EGRESS_MAX_REQUEST_FRAME_BYTES,
+            "{len} over {}",
+            crate::egress::EGRESS_MAX_REQUEST_FRAME_BYTES
+        );
+        r.turns = vec![turn_of(1)];
+        let menu_only = tagged_len(&r);
+        r.menu = maknae_proto::forms::MenuFrame::default();
+        assert!(menu_only - tagged_len(&r) >= maknae_proto::forms::MENU_BYTES_MAX - 16);
+    }
+
     #[test]
     fn the_cap_counts_the_tagged_frame() {
         let cap = crate::egress::EGRESS_MAX_REQUEST_FRAME_BYTES;
@@ -1573,6 +1635,7 @@ mod tests {
             )),
             EgressSocketReply::Revoke(maknae_proto::RevokeReply::Revoked),
             EgressSocketReply::Prompt(EgressFrameReply::Reply(maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![],
                 tool_calls: vec![],

@@ -21,4 +21,6 @@ pub mod web;
 pub mod workdir;
 
 #[cfg(test)]
+mod testutil;
+#[cfg(test)]
 mod web_testing;

@@ -1072,6 +1072,7 @@ fn helper_with(file: LaunchFile, exec: Arc<dyn Exec>) -> Helper {
         Arc::new(RamLocks::process().clone()),
         peer_uid(),
         Some(LONG),
+        None,
     ));
     Helper {
         socket: runtime.path().join(SOCKET),
@@ -1109,7 +1110,7 @@ impl Helper {
             .launch(permit.signed.clone(), credentials, inputs, None)
             .await
             .unwrap();
-        tokio::time::timeout(WAIT, launched.exit())
+        tokio::time::timeout(WAIT, maknae_launch_gate::suite::exit_only(launched, WAIT))
             .await
             .unwrap()
             .unwrap()

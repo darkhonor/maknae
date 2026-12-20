@@ -122,6 +122,7 @@ mod tests {
     }
     fn reply(s: &str) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             blocks: vec![text(s)],
             tool_calls: vec![],
             usage: None,

@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use maknae_config::{
-    check_open_argv, Bound, CallRefusal, CommandForm, ForgeKind, ForgeSet, Rendered, Shape,
+    check_open_argv, Bound, CallRefusal, CommandForm, ForgeSet, Rendered, Shape,
     ToolWorkspaceAccess, ToolsCatalog,
 };
 use maknae_proto::{effective_reach, Binding, BindingReach, GitBinding, SideReach};
@@ -122,6 +122,23 @@ pub(crate) enum Work<'a> {
 }
 
 impl<'a> Work<'a> {
+    pub(crate) fn of(
+        cited: Option<&'a CitedTask>,
+        rec: Option<&'a ConversationRecord>,
+        uid: u32,
+        stamp: &Stamp<'_>,
+    ) -> Self {
+        match (cited, rec.filter(|rec| rec.owner == uid), stamp) {
+            (Some(task), _, _) => Work::Task(task),
+            (None, Some(rec), Stamp::Client) => Work::Conversation(rec),
+            (None, _, _) => Work::Uncited,
+        }
+    }
+
+    pub(crate) fn binding_kinds(self) -> BTreeSet<String> {
+        crate::handler::binding_kinds(&self.bound())
+    }
+
     fn bound(self) -> WorkBound<'a> {
         match self {
             Work::Uncited => WorkBound {
@@ -203,15 +220,15 @@ fn stamp_reach(resource: &mut Attributes, reach: Option<&BindingReach>) {
     resource.insert(RESOURCE_REACH_GIT_HEAD, ops(side.head()));
 }
 
-/// Stamps the selected binding alone and returns the bound values the PDP decodes from it.
+/// Stamps the work's binding kinds and the selected binding's values alone, and returns the
+/// bound values the PDP decodes from it.
 fn stamp_selected(
     resource: &mut Attributes,
+    work: &WorkBound<'_>,
     selected: Option<&Selected<'_>>,
 ) -> Result<Bound, ToolCallDecision> {
-    let mut kinds = BTreeSet::new();
     let mut bound = Bound::empty();
     if let Some(s) = selected {
-        kinds.insert(ForgeKind::Git.as_str().to_owned());
         let values = GitBoundValues {
             server: s.git.server.clone(),
             base: s.git.base.clone(),
@@ -230,7 +247,10 @@ fn stamp_selected(
             bound.insert(key, value);
         }
     }
-    resource.insert(RESOURCE_BINDING_KINDS, AttrValue::Set(kinds));
+    resource.insert(
+        RESOURCE_BINDING_KINDS,
+        AttrValue::Set(crate::handler::binding_kinds(work)),
+    );
     Ok(bound)
 }
 
@@ -321,7 +341,7 @@ fn resolve<'a>(
             })?;
             let selected = select(&bound, req.binding)?;
             let server = selected.as_ref().map(|s| s.git.server.as_str());
-            let values = stamp_selected(resource, selected.as_ref())?;
+            let values = stamp_selected(resource, &bound, selected.as_ref())?;
             let rendered = template
                 .render(&slots.0, &values)
                 .map_err(|r| call_refusal(&r))?;
@@ -1594,6 +1614,88 @@ mod tests {
         assert!(
             assemble_launch(&launch(catalog.entry("lint").unwrap()), &per_call, &cited).is_ok()
         );
+    }
+
+    fn one_binding_of_each_kind() -> Vec<Binding> {
+        let each = vec![git("o/k", Some(5))];
+        for binding in &each {
+            match binding {
+                Binding::Git(_) => {}
+            }
+        }
+        each
+    }
+
+    #[test]
+    fn the_menu_and_every_call_mode_decide_on_the_same_binding_kinds() {
+        let (_g, c) = pdp(&[], NO_SENSITIVE);
+        let works = [
+            Vec::new(),
+            vec![git("o/a", Some(3))],
+            vec![git("o/a", Some(3)), git("o/b", Some(4))],
+            [vec![git("o/a", Some(3))], one_binding_of_each_kind()].concat(),
+        ];
+        let stamped = |spy: &Spy<'_>| -> Vec<AttrValue> {
+            spy.decided()
+                .iter()
+                .map(|r| r.resource.0.get("binding.kinds").cloned().unwrap())
+                .collect()
+        };
+        for bindings in works {
+            let task = cited_task(bindings.clone());
+            let kinds = Work::Task(&task).binding_kinds();
+            let gh_binds = ["git".to_owned()];
+            let offered = maknae_config::missing_binding(&gh_binds, &kinds).is_none();
+            assert_eq!(offered, !bindings.is_empty(), "{bindings:?}");
+            let last = bindings.len().checked_sub(1).filter(|&i| i > 0);
+            let spy = Spy::on(&c);
+            let shaped = decide(
+                &spy,
+                Some(&task),
+                shape("issue.list", &[("state", "open")], last),
+                AGENT_ROOT,
+            );
+            assert_eq!(
+                matches!(shaped, ToolCallDecision::Permitted { .. }),
+                offered,
+                "{bindings:?}: {shaped:?}"
+            );
+            let want = AttrValue::Set(kinds.clone());
+            assert_eq!(
+                stamped(&spy),
+                if offered {
+                    vec![want.clone()]
+                } else {
+                    Vec::new()
+                },
+                "{bindings:?}"
+            );
+            let spy = Spy::on(&c);
+            decide(&spy, Some(&task), open("lint", &["build"]), AGENT_ROOT);
+            assert_eq!(stamped(&spy), [want], "{bindings:?}");
+        }
+    }
+
+    #[test]
+    fn the_work_is_the_cited_task_else_the_owners_own_conversation() {
+        let task = cited_task(vec![git("o/r", None)]);
+        let unbound = cited_task(Vec::new());
+        let rec = conversation(vec![git("o/r", None)]);
+        let hobi = maknae_config::AgentId::parse("hobi").unwrap();
+        let agent = Stamp::Agent {
+            agent: &hobi,
+            task: None,
+        };
+        let client = Stamp::Client;
+        let git: BTreeSet<String> = ["git".to_owned()].into();
+        let none = BTreeSet::new();
+        let kinds = |cited, rec, uid, stamp| Work::of(cited, rec, uid, stamp).binding_kinds();
+        assert_eq!(kinds(Some(&task), None, operator(), &agent), git);
+        assert_eq!(kinds(Some(&unbound), Some(&rec), operator(), &client), none);
+        assert_eq!(kinds(None, Some(&rec), operator(), &client), git);
+        assert_eq!(kinds(None, Some(&rec), operator() + 1, &client), none);
+        assert_eq!(kinds(None, Some(&rec), operator(), &agent), none);
+        assert_eq!(kinds(None, None, operator(), &client), none);
     }
 
     #[test]

@@ -328,6 +328,7 @@ mod tests {
     }
     fn call(id: &str, name: &str, args: &str) -> ProposedToolCall {
         ProposedToolCall {
+            form: None,
             name: name.into(),
             call_id: id.into(),
             arguments: SecretText::from(Zeroizing::new(args.into())),
@@ -336,6 +337,7 @@ mod tests {
     }
     fn tool(id: &str, name: &str, args: &str) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call(id, name, args)],
@@ -344,6 +346,7 @@ mod tests {
     }
     fn answer(s: &str) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text(s)],
             tool_calls: vec![],
@@ -400,6 +403,9 @@ mod tests {
         }
     }
     impl Plane for Fake {
+        async fn tool_forms(&mut self, _: &str, _: Option<&str>) -> crate::plane::ToolFormsOutcome {
+            crate::plane::ToolFormsOutcome::Unavailable
+        }
         async fn web_fetch(
             &mut self,
             _: &str,
@@ -428,7 +434,7 @@ mod tests {
         ) -> crate::plane::ConfiguredOutcome {
             let cwd = cwd.map_or("-".into(), |c| c.display().to_string());
             self.log.push(format!("configured {} {cwd}", call.entry));
-            crate::plane::ConfiguredOutcome::Exited(0)
+            crate::testutil::status_only_exit(0)
         }
         async fn open(
             &mut self,
@@ -565,6 +571,7 @@ mod tests {
     async fn a_prompt_after_a_stop_is_refused() {
         let mut s = Session::new("c", "go", budget(), unmetered(), None);
         let mut p = fake(vec![PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![
@@ -627,7 +634,7 @@ mod tests {
             "c",
             &"q".repeat(1_700),
             budget(),
-            ContextBudget::new(3_832, None).unwrap(),
+            ContextBudget::new(4_408, None).unwrap(),
             None,
         );
         let mut p = fake(vec![answer("one"), answer("two")]);
@@ -810,7 +817,9 @@ mod tests {
             .turns()
             .iter()
             .find_map(|t| match t {
-                Turn::Tool { call_id, content } if call_id == "w1" => match &content[0] {
+                Turn::Tool {
+                    call_id, content, ..
+                } if call_id == "w1" => match &content[0] {
                     ContentBlock::Text { text } => Some(text.expose().to_string()),
                     _ => None,
                 },
@@ -1073,7 +1082,9 @@ mod tests {
             .turns()
             .iter()
             .find_map(|t| match t {
-                Turn::Tool { call_id, content } if call_id == id => match &content[0] {
+                Turn::Tool {
+                    call_id, content, ..
+                } if call_id == id => match &content[0] {
                     ContentBlock::Text { text } => Some(text.expose().to_string()),
                     _ => None,
                 },

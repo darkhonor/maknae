@@ -221,11 +221,40 @@ pub enum TaskAgentOutcome {
 }
 
 /// How a configured tool call ended. `NotAvailable` is every refusal and every failed launch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `released` is the shaped output the model reads, present only when `meta` withholds nothing.
+#[derive(Clone, PartialEq, Eq)]
 pub enum ConfiguredOutcome {
     NotAvailable,
-    Exited(i32),
+    Exited {
+        code: i32,
+        released: Option<zeroize::Zeroizing<String>>,
+        meta: maknae_proto::LaunchResultMeta,
+    },
     Stopped,
+    NotStarted(maknae_proto::launch_wire::LaunchRefusalCode),
+}
+
+impl std::fmt::Debug for ConfiguredOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfiguredOutcome::NotAvailable => f.write_str("NotAvailable"),
+            ConfiguredOutcome::Exited {
+                code,
+                released,
+                meta,
+            } => f
+                .debug_struct("Exited")
+                .field("code", code)
+                .field(
+                    "released",
+                    &released.as_ref().map(|r| format!("<{} bytes>", r.len())),
+                )
+                .field("meta", meta)
+                .finish(),
+            ConfiguredOutcome::Stopped => f.write_str("Stopped"),
+            ConfiguredOutcome::NotStarted(code) => f.debug_tuple("NotStarted").field(code).finish(),
+        }
+    }
 }
 
 /// A web call's model-bound text, already wrapped as untrusted and masked, or one refusal.
@@ -242,6 +271,13 @@ impl std::fmt::Debug for WebOutcome {
             WebOutcome::Unavailable => f.write_str("Unavailable"),
         }
     }
+}
+
+/// A `tool_forms` call's answer, or one refusal for every failure to get one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolFormsOutcome {
+    Reply(maknae_proto::forms::ToolFormsReply),
+    Unavailable,
 }
 
 /// What a conversation is opened with.
@@ -315,6 +351,11 @@ pub trait Plane {
         stop: &AtomicBool,
         call: crate::call::ConfiguredCall,
     ) -> impl Future<Output = ConfiguredOutcome> + Send;
+    fn tool_forms(
+        &mut self,
+        conversation: &str,
+        entry: Option<&str>,
+    ) -> impl Future<Output = ToolFormsOutcome> + Send;
     /// Setting `stop` ends a fetch the call waits on.
     fn web_fetch(
         &mut self,
@@ -390,6 +431,31 @@ mod tests {
         let text = WebOutcome::Text(zeroize::Zeroizing::new("sentinel-566-web".into()));
         assert_eq!(format!("{text:?}"), "Text(<16 bytes>)");
         assert_eq!(format!("{:?}", WebOutcome::Unavailable), "Unavailable");
+    }
+
+    #[test]
+    fn a_configured_outcome_prints_its_released_length_never_its_text() {
+        let mut exited = crate::testutil::status_only_exit(3);
+        if let ConfiguredOutcome::Exited { released, .. } = &mut exited {
+            *released = Some(zeroize::Zeroizing::new("sentinel-771-out".into()));
+        }
+        let printed = format!("{exited:?}");
+        assert!(printed.starts_with("Exited { code: 3, released: Some(\"<16 bytes>\"), meta: "));
+        assert!(!printed.contains("sentinel-771-out"), "{printed}");
+        assert_eq!(
+            format!("{:?}", ConfiguredOutcome::NotAvailable),
+            "NotAvailable"
+        );
+        assert_eq!(format!("{:?}", ConfiguredOutcome::Stopped), "Stopped");
+        assert_eq!(
+            format!(
+                "{:?}",
+                ConfiguredOutcome::NotStarted(
+                    maknae_proto::launch_wire::LaunchRefusalCode::Confine
+                )
+            ),
+            "NotStarted(Confine)"
+        );
     }
 
     #[test]

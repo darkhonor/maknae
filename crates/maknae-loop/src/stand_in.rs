@@ -52,7 +52,7 @@ pub struct StandInLauncher {
     seq: u64,
 }
 
-type Served = Result<(Option<maknae_launch_gate::LaunchExit>, CutHandle), ()>;
+type Served = Result<(Option<maknae_launch_gate::LaunchEnd>, CutHandle), ()>;
 
 impl StandIn {
     /// `clock` is unix milliseconds; the gate's state lives in `runtime_dir`.
@@ -136,6 +136,19 @@ impl StandIn {
     /// `stop_task` and `stop_all` calls from any launcher; the dead-man is not one.
     pub fn stop_calls(&self) -> usize {
         self.shared.gate.observe().stop_requests.len()
+    }
+
+    /// Every later launch writes `stdout` and `stderr`, then exits with `code`.
+    pub fn target_prints(&self, stdout: &'static [u8], stderr: &'static [u8], code: i32) {
+        *self
+            .shared
+            .behaviour
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Behaviour::Prints {
+            stdout,
+            stderr,
+            code,
+        };
     }
 
     /// Each `stop_task` and `stop_all` call from any launcher, in order.
@@ -393,6 +406,21 @@ mod tests {
             maknae_launch_gate::LaunchExit::Code(0)
         );
         assert!(h.refusals().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_printing_launch_ends_with_its_output_and_its_exit() {
+        use maknae_launch_gate::suite;
+        let r = suite::rig();
+        let h = start(&r);
+        h.target_prints(b"to-stdout", b"to-stderr", 3);
+        let ob = r.sign(r.unsigned(1, None));
+        let launched = suite::launch(&mut h.launcher(), ob).await.unwrap();
+        let end = suite::end_of(launched).await;
+        assert_eq!(end.exit, maknae_launch_gate::LaunchExit::Code(3));
+        assert_eq!(end.output.stdout.as_slice(), b"to-stdout");
+        assert_eq!(end.output.stderr.as_slice(), b"to-stderr");
+        assert!(!end.output.cut);
     }
 
     macro_rules! cases {

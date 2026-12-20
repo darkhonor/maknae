@@ -213,7 +213,8 @@ pub(crate) fn task_verb(verb: &Verb) -> Option<TaskVerb<'_>> {
         | Verb::McpSamplingCreate
         | Verb::ToolInvoke { .. }
         | Verb::WebFetch { .. }
-        | Verb::WebSearch { .. } => None,
+        | Verb::WebSearch { .. }
+        | Verb::ToolForms { .. } => None,
     }
 }
 

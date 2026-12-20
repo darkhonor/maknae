@@ -466,19 +466,35 @@ impl LaunchCredentials {
             .map(|(slot, c)| (slot, c.expose()))
     }
 
+    pub fn delivers_file(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|(slot, _)| matches!(slot, CredentialSlot::File(_)))
+    }
+
     pub fn value_filter(&self) -> Result<ValueFilter, FilterError> {
+        let placed: Vec<(&CredentialSlot, Zeroizing<Vec<u8>>)> = self
+            .entries
+            .iter()
+            .filter(|(slot, _)| *slot == CredentialSlot::GitCredentialHelper)
+            .map(|(slot, c)| (slot, c.expose(), crate::placement::git_placed(c.expose())))
+            .filter(|(_, raw, placed)| *raw != placed.as_slice())
+            .map(|(slot, _, placed)| (slot, placed))
+            .collect();
         let mut builder = ValueFilter::builder();
         for (slot, credential) in &self.entries {
             builder = match slot {
-                CredentialSlot::EnvVar(_) => {
+                CredentialSlot::EnvVar(_)
+                | CredentialSlot::GitCredentialHelper
+                | CredentialSlot::CargoCredentialProvider
+                | CredentialSlot::Netrc => {
                     builder.source(Source::Slot(slot.clone()), credential.expose())
                 }
-                CredentialSlot::GitCredentialHelper
-                | CredentialSlot::CargoCredentialProvider
-                | CredentialSlot::Netrc
-                | CredentialSlot::File(_)
-                | CredentialSlot::ImagePull => builder.skip(),
+                CredentialSlot::File(_) | CredentialSlot::ImagePull => builder.skip(),
             };
+        }
+        for (slot, bytes) in &placed {
+            builder = builder.source(Source::Slot((*slot).clone()), bytes);
         }
         let basic = self
             .proxy_identity
@@ -1110,48 +1126,126 @@ mod tests {
         }
     }
 
-    #[test]
-    fn slots_other_than_env_vars_are_skipped_and_counted() {
-        let others = [
+    fn token_slots() -> [(CredentialSlot, &'static [u8]); 4] {
+        [
+            (slot_env("TOOL_TOKEN"), b"envSLOTsecret0000envSLOT"),
             (
                 CredentialSlot::GitCredentialHelper,
-                &b"protocol=https host=example password=gitHELPERsecret0001"[..],
+                b"protocol=https host=example password=gitHELPERsecret0001",
             ),
             (
                 CredentialSlot::CargoCredentialProvider,
-                &b"cargoPROVIDERsecret0002cargoPROVIDER"[..],
+                b"cargoPROVIDERsecret0002cargoPROVIDER",
             ),
             (
                 CredentialSlot::Netrc,
-                &b"machine example login u password netrcSECRET0003"[..],
+                b"machine example login u password netrcSECRET0003",
             ),
-            (
-                CredentialSlot::file("token.txt").unwrap(),
-                &b"fileSLOTsecret0004fileSLOTsecret0004"[..],
-            ),
-        ];
-        for (slot, value) in &others {
+        ]
+    }
+
+    #[test]
+    fn a_git_credential_is_screened_as_it_is_placed_at_every_length() {
+        let long: Vec<u8> = b"a/".repeat(2100);
+        let long_placed = b"a%2F".repeat(2100);
+        for (value, placed) in [
+            (&b"ab/cdEFG"[..], &b"ab%2FcdEFG"[..]),
+            (b"p@ss:word/12", b"p%40ss%3Aword%2F12"),
+            (&long[..], &long_placed[..]),
+        ] {
             let mut lc = LaunchCredentials::new([0; 16]);
-            deliver(&mut lc, slot_env("GH_TOKEN"), GH);
+            deliver(&mut lc, CredentialSlot::GitCredentialHelper, value);
+            let f = lc.value_filter().unwrap();
+            assert_eq!((f.skipped(), f.too_short()), (0, 0), "{}", value.len());
+            let mut rec = Recorder::default();
+            let s = f.screen(output(&[b"https://maknae:", placed, b"@host\n"]), &mut rec);
+            assert!(matches!(s, Screened::Withheld { .. }), "{}", value.len());
+            assert_eq!(
+                rec.seen,
+                [Source::Slot(CredentialSlot::GitCredentialHelper)],
+                "{}",
+                value.len()
+            );
+            assert_eq!(
+                crate::placement::git_placed(value).as_slice(),
+                placed,
+                "the filter indexes what placement writes"
+            );
+        }
+        let mut lc = LaunchCredentials::new([0; 16]);
+        deliver(&mut lc, CredentialSlot::Netrc, b"ab/cdEFG");
+        let (s, _) = screened(&lc, output(&[b"ab%2FcdEFG"]));
+        assert!(
+            matches!(s, Screened::Clean(_)),
+            "only the git placement is percent-encoded"
+        );
+    }
+
+    #[test]
+    fn each_token_slot_is_indexed() {
+        for (slot, value) in token_slots() {
+            let value = &value[..20];
+            let mut lc = LaunchCredentials::new([0; 16]);
             deliver(&mut lc, slot.clone(), value);
             let f = lc.value_filter().unwrap();
-            assert_eq!(f.skipped(), 1, "{slot:?}");
+            assert_eq!(f.skipped(), 0, "{slot:?}");
             let mut rec = Recorder::default();
             let s = f.screen(output(&[b"echo ", value]), &mut rec);
-            assert!(matches!(s, Screened::Clean(_)), "{slot:?}");
-            assert_eq!(rec.calls, 0, "{slot:?}");
+            assert!(matches!(s, Screened::Withheld { .. }), "{slot:?}");
+            assert_eq!(rec.seen, [Source::Slot(slot.clone())], "{slot:?}");
         }
+    }
 
-        assert_eq!(two_env().value_filter().unwrap().skipped(), 0);
-
-        let mut lc = two_env();
-        for (slot, value) in &others {
-            deliver(&mut lc, slot.clone(), value);
-        }
-        deliver(&mut lc, slot_env("SHORT"), b"tiny");
+    #[test]
+    fn a_file_slot_is_still_skipped_and_reported() {
+        let value = b"fileSLOTsecret0004fileSLOTsecret0004";
+        let mut lc = LaunchCredentials::new([0; 16]);
+        deliver(&mut lc, slot_env("GH_TOKEN"), GH);
+        deliver(&mut lc, CredentialSlot::file("token.txt").unwrap(), value);
         let f = lc.value_filter().unwrap();
-        assert_eq!(f.skipped(), 5);
-        assert_eq!(format!("{f:?}"), "ValueFilter(2 values)");
+        assert_eq!(f.skipped(), 1);
+        let mut rec = Recorder::default();
+        let s = f.screen(output(&[b"echo ", value]), &mut rec);
+        assert!(matches!(s, Screened::Clean(_)));
+        assert_eq!(rec.calls, 0);
+        assert_eq!(format!("{f:?}"), "ValueFilter(1 values)");
+    }
+
+    #[test]
+    fn an_image_pull_slot_is_skipped() {
+        let mut lc = two_env();
+        deliver(
+            &mut lc,
+            CredentialSlot::ImagePull,
+            b"pullSECRET00000000pull",
+        );
+        let f = lc.value_filter().unwrap();
+        assert_eq!((f.skipped(), f.too_short()), (1, 0));
+        deliver(&mut lc, CredentialSlot::Netrc, b"s767tok");
+        let f = lc.value_filter().unwrap();
+        assert_eq!((f.skipped(), f.too_short()), (2, 1));
+    }
+
+    #[test]
+    fn delivers_file_is_true_only_with_a_file_slot() {
+        assert!(!LaunchCredentials::new([0; 16]).delivers_file());
+        assert!(!two_env().delivers_file());
+        let mut lc = LaunchCredentials::new([0; 16]);
+        for (slot, value) in token_slots() {
+            deliver(&mut lc, slot, value);
+        }
+        deliver(
+            &mut lc,
+            CredentialSlot::ImagePull,
+            b"pullSECRET00000000pull",
+        );
+        assert!(!lc.delivers_file());
+        deliver(
+            &mut lc,
+            CredentialSlot::file("t.txt").unwrap(),
+            b"fileSECRET0000000file",
+        );
+        assert!(lc.delivers_file());
     }
 
     #[test]

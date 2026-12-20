@@ -10,7 +10,7 @@ use maknae_agent::call::ConfiguredCall;
 use maknae_agent::hints::Forge;
 use maknae_agent::plane::{
     ConfiguredOutcome, DeleteOutcome, ListOutcome, MkdirOutcome, Plane, PlaneError, ReadBasis,
-    ReadOutcome, StatOutcome, WriteOutcome,
+    ReadOutcome, StatOutcome, ToolFormsOutcome, WriteOutcome,
 };
 use maknae_agent::task::{BeatAnswer, ClaimAnswer, ReportOutcome, TaskerFail};
 use maknae_agent::task_driver::{DriverEvent, PersonaAt, TaskPlane, Unverified, VerifyClass};
@@ -262,6 +262,9 @@ impl<K: KeySupply + OwnCredentials, R: PersonaRead, D: Dial, L: Launcher> Plane
     }
     async fn delete(&mut self, conversation: &str, path: &str, recursive: bool) -> DeleteOutcome {
         Plane::delete(&mut self.plane, conversation, path, recursive).await
+    }
+    async fn tool_forms(&mut self, conversation: &str, entry: Option<&str>) -> ToolFormsOutcome {
+        self.plane.tool_forms(conversation, entry).await
     }
     async fn web_fetch(
         &mut self,

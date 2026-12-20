@@ -320,6 +320,7 @@ pub(crate) struct Deciding<P> {
     pub(crate) forges: Arc<maknae_config::ForgeSet>,
     pub(crate) proxies: Arc<ProxyIdentities>,
     pub(crate) pulls: crate::run::Pulls,
+    pub(crate) launches: Arc<crate::launch_ledger::LaunchLedger>,
 }
 
 /// A mounting entry is decided on the directory `delegated` holds, never on a path name.
@@ -371,6 +372,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
         forges,
         proxies,
         pulls,
+        launches,
     } = deciding;
     if stamped.is_some() && cited.is_none() {
         let (cited, posture) = (Citation::default(), Posture::Unauthorized);
@@ -388,6 +390,14 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
     let grantee = trail
         .peer_user
         .map_or_else(|| format!("uid:{uid}"), str::to_owned);
+    let launch_stamp = match &stamped {
+        None => GrantStamp::Client,
+        Some((agent, task)) => GrantStamp::Agent {
+            agent: agent.clone(),
+            task: task.clone(),
+        },
+    };
+    let grant_stamp = launch_stamp.clone();
     let decided = crate::mutation::blocking(uid, timeout, move || {
         let decided_at = match &cited {
             None => now_ms(),
@@ -432,15 +442,12 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
                 return;
             };
             let root = workspace.as_ref().map(|(root, _)| root.as_str());
-            let own = gathered
-                .as_ref()
-                .and_then(|(_, rec)| rec.as_ref())
-                .filter(|rec| rec.owner == uid);
-            let work = match (&cited, own, &stamp) {
-                (Some(task), _, _) => Work::Task(task),
-                (None, Some(rec), Stamp::Client) => Work::Conversation(rec),
-                (None, _, _) => Work::Uncited,
-            };
+            let work = Work::of(
+                cited.as_ref(),
+                gathered.as_ref().and_then(|(_, rec)| rec.as_ref()),
+                uid,
+                &stamp,
+            );
             decision = Some(decide_tool_call(
                 pinned.0,
                 &subject,
@@ -468,13 +475,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
             subject: grantee,
             uid,
             lane,
-            stamp: match &stamped {
-                None => GrantStamp::Client,
-                Some((agent, task)) => GrantStamp::Agent {
-                    agent: agent.clone(),
-                    task: task.clone(),
-                },
-            },
+            stamp: grant_stamp,
         };
         minted(outcome, &proxies, who, std::time::SystemTime::now())
     })
@@ -494,6 +495,17 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
             mount,
             bearers,
         } => {
+            launches.insert(
+                sealed.invocation,
+                crate::launch_ledger::Entry {
+                    uid,
+                    conversation: cited_conversation.clone(),
+                    deadline: std::time::UNIX_EPOCH + Duration::from_millis(sealed.deadline_ms),
+                    stamp: launch_stamp,
+                    lane,
+                },
+                std::time::SystemTime::now(),
+            );
             let invocation = sealed.invocation.to_hex();
             let mut rec = request_outcome_record(
                 trail.host,
@@ -530,6 +542,7 @@ pub(crate) async fn serve_tool_invoke<S, E, P>(
 pub(crate) struct Sealed {
     pub(crate) obligation: WireObligation,
     pub(crate) invocation: InvocationId,
+    pub(crate) deadline_ms: u64,
     pub(crate) reach: Option<Box<ProxyReach>>,
     pub(crate) pull: Option<Box<PullReach>>,
 }
@@ -836,6 +849,7 @@ pub(crate) fn seal(
             Some(Box::new(pull))
         }
     };
+    let deadline_ms = deadline;
     let deadline = int(deadline).ok_or(SealRefusal::NoDeadline)?;
     let issued = int(now_ms).ok_or(SealRefusal::Clock)?;
     let mut id = [0u8; 16];
@@ -870,6 +884,7 @@ pub(crate) fn seal(
     Ok(Sealed {
         obligation,
         invocation,
+        deadline_ms,
         reach: reach.map(Box::new),
         pull,
     })

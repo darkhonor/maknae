@@ -341,6 +341,43 @@ pub struct WebAudit {
     pub query_bytes: Option<u64>,
 }
 
+/// The launch block of a `launch.report` record (#772): what a TCB component said about a
+/// launch that did not start, which peer said it, and whether the kernel bound and decided it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchReportAudit {
+    pub invocation: String,
+    pub seq: u64,
+    pub peer: String,
+    pub code: String,
+    pub cause: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    pub text: String,
+    pub bound: bool,
+    pub decided: bool,
+    /// The uid the kernel signed the launch for, when it holds the launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_uid: Option<u32>,
+}
+
+/// The launch block of a `session.prompt` record for a tool turn's launch meta (#767): what an
+/// untrusted front end says it released, and whether the kernel holds the launch it names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchResultAudit {
+    pub invocation: String,
+    pub code: i32,
+    pub captured: u32,
+    pub released: u32,
+    pub cut: bool,
+    pub withheld: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    pub bound: bool,
+    /// The uid the kernel signed the launch for, when it holds the launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_uid: Option<u32>,
+}
+
 impl EgressAudit {
     pub fn is_intent(&self) -> bool {
         self.status == EgressStatus::IntentOnly
@@ -547,6 +584,10 @@ pub struct AuditRecord {
     pub connection: Option<ConnectionAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<Box<LaunchReportAudit>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_result: Option<Box<LaunchResultAudit>>,
     /// The notices a control poll returned: id, kind and task only, never a body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<NoticeAudit>,
@@ -640,6 +681,18 @@ fn write_canonical(v: &serde_json::Value, out: &mut String) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_audit_record_stays_under_its_stack_ceiling() {
+        const CEILING: usize = 1944;
+        let size = std::mem::size_of::<AuditRecord>();
+        assert!(
+            size <= CEILING,
+            "AuditRecord is {size} bytes, over its {CEILING}-byte ceiling; the decision path \
+             holds many on the stack, so box the new field (`Option<Box<T>>`) and raise the \
+             ceiling by the pointer only"
+        );
+    }
+
     fn sample() -> AuditRecord {
         AuditRecord {
             ts: "2026-08-11T00:00:00.000Z".into(),
@@ -677,6 +730,8 @@ mod tests {
             board: None,
             connection: None,
             web: None,
+            launch: None,
+            launch_result: None,
             notices: Vec::new(),
             conversation: None,
             graph: None,
@@ -1416,6 +1471,8 @@ mod tests {
                 board: None,
                 connection: None,
                 web: None,
+                launch: None,
+                launch_result: None,
                 notices: Vec::new(),
                 conversation: None,
                 graph: None,

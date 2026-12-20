@@ -3,10 +3,12 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    #[cfg(not(target_os = "linux"))]
-    let refusal = "tool confinement is not built on macOS (#478)".to_string();
     #[cfg(target_os = "linux")]
-    let refusal = maknae_confine::run(std::env::args_os().skip(1)).to_string();
-    eprintln!("maknae-confine: {refusal}");
-    ExitCode::from(maknae_confine::REFUSED)
+    let code = maknae_confine::start(std::env::args_os().skip(1));
+    #[cfg(not(target_os = "linux"))]
+    let code = {
+        eprintln!("maknae-confine: tool confinement is not built on macOS (#478)");
+        maknae_confine::REFUSED
+    };
+    ExitCode::from(code)
 }

@@ -741,6 +741,8 @@ pub(crate) fn make_record(
         board: None,
         connection: None,
         web: None,
+        launch: None,
+        launch_result: None,
         notices: Vec::new(),
         conversation: None,
         graph: None,
@@ -785,7 +787,7 @@ fn reject_reason_str(reason: &RejectReason) -> &'static str {
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-pub async fn handle<S, E, P>(
+pub fn handle<S, E, P>(
     stream: S,
     peer_uri: Option<String>,
     session: Arc<SessionRecord>,
@@ -805,7 +807,8 @@ pub async fn handle<S, E, P>(
     ops: Arc<dyn AdminOps>,
     conversations: Arc<dyn ConversationStore>,
     agents: AgentAdmission,
-) where
+) -> impl Future<Output = ()>
+where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     E: AuditEmit + Send + Sync + 'static,
     P: Authorizer + crate::SensitiveNow + crate::CatalogNow + Send + Sync + 'static,
@@ -832,7 +835,6 @@ pub async fn handle<S, E, P>(
         conversations,
         agents,
     )
-    .await
 }
 
 /// Serve exactly ONE request on an already-authenticated `stream`, then close
@@ -852,7 +854,59 @@ pub async fn handle<S, E, P>(
 ///    admission record (step 1) and the request record (step 4) must be durably
 ///    appended before any response frame is written.
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_with_attempt_caps<S, E, P>(
+pub fn handle_with_attempt_caps<S, E, P>(
+    stream: S,
+    peer_uri: Option<String>,
+    session: Arc<SessionRecord>,
+    gate: Arc<FactsGate>,
+    emit: Arc<E>,
+    cfg: TransportConfig,
+    au3_1: serde_json::Value,
+    authorizer: Arc<P>,
+    live: Arc<crate::live::LiveConfig>,
+    authz_backend_name: Arc<String>,
+    classification_policy_name: Arc<String>,
+    plane_key_name: Arc<String>,
+    kernel_graph: Arc<Option<KernelGraphStatus>>,
+    egress: Arc<dyn crate::egress::Egress>,
+    authz_decide_timeout: Duration,
+    delegated: maknae_io::DelegatedFds,
+    ops: Arc<dyn AdminOps>,
+    attempt_caps: crate::mutation::AttemptCaps,
+    conversations: Arc<dyn ConversationStore>,
+    agents: AgentAdmission,
+) -> std::pin::Pin<Box<impl Future<Output = ()>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: AuditEmit + Send + Sync + 'static,
+    P: Authorizer + crate::SensitiveNow + crate::CatalogNow + Send + Sync + 'static,
+{
+    Box::pin(serve_connection(
+        stream,
+        peer_uri,
+        session,
+        gate,
+        emit,
+        cfg,
+        au3_1,
+        authorizer,
+        live,
+        authz_backend_name,
+        classification_policy_name,
+        plane_key_name,
+        kernel_graph,
+        egress,
+        authz_decide_timeout,
+        delegated,
+        ops,
+        attempt_caps,
+        conversations,
+        agents,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_connection<S, E, P>(
     mut stream: S,
     peer_uri: Option<String>,
     // `session.user` (client channel) or `session.channel`'s agent id (agent channel) names
@@ -1294,6 +1348,17 @@ pub async fn handle_with_attempt_caps<S, E, P>(
         }
         .err()
         .map(|reason| ("prompt", reason)),
+        Verb::ToolForms {
+            conversation: Some(c),
+            ..
+        } if !maknae_proto::conversation_id_is_acceptable(c) => Some((
+            "tool forms",
+            "conversation identifier not acceptable".to_string(),
+        )),
+        Verb::ToolForms {
+            entry: Some(_),
+            conversation: None,
+        } => Some(("tool forms", "loading needs a conversation".to_string())),
         _ if matches!(
             citing,
             Some((_, Some(c))) if !maknae_proto::conversation_id_is_acceptable(c)
@@ -1406,6 +1471,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 forges: Arc::clone(live.forges()),
                 proxies: Arc::clone(&agents.proxies),
                 pulls: agents.pulls.clone(),
+                launches: Arc::clone(&agents.launches),
             };
             crate::tool_invoke::serve_tool_invoke(
                 &mut stream,
@@ -1749,6 +1815,53 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 }
             }
         }
+        Verb::ToolForms {
+            conversation: Some(cited),
+            ..
+        } => {
+            let (store, cited) = (Arc::clone(&conversations), cited.clone());
+            match crate::mutation::blocking(peer_uid, authz_decide_timeout, move || {
+                crate::conversation::facts::gather(&*store, peer_uid, Some(&cited), None)
+            })
+            .await
+            {
+                Ok(gathered) => gathered,
+                Err(why) => {
+                    let appended = emit_request_outcome(
+                        &emit,
+                        &host,
+                        &socket,
+                        peer_uid,
+                        peer_uri.as_deref(),
+                        peer_user.as_deref(),
+                        None,
+                        None,
+                        session_id,
+                        seq.next(),
+                        verb_to_action(&request.verb),
+                        None,
+                        None,
+                        "deny",
+                        &format!("conversation facts unavailable: {why}"),
+                        "unauthorized",
+                        &au3_1,
+                    )
+                    .await;
+                    if may_respond(appended) {
+                        write_error_bounded(
+                            &mut stream,
+                            &cfg,
+                            class,
+                            ProtoErrCode::Unauthorized,
+                            "not authorized",
+                        )
+                        .await;
+                    }
+                    close_bounded(&mut stream).await;
+                    return;
+                }
+            }
+        }
         _ => None,
     };
     let sec_req = build_authz_request(
@@ -2020,6 +2133,214 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                         &au3_1,
                     )
                     .await
+                }
+            }
+            close_bounded(&mut stream).await;
+            return;
+        }
+        Dispatch::ToolFormsRequested => {
+            use maknae_proto::forms::{ToolFormsAnswer, ToolFormsReply};
+            let Verb::ToolForms {
+                entry,
+                conversation: cited_conversation,
+            } = &request.verb
+            else {
+                unreachable!("dispatch keyed on the verb")
+            };
+            let recorded_entry = entry
+                .as_ref()
+                .filter(|e| e.len() <= maknae_proto::forms::ENTRY_NAME_MAX)
+                .cloned();
+            let action = verb_to_action(&request.verb);
+            let record = gathered.and_then(|(_, rec)| rec);
+            let answered = match authorizer.catalog_now(peer_uid, live.forges()) {
+                Err(_) => Err(crate::conversation::answer::Answer {
+                    reason: "tool catalog unavailable".into(),
+                    posture: "unavailable",
+                    code: ProtoErrCode::Internal,
+                    message: "tool catalog unavailable",
+                }),
+                Ok(catalog) => {
+                    let held = record.as_ref().map_or(&[][..], |r| r.loaded.as_slice());
+                    let kinds = crate::tool_call::Work::of(
+                        cited.as_ref(),
+                        record.as_ref(),
+                        peer_uid,
+                        &stamp,
+                    )
+                    .binding_kinds();
+                    let reply = |answer, menu_bytes| ToolFormsReply { answer, menu_bytes };
+                    let now = crate::menu::menu_bytes(&catalog, held, &kinds);
+                    match (entry, &record) {
+                        (None, _) => Ok((
+                            reply(
+                                ToolFormsAnswer::Listed(crate::menu::listing(&catalog, &kinds)),
+                                now,
+                            ),
+                            "authorized",
+                            catalog.digest,
+                        )),
+                        (Some(_), None) => Err(crate::conversation::answer::Answer {
+                            reason: "tool forms permitted without an active conversation".into(),
+                            posture: "unauthorized",
+                            code: ProtoErrCode::Unauthorized,
+                            message: "not authorized",
+                        }),
+                        (Some(entry), Some(rec)) => {
+                            match crate::menu::load(&catalog, &rec.loaded, entry, &kinds) {
+                                crate::menu::Load::NotGranted => Ok((
+                                    reply(ToolFormsAnswer::NotGranted, now),
+                                    "tool forms: entry not granted",
+                                    catalog.digest,
+                                )),
+                                crate::menu::Load::Unbound => Ok((
+                                    reply(ToolFormsAnswer::Unbound, now),
+                                    "tool forms: entry needs a binding the work does not carry",
+                                    catalog.digest,
+                                )),
+                                crate::menu::Load::AtLimit => Ok((
+                                    reply(ToolFormsAnswer::AtLimit, now),
+                                    "tool forms: loaded entry limit",
+                                    catalog.digest,
+                                )),
+                                crate::menu::Load::Offered {
+                                    loaded,
+                                    forms,
+                                    menu_bytes,
+                                } => store_loaded(
+                                    &conversations,
+                                    peer_uid,
+                                    authz_decide_timeout,
+                                    rec,
+                                    loaded,
+                                )
+                                .await
+                                .map(|()| {
+                                    (
+                                        reply(ToolFormsAnswer::Loaded(forms), menu_bytes),
+                                        "authorized",
+                                        catalog.digest,
+                                    )
+                                }),
+                            }
+                        }
+                    }
+                }
+            };
+            let tool_forms_record =
+                |seq: u64, object: Option<&str>, (result, reason, posture): (&str, &str, &str)| {
+                    let mut rec = request_outcome_record(
+                        &host,
+                        &socket,
+                        peer_uid,
+                        peer_uri.as_deref(),
+                        peer_user.as_deref(),
+                        decided_role,
+                        decided_rule.as_ref(),
+                        session_id,
+                        seq,
+                        (action, object, None),
+                        (result, reason, posture),
+                        &au3_1,
+                    );
+                    rec.conversation.clone_from(cited_conversation);
+                    rec.entry.clone_from(&recorded_entry);
+                    rec
+                };
+            match answered {
+                Err(refused) => {
+                    let rec = tool_forms_record(
+                        seq.next(),
+                        None,
+                        ("deny", &refused.reason, refused.posture),
+                    );
+                    let appended = emit_outcome_record(
+                        &emit,
+                        &rec,
+                        action,
+                        "deny",
+                        peer_uid,
+                        peer_uri.as_deref(),
+                        session_id,
+                    )
+                    .await;
+                    if may_respond(appended) {
+                        write_error_bounded(
+                            &mut stream,
+                            &cfg,
+                            class,
+                            refused.code,
+                            refused.message,
+                        )
+                        .await;
+                    }
+                }
+                Ok((reply, reason, digest)) => {
+                    let rec = tool_forms_record(
+                        seq.next(),
+                        Some(&lower_hex(&digest.0)),
+                        ("permit", reason, "authorized"),
+                    );
+                    let appended = emit_outcome_record(
+                        &emit,
+                        &rec,
+                        action,
+                        "permit",
+                        peer_uid,
+                        peer_uri.as_deref(),
+                        session_id,
+                    )
+                    .await;
+                    if may_respond(appended) {
+                        let response = Response::new(
+                            PROTOCOL_VERSION,
+                            RespResult::Ok(Payload::ToolForms(reply)),
+                            None,
+                        );
+                        match encode_response(&response) {
+                            Ok(bytes) => {
+                                write_frame_bounded(
+                                    &mut stream,
+                                    &cfg,
+                                    class,
+                                    &bytes,
+                                    &emit,
+                                    &host,
+                                    &socket,
+                                    peer_uid,
+                                    peer_uri.as_deref(),
+                                    peer_user.as_deref(),
+                                    decided_role,
+                                    decided_rule.as_ref(),
+                                    session_id,
+                                    seq,
+                                    action,
+                                    &au3_1,
+                                )
+                                .await;
+                            }
+                            Err(_) => {
+                                refuse_unencodable_bounded(
+                                    &mut stream,
+                                    &cfg,
+                                    class,
+                                    &emit,
+                                    &host,
+                                    &socket,
+                                    peer_uid,
+                                    peer_uri.as_deref(),
+                                    peer_user.as_deref(),
+                                    decided_role,
+                                    decided_rule.as_ref(),
+                                    session_id,
+                                    seq,
+                                    action,
+                                    &au3_1,
+                                )
+                                .await
+                            }
+                        }
+                    }
                 }
             }
             close_bounded(&mut stream).await;
@@ -2529,6 +2850,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 Dispatch::NoBehaviour
                 | Dispatch::ToolInvokeRequested
                 | Dispatch::ToolCatalogRequested
+                | Dispatch::ToolFormsRequested
                 | Dispatch::BoardRequested
                 | Dispatch::WebRequested
                 | Dispatch::MutationRequested
@@ -2659,6 +2981,53 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             let refuse_turn = |reason: &str, posture: &str| {
                 prompt_refusal_record(&facts(seq.next()), reason, posture)
             };
+            let fresh = crate::launch_meta::fresh(
+                gathered.as_ref().and_then(|(facts, _)| facts.extends),
+                gathered
+                    .as_ref()
+                    .and_then(|(_, rec)| rec.as_ref().map(|rec| rec.turns)),
+                turns,
+            );
+            let checked = Box::pin(async {
+                match crate::launch_meta::check(
+                    &agents.launches,
+                    peer_uid,
+                    conversation,
+                    fresh,
+                    std::time::SystemTime::now(),
+                ) {
+                    crate::launch_meta::Checked::Refused { reason, audit } => {
+                        let mut rec = refuse_turn(reason, "unauthorized");
+                        rec.launch_result = Some(Box::new(audit));
+                        if may_respond(
+                            emit_or_report(
+                                &emit,
+                                &rec,
+                                "launch result refusal",
+                                peer_uid,
+                                session_id,
+                            )
+                            .await,
+                        ) {
+                            write_error_bounded(
+                                &mut stream,
+                                &cfg,
+                                class,
+                                ProtoErrCode::Unauthorized,
+                                "not authorized",
+                            )
+                            .await;
+                        }
+                        close_bounded(&mut stream).await;
+                        None
+                    }
+                    crate::launch_meta::Checked::Recorded(audits) => Some(audits),
+                }
+            })
+            .await;
+            let Some(audits) = checked else {
+                return;
+            };
             let advanced = match advance_conversation(
                 &conversations,
                 peer_uid,
@@ -2689,6 +3058,23 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                     return;
                 }
             };
+            let recorded = Box::pin(async {
+                for audit in audits {
+                    let (reason, posture) = crate::launch_meta::outcome_of(&audit);
+                    let mut rec = refuse_turn(reason, posture);
+                    rec.outcome.result = "recorded".into();
+                    rec.launch_result = Some(Box::new(audit));
+                    if !emit_or_report(&emit, &rec, "launch result", peer_uid, session_id).await {
+                        close_bounded(&mut stream).await;
+                        return false;
+                    }
+                }
+                true
+            })
+            .await;
+            if !recorded {
+                return;
+            }
             // 1. readiness BEFORE any intent: a refusal is not a send.
             if let Err(_f) = egress.ready() {
                 let rec = backend_unavailable_record(&facts(seq.next()));
@@ -2730,6 +3116,28 @@ pub async fn handle_with_attempt_caps<S, E, P>(
             // #240a: admitted BEFORE the spawn, matching its siblings.
             // `run.rs` handed #240 this obligation by name; the ordering is the
             // whole control, not the presence of a breaker.
+            let menu = match authorizer.catalog_now(peer_uid, live.forges()) {
+                Ok(catalog) => {
+                    let kinds = crate::tool_call::Work::of(
+                        cited.as_ref(),
+                        Some(&advanced),
+                        peer_uid,
+                        &stamp,
+                    )
+                    .binding_kinds();
+                    let menu = crate::menu::menu_for(&catalog, &advanced.loaded, &kinds);
+                    for d in &menu.dropped {
+                        eprintln!(
+                            "maknaed: tool form {} left off the menu: {} (peer_uid={peer_uid} session_id={session_id})",
+                            d.form,
+                            d.cause.as_str()
+                        );
+                    }
+                    menu.frame
+                }
+                Err(_) => maknae_proto::forms::MenuFrame::default(),
+            };
+            let menu_bytes = maknae_proto::forms::menu_bytes(&menu);
             let egress_breaker = egress_send_breaker();
             let egress_admission = { egress_breaker.lock().await.begin_attempt_at(Instant::now()) };
             let sent = match egress_admission {
@@ -2764,13 +3172,14 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                 BreakerAdmission::Admit => {
                     let egress = Arc::clone(&egress);
                     let intent = Arc::clone(&intent);
-                    let req = crate::egress::EgressRequest::for_choice(
+                    let mut req = crate::egress::EgressRequest::for_choice(
                         chosen,
                         destination.clone(),
                         conversation.clone(),
                         turns.clone(),
                         *output_tokens,
                     );
+                    req.menu = menu;
                     let deadline = egress.deadline();
                     let sent = tokio::time::timeout(
                         deadline,
@@ -2833,6 +3242,7 @@ pub async fn handle_with_attempt_caps<S, E, P>(
                         ),
                         Ok(()) => {
                             let mut reply = r.reply;
+                            reply.menu_bytes = menu_bytes;
                             if crate::egress::shed_reasoning_to_fit(
                                 &mut reply,
                                 cfg.prompt_max_bytes,
@@ -5747,6 +6157,33 @@ async fn advance_conversation(
     .unwrap_or_else(|b| Err(StepFailure::Blocked(b)))
 }
 
+async fn store_loaded(
+    store: &Arc<dyn ConversationStore>,
+    uid: u32,
+    timeout: Duration,
+    rec: &crate::conversation::record::ConversationRecord,
+    loaded: Vec<String>,
+) -> Result<(), crate::conversation::answer::Answer> {
+    use crate::conversation::answer::{effect_answer, EffectFailure};
+    if rec.loaded == loaded {
+        return Ok(());
+    }
+    let (store, id, fence) = (Arc::clone(store), rec.id.clone(), rec.fence);
+    crate::mutation::blocking(uid, timeout, move || {
+        store
+            .update(&id, fence, &mut |r| r.loaded.clone_from(&loaded))
+            .map(drop)
+            .map_err(EffectFailure::Store)
+    })
+    .await
+    .unwrap_or_else(|b| Err(EffectFailure::Blocked(b)))
+    .map_err(|f| {
+        let mut answer = effect_answer(&f);
+        answer.reason = format!("tool forms: {}", answer.reason);
+        answer
+    })
+}
+
 async fn bind_reply(
     store: &Arc<dyn ConversationStore>,
     uid: u32,
@@ -6206,7 +6643,19 @@ async fn emit_request_outcome<E: AuditEmit + Send + Sync>(
         (result, reason, posture),
         au3_1,
     );
-    match emit.emit_within(&rec, AUDIT_APPEND_TIMEOUT).await {
+    emit_outcome_record(emit, &rec, action, result, uid, peer_uri, session_id).await
+}
+
+async fn emit_outcome_record<E: AuditEmit + Send + Sync>(
+    emit: &Arc<E>,
+    rec: &AuditRecord,
+    action: &str,
+    result: &str,
+    uid: u32,
+    peer_uri: Option<&str>,
+    session_id: u64,
+) -> bool {
+    match emit.emit_within(rec, AUDIT_APPEND_TIMEOUT).await {
         Ok(()) => true,
         Err(e) => {
             eprintln!(
@@ -6431,6 +6880,7 @@ pub struct AgentAdmission {
     pub proxies: Arc<crate::proxy_identity::ProxyIdentities>,
     pub web: Option<Arc<maknae_config::WebConfig>>,
     pub pulls: Pulls,
+    pub launches: Arc<crate::launch_ledger::LaunchLedger>,
 }
 
 /// The operator's banner: loaded at start, replaced by each applied reload.
@@ -6476,6 +6926,7 @@ impl AgentAdmission {
                 launch: LaunchSite::default(),
                 proxy: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 3128))),
             },
+            launches: Arc::default(),
         }
     }
 }
@@ -8421,6 +8872,7 @@ where
                 launch: Arc::clone(&self.launch),
                 proxy: proxy.address,
             },
+            launches: Arc::default(),
         }
     }
 
@@ -12521,6 +12973,33 @@ where
         &session_ids,
         &transport,
     );
+    let components: Vec<tokio::task::JoinHandle<()>> = [
+        Some((
+            std::path::PathBuf::from(maknae_proto::component::COMPONENT_SOCKET),
+            gid,
+        )),
+        agents_gid.map(|g| {
+            (
+                std::path::PathBuf::from(maknae_proto::component::COMPONENT_AGENT_SOCKET),
+                g,
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|(path, gid)| {
+        serve_component_socket(
+            &path,
+            gid,
+            &authorizer,
+            &agents,
+            sink,
+            &wctx,
+            &session_ids,
+            &transport,
+        )
+    })
+    .collect();
     let sweep_stop = Arc::new(tokio::sync::Notify::new());
     let mut sweeper = tokio::spawn(sweep_tasks(
         agents.clone(),
@@ -12600,6 +13079,9 @@ where
     if let Some(proxy) = proxy {
         proxy.stop().await;
     }
+    for component in components {
+        component.abort();
+    }
     let stop_seq = Seq::new();
     let stop_ctx = BootCtx {
         event: "task",
@@ -12616,6 +13098,55 @@ where
     );
     let drained = *drain.borrow();
     Ok(crate::handler::after_drain(outcome, drained))
+}
+
+/// A component socket's serve task (#772), or `None` with the reason journaled when it is
+/// not bound. Only Linux has launch helpers to report.
+#[allow(clippy::too_many_arguments)]
+fn serve_component_socket<B: maknae_authz_basic::Baseline>(
+    path: &Path,
+    gid: nix::unistd::Gid,
+    authorizer: &Arc<crate::composition::Composition<B>>,
+    agents: &AgentAdmission,
+    sink: &Arc<maknae_audit_append::AuditSink>,
+    wctx: &WhereCtx,
+    session_ids: &Arc<SessionIds>,
+    transport: &maknae_config::TransportConfig,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let listener = match maknae_vault::bind_group_gated_uds(path, Some(gid)) {
+        Ok(listener) => listener,
+        Err(e) => {
+            journal(crate::component_socket::not_bound(path, &e.to_string()));
+            return None;
+        }
+    };
+    let channel = Arc::new(crate::component_socket::ComponentChannel::new(
+        Arc::clone(authorizer),
+        Arc::clone(&agents.launches),
+        crate::handler::AUTHZ_DECIDE_TIMEOUT,
+    ));
+    let trail = Arc::new(crate::component_socket::ComponentTrail {
+        emit: Arc::clone(sink),
+        host: wctx.host.clone(),
+        socket: path.display().to_string(),
+        au3_1: wctx.au3_1.clone(),
+        session_ids: Arc::clone(session_ids),
+        append_bound: AUDIT_APPEND_TIMEOUT,
+    });
+    Some(tokio::spawn(crate::component_socket::serve_component(
+        listener,
+        channel,
+        trail,
+        crate::component_socket::peer_of_socket(),
+        crate::component_socket::Bounds {
+            idle: crate::component_socket::IDLE,
+            io: Duration::from_millis(transport.read_timeout_ms),
+        },
+        transport.max_connections as usize,
+    )))
 }
 
 /// The proxy socket's serve task, or `None` with the reason journaled when it is not bound.
@@ -15078,10 +15609,12 @@ mod record_widths {
             .last()
             .expect("one refused call fits the body");
         let reply = maknae_proto::PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: (0..most)
                 .map(|_| maknae_proto::ProposedToolCall {
+                    form: None,
                     name: name.clone(),
                     call_id: id.clone(),
                     arguments: maknae_proto::SecretText::from(maknae_io::Zeroizing::new(
@@ -25804,7 +26337,7 @@ mod reload_tests {
         let fx = fixture("unsynced", AUTHZ, Some(ROOT_ADMIN)).await;
         fx.write_bindings(ROOT_ADVERSARY);
         fx.reloader.dir.fail_next_directory_sync();
-        let cause = "published, but the directory sync failed (Other { raw: 5 }): kernel.graph";
+        let cause = "published, but the directory sync failed (Other { raw: 5 }): \"kernel.graph\"";
         let applied = bounded(fx.reloader.run()).await.unwrap();
         assert_eq!(
             applied,

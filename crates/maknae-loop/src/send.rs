@@ -756,6 +756,7 @@ mod tests {
         let reply = maknae_proto::Response::new(
             PROTOCOL_VERSION,
             RespResult::Ok(Payload::PromptReply(maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![maknae_proto::ContentBlock::Text {
                     text: maknae_proto::SecretText::from(zeroize::Zeroizing::new(
@@ -1442,6 +1443,7 @@ mod tests {
         maknae_proto::encode_response(&maknae_proto::Response::new(
             PROTOCOL_VERSION,
             RespResult::Ok(Payload::PromptReply(maknae_proto::PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: vec![maknae_proto::ContentBlock::Text {
                     text: maknae_proto::SecretText::from(zeroize::Zeroizing::new(

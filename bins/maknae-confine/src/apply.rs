@@ -1,8 +1,10 @@
+use crate::REFUSED;
 use crate::{forward, forwarder_ruleset, invocation, plan, read_spec, spec_err};
 use crate::{Applied, ConfineRefusal, Invocation, FORWARD_ONLY, MAX_FORWARDS, READY, READY_WAIT};
 use crate::{IOCTL_DEV, LANDLOCK, REFER, SCOPING, TCP, TRUNCATE};
 use maknae_io::program::{self, Program};
-use maknae_proto::launch::confine::{Forward, RulesetSpec, RULESET_PATH};
+use maknae_proto::component::ReportText;
+use maknae_proto::launch::confine::{Forward, RulesetSpec, RULESET_PATH, STATUS_PATH};
 use maknae_sys::confine::*;
 use nix::poll::{PollFd, PollFlags, PollTimeout};
 use std::ffi::{CString, OsStr, OsString};
@@ -66,7 +68,18 @@ const DEVICE: u64 = union(&[
     LANDLOCK_ACCESS_FS_TRUNCATE,
     LANDLOCK_ACCESS_FS_IOCTL_DEV,
 ]);
-const STATUS: &str = "/proc/self/status";
+const PROC_STATUS: &str = "/proc/self/status";
+
+/// The helper places the status file for the uid the tool runs as.
+fn status_required() -> maknae_io::TargetRequired {
+    maknae_io::TargetRequired {
+        owner: Some(maknae_io::effective_uid()),
+        mode_mask: Some(0o077),
+        nlink_exactly_one: true,
+        regular_file: true,
+        max_bytes: None,
+    }
+}
 
 fn handled_fs(abi: u32) -> u64 {
     let mut fs = FS_V1;
@@ -88,11 +101,10 @@ fn open(path: &Path) -> Result<Option<(OwnedFd, bool)>, ConfineRefusal> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
             return Err(spec_err(format!(
-                "the ruleset path {} is or passes through a symbolic link",
-                path.display()
+                "the ruleset path {path:?} is or passes through a symbolic link"
             )))
         }
-        Err(e) => return os(&format!("cannot open {}", path.display()), Err(e)),
+        Err(e) => return os(&format!("cannot open {path:?}"), Err(e)),
     };
     Ok(Some((fd, kind == maknae_io::Kind::Dir)))
 }
@@ -161,9 +173,9 @@ fn threads(status: &str) -> u32 {
 
 fn single_threaded() -> Result<(), ConfineRefusal> {
     let raw = os(
-        &format!("cannot read {STATUS}"),
+        &format!("cannot read {PROC_STATUS}"),
         maknae_io::read_kernel_attribute(
-            Path::new(STATUS),
+            Path::new(PROC_STATUS),
             maknae_io::TargetRequired::OS_DAC_REGULAR,
             64 * 1024,
         ),
@@ -212,6 +224,56 @@ impl Forwarder {
             ruleset: forwarder_ruleset(),
         }
     }
+}
+
+/// [`start_with`] on the status file and ruleset the container mounts at [`STATUS_PATH`] and
+/// [`RULESET_PATH`].
+pub fn start(args: impl IntoIterator<Item = OsString>) -> u8 {
+    start_with(
+        Path::new(STATUS_PATH),
+        Path::new(RULESET_PATH),
+        Forwarder::in_container(),
+        args,
+    )
+}
+
+/// Opens the status file at `status` first, then [`run_with`], and appends the refusal to it as
+/// one bounded line. When the status file cannot be opened it refuses on standard error, without
+/// running the tool, unless the ruleset turns the status channel off; the forwarder's refusal
+/// goes to standard error too. It returns only to refuse, with [`REFUSED`].
+pub fn start_with(
+    status: &Path,
+    ruleset: &Path,
+    forwarder: Forwarder,
+    args: impl IntoIterator<Item = OsString>,
+) -> u8 {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if args.first().is_some_and(|a| a == FORWARD_ONLY) {
+        eprintln!("maknae-confine: {}", run_with(ruleset, forwarder, args));
+        return REFUSED;
+    }
+    let mut file = match maknae_io::open_append_absolute(status, &status_required()) {
+        Ok(file) => file,
+        Err(e) => {
+            match read_spec(ruleset) {
+                Ok(spec) if !spec.status => {
+                    eprintln!("maknae-confine: {}", run_with(ruleset, forwarder, args));
+                }
+                Ok(_) => eprintln!("maknae-confine: cannot open the status file {status:?}: {e}"),
+                Err(refusal) => eprintln!(
+                    "maknae-confine: {refusal}; the status file {status:?} cannot be opened: {e}"
+                ),
+            }
+            return REFUSED;
+        }
+    };
+    let refusal = run_with(ruleset, forwarder, args).to_string();
+    let mut line = ReportText::scrub(refusal.as_bytes()).as_str().to_owned();
+    line.push('\n');
+    if let Err(e) = file.write_all(line.as_bytes()) {
+        eprintln!("maknae-confine: {refusal}; the status file cannot be written: {e}");
+    }
+    REFUSED
 }
 
 /// [`run_with`] on the ruleset the container mounts at [`RULESET_PATH`].
@@ -339,8 +401,8 @@ fn forward_only(fwd: &Forward, ruleset: &RulesetSpec) -> ConfineRefusal {
     drop(out);
     let e = forward(&listener, &fwd.socket, MAX_FORWARDS);
     spec_err(format!(
-        "cannot reach the proxy socket {}: {e}",
-        fwd.socket.display()
+        "cannot reach the proxy socket {:?}: {e}",
+        fwd.socket
     ))
 }
 
@@ -350,7 +412,7 @@ fn forward_only(fwd: &Forward, ruleset: &RulesetSpec) -> ConfineRefusal {
 )]
 fn exec(argv: &[CString]) -> ConfineRefusal {
     let Err(e) = nix::unistd::execvp(&argv[0], argv);
-    spec_err(format!("cannot exec {}: {e}", argv[0].to_string_lossy()))
+    spec_err(format!("cannot exec {:?}: {e}", argv[0]))
 }
 
 #[cfg(test)]

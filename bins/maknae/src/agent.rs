@@ -1704,6 +1704,7 @@ mod tests {
 
         fn reply(text: Option<&str>, calls: &[(&str, &str)]) -> PromptReply {
             PromptReply {
+                menu_bytes: 0,
                 reasoning: None,
                 blocks: text
                     .map(|t| {
@@ -1715,6 +1716,7 @@ mod tests {
                 tool_calls: calls
                     .iter()
                     .map(|(id, path)| ProposedToolCall {
+                        form: None,
                         name: "write_file".into(),
                         call_id: (*id).into(),
                         arguments: SecretText::from(zeroize::Zeroizing::new(format!(
@@ -1738,6 +1740,13 @@ mod tests {
         }
         const KERNEL_ID: &str = "0123456789abcdef0123456789abcdef";
         impl Plane for Fake {
+            async fn tool_forms(
+                &mut self,
+                _: &str,
+                _: Option<&str>,
+            ) -> maknae_agent::plane::ToolFormsOutcome {
+                maknae_agent::plane::ToolFormsOutcome::Unavailable
+            }
             async fn web_fetch(
                 &mut self,
                 _: &str,
@@ -1888,7 +1897,7 @@ mod tests {
                     "c",
                     &"q".repeat(2_700),
                     budget(),
-                    ContextBudget::new(3_832, None).unwrap(),
+                    ContextBudget::new(4_408, None).unwrap(),
                     None,
                 ),
                 &mut fake(vec![reply(Some("ok"), &[])]),
@@ -1896,8 +1905,8 @@ mod tests {
             .await;
             let notice = Notice {
                 percent: 99,
-                tokens: 3_811,
-                budget: 3_832,
+                tokens: 4_387,
+                budget: 4_408,
                 estimated: true,
             };
             assert_eq!(out, b"ok\n");
@@ -2011,7 +2020,7 @@ mod tests {
                     "c",
                     &"q".repeat(1_700),
                     b,
-                    ContextBudget::new(3_832, None).unwrap(),
+                    ContextBudget::new(4_408, None).unwrap(),
                     None,
                 ),
                 &mut p,
@@ -2110,7 +2119,7 @@ mod tests {
                 "c",
                 &"q".repeat(1_800),
                 budget(),
-                ContextBudget::new(3_832, None).unwrap(),
+                ContextBudget::new(4_408, None).unwrap(),
                 None,
             );
             match drive_to(&mut session, &mut p, &mut Broken).await {
@@ -2278,6 +2287,13 @@ mod tests {
         closes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
     impl Plane for Hanging {
+        async fn tool_forms(
+            &mut self,
+            _: &str,
+            _: Option<&str>,
+        ) -> maknae_agent::plane::ToolFormsOutcome {
+            maknae_agent::plane::ToolFormsOutcome::Unavailable
+        }
         async fn web_fetch(
             &mut self,
             _: &str,

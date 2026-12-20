@@ -15,9 +15,9 @@ use std::time::Duration;
 #[cfg(all(target_os = "linux", feature = "apply"))]
 mod apply;
 #[cfg(all(target_os = "linux", feature = "apply"))]
-pub use apply::{confine, rules, run, run_with, Forwarder};
+pub use apply::{confine, rules, run, run_with, start, start_with, Forwarder};
 
-pub const REFUSED: u8 = 122;
+pub const REFUSED: u8 = maknae_proto::launch_wire::CONFINE_REFUSED_EXIT;
 pub const MAX_RULESET_BYTES: usize = 64 * 1024;
 pub const FORWARD_ONLY: &str = "--forward-only";
 pub const READY: &[u8] = b"ready\n";
@@ -29,7 +29,7 @@ const FORWARD_STACK: usize = 65_536;
 
 pub(crate) const LANDLOCK: (&str, u32) = ("landlock", 1);
 pub(crate) const REFER: (&str, u32) = ("refer", 2);
-pub(crate) const TRUNCATE: (&str, u32) = ("truncate", 3);
+pub const TRUNCATE: (&str, u32) = ("truncate", 3);
 pub(crate) const TCP: (&str, u32) = ("tcp", 4);
 pub(crate) const IOCTL_DEV: (&str, u32) = ("ioctl_dev", 5);
 pub(crate) const SCOPING: (&str, u32) = ("scoping", 6);
@@ -99,10 +99,7 @@ fn check(spec: &RulesetSpec) -> Result<(), ConfineRefusal> {
 
 fn check_path(p: &Path) -> Result<(), ConfineRefusal> {
     if !p.is_absolute() {
-        return Err(spec_err(format!(
-            "the ruleset path {} is not absolute",
-            p.display()
-        )));
+        return Err(spec_err(format!("the ruleset path {p:?} is not absolute")));
     }
     if p.as_os_str()
         .as_bytes()
@@ -110,8 +107,7 @@ fn check_path(p: &Path) -> Result<(), ConfineRefusal> {
         .any(|c| c == b"." || c == b"..")
     {
         return Err(spec_err(format!(
-            "the ruleset path {} has a `.` or `..` component",
-            p.display()
+            "the ruleset path {p:?} has a `.` or `..` component"
         )));
     }
     Ok(())
@@ -137,6 +133,7 @@ pub fn forwarder_ruleset() -> RulesetSpec {
         landlock: LandlockMode::Recorded,
         forward: None,
         abi_floor: 0,
+        status: false,
     }
 }
 
@@ -181,7 +178,7 @@ pub fn read_spec(path: &Path) -> Result<RulesetSpec, ConfineRefusal> {
         max_bytes: Some(MAX_RULESET_BYTES as u64),
     };
     let read = maknae_io::read_absolute(path, target, maknae_io::StrategyPref::Auto)
-        .map_err(|e| spec_err(format!("cannot read the ruleset {}: {e}", path.display())))?;
+        .map_err(|e| spec_err(format!("cannot read the ruleset {path:?}: {e}")))?;
     decode(&read.value)
 }
 

@@ -133,6 +133,7 @@ mod tests {
             sensitive: Vec::new(),
             bindings: Vec::new(),
             forges: Vec::new(),
+            loaded: Vec::new(),
         }
     }
 

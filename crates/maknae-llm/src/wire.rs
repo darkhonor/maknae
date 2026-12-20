@@ -10,6 +10,7 @@
 //! A shape we do not recognise is a REFUSAL the loop sees, never an empty
 //! success — #240's scope says so in terms.
 
+use maknae_proto::forms::{Form, FormRef, FormSlotKind, IndexLine, MenuFrame};
 use maknae_proto::tool::{Carriage, KernelTool, Signature, SlotKind};
 use serde::{Deserialize, Serialize};
 
@@ -131,6 +132,8 @@ pub struct ToolDef {
     #[serde(rename = "type")]
     pub kind: String,
     pub function: ToolFn,
+    #[serde(skip)]
+    pub form: Option<FormRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,9 +213,6 @@ pub enum ReplyError {
     TokenLimit,
     /// Reasoning arrived, but neither content nor tool calls.
     ReasoningOnly,
-    /// A tool call named a tool this deployment did not offer. The model may
-    /// PROPOSE; it may not invent the vocabulary.
-    UnknownTool(String),
     /// A field exceeded the bound `maknae-proto` enforces on the reply.
     Unacceptable(String),
 }
@@ -229,7 +229,6 @@ impl std::fmt::Display for ReplyError {
             ReplyError::ReasoningOnly => {
                 "provider reply carried reasoning but no answer or tool call"
             }
-            ReplyError::UnknownTool(_) => "provider proposed a tool this deployment did not offer",
             ReplyError::Unacceptable(_) => "provider reply is not admissible",
         })
     }
@@ -243,7 +242,6 @@ impl std::fmt::Debug for ReplyError {
             ReplyError::EmptyMessage => "EmptyMessage",
             ReplyError::TokenLimit => "TokenLimit",
             ReplyError::ReasoningOnly => "ReasoningOnly",
-            ReplyError::UnknownTool(_) => "UnknownTool",
             ReplyError::Unacceptable(_) => "Unacceptable",
         })
     }
@@ -258,7 +256,6 @@ impl ReplyError {
             ReplyError::EmptyMessage => D::Empty,
             ReplyError::TokenLimit => D::TokenLimit,
             ReplyError::ReasoningOnly => D::ReasoningOnly,
-            ReplyError::UnknownTool(_) => D::UnknownTool,
             ReplyError::Unacceptable(_) => D::OverBound,
         }
     }
@@ -295,11 +292,12 @@ pub fn usage_of(resp: &ChatResponse) -> Option<maknae_proto::Usage> {
 
 /// Map a parsed provider response into Maknae's reply type.
 ///
-/// `offered` is the set of tool names this deployment put on the request. A
-/// call naming anything else is refused: under the conduit design the model
-/// PROPOSES and the PDP authorizes, so a model that invents a tool name is
-/// proposing outside the vocabulary it was given.
-pub fn to_prompt_reply(resp: ChatResponse, offered: &[String]) -> Result<Completion, ReplyError> {
+/// `offered` is this turn's name table. A call naming anything else becomes a
+/// `NotOffered` stub with no arguments, which the loop answers with the load hint.
+pub fn to_prompt_reply(
+    resp: ChatResponse,
+    offered: &[OfferedTool],
+) -> Result<Completion, ReplyError> {
     let usage = usage_of(&resp);
     let choice = resp
         .choices
@@ -320,16 +318,19 @@ pub fn to_prompt_reply(resp: ChatResponse, offered: &[String]) -> Result<Complet
 
     let mut tool_calls = Vec::new();
     for c in msg.tool_calls {
-        if !offered.contains(&c.function.name) {
-            return Err(ReplyError::UnknownTool(c.function.name));
-        }
+        let offer = offered.iter().find(|o| o.name == c.function.name);
         let mut proposed = maknae_proto::ProposedToolCall {
             name: c.function.name,
             call_id: c.id,
             arguments: c.function.arguments,
             refused: None,
+            form: offer.and_then(|o| o.form.clone()),
         };
-        if proposed.arguments.expose().len() > maknae_proto::MAX_TOOL_CALL_ARGS_BYTES {
+        if offer.is_none() {
+            proposed.refused = Some(maknae_proto::CallRefusal::NotOffered);
+            proposed.arguments =
+                maknae_proto::SecretText::from(zeroize::Zeroizing::new(String::new()));
+        } else if proposed.arguments.expose().len() > maknae_proto::MAX_TOOL_CALL_ARGS_BYTES {
             proposed.refused = Some(maknae_proto::CallRefusal::ArgumentsOverBound {
                 bytes: proposed.arguments.expose().len() as u64,
             });
@@ -362,6 +363,7 @@ pub fn to_prompt_reply(resp: ChatResponse, offered: &[String]) -> Result<Complet
     };
     Ok(Completion {
         reply: maknae_proto::PromptReply {
+            menu_bytes: 0,
             blocks,
             tool_calls,
             usage,
@@ -528,23 +530,26 @@ pub fn with_preamble(content: Vec<ChatMessage>) -> Vec<ChatMessage> {
 /// none of them -- a tool's description never determines what it is permitted
 /// to do, because the decision is made on the verb by the reference monitor.
 ///
-/// Rendered from the kernel tool table, once per process.
+/// The kernel tools, with `tool_forms` describing an empty index.
 pub fn baseline_catalog() -> Vec<ToolDef> {
-    static CATALOG: std::sync::OnceLock<Vec<ToolDef>> = std::sync::OnceLock::new();
-    CATALOG
-        .get_or_init(|| {
-            KernelTool::ALL
-                .into_iter()
-                .filter(|tool| !tool.is_web())
-                .map(|tool| tool_def(tool.signature()))
-                .collect()
-        })
-        .clone()
+    kernel_tools(&[])
 }
 
-/// The baseline, and each web tool `maknaed` turned on for this frame.
-pub fn catalog(web: maknae_proto::WebTools) -> Vec<ToolDef> {
-    let mut tools = baseline_catalog();
+fn kernel_tools(index: &[IndexLine]) -> Vec<ToolDef> {
+    KernelTool::ALL
+        .into_iter()
+        .filter(|tool| !tool.is_web())
+        .map(|tool| match tool {
+            KernelTool::ToolForms => tool_forms_def(index),
+            _ => tool_def(tool.signature(), tool.signature().description.into()),
+        })
+        .collect()
+}
+
+/// The kernel tools, `tool_forms` describing the menu's index, each web tool `maknaed`
+/// turned on for this frame, and each of the menu's forms whose name is still free.
+pub fn catalog(web: maknae_proto::WebTools, menu: &MenuFrame) -> Vec<ToolDef> {
+    let mut tools = kernel_tools(&menu.index);
     tools.extend(
         [
             (web.fetch, KernelTool::WebFetch),
@@ -552,12 +557,86 @@ pub fn catalog(web: maknae_proto::WebTools) -> Vec<ToolDef> {
         ]
         .into_iter()
         .filter(|(on, _)| *on)
-        .map(|(_, tool)| tool_def(tool.signature())),
+        .map(|(_, tool)| tool_def(tool.signature(), tool.signature().description.into())),
     );
+    for form in &menu.forms {
+        let taken = tools.iter().any(|t| t.function.name == form.name);
+        if let (false, Ok(r)) = (taken, maknae_proto::forms::offerable(form)) {
+            tools.push(form_def(form, r));
+        }
+    }
     tools
 }
 
-fn tool_def(sig: &Signature) -> ToolDef {
+fn tool_forms_def(index: &[IndexLine]) -> ToolDef {
+    let sig = KernelTool::ToolForms.signature();
+    let names: Vec<String> = index
+        .iter()
+        .map(|line| match line {
+            IndexLine::Entry(name) => name.clone(),
+            IndexLine::More(n) => format!("and {n} more"),
+        })
+        .collect();
+    let description = match names.is_empty() {
+        true => format!("{} No tools are granted here.", sig.description),
+        false => format!("{} Granted: {}.", sig.description, names.join(", ")),
+    };
+    tool_def(sig, description)
+}
+
+fn form_def(form: &Form, r: FormRef) -> ToolDef {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    for slot in &form.slots {
+        let mut property = serde_json::Map::new();
+        match &slot.kind {
+            FormSlotKind::Text => {
+                property.insert("type".into(), "string".into());
+            }
+            FormSlotKind::Enum(members) => {
+                property.insert("type".into(), "string".into());
+                property.insert("enum".into(), members.clone().into());
+            }
+            FormSlotKind::Argv => {
+                property.insert("type".into(), "array".into());
+                property.insert("items".into(), serde_json::json!({"type": "string"}));
+                property.insert("maxItems".into(), maknae_proto::forms::FORM_ARGV_MAX.into());
+            }
+            FormSlotKind::Binding => {
+                property.insert("type".into(), "integer".into());
+                property.insert("minimum".into(), 0.into());
+            }
+        }
+        property.insert("description".into(), slot.description.clone().into());
+        properties.insert(slot.name.clone(), property.into());
+        if slot.required {
+            required.push(serde_json::Value::from(slot.name.clone()));
+        }
+    }
+    ToolDef {
+        kind: "function".into(),
+        function: ToolFn {
+            name: form.name.clone(),
+            description: maknae_proto::forms::form_description(form),
+            parameters: parameters(properties, required),
+        },
+        form: Some(r),
+    }
+}
+
+fn parameters(
+    properties: serde_json::Map<String, serde_json::Value>,
+    required: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let mut parameters = serde_json::Map::new();
+    parameters.insert("type".into(), "object".into());
+    parameters.insert("properties".into(), properties.into());
+    parameters.insert("required".into(), required.into());
+    parameters.insert("additionalProperties".into(), false.into());
+    parameters.into()
+}
+
+fn tool_def(sig: &Signature, description: String) -> ToolDef {
     let mut properties = serde_json::Map::new();
     let mut required = Vec::new();
     for slot in sig.slots {
@@ -595,18 +674,14 @@ fn tool_def(sig: &Signature) -> ToolDef {
             required.push(serde_json::Value::from(slot.name));
         }
     }
-    let mut parameters = serde_json::Map::new();
-    parameters.insert("type".into(), "object".into());
-    parameters.insert("properties".into(), properties.into());
-    parameters.insert("required".into(), required.into());
-    parameters.insert("additionalProperties".into(), false.into());
     ToolDef {
         kind: "function".into(),
         function: ToolFn {
             name: sig.entry.into(),
-            description: sig.description.into(),
-            parameters: parameters.into(),
+            description,
+            parameters: parameters(properties, required),
         },
+        form: None,
     }
 }
 
@@ -615,10 +690,10 @@ fn tool_def(sig: &Signature) -> ToolDef {
 /// Cooky advertises the whole catalog -- the SEAM is the point. Progressive
 /// disclosure later returns a subset plus a discovery tool at this same call
 /// site, without touching the request path. It is safe to vary freely, and the
-/// containment is TWO-LAYER: a reply naming an unadvertised tool is refused
-/// here at the wire by `to_prompt_reply` (`offered_names` derives that set from
-/// this one), and even if it got past that the decision is made on the VERB by
-/// the reference monitor, never on the advertisement. So advertisement is
+/// containment is TWO-LAYER: a call naming an unadvertised tool becomes a
+/// `NotOffered` stub with no arguments in `to_prompt_reply` (`offered_names`
+/// derives that set from this one), and even if it got past that the decision
+/// is made on the VERB by the reference monitor, never on the advertisement. So advertisement is
 /// purely an economics knob, with no authorization consequence either way.
 ///
 /// When selection is built it must be GATED ON MEASUREMENT, not assumption: a
@@ -628,14 +703,24 @@ pub fn advertise(catalog: &[ToolDef]) -> Vec<ToolDef> {
     catalog.to_vec()
 }
 
-/// The names of what was advertised -- exactly what a reply may name.
-///
-/// `to_prompt_reply` refuses a tool call outside this set. Deriving it from the
+/// One name a reply may call this turn, and the form it names when it is a configured tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfferedTool {
+    pub name: String,
+    pub form: Option<FormRef>,
+}
+
+/// The turn's name table: exactly what was advertised. Deriving it from the
 /// advertised definitions rather than tracking it separately is what keeps the
-/// two from drifting: otherwise the model is either refused for a tool we
-/// published, or accepted for one we never offered.
-pub fn offered_names(advertised: &[ToolDef]) -> Vec<String> {
-    advertised.iter().map(|t| t.function.name.clone()).collect()
+/// two from drifting.
+pub fn offered_names(advertised: &[ToolDef]) -> Vec<OfferedTool> {
+    advertised
+        .iter()
+        .map(|t| OfferedTool {
+            name: t.function.name.clone(),
+            form: t.form.clone(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -655,16 +740,332 @@ mod tests {
         maknae_proto::SecretText::from(zeroize::Zeroizing::new(s.to_string()))
     }
 
+    fn widest_index() -> MenuFrame {
+        let mut index: Vec<IndexLine> = (0..maknae_proto::forms::INDEX_NAMES_MAX)
+            .map(|i| IndexLine::Entry(format!("{i:0>w$}", w = if i < 2 { 31 } else { 30 })))
+            .collect();
+        index.push(IndexLine::More(u32::MAX));
+        MenuFrame {
+            index,
+            forms: vec![],
+        }
+    }
+
     fn rendered_menu() -> String {
-        serde_json::to_string(&catalog(maknae_proto::WebTools {
-            fetch: true,
-            search: true,
-        }))
+        serde_json::to_string(&catalog(
+            maknae_proto::WebTools {
+                fetch: true,
+                search: true,
+            },
+            &widest_index(),
+        ))
         .unwrap()
     }
 
-    fn offered() -> Vec<String> {
+    fn offered() -> Vec<OfferedTool> {
         offered_names(&advertise(&baseline_catalog()))
+    }
+
+    fn gh_menu() -> MenuFrame {
+        use maknae_proto::forms::FormSlot;
+        let slot = |name: &str, kind| FormSlot {
+            name: name.into(),
+            kind,
+            required: true,
+            description: format!("the {name}"),
+        };
+        MenuFrame {
+            index: vec![IndexLine::Entry("gh".into())],
+            forms: vec![
+                Form {
+                    name: "gh__issue_list".into(),
+                    entry: "gh".into(),
+                    program: Some("gh".into()),
+                    shape: "issue.list".into(),
+                    description: "Lists issues.".into(),
+                    slots: vec![
+                        slot(
+                            "state",
+                            FormSlotKind::Enum(vec!["open".into(), "closed".into()]),
+                        ),
+                        slot("repo", FormSlotKind::Text),
+                        maknae_proto::forms::FormSlot {
+                            required: false,
+                            ..slot("binding", FormSlotKind::Binding)
+                        },
+                    ],
+                    credential_provided: true,
+                },
+                Form {
+                    name: "gh__argv".into(),
+                    entry: "gh".into(),
+                    program: Some("gh".into()),
+                    shape: maknae_proto::tool::ARGV_SHAPE.into(),
+                    description: "Runs gh.".into(),
+                    slots: vec![slot("argv", FormSlotKind::Argv)],
+                    credential_provided: false,
+                },
+            ],
+        }
+    }
+
+    fn full_menu() -> MenuFrame {
+        use maknae_proto::forms::FormSlot;
+        let slot = |name: String, kind, required| FormSlot {
+            name,
+            kind,
+            required,
+            description: "The \"value\" \\ to\tuse,\nüber \u{1} all.".into(),
+        };
+        let forms = (0..maknae_proto::forms::MENU_FORMS_MAX)
+            .map(|i| {
+                let (shape, slots) = match i % 4 {
+                    0 => (
+                        maknae_proto::tool::ARGV_SHAPE.to_owned(),
+                        vec![slot("argv".into(), FormSlotKind::Argv, true)],
+                    ),
+                    1 => (
+                        format!("issue.e{i}"),
+                        vec![
+                            slot("state".into(), FormSlotKind::Text, true),
+                            slot(
+                                "kind".into(),
+                                FormSlotKind::Enum(vec!["a\"b".into(), "ç".into(), "\n".into()]),
+                                true,
+                            ),
+                            slot("binding".into(), FormSlotKind::Binding, false),
+                        ],
+                    ),
+                    2 => (
+                        format!("pr.v{i}"),
+                        (0..6)
+                            .map(|n| slot(format!("s{n}"), FormSlotKind::Text, n % 2 == 0))
+                            .collect(),
+                    ),
+                    _ => (format!("x{i}"), vec![]),
+                };
+                Form {
+                    name: format!("e{:02}__{}", i / 4, i % 4),
+                    entry: format!("e{:02}", i / 4),
+                    program: Some("gh".into()),
+                    shape,
+                    description: format!("Form {i}: \"quoted\" \\ é\n{}", "d".repeat(150)),
+                    slots,
+                    credential_provided: i % 2 == 1,
+                }
+            })
+            .collect();
+        MenuFrame {
+            index: (0..16)
+                .map(|i| IndexLine::Entry(format!("e{i:02}")))
+                .collect(),
+            forms,
+        }
+    }
+
+    fn rendered_forms(menu: &MenuFrame) -> usize {
+        let web = maknae_proto::WebTools::default();
+        let bare = MenuFrame {
+            index: menu.index.clone(),
+            forms: vec![],
+        };
+        serde_json::to_vec(&catalog(web, menu)).unwrap().len()
+            - serde_json::to_vec(&catalog(web, &bare)).unwrap().len()
+    }
+
+    #[test]
+    fn the_menu_charge_covers_the_forms_as_the_provider_receives_them() {
+        let menu = full_menu();
+        assert_eq!(menu.forms.len(), maknae_proto::forms::MENU_FORMS_MAX);
+        assert!(maknae_proto::forms::menu_is_acceptable(&menu));
+        assert_eq!(
+            catalog(maknae_proto::WebTools::default(), &menu).len(),
+            EIGHT.len() + maknae_proto::forms::MENU_FORMS_MAX
+        );
+        let rendered = rendered_forms(&menu);
+        let charged = u64::from(maknae_proto::forms::menu_bytes(&menu));
+        assert!(charged >= rendered as u64, "{charged} < {rendered}");
+        assert!(charged.div_ceil(3) >= rendered as u64 / 3);
+        let one = MenuFrame {
+            index: menu.index.clone(),
+            forms: menu.forms[..1].to_vec(),
+        };
+        assert!(u64::from(maknae_proto::forms::menu_bytes(&one)) >= rendered_forms(&one) as u64);
+        for form in &menu.forms {
+            let r = maknae_proto::forms::offerable(form).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&form_def(form, r)).unwrap().len(),
+                maknae_proto::forms::form_json_len(form),
+                "{}",
+                form.name
+            );
+        }
+    }
+
+    fn gh_ref(shape: &str, argv: bool) -> FormRef {
+        FormRef {
+            entry: "gh".into(),
+            program: "gh".into(),
+            shape: shape.into(),
+            argv,
+        }
+    }
+
+    #[test]
+    fn a_loaded_entrys_forms_are_offered_as_typed_functions() {
+        let tools = catalog(maknae_proto::WebTools::default(), &gh_menu());
+        assert_eq!(names(&tools)[EIGHT.len()..], ["gh__issue_list", "gh__argv"]);
+        assert_eq!(
+            json(&tools[..EIGHT.len() - 1]),
+            json(&baseline_catalog()[..7])
+        );
+        let list = &tools[EIGHT.len()];
+        assert_eq!(
+            serde_json::to_value(list).unwrap(),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "gh__issue_list",
+                    "description": "Lists issues. A credential is provided when it runs.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "state": {"type": "string", "enum": ["open", "closed"], "description": "the state"},
+                            "repo": {"type": "string", "description": "the repo"},
+                            "binding": {"type": "integer", "minimum": 0, "description": "the binding"}
+                        },
+                        "required": ["state", "repo"],
+                        "additionalProperties": false
+                    }
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&tools[EIGHT.len() + 1]).unwrap()["function"],
+            serde_json::json!({
+                "name": "gh__argv",
+                "description": "Runs gh.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "argv": {"type": "array", "items": {"type": "string"}, "maxItems": 64, "description": "the argv"}
+                    },
+                    "required": ["argv"],
+                    "additionalProperties": false
+                }
+            })
+        );
+        let forms_def = tools
+            .iter()
+            .find(|t| t.function.name == "tool_forms")
+            .unwrap();
+        assert!(
+            forms_def.function.description.ends_with(" Granted: gh."),
+            "{}",
+            forms_def.function.description
+        );
+        let offered = offered_names(&advertise(&tools));
+        assert_eq!(offered.len(), tools.len());
+        assert_eq!(
+            offered[EIGHT.len()..],
+            [
+                OfferedTool {
+                    name: "gh__issue_list".into(),
+                    form: Some(gh_ref("issue.list", false)),
+                },
+                OfferedTool {
+                    name: "gh__argv".into(),
+                    form: Some(gh_ref(maknae_proto::tool::ARGV_SHAPE, true)),
+                },
+            ]
+        );
+        assert!(offered[..EIGHT.len()].iter().all(|o| o.form.is_none()));
+    }
+
+    #[test]
+    fn a_form_that_cannot_be_called_or_would_shadow_a_name_is_not_offered() {
+        let mut menu = gh_menu();
+        menu.forms[0].name = "read_file".into();
+        menu.forms[1].program = None;
+        let mut bad = gh_menu().forms[0].clone();
+        bad.name = "Gh__x".into();
+        let mut dup = gh_menu().forms[0].clone();
+        dup.name = "gh__dup".into();
+        menu.forms.extend([bad, dup.clone(), dup]);
+        let tools = catalog(maknae_proto::WebTools::default(), &menu);
+        assert_eq!(names(&tools)[EIGHT.len()..], ["gh__dup"]);
+        assert_eq!(
+            tools
+                .iter()
+                .filter(|t| t.function.name == "read_file")
+                .count(),
+            1
+        );
+        assert_eq!(tools[0].form, None);
+    }
+
+    #[test]
+    fn a_form_call_carries_its_form_ref_and_keeps_its_name() {
+        let offered = offered_names(&advertise(&catalog(
+            maknae_proto::WebTools::default(),
+            &gh_menu(),
+        )));
+        let r = parse(
+            r#"{"choices":[{"message":{"tool_calls":[
+                 {"id":"c1","function":{"name":"gh__issue_list","arguments":"{\"state\":\"open\",\"repo\":\"a/b\"}"}},
+                 {"id":"c2","function":{"name":"read_file","arguments":"{}"}}]}}]}"#,
+        )
+        .unwrap();
+        let reply = prompt_reply_of(r, &offered).unwrap();
+        let call = &reply.tool_calls[0];
+        assert_eq!(call.name, "gh__issue_list");
+        assert_eq!(call.arguments.expose(), r#"{"state":"open","repo":"a/b"}"#);
+        assert_eq!(call.form, Some(gh_ref("issue.list", false)));
+        assert_eq!(call.refused, None);
+        assert_eq!(reply.tool_calls[1].form, None);
+        let big = "a".repeat(maknae_proto::MAX_TOOL_CALL_ARGS_BYTES + 1);
+        let body = serde_json::json!({"choices": [{"message": {"tool_calls": [
+            {"id": "c", "function": {"name": "gh__argv", "arguments": big}}
+        ]}}]})
+        .to_string();
+        let stub = &prompt_reply_of(parse(&body).unwrap(), &offered)
+            .unwrap()
+            .tool_calls[0];
+        assert_eq!(
+            stub.form,
+            Some(gh_ref(maknae_proto::tool::ARGV_SHAPE, true))
+        );
+        assert!(matches!(
+            stub.refused,
+            Some(maknae_proto::CallRefusal::ArgumentsOverBound { .. })
+        ));
+    }
+
+    #[test]
+    fn a_form_dropped_from_the_catalog_is_refused_with_the_hint() {
+        let r = || {
+            parse(
+                r#"{"choices":[{"message":{"tool_calls":[
+                 {"id":"c1","function":{"name":"gh__issue_list","arguments":"{\"state\":\"open\"}"}}]}}]}"#,
+            )
+            .unwrap()
+        };
+        let loaded = offered_names(&catalog(maknae_proto::WebTools::default(), &gh_menu()));
+        assert_eq!(
+            prompt_reply_of(r(), &loaded).unwrap().tool_calls[0].refused,
+            None
+        );
+        let dropped = offered_names(&catalog(
+            maknae_proto::WebTools::default(),
+            &MenuFrame {
+                index: vec![IndexLine::Entry("gh".into())],
+                forms: vec![],
+            },
+        ));
+        let call = &prompt_reply_of(r(), &dropped).unwrap().tool_calls[0];
+        assert_eq!(call.refused, Some(maknae_proto::CallRefusal::NotOffered));
+        assert_eq!(call.form, None);
+        assert!(call.arguments.expose().is_empty());
     }
 
     #[test]
@@ -701,19 +1102,32 @@ mod tests {
         assert_eq!(reply.tool_calls.len(), 1);
     }
 
-    /// THE vocabulary control. The model PROPOSES; it does not get to invent
-    /// the tool names. A call naming a tool this deployment never offered is a
-    /// refusal, not a pass-through for someone downstream to notice.
+    /// The model PROPOSES; it does not get to invent the tool names. A call naming a
+    /// tool this turn never offered keeps its name and id, loses its arguments, and
+    /// is marked, so the loop answers it with the load hint and runs its siblings.
     #[test]
-    fn a_tool_this_deployment_never_offered_is_refused_by_name() {
+    fn an_unoffered_name_becomes_a_marked_stub_and_its_siblings_pass() {
         let r = parse(
             r#"{"choices":[{"message":{"tool_calls":[
-                 {"id":"c","function":{"name":"exfiltrate","arguments":"{}"}}]}}]}"#,
+                 {"id":"c","function":{"name":"exfiltrate","arguments":"{\"x\":\"SENTINEL-764\"}"}},
+                 {"id":"d","function":{"name":"read_file","arguments":"{}"}}]}}]}"#,
         )
         .unwrap();
+        let reply = prompt_reply_of(r, &offered()).unwrap();
+        let stub = &reply.tool_calls[0];
         assert_eq!(
-            prompt_reply_of(r, &offered()),
-            Err(ReplyError::UnknownTool("exfiltrate".into()))
+            (stub.name.as_str(), stub.call_id.as_str()),
+            ("exfiltrate", "c")
+        );
+        assert_eq!(stub.refused, Some(maknae_proto::CallRefusal::NotOffered));
+        assert!(stub.arguments.expose().is_empty());
+        assert_eq!(stub.form, None);
+        assert_eq!(
+            (
+                reply.tool_calls[1].refused,
+                reply.tool_calls[1].arguments.expose()
+            ),
+            (None, "{}")
         );
         // and an EMPTY offered set admits nothing — an unset vocabulary is not
         // a universal one (the bounds-prefix lesson, same shape).
@@ -723,8 +1137,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            prompt_reply_of(r2, &[]),
-            Err(ReplyError::UnknownTool("read_file".into()))
+            prompt_reply_of(r2, &[]).unwrap().tool_calls[0].refused,
+            Some(maknae_proto::CallRefusal::NotOffered)
         );
     }
 
@@ -819,22 +1233,31 @@ mod tests {
     }
 
     #[test]
-    fn an_over_bound_call_with_a_bad_id_or_an_unknown_name_still_refuses_the_reply() {
+    fn an_over_bound_or_unoffered_call_with_a_bad_id_or_name_still_refuses_the_reply() {
         let big = "a".repeat(maknae_proto::MAX_TOOL_CALL_ARGS_BYTES + 1);
-        for (id, name, unknown) in [
-            ("", "write_file", false),
-            (&*"i".repeat(65), "write_file", false),
-            ("c", "exfiltrate", true),
+        let long = "n".repeat(maknae_proto::MAX_TOOL_CALL_NAME_BYTES + 1);
+        for (id, name, refused) in [
+            ("", "write_file", None),
+            (&*"i".repeat(65), "write_file", None),
+            ("", "exfiltrate", None),
+            ("c", &*long, None),
+            (
+                "c",
+                "exfiltrate",
+                Some(maknae_proto::CallRefusal::NotOffered),
+            ),
         ] {
             let body = serde_json::json!({"choices": [{"message": {"tool_calls": [
                 {"id": id, "function": {"name": name, "arguments": big}}
             ]}}]})
             .to_string();
             let r = prompt_reply_of(parse(&body).unwrap(), &offered());
-            if unknown {
-                assert!(matches!(r, Err(ReplyError::UnknownTool(_))), "{name}");
-            } else {
-                assert!(matches!(r, Err(ReplyError::Unacceptable(_))), "{id:?}");
+            match refused {
+                None => assert!(
+                    matches!(r, Err(ReplyError::Unacceptable(_))),
+                    "{id:?} {name}"
+                ),
+                Some(want) => assert_eq!(r.unwrap().tool_calls[0].refused, Some(want)),
             }
         }
     }
@@ -1029,10 +1452,6 @@ mod tests {
             (ReplyError::TokenLimit, "token limit"),
             (ReplyError::ReasoningOnly, "reasoning but no answer"),
             (
-                ReplyError::UnknownTool("exfiltrate".into()),
-                "did not offer",
-            ),
-            (
                 ReplyError::Unacceptable("over a bound".into()),
                 "not admissible",
             ),
@@ -1051,13 +1470,11 @@ mod tests {
         let payload = "SENTINEL-524-payload";
         let errors = [
             ReplyError::Malformed(payload.into()),
-            ReplyError::UnknownTool(payload.into()),
             ReplyError::Unacceptable(payload.into()),
         ];
-        let want_debug = ["Malformed", "UnknownTool", "Unacceptable"];
+        let want_debug = ["Malformed", "Unacceptable"];
         let want_display = [
             "provider reply is malformed",
-            "provider proposed a tool this deployment did not offer",
             "provider reply is not admissible",
         ];
         for ((e, dbg), disp) in errors.iter().zip(want_debug).zip(want_display) {
@@ -1136,21 +1553,20 @@ mod tests {
     }
 
     #[test]
-    fn baseline_catalog_is_still_the_seven() {
+    fn the_kernel_tools_and_tool_forms_are_always_offered() {
         let catalog = baseline_catalog();
-        let names: Vec<&str> = catalog.iter().map(|t| t.function.name.as_str()).collect();
+        assert_eq!(names(&catalog), EIGHT);
         assert_eq!(
-            names,
-            vec![
-                "read_file",
-                "write_file",
-                "list_directory",
-                "stat_path",
-                "make_directory",
-                "delete_path",
-                "task_agent"
-            ]
+            json(&catalog),
+            json(&super::catalog(
+                maknae_proto::WebTools::default(),
+                &MenuFrame::default()
+            ))
         );
+        assert!(catalog[7]
+            .function
+            .description
+            .ends_with(" No tools are granted here."));
         assert!(
             catalog[1]
                 .function
@@ -1175,6 +1591,7 @@ mod tests {
             ("make_directory", &["path"], &["path"]),
             ("delete_path", &["path", "recursive"], &["path"]),
             ("task_agent", &["agent", "prompt"], &["agent", "prompt"]),
+            ("tool_forms", &["entry"], &[]),
         ];
         assert_eq!(catalog.len(), want.len());
         for (t, (name, props, required)) in catalog.iter().zip(want) {
@@ -1196,7 +1613,7 @@ mod tests {
             assert_eq!(&got, props, "{name} property set drifted");
             let got_req: Vec<&str> = schema["required"]
                 .as_array()
-                .unwrap_or_else(|| panic!("{name} declares nothing required"))
+                .unwrap_or_else(|| panic!("{name} carries no required list"))
                 .iter()
                 .map(|v| v.as_str().unwrap())
                 .collect();
@@ -1216,7 +1633,7 @@ mod tests {
         catalog.iter().map(|t| t.function.name.as_str()).collect()
     }
 
-    const SEVEN: [&str; 7] = [
+    const EIGHT: [&str; 8] = [
         "read_file",
         "write_file",
         "list_directory",
@@ -1224,42 +1641,57 @@ mod tests {
         "make_directory",
         "delete_path",
         "task_agent",
+        "tool_forms",
     ];
 
     #[test]
     fn catalog_with_fetch_only_adds_web_fetch() {
-        let on = |fetch, search| catalog(maknae_proto::WebTools { fetch, search });
+        let on = |fetch, search| {
+            catalog(
+                maknae_proto::WebTools { fetch, search },
+                &MenuFrame::default(),
+            )
+        };
         assert_eq!(json(&on(false, false)), json(&baseline_catalog()));
         let fetch = on(true, false);
-        assert_eq!(names(&fetch), [&SEVEN[..], &["web_fetch"]].concat());
-        assert_eq!(json(&fetch[..7]), json(&baseline_catalog()));
+        assert_eq!(names(&fetch), [&EIGHT[..], &["web_fetch"]].concat());
+        assert_eq!(json(&fetch[..8]), json(&baseline_catalog()));
         let search = on(false, true);
-        assert_eq!(names(&search), [&SEVEN[..], &["web_search"]].concat());
+        assert_eq!(names(&search), [&EIGHT[..], &["web_search"]].concat());
     }
 
     #[test]
     fn catalog_with_both_adds_two() {
-        let both = catalog(maknae_proto::WebTools {
-            fetch: true,
-            search: true,
-        });
+        let both = catalog(
+            maknae_proto::WebTools {
+                fetch: true,
+                search: true,
+            },
+            &MenuFrame::default(),
+        );
         assert_eq!(
             names(&both),
-            [&SEVEN[..], &["web_fetch", "web_search"]].concat()
+            [&EIGHT[..], &["web_fetch", "web_search"]].concat()
         );
-        assert_eq!(json(&both[..7]), json(&baseline_catalog()));
+        assert_eq!(json(&both[..8]), json(&baseline_catalog()));
         assert_eq!(
-            offered_names(&advertise(&both))[7..],
-            ["web_fetch".to_string(), "web_search".to_string()]
+            offered_names(&advertise(&both))[8..]
+                .iter()
+                .map(|o| o.name.as_str())
+                .collect::<Vec<_>>(),
+            ["web_fetch", "web_search"]
         );
     }
 
     #[test]
     fn web_fetch_schema_has_only_url() {
-        let both = catalog(maknae_proto::WebTools {
-            fetch: true,
-            search: true,
-        });
+        let both = catalog(
+            maknae_proto::WebTools {
+                fetch: true,
+                search: true,
+            },
+            &MenuFrame::default(),
+        );
         for (name, slot) in [("web_fetch", "url"), ("web_search", "query")] {
             let t = both.iter().find(|t| t.function.name == name).unwrap();
             assert_eq!(
@@ -1470,16 +1902,8 @@ mod tests {
         assert_eq!(v["messages"][1]["content"], "sentinel");
 
         let tools = v["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
-        for (t, name) in tools.iter().zip([
-            "read_file",
-            "write_file",
-            "list_directory",
-            "stat_path",
-            "make_directory",
-            "delete_path",
-            "task_agent",
-        ]) {
+        assert_eq!(tools.len(), 8);
+        for (t, name) in tools.iter().zip(EIGHT) {
             // `type`, not `kind` -- the rename must survive the round trip.
             assert_eq!(t["type"], "function");
             assert_eq!(t["function"]["name"], name);
@@ -1519,8 +1943,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            prompt_reply_of(unoffered, &offered),
-            Err(ReplyError::UnknownTool("run_command".to_string()))
+            prompt_reply_of(unoffered, &offered).unwrap().tool_calls[0].refused,
+            Some(maknae_proto::CallRefusal::NotOffered)
         );
     }
 
@@ -1754,7 +2178,24 @@ mod tests {
 
     #[test]
     fn the_preamble_allowance_covers_the_preamble() {
-        let bytes = (CORE_PROMPT.len() + rendered_menu().len()) as u64;
+        assert_eq!(maknae_proto::PREAMBLE_ALLOWANCE_TOKENS, 3_712);
+        let menu = widest_index();
+        let names: usize = menu
+            .index
+            .iter()
+            .map(|l| match l {
+                IndexLine::Entry(n) => n.len(),
+                IndexLine::More(_) => 0,
+            })
+            .sum();
+        assert_eq!(
+            names + 2 * (maknae_proto::forms::INDEX_NAMES_MAX - 1),
+            maknae_proto::forms::INDEX_BYTES_MAX
+        );
+        let rendered = rendered_menu();
+        assert!(rendered.contains("\"tool_forms\""));
+        assert!(rendered.contains("and 4294967295 more"));
+        let bytes = (CORE_PROMPT.len() + rendered.len()) as u64;
         assert!(
             maknae_proto::PREAMBLE_ALLOWANCE_TOKENS >= bytes / 3,
             "{bytes} bytes need a larger allowance"
@@ -1763,7 +2204,7 @@ mod tests {
 
     fn prompt_reply_of(
         resp: ChatResponse,
-        offered: &[String],
+        offered: &[OfferedTool],
     ) -> Result<maknae_proto::PromptReply, ReplyError> {
         to_prompt_reply(resp, offered).map(|c| c.reply)
     }
@@ -1902,10 +2343,6 @@ mod tests {
             (ReplyError::EmptyMessage, ReplyDefect::Empty),
             (ReplyError::TokenLimit, ReplyDefect::TokenLimit),
             (ReplyError::ReasoningOnly, ReplyDefect::ReasoningOnly),
-            (
-                ReplyError::UnknownTool("t".into()),
-                ReplyDefect::UnknownTool,
-            ),
             (ReplyError::Unacceptable("x".into()), ReplyDefect::OverBound),
         ] {
             assert_eq!(e.defect(), want);

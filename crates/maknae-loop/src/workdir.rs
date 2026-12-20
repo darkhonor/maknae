@@ -21,10 +21,10 @@ impl std::fmt::Display for Unreadable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Unreadable::Io(e) => write!(f, "{e}"),
-            Unreadable::Walk { path, why } => write!(f, "{}: {why}", path.display()),
-            Unreadable::GitFile(p) => write!(f, "{}: no gitdir line", p.display()),
-            Unreadable::CommonDir(p) => write!(f, "{}: no path line", p.display()),
-            Unreadable::Config(p) => write!(f, "{}: not a git config", p.display()),
+            Unreadable::Walk { path, why } => write!(f, "{path:?}: {why}"),
+            Unreadable::GitFile(p) => write!(f, "{p:?}: no gitdir line"),
+            Unreadable::CommonDir(p) => write!(f, "{p:?}: no path line"),
+            Unreadable::Config(p) => write!(f, "{p:?}: not a git config"),
         }
     }
 }
@@ -135,6 +135,23 @@ fn file(uid: u32, max: u64) -> TargetRequired {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unreadable_display_escapes_a_planted_newline() {
+        let p = PathBuf::from("/w/a\nb");
+        for u in [
+            Unreadable::Walk {
+                path: p.clone(),
+                why: "x".into(),
+            },
+            Unreadable::GitFile(p.clone()),
+            Unreadable::CommonDir(p.clone()),
+            Unreadable::Config(p.clone()),
+        ] {
+            let shown = u.to_string();
+            assert!(!shown.contains('\n') && shown.contains("a\\nb"), "{shown}");
+        }
+    }
+
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -191,19 +208,19 @@ mod tests {
                 why: "denied".into()
             }
             .to_string(),
-            "/x/.git: denied"
+            "\"/x/.git\": denied"
         );
         assert_eq!(
             Unreadable::GitFile(p.clone()).to_string(),
-            "/x/.git: no gitdir line"
+            "\"/x/.git\": no gitdir line"
         );
         assert_eq!(
             Unreadable::CommonDir(p.clone()).to_string(),
-            "/x/.git: no path line"
+            "\"/x/.git\": no path line"
         );
         assert_eq!(
             Unreadable::Config(p).to_string(),
-            "/x/.git: not a git config"
+            "\"/x/.git\": not a git config"
         );
         let io = IoError::Symlink { path: "/y".into() };
         assert_eq!(Unreadable::Io(io.clone()).to_string(), io.to_string());
@@ -387,7 +404,7 @@ mod tests {
         assert!(got
             .unwrap_err()
             .to_string()
-            .ends_with("commondir: no path line"));
+            .ends_with("commondir\": no path line"));
     }
 
     #[test]

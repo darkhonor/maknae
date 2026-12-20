@@ -1014,6 +1014,17 @@ pub fn tool_entry_name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
+/// The first kind an entry binds that `kinds` does not carry.
+pub fn missing_binding<'a, K: AsRef<str> + 'a>(
+    binds: impl IntoIterator<Item = &'a K>,
+    kinds: &BTreeSet<String>,
+) -> Option<&'a str> {
+    binds
+        .into_iter()
+        .map(AsRef::as_ref)
+        .find(|kind| !kinds.contains(*kind))
+}
+
 pub fn tool_program_name_ok(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
         && name
@@ -1233,6 +1244,12 @@ fn parse_entry(
             "the entry name must be lowercase letters, digits, `_` or `-`, starting with a letter or digit"
                 .to_string(),
         );
+    }
+    if name.len() > maknae_proto::forms::ENTRY_NAME_MAX {
+        return Err(format!(
+            "the entry name must be at most {} bytes",
+            maknae_proto::forms::ENTRY_NAME_MAX
+        ));
     }
     let map = fields(
         v,
@@ -1741,6 +1758,17 @@ mod tests {
     use super::*;
 
     use crate::first_denied;
+
+    #[test]
+    fn the_first_bound_kind_the_work_lacks_is_missing() {
+        let carried: BTreeSet<String> = ["git".to_owned()].into();
+        let none = BTreeSet::new();
+        let binds = vec!["git".to_owned(), "sentinel-764-kind".to_owned()];
+        assert_eq!(missing_binding(&binds, &carried), Some("sentinel-764-kind"));
+        assert_eq!(missing_binding(&binds, &none), Some("git"));
+        assert_eq!(missing_binding(&binds[..1], &carried), None);
+        assert_eq!(missing_binding(&Vec::<String>::new(), &none), None);
+    }
 
     const HOMELAB: &str = include_str!("../../../packaging/common/tools-homelab.yaml");
     const SENTINEL: &str = "sentinel-674-bad-entry";
@@ -2871,6 +2899,28 @@ mod tests {
         assert!(c.entry(SENTINEL).is_none());
         assert!(c.entry("off").is_none());
         assert!(c.entry("good").is_some());
+    }
+
+    #[test]
+    fn an_entry_name_past_32_bytes_is_disabled_at_load() {
+        let at = "a".repeat(maknae_proto::forms::ENTRY_NAME_MAX);
+        let over = "b".repeat(maknae_proto::forms::ENTRY_NAME_MAX + 1);
+        for name in [&at, &over] {
+            let body = GOOD.replacen("  good:", &format!("  {name}:"), 1);
+            let c = catalog(&doc("  {}\n", &body));
+            assert_eq!(c.entry(name).is_some(), name.len() == 32, "{name}");
+            assert!(c.entry("good").is_some(), "{name}");
+        }
+        assert_eq!(
+            reason(
+                &catalog(&doc(
+                    "  {}\n",
+                    &GOOD.replacen("  good:", &format!("  {over}:"), 1)
+                )),
+                &over
+            ),
+            "the entry name must be at most 32 bytes"
+        );
     }
 
     #[test]

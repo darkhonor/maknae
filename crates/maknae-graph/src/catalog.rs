@@ -413,7 +413,7 @@ pub fn decode(bytes: &[u8]) -> Result<Graph, FormatError> {
     }
 }
 
-fn input_of(g: &Graph) -> Option<CatalogInput> {
+pub fn input_of(g: &Graph) -> Option<CatalogInput> {
     let mut input = CatalogInput::default();
     for n in g.nodes().iter().filter(|n| n.kind == ENTRY) {
         let description = match n.attrs.get(ATTR_DESCRIPTION) {
@@ -504,16 +504,6 @@ pub fn entries(g: &Graph) -> Vec<&str> {
         .collect()
 }
 
-pub fn entries_for_binding<'g>(g: &'g Graph, kind: &str) -> Vec<&'g str> {
-    let Some(b) = g.lookup(BINDING_KIND, kind) else {
-        return Vec::new();
-    };
-    g.in_edges(b.id, BINDS)
-        .filter_map(|e| g.node(e.from))
-        .map(|n| n.key.as_str())
-        .collect()
-}
-
 pub fn forges<'g>(g: &'g Graph, kind: &str) -> Vec<(&'g str, &'g str)> {
     let Some(b) = g.lookup(BINDING_KIND, kind) else {
         return Vec::new();
@@ -558,6 +548,16 @@ pub fn shapes(g: &Graph, entry: &str, program: &str) -> Vec<CatalogShape> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bound_to(g: &Graph, kind: &str) -> Vec<String> {
+        input_of(g)
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter(|e| e.binds.iter().any(|b| b == kind))
+            .map(|e| e.name)
+            .collect()
+    }
     use crate::graph::GraphBuilder;
     use crate::record::{
         AttrValue, Attrs, EdgeId, EdgeRecord, GraphSpace, NodeId, NodeRecord, Provenance,
@@ -819,8 +819,8 @@ mod tests {
         let g = decode(&bytes).unwrap();
         assert_eq!(g, build(&sample()).unwrap());
         assert_eq!(entries(&g), ["cargo", "gh", "glab"]);
-        assert_eq!(entries_for_binding(&g, "git"), ["gh", "glab"]);
-        assert!(entries_for_binding(&g, "svn").is_empty());
+        assert_eq!(bound_to(&g, "git"), ["gh", "glab"]);
+        assert!(bound_to(&g, "svn").is_empty());
         assert_eq!(
             forges(&g, "git"),
             [
@@ -883,7 +883,7 @@ mod tests {
         let g = decode(&bytes).unwrap();
         assert_eq!(g, build(&input).unwrap());
         assert!(entries(&g).is_empty());
-        assert!(entries_for_binding(&g, "git").is_empty());
+        assert!(bound_to(&g, "git").is_empty());
         assert_eq!(forges(&g, "git"), [("sentinel-168a.example", "github")]);
         assert_eq!(input_of(&g), Some(input));
     }

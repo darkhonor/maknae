@@ -290,6 +290,7 @@ pub fn open_record(id: &str, owner: u32, cwd: &str) -> maknae_kernel::Conversati
         sensitive: Vec::new(),
         bindings: Vec::new(),
         forges: Vec::new(),
+        loaded: Vec::new(),
     }
 }
 
@@ -582,6 +583,9 @@ impl Fixture {
     }
     pub fn proxies(&self) -> Arc<maknae_kernel::ProxyIdentities> {
         Arc::clone(&self.daemon.proxies)
+    }
+    pub fn launches(&self) -> Arc<maknae_kernel::launch_ledger::LaunchLedger> {
+        Arc::clone(&self.daemon.launches)
     }
     pub fn with_signer(mut self, signer: Arc<dyn maknae_kernel::TaskSigner>) -> Self {
         self.signer = Some(signer);

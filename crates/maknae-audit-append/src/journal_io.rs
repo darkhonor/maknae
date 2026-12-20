@@ -124,6 +124,8 @@ mod tests {
             board: None,
             connection: None,
             web: None,
+            launch: None,
+            launch_result: None,
             notices: Vec::new(),
             conversation: None,
             graph: None,

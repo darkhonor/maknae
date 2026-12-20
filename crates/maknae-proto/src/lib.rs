@@ -1,10 +1,12 @@
 //! maknae-proto — kernel decision request/response, THE versioned contract.
 mod board;
 mod bytes;
+pub mod component;
 mod control;
 mod conversation;
 mod egress_frame;
 mod error;
+pub mod forms;
 mod frame;
 mod host;
 pub mod launch;

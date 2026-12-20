@@ -1,7 +1,8 @@
 //! Where an admitted launch runs. The helper has already said `Accepted`; a target that does
 //! not start the tool ends the launch `NotStarted`, or `Stopped` when it was cut.
 use maknae_io::credential::LockedCredentials;
-use maknae_launch_gate::{Admitted, LaunchExit, LaunchInputs};
+use maknae_launch_gate::{Admitted, LaunchExit, LaunchInputs, ToolOutput};
+use maknae_proto::component::{NotStartedCause, ReportText, RuntimeStep};
 use maknae_proto::launch_wire::LaunchRefusalCode;
 use maknae_proto::{LaunchSeq, LauncherId, WireObligation};
 use std::future::Future;
@@ -21,19 +22,54 @@ pub struct LaunchRequest<'a> {
     pub workspace: Option<&'a OwnedFd>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetError {
     Render,
     Placement,
     Mask,
     Image,
     Mount,
-    Runtime,
+    Runtime {
+        step: RuntimeStep,
+        stderr: ReportText,
+    },
     Stopped,
     Refused(LaunchRefusalCode),
+    Confine {
+        reason: ReportText,
+    },
 }
 
 impl TargetError {
+    /// A runtime failure at `step` with nothing from Podman to say.
+    pub fn runtime(step: RuntimeStep) -> Self {
+        TargetError::Runtime {
+            step,
+            stderr: ReportText::default(),
+        }
+    }
+
+    /// What `maknaed` is told of a launch that did not start: a runtime or confine failure
+    /// only (#772).
+    pub fn cause(&self) -> Option<NotStartedCause> {
+        match self {
+            TargetError::Runtime { step, stderr } => Some(NotStartedCause::Runtime {
+                step: *step,
+                stderr: stderr.clone(),
+            }),
+            TargetError::Confine { reason } => Some(NotStartedCause::Confine {
+                reason: reason.clone(),
+            }),
+            TargetError::Render
+            | TargetError::Placement
+            | TargetError::Mask
+            | TargetError::Image
+            | TargetError::Mount
+            | TargetError::Stopped
+            | TargetError::Refused(_) => None,
+        }
+    }
+
     pub fn exit(self) -> LaunchExit {
         let code = match self {
             TargetError::Render => LaunchRefusalCode::Render,
@@ -41,9 +77,10 @@ impl TargetError {
             TargetError::Mask => LaunchRefusalCode::Mask,
             TargetError::Image => LaunchRefusalCode::Image,
             TargetError::Mount => LaunchRefusalCode::Mount,
-            TargetError::Runtime => LaunchRefusalCode::Runtime,
+            TargetError::Runtime { .. } => LaunchRefusalCode::Runtime,
             TargetError::Stopped => return LaunchExit::Stopped,
             TargetError::Refused(code) => code,
+            TargetError::Confine { .. } => LaunchRefusalCode::Confine,
         };
         LaunchExit::NotStarted(code)
     }
@@ -58,6 +95,8 @@ pub trait Target: Send + Sync + 'static {
 
 pub trait Running: Send {
     fn wait(&mut self) -> BoxFuture<'_, Result<i32, TargetError>>;
+    /// What the tool wrote, once `wait` has returned its exit code.
+    fn output(&mut self) -> ToolOutput;
     fn kill(&mut self) -> BoxFuture<'_, ()>;
 }
 
@@ -79,12 +118,56 @@ mod tests {
             (TargetError::Mask, LaunchRefusalCode::Mask),
             (TargetError::Image, LaunchRefusalCode::Image),
             (TargetError::Mount, LaunchRefusalCode::Mount),
-            (TargetError::Runtime, LaunchRefusalCode::Runtime),
+            (
+                TargetError::Runtime {
+                    step: RuntimeStep::Create,
+                    stderr: ReportText::scrub(b"Error: sentinel-831"),
+                },
+                LaunchRefusalCode::Runtime,
+            ),
+            (
+                TargetError::Confine {
+                    reason: ReportText::scrub(b"sentinel-848"),
+                },
+                LaunchRefusalCode::Confine,
+            ),
         ];
         for (e, code) in pairs {
-            assert_eq!(e.exit(), LaunchExit::NotStarted(code), "{e:?}");
+            assert_eq!(e.clone().exit(), LaunchExit::NotStarted(code), "{e:?}");
         }
         assert_eq!(TargetError::Stopped.exit(), LaunchExit::Stopped);
+        for e in [
+            TargetError::Render,
+            TargetError::Placement,
+            TargetError::Mask,
+            TargetError::Image,
+            TargetError::Mount,
+            TargetError::Stopped,
+            TargetError::Refused(LaunchRefusalCode::Runtime),
+            TargetError::Refused(LaunchRefusalCode::Confine),
+        ] {
+            assert_eq!(e.cause(), None, "{e:?}");
+        }
+        assert_eq!(
+            TargetError::Runtime {
+                step: RuntimeStep::Runner,
+                stderr: ReportText::scrub(b"sentinel-831"),
+            }
+            .cause(),
+            Some(NotStartedCause::Runtime {
+                step: RuntimeStep::Runner,
+                stderr: ReportText::scrub(b"sentinel-831"),
+            })
+        );
+        assert_eq!(
+            TargetError::Confine {
+                reason: ReportText::scrub(b"sentinel-848"),
+            }
+            .cause(),
+            Some(NotStartedCause::Confine {
+                reason: ReportText::scrub(b"sentinel-848"),
+            })
+        );
         for code in [LaunchRefusalCode::NotMine, LaunchRefusalCode::Busy] {
             assert_eq!(
                 TargetError::Refused(code).exit(),
@@ -103,6 +186,7 @@ mod tests {
             LaunchRefusalCode::Image,
             LaunchRefusalCode::Mount,
             LaunchRefusalCode::Runtime,
+            LaunchRefusalCode::Confine,
         ] {
             assert_eq!(scripted::refusal(code).exit(), LaunchExit::NotStarted(code));
         }

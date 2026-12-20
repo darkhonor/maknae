@@ -223,6 +223,7 @@ mod tests {
             output_tokens: None,
             output_tokens_field: None,
             web_tools: maknae_proto::WebTools::default(),
+            menu: maknae_proto::forms::MenuFrame::default(),
             sealed_key: maknae_proto::SealedKey::new(vec![7u8; maknae_proto::SEALED_KEY_MIN_BYTES])
                 .unwrap(),
         }
@@ -431,6 +432,7 @@ mod tests {
         };
         let user = |c: Vec<ContentBlock>| Turn::User { content: c };
         let call = || maknae_proto::ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: "c1".into(),
             arguments: SecretText::from(zeroize::Zeroizing::new("{}".into())),
@@ -488,6 +490,7 @@ mod tests {
                     Turn::Tool {
                         call_id: "c1".into(),
                         content: vec![text("  ")],
+                        launch: None,
                     },
                 ],
                 Refusal::NoTextToSend,
@@ -503,6 +506,7 @@ mod tests {
                     Turn::Tool {
                         call_id: "c1".into(),
                         content: vec![text("r")],
+                        launch: None,
                     },
                 ],
                 Refusal::TranscriptShape,
@@ -531,6 +535,7 @@ mod tests {
                     Turn::Tool {
                         call_id: "c1".into(),
                         content: vec![image()],
+                        launch: None,
                     },
                 ],
                 Refusal::NonTextBlock,
@@ -572,6 +577,7 @@ mod tests {
                     Turn::Tool {
                         call_id: "c1".into(),
                         content: vec![text("r")],
+                        launch: None,
                     },
                 ],
             ),

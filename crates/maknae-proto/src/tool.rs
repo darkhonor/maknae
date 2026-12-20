@@ -146,10 +146,11 @@ pub enum KernelTool {
     TaskAgent,
     WebFetch,
     WebSearch,
+    ToolForms,
 }
 
 impl KernelTool {
-    pub const ALL: [KernelTool; 9] = [
+    pub const ALL: [KernelTool; 10] = [
         KernelTool::ReadFile,
         KernelTool::WriteFile,
         KernelTool::ListDirectory,
@@ -159,6 +160,7 @@ impl KernelTool {
         KernelTool::TaskAgent,
         KernelTool::WebFetch,
         KernelTool::WebSearch,
+        KernelTool::ToolForms,
     ];
 
     pub fn is_web(self) -> bool {
@@ -182,6 +184,7 @@ impl KernelTool {
             KernelTool::TaskAgent => &TASK_AGENT,
             KernelTool::WebFetch => &WEB_FETCH,
             KernelTool::WebSearch => &WEB_SEARCH,
+            KernelTool::ToolForms => &TOOL_FORMS,
         }
     }
 }
@@ -503,6 +506,24 @@ static WEB_SEARCH: Signature = Signature {
     takes_conversation: true,
 };
 
+static TOOL_FORMS: Signature = Signature {
+    entry: "tool_forms",
+    shape: DEFAULT_SHAPE,
+    description: "Lists the tools granted here, one line each, or loads one tool's forms. With no `entry`, it lists them. With an `entry`, that tool's forms are offered as functions from your next turn. A conversation loads at most 8 tools.",
+    slots: &[Slot {
+        name: "entry",
+        kind: SlotKind::Text,
+        carriage: Carriage::Model {
+            required: false,
+            fallback: None,
+            description: "The tool to load, as listed. Omit it to list the tools.",
+        },
+    }],
+    model_fields: &["entry"],
+    class: FrameClass::Control,
+    takes_conversation: true,
+};
+
 /// Today's verb as the `ToolInvoke` its kernel tool sends; a verb no kernel tool sends
 /// comes back unchanged.
 #[expect(clippy::result_large_err)]
@@ -609,6 +630,17 @@ pub fn wrap(verb: Verb) -> Result<Verb, Verb> {
         } => (
             KernelTool::WebSearch,
             vec![("query", V::Text(query))],
+            conversation,
+        ),
+        Verb::ToolForms {
+            entry,
+            conversation,
+        } => (
+            KernelTool::ToolForms,
+            entry
+                .map(|entry| ("entry", V::Text(SecretText::new(entry))))
+                .into_iter()
+                .collect(),
             conversation,
         ),
         other => return Err(other),
@@ -849,6 +881,17 @@ impl KernelTool {
                 },
                 _ => return Err(SignatureError::WrongType),
             },
+            KernelTool::ToolForms => match next() {
+                None => Verb::ToolForms {
+                    entry: None,
+                    conversation,
+                },
+                Some(Text(entry)) => Verb::ToolForms {
+                    entry: Some(plain(entry)),
+                    conversation,
+                },
+                _ => return Err(SignatureError::WrongType),
+            },
         })
     }
 }
@@ -962,6 +1005,14 @@ mod tests {
             },
             Verb::WebSearch {
                 query: SecretText::new("q"),
+                conversation: None,
+            },
+            Verb::ToolForms {
+                entry: Some("gh".into()),
+                conversation: Some("c-1".into()),
+            },
+            Verb::ToolForms {
+                entry: None,
                 conversation: None,
             },
         ]
@@ -1353,7 +1404,7 @@ mod tests {
     }
 
     #[test]
-    fn kernel_tool_all_is_nine_and_each_entry_resolves() {
+    fn kernel_tool_all_is_ten_and_each_entry_resolves() {
         assert_eq!(
             KernelTool::ALL.map(|tool| tool.signature().entry),
             [
@@ -1365,12 +1416,13 @@ mod tests {
                 "delete_path",
                 "task_agent",
                 "web_fetch",
-                "web_search"
+                "web_search",
+                "tool_forms"
             ]
         );
         assert_eq!(
             KernelTool::ALL.map(KernelTool::is_web),
-            [false, false, false, false, false, false, false, true, true]
+            [false, false, false, false, false, false, false, true, true, false]
         );
         assert_eq!(KernelTool::from_entry("sentinel-770-configured"), None);
         for tool in KernelTool::ALL {
@@ -1442,6 +1494,49 @@ mod tests {
             assert_eq!(sig.class, FrameClass::Attempt, "{entry}");
             assert!(sig.takes_conversation, "{entry}");
         }
+    }
+
+    #[test]
+    fn tool_forms_takes_an_optional_text_entry_and_a_conversation() {
+        assert_eq!(
+            unwrap_call(
+                call("tool_forms", vec![("entry", text("gh"))]),
+                Some("c".into())
+            ),
+            Unwrapped::Kernel(Verb::ToolForms {
+                entry: Some("gh".into()),
+                conversation: Some("c".into()),
+            })
+        );
+        assert_eq!(
+            unwrap_call(call("tool_forms", vec![]), None),
+            Unwrapped::Kernel(Verb::ToolForms {
+                entry: None,
+                conversation: None,
+            })
+        );
+        assert_eq!(
+            unwrap_call(
+                call("tool_forms", vec![("entry", SlotValue::Integer(1))]),
+                None
+            ),
+            Unwrapped::Malformed(SignatureError::WrongType)
+        );
+        let sig = KernelTool::ToolForms.signature();
+        assert_eq!(sig.class, FrameClass::Control);
+        assert!(sig.takes_conversation);
+        assert!(matches!(
+            sig.slots,
+            [Slot {
+                name: "entry",
+                kind: SlotKind::Text,
+                carriage: Carriage::Model {
+                    required: false,
+                    fallback: None,
+                    ..
+                },
+            }]
+        ));
     }
 
     #[test]

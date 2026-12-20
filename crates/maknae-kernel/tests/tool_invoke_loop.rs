@@ -863,6 +863,22 @@ async fn a_granted_configured_call_answers_a_signed_launch_and_is_recorded() {
         ob.params.get("conversation"),
         Some(&WireAttr::Str(common::CONV.into()))
     );
+    let Some(WireAttr::Str(invocation)) = ob.params.get("invocation.id") else {
+        panic!("no invocation: {ob:?}");
+    };
+    let invocation = maknae_proto::InvocationId::parse_hex(invocation).unwrap();
+    let held = fx
+        .launches()
+        .lookup(&invocation, std::time::SystemTime::now())
+        .expect("a signed launch is held for its reports");
+    assert_eq!(held.uid, fx.peer_uid);
+    assert_eq!(held.conversation.as_deref(), Some(common::CONV));
+    assert_eq!(
+        held.deadline,
+        std::time::UNIX_EPOCH + Duration::from_millis(deadline as u64)
+    );
+    assert_eq!(held.stamp, maknae_kernel::GrantStamp::Client);
+    assert_eq!(held.lane, maknae_security::Lane::Local);
     let (_, recs) = raw_answer(
         &fx,
         in_conversation(argv_call("sentinel-771-nope", &["build"])),
@@ -1610,9 +1626,26 @@ async fn a_persons_granted_configured_call_is_launched_and_the_model_sees_its_ex
         argv_configured("sentinel-771-open", &["build", "x"]),
     )
     .await;
-    assert_eq!(got, ConfiguredOutcome::Exited(0));
     let launches = stand_in.launches();
     assert_eq!(launches.len(), 1, "{:?}", stand_in.refusals());
+    let Some(WireAttr::Str(invocation)) = launches[0].params.get("invocation.id") else {
+        panic!("{:?}", launches[0]);
+    };
+    assert_eq!(
+        got,
+        ConfiguredOutcome::Exited {
+            code: 0,
+            released: Some(maknae_io::Zeroizing::new(String::new())),
+            meta: maknae_proto::LaunchResultMeta {
+                invocation: maknae_proto::InvocationId::parse_hex(invocation).unwrap(),
+                exit: maknae_proto::MetaExit::Code(0),
+                captured: 0,
+                released: 0,
+                cut: false,
+                withheld: maknae_proto::Withheld::None,
+            },
+        }
+    );
     assert_eq!(
         launches[0].params.get("subject.uid"),
         Some(&WireAttr::Int(i64::from(nix::unistd::geteuid().as_raw())))

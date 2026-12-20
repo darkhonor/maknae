@@ -82,9 +82,19 @@ impl Transcript {
         n as u64
     }
     pub fn push_tool_result(&mut self, call_id: &str, result: &str) {
+        self.push_tool_result_with(call_id, result, None);
+    }
+    /// A tool result carrying the front end's account of the launch that produced it.
+    pub fn push_tool_result_with(
+        &mut self,
+        call_id: &str,
+        result: &str,
+        launch: Option<maknae_proto::LaunchResultMeta>,
+    ) {
         self.turns.push(Turn::Tool {
             call_id: call_id.to_string(),
             content: vec![text(result)],
+            launch,
         });
     }
     /// Answers, with `result`, each call of the last assistant turn that has no
@@ -130,6 +140,7 @@ mod tests {
     }
     fn call(id: &str) -> ProposedToolCall {
         ProposedToolCall {
+            form: None,
             name: "read_file".into(),
             call_id: id.into(),
             arguments: SecretText::from(Zeroizing::new("{}".into())),
@@ -151,6 +162,7 @@ mod tests {
     fn the_models_reply_is_echoed_as_an_assistant_turn_with_its_tool_calls() {
         let mut t = Transcript::new("c", "q");
         t.push_assistant(&PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("thinking")],
             tool_calls: vec![call("c1"), call("c2")],
@@ -169,6 +181,7 @@ mod tests {
     fn a_tool_result_answers_its_call_id_as_a_tool_turn() {
         let mut t = Transcript::new("c", "q");
         t.push_assistant(&PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call("c1")],
@@ -179,7 +192,25 @@ mod tests {
             t.turns()[2],
             Turn::Tool {
                 call_id: "c1".into(),
-                content: vec![text("the contents")]
+                content: vec![text("the contents")],
+                launch: None,
+            }
+        );
+        let meta = maknae_proto::LaunchResultMeta {
+            invocation: maknae_proto::InvocationId([0x67; 16]),
+            exit: maknae_proto::MetaExit::Code(0),
+            captured: 3,
+            released: 3,
+            cut: false,
+            withheld: maknae_proto::Withheld::None,
+        };
+        t.push_tool_result_with("c2", "exit status 0", Some(meta.clone()));
+        assert_eq!(
+            t.turns()[3],
+            Turn::Tool {
+                call_id: "c2".into(),
+                content: vec![text("exit status 0")],
+                launch: Some(meta),
             }
         );
     }
@@ -188,9 +219,11 @@ mod tests {
         let mut t = Transcript::new("c", "12345");
         assert_eq!(t.bytes(), 5);
         t.push_assistant(&PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("abc")],
             tool_calls: vec![ProposedToolCall {
+                form: None,
                 name: "read_file".into(),
                 call_id: "c1".into(),
                 arguments: SecretText::from(Zeroizing::new("{\"p\":1}".into())),
@@ -211,6 +244,7 @@ mod tests {
 
     fn reply_with_reasoning(id: &str, r: &str) -> PromptReply {
         PromptReply {
+            menu_bytes: 0,
             blocks: vec![],
             tool_calls: vec![call(id)],
             usage: None,
@@ -236,6 +270,7 @@ mod tests {
     fn bytes_counts_reasoning() {
         let mut t = Transcript::new("c", "12345");
         t.push_assistant(&PromptReply {
+            menu_bytes: 0,
             blocks: vec![text("ab")],
             tool_calls: vec![],
             usage: None,
@@ -265,6 +300,7 @@ mod tests {
     fn a_call_id_reused_from_an_earlier_step_is_still_closed() {
         let mut t = Transcript::new("c", "q");
         let calls = |ids: &[&str]| PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: ids.iter().map(|id| call(id)).collect(),
@@ -275,7 +311,9 @@ mod tests {
         t.push_assistant(&calls(&["call_0"]));
         assert!(t.close_unanswered("lost"));
         match t.turns().last() {
-            Some(Turn::Tool { call_id, content }) => {
+            Some(Turn::Tool {
+                call_id, content, ..
+            }) => {
                 assert_eq!(call_id, "call_0");
                 assert!(
                     matches!(&content[0], ContentBlock::Text { text } if text.expose() == "lost")
@@ -290,6 +328,7 @@ mod tests {
         let mut t = Transcript::new("c", "q");
         assert!(!t.close_unanswered("lost"));
         t.push_assistant(&PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![],
             tool_calls: vec![call("c1"), call("c2"), call("c3")],
@@ -300,7 +339,9 @@ mod tests {
         let tools: Vec<(String, String)> = t.turns()[2..]
             .iter()
             .map(|turn| match turn {
-                Turn::Tool { call_id, content } => match &content[0] {
+                Turn::Tool {
+                    call_id, content, ..
+                } => match &content[0] {
                     ContentBlock::Text { text } => (call_id.clone(), text.expose().to_string()),
                     _ => panic!(),
                 },
@@ -318,6 +359,7 @@ mod tests {
         assert!(!t.close_unanswered("lost"));
         t.push_user("next");
         t.push_assistant(&PromptReply {
+            menu_bytes: 0,
             reasoning: None,
             blocks: vec![text("answer")],
             tool_calls: vec![],

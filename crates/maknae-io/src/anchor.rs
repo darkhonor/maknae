@@ -6,6 +6,7 @@
 use crate::checks::{check_owner_mode, AnchorRequired, DescendantRequired, TargetRequired};
 use crate::error::IoError;
 use crate::syscall;
+use std::fs::File;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
@@ -515,6 +516,25 @@ pub(crate) fn parent_anchor(path: &Path, pref: StrategyPref) -> Result<(Anchor, 
     Ok((anchor, PathBuf::from(name)))
 }
 
+/// Opens the existing file at the absolute `path` to append, close-on-exec, with no symbolic
+/// link at any component below `/`, and checks it against `target`. Nothing is created.
+pub fn open_append_absolute(path: &Path, target: &TargetRequired) -> Result<File, IoError> {
+    let rel = path
+        .strip_prefix("/")
+        .map_err(|_| IoError::RelativeAnchor {
+            path: path.to_path_buf(),
+        })?;
+    let root = Path::new("/");
+    let fd = syscall::open_parent_by_path(root).map_err(|e| syscall::map_open_errno(e, root))?;
+    let anchor = Anchor {
+        fd,
+        path: root.to_path_buf(),
+        pref: StrategyPref::ForcePortable,
+        probed: Strategy::Portable,
+    };
+    anchor.open_append(rel, target)
+}
+
 /// Reads a kernel attribute file (sysfs, selinuxfs) to EOF. Its `st_size` is the
 /// page size or 0, not its length, so [`read_absolute`] refuses it as a size change.
 /// `target` is checked against the `fstat`; content past `max_bytes` is refused.
@@ -983,6 +1003,26 @@ impl Anchor {
             value: (),
             effective_strategy: lane,
         })
+    }
+
+    /// Opens the existing file `rel` beneath to append, close-on-exec, refusing a symbolic link
+    /// at any component, and checks it against `target`. Nothing is created.
+    pub fn open_append(&self, rel: &Path, target: &TargetRequired) -> Result<File, IoError> {
+        let (norm, name) = self.split_target(rel, None)?;
+        let dir = norm.parent().unwrap_or(Path::new(""));
+        let full = self.path.join(&norm);
+        let walked = match dir.as_os_str().is_empty() {
+            true => None,
+            false => Some(crate::walk::walk_dirs(&self.fd, &self.path, dir, None)?),
+        };
+        let base = walked.as_ref().map_or(self.fd.as_fd(), |fd| fd.as_fd());
+        let fd = syscall::open_append_existing(&base, &name).map_err(|e| {
+            crate::checks::map_errno(e, &full, || syscall::fstatat_nofollow(&base, name.as_str()))
+        })?;
+        let st = syscall::fstat(&fd)
+            .map_err(|e| crate::checks::map_errno_no_disambiguation(e, &full))?;
+        crate::checks::check_target(&st, &full, target)?;
+        Ok(File::from(fd))
     }
 
     pub fn remove(
@@ -4552,6 +4592,122 @@ mod tests {
                 IoError::NotAMemberName { name: n } => assert_eq!(n, name),
                 other => panic!("{name:?}: got {other:?}"),
             }
+        }
+    }
+
+    mod append_tests {
+        use super::super::*;
+        use crate::error::IoKind;
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        const REGULAR: TargetRequired = TargetRequired {
+            owner: None,
+            mode_mask: Some(0o077),
+            nlink_exactly_one: true,
+            regular_file: true,
+            max_bytes: None,
+        };
+
+        fn real() -> (tempfile::TempDir, PathBuf) {
+            let d = tempfile::tempdir().unwrap();
+            let at = std::fs::canonicalize(d.path()).unwrap();
+            std::fs::create_dir(at.join("dot")).unwrap();
+            (d, at)
+        }
+
+        fn placed(at: &Path, bytes: &[u8]) -> PathBuf {
+            let status = at.join("dot").join("status");
+            std::fs::write(&status, bytes).unwrap();
+            std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o600)).unwrap();
+            status
+        }
+
+        #[test]
+        fn an_append_open_writes_after_what_is_there_and_closes_on_exec() {
+            let (_d, at) = real();
+            let status = placed(&at, b"sentinel-848-");
+            let mut file = open_append_absolute(&status, &REGULAR).unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.write_all(b"after").unwrap();
+            assert_eq!(std::fs::read(&status).unwrap(), b"sentinel-848-after");
+            let flags = nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+            assert_ne!(flags & nix::libc::FD_CLOEXEC, 0);
+            let fl = nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_GETFL).unwrap();
+            assert_eq!(fl & nix::libc::O_ACCMODE, nix::libc::O_WRONLY);
+        }
+
+        #[test]
+        fn an_append_open_creates_nothing() {
+            let (_d, at) = real();
+            let status = at.join("dot").join("status");
+            let e = open_append_absolute(&status, &REGULAR).unwrap_err();
+            assert!(
+                matches!(&e, IoError::Io { path, kind: IoKind::NotFound } if *path == status),
+                "{e:?}"
+            );
+            assert!(!status.exists());
+        }
+
+        #[test]
+        fn an_append_open_refuses_a_symbolic_link_at_any_component() {
+            let (_d, at) = real();
+            let status = placed(&at, b"");
+            symlink(at.join("dot"), at.join("linked")).unwrap();
+            let through = at.join("linked").join("status");
+            let e = open_append_absolute(&through, &REGULAR).unwrap_err();
+            assert!(matches!(e, IoError::Symlink { .. }), "{e:?}");
+            symlink(&status, at.join("dot").join("leaf")).unwrap();
+            let e = open_append_absolute(&at.join("dot").join("leaf"), &REGULAR).unwrap_err();
+            assert!(matches!(e, IoError::Symlink { .. }), "{e:?}");
+            assert_eq!(std::fs::read(&status).unwrap(), b"");
+        }
+
+        #[test]
+        fn an_append_open_checks_the_target() {
+            let (_d, at) = real();
+            let status = placed(&at, b"");
+            std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o620)).unwrap();
+            let e = open_append_absolute(&status, &REGULAR).unwrap_err();
+            assert!(matches!(e, IoError::InsecurePermissions { .. }), "{e:?}");
+            let e = open_append_absolute(&at.join("dot"), &REGULAR).unwrap_err();
+            assert!(matches!(e, IoError::Io { .. }), "{e:?}");
+        }
+
+        #[test]
+        fn an_append_open_does_not_block_on_a_fifo() {
+            crate::testutil::isolated(
+                "anchor::tests::append_tests::an_append_open_does_not_block_on_a_fifo",
+                || {
+                    let (_d, at) = real();
+                    let fifo = at.join("dot").join("status");
+                    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
+                        .unwrap();
+                    assert!(open_append_absolute(&fifo, &REGULAR).is_err());
+                },
+            );
+        }
+
+        #[test]
+        fn an_append_open_needs_an_absolute_path() {
+            let e = open_append_absolute(Path::new("dot/status"), &REGULAR).unwrap_err();
+            assert!(matches!(e, IoError::RelativeAnchor { .. }), "{e:?}");
+        }
+
+        #[test]
+        fn an_append_open_beneath_an_anchor_takes_a_file_directly_in_it() {
+            let (_d, at) = real();
+            placed(&at, b"in-");
+            let fd = syscall::open_parent_by_path(&at.join("dot")).unwrap();
+            let anchor = Anchor {
+                fd,
+                path: at.join("dot"),
+                pref: StrategyPref::ForcePortable,
+                probed: Strategy::Portable,
+            };
+            let mut file = anchor.open_append(Path::new("status"), &REGULAR).unwrap();
+            file.write_all(b"anchor").unwrap();
+            assert_eq!(std::fs::read(at.join("dot/status")).unwrap(), b"in-anchor");
         }
     }
 }

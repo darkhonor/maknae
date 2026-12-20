@@ -157,15 +157,14 @@ fn unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
 
-fn percent_encoded_len(value: &[u8]) -> usize {
-    value
+/// The bytes a git credential is written as: the value percent-encoded for a URL's userinfo.
+pub(crate) fn git_placed(value: &[u8]) -> Zeroizing<Vec<u8>> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let len = value
         .iter()
         .map(|b| if unreserved(*b) { 1 } else { 3 })
-        .sum()
-}
-
-fn percent_encoded_into(out: &mut Zeroizing<Vec<u8>>, value: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        .sum();
+    let mut out = Zeroizing::new(Vec::with_capacity(len));
     for &b in value {
         if unreserved(b) {
             out.push(b);
@@ -173,14 +172,16 @@ fn percent_encoded_into(out: &mut Zeroizing<Vec<u8>>, value: &[u8]) {
             out.extend_from_slice(&[b'%', HEX[usize::from(b >> 4)], HEX[usize::from(b & 0xf)]]);
         }
     }
+    out
 }
 
 fn git_credentials(value: &[u8], server: &str) -> Zeroizing<Vec<u8>> {
+    let placed = git_placed(value);
     let mut out = Zeroizing::new(Vec::with_capacity(
-        GIT_URL.len() + percent_encoded_len(value) + 1 + server.len() + 1,
+        GIT_URL.len() + placed.len() + 1 + server.len() + 1,
     ));
     out.extend_from_slice(GIT_URL);
-    percent_encoded_into(&mut out, value);
+    out.extend_from_slice(&placed);
     out.push(b'@');
     out.extend_from_slice(server.as_bytes());
     out.push(b'\n');
@@ -649,6 +650,53 @@ impl Placement {
             )
             .map_err(errno_at(at))
         })
+    }
+
+    /// An empty file `rel` beneath that the placement's owner may write: `0600`, and in a
+    /// placement for another owner, that owner's.
+    pub fn add_writable_file(&mut self, rel: &Path) -> Result<PathBuf, PlacementError> {
+        let owner = self.owner();
+        self.add(rel, |parent, name, at| {
+            let fd = written(parent, name, b"", at, NixMode::from_bits_truncate(0o600))?;
+            match owner {
+                Some(owner) => chown_fd(&fd, owner, at),
+                None => Ok(()),
+            }
+        })
+    }
+
+    /// The regular file `rel` beneath, refused when its `fstat` size is over `max`; the read
+    /// stops at `max` bytes even if the file grows after the `fstat`.
+    pub fn read_head(&mut self, rel: &Path, max: usize) -> Result<Vec<u8>, PlacementError> {
+        let mut head = vec![0u8; max];
+        let mut got = 0;
+        self.add(rel, |parent, name, at| {
+            let fd = crate::syscall::open_read_target(parent, name).map_err(errno_at(at))?;
+            let st = crate::syscall::fstat(&fd).map_err(errno_at(at))?;
+            if crate::dir::kind_of_mode(crate::syscall::mode_bits(st.st_mode)) != Kind::File {
+                return Err(PlacementError::Io(IoError::NotRegularFile {
+                    path: at.to_path_buf(),
+                }));
+            }
+            let actual = u64::try_from(st.st_size).unwrap_or(u64::MAX);
+            let limit = u64::try_from(max).unwrap_or(u64::MAX);
+            if actual > limit {
+                return Err(PlacementError::Io(IoError::TargetTooLarge {
+                    path: at.to_path_buf(),
+                    limit,
+                    actual,
+                }));
+            }
+            loop {
+                match nix::unistd::read(&fd, &mut head[got..]).map_err(errno_at(at))? {
+                    0 => break,
+                    n => got += n,
+                }
+            }
+            Ok(())
+        })?;
+        head.truncate(got);
+        Ok(head)
     }
 
     /// As [`Placement::add_dir`], but readable and searchable by anyone (`0555`) in a placement
@@ -1433,7 +1481,8 @@ mod tests {
         for (name, bytes) in &planned.credentials {
             assert_eq!(bytes.capacity(), bytes.len(), "{name}");
         }
-        assert_eq!(percent_encoded_len(b"a b/~"), 9);
+        let placed = git_placed(b"a b/~");
+        assert_eq!((placed.len(), placed.capacity()), (9, 9));
     }
 
     fn mode(p: &Path) -> u32 {
@@ -2161,6 +2210,68 @@ mod tests {
         )
         .unwrap();
         (t, a, owner, p)
+    }
+
+    #[test]
+    fn a_writable_file_is_empty_0600_and_the_owners() {
+        let (_t, a) = fixture();
+        let mut p = create(&a, "probe").unwrap();
+        let file = p.add_writable_file(Path::new("status")).unwrap();
+        assert_eq!(file, p.view().dir.join("status"));
+        assert_eq!(read(&file), b"");
+        assert_eq!(mode(&file), 0o600);
+        assert!(p.add_writable_file(Path::new("status")).is_err());
+        let (_t, a) = fixture();
+        let owner = tool_owner(a.path());
+        let mut p = create_for(&a, "launch", owner).unwrap();
+        let file = p.add_writable_file(Path::new("status")).unwrap();
+        assert_eq!(mode(&file), 0o600);
+        assert!(given(&file, owner), "{file:?}");
+    }
+
+    #[test]
+    fn a_head_read_refuses_a_file_over_its_bound() {
+        let (_t, a) = fixture();
+        let mut p = create(&a, "probe").unwrap();
+        let file = p.add_writable_file(Path::new("status")).unwrap();
+        assert_eq!(p.read_head(Path::new("status"), 4).unwrap(), b"");
+        std::fs::write(&file, b"sentinel-848").unwrap();
+        assert_eq!(
+            p.read_head(Path::new("status"), 12).unwrap(),
+            b"sentinel-848"
+        );
+        assert!(matches!(
+            p.read_head(Path::new("status"), 11),
+            Err(PlacementError::Io(IoError::TargetTooLarge {
+                limit: 11,
+                actual: 12,
+                ..
+            }))
+        ));
+        assert_eq!(
+            p.read_head(Path::new("status"), 64).unwrap(),
+            b"sentinel-848"
+        );
+        let lines = vec![b'x'; 3 * 4096];
+        std::fs::write(&file, &lines).unwrap();
+        assert_eq!(p.read_head(Path::new("status"), 12288).unwrap(), lines);
+        let e = p.read_head(Path::new("status"), 4999).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                PlacementError::Io(IoError::TargetTooLarge {
+                    limit: 4999,
+                    actual: 12288,
+                    ..
+                })
+            ),
+            "{e:?}"
+        );
+        assert!(p.read_head(Path::new("absent"), 4).is_err());
+        std::os::unix::fs::symlink(&file, p.view().dir.join("link")).unwrap();
+        assert!(p.read_head(Path::new("link"), 4).is_err());
+        std::fs::create_dir(p.view().dir.join("dir")).unwrap();
+        assert!(p.read_head(Path::new("dir"), 4).is_err());
     }
 
     #[test]

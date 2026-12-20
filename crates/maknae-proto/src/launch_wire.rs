@@ -9,7 +9,11 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub const CONTROL_FRAME_MAX: usize = 256;
+pub const OUTPUT_CHUNK_MAX: usize = 64 * 1024;
+pub const OUTPUT_FRAME_MAX: usize = OUTPUT_CHUNK_MAX + 64;
 pub const OPEN_FRAME_MAX: usize = 64;
+/// The exit `maknae-confine` refuses with; Podman uses 125 to 127.
+pub const CONFINE_REFUSED_EXIT: u8 = 122;
 pub const NO_WORKSPACE: u8 = 0;
 pub const WORKSPACE_ATTACHED: u8 = 1;
 const SCRATCH: usize = 4096;
@@ -50,11 +54,21 @@ pub struct LaunchInputsWire {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// `Output` frames and `Cut` come between `Accepted` and `Exit`; `Cut` says the helper dropped
+/// output past its capture cap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum LaunchDown {
     Accepted,
     Refused { code: LaunchRefusalCode },
     Exit { exit: WireExit },
+    Output { stream: OutputStream, bytes: Bytes },
+    Cut,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +104,38 @@ pub enum LaunchRefusalCode {
     Image,
     Mount,
     Runtime,
+    Confine,
+}
+
+impl LaunchRefusalCode {
+    /// The code's stable name, for audit records and the renderer.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LaunchRefusalCode::BadSignature => "bad-signature",
+            LaunchRefusalCode::Replayed => "replayed",
+            LaunchRefusalCode::Expired => "expired",
+            LaunchRefusalCode::Issued => "issued",
+            LaunchRefusalCode::Seen => "seen",
+            LaunchRefusalCode::Stops => "stops",
+            LaunchRefusalCode::Frame => "frame",
+            LaunchRefusalCode::Credentials => "credentials",
+            LaunchRefusalCode::NotMine => "not-mine",
+            LaunchRefusalCode::WorkspaceMismatch => "workspace-mismatch",
+            LaunchRefusalCode::Inputs => "inputs",
+            LaunchRefusalCode::UnknownLauncher => "unknown-launcher",
+            LaunchRefusalCode::NoRuntime => "no-runtime",
+            LaunchRefusalCode::Busy => "busy",
+            LaunchRefusalCode::Clock => "clock",
+            LaunchRefusalCode::Full => "full",
+            LaunchRefusalCode::Render => "render",
+            LaunchRefusalCode::Placement => "placement",
+            LaunchRefusalCode::Mask => "mask",
+            LaunchRefusalCode::Image => "image",
+            LaunchRefusalCode::Mount => "mount",
+            LaunchRefusalCode::Runtime => "runtime",
+            LaunchRefusalCode::Confine => "confine",
+        }
+    }
 }
 
 impl Framed for ControlUp {
@@ -119,7 +165,7 @@ impl Framed for LaunchInputsWire {
 
 impl Framed for LaunchDown {
     const NAME: &'static str = "launch reply";
-    const MAX: usize = CONTROL_FRAME_MAX;
+    const MAX: usize = OUTPUT_FRAME_MAX;
 }
 
 /// The body length a frame's prefix declares, refused over `T`'s cap before anything is read.
@@ -204,7 +250,8 @@ mod tests {
             Mask => Some(Image),
             Image => Some(Mount),
             Mount => Some(Runtime),
-            Runtime => None,
+            Runtime => Some(Confine),
+            Confine => None,
         }
     }
 
@@ -215,10 +262,43 @@ mod tests {
     #[test]
     fn every_refusal_code_is_listed_once() {
         let all = codes();
-        assert_eq!(all.len(), 22);
+        assert_eq!(all.len(), 23);
         for (i, a) in all.iter().enumerate() {
             assert!(!all[i + 1..].contains(a), "{a:?}");
         }
+    }
+
+    #[test]
+    fn each_refusal_code_has_its_stable_name() {
+        let names: Vec<&str> = codes().into_iter().map(LaunchRefusalCode::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "bad-signature",
+                "replayed",
+                "expired",
+                "issued",
+                "seen",
+                "stops",
+                "frame",
+                "credentials",
+                "not-mine",
+                "workspace-mismatch",
+                "inputs",
+                "unknown-launcher",
+                "no-runtime",
+                "busy",
+                "clock",
+                "full",
+                "render",
+                "placement",
+                "mask",
+                "image",
+                "mount",
+                "runtime",
+                "confine",
+            ]
+        );
     }
 
     fn launcher() -> LauncherId {
@@ -283,11 +363,64 @@ mod tests {
                 exit: WireExit::Stopped,
             },
         ];
+        all.push(LaunchDown::Cut);
         all.extend(codes().into_iter().map(|code| LaunchDown::Refused { code }));
         all.extend(codes().into_iter().map(|code| LaunchDown::Exit {
             exit: WireExit::NotStarted { code },
         }));
         all
+    }
+
+    fn output(stream: OutputStream, n: usize) -> LaunchDown {
+        LaunchDown::Output {
+            stream,
+            bytes: bytes(&vec![b'o'; n]),
+        }
+    }
+
+    #[test]
+    fn output_frames_round_trip_under_their_cap() {
+        round_trip(output(OutputStream::Stdout, 0));
+        round_trip(output(OutputStream::Stderr, 17));
+        round_trip(output(OutputStream::Stdout, OUTPUT_CHUNK_MAX));
+        round_trip(LaunchDown::Cut);
+        let at_cap = encode_frame(&output(OutputStream::Stderr, OUTPUT_CHUNK_MAX)).unwrap();
+        assert!(at_cap.len() - 4 <= OUTPUT_FRAME_MAX);
+        assert_eq!(OUTPUT_FRAME_MAX, OUTPUT_CHUNK_MAX + 64);
+        assert_eq!((OUTPUT_CHUNK_MAX, OUTPUT_FRAME_MAX), (65_536, 65_600));
+    }
+
+    #[test]
+    fn an_output_frame_over_its_cap_is_refused() {
+        let over = output(OutputStream::Stdout, OUTPUT_FRAME_MAX);
+        assert!(encode_frame(&over).is_err());
+        let mut body = crate::wire::enc(&over).unwrap();
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.append(&mut body);
+        assert!(decode_frame::<LaunchDown>(&frame).is_err());
+        assert!(frame_len::<LaunchDown>(frame[..4].try_into().unwrap()).is_err());
+    }
+
+    #[test]
+    fn control_frames_still_encode_within_256_bytes() {
+        for m in up() {
+            assert!(
+                encode_frame(&m).unwrap().len() - 4 <= CONTROL_FRAME_MAX,
+                "{m:?}"
+            );
+        }
+        for m in [ControlDown::Ready, ControlDown::Done, ControlDown::Refused] {
+            assert!(
+                encode_frame(&m).unwrap().len() - 4 <= CONTROL_FRAME_MAX,
+                "{m:?}"
+            );
+        }
+        for m in down() {
+            assert!(
+                encode_frame(&m).unwrap().len() - 4 <= CONTROL_FRAME_MAX,
+                "{m:?}"
+            );
+        }
     }
 
     #[test]
@@ -402,7 +535,11 @@ mod tests {
         );
         assert!(frame_len::<ControlUp>(prefix(CONTROL_FRAME_MAX + 1)).is_err());
         assert!(frame_len::<ControlDown>(prefix(CONTROL_FRAME_MAX + 1)).is_err());
-        assert!(frame_len::<LaunchDown>(prefix(CONTROL_FRAME_MAX + 1)).is_err());
+        assert_eq!(
+            frame_len::<LaunchDown>(prefix(OUTPUT_FRAME_MAX)).unwrap(),
+            OUTPUT_FRAME_MAX
+        );
+        assert!(frame_len::<LaunchDown>(prefix(OUTPUT_FRAME_MAX + 1)).is_err());
         assert_eq!(frame_len::<LaunchOpen>(prefix(OPEN_FRAME_MAX)).unwrap(), 64);
         assert!(frame_len::<LaunchOpen>(prefix(OPEN_FRAME_MAX + 1)).is_err());
         assert!(frame_len::<WireObligation>(prefix(LAUNCH_FRAME_MAX + 1)).is_err());
