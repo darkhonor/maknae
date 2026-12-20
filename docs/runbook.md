@@ -10,7 +10,7 @@ What a host needs first, platforms, operating systems, hardware, kernel settings
 ## Chapter 1 — Mint a plane cert (`maknae-vault` Stage 1)
 
 Prove the plane-cert client authenticates to your Vault and mints a memory-only
-`spiffe://<deployment_id>/plane/kernel` leaf of the `vault.plane_key` algorithm (ML-DSA-87 by default). This is the first live milestone;
+`spiffe://<deployment_id>/plane/kernel` leaf of the `vault.plane_key` algorithm, ML-DSA-87 (the only value it accepts). This is the first live milestone;
 the daemon + CLI round-trip arrives in later stages.
 
 ### Prerequisites
@@ -192,10 +192,11 @@ Expected: `LIVE TRANSPORT OK: kernel<->cli certless client channel + peer-creds 
 
 ### TLS key exchange
 
-Every TLS configuration offers `MLKEM1024`, `SECP384R1MLKEM1024`, `X25519MLKEM768`,
-`SECP256R1MLKEM768`, `SECP384R1` and `SECP256R1`, in that order, from the `preferred`
-profile of `crypto-profile`. Every connection, plane and external, is TLS 1.3 only, with
-AES-256-GCM then AES-128-GCM; a server that speaks only TLS 1.2 is refused. ML-KEM-1024
+Every TLS configuration except the agents' control socket offers `MLKEM1024`,
+`SECP384R1MLKEM1024`, `X25519MLKEM768`, `SECP256R1MLKEM768`, `SECP384R1` and `SECP256R1`,
+in that order, from the `preferred` profile of `crypto-profile`. Every connection, plane and
+external, is TLS 1.3 only, with AES-256-GCM then AES-128-GCM; a server that speaks only
+TLS 1.2 is refused. ML-KEM-1024
 (CNSSP 15) is offered first, not enforced: a server without it answers with one
 HelloRetryRequest, and the connection lands on a hybrid or a classical group, whichever
 the server chooses. `X25519MLKEM768` is there for broad interoperability (every measured
@@ -205,23 +206,32 @@ October 2026 against an earlier offer that still allowed TLS 1.2 and did not inc
 `SECP384R1MLKEM1024`: Vault Community and Vault Enterprise negotiated post-quantum
 groups, and Vault Enterprise FIPS builds stayed on classical groups.
 
-CNSA 2.0 is not met: key exchange is not restricted to ML-KEM-1024, the cipher suites
-include AES-128, and a plane does not yet refuse a peer certificate of another algorithm
-(#574).
-Certificates and signatures follow `vault.plane_key`: ML-DSA-87 by default.
+On these connections CNSA 2.0 is not met: key exchange is not restricted to ML-KEM-1024,
+the cipher suites include AES-128, and a peer certificate of another algorithm is not
+refused (#574).
 
-### Switching the plane key algorithm
+The agents' control socket, `control.sock`, is the control plane, and it uses the `Cnsa2`
+profile on both sides: TLS 1.3, `TLS_AES_256_GCM_SHA384` only, key exchange ML-KEM-1024 only,
+ML-DSA-87 signatures, and every certificate in the peer's chain ML-DSA-87. It trusts the
+Maknae intermediate (`tls/maknae-int-ca.crt`) alone, never the root above it, and resumes no
+session. A peer that offers anything else fails the handshake. `maknaed` with agents, and
+every `maknae-agentd`, refuse to start when the intermediate's key is not ML-DSA-87, naming
+the key they found.
 
-`vault.plane_key` (in `/etc/maknae/maknae.yaml` and each user's `maknae.yaml`) must equal
-the key type of your Vault's PKI roles (with `deploy/vault-pki`, its `plane_key_algorithm`).
-To switch a deployment:
+Every plane certificate and signature is ML-DSA-87: `vault.plane_key` accepts no other value.
 
-1. Rebuild the PKI hierarchy and its roles with the new key type. With `deploy/vault-pki`,
-   re-apply it with the new `plane_key_algorithm`; the root and intermediate carry
+### Moving an EC PKI to ML-DSA-87
+
+`vault.plane_key` (in `/etc/maknae/maknae.yaml` and each user's `maknae.yaml`) is
+`ml-dsa-87`, and your Vault's PKI roles must issue that key type (with `deploy/vault-pki`,
+its `plane_key_algorithm`). To move a deployment whose PKI is EC:
+
+1. Rebuild the PKI hierarchy and its roles as ML-DSA-87. With `deploy/vault-pki`, re-apply
+   it with `plane_key_algorithm = "ml-dsa-87"`; the root and intermediate carry
    `prevent_destroy`, so moving an existing hierarchy is a deliberate rebuild (see
    `deploy/vault-pki/README.md`, "Upgrading an existing PKI").
-2. Re-run `maknae enroll --plane-key <value>` on each host: it refreshes the CA pins and writes
-   `vault.plane_key` into the daemon's and the user's `maknae.yaml`.
+2. Re-run `maknae enroll --plane-key ml-dsa-87` on each host: it refreshes the CA pins and
+   writes `vault.plane_key` into the daemon's and the user's `maknae.yaml`.
 3. Restart `maknaed`.
 
 A mismatch fails closed at the first mint: Vault refuses the CSR, for example `pki/sign
@@ -2484,7 +2494,7 @@ A task is `queued` until the agent claims it, then `working`. The agent's report
 
 **A tasker who loses the authority to task an agent.** Before a queued task is handed out, the kernel decides its tasker's submission again under the policy in force: the role's `session.task` grant, the agent's `taskers:` and its enrollment. If the tasker no longer qualifies, the agent's claim is answered `idle` and recorded `idle: the tasker's authority was withdrawn: <reason>`, the task is never handed out, and within a minute it is closed `withdrawn` (`closed:withdrawn`). A tasker who was only removed from that agent's `taskers:` still holds the role's grant and collects the close like any other. A tasker whose role lost `session.task`, or who now has no role, cannot collect, list or ask the status of any task, this one included: the `withdrawn` close they were owed waits 30 days and then expires, unless the grant returns first. A task already running is not decided again: it finishes and reports. A decision that could not be reached withdraws nothing; the task waits for the next claim. That includes a tasker with no role in a load that could not resolve every name it binds (a directory or SSSD outage): the uid may belong to an unresolved name, so the claim is recorded `idle: the tasker's standing could not be decided: the tasker's identity could not be resolved` and the task is delivered once the name resolves at a later reload. An undecided task at the head of an agent's queue holds back that agent's whole queue: the tasks other people gave it wait behind it, and the tasker concerned, having no role, cannot drop it. Correct the binding, or restore the directory, and reload. A claim that finds the agent itself contained, or the policy replaced while it was deciding, is recorded the same way with its own cause and withdraws nothing; a contained agent's tasks are held.
 
-**A contained subject's tasks are held.** When a person is contained, every task they gave, and every sub-task under one, becomes `held`, whatever state it was in. When an agent is contained, every open task it holds becomes `held`, and so does every task it gave and every task in a chain it started. A contained agent is given no new task: a submission that names it is refused, `session.task: agent <id> is contained`. A submission caught by a containment while it is being stored is either refused (`the tasker, the root of its chain or the agent is contained`) or, if its `task stored` record was already written, recorded `task held: …` and stored `held`. A sub-task is refused (`the cited task is not held by the submitting agent`) once its parent is held, due a hold or due a close. A held task is never handed out, reported on, added to, stopped, dropped, collected, expired or closed, and its lease no longer runs: it stays exactly as it was, with the state it was held from recorded, as possible evidence. The agent learns of the hold on its control channel ([Poll cadence and trail volume](#poll-cadence-and-trail-volume)) and stops, leaving the partition untouched. When the agent itself is contained, its next notice poll is refused, within about 5 seconds, and it cuts the step in flight and ends its working task. When a tasker or the root of a chain is contained, the kernel queues a `Stop` for each working task the hold reaches, and the agent acts on it at its next poll. The agent's next heartbeat, which answers `held`, is the fallback when the control channel is down. Releasing the subject from containment does not release its tasks; an administrator releases them once no cause is contained ([Release held tasks](#release-held-tasks)). The posts the subject wrote, or that sit on its board, are held and released the same way ([The board](#the-board)).
+**A contained subject's tasks are held.** When a person is contained, every task they gave, and every sub-task under one, becomes `held`, whatever state it was in. When an agent is contained, every open task it holds becomes `held`, and so does every task it gave and every task in a chain it started. A contained agent is given no new task: a submission that names it is refused, `session.task: agent <id> is contained`. A submission caught by a containment while it is being stored is either refused (`the tasker, the root of its chain or the agent is contained`) or, if its `task stored` record was already written, recorded `task held: …` and stored `held`. A sub-task is refused (`the cited task is not held by the submitting agent`) once its parent is held, due a hold or due a close. A held task is never handed out, reported on, added to, stopped, dropped, collected, expired or closed, and its lease no longer runs: it stays exactly as it was, with the state it was held from recorded, as possible evidence. The agent learns of the hold on its control channel ([Poll cadence and trail volume](#poll-cadence-and-trail-volume)) and stops, leaving the partition untouched. When the agent itself is contained, its next notice poll is refused, within about 5 seconds, and it cuts the step in flight and ends its working task. When a tasker or the root of a chain is contained, the kernel queues a `Stop` for each working task the hold reaches and rings the agent on its control session, and the agent polls at once and acts on it. The agent's next heartbeat, which answers `held`, is the fallback when the control channel is down. Releasing the subject from containment does not release its tasks; an administrator releases them once no cause is contained ([Release held tasks](#release-held-tasks)). The posts the subject wrote, or that sit on its board, are held and released the same way ([The board](#the-board)).
 
 The kernel closes a task itself in these cases, and keeps the closed record for the tasker:
 
@@ -2521,11 +2531,24 @@ Every task verb is `action: session.task`. A request record names its operation 
 
 A refused store step after a permit keeps `result: permit`, the decision, and carries the cause with posture `unavailable` or `unauthorized`. The client is told only `not authorized`.
 
-An agent's notice poll is `action: agent.control` with `subject.control_op: notice_poll`, written on `control.sock` (`where.socket`), and cites no task. A permitted poll's record lists in `notices` each notice the reply released, as `{id, kind, task}`: `kind` is `stop` and `task` the task it stops. A notice is offered on every poll until the agent's next permitted claim or heartbeat retires it, so the same `id` can appear on several polls. A contained agent's poll reads `deny`, `subject contained: role=adversary`; a poll the kernel could not decide (`authorization decision timed out`, `the live baseline changed between admission and decision` and the like) reads `deny` with posture `unavailable`; a reply that was not written reads `permit`, `delivery failed: response not written`, posture `undelivered`, and its notices stay queued.
+An agent's notice poll is `action: agent.control` with `subject.control_op: notice_poll`, written on `control.sock` (`where.socket`), and cites no task. The agent sends its polls on one held session, so a session's records share one `session_id`: a `connect`, then one poll record per poll, then a `terminate`. A permitted poll's record lists in `notices` each notice the reply released, as `{id, kind, task}`: `kind` is `stop` and `task` the task it stops. A notice is offered on every poll until the agent's next permitted claim or heartbeat retires it, so the same `id` can appear on several polls. A contained agent's poll reads `deny`, `subject contained: role=adversary`; a poll the kernel could not decide (`authorization decision timed out`, `the live baseline changed between admission and decision` and the like) reads `deny` with posture `unavailable`; a reply that was not written reads `permit`, `delivery failed: response not written`, posture `undelivered`, and its notices stay queued.
 
 ```bash
 sudo jq -c 'select(.action=="agent.control") | {ts, agent: .subject.agent, op: .subject.control_op, result: .outcome.result, reason: .outcome.reason, posture: .outcome.posture, notices}' /var/log/maknae/audit.jsonl | tail -n 20
 ```
+
+A control session's `terminate` record names why it ended:
+
+| Reason | `result` | Meaning | What to do |
+|---|---|---|---|
+| `quiet` | `permit` | The agent kept the session open but sent no poll for `max(3 × transport.read_timeout_ms, 15 s)`. | Check the agent process if no new session follows: it may be stalled. |
+| `displaced` | `permit` | A newer session of the same agent took its place, as after an agent restart. | Nothing. If it repeats every few seconds, two copies of the agent are running: stop one. |
+| `shutdown` | `permit` | `maknaed` stopped or drained. | Nothing. |
+| `disconnect` | `permit` | The agent closed the session. | Nothing. |
+| `lifetime` | `deny` | The session reached its absolute lifetime ([Session checks](#session-checks)), so the agent reconnects. A held session normally ends this way, every few minutes. | Nothing. |
+| `leaf-expired` | `deny` | The agent's certificate expired. | Nothing, if a new session follows; otherwise check the agent's Vault login. |
+| `idle` | `deny` | A connection whose uid no longer maps to its agent sent nothing for `transport.read_timeout_ms`. It is never given the agent's session. | Check the agent's enrollment. |
+| `not-enrolled` | `deny` | The agent was unenrolled, or enrolled again under another uid. | Nothing, if that was intended. |
 
 The kernel's own records are `event: task`, written by the boot, a reload or the sweeper, which runs at start, every 60 seconds and once more at stop:
 
@@ -2554,9 +2577,11 @@ sudo jq -c 'select(.action=="session.task") | {ts, event, op: .subject.task_op, 
 
 ### Poll cadence and trail volume
 
-An agent's `maknae-agentd` talks to `maknaed` on two sockets, one connection per request. On the agent socket it claims with `TaskClaim` every 5 seconds while it has nothing to do, and sends a heartbeat every 5 minutes (a third of the lease) while it works (#629). On the control socket, `control.sock`, it polls for notices every 5 seconds in every state (#746): a `Stop` there cuts the step it is working within about 5 seconds, and a refused poll, which means the agent is contained, ends its working task.
+An agent's `maknae-agentd` talks to `maknaed` on two sockets. On the agent socket it opens one connection per request: it claims with `TaskClaim` every 5 seconds while it has nothing to do, and sends a heartbeat every 5 minutes (a third of the lease) while it works (#629). On the control socket, `control.sock`, it holds one session open and polls for notices on it every 5 seconds in every state. When the kernel queues a `Stop` for the agent, it rings the agent on that session, and the agent polls at once, so the `Stop` cuts the step it is working without waiting for the next poll. A refused poll, which means the agent is contained, ends its working task.
 
-Each connection writes three records: `connect`, the request, and `terminate`. Every one carries the agent's certificate name, `spiffe://<trust_domain>/plane/agent/<id>`, twice (`source.plane_uri_san` and `subject.plane_uri_san`), and the host name once. The figures below are estimates for the widest identifiers: a 255-byte trust domain (the longest allowed), a 32-byte agent id and account name, a 20-digit session id, a 64-byte host and `audit.au3_1` at its default `{}`. Each JSONL line, with its newline, is roughly:
+The kernel ends a held session that sends no poll for `max(3 × transport.read_timeout_ms, 15 s)`, so a short read timeout does not make agents reconnect between polls. After a session ends, the agent reconnects after 100 ms, doubling up to 5 seconds while sessions keep ending in under 5 seconds; after a refused poll it waits 5 seconds.
+
+Each agent-socket connection writes three records: `connect`, the request, and `terminate`. The control session writes `connect` once, one record per poll, and `terminate` when it ends. A held session normally ends at its absolute lifetime ([Session checks](#session-checks)), so with a provider configured, at the default `egress.deadline_ms`, it ends and reconnects every 336 seconds, 257 times a day: at the widths below, about 0.63 MB of `connect` and `terminate` records. Every record carries the agent's certificate name, `spiffe://<trust_domain>/plane/agent/<id>`, twice (`source.plane_uri_san` and `subject.plane_uri_san`), and the host name once. The figures below are estimates for the widest identifiers: a 255-byte trust domain (the longest allowed), a 32-byte agent id and account name, a 20-digit session id, a 64-byte host and `audit.au3_1` at its default `{}`. Each JSONL line, with its newline, is roughly:
 
 | Record | JSONL line | macOS degraded marker |
 |---|---|---|
@@ -2571,21 +2596,21 @@ A day is 86,400 / 5 = 17,280 intervals of 5 seconds, and a working agent heartbe
 
 | Agent | Per 5 seconds | Records a day | JSONL a day |
 |---|---|---|---|
-| idle | an `idle` claim connection and a poll connection: 6 records, about 7.4 KB | about 104,000 | about 130 MB |
-| working | a poll connection, 3 records, about 3.7 KB; and every 5 minutes a heartbeat connection of 3 records, about 3.9 KB | about 53,000 | about 65 MB |
+| idle | an `idle` claim connection and a poll: 4 records, about 4.9 KB | about 70,000 | about 86 MB |
+| working | a poll, 1 record, about 1.25 KB; and every 5 minutes a heartbeat connection of 3 records, about 3.9 KB | about 19,000 | about 23 MB |
 
-A working agent also writes the records of the requests it makes. A task costs two records to submit, two to hand out, two to report and one or two to collect, each with its connection's `connect` and `terminate`.
+Both figures include the control session's daily `connect` and `terminate` records. A host with no provider has a 236-second lifetime, which adds about 0.27 MB a day. A working agent also writes the records of the requests it makes. A task costs two records to submit, two to hand out, two to report and one or two to collect, each with its connection's `connect` and `terminate`.
 
 What moves these figures:
 
-- **Trust-domain length.** Each byte by which the trust domain is shorter than 255 saves 2 bytes on every record. With a 14-byte trust domain such as `maknae.example`, an idle agent writes about 4.5 KB per interval, about 77 MB a day.
+- **Trust-domain length.** Each byte by which the trust domain is shorter than 255 saves 2 bytes on every record. With a 14-byte trust domain such as `maknae.example`, an idle agent writes about 3.0 KB per interval, about 52 MB a day.
 - **Host length.** The host name has no length limit: each byte beyond 64 adds 1 byte to every record, and a shorter host saves the same.
 - **Notices.** Each notice a poll names adds about 100 bytes to its record.
 - **`audit.au3_1`.** A value the deployer sets adds its JSON width beyond `{}`'s 2 bytes to every record.
 
 Size the trail's rotation ([Rotate, restore or recreate the trail](#rotate-restore-or-recreate-the-trail)) for the number of agents you enroll.
 
-On macOS the unified-log mirror carries a record in full only up to 1,015 bytes; at these widths every one of these records is longer, so each is mirrored as its degraded marker and the JSONL trail holds the whole record. That is one marker per record: about 21 MB a day for an idle agent and 11 MB for a working one. A shorter host, trust domain or name can bring a record under the line, and then it mirrors in full.
+On macOS the unified-log mirror carries a record in full only up to 1,015 bytes; at these widths every one of these records is longer, so each is mirrored as its degraded marker and the JSONL trail holds the whole record. That is one marker per record: about 14 MB a day for an idle agent and 4 MB for a working one. A shorter host, trust domain or name can bring a record under the line, and then it mirrors in full.
 
 ### When the store refuses a hand-out
 
@@ -2855,7 +2880,7 @@ sudo systemctl start maknaed
 - **Account state** (Linux, `deployment.account_source: userdb`). `systemd-userdbd` reports the local account neither locked, expired nor not yet valid. A directory-backed account (SSSD, LDAP, AD), every macOS account and a host set to `account_source: none` are not checked; the admission record says which (`not-checked:directory`, `not-checked:platform`, `not-checked:configured`).
 - **The sender** (Linux). Every read on the connection comes from the process that connected, by its kernel-attested pid and uid.
 
-The two host lookups share one 5-second bound and a circuit breaker. The connection also ends after `transport.read_timeout_ms` without a request (`idle`), and the daemon refuses a request on a connection older than its absolute lifetime (`lifetime`). That lifetime is the handler drain bound: 56 s at the defaults, plus `egress.deadline_ms` when a provider is configured (336 s at the default deadline; 821 s at every ceiling).
+The two host lookups share one 5-second bound and a circuit breaker. The connection also ends after `transport.read_timeout_ms` without a request (`idle`), and the daemon refuses a request on a connection older than its absolute lifetime (`lifetime`). That lifetime is the handler drain bound: 236 s at the defaults, 336 s when a provider is configured at the default `egress.deadline_ms`, and 821 s at every ceiling.
 
 No login session is required. A process of your own uid outside one, such as a persistent `tmux` session, a desktop terminal, a cron or at job, a `systemd --user` service or a lingering user's unit, is decided by the same checks as one started from a console or SSH login. Code running as your uid already holds everything your uid holds, so a login check would not separate it from you. To revoke a user, remove them from `maknae`; it takes effect at the next request, on every platform, including on an open connection. On Linux, for a local account with `account_source: userdb`, an expiry (`chage -E 0` or a past date, or `usermod -e 1`) is also refused at the next request. `usermod -L` and `passwd -l` are not detected (see Not detected, below), and a host with `account_source: none` checks no account state. On macOS only membership is checked per request, with the visit clock: account state is not read, and there is no sender check.
 

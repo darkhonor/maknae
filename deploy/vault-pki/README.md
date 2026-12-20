@@ -104,8 +104,9 @@ whose message concerns the key adds a hint naming both settings).
 - **A role's ML-DSA `parameter_set` is not enforced on `pki/sign`** (measured on Vault
   2.2.1): a role set to ML-DSA-87 signs an ML-DSA-44 CSR. Maknae's planes refuse to generate
   anything but the configured algorithm, but any other holder of the sign policy (a CLI
-  user's own token) can obtain a weaker leaf. Narrowing which peer algorithms a plane accepts
-  is #574.
+  user's own token) can obtain a weaker leaf. The agents' control socket refuses it: every
+  certificate in a control peer's chain must be ML-DSA-87 (ADR-0041). The data plane still
+  accepts it; narrowing which peer algorithms the data plane accepts is #574.
 - **Chaining under an enterprise root** (the production note above) is an operator choice;
   the root's algorithm is then the operator's. Vault's PKCS#11 managed keys have no ML-DSA
   mechanism, so an HSM-held CA key cannot be ML-DSA: use an ECDSA root over an ML-DSA-87
