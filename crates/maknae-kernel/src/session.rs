@@ -9,7 +9,7 @@ use maknae_audit_append::Seq;
 use maknae_vault::SenderVerdict;
 
 use crate::authz::Ending;
-use crate::blocking_guard::{BlockingBreaker, BreakerAdmission, BreakerTransition};
+use crate::blocking_guard::{settle_admitted, BlockingBreaker, BreakerAdmission};
 use crate::deployment::Platform;
 use crate::groupres::{AuthzError, Membership};
 use crate::handler::{Admission, ChannelPlane};
@@ -103,9 +103,10 @@ pub(crate) async fn gather(gate: &FactsGate, admission: Admission, uid: u32) -> 
         }
         BreakerAdmission::Admit => {
             let facts = Arc::clone(&gate.facts);
-            let looked_up = tokio::time::timeout(
+            let settled = settle_admitted(
+                Arc::clone(&gate.breaker),
                 gate.bound,
-                tokio::task::spawn_blocking(move || {
+                move || {
                     let membership = facts.membership(admission, uid);
                     let account = facts.account(uid);
                     Facts {
@@ -113,18 +114,16 @@ pub(crate) async fn gather(gate: &FactsGate, admission: Admission, uid: u32) -> 
                         account,
                         answered: true,
                     }
-                }),
+                },
+                |_| false,
             )
             .await;
-            match looked_up {
+            match settled.result {
                 Ok(joined) => {
-                    gate.breaker.lock().await.record_success();
                     joined.unwrap_or_else(|_| Facts::unanswered("session fact lookup failed"))
                 }
                 Err(_elapsed) => {
-                    if gate.breaker.lock().await.record_timeout_at(Instant::now())
-                        == BreakerTransition::Tripped
-                    {
+                    if settled.tripped {
                         eprintln!(
                             "maknaed: session fact lookup circuit breaker tripped after repeated {}ms blocking timeouts — failing closed without spawning more lookups",
                             gate.bound.as_millis()
@@ -413,6 +412,29 @@ mod tests {
             spawned,
             "an open breaker refuses before spawning"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lookup_whose_caller_is_cancelled_still_gives_its_slot_back() {
+        let probe = Probe::new(Duration::from_millis(200), resolved("x"));
+        let g = gate(&probe, Duration::from_secs(5));
+        let asking = tokio::spawn({
+            let g = Arc::clone(&g);
+            async move { ask(&g).await }
+        });
+        while probe.calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        asking.abort();
+        assert!(asking.await.unwrap_err().is_cancelled());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while g.breaker.lock().await.in_flight() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the cancelled lookup kept its slot"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]

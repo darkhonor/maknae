@@ -422,7 +422,7 @@ pub(crate) struct ProxyChannel<P> {
     set_aside: AtomicU64,
     challenged: AtomicU64,
     decide_timeout: Duration,
-    deciding: tokio::sync::Mutex<BlockingBreaker>,
+    deciding: Arc<tokio::sync::Mutex<BlockingBreaker>>,
 }
 
 impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
@@ -442,7 +442,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             set_aside: AtomicU64::new(0),
             challenged: AtomicU64::new(0),
             decide_timeout,
-            deciding: tokio::sync::Mutex::default(),
+            deciding: Arc::default(),
         }
     }
 

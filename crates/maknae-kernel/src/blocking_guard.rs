@@ -13,6 +13,7 @@
 //! primary audit sink, these kernel surfaces keep probing so transient
 //! infrastructure stalls self-heal without requiring process restart.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Consecutive timed-out blocking operations allowed before refusing new work.
@@ -61,10 +62,49 @@ pub enum Offload {
     TimedOut,
 }
 
+/// How an admitted blocking unit ended: the bounded join, and whether settling it tripped the
+/// breaker.
+pub struct Settled<T> {
+    pub result: Result<Result<T, tokio::task::JoinError>, tokio::time::error::Elapsed>,
+    pub tripped: bool,
+}
+
+/// `work`, already admitted by `breaker`, on the blocking pool under `bound`. A task of its own
+/// settles the reservation when the worker returns or the bound passes, so a caller cancelled
+/// meanwhile still gives the slot back. An elapsed bound, or an answer `expired` names, counts
+/// as a timeout; any other return is a success.
+pub async fn settle_admitted<T: Send + 'static>(
+    breaker: Arc<tokio::sync::Mutex<BlockingBreaker>>,
+    bound: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+    expired: fn(&T) -> bool,
+) -> Settled<T> {
+    let owner = tokio::spawn(async move {
+        let result = tokio::time::timeout(bound, tokio::task::spawn_blocking(work)).await;
+        let expiry = match &result {
+            Err(_) => true,
+            Ok(Ok(v)) => expired(v),
+            Ok(Err(_)) => false,
+        };
+        let mut breaker = breaker.lock().await;
+        let tripped = if expiry {
+            breaker.record_timeout_at(Instant::now()) == BreakerTransition::Tripped
+        } else {
+            breaker.record_success();
+            false
+        };
+        Settled { result, tripped }
+    });
+    owner.await.unwrap_or_else(|join| Settled {
+        result: Ok(Err(join)),
+        tripped: false,
+    })
+}
+
 /// `work` on the blocking pool, admitted by `breaker` and bounded by `bound`: a
 /// timeout is counted against the breaker; an answer or a join failure is not.
 pub async fn admit_blocking<T: Send + 'static>(
-    breaker: &tokio::sync::Mutex<BlockingBreaker>,
+    breaker: &Arc<tokio::sync::Mutex<BlockingBreaker>>,
     bound: Duration,
     label: &str,
     work: impl FnOnce() -> T + Send + 'static,
@@ -75,25 +115,17 @@ pub async fn admit_blocking<T: Send + 'static>(
         BreakerAdmission::RefuseAtCapacity => return Err(Offload::AtCapacity),
         BreakerAdmission::Admit => {}
     }
-    match tokio::time::timeout(bound, tokio::task::spawn_blocking(work)).await {
-        Ok(Ok(v)) => {
-            breaker.lock().await.record_success();
-            Ok(v)
-        }
-        Ok(Err(_join)) => {
-            breaker.lock().await.record_success();
-            Err(Offload::Join)
-        }
-        Err(_elapsed) => {
-            if breaker.lock().await.record_timeout_at(Instant::now()) == BreakerTransition::Tripped
-            {
-                eprintln!(
-                    "maknaed: {label} circuit breaker tripped after repeated {}s blocking timeouts — failing closed without spawning more policy work",
-                    bound.as_secs()
-                );
-            }
-            Err(Offload::TimedOut)
-        }
+    let settled = settle_admitted(Arc::clone(breaker), bound, work, |_| false).await;
+    if settled.tripped {
+        eprintln!(
+            "maknaed: {label} circuit breaker tripped after repeated {}s blocking timeouts — failing closed without spawning more policy work",
+            bound.as_secs()
+        );
+    }
+    match settled.result {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(_join)) => Err(Offload::Join),
+        Err(_elapsed) => Err(Offload::TimedOut),
     }
 }
 
@@ -208,6 +240,11 @@ impl BlockingBreaker {
         should_log
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> u8 {
+        self.in_flight
+    }
+
     /// Record a completed operation and close the breaker.
     pub fn record_success(&mut self) {
         self.in_flight = self.in_flight.saturating_sub(1);
@@ -289,8 +326,67 @@ mod tests {
         );
     }
 
-    fn breaker(trip_after: u8) -> tokio::sync::Mutex<BlockingBreaker> {
-        tokio::sync::Mutex::new(BlockingBreaker::new(trip_after))
+    fn breaker(trip_after: u8) -> Arc<tokio::sync::Mutex<BlockingBreaker>> {
+        Arc::new(tokio::sync::Mutex::new(BlockingBreaker::new(trip_after)))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_caller_still_gives_the_slot_back_when_the_work_returns() {
+        let b = breaker(3);
+        let (started, entered) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let caller = tokio::spawn({
+            let b = Arc::clone(&b);
+            async move {
+                admit_blocking(&b, Duration::from_secs(5), "test", move || {
+                    started.send(()).unwrap();
+                    finished.recv().unwrap();
+                })
+                .await
+            }
+        });
+        tokio::task::spawn_blocking(move || entered.recv().unwrap())
+            .await
+            .unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert_eq!(b.lock().await.in_flight(), 1, "the worker still runs");
+        finish.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while b.lock().await.in_flight() != 0 {
+            assert!(Instant::now() < deadline, "the cancelled caller kept its slot");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(b.lock().await.consecutive_timeouts, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_caller_still_counts_its_timeout() {
+        let b = breaker(3);
+        let (started, entered) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let caller = tokio::spawn({
+            let b = Arc::clone(&b);
+            async move {
+                admit_blocking(&b, Duration::from_millis(100), "test", move || {
+                    started.send(()).unwrap();
+                    let _ = finished.recv();
+                })
+                .await
+            }
+        });
+        tokio::task::spawn_blocking(move || entered.recv().unwrap())
+            .await
+            .unwrap();
+        caller.abort();
+        let _ = caller.await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while b.lock().await.in_flight() != 0 {
+            assert!(Instant::now() < deadline, "the cancelled caller kept its slot");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(b.lock().await.consecutive_timeouts, 1);
+        drop(finish);
     }
 
     #[tokio::test]

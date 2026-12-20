@@ -67,7 +67,7 @@ use crate::authz::{
 };
 use crate::baseline_check::{Invalid, Mode};
 use crate::blocking_guard::{
-    admit_blocking, within_blocking, BlockingBreaker, BreakerAdmission, BreakerTransition, Offload,
+    admit_blocking, within_blocking, BlockingBreaker, BreakerAdmission, Offload,
     AUDIT_APPEND_TIMEOUT, BLOCKING_OPERATION_TIMEOUT, SCAN_BACK_TIMEOUT,
 };
 use crate::boot_gate::authz_boot_gate;
@@ -408,20 +408,17 @@ async fn baseline_blocking<T: Send + 'static>(
             Err("the baseline blocking worker budget is exhausted".into())
         }
         BreakerAdmission::Admit => {
-            match tokio::time::timeout(
+            let settled = crate::blocking_guard::settle_admitted(
+                breaker,
                 BLOCKING_OPERATION_TIMEOUT,
-                tokio::task::spawn_blocking(work),
+                work,
+                |_| false,
             )
-            .await
-            {
-                Ok(joined) => {
-                    breaker.lock().await.record_success();
-                    joined.map_err(|e| format!("the baseline check failed: {e}"))
-                }
+            .await;
+            match settled.result {
+                Ok(joined) => joined.map_err(|e| format!("the baseline check failed: {e}")),
                 Err(_elapsed) => {
-                    if breaker.lock().await.record_timeout_at(Instant::now())
-                        == BreakerTransition::Tripped
-                    {
+                    if settled.tripped {
                         eprintln!(
                             "maknaed: baseline circuit breaker tripped after repeated {}s blocking timeouts",
                             BLOCKING_OPERATION_TIMEOUT.as_secs()
@@ -3178,45 +3175,20 @@ async fn serve_connection<S, E, P>(
                     );
                     req.menu = menu;
                     let deadline = egress.deadline();
-                    let sent = tokio::time::timeout(
+                    let settled = crate::blocking_guard::settle_admitted(
+                        Arc::clone(&egress_breaker),
                         deadline,
-                        tokio::task::spawn_blocking(move || egress.send(&intent, req)),
+                        move || egress.send(&intent, req),
+                        |sent| matches!(sent, Err(f) if crate::egress::failure_counts_as_expiry(f)),
                     )
                     .await;
-                    // The OTHER half of admission (#240, critical review): a
-                    // worker that returned — reply, failure or panic — gives its
-                    // slot back; an expired one counts toward the trip, so a
-                    // stalled deputy opens the breaker after three orphaned
-                    // workers instead of pinning one per prompt. Without this
-                    // the daemon refused every prompt after its first
-                    // thirty-two, for the rest of its life.
-                    // The backend's own expiry is an expiry: the request left
-                    // and no reply came within the budget. Counting it as a
-                    // success would reset the breaker on the very stall it
-                    // exists to trip on (codex on #240). Which failures count
-                    // is `failure_counts_as_expiry`'s decision, T1-pinned.
-                    let expired = match &sent {
-                        Err(_elapsed) => true,
-                        Ok(Ok(Err(f))) => crate::egress::failure_counts_as_expiry(f),
-                        Ok(_) => false,
-                    };
-                    match expired {
-                        true => {
-                            if egress_breaker
-                                .lock()
-                                .await
-                                .record_timeout_at(Instant::now())
-                                == BreakerTransition::Tripped
-                            {
-                                eprintln!(
-                                    "maknaed: egress circuit breaker tripped after repeated {}s send deadlines — failing closed without spawning more egress work",
-                                    deadline.as_secs()
-                                );
-                            }
-                        }
-                        false => egress_breaker.lock().await.record_success(),
+                    if settled.tripped {
+                        eprintln!(
+                            "maknaed: egress circuit breaker tripped after repeated {}s send deadlines — failing closed without spawning more egress work",
+                            deadline.as_secs()
+                        );
                     }
-                    sent
+                    settled.result
                 }
             };
             let mut unavailable = false;
@@ -9269,23 +9241,20 @@ where
             }
             BreakerAdmission::Admit => {}
         }
-        match tokio::time::timeout(BLOCKING_OPERATION_TIMEOUT, tokio::task::spawn_blocking(job))
-            .await
-        {
-            Ok(Ok(p)) => {
-                breaker.lock().await.record_success();
-                Ok(p)
-            }
-            Ok(Err(join)) => {
-                breaker.lock().await.record_success();
-                Err(ProbeError::Failed(format!(
-                    "the containment check failed: {join}"
-                )))
-            }
+        let settled = crate::blocking_guard::settle_admitted(
+            breaker,
+            BLOCKING_OPERATION_TIMEOUT,
+            job,
+            |_| false,
+        )
+        .await;
+        match settled.result {
+            Ok(Ok(p)) => Ok(p),
+            Ok(Err(join)) => Err(ProbeError::Failed(format!(
+                "the containment check failed: {join}"
+            ))),
             Err(_) => {
-                if breaker.lock().await.record_timeout_at(Instant::now())
-                    == BreakerTransition::Tripped
-                {
+                if settled.tripped {
                     eprintln!(
                         "maknaed: containment probe circuit breaker tripped after repeated {}s blocking timeouts",
                         BLOCKING_OPERATION_TIMEOUT.as_secs()
@@ -10147,31 +10116,28 @@ where
             BreakerAdmission::Admit => {}
         }
         let (accounts, owned) = (Arc::clone(&self.accounts), name.to_owned());
-        let looked = tokio::time::timeout(
+        let settled = crate::blocking_guard::settle_admitted(
+            breaker,
             self.lookup_bound,
-            tokio::task::spawn_blocking(move || accounts(&owned)),
+            move || accounts(&owned),
+            |_| false,
         )
         .await;
-        match looked {
-            Ok(joined) => {
-                breaker.lock().await.record_success();
-                match joined {
-                    Ok(Ok(Some(uid))) => Ok(uid),
-                    Ok(Ok(None)) => Err((O::UnknownAccount, format!("no account named {shown}"))),
-                    Ok(Err(e)) => Err((
-                        O::LookupUnavailable,
-                        format!("looking up {shown} failed: {e}"),
-                    )),
-                    Err(join) => Err((
-                        O::LookupUnavailable,
-                        format!("looking up {shown} failed: {join}"),
-                    )),
-                }
-            }
+        match settled.result {
+            Ok(joined) => match joined {
+                Ok(Ok(Some(uid))) => Ok(uid),
+                Ok(Ok(None)) => Err((O::UnknownAccount, format!("no account named {shown}"))),
+                Ok(Err(e)) => Err((
+                    O::LookupUnavailable,
+                    format!("looking up {shown} failed: {e}"),
+                )),
+                Err(join) => Err((
+                    O::LookupUnavailable,
+                    format!("looking up {shown} failed: {join}"),
+                )),
+            },
             Err(_elapsed) => {
-                if breaker.lock().await.record_timeout_at(Instant::now())
-                    == BreakerTransition::Tripped
-                {
+                if settled.tripped {
                     eprintln!(
                         "maknaed: account lookup circuit breaker tripped after repeated {}ms blocking timeouts",
                         self.lookup_bound.as_millis()
