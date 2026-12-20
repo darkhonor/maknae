@@ -10,7 +10,7 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 
-pub const NOTICE_POLL_EVERY: Duration = Duration::from_secs(5);
+pub const NOTICE_POLL_EVERY: Duration = maknae_proto::CONTROL_POLL_EVERY;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PollFailure {

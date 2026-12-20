@@ -583,7 +583,8 @@ async fn conduct<E, P>(
     let mut watching = phase.subscribe();
     let read_timeout = Duration::from_millis(ctx.cfg.read_timeout_ms);
     let (idle, idled) = if seated {
-        (read_timeout.saturating_mul(3), Ending::Quiet)
+        let floor = maknae_proto::CONTROL_POLL_EVERY * 3;
+        (read_timeout.saturating_mul(3).max(floor), Ending::Quiet)
     } else {
         (read_timeout, Ending::Idle)
     };

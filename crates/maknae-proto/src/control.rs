@@ -4,6 +4,10 @@ use serde::de::DeserializeOwned;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 pub const NOTICES_MAX: usize = 8;
+
+/// How often the agent polls its held control session; the kernel's idle floor for a seated
+/// session is three of these.
+pub const CONTROL_POLL_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 pub const CONTROL_REPLY_ENVELOPE: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

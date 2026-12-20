@@ -8,7 +8,7 @@ use maknae_config::TransportConfig;
 use maknae_proto::{
     control_reply_cap, decode_control_down, encode_control_request, read_frame_of_class,
     write_frame, AgentNotice, ControlDown, ControlRequest, ControlResponse, ControlVerb, FrameCaps,
-    FrameClass, PROTOCOL_VERSION,
+    FrameClass, CONTROL_POLL_EVERY, PROTOCOL_VERSION,
 };
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadHalf, WriteHalf};
@@ -18,6 +18,7 @@ pub const RECONNECT_FIRST: Duration = Duration::from_millis(100);
 pub const RECONNECT_MAX: Duration = Duration::from_secs(5);
 
 struct Session<S> {
+    opened: tokio::time::Instant,
     writer: WriteHalf<S>,
     downs: mpsc::Receiver<ControlDown<AgentNotice>>,
     reader: tokio::task::JoinHandle<()>,
@@ -67,6 +68,7 @@ where
     let (reader, writer) = tokio::io::split(stream);
     let (tx, downs) = mpsc::channel(2);
     Ok(Session {
+        opened: tokio::time::Instant::now(),
         writer,
         downs,
         reader: tokio::spawn(read_downs(reader, tx)),
@@ -95,12 +97,15 @@ where
         }
     }
 
-    async fn poll(&mut self) -> Result<ControlResponse<AgentNotice>, PollFailure> {
-        let session = match self.session.take() {
+    /// The session is out of `self` until its reply is read, so a poll dropped midway leaves
+    /// no stream whose reply a later poll could take as its own.
+    async fn poll(
+        &mut self,
+    ) -> Result<(ControlResponse<AgentNotice>, Session<D::Stream>), PollFailure> {
+        let mut session = match self.session.take() {
             Some(session) => session,
             None => connect(&self.dial, &self.transport).await?,
         };
-        let session = self.session.insert(session);
         let t = &self.transport;
         let body = encode_control_request(&ControlRequest {
             protocol_version: PROTOCOL_VERSION,
@@ -115,7 +120,7 @@ where
         .map_err(|_| PollFailure::Timeout)?
         .map_err(|_| PollFailure::Write)?;
         let rung = &mut self.rung;
-        tokio::time::timeout(class_wait(FrameClass::Control, t), async {
+        let reply = tokio::time::timeout(class_wait(FrameClass::Control, t), async {
             loop {
                 match session.downs.recv().await {
                     Some(ControlDown::Reply(reply)) => return Ok(reply),
@@ -125,7 +130,8 @@ where
             }
         })
         .await
-        .map_err(|_| PollFailure::Timeout)?
+        .map_err(|_| PollFailure::Timeout)??;
+        Ok((reply, session))
     }
 }
 
@@ -134,18 +140,26 @@ where
     D::Stream: 'static,
 {
     async fn notice_poll(&mut self) -> PollAnswer {
-        let answer = match self.poll().await {
-            Ok(reply) => read_reply(reply),
-            Err(failure) => PollAnswer::Failed(failure),
+        let (reply, session) = match self.poll().await {
+            Ok(polled) => polled,
+            Err(failure) => {
+                self.rung = false;
+                return PollAnswer::Failed(failure);
+            }
         };
+        let answer = read_reply(reply);
         match answer {
-            PollAnswer::Notices(_) => self.backoff = RECONNECT_FIRST,
+            PollAnswer::Notices(_) => {
+                if session.opened.elapsed() >= CONTROL_POLL_EVERY {
+                    self.backoff = RECONNECT_FIRST;
+                }
+                self.session = Some(session);
+            }
             PollAnswer::Refused => {
-                // The kernel ends the session on a refusal; the next poll keeps the tick's pace.
-                self.session = None;
+                self.rung = false;
                 self.backoff = RECONNECT_MAX;
             }
-            PollAnswer::Failed(_) => self.session = None,
+            PollAnswer::Failed(_) => self.rung = false,
         }
         answer
     }
@@ -678,7 +692,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_reconnect_backoff_is_bounded_at_five_seconds() {
         let mut outcomes = vec![false; 8];
-        outcomes.extend([true, true]);
+        outcomes.extend([true, true, true]);
         let (mut link, mut conns, _) = kernel(outcomes);
         let mut waits = vec![];
         for _ in 0..8 {
@@ -691,30 +705,144 @@ mod tests {
             waits.push(t.elapsed().as_millis());
         }
         assert_eq!(waits, [100, 200, 400, 800, 1600, 3200, 5000, 5000]);
-        let connected = tokio::spawn(async move {
+        let (to_kernel, mut told) = mpsc::unbounded_channel::<()>();
+        let served = tokio::spawn(async move {
             drop(next_conn(&mut conns).await);
-            let mut k = next_conn(&mut conns).await;
-            next_poll(&mut k).await;
-            reply(&mut k, vec![]).await;
-            k
+            let mut young = next_conn(&mut conns).await;
+            next_poll(&mut young).await;
+            reply(&mut young, vec![]).await;
+            told.recv().await;
+            drop(young);
+            let mut lasting = next_conn(&mut conns).await;
+            for _ in 0..2 {
+                next_poll(&mut lasting).await;
+                reply(&mut lasting, vec![]).await;
+            }
+            told.recv().await;
+            drop(lasting);
         });
         assert!(matches!(link.notice_poll().await, PollAnswer::Failed(_)));
-        let t = tokio::time::Instant::now();
-        bounded(link.wake()).await;
         assert_eq!(
-            t.elapsed(),
+            wake_after(&mut link).await,
             RECONNECT_MAX,
             "a connect alone resets the backoff"
         );
         assert_eq!(link.notice_poll().await, PollAnswer::Notices(vec![]));
-        drop(bounded(connected).await.unwrap());
+        to_kernel.send(()).unwrap();
+        assert_eq!(
+            wake_after(&mut link).await,
+            RECONNECT_MAX,
+            "a session that ended inside one poll interval resets the backoff"
+        );
+        assert_eq!(link.notice_poll().await, PollAnswer::Notices(vec![]));
+        tokio::time::sleep(CONTROL_POLL_EVERY).await;
+        assert_eq!(link.notice_poll().await, PollAnswer::Notices(vec![]));
+        to_kernel.send(()).unwrap();
+        assert_eq!(
+            wake_after(&mut link).await,
+            RECONNECT_FIRST,
+            "a reply on a session that lasted a poll interval resets the backoff"
+        );
+        bounded(served).await.unwrap();
+    }
+
+    async fn wake_after(link: &mut ControlLink<Kernel>) -> Duration {
         let t = tokio::time::Instant::now();
         bounded(link.wake()).await;
-        assert_eq!(
-            t.elapsed(),
-            RECONNECT_FIRST,
-            "a poll reply resets the backoff"
-        );
+        t.elapsed()
+    }
+
+    /// One seat for the agent: a newer connection closes the one before it.
+    fn one_seat(mut conns: Conns) -> AbortOnDrop {
+        AbortOnDrop(tokio::spawn(async move {
+            let mut seated: Option<AbortOnDrop> = None;
+            while let Some(mut k) = conns.recv().await {
+                seated = Some(AbortOnDrop(tokio::spawn(async move {
+                    loop {
+                        next_poll(&mut k).await;
+                        reply(&mut k, vec![]).await;
+                    }
+                })));
+            }
+            drop(seated);
+        }))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_copies_of_one_agent_displace_each_other_at_most_once_per_poll_interval_each() {
+        let (accepted, conns) = mpsc::unbounded_channel();
+        let copy = || {
+            let dials = Dials::default();
+            let k = Kernel {
+                outcomes: Mutex::new(vec![true; 10_000].into()),
+                accepted: accepted.clone(),
+                dials: Arc::clone(&dials),
+            };
+            (link_over(k), dials)
+        };
+        let ((a, a_dials), (b, b_dials)) = (copy(), copy());
+        let _seat = one_seat(conns);
+        let (sender, _halts) = halts();
+        let _pa = poller(a, sender.clone());
+        let _pb = poller(b, sender);
+        let settled = Duration::from_secs(10);
+        tokio::time::sleep(settled).await;
+        let before = [a_dials.lock().unwrap().len(), b_dials.lock().unwrap().len()];
+        let ran = Duration::from_secs(60);
+        tokio::time::sleep(ran).await;
+        let most = (ran.as_secs() / CONTROL_POLL_EVERY.as_secs()) as usize + 1;
+        for (copy, (dials, before)) in [a_dials, b_dials].iter().zip(before).enumerate() {
+            let n = dials.lock().unwrap().len() - before;
+            assert!((2..=most).contains(&n), "copy {copy} dialled {n} times");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ring_on_a_poll_that_fails_does_not_skip_the_backoff() {
+        let (mut link, mut conns, _) = kernel(vec![true]);
+        let served = tokio::spawn(async move {
+            let mut k = next_conn(&mut conns).await;
+            next_poll(&mut k).await;
+            down(&mut k, ControlDown::Ring).await;
+        });
+        assert!(matches!(link.notice_poll().await, PollAnswer::Failed(_)));
+        bounded(served).await.unwrap();
+        let t = tokio::time::Instant::now();
+        bounded(link.wake()).await;
+        assert_eq!(t.elapsed(), RECONNECT_FIRST);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_dropped_before_its_reply_leaves_no_stream_for_the_next_poll() {
+        let (mut link, mut conns, dials) = kernel(vec![true, true]);
+        let (to_kernel, mut told) = mpsc::unbounded_channel::<()>();
+        let served = tokio::spawn(async move {
+            let mut stale = next_conn(&mut conns).await;
+            next_poll(&mut stale).await;
+            told.recv().await;
+            let _ = write_frame(
+                &mut stale,
+                FrameClass::Control,
+                &maknae_proto::encode_control_down(&ControlDown::Reply(
+                    maknae_proto::ControlResponse::<AgentNotice> {
+                        protocol_version: PROTOCOL_VERSION,
+                        result: Ok(vec![stop(8)]),
+                    },
+                ))
+                .unwrap(),
+            )
+            .await;
+            let mut fresh = next_conn(&mut conns).await;
+            next_poll(&mut fresh).await;
+            reply(&mut fresh, vec![stop(9)]).await;
+            (stale, fresh)
+        });
+        let dropped = tokio::time::timeout(Duration::from_secs(1), link.notice_poll()).await;
+        assert!(dropped.is_err(), "the poll was answered");
+        to_kernel.send(()).unwrap();
+        assert_eq!(link.notice_poll().await, PollAnswer::Notices(vec![stop(9)]));
+        assert_eq!(dials.lock().unwrap().len(), 2);
+        drop(bounded(served).await.unwrap());
     }
 
     #[tokio::test(start_paused = true)]

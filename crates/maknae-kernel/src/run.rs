@@ -32828,6 +32828,29 @@ mod agent_listener_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seated_session_polling_at_the_cadence_outlives_a_short_read_timeout() {
+        let fx = enrolled_hobi("control-cadence").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let run = holding(
+            &fx,
+            &emit,
+            door,
+            admission(&fx),
+            (4, quick(100), Duration::MAX),
+        );
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        for n in 0..3 {
+            if n > 0 {
+                tokio::time::sleep(maknae_proto::CONTROL_POLL_EVERY).await;
+            }
+            assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()), "poll {n}");
+        }
+        assert!(endings(&emit).is_empty(), "{:?}", endings(&emit));
+        stop_listening(run).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_idle_session_ends_with_one_termination_record_and_no_deny() {
         let fx = enrolled_hobi("control-idle").await;
         let emit = Arc::new(Recorder::default());
@@ -32849,13 +32872,26 @@ mod agent_listener_tests {
             "200 ms is not idle"
         );
         let polled = std::time::Instant::now();
-        assert_eq!(next_down(&mut hobi).await, None);
+        let floor = maknae_proto::CONTROL_POLL_EVERY * 3;
+        let caps = maknae_proto::FrameCaps {
+            control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
+            attempt: 0,
+            prompt: 0,
+        };
+        let closed = tokio::time::timeout(
+            floor + Duration::from_secs(5),
+            maknae_proto::read_next_frame_zeroizing(&mut hobi, &caps),
+        )
+        .await
+        .expect("the close within the floor and 5 s")
+        .expect("whole frames");
+        assert!(closed.is_none());
+        assert!(polled.elapsed() >= floor, "{:?}", polled.elapsed());
         assert!(
-            polled.elapsed() >= Duration::from_millis(290),
+            opened.elapsed() < floor + Duration::from_secs(5),
             "{:?}",
-            polled.elapsed()
+            opened.elapsed()
         );
-        assert!(opened.elapsed() < Duration::from_secs(5));
         stop_listening(run).await;
         assert_eq!(
             control_records(&emit)

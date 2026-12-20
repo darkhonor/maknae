@@ -2190,6 +2190,12 @@ async fn working_and_polled(w: &World, model: &Arc<Model>) -> (Daemon, Poller) {
     (d, p)
 }
 
+/// Whether a stop asked at `asked` ended its task inside one read timeout: by the Ring, since
+/// the stepped clock never ticks and the held session's idle end is at least three read timeouts.
+fn rung(w: &World, asked: std::time::Instant) -> bool {
+    asked.elapsed() < Duration::from_millis(w.cfg.read_timeout_ms)
+}
+
 async fn end(d: Daemon, p: Poller) {
     p.running.abort();
     d.stop().await;
@@ -2223,14 +2229,10 @@ async fn a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_t
     );
     d.until("the stop ends the task", |d| !d.endings().is_empty())
         .await;
-    assert!(
-        asked.elapsed() < Duration::from_millis(w.cfg.read_timeout_ms),
-        "the stop waited {:?}, as long as the held session's idle end",
-        asked.elapsed()
-    );
+    assert!(rung(&w, asked), "the stop waited {:?}", asked.elapsed());
     assert_eq!(d.endings(), [(Some(id), Ending::Gone)]);
     p.until_polls(2).await;
-    assert_eq!(p.polls(), [Duration::ZERO, Duration::ZERO]);
+    assert_eq!(p.polls()[..2], [Duration::ZERO, Duration::ZERO]);
     drop(release);
     let next = w.submit("sentinel-746-next-prompt").await;
     d.until("the next task's report", |d| d.ended(&next)).await;
@@ -2313,6 +2315,7 @@ async fn a_stop_cuts_each_kernel_tool_call_held_on_tool_invoke() {
         let p = start_poller(&w, &model, &d);
         d.until("the tool call is held", |_| hold.taken()).await;
         p.until_polls(1).await;
+        let asked = std::time::Instant::now();
         let stopped = w
             .ask(Verb::TaskStop {
                 task: maknae_proto::TaskRef::from_id(&id),
@@ -2322,9 +2325,9 @@ async fn a_stop_cuts_each_kernel_tool_call_held_on_tool_invoke() {
             matches!(stopped, RespResult::Ok(Payload::TaskAcknowledged(_))),
             "{entry}: {stopped:?}"
         );
-        p.step();
         d.until("the stop ends the task", |d| !d.endings().is_empty())
             .await;
+        assert!(rung(&w, asked), "{entry}: {:?}", asked.elapsed());
         assert_eq!(d.endings(), [(Some(id), Ending::Gone)], "{entry}");
         assert!(
             hold.seen().iter().any(|e| e == entry),
@@ -2351,6 +2354,10 @@ async fn a_stalled_loop_lapses_agent_lost_while_notice_polls_continue() {
     let third = (CLAIM_LEASE + SWEEP_EVERY) / 3;
     for polled in [true, true, false] {
         assert_eq!(w.state(&id), TaskState::Working);
+        if !polled {
+            assert_eq!(p.polls().len(), 3);
+            assert!(d.endings().is_empty(), "the loop is stalled");
+        }
         w.clock
             .set(maknae_kernel::Clock::now_secs(&*w.clock) + third.as_secs() as i64);
         w.store().sweep();
@@ -2391,13 +2398,14 @@ async fn a_stop_for_a_held_task_leaves_its_task_records_untouched() {
     );
     w.pdp.baseline().reload_from_file().unwrap();
     let view = maknae_kernel::SnapshotEnrollment(Arc::clone(&w.pdp));
+    let held = std::time::Instant::now();
     w.store().retain_enrolled(&view);
     assert_eq!(w.state(&id), TaskState::Held);
     let before = format!("{:?}", w.store().record(&id));
     let from = w.snapshot().len();
-    p.step();
     d.until("the hold's Stop ends the task", |d| !d.endings().is_empty())
         .await;
+    assert!(rung(&w, held), "{:?}", held.elapsed());
     assert_eq!(d.endings(), [(Some(id), Ending::Gone)]);
     p.until_polls(2).await;
     assert_eq!(format!("{:?}", w.store().record(&id)), before);
@@ -2712,6 +2720,7 @@ async fn a_stop_mid_launch_stops_the_launched_work() {
     let w = tool_world("tool771-stop", Behaviour::Run);
     let (id, _model, d, p) = launched_and_polled(&w, "sentinel-771-stop-prompt").await;
     assert_eq!(w.stand_in.running()[0].1, Some(id));
+    let asked = std::time::Instant::now();
     let stopped = w
         .ask(Verb::TaskStop {
             task: maknae_proto::TaskRef::from_id(&id),
@@ -2721,9 +2730,9 @@ async fn a_stop_mid_launch_stops_the_launched_work() {
         matches!(stopped, RespResult::Ok(Payload::TaskAcknowledged(_))),
         "{stopped:?}"
     );
-    p.step();
     d.until("the stop ends the task", |d| !d.endings().is_empty())
         .await;
+    assert!(rung(&w, asked), "{:?}", asked.elapsed());
     assert_eq!(d.endings(), [(Some(id), Ending::Gone)]);
     until_running(&w, 0).await;
     assert!(w.stand_in.refusals().is_empty());
