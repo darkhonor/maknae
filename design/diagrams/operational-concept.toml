@@ -15,38 +15,38 @@ mission = "An AI agent that does real work on your systems, learns from doing it
 # is the differentiator; ACTING is the product.
 
 [capability]
-headline = "61 action terms enumerated and decided. 19 granted as shipped. 42 recorded as not-granted (2 of them grantable per role), which is deny-by-default written down rather than assumed."
+headline = "66 action terms enumerated and decided. 26 granted as shipped. 40 recorded as not-granted (2 of them grantable per role), which is deny-by-default written down rather than assumed."
 closed_set = "No wildcard arm: a new verb is a COMPILE ERROR until someone decides what it dispatches to. The vocabulary cannot grow by accident."
 evidence = "ci/gates/verb-manifest.txt · crates/maknae-kernel/src/handler.rs:106 · design/diagrams/action-vocabulary-map.svg"
 
 [[surface]]
 name = "Act on real systems"
-terms = "fs 10 · terminal 6 · mcp 7"
-detail = "Read, write and move files; run commands; call MCP tools. Every one transits the reference monitor before it happens."
+terms = "fs 10, tool 2, web 2, terminal 6, mcp 7"
+detail = "Read and write files, run signed tools in confined containers, fetch the web. Commands (#175) and MCP tools (#151) are not built. Every one transits the reference monitor before it happens."
 status = "partial"
 
 [[surface]]
 name = "Hold a conversation, keep a task"
-terms = "session 17"
-detail = "Prompts, context, long-horizon work. The surface OpenClaw and Hermes users expect."
+terms = "session 17 · board 3"
+detail = "Prompts, context, long-horizon work, tasks for enrolled agents. The surface OpenClaw and Hermes users expect. Resume, fork, cancel and approval are #171 to #174."
 status = "partial"
 
 [[surface]]
 name = "Operator control"
 terms = "admin 18"
-detail = "Audit tail, policy reload, credential rotation, session termination, and CONTAIN — pull a running agent back under control."
+detail = "CONTAIN pulls a running agent back under control, and release lifts it. Audit tail (#163), policy reload (#164), credential rotation (#167) and session termination (#166) are not built."
 status = "partial"
 
 [[surface]]
 name = "Many models, not one"
 terms = "model-agnostic by design"
-detail = "The model is a replaceable endpoint, never a trusted component. In the enclave every endpoint is local and accredited."
-status = "unbuilt"
+detail = "The model is a replaceable endpoint, never a trusted component: each user picks from their own OpenAI-compatible providers. A native Anthropic client is #385. In the enclave every endpoint is local and accredited."
+status = "partial"
 
 [[surface]]
 name = "Many ways in"
 terms = "on-system CLI · gateway · mobile"
-detail = "A local client today. Remote subjects arrive through a gateway that forwards their IdP token for the PDP to verify — never straight to the kernel."
+detail = "A local client today. Remote subjects (#117) will arrive through a gateway that forwards their IdP token for the PDP to verify — never straight to the kernel."
 status = "partial"
 
 
@@ -62,8 +62,9 @@ evidence = "design/references/2026-08-28-llm-agent-testbed-assessment.md · desi
 n = "1"
 label = "Tasked work"
 who = "runtime · untrusted"
-detail = "The agent works a real task and hits a knowledge gap."
-status = "unbuilt"
+detail = "The agent works a real task."
+status = "built"
+note = "Built: an enrolled agent works the tasks its tasker submits. Nothing yet detects a knowledge gap."
 
 [[step]]
 n = "2"
@@ -150,7 +151,7 @@ claim = "One kernel across all three. The lattice gets richer and the authority 
 evidence = "README.md — \"That is not a special mode\" · design/adr/ADR-0004-modular-authorization-architecture.md"
 
 [delivery]
-built = "Trust plane: maknaed as sole PDP, per-request authorization composed deny-overrides, subject-side OS DAC by descriptor delegation, append-only audit gating the reply, FIPS-asserted TLS planes."
-unbuilt = "Runtime plane and the entire knowledge lifecycle: the Knowledge Lake, the intake routes and review hold, the skill registry, the tier state machine, the promotion pipeline, the consolidation cycle, and the remote gateway."
+built = "Trust plane: maknaed as sole PDP, per-request authorization composed deny-overrides, subject-side OS DAC by descriptor delegation, append-only audit gating the reply, FIPS-asserted TLS planes. Runtime plane: the Agent Daemon working tasks for its taskers, signed tools in confined containers on Linux, and web access through maknae-proxy."
+unbuilt = "The entire knowledge lifecycle: the Knowledge Lake, the intake routes and review hold, the skill registry, the tier state machine, the promotion pipeline and the consolidation cycle. Also the remote gateway (#117) and the control plane as a trusted path (#772)."
 honest = "The kernel that makes the loop safe is substantially real. The loop is not. This graphic is the concept, not a description of a working system."
 evidence = "design/knowledge-lifecycle-contract.md · design/diagrams/generated-system-interfaces.svg"

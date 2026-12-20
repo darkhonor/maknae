@@ -64,13 +64,79 @@ def sh(*args: str) -> str:
     return subprocess.run(args, cwd=ROOT, capture_output=True, text=True, check=True).stdout
 
 
-def gate_facts() -> dict:
+LIB_SH = "ci/gates/lib.sh"
+LIB_SH_ARRAYS = ("PRIVILEGED_CRATES", "UNTRUSTED_BINS", "LOOP_CRATES", "TRUSTED_ROOTS",
+                 "TRUST_CONSUMER_ALLOW", "SYS_CONSUMER_ALLOW")
+LIB_SH_SCALARS = ("SYS_CRATE",)
+_LIB_TOKEN = re.compile(r'"?(?:[a-z0-9-]+(?:=[a-z0-9-]+(?:,[a-z0-9-]+)*)?|\$\{([A-Z_]+)\[@\]\})"?')
+
+
+def lib_sh_lists(src: str) -> dict:
+    """The lists the diagrams read from lib.sh, refusing every form it does not parse."""
+    names = LIB_SH_ARRAYS + LIB_SH_SCALARS
+
+    def refuse(name, why):
+        sys.exit(f"{LIB_SH}: {name}: {why}; the diagram generator parses only a single-line "
+                 f"NAME=(...) array or NAME=\"...\" scalar, assigned once")
+
+    defs = {}
+    for n, line in enumerate(src.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        for name in names:
+            for m in re.finditer(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", line):
+                if re.search(r"\$\{#?$|\$$", line[:m.start()]):
+                    continue
+                if m.start() != 0 or line[m.end():m.end() + 1] != "=":
+                    refuse(name, f"line {n} uses a form other than NAME=")
+                if name in defs:
+                    refuse(name, f"line {n} assigns it a second time")
+                defs[name] = (n, line[m.end() + 1:])
+    out = {}
+    for name in LIB_SH_SCALARS:
+        if name not in defs:
+            refuse(name, "it is not assigned")
+        n, rhs = defs[name]
+        m = re.fullmatch(r'"([A-Za-z0-9_-]+)"\s*', rhs)
+        if not m:
+            refuse(name, f"line {n} is not a plain quoted word")
+        out[name] = m.group(1)
+    raw = {}
+    for name in LIB_SH_ARRAYS:
+        if name not in defs:
+            refuse(name, "it is not assigned")
+        n, rhs = defs[name]
+        m = re.fullmatch(r"\(([^()#\\'`]*)\)\s*", rhs)
+        if not m:
+            refuse(name, f"line {n} is not a single-line array with no comment or continuation")
+        for tok in m.group(1).split():
+            t = _LIB_TOKEN.fullmatch(tok)
+            if not t or tok.count('"') not in (0, 2) or (tok.startswith('"') != tok.endswith('"')):
+                refuse(name, f"line {n} holds a token it does not parse: {tok}")
+            if t.group(1) and t.group(1) not in LIB_SH_ARRAYS:
+                refuse(name, f"line {n} expands an array it does not read: {t.group(1)}")
+        raw[name] = m.group(1).split()
+
+    def arr(name, seen=()):
+        if name in seen:
+            refuse(name, "it expands itself")
+        res = []
+        for tok in raw[name]:
+            tok = tok.strip('"')
+            ref = re.fullmatch(r"\$\{([A-Z_]+)\[@\]\}", tok)
+            res += arr(ref.group(1), seen + (name,)) if ref else [tok]
+        return res
+
+    out.update({name: arr(name) for name in LIB_SH_ARRAYS})
+    return out
+
+
+def gate_facts(src: str = None) -> dict:
     """PRIVILEGED_CRATES / UNTRUSTED_BINS / TRUST_CONSUMER_ALLOW, parsed from the gate."""
-    src = (ROOT / "ci" / "gates" / "lib.sh").read_text()
-    priv = re.search(r"PRIVILEGED_CRATES=\(([^)]*)\)", src).group(1).split()
-    untrusted = re.search(r"UNTRUSTED_BINS=\(([^)]*)\)", src).group(1).split()
-    allow = re.findall(r'"([a-z0-9-]+)=([a-z0-9-]+)"', src)
-    return {"privileged": sorted(priv), "untrusted_bins": untrusted, "allow": sorted(allow)}
+    lists = tcb_lists(src if src is not None else (ROOT / LIB_SH).read_text())
+    allow = [(b, c) for b, cs in lists["allow"].items() for c in cs]
+    return {"privileged": sorted(lists["privileged"]), "untrusted_bins": lists["untrusted"],
+            "allow": sorted(allow)}
 
 
 def workspace() -> dict:
@@ -84,53 +150,60 @@ def workspace() -> dict:
     return {"crates": sorted(members), "bins": sorted(bins)}
 
 
-def dep_closure(binaries: list[str]) -> dict:
-    """The closure per artifact, from cargo's RESOLVE GRAPH -- not from a
-    compiled binary.
+SUPPORTED_TARGETS = ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 
-    The failure this fixes (maintainer, #314): this read `rust-audit-info` off
-    `target/release/<bin>` and `sys.exit`ed when one was absent, so EVERY
-    diagram -- including ones whose only inputs are a TOML file and a git sha
-    -- required a release build of all four binaries. On this project that is
-    a FIPS cryptographic module build, and on a host whose gcc the module's
-    delocate step cannot handle it is not merely slow but impossible. **The
-    code does not require a binary to map.** A diagram is not mission-critical
-    code and must never inherit its build.
 
-    Same question, answered from source: walk `resolve.nodes` from each bin
-    package over normal-kind edges only. dev- and build-dependencies are
-    excluded for the reason `crate_graph` excludes them -- they are in no
-    shipped artifact, so they are not part of what these diagrams claim.
-    `--filter-platform` keeps the answer to the host triple rather than the
-    union of every platform's deps, which is the fidelity the SBOM had and a
-    naive metadata read would lose.
+def dep_closure(binaries: list[str], triples=SUPPORTED_TARGETS) -> dict:
+    """{triple: {bin: (closure, direct)}} over normal-kind edges of cargo's
+    resolve graph, one `--filter-platform` per supported target.
+
+    Read from source, never from a compiled binary (#314). dev- and
+    build-dependencies are in no shipped artifact, so they are excluded.
     """
-    triple = sh("rustc", "-vV").split("host: ")[1].split("\n")[0].strip()
-    meta = json.loads(sh("cargo", "metadata", "--format-version", "1",
-                         "--filter-platform", triple))
-    by_id = {p["id"]: p["name"] for p in meta["packages"]}
-    roots = {p["name"]: p["id"] for p in meta["packages"]
-             if p["id"] in set(meta["workspace_members"])}
-    nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-
-    def closure(root: str) -> set:
-        seen, stack = {root}, [root]
-        while stack:
-            for d in nodes[stack.pop()]["deps"]:
-                kinds = {k.get("kind") for k in d.get("dep_kinds", [])}
-                if kinds and not kinds & {None, "null"}:
-                    continue  # dev- or build-only edge
-                if d["pkg"] not in seen:
-                    seen.add(d["pkg"])
-                    stack.append(d["pkg"])
-        return seen
-
     out = {}
-    for b in binaries:
-        if b not in roots:
-            sys.exit(f"{b} is not a workspace member -- cargo metadata knows nothing of it")
-        out[b] = sorted({by_id[i] for i in closure(roots[b])})
+    for t in triples:
+        try:
+            meta = json.loads(sh("cargo", "metadata", "--format-version", "1",
+                                 "--filter-platform", t))
+        except (subprocess.CalledProcessError, json.JSONDecodeError) as e:
+            sys.exit(f"cargo metadata --filter-platform {t} failed: {e}")
+        by_id = {p["id"]: p["name"] for p in meta["packages"]}
+        roots = {p["name"]: p["id"] for p in meta["packages"]
+                 if p["id"] in set(meta["workspace_members"])}
+        nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+
+        def normal(n):
+            for d in nodes[n]["deps"]:
+                kinds = {k.get("kind") for k in d.get("dep_kinds", [])}
+                if not kinds or kinds & {None, "null"}:
+                    yield d["pkg"]
+
+        per = {}
+        for b in binaries:
+            if b not in roots:
+                sys.exit(f"{b} is not a workspace member -- cargo metadata knows nothing of it")
+            seen, stack = {roots[b]}, [roots[b]]
+            while stack:
+                for d in normal(stack.pop()):
+                    if d not in seen:
+                        seen.add(d)
+                        stack.append(d)
+            per[b] = ({by_id[i] for i in seen}, {by_id[i] for i in normal(roots[b])})
+        out[t] = per
     return out
+
+
+def target_tag(reached, triples) -> str:
+    """'' when reached on every target, else the OS stereotype of the targets it is reached on."""
+    def os_of(t):
+        return "macos" if t.endswith("apple-darwin") else t.split("-")[2]
+
+    reached = set(reached)
+    if reached == set(triples):
+        return ""
+    oses = sorted({os_of(t) for t in reached})
+    whole = all({u for u in triples if os_of(u) == o} <= reached for o in oses)
+    return "«" + ", ".join(oses if whole else sorted(reached)) + "»"
 
 
 def provenance() -> str:
@@ -470,6 +543,17 @@ def footer(w, h, note):
 
 # --- D2: crate x binary dependency matrix ---------------------------------
 
+def matrix_cells(bins: list, closures: dict) -> dict:
+    """{(crate, bin): target tag} for every crate a bin reaches on some target."""
+    triples = list(closures)
+    hit = {}
+    for t in triples:
+        for b in bins:
+            for c in closures[t][b][0]:
+                hit.setdefault((c, b), set()).add(t)
+    return {k: target_tag(ts, triples) for k, ts in hit.items()}
+
+
 def d2_matrix(gates, ws, links, prov) -> str:
     """Which crates each artifact can REACH through its dependency graph, and
     which cells a gate refuses.
@@ -482,16 +566,13 @@ def d2_matrix(gates, ws, links, prov) -> str:
     resource-flow matrix; the cells carry UML stereotypes.
     """
     bins = ws["bins"]
-    # rows: workspace library crates that ANY binary links, plus the key externals
-    linked = sorted({c for b in bins for c in links[b]} & set(ws["crates"]))
-    ext = sorted({c for b in bins for c in links[b]} & set(KEY_EXTERNALS))
+    lists = tcb_lists((ROOT / LIB_SH).read_text())
+    triples = list(links)
+    cells = matrix_cells(bins, links)
+    linked = sorted({c for (c, _) in cells} & set(ws["crates"]))
+    ext = sorted({c for (c, _) in cells} & set(KEY_EXTERNALS))
 
-    # P1's allowlist is PER CONSUMER — "maknaed=maknae-kernel",
-    # "maknae-spifc=maknae-spif-compile". Any other binary/privileged-crate pair
-    # is refused, not merely absent: maknaed pulling the SPIF compiler fails P1
-    # exactly as the untrusted client pulling the kernel does. An earlier version
-    # marked only the untrusted binary and so under-reported what the gate does.
-    allowed = {b: {c for (bb, c) in gates["allow"] if bb == b} for b in bins}
+    allowed = lists["allow"]
     rowh, x0, colw = 22, 250, 124
     top = 152
     h = top + (len(linked) + len(ext) + 3) * rowh + 96
@@ -499,29 +580,31 @@ def d2_matrix(gates, ws, links, prov) -> str:
 
     p = [box(24, 24, w - 48, h - 64, "#FFFFFF", MUTED, rx=16),
          text(44, 52, "Crate × binary dependency reachability, and what the gates refuse", 15, "600"),
-         text(44, 72, "Source-level reachability from cargo's resolve graph (host triple, "
-                      "normal-kind edges) — NOT proof the linker retained the crate.", 11, fill=MUTED),
+         text(44, 72, "Source-level reachability from cargo's resolve graph (normal-kind edges, "
+                      f"each of {', '.join(triples)}) — NOT proof the linker retained the crate.",
+              11, fill=MUTED),
          text(44, 88, "«» denotes a UML stereotype. A refused cell is refused by gate P1's "
                       "per-consumer allowlist, not merely absent today.", 11, fill=MUTED)]
 
     # column heads
     for i, b in enumerate(bins):
         cx = x0 + i * colw + colw / 2
-        untrusted = b in gates["untrusted_bins"]
-        p.append(box(x0 + i * colw + 6, top - 44, colw - 12, 34,
-                     PLAIN_FILL if untrusted else TRUST_FILL,
-                     PLAIN_LINE if untrusted else TRUST_LINE,
-                     dash="4 3" if untrusted else None))
-        p.append(text(cx, top - 29, b, 12, "600", anchor="middle",
-                      fill=INK if untrusted else TRUST_INK, mono=True))
-        p.append(text(cx, top - 16, "«untrusted»" if untrusted else "«trusted»",
-                      9, anchor="middle", fill=MUTED if untrusted else TRUST_LINE))
+        if b in lists["trusted_roots"]:
+            fill, line, ink, dash, stereo = TRUST_FILL, TRUST_LINE, TRUST_INK, None, "«trusted»"
+        elif b in lists["untrusted"]:
+            fill, line, ink, dash, stereo = PLAIN_FILL, PLAIN_LINE, INK, "4 3", "«untrusted»"
+        else:
+            fill, line, ink, dash, stereo = "#FFFFFF", WARN, INK, "2 3", "«unclassified»"
+        p.append(box(x0 + i * colw + 6, top - 44, colw - 12, 34, fill, line, dash=dash))
+        p.append(text(cx, top - 29, b, 12 if len(b) < 15 else 11, "600", anchor="middle",
+                      fill=ink, mono=True))
+        p.append(text(cx, top - 16, stereo, 9, anchor="middle", fill=line))
 
     def rows(items, label, y):
         p.append(text(44, y - 6, label, 11, "600", fill=MUTED))
         for j, c in enumerate(items):
             ry = y + j * rowh
-            priv = c in gates["privileged"]
+            priv = c in lists["privileged"]
             if j % 2 == 0:
                 p.append(box(40, ry, w - 80, rowh, "#FAFAF8", "none", rx=3, sw="0"))
             p.append(text(48, ry + 14, c, 11, "600" if priv else "400",
@@ -531,9 +614,13 @@ def d2_matrix(gates, ws, links, prov) -> str:
                               fill=TRUST_LINE))
             for i, b in enumerate(bins):
                 cx = x0 + i * colw + colw / 2
-                if c in links[b]:
-                    p.append(text(cx, ry + 15, "●", 13, anchor="middle",
-                                  fill=TRUST_LINE if priv else OK_LINE))
+                if (c, b) in cells:
+                    tag = cells[(c, b)]
+                    fill = TRUST_LINE if priv else OK_LINE
+                    p.append(text(cx - (14 if tag else 0), ry + 15, "●", 13, anchor="middle",
+                                  fill=fill))
+                    if tag:
+                        p.append(text(cx - 4, ry + 15, tag, 8, fill=fill))
                 elif priv and c not in allowed.get(b, set()):
                     # Not merely absent: P1 refuses it, and P2 proves the artifact agrees.
                     # Beside the mark, not beneath it: at 8pt below a 22px row the
@@ -553,6 +640,9 @@ def d2_matrix(gates, ws, links, prov) -> str:
     p.append(text(130, ly, "● reachable (privileged)", 10, fill=TRUST_LINE))
     p.append(text(285, ly, "✕ refused by gate", 10, fill=WARN))
     p.append(text(410, ly, "· not reachable", 10, fill=MUTED))
+    p.append(text(510, ly, "● «linux» reachable on those targets only", 10, fill=OK_LINE))
+    p.append(text(44, ly + 16, "«unclassified»: in neither TRUSTED_ROOTS nor UNTRUSTED_BINS "
+                               "of ci/gates/lib.sh", 10, fill=WARN))
     p.append(footer(w, h, f"generated from ci/gates/lib.sh + cargo metadata · {prov}"))
     return svg(w, h, "\n  ".join(p),
                "Maknae crate to binary dependency matrix",
@@ -564,6 +654,56 @@ def d2_matrix(gates, ws, links, prov) -> str:
 
 # --- D1: TCB boundary, UML component diagram ------------------------------
 
+def tcb_lists(src: str) -> dict:
+    """The trust lists of ci/gates/lib.sh, with `${NAME[@]}` expanded."""
+    raw = lib_sh_lists(src)
+    allow = {}
+    for entry in raw["TRUST_CONSUMER_ALLOW"]:
+        k, _, v = entry.partition("=")
+        allow.setdefault(k, set()).update(v.split(","))
+    return {"privileged": raw["PRIVILEGED_CRATES"], "untrusted": raw["UNTRUSTED_BINS"],
+            "loop": raw["LOOP_CRATES"], "trusted_roots": raw["TRUSTED_ROOTS"],
+            "allow": allow, "sys_crate": raw["SYS_CRATE"],
+            "sys_allow": raw["SYS_CONSUMER_ALLOW"]}
+
+
+def tcb_partition(lists: dict, bins: list, crates: list, closures: dict) -> dict:
+    """Where every workspace binary and crate sits, from lib.sh and the closures."""
+    priv, members = set(lists["privileged"]), set(crates)
+    roots = [b for b in lists["trusted_roots"] if b in bins]
+    untrusted = [b for b in lists["untrusted"] if b in bins]
+    unclassified = sorted(b for b in bins if b not in roots and b not in untrusted)
+    triples = list(closures)
+
+    def reach(b):
+        return (set().union(*(closures[t][b][0] for t in triples)) & members) - {b}
+
+    def side(bs):
+        return set().union(*(reach(b) for b in bs)) if bs else set()
+
+    t_side, u_side = side(roots), side(untrusted)
+    hit = {}
+    for t in triples:
+        for b in bins:
+            for c in (closures[t][b][0] & members) - {b}:
+                hit.setdefault(c, set()).add(t)
+    uses = {b: sorted(set().union(*(closures[t][b][1] for t in triples)) & priv)
+            for b in bins}
+    linked_by = {b: sorted(r for r in roots if b in reach(r))
+                 for b in unclassified}
+    return {
+        "roots": roots, "untrusted": untrusted, "unclassified": unclassified,
+        "tcb": sorted(priv & members),
+        "reached_by": {c: sorted(r for r in roots if c in reach(r)) for c in priv & members},
+        "supporting": sorted(t_side - u_side - priv),
+        "shared": sorted((t_side & u_side) - priv),
+        "untrusted_only": sorted(u_side - t_side - priv),
+        "neither": sorted(members - t_side - u_side - priv - set(bins)),
+        "uses": uses, "linked_by": linked_by,
+        "tags": {c: target_tag(ts, triples) for c, ts in hit.items() if target_tag(ts, triples)},
+    }
+
+
 def d1_tcb(gates, ws, links, prov) -> str:
     """What is in the TCB and where the boundary runs.
 
@@ -571,74 +711,115 @@ def d1_tcb(gates, ws, links, prov) -> str:
     trust classification. The boundary is a package, not a colour — colour here
     is styling and carries nothing a reader must decode.
     """
-    daemon = "maknaed"
-    client = gates["untrusted_bins"][0]
-    priv = set(gates["privileged"])
+    lists = tcb_lists((ROOT / LIB_SH).read_text())
+    part = tcb_partition(lists, ws["bins"], ws["crates"], links)
 
-    d_crates = sorted(set(links[daemon]) & set(ws["crates"]))
-    c_crates = sorted(set(links[client]) & set(ws["crates"]))
-    shared = sorted(set(d_crates) & set(c_crates))
-    tcb = sorted(c for c in d_crates if c in priv)
-    daemon_only = sorted(c for c in d_crates if c not in priv and c not in shared)
+    colw, cellh, cardh, per = 176, 26, 40, 4
+    w = 24 + colw * per + 80
+    p = []
 
-    colw, cellh, per = 176, 26, 3
-    w = 900
+    def cell(c):
+        return f"{c} {part['tags'][c]}" if c in part["tags"] else c
 
-    def block(title, stereo, items, x, y, fill, line, ink, dash=None, caption=None):
-        """One UML package. Height is COMPUTED from its contents and caption —
-        an earlier version used a fixed formula and the caption overprinted the
-        bottom border on every block that had one."""
-        rows = (len(items) + per - 1) // per
-        bh = 40 + rows * cellh + (20 if caption else 6)
+    def card(b):
+        u = part["uses"][b]
+        return b, ("«use» " + ", ".join(u)) if u else "«use» no privileged crate"
+
+    def block(title, stereo, x, y, fill, line, ink, cards=(), items=(), dash=None,
+              caption=(), warn=False):
+        """One UML package. Height is COMPUTED from its contents and caption."""
+        crows = (len(cards) + per - 1) // per
+        irows = (len(items) + per - 1) // per
+        bh = 40 + crows * (cardh + 6) + irows * cellh + (16 * len(caption) + 8 if caption else 6)
         out = [box(x, y, colw * per + 24, bh, fill, line, rx=16, dash=dash),
                text(x + 16, y + 24, title, 13, "600", fill=ink),
                text(x + 16 + 7.6 * len(title) + 10, y + 24, stereo, 10, fill=line)]
+        cy0 = y + 36
+        for k, (name, sub) in enumerate(cards):
+            cx, cy = x + 14 + (k % per) * colw, cy0 + (k // per) * (cardh + 6)
+            out.append(box(cx, cy, colw - 12, cardh, "#FFFFFF", line, rx=6, sw="1.25"))
+            out.append(text(cx + 9, cy + 15, name, 11, "600", fill=ink, mono=True))
+            out.append(text(cx + 9, cy + 31, sub, 9, fill=line, mono=True))
+        iy0 = cy0 + crows * (cardh + 6)
         for k, c in enumerate(items):
-            cx, cy = x + 14 + (k % per) * colw, y + 36 + (k // per) * cellh
+            cx, cy = x + 14 + (k % per) * colw, iy0 + (k // per) * cellh
             out.append(box(cx, cy, colw - 12, cellh - 7, "#FFFFFF", line, rx=6))
-            out.append(text(cx + 9, cy + 13, c, 10, "500", fill=ink, mono=True))
-        if caption:
-            out.append(text(x + 16, y + bh - 11, caption, 10,
-                            fill=WARN if dash else line))
+            out.append(text(cx + 9, cy + 13, cell(c), 10, "500", fill=ink, mono=True))
+        for k, s in enumerate(caption):
+            out.append(text(x + 16, y + bh - 11 - 16 * (len(caption) - 1 - k), s, 10,
+                            fill=WARN if warn else line))
         return out, bh
 
-    p = [text(40, 44, "Trusted computing base — component view", 16, "600"),
-         text(40, 64, "Membership derived from ci/gates/lib.sh, the list the P1 gate polices. "
-                      "Linkage from the built artifacts.", 11, fill=MUTED)]
+    def wrap(s):
+        return _wrap_words(s, 124)
 
-    y = 86
-    b, bh = block("Trust plane · maknaed", "«trusted»", tcb, 40, y,
-                  TRUST_FILL, TRUST_LINE, TRUST_INK,
-                  caption="the TCB — privileged crates, forbidden to the client binary")
-    p += b
-    y += bh + 20
+    def names(xs):
+        return ", ".join(xs) if xs else "none"
 
-    b, bh = block("Trust plane · supporting", "«component»", daemon_only, 40, y,
-                  OK_FILL, OK_LINE, "#04342C",
-                  caption="reachable from the daemon only — not privileged, so not in the TCB")
-    p += b
-    y += bh + 20
+    p += [text(40, 44, "Trusted computing base — component view", 16, "600"),
+          text(40, 64, "Membership from the lists in ci/gates/lib.sh that the P1/P2 gates police. "
+                       "Reach from cargo metadata's resolve graph, normal edges, unioned", 11,
+               fill=MUTED),
+          text(40, 80, f"over the supported targets ({', '.join(links)}). "
+                       "«linux»: reached on Linux only.", 11, fill=MUTED)]
 
-    b, bh = block("Shared, non-privileged", "«component»", shared, 40, y,
-                  "#FFFFFF", MUTED, INK,
-                  caption="reachable from BOTH planes — in the TCB of neither; the client needs "
-                          "these to connect and to delegate descriptors")
-    p += b
-    y += bh + 20
+    groups = {}
+    for c in part["tcb"]:
+        groups.setdefault(tuple(part["reached_by"][c]), []).append(c)
+    reached = "; ".join(f"{', '.join(cs)} by {names(list(rs))}"
+                        for rs, cs in sorted(groups.items(), key=lambda g: g[1]))
 
-    b, bh = block(f"Untrusted plane · {client}", "«untrusted»", [], 40, y,
-                  PLAIN_FILL, PLAIN_LINE, INK, dash="5 4",
-                  caption="links NO privileged crate — refused by «gate:P1» in the manifests, "
-                          "witnessed in the built artifact by «gate:P2»")
-    p += b
-    y += bh
+    y = 100
+    sections = [
+        (f"Trusted roots · TRUSTED_ROOTS", "«trusted»",
+         TRUST_FILL, TRUST_LINE, TRUST_INK,
+         dict(cards=[card(b) for b in part["roots"]],
+              caption=wrap("the binaries P2-loop keeps off every LOOP_CRATES member; «use» is each "
+                           "one's direct privileged dependency, the only kind TRUST_CONSUMER_ALLOW "
+                           "admits («gate:P1»)"))),
+        ("TCB · PRIVILEGED_CRATES", "«trusted»", TRUST_FILL, TRUST_LINE, TRUST_INK,
+         dict(items=part["tcb"],
+              caption=wrap(f"the TCB, refused to every untrusted binary. Reached: {reached}"))),
+        ("Trust plane · supporting", "«component»", OK_FILL, OK_LINE, "#04342C",
+         dict(items=part["supporting"],
+              caption=wrap("reachable from a trusted root and from no untrusted binary — not "
+                           "privileged, so not in the TCB"))),
+        ("Shared, non-privileged", "«component»", "#FFFFFF", MUTED, INK,
+         dict(items=part["shared"],
+              caption=wrap(f"reachable from BOTH planes — in the TCB of neither. Only "
+                           f"{names(lists['sys_allow'])} may depend on {lists['sys_crate']} "
+                           f"directly (SYS_CONSUMER_ALLOW, «gate:unsafe-confinement»)"))),
+        (f"Untrusted plane · UNTRUSTED_BINS", "«untrusted»", PLAIN_FILL, PLAIN_LINE, INK,
+         dict(cards=[card(b) for b in part["untrusted"]], items=part["untrusted_only"],
+              dash="5 4", warn=True,
+              caption=wrap("link NO privileged crate — refused by «gate:P1» in the manifests, "
+                           "by «gate:P2» in the resolve tree and the built artifact. "
+                           f"LOOP_CRATES ({names(lists['loop'])}) are unreachable from every "
+                           "trusted root («gate:P2-loop»)"))),
+    ]
+    if part["unclassified"]:
+        linked = "; ".join(f"{cell(b)} by {names(part['linked_by'][b])}"
+                          for b in part["unclassified"])
+        sections.append(
+            ("Not classified by lib.sh", "«unclassified»", "#FFFFFF", WARN, INK,
+             dict(cards=[card(b) for b in part["unclassified"]], items=part["neither"],
+                  dash="2 3", warn=True,
+                  caption=wrap("in neither TRUSTED_ROOTS nor UNTRUSTED_BINS, so no P2 gate "
+                               "checks what these binaries reach; P1 still refuses them a direct "
+                               f"privileged dependency. Linked as libraries: {linked}"))))
 
-    h = y + 60
+    for title, stereo, fill, line, ink, kw in sections:
+        b, bh = block(title, stereo, 40, y, fill, line, ink, **kw)
+        p += b
+        y += bh + 20
+
+    h = y + 40
     p.append(footer(w, h, f"generated from ci/gates/lib.sh + cargo metadata · {prov}"))
     return svg(w, h, "\n  ".join(p),
                "Maknae trusted computing base",
-               "UML component view of Maknae's TCB: privileged crates inside the trust "
-               "plane, the untrusted client binary, and the non-privileged crates both link.")
+               "UML component view of Maknae's TCB: the trusted-root binaries and the "
+               "privileged crates each uses, the untrusted binaries, the binaries lib.sh does "
+               "not classify, and the non-privileged crates each side reaches.")
 
 
 # --- D-StdV1: DoDAF 2.02 Standards Profile ---------------------------------
@@ -899,6 +1080,8 @@ PRODUCT_NAMES = (
     "generated-operational-concept.svg",
     "generated-service-architecture.svg",
     "generated-agentic-patterns.svg",
+    "generated-control-plane-access.svg",
+    "generated-control-plane-messages.svg",
 )
 FRAG_KEYS = ("operator", "guard", "first", "last")
 LOOP_FILL = "#FAEFD2"
@@ -1407,10 +1590,10 @@ def d6_decision(prov: str) -> str:
 
     p, y = [], 132
     p.append(text(LEFT, y - 26, "1 · How a backend is added", 13, "600", fill=TRUST_INK))
-    p.append(text(LEFT, y - 10, "ConjunctionAuthorizer holds Vec<Box<dyn Authorizer>>. Adding a "
-                  "model means adding an operand —", 10, fill=MUTED))
-    p.append(text(LEFT, y + 3, "never editing a peer, and never editing the kernel.",
-                  10, fill=MUTED))
+    p.append(text(LEFT, y - 10, "maknaed's PDP is Composition (maknae-kernel), whose four floors "
+                  "are named fields: baseline, ceiling,", 10, fill=MUTED))
+    p.append(text(LEFT, y + 3, "sensitive, partition. An extension joins beside them, never "
+                  "editing a peer; none ships yet (ADR-0008).", 10, fill=MUTED))
     y += 22
 
     fills = {"in-repo": (TRUST_FILL, TRUST_LINE, TRUST_INK),
@@ -1434,7 +1617,7 @@ def d6_decision(prov: str) -> str:
                   "backend that panics becomes", 9.5, fill=WARN))
     p.append(text(LEFT, y + 29, "Indeterminate, which rung 2 turns into Deny. A hostile operand "
                   "cannot crash the daemon,", 9.5, fill=WARN))
-    p.append(text(LEFT, y + 42, "and cannot fail open either.  (compose.rs:70)", 9.5, fill=WARN))
+    p.append(text(LEFT, y + 42, "and cannot fail open either.  (compose.rs, guarded_decide)", 9.5, fill=WARN))
     left_bottom = y + 52
 
     p.append(f'<path d="M {LEFT+COLW+10} {320} h 28" stroke="{MUTED}" '
@@ -1476,7 +1659,7 @@ def d6_decision(prov: str) -> str:
     p.append(text(RX, y + 18, "finalize() then maps the folded Verdict to a Decision at the "
                   "boundary. NotApplicable becomes Deny:", 9.5, fill=WARN))
     p.append(text(RX, y + 31, "an empty operand vector can never become a grant. "
-                  "(verdict.rs:47)", 9.5, fill=WARN))
+                  "(verdict.rs, finalize)", 9.5, fill=WARN))
 
     H = max(left_bottom, y + 31) + 56
     p = [text(LEFT, 44, "The authorization decision cycle — how backends layer", 16, "600"),
@@ -2298,27 +2481,8 @@ def d11_patterns(prov: str) -> str:
                "deny path the published diagrams have nowhere to show.")
 
 
-# Which products derive from the BUILT ARTIFACTS and so need release binaries
-# on disk. Everything else derives from source, a TOML file and a git sha.
-ARTIFACT_DERIVED = frozenset({
-    "generated-tcb-components.svg",
-    "generated-crate-binary-matrix.svg",
-})
-
-
 def main(argv: list) -> None:
-    """Generate every catalogued diagram, or only the ones named on argv.
-
-    `dep_closure()` is resolved on FIRST USE, never at startup. The failure that
-    motivated it (maintainer, #314): it ran unconditionally and `sys.exit`s on
-    a missing `target/release/<bin>`, so regenerating a diagram whose only
-    inputs are a TOML file and a git sha demanded a release build of all four
-    binaries -- which on this project is a FIPS cryptographic module build,
-    and on a host whose gcc the module's delocate step cannot handle it is not
-    possible at all. **A diagram is not mission-critical code and must not
-    inherit its build.** Only the two products in `ARTIFACT_DERIVED` may
-    require binaries, and only when they are actually being generated.
-    """
+    """Generate every catalogued diagram, or only the ones named on argv."""
     gates, ws = gate_facts(), workspace()
     cg = crate_graph()
     prov = provenance()
@@ -2347,6 +2511,8 @@ def main(argv: list) -> None:
         ("generated-operational-concept.svg", lambda: d9_opconcept(prov)),
         ("generated-service-architecture.svg", lambda: service_architecture(prov)),
         ("generated-agentic-patterns.svg", lambda: d11_patterns(prov)),
+        ("generated-control-plane-access.svg", lambda: matrix("control-plane-access.toml")),
+        ("generated-control-plane-messages.svg", lambda: sequence("control-plane-messages.toml")),
     ]
     names = [n for n, _ in products]
     if names != list(PRODUCT_NAMES):

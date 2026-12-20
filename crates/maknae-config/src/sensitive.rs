@@ -896,6 +896,9 @@ mod tests {
                 "/tmp/krb5cc_1000",
                 "/run/maknae-launch/1000/launch.sock",
                 "/var/lib/maknae-launch/1000/containers/storage.conf",
+                "/run/maknae-tool/agent.sock",
+                "/run/maknae-tool-run/people/1000/l1/status",
+                "/var/lib/maknae-tool-run/people/1000/images/overlay",
             ] {
                 assert!(
                     matches!(at(&l, path, h, fold), Ok(Some(_))),

@@ -3,10 +3,11 @@
 title = "One tool call: who decides, who launches it, what it reaches, what the model sees"
 subtitle = [
   "Any tool, the same steps for a person's maknae and for maknae-agentd working a task. A task changes only the inputs: the uid, the workspace, bindings and reach, the credential.",
-  "An in-kernel verb is live today; a container tool is decided first, gets its credential (generated-tool-credentials.svg) and is launched by the launch helper. Each step shows its build state, or the issue that builds it.",
+  "maknaed builds the menu on every turn. An in-kernel verb is performed by maknaed; a container tool is decided, signed, gets its credential (generated-tool-credentials.svg) and is started by the launch helper, or the root runner in rootful mode.",
+  "The front end screens the output and maknaed records its account. Each step shows its build state, or the issue that builds it; «#772» marks a control-plane trust gap or hardening item.",
 ]
 svg_title = "Maknae tool invocation"
-svg_desc = "UML sequence diagram of one tool call for any tool, each step marked live, unreachable or with the issue that builds it: the catalog and the menu, the model's invoke, an in-kernel verb decided and performed by maknaed, or a container tool decided first with a deny exit, its credential, the launch helper starting the container with the sandbox baseline, each network connection decided through maknae-proxy, and the output filtered, zeroized, recorded and released to the model."
+svg_desc = "UML sequence diagram of one tool call for any tool, each step marked live, unreachable or with the issue that builds it: the menu maknaed builds on every session.prompt, its size metered by the front end, tool_forms loading an entry, the model's call by form, an in-kernel verb decided and performed by maknaed, or a container tool decided, signed as a tool.launch obligation and held in the launch ledger, its release decided before launch, started by the launch helper or the root runner under maknae-confine, each network connection decided through maknae-proxy, its output captured, screened by the front end and released, a launch that did not start reported on the component socket, and the front end's launch account recorded by maknaed on the next turn. The three #772 control-plane trust gaps and the status file's hardening item are marked on their steps."
 pitch = 175
 wrap_cols = 34
 
@@ -49,7 +50,7 @@ kind = "untrusted"
 [[participant]]
 id = "helper"
 label = "launch helper"
-stereo = "«trusted» launch PEP · SELinux · #481"
+stereo = "«trusted» launch PEP · or the root runner"
 kind = "trusted"
 
 [[participant]]
@@ -80,29 +81,102 @@ kind = "call"
 label = "tool.catalog: the subject's tools, shapes and forges"
 status = "live"
 evidence = "ADR-0039 decision 4 · crates/maknae-kernel/src/run.rs"
-note = "maknae-agentd refetches when a TaskClaim reply's digest changes; maknae fetches on demand (maknae tools). The catalog is a hint and never authority."
+note = "For binding recognition and maknae tools; maknae-agentd refetches when a TaskClaim digest changes. A hint, never authority; the front end never builds the model's menu."
+
+[[step]]
+id = "prompt"
+from = "front"
+to = "kernel"
+kind = "call"
+label = "session.prompt: the conversation's turns"
+status = "live"
+evidence = "ADR-0023 decision 3 · crates/maknae-kernel/src/run.rs"
+test = "crates/maknae-kernel/tests/conversation_loop.rs::a_loaded_entry_rides_the_next_prompts_frame"
+
+[[step]]
+id = "menu-build"
+from = "kernel"
+to = "kernel"
+kind = "self"
+label = "build the menu: kernel tools, tool_forms, the web tools, the loaded entries' forms"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-18 · crates/maknae-kernel/src/menu.rs"
+test = "crates/maknae-kernel/src/menu.rs::forms_for_a_loaded_entry_carry_typed_slots_and_no_bound_slot"
+note = "On every session.prompt, from the subject's catalog and the loaded entries. An entry whose binds: names a kind the cited task or conversation lacks is left off. A form is <entry>__<shape>."
 
 [[step]]
 id = "menu"
-from = "front"
+from = "kernel"
 to = "model"
 kind = "call"
-label = "offer the menu: granted entries and shapes, bound values filled in"
-status = "#479"
-evidence = "#479 · ADR-0037 decision 5 · crates/maknae-proto/src/tool.rs"
-sees = "tool names and shapes, never a credential"
-note = "Today the model is offered the six file tools and task_agent only. Every crossing to the model travels in a model turn through maknaed and egress (generated-credential-path.svg)."
+label = "the turn with its menu, in the egress frame the deputy renders"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-18 · crates/maknae-llm/src/wire.rs"
+test = "crates/maknae-llm/src/wire.rs::a_loaded_entrys_forms_are_offered_as_typed_functions"
+sees = "tool names, forms and slots, never a credential"
+note = "Every crossing to the model travels in a model turn through maknaed and egress (generated-credential-path.svg)."
+
+[[step]]
+id = "prompt-reply"
+from = "kernel"
+to = "front"
+kind = "reply"
+label = "the reply, with menu_bytes: the size of the forms the next turn carries"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-18 · crates/maknae-kernel/src/run.rs"
+test = "crates/maknae-kernel/tests/conversation_loop.rs::a_prompt_reply_reports_the_size_of_the_menu_its_frame_carried"
+
+[[step]]
+id = "meter"
+from = "front"
+to = "front"
+kind = "self"
+label = "the meter adds menu_bytes / 3 tokens to its projection"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-18 · crates/maknae-agent/src/budget.rs"
+test = "crates/maknae-agent/src/budget.rs::the_menu_counts_at_three_bytes_a_token_and_only_its_growth_after_a_measurement"
+
+[[step]]
+id = "tool-forms"
+from = "model"
+to = "front"
+kind = "call"
+label = "tool_forms: list the granted entries, or load one"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-18 · crates/maknae-agent/src/drive.rs"
+test = "crates/maknae-agent/src/drive.rs::tool_forms_reaches_the_plane_with_its_entry_and_its_answer_reaches_the_model"
+
+[[step]]
+id = "forms-verb"
+from = "front"
+to = "kernel"
+kind = "call"
+label = "ToolForms, decided as tool.catalog; a load is written to the conversation's record"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-18 · ADR-0039 decision 8 · crates/maknae-kernel/src/run.rs"
+test = "crates/maknae-kernel/tests/conversation_loop.rs::tool_forms_on_another_subjects_conversation_is_refused"
+note = "Each answer is one tool.catalog record: permit, its object the catalog digest, or deny. A conversation loads at most 8 entries; one the menu does not offer is not loaded."
+
+[[step]]
+id = "forms-reply"
+from = "kernel"
+to = "front"
+kind = "reply"
+label = "the listing, or the forms loaded, with menu_bytes; offered from the next turn"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-18 · crates/maknae-kernel/src/menu.rs"
+test = "crates/maknae-kernel/src/menu.rs::tool_forms_for_an_entry_outside_the_catalog_answers_the_hint"
 
 [[step]]
 id = "invoke"
 from = "model"
 to = "front"
 kind = "call"
-label = "invoke a tool by name with its arguments"
+label = "call a tool by a name that turn offered; a form call carries its FormRef"
 status = "live"
-evidence = "ADR-0023 decision 4 · crates/maknae-agent/src/call.rs"
-test = "crates/maknae-agent/src/call.rs::task_agent_routes_its_agent_and_prompt_and_never_prints_the_prompt"
-note = "Live for the file tools and task_agent. A container tool's invoke carries an entry, a shape and slot values, never an option (#479, ADR-0036 decision 21)."
+evidence = "ADR-0036 amendment 2026-12-18 · crates/maknae-deputy/src/call.rs · crates/maknae-agent/src/call.rs"
+test = "crates/maknae-deputy/src/call.rs::a_form_on_the_menu_is_offered_and_its_call_carries_the_form_ref"
+note = "A name the turn did not offer is returned NotOffered, its arguments emptied. The front end builds the ToolInvoke from the FormRef; a forged one buys nothing, since maknaed decides the call."
 
 # --- an in-kernel verb: live today -------------------------------------------
 
@@ -189,8 +263,8 @@ from = "kernel"
 to = "kernel"
 kind = "self"
 label = "the workspace's credential bundle ∩ what the subject holds"
-status = "#479"
-evidence = "#479 · ADR-0036 decision 13"
+status = "#765"
+evidence = "#765 · ADR-0036 decision 13"
 
 [[step]]
 id = "workspace"
@@ -201,7 +275,7 @@ label = "decide the workspace mount on the held descriptor; denies become the ma
 status = "live"
 evidence = "ADR-0036 decision 5 · crates/maknae-kernel/src/workspace.rs"
 test = "crates/maknae-kernel/tests/tool_invoke_loop.rs::a_mount_is_decided_on_the_held_descriptor"
-note = "Person: the session's cwd, never home or above. Agent: its partition; pinning it to the task's own directory is owed (ADR-0036 decision 4). The obligation signs the directory's dev and ino, the mask set and executes_workspace; the helper mounts noexec when it is false (#755)."
+note = "Person: the session's cwd, never home or above. Agent: its partition; pinning it to the task's own directory is owed (ADR-0036 decision 4)."
 
 [[step]]
 id = "deny"
@@ -222,38 +296,94 @@ label = "not available"
 status = "live"
 evidence = "ADR-0037 decision 5 · crates/maknae-agent/src/render.rs"
 sees = "a refusal, never why"
-note = "Pinned by crates/maknae-agent/src/render.rs::a_configured_outcomes_text_never_carries_output and, end to end, crates/maknae-kernel/tests/tool_invoke_loop.rs::a_persons_refused_calls_all_read_not_available_and_launch_nothing."
+note = "Pinned by crates/maknae-agent/src/render.rs::a_configured_outcomes_text_follows_the_release_table and, end to end, crates/maknae-kernel/tests/tool_invoke_loop.rs::a_persons_refused_calls_all_read_not_available_and_launch_nothing."
+
+[[step]]
+id = "sign"
+from = "kernel"
+to = "kernel"
+kind = "self"
+label = "sign the tool.launch obligation and hold it in the launch ledger"
+status = "live"
+evidence = "ADR-0036 amendment 2026-11-30 · crates/maknae-kernel/src/tool_launch.rs · crates/maknae-kernel/src/launch_ledger.rs"
+test = "crates/maknae-kernel/tests/tool_invoke_loop.rs::a_granted_configured_call_answers_a_signed_launch_and_is_recorded"
+note = "Signs invocation id, issued, deadline, task or conversation, workspace dev, ino and mask, executes_workspace, output_to_model. The ledger: in memory, to deadline + 10 min, never refuses a permit."
 
 [[step]]
 id = "credential"
 from = "front"
 to = "kernel"
 kind = "ref"
-label = "the Permit and the credential: its Permit and fetch steps; the credential frame is empty for an agent, and for a person's forge-kind class it is the person's own forge token for the bound server, and a class with no credential or a Vault credential gets none (#768)"
+label = "the Permit and the credential: a person's forge-kind class places their own forge token for the bound server (#768); an agent's frame is empty until #168; a Vault class waits on #765"
 target = "generated-tool-credentials.svg"
 status = "#168"
 evidence = "#168 · #765 · #768 · ADR-0036 decision 13"
 test = "crates/maknae-loop/src/launch.rs::an_own_forge_permit_places_the_token_in_each_delivery_slot"
 
 [[step]]
+id = "shape"
+from = "front"
+to = "front"
+kind = "self"
+label = "before the launch: build the value filter, and decide what may be released"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-18 · crates/maknae-launch-gate/src/shape.rs · crates/maknae-loop/src/launch.rs"
+test = "crates/maknae-loop/src/launch.rs::a_credential_too_short_to_screen_withholds_a_redacted_output"
+note = "Shaping::of: a File credential, status_only, or a value under the filter's 8-byte minimum (unscreenable) releases status only; redacted is screened after the exit."
+
+[[step]]
 id = "launch"
 from = "front"
 to = "helper"
 kind = "call"
-label = "launch: the kernel-signed obligation and the credentials to place"
-status = "#481"
-evidence = "#481 · ADR-0036 decision 6"
-note = "The helper is the only thing that talks to the runtime: rootless Podman by default; Docker or containerd by site choice; a MaknaeRuntimeClass on Kubernetes. A rootful runtime warns loudly at every start."
+label = "launch: the signed obligation, the credentials to place, the workspace descriptor"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-08 · crates/maknae-loop/src/helper.rs"
+test = "crates/maknae-loop/src/launch.rs::a_proxy_launch_hands_its_identity_to_the_launcher_and_screens_it"
+note = "One control connection per launcher, whose close is the helper's dead-man; one launch connection per launch. The helper is the only thing that talks to the runtime."
+
+[[step]]
+id = "verify"
+from = "helper"
+to = "helper"
+kind = "self"
+label = "verify the signature, the uid, the invocation id once, the deadline, the workspace inode"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-08 · crates/maknae-launch-gate/src/gate.rs"
+test = "bins/maknae-launch/tests/serve.rs::a_launch_is_admitted_on_its_workspace_descriptor"
+
+[[step]]
+id = "rootful"
+from = "helper"
+to = "helper"
+kind = "self"
+label = "hand the launch to the root runner on run.sock; it verifies again and runs Podman"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-14 · bins/maknae-tool-run/src/serve.rs"
+test = "bins/maknae-tool-run/src/serve.rs::a_peer_outside_its_helpers_unit_is_refused_before_any_lookup_or_frame"
+note = "Where rootless Podman cannot run. The runner admits only a process in the caller's helper unit, spends the id once more, and runs the tool as the caller's uid."
 
 [[step]]
 id = "start"
 from = "helper"
 to = "tool"
 kind = "call"
-label = "verify the obligation; start the container as the subject's uid"
-status = "#481"
-evidence = "#481 · ADR-0036 decision 4 · ADR-0036 decision 6"
-note = "Read-only root, non-root, no capabilities, no-new-privileges, the runtime's default seccomp; scratch tmpfs noexec,nosuid,nodev; Landlock where the host has it."
+label = "start the container as the subject's uid, maknae-confine its entrypoint"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-09 · bins/maknae-launch/src/podman/target.rs · crates/maknae-io/src/placement.rs"
+test = "bins/maknae-launch/tests/live_podman.rs::a_signed_obligation_runs_a_real_container"
+note = "Read-only root, non-root, no capabilities, no-new-privileges, credentials on tmpfs, 0600 (rootless) or the uid's 0400 (rootful). At Landlock ABI 3 or later the helper (rootless) or the runner (rootful) places an empty status file at /.maknae/status."
+
+[[step]]
+id = "confine"
+from = "tool"
+to = "tool"
+kind = "self"
+label = "maknae-confine: Landlock, seccomp, exec; a refusal goes to /.maknae/status, exit 122 «#772»"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-15 · bins/maknae-confine/src/apply.rs · packaging/isolation-contract.md · packaging/deb/apparmor/usr.bin.maknae-agentd · #772"
+test = "bins/maknae-launch/tests/podman_live.rs::a_confine_refusal_reaches_the_status_file"
+note = "«#772 hardening» No process the model drives can write the status file: the tool (Landlock ABI 3+, unplaced below), maknae-agentd (ProtectSystem=strict, AppArmor), a model file request (sensitive.yaml). A person is out of scope (ADR-0036 ruling 14)."
 
 [[step]]
 id = "connect"
@@ -261,18 +391,20 @@ from = "tool"
 to = "proxy"
 kind = "call"
 label = "CONNECT host:443 through the relay the helper runs"
-status = "#566"
-evidence = "#566 · ADR-0036 decision 9"
-note = "The container's only route: an internal network and a relay in the rootless network namespace (measured 2026-11-18)."
+status = "live"
+evidence = "ADR-0036 decision 9 · bins/maknae-launch/src/podman/proxy.rs"
+test = "bins/maknae-launch/tests/relay_live.rs::a_tool_reaches_an_allowed_site_and_is_refused_another"
+note = "Rootless: an internal network and a relay in the rootless netns. Rootful: --network=none; maknae-confine's forwarder on 127.0.0.1:9798 copies to a proxy.sock the runner binds."
 
 [[step]]
 id = "connect-decide"
 from = "proxy"
 to = "kernel"
 kind = "call"
-label = "decide this CONNECT: invocation identity, host, port"
-status = "#566"
-evidence = "#566 · ADR-0035 decision 5"
+label = "decide this CONNECT: invocation identity, host, port, peer uid"
+status = "live"
+evidence = "ADR-0035 decision 5 · bins/maknae-proxy/src/kernel.rs"
+test = "bins/maknae-launch/tests/relay_live.rs::the_peer_check_holds_through_the_relay_and_another_uid_is_refused"
 
 [[step]]
 id = "connect-verdict"
@@ -280,8 +412,8 @@ from = "kernel"
 to = "proxy"
 kind = "reply"
 label = "Permit or Deny; the connection is recorded"
-status = "#566"
-evidence = "#566 · ADR-0035 decision 5"
+status = "live"
+evidence = "ADR-0035 decision 5 · crates/maknae-kernel/src/proxy_socket.rs"
 
 [[step]]
 id = "tunnel"
@@ -289,58 +421,114 @@ from = "proxy"
 to = "site"
 kind = "call"
 label = "tunnel; TLS end to end"
-status = "#566"
-evidence = "#566 · ADR-0036 decision 9"
+status = "live"
+evidence = "ADR-0036 decision 9 · bins/maknae-proxy/src/hop.rs"
 note = "Content-blind: the proxy sees host and port only, so content checks do not run on tool traffic (#147)."
 
 [[step]]
 id = "output"
 from = "tool"
+to = "helper"
+kind = "reply"
+label = "stdout and stderr on the attach pipes, at most 1 MiB kept, then the exit"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-18 · bins/maknae-launch/src/podman/exec.rs"
+test = "bins/maknae-launch/tests/live_podman.rs::the_tools_stdout_and_stderr_come_back_from_the_attach_pipes"
+note = "One zeroizing buffer; past 1 MiB the helper keeps reading and discards, and marks the capture cut. --log-driver=none: nothing is logged to disk."
+
+[[step]]
+id = "status-read"
+from = "helper"
+to = "helper"
+kind = "self"
+label = "read the status file: a reason ends the launch NotStarted(Confine)"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-18 · bins/maknae-launch/src/podman/target.rs · #772"
+test = "bins/maknae-launch/src/podman/target.rs::a_non_empty_status_file_ends_not_started_confine"
+note = "The helper reads it rootless, the root runner rootful. A status file the reader cannot read (removed, emptied or chmodded by a process with the launch uid) is journaled and read as the tool's own exit 122, never as a confine refusal."
+
+[[step]]
+id = "report"
+from = "helper"
+to = "kernel"
+kind = "call"
+label = "launch report on the component socket: LaunchNotStarted, its Confine or Runtime cause «#772»"
+status = "live"
+evidence = "crates/maknae-launch-gate/src/report.rs · crates/maknae-proto/src/component.rs · #772"
+test = "bins/maknae-launch/tests/serve.rs::a_helper_reports_only_a_runtime_or_confine_cause"
+note = "«#772» Admission is by peer uid alone where no SELinux domain enforces: maknae-agentd at its helper's uid can report first (#861 on Debian 13); a person's processes doing so is their own right. «#772» Its text (Podman stderr, the confine reason) is untrusted."
+
+[[step]]
+id = "report-decide"
+from = "kernel"
+to = "kernel"
+kind = "self"
+label = "bind it to the ledger, decide launch.report on the launch's own subject, record it once, answer Received «#772»"
+status = "live"
+evidence = "crates/maknae-kernel/src/component_socket.rs · #772"
+test = "crates/maknae-kernel/src/component_socket.rs::launch_report_is_decided_through_the_composition"
+note = "Another uid's launch is refused (deny). One record per invocation, cause and peer kind; it informs the audit only. «#772» A report matching no held launch is recorded unbound, not refused."
+
+[[step]]
+id = "down"
+from = "helper"
 to = "front"
 kind = "reply"
-label = "exit status and output, through the helper"
-status = "#479"
-evidence = "#479 · ADR-0036 decision 1"
+label = "the Output frames, Cut, then the exit; or NotStarted(code)"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-18 · crates/maknae-loop/src/helper.rs"
+test = "crates/maknae-loop/src/helper.rs::the_helper_launcher_collects_output_then_the_exit"
+note = "The front end learns only NotStarted(code), and the model that the tool did not start (the tool did not start (<code>)); the cause goes to the audit record only."
 
 [[step]]
 id = "filter"
 from = "front"
 to = "front"
 kind = "self"
-label = "filter the output for every delivered value; on a match, withhold it"
-status = "unreachable"
-evidence = "crates/maknae-io/src/filter.rs · #479 · ADR-0036 decision 14"
-note = "Built: the value filter withholds an output that matches a delivered value, as raw bytes, hex, percent-encoding, or base64 (standard and URL-safe, at three alignments), and 16-byte fragments of the plaintext. Only EnvVar slots are indexed; line-wrapped base64, xxd-style hex and JSON escapes are not matched (ADR-0026). No tool front end screens output with it yet (#479); the revoke on a match needs #168 PR C."
+label = "screen stdout and stderr as one buffer for every delivered value; release the output, or status only; assumes an intact front end"
+status = "live"
+evidence = "ADR-0036 decision 5 · ADR-0036 amendment 2026-12-18 · crates/maknae-launch-gate/src/shape.rs · crates/maknae-io/src/filter.rs"
+test = "crates/maknae-loop/src/launch.rs::a_value_past_the_release_cut_still_withholds"
+note = "Residual, ADR-0036 decision 5: the screen runs in the front end, the untrusted agent runtime, so it assumes an intact one; what it misses reaches the model. Revoke on a match: #168."
 
 [[step]]
 id = "zeroize"
 from = "front"
 to = "front"
 kind = "self"
-label = "zeroize every delivered value"
-status = "unreachable"
-evidence = "crates/maknae-io/src/credential.rs · #479 · ADR-0036 decision 13"
+label = "zeroize every delivered value and the capture"
+status = "live"
+evidence = "ADR-0036 decision 13 · crates/maknae-io/src/credential.rs"
 
 [[step]]
 id = "record"
 from = "front"
 to = "kernel"
 kind = "call"
-label = "record the outcome, with the filtered output"
-status = "#479"
-evidence = "#479 · ADR-0036 decision 1"
+label = "next session.prompt: the tool turn and its launch account"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-18 · crates/maknae-kernel/src/launch_meta.rs"
+test = "crates/maknae-kernel/tests/prompt_loop.rs::launch_meta_is_recorded_and_never_sent_to_the_deputy"
 sees = "output, never a credential"
+note = "Only turns that advance the conversation are checked: another uid's or conversation's launch refuses the prompt; a held one is recorded bound, an unheld one unbound. Nothing acts on it."
 
 [[step]]
 id = "release"
 from = "kernel"
 to = "model"
 kind = "reply"
-label = "the output, released in the next model turn"
-status = "#479"
-evidence = "#479 · ADR-0036 decision 14 · ADR-0023"
-sees = "output, never a credential"
-note = "The release is a kernel decision. Category detection is not built, so tool output counts as unmarked (#147)."
+label = "the released output or the status, in the next model turn, the account stripped"
+status = "live"
+evidence = "ADR-0036 decision 14 · crates/maknae-kernel/src/launch_meta.rs"
+test = "crates/maknae-kernel/tests/prompt_loop.rs::unknown_meta_is_recorded_unbound"
+sees = "output or status, never a credential"
+note = "The ceiling sees tool output as unmarked: category detection is not built (#147)."
+
+[[fragment]]
+operator = "opt"
+guard = "the model lists or loads an entry"
+first = "tool-forms"
+last = "forms-reply"
 
 [[fragment]]
 operator = "opt"
@@ -353,8 +541,6 @@ operator = "opt"
 guard = "a container tool"
 first = "request"
 last = "release"
-status = "#479"
-evidence = "#479 · ADR-0036 decision 1"
 
 [[fragment]]
 operator = "opt"
@@ -365,9 +551,19 @@ status = "live"
 evidence = "ADR-0036 decision 7 · crates/maknae-kernel/src/tool_invoke.rs"
 
 [[fragment]]
+operator = "opt"
+guard = "runtime.mode: rootful"
+first = "rootful"
+last = "rootful"
+
+[[fragment]]
 operator = "loop"
 guard = "each connection the tool opens"
 first = "connect"
 last = "tunnel"
-status = "#566"
-evidence = "#566 · ADR-0036 decision 9"
+
+[[fragment]]
+operator = "opt"
+guard = "accepted, then not started: Confine or Runtime"
+first = "status-read"
+last = "report-decide"

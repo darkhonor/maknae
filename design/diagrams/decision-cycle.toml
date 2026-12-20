@@ -35,7 +35,7 @@ id = "partition"
 name = "maknae-partition"
 stereo = "«mandatory · non-removable»"
 status = "in-repo"
-model = "MAC — keeps an agent's file verbs in its cited task's partition; never Permits"
+model = "MAC — keeps an agent's file verbs, mounts and board posts and reads in its cited task's partition; never Permits"
 evidence = "crates/maknae-kernel/src/partition_authz.rs, a named field of Composition"
 
 [[operand]]

@@ -4,7 +4,7 @@ title = "An agent's task: bindings and reach, the pull hand-off, the agentic loo
 subtitle = [
   "maknaed never dials an agent: maknae-agentd polls until a task is queued for it, then works it in the agentic loop. Each tool call is the one a person makes (generated-tool-invocation.svg).",
   "When the agent's forge credential is a stored token, the kernel first asks the agent for it through forge_auth on its notice poll (#168), then sends one Reach frame that works both sides.",
-  "Inside the loop, the tasker may add to the task, the agent may ask (#736), a tool call may wait for the tasker's approval (#174), and the tasker may stop it; halting its containers is #481. Each step shows its build state.",
+  "Inside the loop, the tasker may add to the task, the agent may ask (#736), a tool call may wait for the tasker's approval (#174), and the tasker may stop it, which halts its containers through the launch helper. Each step shows its build state.",
 ]
 svg_title = "Maknae agent task lifecycle"
 svg_desc = "UML sequence diagram of an agent task, each step marked live, unreachable or with the issue that builds it: binding recognition, the sealed tasker token, intake, forge_auth on the agent's notice poll for a stored-token agent, one Reach frame per server observing both sides in the Egress Daemon, the queue, the agent's claim poll, the hand-out, the agentic loop with the tool-call sequence, the credential's storage and re-mint, the heartbeat and the optional add, ask, approval and stop exchanges, then the report, the revoke and the collect."
@@ -39,7 +39,7 @@ kind = "untrusted"
 [[participant]]
 id = "helper"
 label = "launch helper"
-stereo = "«trusted» launch PEP · SELinux · #481"
+stereo = "«trusted» launch PEP · the agent's uid"
 kind = "trusted"
 
 [[participant]]
@@ -320,7 +320,7 @@ target = "generated-tool-invocation.svg"
 status = "live"
 evidence = "crates/maknae-agent/src/call.rs"
 test = "crates/maknae-kernel/tests/agent_loop.rs::a_denied_read_reaches_the_model_as_unavailable_and_is_a_deny_in_the_trail"
-note = "Live for the file tools and sub-tasks. A tool call in a container is #479: its decision is generated-tool-invocation.svg, its credential and launch generated-tool-credentials.svg."
+note = "Live for the file tools, sub-tasks and container tools, whose decision, launch and output are generated-tool-invocation.svg. An agent's minted credential is #168 (generated-tool-credentials.svg)."
 
 [[step]]
 id = "store-blob"
@@ -486,10 +486,11 @@ id = "halt"
 from = "agentd"
 to = "helper"
 kind = "call"
-label = "the cancel token asks the launch helper to stop the task: it kills the task's cgroup within N seconds"
-status = "#481"
-evidence = "#481"
-note = "Ruled 2026-11-26 and 2026-11-27: conditions 1 to 5 end by construction, and if agentd dies the helper stops what it launched; 6, a compromised agent, is cut off by the revoke (step 44)."
+label = "stop_task on the launch helper: it cuts the task's launches, and no obligation issued at or before the stop launches again"
+status = "live"
+evidence = "ADR-0036 amendment 2026-12-08 · crates/maknae-agent/src/task_driver.rs · crates/maknae-loop/src/plane.rs · #481"
+test = "crates/maknae-agent/src/task_driver.rs::a_stop_calls_stop_launched_for_the_halted_task"
+note = "If agentd's control connection to the helper closes, the dead-man rule stops what it launched. #481 stays open: a compromised agent (its condition 6) is cut off only by the revoke (step 44, #168)."
 
 [[step]]
 id = "report"

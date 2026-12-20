@@ -14,7 +14,7 @@
 <text x="46" y="214" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#5F5E5A">Reason → request → decide → act → observe → respond</text>
 <text x="46" y="230" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">Anthropic: agents · OpenAI: single-agent loop with tools</text>
 <text x="1134" y="158" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#534AB7">2 decided crossing(s) · 2 record(s)</text>
-<text x="1134" y="174" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">decided</text>
+<text x="1134" y="174" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">built</text>
 <text x="46" y="248" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="600" fill="#B3452F">UNTRUSTED RUNTIME</text>
 <text x="46" y="332" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="600" fill="#26215C">TRUST PLANE  ·  maknaed decides</text>
 <line x1="238" y1="320" x2="1138" y2="320" stroke="#534AB7" stroke-width="1" stroke-dasharray="5 4"/>
@@ -63,7 +63,7 @@
 <text x="46" y="588" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#5F5E5A">Classify → propose → decide → dispatch</text>
 <text x="46" y="604" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">Anthropic: routing · OpenAI: classify then dispatch</text>
 <text x="1134" y="532" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#534AB7">1 decided crossing(s) · 1 record(s)</text>
-<text x="1134" y="548" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">decided</text>
+<text x="1134" y="548" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">built</text>
 <text x="46" y="622" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="600" fill="#B3452F">UNTRUSTED RUNTIME</text>
 <text x="46" y="706" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="600" fill="#26215C">TRUST PLANE  ·  maknaed decides</text>
 <line x1="238" y1="694" x2="1138" y2="694" stroke="#534AB7" stroke-width="1" stroke-dasharray="5 4"/>
@@ -149,7 +149,7 @@
 <text x="46" y="1336" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#5F5E5A">Delegate → specialise → combine</text>
 <text x="46" y="1352" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">Anthropic: orchestrator-workers · OpenAI: manager pattern</text>
 <text x="1134" y="1280" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#534AB7">4 decided crossing(s) · 4 record(s)</text>
-<text x="1134" y="1296" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">candidate only</text>
+<text x="1134" y="1296" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A">built · files back #661</text>
 <text x="46" y="1370" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="600" fill="#B3452F">UNTRUSTED RUNTIME</text>
 <text x="46" y="1454" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="600" fill="#26215C">TRUST PLANE  ·  maknaed decides</text>
 <line x1="238" y1="1442" x2="1138" y2="1442" stroke="#534AB7" stroke-width="1" stroke-dasharray="5 4"/>
@@ -183,8 +183,8 @@
 <text x="932.0" y="1447.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#534AB7" stroke="#FCFBF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">released</text>
 <line x1="818.0" y1="1518" x2="818.0" y2="1546" stroke="#B3452F" stroke-width="1.1" stroke-dasharray="4 3" marker-end="url(#dn)"/>
 <text x="828.0" y="1544" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#B3452F">return hop may be denied</text>
-<text x="46" y="1566" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">CANDIDATE, not decided. Delegation transmits intent, never authority: the child is decided as if the user typed the task, on its</text>
-<text x="46" y="1579" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#2C2C2A">OWN conduit, and the return hop is a release decision. Neither loop's grant bounds the other's.</text>
+<text x="46" y="1566" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2C2C2A">Built as task_agent; the files-back hop is #661. Delegation transmits intent, never authority: the child is decided as if the</text>
+<text x="46" y="1579" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#2C2C2A">user typed the task, on its OWN conduit, and the return hop is a release decision. Neither loop's grant bounds the other's.</text>
 <rect x="28" y="1624" width="1124" height="356" rx="10" fill="#FCFBF7" stroke="#5F5E5A" stroke-width="0.75"/>
 <rect x="46" y="1640" width="178" height="20" rx="10" fill="#EEEDFE" stroke="#B3452F" stroke-width="0.75"/>
 <text x="135" y="1654" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="600" fill="#26215C">AGENTIC PATTERN  05 / 05</text>
@@ -224,5 +224,5 @@
 <text x="894.0" y="1776.0" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="400" fill="#5F5E5A" stroke="#FCFBF7" stroke-width="3.5" paint-order="stroke" stroke-linejoin="round">unguarded</text>
 <text x="46" y="1940" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#B3452F">A GAP, not a decision. Upstream's own contract: input guardrails apply to the FIRST agent only, output guardrails to the LAST.</text>
 <text x="46" y="1953" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#B3452F">Everything between runs unguarded — the failure this architecture exists to prevent.</text>
-<text x="24" y="2022" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">inputs at e7b9b7cb · 2026-11-13</text><text x="1156" y="2022" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
+<text x="24" y="2022" text-anchor="start" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">inputs at 5dcfbf5a · 2026-12-20</text><text x="1156" y="2022" text-anchor="end" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#5F5E5A">UML 2.5.1 (OMG formal/2017-12-05)</text>
 </svg>

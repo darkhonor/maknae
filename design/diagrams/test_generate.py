@@ -1,4 +1,6 @@
+import json
 import re
+import subprocess
 import unittest
 import uuid
 
@@ -387,6 +389,211 @@ class RefSteps(unittest.TestCase):
     def test_tool_credentials_is_a_product(self):
         self.assertIn("generated-tool-credentials.svg", generate.PRODUCT_NAMES)
         self.assertTrue(generate.sequence("tool-credentials.toml").startswith("<svg"))
+
+
+LIB_SH = '''
+PRIVILEGED_CRATES=(k mint)
+UNTRUSTED_BINS=(cli)
+LOOP_CRATES=(loop)
+TRUSTED_ROOTS=(d run "${PRIVILEGED_CRATES[@]}")
+TRUST_CONSUMER_ALLOW=("d=k" "run=k")
+SYS_CRATE="sys"
+SYS_CONSUMER_ALLOW=(io helper)
+'''
+
+
+def closures(per_target):
+    return {t: {b: (set(c), set(d)) for b, (c, d) in bins.items()} for t, bins in per_target.items()}
+
+
+class TcbDerivation(unittest.TestCase):
+    BINS = ["cli", "d", "helper", "run"]
+    CRATES = ["helper", "io", "k", "loop", "mint", "only-d", "run", "sys"]
+    DARWIN = {"d": ({"d", "k", "mint", "io", "only-d"}, {"k"}),
+              "run": ({"run", "k", "mint", "io"}, {"k", "io"}),
+              "cli": ({"cli", "io", "loop"}, {"io", "loop"}),
+              "helper": ({"helper", "io", "sys"}, {"io"})}
+    LINUX = dict(DARWIN, run=({"run", "k", "mint", "io", "helper", "sys"}, {"k", "io", "helper"}))
+
+    def part(self):
+        lists = generate.tcb_lists(LIB_SH)
+        return generate.tcb_partition(lists, self.BINS, self.CRATES,
+                                      closures({"aarch64-apple-darwin": self.DARWIN, "x86_64-unknown-linux-gnu": self.LINUX}))
+
+    def test_lists_expand_array_references(self):
+        lists = generate.tcb_lists(LIB_SH)
+        self.assertEqual(lists["trusted_roots"], ["d", "run", "k", "mint"])
+        self.assertEqual(lists["allow"], {"d": {"k"}, "run": {"k"}})
+        self.assertEqual((lists["sys_crate"], lists["sys_allow"]), ("sys", ["io", "helper"]))
+
+    def test_real_lib_sh_parses_without_unexpanded_tokens(self):
+        lists = generate.tcb_lists((generate.ROOT / "ci" / "gates" / "lib.sh").read_text())
+        flat = [x for v in lists.values() if isinstance(v, list) for x in v]
+        self.assertFalse([x for x in flat if "$" in x or '"' in x])
+        self.assertTrue(set(lists["privileged"]) <= set(lists["trusted_roots"]))
+
+    def test_binaries_are_classified_only_by_lib_sh(self):
+        p = self.part()
+        self.assertEqual((p["roots"], p["untrusted"], p["unclassified"]), (["d", "run"], ["cli"], ["helper"]))
+
+    def test_uses_is_the_direct_privileged_dependency(self):
+        p = self.part()
+        self.assertEqual((p["uses"]["run"], p["uses"]["cli"]), (["k"], []))
+
+    def test_crates_fall_on_the_side_that_reaches_them(self):
+        p = self.part()
+        self.assertEqual(p["tcb"], ["k", "mint"])
+        self.assertEqual(p["reached_by"]["mint"], ["d", "run"])
+        self.assertEqual(p["supporting"], ["helper", "only-d", "sys"])
+        self.assertEqual(p["shared"], ["io"])
+        self.assertEqual(p["untrusted_only"], ["loop"])
+        self.assertEqual(p["neither"], [])
+
+    def test_a_target_specific_edge_is_marked_and_linked(self):
+        p = self.part()
+        self.assertEqual(p["tags"], {"helper": "«linux»"})
+        self.assertEqual(p["linked_by"]["helper"], ["run"])
+
+    def test_target_tag_names_the_os_or_the_triples(self):
+        ts = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+        self.assertEqual(generate.target_tag(ts, ts), "")
+        self.assertEqual(generate.target_tag(ts[1:], ts), "«linux»")
+        self.assertEqual(generate.target_tag(ts[:1], ts), "«macos»")
+        self.assertEqual(generate.target_tag(ts[1:2], ts), "«x86_64-unknown-linux-gnu»")
+
+    def test_matrix_cells_tag_a_target_specific_reach(self):
+        cl = closures({"aarch64-apple-darwin": self.DARWIN, "x86_64-unknown-linux-gnu": self.LINUX})
+        cells = generate.matrix_cells(self.BINS, cl)
+        self.assertEqual(cells[("io", "run")], "")
+        self.assertEqual(cells[("helper", "run")], "«linux»")
+        self.assertEqual(cells[("sys", "helper")], "")
+        self.assertNotIn(("helper", "d"), cells)
+
+    def test_a_binarys_own_library_is_not_a_crate_cell(self):
+        p = self.part()
+        cells = p["supporting"] + p["shared"] + p["untrusted_only"] + p["neither"]
+        self.assertNotIn("run", cells)
+        self.assertNotIn("d", cells)
+
+
+class LibShRefusals(unittest.TestCase):
+    def refused(self, src, *needles):
+        for fn in (generate.tcb_lists, generate.gate_facts):
+            with self.assertRaises(SystemExit) as cm:
+                fn(src)
+            for n in needles:
+                self.assertIn(n, str(cm.exception))
+
+    def test_the_fixture_and_the_real_file_parse(self):
+        generate.gate_facts(LIB_SH)
+        generate.gate_facts((generate.ROOT / "ci" / "gates" / "lib.sh").read_text())
+
+    def test_an_append_is_refused(self):
+        self.refused(LIB_SH + "UNTRUSTED_BINS+=(helper)\n", "UNTRUSTED_BINS", "other than NAME=")
+
+    def test_a_multiline_array_with_a_comment_is_refused(self):
+        src = LIB_SH.replace("LOOP_CRATES=(loop)", "LOOP_CRATES=(loop\n  # see (#1) here\n  other)")
+        self.refused(src, "LOOP_CRATES", "no comment or continuation")
+
+    def test_a_line_continuation_is_refused(self):
+        src = LIB_SH.replace("LOOP_CRATES=(loop)", "LOOP_CRATES=(loop \\\n  other)")
+        self.refused(src, "LOOP_CRATES", "no comment or continuation")
+
+    def test_an_inline_comment_is_refused(self):
+        src = LIB_SH.replace("LOOP_CRATES=(loop)", "LOOP_CRATES=(loop) # (x)")
+        self.refused(src, "LOOP_CRATES", "no comment or continuation")
+
+    def test_a_second_assignment_is_refused(self):
+        self.refused(LIB_SH + "LOOP_CRATES=(other)\n", "LOOP_CRATES", "second time")
+
+    def test_an_indexed_assignment_is_refused(self):
+        self.refused(LIB_SH + "PRIVILEGED_CRATES[2]=x\n", "PRIVILEGED_CRATES", "other than NAME=")
+
+    def test_a_declared_or_unset_name_is_refused(self):
+        self.refused(LIB_SH + "declare -a SYS_CONSUMER_ALLOW\n", "SYS_CONSUMER_ALLOW")
+        self.refused(LIB_SH + "unset TRUSTED_ROOTS\n", "TRUSTED_ROOTS")
+
+    def test_a_missing_list_is_refused(self):
+        self.refused(LIB_SH.replace("LOOP_CRATES=(loop)\n", ""), "LOOP_CRATES", "not assigned")
+
+    def test_an_unparsed_token_is_refused(self):
+        self.refused(LIB_SH.replace("LOOP_CRATES=(loop)", "LOOP_CRATES=(loop $(ls))"), "LOOP_CRATES")
+        self.refused(LIB_SH.replace("LOOP_CRATES=(loop)", "LOOP_CRATES=(loop $X)"), "does not parse: $X")
+        self.refused(LIB_SH.replace("LOOP_CRATES=(loop)", "LOOP_CRATES=(Bad_Name)"), "does not parse")
+        self.refused(LIB_SH.replace("LOOP_CRATES=(loop)", "LOOP_CRATES=(\"${OTHER[@]}\")"),
+                     "does not read")
+
+    def test_reads_and_comments_are_not_writes(self):
+        src = LIB_SH + "# UNTRUSTED_BINS+=(x) in a comment\nfor b in \"${UNTRUSTED_BINS[@]}\"; do :; done\n"
+        self.assertEqual(generate.tcb_lists(src)["untrusted"], ["cli"])
+
+
+def fake_metadata(edges, members):
+    """edges: {pkg: [(dep, kind), ...]}; kind None, "build" or "dev"."""
+    pkgs = sorted(set(edges) | {d for ds in edges.values() for d, _ in ds})
+    return json.dumps({
+        "packages": [{"id": f"id-{p}", "name": p} for p in pkgs],
+        "workspace_members": [f"id-{m}" for m in members],
+        "resolve": {"nodes": [{"id": f"id-{p}", "deps": [
+            {"pkg": f"id-{d}", "dep_kinds": [{"kind": k}]} for d, k in edges.get(p, [])]}
+            for p in pkgs]},
+    })
+
+
+class DepClosure(unittest.TestCase):
+    T = generate.SUPPORTED_TARGETS
+    BASE = {"bin": [("lib", None), ("bld", "build"), ("tst", "dev")],
+            "lib": [("deep", None)], "bld": [("bdeep", None)], "tst": []}
+
+    def run_with(self, per_target):
+        calls = []
+
+        def fake_sh(*args):
+            calls.append(args)
+            t = args[args.index("--filter-platform") + 1]
+            v = per_target[t]
+            if isinstance(v, Exception):
+                raise v
+            return v
+
+        orig = generate.sh
+        generate.sh = fake_sh
+        try:
+            return generate.dep_closure(["bin"]), calls
+        finally:
+            generate.sh = orig
+
+    def test_normal_edges_only_and_transitive(self):
+        meta = fake_metadata(self.BASE, ["bin", "lib"])
+        out, _ = self.run_with({t: meta for t in self.T})
+        for t in self.T:
+            closure, direct = out[t]["bin"]
+            self.assertEqual(closure, {"bin", "lib", "deep"})
+            self.assertEqual(direct, {"lib"})
+
+    def test_each_supported_target_is_read_on_its_own(self):
+        linux = dict(self.BASE, bin=self.BASE["bin"] + [("only-linux", None)])
+        metas = {self.T[0]: fake_metadata(self.BASE, ["bin"])}
+        metas.update({t: fake_metadata(linux, ["bin"]) for t in self.T[1:]})
+        out, calls = self.run_with(metas)
+        self.assertEqual([c[c.index("--filter-platform") + 1] for c in calls], list(self.T))
+        self.assertNotIn("only-linux", out[self.T[0]]["bin"][0])
+        for t in self.T[1:]:
+            self.assertIn("only-linux", out[t]["bin"][0])
+
+    def test_a_failed_metadata_read_exits(self):
+        meta = fake_metadata(self.BASE, ["bin"])
+        for bad in self.T:
+            per = {t: meta for t in self.T}
+            per[bad] = subprocess.CalledProcessError(101, ["cargo"])
+            with self.assertRaises(SystemExit) as cm:
+                self.run_with(per)
+            self.assertIn(bad, str(cm.exception))
+
+    def test_a_bin_that_is_not_a_member_exits(self):
+        meta = fake_metadata(self.BASE, ["lib"])
+        with self.assertRaises(SystemExit):
+            self.run_with({t: meta for t in self.T})
 
 
 if __name__ == "__main__":
