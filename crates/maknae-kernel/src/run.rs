@@ -33005,9 +33005,11 @@ mod agent_listener_tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_agent_that_keeps_reconnecting_has_one_control_request_in_flight() {
-        let fx = enrolled_hobi("control-one-turn").await;
+    /// Three sessions of hobi under one accept permit, each seated in turn while the first
+    /// session's poll is held in its lookup. Each later one polls, or with `vacate` the
+    /// second leaves first. Returns the peak number of lookups in flight.
+    async fn reconnecting(tag: &str, vacate: bool) -> usize {
+        let fx = enrolled_hobi(tag).await;
         let emit = Arc::new(Recorder::default());
         let (door, knock) = door();
         let agents = admission(&fx);
@@ -33037,6 +33039,14 @@ mod agent_listener_tests {
             })
             .await;
             last = agents.control.sessions.seated().first().map(|s| s.1);
+            if vacate && round == 1 {
+                drop(client);
+                until("the seat is vacated", || {
+                    agents.control.sessions.seated().is_empty()
+                })
+                .await;
+                continue;
+            }
             lookups.armed.store(1, AtomicOrdering::SeqCst);
             send_poll(&mut client).await;
             if round == 0 {
@@ -33051,7 +33061,6 @@ mod agent_listener_tests {
         }
         let peak = lookups.peak.load(AtomicOrdering::SeqCst);
         lookups.released.store(true, AtomicOrdering::SeqCst);
-        assert_eq!(peak, 1, "one agent's control work runs one frame at a time");
         let mut newest = clients.pop().unwrap();
         assert_eq!(reply_on(&mut newest).await, Ok(Vec::new()));
         drop(newest);
@@ -33063,6 +33072,25 @@ mod agent_listener_tests {
             "no seat outlives its sessions"
         );
         stop_listening(run).await;
+        peak
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_agent_that_keeps_reconnecting_has_one_control_request_in_flight() {
+        assert_eq!(
+            reconnecting("control-one-turn", false).await,
+            1,
+            "one agent's control work runs one frame at a time"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_vacated_seat_keeps_its_turn_while_a_displaced_poll_runs() {
+        assert_eq!(
+            reconnecting("control-vacated-turn", true).await,
+            1,
+            "a seat vacated under a displaced poll is not a fresh turn"
+        );
     }
 
     /// Answers hobi's uid from `script` in order, then `then`.

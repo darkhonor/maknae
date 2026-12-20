@@ -100,6 +100,7 @@ The maintainer's design rule, 2026-12-20: every cryptographic operation and ever
      - `an_unadmitted_connection_never_closes_a_live_session`
      - `held_sessions_do_not_consume_accept_permits`
      - `an_agent_that_keeps_reconnecting_has_one_control_request_in_flight`
+     - `a_vacated_seat_keeps_its_turn_while_a_displaced_poll_runs`
      - `a_containment_hold_rings_the_agent`
 
      In `crates/maknae-loop/src/control.rs`: `a_ring_triggers_an_immediate_poll_and_the_stop_halts_the_task` and `a_ring_during_a_poll_triggers_a_second_poll`. End to end against the real kernel handler: `a_tasker_stop_rings_the_agent_and_cuts_its_step_without_waiting_for_a_tick` in `crates/maknae-kernel/tests/agent_daemon.rs`.
