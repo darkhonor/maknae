@@ -330,6 +330,28 @@ mod tests {
         Arc::new(tokio::sync::Mutex::new(BlockingBreaker::new(trip_after)))
     }
 
+    #[tokio::test]
+    async fn settling_reports_the_timeout_that_trips_the_breaker_and_no_other() {
+        let b = breaker(2);
+        let stall = || std::thread::sleep(Duration::from_millis(200));
+        for tripped in [false, true] {
+            b.lock().await.begin_attempt_at(Instant::now());
+            let settled =
+                settle_admitted(Arc::clone(&b), Duration::from_millis(20), stall, |_| false).await;
+            assert!(settled.result.is_err());
+            assert_eq!(settled.tripped, tripped);
+        }
+        let b = breaker(1);
+        b.lock().await.begin_attempt_at(Instant::now());
+        let settled =
+            settle_admitted(Arc::clone(&b), Duration::from_secs(5), || 7u8, |n| *n == 7).await;
+        assert_eq!(
+            (settled.result.unwrap().unwrap(), settled.tripped),
+            (7, true)
+        );
+        assert!(b.lock().await.is_open_at(Instant::now()));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_caller_still_gives_the_slot_back_when_the_work_returns() {
         let b = breaker(3);
