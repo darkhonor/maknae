@@ -33029,6 +33029,57 @@ mod agent_listener_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seated_poll_that_crosses_the_visit_lifetime_ends_the_visit_as_a_revisit() {
+        let fx = enrolled_hobi("control-lifetime-poll").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let lookups = Arc::new(HeldLookups::default());
+        let gate = Arc::new(FactsGate {
+            facts: Arc::clone(&lookups) as _,
+            breaker: Arc::default(),
+            bound: Duration::from_secs(10),
+        });
+        let lifetime = Duration::from_secs(2);
+        let transport = maknae_config::transport_from_section(None).unwrap();
+        let agents = admission(&fx);
+        let run = draining(
+            &fx,
+            &emit,
+            (door, gate),
+            agents.clone(),
+            (4, transport, lifetime),
+            baseline_stub::serving(),
+        );
+        let mut hobi = knock.as_agent("hobi", HOBI_UID);
+        until("seated", || agents.control.sessions.seated().len() == 1).await;
+        lookups.armed.store(1, AtomicOrdering::SeqCst);
+        send_poll(&mut hobi).await;
+        until("the poll's lookup is held", || {
+            lookups.in_flight.load(AtomicOrdering::SeqCst) == 1
+        })
+        .await;
+        tokio::time::sleep(lifetime + Duration::from_millis(500)).await;
+        lookups.released.store(true, AtomicOrdering::SeqCst);
+        assert_eq!(next_down(&mut hobi).await, None);
+        until("the session has ended", || endings(&emit).len() == 1).await;
+        stop_listening(run).await;
+        let outcomes: Vec<_> = control_records(&emit)
+            .into_iter()
+            .filter(|r| r.event != "connection")
+            .map(|r| (r.event, r.outcome.reason, r.outcome.result))
+            .collect();
+        let own =
+            |e: &str, why: &str, result: &str| (e.to_string(), why.to_string(), result.to_string());
+        assert_eq!(
+            outcomes,
+            [
+                own("request", "lifetime", "deny"),
+                own("session", "revisit", "permit")
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_session_closes_when_the_peer_leaf_expires() {
         let fx = enrolled_hobi("control-leaf").await;
         let emit = Arc::new(Recorder::default());

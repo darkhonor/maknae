@@ -379,7 +379,7 @@ async fn write_down<W: AsyncWrite + Unpin>(
 /// reply to the writer. Nothing is handed over except a notice list after its record
 /// lands, or `Unauthorized` per `control_reply`; every refusal ends the session.
 pub(crate) async fn serve_control<E, P>(
-    session: &SessionRecord,
+    (session, seated): (&SessionRecord, bool),
     (class, body): (FrameClass, &[u8]),
     ctx: &ControlCtx<'_, E, P>,
     out: &mpsc::Sender<Outgoing>,
@@ -433,7 +433,7 @@ where
                 au3_1,
             )
             .await;
-            session.end(ending);
+            session.end(end_as(seated, ending));
             return Flow::End;
         }
     };
@@ -759,7 +759,7 @@ async fn conduct<E, P>(
                             taken = Arc::clone(turn).acquire_owned() => taken.ok(),
                         },
                     };
-                    if serve_control(session, (class, &body), ctx, &out).await == Flow::End || !seated {
+                    if serve_control((session, seated), (class, &body), ctx, &out).await == Flow::End || !seated {
                         break Phase::Finishing;
                     }
                 }
