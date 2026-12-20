@@ -32,10 +32,10 @@ use crate::session::{gather, FactsGate, SessionRecord};
 
 type Breaker = Arc<tokio::sync::Mutex<BlockingBreaker>>;
 
-/// The control path's own breakers, so data-plane load can neither trip nor exhaust them,
-/// and its seated sessions.
+/// The control plane's shared state: its own breakers, so data-plane load can neither trip
+/// nor exhaust them, and its seated sessions.
 #[derive(Clone, Default)]
-pub struct ControlBreakers {
+pub struct ControlState {
     pub(crate) decide: Breaker,
     pub(crate) lookup: Breaker,
     pub(crate) sessions: Arc<ControlSessions>,
@@ -296,9 +296,10 @@ async fn seated_on<'s>(
     agents: &AgentAdmission,
 ) -> Result<(Option<String>, &'s AgentId), (Option<String>, Ending)> {
     let (user, agent) = still_admitted(session, gate).await?;
-    match agents.view.agent_uid(agent) == Some(session.uid) {
-        true => Ok((user, agent)),
-        false => Err((user, Ending::Denied(DenyCause::NotEnrolled))),
+    if agents.view.agent_uid(agent) == Some(session.uid) {
+        Ok((user, agent))
+    } else {
+        Err((user, Ending::Denied(DenyCause::NotEnrolled)))
     }
 }
 
@@ -626,9 +627,10 @@ fn seated_end(ending: Ending) -> Ending {
 }
 
 fn end_as(seated: bool, ending: Ending) -> Ending {
-    match seated {
-        true => seated_end(ending),
-        false => ending,
+    if seated {
+        seated_end(ending)
+    } else {
+        ending
     }
 }
 

@@ -6893,7 +6893,7 @@ pub struct AgentAdmission {
     pub switches: Arc<dyn crate::board_verbs::BoardSwitches>,
     /// Admits the unseen count's decisions; the daemon's one, never the request path's.
     pub count_breaker: Arc<tokio::sync::Mutex<BlockingBreaker>>,
-    pub control: crate::control::ControlBreakers,
+    pub control: crate::control::ControlState,
     pub homes: crate::authz::Homes,
     pub mutations: crate::mutation::Mutations,
     pub proxies: Arc<crate::proxy_identity::ProxyIdentities>,
@@ -13059,7 +13059,7 @@ where
     let (control_gate, control_agents) = control_side(
         &gate,
         &agents,
-        crate::control::ControlBreakers {
+        crate::control::ControlState {
             decide: control_decide_breaker(),
             lookup: control_lookup_breaker(),
             sessions: Arc::default(),
@@ -13266,7 +13266,7 @@ fn serve_proxy_socket<B: maknae_authz_basic::Baseline>(
 fn control_side(
     gate: &FactsGate,
     agents: &AgentAdmission,
-    breakers: crate::control::ControlBreakers,
+    breakers: crate::control::ControlState,
 ) -> (Arc<FactsGate>, AgentAdmission) {
     let agents = AgentAdmission {
         control: breakers,
@@ -31978,7 +31978,7 @@ mod agent_listener_tests {
         let open = agent_gate(Arc::new(tokio::sync::Mutex::new(BlockingBreaker::new(0))));
         let (agent, agent_client) = Serves::hobi(agent_socket().peer_auth);
         let (control, control_client) = Serves::hobi(control_socket().peer_auth);
-        let breakers = crate::control::ControlBreakers::default();
+        let breakers = crate::control::ControlState::default();
         let (control_gate, agents) = control_side(&open, &admission(&fx), breakers.clone());
         assert!(Arc::ptr_eq(&control_gate.breaker, &breakers.lookup));
         assert!(Arc::ptr_eq(&agents.control.decide, &breakers.decide));
@@ -32027,7 +32027,7 @@ mod agent_listener_tests {
         let emit = Arc::new(Recorder::default());
         let (control, client) = Serves::hobi(control_socket().peer_auth);
         let agents = AgentAdmission {
-            control: crate::control::ControlBreakers {
+            control: crate::control::ControlState {
                 decide: Arc::new(tokio::sync::Mutex::new(BlockingBreaker::new(0))),
                 lookup: Arc::default(),
                 sessions: Arc::default(),
