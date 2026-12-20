@@ -779,6 +779,7 @@ fn reject_reason_str(reason: &RejectReason) -> &'static str {
         RejectReason::PeerCredCapture => "peer-credential capture failed",
         RejectReason::Io => "socket accept io error",
         RejectReason::SenderMismatch => "sender-mismatch",
+        RejectReason::PeerCertificate => "peer certificate outside the profile",
     }
 }
 
@@ -12785,6 +12786,7 @@ async fn boot_after_sink(
     let outcome = serve_after_mint(
         &client,
         &trust,
+        &ca,
         sink,
         transport,
         audit_cfg,
@@ -12828,6 +12830,7 @@ async fn boot_after_sink(
 async fn serve_after_mint<B>(
     client: &Arc<maknae_vault::PlaneClient>,
     trust: &Arc<maknae_vault::TrustBundle>,
+    ca: &maknae_vault::CaBundle,
     sink: &Arc<maknae_audit_append::AuditSink>,
     transport: maknae_config::TransportConfig,
     audit_cfg: &maknae_config::AuditConfig,
@@ -12901,21 +12904,28 @@ where
     let agent_listener = match agents_gid {
         None => None,
         Some(agents_gid) => {
-            let bind = |class: ChannelClass| {
-                PlaneListener::bind(
-                    &class.socket,
-                    Arc::clone(&identity),
-                    Arc::clone(trust),
-                    &class.peer_auth,
-                    Some(agents_gid),
-                )
-                .map(|listener| (listener, class))
-                .map_err(|e| e.to_string())
-            };
             let socket = transport.agent_socket_path.clone();
-            let agent = bind(crate::handler::agent_class(socket.clone(), trust_domain))?;
-            let control = bind(crate::handler::control_class(socket, trust_domain))?;
-            Some((agent, control))
+            let agent_class = crate::handler::agent_class(socket.clone(), trust_domain);
+            let agent = PlaneListener::bind(
+                &agent_class.socket,
+                Arc::clone(&identity),
+                Arc::clone(trust),
+                &agent_class.peer_auth,
+                Some(agents_gid),
+            )
+            .map_err(|e| e.to_string())?;
+            let control_trust =
+                maknae_vault::ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
+            let control_class = crate::handler::control_class(socket, trust_domain);
+            let control = PlaneListener::bind_control(
+                &control_class.socket,
+                Arc::clone(&identity),
+                control_trust,
+                crate::handler::agent_accept(trust_domain),
+                Some(agents_gid),
+            )
+            .map_err(|e| e.to_string())?;
+            Some(((agent, agent_class), (control, control_class)))
         }
     };
     // `session_ids` is the SAME allocator `run_inner` used for this boot's AU-3
@@ -16005,6 +16015,7 @@ mod tests {
             RejectReason::PeerCredCapture,
             RejectReason::Io,
             RejectReason::SenderMismatch,
+            RejectReason::PeerCertificate,
         ];
         let labels: Vec<&str> = all.iter().map(reject_reason_str).collect();
         for l in &labels {

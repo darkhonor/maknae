@@ -64,21 +64,43 @@ pub fn csr_key_is(pem: &str, key: PlaneKey) -> bool {
     spki_is(&csr.certification_request_info.subject_pki, key)
 }
 
-/// True iff `spki` is exactly `key`'s algorithm (`PlaneKey::matches_spki`).
-pub(crate) fn spki_is(spki: &SubjectPublicKeyInfo<'_>, key: PlaneKey) -> bool {
-    let params = match &spki.algorithm.parameters {
+fn spki_params(spki: &SubjectPublicKeyInfo<'_>) -> SpkiParams {
+    match &spki.algorithm.parameters {
         None => SpkiParams::Absent,
         Some(p) => match p.as_oid() {
             Ok(oid) => SpkiParams::NamedCurve(oid.to_id_string()),
             Err(_) => SpkiParams::Other,
         },
-    };
+    }
+}
+
+/// True iff `spki` is exactly `key`'s algorithm (`PlaneKey::matches_spki`).
+pub(crate) fn spki_is(spki: &SubjectPublicKeyInfo<'_>, key: PlaneKey) -> bool {
     key.matches_spki(
         &spki.algorithm.algorithm.to_id_string(),
-        &params,
+        &spki_params(spki),
         spki.subject_public_key.data.len(),
         spki.subject_public_key.unused_bits,
     )
+}
+
+/// The name of the first signature algorithm whose key `spki` is, else its algorithm OID.
+pub(crate) fn spki_name(spki: &SubjectPublicKeyInfo<'_>) -> String {
+    let oid = spki.algorithm.algorithm.to_id_string();
+    let params = spki_params(spki);
+    maknae_crypto::SignatureAlgorithm::ALL
+        .iter()
+        .find(|a| {
+            maknae_crypto::signature::matches_spki(
+                **a,
+                &oid,
+                &params,
+                spki.subject_public_key.data.len(),
+                spki.subject_public_key.unused_bits,
+            )
+        })
+        .map(|a| a.as_str().to_string())
+        .unwrap_or(oid)
 }
 
 /// True iff the CSR matches the required plane-cert shape: empty subject, EXACTLY one

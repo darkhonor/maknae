@@ -1,6 +1,6 @@
 //! A test CA and the plane identities it issues (#609).
 use crate::agent_enroll::AgentId;
-use crate::{agent_uri_san, CaBundle, Plane, PlaneIdentity, TrustBundle};
+use crate::{agent_uri_san, CaBundle, ControlTrust, Plane, PlaneIdentity, TrustBundle};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen;
 use maknae_crypto::rustls::pki_types::pem::PemObject;
@@ -30,6 +30,42 @@ impl TestCa {
             kp,
             params,
         }
+    }
+
+    /// A CA certificate with its own subject, issued by this one.
+    pub fn intermediate(&self, cn: &str, alg: &'static rcgen::SignatureAlgorithm) -> Self {
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        let kp = rcgen::KeyPair::generate_for(alg).unwrap();
+        let cert = params
+            .signed_by(&kp, &rcgen::Issuer::from_params(&self.params, &self.kp))
+            .unwrap();
+        TestCa {
+            pem: cert.pem(),
+            der: cert.der().to_vec(),
+            kp,
+            params,
+        }
+    }
+
+    pub fn der(&self) -> &[u8] {
+        &self.der
+    }
+
+    /// The pin a host holds when `self` is the root and `int` the Maknae intermediate.
+    pub fn pin_over(&self, int: &TestCa) -> CaBundle {
+        CaBundle {
+            root_der: self.der.clone(),
+            int_der: int.der.clone(),
+        }
+    }
+
+    pub fn control_trust(&self) -> Arc<ControlTrust> {
+        ControlTrust::from_pin(&self.pin_over(self)).unwrap()
     }
 
     pub fn pem(&self) -> &str {

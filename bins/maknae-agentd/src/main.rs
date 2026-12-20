@@ -86,6 +86,7 @@ async fn run(id: maknae_config::AgentId) -> Result<(), String> {
         Arc::new(maknae_vault::PlaneClient::for_agent(&login, secret).map_err(|e| e.to_string())?);
     let ca = maknae_vault::load_ca_pin(&config_dir).map_err(|e| e.to_string())?;
     let trust = maknae_vault::TrustBundle::from_pins(&[&ca]).map_err(|e| e.to_string())?;
+    let control_trust = maknae_vault::ControlTrust::from_pin(&ca).map_err(|e| e.to_string())?;
     let seal_key = maknae_seal::SealPublicKey::from_pem(
         &maknae_vault::read_seal_pub_pem().map_err(|e| e.to_string())?,
     )
@@ -98,6 +99,7 @@ async fn run(id: maknae_config::AgentId) -> Result<(), String> {
         cfg: &cfg,
         client: Arc::clone(&client),
         trust,
+        control_trust,
         seal_key,
         home,
         owner: enrollment.uid,
