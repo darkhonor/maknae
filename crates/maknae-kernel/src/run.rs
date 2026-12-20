@@ -12917,14 +12917,19 @@ where
             let control_trust =
                 maknae_vault::ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
             let control_class = crate::handler::control_class(socket, trust_domain);
-            let control = PlaneListener::bind_control(
-                &control_class.socket,
-                Arc::clone(&identity),
-                control_trust,
-                crate::handler::agent_accept(trust_domain),
-                Some(agents_gid),
-            )
-            .map_err(|e| e.to_string())?;
+            let control = match &control_class.peer_auth {
+                PeerAuth::PlaneLeaf { accept } => PlaneListener::bind_control(
+                    &control_class.socket,
+                    Arc::clone(&identity),
+                    control_trust,
+                    accept.clone(),
+                    Some(agents_gid),
+                )
+                .map_err(|e| e.to_string())?,
+                PeerAuth::Certless => {
+                    return Err("the control class must authenticate a plane leaf".into())
+                }
+            };
             Some(((agent, agent_class), (control, control_class)))
         }
     };
@@ -16001,6 +16006,28 @@ mod tests {
             accept_journal("0123456789ab", 7, reason, &Err("disk full".into())),
             "maknaed: AUDIT WRITE FAILED on the baseline accept outcome: disk full; accepted at revision 7; restarting to apply"
         );
+    }
+
+    /// A shape tripwire (#772): no unit test reaches the bind, so a revert to `bind` would pass.
+    #[test]
+    fn the_control_socket_is_bound_by_bind_control_alone() {
+        let src = include_str!("run.rs");
+        let prod = &src[..src.find("\nmod tests {").expect("a test module")];
+        let code = prod
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(code.matches("handler::control_class(").count(), 1);
+        assert_eq!(code.matches("PlaneListener::bind_control(").count(), 1);
+        let from = code.find("handler::control_class(").unwrap();
+        let rest = &code[from..];
+        let binding = &rest[..rest.find("Some((").expect("the listener pair")];
+        assert!(
+            binding.contains("PlaneListener::bind_control("),
+            "{binding}"
+        );
+        assert!(!binding.contains("PlaneListener::bind("), "{binding}");
     }
 
     #[test]

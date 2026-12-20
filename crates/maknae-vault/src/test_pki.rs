@@ -1,6 +1,6 @@
 //! A test CA and the plane identities it issues (#609).
 use crate::agent_enroll::AgentId;
-use crate::{agent_uri_san, CaBundle, ControlTrust, Plane, PlaneIdentity, TrustBundle};
+use crate::{agent_uri_san, CaBundle, Plane, PlaneIdentity, TrustBundle};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen;
 use maknae_crypto::rustls::pki_types::pem::PemObject;
@@ -64,10 +64,6 @@ impl TestCa {
         }
     }
 
-    pub fn control_trust(&self) -> Arc<ControlTrust> {
-        ControlTrust::from_pin(&self.pin_over(self)).unwrap()
-    }
-
     pub fn pem(&self) -> &str {
         &self.pem
     }
@@ -88,6 +84,21 @@ impl TestCa {
             vec![self.pem.clone()],
             maknae_io::MaknaeSecretBytes::new(kp.serialize_der().into()).unwrap(),
         )
+    }
+
+    /// A leaf for `uri` with an `alg` key: the chain `[leaf, self]` as DER, and its PKCS#8 key.
+    pub fn leaf_der(
+        &self,
+        uri: &str,
+        alg: &'static rcgen::SignatureAlgorithm,
+    ) -> (
+        Vec<maknae_crypto::rustls::pki_types::CertificateDer<'static>>,
+        Vec<u8>,
+    ) {
+        let (pem, kp) = self.issue(uri, alg, None);
+        let leaf = maknae_crypto::rustls::pki_types::CertificateDer::from_pem_slice(pem.as_bytes())
+            .unwrap();
+        (vec![leaf, self.der.clone().into()], kp.serialize_der())
     }
 
     pub fn kernel_leaf_der_with_key(&self, alg: &'static rcgen::SignatureAlgorithm) -> Vec<u8> {

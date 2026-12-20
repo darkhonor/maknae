@@ -5,6 +5,7 @@
 //! config/verifier constructors. Uses tokio duplex (no socket/peer-creds — those are unit
 //! tested in socket.rs and maknae-io's peercred.rs). rcgen mints a test CA + kernel/cli leaves. This is
 //! ADR-0005's negative suite: happy path + each negative fails closed.
+use crate::test_pki::TestCa;
 use crate::{CaBundle, ChannelPeer, ControlTrust, PeerAuth, Plane, SanRule, TrustBundle};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen;
@@ -59,14 +60,6 @@ fn mk_leaf_with(
     expired: bool,
     alg: PlaneKey,
 ) -> (Vec<CertificateDer<'static>>, Vec<u8>) {
-    mk_leaf_rcgen(ca, uri, expired, alg.rcgen_algorithm())
-}
-fn mk_leaf_rcgen(
-    ca: &Ca,
-    uri: &str,
-    expired: bool,
-    alg: &'static rcgen::SignatureAlgorithm,
-) -> (Vec<CertificateDer<'static>>, Vec<u8>) {
     let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
     p.distinguished_name = rcgen::DistinguishedName::new();
     p.subject_alt_names = vec![rcgen::SanType::URI(uri.try_into().unwrap())];
@@ -74,7 +67,7 @@ fn mk_leaf_rcgen(
         p.not_before = rcgen::date_time_ymd(1999, 1, 1);
         p.not_after = rcgen::date_time_ymd(2000, 1, 1);
     }
-    let kp = rcgen::KeyPair::generate_for(alg).unwrap();
+    let kp = rcgen::KeyPair::generate_for(alg.rcgen_algorithm()).unwrap();
     let leaf = p.signed_by(&kp, &ca.issuer()).unwrap();
     (
         vec![
@@ -119,21 +112,6 @@ fn mk_intermediate_with(root: &Ca, alg: PlaneKey) -> Ca {
     let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
     p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let kp = rcgen::KeyPair::generate_for(alg.rcgen_algorithm()).unwrap();
-    let cert = p.signed_by(&kp, &root.issuer()).unwrap();
-    Ca {
-        der: cert.der().to_vec(),
-        kp,
-        params: p,
-    }
-}
-
-/// A CA under `root` with its own subject, so path building cannot confuse it with a sibling.
-fn mk_named_intermediate(root: &Ca, cn: &str, alg: &'static rcgen::SignatureAlgorithm) -> Ca {
-    let mut p = rcgen::CertificateParams::new(vec![]).unwrap();
-    p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    p.distinguished_name = rcgen::DistinguishedName::new();
-    p.distinguished_name.push(rcgen::DnType::CommonName, cn);
-    let kp = rcgen::KeyPair::generate_for(alg).unwrap();
     let cert = p.signed_by(&kp, &root.issuer()).unwrap();
     Ca {
         der: cert.der().to_vec(),
@@ -548,7 +526,10 @@ mod accept_reject {
 
     impl Server {
         fn new(tag: &str, ca: &Ca) -> Self {
-            let (kchain, kkey) = mk_leaf(ca, "spiffe://d/plane/kernel", false);
+            Self::serving(tag, mk_leaf(ca, "spiffe://d/plane/kernel", false))
+        }
+
+        fn serving(tag: &str, (kchain, kkey): (Vec<CertificateDer<'static>>, Vec<u8>)) -> Self {
             let dir = tmp_sock_dir(tag);
             let sock = dir.join("s.sock");
             let listener = crate::socket::bind_listener(&sock, None).expect("bind real UDS");
@@ -886,8 +867,8 @@ mod accept_reject {
     #[tokio::test]
     async fn a_control_listener_admits_an_ml_dsa_87_agent_under_the_intermediate() {
         let p = control_pki();
-        let server = Server::new("control-admits", &p.int);
-        let client = control_client(&p, mk_leaf(&p.int, AGENT, false));
+        let server = Server::serving("control-admits", ml(&p.int, KERNEL));
+        let client = control_client(&p, ml(&p.int, AGENT));
         let got = server.attempt_control(&p.trust, client).await;
         assert!(
             matches!(&got, Ok(ChannelPeer::Agent { san, .. }) if san == AGENT),
@@ -898,9 +879,9 @@ mod accept_reject {
     #[tokio::test]
     async fn a_control_listener_refuses_an_ecdsa_link_in_the_chain() {
         let p = control_pki();
-        let server = Server::new("control-ecdsa-link", &p.int);
-        let ecdsa = mk_named_intermediate(&p.int, "ecdsa", &rcgen::PKCS_ECDSA_P384_SHA384);
-        let client = control_client(&p, mk_leaf(&ecdsa, AGENT, false));
+        let server = Server::serving("control-ecdsa-link", ml(&p.int, KERNEL));
+        let ecdsa = p.int.intermediate("ecdsa", &rcgen::PKCS_ECDSA_P384_SHA384);
+        let client = control_client(&p, ml(&ecdsa, AGENT));
         assert_eq!(
             server.attempt_control(&p.trust, client).await,
             Err(RejectReason::PeerCertificate)
@@ -910,8 +891,8 @@ mod accept_reject {
     #[tokio::test]
     async fn a_control_listener_refuses_an_ecdsa_leaf() {
         let p = control_pki();
-        let server = Server::new("control-ecdsa-leaf", &p.int);
-        let (chain, key) = mk_leaf_rcgen(&p.int, AGENT, false, &rcgen::PKCS_ECDSA_P384_SHA384);
+        let server = Server::serving("control-ecdsa-leaf", ml(&p.int, KERNEL));
+        let (chain, key) = p.int.leaf_der(AGENT, &rcgen::PKCS_ECDSA_P384_SHA384);
         let client = client_cfg(chain, key, &p.pin, Plane::Kernel, true);
         assert!(server.attempt_control(&p.trust, client).await.is_err());
     }
@@ -919,9 +900,9 @@ mod accept_reject {
     #[tokio::test]
     async fn a_control_listener_does_not_trust_the_root() {
         let p = control_pki();
-        let server = Server::new("control-sibling", &p.int);
-        let sibling = mk_named_intermediate(&p.root, "sibling", &rcgen::PKCS_ML_DSA_87);
-        let client = control_client(&p, mk_leaf(&sibling, AGENT, false));
+        let server = Server::serving("control-sibling", ml(&p.int, KERNEL));
+        let sibling = p.root.intermediate("sibling", &rcgen::PKCS_ML_DSA_87);
+        let client = control_client(&p, ml(&sibling, AGENT));
         assert_eq!(
             server.attempt_control(&p.trust, client).await,
             Err(RejectReason::ChainOrCa)
@@ -931,8 +912,8 @@ mod accept_reject {
     #[tokio::test]
     async fn a_data_listener_still_accepts_a_preferred_client() {
         let p = control_pki();
-        let server = Server::new("data-preferred", &p.int);
-        let (chain, key) = mk_leaf(&p.int, AGENT, false);
+        let server = Server::serving("data-preferred", ml(&p.int, KERNEL));
+        let (chain, key) = ml(&p.int, AGENT);
         let client = client_cfg(chain, key, &p.pin, Plane::Kernel, true);
         let got = server
             .attempt(&trust(&p.pin), &agent_leaf_auth(), client)
@@ -944,21 +925,24 @@ mod accept_reject {
     }
 }
 
+const KERNEL: &str = "spiffe://d/plane/kernel";
+
+fn ml(ca: &TestCa, uri: &str) -> (Vec<CertificateDer<'static>>, Vec<u8>) {
+    ca.leaf_der(uri, &rcgen::PKCS_ML_DSA_87)
+}
+
 struct ControlPki {
-    root: Ca,
-    int: Ca,
+    root: TestCa,
+    int: TestCa,
     pin: CaBundle,
     trust: Arc<ControlTrust>,
 }
 
 fn control_pki() -> ControlPki {
     provider();
-    let root = mk_ca_rcgen(&rcgen::PKCS_ML_DSA_87);
-    let int = mk_named_intermediate(&root, "maknae-int", &rcgen::PKCS_ML_DSA_87);
-    let pin = CaBundle {
-        root_der: root.der.clone(),
-        int_der: int.der.clone(),
-    };
+    let root = TestCa::new(MLDSA87);
+    let int = root.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
+    let pin = root.pin_over(&int);
     let trust = ControlTrust::from_pin(&pin).unwrap();
     ControlPki {
         root,
@@ -995,11 +979,11 @@ fn control_server(
 }
 
 fn control_kernel(p: &ControlPki) -> Arc<maknae_crypto::rustls::ServerConfig> {
-    control_server(p, mk_leaf(&p.int, "spiffe://d/plane/kernel", false))
+    control_server(p, ml(&p.int, "spiffe://d/plane/kernel"))
 }
 
 fn control_agent(p: &ControlPki) -> Arc<maknae_crypto::rustls::ClientConfig> {
-    control_client(p, mk_leaf(&p.int, "spiffe://d/plane/agent/hobi", false))
+    control_client(p, ml(&p.int, "spiffe://d/plane/agent/hobi"))
 }
 
 #[tokio::test]
@@ -1028,8 +1012,8 @@ async fn a_control_handshake_is_ml_kem_1024_and_aes_256() {
 async fn a_control_connector_refuses_an_ecdsa_link_in_the_server_chain() {
     use tokio_rustls::TlsAcceptor;
     let p = control_pki();
-    let ecdsa = mk_named_intermediate(&p.int, "ecdsa", &rcgen::PKCS_ECDSA_P384_SHA384);
-    let server = control_server(&p, mk_leaf(&ecdsa, "spiffe://d/plane/kernel", false));
+    let ecdsa = p.int.intermediate("ecdsa", &rcgen::PKCS_ECDSA_P384_SHA384);
+    let server = control_server(&p, ml(&ecdsa, "spiffe://d/plane/kernel"));
     let (c, s) = tokio::io::duplex(64 * 1024);
     let srv = tokio::spawn(async move { TlsAcceptor::from(server).accept(s).await.map(|_| ()) });
     let got = crate::stream::connect_tls(control_agent(&p), c).await;
@@ -1046,7 +1030,7 @@ async fn a_control_connector_refuses_an_ecdsa_link_in_the_server_chain() {
 #[tokio::test]
 async fn a_control_listener_refuses_a_client_without_ml_kem_1024() {
     let p = control_pki();
-    let agent = mk_leaf(&p.int, "spiffe://d/plane/agent/hobi", false);
+    let agent = ml(&p.int, "spiffe://d/plane/agent/hobi");
     let client = peer_client_over(&p.pin, &agent, &[maknae_crypto::KxGroup::X25519MlKem768]);
     let err = negotiate(control_kernel(&p), client).await.unwrap_err();
     assert!(err.contains("NoKxGroupsInCommon"), "{err}");
@@ -1057,10 +1041,7 @@ async fn the_control_connector_reports_a_plain_handshake_failure_as_handshake() 
     use tokio_rustls::TlsAcceptor;
     let p = control_pki();
     let foreign = control_pki();
-    let server = control_server(
-        &foreign,
-        mk_leaf(&foreign.int, "spiffe://d/plane/kernel", false),
-    );
+    let server = control_server(&foreign, ml(&foreign.int, "spiffe://d/plane/kernel"));
     let (c, s) = tokio::io::duplex(64 * 1024);
     let srv = tokio::spawn(async move { TlsAcceptor::from(server).accept(s).await.map(|_| ()) });
     let got = crate::stream::connect_tls(control_agent(&p), c).await;

@@ -40,16 +40,12 @@ pub fn client_class(transport: &maknae_config::TransportConfig) -> ChannelClass 
     }
 }
 
-pub(crate) fn agent_accept(trust_domain: &str) -> maknae_vault::SanRule {
-    maknae_vault::SanRule::Agent {
-        trust_domain: trust_domain.to_string(),
-    }
-}
-
 pub fn agent_class(socket: std::path::PathBuf, trust_domain: &str) -> ChannelClass {
     ChannelClass {
         peer_auth: PeerAuth::PlaneLeaf {
-            accept: agent_accept(trust_domain),
+            accept: maknae_vault::SanRule::Agent {
+                trust_domain: trust_domain.to_string(),
+            },
         },
         admission: Admission::EnrolledAgent,
         lane: maknae_security::Lane::Local,
