@@ -925,6 +925,8 @@ impl TaskStore {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    // Each entry is inserted or removed whole, and `send_modify` cannot panic, so a poisoned
+    // map is still consistent.
     fn rings(
         &self,
     ) -> std::sync::MutexGuard<'_, BTreeMap<AgentId, tokio::sync::watch::Sender<u64>>> {

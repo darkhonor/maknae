@@ -219,6 +219,7 @@ impl SessionRecord {
             | Ending::Quiet
             | Ending::Displaced
             | Ending::Shutdown
+            | Ending::Revisit
             | Ending::Lifetime
             | Ending::LeafExpired
             | Ending::Denied(_) => {
@@ -463,7 +464,12 @@ mod tests {
 
     #[test]
     fn a_held_session_ending_stands_over_a_disconnect() {
-        for e in [Ending::Quiet, Ending::Displaced, Ending::Shutdown] {
+        for e in [
+            Ending::Quiet,
+            Ending::Displaced,
+            Ending::Shutdown,
+            Ending::Revisit,
+        ] {
             let s = SessionRecord::for_test(1, None);
             s.end(e.clone());
             s.end(Ending::Disconnect);

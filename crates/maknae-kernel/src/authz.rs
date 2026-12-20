@@ -61,6 +61,8 @@ pub enum Ending {
     Quiet,
     Displaced,
     Shutdown,
+    /// A seated control session that reached its visit lifetime.
+    Revisit,
     Lifetime,
     LeafExpired,
     Denied(DenyCause),
@@ -270,6 +272,7 @@ pub fn ending_reason(e: &Ending) -> std::borrow::Cow<'static, str> {
         Ending::Quiet => "quiet".into(),
         Ending::Displaced => "displaced".into(),
         Ending::Shutdown => "shutdown".into(),
+        Ending::Revisit => "revisit".into(),
         Ending::Lifetime => "lifetime".into(),
         Ending::LeafExpired => "leaf-expired".into(),
         Ending::Denied(c) => cause_reason(c),
@@ -278,7 +281,11 @@ pub fn ending_reason(e: &Ending) -> std::borrow::Cow<'static, str> {
 
 pub fn ending_result(e: &Ending) -> &'static str {
     match e {
-        Ending::Disconnect | Ending::Quiet | Ending::Displaced | Ending::Shutdown => "permit",
+        Ending::Disconnect
+        | Ending::Quiet
+        | Ending::Displaced
+        | Ending::Shutdown
+        | Ending::Revisit => "permit",
         Ending::Idle | Ending::Lifetime | Ending::LeafExpired | Ending::Denied(_) => "deny",
     }
 }
@@ -290,6 +297,7 @@ pub fn ending_posture(e: &Ending) -> &'static str {
         | Ending::Quiet
         | Ending::Displaced
         | Ending::Shutdown
+        | Ending::Revisit
         | Ending::Lifetime
         | Ending::LeafExpired => "stopped",
         Ending::Denied(c) => cause_posture(c),
@@ -1645,7 +1653,9 @@ mod tests {
             (Ending::Quiet, "quiet", "permit", "stopped"),
             (Ending::Displaced, "displaced", "permit", "stopped"),
             (Ending::Shutdown, "shutdown", "permit", "stopped"),
+            (Ending::Revisit, "revisit", "permit", "stopped"),
             (Ending::Lifetime, "lifetime", "deny", "stopped"),
+            (Ending::LeafExpired, "leaf-expired", "deny", "stopped"),
             (
                 Ending::Denied(DenyCause::NotMember),
                 "not-member",

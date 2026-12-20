@@ -32207,7 +32207,7 @@ mod agent_listener_tests {
         draining(
             fx,
             emit,
-            door,
+            (door, agent_gate(Arc::default())),
             agents,
             (max_connections, transport, lifetime),
             drain,
@@ -32217,7 +32217,7 @@ mod agent_listener_tests {
     fn draining(
         fx: &Fx,
         emit: &Arc<Recorder>,
-        door: Door,
+        (door, gate): (Door, Arc<FactsGate>),
         agents: AgentAdmission,
         (max_connections, transport, lifetime): (u32, TransportConfig, Duration),
         drain: tokio::sync::watch::Receiver<Drain>,
@@ -32242,7 +32242,7 @@ mod agent_listener_tests {
                     door,
                     (control_socket(), wctx, Arc::new(SessionIds::new())),
                     emit,
-                    (agent_gate(Arc::default()), agents),
+                    (gate, agents),
                     (transport, lifetime, drain),
                 ),
             )),
@@ -32762,7 +32762,7 @@ mod agent_listener_tests {
         let run = draining(
             &fx,
             &emit,
-            door,
+            (door, agent_gate(Arc::default())),
             admission(&fx),
             (4, transport, Duration::MAX),
             drained,
@@ -32805,15 +32805,15 @@ mod agent_listener_tests {
             &emit,
             door,
             agents.clone(),
-            (4, quick(300), Duration::MAX),
+            (4, quick(1000), Duration::MAX),
         );
         let opened = std::time::Instant::now();
         let mut unseated = knock.as_agent("hobi", 2999);
         assert_eq!(next_down(&mut unseated).await, None);
         let held = opened.elapsed();
-        assert!(held >= Duration::from_millis(250), "{held:?}");
+        assert!(held >= Duration::from_millis(1000), "{held:?}");
         assert!(
-            held < Duration::from_millis(800),
+            held < Duration::from_millis(2500),
             "not three read timeouts: {held:?}"
         );
         assert!(agents.control.sessions.seated().is_empty());
@@ -32866,12 +32866,12 @@ mod agent_listener_tests {
         let opened = std::time::Instant::now();
         assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
         tokio::time::sleep(Duration::from_millis(200)).await;
+        let polled = std::time::Instant::now();
         assert_eq!(
             poll_on(&mut hobi).await,
             Ok(Vec::new()),
             "200 ms is not idle"
         );
-        let polled = std::time::Instant::now();
         let floor = maknae_proto::CONTROL_POLL_EVERY * 3;
         let caps = maknae_proto::FrameCaps {
             control: maknae_proto::control_reply_cap::<maknae_proto::AgentNotice>(),
@@ -32919,15 +32919,28 @@ mod agent_listener_tests {
             &emit,
             door,
             admission(&fx),
-            (4, transport, Duration::from_millis(400)),
+            (4, transport, Duration::from_secs(3)),
         );
         let mut first = knock.as_agent("hobi", HOBI_UID);
         assert_eq!(poll_on(&mut first).await, Ok(Vec::new()));
         assert_eq!(next_down(&mut first).await, None);
         let mut again = knock.as_agent("hobi", HOBI_UID);
         assert_eq!(poll_on(&mut again).await, Ok(Vec::new()));
-        assert_eq!(endings(&emit).len(), 1);
-        assert_eq!(endings(&emit)[0].1, ending_reason(&Ending::Lifetime));
+        let records = control_records(&emit);
+        let firsts: Vec<_> = records
+            .iter()
+            .filter(|r| r.session_id == records[0].session_id)
+            .collect();
+        let ends: Vec<_> = firsts
+            .iter()
+            .filter(|r| r.event == "session")
+            .map(|r| (&*r.outcome.reason, &*r.outcome.result, &*r.outcome.posture))
+            .collect();
+        assert_eq!(ends, [("revisit", "permit", "stopped")]);
+        assert!(
+            firsts.iter().all(|r| r.outcome.result == "permit"),
+            "a routine visit end writes no deny: {firsts:?}"
+        );
         stop_listening(run).await;
     }
 
@@ -32937,21 +32950,180 @@ mod agent_listener_tests {
         let emit = Arc::new(Recorder::default());
         let (door, knock) = door();
         let run = held_by_default(&fx, &emit, door, admission(&fx));
-        let mut hobi = knock.with(
-            leaf_of("hobi", Duration::from_millis(600)),
-            HOBI_UID,
-            1 << 16,
-        );
+        let mut hobi = knock.with(leaf_of("hobi", Duration::from_secs(3)), HOBI_UID, 1 << 16);
         assert_eq!(poll_on(&mut hobi).await, Ok(Vec::new()));
         assert_eq!(next_down(&mut hobi).await, None);
         stop_listening(run).await;
+        let ends: Vec<_> = control_records(&emit)
+            .into_iter()
+            .filter(|r| r.event == "session")
+            .map(|r| (r.outcome.reason, r.outcome.result))
+            .collect();
         assert_eq!(
-            endings(&emit)
-                .into_iter()
-                .map(|(_, why)| why)
-                .collect::<Vec<_>>(),
-            [ending_reason(&Ending::LeafExpired).into_owned()]
+            ends,
+            [(
+                ending_reason(&Ending::LeafExpired).into_owned(),
+                "deny".to_string()
+            )]
         );
+    }
+
+    /// Hobi's lookups: the one taking the arm counts itself in flight and holds until released.
+    #[derive(Default)]
+    struct HeldLookups {
+        armed: std::sync::atomic::AtomicUsize,
+        released: std::sync::atomic::AtomicBool,
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::session::SessionFacts for HeldLookups {
+        fn membership(
+            &self,
+            admission: crate::handler::Admission,
+            uid: u32,
+        ) -> Result<crate::groupres::Membership, crate::groupres::AuthzError> {
+            let armed =
+                self.armed
+                    .compare_exchange(1, 0, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst);
+            if armed.is_ok() {
+                let now = self.in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                self.peak.fetch_max(now, AtomicOrdering::SeqCst);
+                let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                while !self.released.load(AtomicOrdering::SeqCst)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                self.in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
+            }
+            AgentAccount.membership(admission, uid)
+        }
+
+        fn account(&self, uid: u32) -> crate::session_facts::AccountFact {
+            AgentAccount.account(uid)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_agent_that_keeps_reconnecting_has_one_control_request_in_flight() {
+        let fx = enrolled_hobi("control-one-turn").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let agents = admission(&fx);
+        let lookups = Arc::new(HeldLookups::default());
+        let gate = Arc::new(FactsGate {
+            facts: Arc::clone(&lookups) as _,
+            breaker: Arc::default(),
+            bound: Duration::from_secs(10),
+        });
+        let transport = maknae_config::transport_from_section(None).unwrap();
+        let run = draining(
+            &fx,
+            &emit,
+            (door, gate),
+            agents.clone(),
+            (1, transport, Duration::MAX),
+            baseline_stub::serving(),
+        );
+        let mut clients = Vec::new();
+        let mut last = None;
+        for round in 0..3 {
+            lookups.armed.store(0, AtomicOrdering::SeqCst);
+            let mut client = knock.as_agent("hobi", HOBI_UID);
+            until("the newer session is seated", || {
+                let seats = agents.control.sessions.seated();
+                seats.len() == 1 && Some(seats[0].1) != last
+            })
+            .await;
+            last = agents.control.sessions.seated().first().map(|s| s.1);
+            lookups.armed.store(1, AtomicOrdering::SeqCst);
+            send_poll(&mut client).await;
+            if round == 0 {
+                until("the first poll's lookup is held", || {
+                    lookups.in_flight.load(AtomicOrdering::SeqCst) == 1
+                })
+                .await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            clients.push(client);
+        }
+        let peak = lookups.peak.load(AtomicOrdering::SeqCst);
+        lookups.released.store(true, AtomicOrdering::SeqCst);
+        assert_eq!(peak, 1, "one agent's control work runs one frame at a time");
+        let mut newest = clients.pop().unwrap();
+        assert_eq!(reply_on(&mut newest).await, Ok(Vec::new()));
+        drop(newest);
+        drop(clients);
+        until("every session has ended", || endings(&emit).len() == 3).await;
+        assert_eq!(
+            agents.control.sessions.entries(),
+            0,
+            "no seat outlives its sessions"
+        );
+        stop_listening(run).await;
+    }
+
+    /// Answers hobi's uid from `script` in order, then `then`.
+    struct Scripted(std::sync::Mutex<std::collections::VecDeque<u32>>, u32);
+
+    impl crate::enrollment::EnrollmentView for Scripted {
+        fn agent_uid(&self, id: &maknae_config::AgentId) -> Option<u32> {
+            let next = self.0.lock().unwrap().pop_front().unwrap_or(self.1);
+            (*id == hobi()).then_some(next)
+        }
+        fn agents(&self) -> Vec<(maknae_config::AgentId, u32)> {
+            vec![(hobi(), HOBI_UID)]
+        }
+        fn is_enrolled(&self, uid: u32) -> bool {
+            uid == HOBI_UID
+        }
+        fn contained(&self, _uid: u32) -> bool {
+            false
+        }
+        fn unresolved(&self, _uid: u32) -> bool {
+            false
+        }
+        fn board(&self, _agent: &maknae_config::AgentId) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unseated_session_serves_one_frame_even_when_its_poll_is_answered() {
+        let fx = enrolled_hobi("control-unseated-one-frame").await;
+        let emit = Arc::new(Recorder::default());
+        let (door, knock) = door();
+        let view = Arc::new(Scripted(
+            std::sync::Mutex::new([HOBI_UID, 2999].into_iter().collect()),
+            HOBI_UID,
+        ));
+        let agents = AgentAdmission {
+            view: Arc::clone(&view) as _,
+            ..admission(&fx)
+        };
+        let run = held_by_default(&fx, &emit, door, agents.clone());
+        let mut unseated = knock.as_agent("hobi", HOBI_UID);
+        assert_eq!(poll_on(&mut unseated).await, Ok(Vec::new()));
+        assert!(agents.control.sessions.seated().is_empty());
+        let _ = maknae_proto::write_frame(
+            &mut unseated,
+            FrameClass::Control,
+            &maknae_proto::encode_control_request(&maknae_proto::ControlRequest {
+                protocol_version: PROTOCOL_VERSION,
+                verb: maknae_proto::ControlVerb::NoticePoll {},
+            })
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            next_down(&mut unseated).await,
+            None,
+            "no second frame served"
+        );
+        stop_listening(run).await;
+        assert_eq!(polls_recorded(&emit), 1);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use maknae_proto::{
 };
 use maknae_security::{finalize, Authorizer, Decision};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::authz::{admission_facts, revalidate, DenyCause, Ending, Revalidation};
 use crate::blocking_guard::BlockingBreaker;
@@ -38,29 +38,55 @@ pub struct ControlBreakers {
     pub(crate) sessions: Arc<ControlSessions>,
 }
 
-/// One seat per agent: the session holding it, and the sender whose drop closes it.
+/// One seat per agent: the session holding it and the sender whose drop closes it, and the
+/// turn every live session of the agent, displaced or seated, takes to serve a frame.
 #[derive(Default)]
-pub struct ControlSessions(std::sync::Mutex<HashMap<AgentId, (u64, oneshot::Sender<()>)>>);
+pub struct ControlSessions(std::sync::Mutex<HashMap<AgentId, Seat>>);
+
+struct Seat {
+    holder: Option<(u64, oneshot::Sender<()>)>,
+    turn: Arc<Semaphore>,
+}
 
 impl ControlSessions {
-    // Each entry is inserted or removed whole, so a poisoned map is still consistent.
-    fn seats(&self) -> std::sync::MutexGuard<'_, HashMap<AgentId, (u64, oneshot::Sender<()>)>> {
+    // Each change is one insert, remove or field assignment, so a poisoned map is still consistent.
+    fn seats(&self) -> std::sync::MutexGuard<'_, HashMap<AgentId, Seat>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Seats `session_id` for `agent`; the session it displaces sees its receiver resolve.
-    fn seat(&self, agent: &AgentId, session_id: u64) -> oneshot::Receiver<()> {
+    /// Seats `session_id` for `agent`; the session it displaces sees its receiver resolve
+    /// and keeps sharing the agent's turn until it ends.
+    fn seat(&self, agent: &AgentId, session_id: u64) -> (oneshot::Receiver<()>, Arc<Semaphore>) {
         let (closer, closed) = oneshot::channel();
-        let displaced = self.seats().insert(agent.clone(), (session_id, closer));
+        let mut seats = self.seats();
+        let seat = seats.entry(agent.clone()).or_insert_with(|| Seat {
+            holder: None,
+            turn: Arc::new(Semaphore::new(1)),
+        });
+        let displaced = seat.holder.replace((session_id, closer));
+        let turn = Arc::clone(&seat.turn);
+        drop(seats);
         drop(displaced);
-        closed
+        (closed, turn)
     }
 
-    fn unseat(&self, agent: &AgentId, session_id: u64) {
+    // The entry outlives its holder while a displaced session still shares its turn.
+    fn unseat(&self, agent: &AgentId, session_id: u64, turn: Arc<Semaphore>) {
         let mut seats = self.seats();
-        if seats.get(agent).is_some_and(|(id, _)| *id == session_id) {
+        drop(turn);
+        let Some(seat) = seats.get_mut(agent) else {
+            return;
+        };
+        if seat
+            .holder
+            .as_ref()
+            .is_some_and(|(id, _)| *id == session_id)
+        {
+            seat.holder = None;
+        }
+        if seat.holder.is_none() && Arc::strong_count(&seat.turn) == 1 {
             seats.remove(agent);
         }
     }
@@ -70,10 +96,15 @@ impl ControlSessions {
         let mut seated: Vec<_> = self
             .seats()
             .iter()
-            .map(|(agent, (id, _))| (agent.clone(), *id))
+            .filter_map(|(agent, seat)| seat.holder.as_ref().map(|(id, _)| (agent.clone(), *id)))
             .collect();
         seated.sort();
         seated
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> usize {
+        self.seats().len()
     }
 }
 
@@ -464,8 +495,8 @@ where
 
 /// Holds an admitted control session until it ends: seats it as its agent's one session,
 /// releases the accept permit, then serves polls and rings until the peer leaves, a
-/// refusal, an idle wait of three read timeouts, the session's expiry, a newer session of
-/// the agent, the end of its enrollment, or the accept loop's stop or drain.
+/// refusal, its idle window, the session's expiry, a newer session of the agent, the end
+/// of its enrollment, or the accept loop's stop or drain.
 pub(crate) async fn hold<S, E, P>(
     mut stream: S,
     session: &SessionRecord,
@@ -506,11 +537,13 @@ pub(crate) async fn hold<S, E, P>(
     // Never seated, the session keeps its permit, displaces no one and serves one frame.
     let seats = &ctx.agents.control.sessions;
     let (_unseated, mut displaced) = oneshot::channel();
-    let seated = ctx.agents.view.agent_uid(agent) == Some(session.uid);
-    if seated {
-        displaced = seats.seat(agent, session.session_id);
+    let mut turn = None;
+    if ctx.agents.view.agent_uid(agent) == Some(session.uid) {
+        let (closed, shared) = seats.seat(agent, session.session_id);
+        (displaced, turn) = (closed, Some(shared));
         drop(lifeline.permit.take());
     }
+    let seated = turn.is_some();
     let (mut rd, mut wr) = tokio::io::split(stream);
     let phase = watch::channel(Phase::Open).0;
     let (frames_tx, frames_rx) = mpsc::channel::<Framed>(1);
@@ -521,16 +554,47 @@ pub(crate) async fn hold<S, E, P>(
         conduct(
             session,
             ctx,
-            (&mut lifeline, displaced, seated),
+            (&mut lifeline, displaced, turn.as_ref()),
             frames_rx,
             out_tx,
             &phase
         ),
-        write_frames(&mut wr, session, ctx, (out_rx, rings), (&phase, writing)),
+        write_frames(
+            &mut wr,
+            (session, seated),
+            ctx,
+            (out_rx, rings),
+            (&phase, writing)
+        ),
     );
     let mut stream = rd.unsplit(wr);
     close_bounded(&mut stream).await;
-    seats.unseat(agent, session.session_id);
+    if let Some(turn) = turn {
+        seats.unseat(agent, session.session_id, turn);
+    }
+}
+
+/// A seated session's visit lifetime is a routine end: the agent reconnects on a fresh
+/// handshake. A leaf that expires while seated stays a deny.
+fn seated_end(ending: Ending) -> Ending {
+    match ending {
+        Ending::Lifetime => Ending::Revisit,
+        Ending::Disconnect
+        | Ending::Idle
+        | Ending::Quiet
+        | Ending::Displaced
+        | Ending::Shutdown
+        | Ending::Revisit
+        | Ending::LeafExpired
+        | Ending::Denied(_) => ending,
+    }
+}
+
+fn end_as(seated: bool, ending: Ending) -> Ending {
+    match seated {
+        true => seated_end(ending),
+        false => ending,
+    }
 }
 
 async fn closed(phase: &mut watch::Receiver<Phase>, at: impl Fn(Phase) -> bool) {
@@ -572,7 +636,11 @@ async fn read_frames<R: AsyncRead + Unpin>(
 async fn conduct<E, P>(
     session: &SessionRecord,
     ctx: &ControlCtx<'_, E, P>,
-    (lifeline, displaced, seated): (&mut Lifeline, oneshot::Receiver<()>, bool),
+    (lifeline, displaced, turn): (
+        &mut Lifeline,
+        oneshot::Receiver<()>,
+        Option<&Arc<Semaphore>>,
+    ),
     mut frames: mpsc::Receiver<Framed>,
     out: mpsc::Sender<Outgoing>,
     phase: &watch::Sender<Phase>,
@@ -580,6 +648,7 @@ async fn conduct<E, P>(
     E: AuditEmit + Send + Sync,
     P: Authorizer + Send + Sync + 'static,
 {
+    let seated = turn.is_some();
     let mut watching = phase.subscribe();
     let read_timeout = Duration::from_millis(ctx.cfg.read_timeout_ms);
     let (idle, idled) = if seated {
@@ -593,22 +662,21 @@ async fn conduct<E, P>(
         .map(|at| tokio::time::Instant::from_std(at) + Duration::from_millis(1));
     let mut quiet = tokio::time::Instant::now() + idle;
     tokio::pin!(displaced);
+    let mut ends = Interrupts {
+        session,
+        seated,
+        lifeline,
+        displaced,
+        expires,
+    };
     let end = loop {
         tokio::select! {
             biased;
-            () = lifeline.ended() => {
-                session.end(Ending::Shutdown);
-                break Phase::Closed;
-            }
-            _ = &mut displaced => {
-                session.end(Ending::Displaced);
+            ending = ends.next() => {
+                session.end(ending);
                 break Phase::Closed;
             }
             () = closed(&mut watching, |p| p == Phase::Closed) => break Phase::Closed,
-            () = until(expires) => {
-                session.end(session.expiry().unwrap_or(Ending::Lifetime));
-                break Phase::Closed;
-            }
             () = tokio::time::sleep_until(quiet) => {
                 session.end(idled);
                 break Phase::Closed;
@@ -616,6 +684,17 @@ async fn conduct<E, P>(
             framed = frames.recv() => match framed {
                 Some(Ok(Some((class, body)))) => {
                     quiet = tokio::time::Instant::now() + idle;
+                    let _turn = match turn {
+                        None => None,
+                        Some(turn) => tokio::select! {
+                            biased;
+                            ending = ends.next() => {
+                                session.end(ending);
+                                break Phase::Closed;
+                            }
+                            taken = Arc::clone(turn).acquire_owned() => taken.ok(),
+                        },
+                    };
                     if serve_control(session, (class, &body), ctx, &out).await == Flow::End || !seated {
                         break Phase::Finishing;
                     }
@@ -639,6 +718,28 @@ async fn conduct<E, P>(
         }
         moves
     });
+}
+
+/// What ends a held session from outside its frames, in precedence order.
+struct Interrupts<'a, D> {
+    session: &'a SessionRecord,
+    seated: bool,
+    lifeline: &'a mut Lifeline,
+    displaced: D,
+    expires: Option<tokio::time::Instant>,
+}
+
+impl<D: std::future::Future + Unpin> Interrupts<'_, D> {
+    async fn next(&mut self) -> Ending {
+        tokio::select! {
+            biased;
+            () = self.lifeline.ended() => Ending::Shutdown,
+            _ = &mut self.displaced => Ending::Displaced,
+            () = until(self.expires) => {
+                end_as(self.seated, self.session.expiry().unwrap_or(Ending::Lifetime))
+            }
+        }
+    }
 }
 
 async fn until(at: Option<tokio::time::Instant>) {
@@ -695,7 +796,7 @@ async fn read_failed<E: AuditEmit + Send + Sync, P>(
 /// reply and only to a session still seated on its agent.
 async fn write_frames<W, E, P>(
     w: &mut W,
-    session: &SessionRecord,
+    (session, seated): (&SessionRecord, bool),
     ctx: &ControlCtx<'_, E, P>,
     (mut out, mut rings): (mpsc::Receiver<Outgoing>, watch::Receiver<u64>),
     (phase, mut ends): (&watch::Sender<Phase>, Lifeline),
@@ -708,13 +809,13 @@ async fn write_frames<W, E, P>(
     let mut ring = false;
     loop {
         if std::mem::take(&mut ring) {
-            let seated = tokio::select! {
+            let still = tokio::select! {
                 biased;
                 () = halted(&mut watching, |p| p == Phase::Closed, &mut ends) => break,
-                seated = seated_on(session, ctx.gate, ctx.agents) => seated,
+                still = seated_on(session, ctx.gate, ctx.agents) => still,
             };
-            if let Err((_, ending)) = seated {
-                session.end(ending);
+            if let Err((_, ending)) = still {
+                session.end(end_as(seated, ending));
                 break;
             }
             let written = tokio::select! {
