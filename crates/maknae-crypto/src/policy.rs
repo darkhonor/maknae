@@ -17,6 +17,19 @@ pub fn policy() -> Result<&'static Resolved, CryptoError> {
         .map_err(|e| *e)
 }
 
+/// The `cnsa2` profile with strict peer-certificate matching, for the control plane (#772).
+pub fn control_policy() -> Result<&'static Resolved, CryptoError> {
+    static POLICY: OnceLock<Result<Resolved, CryptoError>> = OnceLock::new();
+    POLICY
+        .get_or_init(|| {
+            let mut options = Options::default();
+            options.peer_certificates_match_profile = true;
+            crypto_profile_awslc4::resolve(Profile::Cnsa2, options)
+        })
+        .as_ref()
+        .map_err(|e| *e)
+}
+
 /// The `preferred` profile's families outside TLS, admitted once.
 pub fn admitted() -> &'static Admitted {
     static ADMITTED: OnceLock<Admitted> = OnceLock::new();
@@ -119,6 +132,49 @@ mod tests {
         assert_eq!(r.profile, Profile::Preferred);
         assert_eq!(r.options, Options::default());
         assert!(r.excluded.is_empty(), "{:?}", r.excluded);
+    }
+
+    #[test]
+    fn control_policy_is_cnsa2_with_the_chain_rule() {
+        let r = control_policy().unwrap();
+        assert_eq!(r.profile, Profile::Cnsa2);
+        assert!(r.options.peer_certificates_match_profile);
+        assert!(r.tls.peer_certificate_rule.is_some());
+        assert_eq!(r.tls.versions, vec![crate::TlsVersion::Tls13]);
+        assert_eq!(
+            r.tls.cipher_suites,
+            vec![crate::CipherSuite::Tls13Aes256GcmSha384]
+        );
+        assert_eq!(r.tls.kx_groups, vec![crate::KxGroup::MlKem1024]);
+        assert_eq!(
+            r.tls.signature_schemes,
+            vec![crate::TlsSignatureScheme::MlDsa87]
+        );
+    }
+
+    #[test]
+    fn control_policy_refuses_the_non_strict_builders() {
+        let p = &control_policy().unwrap().tls;
+        assert!(matches!(
+            tls::client_builder(p),
+            Err(CryptoError::Tls(TlsError::StrictBuilderRequired { .. }))
+        ));
+        assert!(matches!(
+            tls::server_builder(p),
+            Err(CryptoError::Tls(TlsError::StrictBuilderRequired { .. }))
+        ));
+    }
+
+    #[test]
+    fn the_process_default_is_still_preferred() {
+        control_policy().unwrap();
+        init().unwrap();
+        assert_eq!(assert_fips_provider(), Ok(()));
+        let installed = CryptoProvider::get_default().unwrap();
+        assert_eq!(
+            installed.cipher_suites.len(),
+            policy().unwrap().tls.cipher_suites.len()
+        );
     }
 
     #[test]

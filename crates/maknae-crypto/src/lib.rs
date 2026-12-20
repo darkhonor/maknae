@@ -16,4 +16,6 @@ pub use crypto_profile_awslc4::{
 pub mod plane_key;
 mod policy;
 
-pub use policy::{admitted, assert_fips_provider, init, policy, sha256, sha256_hasher};
+pub use policy::{
+    admitted, assert_fips_provider, control_policy, init, policy, sha256, sha256_hasher,
+};
