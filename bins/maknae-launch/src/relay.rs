@@ -334,31 +334,62 @@ mod tests {
         panic!("each stopped relay's port still answered: {answered:?}");
     }
 
+    const TCP_RELAY: &str = "MAKNAE_TEST_RELAY_TCP";
+
+    /// The relay the SIGTERM test starts as a child of its own, so the signal reaches no other
+    /// test.
+    #[test]
+    fn a_tcp_relay_child() {
+        let Ok(addrs) = std::env::var(TCP_RELAY) else {
+            return;
+        };
+        let (listen, upstream) = addrs.split_once(' ').unwrap();
+        let args = RelayArgs {
+            listen: Listen::Tcp(listen.parse().unwrap()),
+            upstream: upstream.parse().unwrap(),
+            cgroup: Some("/maknae-808/relay".into()),
+        };
+        assert_eq!(run(args, |_| Ok(())), Ok(()));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_relay_ends_on_sigterm() {
         let (up, _) = reverser().await;
         let free = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let listen = v4(free.local_addr().unwrap());
         drop(free);
-        let args = RelayArgs {
-            listen: Listen::Tcp(listen),
-            upstream: up,
-            cgroup: Some("/maknae-808/relay".into()),
-        };
-        let served = std::thread::spawn(move || run(args, |_| Ok(())));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "relay::tests::a_tcp_relay_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(TCP_RELAY, format!("{listen} {up}"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         let deadline = tokio::time::Instant::now() + WAIT;
         while TcpStream::connect(listen).await.is_err() {
             assert!(tokio::time::Instant::now() < deadline, "the relay listens");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(round_trip(listen, b"ab").await, b"ba");
-        rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM)
-            .unwrap();
-        let ended = tokio::task::spawn_blocking(move || served.join().unwrap());
-        assert_eq!(
-            tokio::time::timeout(WAIT, ended).await.unwrap().unwrap(),
-            Ok(())
-        );
+        let pid = rustix::process::Pid::from_child(&child);
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+        let deadline = tokio::time::Instant::now() + WAIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if tokio::time::Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("SIGTERM did not end the relay");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(status.success(), "{status:?}");
         assert!(TcpStream::connect(listen).await.is_err());
     }
 

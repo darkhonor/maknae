@@ -321,6 +321,8 @@ files = [
   # another's, or lets a flood of uids grow it without bound.
   "crates/maknae-launch-gate/src/throttle.rs",
   "crates/maknae-launch-gate/src/credential_frame.rs",
+  # #874: a member's exit status; a defect fails every stopped unit or exits 0 on a refusal.
+  "crates/maknae-launch-gate/src/exit.rs",
   # #767: what the model is given of a launch's output, and the screen over it; a wrong arm
   # releases output that holds a delivered credential.
   "crates/maknae-launch-gate/src/shape.rs",
@@ -1949,18 +1951,11 @@ path = "bins/maknae-proxy/src/policy.rs"
 anchor = "return refuse(StatusCode::BAD_REQUEST, \"unsupported request kind\");"
 why = "#566: method_of returns None only for a RequestKind beyond Tunnel and Forward; the engine's RequestKind is #[non_exhaustive] with only those two, so no such request can be built outside the engine. A future kind is refused 400 before any frame is sent; method_of's two real arms are pinned by a_tunnel_is_connect_and_a_forward_is_forward"
 
-# #806: maknae-launch's main and start.rs. The binary's refusal path is run by the_binary_refuses_without_its_directories;
-# what follows parse_args reads root-owned files under /etc/maknae, tmpfs and /proc/swaps.
-[[exception]]
-path = "bins/maknae-launch/src/main.rs"
-anchor = "Ok(()) => ExitCode::SUCCESS,"
-why = "run returns Ok only when the helper has served and gone idle, which needs the root-owned /etc/maknae a test cannot create; every check run makes before that is reached through boot.rs and serve.rs, which are T1 and tested"
-
 [[exception]]
 path = "bins/maknae-launch/src/ordered.rs"
 anchor = "pub fn serve_from_systemd("
-end_anchor = "then_retire(served, retired).await"
-why = "#874: a member serving the kernel's orders under systemd, the one entry point the rootful runner and a rootless agent's helper share: maknaed's passwd entry, the CA pin, the sockets systemd passes and the member's leaf minted from Vault are the host's. Each decision it feeds is made and tested elsewhere: kernel_only, host_uid, control_trust, inherited, order_server, order_listener, serve, stopped (SIGTERM or SIGINT ends the work) and then_retire (the leaf is retired on every path after login, a signal's included) in this file, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; serve_from_systemd only reads and passes values"
+end_anchor = "ended(then_retire(served, retired).await, &say)"
+why = "#874: a member serving the kernel's orders under systemd, the one entry point the rootful runner and a rootless agent's helper share: maknaed's passwd entry, the CA pin, the sockets systemd passes and the member's leaf minted from Vault are the host's. Each decision it feeds is made and tested elsewhere: kernel_only, host_uid, control_trust, inherited, order_server, order_listener, serve, stopped (SIGTERM or SIGINT ends the work) and then_retire (the leaf is retired on every path after login, a signal's included) and ended (a stop by signal is a clean end) in this file, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; serve_from_systemd only reads and passes values"
 
 [[exception]]
 path = "bins/maknae-launch/src/relay.rs"
@@ -1986,7 +1981,7 @@ why = "host_config succeeds only on a host whose maknaed configuration is root-o
 [[exception]]
 path = "bins/maknae-tool-run/src/run.rs"
 anchor = "return Err(RuntimeRefusal::RunnerNotRoot.to_string());"
-end_anchor = "Err(served)"
+end_anchor = "maknae_launch::ordered::serve_from_systemd(&runtime, member, client)"
 why = "the production assembly, reached only as root under systemd with a live Vault: launch.yaml, the CA pin and maknaed's configuration are root-owned host files, the member's leaf is minted from Vault, and SELinux, the unit's own cgroup, the host's Podman, the passwd entries and the sockets systemd passes are the host's. Each decision it feeds is made and tested elsewhere: the root refusal by the_runner_refuses_to_start_unless_it_is_root, prepare, trust_bundle, proxy_uid, held_store, socket_label and targets in this file, serve_from_systemd in maknae-launch's ordered.rs, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; start only reads and passes values"
 
 [[exception]]

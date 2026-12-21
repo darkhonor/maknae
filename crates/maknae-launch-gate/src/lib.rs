@@ -4,6 +4,7 @@
 //! end share one definition of it.
 pub mod accept;
 pub mod credential_frame;
+pub mod exit;
 mod gate;
 pub mod held;
 pub mod ordered;

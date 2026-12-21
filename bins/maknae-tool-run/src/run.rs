@@ -590,21 +590,18 @@ pub fn rootful_only(site: &LaunchFile, file: &Path) -> Result<(), String> {
 }
 
 /// Reads what the runner trusts, checks the host and serves its sockets until one fails.
-pub fn main(
-    args: impl IntoIterator<Item = String>,
-    etc: &Path,
-) -> Result<std::convert::Infallible, String> {
+pub fn main(args: impl IntoIterator<Item = String>, etc: &Path) -> Result<(), String> {
     let audience = crate::parse_args(args)?;
     let (trust, document) = crate::trust::host_config(etc)?;
     start(audience, trust, document)
 }
 
-/// Runs the runner for `audience` until one of its sockets fails.
+/// Runs the runner for `audience` until one of its sockets fails or a signal stops it.
 pub fn start(
     audience: Audience,
     trust: HostTrust,
     document: maknae_config::Document,
-) -> Result<std::convert::Infallible, String> {
+) -> Result<(), String> {
     use maknae_launch::podman::exec::{HostExec, HostProc};
     use maknae_launch::podman::render::CONFINE_BINARY;
     use maknae_launch::podman::runtime::{CATATONIT, REGISTRY_DROP_INS, SITE_KEYS_FROM};
@@ -705,15 +702,15 @@ pub fn start(
         trust_domain: &trust.trust_domain,
         tick: Arc::new(move || gates.tick()),
     };
-    let served = maknae_launch::ordered::serve_from_systemd(&runtime, member, || {
+    let client = || {
         maknae_vault::PlaneClient::for_member(
             &document,
             &trust.ca_dir,
             maknae_vault::Member::Runner(audience.member()),
         )
         .map_err(|e| e.to_string())
-    })?;
-    Err(served)
+    };
+    maknae_launch::ordered::serve_from_systemd(&runtime, member, client)
 }
 
 /// The held-output store under the audience's state root, private to the runner.
@@ -1792,9 +1789,9 @@ mod tests {
     #[test]
     fn start_refuses_bad_arguments_and_an_untrusted_configuration() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let Err(usage) = main(args(&["--audience"]), dir.path());
+        let usage = main(args(&["--audience"]), dir.path()).unwrap_err();
         assert!(usage.starts_with("usage:"), "{usage}");
-        let Err(untrusted) = main(args(&["--audience", "agents"]), dir.path());
+        let untrusted = main(args(&["--audience", "agents"]), dir.path()).unwrap_err();
         assert!(
             untrusted.contains("the host configuration in"),
             "{untrusted}"

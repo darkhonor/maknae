@@ -1,4 +1,5 @@
 #![cfg(test)]
+#![allow(clippy::disallowed_methods)]
 use super::*;
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen::{self, PKCS_ML_DSA_87};
@@ -374,27 +375,102 @@ async fn the_leaf_is_retired_whatever_the_work_returns() {
     }
 }
 
-#[tokio::test]
-async fn a_sigterm_or_sigint_ends_the_work_and_the_leaf_is_retired() {
-    use rustix::process::{getpid, kill_process, Signal};
-    for signal in [Signal::TERM, Signal::INT] {
+const SIGNALLED_CHILD: &str = "MAKNAE_TEST_SIGNALLED_MEMBER";
+
+/// A member's stop and retire, run as a child of the test below so its signal reaches no other
+/// test.
+#[test]
+fn a_signalled_member_child() {
+    if std::env::var_os(SIGNALLED_CHILD).is_none() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
         let stop = stopped().unwrap();
-        let retired = std::sync::atomic::AtomicBool::new(false);
-        kill_process(getpid(), signal).unwrap();
+        println!("sentinel-874-ready");
         let work = async {
             Ok(tokio::select! {
-                () = std::future::pending::<()>() => "served",
-                () = stop => "stopped",
+                () = tokio::time::sleep(Duration::from_secs(30)) => Served::Ended("no signal came".into()),
+                () = stop => Served::Stopped,
             })
         };
-        let retire = async { retired.store(true, std::sync::atomic::Ordering::SeqCst) };
-        let got = tokio::time::timeout(Duration::from_secs(5), then_retire(work, retire)).await;
-        assert_eq!(got, Ok(Ok("stopped")), "{signal:?}");
+        let said: Say = Arc::new(|line: &str| println!("{line}"));
+        let retire = async { println!("retired") };
+        assert_eq!(ended(then_retire(work, retire).await, &said), Ok(()));
+    });
+}
+
+#[test]
+fn a_sigterm_or_sigint_stops_the_member_cleanly_and_its_leaf_is_retired() {
+    use rustix::process::{kill_process, Pid, Signal};
+    use std::io::BufRead;
+    for signal in [Signal::TERM, Signal::INT] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ordered::tests::a_signalled_member_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SIGNALLED_CHILD, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.ends_with("sentinel-874-ready\n") {
+            line.clear();
+            assert_ne!(
+                out.read_line(&mut line).unwrap(),
+                0,
+                "the child never got ready"
+            );
+        }
+        kill_process(Pid::from_child(&child), signal).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("{signal:?} did not stop the member");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
+        assert!(status.success(), "{signal:?}: {status:?}\n{rest}");
         assert!(
-            retired.load(std::sync::atomic::Ordering::SeqCst),
-            "{signal:?}"
+            rest.contains("retired\nstopped by SIGTERM or SIGINT; the leaf is retired\n"),
+            "{signal:?}: {rest}"
         );
     }
+}
+
+#[test]
+fn a_stop_is_a_clean_end_and_any_other_end_the_refusal() {
+    let said: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let into = Arc::clone(&said);
+    let say: Say = Arc::new(move |line: &str| into.lock().unwrap().push(line.to_owned()));
+    assert_eq!(ended(Ok(Served::Stopped), &say), Ok(()));
+    assert_eq!(
+        *said.lock().unwrap(),
+        ["stopped by SIGTERM or SIGINT; the leaf is retired"]
+    );
+    assert_eq!(
+        ended(Ok(Served::Ended("sentinel-874-lapsed".into())), &say),
+        Err("sentinel-874-lapsed".into())
+    );
+    assert_eq!(
+        ended(Err("sentinel-874-refused".into()), &say),
+        Err("sentinel-874-refused".into())
+    );
+    assert_eq!(said.lock().unwrap().len(), 1);
 }
 
 #[test]

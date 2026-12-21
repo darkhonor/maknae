@@ -165,10 +165,9 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
             trust_domain: &login.trust_domain,
             tick: Arc::new(move || gate.tick()),
         };
-        let served = ordered::serve_from_systemd(&runtime, member, || {
+        return ordered::serve_from_systemd(&runtime, member, || {
             maknae_vault::PlaneClient::for_helper(&login).map_err(|e| e.to_string())
         });
-        return Err(served.unwrap_or_else(|why| why));
     };
     let idle = dirs.idle;
     let served = runtime.block_on(async move {

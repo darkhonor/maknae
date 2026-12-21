@@ -21,4 +21,4 @@ PrivateTmp=yes
 NoNewPrivileges=yes
 LimitCORE=0
 Restart=always
-TimeoutStopSec=30
+TimeoutStopSec=75

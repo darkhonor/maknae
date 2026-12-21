@@ -8,11 +8,9 @@ fn main() -> ExitCode {
     let started: Result<(), String> = Err("tool execution is not built on macOS (#478)".into());
     #[cfg(target_os = "linux")]
     let started = maknae_launch::start::dispatch(std::env::args());
-    match started {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("maknae-launch: refusing to start: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    ExitCode::from(maknae_launch_gate::exit::status(
+        "maknae-launch",
+        started,
+        &mut std::io::stderr(),
+    ))
 }

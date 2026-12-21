@@ -85,17 +85,19 @@ pub struct Member<'a> {
 }
 
 /// A member under systemd: admits `maknaed` alone on the two sockets its unit passes, mints its
-/// leaf with `client` and serves until a socket or the leaf's supervisor fails.
+/// leaf with `client` and serves until a socket or the leaf's supervisor fails, or a signal stops
+/// it.
 pub fn serve_from_systemd(
     runtime: &tokio::runtime::Runtime,
     member: Member<'_>,
     client: impl FnOnce() -> Result<PlaneClient, String>,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let kernel = kernel_only(host_uid)?;
     let control = control_trust(member.ca_dir)?;
     let names = std::env::var("LISTEN_FDNAMES").ok();
     let mut fds = listenfd::ListenFd::from_env();
     let (order, relay) = inherited(names.as_deref(), |n| fds.take_unix_listener(n))?;
+    let say = Arc::clone(&member.say);
     let server = order_server(member.orders, kernel, member.held, member.say);
     let (trust_domain, tick) = (member.trust_domain, member.tick);
     runtime.block_on(async move {
@@ -115,12 +117,12 @@ pub fn serve_from_systemd(
             crate::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
                 .map_err(|e| format!("systemd cannot be told the order socket is served: {e}"))?;
             Ok(tokio::select! {
-                why = serve(server, order, relay, tick) => why,
-                ended = supervisor => match ended {
+                why = serve(server, order, relay, tick) => Served::Ended(why),
+                ended = supervisor => Served::Ended(match ended {
                     Ok(e) => format!("the member's Vault identity lapsed: {e}"),
                     Err(e) => format!("the member's Vault supervisor ended: {e}"),
-                },
-                () = stop => "stopped by SIGTERM or SIGINT".to_string(),
+                }),
+                () = stop => Served::Stopped,
             })
         };
         let retired = async {
@@ -133,8 +135,26 @@ pub fn serve_from_systemd(
             }
             let _ = client.shutdown().await;
         };
-        then_retire(served, retired).await
+        ended(then_retire(served, retired).await, &say)
     })
+}
+
+/// How a member's serving ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Served {
+    Stopped,
+    Ended(String),
+}
+
+/// A stop by signal is a clean end, journalled; anything else is the refusal the member exits on.
+pub fn ended(served: Result<Served, String>, say: &Say) -> Result<(), String> {
+    match served {
+        Ok(Served::Stopped) => {
+            say("stopped by SIGTERM or SIGINT; the leaf is retired");
+            Ok(())
+        }
+        Ok(Served::Ended(why)) | Err(why) => Err(why),
+    }
 }
 
 /// Resolves at the first SIGTERM or SIGINT, both taken from the moment it is called.
