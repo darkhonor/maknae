@@ -157,8 +157,8 @@ pub struct OrderServer {
     tickets: Mutex<BTreeMap<InvocationId, Pending>>,
     tickets_set: watch::Sender<()>,
     serial: std::sync::atomic::AtomicU64,
-    refused_orders: std::sync::atomic::AtomicU64,
-    refused_relays: std::sync::atomic::AtomicU64,
+    refused_orders: crate::throttle::PerUid,
+    refused_relays: crate::throttle::PerUid,
     #[cfg(test)]
     hooks: Hooks,
 }
@@ -295,8 +295,8 @@ impl OrderServer {
             tickets: Mutex::default(),
             tickets_set: watch::channel(()).0,
             serial: std::sync::atomic::AtomicU64::new(0),
-            refused_orders: std::sync::atomic::AtomicU64::new(0),
-            refused_relays: std::sync::atomic::AtomicU64::new(0),
+            refused_orders: crate::throttle::PerUid::default(),
+            refused_relays: crate::throttle::PerUid::default(),
             #[cfg(test)]
             hooks: Mutex::default(),
         })
@@ -390,15 +390,13 @@ impl OrderServer {
     /// The relay socket: a peer that is not the kernel, or an attach that does not present a
     /// pending ticket, is closed and nothing of it is used.
     pub async fn relay(self: &Arc<Self>, stream: UnixStream) {
-        let admitted = (self.relay_peer)(&stream)
+        let peer = (self.relay_peer)(&stream);
+        let uid = peer.as_ref().ok().map(|(creds, _)| creds.uid);
+        let admitted = peer
             .map_err(|_| maknae_vault::RejectReason::PeerCredCapture)
             .and_then(|(creds, context)| self.kernel.admit_local(&creds, context.as_deref()));
         if let Err(why) = admitted {
-            self.refused(
-                &self.refused_relays,
-                "relay connections",
-                &format!(": {why:?}"),
-            );
+            self.refused(&self.refused_relays, "relay connections refused", uid, why);
             return;
         }
         let mut stream = stream;
@@ -420,15 +418,24 @@ impl OrderServer {
     }
 
     fn refused_order(&self, uid: u32, why: maknae_vault::RejectReason) {
-        let why = format!(" from uid {uid}: {why:?}");
-        self.refused(&self.refused_orders, "order connections", &why);
+        self.refused(
+            &self.refused_orders,
+            "order connections refused",
+            Some(uid),
+            why,
+        );
     }
 
-    /// Counts a refused connection and journals the count at each power of two.
-    fn refused(&self, count: &std::sync::atomic::AtomicU64, what: &str, why: &str) {
-        let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n.is_power_of_two() {
-            (self.say)(&format!("{n} {what} refused; the latest{why}"));
+    fn refused(
+        &self,
+        counts: &crate::throttle::PerUid,
+        what: &str,
+        uid: Option<u32>,
+        why: maknae_vault::RejectReason,
+    ) {
+        if let Some(tally) = counts.count(uid) {
+            let line = crate::throttle::line(tally, what, uid);
+            (self.say)(&format!("{line}; the latest: {why:?}"));
         }
     }
 

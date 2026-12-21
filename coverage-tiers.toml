@@ -317,6 +317,9 @@ files = [
   "crates/maknae-launch-gate/src/ordered.rs",
   "crates/maknae-launch-gate/src/accept.rs",
   "crates/maknae-launch-gate/src/held.rs",
+  # #874: the per-uid refusal throttle; a defect hides one uid's first refusal behind
+  # another's, or lets a flood of uids grow it without bound.
+  "crates/maknae-launch-gate/src/throttle.rs",
   "crates/maknae-launch-gate/src/credential_frame.rs",
   # #767: what the model is given of a launch's output, and the screen over it; a wrong arm
   # releases output that holds a delivered credential.

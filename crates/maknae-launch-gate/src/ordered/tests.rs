@@ -11,7 +11,7 @@ use maknae_proto::WireAttr;
 use maknae_vault::agent_enroll::AgentId;
 use maknae_vault::test_pki::TestCa;
 use maknae_vault::{Audience, ControlTrust, Plane, PlaneConnector, SanRule, ServerIdentity};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 const TD: &str = "d";
 const WITHIN: Duration = Duration::from_millis(600);
@@ -131,7 +131,7 @@ struct Options {
     kernel: KernelOnly,
     script: Script,
     refuse: Option<LaunchRefusalCode>,
-    relay_uid: Option<u32>,
+    relay_uid: Option<Arc<AtomicU32>>,
     within: Duration,
 }
 
@@ -201,7 +201,7 @@ async fn harness(o: Options) -> H {
         Some(uid) => Arc::new(move |_: &UnixStream| {
             Ok((
                 PeerCreds {
-                    uid,
+                    uid: uid.load(Ordering::SeqCst),
                     gid: None,
                     pid: None,
                 },
@@ -483,7 +483,7 @@ async fn the_runner_admits_only_the_kernel() {
             }
         }
     }
-    let latest = format!("order connections refused; the latest from uid {}: ", me());
+    let latest = format!("order connections refused from uid {}; the latest: ", me());
     h.until(|h| {
         h.said()
             .iter()
@@ -515,6 +515,29 @@ async fn the_runner_admits_only_the_kernel() {
     }
 }
 
+#[tokio::test]
+async fn one_uids_refusals_never_hide_anothers_first() {
+    let uid = Arc::new(AtomicU32::new(me() + 1));
+    let h = harness(Options {
+        relay_uid: Some(Arc::clone(&uid)),
+        ..Options::default()
+    })
+    .await;
+    let id = InvocationId([0x44; 16]);
+    for _ in 0..5 {
+        let mut relay = h.attach(id, ticket(1)).await;
+        assert!(closed(&mut relay).await);
+    }
+    uid.store(me() + 2, Ordering::SeqCst);
+    let mut relay = h.attach(id, ticket(1)).await;
+    assert!(closed(&mut relay).await);
+    let first = format!(
+        "1 relay connections refused from uid {}; the latest: NotTheKernel",
+        me() + 2
+    );
+    h.until(|h| h.said().contains(&first)).await;
+}
+
 /// The count a throttled refusal line leads with, when the rest of it starts with `latest`.
 fn count_of(line: &str, latest: &str) -> Option<String> {
     let (n, rest) = line.split_once(' ')?;
@@ -536,7 +559,7 @@ async fn a_relay_attach_with_a_wrong_ticket_is_refused() {
     assert!(closed(&mut elsewhere).await);
 
     let h = harness(Options {
-        relay_uid: Some(me() + 1),
+        relay_uid: Some(Arc::new(AtomicU32::new(me() + 1))),
         ..Options::default()
     })
     .await;
@@ -554,13 +577,16 @@ async fn a_relay_attach_with_a_wrong_ticket_is_refused() {
         let mut relay = h.attach(id, ticket(1)).await;
         assert!(closed(&mut relay).await);
     }
-    let latest = "relay connections refused; the latest: NotTheKernel";
+    let latest = format!(
+        "relay connections refused from uid {}; the latest: NotTheKernel",
+        me() + 1
+    );
     h.until(|h| h.said().iter().any(|l| *l == format!("4 {latest}")))
         .await;
     let counted: Vec<String> = h
         .said()
         .iter()
-        .filter_map(|l| count_of(l, latest))
+        .filter_map(|l| count_of(l, &latest))
         .collect();
     assert_eq!(counted, ["1", "2", "4"]);
 }

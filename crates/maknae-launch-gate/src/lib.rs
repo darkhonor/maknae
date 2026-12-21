@@ -12,6 +12,7 @@ pub mod report;
 pub mod shape;
 #[cfg(any(test, feature = "test-support"))]
 pub mod suite;
+pub mod throttle;
 
 pub use gate::{
     invocation_of, Admitted, Clock, Cut, CutHandle, Gate, GateError, NotDurable, Refusal,

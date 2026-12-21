@@ -421,6 +421,7 @@ pub(crate) struct ProxyChannel<P> {
     dropped_at_stop: AtomicUsize,
     set_aside: AtomicU64,
     challenged: AtomicU64,
+    challenge_lines: maknae_launch_gate::throttle::PerUid,
     decide_timeout: Duration,
     deciding: Arc<tokio::sync::Mutex<BlockingBreaker>>,
 }
@@ -441,6 +442,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
             dropped_at_stop: AtomicUsize::new(0),
             set_aside: AtomicU64::new(0),
             challenged: AtomicU64::new(0),
+            challenge_lines: maknae_launch_gate::throttle::PerUid::default(),
             decide_timeout,
             deciding: Arc::default(),
         }
@@ -467,17 +469,19 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
 
     /// Records nothing: an unresolved identity names no invocation, and any local uid can send
     /// one. The count is journaled at each power of two.
-    fn challenge(&self) -> Answered {
-        if let Some(line) = self.count_challenge() {
+    fn challenge(&self, peer_uid: Option<u32>) -> Answered {
+        if let Some(line) = self.count_challenge(peer_uid) {
             eprintln!("{line}");
         }
         Answered::bare(ProxyReply::Challenge)
     }
 
-    fn count_challenge(&self) -> Option<String> {
-        let n = self.challenged.fetch_add(1, Ordering::Relaxed) + 1;
-        n.is_power_of_two()
-            .then(|| format!("maknaed: proxy: {n} unresolved identities challenged"))
+    fn count_challenge(&self, peer_uid: Option<u32>) -> Option<String> {
+        self.challenged.fetch_add(1, Ordering::Relaxed);
+        let tally = self.challenge_lines.count(peer_uid)?;
+        let what = "unresolved identities challenged";
+        let line = maknae_launch_gate::throttle::line(tally, what, peer_uid);
+        Some(format!("maknaed: proxy: {line}"))
     }
 
     pub(crate) async fn answer(&self, frame: ProxyFrame, now: SystemTime) -> Answered {
@@ -562,7 +566,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ProxyChannel<P> {
         now: SystemTime,
     ) -> Answered {
         let Some(grant) = self.identities.resolve(&identity, now) else {
-            return self.challenge();
+            return self.challenge(peer_uid);
         };
         drop(identity);
         let peer = peer_of(peer_uid, grant.run_as_uid);
@@ -2730,16 +2734,21 @@ mod tests {
     }
 
     #[test]
-    fn the_challenge_count_is_journaled_at_each_power_of_two() {
+    fn the_challenge_count_is_journaled_at_each_power_of_its_uids_count() {
         let (_, channel) = stub(&["audit"], Duration::from_secs(5));
-        let lines: Vec<Option<String>> = (0..5).map(|_| channel.count_challenge()).collect();
-        let line = |n: u64| {
+        let lines: Vec<Option<String>> = (0..5).map(|_| channel.count_challenge(Some(7))).collect();
+        let line = |n: u64, uid: &str| {
             Some(format!(
-                "maknaed: proxy: {n} unresolved identities challenged"
+                "maknaed: proxy: {n} unresolved identities challenged from uid {uid}"
             ))
         };
-        assert_eq!(lines, [line(1), line(2), None, line(4), None]);
-        assert_eq!(channel.challenged(), 5);
+        assert_eq!(
+            lines,
+            [line(1, "7"), line(2, "7"), None, line(4, "7"), None]
+        );
+        assert_eq!(channel.count_challenge(Some(8)), line(1, "8"));
+        assert_eq!(channel.count_challenge(None), line(1, "unknown"));
+        assert_eq!(channel.challenged(), 7);
     }
 
     #[test]

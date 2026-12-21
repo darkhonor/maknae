@@ -2128,7 +2128,7 @@ mod ordered_874 {
             }
         }
         open.journalled(&format!(
-            "1 order connections refused; the latest from uid {me}: "
+            "1 order connections refused from uid {me}; the latest: "
         ))
         .await;
         assert_eq!(open.scripted.starts(), 0);
@@ -2143,13 +2143,14 @@ mod ordered_874 {
         let said = h.said();
         assert!(
             said.iter().any(|l| l.starts_with(&format!(
-                "1 order connections refused; the latest from uid {me}: "
+                "1 order connections refused from uid {me}; the latest: "
             ))),
             "{said:?}"
         );
         assert!(
-            said.iter()
-                .any(|l| l.starts_with("1 relay connections refused; the latest: ")),
+            said.iter().any(|l| l.starts_with(&format!(
+                "1 relay connections refused from uid {me}; the latest: "
+            ))),
             "{said:?}"
         );
     }

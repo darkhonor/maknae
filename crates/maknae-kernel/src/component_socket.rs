@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use maknae_audit_append::{AuditEmit, AuditError, LaunchReportAudit, SessionIds};
+use maknae_launch_gate::throttle::{self, PerUid};
 use maknae_proto::component::{
     ComponentEvent, ComponentReply, ComponentReport, NotStartedCause, Resource,
 };
@@ -202,7 +203,8 @@ pub(crate) struct ComponentChannel<P> {
     ledger: Arc<LaunchLedger>,
     seen: Mutex<Seen>,
     repeats: AtomicU64,
-    refused: AtomicU64,
+    repeat_lines: PerUid,
+    refused: PerUid,
     decide_timeout: Duration,
     deciding: Arc<tokio::sync::Mutex<BlockingBreaker>>,
 }
@@ -218,7 +220,8 @@ impl<P: DecidesPinned + Send + Sync + 'static> ComponentChannel<P> {
             ledger,
             seen: Mutex::default(),
             repeats: AtomicU64::new(0),
-            refused: AtomicU64::new(0),
+            repeat_lines: PerUid::default(),
+            refused: PerUid::default(),
             decide_timeout,
             deciding: Arc::default(),
         }
@@ -228,18 +231,19 @@ impl<P: DecidesPinned + Send + Sync + 'static> ComponentChannel<P> {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Counts a repeat and returns its journal line at each power of two.
-    fn count_repeat(&self) -> Option<String> {
-        let n = self.repeats.fetch_add(1, Ordering::Relaxed) + 1;
-        n.is_power_of_two()
-            .then(|| format!("maknaed: component: {n} repeated reports dropped"))
+    /// Counts `uid`'s repeat and returns its journal line at each power of `uid`'s count.
+    fn count_repeat(&self, uid: u32) -> Option<String> {
+        self.repeats.fetch_add(1, Ordering::Relaxed);
+        let tally = self.repeat_lines.count(Some(uid))?;
+        let line = throttle::line(tally, "repeated reports dropped", Some(uid));
+        Some(format!("maknaed: component: {line}"))
     }
 
-    /// Counts a refused peer and returns its journal line at each power of two.
-    pub(crate) fn count_refused(&self, why: &str) -> Option<String> {
-        let n = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
-        n.is_power_of_two()
-            .then(|| format!("maknaed: component: {n} peers refused; the latest: {why}"))
+    /// Counts `uid`'s refusal and returns its journal line at each power of `uid`'s count.
+    pub(crate) fn count_refused(&self, uid: u32, why: &str) -> Option<String> {
+        let tally = self.refused.count(Some(uid))?;
+        let line = throttle::line(tally, "peers refused", Some(uid));
+        Some(format!("maknaed: component: {line}; the latest: {why}"))
     }
 
     #[cfg(test)]
@@ -331,7 +335,7 @@ impl<P: DecidesPinned + Send + Sync + 'static> ComponentChannel<P> {
     ) -> Result<(), AuditError> {
         let recorded = match answer {
             Answer::Repeat => {
-                if let Some(line) = self.count_repeat() {
+                if let Some(line) = self.count_repeat(peer_uid) {
                     eprintln!("{line}");
                 }
                 return Ok(());
@@ -445,7 +449,7 @@ pub(crate) async fn serve_connection<P, E>(
     let peer = match admit(uid, context) {
         Ok(peer) => peer,
         Err(why) => {
-            if let Some(line) = channel.count_refused(&why) {
+            if let Some(line) = channel.count_refused(uid, &why) {
                 eprintln!("{line}");
             }
             return;
@@ -1044,21 +1048,25 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_peer_is_journalled_at_each_power_of_two() {
+    fn a_refused_peer_is_journalled_at_each_power_of_its_uids_count() {
         let f = fixture();
-        let lines: Vec<Option<String>> = (0..4).map(|_| f.channel.count_refused("why")).collect();
+        let lines: Vec<Option<String>> =
+            (0..4).map(|_| f.channel.count_refused(7, "why")).collect();
+        let line = |n: u64| {
+            Some(format!(
+                "maknaed: component: {n} peers refused from uid 7; the latest: why"
+            ))
+        };
+        assert_eq!(lines, [line(1), line(2), None, line(4)]);
         assert_eq!(
-            lines,
-            [
-                Some("maknaed: component: 1 peers refused; the latest: why".into()),
-                Some("maknaed: component: 2 peers refused; the latest: why".into()),
-                None,
-                Some("maknaed: component: 4 peers refused; the latest: why".into()),
-            ]
+            f.channel.count_refused(8, "other").as_deref(),
+            Some("maknaed: component: 1 peers refused from uid 8; the latest: other")
         );
+        let repeats: Vec<Option<String>> = (0..3).map(|_| f.channel.count_repeat(7)).collect();
+        assert_eq!(repeats[2], None);
         assert_eq!(
-            f.channel.count_repeat().as_deref(),
-            Some("maknaed: component: 1 repeated reports dropped")
+            f.channel.count_repeat(8).as_deref(),
+            Some("maknaed: component: 1 repeated reports dropped from uid 8")
         );
     }
 
