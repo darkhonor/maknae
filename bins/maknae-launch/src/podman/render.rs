@@ -1848,6 +1848,18 @@ mod tests {
             ]),
             Ok(())
         );
+        let joined = [
+            "--user=1000:1000",
+            "--read-only=true",
+            "--cap-drop=all",
+            "--security-opt=no-new-privileges",
+        ]
+        .map(OsString::from);
+        assert_eq!(hardened(&joined), Ok(()));
+        assert_eq!(
+            hardened(&joined[..1]),
+            Err("--read-only is not rendered".to_owned())
+        );
         for bare in ["label=user:", "label=role:", "label=level:", "label=type:"] {
             assert!(labelled(&["--security-opt", bare]).is_err(), "{bare}");
         }
