@@ -620,3 +620,97 @@ fn the_boot_launching_carries_its_runners_verifier_and_budget() {
     );
     assert_eq!(refused.err().as_deref(), Some("sentinel-874-no-end"));
 }
+
+/// A kernel plane client built offline over `ca`, as the daemon builds one before its first mint.
+fn offline_client(ca: &maknae_vault::test_pki::TestCa) -> (tempfile::TempDir, Arc<PlaneClient>) {
+    use maknae_crypto::rcgen;
+    use std::os::unix::fs::PermissionsExt;
+    maknae_crypto::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    std::fs::create_dir_all(p.join("tls")).unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let yaml = "core:\n  deployment_id: dev-01\nvault:\n  addr: https://127.0.0.1:1\n";
+    std::fs::write(p.join("maknae.yaml"), yaml).unwrap();
+    std::fs::set_permissions(
+        p.join("maknae.yaml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(p.join("tls/maknae-root-ca.crt"), ca.pem()).unwrap();
+    let int = ca.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
+    std::fs::write(p.join("tls/maknae-int-ca.crt"), int.pem()).unwrap();
+    let params = rcgen::CertificateParams::new(vec!["ca.test".to_string()]).unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    let vault_ca = params.self_signed(&key).unwrap().pem();
+    std::fs::write(p.join("tls/vault-ca.crt"), vault_ca).unwrap();
+    let doc = maknae_config::load_config(
+        p,
+        &[maknae_config::SectionSpec {
+            name: "vault".to_string(),
+            required: true,
+        }],
+    )
+    .unwrap();
+    let token =
+        maknae_io::MaknaeSecret::vault_token(maknae_io::Zeroizing::new("hvs.sentinel-874".into()))
+            .unwrap();
+    let client = PlaneClient::for_user(&doc, p, token).unwrap();
+    (dir, Arc::new(client))
+}
+
+#[test]
+fn each_runner_is_dialled_on_its_audiences_production_sockets() {
+    use maknae_vault::test_pki::TestCa;
+    let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let (dir, client) = offline_client(&ca);
+    let pin = maknae_vault::load_ca_pin(dir.path()).unwrap();
+    let trust = ControlTrust::from_pin(&pin).unwrap();
+    let people = MemberSockets::runner(
+        maknae_vault::Audience::People,
+        Arc::clone(&client),
+        Arc::clone(&trust),
+    )
+    .expect("the people runner is a member");
+    assert_eq!(
+        people.order,
+        PathBuf::from(maknae_proto::launch::RUNNER_SOCKET)
+    );
+    assert_eq!(
+        people.relay,
+        PathBuf::from(maknae_proto::launch::RUNNER_RELAY_SOCKET)
+    );
+    assert_eq!(
+        people.end,
+        maknae_vault::MemberEnd::new(Role::Runner(maknae_vault::Audience::People), 0).unwrap()
+    );
+    let agents = MemberSockets::runner(maknae_vault::Audience::Agents, client, trust)
+        .expect("the agents runner is a member");
+    assert_eq!(
+        agents.order,
+        PathBuf::from(maknae_proto::launch::RUNNER_AGENT_SOCKET)
+    );
+    assert_eq!(
+        agents.relay,
+        PathBuf::from(maknae_proto::launch::RUNNER_AGENT_RELAY_SOCKET)
+    );
+    assert_eq!(
+        agents.end,
+        maknae_vault::MemberEnd::new(Role::Runner(maknae_vault::Audience::Agents), 0).unwrap()
+    );
+}
+
+#[test]
+fn the_boot_member_runner_builds_both_rootful_runners() {
+    use maknae_vault::test_pki::TestCa;
+    let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let (dir, client) = offline_client(&ca);
+    let pin = maknae_vault::load_ca_pin(dir.path()).unwrap();
+    let runner = Launching::member_runner(&client, &pin);
+    for audience in [
+        maknae_vault::Audience::People,
+        maknae_vault::Audience::Agents,
+    ] {
+        assert!(runner(audience).is_ok(), "{audience:?}");
+    }
+}
