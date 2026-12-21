@@ -11878,8 +11878,14 @@ mod reattach_874 {
         }
     }
 
-    /// An agent's launch citing `task`, started; then its kernel gone with it still running.
-    async fn orphaned(w: &World, runner: &Runner, task: TaskId) -> maknae_proto::InvocationId {
+    type Live = (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+        maknae_proto::InvocationId,
+    );
+
+    /// An agent's launch citing `task`, started, its front end still reading.
+    async fn launched(w: &World, task: TaskId) -> Live {
         let records = Records::new(0);
         let (mut client, serving, body) = w.agent_open("hobi", tool_run(), Some(task), &records);
         common::write_frame(&mut client, &body).await.unwrap();
@@ -11903,6 +11909,12 @@ mod reattach_874 {
             RespResult::Ok(Payload::RunStarted { invocation }) => *invocation,
             other => panic!("not started: {other:?} {:?}", tool_records(&records)),
         };
+        (client, serving, invocation)
+    }
+
+    /// An agent's launch citing `task`, started; then its kernel gone with it still running.
+    async fn orphaned(w: &World, runner: &Runner, task: TaskId) -> maknae_proto::InvocationId {
+        let (client, serving, invocation) = launched(w, task).await;
         serving.abort();
         let _ = serving.await;
         drop(client);
@@ -12007,6 +12019,83 @@ mod reattach_874 {
         assert!(unauthorized(&refused.result), "{refused:?}");
         serving.await.unwrap();
         assert!(runner.seen(|s| s.reattaches.is_empty()));
+        release.send_replace(true);
+    }
+
+    async fn refused_reattach(
+        w: &World,
+        invocation: maknae_proto::InvocationId,
+        task: TaskId,
+    ) -> Vec<maknae_audit_append::AuditRecord> {
+        let records = Records::new(0);
+        let verb = Verb::ToolReattach { invocation };
+        let (mut client, serving, body) = w.agent_open("hobi", verb, Some(task), &records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let refused = answer(&mut client).await;
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
+        tool_records(&records)
+    }
+
+    #[tokio::test]
+    async fn an_agents_reattach_citing_another_working_task_is_refused() {
+        let _shared = STORE.read().await;
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool874-reattach-task");
+        rootful(&mut w, &ca, &runner);
+        let mine = w.mine("hobi");
+        assert_eq!(w.claimed("hobi").await, mine);
+        let (mut client, serving, invocation) = launched(&w, mine).await;
+        let theirs = w.anothers("hobi");
+        w.working(&theirs);
+        let not_its_task = "tool.invoke: reattach: the cited task is not the launch's task";
+
+        let recs = refused_reattach(&w, invocation, theirs).await;
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].outcome.reason, not_its_task);
+        assert!(
+            runner.seen(|s| s.reattaches.is_empty()),
+            "the ledger refuses before the runner is asked"
+        );
+
+        w.agents.launches = Arc::default();
+        let recs = refused_reattach(&w, invocation, theirs).await;
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].outcome.reason, not_its_task);
+        assert_eq!(
+            runner.seen(|s| s.reattaches.len()),
+            1,
+            "a restarted kernel asks"
+        );
+
+        w.raw_alone(Verb::TaskStop { task: r(&mine) }, &Records::new(0))
+            .await;
+        runner
+            .until(|s| s.ups.contains(&Up::Stop(invocation)))
+            .await;
+        let mut output = Vec::new();
+        while let Ok(frame) = runner::read_framed::<RunOutput, _>(&mut client).await {
+            let end = matches!(frame, RunOutput::End { .. });
+            output.push(frame);
+            if end {
+                break;
+            }
+        }
+        let exit = runner::read_framed::<RunDown, _>(&mut client).await.ok();
+        assert_eq!(
+            exit,
+            Some(RunDown::Exit(WireExit::Stopped)),
+            "the output went to the launch's own front end, which its task's stop ended"
+        );
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
         release.send_replace(true);
     }
 }

@@ -425,6 +425,7 @@ pub(crate) struct Running {
 
 const NO_TARGET: &str = "tool.invoke: no runner takes this launch in this runtime mode";
 const NOT_SUBJECT: &str = "tool.invoke: reattach: the caller is not the launch's subject";
+const NOT_TASK: &str = "tool.invoke: reattach: the cited task is not the launch's task";
 
 /// Rootless mode takes no ordered launch; a rootful kernel without the runner is unavailable.
 fn no_target_posture(mode: RuntimeMode) -> Posture {
@@ -894,6 +895,13 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         let rec = refuse(None, NOT_SUBJECT, Posture::Unauthorized, None);
         return trail.unauthorized(stream, &rec).await;
     }
+    if decided_for
+        .as_ref()
+        .is_some_and(|e| ledger_task(e) != cited.map(|c| c.signed.task.task_id))
+    {
+        let rec = refuse(None, NOT_TASK, Posture::Unauthorized, None);
+        return trail.unauthorized(stream, &rec).await;
+    }
     let Some(target) = reattaching
         .launching
         .target(agent.is_some(), reattaching.mode)
@@ -936,6 +944,10 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
     }
     if !bound_to_caller(&ob, uid, agent.as_ref(), &*reattaching.view) {
         let rec = refuse(Some(&ob), NOT_SUBJECT, Posture::Unauthorized, None);
+        return trail.unauthorized(stream, &rec).await;
+    }
+    if !signed_for_task(&ob, reattaching.cited.as_ref()) {
+        let rec = refuse(Some(&ob), NOT_TASK, Posture::Unauthorized, None);
         return trail.unauthorized(stream, &rec).await;
     }
     let authorizer = Arc::clone(&reattaching.authorizer);
@@ -1020,6 +1032,20 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         kernel: reattaching.kernel,
     };
     relay_launch(stream, &mut session, known_exit, watch, Some(hold)).await;
+}
+
+/// Whether the launch was signed for the cited task: the same task, or none for either.
+pub(crate) fn signed_for_task(ob: &WireObligation, cited: Option<&CitedTask>) -> bool {
+    let cited = cited.map(|c| c.signed.task.task_id.to_string());
+    str_param(ob, key::TASK) == cited.as_deref()
+}
+
+/// The task the ledger recorded a launch's decision under.
+fn ledger_task(entry: &crate::launch_ledger::Entry) -> Option<maknae_proto::TaskId> {
+    match &entry.stamp {
+        crate::proxy_identity::GrantStamp::Client => None,
+        crate::proxy_identity::GrantStamp::Agent { task, .. } => task.as_ref().map(|t| t.id),
+    }
 }
 
 /// Why an agent's reattach is refused for its task: it must cite one that is still working.

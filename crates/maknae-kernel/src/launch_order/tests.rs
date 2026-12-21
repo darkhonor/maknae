@@ -755,3 +755,47 @@ fn a_memlock_limit_below_the_relay_budgets_pin_is_warned_at_start() {
     assert!(warned.contains("1000 bytes"), "{warned}");
     assert!(warned.contains("relay_max_launches = 32"), "{warned}");
 }
+
+#[test]
+fn a_reattach_is_bound_to_the_task_the_launch_was_signed_for() {
+    let store = TaskStore::new();
+    let own = crate::test_fixtures::cited_task_in(&store, "hobi", 2001, Vec::new());
+    let other = crate::test_fixtures::cited_task_in(&store, "hobi", 2001, Vec::new());
+    assert_ne!(own.signed.task.task_id, other.signed.task.task_id);
+    let mut ob = signed(2001);
+    assert!(signed_for_task(&ob, None), "neither names a task");
+    assert!(
+        !signed_for_task(&ob, Some(&own)),
+        "a launch signed for no task"
+    );
+    ob.params.insert(
+        key::TASK.to_owned(),
+        WireAttr::Str(own.signed.task.task_id.to_string()),
+    );
+    assert!(signed_for_task(&ob, Some(&own)));
+    assert!(!signed_for_task(&ob, Some(&other)));
+    assert!(
+        !signed_for_task(&ob, None),
+        "a person cannot take a task's launch"
+    );
+
+    let entry = |stamp| crate::launch_ledger::Entry {
+        uid: 2001,
+        conversation: None,
+        deadline: far_future(),
+        stamp,
+        lane: Lane::Local,
+    };
+    let agent = AgentId::parse("hobi").unwrap();
+    let stamped = crate::proxy_identity::GrantStamp::Agent {
+        agent: agent.clone(),
+        task: Some(TaskStamp::of(&own)),
+    };
+    assert_eq!(ledger_task(&entry(stamped)), Some(own.signed.task.task_id));
+    let untasked = crate::proxy_identity::GrantStamp::Agent { agent, task: None };
+    assert_eq!(ledger_task(&entry(untasked)), None);
+    assert_eq!(
+        ledger_task(&entry(crate::proxy_identity::GrantStamp::Client)),
+        None
+    );
+}
