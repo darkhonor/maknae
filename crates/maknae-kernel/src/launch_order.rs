@@ -54,6 +54,7 @@ pub enum LaunchError {
     Refused(LaunchRefusalCode),
     Io(String),
     Unknown,
+    Unlocked,
 }
 
 impl LaunchError {
@@ -70,12 +71,17 @@ impl LaunchError {
             }
             LaunchError::Io(why) => format!("tool.invoke: the order connection failed: {why}"),
             LaunchError::Unknown => "tool.invoke: reattach: the runner holds no such launch".into(),
+            LaunchError::Unlocked => {
+                "tool.invoke: the credentials could not be locked in RAM".into()
+            }
         }
     }
 
     fn posture(&self) -> Posture {
         match self {
-            LaunchError::Dial(_) | LaunchError::Io(_) => Posture::Unavailable,
+            LaunchError::Dial(_) | LaunchError::Io(_) | LaunchError::Unlocked => {
+                Posture::Unavailable
+            }
             LaunchError::Refused(_) | LaunchError::Unknown => Posture::Unauthorized,
         }
     }
@@ -489,20 +495,6 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         )
         .await;
     }
-    let mut locked = match credentials.lock_in_ram(&running.launching.locks) {
-        Ok(locked) => locked,
-        Err(_) => {
-            let reason = "tool.invoke: the credentials could not be locked in RAM";
-            return refuse(
-                stream,
-                trail,
-                recorded.as_deref(),
-                reason,
-                Posture::Unavailable,
-            )
-            .await;
-        }
-    };
     let agent = deciding.stamped.is_some();
     let mode = deciding.pulls.launch_file().mode;
     let Some(target) = running.launching.target(agent, mode).cloned() else {
@@ -542,6 +534,10 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         return;
     };
     let hold = decided.hold.take();
+    let mut locked = match credentials.lock_in_ram(&running.launching.locks) {
+        Ok(locked) => locked,
+        Err(_) => return refuse_decided(stream, trail, &decided, &LaunchError::Unlocked).await,
+    };
     let (pull, proxy) = decided.identities();
     let invocation = decided.sealed.invocation;
     let ticket = match ticket() {

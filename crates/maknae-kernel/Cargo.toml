@@ -52,6 +52,7 @@ ciborium = { workspace = true }
 maknae-kernel = { path = ".", features = ["hermetic-test-seam", "test-support"] }
 maknae-vault = { path = "../maknae-vault", features = ["test-support"] }
 maknae-crypto = { path = "../maknae-crypto", features = ["test-support"] }
+maknae-io = { path = "../maknae-io", features = ["test-support"] }
 maknae-audit-append = { path = "../maknae-audit-append", features = ["test-support"] }
 maknae-plane = { path = "../maknae-plane" }
 # #240a: the egress-socket tests bind a real UDS under a temp dir.

@@ -3259,3 +3259,59 @@ async fn a_closed_front_end_stops_the_ordered_launch() {
         runner.seen(|s| s.orders[1].invocation)
     );
 }
+
+#[tokio::test]
+async fn a_refused_or_over_budget_tool_run_locks_no_credential_memory() {
+    let _slot = UID_SLOT.read().await;
+    let (fx, ca) = run_fixture("ti874-unlocked");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(0)
+        },
+    );
+    let (locks, trace) = maknae_io::RamLocks::traced(None);
+    let fx = fx.with_launching(Launching {
+        locks,
+        ..launching(&runner, &ca, (1, 1))
+    });
+    let locked = || {
+        trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, maknae_io::LockEvent::Lock(_)))
+            .count()
+    };
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["test"]),
+        &front_credentials(),
+    )
+    .await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(one_reason(&recs).1, "deny");
+    assert_eq!(locked(), 0, "a denied run locks nothing");
+    let (_client, running, _) = running_launch(&fx).await;
+    let granted = locked();
+    assert!(granted > 0, "a granted run locks its credentials");
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        one_reason(&recs).2,
+        "tool.invoke: the relay budget is spent: relay_max_per_uid"
+    );
+    assert_eq!(locked(), granted, "an over-budget run locks nothing");
+    release.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .unwrap()
+        .unwrap();
+}
