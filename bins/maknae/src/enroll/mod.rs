@@ -184,6 +184,7 @@ pub enum EnrollError {
         member: String,
         accessors: Vec<String>,
         state: PathBuf,
+        cause: Option<String>,
     },
     /// maknaed's enrollment completed; the step enrolling the Egress Daemon and the runners did not.
     MintingFailed(Box<EnrollError>),
@@ -415,10 +416,12 @@ impl std::fmt::Display for EnrollError {
                 member,
                 accessors,
                 state,
+                cause,
             } => write!(
                 f,
-                "these SecretID accessors of {member} could not be destroyed: {}; they stay recorded in {}, and the next `maknae enroll` retries them",
+                "these SecretID accessors of {member} could not be destroyed: {}{}; they stay recorded in {}, and the next `maknae enroll` retries them",
                 accessors.join(", "),
+                cause.as_deref().map(|c| format!(" ({c})")).unwrap_or_default(),
                 state.display()
             ),
             EnrollError::MintingFailed(e) => write!(
