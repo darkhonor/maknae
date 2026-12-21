@@ -1,11 +1,8 @@
-//! An in-process HTTPS Vault for tests (#874): it answers each request from a route function and
-//! records what it was asked.
 use maknae_crypto::rcgen;
 use maknae_crypto::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// `(method, path-and-query)` of one request.
 pub type Seen = (String, String);
 
 pub struct StubVault {

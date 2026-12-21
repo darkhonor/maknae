@@ -5805,8 +5805,13 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
     }
 
     #[test]
-    fn the_launch_file_is_the_one_the_launcher_reads() {
-        assert_eq!(launch_path(), Path::new("/etc/maknae-launch/launch.yaml"));
+    fn the_launch_file_is_the_one_the_launcher_reads_by_its_shared_constants() {
+        let p = launch_path();
+        assert_eq!(p.parent(), Some(Path::new(maknae_config::LAUNCH_DIR)));
+        assert_eq!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some(maknae_config::LAUNCH_FILE)
+        );
     }
 
     #[test]
@@ -5821,14 +5826,23 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
         assert_eq!(runtime_mode(None), maknae_config::RuntimeMode::Rootless);
     }
 
-    #[test]
-    fn a_launch_file_that_cannot_be_trusted_names_its_path() {
+    fn launch_file_in_private_dir(tag: &str, text: &str, mode: u32) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
-        let p = std::env::temp_dir().join(format!("maknae-launch-mode-{}", std::process::id()));
-        std::fs::write(&p, "schema_version: 1\n").unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let dir = std::env::temp_dir().join(format!("maknae-launch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let p = dir.join("launch.yaml");
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        (dir, p)
+    }
+
+    #[test]
+    fn a_launch_file_the_loader_refuses_is_an_error_naming_its_path() {
+        let (dir, p) = launch_file_in_private_dir("refused", "schema_version: 1\n", 0o666);
         let e = read_runtime_mode(&p).unwrap_err();
-        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             matches!(&e, EnrollError::State(m) if m.contains(&*p.display().to_string())),
             "{e:?}"
@@ -5837,5 +5851,27 @@ lpE4Nfhw3jZWJyqzO7kL9ey3/dduAjAfjKftO7e9He2FqUUiExbwKFQ9VTZu30O7\n\
             read_runtime_mode(Path::new("/nonexistent-maknae/launch.yaml")).unwrap(),
             maknae_config::RuntimeMode::Rootless
         );
+    }
+
+    #[test]
+    fn a_trusted_rootful_launch_file_reads_as_rootful_and_a_group_writable_one_is_refused() {
+        if nix::unistd::geteuid().as_raw() != 0 {
+            eprintln!("skipped: the loader trusts only root-owned files");
+            return;
+        }
+        let (dir, p) = launch_file_in_private_dir(
+            "rootful",
+            "schema_version: 1\nruntime:\n  mode: rootful\n",
+            0o644,
+        );
+        assert_eq!(
+            read_runtime_mode(&p).unwrap(),
+            maknae_config::RuntimeMode::Rootful
+        );
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let refused = read_runtime_mode(&p);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(refused, Err(EnrollError::State(_))), "{refused:?}");
     }
 }

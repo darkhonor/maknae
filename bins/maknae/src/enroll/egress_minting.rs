@@ -1886,7 +1886,7 @@ mod tests {
         assert_eq!(
             host_layout(false),
             (
-                Some(parent(Member::Egress, ContentKind::Dir)),
+                Some(PathBuf::from("/etc/systemd/system")),
                 ContentKind::SealedEgressSecretId
             )
         );
@@ -2033,14 +2033,24 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
-    async fn a_seal_that_systemd_creds_cannot_write_is_an_error() {
+    async fn a_seal_that_systemd_creds_cannot_write_is_a_systemd_creds_error() {
+        if !Program::SystemdCreds.path().exists() {
+            eprintln!(
+                "skipped: {} is not installed",
+                Program::SystemdCreds.path().display()
+            );
+            return;
+        }
         let s = stub(|_, _| (404, String::new()));
         let client = operator(&s);
         let secret = MaknaeSecret::new(Zeroizing::new("sentinel".to_string())).unwrap();
         let out = real(&client, PEOPLE)
             .seal(&secret, Path::new("/nonexistent-maknae-dir/x.cred"))
             .await;
-        assert!(out.is_err(), "{out:?}");
+        assert!(
+            matches!(&out, Err(EnrollError::Command { program, .. }) if program == "systemd-creds encrypt"),
+            "{out:?}"
+        );
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -2050,11 +2060,10 @@ mod tests {
         let custody = h.files.custody_path(PEOPLE);
         std::fs::write(&custody, "sealed").unwrap();
         std::fs::set_permissions(&custody, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let before = std::fs::metadata(&custody).unwrap().mode() & 0o7777;
+        assert_ne!(before, 0o400);
         own_sealed(PEOPLE, &custody, &Mine).unwrap();
-        assert_eq!(
-            std::fs::metadata(&custody).unwrap().mode() & 0o7777,
-            row(PEOPLE, ContentKind::SealedRunnerSecretId).mode
-        );
+        assert_eq!(std::fs::metadata(&custody).unwrap().mode() & 0o7777, 0o400);
     }
 
     #[cfg(target_os = "macos")]
