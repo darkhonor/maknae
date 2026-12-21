@@ -76,7 +76,6 @@ kind = "self"
 label = "bind from prompt links and checkout remotes; echo what was not bound"
 status = "live"
 evidence = "ADR-0037 decision 3 · crates/maknae-agent/src/hints.rs"
-test = "crates/maknae-agent/src/hints.rs::each_link_form_binds_what_it_names"
 note = "Only hosts of git forges in the subject's catalog bind. A task carries at most 8 bindings; a binding never changes after sealing."
 
 [[step]]
@@ -87,7 +86,6 @@ kind = "call"
 label = "wrapped read per bound server whose forge observes reach; seal the wrapping token to egress"
 status = "live"
 evidence = "ADR-0037 decision 7 · bins/maknae/src/agent.rs"
-test = "bins/maknae/src/agent.rs::an_expired_login_reads_no_forge_token"
 
 [[step]]
 id = "submit"
@@ -97,7 +95,6 @@ kind = "call"
 label = "TaskSubmit: prompt, bindings, sealed forge tokens"
 status = "live"
 evidence = "ADR-0033 · crates/maknae-loop/src/tasker.rs"
-test = "crates/maknae-loop/src/tasker.rs::submit_sends_the_bindings_it_is_given"
 
 [[step]]
 id = "intake"
@@ -107,7 +104,6 @@ kind = "self"
 label = "intake: decide session.task, re-validate and seal the bindings"
 status = "live"
 evidence = "ADR-0037 decision 3 · crates/maknae-kernel/src/task.rs"
-test = "crates/maknae-kernel/src/task.rs::a_remote_tasker_with_a_binding_is_refused"
 note = "A binding's server must be a current git forge host; a sub-task's binding must equal one of its parent's."
 
 [[step]]
@@ -128,7 +124,6 @@ kind = "call"
 label = "notice poll on control.sock, every 5 s"
 status = "live"
 evidence = "ADR-0033 · crates/maknae-kernel/src/control.rs"
-test = "crates/maknae-kernel/tests/task_loop.rs::a_working_task_whose_loop_is_stalled_lapses_agent_lost_while_notice_polls_continue"
 note = "Control requests only, on the control socket. It never renews the claim lease; the heartbeat still does, so a wedged loop lapses."
 
 [[step]]
@@ -177,7 +172,6 @@ kind = "call"
 label = "Reach frame: the bindings, the sealed tasker token, a deadline"
 status = "live"
 evidence = "ADR-0037 decision 7 · crates/maknae-kernel/src/reach.rs"
-test = "crates/maknae-kernel/src/reach.rs::a_parent_must_hold_each_binding_and_its_reach"
 note = "The kernel carries the tasker's token sealed and never opens it. Sub-tasks take the tasker side from the parent's reach. Ruled 2026-11-26, not built (#168): the same frame carries the agent's sealed tokens."
 
 [[step]]
@@ -188,7 +182,6 @@ kind = "call"
 label = "open the seal, check the wrapping token's creation_path, unwrap the tasker's token"
 status = "live"
 evidence = "ADR-0028 · ADR-0037 decision 7 · bins/maknae-egress/src/opener.rs"
-test = "crates/maknae-deputy/src/reach/open.rs::the_tasker_token_opens_only_under_its_own_path_and_server"
 
 [[step]]
 id = "tasker-side"
@@ -198,7 +191,6 @@ kind = "call"
 label = "tasker side: GET /repos/{base}, the change, the head repository"
 status = "live"
 evidence = "ADR-0037 decision 7 · crates/maknae-deputy/src/reach/drive.rs"
-test = "crates/maknae-deputy/src/reach/drive.rs::a_tasker_frame_is_observed_with_the_opened_token"
 note = "Every answer but 200 refuses the task, a 404 included. The tasker's token is used for this read only and never stored."
 
 [[step]]
@@ -218,7 +210,6 @@ kind = "call"
 label = "the App's permissions; a metadata-read token lists the installation's repositories, then is revoked"
 status = "live"
 evidence = "ADR-0038 decision 3 · crates/maknae-deputy/src/reach/drive.rs"
-test = "crates/maknae-deputy/src/reach/drive.rs::a_token_held_past_the_deadline_is_revoked"
 note = "GET /repos is never called with an installation token: its permissions block reads all false (measured 2026-11-19)."
 
 [[step]]
@@ -258,7 +249,6 @@ kind = "self"
 label = "seal reach (tasker ∩ agent), sign the task, record it, queue it"
 status = "live"
 evidence = "ADR-0033 · ADR-0037 decision 7 · crates/maknae-kernel/src/task.rs"
-test = "crates/maknae-kernel/tests/task_loop.rs::a_person_submits_and_sees_the_task_queued"
 note = "Queued in the task store; nothing is sent to the agent. GitLab tools stay refused in tasks. github-machine-user's reach is empty today (AtHandOut). Ruled 2026-11-26, not built (#168): observed through forge_auth, in the same Reach frame."
 
 [[step]]
@@ -278,7 +268,6 @@ kind = "call"
 label = "TaskClaim, every 5 s (POLL_EVERY)"
 status = "live"
 evidence = "ADR-0033 · crates/maknae-agent/src/task_driver.rs"
-test = "crates/maknae-agent/src/task_driver.rs::idle_polls_every_five_seconds_and_does_nothing_else_on_idle_or_refused"
 
 [[step]]
 id = "idle"
@@ -297,7 +286,6 @@ kind = "call"
 label = "TaskClaim that finds a queued task"
 status = "live"
 evidence = "ADR-0033 · crates/maknae-kernel/src/run.rs"
-test = "crates/maknae-kernel/tests/task_loop.rs::an_agent_claims_in_fifo_order_across_taskers"
 note = "Hand-out re-decides the tasker's role and the agent's taskers:, not the tasker's provider reach (ADR-0037 residual 1)."
 
 [[step]]
@@ -308,7 +296,6 @@ kind = "reply"
 label = "the signed task, its addendum, the catalog digest"
 status = "live"
 evidence = "ADR-0039 decision 4 · crates/maknae-kernel/src/run.rs"
-test = "crates/maknae-kernel/tests/task_loop.rs::an_agent_fetches_the_catalog_its_claim_stamped"
 
 [[step]]
 id = "work"
@@ -319,7 +306,6 @@ label = "model turns and tool calls, each citing the task"
 target = "generated-tool-invocation.svg"
 status = "live"
 evidence = "crates/maknae-agent/src/call.rs"
-test = "crates/maknae-kernel/tests/agent_loop.rs::a_denied_read_reaches_the_model_as_unavailable_and_is_a_deny_in_the_trail"
 note = "Live for the file tools, sub-tasks and container tools, whose decision, launch and output are generated-tool-invocation.svg. An agent's minted credential is #168 (generated-tool-credentials.svg)."
 
 [[step]]
@@ -350,7 +336,6 @@ kind = "call"
 label = "heartbeat: TaskClaim with seen_follow_ups, every 5 min"
 status = "live"
 evidence = "ADR-0033 · crates/maknae-agent/src/task_driver.rs"
-test = "crates/maknae-agent/src/task_driver.rs::the_heartbeat_is_sent_when_five_minutes_of_wall_time_have_passed_checked_after_every_step"
 note = "Sent after a step once HEARTBEAT_EVERY has passed; it renews the 15-minute claim lease. A stop or follow-up is seen here."
 
 [[step]]
@@ -361,7 +346,6 @@ kind = "reply"
 label = "the follow-ups not yet seen, or the task's state"
 status = "live"
 evidence = "ADR-0033 · crates/maknae-kernel/src/task.rs"
-test = "crates/maknae-agent/src/task_driver.rs::a_heartbeat_reads_only_the_follow_ups_not_yet_seen"
 
 [[step]]
 id = "add"
@@ -371,7 +355,6 @@ kind = "call"
 label = "/add: TaskAdd, a follow-up, while Working"
 status = "live"
 evidence = "ADR-0037 decision 2 · crates/maknae-kernel/src/task.rs"
-test = "crates/maknae-kernel/tests/task_loop.rs::add_appends_a_follow_up_to_the_running_task_only"
 note = "Refused once Reported. An /add with new bindings repeats steps 11 to 18 as a signed addendum, delivered on the next heartbeat. Ruled 2026-11-26, not built (#168): steps 5 to 10 first for a stored-token agent."
 
 [[step]]
@@ -467,7 +450,6 @@ kind = "call"
 label = "TaskStop: close the working task as Stopped"
 status = "live"
 evidence = "ADR-0033 · crates/maknae-kernel/src/task.rs"
-test = "crates/maknae-kernel/tests/task_loop.rs::a_heartbeat_after_stop_tells_the_agent_it_was_stopped"
 note = "The agent learns it on its next notice poll."
 
 [[step]]
@@ -488,7 +470,6 @@ kind = "call"
 label = "stop_task on the launch helper: it cuts the task's launches, and no obligation issued at or before the stop launches again"
 status = "live"
 evidence = "ADR-0036 amendment 2026-12-08 · crates/maknae-agent/src/task_driver.rs · crates/maknae-loop/src/plane.rs · #481"
-test = "crates/maknae-agent/src/task_driver.rs::a_stop_calls_stop_launched_for_the_halted_task"
 note = "If agentd's control connection to the helper closes, the dead-man rule stops what it launched. #481 stays open: a compromised agent (its condition 6) is cut off only by the revoke (step 44, #168)."
 
 [[step]]
@@ -499,7 +480,6 @@ kind = "call"
 label = "TaskReport: the outcome"
 status = "live"
 evidence = "ADR-0033 · crates/maknae-kernel/src/run.rs"
-test = "crates/maknae-kernel/tests/task_loop.rs::a_report_needs_the_agents_own_working_task_cited"
 [[step]]
 id = "revoke"
 from = "kernel"
@@ -518,7 +498,6 @@ kind = "call"
 label = "DELETE /installation/token, for a Revoke frame"
 status = "unreachable"
 evidence = "ADR-0038 decision 4 · bins/maknae-egress/src/serve.rs"
-test = "bins/maknae-egress/src/serve.rs::a_revoke_frame_opens_its_blob_and_deletes_that_token"
 note = "No kernel caller sends this until step 44 is built; an ADR-0038 as-built line follows then. The reach driver's metadata-read token is already revoked live (step 15)."
 [[step]]
 id = "collect"
@@ -528,7 +507,6 @@ kind = "call"
 label = "TaskCollect, every 2 s with a task on screen, else 5 s"
 status = "live"
 evidence = "ADR-0033 · crates/maknae-kernel/src/run.rs · crates/maknae-agent/src/tasking/book.rs"
-test = "crates/maknae-kernel/tests/task_loop.rs::collect_returns_each_report_until_acknowledged_and_never_after"
 note = "Nothing is pushed: the open session pulls. On opening a session, it first shows what came while you were away."
 
 [[step]]
@@ -539,7 +517,6 @@ kind = "reply"
 label = "the report"
 status = "live"
 evidence = "crates/maknae-agent/src/tasking/book.rs"
-test = "crates/maknae-agent/src/tasking/book.rs::reports_on_open_are_marked_while_you_were_away_and_acknowledged_after_display"
 [[fragment]]
 operator = "opt"
 guard = "a side's credential is a stored token"

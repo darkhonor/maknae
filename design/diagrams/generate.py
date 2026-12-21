@@ -313,83 +313,6 @@ def check_evidence(rows: list, field: str, where: str) -> None:
         sys.exit(f"{where}: evidence cites paths that do not resolve:\n{lines}")
 
 
-_TEST = re.compile(r"([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+)::([A-Za-z_][A-Za-z0-9_]*)")
-
-
-_RAW_STR = re.compile(r'b?r(#*)"')
-_CHAR_LIT = re.compile(r"'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}|.)|[^\\'\n])'")
-
-
-def _rust_code_only(src: str) -> str:
-    """Blank Rust comments (`//` lines, nested `/* */` blocks) and string and
-    char literals (plain, byte, raw) to spaces, keeping newlines, so a test
-    attribute or fn named only inside one never resolves a citation."""
-    out, i, n = [], 0, len(src)
-
-    def blank(a: int, b: int) -> None:
-        out.append("".join(c if c == "\n" else " " for c in src[a:b]))
-
-    while i < n:
-        c = src[i]
-        if src.startswith("//", i):
-            j = src.find("\n", i)
-            j = n if j < 0 else j
-            blank(i, j); i = j
-        elif src.startswith("/*", i):
-            j, depth = i + 2, 1
-            while j < n and depth:
-                if src.startswith("/*", j):
-                    depth += 1; j += 2
-                elif src.startswith("*/", j):
-                    depth -= 1; j += 2
-                else:
-                    j += 1
-            blank(i, j); i = j
-        elif (m := _RAW_STR.match(src, i)) and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
-            close = '"' + m.group(1)
-            j = src.find(close, m.end())
-            j = n if j < 0 else j + len(close)
-            blank(i, j); i = j
-        elif c == '"' or (c == "b" and src.startswith('b"', i) and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))):
-            j = i + (2 if c == "b" else 1)
-            while j < n and src[j] != '"':
-                j += 2 if src[j] == "\\" else 1
-            j = min(j + 1, n)
-            blank(i, j); i = j
-        elif c == "'" and (m := _CHAR_LIT.match(src, i)):
-            blank(i, m.end()); i = m.end()
-        else:
-            out.append(c); i += 1
-    return "".join(out)
-
-
-_TEST_ATTR = r"#\[\s*(?:tokio\s*::\s*)?test\s*(?:\([^\]]*\))?\s*\]"
-
-
-def check_tests(rows: list, field: str, where: str) -> None:
-    """Every `path::test_fn` citation must name a #[test] fn that exists in that
-    file, in code: a comment or string literal naming one does not count, and
-    only `#[test]`, `#[tokio::test]` and `#[tokio::test(...)]` mark a test."""
-    bad = []
-    for r in rows:
-        raw = r.get(field, "")
-        for item in (i.strip() for i in raw.split("·")) if raw.strip() else ():
-            m = _TEST.fullmatch(item)
-            if not m:
-                bad.append((r, f"{item!r} (not <repo/path>::<test_fn>)"))
-                continue
-            path, fn = m.groups()
-            f = ROOT / path
-            if not f.is_file():
-                bad.append((r, f"{path} (no such file)"))
-            elif not re.search(rf"{_TEST_ATTR}\s*(?:#\[[^\]]*\]\s*)*(?:async\s+)?fn\s+{fn}\s*\(",
-                               _rust_code_only(f.read_text())):
-                bad.append((r, f"{path}::{fn} (no such #[test] fn)"))
-    if bad:
-        lines = "\n".join(f"    {r.get('name', r.get('label', '?'))}: {t}" for r, t in bad)
-        sys.exit(f"{where}: test citations do not resolve:\n{lines}")
-
-
 STATUS_LEGEND = ("«live» built, reachable in production · «unreachable» built, no production "
                  "caller · «decided» in an ADR, not built · «#N» planned in that issue")
 _ISSUE = re.compile(r"#\d+")
@@ -397,20 +320,20 @@ _ISSUE = re.compile(r"#\d+")
 
 def check_status(rows: list, where: str) -> None:
     """A sequence that marks build status marks every step, and each mark cites its proof:
-    `live` and `unreachable` a source path or a test, `decided` an ADR, `#N` that issue."""
+    `live` and `unreachable` a source path, `decided` an ADR, `#N` that issue."""
     if not any("status" in r for r in rows):
         return
     bad = []
     for r in rows:
-        st, ev = r.get("status"), f'{r.get("evidence", "")} {r.get("test", "")}'
+        st, ev = r.get("status"), r.get("evidence", "")
         if st is None:
             bad.append((r, "no status"))
         elif not isinstance(st, str):
             bad.append((r, f"status {st!r} is not a string"))
         elif st in ("live", "unreachable"):
             src = [t.split(":")[0] for t in _PATH.findall(ev) if t.startswith(("crates/", "bins/"))]
-            if not (r.get("test", "").strip() or any((ROOT / t).is_file() for t in src)):
-                bad.append((r, f"{st} cites no source path or test"))
+            if not any((ROOT / t).is_file() for t in src):
+                bad.append((r, f"{st} cites no source path"))
         elif st == "decided":
             if not _ADR.search(ev):
                 bad.append((r, "decided cites no ADR"))
@@ -1137,7 +1060,6 @@ def sequence(name: str) -> str:
     if pre is not None and not isinstance(pre, str):
         sys.exit(f"{name}: precondition must be a str")
     check_evidence(steps, "evidence", name)
-    check_tests(steps, "test", name)
     check_status(steps, name)
     marked = any("status" in s for s in steps)
     frags = doc.get("fragment", [])
@@ -1221,7 +1143,7 @@ def sequence(name: str) -> str:
         lines.append(lab)
         up = len(lab) - 1
         ys.append(cur + 12 * up)
-        cur += ROW + 12 * (up + bool(s.get("sees")) + bool(s.get("test")) + bool(s.get("decide"))
+        cur += ROW + 12 * (up + bool(s.get("sees")) + bool(s.get("decide"))
                            + (s["kind"] == "ref"))
         closing = sorted((k for k, sp in enumerate(spans) if sp[1] == i), key=lambda k: -depth[k])
         for k in closing:
@@ -1242,8 +1164,7 @@ def sequence(name: str) -> str:
         if s["kind"] == "ref":
             r0, r1 = ref_edges(n)
             need = max(len(f'{n+1}. {lab[0]}') * 5.6, max(len(ln) for ln in lab) * 5.6,
-                       len(s.get("evidence", "")) * 4.6, len(s["target"]) * 4.6,
-                       len(f'test: {s["test"]}') * 4.6 if s.get("test") else 0)
+                       len(s.get("evidence", "")) * 4.6, len(s["target"]) * 4.6)
             if need > r1 - r0 - 12:
                 sys.exit(f"{name}: step {n + 1}: ref text does not fit its box; raise pitch or shorten it")
             return (r0 + r1) / 2, "middle", r0, r1
@@ -1253,16 +1174,14 @@ def sequence(name: str) -> str:
             # of the lifeline when it will not fit to the right.
             need = max(len(f'{n+1}. {shown[n]}') * 5.6,
                        len(s.get("evidence", "")) * 4.6,
-                       len(f'sees: {s["sees"]}') * 4.8 if s.get("sees") else 0,
-                       len(f'test: {s["test"]}') * 4.6 if s.get("test") else 0)
+                       len(f'sees: {s["sees"]}') * 4.8 if s.get("sees") else 0)
             wide = max(need, tag_w(n))
             if a + 40 + need > W - 24:
                 return a - 40, "end", a - 40 - wide, a
             return a + 40, "start", a, a + 40 + wide
         half = max(max(len(ln) for ln in lab) * 5.6,
                    len(s.get("evidence", "")) * 4.6,
-                   len(f'sees: {s["sees"]}') * 4.8 if s.get("sees") else 0,
-                   len(f'test: {s["test"]}') * 4.6 if s.get("test") else 0) / 2
+                   len(f'sees: {s["sees"]}') * 4.8 if s.get("sees") else 0) / 2
         lx = W / 2 if 2 * half > W - 24 else min(max((a + b) / 2, half + 12), W - 12 - half)
         drawn = max(half, len(f'{n+1}. {lab[0]}') * 5.6 / 2, tag_w(n) / 2)
         return lx, "middle", min(lx - drawn, a, b), max(lx + drawn, a, b)
@@ -1358,7 +1277,7 @@ def sequence(name: str) -> str:
             place(n)
             r0, r1 = ref_edges(n)
             top = y - 14 - 12 * (len(lab) - 1)
-            bottom = y + 15 + 12 * (bool(s.get("test")) + 1) + 6
+            bottom = y + 15 + 12 + 6
             p.append(f'<rect data-ref="{n + 1}" x="{r0}" y="{top}" width="{r1 - r0}" '
                      f'height="{bottom - top}" fill="#FFFFFF" stroke="{INK}" stroke-width="0.9"/>')
             p.append(f'<path d="M {r0} {top} h 32 v 9 l -5 5 h -27 z" fill="#FFFFFF" '
@@ -1371,10 +1290,6 @@ def sequence(name: str) -> str:
             last = y + 15
             if s.get("evidence"):
                 p.append(text(cx, last, s["evidence"], 7.5, fill=MUTED, anchor="middle", mono=True))
-            if s.get("test"):
-                last += 12
-                p.append(text(cx, last, f'test: {s["test"]}', 7.5, fill=MUTED, anchor="middle",
-                              mono=True))
             p.append(text(cx, last + 12, s["target"], 7.5, fill=TRUST_INK, anchor="middle", mono=True))
             continue
         rep = s["kind"] == "reply"
@@ -1401,10 +1316,6 @@ def sequence(name: str) -> str:
             last += 12
             p.append(text(lx, last, f'sees: {s["sees"]}', 8.5, fill=TRUST_INK, anchor=anc,
                           halo="#FFFFFF"))
-        if s.get("test"):
-            last += 12
-            p.append(text(lx, last, f'test: {s["test"]}', 7.5, fill=MUTED, anchor=anc,
-                          mono=True, halo="#FFFFFF"))
         if n in dtag:
             last += 12
             p.append(text(lx, last, "open decision " + ", ".join(dtag[n]), 8.5, "600",
@@ -1446,7 +1357,7 @@ def matrix(name: str) -> str:
     """A Lampson access-control matrix drawn from one curated TOML (#153).
 
     Subjects are rows, objects are columns, and each cell holds one right and
-    a footnote number; the footnotes carry the control, evidence and test, which
+    a footnote number; the footnotes carry the control and evidence, which
     no 128 px cell can. Not UML, so it writes its own footer, as `stdv1` does.
 
     Fails closed on a pair with no cell or two cells: a blank cell reads as
@@ -1484,7 +1395,6 @@ def matrix(name: str) -> str:
             if (s["id"], o["id"]) not in grid:
                 sys.exit(f"{name}: missing cell {s['id']} × {o['id']}")
     check_evidence(cells, "evidence", name)
-    check_tests(cells, "test", name)
     num = {(c["subject"], c["object"]): n + 1 for n, c in enumerate(cells)}
 
     rowh, x0, colw = 26, 230, 128
@@ -1540,11 +1450,11 @@ def matrix(name: str) -> str:
         p.append(text(72, y, r["meaning"], 10, fill=INK))
 
     y += 30
-    p.append(text(44, y, "Controls, evidence and tests", 11, "600"))
+    p.append(text(44, y, "Controls and evidence", 11, "600"))
     y += 4
     for c in cells:
         line = (f"{num[(c['subject'], c['object'])]}. {c['name']}: {c['control']} — "
-                f"{c['evidence']}" + (f" · test: {c['test']}" if c.get("test") else ""))
+                f"{c['evidence']}")
         for ln in _wrap_words(line, 150):
             y += 12
             p.append(text(44, y, ln, 9, fill=INK))
@@ -1643,7 +1553,7 @@ def d6_decision(prov: str) -> str:
         deny = "Deny" in r["result"]
         fill, line = ("#FDEEE9", WARN) if deny else (OK_FILL, OK_LINE)
         p.append(box(RX, y, RW, h, fill, line, rx=6))
-        p.append(text(RX + 12, y + 19, f'{r["n"]}.  {r["test"]}', 10.5, "600"))
+        p.append(text(RX + 12, y + 19, f'{r["n"]}.  {r["when"]}', 10.5, "600"))
         p.append(text(RX + RW - 12, y + 19, r["result"], 11, "700",
                       fill=WARN if deny else "#0F6E56", anchor="end", mono=True))
         yy = y + 33

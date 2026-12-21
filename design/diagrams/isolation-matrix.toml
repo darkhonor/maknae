@@ -1,15 +1,15 @@
 # Who can read, carry or unwrap each user's credential (ADR-0028), as B. W.
 # Lampson's access-control matrix. Curated, like credential-path.toml: a right
 # is a property of Vault policy, OS custody and code together, readable out of
-# no single manifest, so each cell names its control, the code or measurement
-# that shows it, and the test that proves it where one exists.
+# no single manifest, so each cell names its control and the code or
+# measurement that shows it.
 #
 # A cell carries the right the code permits today, never the intended one.
 # Every (subject, object) pair has exactly one cell; generation refuses a gap.
 
 title = "Per-user isolation — the access-control matrix for model credentials"
 subtitle = [
-  "Rows are subjects, columns are objects; each cell is the right the code permits, keyed to its control, evidence and test below (ADR-0028).",
+  "Rows are subjects, columns are objects; each cell is the right the code permits, keyed to its control and evidence below (ADR-0028).",
   "A's key and B's key are standing objects, rated across all turns. The wrapping token, sealed blob, prompt and metadata are the objects of one of",
   "A's turns; its metadata is the user, provider, model, conversation and key path.",
   "The cli_b cells rest partly on OS uid separation between A's and B's processes, which no code in this repository proves.",
@@ -103,7 +103,6 @@ object = "key_a"
 right = "r"
 control = "A's own userpass identity reads it, response-wrapped (min_wrapping_ttl), and A can unwrap that token itself: the accepted residual #429"
 evidence = "bins/maknae/src/agent.rs:248 · deploy/vault-pki/main.tf:207 · ADR-0028"
-test = "crates/maknae-vault/src/api_request.rs::the_wrapped_read_carries_the_user_token_and_the_wrap_ttl"
 
 [[cell]]
 subject = "cli_a"
@@ -118,7 +117,6 @@ object = "wrap"
 right = "r"
 control = "Vault returns it to A's own wrapped read; a reply carrying the key instead is refused"
 evidence = "bins/maknae/src/agent.rs:248 · crates/maknae-vault/src/wrap.rs:243"
-test = "crates/maknae-vault/src/wrap.rs::an_unwrapped_response_is_refused"
 
 [[cell]]
 subject = "cli_a"
@@ -126,7 +124,6 @@ object = "sealed"
 right = "r"
 control = "A's CLI seals it, so A already holds what it contains"
 evidence = "bins/maknae/src/agent.rs:169 · crates/maknae-seal/src/seal.rs:105"
-test = "bins/maknae/src/agent.rs::a_turn_reads_the_wrapped_key_then_seals_it_to_exactly_this_request"
 
 [[cell]]
 subject = "cli_a"
@@ -141,7 +138,6 @@ object = "meta"
 right = "r"
 control = "A chooses the providers.yaml entry; the CLI mints the conversation id"
 evidence = "bins/maknae/src/agent.rs:549 · bins/maknae/src/agent.rs:542"
-test = "bins/maknae/src/agent.rs::the_entry_is_the_default_or_the_named_label_and_no_entries_means_no_model_access"
 
 # --- CLI as user B --------------------------------------------------------
 
@@ -165,7 +161,6 @@ object = "wrap"
 right = "none"
 control = "OS process isolation between uids, not proven by code here: the token sits unsealed in A's CLI memory between the wrapped read and the seal, and B holding it could unwrap it at Vault directly; past the seal it travels only sealed, and the creation_path check only stops B using the Egress Daemon with A's token"
 evidence = "bins/maknae/src/agent.rs:248 · bins/maknae/src/agent.rs:169 · bins/maknae-egress/src/opener.rs:83 · crates/maknae-vault/src/wrap.rs:299 · ADR-0028"
-test = "crates/maknae-vault/src/wrap.rs::another_users_token_is_refused_before_it_is_unwrapped · bins/maknae-egress/src/opener.rs::user_a_presenting_user_bs_wrapping_token_is_refused_at_the_path_check"
 
 [[cell]]
 subject = "cli_b"
@@ -173,7 +168,6 @@ object = "sealed"
 right = "none"
 control = "it crosses only A's plane connection; replayed in B's turn it does not open, because the AAD binds conversation and path and the kernel derives the username from B's uid"
 evidence = "crates/maknae-kernel/src/run.rs:1373 · crates/maknae-kernel/src/provider_choice.rs:62 · crates/maknae-seal/src/aad.rs:35"
-test = "crates/maknae-kernel/src/provider_choice.rs::an_admitted_choice_carries_the_sets_entry_the_choices_model_and_field_and_the_peers_path · crates/maknae-seal/src/seal.rs::a_blob_retargeted_to_another_request_fails_to_open"
 
 [[cell]]
 subject = "cli_b"
@@ -197,7 +191,6 @@ object = "key_a"
 right = "none"
 control = "the agent's AppRole login reads only under its own <kv>/data/<agent_prefix>/<id>/; the kernel builds every key path from the authenticated agent id, never from the request (ADR-0028)"
 evidence = "deploy/vault-pki/agents.tf · crates/maknae-kernel/src/provider_choice.rs:85 · crates/maknae-loop/src/keys.rs"
-test = "crates/maknae-kernel/tests/task_loop.rs::an_agents_sealed_key_opens_only_on_the_path_the_kernel_admits_for_that_agent · crates/maknae-kernel/tests/agent_daemon.rs::an_agent_carries_out_a_prompt_task_in_its_taskers_partition"
 
 [[cell]]
 subject = "agentd"
@@ -205,7 +198,6 @@ object = "key_b"
 right = "none"
 control = "the agent's AppRole login reads only under its own <kv>/data/<agent_prefix>/<id>/; the kernel builds every key path from the authenticated agent id, never from the request (ADR-0028)"
 evidence = "deploy/vault-pki/agents.tf · crates/maknae-kernel/src/provider_choice.rs:85 · crates/maknae-loop/src/keys.rs"
-test = "crates/maknae-kernel/tests/task_loop.rs::an_agents_sealed_key_opens_only_on_the_path_the_kernel_admits_for_that_agent · crates/maknae-kernel/tests/agent_daemon.rs::an_agent_carries_out_a_prompt_task_in_its_taskers_partition"
 
 [[cell]]
 subject = "agentd"
@@ -264,7 +256,6 @@ object = "sealed"
 right = "s"
 control = "forwarded as opaque bytes with the path it admitted; maknaed holds no seal private key"
 evidence = "crates/maknae-kernel/src/egress.rs:28 · packaging/common/maknae-egress.service · ADR-0028"
-test = "crates/maknae-kernel/src/egress.rs::a_request_for_a_choice_carries_the_providers_record_the_choices_model_and_the_admitted_path"
 
 [[cell]]
 subject = "kernel"
@@ -272,7 +263,6 @@ object = "prompt"
 right = "r"
 control = "prompt content transits maknaed on its way to the Egress Daemon: the open residual #417"
 evidence = "crates/maknae-kernel/src/run.rs:1564 · ADR-0028"
-test = "crates/maknae-kernel/src/egress.rs::a_request_for_a_choice_carries_the_providers_record_the_choices_model_and_the_admitted_path"
 
 [[cell]]
 subject = "kernel"
@@ -280,7 +270,6 @@ object = "meta"
 right = "r"
 control = "maknaed decides on it: admission derives the username from the peer uid and composes the key path itself"
 evidence = "crates/maknae-kernel/src/run.rs:1373 · crates/maknae-kernel/src/provider_choice.rs:62"
-test = "crates/maknae-kernel/src/provider_choice.rs::the_refusals_come_in_the_ruled_order · crates/maknae-kernel/src/provider_choice.rs::an_admitted_choice_carries_the_sets_entry_the_choices_model_and_field_and_the_peers_path"
 
 # --- Egress Daemon --------------------------------------------------------
 
@@ -290,7 +279,6 @@ object = "key_a"
 right = "u"
 control = "creation_path and TTL checked before the unwrap; the key is held in a zeroizing buffer for one call, with no key cache"
 evidence = "crates/maknae-vault/src/wrap.rs:299 · crates/maknae-deputy/src/call.rs:226"
-test = "crates/maknae-vault/src/wrap.rs::a_matching_token_is_looked_up_then_unwrapped_and_yields_only_the_field · crates/maknae-vault/src/wrap.rs::another_users_token_is_refused_before_it_is_unwrapped"
 
 [[cell]]
 subject = "egress"
@@ -298,7 +286,6 @@ object = "key_b"
 right = "u"
 control = "the same check on B's turns: the Egress Daemon sees each active user's key for one call each, up to its capacity at once, so a compromised one harvests every key used while it is compromised"
 evidence = "crates/maknae-vault/src/wrap.rs:299 · ADR-0028"
-test = "crates/maknae-vault/src/wrap.rs::a_matching_token_is_looked_up_then_unwrapped_and_yields_only_the_field"
 
 [[cell]]
 subject = "egress"
@@ -306,7 +293,6 @@ object = "wrap"
 right = "r"
 control = "it reads the plaintext token when it opens the seal, only under this request's AAD and before any Vault call; it then looks it up (creation_path, TTL at most 60 s) and presents it once to unwrap, and Vault makes it single-use, so the redemption spends it"
 evidence = "bins/maknae-egress/src/opener.rs:78 · bins/maknae-egress/src/opener.rs:79 · crates/maknae-vault/src/wrap.rs:299"
-test = "crates/maknae-vault/src/wrap.rs::another_users_token_is_refused_before_it_is_unwrapped · crates/maknae-vault/src/wrap.rs::a_token_outside_the_ttl_bound_is_refused_before_it_is_unwrapped"
 
 [[cell]]
 subject = "egress"
@@ -314,7 +300,6 @@ object = "sealed"
 right = "r"
 control = "it holds the seal private key and opens the blob only under this request's AAD"
 evidence = "bins/maknae-egress/src/opener.rs:78 · crates/maknae-seal/src/seal.rs:116"
-test = "bins/maknae-egress/src/opener.rs::a_blob_sealed_for_one_request_opens_only_under_that_request · crates/maknae-seal/src/seal.rs::a_blob_retargeted_to_another_request_fails_to_open"
 
 [[cell]]
 subject = "egress"
@@ -322,7 +307,6 @@ object = "prompt"
 right = "r"
 control = "it builds the provider request from the turns"
 evidence = "crates/maknae-deputy/src/call.rs:243"
-test = "crates/maknae-deputy/src/call.rs::an_admitted_frame_reaches_the_provider_and_returns_its_reply"
 
 [[cell]]
 subject = "egress"
@@ -330,7 +314,6 @@ object = "meta"
 right = "r"
 control = "the egress frame carries the destination, model, admitted key path (naming the user), key field and conversation"
 evidence = "crates/maknae-proto/src/egress_frame.rs:25"
-test = "crates/maknae-kernel/src/egress.rs::a_request_for_a_choice_carries_the_providers_record_the_choices_model_and_the_admitted_path"
 
 # --- Vault ----------------------------------------------------------------
 
@@ -361,7 +344,6 @@ object = "sealed"
 right = "none"
 control = "never sent to Vault: the client seals after its wrapped read, and the Egress Daemon presents the opened token, not the blob"
 evidence = "bins/maknae-egress/src/opener.rs:83 · crates/maknae-vault/src/api_request.rs:136"
-test = "bins/maknae-egress/src/opener.rs::the_real_opener_reaches_vault_only_after_the_seal_opens"
 
 [[cell]]
 subject = "vault"
@@ -385,7 +367,6 @@ object = "key_a"
 right = "r"
 control = "it receives the key as the bearer credential, which is inherent to an API key"
 evidence = "crates/maknae-deputy/src/call.rs:258"
-test = "crates/maknae-deputy/src/call.rs::an_admitted_frame_reaches_the_provider_and_returns_its_reply"
 
 [[cell]]
 subject = "model"
@@ -393,7 +374,6 @@ object = "key_b"
 right = "r"
 control = "on B's turns whenever B's chosen provider is this provider: no control keeps a user's key from their own provider"
 evidence = "crates/maknae-deputy/src/call.rs:258"
-test = "crates/maknae-deputy/src/call.rs::an_admitted_frame_reaches_the_provider_and_returns_its_reply"
 
 [[cell]]
 subject = "model"
@@ -415,7 +395,6 @@ object = "prompt"
 right = "r"
 control = "it receives the conversation's turns, which is the point of the call"
 evidence = "crates/maknae-deputy/src/call.rs:243"
-test = "crates/maknae-deputy/src/call.rs::an_admitted_frame_reaches_the_provider_and_returns_its_reply"
 
 [[cell]]
 subject = "model"

@@ -156,7 +156,6 @@ object = "comp"
 right = "rw"
 control = "binds it _maknae:maknae 0660; reads ComponentReport, writes Received { through }. TODAY a report matching no held launch is recorded bound: false «#772 gap 3». PROPOSED: refuses it, binding each report to its launch (per-launch nonce or the signed obligation)"
 evidence = "crates/maknae-kernel/src/component_socket.rs · crates/maknae-kernel/src/run.rs · crates/maknae-proto/src/component.rs"
-test = "crates/maknae-kernel/src/component_socket.rs::a_report_for_an_unknown_invocation_is_recorded_unbound_and_undecided"
 
 [[cell]]
 subject = "kernel"
@@ -164,7 +163,6 @@ object = "acomp"
 right = "rw"
 control = "binds it _maknae:maknae-agents 0660 (host mode only); same admission, binding and «#772 gap 3» as the people's socket"
 evidence = "crates/maknae-kernel/src/run.rs · crates/maknae-kernel/src/component_socket.rs"
-test = "crates/maknae-kernel/src/component_socket.rs::a_report_from_an_agents_helper_is_decided_with_the_stored_stamp"
 
 [[cell]]
 subject = "kernel"
@@ -179,7 +177,6 @@ object = "oblig"
 right = "w"
 control = "signs it: tool.invoke seals one tool.launch obligation (deadline, subject uid, inputs, workspace, network) with the plane key. TODAY it hands it to the front end; PROPOSED (a D entry): delivers it to the PEP on the PEP's own endpoint"
 evidence = "crates/maknae-kernel/src/tool_invoke.rs"
-test = "crates/maknae-kernel/src/tool_invoke.rs::seal_folds_the_mask_and_binds_the_invocation_conversation_and_deadline"
 
 [[cell]]
 subject = "kernel"
@@ -201,7 +198,6 @@ object = "beat"
 right = "rw"
 control = "TODAY reads the TaskClaim heartbeat on the agent data socket and answers follow-ups; audits each. PROPOSED: liveness from control polls as metrics (#753), progress stays on the data plane"
 evidence = "crates/maknae-kernel/src/control.rs · #772 · #753"
-test = "crates/maknae-kernel/tests/task_loop.rs::a_working_task_whose_loop_is_stalled_lapses_agent_lost_while_notice_polls_continue"
 
 [[cell]]
 subject = "kernel"
@@ -218,7 +214,6 @@ object = "comp"
 right = "rw"
 control = "writes reports, reads Received: group maknae, SO_PEERCRED uid ≠ 0, and where SELinux is on SO_PEERSEC maknae_launch_user_t. PROPOSED adds an identity beyond the uid; candidate: mTLS (CA source configurable)"
 evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/launch/maknae_launch.te · crates/maknae-launch-gate/src/report.rs"
-test = "crates/maknae-kernel/src/component_socket.rs::admission_takes_the_runner_at_uid_0_and_a_helper_at_its_own_uid"
 
 [[cell]]
 subject = "helper_p"
@@ -233,7 +228,6 @@ object = "status"
 right = "rw"
 control = "rootless only: places the empty 0600 file at the launch uid in its runtime directory, reads it after exit 122, reports the Confine cause; maknae_launch_status_t. Rootful it gets only NotStarted(Confine) and reports nothing. PROPOSED: an fd it holds and closes in the child before exec"
 evidence = "bins/maknae-launch/src/podman/target.rs · packaging/launch/maknae_launch.te"
-test = "bins/maknae-launch/src/podman/target.rs::a_non_empty_status_file_ends_not_started_confine"
 
 [[cell]]
 subject = "helper_p"
@@ -241,7 +235,6 @@ object = "oblig"
 right = "r"
 control = "the PEP verifies it before launching: verify_launch against the trust bundle, the deadline and issue span, the subject uid (NotMine), inputs, workspace and credentials, and the replay ledger (Replayed). TODAY received from the front end; PROPOSED out of band"
 evidence = "crates/maknae-launch-gate/src/gate.rs · crates/maknae-vault/src/launch_sig.rs"
-test = "bins/maknae-launch/tests/serve.rs::an_accepted_launch_reports_its_exit_code"
 
 [[cell]]
 subject = "helper_p"
@@ -256,7 +249,6 @@ object = "orders"
 right = "recv_rw"
 control = "TODAY built, no production sender: Gate::order applies HelperNotice Stop or Release over Task, Agent, User or Site, holds a non-task stop until its Release, and records stops durably; no kernel sender, no transport. PROPOSED: its own endpoint; reads stops for what it launched and each launch's pull identity, writes received and applied; candidate: mTLS (CA source configurable), with its leaf key's custody to be decided"
 evidence = "crates/maknae-launch-gate/src/gate.rs · crates/maknae-proto/src/control.rs · #772 · #481"
-test = "crates/maknae-kernel/tests/agent_daemon.rs::a_kernel_stop_order_stops_the_work_when_the_agent_passes_nothing_on"
 
 [[cell]]
 subject = "helper_p"
@@ -287,7 +279,6 @@ object = "acomp"
 right = "rw"
 control = "group maknae-agents, uid = the agent's, SO_PEERSEC maknae_launch_t where SELinux is on. PROPOSED adds an identity beyond the uid; candidate: mTLS (CA source configurable)"
 evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/launch/maknae_launch.te"
-test = "crates/maknae-kernel/src/component_socket.rs::a_peer_in_the_wrong_selinux_domain_is_refused"
 
 [[cell]]
 subject = "helper_a"
@@ -295,7 +286,6 @@ object = "status"
 right = "rw"
 control = "rootless only, as the person's helper, at the agent's uid; PROPOSED: the fd"
 evidence = "bins/maknae-launch/src/podman/target.rs"
-test = "bins/maknae-launch/src/podman/target.rs::the_status_file_is_placed_empty_and_bound_writable_under_maknae"
 
 [[cell]]
 subject = "helper_a"
@@ -303,7 +293,6 @@ object = "oblig"
 right = "r"
 control = "as the person's helper, at the agent's uid, on the kernel's order"
 evidence = "crates/maknae-launch-gate/src/gate.rs · crates/maknae-launch-gate/src/ordered.rs"
-test = "bins/maknae-launch/src/ordered/tests.rs::a_helper_takes_orders_for_its_own_uid_alone"
 
 [[cell]]
 subject = "helper_a"
@@ -341,7 +330,6 @@ object = "comp"
 right = "rw"
 control = "uid 0 and SO_PEERSEC maknae_tool_run_t where SELinux is on (people's runner); without SELinux any uid-0 process is admitted, root being out of scope"
 evidence = "crates/maknae-kernel/src/component_socket.rs · bins/maknae-tool-run/src/lib.rs"
-test = "crates/maknae-kernel/src/component_socket.rs::admission_takes_the_runner_at_uid_0_and_a_helper_at_its_own_uid"
 
 [[cell]]
 subject = "runner"
@@ -363,7 +351,6 @@ object = "oblig"
 right = "r"
 control = "re-admits it through its own per-uid gate in the rootful runtime"
 evidence = "bins/maknae-tool-run/src/admit.rs"
-test = "bins/maknae-tool-run/src/admit.rs::a_signed_obligation_for_the_peer_is_admitted"
 
 [[cell]]
 subject = "runner"
@@ -414,7 +401,7 @@ subject = "confine"
 object = "status"
 right = "w"
 control = "appends its reason, then exits 122; opened through maknae-io, fails closed; maknae_tool_t holds append only. PROPOSED: writes the inherited fd instead"
-evidence = "bins/maknae-confine/src/apply.rs · bins/maknae-confine/tests/confine.rs · packaging/launch/maknae_launch.te"
+evidence = "bins/maknae-confine/src/apply.rs · packaging/launch/maknae_launch.te"
 
 [[cell]]
 subject = "confine"
@@ -472,7 +459,7 @@ subject = "tool"
 object = "status"
 right = "none"
 control = "Landlock (ABI 3 or later) never grants the status path and the fd is close-on-exec; below ABI 3 the file is not placed. SELinux still grants maknae_tool_t append, so Landlock is the control. PROPOSED: the parent closes the fd before exec"
-evidence = "bins/maknae-launch/src/podman/target.rs · bins/maknae-confine/tests/confine.rs"
+evidence = "bins/maknae-launch/src/podman/target.rs"
 
 [[cell]]
 subject = "tool"
@@ -524,7 +511,6 @@ object = "acomp"
 right = "gap_w"
 control = "«#772 gap 1» TODAY: in maknae-agents at the helper's own uid, so where SELinux is off it is admitted as that helper and can report first (on Debian 13 AppArmor does not bound the connect, #861), suppressing the helper's report of a cause on its own launch (never the runner's). With SELinux: SO_PEERSEC refuses maknae_agentd_t and no rule grants it the socket type. PROPOSED: none; candidate: mTLS (CA source configurable), only as strong as the leaf key's custody at that uid"
 evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/common/maknae.te · #772"
-test = "crates/maknae-kernel/src/component_socket.rs::a_helpers_report_never_suppresses_the_runners"
 
 [[cell]]
 subject = "agentd"
@@ -539,7 +525,6 @@ object = "oblig"
 right = "carry"
 control = "TODAY the agent's front end carries the kernel's signed launch to its helper, and beside it, not in it, the pull identity, until #772. It can withhold or delay it, not alter or replay it. PROPOSED (D1): delivered to the PEP out of band; the front end carries nothing"
 evidence = "crates/maknae-loop/src/launch.rs · crates/maknae-kernel/src/tool_invoke.rs · #772"
-test = "crates/maknae-loop/src/launch.rs::the_front_end_delivers_both_identities"
 
 [[cell]]
 subject = "agentd"
@@ -635,7 +620,6 @@ object = "comp"
 right = "own"
 control = "the person's own right: in group maknae at their helper's uid, so where SELinux is off a process of theirs is admitted as their helper; with SELinux SO_PEERSEC must be maknae_launch_user_t. The model acting for them cannot: the front end never opens a component socket, and the model only emits tool calls through the kernel. PROPOSED: the client has no control-plane connection (#772)"
 evidence = "crates/maknae-kernel/src/component_socket.rs · packaging/common/maknae.sysusers · #772"
-test = "crates/maknae-kernel/src/component_socket.rs::a_peer_in_the_wrong_selinux_domain_is_refused"
 
 [[cell]]
 subject = "cli"
@@ -810,7 +794,6 @@ object = "comp"
 right = "gap_i"
 control = "«#772 gap 2» TODAY: Podman's stderr tail rides Runtime { stderr } (ReportText, scrubbed, 512 bytes), and a pull or start error can quote what the registry or image returned. It informs the audit and decides nothing. PROPOSED: no data-plane text on the control plane; content rules, not mTLS, close it"
 evidence = "crates/maknae-proto/src/component.rs · bins/maknae-launch/src/podman/target.rs · #772"
-test = "crates/maknae-kernel/src/component_socket.rs::a_confine_report_for_a_signed_invocation_is_audited"
 
 [[cell]]
 subject = "image"

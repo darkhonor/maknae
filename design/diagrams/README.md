@@ -4,6 +4,11 @@ The visual catalog. Every diagram here answers **one named question, for one nam
 reader, in a notation with a citable specification** — so a reader can check the claim
 rather than take our word for the notation.
 
+The diagrams show Maknae's processes and communication flows: who takes part, the messages
+they exchange, what each party sees and the decisions they make. They cite no tests. A test
+is not a design fact, and a citation to one drifts whenever it is renamed. The test evidence
+for the isolation claims lives in [`packaging/isolation-contract.md`](../../packaging/isolation-contract.md).
+
 Issue [#196](https://github.com/darkhonor/maknae/issues/196) carries the requirement.
 
 ## Regenerate
@@ -257,7 +262,7 @@ the step's label: `live` (built and reachable in production), `unreachable` (bui
 no production caller), `decided` (in an ADR, not built) or `#N` (planned in that issue).
 `check_status` fails generation when one step is marked and another is not, and when a
 mark lacks its citation: `live` and `unreachable` cite a source path under `crates/` or
-`bins/`, or a test, `decided` an ADR, `#N` that issue. It checks that the citation exists,
+`bins/`, `decided` an ADR, `#N` that issue. It checks that the citation exists,
 not that the mark is true; that is the reviewer's job. `tool-credentials.toml`, `tool-invocation.toml`, `task-tool-lifecycle.toml` and `control-plane-messages.toml` use it, so
 the four pictures show what the code does today beside what the ADRs and issues still owe.
 
