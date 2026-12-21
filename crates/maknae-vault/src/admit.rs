@@ -128,12 +128,6 @@ impl MemberEnd {
 
     /// The socket and every directory above it belong to root, and no directory is writable by
     /// group or other, so no agent or person can replace the socket the kernel dials.
-    pub fn admit_path(&self, path: &Path) -> Result<(), RejectReason> {
-        self.resolve_path(path)
-            .map(drop)
-            .map_err(|_| RejectReason::NotTheMember)
-    }
-
     fn resolve_path(&self, path: &Path) -> Result<PathBuf, maknae_io::IoError> {
         maknae_io::owned_socket_target_from(&self.walk_from, path, self.walk_owner)
     }
@@ -347,11 +341,8 @@ mod tests {
         let _held = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let uid = nix::unistd::getuid().as_raw();
         let end = MemberEnd::new(Role::Egress, uid).unwrap();
-        assert_eq!(end.admit_path(&path), Err(RejectReason::NotTheMember));
-        assert_eq!(
-            end.admit_path(Path::new("relay.sock")),
-            Err(RejectReason::NotTheMember)
-        );
+        assert!(end.resolve_path(&path).is_err());
+        assert!(end.resolve_path(Path::new("relay.sock")).is_err());
     }
 
     #[test]
