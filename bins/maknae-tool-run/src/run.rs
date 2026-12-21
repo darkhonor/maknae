@@ -697,49 +697,21 @@ pub fn start(
         say: Arc::clone(&say),
     };
     let held = held_store(&audience.state_root(), &say)?;
-    let kernel_uid = maknae_launch::ordered::kernel_uid(|name| {
-        maknae_io::user_by_name(name)
-            .map(|user| user.map(|user| user.uid.as_raw()))
-            .map_err(io::Error::from)
-    })?;
-    let kernel = maknae_vault::KernelOnly::for_host(kernel_uid)
-        .map_err(|e| format!("whether SELinux enforces cannot be read: {e}"))?;
-    let control = maknae_vault::load_ca_pin(&trust.ca_dir)
-        .and_then(|ca| maknae_vault::ControlTrust::from_pin(&ca))
-        .map_err(|e| e.to_string())?;
-    let names = std::env::var("LISTEN_FDNAMES").ok();
-    let mut fds = listenfd::ListenFd::from_env();
-    let (order, relay) =
-        maknae_launch::ordered::inherited(names.as_deref(), |n| fds.take_unix_listener(n))?;
-    let server = maknae_launch_gate::ordered::OrderServer::new(
-        Arc::new(ordered),
-        kernel,
+    let member = maknae_launch::ordered::Member {
+        orders: Arc::new(ordered),
         held,
-        Arc::new(maknae_io::RamLocks::process().clone()),
         say,
-        maknae_launch_gate::ordered::relay_peer(),
-        maknae_launch_gate::ordered::ORDER_IO_WITHIN,
-    );
-    let served = runtime.block_on(async move {
-        let client = maknae_vault::PlaneClient::for_member(
+        ca_dir: &trust.ca_dir,
+        trust_domain: &trust.trust_domain,
+        tick: Arc::new(move || gates.tick()),
+    };
+    let served = maknae_launch::ordered::serve_from_systemd(&runtime, member, || {
+        maknae_vault::PlaneClient::for_member(
             &document,
             &trust.ca_dir,
             maknae_vault::Member::Runner(audience.member()),
         )
-        .map_err(|e| e.to_string())?;
-        let tick: maknae_launch::ordered::Tick = Arc::new(move || gates.tick());
-        let served = maknae_launch::ordered::serve_as(
-            &client,
-            server,
-            order,
-            relay,
-            control,
-            &trust.trust_domain,
-            tick,
-        )
-        .await;
-        let _ = client.shutdown().await;
-        served
+        .map_err(|e| e.to_string())
     })?;
     Err(served)
 }

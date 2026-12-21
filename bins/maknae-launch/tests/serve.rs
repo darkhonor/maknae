@@ -1626,22 +1626,42 @@ mod linux {
 
         let r = rig();
         let dir = private_dir();
-        let ordered = maknae_launch::boot::boot_for_orders(
-            dir.path(),
+        let (person, listener) = boot_as(&r, dir.path(), inputs(&r));
+        assert!(person.warnings.is_empty());
+        let bound = listener.expect("a person's helper binds launch.sock");
+        assert_eq!(
+            bound.local_addr().unwrap().as_pathname(),
+            Some(dir.path().join(SOCKET).as_path())
+        );
+        drop((person, bound));
+
+        let r = rig();
+        let dir = private_dir();
+        let (ordered, listener) = boot_as(&r, dir.path(), agent_inputs(&r, Ok(r.agents()), true));
+        assert!(
+            listener.is_none(),
+            "an agent's helper binds no launch socket"
+        );
+        assert!(ordered.warnings.is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(unresolved_after_an_agent_stop_on(&ordered.gate).is_empty());
+    }
+
+    fn boot_as(
+        r: &Rig,
+        dir: &Path,
+        gate: GateInputs,
+    ) -> (maknae_launch::boot::Gated, Option<std::os::unix::net::UnixListener>) {
+        maknae_launch::boot::boot_as(
+            dir,
+            dir,
             &r.state_dir(),
             &LaunchFile::default(),
             &[],
             true,
-            agent_inputs(&r, Ok(r.agents()), true),
+            gate,
         )
-        .expect("an agent's helper boots for orders");
-        assert!(ordered.warnings.is_empty());
-        assert_eq!(
-            std::fs::read_dir(dir.path()).unwrap().count(),
-            0,
-            "an agent's helper binds no launch socket"
-        );
-        assert!(unresolved_after_an_agent_stop_on(&ordered.gate).is_empty());
+        .expect("a helper boots")
     }
 
     #[test]
@@ -1848,13 +1868,12 @@ mod ordered_874 {
     use maknae_crypto::plane_key::PlaneKey;
     use maknae_crypto::rcgen::PKCS_ML_DSA_87;
     use maknae_io::credential::LaunchCredentials;
-    use maknae_io::RamLocks;
     use maknae_io::Zeroizing;
     use maknae_launch::ordered::{HelperOrders, OnTarget};
     use maknae_launch::target::{ScriptedTarget, Target};
     use maknae_launch_gate::held::HeldStore;
     use maknae_launch_gate::invocation_of;
-    use maknae_launch_gate::ordered::{relay_peer, OrderServer, Say};
+    use maknae_launch_gate::ordered::Say;
     use maknae_launch_gate::suite::{rig, task, Behaviour, Rig};
     use maknae_proto::launch_wire::{
         decode_frame, encode_frame, frame_len, Framed, LaunchInputsWire, OutputStream, WireExit,
@@ -1937,14 +1956,11 @@ mod ordered_874 {
             gate: Arc::new(rig.open_gate().unwrap()),
             launch: Arc::new(OnTarget(Arc::clone(&scripted) as Arc<dyn Target>)),
         };
-        let server = OrderServer::new(
+        let server = maknae_launch::ordered::order_server(
             Arc::new(orders),
             KernelOnly::new(kernel_uid, false),
             Arc::new(held),
-            Arc::new(RamLocks::process().clone()),
             say,
-            relay_peer(),
-            WITHIN,
         );
         let order = sockets.path().join("order.sock");
         let relay = sockets.path().join("relay.sock");
@@ -2029,6 +2045,18 @@ mod ordered_874 {
         fn said(&self) -> Vec<String> {
             self.said.lock().unwrap().clone()
         }
+
+        async fn journalled(&self, line: &str) {
+            let deadline = tokio::time::Instant::now() + WITHIN;
+            while !self.said().iter().any(|l| l.starts_with(line)) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "never journalled {line:?}: {:?}",
+                    self.said()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
 
     async fn closed<R: AsyncRead + Unpin>(r: &mut R) -> bool {
@@ -2089,21 +2117,21 @@ mod ordered_874 {
         let me = maknae_io::effective_uid();
         let open = helper(me);
         let agentd = maknae_vault::agent_uri_san(open.rig.trust_domain(), &hobi());
-        if let Ok(mut refused) = open.dial_as(&agentd).await {
-            write_framed(&mut refused, &open.order(1, 1)).await;
-            assert!(
-                closed(&mut refused).await,
-                "an agent's leaf is not the kernel's"
-            );
+        match open.dial_as(&agentd).await {
+            Err(_) => {}
+            Ok(mut refused) => {
+                write_framed(&mut refused, &open.order(1, 1)).await;
+                assert!(closed(&mut refused).await, "an agent's leaf was served");
+            }
         }
+        open.journalled(&format!("order connection from uid {me} refused: "))
+            .await;
         assert_eq!(open.scripted.starts(), 0);
 
         let h = helper(me + 1);
         let mut stolen = h.kernel().await;
         write_framed(&mut stolen, &h.order(2, 2)).await;
         assert!(closed(&mut stolen).await, "a kernel leaf off maknaed's uid");
-        let mut kernel = helper(me + 1).kernel().await;
-        assert!(closed(&mut kernel).await);
         let mut relay = h.attach(&h.order(3, 3)).await;
         assert!(closed(&mut relay).await, "a relay peer off maknaed's uid");
         assert_eq!(h.scripted.starts(), 0);

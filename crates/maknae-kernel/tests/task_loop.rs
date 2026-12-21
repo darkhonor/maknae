@@ -11884,10 +11884,13 @@ mod reattach_874 {
         maknae_proto::InvocationId,
     );
 
-    /// An agent's launch citing `task`, started, its front end still reading.
-    async fn launched(w: &World, task: TaskId) -> Live {
-        let records = Records::new(0);
-        let (mut client, serving, body) = w.agent_open("hobi", tool_run(), Some(task), &records);
+    /// An agent's launch citing `task`, sent whole with nothing read back.
+    async fn sent(
+        w: &World,
+        task: TaskId,
+        records: &Arc<Records>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let (mut client, serving, body) = w.agent_open("hobi", tool_run(), Some(task), records);
         common::write_frame(&mut client, &body).await.unwrap();
         maknae_launch_gate::credential_frame::write_credentials(
             &mut client,
@@ -11904,6 +11907,13 @@ mod reattach_874 {
         maknae_proto::write_frame(&mut client, maknae_proto::FrameClass::LaunchInput, &cbor)
             .await
             .unwrap();
+        (client, serving)
+    }
+
+    /// An agent's launch citing `task`, started, its front end still reading.
+    async fn launched(w: &World, task: TaskId) -> Live {
+        let records = Records::new(0);
+        let (mut client, serving) = sent(w, task, &records).await;
         let answer = answer(&mut client).await;
         let invocation = match &answer.result {
             RespResult::Ok(Payload::RunStarted { invocation }) => *invocation,
@@ -11922,6 +11932,50 @@ mod reattach_874 {
             .until(|s| s.ups.contains(&Up::Closed(invocation)))
             .await;
         invocation
+    }
+
+    /// The forms an identity could take on the wire: its hex either case, its bytes, and
+    /// their standard and URL-safe base64.
+    fn encodings(hex: &str) -> Vec<Vec<u8>> {
+        let raw: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let base64 = |alphabet: &[u8]| -> Vec<u8> {
+            raw.chunks(3)
+                .flat_map(|c| {
+                    let n =
+                        c.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - c.len()));
+                    (0..=c.len()).map(move |i| alphabet[(n >> (18 - 6 * i) & 63) as usize])
+                })
+                .collect()
+        };
+        let std = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let url = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        vec![
+            hex.as_bytes().to_vec(),
+            hex.to_ascii_uppercase().into_bytes(),
+            base64(std),
+            base64(url),
+            raw,
+        ]
+    }
+
+    #[test]
+    fn the_identity_forms_are_its_hex_bytes_and_base64() {
+        let forms = encodings("4d616e");
+        assert_eq!(
+            forms,
+            [
+                b"4d616e".to_vec(),
+                b"4D616E".to_vec(),
+                b"TWFu".to_vec(),
+                b"TWFu".to_vec(),
+                b"Man".to_vec()
+            ]
+        );
+        assert_eq!(encodings("ffff")[2], b"//8");
+        assert_eq!(encodings("ffff")[3], b"__8");
     }
 
     fn held_script() -> (tokio::sync::watch::Sender<bool>, Script) {
@@ -12180,7 +12234,8 @@ mod reattach_874 {
         let id = w.submit("hobi", "a").await;
         assert_eq!(w.claimed("hobi").await, id);
         let _shared = STORE.read().await;
-        let (mut client, serving, _) = launched(&w, id).await;
+        let (mut client, serving) = sent(&w, id, &Records::new(0)).await;
+        runner.until(|s| !s.orders.is_empty()).await;
         let pull = runner
             .seen(|s| s.orders[0].pull.clone())
             .expect("the helper's order carries the pull identity");
@@ -12191,9 +12246,20 @@ mod reattach_874 {
             tokio::io::AsyncReadExt::read_to_end(&mut client, &mut seen),
         )
         .await;
-        assert!(!seen.is_empty(), "the front end read its launch");
-        let wire = String::from_utf8_lossy(&seen);
-        assert!(!wire.contains(pull.as_str()), "{wire}");
+        let first = common::read_frame(&mut seen.as_slice(), 1 << 20)
+            .await
+            .unwrap();
+        let started = maknae_proto::decode_response(&first).unwrap();
+        assert!(
+            matches!(started.result, RespResult::Ok(Payload::RunStarted { .. })),
+            "{started:?}"
+        );
+        for form in encodings(pull.as_str()) {
+            assert!(
+                !seen.windows(form.len()).any(|w| w == form.as_slice()),
+                "{form:?} reached the front end"
+            );
+        }
         assert!(runner.seen(|s| !s.credentials.iter().any(|c| c.carries_identity())));
         let _ = tokio::time::timeout(Duration::from_secs(10), serving).await;
     }

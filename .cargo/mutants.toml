@@ -126,11 +126,9 @@ exclude_re = [
   "^crates/maknae-state/src/store\\.rs:[0-9]+:[0-9]+: replace > with >= in newer_wrap$",
   # #630: no sRGB triple has luminance exactly on the 0.1791 crossover, so `>=` is equivalent; the 117/118 grey pair holds the boundary.
   "^crates/maknae-proto/src/task\\.rs:[0-9]+:[0-9]+: replace > with >= in BannerColor::contrast$",
-  # #874: serve_as logs in to Vault before it serves, so no test process reaches it; serve, the plane
-  # login and the order server it wires are each tested where they live.
-  "^bins/maknae-launch/src/ordered\\.rs:[0-9]+:[0-9]+: replace serve_as -> Result<String, String> with Ok\\(.*\\)$",
-  # #874: serve_orders is an agent helper's production serving, after its Vault login; no test process reaches it, and what it wires is tested in ordered.rs and maknae-launch-gate.
-  "^bins/maknae-launch/src/start\\.rs:[0-9]+:[0-9]+: replace serve_orders -> Result<String, String> with Ok\\(.*\\)$",
+  # #874: serve_from_systemd needs the sockets systemd passes and a Vault login, so no test
+  # process reaches it; what it wires is tested in ordered.rs and maknae-launch-gate.
+  "^bins/maknae-launch/src/ordered\\.rs:[0-9]+:[0-9]+: replace serve_from_systemd -> Result<String, String> with Ok\\(.*\\)$",
   # #566: the two host-table wrappers differ from their `_at` readers only by the fixed path; a test host without /etc/subuid or a resolver cannot tell `Ok(vec![])` from the real read, and the `_at` mutants are all tested.
   "^crates/maknae-io/src/host_net\\.rs:[0-9]+:[0-9]+: replace (subordinate_uids|host_resolvers) -> Result<Vec<[A-Za-z<>0-9]+>, IoError> with Ok\\(vec!\\[\\]\\)$",
   # #806: active_swaps differs from swaps_at only by the fixed /proc/swaps and /sys/block paths; a host with no swap cannot tell Ok(vec![]) from the real read, and the swaps_at mutants are all tested.

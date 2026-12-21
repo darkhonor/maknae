@@ -27,8 +27,6 @@ maknae-vault = { path = "../../crates/maknae-vault" }
 [target.'cfg(target_os = "linux")'.dependencies]
 maknae-launch = { path = "../maknae-launch" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
-# The version maknae-egress pins: it hands back the socket systemd passes as an owned listener.
-listenfd = "=1.0.2"
 
 [dev-dependencies]
 maknae-io = { path = "../../crates/maknae-io", features = ["test-support"] }

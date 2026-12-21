@@ -987,8 +987,13 @@ impl OrderServer {
                     let listener = Arc::clone(&listener);
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Ok(stream) = listener.finish_handshake(raw, creds, HANDSHAKE_WITHIN).await {
-                            server.order(stream).await;
+                        let uid = creds.uid;
+                        match listener.finish_handshake(raw, creds, HANDSHAKE_WITHIN).await {
+                            Ok(stream) => server.order(stream).await,
+                            Err(why) => (server.say)(&format!(
+                                "order connection from uid {uid} refused: {:?}",
+                                why.reason
+                            )),
                         }
                     });
                 }

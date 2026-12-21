@@ -77,33 +77,17 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         agents,
         clock: boot::system_clock(),
     };
-    let (gate, warnings, listener) = match is_agent {
-        true => {
-            let gated = boot::boot_for_orders(
-                &dirs.runtime,
-                &dirs.state,
-                &site,
-                &swaps,
-                tmpfs,
-                gate_inputs,
-            )
-            .map_err(|e| e.to_string())?;
-            (gated.gate, gated.warnings, None)
-        }
-        false => {
-            let booted = boot::boot(
-                &dirs.runtime,
-                &dirs.socket,
-                &dirs.state,
-                &site,
-                &swaps,
-                tmpfs,
-                gate_inputs,
-            )
-            .map_err(|e| e.to_string())?;
-            (booted.gate, booted.warnings, Some(booted.listener))
-        }
-    };
+    let (gated, listener) = boot::boot_as(
+        &dirs.runtime,
+        &dirs.socket,
+        &dirs.state,
+        &site,
+        &swaps,
+        tmpfs,
+        gate_inputs,
+    )
+    .map_err(|e| e.to_string())?;
+    let (gate, warnings) = (gated.gate, gated.warnings);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -159,15 +143,32 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         switches: Default::default(),
     });
     let Some(listener) = listener else {
-        let ordered = Ordered {
+        use crate::ordered::{self, HelperOrders, Member, OnTarget};
+        let client = inputs
+            .agent
+            .as_ref()
+            .ok_or("an agent's helper read no client file")?;
+        let login = maknae_vault::AgentLogin::from_client(&inputs.ca_dir, client)?;
+        let say: maknae_launch_gate::ordered::Say =
+            Arc::new(|line: &str| eprintln!("maknae-launch: {line}"));
+        let held = ordered::held_store(&state_dir, &dirs.state, &say)?;
+        let orders = HelperOrders {
             uid,
-            gate,
-            target,
-            inputs: &inputs,
-            state_dir: &state_dir,
-            state_path: &dirs.state,
+            gate: Arc::clone(&gate),
+            launch: Arc::new(OnTarget(target)),
         };
-        return Err(serve_orders(&runtime, ordered).unwrap_or_else(|why| why));
+        let member = Member {
+            orders: Arc::new(orders),
+            held,
+            say,
+            ca_dir: &inputs.ca_dir,
+            trust_domain: &login.trust_domain,
+            tick: Arc::new(move || gate.tick()),
+        };
+        let served = ordered::serve_from_systemd(&runtime, member, || {
+            maknae_vault::PlaneClient::for_helper(&login).map_err(|e| e.to_string())
+        });
+        return Err(served.unwrap_or_else(|why| why));
     };
     let idle = dirs.idle;
     let served = runtime.block_on(async move {
@@ -196,76 +197,6 @@ fn start(dirs: crate::boot::Dirs) -> Result<(), String> {
         )
     })?;
     served.map_err(|e| e.to_string())
-}
-
-struct Ordered<'a> {
-    uid: u32,
-    gate: std::sync::Arc<maknae_launch_gate::Gate>,
-    target: std::sync::Arc<dyn crate::target::Target>,
-    inputs: &'a crate::boot::TrustInputs,
-    state_dir: &'a maknae_io::Anchor,
-    state_path: &'a std::path::Path,
-}
-
-/// A rootless agent's helper (#874): it serves the kernel's orders on the two sockets its unit
-/// passes, under its agent's AppRole login, until a socket or its leaf fails.
-fn serve_orders(runtime: &tokio::runtime::Runtime, o: Ordered<'_>) -> Result<String, String> {
-    use crate::ordered::{self, HelperOrders, OnTarget, Tick};
-    use maknae_launch_gate::ordered::{relay_peer, OrderServer, Say, ORDER_IO_WITHIN};
-    use std::sync::Arc;
-
-    let client = o
-        .inputs
-        .agent
-        .as_ref()
-        .ok_or("an agent's helper read no client file")?;
-    let login = maknae_vault::AgentLogin::from_client(&o.inputs.ca_dir, client)?;
-    let control = maknae_vault::load_ca_pin(&o.inputs.ca_dir)
-        .and_then(|ca| maknae_vault::ControlTrust::from_pin(&ca))
-        .map_err(|e| e.to_string())?;
-    let kernel_uid = ordered::kernel_uid(|name| {
-        maknae_io::user_by_name(name)
-            .map(|user| user.map(|user| user.uid.as_raw()))
-            .map_err(std::io::Error::from)
-    })?;
-    let kernel = maknae_vault::KernelOnly::for_host(kernel_uid)
-        .map_err(|e| format!("whether SELinux enforces cannot be read: {e}"))?;
-    let say: Say = Arc::new(|line: &str| eprintln!("maknae-launch: {line}"));
-    let held = ordered::held_store(o.state_dir, o.state_path, &say)?;
-    let names = std::env::var("LISTEN_FDNAMES").ok();
-    let mut fds = listenfd::ListenFd::from_env();
-    let (order, relay) = ordered::inherited(names.as_deref(), |n| fds.take_unix_listener(n))?;
-    let orders = HelperOrders {
-        uid: o.uid,
-        gate: Arc::clone(&o.gate),
-        launch: Arc::new(OnTarget(o.target)),
-    };
-    let server = OrderServer::new(
-        Arc::new(orders),
-        kernel,
-        held,
-        Arc::new(maknae_io::RamLocks::process().clone()),
-        say,
-        relay_peer(),
-        ORDER_IO_WITHIN,
-    );
-    let gate = o.gate;
-    runtime.block_on(async move {
-        let client = maknae_vault::PlaneClient::for_helper(&login).map_err(|e| e.to_string())?;
-        let tick: Tick = Arc::new(move || gate.tick());
-        let served = ordered::serve_as(
-            &client,
-            server,
-            order,
-            relay,
-            control,
-            &login.trust_domain,
-            tick,
-        )
-        .await;
-        let _ = client.shutdown().await;
-        served
-    })
 }
 
 const OWN_CONTEXT: &str = "/proc/self/attr/current";

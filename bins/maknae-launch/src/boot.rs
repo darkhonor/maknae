@@ -219,6 +219,31 @@ pub struct Gated {
     pub warnings: Vec<String>,
 }
 
+/// A person's helper boots to serve `launch.sock`; an agent's binds nothing and takes the
+/// kernel's orders (#874).
+pub fn boot_as(
+    runtime_dir: &Path,
+    socket_dir: &Path,
+    state_dir: &Path,
+    site: &LaunchFile,
+    swaps: &[SwapDevice],
+    tmpfs: bool,
+    gate: GateInputs,
+) -> Result<(Gated, Option<UnixListener>), BootError> {
+    if gate.is_agent {
+        return Ok((
+            boot_for_orders(runtime_dir, state_dir, site, swaps, tmpfs, gate)?,
+            None,
+        ));
+    }
+    let booted = boot(runtime_dir, socket_dir, state_dir, site, swaps, tmpfs, gate)?;
+    let gated = Gated {
+        gate: booted.gate,
+        warnings: booted.warnings,
+    };
+    Ok((gated, Some(booted.listener)))
+}
+
 /// [`boot`] for a rootless agent's helper (#874): the kernel orders it on the sockets systemd
 /// passes, so it binds no launch socket of its own.
 pub fn boot_for_orders(

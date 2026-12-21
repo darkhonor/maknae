@@ -483,6 +483,9 @@ async fn the_runner_admits_only_the_kernel() {
             }
         }
     }
+    let refused = format!("order connection from uid {} refused: ", me());
+    h.until(|h| h.said().iter().filter(|l| l.starts_with(&refused)).count() == 4)
+        .await;
     assert_eq!(h.fake.asked.load(Ordering::SeqCst), 0);
 
     for kernel in [

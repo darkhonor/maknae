@@ -1929,9 +1929,9 @@ why = "run returns Ok only when the helper has served and gone idle, which needs
 
 [[exception]]
 path = "bins/maknae-launch/src/ordered.rs"
-anchor = "client.mint().await.map_err(|e| e.to_string())?;"
+anchor = "pub fn serve_from_systemd("
 end_anchor = "Ok(served)"
-why = "#874: serve_as mints the member's leaf from Vault and supervises it, reached only under systemd with a live Vault and the sockets systemd passes. What it serves is tested elsewhere: order_listener, serve and inherited in this file, and the order and relay serving in maknae-launch-gate's ordered.rs"
+why = "#874: a member serving the kernel's orders under systemd, the one entry point the rootful runner and a rootless agent's helper share: maknaed's passwd entry, the CA pin, the sockets systemd passes and the member's leaf minted from Vault are the host's. Each decision it feeds is made and tested elsewhere: kernel_only, host_uid, control_trust, inherited, order_server, order_listener and serve in this file, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; serve_from_systemd only reads and passes values"
 
 [[exception]]
 path = "bins/maknae-launch/src/relay.rs"
@@ -1958,7 +1958,7 @@ why = "host_config succeeds only on a host whose maknaed configuration is root-o
 path = "bins/maknae-tool-run/src/run.rs"
 anchor = "return Err(RuntimeRefusal::RunnerNotRoot.to_string());"
 end_anchor = "Err(served)"
-why = "the production assembly, reached only as root under systemd with a live Vault: launch.yaml, the CA pin and maknaed's configuration are root-owned host files, the member's leaf is minted from Vault, and SELinux, the unit's own cgroup, the host's Podman, the passwd entries and the sockets systemd passes are the host's. Each decision it feeds is made and tested elsewhere: the root refusal by the_runner_refuses_to_start_unless_it_is_root, prepare, trust_bundle, proxy_uid, held_store, socket_label and targets in this file, inherited, serve, kernel_uid and held_store in maknae-launch's ordered.rs, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; start only reads and passes values"
+why = "the production assembly, reached only as root under systemd with a live Vault: launch.yaml, the CA pin and maknaed's configuration are root-owned host files, the member's leaf is minted from Vault, and SELinux, the unit's own cgroup, the host's Podman, the passwd entries and the sockets systemd passes are the host's. Each decision it feeds is made and tested elsewhere: the root refusal by the_runner_refuses_to_start_unless_it_is_root, prepare, trust_bundle, proxy_uid, held_store, socket_label and targets in this file, held_store and serve_from_systemd in maknae-launch's ordered.rs, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; start only reads and passes values"
 
 [[exception]]
 path = "bins/maknae-launch/src/start.rs"
@@ -1969,13 +1969,7 @@ why = "deny_core_dumps fails only when the kernel refuses this process's own set
 path = "bins/maknae-launch/src/start.rs"
 anchor = "start(dirs)"
 end_anchor = "served.map_err(|e| e.to_string())"
-why = "the production assembly: launch.yaml and the agents directory must be root-owned, the CA pin and the agent client file or the person's CLI configuration are the host's, and so are the tmpfs and swap facts, the unit's delegated cgroup and the host's Podman. Each decision it feeds is made in boot.rs (trust_source, trust_inputs, the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock, and prepare: the cgroups, the probe, the runtime rules, the site keys and the sweep, through the Exec and CgroupOps seams) and served by serve.rs or, for an agent, by ordered.rs, all T1 and tested; start only reads and passes values"
-
-[[exception]]
-path = "bins/maknae-launch/src/start.rs"
-anchor = "fn serve_orders(runtime: &tokio::runtime::Runtime"
-end_anchor = "let _ = client.shutdown().await;"
-why = "#874: an agent's helper serving the kernel's orders, reached only under systemd with a live Vault: the agent's AppRole secret, the CA pin, maknaed's passwd entry and the sockets systemd passes are the host's. Each decision it feeds is made and tested elsewhere: the login in maknae-vault, kernel_uid, held_store, inherited, HelperOrders and serve_as in ordered.rs, and the order and relay serving in maknae-launch-gate's ordered.rs; serve_orders only reads and passes values"
+why = "the production assembly: launch.yaml and the agents directory must be root-owned, the CA pin and the agent client file or the person's CLI configuration are the host's, and so are the tmpfs and swap facts, the unit's delegated cgroup and the host's Podman. Each decision it feeds is made in boot.rs (trust_source, trust_inputs, the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock, and prepare: the cgroups, the probe, the runtime rules, the site keys and the sweep, through the Exec and CgroupOps seams) and served by serve.rs or, for an agent, by ordered.rs's serve_from_systemd, whose own decisions are T1 and tested; start only reads and passes values"
 
 [[t3]]
 path = "crates/maknae-proto/src/launch/confine.rs"

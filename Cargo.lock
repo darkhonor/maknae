@@ -1480,7 +1480,6 @@ dependencies = [
 name = "maknae-tool-run"
 version = "0.0.0"
 dependencies = [
- "listenfd",
  "maknae-config",
  "maknae-crypto",
  "maknae-io",

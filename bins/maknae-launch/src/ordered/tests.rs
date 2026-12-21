@@ -323,3 +323,37 @@ fn a_helper_takes_orders_for_its_own_uid_alone() {
         assert_eq!(subject_uid(&ob), None);
     }
 }
+
+#[test]
+fn the_kernel_only_admission_is_maknaeds_uid_in_its_domain() {
+    let kernel = kernel_only(|name| Ok((name == "_maknae").then_some(977))).unwrap();
+    let creds = |uid| maknae_vault::PeerCreds {
+        uid,
+        gid: None,
+        pid: None,
+    };
+    let domain = Some("system_u:system_r:maknaed_t:s0");
+    assert!(kernel.admit_local(&creds(977), domain).is_ok());
+    assert!(kernel.admit_local(&creds(978), domain).is_err());
+    let absent = kernel_only(|_| Ok(None)).err().unwrap();
+    assert!(absent.contains("_maknae does not exist"), "{absent}");
+}
+
+#[test]
+fn a_host_uid_is_the_accounts_own() {
+    assert_eq!(host_uid("root").unwrap(), Some(0));
+    assert_eq!(host_uid("sentinel-874-nobody").unwrap(), None);
+}
+
+#[test]
+fn the_control_trust_is_the_pin_in_the_ca_dir() {
+    let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+    let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let missing = control_trust(dir.path()).err().unwrap();
+    assert!(!missing.is_empty());
+    std::fs::create_dir(dir.path().join("tls")).unwrap();
+    std::fs::write(dir.path().join("tls/maknae-root-ca.crt"), root.pem()).unwrap();
+    std::fs::write(dir.path().join("tls/maknae-int-ca.crt"), int.pem()).unwrap();
+    assert!(control_trust(dir.path()).is_ok());
+}
