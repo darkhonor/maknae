@@ -1294,3 +1294,54 @@ async fn a_running_launch_whose_reattach_relay_never_comes_is_held() {
     assert_eq!(reply(&mut k).await, RunDown::Exit(WireExit::Code(3)));
     h.until(|h| h.held.held().contains(&inv)).await;
 }
+
+#[tokio::test]
+async fn a_reattach_while_its_outcome_is_being_held_waits_for_the_hold() {
+    let h = harness(Options::default()).await;
+    let ob = h.rig.signed(48, None);
+    let inv = invocation_of(&ob).unwrap();
+    let (holding, hold) = h.server.hook("settle.holding");
+    let (awaiting, await_on) = h.server.hook("reattach.awaiting_hold");
+    await_on.send(()).unwrap();
+    drop(h.launch(&ob).await);
+    reached(holding).await;
+    assert!(h.held.held().is_empty(), "paused before the write");
+    let mut k = h.reattach(inv, ticket(12)).await;
+    reached(awaiting).await;
+    hold.send(()).unwrap();
+    assert_eq!(
+        reply(&mut k).await,
+        RunDown::Held {
+            exit: WireExit::Code(3),
+            step: NotStartedStep::Other,
+            obligation: ob,
+        }
+    );
+    let mut relay = h.attach(inv, ticket(12)).await;
+    let (out, _, _) = output_of(&mut relay).await;
+    assert_eq!(out, b"sentinel-874-out");
+}
+
+#[tokio::test]
+async fn a_reattach_to_a_delivered_launch_is_answered_unknown_without_waiting() {
+    let h = harness(Options {
+        within: Duration::from_secs(4),
+        ..Options::default()
+    })
+    .await;
+    let ob = h.rig.signed(49, None);
+    let inv = invocation_of(&ob).unwrap();
+    let (settled, remove) = h.server.hook("delivered.settled");
+    let mut l = h.launch(&ob).await;
+    output_of(&mut l.relay).await;
+    assert_eq!(reply(&mut l.order).await, RunDown::Exit(WireExit::Code(3)));
+    write_framed(&mut l.order, &RunUp::Delivered).await.unwrap();
+    reached(settled).await;
+    assert_eq!(h.server.running_ids(), [inv], "still visible");
+    let mut k = h.reattach(inv, ticket(13)).await;
+    let answer = tokio::time::timeout(Duration::from_secs(1), reply(&mut k))
+        .await
+        .expect("a delivered launch is not waited on");
+    assert_eq!(answer, RunDown::Unknown);
+    remove.send(()).unwrap();
+}

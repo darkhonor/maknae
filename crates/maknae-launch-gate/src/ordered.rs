@@ -132,6 +132,8 @@ struct Live {
     delivery: Mutex<Delivery>,
     relay_set: watch::Sender<()>,
     ended: watch::Sender<Option<Ended>>,
+    /// Flipped once the ended outcome is no longer in memory and is on disk if it is held.
+    settled: watch::Sender<bool>,
 }
 
 impl Live {
@@ -484,6 +486,7 @@ impl OrderServer {
             }),
             relay_set: watch::channel(()).0,
             ended: watch::channel(None).0,
+            settled: watch::channel(false).0,
         });
         self.running().insert(invocation, Arc::clone(&live));
         let server = Arc::clone(self);
@@ -707,10 +710,12 @@ impl OrderServer {
                 false => outcome,
             }
         };
-        self.running().remove(&live.invocation);
         if let Some(outcome) = kept {
+            self.at("settle.holding").await;
             self.hold(live.invocation, outcome).await;
         }
+        live.settled.send_replace(true);
+        self.running().remove(&live.invocation);
     }
 
     async fn hold(&self, invocation: InvocationId, outcome: HeldLaunch) {
@@ -735,6 +740,8 @@ impl OrderServer {
             }
         }
         if delivered {
+            live.settled.send_replace(true);
+            self.at("delivered.settled").await;
             self.running().remove(&live.invocation);
             self.delivered(live.invocation).await;
         } else {
@@ -870,7 +877,11 @@ impl OrderServer {
                         .reattach_ended(stream, live, ticket, reply, frames)
                         .await;
                 }
-                Found::Settled => {}
+                Found::Settled => {
+                    let mut settled = live.settled.subscribe();
+                    self.at("reattach.awaiting_hold").await;
+                    let _ = tokio::time::timeout(self.within, settled.wait_for(|s| *s)).await;
+                }
             }
         }
         let held = Arc::clone(&self.held);
