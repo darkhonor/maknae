@@ -1,9 +1,11 @@
-//! What a kernel-ordered launch left for a kernel that did not take it (#874): its exit, its
+//! What a kernel-ordered launch left for a kernel that could not take it (#874): its exit, its
 //! screened output and its signed obligation, one private file per invocation, until the kernel
 //! says `Delivered` or the obligation's deadline is past by [`HOLD_PAST_DEADLINE_MS`].
 use crate::{Clock, ToolOutput};
 use maknae_io::{Anchor, IoError, IoKind, Kind, Mode, TargetRequired};
+use maknae_proto::component::ReportText;
 use maknae_proto::launch_wire::WireExit;
+use maknae_proto::run_order::NotStartedStep;
 use maknae_proto::{Bytes, InvocationId, WireObligation};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -25,6 +27,8 @@ struct Record {
     at: u64,
     deadline: u64,
     exit: WireExit,
+    step: NotStartedStep,
+    diagnostic: Option<ReportText>,
     obligation: WireObligation,
     stdout: Bytes,
     stderr: Bytes,
@@ -44,11 +48,14 @@ struct Entry {
     deadline: u64,
 }
 
-/// A held launch, as the kernel is given it on reattach.
-#[derive(Debug)]
+/// A launch's screened outcome, as the kernel is given it on reattach.
+#[derive(Debug, PartialEq)]
 pub struct HeldLaunch {
     pub uid: u32,
+    pub deadline: u64,
     pub exit: WireExit,
+    pub step: NotStartedStep,
+    pub diagnostic: Option<ReportText>,
     pub obligation: WireObligation,
     pub output: ToolOutput,
 }
@@ -179,27 +186,23 @@ impl HeldStore {
             .map(|age| age.invocation)
     }
 
-    /// Keeps a launch that ended unstopped before the kernel took it. At [`HELD_PER_UID`] the
-    /// uid's own oldest goes first; at [`HELD_PER_AUDIENCE`], the oldest of all.
-    pub fn hold(
-        &self,
-        invocation: InvocationId,
-        uid: u32,
-        deadline: u64,
-        exit: WireExit,
-        obligation: &WireObligation,
-        output: &ToolOutput,
-    ) -> Result<(), IoError> {
+    /// Keeps a launch the kernel could not take. At [`HELD_PER_UID`] the uid's own oldest goes;
+    /// at [`HELD_PER_AUDIENCE`], the uid's own oldest if it holds any, else the oldest of all.
+    pub fn hold(&self, invocation: InvocationId, launch: &HeldLaunch) -> Result<(), IoError> {
         let at = (self.clock)().unwrap_or(0);
+        let uid = launch.uid;
+        let deadline = launch.deadline;
         let record = Record {
             uid,
             at,
             deadline,
-            exit,
-            obligation: obligation.clone(),
-            stdout: Bytes::new(Zeroizing::new(output.stdout.to_vec())),
-            stderr: Bytes::new(Zeroizing::new(output.stderr.to_vec())),
-            cut: output.cut,
+            exit: launch.exit,
+            step: launch.step,
+            diagnostic: launch.diagnostic.clone(),
+            obligation: launch.obligation.clone(),
+            stdout: Bytes::new(Zeroizing::new(launch.output.stdout.to_vec())),
+            stderr: Bytes::new(Zeroizing::new(launch.output.stderr.to_vec())),
+            cut: launch.output.cut,
         };
         let bytes = encoded(&record).ok_or(IoError::Io {
             path: name(invocation).into(),
@@ -213,7 +216,9 @@ impl HeldStore {
                 self.evict(&mut index, victim, "its uid holds the most it may");
             }
         } else if index.len() >= HELD_PER_AUDIENCE {
-            if let Some(victim) = Self::oldest(&index, |_| true) {
+            let victim =
+                Self::oldest(&index, |e| e.uid == uid).or_else(|| Self::oldest(&index, |_| true));
+            if let Some(victim) = victim {
                 self.evict(&mut index, victim, "the audience holds the most it may");
             }
         }
@@ -237,7 +242,10 @@ impl HeldStore {
         let record = self.read(invocation)?;
         Some(HeldLaunch {
             uid: record.uid,
+            deadline: record.deadline,
             exit: record.exit,
+            step: record.step,
+            diagnostic: record.diagnostic,
             obligation: record.obligation,
             output: ToolOutput {
                 stdout: record.stdout.0,
@@ -353,14 +361,23 @@ mod tests {
         }
     }
 
+    fn launch(n: u8, uid: u32, deadline: u64, exit: WireExit, text: &[u8]) -> HeldLaunch {
+        HeldLaunch {
+            uid,
+            deadline,
+            exit,
+            step: NotStartedStep::Other,
+            diagnostic: None,
+            obligation: obligation(n),
+            output: output(text),
+        }
+    }
+
     fn hold(r: &Rig, s: &HeldStore, n: u8, uid: u8) {
+        let exit = WireExit::Code(i32::from(n));
         s.hold(
             id(n, uid),
-            u32::from(uid),
-            2_000_000,
-            WireExit::Code(i32::from(n)),
-            &obligation(n),
-            &output(b"sentinel-874-held"),
+            &launch(n, u32::from(uid), 2_000_000, exit, b"sentinel-874-held"),
         )
         .unwrap();
         r.tick(1);
@@ -380,11 +397,24 @@ mod tests {
         drop(s);
         let s = r.open();
         let held = s.get(id(1, 7)).unwrap();
-        assert_eq!(held.uid, 7);
-        assert_eq!(held.exit, WireExit::Code(1));
-        assert_eq!(held.obligation, obligation(1));
-        assert_eq!(held.output, output(b"sentinel-874-held"));
+        assert_eq!(
+            held,
+            launch(1, 7, 2_000_000, WireExit::Code(1), b"sentinel-874-held")
+        );
         assert!(s.get(id(2, 7)).is_none());
+        let not_started = HeldLaunch {
+            exit: WireExit::NotStarted {
+                code: maknae_proto::launch_wire::LaunchRefusalCode::Runtime,
+            },
+            step: NotStartedStep::Confine,
+            diagnostic: Some(ReportText::scrub(b"sentinel-874-why")),
+            ..launch(3, 7, 2_000_000, WireExit::Stopped, b"")
+        };
+        s.hold(id(3, 7), &not_started).unwrap();
+        drop(s);
+        let s = r.open();
+        assert_eq!(s.get(id(3, 7)).unwrap(), not_started);
+        s.delivered(id(3, 7));
         s.delivered(id(1, 7));
         assert!(s.get(id(1, 7)).is_none());
         assert!(!path.exists());
@@ -402,6 +432,8 @@ mod tests {
             at: 1,
             deadline: 2,
             exit: WireExit::Code(0),
+            step: NotStartedStep::Other,
+            diagnostic: None,
             obligation: obligation(1),
             stdout: Bytes::new(Zeroizing::new(vec![0x41; 4096])),
             stderr: Bytes::new(Zeroizing::new(b"sentinel-874".to_vec())),
@@ -444,10 +476,19 @@ mod tests {
         assert!(!held.contains(&id(1, 10)), "the audience's oldest went");
         assert!(held.contains(&id(1, 99)) && held.contains(&id(2, 10)));
         assert!(r.said().iter().any(|l| l.contains("the audience")));
+
+        hold(&r, &s, 2, 99);
+        let held = s.held();
+        assert_eq!(held.len(), HELD_PER_AUDIENCE);
+        assert!(
+            !held.contains(&id(1, 99)) && held.contains(&id(2, 99)),
+            "at the audience's cap a uid that holds output loses its own oldest"
+        );
+        assert!(held.contains(&id(2, 10)), "not another uid's");
     }
 
     #[test]
-    fn one_uid_cannot_evict_another_uids_held_output() {
+    fn a_uid_at_its_own_cap_evicts_only_its_own_held_output() {
         let r = rig();
         let s = r.open();
         hold(&r, &s, 1, 4);
@@ -464,15 +505,8 @@ mod tests {
         let r = rig();
         let s = r.open();
         hold(&r, &s, 1, 7);
-        s.hold(
-            id(2, 7),
-            7,
-            5_000_000,
-            WireExit::Stopped,
-            &obligation(2),
-            &output(b""),
-        )
-        .unwrap();
+        s.hold(id(2, 7), &launch(2, 7, 5_000_000, WireExit::Stopped, b""))
+            .unwrap();
         r.now
             .store(2_000_000 + HOLD_PAST_DEADLINE_MS, Ordering::SeqCst);
         s.expire();

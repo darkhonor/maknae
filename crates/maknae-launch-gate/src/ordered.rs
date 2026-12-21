@@ -2,11 +2,13 @@
 //! frame unless its peer is the kernel. It carries one `RunUp::Order`, whose credentials and
 //! inputs then arrive on a relay connection that presents the order's ticket; the gate admits the
 //! launch, and the connection takes `Stop` and `Delivered` until the exit is answered. A bare close
-//! leaves the launch running: its screened output is held until a `Reattach` takes it.
+//! leaves the launch running. Its screened outcome stays in memory, and reaches the held store on
+//! disk only when it cannot be delivered.
+use crate::accept::accepted;
 use crate::credential_frame::read_credentials;
 use crate::held::{HeldLaunch, HeldStore};
 use crate::{invocation_of, Admitted, Gate, LaunchExit, LaunchInputs, Refusal, ToolOutput};
-use maknae_io::credential::{LaunchCredentials, LockedCredentials};
+use maknae_io::credential::LockedCredentials;
 use maknae_io::filter::ValueFilter;
 use maknae_io::{MaknaeSecretBytes, RamLocks, Zeroizing};
 use maknae_proto::component::{NotStartedCause, ReportText};
@@ -94,10 +96,11 @@ type Admission = (
     LockedCredentials,
     LaunchInputs,
     Option<OwnedFd>,
-    Option<ValueFilter>,
+    ValueFilter,
 );
 
 struct Pending {
+    serial: u64,
     ticket: RelayTicket,
     deliver: oneshot::Sender<UnixStream>,
 }
@@ -108,28 +111,37 @@ struct Ended {
     step: NotStartedStep,
 }
 
+/// What stands between a launch's outcome and the kernel.
+#[derive(Default)]
+struct Delivery {
+    relay: Option<UnixStream>,
+    /// Reattach relays awaited; the outcome waits for them rather than for the attached one.
+    coming: usize,
+    /// Order connections answering for the launch.
+    attending: usize,
+    /// The kernel sent `RunUp::Stop`; its outcome is never held.
+    stopped: bool,
+    delivered: bool,
+    outcome: Option<HeldLaunch>,
+}
+
 struct Live {
     invocation: InvocationId,
     obligation: WireObligation,
     gate: Arc<Gate>,
-    relay: Mutex<Option<UnixStream>>,
+    delivery: Mutex<Delivery>,
     relay_set: watch::Sender<()>,
     ended: watch::Sender<Option<Ended>>,
 }
 
 impl Live {
-    fn install(&self, relay: UnixStream) {
-        *self.relay.lock().unwrap_or_else(PoisonError::into_inner) = Some(relay);
-        self.relay_set.send_replace(());
-    }
-
-    fn take_relay(&self) -> Option<UnixStream> {
-        self.relay
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+    fn delivery(&self) -> MutexGuard<'_, Delivery> {
+        self.delivery.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
+
+#[cfg(test)]
+type Hooks = Mutex<BTreeMap<&'static str, (oneshot::Sender<()>, oneshot::Receiver<()>)>>;
 
 pub struct OrderServer {
     orders: Arc<dyn Orders>,
@@ -142,6 +154,9 @@ pub struct OrderServer {
     running: Mutex<BTreeMap<InvocationId, Arc<Live>>>,
     tickets: Mutex<BTreeMap<InvocationId, Pending>>,
     tickets_set: watch::Sender<()>,
+    serial: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    hooks: Hooks,
 }
 
 /// The relay peer's facts, from `SO_PEERCRED` and its SELinux context.
@@ -188,43 +203,26 @@ fn identity(hex: &ProxyIdentityHex) -> io::Result<maknae_io::credential::Deliver
         .map_err(|_| io::Error::other("the identity cannot be held"))
 }
 
-/// The filter over the order's proxy identity and its placed forms; the front end screens for
-/// its own credentials.
-fn proxy_filter(order: &RunOrder) -> io::Result<Option<ValueFilter>> {
-    let Some(proxy) = &order.proxy else {
-        return Ok(None);
-    };
-    let mut only = LaunchCredentials::new(order.invocation.0);
-    identity(proxy)?.deliver_as_proxy_identity(&mut only);
-    only.value_filter()
-        .map(Some)
-        .map_err(|e| io::Error::other(format!("{e:?}")))
-}
-
-fn screened(filter: Option<&ValueFilter>, mut output: ToolOutput) -> ToolOutput {
-    if let Some(filter) = filter {
-        filter.mask_in_place(&mut output.stdout);
-        filter.mask_in_place(&mut output.stderr);
-    }
+fn screened(filter: &ValueFilter, mut output: ToolOutput) -> ToolOutput {
+    filter.mask_in_place(&mut output.stdout);
+    filter.mask_in_place(&mut output.stderr);
     output
 }
 
-fn diagnostic(filter: Option<&ValueFilter>, cause: &NotStartedCause) -> ReportText {
+fn diagnostic(filter: &ValueFilter, cause: &NotStartedCause) -> ReportText {
     let text = match cause {
         NotStartedCause::Runtime { stderr, .. } => stderr.as_str(),
         NotStartedCause::Confine { reason } => reason.as_str(),
     };
-    match filter {
-        Some(filter) => ReportText::scrub(filter.redact_text(text).as_bytes()),
-        None => ReportText::scrub(text.as_bytes()),
-    }
+    ReportText::scrub(filter.redact_text(text).as_bytes())
 }
 
-fn output_frames(output: &ToolOutput) -> Vec<RunOutput> {
+/// The relay frames of an outcome: its output, its diagnostic, and the end.
+fn frames_of(outcome: &HeldLaunch) -> Vec<RunOutput> {
     let mut frames = Vec::new();
     for (stream, bytes) in [
-        (OutputStream::Stdout, &output.stdout),
-        (OutputStream::Stderr, &output.stderr),
+        (OutputStream::Stdout, &outcome.output.stdout),
+        (OutputStream::Stderr, &outcome.output.stderr),
     ] {
         for chunk in bytes.chunks(OUTPUT_CHUNK_MAX) {
             let mut copy = Zeroizing::new(Vec::with_capacity(chunk.len()));
@@ -235,25 +233,22 @@ fn output_frames(output: &ToolOutput) -> Vec<RunOutput> {
             });
         }
     }
+    frames.extend(outcome.diagnostic.clone().map(RunOutput::Diagnostic));
+    frames.push(RunOutput::End {
+        cut: outcome.output.cut,
+    });
     frames
 }
 
-async fn send_output(relay: &mut UnixStream, frames: &[RunOutput], within: Duration) {
+/// Whether every frame was written within `within`.
+async fn send_output(relay: &mut UnixStream, frames: &[RunOutput], within: Duration) -> bool {
     let sent = async {
         for frame in frames {
             write_framed(relay, frame).await?;
         }
         Ok::<_, io::Error>(())
     };
-    let _ = tokio::time::timeout(within, sent).await;
-}
-
-/// An accept that failed for its own connection, not the listener's.
-fn retried(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
-    )
+    matches!(tokio::time::timeout(within, sent).await, Ok(Ok(())))
 }
 
 fn reply_of(ended: &Ended) -> RunDown {
@@ -263,6 +258,14 @@ fn reply_of(ended: &Ended) -> RunDown {
             step: ended.step,
         },
         WireExit::Code(_) | WireExit::Stopped => RunDown::Exit(ended.exit),
+    }
+}
+
+fn held_reply(outcome: &HeldLaunch) -> RunDown {
+    RunDown::Held {
+        exit: outcome.exit,
+        step: outcome.step,
+        obligation: outcome.obligation.clone(),
     }
 }
 
@@ -287,7 +290,26 @@ impl OrderServer {
             running: Mutex::default(),
             tickets: Mutex::default(),
             tickets_set: watch::channel(()).0,
+            serial: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            hooks: Mutex::default(),
         })
+    }
+
+    /// A pause point for tests; nothing elsewhere.
+    async fn at(&self, _point: &'static str) {
+        #[cfg(test)]
+        {
+            let hook = self
+                .hooks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(_point);
+            if let Some((reached, go)) = hook {
+                let _ = reached.send(());
+                let _ = go.await;
+            }
+        }
     }
 
     fn running(&self) -> MutexGuard<'_, BTreeMap<InvocationId, Arc<Live>>> {
@@ -303,16 +325,29 @@ impl OrderServer {
         &self,
         invocation: InvocationId,
         ticket: RelayTicket,
-    ) -> oneshot::Receiver<UnixStream> {
+    ) -> (u64, oneshot::Receiver<UnixStream>) {
+        let serial = self
+            .serial
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (deliver, rx) = oneshot::channel();
-        self.tickets()
-            .insert(invocation, Pending { ticket, deliver });
+        self.tickets().insert(
+            invocation,
+            Pending {
+                serial,
+                ticket,
+                deliver,
+            },
+        );
         self.tickets_set.send_replace(());
-        rx
+        (serial, rx)
     }
 
-    fn forget(&self, invocation: InvocationId) {
-        self.tickets().remove(&invocation);
+    /// Withdraws the ticket `expect` returned `serial` for, and no later one.
+    fn forget(&self, invocation: InvocationId, serial: u64) {
+        let mut tickets = self.tickets();
+        if tickets.get(&invocation).map(|p| p.serial) == Some(serial) {
+            tickets.remove(&invocation);
+        }
     }
 
     /// The pending ticket the attach presents, consumed; an attach may come before its order
@@ -340,9 +375,9 @@ impl OrderServer {
     }
 
     async fn relay_for(&self, invocation: InvocationId, ticket: RelayTicket) -> Option<UnixStream> {
-        let rx = self.expect(invocation, ticket);
+        let (serial, rx) = self.expect(invocation, ticket);
         let got = tokio::time::timeout(self.within, rx).await;
-        self.forget(invocation);
+        self.forget(invocation, serial);
         got.ok()?.ok()
     }
 
@@ -366,6 +401,7 @@ impl OrderServer {
         let pending = self.claim(&attach).await;
         match pending {
             Some(p) => {
+                self.at("relay.claimed").await;
                 let _ = p.deliver.send(stream);
             }
             None => (self.say)(&format!(
@@ -424,9 +460,9 @@ impl OrderServer {
         workspace: Option<OwnedFd>,
     ) {
         let invocation = order.invocation;
-        let relay = self.expect(invocation, order.ticket.clone());
+        let (serial, relay) = self.expect(invocation, order.ticket.clone());
         let admission = self.admit(&order, workspace, relay).await;
-        self.forget(invocation);
+        self.forget(invocation, serial);
         let (subject, admitted, relay, credentials, inputs, workspace, filter) = match admission {
             Ok(admission) => admission,
             Err(code) => return self.refuse(&mut stream, invocation, code).await,
@@ -437,15 +473,17 @@ impl OrderServer {
                 invocation.to_hex()
             ));
         }
-        let (ended, _) = watch::channel(None);
-        let (relay_set, _) = watch::channel(());
         let live = Arc::new(Live {
             invocation,
             obligation: order.obligation,
             gate: Arc::clone(&subject.gate),
-            relay: Mutex::new(Some(relay)),
-            relay_set,
-            ended,
+            delivery: Mutex::new(Delivery {
+                relay: Some(relay),
+                attending: 1,
+                ..Delivery::default()
+            }),
+            relay_set: watch::channel(()).0,
+            ended: watch::channel(None).0,
         });
         self.running().insert(invocation, Arc::clone(&live));
         let server = Arc::clone(self);
@@ -467,7 +505,7 @@ impl OrderServer {
     }
 
     /// The order's subject, its relayed credentials and inputs with the order's identities
-    /// added, and the gate's admission.
+    /// added, the filter over all of them, and the gate's admission.
     async fn admit(
         &self,
         order: &RunOrder,
@@ -503,7 +541,6 @@ impl OrderServer {
         if credentials.carries_identity() {
             return Err(LaunchRefusalCode::Credentials);
         }
-        let filter = proxy_filter(order).map_err(|_| LaunchRefusalCode::Credentials)?;
         if let Some(pull) = &order.pull {
             identity(pull)
                 .map_err(|_| LaunchRefusalCode::Credentials)?
@@ -514,6 +551,9 @@ impl OrderServer {
                 .map_err(|_| LaunchRefusalCode::Credentials)?
                 .deliver_as_proxy_identity(&mut credentials);
         }
+        let filter = credentials
+            .value_filter()
+            .map_err(|_| LaunchRefusalCode::Credentials)?;
         let credentials = credentials
             .lock_in_ram(&self.locks)
             .map_err(|_| LaunchRefusalCode::Credentials)?;
@@ -551,7 +591,7 @@ impl OrderServer {
         credentials: LockedCredentials,
         inputs: LaunchInputs,
         workspace: Option<OwnedFd>,
-        filter: Option<ValueFilter>,
+        filter: ValueFilter,
     ) {
         let mut output = ToolOutput::empty();
         let mut cause = None;
@@ -603,58 +643,79 @@ impl OrderServer {
                 }
             }
         };
-        let output = screened(filter.as_ref(), output);
-        let (wire, step, mut frames) = match exit {
-            LaunchExit::Code(code) => (
-                WireExit::Code(code),
-                NotStartedStep::Other,
-                output_frames(&output),
+        let (exit, step) = match exit {
+            LaunchExit::Code(code) => (WireExit::Code(code), NotStartedStep::Other),
+            LaunchExit::Stopped => (WireExit::Stopped, NotStartedStep::Other),
+            LaunchExit::NotStarted(code) => (
+                WireExit::NotStarted { code },
+                NotStartedStep::of(cause.as_ref()),
             ),
-            LaunchExit::Stopped => (WireExit::Stopped, NotStartedStep::Other, Vec::new()),
-            LaunchExit::NotStarted(code) => {
-                let frames = cause
-                    .as_ref()
-                    .map(|c| vec![RunOutput::Diagnostic(diagnostic(filter.as_ref(), c))])
-                    .unwrap_or_default();
-                (
-                    WireExit::NotStarted { code },
-                    NotStartedStep::of(cause.as_ref()),
-                    frames,
-                )
-            }
         };
-        frames.push(RunOutput::End { cut: output.cut });
-        if wire != WireExit::Stopped {
-            self.hold(&live, subject.uid, admitted.deadline_ms, wire, &output)
-                .await;
+        let outcome = HeldLaunch {
+            uid: subject.uid,
+            deadline: admitted.deadline_ms,
+            exit,
+            step,
+            diagnostic: cause.as_ref().map(|c| diagnostic(&filter, c)),
+            obligation: live.obligation.clone(),
+            output: screened(&filter, output),
+        };
+        let frames = frames_of(&outcome);
+        let mut sent = false;
+        while let Some(mut relay) = self.relay_of(&live).await {
+            if send_output(&mut relay, &frames, self.within).await {
+                sent = true;
+                break;
+            }
         }
-        self.running().remove(&live.invocation);
-        if let Some(mut relay) = self.relay_of(&live).await {
-            send_output(&mut relay, &frames, self.within).await;
-        }
-        live.ended.send_replace(Some(Ended { exit: wire, step }));
+        live.delivery().outcome = Some(outcome);
+        live.ended.send_replace(Some(Ended { exit, step }));
+        self.settle(&live, !sent).await;
     }
 
-    async fn hold(
-        &self,
-        live: &Live,
-        uid: u32,
-        deadline: u64,
-        exit: WireExit,
-        output: &ToolOutput,
-    ) {
-        let held = Arc::clone(&self.held);
-        let invocation = live.invocation;
-        let obligation = live.obligation.clone();
-        let output = ToolOutput {
-            stdout: output.stdout.clone(),
-            stderr: output.stderr.clone(),
-            cut: output.cut,
+    /// The relay to send a launch's output on: the one attached, or one a reattach is bringing.
+    async fn relay_of(&self, live: &Live) -> Option<UnixStream> {
+        loop {
+            let mut set = {
+                let mut delivery = live.delivery();
+                if let Some(relay) = delivery.relay.take() {
+                    return Some(relay);
+                }
+                if delivery.coming == 0 {
+                    return None;
+                }
+                live.relay_set.subscribe()
+            };
+            self.at("run.awaiting_relay").await;
+            if set.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    /// Ends the outcome's wait in memory once nothing can still deliver it, or at once when
+    /// `undeliverable`: it is held, unless the kernel stopped the launch or took it.
+    async fn settle(&self, live: &Live, undeliverable: bool) {
+        let kept = {
+            let mut delivery = live.delivery();
+            if delivery.outcome.is_none() || (delivery.attending > 0 && !undeliverable) {
+                return;
+            }
+            let outcome = delivery.outcome.take();
+            match delivery.stopped || delivery.delivered {
+                true => None,
+                false => outcome,
+            }
         };
-        let stored = tokio::task::spawn_blocking(move || {
-            held.hold(invocation, uid, deadline, exit, &obligation, &output)
-        })
-        .await;
+        self.running().remove(&live.invocation);
+        if let Some(outcome) = kept {
+            self.hold(live.invocation, outcome).await;
+        }
+    }
+
+    async fn hold(&self, invocation: InvocationId, outcome: HeldLaunch) {
+        let held = Arc::clone(&self.held);
+        let stored = tokio::task::spawn_blocking(move || held.hold(invocation, &outcome)).await;
         if !matches!(stored, Ok(Ok(()))) {
             (self.say)(&format!(
                 "maknae-tool-run: launch {}'s output could not be held",
@@ -663,23 +724,34 @@ impl OrderServer {
         }
     }
 
-    /// The relay to send a launch's output on: the one attached, or one a reattach is bringing.
-    async fn relay_of(&self, live: &Live) -> Option<UnixStream> {
-        if let Some(relay) = live.take_relay() {
-            return Some(relay);
+    /// An order connection stopped answering for `live`, having been told `Delivered` or not.
+    async fn detach(&self, live: &Live, delivered: bool) {
+        {
+            let mut delivery = live.delivery();
+            delivery.attending -= 1;
+            if delivered {
+                delivery.delivered = true;
+                delivery.outcome = None;
+            }
         }
-        if !self.tickets().contains_key(&live.invocation) {
-            return None;
+        if delivered {
+            self.running().remove(&live.invocation);
+            self.delivered(live.invocation).await;
+        } else {
+            self.settle(live, false).await;
         }
-        let mut set = live.relay_set.subscribe();
-        let _ = tokio::time::timeout(self.within, set.changed()).await;
-        live.take_relay()
     }
 
-    /// The connection takes `Stop` and `Delivered` for `live`, and is answered its exit.
-    async fn attend(&self, stream: AuthenticatedStream, live: Arc<Live>) {
-        let (mut reader, mut writer) = tokio::io::split(stream);
-        let (ups, mut up) = mpsc::channel(4);
+    async fn delivered(&self, invocation: InvocationId) {
+        let held = Arc::clone(&self.held);
+        let _ = tokio::task::spawn_blocking(move || held.delivered(invocation)).await;
+    }
+
+    /// The order connection's frames after its first, read until it closes.
+    fn frames_up<R: AsyncRead + Unpin + Send + 'static>(
+        mut reader: R,
+    ) -> (mpsc::Receiver<RunUp>, tokio::task::JoinHandle<()>) {
+        let (ups, up) = mpsc::channel(4);
         let reading = tokio::spawn(async move {
             while let Ok(frame) = read_framed::<RunUp, _>(&mut reader).await {
                 if ups.send(frame).await.is_err() {
@@ -687,43 +759,71 @@ impl OrderServer {
                 }
             }
         });
-        let mut ended = live.ended.subscribe();
-        let answered = loop {
-            tokio::select! {
-                frame = up.recv() => match frame {
-                    Some(RunUp::Stop) => live.gate.stop_launch(live.invocation),
-                    Some(RunUp::Delivered | RunUp::Order(_) | RunUp::Reattach { .. }) => {}
-                    None => break None,
-                },
-                got = ended.wait_for(Option::is_some) => {
-                    let Ok(got) = got else { break None };
-                    break got.clone();
-                }
-            }
-        };
-        if let Some(end) = answered {
-            if write_framed(&mut writer, &reply_of(&end)).await.is_ok() {
-                self.await_delivered(&mut up, live.invocation).await;
-            }
-        }
-        reading.abort();
+        (up, reading)
     }
 
-    async fn await_delivered(&self, up: &mut mpsc::Receiver<RunUp>, invocation: InvocationId) {
+    /// The connection takes `Stop` and `Delivered` for `live`, which counts it as attending,
+    /// and is answered its exit.
+    async fn attend(&self, stream: AuthenticatedStream, live: Arc<Live>) {
+        let (reader, mut writer) = tokio::io::split(stream);
+        let (mut up, reading) = Self::frames_up(reader);
+        let mut ended = live.ended.subscribe();
+        let answered = loop {
+            let frame = tokio::select! {
+                frame = up.recv() => frame,
+                got = ended.wait_for(Option::is_some) => match got {
+                    Ok(got) => break got.clone(),
+                    Err(_) => break None,
+                },
+            };
+            match frame {
+                Some(RunUp::Stop) => {
+                    live.delivery().stopped = true;
+                    live.gate.stop_launch(live.invocation);
+                }
+                Some(RunUp::Delivered) => {}
+                Some(RunUp::Order(_) | RunUp::Reattach { .. }) => {
+                    let refused = RunDown::Refused(LaunchRefusalCode::Frame);
+                    let _ = write_framed(&mut writer, &refused).await;
+                    break None;
+                }
+                None => break None,
+            }
+        };
+        let delivered = match answered {
+            Some(end) => {
+                write_framed(&mut writer, &reply_of(&end)).await.is_ok()
+                    && self.await_delivered(&mut up, &mut writer).await
+            }
+            None => false,
+        };
+        reading.abort();
+        self.detach(&live, delivered).await;
+    }
+
+    /// Whether the kernel says `Delivered` within the bound; a second order or reattach is
+    /// refused and ends the wait.
+    async fn await_delivered<W: AsyncWrite + Unpin>(
+        &self,
+        up: &mut mpsc::Receiver<RunUp>,
+        writer: &mut W,
+    ) -> bool {
         let delivered = tokio::time::timeout(self.within, async {
             loop {
                 match up.recv().await {
                     Some(RunUp::Delivered) => return true,
-                    Some(RunUp::Stop | RunUp::Order(_) | RunUp::Reattach { .. }) => {}
+                    Some(RunUp::Stop) => {}
+                    Some(RunUp::Order(_) | RunUp::Reattach { .. }) => {
+                        let _ =
+                            write_framed(writer, &RunDown::Refused(LaunchRefusalCode::Frame)).await;
+                        return false;
+                    }
                     None => return false,
                 }
             }
         })
         .await;
-        if delivered == Ok(true) {
-            let held = Arc::clone(&self.held);
-            let _ = tokio::task::spawn_blocking(move || held.delivered(invocation)).await;
-        }
+        delivered == Ok(true)
     }
 
     async fn reattach(
@@ -734,28 +834,44 @@ impl OrderServer {
     ) {
         let live = self.running().get(&invocation).cloned();
         if let Some(live) = live {
-            if write_framed(
-                &mut stream,
-                &RunDown::Running {
-                    obligation: live.obligation.clone(),
-                },
-            )
-            .await
-            .is_err()
-            {
-                return;
+            enum Found {
+                Running(u64, oneshot::Receiver<UnixStream>),
+                Ended(RunDown, Vec<RunOutput>),
+                Settled,
             }
-            drop(live.take_relay());
-            let rx = self.expect(invocation, ticket);
-            let server = Arc::clone(self);
-            let to = Arc::clone(&live);
-            tokio::spawn(async move {
-                if let Ok(Ok(relay)) = tokio::time::timeout(server.within, rx).await {
-                    to.install(relay);
+            let ended = live.ended.borrow().is_some();
+            let found = {
+                let mut delivery = live.delivery();
+                let memory = delivery
+                    .outcome
+                    .as_ref()
+                    .map(|outcome| (held_reply(outcome), frames_of(outcome)));
+                match (memory, ended) {
+                    (Some((reply, frames)), _) => {
+                        delivery.attending += 1;
+                        Found::Ended(reply, frames)
+                    }
+                    (None, true) => Found::Settled,
+                    (None, false) => {
+                        delivery.attending += 1;
+                        drop(delivery.relay.take());
+                        delivery.coming += 1;
+                        let (serial, rx) = self.expect(invocation, ticket.clone());
+                        Found::Running(serial, rx)
+                    }
                 }
-                server.forget(to.invocation);
-            });
-            return self.attend(stream, live).await;
+            };
+            match found {
+                Found::Running(serial, rx) => {
+                    return self.reattach_running(stream, live, serial, rx).await;
+                }
+                Found::Ended(reply, frames) => {
+                    return self
+                        .reattach_ended(stream, live, ticket, reply, frames)
+                        .await;
+                }
+                Found::Settled => {}
+            }
         }
         let held = Arc::clone(&self.held);
         let found = tokio::task::spawn_blocking(move || held.get(invocation)).await;
@@ -763,34 +879,77 @@ impl OrderServer {
             let _ = write_framed(&mut stream, &RunDown::Unknown).await;
             return;
         };
-        let HeldLaunch {
-            exit,
-            obligation,
-            output,
-            ..
-        } = held;
-        if write_framed(&mut stream, &RunDown::Held { exit, obligation })
-            .await
-            .is_err()
-        {
+        if write_framed(&mut stream, &held_reply(&held)).await.is_err() {
             return;
         }
         if let Some(mut relay) = self.relay_for(invocation, ticket).await {
-            let mut frames = output_frames(&output);
-            frames.push(RunOutput::End { cut: output.cut });
-            send_output(&mut relay, &frames, self.within).await;
+            send_output(&mut relay, &frames_of(&held), self.within).await;
         }
-        let (mut reader, _writer) = tokio::io::split(stream);
-        let (ups, mut up) = mpsc::channel(4);
-        let reading = tokio::spawn(async move {
-            while let Ok(frame) = read_framed::<RunUp, _>(&mut reader).await {
-                if ups.send(frame).await.is_err() {
-                    break;
-                }
-            }
-        });
-        self.await_delivered(&mut up, invocation).await;
+        let (reader, mut writer) = tokio::io::split(stream);
+        let (mut up, reading) = Self::frames_up(reader);
+        if self.await_delivered(&mut up, &mut writer).await {
+            self.delivered(invocation).await;
+        }
         reading.abort();
+    }
+
+    /// A reattach to a launch still running: its output waits for the relay this one brings.
+    async fn reattach_running(
+        self: &Arc<Self>,
+        mut stream: AuthenticatedStream,
+        live: Arc<Live>,
+        serial: u64,
+        rx: oneshot::Receiver<UnixStream>,
+    ) {
+        let server = Arc::clone(self);
+        let to = Arc::clone(&live);
+        tokio::spawn(async move {
+            let got = tokio::time::timeout(server.within, rx).await;
+            server.forget(to.invocation, serial);
+            {
+                let mut delivery = to.delivery();
+                if let Ok(Ok(relay)) = got {
+                    delivery.relay = Some(relay);
+                }
+                delivery.coming -= 1;
+            }
+            to.relay_set.send_replace(());
+        });
+        self.at("reattach.marked").await;
+        let running = RunDown::Running {
+            obligation: live.obligation.clone(),
+        };
+        if write_framed(&mut stream, &running).await.is_err() {
+            self.forget(live.invocation, serial);
+            return self.detach(&live, false).await;
+        }
+        self.attend(stream, live).await;
+    }
+
+    /// A reattach to a launch that ended with its outcome still in memory.
+    async fn reattach_ended(
+        &self,
+        mut stream: AuthenticatedStream,
+        live: Arc<Live>,
+        ticket: RelayTicket,
+        reply: RunDown,
+        frames: Vec<RunOutput>,
+    ) {
+        if write_framed(&mut stream, &reply).await.is_err() {
+            return self.detach(&live, false).await;
+        }
+        let sent = match self.relay_for(live.invocation, ticket).await {
+            Some(mut relay) => send_output(&mut relay, &frames, self.within).await,
+            None => false,
+        };
+        if !sent {
+            self.settle(&live, true).await;
+        }
+        let (reader, mut writer) = tokio::io::split(stream);
+        let (mut up, reading) = Self::frames_up(reader);
+        let delivered = self.await_delivered(&mut up, &mut writer).await;
+        reading.abort();
+        self.detach(&live, delivered).await;
     }
 
     /// Serves order connections from `listener` until it fails; past [`CONNECTIONS`] a
@@ -801,16 +960,16 @@ impl OrderServer {
         let mut ticks = tokio::time::interval(TICK);
         loop {
             tokio::select! {
-                accepted = listener.accept_raw() => {
-                    let (raw, creds) = match accepted {
-                        Ok(got) => got,
-                        Err(maknae_vault::RawAcceptError::Accept(e)) => {
-                            if retried(&e) {
-                                continue;
-                            }
-                            return e;
-                        }
+                got = listener.accept_raw() => {
+                    let got = match got {
+                        Ok(got) => Ok(got),
+                        Err(maknae_vault::RawAcceptError::Accept(e)) => Err(e),
                         Err(_) => continue,
+                    };
+                    let (raw, creds) = match accepted(got).await {
+                        Ok(Some(got)) => got,
+                        Ok(None) => continue,
+                        Err(e) => return e,
                     };
                     let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                         continue;
@@ -824,7 +983,10 @@ impl OrderServer {
                         }
                     });
                 }
-                _ = ticks.tick() => self.held.expire(),
+                _ = ticks.tick() => {
+                    let held = Arc::clone(&self.held);
+                    let _ = tokio::task::spawn_blocking(move || held.expire()).await;
+                }
             }
         }
     }
@@ -833,14 +995,10 @@ impl OrderServer {
     pub async fn serve_relays(self: Arc<Self>, listener: UnixListener) -> io::Error {
         let permits = Arc::new(Semaphore::new(CONNECTIONS));
         loop {
-            let stream = match listener.accept().await {
-                Ok((stream, _)) => stream,
-                Err(e) => {
-                    if retried(&e) {
-                        continue;
-                    }
-                    return e;
-                }
+            let stream = match accepted(listener.accept().await).await {
+                Ok(Some((stream, _))) => stream,
+                Ok(None) => continue,
+                Err(e) => return e,
             };
             let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                 continue;
@@ -856,6 +1014,17 @@ impl OrderServer {
     #[cfg(any(test, feature = "test-support"))]
     pub fn running_ids(&self) -> Vec<InvocationId> {
         self.running().keys().copied().collect()
+    }
+
+    #[cfg(test)]
+    fn hook(&self, point: &'static str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, at) = oneshot::channel();
+        let (go, wait) = oneshot::channel();
+        self.hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(point, (reached, wait));
+        (at, go)
     }
 }
 

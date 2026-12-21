@@ -24,6 +24,7 @@ tokio = { workspace = true, features = ["sync", "rt", "net", "time", "io-util", 
 ciborium = { workspace = true }
 serde = { workspace = true }
 zeroize = "1"
+rustix = { version = "1", default-features = false, features = ["std"] }
 tempfile = { version = "3", optional = true }
 
 [dev-dependencies]

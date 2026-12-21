@@ -15,8 +15,8 @@ pub const RELAY_TICKET_LEN: usize = 32;
 /// `RunUp::Order`'s CBOR around its obligation, with both identities present.
 pub const RUN_ORDER_ENVELOPE: usize = 231;
 pub const RUN_UP_MAX: usize = LAUNCH_FRAME_MAX + RUN_ORDER_ENVELOPE;
-/// `RunDown::Held`'s CBOR around its obligation, with the longest exit.
-pub const RUN_DOWN_ENVELOPE: usize = 59;
+/// `RunDown::Held`'s CBOR around its obligation, with the longest exit and step.
+pub const RUN_DOWN_ENVELOPE: usize = 83;
 pub const RUN_DOWN_MAX: usize = LAUNCH_FRAME_MAX + RUN_DOWN_ENVELOPE;
 pub const RELAY_ATTACH_MAX: usize = 70;
 /// `RunOutput::Chunk`'s CBOR around a full chunk.
@@ -139,6 +139,7 @@ pub enum RunDown {
     },
     Held {
         exit: WireExit,
+        step: NotStartedStep,
         obligation: WireObligation,
     },
     Unknown,
@@ -319,10 +320,13 @@ mod tests {
         }));
         for exit in exits() {
             downs.push(RunDown::Exit(exit));
-            downs.push(RunDown::Held {
-                exit,
-                obligation: obligation.clone(),
-            });
+            for step in steps() {
+                downs.push(RunDown::Held {
+                    exit,
+                    step,
+                    obligation: obligation.clone(),
+                });
+            }
         }
         downs
     }
@@ -501,8 +505,12 @@ mod tests {
             RunDown::Running { obligation } => {
                 let _: WireObligation = obligation;
             }
-            RunDown::Held { exit, obligation } => {
-                let _: (WireExit, WireObligation) = (exit, obligation);
+            RunDown::Held {
+                exit,
+                step,
+                obligation,
+            } => {
+                let _: (WireExit, NotStartedStep, WireObligation) = (exit, step, obligation);
             }
         }
     }

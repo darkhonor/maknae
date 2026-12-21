@@ -31,7 +31,6 @@ pub const MAX_LAUNCHERS: usize = 4096;
 pub const LAUNCH_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const IDLE_EXIT: Duration = Duration::from_secs(300);
 const TICK: Duration = Duration::from_secs(1);
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 pub type PeerUid = Arc<dyn Fn(&UnixStream) -> io::Result<u32> + Send + Sync>;
 
@@ -50,26 +49,6 @@ impl std::fmt::Display for ServeError {
 
 pub fn peer_uid() -> PeerUid {
     Arc::new(|stream| maknae_io::peercred::capture(stream).map(|creds| creds.uid))
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum AcceptStep {
-    Retry,
-    BackOff,
-    Fatal,
-}
-
-pub fn accept_step(e: &io::Error) -> AcceptStep {
-    let raw = e.raw_os_error();
-    if raw == Some(rustix::io::Errno::MFILE.raw_os_error())
-        || raw == Some(rustix::io::Errno::NFILE.raw_os_error())
-    {
-        return AcceptStep::BackOff;
-    }
-    match e.kind() {
-        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => AcceptStep::Retry,
-        _ => AcceptStep::Fatal,
-    }
 }
 
 pub async fn serve(
@@ -207,11 +186,11 @@ async fn accept_until_idle(
                     let open = Active::new(&shared.active);
                     tokio::spawn(connection(Arc::clone(&shared), stream, open));
                 }
-                Err(e) => match accept_step(&e) {
-                    AcceptStep::Retry => {}
-                    AcceptStep::BackOff => tokio::time::sleep(ACCEPT_BACKOFF).await,
-                    AcceptStep::Fatal => return Err(ServeError::Accept(e)),
-                },
+                Err(e) => {
+                    if let Err(e) = maknae_launch_gate::accept::accepted::<()>(Err(e)).await {
+                        return Err(ServeError::Accept(e));
+                    }
+                }
             },
             _ = ticks.tick() => shared.gate.tick(),
             _ = active.changed() => {}
@@ -812,25 +791,6 @@ mod switches {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_accept_error_retries_backs_off_or_ends_by_its_cause() {
-        let raw = |e: rustix::io::Errno| io::Error::from_raw_os_error(e.raw_os_error());
-        let cases = [
-            (raw(rustix::io::Errno::CONNABORTED), AcceptStep::Retry),
-            (raw(rustix::io::Errno::INTR), AcceptStep::Retry),
-            (io::ErrorKind::Interrupted.into(), AcceptStep::Retry),
-            (io::ErrorKind::ConnectionAborted.into(), AcceptStep::Retry),
-            (raw(rustix::io::Errno::MFILE), AcceptStep::BackOff),
-            (raw(rustix::io::Errno::NFILE), AcceptStep::BackOff),
-            (raw(rustix::io::Errno::BADF), AcceptStep::Fatal),
-            (raw(rustix::io::Errno::INVAL), AcceptStep::Fatal),
-            (io::Error::other("sentinel-806"), AcceptStep::Fatal),
-        ];
-        for (i, (e, want)) in cases.into_iter().enumerate() {
-            assert_eq!(accept_step(&e), want, "case {i}");
-        }
-    }
 
     fn numbered(n: u16) -> LauncherId {
         let mut id = [0xa0; 16];

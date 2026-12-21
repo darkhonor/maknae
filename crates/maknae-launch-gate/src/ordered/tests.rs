@@ -5,6 +5,7 @@ use crate::credential_frame::write_credentials;
 use crate::suite::{rig, Rig};
 use maknae_crypto::plane_key::PlaneKey;
 use maknae_crypto::rcgen;
+use maknae_io::credential::LaunchCredentials;
 use maknae_io::{AnchorRequired, StrategyPref};
 use maknae_proto::WireAttr;
 use maknae_vault::agent_enroll::AgentId;
@@ -154,7 +155,7 @@ struct H {
     rig: Rig,
     pki: Pki,
     _sockets: tempfile::TempDir,
-    _held_dir: tempfile::TempDir,
+    held_dir: tempfile::TempDir,
     order_path: std::path::PathBuf,
     relay_path: std::path::PathBuf,
     server: Arc<OrderServer>,
@@ -236,7 +237,7 @@ async fn harness(o: Options) -> H {
         rig,
         pki,
         _sockets: sockets,
-        _held_dir: held_dir,
+        held_dir,
         order_path,
         relay_path,
         server,
@@ -358,6 +359,25 @@ impl H {
     fn said(&self) -> Vec<String> {
         self.said.lock().unwrap().clone()
     }
+
+    fn on_disk(&self) -> usize {
+        std::fs::read_dir(self.held_dir.path()).unwrap().count()
+    }
+
+    async fn reattach(&self, invocation: InvocationId, ticket: RelayTicket) -> AuthenticatedStream {
+        let mut k = self.kernel().await;
+        write_framed(&mut k, &RunUp::Reattach { invocation, ticket })
+            .await
+            .unwrap();
+        k
+    }
+}
+
+async fn reached(at: oneshot::Receiver<()>) {
+    tokio::time::timeout(Duration::from_secs(5), at)
+        .await
+        .expect("the point is reached in time")
+        .unwrap();
 }
 
 async fn reply(order: &mut AuthenticatedStream) -> RunDown {
@@ -651,12 +671,40 @@ async fn a_non_directory_or_mismatched_workspace_is_refused() {
     assert_eq!(l.reply, RunDown::Accepted);
 }
 
+const TOKEN: &[u8] = b"sentinel-874-relayed-token";
+
+fn credentialed(h: &H, id: u8) -> (WireObligation, LaunchCredentials) {
+    let mut ob = h.rig.unsigned(id, None);
+    ob.params
+        .insert("network.via".into(), WireAttr::Str("maknae-proxy".into()));
+    ob.params.insert(
+        "credential.delivery".into(),
+        WireAttr::Set(vec![format!(
+            "{}GH_TOKEN",
+            maknae_config::DELIVERY_ENV_PREFIX
+        )]),
+    );
+    let ob = h.rig.sign(ob);
+    let mut credentials = LaunchCredentials::new(invocation_of(&ob).unwrap().0);
+    MaknaeSecretBytes::new(Zeroizing::new(TOKEN.to_vec()))
+        .unwrap()
+        .into_delivered()
+        .deliver_to(
+            &mut credentials,
+            maknae_io::credential::CredentialSlot::env_var("GH_TOKEN").unwrap(),
+        )
+        .unwrap();
+    (ob, credentials)
+}
+
 #[tokio::test]
-async fn a_tool_that_prints_its_proxy_environment_has_the_identity_screened() {
+async fn a_tool_that_echoes_a_relayed_credential_or_its_proxy_identity_has_them_screened() {
     let printed = [
         format!("HTTPS_PROXY=http://maknae:{IDENT}@127.0.0.1:3128\n").into_bytes(),
         b"Proxy-Authorization: Basic ".to_vec(),
         basic(IDENT),
+        b"\nGH_TOKEN=".to_vec(),
+        TOKEN.to_vec(),
         b"\nsentinel-874-kept\n".to_vec(),
     ]
     .concat();
@@ -669,24 +717,168 @@ async fn a_tool_that_prints_its_proxy_environment_has_the_identity_screened() {
         ..Options::default()
     })
     .await;
-    let ob = h.proxied(16);
-    let mut l = h.launch(&ob).await;
+    let screened = |out: &[u8]| {
+        assert!(contains(out, b"sentinel-874-kept"));
+        assert!(!contains(out, IDENT.as_bytes()));
+        assert!(!contains(out, &basic(IDENT)));
+        assert!(!contains(out, TOKEN));
+    };
+    let (ob, credentials) = credentialed(&h, 16);
+    let mut l = h.launch_with(&ob, credentials, None).await;
     assert_eq!(l.reply, RunDown::Accepted);
     let (out, _, _) = output_of(&mut l.relay).await;
-    assert!(contains(&out, b"sentinel-874-kept"));
-    assert!(!contains(&out, IDENT.as_bytes()));
-    assert!(!contains(&out, &basic(IDENT)));
+    screened(&out);
 
-    let ob = h.proxied(17);
+    let (ob, credentials) = credentialed(&h, 17);
     let inv = invocation_of(&ob).unwrap();
-    let l = h.launch(&ob).await;
+    let l = h.launch_with(&ob, credentials, None).await;
     assert_eq!(l.reply, RunDown::Accepted);
     drop(l);
     h.until(|h| h.held.held().contains(&inv)).await;
-    let held = h.held.get(inv).unwrap();
-    assert!(contains(&held.output.stdout, b"sentinel-874-kept"));
-    assert!(!contains(&held.output.stdout, IDENT.as_bytes()));
-    assert!(!contains(&held.output.stdout, &basic(IDENT)));
+    screened(&h.held.get(inv).unwrap().output.stdout);
+    let on_disk: Vec<u8> = std::fs::read_dir(h.held_dir.path())
+        .unwrap()
+        .flat_map(|e| std::fs::read(e.unwrap().path()).unwrap())
+        .collect();
+    assert!(!contains(&on_disk, TOKEN) && !contains(&on_disk, IDENT.as_bytes()));
+}
+
+#[tokio::test]
+async fn a_normally_delivered_launch_never_touches_the_disk() {
+    let h = harness(Options::default()).await;
+    let ob = h.rig.signed(40, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut l = h.launch(&ob).await;
+    output_of(&mut l.relay).await;
+    assert_eq!(reply(&mut l.order).await, RunDown::Exit(WireExit::Code(3)));
+    assert_eq!(h.on_disk(), 0, "nothing is written before Delivered");
+    write_framed(&mut l.order, &RunUp::Delivered).await.unwrap();
+    h.until(|h| h.server.running_ids().is_empty()).await;
+    assert_eq!(h.on_disk(), 0);
+    assert!(h.held.held().is_empty());
+    let mut k = h.reattach(inv, ticket(2)).await;
+    assert_eq!(reply(&mut k).await, RunDown::Unknown);
+}
+
+#[tokio::test]
+async fn output_whose_relay_fails_is_held_while_the_kernel_still_attends() {
+    let h = harness(Options::default()).await;
+    let release = h.released();
+    let ob = h.rig.signed(41, None);
+    let inv = invocation_of(&ob).unwrap();
+    let Launched {
+        mut order,
+        relay,
+        reply: accepted,
+    } = h.launch(&ob).await;
+    assert_eq!(accepted, RunDown::Accepted);
+    drop(relay);
+    release.send(()).unwrap();
+    assert_eq!(reply(&mut order).await, RunDown::Exit(WireExit::Code(3)));
+    h.until(|h| h.held.held().contains(&inv)).await;
+    write_framed(&mut order, &RunUp::Delivered).await.unwrap();
+    h.until(|h| h.held.held().is_empty()).await;
+    assert_eq!(h.on_disk(), 0);
+}
+
+#[tokio::test]
+async fn a_launch_cut_by_its_deadline_is_held_as_stopped() {
+    let h = harness(Options::default()).await;
+    let _release = h.released();
+    let ob = h.rig.signed(42, None);
+    let inv = invocation_of(&ob).unwrap();
+    drop(h.launch(&ob).await);
+    h.until(|h| h.fake.script.started.load(Ordering::SeqCst) == 1)
+        .await;
+    h.rig.advance(crate::suite::MINUTE + 1);
+    h.fake.gate.tick();
+    h.until(|h| h.held.held().contains(&inv)).await;
+    assert!(h.fake.script.killed.load(Ordering::SeqCst));
+    let mut k = h.reattach(inv, ticket(7)).await;
+    assert_eq!(
+        reply(&mut k).await,
+        RunDown::Held {
+            exit: WireExit::Stopped,
+            step: NotStartedStep::Other,
+            obligation: ob,
+        }
+    );
+    let mut relay = h.attach(inv, ticket(7)).await;
+    let (out, _, _) = output_of(&mut relay).await;
+    assert!(out.is_empty());
+}
+
+#[tokio::test]
+async fn a_held_launch_that_did_not_start_keeps_its_step_and_screened_diagnostic() {
+    let h = harness(Options {
+        script: Script {
+            fail: Some(LaunchFailure::NotStarted {
+                code: LaunchRefusalCode::Runtime,
+                cause: Some(NotStartedCause::Runtime {
+                    step: maknae_proto::component::RuntimeStep::Create,
+                    stderr: ReportText::scrub(format!("Error: sentinel-874 {IDENT}").as_bytes()),
+                }),
+            }),
+            ..Script::default()
+        },
+        ..Options::default()
+    })
+    .await;
+    let ob = h.proxied(43);
+    let inv = invocation_of(&ob).unwrap();
+    drop(h.launch(&ob).await);
+    h.until(|h| h.held.held().contains(&inv)).await;
+    let mut k = h.reattach(inv, ticket(8)).await;
+    assert_eq!(
+        reply(&mut k).await,
+        RunDown::Held {
+            exit: WireExit::NotStarted {
+                code: LaunchRefusalCode::Runtime
+            },
+            step: NotStartedStep::Runtime(maknae_proto::component::RuntimeStep::Create),
+            obligation: ob,
+        }
+    );
+    let mut relay = h.attach(inv, ticket(8)).await;
+    let (_, said, _) = output_of(&mut relay).await;
+    assert!(contains(&said, b"sentinel-874"));
+    assert!(!contains(&said, IDENT.as_bytes()));
+}
+
+#[tokio::test]
+async fn a_second_order_or_reattach_on_a_live_connection_is_refused_and_closes_it() {
+    let h = harness(Options::default()).await;
+    let _release = h.released();
+    let ob = h.rig.signed(44, None);
+    let inv = invocation_of(&ob).unwrap();
+    let mut l = h.launch(&ob).await;
+    assert_eq!(l.reply, RunDown::Accepted);
+    write_framed(&mut l.order, &H::run_order(ob.clone(), ticket(2), false))
+        .await
+        .unwrap();
+    assert_eq!(
+        reply(&mut l.order).await,
+        RunDown::Refused(LaunchRefusalCode::Frame)
+    );
+    assert!(closed(&mut l.order).await);
+
+    let mut k = h.reattach(inv, ticket(3)).await;
+    assert_eq!(reply(&mut k).await, RunDown::Running { obligation: ob });
+    write_framed(
+        &mut k,
+        &RunUp::Reattach {
+            invocation: inv,
+            ticket: ticket(4),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reply(&mut k).await,
+        RunDown::Refused(LaunchRefusalCode::Frame)
+    );
+    assert!(closed(&mut k).await);
+    assert_eq!(h.server.running_ids(), [inv], "the launch runs on");
 }
 
 #[tokio::test]
@@ -795,7 +987,9 @@ async fn a_bare_close_leaves_the_launch_running_and_stop_stops_it() {
     assert_eq!(reply(&mut k).await, RunDown::Exit(WireExit::Stopped));
     assert!(h.fake.script.killed.load(Ordering::SeqCst));
     output_of(&mut relay).await;
-    assert!(h.server.running_ids().is_empty());
+    drop(k);
+    h.until(|h| h.server.running_ids().is_empty()).await;
+    assert!(h.held.held().is_empty(), "an explicit Stop is not held");
 }
 
 #[tokio::test]
@@ -849,6 +1043,7 @@ async fn reattach_answers_running_held_or_unknown_with_the_signed_obligation() {
         reply(&mut k).await,
         RunDown::Held {
             exit: WireExit::Code(3),
+            step: NotStartedStep::Other,
             obligation: ob
         }
     );
@@ -917,7 +1112,7 @@ async fn the_relayed_inputs_reach_the_launch() {
 }
 
 #[tokio::test]
-async fn a_launch_that_ends_while_its_reattach_relay_is_coming_waits_for_it() {
+async fn a_launch_that_ends_before_its_reattach_is_answered_sends_its_output_on_the_new_relay() {
     let h = harness(Options {
         within: Duration::from_secs(4),
         ..Options::default()
@@ -927,47 +1122,55 @@ async fn a_launch_that_ends_while_its_reattach_relay_is_coming_waits_for_it() {
     let ob = h.rig.signed(31, None);
     let inv = invocation_of(&ob).unwrap();
     drop(h.launch(&ob).await);
-    h.until(|h| h.server.running_ids().contains(&inv)).await;
-    let mut k = h.kernel().await;
-    write_framed(
-        &mut k,
-        &RunUp::Reattach {
-            invocation: inv,
-            ticket: ticket(5),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(reply(&mut k).await, RunDown::Running { obligation: ob });
+    let (marked, answer) = h.server.hook("reattach.marked");
+    let (waiting, wait_on) = h.server.hook("run.awaiting_relay");
+    wait_on.send(()).unwrap();
+    let mut k = h.reattach(inv, ticket(5)).await;
+    reached(marked).await;
     release.send(()).unwrap();
-    h.until(|h| !h.server.running_ids().contains(&inv)).await;
-    let attached = tokio::time::Instant::now();
+    reached(waiting).await;
+    answer.send(()).unwrap();
+    assert_eq!(reply(&mut k).await, RunDown::Running { obligation: ob });
     let mut relay = h.attach(inv, ticket(5)).await;
     let (out, _, _) = output_of(&mut relay).await;
     assert_eq!(out, b"sentinel-874-out");
-    assert!(
-        attached.elapsed() < Duration::from_secs(2),
-        "the output came {:?} after the relay, not when it attached",
-        attached.elapsed()
-    );
+    assert_eq!(reply(&mut k).await, RunDown::Exit(WireExit::Code(3)));
+    write_framed(&mut k, &RunUp::Delivered).await.unwrap();
+    h.until(|h| h.server.running_ids().is_empty()).await;
+    assert_eq!(h.on_disk(), 0);
+}
+
+#[tokio::test]
+async fn a_launch_that_ends_between_its_relays_claim_and_install_sends_on_that_relay() {
+    let h = harness(Options {
+        within: Duration::from_secs(4),
+        ..Options::default()
+    })
+    .await;
+    let release = h.released();
+    let ob = h.rig.signed(36, None);
+    let inv = invocation_of(&ob).unwrap();
+    drop(h.launch(&ob).await);
+    let mut k = h.reattach(inv, ticket(6)).await;
+    assert_eq!(reply(&mut k).await, RunDown::Running { obligation: ob });
+    let (claimed, install) = h.server.hook("relay.claimed");
+    let (waiting, wait_on) = h.server.hook("run.awaiting_relay");
+    wait_on.send(()).unwrap();
+    let mut relay = h.attach(inv, ticket(6)).await;
+    reached(claimed).await;
+    release.send(()).unwrap();
+    reached(waiting).await;
+    install.send(()).unwrap();
+    let (out, _, _) = output_of(&mut relay).await;
+    assert_eq!(out, b"sentinel-874-out");
     assert_eq!(reply(&mut k).await, RunDown::Exit(WireExit::Code(3)));
 }
 
 #[test]
-fn the_bounds_are_the_rulings_and_an_accept_retries_only_its_own_failure() {
+fn the_bounds_are_the_rulings() {
     assert_eq!(CONNECTIONS, 64);
     assert_eq!(ORDER_IO_WITHIN, Duration::from_secs(10));
     assert_eq!(HANDSHAKE_WITHIN, Duration::from_secs(10));
-    for kind in [io::ErrorKind::ConnectionAborted, io::ErrorKind::Interrupted] {
-        assert!(retried(&io::Error::from(kind)), "{kind:?}");
-    }
-    for kind in [
-        io::ErrorKind::InvalidInput,
-        io::ErrorKind::PermissionDenied,
-        io::ErrorKind::Other,
-    ] {
-        assert!(!retried(&io::Error::from(kind)), "{kind:?}");
-    }
 }
 
 #[tokio::test]

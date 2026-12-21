@@ -306,9 +306,11 @@ files = [
   # #772: the reporter's bounded queue and resend; a defect loses a report silently.
   "crates/maknae-launch-gate/src/report.rs",
   # #874: the runner's kernel orders. A defect serves a peer other than the kernel, attaches a
-  # relay without its ticket, launches on credentials that carry an identity, releases an
-  # unscreened identity, or holds output past its hold or another uid's cap.
+  # relay without its ticket, launches on credentials that carry an identity, releases or holds
+  # an unscreened credential, loses output, writes delivered output to disk, holds output past
+  # its hold or another uid's cap, or ends the runner on an exhausted host.
   "crates/maknae-launch-gate/src/ordered.rs",
+  "crates/maknae-launch-gate/src/accept.rs",
   "crates/maknae-launch-gate/src/held.rs",
   "crates/maknae-launch-gate/src/credential_frame.rs",
   # #767: what the model is given of a launch's output, and the screen over it; a wrong arm
