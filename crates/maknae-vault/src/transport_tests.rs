@@ -1180,6 +1180,26 @@ async fn an_inherited_control_listener_completes_a_cnsa2_handshake() {
     assert!(path.exists(), "systemd owns an inherited socket's path");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_inherited_control_listener_passes_credentials_to_accepted_sockets() {
+    use nix::sys::socket::{getsockopt, sockopt::PassCred};
+    let p = control_pki();
+    let dir = socket_dir();
+    let path = dir.path().join("order.sock");
+    let fd = std::os::fd::OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let listener = crate::PlaneListener::control_from_inherited(
+        fd,
+        member_identity(&p),
+        Arc::clone(&p.trust),
+        SanRule::for_plane(Plane::Kernel, "d"),
+    )
+    .unwrap();
+    let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    let (raw, _creds) = listener.accept_raw().await.unwrap();
+    assert!(getsockopt(raw.stream(), PassCred).unwrap());
+}
+
 #[tokio::test]
 async fn an_inherited_control_listener_refuses_a_wrong_leaf_and_a_non_listener() {
     let p = control_pki();
@@ -1249,6 +1269,8 @@ async fn peer_context_is_captured_at_accept() {
     let dir = socket_dir();
     let path = dir.path().join("s.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    #[cfg(target_os = "linux")]
+    nix::sys::socket::setsockopt(&listener, nix::sys::socket::sockopt::PassCred, &true).unwrap();
 
     for injected in [Some(CONTEXT.to_string()), None] {
         let client = tokio::spawn({
@@ -1992,7 +2014,16 @@ mod members {
             let path = dir.path().join("order.sock");
             let _served = serve(&p, served_as, rule(Plane::Kernel), &path, None);
             let got = kernel_dials(&p, &path, expect).await;
-            assert!(got.is_err(), "{served_as} accepted as {expect:?}");
+            assert!(
+                matches!(
+                    got,
+                    Err(crate::VaultError::Handshake(_)
+                        | crate::VaultError::PeerIdentity(_)
+                        | crate::VaultError::PeerCertificate(_))
+                ),
+                "{served_as} as {expect:?}: {:?}",
+                got.err()
+            );
         }
     }
 
@@ -2064,7 +2095,10 @@ mod members {
         assert!(
             matches!(
                 refused,
-                Err(crate::MemberDialError::Refused(RejectReason::NotTheMember))
+                Err(crate::MemberDialError::Refused {
+                    reason: RejectReason::NotTheMember,
+                    ..
+                })
             ),
             "{:?}",
             refused.err()
@@ -2091,7 +2125,10 @@ mod members {
         let again = end.connect_with(&path, cfg, "d").await;
         assert!(matches!(
             again,
-            Err(crate::MemberDialError::Refused(RejectReason::NotTheMember))
+            Err(crate::MemberDialError::Refused {
+                reason: RejectReason::NotTheMember,
+                ..
+            })
         ));
     }
 

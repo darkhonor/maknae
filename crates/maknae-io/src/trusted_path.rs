@@ -47,9 +47,15 @@ pub fn owned_socket(path: &Path, uid: u32) -> Result<(), IoError> {
     owned_socket_from(Path::new("/"), path, uid)
 }
 
-/// Every directory and link from `from` down belongs to root or `uid` and is not group- or
-/// other-writable, and the socket itself belongs to `uid`.
+/// [`owned_socket_target_from`] without the resolved path.
 pub fn owned_socket_from(from: &Path, path: &Path, uid: u32) -> Result<(), IoError> {
+    owned_socket_target_from(from, path, uid).map(drop)
+}
+
+/// Every directory and link from `from` down belongs to root or `uid` and is not group- or
+/// other-writable, and the socket itself belongs to `uid`. Returns the socket's path with every
+/// link followed, so a caller connects to what was judged.
+pub fn owned_socket_target_from(from: &Path, path: &Path, uid: u32) -> Result<PathBuf, IoError> {
     let (at, _) = walk(from, path, &owners(uid))?;
     let st = stat(&at)?;
     let fmt = mode_bits(st.st_mode) & mode_bits(nix::libc::S_IFMT);
@@ -61,7 +67,8 @@ pub fn owned_socket_from(from: &Path, path: &Path, uid: u32) -> Result<(), IoErr
             },
         });
     }
-    owned(&at, &st, &[uid])
+    owned(&at, &st, &[uid])?;
+    Ok(at)
 }
 
 fn owners(uid: u32) -> [u32; 2] {
@@ -505,6 +512,8 @@ mod tests {
         let link = run.join("link.sock");
         symlink(&sock, &link).expect("symlink");
         assert_eq!(owned_socket_from(&r, &link, me()), Ok(()));
+        assert_eq!(owned_socket_target_from(&r, &link, me()), Ok(sock.clone()));
+        assert_eq!(owned_socket_target_from(&r, &sock, me()), Ok(sock));
     }
 
     #[cfg(target_os = "linux")]

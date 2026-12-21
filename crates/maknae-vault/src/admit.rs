@@ -17,14 +17,16 @@ pub struct KernelOnly {
 }
 
 impl KernelOnly {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(uid: u32, selinux: bool) -> Self {
         Self { uid, selinux }
     }
 
-    /// The check for this host: the SELinux domain is judged exactly where SELinux is present.
+    /// The check for this host: the SELinux domain is judged wherever SELinux is present, whether
+    /// it enforces or only permits.
     pub fn for_host(uid: u32) -> std::io::Result<Self> {
         let selinux = maknae_io::presence(Path::new(maknae_io::SELINUX_ENFORCE))?;
-        Ok(Self::new(uid, selinux))
+        Ok(Self { uid, selinux })
     }
 
     pub fn admit(&self, stream: &AuthenticatedStream) -> Result<(), RejectReason> {
@@ -60,8 +62,21 @@ fn domain_of(context: &str) -> Option<&str> {
 
 #[derive(Debug)]
 pub enum MemberDialError {
-    Refused(RejectReason),
+    /// `detail` is for the audit record; the refusal on the wire stays uniform.
+    Refused {
+        reason: RejectReason,
+        detail: String,
+    },
     Dial(VaultError),
+}
+
+impl MemberDialError {
+    fn refused(reason: RejectReason, detail: impl Into<String>) -> Self {
+        MemberDialError::Refused {
+            reason,
+            detail: detail.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,8 +129,13 @@ impl MemberEnd {
     /// The socket and every directory above it belong to root, and no directory is writable by
     /// group or other, so no agent or person can replace the socket the kernel dials.
     pub fn admit_path(&self, path: &Path) -> Result<(), RejectReason> {
-        maknae_io::owned_socket_from(&self.walk_from, path, self.walk_owner)
+        self.resolve_path(path)
+            .map(drop)
             .map_err(|_| RejectReason::NotTheMember)
+    }
+
+    fn resolve_path(&self, path: &Path) -> Result<PathBuf, maknae_io::IoError> {
+        maknae_io::owned_socket_target_from(&self.walk_from, path, self.walk_owner)
     }
 
     /// Refuse the path, dial under the control plane's trust, then admit the server end.
@@ -125,9 +145,9 @@ impl MemberEnd {
         client: &PlaneClient,
         trust: &Arc<ControlTrust>,
     ) -> Result<AuthenticatedStream, MemberDialError> {
-        let expect = self
-            .san_rule(client.deployment_id())
-            .ok_or(MemberDialError::Refused(RejectReason::NotTheMember))?;
+        let expect = self.san_rule(client.deployment_id()).ok_or_else(|| {
+            MemberDialError::refused(RejectReason::NotTheMember, "not a member role")
+        })?;
         let cfg = crate::tls::control_client_config(client, trust, expect)
             .map_err(MemberDialError::Dial)?;
         self.connect_with(path, cfg, client.deployment_id()).await
@@ -139,14 +159,25 @@ impl MemberEnd {
         cfg: Arc<maknae_crypto::rustls::ClientConfig>,
         trust_domain: &str,
     ) -> Result<AuthenticatedStream, MemberDialError> {
-        self.admit_path(path).map_err(MemberDialError::Refused)?;
-        let expect = self
-            .san_rule(trust_domain)
-            .ok_or(MemberDialError::Refused(RejectReason::NotTheMember))?;
-        let stream = PlaneConnector::connect_over(path, cfg, expect, read_peer_context)
+        let resolved = self
+            .resolve_path(path)
+            .map_err(|e| MemberDialError::refused(RejectReason::NotTheMember, e.to_string()))?;
+        let expect = self.san_rule(trust_domain).ok_or_else(|| {
+            MemberDialError::refused(RejectReason::NotTheMember, "not a member role")
+        })?;
+        let stream = PlaneConnector::connect_over(&resolved, cfg, expect, read_peer_context)
             .await
             .map_err(MemberDialError::Dial)?;
-        self.admit(&stream).map_err(MemberDialError::Refused)?;
+        self.admit(&stream).map_err(|reason| {
+            MemberDialError::refused(
+                reason,
+                format!(
+                    "served by {:?} at uid {}",
+                    Role::of(stream.peer()),
+                    stream.peer_creds().uid
+                ),
+            )
+        })?;
         Ok(stream)
     }
 }
@@ -265,6 +296,14 @@ mod tests {
             (None, 7, at, false),
             (Some(Role::Cli), 7, at, true),
             (Some(Role::Egress), 7, at, false),
+            (Some(Role::Runner(Audience::People)), 7, at, true),
+            (Some(Role::Runner(Audience::Agents)), 7, at, false),
+            (
+                Some(Role::Helper(AgentId::parse("hobi").unwrap())),
+                7,
+                at,
+                true,
+            ),
             (Some(Role::Kernel), 8, at, true),
             (Some(Role::Kernel), 8, at, false),
             (Some(Role::Kernel), 0, at, true),
@@ -285,6 +324,34 @@ mod tests {
         assert_eq!(domain_of("u:r:t"), Some("t"));
         assert_eq!(domain_of("u:r"), None);
         assert_eq!(domain_of(""), None);
+    }
+
+    #[test]
+    fn a_production_member_end_walks_from_the_root_as_root() {
+        let end = MemberEnd::new(people(), 970).unwrap();
+        assert_eq!(
+            end,
+            MemberEnd {
+                role: people(),
+                uid: 970,
+                walk_from: PathBuf::from("/"),
+                walk_owner: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn the_production_path_rule_refuses_a_socket_the_caller_owns() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("relay.sock");
+        let _held = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let uid = nix::unistd::getuid().as_raw();
+        let end = MemberEnd::new(Role::Egress, uid).unwrap();
+        assert_eq!(end.admit_path(&path), Err(RejectReason::NotTheMember));
+        assert_eq!(
+            end.admit_path(Path::new("relay.sock")),
+            Err(RejectReason::NotTheMember)
+        );
     }
 
     #[test]

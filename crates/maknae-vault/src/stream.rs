@@ -171,6 +171,11 @@ impl RawPlaneConn {
         self.1.as_deref()
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn stream(&self) -> &tokio::net::UnixStream {
+        &self.0
+    }
+
     #[cfg(test)]
     pub(crate) fn with_context_for_test(mut self, context: Option<String>) -> Self {
         self.1 = context;
@@ -404,6 +409,9 @@ impl PlaneListener {
         {
             return Err(refuse("not listening".into()));
         }
+        #[cfg(target_os = "linux")]
+        nix::sys::socket::setsockopt(&std_listener, nix::sys::socket::sockopt::PassCred, &true)
+            .map_err(|e| refuse(format!("SO_PASSCRED: {e}")))?;
         std_listener
             .set_nonblocking(true)
             .map_err(|e| refuse(e.to_string()))?;
@@ -616,7 +624,7 @@ impl PlaneConnector {
     ) -> Result<AuthenticatedStream, VaultError> {
         let accept = SanRule::for_plane(Plane::Kernel, client.deployment_id());
         let cfg = tls::client_config(client, trust, accept.clone())?;
-        Self::connect_over(path, cfg, accept, read_peer_context).await
+        Self::connect_over(path, cfg, accept, |_| Ok(None)).await
     }
 
     /// Connect to a control-plane listener (#772): `cnsa2` with the chain rule, the server's leaf

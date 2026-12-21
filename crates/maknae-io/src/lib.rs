@@ -133,7 +133,8 @@ pub use normalize::normalize;
 pub use page::{read_page, Page, PageNext, PageWindow};
 pub use term::{terminal_size, TerminalSize};
 pub use trusted_path::{
-    owned_socket, owned_socket_from, root_owned_target, root_owned_target_from, MAX_LINKS,
+    owned_socket, owned_socket_from, owned_socket_target_from, root_owned_target,
+    root_owned_target_from, MAX_LINKS,
 };
 /// Re-exported as a convenience so consumers need no `zeroize` pin of their own.
 pub use zeroize::Zeroizing;
