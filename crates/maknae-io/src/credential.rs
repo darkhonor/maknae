@@ -676,6 +676,12 @@ impl LockedCredentials {
     pub fn credentials(&self) -> &LaunchCredentials {
         &self.credentials
     }
+
+    /// Names the launch the credentials are for; the invocation is not secret, so no locked value
+    /// moves.
+    pub fn bind_to(&mut self, invocation: [u8; 16]) {
+        self.credentials.invocation = invocation;
+    }
 }
 
 impl Drop for LockedCredentials {
@@ -1614,6 +1620,25 @@ mod tests {
             .iter()
             .all(|e| !matches!(e, LockEvent::Unlock(_))
                 || t.iter().position(|x| x == e).unwrap() > wipe));
+    }
+
+    #[test]
+    fn binding_locked_credentials_names_the_launch_and_moves_no_value() {
+        use crate::host_memory::LockEvent;
+        let (locks, trace) = RamLocks::traced(None);
+        let mut locked = two().lock_in_ram(&locks).unwrap();
+        let before = trace.lock().unwrap().clone();
+        let value = locked.credentials().proxy_identity().unwrap().as_ptr();
+        locked.bind_to([0x87; 16]);
+        assert_eq!(locked.credentials().invocation(), [0x87; 16]);
+        assert_eq!(&locked.credentials().encode()[4..20], &[0x87; 16]);
+        assert_eq!(
+            locked.credentials().proxy_identity().unwrap().as_ptr(),
+            value
+        );
+        assert_eq!(locked.credentials().slots().count(), 2);
+        assert_eq!(*trace.lock().unwrap(), before);
+        assert!(!before.contains(&LockEvent::Wipe));
     }
 
     #[test]
