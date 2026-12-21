@@ -677,7 +677,8 @@ pub fn start(
         &trust.trust_domain,
         boot::system_clock(),
     ));
-    let say: maknae_launch_gate::ordered::Say = Arc::new(|line: &str| eprintln!("{line}"));
+    let say: maknae_launch_gate::ordered::Say =
+        Arc::new(|line: &str| eprintln!("maknae-tool-run: {line}"));
     let ordered = Ordered {
         audience,
         identity: Bounded::new(Arc::new(Host {
@@ -696,7 +697,7 @@ pub fn start(
         say: Arc::clone(&say),
     };
     let held = held_store(&audience.state_root(), &say)?;
-    let kernel_uid = kernel_uid(|name| {
+    let kernel_uid = maknae_launch::ordered::kernel_uid(|name| {
         maknae_io::user_by_name(name)
             .map(|user| user.map(|user| user.uid.as_raw()))
             .map_err(io::Error::from)
@@ -708,7 +709,8 @@ pub fn start(
         .map_err(|e| e.to_string())?;
     let names = std::env::var("LISTEN_FDNAMES").ok();
     let mut fds = listenfd::ListenFd::from_env();
-    let (order, relay) = crate::serve::inherited(names.as_deref(), |n| fds.take_unix_listener(n))?;
+    let (order, relay) =
+        maknae_launch::ordered::inherited(names.as_deref(), |n| fds.take_unix_listener(n))?;
     let server = maknae_launch_gate::ordered::OrderServer::new(
         Arc::new(ordered),
         kernel,
@@ -725,71 +727,22 @@ pub fn start(
             maknae_vault::Member::Runner(audience.member()),
         )
         .map_err(|e| e.to_string())?;
-        let served = serve_as(&client, server, order, relay, control, &trust, gates).await;
+        let tick: maknae_launch::ordered::Tick = Arc::new(move || gates.tick());
+        let served = maknae_launch::ordered::serve_as(
+            &client,
+            server,
+            order,
+            relay,
+            control,
+            &trust.trust_domain,
+            tick,
+        )
+        .await;
         let _ = client.shutdown().await;
         served
     })?;
     Err(served)
 }
-
-/// Logs in, attaches the member's leaf to the order socket and serves until a socket or the
-/// leaf's supervisor fails.
-async fn serve_as(
-    client: &maknae_vault::PlaneClient,
-    server: Arc<maknae_launch_gate::ordered::OrderServer>,
-    order: OwnedFd,
-    relay: std::os::unix::net::UnixListener,
-    control: Arc<maknae_vault::ControlTrust>,
-    trust: &HostTrust,
-    gates: Arc<Gates>,
-) -> Result<String, String> {
-    client.mint().await.map_err(|e| e.to_string())?;
-    let supervisor = client.spawn_supervisor();
-    let identity = maknae_vault::ServerIdentity::attach(client).map_err(|e| e.to_string())?;
-    let order = order_listener(order, identity, control, &trust.trust_domain)?;
-    relay.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let relay = tokio::net::UnixListener::from_std(relay).map_err(|e| e.to_string())?;
-    maknae_launch::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
-        .map_err(|e| format!("systemd cannot be told the runner is ready: {e}"))?;
-    let served = tokio::select! {
-        why = crate::serve::serve(server, order, relay, gates) => why,
-        ended = supervisor => match ended {
-            Ok(e) => format!("the runner's Vault identity lapsed: {e}"),
-            Err(e) => format!("the runner's Vault supervisor ended: {e}"),
-        },
-    };
-    Ok(served)
-}
-
-/// The order socket, serving `identity` over the control plane to the kernel's leaf alone.
-pub fn order_listener(
-    fd: OwnedFd,
-    identity: Arc<maknae_vault::ServerIdentity>,
-    control: Arc<maknae_vault::ControlTrust>,
-    trust_domain: &str,
-) -> Result<maknae_vault::PlaneListener, String> {
-    maknae_vault::PlaneListener::control_from_inherited(
-        fd,
-        identity,
-        control,
-        maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, trust_domain),
-    )
-    .map_err(|e| e.to_string())
-}
-
-/// The uid the order socket's one peer, `maknaed`, runs as.
-pub fn kernel_uid(lookup: impl FnOnce(&str) -> io::Result<Option<u32>>) -> Result<u32, String> {
-    let account = maknae_io::MAKNAE_DAEMON_ACCOUNTS[0];
-    match lookup(account) {
-        Ok(Some(uid)) => Ok(uid),
-        Ok(None) => Err(format!(
-            "the account {account} does not exist; the runner serves only maknaed"
-        )),
-        Err(e) => Err(format!("the account {account} could not be looked up: {e}")),
-    }
-}
-
-pub const HELD_DIR: &str = "held";
 
 /// The held-output store under the audience's state root, private to the runner.
 pub fn held_store(
@@ -798,16 +751,7 @@ pub fn held_store(
 ) -> Result<Arc<maknae_launch_gate::held::HeldStore>, String> {
     let root = maknae_io::open_anchor(state_root, root_owned(), StrategyPref::Auto)
         .map_err(|e| format!("{} cannot be used: {e}", state_root.display()))?;
-    let dir = maknae_io::placement::private_dir(&root, HELD_DIR)
-        .map_err(|e| format!("{}/{HELD_DIR} cannot be made: {e}", state_root.display()))?;
-    let said = Arc::clone(say);
-    maknae_launch_gate::held::HeldStore::open(
-        dir,
-        boot::system_clock(),
-        Arc::new(move |line: &str| said(line)),
-    )
-    .map(Arc::new)
-    .map_err(|e| format!("{}/{HELD_DIR} cannot be read: {e}", state_root.display()))
+    maknae_launch::ordered::held_store(&root, state_root, say)
 }
 
 #[cfg(test)]
@@ -817,7 +761,6 @@ mod tests {
     use maknae_launch::podman::layout::LAUNCH_LIMITS;
     use maknae_launch::podman::seam::{ExecOutput, RecordingExec, FAKE_PID};
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
 
     const ANN: u32 = 4_100_000_101;
     const INFO: &[u8] = br#"{"host":{"cgroupVersion":"v2","security":{"rootless":false,"seccompEnabled":true,"seccompProfilePath":"/usr/share/containers/seccomp.json","selinuxEnabled":true,"apparmorEnabled":false},"idMappings":{}}}"#;
@@ -969,91 +912,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn the_order_socket_serves_its_identity_to_the_kernel_alone() {
-        use crate::tests::fixture::{DOMAIN, KEY};
-        use maknae_crypto::rcgen::PKCS_ML_DSA_87;
-        use maknae_vault::{
-            Audience, ControlTrust, Plane, PlaneConnector, SanRule, ServerIdentity,
-        };
-        maknae_crypto::init().unwrap();
-        let root = maknae_vault::test_pki::TestCa::new(KEY);
-        let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
-        let trust = ControlTrust::from_pin(&root.pin_over(&int)).unwrap();
-        let (chain, key) = int.leaf_der(
-            &Plane::Runner(Audience::People).uri_san(DOMAIN),
-            &PKCS_ML_DSA_87,
-        );
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let path = dir.path().join("order");
-        let fd = OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
-        let listener = Arc::new(
-            order_listener(
-                fd,
-                ServerIdentity::from_leaf_for_test(chain, key),
-                Arc::clone(&trust),
-                DOMAIN,
-            )
-            .unwrap(),
-        );
-        let served = tokio::spawn(async move {
-            let mut admitted = Vec::new();
-            for _ in 0..3 {
-                let (raw, creds) = listener.accept_raw().await.unwrap();
-                let done = listener
-                    .finish_handshake(raw, creds, Duration::from_secs(5))
-                    .await;
-                admitted.push(done.is_ok());
-            }
-            admitted
-        });
-        let dial = |san: String, expect: Plane| {
-            let (chain, key) = int.leaf_der(&san, &PKCS_ML_DSA_87);
-            PlaneConnector::connect_control_as_for_test(
-                &path,
-                chain,
-                key,
-                &trust,
-                SanRule::for_plane(expect, DOMAIN),
-            )
-        };
-        let people = Plane::Runner(Audience::People);
-        let kernel = dial(Plane::Kernel.uri_san(DOMAIN), people).await;
-        assert!(kernel.is_ok(), "the kernel is served the runner's identity");
-        let other = dial(Plane::Runner(Audience::Agents).uri_san(DOMAIN), people).await;
-        let elsewhere = dial(
-            Plane::Kernel.uri_san(DOMAIN),
-            Plane::Runner(Audience::Agents),
-        )
-        .await;
-        assert!(
-            elsewhere.is_err(),
-            "the identity served is the one attached"
-        );
-        let admitted = tokio::time::timeout(Duration::from_secs(10), served)
-            .await
-            .unwrap()
-            .unwrap();
-        drop(other);
-        assert_eq!(
-            admitted[..2],
-            [true, false],
-            "only the kernel's leaf is admitted"
-        );
-    }
-
-    #[test]
-    fn the_order_sockets_one_peer_is_maknaeds_account() {
-        assert_eq!(
-            kernel_uid(|name| Ok((name == "_maknae").then_some(977))),
-            Ok(977)
-        );
-        let absent = kernel_uid(|_| Ok(None)).unwrap_err();
-        assert!(absent.contains("_maknae does not exist"), "{absent}");
-        let failed = kernel_uid(|_| Err(io::Error::other("sentinel-874-nss"))).unwrap_err();
-        assert!(failed.contains("sentinel-874-nss"), "{failed}");
-    }
-
     #[test]
     fn the_held_store_is_private_beneath_the_audience_state_root() {
         let (_t, at) = base();
@@ -1061,7 +919,7 @@ mod tests {
         dir(&state, 0o755);
         let said: maknae_launch_gate::ordered::Say = Arc::new(|_: &str| {});
         held_store(&state, &said).unwrap();
-        let mode = std::fs::metadata(state.join(HELD_DIR))
+        let mode = std::fs::metadata(state.join(maknae_launch::ordered::HELD_DIR))
             .unwrap()
             .permissions()
             .mode();

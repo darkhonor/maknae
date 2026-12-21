@@ -141,9 +141,7 @@ impl HeldStore {
                 }
                 None => {
                     let _ = store.dir.remove(Path::new(&shown), None);
-                    (store.say)(&format!(
-                        "maknae-tool-run: held output {shown:?} cannot be read; removed"
-                    ));
+                    (store.say)(&format!("held output {shown:?} cannot be read; removed"));
                 }
             }
         }
@@ -167,7 +165,7 @@ impl HeldStore {
         if let Some(gone) = index.remove(&victim) {
             let _ = self.dir.remove(Path::new(&name(victim)), None);
             (self.say)(&format!(
-                "maknae-tool-run: held output of launch {} for uid {} evicted: {why}",
+                "held output of launch {} for uid {} evicted: {why}",
                 victim.to_hex(),
                 gone.uid
             ));

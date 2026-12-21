@@ -487,25 +487,76 @@ impl LaunchTarget for Never {
     }
 }
 
+type Asked = Arc<std::sync::Mutex<Vec<(AgentId, u32)>>>;
+
+/// Helpers that record each agent and uid asked for, and build `built` for each.
+fn helpers(built: &Arc<dyn LaunchTarget>) -> (HelperTargets, Asked) {
+    let asked: Asked = Arc::default();
+    let (seen, built) = (Arc::clone(&asked), Arc::clone(built));
+    let helpers: HelperTargets = Arc::new(move |agent: &AgentId, uid: u32| {
+        seen.lock().unwrap().push((agent.clone(), uid));
+        Some(Arc::clone(&built))
+    });
+    (helpers, asked)
+}
+
 #[test]
-fn a_launch_is_ordered_only_from_the_rootful_runner_for_its_audience() {
+fn each_launch_goes_to_the_member_its_mode_and_caller_name() {
     let people: Arc<dyn LaunchTarget> = Arc::new(Never);
     let agents: Arc<dyn LaunchTarget> = Arc::new(Never);
+    let helper: Arc<dyn LaunchTarget> = Arc::new(Never);
+    let (helpers, asked) = self::helpers(&helper);
     let launching = Launching {
         people: Some(Arc::clone(&people)),
         agents: Some(Arc::clone(&agents)),
+        helpers: Some(helpers),
         ..Launching::default()
     };
-    let is = |got: Option<&Arc<dyn LaunchTarget>>, want: &Arc<dyn LaunchTarget>| {
-        got.is_some_and(|g| Arc::ptr_eq(g, want))
+    let is = |got: Option<Arc<dyn LaunchTarget>>, want: &Arc<dyn LaunchTarget>| {
+        got.is_some_and(|g| Arc::ptr_eq(&g, want))
     };
-    assert!(is(launching.target(false, RuntimeMode::Rootful), &people));
-    assert!(is(launching.target(true, RuntimeMode::Rootful), &agents));
-    assert!(launching.target(false, RuntimeMode::Rootless).is_none());
-    assert!(launching.target(true, RuntimeMode::Rootless).is_none());
+    let hobi = AgentId::parse("hobi").unwrap();
+    let agent = Some((&hobi, 2001));
+    assert!(is(launching.target(None, RuntimeMode::Rootful), &people));
+    assert!(is(launching.target(agent, RuntimeMode::Rootful), &agents));
+    assert!(asked.lock().unwrap().is_empty(), "rootful asks no helper");
+    assert!(launching.target(None, RuntimeMode::Rootless).is_none());
+    assert!(is(launching.target(agent, RuntimeMode::Rootless), &helper));
+    assert_eq!(*asked.lock().unwrap(), vec![(hobi.clone(), 2001)]);
     assert!(Launching::default()
-        .target(false, RuntimeMode::Rootful)
+        .target(None, RuntimeMode::Rootful)
         .is_none());
+    assert!(Launching::default()
+        .target(agent, RuntimeMode::Rootless)
+        .is_none());
+}
+
+#[test]
+fn each_helper_is_dialled_on_its_uids_production_sockets_as_its_agent() {
+    use maknae_vault::test_pki::TestCa;
+    let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let (dir, client) = offline_client(&ca);
+    let pin = maknae_vault::load_ca_pin(dir.path()).unwrap();
+    let trust = ControlTrust::from_pin(&pin).unwrap();
+    let hobi = AgentId::parse("hobi").unwrap();
+    let helper =
+        MemberSockets::helper(hobi.clone(), 2001, client, trust).expect("a helper is a member");
+    assert_eq!(
+        helper.order,
+        PathBuf::from("/run/maknae-launch-order/2001.sock")
+    );
+    assert_eq!(
+        helper.relay,
+        PathBuf::from("/run/maknae-launch-order/2001-relay.sock")
+    );
+    assert_eq!(
+        helper.end,
+        maknae_vault::MemberEnd::new(Role::Helper(hobi.clone()), 2001).unwrap()
+    );
+    let (dir, client) = offline_client(&ca);
+    let pin = maknae_vault::load_ca_pin(dir.path()).unwrap();
+    let built = Launching::member_helper(&client, &pin).unwrap();
+    assert!(built(&hobi, 2001).is_some());
 }
 
 #[test]
@@ -589,15 +640,22 @@ fn the_boot_launching_carries_its_runners_verifier_and_budget() {
         ..maknae_config::TransportConfig::default()
     };
     let never = |_| -> Result<Arc<dyn LaunchTarget>, String> { Ok(Arc::new(Never)) };
-    let booted = Launching::at_boot(never, &ca.trust(), TRUST_DOMAIN, &transport).unwrap();
+    let helper: Arc<dyn LaunchTarget> = Arc::new(Never);
+    let (helpers, asked) = self::helpers(&helper);
+    let booted = Launching::at_boot(never, helpers, &ca.trust(), TRUST_DOMAIN, &transport).unwrap();
     assert!(booted.people.is_some() && booted.agents.is_some());
-    for agent in [false, true] {
-        assert!(booted.target(agent, RuntimeMode::Rootless).is_none());
+    let hobi = AgentId::parse("hobi").unwrap();
+    for agent in [None, Some((&hobi, 2001))] {
         assert!(
             booted.target(agent, RuntimeMode::Rootful).is_some(),
             "a reload into rootful finds the runners a rootless boot built"
         );
     }
+    assert!(booted.target(None, RuntimeMode::Rootless).is_none());
+    assert!(booted
+        .target(Some((&hobi, 2001)), RuntimeMode::Rootless)
+        .is_some_and(|got| Arc::ptr_eq(&got, &helper)));
+    assert_eq!(asked.lock().unwrap().len(), 1);
     assert!(booted.verify.as_ref().is_some_and(|v| v(&ob)));
     let held = booted.budget.take(5).unwrap();
     assert!(
@@ -605,8 +663,10 @@ fn the_boot_launching_carries_its_runners_verifier_and_budget() {
         "relay_max_launches is the transport's"
     );
     drop(held);
+    let (helpers, _) = self::helpers(&helper);
     let refused = Launching::at_boot(
         |_| Err("sentinel-874-no-end".to_owned()),
+        helpers,
         &ca.trust(),
         TRUST_DOMAIN,
         &transport,
@@ -798,4 +858,80 @@ fn a_reattach_is_bound_to_the_task_the_launch_was_signed_for() {
         ledger_task(&entry(crate::proxy_identity::GrantStamp::Client)),
         None
     );
+}
+
+/// Serves one control handshake on `path` under `served`'s leaf, to the kernel's leaf alone.
+fn serve_once(
+    int: &maknae_vault::test_pki::TestCa,
+    trust: &Arc<ControlTrust>,
+    path: &std::path::Path,
+    served: &str,
+) -> tokio::task::JoinHandle<()> {
+    use maknae_crypto::rcgen::PKCS_ML_DSA_87;
+    let (chain, key) = int.leaf_der(served, &PKCS_ML_DSA_87);
+    let fd = OwnedFd::from(std::os::unix::net::UnixListener::bind(path).unwrap());
+    let listener = maknae_vault::PlaneListener::control_from_inherited(
+        fd,
+        maknae_vault::ServerIdentity::from_leaf_for_test(chain, key),
+        Arc::clone(trust),
+        maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, "dev-01"),
+    )
+    .unwrap();
+    tokio::spawn(async move {
+        if let Ok((raw, creds)) = listener.accept_raw().await {
+            let _ = listener
+                .finish_handshake(raw, creds, Duration::from_secs(5))
+                .await;
+        }
+    })
+}
+
+#[tokio::test]
+async fn the_kernel_refuses_a_helper_leaf_for_another_agent() {
+    use maknae_crypto::rcgen::PKCS_ML_DSA_87;
+    use maknae_vault::test_pki::TestCa;
+    bounded(async move {
+        let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let int = ca.intermediate("maknae-int", &PKCS_ML_DSA_87);
+        let trust = ControlTrust::from_pin(&ca.pin_over(&int)).unwrap();
+        let (_dir, client) = offline_client(&ca);
+        let me = maknae_io::effective_uid();
+        let hobi = AgentId::parse("hobi").unwrap();
+        let rubi = AgentId::parse("rubi").unwrap();
+        let helper = MemberSockets::helper(hobi.clone(), me, client, Arc::clone(&trust)).unwrap();
+        let expect = helper.end.san_rule("dev-01").unwrap();
+        let (kernel_chain, kernel_key) = int.leaf_der(
+            &maknae_vault::Plane::Kernel.uri_san("dev-01"),
+            &PKCS_ML_DSA_87,
+        );
+        let sockets = tempfile::tempdir_in("/tmp").unwrap();
+        let mut dialled = Vec::new();
+        for (n, served) in [
+            maknae_vault::helper_uri_san("dev-01", &rubi),
+            maknae_vault::agent_uri_san("dev-01", &hobi),
+            maknae_vault::helper_uri_san("dev-01", &hobi),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = sockets.path().join(format!("{n}.sock"));
+            let serving = serve_once(&int, &trust, &path, &served);
+            let stream = maknae_vault::PlaneConnector::connect_control_as_for_test(
+                &path,
+                kernel_chain.clone(),
+                kernel_key.clone(),
+                &trust,
+                expect.clone(),
+            )
+            .await;
+            dialled.push(stream.is_ok_and(|s| helper.end.admit(&s).is_ok()));
+            serving.abort();
+        }
+        assert_eq!(
+            dialled,
+            [false, false, true],
+            "only hobi's own helper leaf is admitted"
+        );
+    })
+    .await;
 }

@@ -6,8 +6,6 @@ pub mod admit;
 pub mod order;
 #[cfg(target_os = "linux")]
 pub mod run;
-#[cfg(target_os = "linux")]
-pub mod serve;
 pub mod trust;
 
 use std::path::{Path, PathBuf};

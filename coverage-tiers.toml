@@ -625,7 +625,10 @@ files = [
   "bins/maknae-launch/src/serve.rs",
   "bins/maknae-launch/src/start.rs",
   "bins/maknae-launch/src/notify.rs",
-  "bins/maknae-launch/src/forward.rs",
+  # #874: the kernel's orders, served by the rootful runner and a rootless agent's helper. A
+  # defect serves the member's leaf to a peer other than maknaed, takes an order for another uid,
+  # or keeps serving after a socket or the leaf fails.
+  "bins/maknae-launch/src/ordered.rs",
   "bins/maknae-launch/src/target.rs",
   "bins/maknae-launch/src/target/scripted.rs",
   # #807: the Podman renderer and configuration writer. A defect renders a flag the sandbox
@@ -676,7 +679,6 @@ files = [
   "bins/maknae-tool-run/src/lib.rs",
   "bins/maknae-tool-run/src/main.rs",
   "bins/maknae-tool-run/src/run.rs",
-  "bins/maknae-tool-run/src/serve.rs",
   # #874: the signed subject an order runs as; a defect launches as root or a service account.
   "bins/maknae-tool-run/src/order.rs",
   # #845: the peer's SELinux context, from which the rootful tool's label is derived; a wrong
@@ -939,12 +941,12 @@ path = "bins/maknae-egress/src/test_frames.rs"
 why = "#168: test-only frame fixtures shared by serve.rs's and minting.rs's test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared under `#[cfg(test)]` in main.rs, so it has no production regions"
 
 [[t3]]
-path = "bins/maknae-launch/src/fixture/runner.rs"
-why = "#845: the fake maknae-tool-run and the launch it is handed, shared by forward.rs's and podman/target.rs's test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared in fixture.rs, which is `#![cfg(test)]`, so it has no production regions"
+path = "bins/maknae-launch/src/ordered/tests.rs"
+why = "#874: ordered.rs's test suite, a file of its own so ordered.rs stays readable; it is `#![cfg(test)]` and declared under `#[cfg(test)]` in ordered.rs, so it has no production regions"
 
 [[t3]]
 path = "bins/maknae-tool-run/src/tests/fixture.rs"
-why = "#845: the fake identity lookup and the signing runner rig, shared by admit.rs's and serve.rs's test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared inside lib.rs's `#[cfg(test)]` test module, so it has no production regions"
+why = "#845: the fake identity lookup and the signing runner rig, shared by admit.rs's and run.rs's test suites (the gate requires `#[cfg(test)]` to be followed by a line beginning `mod `, which rules out `pub(crate) mod tests`); declared inside lib.rs's `#[cfg(test)]` test module, so it has no production regions"
 
 [[t3]]
 path = "bins/maknae-launch/src/fixture.rs"
@@ -1561,11 +1563,6 @@ env_bound = "target_os:linux"
 why = "#806: the launch helper is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
-path = "bins/maknae-launch/src/forward.rs"
-env_bound = "target_os:linux"
-why = "#845: the rootful helper's hand-off to maknae-tool-run is part of the launch helper, which is built only on Linux (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
-
-[[env_bound_override]]
 path = "bins/maknae-tool-run/src/run.rs"
 env_bound = "target_os:linux"
 why = "#845: the rootful runner serves only on Linux; on macOS the binary refuses to start (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
@@ -1576,9 +1573,9 @@ env_bound = "target_os:linux"
 why = "#874: the rootful runner serves only on Linux; on macOS the binary refuses to start (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
-path = "bins/maknae-tool-run/src/serve.rs"
+path = "bins/maknae-launch/src/ordered.rs"
 env_bound = "target_os:linux"
-why = "#845: the rootful runner serves only on Linux; on macOS the binary refuses to start (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
+why = "#874: serving the kernel's orders is compiled only on Linux, where the rootful runner and the launch helper are built (#478), so a macOS coverage run has no regions for it. The Linux CI lane enforces its floor"
 
 [[env_bound_override]]
 path = "bins/maknae-launch/src/notify.rs"
@@ -1931,6 +1928,12 @@ anchor = "Ok(()) => ExitCode::SUCCESS,"
 why = "run returns Ok only when the helper has served and gone idle, which needs the root-owned /etc/maknae a test cannot create; every check run makes before that is reached through boot.rs and serve.rs, which are T1 and tested"
 
 [[exception]]
+path = "bins/maknae-launch/src/ordered.rs"
+anchor = "client.mint().await.map_err(|e| e.to_string())?;"
+end_anchor = "Ok(served)"
+why = "#874: serve_as mints the member's leaf from Vault and supervises it, reached only under systemd with a live Vault and the sockets systemd passes. What it serves is tested elsewhere: order_listener, serve and inherited in this file, and the order and relay serving in maknae-launch-gate's ordered.rs"
+
+[[exception]]
 path = "bins/maknae-launch/src/relay.rs"
 anchor = "maknae_io::deny_core_dumps().map_err("
 why = "the relay subcommand's deny_core_dumps fails only when the kernel refuses this process's own setrlimit or prctl; its error mapping is a message. deny_core_dumps itself is tested in maknae-io"
@@ -1954,18 +1957,8 @@ why = "host_config succeeds only on a host whose maknaed configuration is root-o
 [[exception]]
 path = "bins/maknae-tool-run/src/run.rs"
 anchor = "return Err(RuntimeRefusal::RunnerNotRoot.to_string());"
-end_anchor = "Ok(served)"
-why = "the production assembly and serve_as, reached only as root under systemd with a live Vault: launch.yaml, the CA pin and maknaed's configuration are root-owned host files, the member's leaf is minted from Vault, and SELinux, the unit's own cgroup, the host's Podman, the passwd entries and the sockets systemd passes are the host's. Each decision it feeds is made and tested elsewhere: the root refusal by the_runner_refuses_to_start_unless_it_is_root, prepare, trust_bundle, proxy_uid, kernel_uid, held_store, socket_label and targets in this file, inherited and serve in serve.rs, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; start and serve_as only read and pass values"
-
-[[exception]]
-path = "bins/maknae-launch/src/forward.rs"
-anchor = "(Err(e), _) | (_, Err(e)) => return Err(refused(e.to_string())),"
-why = "try_clone fails only when the process is out of descriptors; the launch is then refused as not started"
-
-[[exception]]
-path = "bins/maknae-launch/src/forward.rs"
-anchor = "return Err(refused(\"the runner's reply was not read\".into()));"
-why = "the reply task ends with a JoinError only if read_blocking panics; the launch is then refused as not started. The reply read itself, its deadline and each reply are tested in this file"
+end_anchor = "Err(served)"
+why = "the production assembly, reached only as root under systemd with a live Vault: launch.yaml, the CA pin and maknaed's configuration are root-owned host files, the member's leaf is minted from Vault, and SELinux, the unit's own cgroup, the host's Podman, the passwd entries and the sockets systemd passes are the host's. Each decision it feeds is made and tested elsewhere: the root refusal by the_runner_refuses_to_start_unless_it_is_root, prepare, trust_bundle, proxy_uid, held_store, socket_label and targets in this file, inherited, serve, kernel_uid and held_store in maknae-launch's ordered.rs, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; start only reads and passes values"
 
 [[exception]]
 path = "bins/maknae-launch/src/start.rs"
@@ -1976,7 +1969,13 @@ why = "deny_core_dumps fails only when the kernel refuses this process's own set
 path = "bins/maknae-launch/src/start.rs"
 anchor = "start(dirs)"
 end_anchor = "served.map_err(|e| e.to_string())"
-why = "the production assembly: launch.yaml and the agents directory must be root-owned, the CA pin and the agent client file or the person's CLI configuration are the host's, and so are the tmpfs and swap facts, the unit's delegated cgroup and the host's Podman. Each decision it feeds is made in boot.rs (trust_source, trust_inputs, the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock, and prepare: the cgroups, the probe, the runtime rules, the site keys and the sweep, through the Exec and CgroupOps seams) and served by serve.rs, both T1 and tested; start only reads and passes values"
+why = "the production assembly: launch.yaml and the agents directory must be root-owned, the CA pin and the agent client file or the person's CLI configuration are the host's, and so are the tmpfs and swap facts, the unit's delegated cgroup and the host's Podman. Each decision it feeds is made in boot.rs (trust_source, trust_inputs, the tmpfs, swap and agent refusals, the gate, the socket, is_agent, agent_uids, system_clock, and prepare: the cgroups, the probe, the runtime rules, the site keys and the sweep, through the Exec and CgroupOps seams) and served by serve.rs or, for an agent, by ordered.rs, all T1 and tested; start only reads and passes values"
+
+[[exception]]
+path = "bins/maknae-launch/src/start.rs"
+anchor = "fn serve_orders(runtime: &tokio::runtime::Runtime"
+end_anchor = "let _ = client.shutdown().await;"
+why = "#874: an agent's helper serving the kernel's orders, reached only under systemd with a live Vault: the agent's AppRole secret, the CA pin, maknaed's passwd entry and the sockets systemd passes are the host's. Each decision it feeds is made and tested elsewhere: the login in maknae-vault, kernel_uid, held_store, inherited, HelperOrders and serve_as in ordered.rs, and the order and relay serving in maknae-launch-gate's ordered.rs; serve_orders only reads and passes values"
 
 [[t3]]
 path = "crates/maknae-proto/src/launch/confine.rs"

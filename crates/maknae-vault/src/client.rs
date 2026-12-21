@@ -172,6 +172,31 @@ pub struct AgentLogin {
     pub agent: AgentId,
 }
 
+impl AgentLogin {
+    /// The login an agent's enrolled client file names, with its CA pins in `config_dir`.
+    pub fn from_client(
+        config_dir: &Path,
+        cfg: &maknae_config::AgentClientConfig,
+    ) -> Result<AgentLogin, String> {
+        let plane_key = PlaneKey::parse(&cfg.plane_key).ok_or_else(|| {
+            format!(
+                "agent.yaml: vault.plane_key {:?} is not a plane key algorithm",
+                cfg.plane_key
+            )
+        })?;
+        Ok(AgentLogin {
+            config_dir: config_dir.to_path_buf(),
+            addr: cfg.vault_addr.clone(),
+            trust_domain: cfg.trust_domain.clone(),
+            pki_int_mount: cfg.pki_int_mount.clone(),
+            plane_key,
+            approle_mount: cfg.approle_mount.clone(),
+            role_id: cfg.role_id.clone(),
+            agent: cfg.agent.clone(),
+        })
+    }
+}
+
 /// A control-plane member's login (#874). Runners and helpers name theirs by convention; the Egress
 /// Daemon's is read from its own configuration by its binary.
 pub enum Member {
@@ -612,6 +637,21 @@ impl PlaneClient {
         )
     }
 
+    /// A rootless agent's helper (#874): its agent's AppRole login, under the helper's own
+    /// subject, with no `maknaed` configuration to read.
+    pub fn for_helper(login: &AgentLogin) -> Result<Self, VaultError> {
+        let creds = crate::secret_source::credentials_directory_env()?;
+        Self::helper_in(login, creds.as_deref())
+    }
+
+    fn helper_in(
+        login: &AgentLogin,
+        credentials_dir_env: Option<&str>,
+    ) -> Result<Self, VaultError> {
+        let secret_id = helper_secret(credentials_dir_env)?;
+        Self::agent_client(login, secret_id, PlaneSubject::Helper(login.agent.clone()))
+    }
+
     /// A control-plane member's client (#874): AppRole login, then the member's leaf, with the
     /// leaf and token renewal supervisor (`spawn_supervisor`) every plane client runs. `dir` holds
     /// `tls/`, the CA pins and the Vault CA.
@@ -700,10 +740,7 @@ impl PlaneClient {
                 client.secret_source_kind = CredentialSourceKind::from(&src);
                 Ok(client)
             }
-            Member::Helper(login) => {
-                let secret_id = helper_secret(credentials_dir_env)?;
-                Self::agent_client(&login, secret_id, PlaneSubject::Helper(login.agent.clone()))
-            }
+            Member::Helper(login) => Self::helper_in(&login, credentials_dir_env),
         }
     }
 

@@ -1,0 +1,325 @@
+#![cfg(test)]
+use super::*;
+use maknae_crypto::plane_key::PlaneKey;
+use maknae_crypto::rcgen::{self, PKCS_ML_DSA_87};
+use maknae_launch_gate::suite::rig_in;
+use maknae_proto::component::{NotStartedCause, ReportText, RuntimeStep};
+use maknae_vault::{Audience, Plane, PlaneConnector, SanRule};
+use std::os::unix::fs::PermissionsExt;
+
+const DOMAIN: &str = "sentinel-874-member";
+
+fn private_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+fn anchor(dir: &Path) -> maknae_io::Anchor {
+    maknae_io::open_anchor(
+        dir,
+        maknae_io::AnchorRequired {
+            owner: Some(maknae_io::effective_uid()),
+            mode_mask: Some(0o077),
+        },
+        maknae_io::StrategyPref::Auto,
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_sockets_are_the_ones_the_unit_names_order_and_relay() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let bind = |name: &str| std::os::unix::net::UnixListener::bind(dir.path().join(name));
+    let (order, relay) = (bind("o").unwrap(), bind("r").unwrap());
+    let held = std::sync::Mutex::new(vec![Some(order), Some(relay)]);
+    let take = |n: usize| Ok(held.lock().unwrap()[n].take());
+    let (order, relay) = inherited(Some("order:relay"), take).unwrap();
+    let named = |fd: &OwnedFd| {
+        std::os::unix::net::UnixListener::from(fd.try_clone().unwrap())
+            .local_addr()
+            .unwrap()
+            .as_pathname()
+            .unwrap()
+            .to_path_buf()
+    };
+    assert_eq!(named(&order), dir.path().join("o"));
+    assert_eq!(
+        relay.local_addr().unwrap().as_pathname().unwrap(),
+        dir.path().join("r")
+    );
+    for names in [
+        None,
+        Some("relay:order"),
+        Some("order"),
+        Some("maknae-tool-run.socket:maknae-tool-run.socket"),
+        Some("order:relay:extra"),
+    ] {
+        let err = inherited(names, |_| Ok(None)).unwrap_err();
+        assert!(err.contains("not \"order:relay\""), "{names:?}: {err}");
+    }
+    let err = inherited(Some("order:relay"), |_| Ok(None)).unwrap_err();
+    assert_eq!(err, "no order socket was passed");
+    let one = std::sync::Mutex::new(vec![Some(bind("p").unwrap()), None]);
+    let err = inherited(Some("order:relay"), |n| Ok(one.lock().unwrap()[n].take())).unwrap_err();
+    assert_eq!(err, "no relay socket was passed");
+    let err = inherited(Some("order:relay"), |_| {
+        Err(io::Error::other("sentinel-874"))
+    })
+    .unwrap_err();
+    assert!(
+        err.contains("order socket") && err.contains("sentinel-874"),
+        "{err}"
+    );
+}
+
+struct Nobody;
+
+impl Orders for Nobody {
+    fn subject(&self, _: &WireObligation) -> Result<Subject, LaunchRefusalCode> {
+        Err(LaunchRefusalCode::NotMine)
+    }
+}
+
+#[tokio::test]
+async fn serving_stops_naming_the_socket_that_failed_and_ticks_meanwhile() {
+    maknae_crypto::init().unwrap();
+    let rig = rig_in(Path::new("/tmp"));
+    let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+    let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
+    let (chain, key) = int.leaf_der(
+        &Plane::Runner(Audience::People).uri_san(DOMAIN),
+        &PKCS_ML_DSA_87,
+    );
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let held_dir = private_dir();
+    let say: Say = Arc::new(|_: &str| {});
+    let held = HeldStore::open(anchor(held_dir.path()), rig.clock(), Arc::clone(&say)).unwrap();
+    let server = OrderServer::new(
+        Arc::new(Nobody),
+        maknae_vault::KernelOnly::new(maknae_io::effective_uid(), false),
+        Arc::new(held),
+        Arc::new(maknae_io::RamLocks::process().clone()),
+        say,
+        maknae_launch_gate::ordered::relay_peer(),
+        Duration::from_secs(1),
+    );
+    let order =
+        OwnedFd::from(std::os::unix::net::UnixListener::bind(dir.path().join("order")).unwrap());
+    let order = PlaneListener::control_from_inherited(
+        order,
+        ServerIdentity::from_leaf_for_test(chain, key),
+        ControlTrust::from_pin(&root.pin_over(&int)).unwrap(),
+        SanRule::for_plane(Plane::Kernel, DOMAIN),
+    )
+    .unwrap();
+    let (end, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let ticked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ticks = Arc::clone(&ticked);
+    let tick: Tick = Arc::new(move || {
+        ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let relay = std::os::unix::net::UnixListener::from(OwnedFd::from(end));
+    relay.set_nonblocking(true).unwrap();
+    let relay = UnixListener::from_std(relay).unwrap();
+    let serving = tokio::spawn(serve(server, order, relay, tick));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        ticked.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the tick runs while serving"
+    );
+    std::io::Write::write_all(&mut peer, b"x").unwrap();
+    let why = tokio::time::timeout(Duration::from_secs(10), serving)
+        .await
+        .expect("serve stops when a socket fails")
+        .unwrap();
+    assert!(
+        why.starts_with("the relay socket stopped accepting: "),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn the_order_socket_serves_its_identity_to_the_kernel_alone() {
+    maknae_crypto::init().unwrap();
+    let root = maknae_vault::test_pki::TestCa::new(PlaneKey::MlDsa87);
+    let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
+    let trust = ControlTrust::from_pin(&root.pin_over(&int)).unwrap();
+    let (chain, key) = int.leaf_der(
+        &Plane::Runner(Audience::People).uri_san(DOMAIN),
+        &PKCS_ML_DSA_87,
+    );
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("order");
+    let fd = OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let listener = Arc::new(
+        order_listener(
+            fd,
+            ServerIdentity::from_leaf_for_test(chain, key),
+            Arc::clone(&trust),
+            DOMAIN,
+        )
+        .unwrap(),
+    );
+    let served = tokio::spawn(async move {
+        let mut admitted = Vec::new();
+        for _ in 0..3 {
+            let (raw, creds) = listener.accept_raw().await.unwrap();
+            let done = listener
+                .finish_handshake(raw, creds, Duration::from_secs(5))
+                .await;
+            admitted.push(done.is_ok());
+        }
+        admitted
+    });
+    let dial = |san: String, expect: Plane| {
+        let (chain, key) = int.leaf_der(&san, &rcgen::PKCS_ML_DSA_87);
+        PlaneConnector::connect_control_as_for_test(
+            &path,
+            chain,
+            key,
+            &trust,
+            SanRule::for_plane(expect, DOMAIN),
+        )
+    };
+    let people = Plane::Runner(Audience::People);
+    let kernel = dial(Plane::Kernel.uri_san(DOMAIN), people).await;
+    assert!(kernel.is_ok(), "the kernel is served the member's identity");
+    let other = dial(Plane::Runner(Audience::Agents).uri_san(DOMAIN), people).await;
+    let elsewhere = dial(
+        Plane::Kernel.uri_san(DOMAIN),
+        Plane::Runner(Audience::Agents),
+    )
+    .await;
+    assert!(
+        elsewhere.is_err(),
+        "the identity served is the one attached"
+    );
+    let admitted = tokio::time::timeout(Duration::from_secs(10), served)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(other);
+    assert_eq!(
+        admitted[..2],
+        [true, false],
+        "only the kernel's leaf is admitted"
+    );
+}
+
+#[test]
+fn the_order_sockets_one_peer_is_maknaeds_account() {
+    assert_eq!(
+        kernel_uid(|name| Ok((name == "_maknae").then_some(977))),
+        Ok(977)
+    );
+    let absent = kernel_uid(|_| Ok(None)).unwrap_err();
+    assert!(absent.contains("_maknae does not exist"), "{absent}");
+    let failed = kernel_uid(|_| Err(io::Error::other("sentinel-874-nss"))).unwrap_err();
+    assert!(failed.contains("sentinel-874-nss"), "{failed}");
+}
+
+#[test]
+fn the_held_store_is_a_private_directory_in_its_root() {
+    let root = private_dir();
+    let say: Say = Arc::new(|_: &str| {});
+    held_store(&anchor(root.path()), root.path(), &say).unwrap();
+    let mode = std::fs::metadata(root.path().join(HELD_DIR))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert!(
+        held_store(&anchor(root.path()), root.path(), &say).is_ok(),
+        "an existing store reopens"
+    );
+    std::fs::set_permissions(
+        root.path().join(HELD_DIR),
+        std::fs::Permissions::from_mode(0o750),
+    )
+    .unwrap();
+    let refused = held_store(&anchor(root.path()), Path::new("/sentinel-874"), &say)
+        .err()
+        .unwrap();
+    assert!(
+        refused.starts_with("/sentinel-874/held cannot be "),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_target_failure_keeps_its_code_and_cause() {
+    assert_eq!(failure(TargetError::Stopped), LaunchFailure::Stopped);
+    assert_eq!(
+        failure(TargetError::Refused(LaunchRefusalCode::Unhardened)),
+        LaunchFailure::NotStarted {
+            code: LaunchRefusalCode::Unhardened,
+            cause: None
+        }
+    );
+    let stderr = ReportText::scrub(b"sentinel-874");
+    assert_eq!(
+        failure(TargetError::Runtime {
+            step: RuntimeStep::Create,
+            stderr: stderr.clone()
+        }),
+        LaunchFailure::NotStarted {
+            code: LaunchRefusalCode::Runtime,
+            cause: Some(NotStartedCause::Runtime {
+                step: RuntimeStep::Create,
+                stderr
+            })
+        }
+    );
+}
+
+struct NoLaunch;
+
+impl Launch for NoLaunch {
+    fn start<'a>(
+        &'a self,
+        _: OrderedRequest<'a>,
+    ) -> BoxFuture<'a, Result<Box<dyn Started>, LaunchFailure>> {
+        Box::pin(async { Err(LaunchFailure::Stopped) })
+    }
+}
+
+#[test]
+fn a_helper_takes_orders_for_its_own_uid_alone() {
+    let rig = rig_in(Path::new("/tmp"));
+    let gate = Arc::new(rig.open_gate().unwrap());
+    let launch: Arc<dyn Launch> = Arc::new(NoLaunch);
+    let orders = HelperOrders {
+        uid: rig.euid(),
+        gate: Arc::clone(&gate),
+        launch: Arc::clone(&launch),
+    };
+    let mine = orders.subject(&rig.signed(1, None)).ok().unwrap();
+    assert_eq!(mine.uid, rig.euid());
+    assert!(Arc::ptr_eq(&mine.gate, &gate));
+    assert!(Arc::ptr_eq(&mine.launch, &launch));
+    let mut theirs = rig.unsigned(2, None);
+    theirs
+        .params
+        .insert(SUBJECT_UID.into(), WireAttr::Int(i64::from(rig.euid()) + 1));
+    assert_eq!(
+        orders.subject(&theirs).err(),
+        Some(LaunchRefusalCode::NotMine)
+    );
+    let mut unnamed = rig.unsigned(3, None);
+    unnamed.params.remove(SUBJECT_UID);
+    assert_eq!(
+        orders.subject(&unnamed).err(),
+        Some(LaunchRefusalCode::Frame)
+    );
+    for bad in [
+        WireAttr::Int(-1),
+        WireAttr::Int(1 << 40),
+        WireAttr::Str("7".into()),
+    ] {
+        let mut ob = rig.unsigned(4, None);
+        ob.params.insert(SUBJECT_UID.into(), bad);
+        assert_eq!(subject_uid(&ob), None);
+    }
+}

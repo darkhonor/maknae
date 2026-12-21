@@ -1818,18 +1818,6 @@ fn as_resolved(image_ref: &str, resolution: &Resolution) -> Result<(), TargetErr
     }
 }
 
-/// The mode the helper booted in decides; a rootful helper never builds the Podman target.
-pub fn for_mode(
-    mode: maknae_config::RuntimeMode,
-    podman: impl FnOnce() -> Podman,
-    forwarding: impl FnOnce() -> crate::forward::Forwarding,
-) -> std::sync::Arc<dyn Target> {
-    match mode {
-        maknae_config::RuntimeMode::Rootless => std::sync::Arc::new(podman()),
-        maknae_config::RuntimeMode::Rootful => std::sync::Arc::new(forwarding()),
-    }
-}
-
 impl<L: LaunchLayout> Target for Podman<L> {
     fn start<'a>(
         &'a self,
@@ -2454,60 +2442,6 @@ mod tests {
                 name.into()
             ]));
         }
-    }
-
-    fn launched(r: &Request) -> LaunchRequest<'_> {
-        LaunchRequest {
-            launcher: maknae_proto::LauncherId([0xa5; 16]),
-            seq: maknae_proto::LaunchSeq(1),
-            admitted: &r.admitted,
-            signed: &r.signed,
-            credentials: &r.credentials,
-            inputs: &r.inputs,
-            workspace: Some(&r.workspace),
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_rootful_helper_never_execs_podman() {
-        use crate::fixture::runner::{fake_runner, forwarding, Answer};
-        use maknae_proto::launch_wire::WireExit;
-        let mut b = bench();
-        b.id = 0x45;
-        let r = b.request(&[], true);
-        let never = RecordingExec::new(|spec| panic!("sentinel-845-exec: {spec:?}"));
-        b.podman.exec = Arc::new(never.clone());
-        let runner = fake_runner(Answer::Exit(WireExit::Code(5)));
-        let built = std::sync::atomic::AtomicBool::new(false);
-        let target = for_mode(
-            maknae_config::RuntimeMode::Rootful,
-            || {
-                built.store(true, std::sync::atomic::Ordering::SeqCst);
-                b.podman
-            },
-            || forwarding(&runner),
-        );
-        let mut running = target.start(launched(&r)).await.unwrap();
-        assert_eq!(running.wait().await, Ok(5));
-        assert!(never.calls().is_empty(), "{:?}", never.calls());
-        assert!(!built.load(std::sync::atomic::Ordering::SeqCst));
-        let heard = runner.heard.join().unwrap().unwrap();
-        assert_eq!(heard.signed, r.signed);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_rootless_helper_runs_its_launches_through_podman() {
-        let b = bench();
-        let r = b.request(&[], true);
-        let exec = b.exec.clone();
-        let target = for_mode(
-            maknae_config::RuntimeMode::Rootless,
-            move || b.podman,
-            || panic!("sentinel-845-forwarding"),
-        );
-        let mut running = target.start(launched(&r)).await.unwrap();
-        assert_eq!(verb(&exec.calls()[0]), "pull");
-        running.kill().await;
     }
 
     #[tokio::test(start_paused = true)]

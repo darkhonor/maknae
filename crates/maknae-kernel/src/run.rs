@@ -13130,6 +13130,7 @@ where
     );
     agents.launching = crate::launch_order::Launching::at_boot(
         crate::launch_order::Launching::member_runner(client, ca),
+        crate::launch_order::Launching::member_helper(client, ca)?,
         trust,
         trust_domain,
         &transport,

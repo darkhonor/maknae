@@ -12098,4 +12098,103 @@ mod reattach_874 {
             .unwrap();
         release.send_replace(true);
     }
+
+    type Asked = Arc<std::sync::Mutex<Vec<(maknae_config::AgentId, u32)>>>;
+
+    /// A rootless kernel whose agents' helpers all answer on `runner`'s sockets.
+    fn rootless(w: &mut World, ca: &maknae_vault::test_pki::TestCa, runner: &Runner) -> Asked {
+        rootful(w, ca, runner);
+        let asked: Asked = Arc::default();
+        let (seen, dial) = (Arc::clone(&asked), runner.dial());
+        w.agents.launching.agents = None;
+        w.agents.launching.helpers =
+            Some(Arc::new(move |agent: &maknae_config::AgentId, uid: u32| {
+                seen.lock().unwrap().push((agent.clone(), uid));
+                Some(Arc::new(maknae_kernel::launch_order::HelperTarget::new(
+                    agent.clone(),
+                    uid,
+                    Arc::clone(&dial),
+                ))
+                    as Arc<dyn maknae_kernel::launch_order::LaunchTarget>)
+            }));
+        let file = maknae_config::LaunchFile {
+            mode: maknae_config::RuntimeMode::Rootless,
+            ..maknae_config::LaunchFile::default()
+        };
+        *w.agents.pulls.launch.write().unwrap() = Arc::new(file);
+        asked
+    }
+
+    fn hobi() -> Vec<(maknae_config::AgentId, u32)> {
+        vec![(maknae_config::AgentId::parse("hobi").unwrap(), HOBI_UID)]
+    }
+
+    #[tokio::test]
+    async fn the_kernel_orders_a_rootless_agents_helper() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool874-helper-order");
+        let asked = rootless(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let invocation = orphaned(&w, &runner, id).await;
+        assert_eq!(
+            *asked.lock().unwrap(),
+            hobi(),
+            "hobi's own helper, at its uid"
+        );
+        assert_eq!(runner.seen(|s| s.orders[0].invocation), invocation);
+
+        w.agents.launches = Arc::default();
+        let records = Records::new(0);
+        let verb = Verb::ToolReattach { invocation };
+        let (mut client, serving, body) = w.agent_open("hobi", verb, Some(id), &records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let reattached = answer(&mut client).await;
+        assert_eq!(
+            started(&reattached),
+            invocation,
+            "{:?}",
+            tool_records(&records)
+        );
+        assert_eq!(runner.seen(|s| s.reattaches.clone()), vec![invocation]);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [hobi(), hobi()].concat(),
+            "a restarted kernel finds the helper from the mode and the caller's uid"
+        );
+        release.send_replace(true);
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(10), serving).await;
+    }
+
+    #[tokio::test]
+    async fn no_frame_to_agentd_carries_the_pull_identity() {
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool874-helper-pull");
+        rootless(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
+        let (mut client, serving, _) = launched(&w, id).await;
+        let pull = runner
+            .seen(|s| s.orders[0].pull.clone())
+            .expect("the helper's order carries the pull identity");
+        release.send_replace(true);
+        let mut seen = Vec::new();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut seen),
+        )
+        .await;
+        assert!(!seen.is_empty(), "the front end read its launch");
+        let wire = String::from_utf8_lossy(&seen);
+        assert!(!wire.contains(pull.as_str()), "{wire}");
+        assert!(runner.seen(|s| !s.credentials.iter().any(|c| c.carries_identity())));
+        let _ = tokio::time::timeout(Duration::from_secs(10), serving).await;
+    }
 }

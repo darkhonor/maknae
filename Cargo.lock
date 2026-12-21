@@ -1297,6 +1297,7 @@ name = "maknae-launch"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
+ "listenfd",
  "maknae-config",
  "maknae-confine",
  "maknae-crypto",

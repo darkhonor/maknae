@@ -128,7 +128,7 @@ exclude_re = [
   "^crates/maknae-proto/src/task\\.rs:[0-9]+:[0-9]+: replace > with >= in BannerColor::contrast$",
   # #874: serve_as logs in to Vault before it serves, so no test process reaches it; serve, the plane
   # login and the order server it wires are each tested where they live.
-  "^bins/maknae-tool-run/src/run\\.rs:[0-9]+:[0-9]+: replace serve_as -> Result<String, String> with Ok\\(.*\\)$",
+  "^bins/maknae-launch/src/ordered\\.rs:[0-9]+:[0-9]+: replace serve_as -> Result<String, String> with Ok\\(.*\\)$",
   # #566: the two host-table wrappers differ from their `_at` readers only by the fixed path; a test host without /etc/subuid or a resolver cannot tell `Ok(vec![])` from the real read, and the `_at` mutants are all tested.
   "^crates/maknae-io/src/host_net\\.rs:[0-9]+:[0-9]+: replace (subordinate_uids|host_resolvers) -> Result<Vec<[A-Za-z<>0-9]+>, IoError> with Ok\\(vec!\\[\\]\\)$",
   # #806: active_swaps differs from swaps_at only by the fixed /proc/swaps and /sys/block paths; a host with no swap cannot tell Ok(vec![]) from the real read, and the swaps_at mutants are all tested.

@@ -390,9 +390,7 @@ impl OrderServer {
             .map_err(|_| maknae_vault::RejectReason::PeerCredCapture)
             .and_then(|(creds, context)| self.kernel.admit_local(&creds, context.as_deref()));
         if let Err(why) = admitted {
-            (self.say)(&format!(
-                "maknae-tool-run: relay connection refused: {why:?}"
-            ));
+            (self.say)(&format!("relay connection refused: {why:?}"));
             return;
         }
         let mut stream = stream;
@@ -407,7 +405,7 @@ impl OrderServer {
                 let _ = p.deliver.send(stream);
             }
             None => (self.say)(&format!(
-                "maknae-tool-run: relay attach for launch {} refused: no such ticket",
+                "relay attach for launch {} refused: no such ticket",
                 attach.invocation.to_hex()
             )),
         }
@@ -417,7 +415,7 @@ impl OrderServer {
     pub async fn order(self: &Arc<Self>, mut stream: AuthenticatedStream) {
         if let Err(why) = self.kernel.admit(&stream) {
             (self.say)(&format!(
-                "maknae-tool-run: order connection from uid {} refused: {why:?}",
+                "order connection from uid {} refused: {why:?}",
                 stream.peer_creds().uid
             ));
             return;
@@ -448,7 +446,7 @@ impl OrderServer {
         code: LaunchRefusalCode,
     ) {
         (self.say)(&format!(
-            "maknae-tool-run: launch {} refused: {}",
+            "launch {} refused: {}",
             invocation.to_hex(),
             code.as_str()
         ));
@@ -471,7 +469,7 @@ impl OrderServer {
         };
         if write_framed(&mut stream, &RunDown::Accepted).await.is_err() {
             (self.say)(&format!(
-                "maknae-tool-run: launch {} accepted with its kernel gone",
+                "launch {} accepted with its kernel gone",
                 invocation.to_hex()
             ));
         }
@@ -723,7 +721,7 @@ impl OrderServer {
         let stored = tokio::task::spawn_blocking(move || held.hold(invocation, &outcome)).await;
         if !matches!(stored, Ok(Ok(()))) {
             (self.say)(&format!(
-                "maknae-tool-run: launch {}'s output could not be held",
+                "launch {}'s output could not be held",
                 invocation.to_hex()
             ));
         }

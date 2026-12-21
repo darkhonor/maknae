@@ -140,6 +140,22 @@ impl MemberSockets {
             trust,
         })
     }
+
+    /// A rootless agent's helper, served at the agent's uid on the sockets systemd made for it.
+    pub fn helper(
+        agent: AgentId,
+        uid: u32,
+        client: Arc<PlaneClient>,
+        trust: Arc<ControlTrust>,
+    ) -> Option<Self> {
+        Some(Self {
+            end: MemberEnd::new(Role::Helper(agent), uid)?,
+            order: maknae_launch_gate::agent_order_socket(uid),
+            relay: maknae_launch_gate::agent_relay_socket(uid),
+            client,
+            trust,
+        })
+    }
 }
 
 impl MemberDial for MemberSockets {
@@ -264,53 +280,94 @@ impl LaunchTarget for RunnerTarget {
         order: RunOrder,
         workspace: Option<OwnedFd>,
     ) -> BoxFuture<'_, Result<OrderSession, LaunchError>> {
-        Box::pin(async move {
-            let mut stream = self.dial.order().await?;
-            if let Some(fd) = workspace {
-                let armer = stream.armer().ok_or_else(|| {
-                    LaunchError::Io("the order connection cannot carry a descriptor".into())
-                })?;
-                armer.arm(fd);
-            }
-            let (invocation, ticket) = (order.invocation, order.ticket.clone());
-            within(write_framed(&mut stream, &RunUp::Order(order))).await?;
-            let mut session = OrderSession {
-                order: Box::new(stream),
-                relay: None,
-                invocation,
-                ticket,
-                dial: Some(Arc::clone(&self.dial)),
-                answer: None,
-            };
-            session.attach().await?;
-            Ok(session)
-        })
+        Box::pin(order_on(&self.dial, order, workspace))
     }
 
     fn reattach(&self, id: InvocationId) -> BoxFuture<'_, Result<OrderSession, LaunchError>> {
-        Box::pin(async move {
-            let ticket = ticket()?;
-            let mut stream = self.dial.order().await?;
-            let reattach = RunUp::Reattach {
-                invocation: id,
-                ticket: ticket.clone(),
-            };
-            within(write_framed(&mut stream, &reattach)).await?;
-            let answer = within(read_framed::<RunDown, _>(&mut stream)).await?;
-            if answer == RunDown::Unknown {
-                return Err(LaunchError::Unknown);
-            }
-            Ok(OrderSession {
-                order: Box::new(stream),
-                relay: None,
-                invocation: id,
-                ticket,
-                dial: Some(Arc::clone(&self.dial)),
-                answer: Some(answer),
-            })
-        })
+        Box::pin(reattach_on(&self.dial, id))
     }
 }
+
+/// A rootless agent's helper, at the agent's own uid (#874).
+pub struct HelperTarget {
+    pub agent: AgentId,
+    pub uid: u32,
+    dial: Arc<dyn MemberDial>,
+}
+
+impl HelperTarget {
+    pub fn new(agent: AgentId, uid: u32, dial: Arc<dyn MemberDial>) -> Self {
+        Self { agent, uid, dial }
+    }
+}
+
+impl LaunchTarget for HelperTarget {
+    fn order(
+        &self,
+        order: RunOrder,
+        workspace: Option<OwnedFd>,
+    ) -> BoxFuture<'_, Result<OrderSession, LaunchError>> {
+        Box::pin(order_on(&self.dial, order, workspace))
+    }
+
+    fn reattach(&self, id: InvocationId) -> BoxFuture<'_, Result<OrderSession, LaunchError>> {
+        Box::pin(reattach_on(&self.dial, id))
+    }
+}
+
+async fn order_on(
+    dial: &Arc<dyn MemberDial>,
+    order: RunOrder,
+    workspace: Option<OwnedFd>,
+) -> Result<OrderSession, LaunchError> {
+    let mut stream = dial.order().await?;
+    if let Some(fd) = workspace {
+        let armer = stream.armer().ok_or_else(|| {
+            LaunchError::Io("the order connection cannot carry a descriptor".into())
+        })?;
+        armer.arm(fd);
+    }
+    let (invocation, ticket) = (order.invocation, order.ticket.clone());
+    within(write_framed(&mut stream, &RunUp::Order(order))).await?;
+    let mut session = OrderSession {
+        order: Box::new(stream),
+        relay: None,
+        invocation,
+        ticket,
+        dial: Some(Arc::clone(dial)),
+        answer: None,
+    };
+    session.attach().await?;
+    Ok(session)
+}
+
+async fn reattach_on(
+    dial: &Arc<dyn MemberDial>,
+    id: InvocationId,
+) -> Result<OrderSession, LaunchError> {
+    let ticket = ticket()?;
+    let mut stream = dial.order().await?;
+    let reattach = RunUp::Reattach {
+        invocation: id,
+        ticket: ticket.clone(),
+    };
+    within(write_framed(&mut stream, &reattach)).await?;
+    let answer = within(read_framed::<RunDown, _>(&mut stream)).await?;
+    if answer == RunDown::Unknown {
+        return Err(LaunchError::Unknown);
+    }
+    Ok(OrderSession {
+        order: Box::new(stream),
+        relay: None,
+        invocation: id,
+        ticket,
+        dial: Some(Arc::clone(dial)),
+        answer: Some(answer),
+    })
+}
+
+/// A rootless agent's helper target, built for the agent and uid a launch is for.
+pub type HelperTargets = Arc<dyn Fn(&AgentId, u32) -> Option<Arc<dyn LaunchTarget>> + Send + Sync>;
 
 /// The daemon's launch members, its relay budget, the RAM credentials are locked in, and its
 /// check on a returned launch's signature.
@@ -318,6 +375,7 @@ impl LaunchTarget for RunnerTarget {
 pub struct Launching {
     pub people: Option<Arc<dyn LaunchTarget>>,
     pub agents: Option<Arc<dyn LaunchTarget>>,
+    pub helpers: Option<HelperTargets>,
     pub budget: Arc<RelayBudget>,
     pub verify: Option<LaunchVerify>,
     pub locks: RamLocks,
@@ -328,6 +386,7 @@ impl Default for Launching {
         Self {
             people: None,
             agents: None,
+            helpers: None,
             budget: RelayBudget::of(&maknae_config::TransportConfig::default()),
             verify: None,
             locks: RamLocks::process().clone(),
@@ -336,10 +395,12 @@ impl Default for Launching {
 }
 
 impl Launching {
-    /// The kernel's launching at boot: both rootful runners whatever the boot's mode, since
-    /// they dial only when a launch is ordered and the live mode decides whether one is.
+    /// The kernel's launching at boot: both rootful runners and the agents' helpers whatever the
+    /// boot's mode, since they dial only when a launch is ordered and the live mode decides
+    /// whether one is.
     pub fn at_boot(
         runner: impl Fn(maknae_vault::Audience) -> Result<Arc<dyn LaunchTarget>, String>,
+        helpers: HelperTargets,
         trust: &Arc<maknae_vault::TrustBundle>,
         trust_domain: &str,
         transport: &maknae_config::TransportConfig,
@@ -348,6 +409,7 @@ impl Launching {
         Ok(Self {
             people,
             agents,
+            helpers: Some(helpers),
             budget: RelayBudget::of(transport),
             verify: Some(verifier(Arc::clone(trust), trust_domain.to_owned())),
             ..Self::default()
@@ -367,13 +429,40 @@ impl Launching {
         }
     }
 
-    /// A person's launches go to the people runner, an agent's to the agents runner, and only
-    /// in rootful mode.
-    pub fn target(&self, agent: bool, mode: RuntimeMode) -> Option<&Arc<dyn LaunchTarget>> {
+    /// Each rootless agent's helper, dialled on its uid's production sockets.
+    pub fn member_helper(
+        client: &Arc<PlaneClient>,
+        ca: &maknae_vault::CaBundle,
+    ) -> Result<HelperTargets, String> {
+        let control = ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
+        let client = Arc::clone(client);
+        Ok(Arc::new(move |agent: &AgentId, uid: u32| {
+            let dial = MemberSockets::helper(
+                agent.clone(),
+                uid,
+                Arc::clone(&client),
+                Arc::clone(&control),
+            )?;
+            Some(
+                Arc::new(HelperTarget::new(agent.clone(), uid, Arc::new(dial)))
+                    as Arc<dyn LaunchTarget>,
+            )
+        }))
+    }
+
+    /// In rootful mode a person's launches go to the people runner and an agent's to the agents
+    /// runner; in rootless mode an agent's go to its own helper at `uid`, and a person's take no
+    /// order.
+    pub fn target(
+        &self,
+        agent: Option<(&AgentId, u32)>,
+        mode: RuntimeMode,
+    ) -> Option<Arc<dyn LaunchTarget>> {
         match (mode, agent) {
-            (RuntimeMode::Rootful, false) => self.people.as_ref(),
-            (RuntimeMode::Rootful, true) => self.agents.as_ref(),
-            (RuntimeMode::Rootless, _) => None,
+            (RuntimeMode::Rootful, None) => self.people.clone(),
+            (RuntimeMode::Rootful, Some(_)) => self.agents.clone(),
+            (RuntimeMode::Rootless, Some((agent, uid))) => (self.helpers.as_ref()?)(agent, uid),
+            (RuntimeMode::Rootless, None) => None,
         }
     }
 }
@@ -517,9 +606,10 @@ pub(crate) async fn serve_tool_run<S, E, P>(
         )
         .await;
     }
-    let agent = deciding.stamped.is_some();
+    let agent = deciding.stamped.as_ref().map(|(agent, _)| agent.clone());
     let mode = deciding.pulls.launch_file().mode;
-    let Some(target) = running.launching.target(agent, mode).cloned() else {
+    let caller = agent.as_ref().map(|agent| (agent, trail.uid));
+    let Some(target) = running.launching.target(caller, mode) else {
         return refuse(
             stream,
             trail,
@@ -902,11 +992,8 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         let rec = refuse(None, NOT_TASK, Posture::Unauthorized, None);
         return trail.unauthorized(stream, &rec).await;
     }
-    let Some(target) = reattaching
-        .launching
-        .target(agent.is_some(), reattaching.mode)
-        .cloned()
-    else {
+    let caller = agent.as_ref().map(|agent| (agent, uid));
+    let Some(target) = reattaching.launching.target(caller, reattaching.mode) else {
         let rec = refuse(None, NO_TARGET, no_target_posture(reattaching.mode), None);
         return trail.unauthorized(stream, &rec).await;
     };

@@ -2,14 +2,12 @@
 //! label its container takes, and the rootful Podman target that starts it.
 use crate::admit::{admit_subject, Bounded, Gates, RunnerRefusal};
 use crate::Audience;
-use maknae_launch::target::{LaunchRequest, Running, Target, TargetError};
-use maknae_launch_gate::ordered::{
-    BoxFuture, Launch, LaunchFailure, OrderedRequest, Orders, Say, Started, Subject,
-};
-use maknae_launch_gate::{LaunchExit, ToolOutput};
-use maknae_proto::launch::{SUBJECT_CONTEXT, SUBJECT_UID};
+use maknae_launch::ordered::{subject_uid, OnTarget};
+use maknae_launch::target::Target;
+use maknae_launch_gate::ordered::{Orders, Say, Subject};
+use maknae_proto::launch::SUBJECT_CONTEXT;
 use maknae_proto::launch_wire::LaunchRefusalCode;
-use maknae_proto::{LaunchSeq, LauncherId, WireAttr, WireObligation};
+use maknae_proto::{WireAttr, WireObligation};
 use std::sync::Arc;
 
 /// The uid a launch runs as, and the label its container takes.
@@ -31,13 +29,6 @@ pub fn code_of(why: RunnerRefusal) -> LaunchRefusalCode {
         | RunnerRefusal::Service => LaunchRefusalCode::NotMine,
         RunnerRefusal::Lookup => LaunchRefusalCode::Runtime,
         RunnerRefusal::Busy => LaunchRefusalCode::Busy,
-    }
-}
-
-pub fn subject_uid(signed: &WireObligation) -> Option<u32> {
-    match signed.params.get(SUBJECT_UID)? {
-        WireAttr::Int(uid) => u32::try_from(*uid).ok(),
-        _ => None,
     }
 }
 
@@ -77,7 +68,7 @@ impl Ordered {
             .map(|id| id.to_hex())
             .unwrap_or_default();
         (self.say)(&format!(
-            "maknae-tool-run: {} launch {launch} refused: {why}",
+            "{} launch {launch} refused: {why}",
             self.audience.name()
         ));
     }
@@ -116,61 +107,11 @@ impl Orders for Ordered {
     }
 }
 
-fn failure(e: TargetError) -> LaunchFailure {
-    let cause = e.cause();
-    match e.exit() {
-        LaunchExit::NotStarted(code) => LaunchFailure::NotStarted { code, cause },
-        LaunchExit::Stopped | LaunchExit::Code(_) => LaunchFailure::Stopped,
-    }
-}
-
-/// The gate admitted an ordered launch under no launcher; the target reads neither field.
-pub struct OnTarget(pub Arc<dyn Target>);
-
-impl Launch for OnTarget {
-    fn start<'a>(
-        &'a self,
-        request: OrderedRequest<'a>,
-    ) -> BoxFuture<'a, Result<Box<dyn Started>, LaunchFailure>> {
-        Box::pin(async move {
-            self.0
-                .start(LaunchRequest {
-                    launcher: LauncherId([0; 16]),
-                    seq: LaunchSeq(1),
-                    admitted: request.admitted,
-                    signed: request.signed,
-                    credentials: request.credentials,
-                    inputs: request.inputs,
-                    workspace: request.workspace,
-                })
-                .await
-                .map(|running| Box::new(OnRunning(running)) as Box<dyn Started>)
-                .map_err(failure)
-        })
-    }
-}
-
-struct OnRunning(Box<dyn Running>);
-
-impl Started for OnRunning {
-    fn wait(&mut self) -> BoxFuture<'_, Result<i32, LaunchFailure>> {
-        Box::pin(async move { self.0.wait().await.map_err(failure) })
-    }
-
-    fn output(&mut self) -> ToolOutput {
-        self.0.output()
-    }
-
-    fn kill(&mut self) -> BoxFuture<'_, ()> {
-        self.0.kill()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::fixture::{runner, Fake, ANN, BOB};
-    use maknae_proto::component::{NotStartedCause, ReportText, RuntimeStep};
+    use maknae_proto::launch::SUBJECT_UID;
     use std::sync::Mutex;
 
     type Called = (u32, u32, Vec<String>);
@@ -316,32 +257,6 @@ mod tests {
         assert_eq!(
             label(true, Audience::Agents)(None),
             Ok(vec![maknae_launch::podman::render::TOOL_LABEL.to_owned()])
-        );
-    }
-
-    #[test]
-    fn a_target_failure_keeps_its_code_and_cause() {
-        assert_eq!(failure(TargetError::Stopped), LaunchFailure::Stopped);
-        assert_eq!(
-            failure(TargetError::Refused(LaunchRefusalCode::Unhardened)),
-            LaunchFailure::NotStarted {
-                code: LaunchRefusalCode::Unhardened,
-                cause: None
-            }
-        );
-        let stderr = ReportText::scrub(b"sentinel-874");
-        assert_eq!(
-            failure(TargetError::Runtime {
-                step: RuntimeStep::Create,
-                stderr: stderr.clone()
-            }),
-            LaunchFailure::NotStarted {
-                code: LaunchRefusalCode::Runtime,
-                cause: Some(NotStartedCause::Runtime {
-                    step: RuntimeStep::Create,
-                    stderr
-                })
-            }
         );
     }
 }

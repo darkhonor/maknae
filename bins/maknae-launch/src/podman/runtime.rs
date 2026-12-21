@@ -77,7 +77,6 @@ pub struct DropIns<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Warning {
-    Rootful,
     CheckOff(&'static str),
     SwapOverride,
     InsecureRegistry(String),
@@ -93,7 +92,7 @@ pub enum RuntimeRefusal {
     Unconfined,
     NoMac,
     NoUserNamespaces,
-    RunnerSocket(PathBuf, String),
+    Rootful,
     NoSubordinateIds,
     NoCatatonit,
     CgroupV1,
@@ -119,10 +118,6 @@ fn named(v: Version, prerelease: bool) -> String {
 impl std::fmt::Display for Warning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Warning::Rootful => write!(
-                f,
-                "runtime.mode is rootful: tool containers are started by maknae-tool-run as root, each as the caller's uid"
-            ),
             Warning::CheckOff(check) => write!(
                 f,
                 "the image {check} check is off in {SITE_FILE} images.{check}; images run unchecked"
@@ -170,10 +165,9 @@ impl std::fmt::Display for RuntimeRefusal {
                 f,
                 "user.max_user_namespaces is 0 on this host, so rootless Podman cannot run; set runtime.mode: rootful in {SITE_FILE}"
             ),
-            RuntimeRefusal::RunnerSocket(path, why) => write!(
+            RuntimeRefusal::Rootful => write!(
                 f,
-                "runtime.mode is rootful in {SITE_FILE}, but the runner socket {} cannot be used ({why}); enable maknae-tool-run.socket for people and maknae-tool-run-agent.socket for agents",
-                path.display()
+                "runtime.mode is rootful in {SITE_FILE}; maknae-tool-run starts every launch there, so no launch helper runs"
             ),
             RuntimeRefusal::NoSubordinateIds => write!(
                 f,
@@ -309,27 +303,6 @@ pub fn user_namespaces(path: &Path) -> Result<(), RuntimeRefusal> {
     match limit {
         0 => Err(RuntimeRefusal::NoUserNamespaces),
         _ => Ok(()),
-    }
-}
-
-/// The entry itself must be a socket, in a directory `owner` owns and no group or other user
-/// can write; a symlink to one is refused.
-pub fn runner_socket(path: &Path, owner: u32) -> Result<(), RuntimeRefusal> {
-    let refused = |why: String| RuntimeRefusal::RunnerSocket(path.to_path_buf(), why);
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(refused("it is not a file path".into()));
-    };
-    let owned = AnchorRequired {
-        owner: Some(owner),
-        mode_mask: Some(0o022),
-    };
-    let anchor = maknae_io::open_anchor(dir, owned, StrategyPref::Auto)
-        .map_err(|e| refused(e.to_string()))?;
-    match anchor.entry_identity(name) {
-        Ok(Some(entry)) if entry.socket => Ok(()),
-        Ok(Some(_)) => Err(refused("it is not a socket".into())),
-        Ok(None) => Err(refused("it does not exist".into())),
-        Err(e) => Err(refused(e.to_string())),
     }
 }
 
@@ -1020,8 +993,8 @@ mod tests {
             "the helper runs as root or its Podman reports rootful; run the helper as its own uid, and to run tools under rootful Podman set runtime.mode: rootful in /etc/maknae-launch/launch.yaml"
         );
         assert_eq!(
-            Warning::Rootful.to_string(),
-            "runtime.mode is rootful: tool containers are started by maknae-tool-run as root, each as the caller's uid"
+            RuntimeRefusal::Rootful.to_string(),
+            "runtime.mode is rootful in /etc/maknae-launch/launch.yaml; maknae-tool-run starts every launch there, so no launch helper runs"
         );
     }
 
@@ -1249,44 +1222,6 @@ mod tests {
                 Err(RuntimeRefusal::Probe(_))
             ),
             "{USER_NAMESPACES}"
-        );
-    }
-
-    fn refused_by(got: Result<(), RuntimeRefusal>, at: &Path) -> bool {
-        matches!(got, Err(RuntimeRefusal::RunnerSocket(path, why)) if path == at && why != "it does not exist")
-    }
-
-    #[test]
-    fn the_runner_socket_must_exist_and_be_a_socket() {
-        let t = tempfile::tempdir().unwrap();
-        let dir = t.path().canonicalize().unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let sock = dir.join("run.sock");
-        let me = maknae_io::effective_uid();
-        let refused = |path: &Path| match runner_socket(path, me) {
-            Err(RuntimeRefusal::RunnerSocket(at, why)) => {
-                assert_eq!(at, path);
-                why
-            }
-            other => panic!("{}: {other:?}", path.display()),
-        };
-        assert_eq!(refused(&sock), "it does not exist");
-        assert!(!refused(&dir.join("sentinel-845-gone/run.sock")).is_empty());
-        std::fs::write(&sock, b"sentinel-845-file").unwrap();
-        assert_eq!(refused(&sock), "it is not a socket");
-        std::fs::remove_file(&sock).unwrap();
-        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        assert_eq!(runner_socket(&sock, me), Ok(()));
-        assert!(refused_by(runner_socket(&sock, me.wrapping_add(1)), &sock));
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(refused_by(runner_socket(&sock, me), &sock));
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let link = dir.join("link.sock");
-        std::os::unix::fs::symlink(&sock, &link).unwrap();
-        assert_eq!(refused(&link), "it is not a socket");
-        assert_eq!(
-            RuntimeRefusal::RunnerSocket("/run/maknae-tool/run.sock".into(), "it does not exist".into()).to_string(),
-            "runtime.mode is rootful in /etc/maknae-launch/launch.yaml, but the runner socket /run/maknae-tool/run.sock cannot be used (it does not exist); enable maknae-tool-run.socket for people and maknae-tool-run-agent.socket for agents"
         );
     }
 
@@ -1573,7 +1508,7 @@ mod tests {
             RuntimeRefusal::RuntimeTooOld((5, 0, 0), false),
             RuntimeRefusal::HelperIsRoot,
             RuntimeRefusal::NoUserNamespaces,
-            RuntimeRefusal::RunnerSocket("/x".into(), "y".into()),
+            RuntimeRefusal::Rootful,
             RuntimeRefusal::NoSubordinateIds,
             RuntimeRefusal::NoCatatonit,
             RuntimeRefusal::CgroupV1,
@@ -1587,7 +1522,6 @@ mod tests {
         ]
         .map(|r| r.to_string());
         let warnings = [
-            Warning::Rootful,
             Warning::CheckOff("sbom"),
             Warning::SwapOverride,
             Warning::InsecureRegistry("r".into()),

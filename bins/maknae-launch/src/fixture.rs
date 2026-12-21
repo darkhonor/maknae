@@ -1,6 +1,4 @@
 #![cfg(test)]
-#[cfg(target_os = "linux")]
-pub(crate) mod runner;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

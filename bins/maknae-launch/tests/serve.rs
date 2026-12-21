@@ -1542,9 +1542,13 @@ mod linux {
     }
 
     fn unresolved_after_an_agent_stop(b: &Booted) -> Vec<String> {
+        unresolved_after_an_agent_stop_on(&b.gate)
+    }
+
+    fn unresolved_after_an_agent_stop_on(gate: &Gate) -> Vec<String> {
         let hobi = maknae_proto::AgentName::parse("hobi").unwrap();
-        b.gate.order(&notice(StopScope::Agent(hobi))).unwrap();
-        b.gate.observe().unresolved_agents
+        gate.order(&notice(StopScope::Agent(hobi))).unwrap();
+        gate.observe().unresolved_agents
     }
 
     #[test]
@@ -1612,6 +1616,32 @@ mod linux {
         )
         .unwrap();
         assert_eq!(unresolved_after_an_agent_stop(&b), ["hobi"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_people_helper_still_serves_launch_sock() {
+        let h = start();
+        assert_eq!(h.socket.file_name().unwrap(), SOCKET);
+        drop(hello(&h, 1));
+
+        let r = rig();
+        let dir = private_dir();
+        let ordered = maknae_launch::boot::boot_for_orders(
+            dir.path(),
+            &r.state_dir(),
+            &LaunchFile::default(),
+            &[],
+            true,
+            agent_inputs(&r, Ok(r.agents()), true),
+        )
+        .expect("an agent's helper boots for orders");
+        assert!(ordered.warnings.is_empty());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "an agent's helper binds no launch socket"
+        );
+        assert!(unresolved_after_an_agent_stop_on(&ordered.gate).is_empty());
     }
 
     #[test]
@@ -1810,5 +1840,283 @@ mod linux {
             "{said}"
         );
         assert!(std::net::TcpStream::connect(&listen).is_err());
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod ordered_874 {
+    use maknae_crypto::plane_key::PlaneKey;
+    use maknae_crypto::rcgen::PKCS_ML_DSA_87;
+    use maknae_io::credential::LaunchCredentials;
+    use maknae_io::RamLocks;
+    use maknae_io::Zeroizing;
+    use maknae_launch::ordered::{HelperOrders, OnTarget};
+    use maknae_launch::target::{ScriptedTarget, Target};
+    use maknae_launch_gate::held::HeldStore;
+    use maknae_launch_gate::invocation_of;
+    use maknae_launch_gate::ordered::{relay_peer, OrderServer, Say};
+    use maknae_launch_gate::suite::{rig, task, Behaviour, Rig};
+    use maknae_proto::launch_wire::{
+        decode_frame, encode_frame, frame_len, Framed, LaunchInputsWire, OutputStream, WireExit,
+    };
+    use maknae_proto::run_order::{RelayAttach, RelayTicket, RunDown, RunOrder, RunOutput, RunUp};
+    use maknae_proto::ProxyIdentityHex;
+    use maknae_vault::agent_enroll::AgentId;
+    use maknae_vault::test_pki::TestCa;
+    use maknae_vault::{
+        ControlTrust, KernelOnly, MemberEnd, Plane, PlaneConnector, Role, ServerIdentity,
+    };
+    use std::os::fd::OwnedFd;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    const WITHIN: Duration = Duration::from_secs(5);
+    const PULL: &str = "0874abcd0874abcd0874abcd0874abcd0874abcd0874abcd0874abcd08740006";
+
+    async fn read_framed<T: Framed, R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<T> {
+        let mut prefix = [0u8; 4];
+        r.read_exact(&mut prefix).await?;
+        let len = frame_len::<T>(prefix).map_err(std::io::Error::other)?;
+        let mut frame = vec![0u8; 4 + len];
+        frame[..4].copy_from_slice(&prefix);
+        r.read_exact(&mut frame[4..]).await?;
+        decode_frame::<T>(&frame).map_err(std::io::Error::other)
+    }
+
+    async fn write_framed<T: Framed, W: AsyncWrite + Unpin>(w: &mut W, v: &T) {
+        w.write_all(&encode_frame(v).unwrap()).await.unwrap();
+    }
+
+    fn hobi() -> AgentId {
+        AgentId::parse("hobi").unwrap()
+    }
+
+    struct Helper {
+        rig: Rig,
+        int: TestCa,
+        trust: Arc<ControlTrust>,
+        scripted: Arc<ScriptedTarget>,
+        said: Arc<Mutex<Vec<String>>>,
+        order: PathBuf,
+        relay: PathBuf,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    /// hobi's rootless helper, serving its own leaf on its order socket to a kernel at
+    /// `kernel_uid`.
+    fn helper(kernel_uid: u32) -> Helper {
+        maknae_crypto::init().unwrap();
+        let rig = rig();
+        let root = TestCa::new(PlaneKey::MlDsa87);
+        let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
+        let trust = ControlTrust::from_pin(&root.pin_over(&int)).unwrap();
+        let sockets = tempfile::tempdir_in("/tmp").unwrap();
+        let state = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let journal = Arc::clone(&said);
+        let say: Say = Arc::new(move |line: &str| journal.lock().unwrap().push(line.into()));
+        let anchor = maknae_io::open_anchor(
+            state.path(),
+            maknae_io::AnchorRequired {
+                owner: Some(rig.euid()),
+                mode_mask: Some(0o077),
+            },
+            maknae_io::StrategyPref::Auto,
+        )
+        .unwrap();
+        let held = HeldStore::open(anchor, rig.clock(), Arc::clone(&say)).unwrap();
+        let scripted = Arc::new(ScriptedTarget::default());
+        let orders = HelperOrders {
+            uid: rig.euid(),
+            gate: Arc::new(rig.open_gate().unwrap()),
+            launch: Arc::new(OnTarget(Arc::clone(&scripted) as Arc<dyn Target>)),
+        };
+        let server = OrderServer::new(
+            Arc::new(orders),
+            KernelOnly::new(kernel_uid, false),
+            Arc::new(held),
+            Arc::new(RamLocks::process().clone()),
+            say,
+            relay_peer(),
+            WITHIN,
+        );
+        let order = sockets.path().join("order.sock");
+        let relay = sockets.path().join("relay.sock");
+        let (chain, key) = int.leaf_der(
+            &maknae_vault::helper_uri_san(rig.trust_domain(), &hobi()),
+            &PKCS_ML_DSA_87,
+        );
+        let fd = OwnedFd::from(std::os::unix::net::UnixListener::bind(&order).unwrap());
+        let listener = maknae_launch::ordered::order_listener(
+            fd,
+            ServerIdentity::from_leaf_for_test(chain, key),
+            Arc::clone(&trust),
+            rig.trust_domain(),
+        )
+        .unwrap();
+        let relays = tokio::net::UnixListener::bind(&relay).unwrap();
+        tokio::spawn(maknae_launch::ordered::serve(
+            server,
+            listener,
+            relays,
+            Arc::new(|| {}),
+        ));
+        Helper {
+            rig,
+            int,
+            trust,
+            scripted,
+            said,
+            order,
+            relay,
+            _dirs: (sockets, state),
+        }
+    }
+
+    impl Helper {
+        async fn dial_as(
+            &self,
+            san: &str,
+        ) -> Result<maknae_vault::AuthenticatedStream, maknae_vault::VaultError> {
+            let (chain, key) = self.int.leaf_der(san, &PKCS_ML_DSA_87);
+            let end = MemberEnd::new(Role::Helper(hobi()), self.rig.euid()).unwrap();
+            PlaneConnector::connect_control_as_for_test(
+                &self.order,
+                chain,
+                key,
+                &self.trust,
+                end.san_rule(self.rig.trust_domain()).unwrap(),
+            )
+            .await
+        }
+
+        async fn kernel(&self) -> maknae_vault::AuthenticatedStream {
+            self.dial_as(&Plane::Kernel.uri_san(self.rig.trust_domain()))
+                .await
+                .expect("the kernel reaches hobi's helper")
+        }
+
+        fn order(&self, id: u8, ticket: u8) -> RunUp {
+            let ob = self.rig.signed(id, Some(task(id)));
+            RunUp::Order(RunOrder {
+                invocation: invocation_of(&ob).unwrap(),
+                obligation: ob,
+                pull: Some(ProxyIdentityHex::new(Zeroizing::new(PULL.into())).unwrap()),
+                proxy: None,
+                ticket: RelayTicket::new([ticket; 32]),
+            })
+        }
+
+        async fn attach(&self, order: &RunUp) -> UnixStream {
+            let RunUp::Order(order) = order else {
+                unreachable!("an order")
+            };
+            let mut relay = UnixStream::connect(&self.relay).await.unwrap();
+            let attach = RelayAttach {
+                invocation: order.invocation,
+                ticket: order.ticket.clone(),
+            };
+            write_framed(&mut relay, &attach).await;
+            relay
+        }
+
+        fn said(&self) -> Vec<String> {
+            self.said.lock().unwrap().clone()
+        }
+    }
+
+    async fn closed<R: AsyncRead + Unpin>(r: &mut R) -> bool {
+        let mut byte = [0u8; 1];
+        matches!(
+            tokio::time::timeout(WITHIN, r.read(&mut byte)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn a_rootless_agents_helper_serves_the_kernels_order() {
+        let h = helper(maknae_io::effective_uid());
+        h.scripted.set(Behaviour::Prints {
+            stdout: b"sentinel-874-helper-out",
+            stderr: b"",
+            code: 7,
+        });
+        let mut kernel = h.kernel().await;
+        let order = h.order(1, 1);
+        let RunUp::Order(ordered) = &order else {
+            unreachable!()
+        };
+        let id = ordered.invocation;
+        write_framed(&mut kernel, &order).await;
+        let mut relay = h.attach(&order).await;
+        maknae_launch_gate::credential_frame::write_credentials(
+            &mut relay,
+            &LaunchCredentials::new(id.0),
+        )
+        .await
+        .unwrap();
+        write_framed(&mut relay, &LaunchInputsWire::default()).await;
+        let started = tokio::time::timeout(WITHIN, read_framed::<RunDown, _>(&mut kernel))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(started, RunDown::Accepted, "{:?}", h.said());
+        let mut out = Vec::new();
+        loop {
+            match read_framed::<RunOutput, _>(&mut relay).await.unwrap() {
+                RunOutput::Chunk {
+                    stream: OutputStream::Stdout,
+                    bytes,
+                } => out.extend_from_slice(&bytes.0),
+                RunOutput::End { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(out, b"sentinel-874-helper-out");
+        let exit = read_framed::<RunDown, _>(&mut kernel).await.unwrap();
+        assert_eq!(exit, RunDown::Exit(WireExit::Code(7)));
+        assert_eq!(h.scripted.starts(), 1);
+    }
+
+    #[tokio::test]
+    async fn agentd_cannot_connect_to_the_order_or_relay_socket() {
+        let me = maknae_io::effective_uid();
+        let open = helper(me);
+        let agentd = maknae_vault::agent_uri_san(open.rig.trust_domain(), &hobi());
+        if let Ok(mut refused) = open.dial_as(&agentd).await {
+            write_framed(&mut refused, &open.order(1, 1)).await;
+            assert!(
+                closed(&mut refused).await,
+                "an agent's leaf is not the kernel's"
+            );
+        }
+        assert_eq!(open.scripted.starts(), 0);
+
+        let h = helper(me + 1);
+        let mut stolen = h.kernel().await;
+        write_framed(&mut stolen, &h.order(2, 2)).await;
+        assert!(closed(&mut stolen).await, "a kernel leaf off maknaed's uid");
+        let mut kernel = helper(me + 1).kernel().await;
+        assert!(closed(&mut kernel).await);
+        let mut relay = h.attach(&h.order(3, 3)).await;
+        assert!(closed(&mut relay).await, "a relay peer off maknaed's uid");
+        assert_eq!(h.scripted.starts(), 0);
+        let said = h.said();
+        assert!(
+            said.iter()
+                .any(|l| l.starts_with(&format!("order connection from uid {me} refused"))),
+            "{said:?}"
+        );
+        assert!(
+            said.iter()
+                .any(|l| l.starts_with("relay connection refused")),
+            "{said:?}"
+        );
     }
 }

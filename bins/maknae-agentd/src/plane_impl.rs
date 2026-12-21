@@ -4,7 +4,6 @@ use maknae_agent::budget::ContextBudget;
 use maknae_agent::drive::{Budget, LoopEvent};
 use maknae_agent::task_driver::{self, DriverConfig, DriverEvent};
 use maknae_config::{AgentClientConfig, AgentId, TransportConfig};
-use maknae_crypto::plane_key::PlaneKey;
 use maknae_loop::agent::{AgentPlane, PersonaFiles, TaskTrust};
 use maknae_loop::control::ControlLink;
 use maknae_loop::keys::AgentKeys;
@@ -23,22 +22,7 @@ pub const MAX_TOOL_CALLS_PER_STEP: u32 = 4;
 pub type Plane = AgentPlane<AgentKeys, PersonaFiles, PlaneDial, ReconnectingLauncher<NoStart>>;
 
 pub fn login(config_dir: &Path, cfg: &AgentClientConfig) -> Result<AgentLogin, String> {
-    let plane_key = PlaneKey::parse(&cfg.plane_key).ok_or_else(|| {
-        format!(
-            "agent.yaml: vault.plane_key {:?} is not a plane key algorithm",
-            cfg.plane_key
-        )
-    })?;
-    Ok(AgentLogin {
-        config_dir: config_dir.to_path_buf(),
-        addr: cfg.vault_addr.clone(),
-        trust_domain: cfg.trust_domain.clone(),
-        pki_int_mount: cfg.pki_int_mount.clone(),
-        plane_key,
-        approle_mount: cfg.approle_mount.clone(),
-        role_id: cfg.role_id.clone(),
-        agent: cfg.agent.clone(),
-    })
+    AgentLogin::from_client(config_dir, cfg)
 }
 
 pub fn persona_mode(mode: maknae_config::PersonaMode) -> task_driver::PersonaMode {
@@ -303,6 +287,7 @@ pub fn agent_id(args: &[String]) -> Result<AgentId, String> {
 mod tests {
     use super::*;
     use maknae_agent::task_driver::{Ending, VerifyClass};
+    use maknae_crypto::plane_key::PlaneKey;
     use maknae_proto::TaskId;
 
     fn cfg() -> AgentClientConfig {

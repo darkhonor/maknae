@@ -193,6 +193,16 @@ pub fn person_helper_socket(uid: u32) -> PathBuf {
     PathBuf::from(format!("/run/user/{uid}/maknae-launch/launch.sock"))
 }
 
+/// The order socket systemd creates for a rootless agent's helper (#874).
+pub fn agent_order_socket(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/run/maknae-launch-order/{uid}.sock"))
+}
+
+/// The relay socket beside [`agent_order_socket`].
+pub fn agent_relay_socket(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/run/maknae-launch-order/{uid}-relay.sock"))
+}
+
 /// The slot a signed `credential.delivery` entry names: `env:<NAME>` or `git-credential-file`.
 pub fn delivery_slot(delivery: &str) -> Option<CredentialSlot> {
     match delivery.strip_prefix(maknae_config::DELIVERY_ENV_PREFIX) {
@@ -265,6 +275,18 @@ mod tests {
         assert_eq!(
             person_helper_socket(1001),
             std::path::Path::new("/run/user/1001/maknae-launch/launch.sock")
+        );
+    }
+
+    #[test]
+    fn an_agents_order_and_relay_sockets_are_its_uids_in_the_order_directory() {
+        assert_eq!(
+            agent_order_socket(990),
+            std::path::Path::new("/run/maknae-launch-order/990.sock")
+        );
+        assert_eq!(
+            agent_relay_socket(990),
+            std::path::Path::new("/run/maknae-launch-order/990-relay.sock")
         );
     }
 
