@@ -8,6 +8,13 @@ use std::time::SystemTime;
 
 const ID: InvocationId = InvocationId([0x87; 16]);
 
+/// A relay test that hangs fails within this bound instead of outliving the mutation budget.
+async fn bounded<T>(test: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), test)
+        .await
+        .expect("the test finishes within 10 s")
+}
+
 /// The runner's ends of one session: its order connection and its relay.
 struct Far {
     order: UnixStream,
@@ -82,94 +89,107 @@ async fn front_frames(front: &mut tokio::io::DuplexStream) -> (Vec<RunOutput>, R
 
 #[tokio::test]
 async fn an_ended_relay_and_a_received_exit_are_delivered() {
-    let (mut session, mut far) = session();
-    let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
-    let relaying = tokio::spawn(async move {
-        let finished = relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await;
-        (finished, kernel_front)
-    });
-    write_framed(&mut far.relay, &chunk(b"sentinel-874-out"))
-        .await
-        .unwrap();
-    write_framed(&mut far.relay, &RunOutput::End { cut: false })
-        .await
-        .unwrap();
-    write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(3)))
-        .await
-        .unwrap();
-    let (output, exit) = front_frames(&mut front).await;
-    assert_eq!(
-        output,
-        vec![chunk(b"sentinel-874-out"), RunOutput::End { cut: false }]
-    );
-    assert_eq!(exit, RunDown::Exit(WireExit::Code(3)));
-    assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
-    assert_eq!(relaying.await.unwrap().0, Finished::Delivered);
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let relaying = tokio::spawn(async move {
+            let finished =
+                relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await;
+            (finished, kernel_front)
+        });
+        write_framed(&mut far.relay, &chunk(b"sentinel-874-out"))
+            .await
+            .unwrap();
+        write_framed(&mut far.relay, &RunOutput::End { cut: false })
+            .await
+            .unwrap();
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(3)))
+            .await
+            .unwrap();
+        let (output, exit) = front_frames(&mut front).await;
+        assert_eq!(
+            output,
+            vec![chunk(b"sentinel-874-out"), RunOutput::End { cut: false }]
+        );
+        assert_eq!(exit, RunDown::Exit(WireExit::Code(3)));
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
+        assert_eq!(relaying.await.unwrap().0, Finished::Delivered);
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn without_the_relays_end_nothing_is_delivered() {
-    let (mut session, mut far) = session();
-    let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
-    let relaying = tokio::spawn(async move {
-        relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
-    });
-    write_framed(&mut far.relay, &chunk(b"partial"))
-        .await
-        .unwrap();
-    drop(far.relay);
-    write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
-        .await
-        .unwrap();
-    assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
-    assert_eq!(next_up(&mut far.order).await, None);
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
+        });
+        write_framed(&mut far.relay, &chunk(b"partial"))
+            .await
+            .unwrap();
+        drop(far.relay);
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
+            .await
+            .unwrap();
+        assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+        assert_eq!(next_up(&mut far.order).await, None);
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn an_exit_the_front_end_never_received_is_not_delivered() {
-    let (mut session, mut far) = session();
-    let (front, mut kernel_front) = tokio::io::duplex(1 << 20);
-    let relaying = tokio::spawn(async move {
-        relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
-    });
-    write_framed(&mut far.relay, &RunOutput::End { cut: false })
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    drop(front);
-    write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
-        .await
-        .unwrap();
-    assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
-    let mut ups = Vec::new();
-    while let Some(up) = next_up(&mut far.order).await {
-        ups.push(up);
-    }
-    assert!(!ups.contains(&RunUp::Delivered), "{ups:?}");
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
+        });
+        write_framed(&mut far.relay, &RunOutput::End { cut: false })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(front);
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
+            .await
+            .unwrap();
+        assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+        let mut ups = Vec::new();
+        while let Some(up) = next_up(&mut far.order).await {
+            ups.push(up);
+        }
+        assert!(!ups.contains(&RunUp::Delivered), "{ups:?}");
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_held_launchs_known_exit_is_answered_without_reading_one() {
-    let (mut session, mut far) = session();
-    let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
-    let known = held_exit(WireExit::Code(9), NotStartedStep::Other);
-    let relaying = tokio::spawn(async move {
-        relay_launch(
-            &mut kernel_front,
-            &mut session,
-            Some(known),
-            unwatched(),
-            None,
-        )
-        .await
-    });
-    write_framed(&mut far.relay, &RunOutput::End { cut: true })
-        .await
-        .unwrap();
-    let (_, exit) = front_frames(&mut front).await;
-    assert_eq!(exit, RunDown::Exit(WireExit::Code(9)));
-    assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
-    assert_eq!(relaying.await.unwrap(), Finished::Delivered);
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let known = held_exit(WireExit::Code(9), NotStartedStep::Other);
+        let relaying = tokio::spawn(async move {
+            relay_launch(
+                &mut kernel_front,
+                &mut session,
+                Some(known),
+                unwatched(),
+                None,
+            )
+            .await
+        });
+        write_framed(&mut far.relay, &RunOutput::End { cut: true })
+            .await
+            .unwrap();
+        let (_, exit) = front_frames(&mut front).await;
+        assert_eq!(exit, RunDown::Exit(WireExit::Code(9)));
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
+        assert_eq!(relaying.await.unwrap(), Finished::Delivered);
+    })
+    .await;
 }
 
 #[test]
@@ -188,149 +208,167 @@ fn a_held_launch_that_never_started_answers_not_started() {
 
 #[tokio::test]
 async fn a_closed_front_end_stops_the_ordered_launch() {
-    let (mut session, mut far) = session();
-    let (front, mut kernel_front) = tokio::io::duplex(1 << 20);
-    let relaying = tokio::spawn(async move {
-        relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    drop(front);
-    assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
-    write_framed(&mut far.relay, &RunOutput::End { cut: false })
-        .await
-        .unwrap();
-    write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
-        .await
-        .unwrap();
-    assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
-    assert_eq!(
-        next_up(&mut far.order).await,
-        None,
-        "one Stop, no Delivered"
-    );
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(front);
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+        write_framed(&mut far.relay, &RunOutput::End { cut: false })
+            .await
+            .unwrap();
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
+            .await
+            .unwrap();
+        assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+        assert_eq!(
+            next_up(&mut far.order).await,
+            None,
+            "one Stop, no Delivered"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_task_stop_stops_the_ordered_launch() {
-    let tasks = Arc::new(TaskStore::new());
-    let cited = crate::test_fixtures::cited_task_in(&tasks, "hobi", 2001, Vec::new());
-    let id = cited.signed.task.task_id;
-    let (mut session, mut far) = session();
-    let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
-    let watch = Watch {
-        task: Some((Arc::clone(&tasks), cited)),
-        deadline: far_future(),
-        kernel: quiet(),
-    };
-    let relaying = tokio::spawn(async move {
-        relay_launch(&mut kernel_front, &mut session, None, watch, None).await
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let closed = tasks.publish_report(
-        &id,
-        maknae_proto::SecretText::new(String::new()),
-        Some(maknae_proto::TaskClose::Stopped),
-    );
-    assert!(closed.is_ok(), "{closed:?}");
-    let stopped = tokio::time::timeout(
-        Duration::from_millis(500),
-        read_framed::<RunUp, _>(&mut far.order),
-    )
+    bounded(async move {
+        let tasks = Arc::new(TaskStore::new());
+        let cited = crate::test_fixtures::cited_task_in(&tasks, "hobi", 2001, Vec::new());
+        let id = cited.signed.task.task_id;
+        let (mut session, mut far) = session();
+        let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let watch = Watch {
+            task: Some((Arc::clone(&tasks), cited)),
+            deadline: far_future(),
+            kernel: quiet(),
+        };
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, watch, None).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let closed = tasks.publish_report(
+            &id,
+            maknae_proto::SecretText::new(String::new()),
+            Some(maknae_proto::TaskClose::Stopped),
+        );
+        assert!(closed.is_ok(), "{closed:?}");
+        let stopped = tokio::time::timeout(
+            Duration::from_millis(500),
+            read_framed::<RunUp, _>(&mut far.order),
+        )
+        .await;
+        assert!(matches!(stopped, Ok(Ok(RunUp::Stop))), "{stopped:?}");
+        write_framed(&mut far.relay, &RunOutput::End { cut: false })
+            .await
+            .unwrap();
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
+            .await
+            .unwrap();
+        let (_, exit) = front_frames(&mut front).await;
+        assert_eq!(exit, RunDown::Exit(WireExit::Stopped));
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
+        assert_eq!(relaying.await.unwrap(), Finished::Delivered);
+    })
     .await;
-    assert!(matches!(stopped, Ok(Ok(RunUp::Stop))), "{stopped:?}");
-    write_framed(&mut far.relay, &RunOutput::End { cut: false })
-        .await
-        .unwrap();
-    write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
-        .await
-        .unwrap();
-    let (_, exit) = front_frames(&mut front).await;
-    assert_eq!(exit, RunDown::Exit(WireExit::Stopped));
-    assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
-    assert_eq!(relaying.await.unwrap(), Finished::Delivered);
 }
 
 #[tokio::test]
 async fn a_launch_past_its_deadline_is_stopped() {
-    let (mut session, mut far) = session();
-    let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
-    let watch = Watch {
-        task: None,
-        deadline: SystemTime::now() + Duration::from_millis(100),
-        kernel: quiet(),
-    };
-    let _relaying = tokio::spawn(async move {
-        relay_launch(&mut kernel_front, &mut session, None, watch, None).await
-    });
-    assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let watch = Watch {
+            task: None,
+            deadline: SystemTime::now() + Duration::from_millis(100),
+            kernel: quiet(),
+        };
+        let _relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, watch, None).await
+        });
+        assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_stopping_kernel_closes_the_order_connection_without_stop() {
-    let (mut session, mut far) = session();
-    let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
-    let (stop, kernel) = watch::channel(false);
-    let watch = Watch {
-        task: None,
-        deadline: far_future(),
-        kernel,
-    };
-    let relaying = tokio::spawn(async move {
-        let finished = relay_launch(&mut kernel_front, &mut session, None, watch, None).await;
-        drop(session);
-        finished
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    stop.send_replace(true);
-    assert_eq!(relaying.await.unwrap(), Finished::KernelStopping);
-    assert_eq!(next_up(&mut far.order).await, None);
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let (stop, kernel) = watch::channel(false);
+        let watch = Watch {
+            task: None,
+            deadline: far_future(),
+            kernel,
+        };
+        let relaying = tokio::spawn(async move {
+            let finished = relay_launch(&mut kernel_front, &mut session, None, watch, None).await;
+            drop(session);
+            finished
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.send_replace(true);
+        assert_eq!(relaying.await.unwrap(), Finished::KernelStopping);
+        assert_eq!(next_up(&mut far.order).await, None);
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_dropped_kernel_watch_never_stops_the_relay() {
-    let (mut session, mut far) = session();
-    let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
-    let watch = Watch {
-        task: None,
-        deadline: far_future(),
-        kernel: quiet(),
-    };
-    let relaying = tokio::spawn(async move {
-        relay_launch(&mut kernel_front, &mut session, None, watch, None).await
-    });
-    write_framed(&mut far.relay, &RunOutput::End { cut: false })
-        .await
-        .unwrap();
-    write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(1)))
-        .await
-        .unwrap();
-    let (_, exit) = front_frames(&mut front).await;
-    assert_eq!(exit, RunDown::Exit(WireExit::Code(1)));
-    assert_eq!(relaying.await.unwrap(), Finished::Delivered);
+    bounded(async move {
+        let (mut session, mut far) = session();
+        let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let watch = Watch {
+            task: None,
+            deadline: far_future(),
+            kernel: quiet(),
+        };
+        let relaying = tokio::spawn(async move {
+            relay_launch(&mut kernel_front, &mut session, None, watch, None).await
+        });
+        write_framed(&mut far.relay, &RunOutput::End { cut: false })
+            .await
+            .unwrap();
+        write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(1)))
+            .await
+            .unwrap();
+        let (_, exit) = front_frames(&mut front).await;
+        assert_eq!(exit, RunDown::Exit(WireExit::Code(1)));
+        assert_eq!(relaying.await.unwrap(), Finished::Delivered);
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn the_relay_holds_its_budget_place_until_it_ends() {
-    let budget = RelayBudget::new(1, 1);
-    let hold = budget.take(5).unwrap();
-    let (mut session, far) = session();
-    let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
-    let relaying = tokio::spawn(async move {
-        relay_launch(
-            &mut kernel_front,
-            &mut session,
-            None,
-            unwatched(),
-            Some(hold),
-        )
-        .await
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(budget.take(6).is_err());
-    drop(far.relay);
-    relaying.await.unwrap();
-    drop(far.order);
-    assert!(budget.take(6).is_ok());
+    bounded(async move {
+        let budget = RelayBudget::new(1, 1);
+        let hold = budget.take(5).unwrap();
+        let (mut session, far) = session();
+        let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let relaying = tokio::spawn(async move {
+            relay_launch(
+                &mut kernel_front,
+                &mut session,
+                None,
+                unwatched(),
+                Some(hold),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(budget.take(6).is_err());
+        drop(far.relay);
+        relaying.await.unwrap();
+        drop(far.order);
+        assert!(budget.take(6).is_ok());
+    })
+    .await;
 }
 
 fn signed(uid: i64) -> WireObligation {

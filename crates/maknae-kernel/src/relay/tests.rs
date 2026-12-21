@@ -5,6 +5,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::UnixStream;
 
+/// A relay test that hangs fails within this bound instead of outliving the mutation budget.
+async fn bounded<T>(test: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), test)
+        .await
+        .expect("the test finishes within 10 s")
+}
+
 #[test]
 fn one_uid_cannot_take_the_whole_relay_budget() {
     let budget = RelayBudget::new(4, 2);
@@ -87,89 +94,102 @@ async fn read_all(front: &mut tokio::io::DuplexStream) -> Vec<RunOutput> {
 
 #[tokio::test]
 async fn a_slow_front_end_backpressures_the_runner() {
-    const FRAMES: usize = 64;
-    let (kernel_side, mut runner) = UnixStream::pair().unwrap();
-    let written = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&written);
-    let writer = tokio::spawn(async move {
-        for i in 0..FRAMES {
-            write_framed(&mut runner, &chunk(i as u8)).await.unwrap();
-            count.fetch_add(1, Ordering::SeqCst);
+    bounded(async move {
+        const FRAMES: usize = 64;
+        let (kernel_side, mut runner) = UnixStream::pair().unwrap();
+        let written = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&written);
+        let writer = tokio::spawn(async move {
+            for i in 0..FRAMES {
+                write_framed(&mut runner, &chunk(i as u8)).await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            write_framed(&mut runner, &RunOutput::End { cut: false })
+                .await
+                .unwrap();
+        });
+        let (mut front, mut kernel_front) = tokio::io::duplex(1024);
+        let relaying =
+            tokio::spawn(async move { relay_output(kernel_side, &mut kernel_front).await });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let early = written.load(Ordering::SeqCst);
+        assert!(early <= 16, "{early} frames left the runner");
+        assert!(!writer.is_finished());
+        let got = read_all(&mut front).await;
+        assert_eq!(got.len(), FRAMES + 1);
+        for (i, frame) in got[..FRAMES].iter().enumerate() {
+            assert_eq!(*frame, chunk(i as u8));
         }
-        write_framed(&mut runner, &RunOutput::End { cut: false })
-            .await
-            .unwrap();
-    });
-    let (mut front, mut kernel_front) = tokio::io::duplex(1024);
-    let relaying = tokio::spawn(async move { relay_output(kernel_side, &mut kernel_front).await });
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let early = written.load(Ordering::SeqCst);
-    assert!(early <= 16, "{early} frames left the runner");
-    assert!(!writer.is_finished());
-    let got = read_all(&mut front).await;
-    assert_eq!(got.len(), FRAMES + 1);
-    for (i, frame) in got[..FRAMES].iter().enumerate() {
-        assert_eq!(*frame, chunk(i as u8));
-    }
-    writer.await.unwrap();
-    assert_eq!(
-        relaying.await.unwrap(),
-        Relayed::Ended {
-            cut: false,
-            diagnostic: None
-        }
-    );
+        writer.await.unwrap();
+        assert_eq!(
+            relaying.await.unwrap(),
+            Relayed::Ended {
+                cut: false,
+                diagnostic: None
+            }
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_diagnostic_stays_in_the_kernel_and_the_end_carries_the_cut() {
-    let text = ReportText::scrub(b"sentinel-874-diagnostic");
-    let kernel_side = runner_sends(vec![
-        chunk(1),
-        RunOutput::Diagnostic(text.clone()),
-        RunOutput::End { cut: true },
-    ]);
-    let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
-    let relayed = relay_output(kernel_side, &mut kernel_front).await;
-    assert_eq!(
-        relayed,
-        Relayed::Ended {
-            cut: true,
-            diagnostic: Some(text)
-        }
-    );
-    assert_eq!(
-        read_all(&mut front).await,
-        vec![chunk(1), RunOutput::End { cut: true }]
-    );
+    bounded(async move {
+        let text = ReportText::scrub(b"sentinel-874-diagnostic");
+        let kernel_side = runner_sends(vec![
+            chunk(1),
+            RunOutput::Diagnostic(text.clone()),
+            RunOutput::End { cut: true },
+        ]);
+        let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        let relayed = relay_output(kernel_side, &mut kernel_front).await;
+        assert_eq!(
+            relayed,
+            Relayed::Ended {
+                cut: true,
+                diagnostic: Some(text)
+            }
+        );
+        assert_eq!(
+            read_all(&mut front).await,
+            vec![chunk(1), RunOutput::End { cut: true }]
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_runner_gone_before_its_end_is_not_an_end() {
-    let kernel_side = runner_sends(vec![chunk(2)]);
-    let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
-    assert_eq!(
-        relay_output(kernel_side, &mut kernel_front).await,
-        Relayed::RunnerGone
-    );
+    bounded(async move {
+        let kernel_side = runner_sends(vec![chunk(2)]);
+        let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+        assert_eq!(
+            relay_output(kernel_side, &mut kernel_front).await,
+            Relayed::RunnerGone
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_front_end_gone_ends_the_relay() {
-    let kernel_side = runner_sends(vec![chunk(3), RunOutput::End { cut: false }]);
-    let (front, mut kernel_front) = tokio::io::duplex(16);
-    drop(front);
-    assert_eq!(
-        relay_output(kernel_side, &mut kernel_front).await,
-        Relayed::FrontGone
-    );
-    let kernel_side = runner_sends(vec![RunOutput::End { cut: false }]);
-    let (front, mut kernel_front) = tokio::io::duplex(16);
-    drop(front);
-    assert_eq!(
-        relay_output(kernel_side, &mut kernel_front).await,
-        Relayed::FrontGone
-    );
+    bounded(async move {
+        let kernel_side = runner_sends(vec![chunk(3), RunOutput::End { cut: false }]);
+        let (front, mut kernel_front) = tokio::io::duplex(16);
+        drop(front);
+        assert_eq!(
+            relay_output(kernel_side, &mut kernel_front).await,
+            Relayed::FrontGone
+        );
+        let kernel_side = runner_sends(vec![RunOutput::End { cut: false }]);
+        let (front, mut kernel_front) = tokio::io::duplex(16);
+        drop(front);
+        assert_eq!(
+            relay_output(kernel_side, &mut kernel_front).await,
+            Relayed::FrontGone
+        );
+    })
+    .await;
 }
 
 fn memlock_bytes(unit: &str) -> usize {
