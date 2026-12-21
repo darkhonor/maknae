@@ -425,6 +425,28 @@ mod tests {
     }
 
     #[test]
+    fn the_hosts_kernel_check_judges_the_domain_wherever_selinux_is_present() {
+        let present = maknae_io::presence(Path::new(maknae_io::SELINUX_ENFORCE)).unwrap();
+        assert_eq!(
+            KernelOnly::for_host(4242).unwrap(),
+            KernelOnly::new(4242, present)
+        );
+    }
+
+    #[test]
+    fn a_member_end_keeps_the_role_it_was_built_for() {
+        let hobi = AgentId::parse("hobi").unwrap();
+        for role in [
+            Role::Runner(Audience::People),
+            Role::Runner(Audience::Agents),
+            Role::Egress,
+            Role::Helper(hobi),
+        ] {
+            assert_eq!(MemberEnd::new(role.clone(), 1).unwrap().member.role(), role);
+        }
+    }
+
+    #[test]
     fn a_runner_is_served_by_root_and_a_helper_at_its_agents_uid() {
         let hobi = AgentId::parse("hobi").unwrap();
         for audience in [Audience::People, Audience::Agents] {
