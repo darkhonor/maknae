@@ -1511,6 +1511,30 @@ mod tests {
     }
 
     #[test]
+    fn the_largest_bundle_carries_every_kind_of_entry_at_its_longest() {
+        let LaunchCredentials {
+            invocation: _,
+            entries,
+            proxy_identity,
+            pull_identity,
+        } = largest();
+        assert!(proxy_identity.is_some() && pull_identity.is_some());
+        let longest = |slot: &CredentialSlot| match slot {
+            CredentialSlot::EnvVar(_) | CredentialSlot::File(_) => MAX_NAME,
+            CredentialSlot::GitCredentialHelper
+            | CredentialSlot::CargoCredentialProvider
+            | CredentialSlot::Netrc
+            | CredentialSlot::ImagePull => 0,
+        };
+        assert_eq!(entries.len(), MAX_CREDENTIALS);
+        for (slot, cred) in &entries {
+            assert_eq!(slot.name().len(), longest(slot));
+            assert_eq!(slot.name().len(), MAX_NAME);
+            assert_eq!(cred.expose().len(), MAX_SECRET_BYTES);
+        }
+    }
+
+    #[test]
     fn every_nameless_slot_round_trips() {
         let mut lc = LaunchCredentials::new([2; 16]);
         for slot in [

@@ -1899,7 +1899,7 @@ why = "#874: read_credentials' deny_core_dumps error: deny_core_dumps cannot fai
 [[exception]]
 path = "crates/maknae-launch-gate/src/credential_frame.rs"
 anchor = ".ok_or_else(|| {"
-end_anchor = "let mut frame = Zeroizing::new(Vec::with_capacity(4 + body.len()));"
+end_anchor = "})?;"
 why = "#874: write_credentials' over-cap guard: MAX_FRAME is the largest frame LaunchCredentials can encode (16 slots of 64-byte names and 64 KiB values, plus both identities), pinned by maknae-io credential.rs's test that a full set encodes to exactly MAX_FRAME, so no buildable value reaches the guard; the read-side cap is tested"
 
 [[t3]]

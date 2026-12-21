@@ -25,7 +25,11 @@ impl KernelOnly {
     /// The check for this host: the SELinux domain is judged wherever SELinux is present, whether
     /// it enforces or only permits.
     pub fn for_host(uid: u32) -> std::io::Result<Self> {
-        let selinux = maknae_io::presence(Path::new(maknae_io::SELINUX_ENFORCE))?;
+        Self::judged_by(uid, Path::new(maknae_io::SELINUX_ENFORCE))
+    }
+
+    fn judged_by(uid: u32, enforce: &Path) -> std::io::Result<Self> {
+        let selinux = maknae_io::presence(enforce)?;
         Ok(Self { uid, selinux })
     }
 
@@ -425,12 +429,20 @@ mod tests {
     }
 
     #[test]
-    fn the_hosts_kernel_check_judges_the_domain_wherever_selinux_is_present() {
-        let present = maknae_io::presence(Path::new(maknae_io::SELINUX_ENFORCE)).unwrap();
+    fn the_kernel_check_judges_the_domain_exactly_where_selinux_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let enforce = dir.path().join("enforce");
         assert_eq!(
-            KernelOnly::for_host(4242).unwrap(),
-            KernelOnly::new(4242, present)
+            KernelOnly::judged_by(4242, &enforce).unwrap(),
+            KernelOnly::new(4242, false)
         );
+        std::fs::write(&enforce, b"0").unwrap();
+        assert_eq!(
+            KernelOnly::judged_by(4242, &enforce).unwrap(),
+            KernelOnly::new(4242, true)
+        );
+        assert!(KernelOnly::judged_by(4242, Path::new("enforce")).is_err());
+        assert_eq!(KernelOnly::for_host(4242).unwrap().uid, 4242);
     }
 
     #[test]
