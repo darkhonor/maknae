@@ -1345,3 +1345,32 @@ async fn a_reattach_to_a_delivered_launch_is_answered_unknown_without_waiting() 
     assert_eq!(answer, RunDown::Unknown);
     remove.send(()).unwrap();
 }
+
+#[tokio::test]
+async fn a_hold_that_cannot_be_written_still_answers_a_waiting_reattach() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness(Options {
+        within: Duration::from_secs(4),
+        ..Options::default()
+    })
+    .await;
+    let ob = h.rig.signed(50, None);
+    let inv = invocation_of(&ob).unwrap();
+    let (holding, hold) = h.server.hook("settle.holding");
+    let (awaiting, await_on) = h.server.hook("reattach.awaiting_hold");
+    await_on.send(()).unwrap();
+    drop(h.launch(&ob).await);
+    reached(holding).await;
+    std::fs::set_permissions(h.held_dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut k = h.reattach(inv, ticket(14)).await;
+    reached(awaiting).await;
+    hold.send(()).unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(2), reply(&mut k))
+        .await
+        .expect("a failed hold still settles the launch");
+    std::fs::set_permissions(h.held_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(answer, RunDown::Unknown);
+    assert!(h.said().iter().any(|l| l.contains("could not be held")));
+    assert_eq!(h.on_disk(), 0);
+    h.until(|h| h.server.running_ids().is_empty()).await;
+}
