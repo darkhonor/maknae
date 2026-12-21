@@ -340,18 +340,12 @@ impl Launching {
     /// rootful, neither otherwise.
     pub fn at_boot(
         mode: RuntimeMode,
-        client: &Arc<PlaneClient>,
-        ca: &maknae_vault::CaBundle,
+        runner: impl Fn(maknae_vault::Audience) -> Result<Arc<dyn LaunchTarget>, String>,
         trust: &Arc<maknae_vault::TrustBundle>,
         trust_domain: &str,
         transport: &maknae_config::TransportConfig,
     ) -> Result<Self, String> {
-        let (people, agents) = runners(mode, |audience| {
-            let control = ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
-            let dial = MemberSockets::runner(audience, Arc::clone(client), control)
-                .ok_or("the runner's member end is not admitted")?;
-            Ok(Arc::new(RunnerTarget::new(audience, Arc::new(dial))))
-        })?;
+        let (people, agents) = runners(mode, runner)?;
         Ok(Self {
             people,
             agents,
@@ -359,6 +353,19 @@ impl Launching {
             verify: Some(verifier(Arc::clone(trust), trust_domain.to_owned())),
             ..Self::default()
         })
+    }
+
+    /// The rootful runner for an audience, dialled on its production sockets.
+    pub fn member_runner<'a>(
+        client: &'a Arc<PlaneClient>,
+        ca: &'a maknae_vault::CaBundle,
+    ) -> impl Fn(maknae_vault::Audience) -> Result<Arc<dyn LaunchTarget>, String> + 'a {
+        move |audience| {
+            let control = ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
+            let dial = MemberSockets::runner(audience, Arc::clone(client), control)
+                .ok_or("the runner's member end is not admitted")?;
+            Ok(Arc::new(RunnerTarget::new(audience, Arc::new(dial))))
+        }
     }
 
     /// A person's launches go to the people runner, an agent's to the agents runner, and only

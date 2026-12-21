@@ -534,3 +534,51 @@ fn the_boot_verifier_takes_only_this_deployments_signed_launches() {
         .insert(SUBJECT_UID.to_owned(), WireAttr::Int(1001));
     assert!(!verifier(ca.trust(), TRUST_DOMAIN.into())(&tampered));
 }
+
+#[test]
+fn the_boot_launching_carries_its_runners_verifier_and_budget() {
+    use maknae_vault::test_pki::{TestCa, TRUST_DOMAIN};
+    maknae_crypto::init().unwrap();
+    let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let kernel = ca.kernel(maknae_crypto::plane_key::PlaneKey::MlDsa87, None);
+    let ob = maknae_vault::launch_sig::sign_launch(&kernel, signed(1000)).unwrap();
+    let transport = maknae_config::TransportConfig {
+        relay_max_launches: 1,
+        relay_max_per_uid: 1,
+        ..maknae_config::TransportConfig::default()
+    };
+    let never = |_| -> Result<Arc<dyn LaunchTarget>, String> { Ok(Arc::new(Never)) };
+    let booted = Launching::at_boot(
+        RuntimeMode::Rootful,
+        never,
+        &ca.trust(),
+        TRUST_DOMAIN,
+        &transport,
+    )
+    .unwrap();
+    assert!(booted.people.is_some() && booted.agents.is_some());
+    assert!(booted.verify.as_ref().is_some_and(|v| v(&ob)));
+    let held = booted.budget.take(5).unwrap();
+    assert!(
+        booted.budget.take(6).is_err(),
+        "relay_max_launches is the transport's"
+    );
+    drop(held);
+    let rootless = Launching::at_boot(
+        RuntimeMode::Rootless,
+        never,
+        &ca.trust(),
+        TRUST_DOMAIN,
+        &transport,
+    )
+    .unwrap();
+    assert!(rootless.people.is_none() && rootless.agents.is_none());
+    let refused = Launching::at_boot(
+        RuntimeMode::Rootful,
+        |_| Err("sentinel-874-no-end".to_owned()),
+        &ca.trust(),
+        TRUST_DOMAIN,
+        &transport,
+    );
+    assert_eq!(refused.err().as_deref(), Some("sentinel-874-no-end"));
+}
