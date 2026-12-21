@@ -1112,6 +1112,38 @@ mod tests {
         );
     }
 
+    /// `host.security` of `podman info --format json` (Podman 6.1.4, Rocky 9), without and with a
+    /// containers.conf drop-in setting `seccomp_profile="unconfined"`.
+    const SECURITY_DEFAULT: &str = r#"{"apparmorEnabled":false,"capabilities":"CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_FOWNER,CAP_FSETID,CAP_KILL,CAP_NET_BIND_SERVICE,CAP_SETFCAP,CAP_SETGID,CAP_SETPCAP,CAP_SETUID,CAP_SYS_CHROOT","rootless":true,"seccompEnabled":true,"seccompProfilePath":"/usr/share/containers/seccomp.json","selinuxEnabled":true}"#;
+    const SECURITY_UNCONFINED: &str = r#"{"apparmorEnabled":false,"capabilities":"CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_FOWNER,CAP_FSETID,CAP_KILL,CAP_NET_BIND_SERVICE,CAP_SETFCAP,CAP_SETGID,CAP_SETPCAP,CAP_SETUID,CAP_SYS_CHROOT","rootless":true,"seccompEnabled":true,"seccompProfilePath":"unconfined","selinuxEnabled":true}"#;
+
+    #[test]
+    fn a_seccomp_profile_podman_reports_as_unconfined_is_no_seccomp() {
+        let read = |security: &str| {
+            podman_info(
+                format!(r#"{{"host":{{"cgroupVersion":"v2","security":{security}}}}}"#).as_bytes(),
+            )
+            .unwrap()
+            .confinement
+        };
+        assert_eq!(
+            read(SECURITY_DEFAULT),
+            Confinement {
+                seccomp: true,
+                selinux: true,
+                apparmor: false
+            }
+        );
+        assert_eq!(
+            read(SECURITY_UNCONFINED),
+            Confinement {
+                seccomp: false,
+                selinux: true,
+                apparmor: false
+            }
+        );
+    }
+
     #[test]
     fn a_host_with_no_mac_refuses_every_order() {
         let bare = with(|f| {

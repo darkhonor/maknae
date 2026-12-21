@@ -746,13 +746,7 @@ async fn serve_as(
     client.mint().await.map_err(|e| e.to_string())?;
     let supervisor = client.spawn_supervisor();
     let identity = maknae_vault::ServerIdentity::attach(client).map_err(|e| e.to_string())?;
-    let order = maknae_vault::PlaneListener::control_from_inherited(
-        order,
-        identity,
-        control,
-        maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, &trust.trust_domain),
-    )
-    .map_err(|e| e.to_string())?;
+    let order = order_listener(order, identity, control, &trust.trust_domain)?;
     relay.set_nonblocking(true).map_err(|e| e.to_string())?;
     let relay = tokio::net::UnixListener::from_std(relay).map_err(|e| e.to_string())?;
     maknae_launch::notify::ready(std::env::var_os("NOTIFY_SOCKET"))
@@ -765,6 +759,22 @@ async fn serve_as(
         },
     };
     Ok(served)
+}
+
+/// The order socket, serving `identity` over the control plane to the kernel's leaf alone.
+pub fn order_listener(
+    fd: OwnedFd,
+    identity: Arc<maknae_vault::ServerIdentity>,
+    control: Arc<maknae_vault::ControlTrust>,
+    trust_domain: &str,
+) -> Result<maknae_vault::PlaneListener, String> {
+    maknae_vault::PlaneListener::control_from_inherited(
+        fd,
+        identity,
+        control,
+        maknae_vault::SanRule::for_plane(maknae_vault::Plane::Kernel, trust_domain),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// The uid the order socket's one peer, `maknaed`, runs as.
@@ -807,6 +817,7 @@ mod tests {
     use maknae_launch::podman::layout::LAUNCH_LIMITS;
     use maknae_launch::podman::seam::{ExecOutput, RecordingExec, FAKE_PID};
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
 
     const ANN: u32 = 4_100_000_101;
     const INFO: &[u8] = br#"{"host":{"cgroupVersion":"v2","security":{"rootless":false,"seccompEnabled":true,"seccompProfilePath":"/usr/share/containers/seccomp.json","selinuxEnabled":true,"apparmorEnabled":false},"idMappings":{}}}"#;
@@ -955,6 +966,79 @@ mod tests {
         assert!(
             unread.starts_with("the runner's SELinux context cannot be read: "),
             "{unread}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_order_socket_serves_its_identity_to_the_kernel_alone() {
+        use crate::tests::fixture::{DOMAIN, KEY};
+        use maknae_crypto::rcgen::PKCS_ML_DSA_87;
+        use maknae_vault::{
+            Audience, ControlTrust, Plane, PlaneConnector, SanRule, ServerIdentity,
+        };
+        maknae_crypto::init().unwrap();
+        let root = maknae_vault::test_pki::TestCa::new(KEY);
+        let int = root.intermediate("maknae-int", &PKCS_ML_DSA_87);
+        let trust = ControlTrust::from_pin(&root.pin_over(&int)).unwrap();
+        let (chain, key) = int.leaf_der(
+            &Plane::Runner(Audience::People).uri_san(DOMAIN),
+            &PKCS_ML_DSA_87,
+        );
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("order");
+        let fd = OwnedFd::from(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let listener = Arc::new(
+            order_listener(
+                fd,
+                ServerIdentity::from_leaf_for_test(chain, key),
+                Arc::clone(&trust),
+                DOMAIN,
+            )
+            .unwrap(),
+        );
+        let served = tokio::spawn(async move {
+            let mut admitted = Vec::new();
+            for _ in 0..3 {
+                let (raw, creds) = listener.accept_raw().await.unwrap();
+                let done = listener
+                    .finish_handshake(raw, creds, Duration::from_secs(5))
+                    .await;
+                admitted.push(done.is_ok());
+            }
+            admitted
+        });
+        let dial = |san: String, expect: Plane| {
+            let (chain, key) = int.leaf_der(&san, &PKCS_ML_DSA_87);
+            PlaneConnector::connect_control_as_for_test(
+                &path,
+                chain,
+                key,
+                &trust,
+                SanRule::for_plane(expect, DOMAIN),
+            )
+        };
+        let people = Plane::Runner(Audience::People);
+        let kernel = dial(Plane::Kernel.uri_san(DOMAIN), people).await;
+        assert!(kernel.is_ok(), "the kernel is served the runner's identity");
+        let other = dial(Plane::Runner(Audience::Agents).uri_san(DOMAIN), people).await;
+        let elsewhere = dial(
+            Plane::Kernel.uri_san(DOMAIN),
+            Plane::Runner(Audience::Agents),
+        )
+        .await;
+        assert!(
+            elsewhere.is_err(),
+            "the identity served is the one attached"
+        );
+        let admitted = tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(other);
+        assert_eq!(
+            admitted[..2],
+            [true, false],
+            "only the kernel's leaf is admitted"
         );
     }
 

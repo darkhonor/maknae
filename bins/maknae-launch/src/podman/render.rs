@@ -708,33 +708,99 @@ const REQUIRED: [&str; 3] = [
     "--cap-drop=all",
     "--security-opt=no-new-privileges",
 ];
-const FORBIDDEN: [&str; 5] = [
-    "--security-opt=seccomp=unconfined",
-    "--security-opt=label=disable",
-    "--security-opt=apparmor=unconfined",
-    "--privileged",
-    "--read-only=false",
+/// Options whose value may follow as the next argument.
+const VALUED: [&str; 10] = [
+    "--security-opt",
+    "--user",
+    "-u",
+    "--cap-add",
+    "--userns",
+    "--pid",
+    "--network",
+    "--net",
+    "--ipc",
+    "--uts",
 ];
+const HOST_NAMESPACES: [&str; 6] = ["--userns", "--pid", "--network", "--net", "--ipc", "--uts"];
+
+/// The `--security-opt` values a rootful launch may carry: no new privileges, and the tool
+/// type with the person's user, role and level.
+fn allowed_security_opt(value: &str) -> bool {
+    value == "no-new-privileges"
+        || Some(value) == TOOL_LABEL.strip_prefix("--security-opt=")
+        || ["label=user:", "label=role:", "label=level:"]
+            .iter()
+            .any(|p| value.strip_prefix(p).is_some_and(|v| !v.is_empty()))
+}
+
+/// The options before the tool's `--`, each with its value whether joined by `=` or given as
+/// the next argument.
+fn options(args: &[OsString]) -> Vec<(String, Option<String>)> {
+    let mut flags = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .take_while(|a| a != "--");
+    let mut out = Vec::new();
+    while let Some(flag) = flags.next() {
+        if let Some(user) = flag.strip_prefix("-u").filter(|_| !flag.starts_with("--")) {
+            if !user.is_empty() {
+                out.push(("-u".to_owned(), Some(user.to_owned())));
+                continue;
+            }
+        }
+        match flag.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => {
+                out.push((name.to_owned(), Some(value.to_owned())));
+            }
+            _ if VALUED.contains(&flag.as_str()) => {
+                let value = flags.next();
+                out.push((flag, value));
+            }
+            _ => out.push((flag, None)),
+        }
+    }
+    out
+}
 
 /// A `podman create` argv a rootful launch may run (#874): read up to the `--` before the
-/// tool's own argv, it runs as one non-root `--user`, read-only, with every capability dropped
-/// and no privilege gained, and switches off no confinement.
+/// tool's own argv, it runs as one non-root user, read-only, with every capability dropped and
+/// none added, no privilege gained, no host namespace, and only the allowed `--security-opt`s.
 pub fn hardened(args: &[OsString]) -> Result<(), String> {
-    let flags: Vec<&OsStr> = args
-        .iter()
-        .map(OsString::as_os_str)
-        .take_while(|a| *a != "--")
-        .collect();
-    let has = |want: &str| flags.iter().any(|a| *a == want);
-    if let Some(missing) = REQUIRED.iter().find(|f| !has(f)) {
-        return Err(format!("{missing} is not rendered"));
+    let opts = options(args);
+    let has = |name: &str, value: Option<&str>| {
+        opts.iter().any(|(n, v)| n == name && v.as_deref() == value)
+    };
+    let shown = |name: &str, value: &Option<String>| match value {
+        Some(v) => format!("{name}={v}"),
+        None => name.to_owned(),
+    };
+    for (name, value) in &opts {
+        let refused = match name.as_str() {
+            "--security-opt" => !value.as_deref().is_some_and(allowed_security_opt),
+            "--privileged" => value.as_deref() != Some("false"),
+            "--read-only" => !matches!(value.as_deref(), None | Some("true")),
+            "--cap-add" => true,
+            n if HOST_NAMESPACES.contains(&n) => value.as_deref() == Some("host"),
+            _ => false,
+        };
+        if refused {
+            return Err(format!("{} is rendered", shown(name, value)));
+        }
     }
-    if let Some(forbidden) = FORBIDDEN.iter().find(|f| has(f)) {
-        return Err(format!("{forbidden} is rendered"));
+    let required = [
+        ("--read-only", None),
+        ("--cap-drop", Some("all")),
+        ("--security-opt", Some("no-new-privileges")),
+    ];
+    for (flag, (name, value)) in REQUIRED.iter().zip(required) {
+        if !has(name, value) && !(name == "--read-only" && has(name, Some("true"))) {
+            return Err(format!("{flag} is not rendered"));
+        }
     }
-    let users: Vec<&str> = flags
+    let users: Vec<&str> = opts
         .iter()
-        .filter_map(|a| a.to_str()?.strip_prefix("--user="))
+        .filter(|(n, _)| n == "--user" || n == "-u")
+        .map(|(_, v)| v.as_deref().unwrap_or(""))
         .collect();
     let ids = |user: &str| {
         let (uid, gid) = user.split_once(':')?;
@@ -1644,6 +1710,42 @@ mod tests {
         assert!(launch_label("staff_u:staff_r:staff_t:s0", false, [0; 16]).is_err());
     }
 
+    const REFUSED: [&str; 20] = [
+        "--security-opt=seccomp=unconfined",
+        "--security-opt=seccomp=/etc/other.json",
+        "--security-opt=label=disable",
+        "--security-opt=label=type:spc_t",
+        "--security-opt=apparmor=unconfined",
+        "--security-opt=unmask=ALL",
+        "--security-opt=no-new-privileges=false",
+        "--privileged",
+        "--privileged=true",
+        "--read-only=false",
+        "--cap-add=SYS_ADMIN",
+        "--cap-add=all",
+        "--userns=host",
+        "--pid=host",
+        "--network=host",
+        "--net=host",
+        "--ipc=host",
+        "--uts=host",
+        "-u0",
+        "-u0:0",
+    ];
+    const SPLIT_REFUSED: [[&str; 2]; 11] = [
+        ["--uts", "host"],
+        ["--security-opt", "seccomp=unconfined"],
+        ["--security-opt", "label=disable"],
+        ["--security-opt", "apparmor=unconfined"],
+        ["-u", "0"],
+        ["-u", "0:0"],
+        ["--cap-add", "SYS_ADMIN"],
+        ["--userns", "host"],
+        ["--pid", "host"],
+        ["--network", "host"],
+        ["--ipc", "host"],
+    ];
+
     #[test]
     fn an_unhardened_render_is_refused_and_reported() {
         for (ob, base, layout, placement, masks) in fixtures() {
@@ -1672,7 +1774,7 @@ mod tests {
                 );
             }
             let dashes = rendered.iter().position(|a| a == "--").unwrap();
-            for added in FORBIDDEN.iter().copied().chain([
+            for added in REFUSED.iter().copied().chain([
                 "--user=0:0",
                 "--user=0:1000",
                 "--user=root:root",
@@ -1686,6 +1788,13 @@ mod tests {
                 if !added.starts_with("--user") {
                     assert_eq!(hardened(&tail), Ok(()), "{added} is the tool's own argv");
                 }
+            }
+            for split in SPLIT_REFUSED {
+                let mut with = rendered.clone();
+                for (k, arg) in split.iter().enumerate() {
+                    with.insert(dashes - 1 + k, (*arg).into());
+                }
+                assert!(hardened(&with).is_err(), "{split:?}");
             }
             let mut spoofed: Vec<OsString> = rendered
                 .iter()
@@ -1703,6 +1812,31 @@ mod tests {
                 "--security-opt=no-new-privileges".into(),
             ]),
             Err("the tool would run as uid 0".to_owned())
+        );
+        let hardened_but = |user: &[&str]| {
+            let mut args: Vec<OsString> = user.iter().map(OsString::from).collect();
+            args.extend(
+                [
+                    "--read-only",
+                    "--cap-drop=all",
+                    "--security-opt",
+                    "no-new-privileges",
+                ]
+                .map(OsString::from),
+            );
+            hardened(&args)
+        };
+        for user in [&["-u", "0:0"][..], &["-u0:0"], &["--user", "0:0"]] {
+            assert_eq!(
+                hardened_but(user),
+                Err("the tool would run as uid 0".to_owned()),
+                "{user:?}"
+            );
+        }
+        assert_eq!(hardened_but(&["-u", "1000:1000"]), Ok(()));
+        assert_eq!(
+            hardened_but(&["--user=1000:1000", "--privileged=false"]),
+            Ok(())
         );
     }
 
