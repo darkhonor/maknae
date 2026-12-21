@@ -714,3 +714,20 @@ fn the_boot_member_runner_builds_both_rootful_runners() {
         assert!(runner(audience).is_ok(), "{audience:?}");
     }
 }
+
+#[test]
+fn a_reattached_launch_keeps_its_signed_deadline() {
+    let mut ob = signed(1000);
+    let ms: i64 = 4_102_444_800_000;
+    ob.params
+        .insert(key::DEADLINE.to_owned(), WireAttr::Int(ms));
+    assert_eq!(
+        deadline_of(&ob),
+        std::time::UNIX_EPOCH + Duration::from_millis(4_102_444_800_000)
+    );
+    ob.params
+        .insert(key::DEADLINE.to_owned(), WireAttr::Int(-1));
+    assert_eq!(deadline_of(&ob), std::time::UNIX_EPOCH);
+    ob.params.remove(key::DEADLINE);
+    assert_eq!(deadline_of(&ob), std::time::UNIX_EPOCH);
+}

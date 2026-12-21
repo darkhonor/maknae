@@ -966,17 +966,21 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
     {
         return;
     }
-    let deadline = int_param(&ob, key::DEADLINE)
-        .and_then(|n| u64::try_from(n).ok())
-        .map_or(std::time::UNIX_EPOCH, |ms| {
-            std::time::UNIX_EPOCH + Duration::from_millis(ms)
-        });
     let watch = Watch {
         task: None,
-        deadline,
+        deadline: deadline_of(&ob),
         kernel: reattaching.kernel,
     };
     relay_launch(stream, &mut session, known_exit, watch, Some(hold)).await;
+}
+
+/// The signed deadline of a launch; one that names none is already past.
+fn deadline_of(ob: &WireObligation) -> std::time::SystemTime {
+    int_param(ob, key::DEADLINE)
+        .and_then(|n| u64::try_from(n).ok())
+        .map_or(std::time::UNIX_EPOCH, |ms| {
+            std::time::UNIX_EPOCH + Duration::from_millis(ms)
+        })
 }
 
 #[cfg(test)]
