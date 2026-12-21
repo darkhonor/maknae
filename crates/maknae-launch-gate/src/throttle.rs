@@ -16,6 +16,8 @@ pub enum Tally {
     Overflow(u64),
 }
 
+/// Each count moves by one saturating step under one lock hold, so a holder that panicked
+/// leaves them valid and the lock is recovered.
 #[derive(Debug, Default)]
 pub struct PerUid {
     counts: Mutex<(BTreeMap<Option<u32>, u64>, u64)>,
@@ -52,7 +54,7 @@ pub fn line(tally: Tally, what: &str, uid: Option<u32>) -> String {
     match tally {
         Tally::Own(n) => format!("{n} {what} from uid {uid}"),
         Tally::Overflow(n) => {
-            format!("{n} {what} from uids past the first {UIDS}, the latest {uid}")
+            format!("{n} {what} from uids past the first {UIDS} (uid {uid})")
         }
     }
 }
@@ -112,7 +114,7 @@ mod tests {
         );
         assert_eq!(
             line(Tally::Overflow(2), "peers refused", Some(9)),
-            "2 peers refused from uids past the first 64, the latest 9"
+            "2 peers refused from uids past the first 64 (uid 9)"
         );
     }
 }

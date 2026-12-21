@@ -1934,7 +1934,7 @@ why = "run returns Ok only when the helper has served and gone idle, which needs
 path = "bins/maknae-launch/src/ordered.rs"
 anchor = "pub fn serve_from_systemd("
 end_anchor = "then_retire(served, retired).await"
-why = "#874: a member serving the kernel's orders under systemd, the one entry point the rootful runner and a rootless agent's helper share: maknaed's passwd entry, the CA pin, the sockets systemd passes and the member's leaf minted from Vault are the host's. Each decision it feeds is made and tested elsewhere: kernel_only, host_uid, control_trust, inherited, order_server, order_listener, serve and then_retire (the leaf is retired on every path after login) in this file, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; serve_from_systemd only reads and passes values"
+why = "#874: a member serving the kernel's orders under systemd, the one entry point the rootful runner and a rootless agent's helper share: maknaed's passwd entry, the CA pin, the sockets systemd passes and the member's leaf minted from Vault are the host's. Each decision it feeds is made and tested elsewhere: kernel_only, host_uid, control_trust, inherited, order_server, order_listener, serve, stopped (SIGTERM or SIGINT ends the work) and then_retire (the leaf is retired on every path after login, a signal's included) in this file, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; serve_from_systemd only reads and passes values"
 
 [[exception]]
 path = "bins/maknae-launch/src/relay.rs"

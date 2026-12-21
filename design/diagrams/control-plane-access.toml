@@ -241,7 +241,7 @@ object = "oblig"
 right = "r"
 control = "the PEP verifies it before launching: verify_launch against the trust bundle, the deadline and issue span, the subject uid (NotMine), inputs, workspace and credentials, and the replay ledger (Replayed). TODAY received from the front end; PROPOSED out of band"
 evidence = "crates/maknae-launch-gate/src/gate.rs · crates/maknae-vault/src/launch_sig.rs"
-test = "bins/maknae-launch/src/ordered/tests.rs::a_helper_takes_orders_for_its_own_uid_alone · bins/maknae-tool-run/src/admit.rs::a_replayed_obligation_is_refused"
+test = "bins/maknae-launch/tests/serve.rs::an_accepted_launch_reports_its_exit_code"
 
 [[cell]]
 subject = "helper_p"
@@ -301,8 +301,9 @@ test = "bins/maknae-launch/src/podman/target.rs::the_status_file_is_placed_empty
 subject = "helper_a"
 object = "oblig"
 right = "r"
-control = "as the person's helper, at the agent's uid"
-evidence = "crates/maknae-launch-gate/src/gate.rs"
+control = "as the person's helper, at the agent's uid, on the kernel's order"
+evidence = "crates/maknae-launch-gate/src/gate.rs · crates/maknae-launch-gate/src/ordered.rs"
+test = "bins/maknae-launch/src/ordered/tests.rs::a_helper_takes_orders_for_its_own_uid_alone"
 
 [[cell]]
 subject = "helper_a"

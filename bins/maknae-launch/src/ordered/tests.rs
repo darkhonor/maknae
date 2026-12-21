@@ -373,3 +373,26 @@ async fn the_leaf_is_retired_whatever_the_work_returns() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_sigterm_or_sigint_ends_the_work_and_the_leaf_is_retired() {
+    use rustix::process::{getpid, kill_process, Signal};
+    for signal in [Signal::TERM, Signal::INT] {
+        let stop = stopped().unwrap();
+        let retired = std::sync::atomic::AtomicBool::new(false);
+        kill_process(getpid(), signal).unwrap();
+        let work = async {
+            Ok(tokio::select! {
+                () = std::future::pending::<()>() => "served",
+                () = stop => "stopped",
+            })
+        };
+        let retire = async { retired.store(true, std::sync::atomic::Ordering::SeqCst) };
+        let got = tokio::time::timeout(Duration::from_secs(5), then_retire(work, retire)).await;
+        assert_eq!(got, Ok(Ok("stopped")), "{signal:?}");
+        assert!(
+            retired.load(std::sync::atomic::Ordering::SeqCst),
+            "{signal:?}"
+        );
+    }
+}

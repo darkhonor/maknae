@@ -100,8 +100,10 @@ pub fn serve_from_systemd(
     let (trust_domain, tick) = (member.trust_domain, member.tick);
     runtime.block_on(async move {
         let client = client()?;
+        // An Option set or taken whole, so a holder that panicked leaves it valid.
         let supervising = Mutex::new(None);
         let served = async {
+            let stop = stopped().map_err(|e| format!("cannot take SIGTERM or SIGINT: {e}"))?;
             client.mint().await.map_err(|e| e.to_string())?;
             let supervisor = client.spawn_supervisor();
             *supervising.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -118,6 +120,7 @@ pub fn serve_from_systemd(
                     Ok(e) => format!("the member's Vault identity lapsed: {e}"),
                     Err(e) => format!("the member's Vault supervisor ended: {e}"),
                 },
+                () = stop => "stopped by SIGTERM or SIGINT".to_string(),
             })
         };
         let retired = async {
@@ -131,6 +134,19 @@ pub fn serve_from_systemd(
             let _ = client.shutdown().await;
         };
         then_retire(served, retired).await
+    })
+}
+
+/// Resolves at the first SIGTERM or SIGINT, both taken from the moment it is called.
+pub fn stopped() -> io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
     })
 }
 
