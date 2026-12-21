@@ -148,7 +148,7 @@ run "runner_mount_equal_to_egress_mount_refused" {
   variables {
     runner_approle_path = "maknae-egress-approle"
   }
-  expect_failures = [var.egress_approle_path]
+  expect_failures = [var.runner_approle_path]
 }
 
 run "egress_mount_equal_to_runner_mount_refused" {
@@ -156,7 +156,7 @@ run "egress_mount_equal_to_runner_mount_refused" {
   variables {
     egress_approle_path = "maknae-runner-approle"
   }
-  expect_failures = [var.egress_approle_path]
+  expect_failures = [var.runner_approle_path]
 }
 
 run "runner_mount_with_a_slash_refused" {

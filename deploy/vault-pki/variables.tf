@@ -234,13 +234,13 @@ variable "egress_approle_path" {
     error_message = "egress_approle_path must be 1-64 bytes of [A-Za-z0-9_-], the grammar minting.yaml accepts for vault.approle_mount."
   }
   validation {
-    condition     = var.egress_approle_path != var.approle_path && var.egress_approle_path != var.agent_approle_path && var.egress_approle_path != var.runner_approle_path
-    error_message = "egress_approle_path must differ from approle_path, agent_approle_path and runner_approle_path: egress, maknaed, agent and runner logins must not share a lease prefix."
+    condition     = var.egress_approle_path != var.approle_path && var.egress_approle_path != var.agent_approle_path
+    error_message = "egress_approle_path must differ from approle_path and agent_approle_path (runner_approle_path's own check covers the runner mount): egress, maknaed and agent logins must not share a lease prefix."
   }
 }
 
 variable "runner_approle_path" {
-  description = "AppRole auth mount for the tool runners. Must differ from approle_path (maknaed's), agent_approle_path and egress_approle_path (the latter's own check enforces it), and equal vault.runner_approle_path in maknae.yaml."
+  description = "AppRole auth mount for the tool runners. Must differ from approle_path (maknaed's), agent_approle_path and egress_approle_path, and equal vault.runner_approle_path in maknae.yaml."
   type        = string
   default     = "maknae-runner-approle"
 
@@ -249,8 +249,8 @@ variable "runner_approle_path" {
     error_message = "runner_approle_path must be 1-64 bytes of [A-Za-z0-9_-], a bare mount name."
   }
   validation {
-    condition     = var.runner_approle_path != var.approle_path && var.runner_approle_path != var.agent_approle_path
-    error_message = "runner_approle_path must differ from approle_path and agent_approle_path (egress_approle_path's own check covers the egress mount): runner, maknaed and agent logins must not share a lease prefix."
+    condition     = var.runner_approle_path != var.approle_path && var.runner_approle_path != var.agent_approle_path && var.runner_approle_path != var.egress_approle_path
+    error_message = "runner_approle_path must differ from approle_path, agent_approle_path and egress_approle_path: runner, maknaed, agent and egress logins must not share a lease prefix."
   }
 }
 

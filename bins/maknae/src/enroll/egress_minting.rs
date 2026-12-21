@@ -10,6 +10,7 @@ use super::artifact_write::{self, OwnerResolver};
 use super::secret_slot::{self, SecretSlot};
 use super::EnrollError;
 use maknae_config::MintingConfig;
+use maknae_io::program::Program;
 use maknae_io::{AnchorRequired, FileOwner, MaknaeSecret, Mode, StrategyPref, TargetRequired};
 use maknae_vault::Audience;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,8 @@ pub(crate) trait MintingOps {
     async fn mint(&self, mount: &str) -> Result<(MaknaeSecret, String), EnrollError>;
     async fn list_accessors(&self, mount: &str) -> Result<Vec<String>, EnrollError>;
     async fn destroy(&self, mount: &str, accessor: &str) -> Result<(), EnrollError>;
+    /// `false` when Vault has no such mount or role.
+    async fn role_exists(&self, mount: &str) -> Result<bool, EnrollError>;
     async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError>;
 }
 
@@ -125,6 +128,7 @@ impl MintingYaml {
         }
     }
 
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn mints(&self) -> bool {
         matches!(self, MintingYaml::Vault(c) if !c.github_apps.is_empty())
     }
@@ -208,23 +212,23 @@ impl MintingFiles<'_> {
     }
 
     pub(crate) fn custody_path(&self, member: Member) -> PathBuf {
-        match member {
-            Member::Egress => {
-                let r = row(member, self.egress_custody);
-                self.dir_of(member, self.egress_custody).join(leaf(&r))
-            }
-            Member::Runner(_) => self
-                .private
-                .join(leaf(&row(member, ContentKind::SealedRunnerSecretId))),
-        }
+        let kind = match member {
+            Member::Egress => self.egress_custody,
+            Member::Runner(_) => ContentKind::SealedRunnerSecretId,
+        };
+        self.login_dir(member, kind)
+            .0
+            .join(leaf(&row(member, kind)))
     }
 
-    fn dir_of(&self, member: Member, kind: ContentKind) -> &Path {
+    /// The directory a login file lives in, and the mode bits its anchor must not carry: the
+    /// Egress Daemon's role id and keychain pointer sit in `egress/`, everything else in `private/`.
+    fn login_dir(&self, member: Member, kind: ContentKind) -> (&PathBuf, u32) {
         match (member, kind) {
             (Member::Egress, ContentKind::MintRoleId | ContentKind::EgressSecretIdPointer) => {
-                &self.egress
+                (&self.egress, 0o022)
             }
-            _ => &self.private,
+            _ => (&self.private, 0o027),
         }
     }
 
@@ -297,7 +301,7 @@ impl MintingFiles<'_> {
             return Ok(false);
         };
         match anchor.remove(file, None) {
-            Ok(_) => Ok(true),
+            Ok(out) => Ok(out.value),
             Err(e) if is_not_found(&e) => Ok(false),
             Err(e) => Err(io_error(&dir.join(file), e)),
         }
@@ -312,25 +316,14 @@ impl MintingFiles<'_> {
         .map(drop)
     }
 
-    /// Removes the member's role id and credential; the egress files sit in the egress directory.
-    fn remove_login(&self, member: Member) -> Result<(), EnrollError> {
-        let (secret_kind, role_kind) = (
-            match member {
-                Member::Egress => self.egress_custody,
-                Member::Runner(_) => member.sealed_kind(),
-            },
-            member.role_id_kind(),
-        );
-        for kind in [secret_kind, role_kind] {
-            let (dir, mask) = match (member, kind) {
-                (Member::Egress, ContentKind::MintRoleId | ContentKind::EgressSecretIdPointer) => {
-                    (&self.egress, 0o022)
-                }
-                _ => (&self.private, 0o027),
-            };
-            self.remove_in(dir, mask, &leaf(&row(member, kind)))?;
+    /// Removes a runner's role id and credential; `true` when either existed.
+    fn remove_login(&self, member: Member) -> Result<bool, EnrollError> {
+        let mut removed = false;
+        for kind in [member.sealed_kind(), member.role_id_kind()] {
+            let (dir, mask) = self.login_dir(member, kind);
+            removed |= self.remove_in(dir, mask, &leaf(&row(member, kind)))?;
         }
-        Ok(())
+        Ok(removed)
     }
 
     fn write_state(&self, member: Member, state: &AgentState) -> Result<(), EnrollError> {
@@ -350,16 +343,13 @@ impl MintingFiles<'_> {
     fn write_role_id(&self, member: Member, role_id: &str) -> Result<(), EnrollError> {
         let kind = member.role_id_kind();
         let r = row(member, kind);
-        let (dir, mask, owner) = match member {
-            Member::Egress => (
-                &self.egress,
-                0o022,
-                FileOwner {
-                    uid: self.root.uid,
-                    gid: self.egress_group,
-                },
-            ),
-            Member::Runner(_) => (&self.private, 0o027, self.root),
+        let (dir, mask) = self.login_dir(member, kind);
+        let owner = match member {
+            Member::Egress => FileOwner {
+                uid: self.root.uid,
+                gid: self.egress_group,
+            },
+            Member::Runner(_) => self.root,
         };
         let path = dir.join(leaf(&r));
         self.existing(dir, mask)?
@@ -443,13 +433,30 @@ impl MintingFiles<'_> {
         match (member, &self.units) {
             (Member::Egress, Some(units)) => {
                 self.write_drop_in(units)?;
-                super::agent_unit::reload_and_try_restart(run, UNIT)
+                super::agent_unit::systemctl(run, &["daemon-reload"])?;
+                try_restart(run, UNIT)
             }
             (Member::Egress, None) => Ok(()),
-            (Member::Runner(_), _) => {
-                super::agent_unit::systemctl(run, &["try-restart", member.unit()])
-            }
+            (Member::Runner(_), _) => try_restart(run, member.unit()),
         }
+    }
+}
+
+const SYSTEMCTL_NO_SUCH_UNIT: i32 = 5;
+
+/// "Restart if running": a unit that is not installed is not running, so exit 5 is success.
+fn try_restart(run: &dyn Run, unit: &str) -> Result<(), EnrollError> {
+    let args = vec!["try-restart".to_string(), unit.to_string()];
+    match run.run(Program::Systemctl, &args) {
+        Ok(out) if out.ok || out.code == Some(SYSTEMCTL_NO_SUCH_UNIT) => Ok(()),
+        Ok(out) => Err(EnrollError::Command {
+            program: format!("{} try-restart {unit}", Program::Systemctl),
+            detail: out.stderr,
+        }),
+        Err(detail) => Err(EnrollError::Command {
+            program: format!("{} try-restart {unit}", Program::Systemctl),
+            detail,
+        }),
     }
 }
 
@@ -556,16 +563,22 @@ pub(crate) async fn enroll_member<O: MintingOps>(
     Ok(retiring.len())
 }
 
-/// Destroys every SecretID the member's state records, then removes its role id, credential and
-/// state. A destroy that fails stays recorded under `retiring` and the state file is kept.
-pub(crate) async fn withdraw_member<O: MintingOps>(
+/// Removes a runner's role id and credential, restarts its unit so it drops them, destroys every
+/// SecretID its state records, then removes the state. A destroy that fails stays recorded under
+/// `retiring` and the state file is kept, unless Vault no longer has the role or mount: those
+/// SecretIDs are gone with it.
+pub(crate) async fn withdraw_runner<O: MintingOps>(
     ops: &O,
     files: &MintingFiles<'_>,
-    member: Member,
+    run: &dyn Run,
+    audience: Audience,
 ) -> Result<usize, EnrollError> {
+    let member = Member::Runner(audience);
     let _slot = files.lock_slot()?;
     let prior = files.read_state(member)?;
-    files.remove_login(member)?;
+    if files.remove_login(member)? {
+        try_restart(run, member.unit())?;
+    }
     if prior.approle_mount.is_empty() {
         files.remove_state(member)?;
         return Ok(0);
@@ -592,7 +605,7 @@ pub(crate) async fn withdraw_member<O: MintingOps>(
         mount: &mount,
     };
     let (_, failures) = secret_slot::retire(&slot, retiring).await?;
-    if !failures.is_empty() {
+    if !failures.is_empty() && ops.role_exists(&mount).await? {
         return Err(EnrollError::MemberRetireFailed {
             member: member.label(),
             accessors: failures,
@@ -634,8 +647,7 @@ pub(crate) async fn enroll_all<O: MintingOps>(
     }
     for audience in [Audience::People, Audience::Agents] {
         if !runners.contains(&audience) {
-            let member = Member::Runner(audience);
-            withdraw_member(&ops(member), files, member).await?;
+            withdraw_runner(&ops(Member::Runner(audience)), files, run, audience).await?;
         }
     }
     Ok(done)
@@ -673,6 +685,14 @@ impl MintingOps for RealMintingOps<'_> {
             .client
             .destroy_accessor_if_present(mount, &self.member.role(), accessor)
             .await?)
+    }
+
+    async fn role_exists(&self, mount: &str) -> Result<bool, EnrollError> {
+        Ok(self
+            .client
+            .find_role_id(mount, &self.member.role())
+            .await?
+            .is_some())
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -751,6 +771,8 @@ mod tests {
         listed: Vec<String>,
         fail: HashSet<String>,
         minted: Cell<u32>,
+        role_gone: bool,
+        unit_missing: bool,
     }
 
     impl Fake {
@@ -797,6 +819,11 @@ mod tests {
             self.push(format!("destroy {mount} {accessor}"))
         }
 
+        async fn role_exists(&self, mount: &str) -> Result<bool, EnrollError> {
+            self.push(format!("role_exists {mount}"))?;
+            Ok(!self.role_gone)
+        }
+
         async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError> {
             self.push("seal".into())?;
             std::fs::write(custody, secret.expose().as_bytes()).unwrap();
@@ -818,6 +845,9 @@ mod tests {
         async fn destroy(&self, mount: &str, accessor: &str) -> Result<(), EnrollError> {
             (**self).destroy(mount, accessor).await
         }
+        async fn role_exists(&self, mount: &str) -> Result<bool, EnrollError> {
+            (**self).role_exists(mount).await
+        }
         async fn seal(&self, secret: &MaknaeSecret, custody: &Path) -> Result<(), EnrollError> {
             (**self).seal(secret, custody).await
         }
@@ -826,11 +856,18 @@ mod tests {
     impl Run for Fake {
         fn run(&self, program: Program, args: &[String]) -> Result<Ran, String> {
             let line = format!("{program} {}", args.join(" "));
-            let ok = !self.fail.contains(&line);
+            let missing = self.unit_missing && line.contains("try-restart");
+            let ok = !self.fail.contains(&line) && !missing;
             self.log.borrow_mut().push(line);
             Ok(Ran {
                 ok,
-                code: Some(if ok { 0 } else { 1 }),
+                code: Some(if ok {
+                    0
+                } else if missing {
+                    5
+                } else {
+                    1
+                }),
                 stdout: String::new(),
                 stderr: String::new(),
             })
@@ -1361,7 +1398,9 @@ mod tests {
             ..Fake::default()
         };
         runner(&h, &fake, AGENTS).await.unwrap();
-        let e = withdraw_member(&&fake, &h.files, AGENTS).await.unwrap_err();
+        let e = withdraw_runner(&&fake, &h.files, &fake, Audience::Agents)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&e, EnrollError::MemberRetireFailed { accessors, .. } if accessors == &strings(&["acc-new"])),
             "{e:?}"
@@ -1369,9 +1408,14 @@ mod tests {
         assert_eq!(h.read_state(AGENTS).retiring, strings(&["acc-new"]));
         assert!(!h.files.custody_path(AGENTS).exists());
         assert_eq!(
-            withdraw_member(&&Fake::default(), &h.files, AGENTS)
-                .await
-                .unwrap(),
+            withdraw_runner(
+                &&Fake::default(),
+                &h.files,
+                &Fake::default(),
+                Audience::Agents
+            )
+            .await
+            .unwrap(),
             1
         );
         assert!(!h.files.state_path(AGENTS).exists());
@@ -1381,25 +1425,72 @@ mod tests {
     async fn withdrawing_a_member_that_was_never_enrolled_changes_nothing() {
         let h = host("withdraw-none");
         let fake = Fake::default();
-        assert_eq!(withdraw_member(&&fake, &h.files, PEOPLE).await.unwrap(), 0);
+        assert_eq!(
+            withdraw_runner(&&fake, &h.files, &fake, Audience::People)
+                .await
+                .unwrap(),
+            0
+        );
         assert!(fake.log().is_empty());
     }
 
     #[tokio::test]
-    async fn withdrawing_the_egress_daemon_removes_its_role_id_and_credential() {
-        let h = host("withdraw-egress");
-        let fake = Fake::default();
-        egress(&h, &fake).await.unwrap();
+    async fn withdrawal_completes_once_vault_no_longer_has_the_role_or_mount() {
+        let h = host("withdraw-gone");
+        let fake = Fake {
+            fail: [format!("destroy {RUNNER_MOUNT} acc-new")].into(),
+            role_gone: true,
+            ..Fake::default()
+        };
+        runner(&h, &fake, AGENTS).await.unwrap();
         assert_eq!(
-            withdraw_member(&&fake, &h.files, Member::Egress)
+            withdraw_runner(&&fake, &h.files, &fake, Audience::Agents)
                 .await
                 .unwrap(),
             1
         );
-        for p in [h.role_id(), h.files.custody_path(Member::Egress), h.state()] {
-            assert!(!p.exists(), "{}", p.display());
-        }
-        assert!(fake.log().contains(&format!("destroy {MOUNT} acc-new")));
+        assert!(!h.files.state_path(AGENTS).exists());
+        assert!(fake.log().contains(&format!("role_exists {RUNNER_MOUNT}")));
+        assert_eq!(
+            withdraw_runner(&&fake, &h.files, &fake, Audience::Agents)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_runner_unit_is_restarted_and_a_missing_unit_is_not_an_error() {
+        let h = host("withdraw-restart");
+        let fake = Fake::default();
+        runner(&h, &fake, PEOPLE).await.unwrap();
+        let before = fake.log().len();
+        withdraw_runner(&&fake, &h.files, &fake, Audience::People)
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.log()[before],
+            "/usr/bin/systemctl try-restart maknae-tool-run.service"
+        );
+
+        let h = host("withdraw-no-unit");
+        let fake = Fake {
+            unit_missing: true,
+            ..Fake::default()
+        };
+        runner(&h, &fake, PEOPLE).await.unwrap();
+        egress(&h, &fake).await.unwrap();
+        withdraw_runner(&&fake, &h.files, &fake, Audience::People)
+            .await
+            .unwrap();
+
+        let h = host("restart-fails");
+        let fake = Fake {
+            fail: ["/usr/bin/systemctl try-restart maknae-tool-run.service".to_string()].into(),
+            ..Fake::default()
+        };
+        let e = runner(&h, &fake, PEOPLE).await.unwrap_err();
+        assert!(matches!(e, EnrollError::Command { .. }), "{e:?}");
     }
 
     #[tokio::test]
@@ -1442,7 +1533,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(e.to_string().contains("failed"), "{e}");
+        assert!(
+            matches!(&e, EnrollError::State(m) if m == &format!("mint {RUNNER_MOUNT} failed")),
+            "{e:?}"
+        );
         assert!(h.files.custody_path(Member::Egress).exists());
         assert!(!h.files.custody_path(AGENTS).exists());
         let minted = fake.log().iter().filter(|l| l.starts_with("mint ")).count();
