@@ -475,10 +475,9 @@ id = "stopped"
 from = "kernel"
 to = "agentd"
 kind = "reply"
-label = "on the next notice poll: Stop for the task; the step in flight is cut"
+label = "the stop rings the agent's control session; the notice poll it sends at once reads Stop for the task, and the step in flight is cut"
 status = "live"
 evidence = "ADR-0033 · crates/maknae-kernel/src/task.rs · crates/maknae-agent/src/task_driver.rs"
-test = "crates/maknae-kernel/tests/agent_daemon.rs::a_tasker_stop_cuts_the_agents_step_within_one_poll_interval"
 note = "The heartbeat reply still reports the stop, so an agent that missed every poll learns it there."
 
 [[step]]
