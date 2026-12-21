@@ -364,6 +364,8 @@ const DISCLOSABLE: &[&str] = &[
     "transport.prompt_max_bytes",
     "transport.handshake_timeout_ms",
     "transport.read_timeout_ms",
+    "transport.relay_max_launches",
+    "transport.relay_max_per_uid",
     "deployment.mode",
     "deployment.account_source",
     "board.enabled",

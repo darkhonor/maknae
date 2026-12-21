@@ -42,7 +42,7 @@ MANIFEST=ci/gates/config-disclosure-manifest.txt
 # per entry answers it: a dropped field, a dropped entry, or a field the
 # extractor cannot see all change a number a human must edit deliberately.
 SURFACE=(
-  "crates/maknae-config/src/transport.rs|TransportConfig|transport|6|config"
+  "crates/maknae-config/src/transport.rs|TransportConfig|transport|8|config"
   # The `egress` section (#240): the deputy's socket, the provider deadline and the reach deadline (#168).
   "crates/maknae-config/src/egress_cfg.rs|EgressConfig|egress|3|config"
   # The `proxy` section (#566): the socket maknae-proxy asks, and the listener a pull is sent to (#808).
@@ -455,6 +455,7 @@ PAYLOAD_DISPOSITIONS=(
   "BoardSeen|unit"   # #715: the caller's own seen mark was set; carries nothing
   "ToolPermitted|bytes"   # #771, #808: a tool.invoke Permit; the launch's own pull identity, released only on the Permit that minted it; the signed launch obligation rides Response.obligations
   "ToolPermittedProxy|bytes"   # #566, #808: the invocation's own proxy identity and pull identity, released only on the tool.invoke Permit that minted them
+  "RunStarted|bytes"   # #874: the caller's own launch's invocation id, 16 opaque random bytes, released only on the tool.invoke Permit that ordered it or the reattach that relays it
   "WebPermitted|bytes"   # #566: the call's own proxy identity, url and bounds, released only on the web.fetch or web.search Permit that minted the identity
 )
 payload_variants="$(awk '
