@@ -1208,3 +1208,89 @@ async fn a_relay_that_comes_after_its_wait_finds_no_ticket() {
         h.said()
     );
 }
+
+#[tokio::test]
+async fn a_reattach_to_an_outcome_in_memory_is_answered_held_and_takes_its_output() {
+    let h = harness(Options {
+        within: Duration::from_secs(4),
+        ..Options::default()
+    })
+    .await;
+    let ob = h.rig.signed(45, None);
+    let inv = invocation_of(&ob).unwrap();
+    let Launched {
+        mut order,
+        mut relay,
+        ..
+    } = h.launch(&ob).await;
+    output_of(&mut relay).await;
+    assert_eq!(reply(&mut order).await, RunDown::Exit(WireExit::Code(3)));
+    let mut k = h.reattach(inv, ticket(9)).await;
+    assert_eq!(
+        reply(&mut k).await,
+        RunDown::Held {
+            exit: WireExit::Code(3),
+            step: NotStartedStep::Other,
+            obligation: ob,
+        }
+    );
+    let mut again = h.attach(inv, ticket(9)).await;
+    let (out, _, _) = output_of(&mut again).await;
+    assert_eq!(out, b"sentinel-874-out");
+    drop((order, relay));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(h.on_disk(), 0, "the reattach still answers for it");
+    write_framed(&mut k, &RunUp::Delivered).await.unwrap();
+    h.until(|h| h.server.running_ids().is_empty()).await;
+    assert_eq!(h.on_disk(), 0);
+    assert!(h.held.held().is_empty());
+}
+
+#[tokio::test]
+async fn an_outcome_in_memory_whose_reattach_relay_never_comes_is_held() {
+    let h = harness(Options {
+        within: Duration::from_secs(2),
+        ..Options::default()
+    })
+    .await;
+    let ob = h.rig.signed(46, None);
+    let inv = invocation_of(&ob).unwrap();
+    let Launched {
+        mut order,
+        mut relay,
+        ..
+    } = h.launch(&ob).await;
+    output_of(&mut relay).await;
+    assert_eq!(reply(&mut order).await, RunDown::Exit(WireExit::Code(3)));
+    let asked = tokio::time::Instant::now();
+    let mut k = h.reattach(inv, ticket(10)).await;
+    assert!(matches!(reply(&mut k).await, RunDown::Held { .. }));
+    h.until(|h| h.held.held().contains(&inv)).await;
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "held when its relay's wait ended, not when every connection gave up: {:?}",
+        asked.elapsed()
+    );
+    write_framed(&mut k, &RunUp::Delivered).await.unwrap();
+    h.until(|h| h.held.held().is_empty()).await;
+    drop((order, relay));
+}
+
+#[tokio::test]
+async fn a_running_launch_whose_reattach_relay_never_comes_is_held() {
+    let h = harness(Options {
+        within: Duration::from_millis(500),
+        ..Options::default()
+    })
+    .await;
+    let release = h.released();
+    let ob = h.rig.signed(47, None);
+    let inv = invocation_of(&ob).unwrap();
+    drop(h.launch(&ob).await);
+    let mut k = h.reattach(inv, ticket(11)).await;
+    assert_eq!(reply(&mut k).await, RunDown::Running { obligation: ob });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    release.send(()).unwrap();
+    assert_eq!(reply(&mut k).await, RunDown::Exit(WireExit::Code(3)));
+    h.until(|h| h.held.held().contains(&inv)).await;
+}

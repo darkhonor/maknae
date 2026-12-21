@@ -749,9 +749,7 @@ fn options(args: &[OsString]) -> Vec<(String, Option<String>)> {
             }
         }
         match flag.split_once('=') {
-            Some((name, value)) if name.starts_with("--") => {
-                out.push((name.to_owned(), Some(value.to_owned())));
-            }
+            Some((name, value)) => out.push((name.to_owned(), Some(value.to_owned()))),
             _ if VALUED.contains(&flag.as_str()) => {
                 let value = flags.next();
                 out.push((flag, value));
@@ -1834,6 +1832,25 @@ mod tests {
             );
         }
         assert_eq!(hardened_but(&["-u", "1000:1000"]), Ok(()));
+        let labelled = |labels: &[&str]| {
+            let mut user = vec!["--user=1000:1000"];
+            user.extend(labels);
+            hardened_but(&user)
+        };
+        assert_eq!(labelled(&[TOOL_LABEL]), Ok(()));
+        assert_eq!(
+            labelled(&[
+                TOOL_LABEL,
+                "--security-opt=label=user:staff_u",
+                "--security-opt",
+                "label=role:staff_r",
+                "--security-opt=label=level:s0:c1,c2",
+            ]),
+            Ok(())
+        );
+        for bare in ["label=user:", "label=role:", "label=level:", "label=type:"] {
+            assert!(labelled(&["--security-opt", bare]).is_err(), "{bare}");
+        }
         assert_eq!(
             hardened_but(&["--user=1000:1000", "--privileged=false"]),
             Ok(())
