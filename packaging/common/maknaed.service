@@ -41,6 +41,9 @@ ExecReload=/usr/bin/kill -HUP $MAINPID
 # DEFAULTS the same chain is 5 + 5 + 1 + 336 + 1 + 5 + 60 + 3 + 1 = 417 s, and a stop with
 # nothing in flight exits in milliseconds.
 TimeoutStopSec=902
+# #874: a ToolRun's credentials are locked in RAM until the runner takes them, at most
+# relay_max_launches (32 by default) at once, each at most 18 values of two 64 KiB pages.
+LimitMEMLOCK=80M
 # systemd (root) TPM-decrypts the sealed SecretID into $CREDENTIALS_DIRECTORY
 # (0400, _maknae-only, memory-backed).
 LoadCredentialEncrypted=maknaed-secret-id:/etc/maknae/private/maknaed-secret-id.cred

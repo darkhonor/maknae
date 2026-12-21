@@ -79,6 +79,11 @@ files = [
   "crates/maknae-kernel/src/component_socket.rs",
   # #772: the signed launches a report binds to; a wrong arm binds a report to the wrong uid.
   "crates/maknae-kernel/src/launch_ledger.rs",
+  # #874: the ordered launch and its reattach; a wrong arm relays one uid's held output to another
+  # or orders a launch the caller's front end carried an identity for.
+  "crates/maknae-kernel/src/launch_order.rs",
+  # #874: the relay budget and the bounded relay; a wrong arm lets one uid take every relay.
+  "crates/maknae-kernel/src/relay.rs",
   # #767: a tool turn's launch meta, bound to the ledger; a wrong arm records one uid's launch
   # result against another's, or sends the meta on to the deputy.
   "crates/maknae-kernel/src/launch_meta.rs",
@@ -1177,6 +1182,14 @@ why = "#771: the launch helper's test stand-in, compiled only under cfg(test) or
 [[t3]]
 path = "crates/maknae-launch-gate/src/ordered/tests.rs"
 why = "#874: the order server's unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/launch_order/tests.rs"
+why = "#874: the ordered launch's unit tests, a #[cfg(test)] module in its own file; report-only test code"
+
+[[t3]]
+path = "crates/maknae-kernel/src/relay/tests.rs"
+why = "#874: the relay's unit tests, a #[cfg(test)] module in its own file; report-only test code"
 
 [[t3]]
 path = "crates/maknae-launch-gate/src/suite.rs"

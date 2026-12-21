@@ -587,6 +587,18 @@ impl Fixture {
     pub fn launches(&self) -> Arc<maknae_kernel::launch_ledger::LaunchLedger> {
         Arc::clone(&self.daemon.launches)
     }
+    pub fn with_launching(mut self, launching: maknae_kernel::launch_order::Launching) -> Self {
+        self.daemon.launching = launching;
+        self
+    }
+    pub fn with_runtime_mode(self, mode: maknae_config::RuntimeMode) -> Self {
+        let file = maknae_config::LaunchFile {
+            mode,
+            ..maknae_config::LaunchFile::default()
+        };
+        *self.daemon.pulls.launch.write().unwrap() = Arc::new(file);
+        self
+    }
     pub fn with_signer(mut self, signer: Arc<dyn maknae_kernel::TaskSigner>) -> Self {
         self.signer = Some(signer);
         self
@@ -854,7 +866,7 @@ impl Fixture {
         )
     }
     #[allow(clippy::too_many_arguments)]
-    fn start_in<P>(
+    pub fn start_in<P>(
         &self,
         session: Arc<maknae_kernel::SessionRecord>,
         authz: Arc<P>,

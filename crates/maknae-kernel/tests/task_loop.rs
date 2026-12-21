@@ -274,6 +274,7 @@ fn world_under(
         web: None,
         pulls: maknae_kernel::AgentAdmission::none().pulls,
         launches: std::sync::Arc::default(),
+        launching: Default::default(),
     };
     let mut cfg = maknae_config::transport_from_section(None).unwrap();
     cfg.prompt_max_bytes = maknae_config::PROMPT_MAX_BYTES_FLOOR;
@@ -586,6 +587,7 @@ impl World {
                 web: None,
                 pulls: maknae_kernel::AgentAdmission::none().pulls,
                 launches: std::sync::Arc::default(),
+                launching: Default::default(),
             },
             clock: self.clock.clone(),
             blobs: self.blobs.clone(),

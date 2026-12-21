@@ -1,0 +1,503 @@
+//! A stand-in rootful runner on the order protocol (#874), over the test PKI: it records what
+//! the kernel sends it and answers as its script says.
+#![allow(dead_code)]
+
+use maknae_crypto::rcgen;
+use maknae_io::credential::LaunchCredentials;
+use maknae_kernel::launch_order::{BoxFuture, LaunchError, MemberDial};
+use maknae_proto::launch_wire::{
+    decode_frame, encode_frame, frame_len, Framed, LaunchInputsWire, LaunchRefusalCode, WireExit,
+};
+use maknae_proto::run_order::{
+    NotStartedStep, RelayAttach, RelayTicket, RunDown, RunOrder, RunOutput, RunUp,
+};
+use maknae_proto::{InvocationId, WireObligation};
+use maknae_vault::test_pki::TestCa;
+use maknae_vault::{
+    Audience, AuthenticatedStream, ControlTrust, Plane, PlaneConnector, PlaneListener, SanRule,
+    ServerIdentity,
+};
+use std::collections::BTreeMap;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot, watch};
+
+pub const TD: &str = maknae_vault::test_pki::TRUST_DOMAIN;
+const WITHIN: Duration = Duration::from_secs(5);
+
+pub async fn read_framed<T: Framed, R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<T> {
+    let mut prefix = [0u8; 4];
+    r.read_exact(&mut prefix).await?;
+    let len = frame_len::<T>(prefix).map_err(std::io::Error::other)?;
+    let mut frame = vec![0u8; 4 + len];
+    frame[..4].copy_from_slice(&prefix);
+    r.read_exact(&mut frame[4..]).await?;
+    decode_frame::<T>(&frame).map_err(std::io::Error::other)
+}
+
+pub async fn write_framed<T: Framed, W: AsyncWrite + Unpin>(
+    w: &mut W,
+    v: &T,
+) -> std::io::Result<()> {
+    let frame = encode_frame(v).map_err(std::io::Error::other)?;
+    w.write_all(&frame).await?;
+    w.flush().await
+}
+
+/// What the runner does with an order.
+pub struct Script {
+    pub refuse: Option<LaunchRefusalCode>,
+    pub output: Vec<RunOutput>,
+    pub skip_end: bool,
+    pub exit: WireExit,
+    /// The launch runs until this reads `true`, a `Stop`, or for ever when `None` is not given.
+    pub release: Option<watch::Receiver<bool>>,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Script {
+            refuse: None,
+            output: Vec::new(),
+            skip_end: false,
+            exit: WireExit::Code(0),
+            release: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Up {
+    Stop(InvocationId),
+    Delivered(InvocationId),
+    Closed(InvocationId),
+}
+
+#[derive(Default)]
+pub struct Seen {
+    pub orders: Vec<RunOrder>,
+    pub workspaces: Vec<Option<(u64, u64)>>,
+    pub credentials: Vec<LaunchCredentials>,
+    pub stdin: Vec<Option<Vec<u8>>>,
+    pub ups: Vec<Up>,
+    pub reattaches: Vec<InvocationId>,
+    pub bad_tickets: usize,
+}
+
+struct Held {
+    obligation: WireObligation,
+    exit: WireExit,
+    output: Vec<RunOutput>,
+}
+
+#[derive(Default)]
+struct Shared {
+    seen: Mutex<Seen>,
+    tickets: Mutex<BTreeMap<InvocationId, (RelayTicket, oneshot::Sender<UnixStream>)>>,
+    held: Mutex<BTreeMap<InvocationId, Held>>,
+    script: Mutex<Script>,
+    written: AtomicUsize,
+}
+
+pub struct Runner {
+    _dir: tempfile::TempDir,
+    pub order_path: PathBuf,
+    pub relay_path: PathBuf,
+    shared: Arc<Shared>,
+    trust: Arc<ControlTrust>,
+    kernel: (
+        Vec<maknae_crypto::rustls::pki_types::CertificateDer<'static>>,
+        Vec<u8>,
+    ),
+    serving: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        for task in &self.serving {
+            task.abort();
+        }
+    }
+}
+
+impl Runner {
+    pub fn start(ca: &TestCa, script: Script) -> Runner {
+        maknae_crypto::init().unwrap();
+        let int = ca.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
+        let trust = ControlTrust::from_pin(&ca.pin_over(&int)).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let order_path = dir.path().join("run.sock");
+        let relay_path = dir.path().join("relay.sock");
+        let (chain, key) = int.leaf_der(
+            &Plane::Runner(Audience::People).uri_san(TD),
+            &rcgen::PKCS_ML_DSA_87,
+        );
+        let fd = OwnedFd::from(std::os::unix::net::UnixListener::bind(&order_path).unwrap());
+        let listener = PlaneListener::control_from_inherited(
+            fd,
+            ServerIdentity::from_leaf_for_test(chain, key),
+            Arc::clone(&trust),
+            SanRule::for_plane(Plane::Kernel, TD),
+        )
+        .unwrap();
+        let shared = Arc::new(Shared {
+            script: Mutex::new(script),
+            ..Shared::default()
+        });
+        let relays = UnixListener::bind(&relay_path).unwrap();
+        let serving = vec![
+            tokio::spawn(serve_orders(listener, Arc::clone(&shared))),
+            tokio::spawn(serve_relays(relays, Arc::clone(&shared))),
+        ];
+        let kernel = int.leaf_der(&Plane::Kernel.uri_san(TD), &rcgen::PKCS_ML_DSA_87);
+        Runner {
+            _dir: dir,
+            order_path,
+            relay_path,
+            shared,
+            trust,
+            kernel,
+            serving,
+        }
+    }
+
+    pub fn dial(&self) -> Arc<dyn MemberDial> {
+        Arc::new(TestDial {
+            order: self.order_path.clone(),
+            relay: self.relay_path.clone(),
+            trust: Arc::clone(&self.trust),
+            chain: self.kernel.0.clone(),
+            key: self.kernel.1.clone(),
+        })
+    }
+
+    pub fn seen<T>(&self, read: impl FnOnce(&Seen) -> T) -> T {
+        read(&self.shared.seen.lock().unwrap())
+    }
+
+    pub fn script(&self, edit: impl FnOnce(&mut Script)) {
+        edit(&mut self.shared.script.lock().unwrap());
+    }
+
+    pub fn written(&self) -> usize {
+        self.shared.written.load(Ordering::SeqCst)
+    }
+
+    /// Holds an outcome as though its launch had ended with no kernel attending.
+    pub fn hold(&self, invocation: InvocationId, obligation: WireObligation, exit: WireExit) {
+        let held = Held {
+            obligation,
+            exit,
+            output: Vec::new(),
+        };
+        self.shared.held.lock().unwrap().insert(invocation, held);
+    }
+
+    pub fn held(&self) -> Vec<InvocationId> {
+        self.shared.held.lock().unwrap().keys().copied().collect()
+    }
+
+    /// Waits until `holds` reads `true` of what the runner has seen.
+    pub async fn until(&self, holds: impl Fn(&Seen) -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !self.seen(&holds) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the runner reached the awaited state");
+    }
+}
+
+struct TestDial {
+    order: PathBuf,
+    relay: PathBuf,
+    trust: Arc<ControlTrust>,
+    chain: Vec<maknae_crypto::rustls::pki_types::CertificateDer<'static>>,
+    key: Vec<u8>,
+}
+
+impl MemberDial for TestDial {
+    fn order(&self) -> BoxFuture<'_, Result<AuthenticatedStream, LaunchError>> {
+        Box::pin(async move {
+            PlaneConnector::connect_control_as_for_test(
+                &self.order,
+                self.chain.clone(),
+                self.key.clone(),
+                &self.trust,
+                SanRule::for_plane(Plane::Runner(Audience::People), TD),
+            )
+            .await
+            .map_err(|e| LaunchError::Dial(e.to_string()))
+        })
+    }
+
+    fn relay(&self) -> BoxFuture<'_, Result<UnixStream, LaunchError>> {
+        Box::pin(async move {
+            UnixStream::connect(&self.relay)
+                .await
+                .map_err(|e| LaunchError::Dial(e.to_string()))
+        })
+    }
+}
+
+async fn serve_orders(listener: PlaneListener, shared: Arc<Shared>) {
+    let listener = Arc::new(listener);
+    loop {
+        let Ok((raw, creds)) = listener.accept_raw().await else {
+            continue;
+        };
+        let (listener, shared) = (Arc::clone(&listener), Arc::clone(&shared));
+        tokio::spawn(async move {
+            if let Ok(stream) = listener.finish_handshake(raw, creds, WITHIN).await {
+                order(stream, shared).await;
+            }
+        });
+    }
+}
+
+async fn serve_relays(listener: UnixListener, shared: Arc<Shared>) {
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let Ok(attach) = read_framed::<RelayAttach, _>(&mut stream).await else {
+                return;
+            };
+            let pending = shared.tickets.lock().unwrap().remove(&attach.invocation);
+            match pending {
+                Some((ticket, deliver)) if ticket.matches(&attach.ticket) => {
+                    let _ = deliver.send(stream);
+                }
+                _ => shared.seen.lock().unwrap().bad_tickets += 1,
+            }
+        });
+    }
+}
+
+fn expect(
+    shared: &Shared,
+    invocation: InvocationId,
+    ticket: RelayTicket,
+) -> oneshot::Receiver<UnixStream> {
+    let (deliver, relay) = oneshot::channel();
+    shared
+        .tickets
+        .lock()
+        .unwrap()
+        .insert(invocation, (ticket, deliver));
+    relay
+}
+
+async fn send_output(shared: &Shared, relay: &mut UnixStream, output: &[RunOutput], end: bool) {
+    for frame in output {
+        if write_framed(relay, frame).await.is_err() {
+            return;
+        }
+        shared.written.fetch_add(1, Ordering::SeqCst);
+    }
+    if end {
+        let _ = write_framed(relay, &RunOutput::End { cut: false }).await;
+    }
+}
+
+fn ups_of(reader: tokio::io::ReadHalf<AuthenticatedStream>) -> mpsc::Receiver<RunUp> {
+    let (ups, up) = mpsc::channel(8);
+    tokio::spawn(async move {
+        let mut reader = reader;
+        while let Ok(frame) = read_framed::<RunUp, _>(&mut reader).await {
+            if ups.send(frame).await.is_err() {
+                return;
+            }
+        }
+    });
+    up
+}
+
+async fn delivered(
+    shared: &Shared,
+    up: &mut mpsc::Receiver<RunUp>,
+    invocation: InvocationId,
+) -> bool {
+    let wait = async {
+        loop {
+            match up.recv().await {
+                Some(RunUp::Delivered) => return true,
+                Some(RunUp::Stop) => shared.seen.lock().unwrap().ups.push(Up::Stop(invocation)),
+                Some(_) | None => return false,
+            }
+        }
+    };
+    let got = tokio::time::timeout(WITHIN, wait).await == Ok(true);
+    if got {
+        shared
+            .seen
+            .lock()
+            .unwrap()
+            .ups
+            .push(Up::Delivered(invocation));
+    }
+    got
+}
+
+async fn order(mut stream: AuthenticatedStream, shared: Arc<Shared>) {
+    let Ok(first) = read_framed::<RunUp, _>(&mut stream).await else {
+        return;
+    };
+    let workspace = stream.delegated().take();
+    match first {
+        RunUp::Order(order) => fresh(stream, shared, order, workspace).await,
+        RunUp::Reattach { invocation, ticket } => {
+            reattach(stream, shared, invocation, ticket).await
+        }
+        RunUp::Delivered | RunUp::Stop => {}
+    }
+}
+
+async fn fresh(
+    mut stream: AuthenticatedStream,
+    shared: Arc<Shared>,
+    order: RunOrder,
+    workspace: Option<OwnedFd>,
+) {
+    let invocation = order.invocation;
+    let relay = expect(&shared, invocation, order.ticket.clone());
+    let identity = workspace.map(|fd| {
+        let meta = std::fs::File::from(fd).metadata().unwrap();
+        (meta.dev(), meta.ino())
+    });
+    let obligation = order.obligation.clone();
+    {
+        let mut seen = shared.seen.lock().unwrap();
+        seen.orders.push(order);
+        seen.workspaces.push(identity);
+    }
+    let Ok(Ok(mut relay)) = tokio::time::timeout(WITHIN, relay).await else {
+        return;
+    };
+    let Ok(credentials) = maknae_launch_gate::credential_frame::read_credentials(&mut relay).await
+    else {
+        return;
+    };
+    let Ok(inputs) = read_framed::<LaunchInputsWire, _>(&mut relay).await else {
+        return;
+    };
+    {
+        let mut seen = shared.seen.lock().unwrap();
+        seen.credentials.push(credentials);
+        seen.stdin.push(inputs.stdin.map(|b| b.0.to_vec()));
+    }
+    let (refuse, release, output, skip_end, exit) = {
+        let script = shared.script.lock().unwrap();
+        (
+            script.refuse,
+            script.release.clone(),
+            script.output.clone(),
+            script.skip_end,
+            script.exit,
+        )
+    };
+    if let Some(code) = refuse {
+        let _ = write_framed(&mut stream, &RunDown::Refused(code)).await;
+        return;
+    }
+    if write_framed(&mut stream, &RunDown::Accepted).await.is_err() {
+        return;
+    }
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut up = ups_of(reader);
+    let mut release = release;
+    let mut attended = true;
+    let exit = loop {
+        let released = async {
+            match release.as_mut() {
+                None => (),
+                Some(r) => {
+                    if r.wait_for(|go| *go).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            () = released => break exit,
+            frame = up.recv(), if attended => match frame {
+                Some(RunUp::Stop) => {
+                    shared.seen.lock().unwrap().ups.push(Up::Stop(invocation));
+                    break WireExit::Stopped;
+                }
+                Some(_) => {}
+                None => {
+                    shared.seen.lock().unwrap().ups.push(Up::Closed(invocation));
+                    attended = false;
+                }
+            },
+        }
+    };
+    if !attended {
+        shared.held.lock().unwrap().insert(
+            invocation,
+            Held {
+                obligation,
+                exit,
+                output,
+            },
+        );
+        return;
+    }
+    send_output(&shared, &mut relay, &output, !skip_end).await;
+    drop(relay);
+    if write_framed(&mut writer, &RunDown::Exit(exit))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    delivered(&shared, &mut up, invocation).await;
+}
+
+async fn reattach(
+    mut stream: AuthenticatedStream,
+    shared: Arc<Shared>,
+    invocation: InvocationId,
+    ticket: RelayTicket,
+) {
+    shared.seen.lock().unwrap().reattaches.push(invocation);
+    let held = shared
+        .held
+        .lock()
+        .unwrap()
+        .get(&invocation)
+        .map(|h| (h.obligation.clone(), h.exit, h.output.clone()));
+    let Some((obligation, exit, output)) = held else {
+        let _ = write_framed(&mut stream, &RunDown::Unknown).await;
+        return;
+    };
+    let reply = RunDown::Held {
+        exit,
+        step: NotStartedStep::Other,
+        obligation,
+    };
+    let relay = expect(&shared, invocation, ticket);
+    if write_framed(&mut stream, &reply).await.is_err() {
+        return;
+    }
+    let (reader, _writer) = tokio::io::split(stream);
+    let mut up = ups_of(reader);
+    let Ok(Ok(mut relay)) = tokio::time::timeout(WITHIN, relay).await else {
+        shared.tickets.lock().unwrap().remove(&invocation);
+        return;
+    };
+    send_output(&shared, &mut relay, &output, true).await;
+    if delivered(&shared, &mut up, invocation).await {
+        shared.held.lock().unwrap().remove(&invocation);
+    }
+}

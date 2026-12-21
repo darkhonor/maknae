@@ -1,0 +1,536 @@
+use super::*;
+use crate::enrollment::FixedEnrollment;
+use maknae_proto::launch_wire::OutputStream;
+use maknae_proto::run_order::RunOutput;
+use maknae_proto::Bytes;
+use std::collections::BTreeMap;
+use std::time::SystemTime;
+
+const ID: InvocationId = InvocationId([0x87; 16]);
+
+/// The runner's ends of one session: its order connection and its relay.
+struct Far {
+    order: UnixStream,
+    relay: UnixStream,
+}
+
+fn session() -> (OrderSession, Far) {
+    let (order, far_order) = UnixStream::pair().unwrap();
+    let (relay, far_relay) = UnixStream::pair().unwrap();
+    let session = OrderSession {
+        order: Box::new(order),
+        relay: Some(relay),
+        invocation: ID,
+        ticket: RelayTicket::new([7; RELAY_TICKET_LEN]),
+        dial: None,
+        answer: None,
+    };
+    (
+        session,
+        Far {
+            order: far_order,
+            relay: far_relay,
+        },
+    )
+}
+
+fn quiet() -> watch::Receiver<bool> {
+    watch::channel(false).1
+}
+
+fn far_future() -> SystemTime {
+    SystemTime::now() + Duration::from_secs(3600)
+}
+
+fn unwatched() -> Watch {
+    Watch {
+        task: None,
+        deadline: far_future(),
+        kernel: quiet(),
+    }
+}
+
+fn chunk(text: &[u8]) -> RunOutput {
+    RunOutput::Chunk {
+        stream: OutputStream::Stdout,
+        bytes: Bytes::new(Zeroizing::new(text.to_vec())),
+    }
+}
+
+use maknae_io::Zeroizing;
+
+/// The next frame the runner reads on its order connection, or `None` at its close.
+async fn next_up(far: &mut UnixStream) -> Option<RunUp> {
+    tokio::time::timeout(Duration::from_secs(2), read_framed::<RunUp, _>(far))
+        .await
+        .expect("the kernel writes or closes within the bound")
+        .ok()
+}
+
+async fn front_frames(front: &mut tokio::io::DuplexStream) -> (Vec<RunOutput>, RunDown) {
+    let mut output = Vec::new();
+    loop {
+        let frame = read_framed::<RunOutput, _>(front).await.unwrap();
+        let end = matches!(frame, RunOutput::End { .. });
+        output.push(frame);
+        if end {
+            break;
+        }
+    }
+    (output, read_framed::<RunDown, _>(front).await.unwrap())
+}
+
+#[tokio::test]
+async fn an_ended_relay_and_a_received_exit_are_delivered() {
+    let (mut session, mut far) = session();
+    let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+    let relaying = tokio::spawn(async move {
+        let finished = relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await;
+        (finished, kernel_front)
+    });
+    write_framed(&mut far.relay, &chunk(b"sentinel-874-out"))
+        .await
+        .unwrap();
+    write_framed(&mut far.relay, &RunOutput::End { cut: false })
+        .await
+        .unwrap();
+    write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(3)))
+        .await
+        .unwrap();
+    let (output, exit) = front_frames(&mut front).await;
+    assert_eq!(
+        output,
+        vec![chunk(b"sentinel-874-out"), RunOutput::End { cut: false }]
+    );
+    assert_eq!(exit, RunDown::Exit(WireExit::Code(3)));
+    assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
+    assert_eq!(relaying.await.unwrap().0, Finished::Delivered);
+}
+
+#[tokio::test]
+async fn without_the_relays_end_nothing_is_delivered() {
+    let (mut session, mut far) = session();
+    let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+    let relaying = tokio::spawn(async move {
+        relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
+    });
+    write_framed(&mut far.relay, &chunk(b"partial"))
+        .await
+        .unwrap();
+    drop(far.relay);
+    write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
+        .await
+        .unwrap();
+    assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+    assert_eq!(next_up(&mut far.order).await, None);
+}
+
+#[tokio::test]
+async fn an_exit_the_front_end_never_received_is_not_delivered() {
+    let (mut session, mut far) = session();
+    let (front, mut kernel_front) = tokio::io::duplex(1 << 20);
+    let relaying = tokio::spawn(async move {
+        relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
+    });
+    write_framed(&mut far.relay, &RunOutput::End { cut: false })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(front);
+    write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(0)))
+        .await
+        .unwrap();
+    assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+    let mut ups = Vec::new();
+    while let Some(up) = next_up(&mut far.order).await {
+        ups.push(up);
+    }
+    assert!(!ups.contains(&RunUp::Delivered), "{ups:?}");
+}
+
+#[tokio::test]
+async fn a_held_launchs_known_exit_is_answered_without_reading_one() {
+    let (mut session, mut far) = session();
+    let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+    let known = held_exit(WireExit::Code(9), NotStartedStep::Other);
+    let relaying = tokio::spawn(async move {
+        relay_launch(
+            &mut kernel_front,
+            &mut session,
+            Some(known),
+            unwatched(),
+            None,
+        )
+        .await
+    });
+    write_framed(&mut far.relay, &RunOutput::End { cut: true })
+        .await
+        .unwrap();
+    let (_, exit) = front_frames(&mut front).await;
+    assert_eq!(exit, RunDown::Exit(WireExit::Code(9)));
+    assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
+    assert_eq!(relaying.await.unwrap(), Finished::Delivered);
+}
+
+#[test]
+fn a_held_launch_that_never_started_answers_not_started() {
+    let step = NotStartedStep::Confine;
+    let code = LaunchRefusalCode::Image;
+    assert_eq!(
+        held_exit(WireExit::NotStarted { code }, step),
+        RunDown::NotStarted { code, step }
+    );
+    assert_eq!(
+        held_exit(WireExit::Stopped, step),
+        RunDown::Exit(WireExit::Stopped)
+    );
+}
+
+#[tokio::test]
+async fn a_closed_front_end_stops_the_ordered_launch() {
+    let (mut session, mut far) = session();
+    let (front, mut kernel_front) = tokio::io::duplex(1 << 20);
+    let relaying = tokio::spawn(async move {
+        relay_launch(&mut kernel_front, &mut session, None, unwatched(), None).await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(front);
+    assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+    write_framed(&mut far.relay, &RunOutput::End { cut: false })
+        .await
+        .unwrap();
+    write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
+        .await
+        .unwrap();
+    assert_eq!(relaying.await.unwrap(), Finished::Undelivered);
+    assert_eq!(
+        next_up(&mut far.order).await,
+        None,
+        "one Stop, no Delivered"
+    );
+}
+
+#[tokio::test]
+async fn a_task_stop_stops_the_ordered_launch() {
+    let tasks = Arc::new(TaskStore::new());
+    let cited = crate::test_fixtures::cited_task_in(&tasks, "hobi", 2001, Vec::new());
+    let id = cited.signed.task.task_id;
+    let (mut session, mut far) = session();
+    let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+    let watch = Watch {
+        task: Some((Arc::clone(&tasks), cited)),
+        deadline: far_future(),
+        kernel: quiet(),
+    };
+    let relaying = tokio::spawn(async move {
+        relay_launch(&mut kernel_front, &mut session, None, watch, None).await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let closed = tasks.publish_report(
+        &id,
+        maknae_proto::SecretText::new(String::new()),
+        Some(maknae_proto::TaskClose::Stopped),
+    );
+    assert!(closed.is_ok(), "{closed:?}");
+    let stopped = tokio::time::timeout(
+        Duration::from_millis(500),
+        read_framed::<RunUp, _>(&mut far.order),
+    )
+    .await;
+    assert!(matches!(stopped, Ok(Ok(RunUp::Stop))), "{stopped:?}");
+    write_framed(&mut far.relay, &RunOutput::End { cut: false })
+        .await
+        .unwrap();
+    write_framed(&mut far.order, &RunDown::Exit(WireExit::Stopped))
+        .await
+        .unwrap();
+    let (_, exit) = front_frames(&mut front).await;
+    assert_eq!(exit, RunDown::Exit(WireExit::Stopped));
+    assert_eq!(next_up(&mut far.order).await, Some(RunUp::Delivered));
+    assert_eq!(relaying.await.unwrap(), Finished::Delivered);
+}
+
+#[tokio::test]
+async fn a_launch_past_its_deadline_is_stopped() {
+    let (mut session, mut far) = session();
+    let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+    let watch = Watch {
+        task: None,
+        deadline: SystemTime::now() + Duration::from_millis(100),
+        kernel: quiet(),
+    };
+    let _relaying = tokio::spawn(async move {
+        relay_launch(&mut kernel_front, &mut session, None, watch, None).await
+    });
+    assert_eq!(next_up(&mut far.order).await, Some(RunUp::Stop));
+}
+
+#[tokio::test]
+async fn a_stopping_kernel_closes_the_order_connection_without_stop() {
+    let (mut session, mut far) = session();
+    let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+    let (stop, kernel) = watch::channel(false);
+    let watch = Watch {
+        task: None,
+        deadline: far_future(),
+        kernel,
+    };
+    let relaying = tokio::spawn(async move {
+        let finished = relay_launch(&mut kernel_front, &mut session, None, watch, None).await;
+        drop(session);
+        finished
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop.send_replace(true);
+    assert_eq!(relaying.await.unwrap(), Finished::KernelStopping);
+    assert_eq!(next_up(&mut far.order).await, None);
+}
+
+#[tokio::test]
+async fn a_dropped_kernel_watch_never_stops_the_relay() {
+    let (mut session, mut far) = session();
+    let (mut front, mut kernel_front) = tokio::io::duplex(1 << 20);
+    let watch = Watch {
+        task: None,
+        deadline: far_future(),
+        kernel: quiet(),
+    };
+    let relaying = tokio::spawn(async move {
+        relay_launch(&mut kernel_front, &mut session, None, watch, None).await
+    });
+    write_framed(&mut far.relay, &RunOutput::End { cut: false })
+        .await
+        .unwrap();
+    write_framed(&mut far.order, &RunDown::Exit(WireExit::Code(1)))
+        .await
+        .unwrap();
+    let (_, exit) = front_frames(&mut front).await;
+    assert_eq!(exit, RunDown::Exit(WireExit::Code(1)));
+    assert_eq!(relaying.await.unwrap(), Finished::Delivered);
+}
+
+#[tokio::test]
+async fn the_relay_holds_its_budget_place_until_it_ends() {
+    let budget = RelayBudget::new(1, 1);
+    let hold = budget.take(5).unwrap();
+    let (mut session, far) = session();
+    let (_front, mut kernel_front) = tokio::io::duplex(1 << 20);
+    let relaying = tokio::spawn(async move {
+        relay_launch(
+            &mut kernel_front,
+            &mut session,
+            None,
+            unwatched(),
+            Some(hold),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(budget.take(6).is_err());
+    drop(far.relay);
+    relaying.await.unwrap();
+    drop(far.order);
+    assert!(budget.take(6).is_ok());
+}
+
+fn signed(uid: i64) -> WireObligation {
+    let mut params = BTreeMap::new();
+    params.insert(SUBJECT_UID.to_owned(), WireAttr::Int(uid));
+    params.insert(
+        key::ENTRY.to_owned(),
+        WireAttr::Str("sentinel-874-entry".into()),
+    );
+    params.insert(key::PROGRAM.to_owned(), WireAttr::Str("cargo".into()));
+    params.insert(key::MODE.to_owned(), WireAttr::Str("open".into()));
+    params.insert(
+        key::ARGV.to_owned(),
+        WireAttr::List(vec!["build".into(), "--x".into()]),
+    );
+    WireObligation {
+        id: key::ID.into(),
+        params,
+        signature: None,
+    }
+}
+
+#[test]
+fn the_reattach_is_bound_to_the_signed_subject() {
+    let none = FixedEnrollment(Default::default());
+    assert!(bound_to_caller(&signed(1000), 1000, None, &none));
+    assert!(!bound_to_caller(&signed(1000), 1001, None, &none));
+    assert!(!bound_to_caller(&signed(-1), u32::MAX, None, &none));
+    let mut unsigned = signed(1000);
+    unsigned.params.remove(SUBJECT_UID);
+    assert!(!bound_to_caller(&unsigned, 1000, None, &none));
+    let mut text = signed(1000);
+    text.params
+        .insert(SUBJECT_UID.to_owned(), WireAttr::Str("1000".into()));
+    assert!(!bound_to_caller(&text, 1000, None, &none));
+}
+
+#[test]
+fn an_agents_reattach_needs_that_uids_enrolled_agent() {
+    let hobi = AgentId::parse("hobi").unwrap();
+    let jin = AgentId::parse("jin").unwrap();
+    let view = FixedEnrollment([(hobi.clone(), 2001)].into_iter().collect());
+    assert!(bound_to_caller(&signed(2001), 2001, Some(&hobi), &view));
+    assert!(!bound_to_caller(&signed(2001), 2001, Some(&jin), &view));
+    assert!(!bound_to_caller(&signed(2002), 2002, Some(&hobi), &view));
+}
+
+#[test]
+fn the_reattach_is_decided_on_the_signed_tool_for_the_caller() {
+    let home = std::path::Path::new("/home/sentinel");
+    let request = reattach_request(&signed(1000), 1000, Some(home), &Stamp::Client, Lane::Local);
+    assert_eq!(request.action.0, "tool.invoke");
+    let r = &request.resource.0;
+    assert_eq!(
+        r.get(RESOURCE_TOOL_ENTRY),
+        Some(&AttrValue::Str("sentinel-874-entry".into()))
+    );
+    assert_eq!(
+        r.get(RESOURCE_TOOL_PROGRAM),
+        Some(&AttrValue::Str("cargo".into()))
+    );
+    assert_eq!(
+        r.get(RESOURCE_TOOL_MODE),
+        Some(&AttrValue::Str("open".into()))
+    );
+    assert_eq!(
+        r.get(RESOURCE_TOOL_ARGV),
+        Some(&AttrValue::List(vec!["build".into(), "--x".into()]))
+    );
+    assert_eq!(r.get(RESOURCE_TOOL_SHAPE), None);
+    assert_eq!(
+        r.get(RESOURCE_TOOL_LABELS),
+        Some(&AttrValue::Set(BTreeSet::new()))
+    );
+    assert_eq!(
+        r.get(RESOURCE_BINDING_KINDS),
+        Some(&AttrValue::Set(BTreeSet::new()))
+    );
+    let want = stamp_subject(1000, Some(home), &Stamp::Client);
+    assert_eq!(request.subject, want);
+    assert_eq!(request.context.0, lane_context(Lane::Local));
+    let mut shaped = signed(1000);
+    shaped
+        .params
+        .insert(key::SHAPE.to_owned(), WireAttr::Str("issue.view".into()));
+    shaped.params.remove(key::ARGV);
+    let request = reattach_request(&shaped, 1000, None, &Stamp::Client, Lane::Local);
+    assert_eq!(
+        request.resource.0.get(RESOURCE_TOOL_SHAPE),
+        Some(&AttrValue::Str("issue.view".into()))
+    );
+    assert_eq!(request.resource.0.get(RESOURCE_TOOL_ARGV), None);
+}
+
+struct Never;
+
+impl LaunchTarget for Never {
+    fn order(
+        &self,
+        _: RunOrder,
+        _: Option<OwnedFd>,
+    ) -> BoxFuture<'_, Result<OrderSession, LaunchError>> {
+        Box::pin(async { Err(LaunchError::Unknown) })
+    }
+
+    fn reattach(&self, _: InvocationId) -> BoxFuture<'_, Result<OrderSession, LaunchError>> {
+        Box::pin(async { Err(LaunchError::Unknown) })
+    }
+}
+
+#[test]
+fn a_launch_is_ordered_only_from_the_rootful_runner_for_its_audience() {
+    let people: Arc<dyn LaunchTarget> = Arc::new(Never);
+    let agents: Arc<dyn LaunchTarget> = Arc::new(Never);
+    let launching = Launching {
+        people: Some(Arc::clone(&people)),
+        agents: Some(Arc::clone(&agents)),
+        ..Launching::default()
+    };
+    let is = |got: Option<&Arc<dyn LaunchTarget>>, want: &Arc<dyn LaunchTarget>| {
+        got.is_some_and(|g| Arc::ptr_eq(g, want))
+    };
+    assert!(is(launching.target(false, RuntimeMode::Rootful), &people));
+    assert!(is(launching.target(true, RuntimeMode::Rootful), &agents));
+    assert!(launching.target(false, RuntimeMode::Rootless).is_none());
+    assert!(launching.target(true, RuntimeMode::Rootless).is_none());
+    assert!(Launching::default()
+        .target(false, RuntimeMode::Rootful)
+        .is_none());
+}
+
+#[test]
+fn each_launch_error_names_its_cause_and_posture() {
+    let cases = [
+        (
+            LaunchError::Dial("x".into()),
+            "could not be reached: x",
+            Posture::Unavailable,
+        ),
+        (
+            LaunchError::Refused(LaunchRefusalCode::Unhardened),
+            "refused the launch: unhardened",
+            Posture::Unauthorized,
+        ),
+        (
+            LaunchError::Io("y".into()),
+            "order connection failed: y",
+            Posture::Unavailable,
+        ),
+        (
+            LaunchError::Unknown,
+            "holds no such launch",
+            Posture::Unauthorized,
+        ),
+    ];
+    for (e, text, posture) in cases {
+        assert!(e.audit().contains(text), "{}", e.audit());
+        assert_eq!(e.posture(), posture);
+    }
+}
+
+#[test]
+fn only_a_rootful_boot_builds_the_runners_one_per_audience() {
+    let asked = std::sync::Mutex::new(Vec::new());
+    let target = |audience| -> Result<Arc<dyn LaunchTarget>, String> {
+        asked.lock().unwrap().push(audience);
+        Ok(Arc::new(Never))
+    };
+    let (people, agents) = runners(RuntimeMode::Rootless, target).unwrap();
+    assert!(people.is_none() && agents.is_none());
+    assert!(asked.lock().unwrap().is_empty());
+    let (people, agents) = runners(RuntimeMode::Rootful, target).unwrap();
+    assert!(people.is_some() && agents.is_some());
+    assert_eq!(
+        *asked.lock().unwrap(),
+        vec![
+            maknae_vault::Audience::People,
+            maknae_vault::Audience::Agents
+        ]
+    );
+    let refused = runners(RuntimeMode::Rootful, |_| {
+        Err("sentinel-874-no-end".to_owned())
+    });
+    assert_eq!(refused.err().as_deref(), Some("sentinel-874-no-end"));
+}
+
+#[test]
+fn the_boot_verifier_takes_only_this_deployments_signed_launches() {
+    use maknae_vault::test_pki::{TestCa, TRUST_DOMAIN};
+    maknae_crypto::init().unwrap();
+    let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    let kernel = ca.kernel(maknae_crypto::plane_key::PlaneKey::MlDsa87, None);
+    let ob = maknae_vault::launch_sig::sign_launch(&kernel, signed(1000)).unwrap();
+    assert!(verifier(ca.trust(), TRUST_DOMAIN.into())(&ob));
+    assert!(!verifier(ca.trust(), "sentinel-874-other".into())(&ob));
+    let other = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+    assert!(!verifier(other.trust(), TRUST_DOMAIN.into())(&ob));
+    let mut tampered = ob.clone();
+    tampered
+        .params
+        .insert(SUBJECT_UID.to_owned(), WireAttr::Int(1001));
+    assert!(!verifier(ca.trust(), TRUST_DOMAIN.into())(&tampered));
+}

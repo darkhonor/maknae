@@ -775,6 +775,8 @@ pub struct TaskStore {
     scripted: Mutex<Vec<[u8; 16]>>,
     blobs: Box<dyn TaskBlobs>,
     clock: Arc<dyn Clock>,
+    /// Bumped by each published close, so an ordered launch reads a stop at once.
+    closed: tokio::sync::watch::Sender<u64>,
 }
 
 enum Placed {
@@ -827,6 +829,7 @@ impl TaskStore {
             abandoned: Mutex::new(Vec::new()),
             #[cfg(test)]
             scripted: Mutex::new(Vec::new()),
+            closed: tokio::sync::watch::channel(0).0,
             blobs,
             clock,
         })
@@ -1909,7 +1912,14 @@ impl TaskStore {
         next.last_action = hot.last_action;
         self.write(&next, Some(&prior))?;
         self.held().tasks.insert(*id, next.clone());
+        if close.is_some() {
+            self.closed.send_modify(|n| *n = n.wrapping_add(1));
+        }
         Ok(next)
+    }
+
+    pub(crate) fn closes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.closed.subscribe()
     }
 
     /// Who gave the stored task `id`, and to which agent.

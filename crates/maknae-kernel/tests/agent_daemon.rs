@@ -494,6 +494,7 @@ fn admission(
         web: None,
         pulls: maknae_kernel::AgentAdmission::none().pulls,
         launches: std::sync::Arc::default(),
+        launching: Default::default(),
     }
 }
 

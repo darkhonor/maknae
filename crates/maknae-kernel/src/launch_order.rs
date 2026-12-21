@@ -1,0 +1,980 @@
+//! The kernel orders a launch from its member and relays its I/O (#874). `ToolRun` is decided
+//! as `tool.invoke`, ordered over the control plane with the identities the kernel minted, and
+//! its credentials and inputs go to the member's relay socket; the front end gets `RunStarted`,
+//! the output frames and the exit. `ToolReattach` re-asks for a launch the member still runs or
+//! holds, on behalf of its own subject only.
+use crate::handler::{lane_context, stamp_subject, Stamp, TaskStamp};
+use crate::relay::{read_framed, relay_output, write_framed, RelayBudget, RelayHold, Relayed};
+use crate::run::Trail;
+use crate::task::{CitedTask, TaskStore};
+use crate::tool_invoke::{decide_configured, refuse_tool_invoke, Deciding, Extra, Posture};
+use crate::workspace::Citation;
+use maknae_audit_append::AuditEmit;
+use maknae_config::{AgentId, RuntimeMode};
+use maknae_io::credential::LaunchCredentials;
+use maknae_io::RamLocks;
+use maknae_proto::launch::LAUNCH_FRAME_MAX;
+use maknae_proto::launch::{SUBJECT_UID, WORKSPACE_ROOT};
+use maknae_proto::launch_wire::{LaunchInputsWire, LaunchRefusalCode, WireExit};
+use maknae_proto::run_order::{
+    NotStartedStep, RelayAttach, RelayTicket, RunDown, RunOrder, RunUp, RELAY_TICKET_LEN,
+};
+use maknae_proto::WireObligation;
+use maknae_proto::{FrameCaps, FrameClass, InvocationId, Payload, ToolCall, WireAttr};
+use maknae_security::tool_launch as key;
+use maknae_security::{
+    combine, finalize, Action, AttrValue, Attributes, Authorizer, Context, Decision, Lane, Request,
+    Resource, RESOURCE_BINDING_KINDS, RESOURCE_TOOL_ARGV, RESOURCE_TOOL_ENTRY,
+    RESOURCE_TOOL_LABELS, RESOURCE_TOOL_MODE, RESOURCE_TOOL_PROGRAM, RESOURCE_TOOL_SHAPE,
+};
+use maknae_vault::{AuthenticatedStream, ControlTrust, MemberEnd, PlaneClient, Role};
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::net::UnixStream;
+use tokio::sync::watch;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// Whether a signed launch the member returned verifies under the kernel's own trust.
+pub type LaunchVerify = Arc<dyn Fn(&WireObligation) -> bool + Send + Sync>;
+
+/// Each read and write on an order or relay connection.
+pub const ORDER_WITHIN: Duration = Duration::from_secs(10);
+const TASK_TICK: Duration = Duration::from_secs(1);
+const ACTION: &str = "tool.invoke";
+
+#[derive(Debug)]
+pub enum LaunchError {
+    Dial(String),
+    Refused(LaunchRefusalCode),
+    Io(String),
+    Unknown,
+}
+
+impl LaunchError {
+    fn audit(&self) -> String {
+        match self {
+            LaunchError::Dial(why) => {
+                format!("tool.invoke: the runner could not be reached: {why}")
+            }
+            LaunchError::Refused(code) => {
+                format!(
+                    "tool.invoke: the runner refused the launch: {}",
+                    code.as_str()
+                )
+            }
+            LaunchError::Io(why) => format!("tool.invoke: the order connection failed: {why}"),
+            LaunchError::Unknown => "tool.invoke: reattach: the runner holds no such launch".into(),
+        }
+    }
+
+    fn posture(&self) -> Posture {
+        match self {
+            LaunchError::Dial(_) | LaunchError::Io(_) => Posture::Unavailable,
+            LaunchError::Refused(_) | LaunchError::Unknown => Posture::Unauthorized,
+        }
+    }
+}
+
+fn io_error(e: std::io::Error) -> LaunchError {
+    LaunchError::Io(e.to_string())
+}
+
+async fn within<T>(f: impl Future<Output = std::io::Result<T>>) -> Result<T, LaunchError> {
+    match tokio::time::timeout(ORDER_WITHIN, f).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(io_error(e)),
+        Err(_) => Err(LaunchError::Io("timed out".into())),
+    }
+}
+
+/// How the kernel reaches one member's order and relay sockets.
+pub trait MemberDial: Send + Sync {
+    fn order(&self) -> BoxFuture<'_, Result<AuthenticatedStream, LaunchError>>;
+    fn relay(&self) -> BoxFuture<'_, Result<UnixStream, LaunchError>>;
+}
+
+/// A member's sockets, dialed under the control plane's trust and admitted by the role dialed,
+/// the server end's uid and the root-owned path.
+pub struct MemberSockets {
+    end: MemberEnd,
+    order: PathBuf,
+    relay: PathBuf,
+    client: Arc<PlaneClient>,
+    trust: Arc<ControlTrust>,
+}
+
+impl MemberSockets {
+    /// The rootful runner for `audience`, served by root.
+    pub fn runner(
+        audience: maknae_vault::Audience,
+        client: Arc<PlaneClient>,
+        trust: Arc<ControlTrust>,
+    ) -> Option<Self> {
+        let (order, relay) = match audience {
+            maknae_vault::Audience::People => (
+                maknae_proto::launch::RUNNER_SOCKET,
+                maknae_proto::launch::RUNNER_RELAY_SOCKET,
+            ),
+            maknae_vault::Audience::Agents => (
+                maknae_proto::launch::RUNNER_AGENT_SOCKET,
+                maknae_proto::launch::RUNNER_AGENT_RELAY_SOCKET,
+            ),
+        };
+        Some(Self {
+            end: MemberEnd::new(Role::Runner(audience), 0)?,
+            order: order.into(),
+            relay: relay.into(),
+            client,
+            trust,
+        })
+    }
+}
+
+impl MemberDial for MemberSockets {
+    fn order(&self) -> BoxFuture<'_, Result<AuthenticatedStream, LaunchError>> {
+        Box::pin(async move {
+            self.end
+                .connect(&self.order, &self.client, &self.trust)
+                .await
+                .map_err(|e| LaunchError::Dial(format!("{e:?}")))
+        })
+    }
+
+    fn relay(&self) -> BoxFuture<'_, Result<UnixStream, LaunchError>> {
+        Box::pin(async move {
+            self.end
+                .connect_relay(&self.relay)
+                .await
+                .map_err(|e| LaunchError::Dial(format!("{e:?}")))
+        })
+    }
+}
+
+pub trait LaunchTarget: Send + Sync {
+    /// Sends the order, its workspace descriptor riding it, and attaches the relay.
+    fn order(
+        &self,
+        order: RunOrder,
+        workspace: Option<OwnedFd>,
+    ) -> BoxFuture<'_, Result<OrderSession, LaunchError>>;
+    /// Re-asks for the launch; the relay is attached only once the reattach is decided.
+    fn reattach(&self, id: InvocationId) -> BoxFuture<'_, Result<OrderSession, LaunchError>>;
+}
+
+/// An order connection: the control-plane stream, once its descriptor is armed.
+pub trait OrderIo: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> OrderIo for T {}
+
+/// One order connection and the relay it is answered on.
+pub struct OrderSession {
+    order: Box<dyn OrderIo>,
+    relay: Option<UnixStream>,
+    invocation: InvocationId,
+    ticket: RelayTicket,
+    dial: Option<Arc<dyn MemberDial>>,
+    answer: Option<RunDown>,
+}
+
+impl OrderSession {
+    /// The reattach's first answer.
+    pub fn answer(&self) -> Option<&RunDown> {
+        self.answer.as_ref()
+    }
+
+    /// The credential frame and the inputs on the relay, then the member's `Accepted`.
+    pub async fn deliver(
+        &mut self,
+        credentials: &LaunchCredentials,
+        inputs: &LaunchInputsWire,
+    ) -> Result<(), LaunchError> {
+        let relay = self.relay.as_mut().ok_or(LaunchError::Unknown)?;
+        within(async {
+            maknae_launch_gate::credential_frame::write_credentials(relay, credentials).await?;
+            write_framed(relay, inputs).await
+        })
+        .await?;
+        match within(read_framed::<RunDown, _>(&mut self.order)).await? {
+            RunDown::Accepted => Ok(()),
+            RunDown::Refused(code) => Err(LaunchError::Refused(code)),
+            RunDown::NotStarted { .. }
+            | RunDown::Exit(_)
+            | RunDown::Running { .. }
+            | RunDown::Held { .. }
+            | RunDown::Unknown => Err(LaunchError::Refused(LaunchRefusalCode::Frame)),
+        }
+    }
+
+    /// Dials the relay with the reattach's ticket.
+    pub async fn attach(&mut self) -> Result<(), LaunchError> {
+        let dial = self.dial.as_ref().ok_or(LaunchError::Unknown)?;
+        let mut relay = dial.relay().await?;
+        let attach = RelayAttach {
+            invocation: self.invocation,
+            ticket: self.ticket.clone(),
+        };
+        within(write_framed(&mut relay, &attach)).await?;
+        self.relay = Some(relay);
+        Ok(())
+    }
+
+    async fn up(&mut self, frame: &RunUp) -> Result<(), LaunchError> {
+        within(write_framed(&mut self.order, frame)).await
+    }
+
+    async fn exit(&mut self) -> Result<RunDown, LaunchError> {
+        within(read_framed::<RunDown, _>(&mut self.order)).await
+    }
+}
+
+fn ticket() -> Result<RelayTicket, LaunchError> {
+    let mut bytes = [0u8; RELAY_TICKET_LEN];
+    maknae_crypto::random::fill(&mut bytes)
+        .map_err(|_| LaunchError::Io("no relay ticket".into()))?;
+    Ok(RelayTicket::new(bytes))
+}
+
+/// The rootful runner for one audience.
+pub struct RunnerTarget {
+    pub audience: maknae_vault::Audience,
+    dial: Arc<dyn MemberDial>,
+}
+
+impl RunnerTarget {
+    pub fn new(audience: maknae_vault::Audience, dial: Arc<dyn MemberDial>) -> Self {
+        Self { audience, dial }
+    }
+}
+
+impl LaunchTarget for RunnerTarget {
+    fn order(
+        &self,
+        order: RunOrder,
+        workspace: Option<OwnedFd>,
+    ) -> BoxFuture<'_, Result<OrderSession, LaunchError>> {
+        Box::pin(async move {
+            let mut stream = self.dial.order().await?;
+            if let Some(fd) = workspace {
+                let armer = stream.armer().ok_or_else(|| {
+                    LaunchError::Io("the order connection cannot carry a descriptor".into())
+                })?;
+                armer.arm(fd);
+            }
+            let (invocation, ticket) = (order.invocation, order.ticket.clone());
+            within(write_framed(&mut stream, &RunUp::Order(order))).await?;
+            let mut session = OrderSession {
+                order: Box::new(stream),
+                relay: None,
+                invocation,
+                ticket,
+                dial: Some(Arc::clone(&self.dial)),
+                answer: None,
+            };
+            session.attach().await?;
+            Ok(session)
+        })
+    }
+
+    fn reattach(&self, id: InvocationId) -> BoxFuture<'_, Result<OrderSession, LaunchError>> {
+        Box::pin(async move {
+            let ticket = ticket()?;
+            let mut stream = self.dial.order().await?;
+            let reattach = RunUp::Reattach {
+                invocation: id,
+                ticket: ticket.clone(),
+            };
+            within(write_framed(&mut stream, &reattach)).await?;
+            let answer = within(read_framed::<RunDown, _>(&mut stream)).await?;
+            if answer == RunDown::Unknown {
+                return Err(LaunchError::Unknown);
+            }
+            Ok(OrderSession {
+                order: Box::new(stream),
+                relay: None,
+                invocation: id,
+                ticket,
+                dial: Some(Arc::clone(&self.dial)),
+                answer: Some(answer),
+            })
+        })
+    }
+}
+
+/// The daemon's launch members, its relay budget, the RAM credentials are locked in, and its
+/// check on a returned launch's signature.
+#[derive(Clone)]
+pub struct Launching {
+    pub people: Option<Arc<dyn LaunchTarget>>,
+    pub agents: Option<Arc<dyn LaunchTarget>>,
+    pub budget: Arc<RelayBudget>,
+    pub verify: Option<LaunchVerify>,
+    pub locks: RamLocks,
+}
+
+impl Default for Launching {
+    fn default() -> Self {
+        Self {
+            people: None,
+            agents: None,
+            budget: RelayBudget::of(&maknae_config::TransportConfig::default()),
+            verify: None,
+            locks: RamLocks::process().clone(),
+        }
+    }
+}
+
+impl Launching {
+    /// The kernel's launching at boot: both rootful runners when the boot's launch file is
+    /// rootful, neither otherwise.
+    pub fn at_boot(
+        mode: RuntimeMode,
+        client: &Arc<PlaneClient>,
+        ca: &maknae_vault::CaBundle,
+        trust: &Arc<maknae_vault::TrustBundle>,
+        trust_domain: &str,
+        transport: &maknae_config::TransportConfig,
+    ) -> Result<Self, String> {
+        let (people, agents) = runners(mode, |audience| {
+            let control = ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
+            let dial = MemberSockets::runner(audience, Arc::clone(client), control)
+                .ok_or("the runner's member end is not admitted")?;
+            Ok(Arc::new(RunnerTarget::new(audience, Arc::new(dial))))
+        })?;
+        Ok(Self {
+            people,
+            agents,
+            budget: RelayBudget::of(transport),
+            verify: Some(verifier(Arc::clone(trust), trust_domain.to_owned())),
+            ..Self::default()
+        })
+    }
+
+    /// A person's launches go to the people runner, an agent's to the agents runner, and only
+    /// in rootful mode.
+    pub fn target(&self, agent: bool, mode: RuntimeMode) -> Option<&Arc<dyn LaunchTarget>> {
+        match (mode, agent) {
+            (RuntimeMode::Rootful, false) => self.people.as_ref(),
+            (RuntimeMode::Rootful, true) => self.agents.as_ref(),
+            (RuntimeMode::Rootless, _) => None,
+        }
+    }
+}
+
+type Runners = (Option<Arc<dyn LaunchTarget>>, Option<Arc<dyn LaunchTarget>>);
+
+pub(crate) fn runners(
+    mode: RuntimeMode,
+    target: impl Fn(maknae_vault::Audience) -> Result<Arc<dyn LaunchTarget>, String>,
+) -> Result<Runners, String> {
+    match mode {
+        RuntimeMode::Rootless => Ok((None, None)),
+        RuntimeMode::Rootful => Ok((
+            Some(target(maknae_vault::Audience::People)?),
+            Some(target(maknae_vault::Audience::Agents)?),
+        )),
+    }
+}
+
+pub(crate) fn verifier(trust: Arc<maknae_vault::TrustBundle>, domain: String) -> LaunchVerify {
+    Arc::new(move |ob: &WireObligation| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        maknae_vault::launch_sig::verify_launch(&trust, &domain, ob, now).is_ok()
+    })
+}
+
+/// What ends a relay from outside its own connection.
+pub(crate) struct Watch {
+    pub(crate) task: Option<(Arc<TaskStore>, CitedTask)>,
+    pub(crate) deadline: std::time::SystemTime,
+    pub(crate) kernel: watch::Receiver<bool>,
+}
+
+/// What a `ToolRun` needs beyond a configured call's decision.
+pub(crate) struct Running {
+    pub(crate) launching: Launching,
+    pub(crate) context: Option<String>,
+    pub(crate) kernel: watch::Receiver<bool>,
+    pub(crate) read_timeout: Duration,
+}
+
+const NO_TARGET: &str = "tool.invoke: no runner takes this launch in this runtime mode";
+const IDENTITY: &str = "tool.invoke: the front end's credentials carry an identity";
+
+async fn refuse<S, E>(
+    stream: &mut S,
+    trail: &Trail<'_, E>,
+    conversation: Option<&str>,
+    reason: &str,
+    posture: Posture,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: AuditEmit + Send + Sync,
+{
+    let cited = Citation::default();
+    refuse_tool_invoke(stream, trail, conversation, None, &cited, reason, posture).await;
+}
+
+/// The credential frame and the inputs frame that follow a `ToolRun`'s request.
+async fn read_inputs<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    bound: Duration,
+) -> Result<(LaunchCredentials, LaunchInputsWire), &'static str> {
+    let read = async {
+        let credentials = maknae_launch_gate::credential_frame::read_credentials(stream)
+            .await
+            .map_err(|_| "tool.invoke: the credential frame could not be read")?;
+        let caps = FrameCaps {
+            control: 0,
+            attempt: 0,
+            prompt: 0,
+            launch_input: LAUNCH_FRAME_MAX,
+        };
+        let body = maknae_proto::read_frame_of_class(stream, FrameClass::LaunchInput, &caps)
+            .await
+            .map_err(|_| "tool.invoke: the inputs frame could not be read")?;
+        let inputs: LaunchInputsWire = ciborium::from_reader(&body[..])
+            .map_err(|_| "tool.invoke: the inputs frame could not be read")?;
+        Ok((credentials, inputs))
+    };
+    tokio::time::timeout(bound, read)
+        .await
+        .unwrap_or(Err("tool.invoke: the launch inputs did not arrive in time"))
+}
+
+/// A `ToolRun`: decided as `tool.invoke`, ordered from the member, and relayed.
+pub(crate) async fn serve_tool_run<S, E, P>(
+    stream: &mut S,
+    trail: &Trail<'_, E>,
+    call: ToolCall,
+    conversation: Option<String>,
+    delegated: Option<OwnedFd>,
+    deciding: Deciding<P>,
+    running: Running,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: AuditEmit + Send + Sync,
+    P: crate::CatalogNow + Send + Sync + 'static,
+{
+    let recorded = conversation
+        .clone()
+        .filter(|c| maknae_proto::conversation_id_is_acceptable(c));
+    let (credentials, inputs) = match read_inputs(stream, running.read_timeout).await {
+        Ok(read) => read,
+        Err(reason) => {
+            return refuse(
+                stream,
+                trail,
+                recorded.as_deref(),
+                reason,
+                Posture::Unauthorized,
+            )
+            .await
+        }
+    };
+    if credentials.carries_identity() {
+        return refuse(
+            stream,
+            trail,
+            recorded.as_deref(),
+            IDENTITY,
+            Posture::Unauthorized,
+        )
+        .await;
+    }
+    let mut locked = match credentials.lock_in_ram(&running.launching.locks) {
+        Ok(locked) => locked,
+        Err(_) => {
+            let reason = "tool.invoke: the credentials could not be locked in RAM";
+            return refuse(
+                stream,
+                trail,
+                recorded.as_deref(),
+                reason,
+                Posture::Unavailable,
+            )
+            .await;
+        }
+    };
+    let agent = deciding.stamped.is_some();
+    let mode = deciding.pulls.launch_file().mode;
+    let Some(target) = running.launching.target(agent, mode).cloned() else {
+        return refuse(
+            stream,
+            trail,
+            recorded.as_deref(),
+            NO_TARGET,
+            Posture::Unauthorized,
+        )
+        .await;
+    };
+    let launches = Arc::clone(&deciding.launches);
+    let (lane, stamp) = (
+        deciding.lane,
+        crate::tool_invoke::grant_stamp(&deciding.stamped),
+    );
+    let watched = deciding
+        .cited
+        .clone()
+        .map(|cited| (Arc::clone(&deciding.tasks), cited));
+    let extra = Extra {
+        context: running.context.clone(),
+        budget: Some(Arc::clone(&running.launching.budget)),
+    };
+    let decided = decide_configured(
+        stream,
+        trail,
+        call,
+        conversation,
+        delegated,
+        deciding,
+        extra,
+    )
+    .await;
+    let Some(mut decided) = decided else {
+        return;
+    };
+    let hold = decided.hold.take();
+    let (pull, proxy) = decided.identities();
+    let invocation = decided.sealed.invocation;
+    let ticket = match ticket() {
+        Ok(ticket) => ticket,
+        Err(e) => return refuse_decided(stream, trail, &decided, &e).await,
+    };
+    let workspace = decided.workspace.take().filter(|_| {
+        decided
+            .sealed
+            .obligation
+            .params
+            .contains_key(WORKSPACE_ROOT)
+    });
+    let order = RunOrder {
+        invocation,
+        obligation: decided.sealed.obligation.clone(),
+        pull,
+        proxy,
+        ticket,
+    };
+    locked.bind_to(invocation.0);
+    let ordered = async {
+        let mut session = target.order(order, workspace).await?;
+        session.deliver(locked.credentials(), &inputs).await?;
+        Ok::<_, LaunchError>(session)
+    }
+    .await;
+    drop((locked, inputs));
+    let mut session = match ordered {
+        Ok(session) => session,
+        Err(e) => return refuse_decided(stream, trail, &decided, &e).await,
+    };
+    let rec = decided.permit(trail, &launches, stamp, lane);
+    let started = Payload::RunStarted { invocation };
+    let (role, rule) = (decided.cited.role, decided.cited.rule.clone());
+    if !trail
+        .deliver(stream, &rec, started, role, rule.as_ref(), ACTION)
+        .await
+    {
+        return;
+    }
+    let watch = Watch {
+        task: watched,
+        deadline: std::time::UNIX_EPOCH + Duration::from_millis(decided.sealed.deadline_ms),
+        kernel: running.kernel,
+    };
+    relay_launch(stream, &mut session, None, watch, hold).await;
+}
+
+async fn refuse_decided<S, E>(
+    stream: &mut S,
+    trail: &Trail<'_, E>,
+    decided: &crate::tool_invoke::Decided,
+    error: &LaunchError,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: AuditEmit + Send + Sync,
+{
+    refuse_tool_invoke(
+        stream,
+        trail,
+        decided.conversation.as_deref(),
+        Some(&decided.named),
+        &decided.cited,
+        &error.audit(),
+        error.posture(),
+    )
+    .await;
+}
+
+/// The exit a held launch is answered with.
+fn held_exit(exit: WireExit, step: NotStartedStep) -> RunDown {
+    match exit {
+        WireExit::NotStarted { code } => RunDown::NotStarted { code, step },
+        WireExit::Code(_) | WireExit::Stopped => RunDown::Exit(exit),
+    }
+}
+
+/// Whether the front end has closed; anything it sends after its inputs is not read as input.
+async fn front_closed<R: AsyncRead + Unpin>(front: &mut R) {
+    let mut sink = [0u8; 64];
+    while matches!(front.read(&mut sink).await, Ok(n) if n > 0) {}
+}
+
+async fn task_closed(task: Option<&(Arc<TaskStore>, CitedTask)>) {
+    let Some((tasks, cited)) = task else {
+        return std::future::pending().await;
+    };
+    let mut changed = tasks.closes();
+    loop {
+        if tasks.while_working(cited, || ()).is_none() {
+            return;
+        }
+        tokio::select! {
+            _ = changed.changed() => {}
+            _ = tokio::time::sleep(TASK_TICK) => {}
+        }
+    }
+}
+
+/// Ends when the kernel stops; a watch with no sender never does.
+async fn stopping(kernel: &mut watch::Receiver<bool>) {
+    if kernel.wait_for(|s| *s).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn past(deadline: std::time::SystemTime) {
+    let left = deadline
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or_default();
+    tokio::time::sleep(left).await;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Finished {
+    Delivered,
+    Undelivered,
+    KernelStopping,
+}
+
+/// The launch's output to the front end, then its exit; `Stop` on a task stop, the front end
+/// closing or the deadline, and `Delivered` only after the relay's `End` and the exit both
+/// reached the front end. A stopping kernel closes the order connection without `Stop`.
+pub(crate) async fn relay_launch<S>(
+    stream: &mut S,
+    session: &mut OrderSession,
+    known_exit: Option<RunDown>,
+    mut watch: Watch,
+    hold: Option<RelayHold>,
+) -> Finished
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let _hold = hold;
+    let Some(relay) = session.relay.take() else {
+        return Finished::Undelivered;
+    };
+    let (mut front_r, mut front_w) = tokio::io::split(stream);
+    let mut stopped = false;
+    let mut front_gone = false;
+    let relayed = {
+        let relaying = relay_output(relay, &mut front_w);
+        tokio::pin!(relaying);
+        loop {
+            tokio::select! {
+                relayed = &mut relaying => break relayed,
+                _ = front_closed(&mut front_r), if !front_gone => {
+                    front_gone = true;
+                    if !stopped {
+                        stopped = true;
+                        let _ = session.up(&RunUp::Stop).await;
+                    }
+                }
+                _ = task_closed(watch.task.as_ref()), if !stopped => {
+                    stopped = true;
+                    let _ = session.up(&RunUp::Stop).await;
+                }
+                _ = past(watch.deadline), if !stopped => {
+                    stopped = true;
+                    let _ = session.up(&RunUp::Stop).await;
+                }
+                () = stopping(&mut watch.kernel) => return Finished::KernelStopping,
+            }
+        }
+    };
+    match relayed {
+        Relayed::Ended { .. } => {}
+        Relayed::FrontGone => {
+            if !stopped {
+                let _ = session.up(&RunUp::Stop).await;
+            }
+            return Finished::Undelivered;
+        }
+        Relayed::RunnerGone => return Finished::Undelivered,
+    }
+    let exit = match known_exit {
+        Some(exit) => exit,
+        None => match session.exit().await {
+            Ok(exit @ (RunDown::Exit(_) | RunDown::NotStarted { .. })) => exit,
+            Ok(
+                RunDown::Accepted
+                | RunDown::Refused(_)
+                | RunDown::Running { .. }
+                | RunDown::Held { .. }
+                | RunDown::Unknown,
+            )
+            | Err(_) => return Finished::Undelivered,
+        },
+    };
+    if front_gone || write_framed(&mut front_w, &exit).await.is_err() {
+        return Finished::Undelivered;
+    }
+    match session.up(&RunUp::Delivered).await {
+        Ok(()) => Finished::Delivered,
+        Err(_) => Finished::Undelivered,
+    }
+}
+
+/// What a `ToolReattach` is decided on beyond the launch the member returns.
+pub(crate) struct Reattaching<P> {
+    pub(crate) authorizer: Arc<P>,
+    pub(crate) lane: Lane,
+    pub(crate) home: Option<PathBuf>,
+    pub(crate) stamped: Option<(AgentId, Option<TaskStamp>)>,
+    pub(crate) view: Arc<dyn crate::enrollment::EnrollmentView>,
+    pub(crate) timeout: Duration,
+    pub(crate) mode: RuntimeMode,
+    pub(crate) launching: Launching,
+    pub(crate) kernel: watch::Receiver<bool>,
+}
+
+fn str_param<'a>(ob: &'a WireObligation, k: &str) -> Option<&'a str> {
+    match ob.params.get(k)? {
+        WireAttr::Str(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn int_param(ob: &WireObligation, k: &str) -> Option<i64> {
+    match ob.params.get(k)? {
+        WireAttr::Int(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// The uid binding: the signed subject is the caller, and an agent caller is that uid's
+/// enrolled agent.
+pub(crate) fn bound_to_caller(
+    ob: &WireObligation,
+    uid: u32,
+    agent: Option<&AgentId>,
+    view: &dyn crate::enrollment::EnrollmentView,
+) -> bool {
+    let signed = int_param(ob, SUBJECT_UID).and_then(|n| u32::try_from(n).ok());
+    let agent_holds = agent.is_none_or(|a| view.agent_uid(a) == Some(uid));
+    signed == Some(uid) && agent_holds
+}
+
+/// The `tool.invoke` request the reattach is decided on: the signed launch's tool, for the
+/// caller.
+pub(crate) fn reattach_request(
+    ob: &WireObligation,
+    uid: u32,
+    home: Option<&std::path::Path>,
+    stamp: &Stamp<'_>,
+    lane: Lane,
+) -> Request {
+    let mut resource = Attributes::new();
+    let copied = [
+        (key::ENTRY, RESOURCE_TOOL_ENTRY),
+        (key::PROGRAM, RESOURCE_TOOL_PROGRAM),
+        (key::MODE, RESOURCE_TOOL_MODE),
+        (key::SHAPE, RESOURCE_TOOL_SHAPE),
+    ];
+    for (from, to) in copied {
+        if let Some(v) = str_param(ob, from) {
+            resource.insert(to, AttrValue::Str(v.to_owned()));
+        }
+    }
+    if let Some(WireAttr::List(argv)) = ob.params.get(key::ARGV) {
+        resource.insert(RESOURCE_TOOL_ARGV, AttrValue::List(argv.clone()));
+    }
+    resource.insert(RESOURCE_TOOL_LABELS, AttrValue::Set(BTreeSet::new()));
+    resource.insert(RESOURCE_BINDING_KINDS, AttrValue::Set(BTreeSet::new()));
+    Request {
+        subject: stamp_subject(uid, home, stamp),
+        resource: Resource(resource),
+        action: Action(ACTION.into()),
+        context: Context(lane_context(lane)),
+    }
+}
+
+fn reattach_record<E: AuditEmit + Send + Sync>(
+    trail: &Trail<'_, E>,
+    invocation: InvocationId,
+    ob: Option<&WireObligation>,
+    result: &str,
+    reason: &str,
+    posture: &str,
+    role: Option<&'static str>,
+) -> maknae_audit_append::AuditRecord {
+    let mut rec =
+        crate::run::decision_record(trail.record(ACTION, result, reason, posture), role, None);
+    rec.object = Some(invocation.to_hex());
+    if let Some(ob) = ob {
+        rec.entry = str_param(ob, key::ENTRY).map(str::to_owned);
+        rec.program = str_param(ob, key::PROGRAM).map(str::to_owned);
+        rec.conversation = str_param(ob, key::CONVERSATION).map(str::to_owned);
+    }
+    rec
+}
+
+/// A `ToolReattach`: the launch's own subject, decided again, gets its running or held output.
+pub(crate) async fn serve_tool_reattach<S, E, P>(
+    stream: &mut S,
+    trail: &Trail<'_, E>,
+    invocation: InvocationId,
+    reattaching: Reattaching<P>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: AuditEmit + Send + Sync,
+    P: Authorizer + Send + Sync + 'static,
+{
+    let uid = trail.uid;
+    let refuse = |ob: Option<&WireObligation>, reason: &str, posture: Posture, role| {
+        reattach_record(
+            trail,
+            invocation,
+            ob,
+            "deny",
+            reason,
+            posture.as_str(),
+            role,
+        )
+    };
+    let agent = reattaching.stamped.as_ref().map(|(a, _)| a.clone());
+    let Some(target) = reattaching
+        .launching
+        .target(agent.is_some(), reattaching.mode)
+        .cloned()
+    else {
+        let rec = refuse(None, NO_TARGET, Posture::Unauthorized, None);
+        return trail.unauthorized(stream, &rec).await;
+    };
+    let mut session = match target.reattach(invocation).await {
+        Ok(session) => session,
+        Err(e) => {
+            let rec = refuse(None, &e.audit(), Posture::Unauthorized, None);
+            return trail.unauthorized(stream, &rec).await;
+        }
+    };
+    let (ob, known_exit) = match session.answer().cloned() {
+        Some(RunDown::Running { obligation }) => (obligation, None),
+        Some(RunDown::Held {
+            exit,
+            step,
+            obligation,
+        }) => (obligation, Some(held_exit(exit, step))),
+        Some(_) | None => {
+            let reason = "tool.invoke: reattach: the runner's answer is not a launch";
+            let rec = refuse(None, reason, Posture::Unauthorized, None);
+            return trail.unauthorized(stream, &rec).await;
+        }
+    };
+    let verified = reattaching
+        .launching
+        .verify
+        .as_ref()
+        .is_some_and(|v| v(&ob));
+    let named =
+        str_param(&ob, key::INVOCATION_ID).and_then(InvocationId::parse_hex) == Some(invocation);
+    if !verified || !named {
+        let reason = "tool.invoke: reattach: the launch's signature does not verify";
+        let rec = refuse(None, reason, Posture::Unauthorized, None);
+        return trail.unauthorized(stream, &rec).await;
+    }
+    if !bound_to_caller(&ob, uid, agent.as_ref(), &*reattaching.view) {
+        let reason = "tool.invoke: reattach: the caller is not the launch's subject";
+        let rec = refuse(Some(&ob), reason, Posture::Unauthorized, None);
+        return trail.unauthorized(stream, &rec).await;
+    }
+    let authorizer = Arc::clone(&reattaching.authorizer);
+    let (stamped, home, lane) = (
+        reattaching.stamped.clone(),
+        reattaching.home.clone(),
+        reattaching.lane,
+    );
+    let request_of = ob.clone();
+    let decided = crate::mutation::blocking(uid, reattaching.timeout, move || {
+        let stamp = match &stamped {
+            None => Stamp::Client,
+            Some((agent, task)) => Stamp::Agent {
+                agent,
+                task: task.as_ref(),
+            },
+        };
+        let request = reattach_request(&request_of, uid, home.as_deref(), &stamp, lane);
+        let decided = authorizer.decide_cited(&request);
+        (finalize(combine(vec![decided.verdict])), decided.role)
+    })
+    .await;
+    let role = match decided {
+        Ok((Decision::Permit { .. }, role)) => role,
+        Ok((Decision::Deny { reason }, role)) => {
+            let rec = refuse(Some(&ob), &reason, Posture::Unauthorized, role);
+            return trail.unauthorized(stream, &rec).await;
+        }
+        Err(_) => {
+            let reason = crate::tool_call::UNEVALUATED;
+            let rec = refuse(Some(&ob), reason, Posture::Unavailable, None);
+            return trail.unauthorized(stream, &rec).await;
+        }
+    };
+    let hold = match reattaching.launching.budget.take(uid) {
+        Ok(hold) => hold,
+        Err(bound) => {
+            let rec = refuse(Some(&ob), bound.audit(), Posture::Unavailable, role);
+            return trail.unauthorized(stream, &rec).await;
+        }
+    };
+    if let Err(e) = session.attach().await {
+        let rec = refuse(Some(&ob), &e.audit(), Posture::Unavailable, role);
+        return trail.unauthorized(stream, &rec).await;
+    }
+    let rec = reattach_record(
+        trail,
+        invocation,
+        Some(&ob),
+        "permit",
+        "authorized: reattach",
+        "authorized",
+        role,
+    );
+    let started = Payload::RunStarted { invocation };
+    if !trail
+        .deliver(stream, &rec, started, role, None, ACTION)
+        .await
+    {
+        return;
+    }
+    let deadline = int_param(&ob, key::DEADLINE)
+        .and_then(|n| u64::try_from(n).ok())
+        .map_or(std::time::UNIX_EPOCH, |ms| {
+            std::time::UNIX_EPOCH + Duration::from_millis(ms)
+        });
+    let watch = Watch {
+        task: None,
+        deadline,
+        kernel: reattaching.kernel,
+    };
+    relay_launch(stream, &mut session, known_exit, watch, Some(hold)).await;
+}
+
+#[cfg(test)]
+mod tests;

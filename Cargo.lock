@@ -1272,6 +1272,7 @@ dependencies = [
  "maknae-io",
  "maknae-kernel",
  "maknae-launch",
+ "maknae-launch-gate",
  "maknae-loop",
  "maknae-msgs",
  "maknae-plane",

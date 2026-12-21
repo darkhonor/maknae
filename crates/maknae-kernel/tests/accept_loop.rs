@@ -99,6 +99,7 @@ fn conn(
         peer,
         peer_uid: uid,
         sender,
+        context: None,
     }
 }
 
@@ -1692,6 +1693,7 @@ fn agents(pairs: &[(&str, u32)]) -> maknae_kernel::AgentAdmission {
         web: None,
         pulls: maknae_kernel::AgentAdmission::none().pulls,
         launches: std::sync::Arc::default(),
+        launching: Default::default(),
     }
 }
 

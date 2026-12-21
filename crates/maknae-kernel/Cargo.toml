@@ -37,11 +37,13 @@ maknae-state = { path = "../maknae-state" }
 maknae-graph = { path = "../maknae-graph" }
 maknae-msgs = { path = "../maknae-msgs" }
 maknae-forge = { path = "../maknae-forge" }
+# #874: the credential frame a ToolRun's front end sends and the runner reads.
+maknae-launch-gate = { path = "../maknae-launch-gate" }
 # 2.5.9 is the floor: earlier releases carry RUSTSEC-2026-0592, and a web_fetch URL is parsed
 # with this crate so its host and port agree with the parser reqwest uses to connect.
 url = "2.5.9"
 nix = { version = "0.32", default-features = false, features = ["user", "poll", "socket"] } # poll: the egress socket's and userdb call's wall-clock budgets; socket: the userdb call's non-blocking connect (session_facts/varlink.rs)
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "net"] }
 serde_json = "1"
 serde = { workspace = true, features = ["derive"] }
 ciborium = { workspace = true }
@@ -49,6 +51,7 @@ ciborium = { workspace = true }
 [dev-dependencies]
 maknae-kernel = { path = ".", features = ["hermetic-test-seam", "test-support"] }
 maknae-vault = { path = "../maknae-vault", features = ["test-support"] }
+maknae-crypto = { path = "../maknae-crypto", features = ["test-support"] }
 maknae-audit-append = { path = "../maknae-audit-append", features = ["test-support"] }
 maknae-plane = { path = "../maknae-plane" }
 # #240a: the egress-socket tests bind a real UDS under a temp dir.

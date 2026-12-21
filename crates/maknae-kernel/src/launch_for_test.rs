@@ -37,6 +37,7 @@ pub struct LaunchForTest<'a> {
     pub subject_uid: u32,
     pub work: WorkForTest<'a>,
     pub mask: &'a [&'a str],
+    pub context: Option<&'a str>,
 }
 
 fn cited(agent: &str, root: RootTasker) -> CitedTask {
@@ -161,6 +162,7 @@ pub fn sealed_launch_for_test(l: &LaunchForTest) -> WireObligation {
     crate::tool_invoke::seal(
         obligations,
         conversation,
+        l.context,
         Some(DirectoryIdentity { dev: 7, ino: 11 }),
         1_000,
         Some(&local),
