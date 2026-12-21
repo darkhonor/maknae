@@ -3749,6 +3749,7 @@ pub(crate) mod tests {
             "dev-01",
             "https://v.example:8200",
             "maknae-approle",
+            "maknae-runner-approle",
             "pki_int",
             "userpass",
             None,

@@ -92,8 +92,14 @@ pub enum ContentKind {
     PlaintextSecret,
     /// The Egress Daemon's AppRole role id for minting (`egress/role-id`).
     MintRoleId,
-    /// The Egress Daemon's minting SecretID, sealed by `systemd-creds`.
+    /// The Egress Daemon's AppRole SecretID, sealed by `systemd-creds`.
     SealedEgressSecretId,
+    /// The Egress Daemon's AppRole SecretID on macOS: a System keychain pointer.
+    EgressSecretIdPointer,
+    /// A tool runner's AppRole role id (`maknae-tool-run-<audience>-approle-id`).
+    RunnerRoleId,
+    /// A tool runner's AppRole SecretID, sealed by `systemd-creds`.
+    SealedRunnerSecretId,
     /// A systemd unit drop-in.
     UnitDropIn,
     /// An Agent Daemon's public seal key, read by the Egress Daemon.
@@ -345,7 +351,7 @@ pub fn seal_pub_rows(home: maknae_vault::SealPubHome) -> Vec<Artifact> {
     rows
 }
 
-/// The rows `maknae enroll` writes when `egress/minting.yaml` exists (#168).
+/// The rows `maknae enroll` writes for the Egress Daemon's AppRole login (#168, #874).
 pub fn minting_rows() -> Vec<Artifact> {
     let etc = Path::new("/etc/maknae");
     let units = Path::new("/etc/systemd/system/maknae-egress.service.d");
@@ -361,6 +367,13 @@ pub fn minting_rows() -> Vec<Artifact> {
             Owner::RootRoot,
             0o400,
             ContentKind::SealedEgressSecretId,
+        ),
+        row(
+            etc.join("egress")
+                .join(maknae_vault::KeychainPlane::EgressSecretId.pointer_file()),
+            Owner::RootMaknaeEgressGroup,
+            0o640,
+            ContentKind::EgressSecretIdPointer,
         ),
         row(
             etc.join("private/maknae-egress-enroll-state.yaml"),
@@ -379,6 +392,33 @@ pub fn minting_rows() -> Vec<Artifact> {
             Owner::RootRoot,
             0o644,
             ContentKind::UnitDropIn,
+        ),
+    ]
+}
+
+/// The rows of one tool runner's AppRole login (#874). Systemd loads the role id and the sealed
+/// SecretID into the unit as credentials, so root owns both.
+pub fn runner_rows(audience: maknae_vault::Audience) -> Vec<Artifact> {
+    let private = Path::new("/etc/maknae/private");
+    let name = audience.as_str();
+    vec![
+        row(
+            private.join(format!("maknae-tool-run-{name}-approle-id")),
+            Owner::RootRoot,
+            0o400,
+            ContentKind::RunnerRoleId,
+        ),
+        row(
+            private.join(format!("maknae-tool-run-{name}-secret-id.cred")),
+            Owner::RootRoot,
+            0o400,
+            ContentKind::SealedRunnerSecretId,
+        ),
+        row(
+            private.join(format!("maknae-tool-run-{name}-enroll-state.yaml")),
+            Owner::RootRoot,
+            0o600,
+            ContentKind::EnrollState,
         ),
     ]
 }
@@ -862,6 +902,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_runner_s_rows_are_root_only_and_named_as_the_runner_reads_them() {
+        use maknae_vault::Audience;
+        for (audience, id, secret, state) in [
+            (
+                Audience::People,
+                "/etc/maknae/private/maknae-tool-run-people-approle-id",
+                "/etc/maknae/private/maknae-tool-run-people-secret-id.cred",
+                "/etc/maknae/private/maknae-tool-run-people-enroll-state.yaml",
+            ),
+            (
+                Audience::Agents,
+                "/etc/maknae/private/maknae-tool-run-agents-approle-id",
+                "/etc/maknae/private/maknae-tool-run-agents-secret-id.cred",
+                "/etc/maknae/private/maknae-tool-run-agents-enroll-state.yaml",
+            ),
+        ] {
+            assert_eq!(
+                runner_rows(audience),
+                vec![
+                    row(
+                        PathBuf::from(id),
+                        Owner::RootRoot,
+                        0o400,
+                        ContentKind::RunnerRoleId
+                    ),
+                    row(
+                        PathBuf::from(secret),
+                        Owner::RootRoot,
+                        0o400,
+                        ContentKind::SealedRunnerSecretId
+                    ),
+                    row(
+                        PathBuf::from(state),
+                        Owner::RootRoot,
+                        0o600,
+                        ContentKind::EnrollState
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn the_egress_login_rows_cover_both_platforms_custody() {
+        let rows = minting_rows();
+        let find = |k| rows.iter().find(|a| a.content == k).unwrap().clone();
+        let sealed = find(ContentKind::SealedEgressSecretId);
+        assert_eq!(
+            (sealed.path.as_path(), sealed.owner, sealed.mode),
+            (
+                Path::new("/etc/maknae/private/maknae-egress-secret-id.cred"),
+                Owner::RootRoot,
+                0o400
+            )
+        );
+        let pointer = find(ContentKind::EgressSecretIdPointer);
+        assert_eq!(
+            (pointer.path.as_path(), pointer.owner, pointer.mode),
+            (
+                Path::new("/etc/maknae/egress/maknae-egress-approle-secret-id.keychain"),
+                Owner::RootMaknaeEgressGroup,
+                0o640
+            )
+        );
+        let seal_key_pointer = Path::new("/etc/maknae/egress")
+            .join(maknae_vault::KeychainPlane::Egress.pointer_file());
+        assert_ne!(pointer.path, seal_key_pointer);
     }
 
     #[test]

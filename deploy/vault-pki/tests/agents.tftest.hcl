@@ -1,7 +1,9 @@
 mock_provider "vault" {}
 
 variables {
-  deployment_id = "test"
+  deployment_id     = "test"
+  egress_bind_cidrs = ["10.0.0.5/32"]
+  runner_bind_cidrs = ["10.0.0.6/32"]
   maknae_agents = {
     hobi = {}
     suga = {}
@@ -65,6 +67,10 @@ run "agents_shape" {
       path "maknae-kv/subkeys/maknae/agents/hobi" { capabilities = ["deny"] }
       path "maknae-kv/subkeys/maknae/agents/hobi/*" { capabilities = ["deny"] }
       path "maknae-pki-int/sign/maknae-agent-hobi" {
+        capabilities      = ["update"]
+        denied_parameters = { "not_after" = [] }
+      }
+      path "maknae-pki-int/sign/maknae-helper-hobi" {
         capabilities      = ["update"]
         denied_parameters = { "not_after" = [] }
       }
@@ -333,6 +339,10 @@ run "agent_pki_role_and_grant" {
       path "maknae-kv/subkeys/maknae/agents/hobi" { capabilities = ["deny"] }
       path "maknae-kv/subkeys/maknae/agents/hobi/*" { capabilities = ["deny"] }
       path "${vault_mount.maknae_int.path}/sign/maknae-agent-hobi" {
+        capabilities      = ["update"]
+        denied_parameters = { "not_after" = [] }
+      }
+      path "${vault_mount.maknae_int.path}/sign/maknae-helper-hobi" {
         capabilities      = ["update"]
         denied_parameters = { "not_after" = [] }
       }

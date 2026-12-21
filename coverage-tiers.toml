@@ -1317,7 +1317,7 @@ why = "#168: an Agent Daemon's seal key pair; generate-when-missing, keep-when-p
 
 [[t3]]
 path = "bins/maknae/src/enroll/egress_minting.rs"
-why = "#168: the Egress Daemon's minting enrollment behind the MintingOps seam; the role id, sealed SecretID and drop-in written while minting.yaml exists, their withdrawal and the SecretIDs' destruction when it is gone, rotate-new-first with the restart before any destroy, the refused mounts, minting.yaml left untouched and the refusal naming the path and its requirement carry unit tests against real directories and a recording fake; the Vault calls and systemd-creds are bin I/O"
+why = "#168, #874: the control-plane members' AppRole enrollment behind the MintingOps seam; the Egress Daemon's and each runner's role id, sealed SecretID (a keychain pointer on macOS) and unit restart, the minting.yaml vault section added when missing, rotate-new-first with the restart before any destroy, the refused mounts and the refusal naming the path and its requirement carry unit tests against real directories and a recording fake; the Vault calls, systemd-creds and the keychain are bin I/O"
 
 [[t3]]
 path = "bins/maknae/src/enroll/helper.rs"

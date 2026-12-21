@@ -664,7 +664,7 @@ impl PlaneClient {
                 let pointer = match credentials_dir_env {
                     None => crate::keychain::observe_pointer(
                         &login.keychain_dir,
-                        crate::KeychainPlane::Egress,
+                        crate::KeychainPlane::EgressSecretId,
                     )?,
                     Some(_) => None,
                 };
@@ -680,7 +680,7 @@ impl PlaneClient {
                     DaemonSecretSource::Keychain(pointer) => {
                         let text = crate::keychain::read_plane_secret(
                             pointer,
-                            crate::KeychainPlane::Egress,
+                            crate::KeychainPlane::EgressSecretId,
                         )?;
                         MaknaeSecret::new(text).map_err(|e| secret_error("egress SecretID", e))?
                     }
@@ -2241,7 +2241,15 @@ mod tests {
         let none =
             PlaneClient::for_member_in(&fx.doc(), &fx.0, Member::Egress(egress_login(&fx.0)), None);
         assert!(matches!(none, Err(VaultError::CredentialSource(_))));
-        let pointer = fx.0.join(crate::KeychainPlane::Egress.pointer_file());
+        std::fs::write(fx.0.join(crate::KeychainPlane::Egress.pointer_file()), "").unwrap();
+        let seal_key_only =
+            PlaneClient::for_member_in(&fx.doc(), &fx.0, Member::Egress(egress_login(&fx.0)), None);
+        assert!(matches!(
+            seal_key_only,
+            Err(VaultError::CredentialSource(_))
+        ));
+        let pointer =
+            fx.0.join(crate::KeychainPlane::EgressSecretId.pointer_file());
         std::fs::write(&pointer, "").unwrap();
         let reached =
             PlaneClient::for_member_in(&fx.doc(), &fx.0, Member::Egress(egress_login(&fx.0)), None);
