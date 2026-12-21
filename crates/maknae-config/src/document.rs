@@ -837,6 +837,14 @@ pub fn effective_view(
                 "read_timeout_ms",
                 Some(r.transport.read_timeout_ms.to_string()),
             ),
+            (
+                "relay_max_launches",
+                Some(r.transport.relay_max_launches.to_string()),
+            ),
+            (
+                "relay_max_per_uid",
+                Some(r.transport.relay_max_per_uid.to_string()),
+            ),
         ],
     );
     Document::merge_resolved(

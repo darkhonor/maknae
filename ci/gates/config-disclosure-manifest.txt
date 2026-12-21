@@ -59,6 +59,8 @@ disclose	transport.max_connections	transport shape
 disclose	transport.prompt_max_bytes	transport shape
 disclose	transport.handshake_timeout_ms	transport shape
 disclose	transport.read_timeout_ms	transport shape
+disclose	transport.relay_max_launches	transport shape
+disclose	transport.relay_max_per_uid	transport shape
 disclose	deployment.mode	which kind of host the daemon runs on (#115); boot verifies it against the host
 disclose	deployment.account_source	whether this host checks account state (#115); a declared gap the operator must be able to see
 disclose	board.enabled	whether the agent message board is on for this site (#698); a boolean, off by default
