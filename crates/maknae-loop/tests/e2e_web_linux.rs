@@ -389,6 +389,7 @@ impl Plane {
         let cap = match class {
             FrameClass::Control => CONTROL_REQUEST_MAX,
             FrameClass::Attempt | FrameClass::Prompt => ATTEMPT_REQUEST_MAX,
+            FrameClass::LaunchInput => unreachable!("a request is never a launch input"),
         };
         let body = encode_request_zeroizing(
             &Request {
