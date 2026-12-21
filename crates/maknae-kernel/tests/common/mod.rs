@@ -1003,6 +1003,40 @@ impl Fixture {
         });
         (client, task)
     }
+    /// One request served as `start` serves it, under a kernel whose stop is `stop`.
+    pub fn start_until_stopped(
+        &self,
+        verb: Verb,
+        records: Arc<impl AuditEmit + Send + Sync + 'static>,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+        Vec<u8>,
+    ) {
+        let (client, server) = tokio::io::duplex(65536);
+        let served = maknae_kernel::handle_until_stopped(
+            server,
+            Arc::new(self.session()),
+            maknae_kernel::FactsGate::allow_as(self.peer_user.clone(), self.requester_home.clone()),
+            records,
+            maknae_config::transport_from_section(None).unwrap(),
+            self.authorizer(),
+            Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
+            maknae_io::DelegatedFds::new(4),
+            no_baseline(),
+            Arc::clone(&self.conversations),
+            self.admission(),
+            stop,
+        );
+        let body = maknae_proto::encode_request(&maknae_proto::Request {
+            task: None,
+            protocol_version: maknae_proto::PROTOCOL_VERSION,
+            verb,
+        })
+        .unwrap();
+        (client, tokio::spawn(served), body)
+    }
     pub async fn open_conversation(&self) -> String {
         let cwd = self.root.join("work");
         std::fs::create_dir_all(&cwd).unwrap();

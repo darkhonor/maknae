@@ -907,6 +907,55 @@ where
     ))
 }
 
+/// One connection as [`handle_with_attempt_caps`] serves it, under a kernel whose stop is `stop`.
+#[cfg(feature = "test-support")]
+#[allow(clippy::too_many_arguments)]
+pub fn handle_until_stopped<S, E, P>(
+    stream: S,
+    session: Arc<SessionRecord>,
+    gate: Arc<FactsGate>,
+    emit: Arc<E>,
+    cfg: TransportConfig,
+    authorizer: Arc<P>,
+    live: Arc<crate::live::LiveConfig>,
+    delegated: maknae_io::DelegatedFds,
+    ops: Arc<dyn AdminOps>,
+    conversations: Arc<dyn ConversationStore>,
+    agents: AgentAdmission,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> std::pin::Pin<Box<impl Future<Output = ()>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: AuditEmit + Send + Sync + 'static,
+    P: Authorizer + crate::SensitiveNow + crate::CatalogNow + Send + Sync + 'static,
+{
+    let backend_name = Arc::new(maknae_security::guarded_backend_name(&*authorizer));
+    let detached = crate::control::Lifeline::detached();
+    Box::pin(serve_connection(
+        stream,
+        Some("spiffe://d/plane/cli".into()),
+        session,
+        gate,
+        emit,
+        cfg,
+        serde_json::json!({}),
+        authorizer,
+        live,
+        backend_name,
+        Arc::new("US".into()),
+        Arc::new("ml-dsa-87".into()),
+        Arc::new(None),
+        crate::egress::unavailable_egress(),
+        AUTHZ_DECIDE_TIMEOUT,
+        delegated,
+        ops,
+        crate::mutation::AttemptCaps::default(),
+        conversations,
+        agents,
+        crate::control::Lifeline { stop, ..detached },
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_connection<S, E, P>(
     mut stream: S,

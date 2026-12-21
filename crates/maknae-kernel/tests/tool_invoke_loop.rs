@@ -3490,3 +3490,62 @@ async fn a_subject_reattaches_to_its_running_launch_after_a_restart() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_stopping_kernel_leaves_the_launch_running_for_a_reattach() {
+    let (fx, ca) = run_fixture("ti874-drain");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(4)
+        },
+    );
+    let fx = fx.with_launching(launching(&runner, &ca, (1, 1)));
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start_until_stopped(
+        run("sentinel-771-open", &["build"]),
+        Arc::clone(&records),
+        stopping,
+    );
+    send_run(&mut client, &body, &front_credentials(), b"").await;
+    let frame = tokio::time::timeout(
+        Duration::from_secs(10),
+        common::read_frame(&mut client, 1 << 20),
+    )
+    .await
+    .expect("the run is answered")
+    .unwrap();
+    let invocation = started(&maknae_proto::decode_response(&frame).unwrap());
+    stop.send_replace(true);
+    runner
+        .until(|s| s.ups.contains(&Up::Closed(invocation)))
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler ends with the kernel")
+        .unwrap();
+    assert!(
+        !runner.seen(|s| s.ups.contains(&Up::Stop(invocation))),
+        "a stopping kernel leaves the launch to its runner"
+    );
+    release.send_replace(true);
+    runner.until(|_| runner.held().contains(&invocation)).await;
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert_eq!(
+        one_reason(&recs).1,
+        "permit",
+        "its budget place is given back"
+    );
+    assert_eq!(
+        started(&ran.answer),
+        runner.seen(|s| s.orders[1].invocation)
+    );
+}

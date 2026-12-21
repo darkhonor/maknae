@@ -127,6 +127,8 @@ pub use provider_choice::{
 };
 pub use proxy_identity::{GrantOrigin, GrantStamp, MintRefusal, ProxyGrant, ProxyIdentities};
 pub use reach::{kernel_reach_permits, ForgeTraits, ReachSettings};
+#[cfg(feature = "test-support")]
+pub use run::handle_until_stopped;
 pub use run::{
     accept_loop, handle, handle_with_attempt_caps, run, AcceptAnswer, AdminOps, AgentAdmission,
     BaselineOps, BoxFuture, ConfigView, Conn, ContainAnswer, ContainRequest, ContainmentOps,
