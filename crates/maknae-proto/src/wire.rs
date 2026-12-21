@@ -906,13 +906,16 @@ pub enum Verb {
     /// request is followed by one credential frame and one `LaunchInputsWire` frame of class
     /// [`FrameClass::LaunchInput`]; a permit is answered [`Payload::RunStarted`], then the
     /// relay's `RunOutput` frames through `End`, then one `RunDown` exit, each a launch-wire frame.
+    /// The front end keeps its write side open until the exit: the kernel reads end of stream
+    /// as the front end gone, and stops the launch.
     ToolRun {
         call: crate::ToolCall,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
     },
     /// Re-asks for a launch the kernel ordered before the connection dropped (#874); a permit
-    /// is answered as [`Verb::ToolRun`]'s is.
+    /// is answered as [`Verb::ToolRun`]'s is, and its write side is kept open the same way.
+    /// On the agent channel it cites a working task.
     ToolReattach {
         invocation: crate::InvocationId,
     },
