@@ -3549,3 +3549,304 @@ async fn a_stopping_kernel_leaves_the_launch_running_for_a_reattach() {
         runner.seen(|s| s.orders[1].invocation)
     );
 }
+
+/// A `ToolRun` whose request is followed by `after` instead of its launch frames.
+async fn tool_run_then(fx: &Fixture, after: Vec<u8>) -> (Ran, Vec<AuditRecord>) {
+    use tokio::io::AsyncWriteExt;
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start_in(
+        Arc::new(fx.session()),
+        fx.authorizer(),
+        Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
+        run("sentinel-771-open", &["build"]),
+        None,
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        maknae_kernel::unavailable_egress(),
+        maknae_kernel::AttemptCaps::default(),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    client.write_all(&after).await.unwrap();
+    let ran = read_run(&mut client).await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    (ran, request_records(&records))
+}
+
+#[tokio::test]
+async fn a_tool_run_whose_launch_frames_cannot_be_read_is_refused() {
+    let (fx, ca) = run_fixture("ti874-unreadable");
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let credentials = {
+        let mut frame = Vec::new();
+        maknae_launch_gate::credential_frame::write_credentials(&mut frame, &front_credentials())
+            .await
+            .unwrap();
+        frame
+    };
+    let framed = |class, body: &[u8]| {
+        let mut frame = credentials.clone();
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.push(class as u8);
+        frame.extend_from_slice(body);
+        frame
+    };
+    let cases = [
+        (
+            [3u32.to_be_bytes().as_slice(), b"MKL"].concat(),
+            "tool.invoke: the credential frame could not be read",
+        ),
+        (
+            framed(maknae_proto::FrameClass::Control, b"\xa0"),
+            "tool.invoke: the inputs frame could not be read",
+        ),
+        (
+            framed(maknae_proto::FrameClass::LaunchInput, b"\xff"),
+            "tool.invoke: the inputs frame could not be read",
+        ),
+    ];
+    for (after, reason) in cases {
+        let (ran, recs) = tool_run_then(&fx, after).await;
+        assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+        assert_eq!(one_reason(&recs), ("tool.invoke", "deny", reason));
+        assert_eq!(recs[0].outcome.posture, "unauthorized");
+    }
+    assert!(runner.seen(|s| s.orders.is_empty()));
+}
+
+/// A runner that is down: every dial fails.
+struct Down;
+
+impl maknae_kernel::launch_order::MemberDial for Down {
+    fn order(
+        &self,
+    ) -> maknae_kernel::launch_order::BoxFuture<
+        '_,
+        Result<maknae_vault::AuthenticatedStream, maknae_kernel::launch_order::LaunchError>,
+    > {
+        Box::pin(async {
+            Err(maknae_kernel::launch_order::LaunchError::Dial(
+                "sentinel-874-down".into(),
+            ))
+        })
+    }
+
+    fn relay(
+        &self,
+    ) -> maknae_kernel::launch_order::BoxFuture<
+        '_,
+        Result<tokio::net::UnixStream, maknae_kernel::launch_order::LaunchError>,
+    > {
+        Box::pin(async {
+            Err(maknae_kernel::launch_order::LaunchError::Dial(
+                "sentinel-874-down".into(),
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_tool_run_whose_runner_cannot_be_reached_is_unavailable() {
+    let (fx, _ca) = run_fixture("ti874-down");
+    let fx = fx.with_launching(Launching {
+        people: Some(Arc::new(RunnerTarget::new(
+            maknae_vault::Audience::People,
+            Arc::new(Down),
+        ))),
+        budget: maknae_kernel::relay::RelayBudget::new(4, 4),
+        ..Launching::default()
+    });
+    let (ran, recs) = tool_run(
+        &fx,
+        run("sentinel-771-open", &["build"]),
+        &front_credentials(),
+    )
+    .await;
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool.invoke: the runner could not be reached: sentinel-874-down"
+        )
+    );
+    assert_eq!(recs[0].outcome.posture, "unavailable");
+}
+
+fn outcomes(records: &Records) -> Vec<(String, String)> {
+    request_records(records)
+        .into_iter()
+        .map(|r| (r.outcome.reason, r.outcome.posture))
+        .collect()
+}
+
+fn owned(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+const UNDELIVERED_START: [(&str, &str); 2] = [
+    ("authorized", "authorized"),
+    ("delivery failed: response not written", "undelivered"),
+];
+
+#[tokio::test]
+async fn a_launch_whose_front_end_left_before_its_start_is_not_relayed() {
+    let (fx, ca) = run_fixture("ti874-front-gone");
+    let runner = Runner::start(&ca, script(0));
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start(
+        run("sentinel-771-open", &["build"]),
+        None,
+        Arc::clone(&records),
+    );
+    send_run(&mut client, &body, &front_credentials(), b"").await;
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    assert_eq!(outcomes(&records), owned(&UNDELIVERED_START));
+    let invocation = runner.seen(|s| s.orders[0].invocation);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(runner
+        .seen(|s| !s.ups.contains(&Up::Delivered(invocation))
+            && !s.ups.contains(&Up::Stop(invocation))));
+}
+
+#[tokio::test]
+async fn a_reattach_whose_front_end_left_before_its_start_leaves_the_output_held() {
+    let (fx, _ca, runner, invocation) = held_after_restart("ti874-reattach-gone").await;
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start_in_session(
+        Arc::new(fx.session()),
+        Verb::ToolReattach { invocation },
+        None,
+        Arc::clone(&records),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    assert_eq!(
+        outcomes(&records),
+        owned(&[("authorized: reattach", "authorized"), UNDELIVERED_START[1]])
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(runner.held().contains(&invocation));
+    assert!(runner.seen(|s| !s.ups.contains(&Up::Stop(invocation))));
+}
+
+#[tokio::test]
+async fn a_reattach_the_runner_answers_with_no_launch_is_refused() {
+    let (fx, _ca, runner, invocation) = held_after_restart("ti874-reattach-answer").await;
+    runner.script(|s| s.reattach_answer = Some(RunDown::Accepted));
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool.invoke: reattach: the runner's answer is not a launch"
+        )
+    );
+    assert_eq!(recs[0].outcome.posture, "unauthorized");
+}
+
+/// The fixture's PDP, except that a cited decision panics.
+struct PanicsDeciding(Arc<Pdp>);
+
+impl maknae_security::Authorizer for PanicsDeciding {
+    fn decide(&self, req: &maknae_security::Request) -> maknae_security::Verdict {
+        self.0.decide(req)
+    }
+    fn decide_reporting_role(
+        &self,
+        req: &maknae_security::Request,
+    ) -> (maknae_security::Verdict, Option<&'static str>) {
+        self.0.decide_reporting_role(req)
+    }
+    fn decide_cited(&self, _: &maknae_security::Request) -> maknae_security::Decided {
+        panic!("sentinel-874-panics")
+    }
+    fn decide_cited_all(&self, reqs: &[maknae_security::Request]) -> Vec<maknae_security::Decided> {
+        self.0.decide_cited_all(reqs)
+    }
+}
+
+impl maknae_kernel::SensitiveNow for PanicsDeciding {
+    fn sensitive_now(&self) -> Arc<maknae_config::SensitiveList> {
+        self.0.sensitive_now()
+    }
+}
+
+impl maknae_kernel::CatalogNow for PanicsDeciding {
+    fn catalog_now(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Result<
+        Arc<maknae_authz_basic::catalog::SubjectCatalog>,
+        maknae_authz_basic::catalog::CatalogError,
+    > {
+        self.0.catalog_now(uid, forges)
+    }
+    fn catalog_stamp(
+        &self,
+        uid: u32,
+        forges: &maknae_config::ForgeSet,
+    ) -> Option<maknae_proto::CatalogDigest> {
+        self.0.catalog_stamp(uid, forges)
+    }
+    fn forge_credentials(&self, agent_uid: u32) -> Vec<maknae_proto::CredentialRef> {
+        self.0.forge_credentials(agent_uid)
+    }
+    fn with_pinned_tools(&self, f: &mut dyn FnMut(Option<&maknae_kernel::PinnedTools<'_>>)) {
+        self.0.with_pinned_tools(f)
+    }
+}
+
+#[tokio::test]
+async fn a_reattach_whose_decision_cannot_be_evaluated_is_unavailable() {
+    let (fx, _ca, runner, invocation) = held_after_restart("ti874-reattach-panics").await;
+    let records = Records::new(0);
+    let (mut client, task, body) = fx.start_in(
+        Arc::new(fx.session()),
+        Arc::new(PanicsDeciding(fx.authorizer())),
+        Arc::new(maknae_kernel::LiveConfig::new(Default::default(), None)),
+        Verb::ToolReattach { invocation },
+        None,
+        Arc::clone(&records),
+        maknae_config::transport_from_section(None).unwrap(),
+        maknae_kernel::unavailable_egress(),
+        maknae_kernel::AttemptCaps::default(),
+    );
+    common::write_frame(&mut client, &body).await.unwrap();
+    let ran = read_run(&mut client).await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the handler finishes")
+        .unwrap();
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    let recs = request_records(&records);
+    assert_eq!(
+        one_reason(&recs),
+        (
+            "tool.invoke",
+            "deny",
+            "tool: the decision could not be evaluated"
+        )
+    );
+    assert_eq!(recs[0].outcome.posture, "unavailable");
+    assert!(runner.held().contains(&invocation), "nothing was relayed");
+}

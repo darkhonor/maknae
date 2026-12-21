@@ -653,7 +653,7 @@ pub(crate) async fn serve_tool_run<S, E, P>(
     let invocation = decided.sealed.invocation;
     let ticket = match ticket() {
         Ok(ticket) => ticket,
-        Err(e) => return refuse_decided(stream, trail, &decided, &e).await,
+        Err(no_ticket) => return refuse_decided(stream, trail, &decided, &no_ticket).await,
     };
     let workspace = decided.workspace.take().filter(|_| {
         decided

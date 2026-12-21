@@ -58,6 +58,8 @@ pub struct Script {
     pub exit: WireExit,
     /// The launch runs until this reads `true`, a `Stop`, or for ever when `None` is not given.
     pub release: Option<watch::Receiver<bool>>,
+    /// Every reattach is answered with this frame, whatever the runner holds.
+    pub reattach_answer: Option<RunDown>,
 }
 
 impl Default for Script {
@@ -68,6 +70,7 @@ impl Default for Script {
             skip_end: false,
             exit: WireExit::Code(0),
             release: None,
+            reattach_answer: None,
         }
     }
 }
@@ -506,6 +509,11 @@ async fn reattach(
     ticket: RelayTicket,
 ) {
     shared.seen.lock().unwrap().reattaches.push(invocation);
+    let answer = shared.script.lock().unwrap().reattach_answer.clone();
+    if let Some(answer) = answer {
+        let _ = write_framed(&mut stream, &answer).await;
+        return;
+    }
     let live = shared.running.lock().unwrap().get(&invocation).cloned();
     if let Some(live) = live {
         return reattach_running(stream, shared, live, invocation, ticket).await;

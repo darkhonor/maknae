@@ -1190,3 +1190,18 @@ async fn a_front_end_closing_after_the_deadline_stop_sends_no_second_stop() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_runner_whose_production_sockets_cannot_be_reached_is_a_dial_failure() {
+    use maknae_vault::test_pki::TestCa;
+    bounded(async move {
+        let ca = TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (dir, client) = offline_client(&ca);
+        let pin = maknae_vault::load_ca_pin(dir.path()).unwrap();
+        let trust = ControlTrust::from_pin(&pin).unwrap();
+        let people = MemberSockets::runner(maknae_vault::Audience::People, client, trust);
+        assert!(matches!(people.order().await, Err(LaunchError::Dial(_))));
+        assert!(matches!(people.relay().await, Err(LaunchError::Dial(_))));
+    })
+    .await;
+}

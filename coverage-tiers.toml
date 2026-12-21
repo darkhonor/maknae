@@ -1875,6 +1875,21 @@ anchor = "crate::deny_core_dumps().map_err(SecretError::CoreDumps)?;"
 why = "MaknaeSecret::new's CoreDumps mapping: deny_core_dumps cannot fail for an unprivileged process, the same reason as the credential_io.rs sticky-failure exception, so the mapping has no failure to carry in a unit test; the success path is tested"
 
 [[exception]]
+path = "crates/maknae-kernel/src/launch_order.rs"
+anchor = ".map_err(|_| LaunchError::Io(\"no relay ticket\".into()))?;"
+why = "#874: ticket()'s random-source failure: the system random source (maknae_crypto::random::fill, over AWS-LC's DRBG) does not fail on a running host, and no test can make it fail; every launch and reattach test draws a ticket through the success path"
+
+[[exception]]
+path = "crates/maknae-kernel/src/launch_order.rs"
+anchor = "let ticket = ticket()?;"
+why = "#874: a reattach's ticket draw, the same random-source failure as ticket()'s exception"
+
+[[exception]]
+path = "crates/maknae-kernel/src/launch_order.rs"
+anchor = "Err(no_ticket) => return refuse_decided(stream, trail, &decided, &no_ticket).await,"
+why = "#874: a ToolRun's ticket draw, the same random-source failure as ticket()'s exception"
+
+[[exception]]
 path = "crates/maknae-launch-gate/src/credential_frame.rs"
 anchor = "maknae_io::deny_core_dumps()?;"
 why = "#874: read_credentials' deny_core_dumps error: deny_core_dumps cannot fail for an unprivileged process, the same reason as the credential_io.rs sticky-failure exception; the success path runs in every read test"
