@@ -700,6 +700,40 @@ async fn a_peer_credential_failure_is_a_recorded_deny_and_an_accept_error_is_not
     assert_eq!(r.subject.user, None);
 }
 
+/// #874: a peer whose SELinux context cannot be read is a recorded connection deny with
+/// no peer identity, as a credential failure is.
+#[tokio::test]
+async fn a_peer_context_failure_is_a_recorded_deny() {
+    let recs = drive(
+        vec![Scripted::RawFail(
+            maknae_vault::RawAcceptError::PeerContext("sentinel-874-context".into()),
+        )],
+        cfg_with(64, 150),
+    )
+    .await;
+    let recs: Vec<_> = recs.iter().filter(|r| r.event != "shutdown").collect();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let r = recs[0];
+    assert_eq!(
+        (
+            r.event.as_str(),
+            r.action.as_str(),
+            r.outcome.result.as_str(),
+            r.outcome.reason.as_str(),
+        ),
+        (
+            "connection",
+            "connect",
+            "deny",
+            "peer security context not captured: sentinel-874-context"
+        )
+    );
+    assert_eq!(r.outcome.posture, "unauthorized");
+    assert_eq!(r.source.uid, maknae_audit_append::NO_PEER_UID);
+    assert_eq!((r.source.gid, r.source.pid), (None, None));
+    assert_eq!(r.subject.user, None);
+}
+
 /// #265 A6: every at-capacity refusal is on the trail — individually, or counted
 /// in an aggregate record when the offload queue was full.
 #[tokio::test]

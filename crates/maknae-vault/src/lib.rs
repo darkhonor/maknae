@@ -8,6 +8,8 @@
 
 #[cfg(unix)]
 mod accounts;
+#[cfg(unix)]
+mod admit;
 pub mod agent_enroll;
 mod api_request;
 mod api_shape;
@@ -59,6 +61,8 @@ mod verify;
 mod wrap;
 #[cfg(unix)]
 pub use accounts::{account_uid, NssAccounts};
+#[cfg(unix)]
+pub use admit::{KernelOnly, MemberDialError, MemberEnd};
 pub use api_request::{vault_host_port, VaultHost};
 pub use api_shape::{WrapMismatch, MAX_TOKEN_BYTES, MAX_VAULT_BODY_BYTES};
 pub use auth::{AppRoleAuth, AuthMethod, VaultToken};

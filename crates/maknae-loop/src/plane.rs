@@ -20,8 +20,8 @@ use maknae_config::TransportConfig;
 use maknae_proto::{CatalogDigest, SlotValue, ToolCall};
 use maknae_proto::{ConversationId, ConversationView, ProviderChoice, TaskId, Turn, Verb};
 use maknae_vault::{
-    AuthenticatedStream, ControlTrust, PlaneClient, PlaneConnector, PlaneSubject, TrustBundle,
-    VaultError,
+    AuthenticatedStream, ControlTrust, Plane as PlaneKind, PlaneClient, PlaneConnector,
+    PlaneSubject, SanRule, TrustBundle, VaultError,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -107,7 +107,12 @@ impl ControlDial {
 impl Dial for ControlDial {
     type Stream = AuthenticatedStream;
     fn dial(&self) -> impl Future<Output = Result<AuthenticatedStream, VaultError>> + Send {
-        PlaneConnector::connect_control(&self.socket, &self.client, &self.trust)
+        PlaneConnector::connect_control(
+            &self.socket,
+            &self.client,
+            &self.trust,
+            SanRule::for_plane(PlaneKind::Kernel, self.client.deployment_id()),
+        )
     }
 }
 

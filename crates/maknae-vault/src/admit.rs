@@ -1,0 +1,306 @@
+//! Who a control-plane endpoint admits (#874): a member admits only the kernel, and the kernel
+//! admits a member's server end only by the role it dialed, the socket's uid and its root-owned path.
+use crate::stream::{read_peer_context, PlaneConnector};
+use crate::{
+    helper_uri_san, AuthenticatedStream, ControlTrust, PeerCreds, Plane, PlaneClient, RejectReason,
+    Role, SanRule, VaultError,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const KERNEL_DOMAIN: &str = "maknaed_t";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelOnly {
+    uid: u32,
+    selinux: bool,
+}
+
+impl KernelOnly {
+    pub fn new(uid: u32, selinux: bool) -> Self {
+        Self { uid, selinux }
+    }
+
+    /// The check for this host: the SELinux domain is judged exactly where SELinux is present.
+    pub fn for_host(uid: u32) -> std::io::Result<Self> {
+        let selinux = maknae_io::presence(Path::new(maknae_io::SELINUX_ENFORCE))?;
+        Ok(Self::new(uid, selinux))
+    }
+
+    pub fn admit(&self, stream: &AuthenticatedStream) -> Result<(), RejectReason> {
+        let held = kernel_only_holds(
+            Role::of(stream.peer()),
+            stream.peer_creds(),
+            stream.peer_context(),
+            self.uid,
+            self.selinux,
+        );
+        match held {
+            true => Ok(()),
+            false => Err(RejectReason::NotTheKernel),
+        }
+    }
+}
+
+fn kernel_only_holds(
+    role: Option<Role>,
+    creds: &PeerCreds,
+    context: Option<&str>,
+    uid: u32,
+    selinux: bool,
+) -> bool {
+    role == Some(Role::Kernel)
+        && maknae_io::peer_identity::creds_match_uid(creds, uid)
+        && (!selinux || context.and_then(domain_of) == Some(KERNEL_DOMAIN))
+}
+
+fn domain_of(context: &str) -> Option<&str> {
+    context.split(':').nth(2)
+}
+
+#[derive(Debug)]
+pub enum MemberDialError {
+    Refused(RejectReason),
+    Dial(VaultError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberEnd {
+    role: Role,
+    uid: u32,
+    walk_from: PathBuf,
+    walk_owner: u32,
+}
+
+impl MemberEnd {
+    /// `None` for a role that is not a member: the kernel, the CLI and an agent serve no endpoint.
+    pub fn new(role: Role, uid: u32) -> Option<Self> {
+        member_rule(&role, "")?;
+        Some(Self {
+            role,
+            uid,
+            walk_from: PathBuf::from("/"),
+            walk_owner: 0,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_walk_for_test(mut self, from: &Path, owner: u32) -> Self {
+        self.walk_from = from.to_path_buf();
+        self.walk_owner = owner;
+        self
+    }
+
+    /// The SAN rule for the role this end dials.
+    pub fn san_rule(&self, trust_domain: &str) -> Option<SanRule> {
+        member_rule(&self.role, trust_domain)
+    }
+
+    /// The server's leaf names the role dialed, and its socket was created by the member's uid or
+    /// by root, the init system that creates a socket-activated listener on the member's behalf.
+    pub fn admit(&self, stream: &AuthenticatedStream) -> Result<(), RejectReason> {
+        let held = member_end_holds(
+            &self.role,
+            self.uid,
+            Role::of(stream.peer()),
+            stream.peer_creds(),
+        );
+        match held {
+            true => Ok(()),
+            false => Err(RejectReason::NotTheMember),
+        }
+    }
+
+    /// The socket and every directory above it belong to root, and no directory is writable by
+    /// group or other, so no agent or person can replace the socket the kernel dials.
+    pub fn admit_path(&self, path: &Path) -> Result<(), RejectReason> {
+        maknae_io::owned_socket_from(&self.walk_from, path, self.walk_owner)
+            .map_err(|_| RejectReason::NotTheMember)
+    }
+
+    /// Refuse the path, dial under the control plane's trust, then admit the server end.
+    pub async fn connect(
+        &self,
+        path: &Path,
+        client: &PlaneClient,
+        trust: &Arc<ControlTrust>,
+    ) -> Result<AuthenticatedStream, MemberDialError> {
+        let expect = self
+            .san_rule(client.deployment_id())
+            .ok_or(MemberDialError::Refused(RejectReason::NotTheMember))?;
+        let cfg = crate::tls::control_client_config(client, trust, expect)
+            .map_err(MemberDialError::Dial)?;
+        self.connect_with(path, cfg, client.deployment_id()).await
+    }
+
+    pub(crate) async fn connect_with(
+        &self,
+        path: &Path,
+        cfg: Arc<maknae_crypto::rustls::ClientConfig>,
+        trust_domain: &str,
+    ) -> Result<AuthenticatedStream, MemberDialError> {
+        self.admit_path(path).map_err(MemberDialError::Refused)?;
+        let expect = self
+            .san_rule(trust_domain)
+            .ok_or(MemberDialError::Refused(RejectReason::NotTheMember))?;
+        let stream = PlaneConnector::connect_over(path, cfg, expect, read_peer_context)
+            .await
+            .map_err(MemberDialError::Dial)?;
+        self.admit(&stream).map_err(MemberDialError::Refused)?;
+        Ok(stream)
+    }
+}
+
+fn member_rule(role: &Role, trust_domain: &str) -> Option<SanRule> {
+    match role {
+        Role::Runner(audience) => Some(SanRule::for_plane(Plane::Runner(*audience), trust_domain)),
+        Role::Egress => Some(SanRule::for_plane(Plane::Egress, trust_domain)),
+        Role::Helper(agent) => Some(SanRule::Exact(helper_uri_san(trust_domain, agent))),
+        Role::Kernel | Role::Cli | Role::Agent(_) => None,
+    }
+}
+
+fn member_end_holds(role: &Role, uid: u32, served: Option<Role>, creds: &PeerCreds) -> bool {
+    served.as_ref() == Some(role) && maknae_io::peer_identity::creds_match_listener_uid(creds, uid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_enroll::AgentId;
+    use crate::Audience;
+
+    fn creds(uid: u32) -> PeerCreds {
+        PeerCreds {
+            uid,
+            gid: None,
+            pid: None,
+        }
+    }
+
+    fn people() -> Role {
+        Role::Runner(Audience::People)
+    }
+
+    #[test]
+    fn member_end_accepts_a_socket_activated_server() {
+        assert!(member_end_holds(&people(), 970, Some(people()), &creds(0)));
+        assert!(member_end_holds(
+            &people(),
+            970,
+            Some(people()),
+            &creds(970)
+        ));
+    }
+
+    #[test]
+    fn member_end_refuses_a_server_at_a_third_uid() {
+        assert!(!member_end_holds(
+            &people(),
+            970,
+            Some(people()),
+            &creds(971)
+        ));
+        assert!(!member_end_holds(&people(), 970, Some(people()), &creds(1)));
+    }
+
+    #[test]
+    fn member_end_refuses_a_server_of_another_role() {
+        let hobi = AgentId::parse("hobi").unwrap();
+        let rubi = AgentId::parse("rubi").unwrap();
+        for served in [
+            None,
+            Some(Role::Kernel),
+            Some(Role::Egress),
+            Some(Role::Runner(Audience::Agents)),
+            Some(Role::Helper(hobi.clone())),
+        ] {
+            assert!(!member_end_holds(&people(), 970, served, &creds(970)));
+        }
+        assert!(!member_end_holds(
+            &Role::Helper(hobi.clone()),
+            970,
+            Some(Role::Helper(rubi)),
+            &creds(970)
+        ));
+        assert!(member_end_holds(
+            &Role::Helper(hobi.clone()),
+            970,
+            Some(Role::Helper(hobi)),
+            &creds(970)
+        ));
+    }
+
+    #[test]
+    fn kernel_only_holds_for_the_kernel_at_its_uid_in_its_domain() {
+        let at = Some("system_u:system_r:maknaed_t:s0");
+        assert!(kernel_only_holds(
+            Some(Role::Kernel),
+            &creds(7),
+            at,
+            7,
+            true
+        ));
+        assert!(kernel_only_holds(
+            Some(Role::Kernel),
+            &creds(7),
+            None,
+            7,
+            false
+        ));
+        assert!(kernel_only_holds(
+            Some(Role::Kernel),
+            &creds(7),
+            Some("x:y:other_t:s0"),
+            7,
+            false
+        ));
+    }
+
+    #[test]
+    fn kernel_only_refuses_each_wrong_fact() {
+        let at = Some("system_u:system_r:maknaed_t:s0");
+        for (role, uid, context, selinux) in [
+            (None, 7, at, true),
+            (None, 7, at, false),
+            (Some(Role::Cli), 7, at, true),
+            (Some(Role::Egress), 7, at, false),
+            (Some(Role::Kernel), 8, at, true),
+            (Some(Role::Kernel), 8, at, false),
+            (Some(Role::Kernel), 0, at, true),
+            (Some(Role::Kernel), 7, None, true),
+            (Some(Role::Kernel), 7, Some("x:y:maknaed_t_x:s0"), true),
+            (Some(Role::Kernel), 7, Some("maknaed_t"), true),
+        ] {
+            assert!(
+                !kernel_only_holds(role.clone(), &creds(uid), context, 7, selinux),
+                "{role:?} {uid} {context:?} {selinux}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_domain_is_the_third_field() {
+        assert_eq!(domain_of("u:r:t:s0"), Some("t"));
+        assert_eq!(domain_of("u:r:t"), Some("t"));
+        assert_eq!(domain_of("u:r"), None);
+        assert_eq!(domain_of(""), None);
+    }
+
+    #[test]
+    fn the_san_rule_names_the_role_dialed() {
+        let end = |r| MemberEnd::new(r, 1).unwrap();
+        assert_eq!(
+            end(people()).san_rule("d"),
+            Some(SanRule::Exact("spiffe://d/plane/runner/people".into()))
+        );
+        assert_eq!(
+            end(Role::Egress).san_rule("d"),
+            Some(SanRule::Exact("spiffe://d/plane/egress".into()))
+        );
+        assert_eq!(
+            end(Role::Helper(AgentId::parse("hobi").unwrap())).san_rule("d"),
+            Some(SanRule::Exact("spiffe://d/plane/helper/hobi".into()))
+        );
+    }
+}

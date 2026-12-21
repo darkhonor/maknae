@@ -921,9 +921,8 @@ impl PlaneClient {
         .await
     }
 
-    /// The deployment id (crate-internal — the verifier needs it to compute the expected
-    /// peer URI-SAN).
-    pub(crate) fn deployment_id(&self) -> &str {
+    /// The deployment id: the trust domain every plane URI-SAN is minted under.
+    pub fn deployment_id(&self) -> &str {
         &self.deployment_id
     }
     /// The key algorithm this plane mints its identity with (`vault.plane_key`).

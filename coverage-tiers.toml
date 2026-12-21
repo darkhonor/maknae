@@ -693,6 +693,9 @@ floor_production_region = 90
 # What stays here is the I/O around it: calling it on every read, the sticky
 # verdict, and queueing descriptors only after it admits.
 files = [
+  # #874: who a control-plane endpoint admits. The decisions (kernel_only_holds, member_end_holds, the
+  # path rule's refusal) are table-tested; what stays here is the dial that needs a minted PlaneClient.
+  "crates/maknae-vault/src/admit.rs",
   # #751: deny_core_dumps (soft RLIMIT_CORE, non-dumpable) and the launch-credential send/receive over a Unix socket.
   "crates/maknae-io/src/credential_io.rs",
   # #240a: the kernel-side egress transport. T2, not T1, and by the repo's own

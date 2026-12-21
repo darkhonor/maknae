@@ -778,6 +778,8 @@ fn reject_reason_str(reason: &RejectReason) -> &'static str {
         RejectReason::Io => "socket accept io error",
         RejectReason::SenderMismatch => "sender-mismatch",
         RejectReason::PeerCertificate => "peer certificate outside the profile",
+        RejectReason::NotTheKernel => "not the kernel",
+        RejectReason::NotTheMember => "not the member",
     }
 }
 
@@ -16049,6 +16051,8 @@ mod tests {
             RejectReason::Io,
             RejectReason::SenderMismatch,
             RejectReason::PeerCertificate,
+            RejectReason::NotTheKernel,
+            RejectReason::NotTheMember,
         ];
         let labels: Vec<&str> = all.iter().map(reject_reason_str).collect();
         for l in &labels {
