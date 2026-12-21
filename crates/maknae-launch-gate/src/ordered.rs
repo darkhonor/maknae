@@ -861,7 +861,6 @@ impl OrderServer {
                     (None, true) => Found::Settled,
                     (None, false) => {
                         delivery.attending += 1;
-                        drop(delivery.relay.take());
                         delivery.coming += 1;
                         let (serial, rx) = self.expect(invocation, ticket.clone());
                         Found::Running(serial, rx)
@@ -904,7 +903,8 @@ impl OrderServer {
         reading.abort();
     }
 
-    /// A reattach to a launch still running: its output waits for the relay this one brings.
+    /// A reattach to a launch still running: the relay it brings replaces the attached one
+    /// only once it connects.
     async fn reattach_running(
         self: &Arc<Self>,
         mut stream: AuthenticatedStream,

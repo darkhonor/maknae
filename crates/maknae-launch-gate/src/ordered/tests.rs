@@ -1296,6 +1296,35 @@ async fn a_running_launch_whose_reattach_relay_never_comes_is_held() {
 }
 
 #[tokio::test]
+async fn a_reattach_whose_relay_never_comes_leaves_the_attached_relay_delivering() {
+    let h = harness(Options {
+        within: Duration::from_millis(500),
+        ..Options::default()
+    })
+    .await;
+    let release = h.released();
+    let ob = h.rig.signed(48, None);
+    let inv = invocation_of(&ob).unwrap();
+    let Launched {
+        mut order,
+        mut relay,
+        reply: accepted,
+    } = h.launch(&ob).await;
+    assert_eq!(accepted, RunDown::Accepted);
+    let mut k = h.reattach(inv, ticket(12)).await;
+    assert_eq!(reply(&mut k).await, RunDown::Running { obligation: ob });
+    drop(k);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    release.send(()).unwrap();
+    let (out, _, _) = output_of(&mut relay).await;
+    assert_eq!(out, b"sentinel-874-out");
+    assert_eq!(reply(&mut order).await, RunDown::Exit(WireExit::Code(3)));
+    write_framed(&mut order, &RunUp::Delivered).await.unwrap();
+    h.until(|h| h.held.held().is_empty() && h.server.running_ids().is_empty())
+        .await;
+}
+
+#[tokio::test]
 async fn a_reattach_while_its_outcome_is_being_held_waits_for_the_hold() {
     let h = harness(Options::default()).await;
     let ob = h.rig.signed(48, None);
