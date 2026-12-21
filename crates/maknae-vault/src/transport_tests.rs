@@ -2147,6 +2147,66 @@ mod members {
         ));
     }
 
+    #[tokio::test]
+    async fn member_end_relay_takes_its_path_rule_and_the_members_uid() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = socket_dir();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("relay.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (seen, mut first) = tokio::sync::mpsc::channel(4);
+        let _accepting = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut byte = [0u8; 1];
+                    if s.read_exact(&mut byte).await.is_ok() {
+                        let _ = seen.send(byte[0]).await;
+                    }
+                });
+            }
+        });
+        let people = Role::Runner(crate::Audience::People);
+        let end = member_end(people.clone(), me()).with_walk_for_test(dir.path(), me());
+        let mut relay = end.connect_relay(&path).await.unwrap();
+        relay.write_all(&[0x74]).await.unwrap();
+        assert_eq!(first.recv().await, Some(0x74));
+
+        let other = member_end(people.clone(), me() + 1).with_walk_for_test(dir.path(), me());
+        let refused = other.connect_relay(&path).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::MemberDialError::Refused {
+                    reason: RejectReason::NotTheMember,
+                    detail,
+                }) if detail.contains("relay served at uid")
+            ),
+            "{:?}",
+            refused.err()
+        );
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let writable = end.connect_relay(&path).await;
+        assert!(
+            matches!(
+                &writable,
+                Err(crate::MemberDialError::Refused {
+                    reason: RejectReason::NotTheMember,
+                    detail,
+                }) if !detail.contains("relay served at uid")
+            ),
+            "{:?}",
+            writable.err()
+        );
+        let production = member_end(people, me());
+        assert!(production.connect_relay(&path).await.is_err());
+        let gone = end
+            .with_walk_for_test(dir.path(), me())
+            .connect_relay(&dir.path().join("absent.sock"))
+            .await;
+        assert!(gone.is_err());
+    }
+
     #[test]
     fn only_a_member_role_is_a_member_end() {
         for role in [

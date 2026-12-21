@@ -162,6 +162,29 @@ impl MemberEnd {
         self.connect_with(path, cfg, client.deployment_id()).await
     }
 
+    /// The member's relay socket, by the same path rule; the server end's uid is the member's or
+    /// root's. A relay carries no leaf, so its path and uid are all that admit it.
+    pub async fn connect_relay(
+        &self,
+        path: &Path,
+    ) -> Result<tokio::net::UnixStream, MemberDialError> {
+        let resolved = self
+            .resolve_path(path)
+            .map_err(|e| MemberDialError::refused(RejectReason::NotTheMember, e.to_string()))?;
+        let stream = crate::socket::connect(&resolved)
+            .await
+            .map_err(MemberDialError::Dial)?;
+        let creds = maknae_io::peercred::capture(&stream)
+            .map_err(|e| MemberDialError::refused(RejectReason::PeerCredCapture, e.to_string()))?;
+        if !maknae_io::peer_identity::creds_match_listener_uid(&creds, self.uid) {
+            return Err(MemberDialError::refused(
+                RejectReason::NotTheMember,
+                format!("relay served at uid {}", creds.uid),
+            ));
+        }
+        Ok(stream)
+    }
+
     pub(crate) async fn connect_with(
         &self,
         path: &Path,
