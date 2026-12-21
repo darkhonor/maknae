@@ -109,4 +109,81 @@ mod tests {
             "{err}"
         );
     }
+    struct Nobody;
+
+    impl maknae_launch_gate::ordered::Orders for Nobody {
+        fn subject(
+            &self,
+            _: &maknae_proto::WireObligation,
+        ) -> Result<
+            maknae_launch_gate::ordered::Subject,
+            maknae_proto::launch_wire::LaunchRefusalCode,
+        > {
+            Err(maknae_proto::launch_wire::LaunchRefusalCode::NotMine)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_runner_stops_naming_the_socket_that_failed() {
+        use maknae_crypto::rcgen;
+        use maknae_vault::{Audience, ControlTrust, Plane, SanRule, ServerIdentity};
+        maknae_crypto::init().unwrap();
+        let r = crate::tests::fixture::runner();
+        let root = maknae_vault::test_pki::TestCa::new(crate::tests::fixture::KEY);
+        let int = root.intermediate("maknae-int", &rcgen::PKCS_ML_DSA_87);
+        let (chain, key) = int.leaf_der(
+            &Plane::Runner(Audience::People).uri_san(crate::tests::fixture::DOMAIN),
+            &rcgen::PKCS_ML_DSA_87,
+        );
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let held_dir = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let anchor = maknae_io::open_anchor(
+            held_dir.path(),
+            maknae_io::AnchorRequired {
+                owner: Some(maknae_io::effective_uid()),
+                mode_mask: Some(0o077),
+            },
+            maknae_io::StrategyPref::Auto,
+        )
+        .unwrap();
+        let say: maknae_launch_gate::ordered::Say = Arc::new(|_: &str| {});
+        let held =
+            maknae_launch_gate::held::HeldStore::open(anchor, r.rig.clock(), Arc::clone(&say))
+                .unwrap();
+        let server = OrderServer::new(
+            Arc::new(Nobody),
+            maknae_vault::KernelOnly::new(maknae_io::effective_uid(), false),
+            Arc::new(held),
+            Arc::new(maknae_io::RamLocks::process().clone()),
+            say,
+            maknae_launch_gate::ordered::relay_peer(),
+            Duration::from_secs(1),
+        );
+        let order = OwnedFd::from(
+            std::os::unix::net::UnixListener::bind(dir.path().join("order")).unwrap(),
+        );
+        let order = PlaneListener::control_from_inherited(
+            order,
+            ServerIdentity::from_leaf_for_test(chain, key),
+            ControlTrust::from_pin(&root.pin_over(&int)).unwrap(),
+            SanRule::for_plane(Plane::Kernel, crate::tests::fixture::DOMAIN),
+        )
+        .unwrap();
+        let (end, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::io::Write::write_all(&mut peer, b"x").unwrap();
+        let relay = std::os::unix::net::UnixListener::from(OwnedFd::from(end));
+        relay.set_nonblocking(true).unwrap();
+        let relay = UnixListener::from_std(relay).unwrap();
+        let gates = Arc::new(r.gates);
+        let why = tokio::time::timeout(Duration::from_secs(10), serve(server, order, relay, gates))
+            .await
+            .expect("serve stops when a socket fails");
+        assert!(
+            why.starts_with("the relay socket stopped accepting: "),
+            "{why}"
+        );
+    }
 }

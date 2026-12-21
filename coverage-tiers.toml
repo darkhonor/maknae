@@ -1928,27 +1928,15 @@ why = "maknae_crypto::init fails only when the module is not in FIPS mode or a p
 
 [[exception]]
 path = "bins/maknae-tool-run/src/run.rs"
-anchor = "let trust = crate::trust::host_trust(etc)?;"
-end_anchor = "start(audience, trust)"
-why = "host_trust succeeds only on a host whose maknaed configuration is root-owned, and start then runs the runner; host_trust's reading and refusals are tested in trust.rs, and start's own refusals in this file"
+anchor = "let (trust, document) = crate::trust::host_config(etc)?;"
+end_anchor = "start(audience, trust, document)"
+why = "host_config succeeds only on a host whose maknaed configuration is root-owned, and start then runs the runner; host_config's reading and refusals are tested in trust.rs, and start's own refusals in this file"
 
 [[exception]]
 path = "bins/maknae-tool-run/src/run.rs"
 anchor = "return Err(RuntimeRefusal::RunnerNotRoot.to_string());"
-end_anchor = "Err(served.to_string())"
-why = "the production assembly, reached only as root under systemd: launch.yaml and the CA pin are root-owned host files, and SELinux, the unit's own cgroup, the host's Podman, the passwd entry of the proxy account and the socket systemd passes are the host's. Each decision it feeds is made and tested elsewhere: the root refusal by the_runner_refuses_to_start_unless_it_is_root, prepare (the cgroups, the probe, the runtime checks, the site keys and the sweep), trust_bundle, proxy_uid, socket_label and targets in this file, and admission and serving in serve.rs; start only reads and passes values"
-
-[[exception]]
-path = "bins/maknae-tool-run/src/serve.rs"
-anchor = "stream.set_nonblocking(false)?;"
-end_anchor = "stream.set_write_timeout(Some(LAUNCH_IO_TIMEOUT))?;"
-why = "setting an accepted socket's blocking mode and timeouts fails only on a descriptor that is not a socket, which accept never returns; each failure ends that connection unanswered"
-
-[[exception]]
-path = "bins/maknae-tool-run/src/serve.rs"
-anchor = "let reg = match connection.register(open.seq) {"
-end_anchor = "let (signed, credentials, inputs, workspace) = match frames(&mut stream, self.receive) {"
-why = "register refuses only a launcher that was dropped, and each connection's launcher is fresh and dropped only after Accepted, so this refusal is not reachable from a connection; it is kept so a refusal there still answers. register's refusal is tested in maknae-launch-gate"
+end_anchor = "Ok(served)"
+why = "the production assembly and serve_as, reached only as root under systemd with a live Vault: launch.yaml, the CA pin and maknaed's configuration are root-owned host files, the member's leaf is minted from Vault, and SELinux, the unit's own cgroup, the host's Podman, the passwd entries and the sockets systemd passes are the host's. Each decision it feeds is made and tested elsewhere: the root refusal by the_runner_refuses_to_start_unless_it_is_root, prepare, trust_bundle, proxy_uid, kernel_uid, held_store, socket_label and targets in this file, inherited and serve in serve.rs, the order and relay serving in maknae-launch-gate's ordered.rs, and the plane login in maknae-vault; start and serve_as only read and pass values"
 
 [[exception]]
 path = "bins/maknae-launch/src/forward.rs"
