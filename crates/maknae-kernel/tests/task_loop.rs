@@ -11940,7 +11940,6 @@ mod reattach_874 {
 
     #[tokio::test]
     async fn a_task_stop_stops_a_reattached_launch() {
-        let _shared = STORE.read().await;
         let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
         let (_release, script) = held_script();
         let runner = Runner::start(&ca, script);
@@ -11948,6 +11947,7 @@ mod reattach_874 {
         rootful(&mut w, &ca, &runner);
         let id = w.submit("hobi", "a").await;
         assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
         let invocation = orphaned(&w, &runner, id).await;
 
         let records = Records::new(0);
@@ -11986,7 +11986,6 @@ mod reattach_874 {
 
     #[tokio::test]
     async fn an_agents_reattach_that_cites_no_working_task_never_reaches_the_runner() {
-        let _shared = STORE.read().await;
         let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
         let (release, script) = held_script();
         let runner = Runner::start(&ca, script);
@@ -11994,6 +11993,7 @@ mod reattach_874 {
         rootful(&mut w, &ca, &runner);
         let id = w.submit("hobi", "a").await;
         assert_eq!(w.claimed("hobi").await, id);
+        let _shared = STORE.read().await;
         let invocation = orphaned(&w, &runner, id).await;
 
         let records = Records::new(0);
@@ -12042,7 +12042,6 @@ mod reattach_874 {
 
     #[tokio::test]
     async fn an_agents_reattach_citing_another_working_task_is_refused() {
-        let _shared = STORE.read().await;
         let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
         let (release, script) = held_script();
         let runner = Runner::start(&ca, script);
@@ -12050,6 +12049,7 @@ mod reattach_874 {
         rootful(&mut w, &ca, &runner);
         let mine = w.mine("hobi");
         assert_eq!(w.claimed("hobi").await, mine);
+        let _shared = STORE.read().await;
         let (mut client, serving, invocation) = launched(&w, mine).await;
         let theirs = w.anothers("hobi");
         w.working(&theirs);
