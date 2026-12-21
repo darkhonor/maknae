@@ -539,8 +539,7 @@ fn each_helper_is_dialled_on_its_uids_production_sockets_as_its_agent() {
     let pin = maknae_vault::load_ca_pin(dir.path()).unwrap();
     let trust = ControlTrust::from_pin(&pin).unwrap();
     let hobi = AgentId::parse("hobi").unwrap();
-    let helper =
-        MemberSockets::helper(hobi.clone(), 2001, client, trust).expect("a helper is a member");
+    let helper = MemberSockets::helper(hobi.clone(), 2001, client, trust);
     assert_eq!(
         helper.order,
         PathBuf::from("/run/maknae-launch-order/2001.sock")
@@ -551,7 +550,7 @@ fn each_helper_is_dialled_on_its_uids_production_sockets_as_its_agent() {
     );
     assert_eq!(
         helper.end,
-        maknae_vault::MemberEnd::new(Role::Helper(hobi.clone()), 2001).unwrap()
+        maknae_vault::MemberEnd::helper(hobi.clone(), 2001)
     );
     let (dir, client) = offline_client(&ca);
     let pin = maknae_vault::load_ca_pin(dir.path()).unwrap();
@@ -723,8 +722,7 @@ fn each_runner_is_dialled_on_its_audiences_production_sockets() {
         maknae_vault::Audience::People,
         Arc::clone(&client),
         Arc::clone(&trust),
-    )
-    .expect("the people runner is a member");
+    );
     assert_eq!(
         people.order,
         PathBuf::from(maknae_proto::launch::RUNNER_SOCKET)
@@ -735,10 +733,9 @@ fn each_runner_is_dialled_on_its_audiences_production_sockets() {
     );
     assert_eq!(
         people.end,
-        maknae_vault::MemberEnd::new(Role::Runner(maknae_vault::Audience::People), 0).unwrap()
+        maknae_vault::MemberEnd::runner(maknae_vault::Audience::People)
     );
-    let agents = MemberSockets::runner(maknae_vault::Audience::Agents, client, trust)
-        .expect("the agents runner is a member");
+    let agents = MemberSockets::runner(maknae_vault::Audience::Agents, client, trust);
     assert_eq!(
         agents.order,
         PathBuf::from(maknae_proto::launch::RUNNER_AGENT_SOCKET)
@@ -749,7 +746,7 @@ fn each_runner_is_dialled_on_its_audiences_production_sockets() {
     );
     assert_eq!(
         agents.end,
-        maknae_vault::MemberEnd::new(Role::Runner(maknae_vault::Audience::Agents), 0).unwrap()
+        maknae_vault::MemberEnd::runner(maknae_vault::Audience::Agents)
     );
 }
 
@@ -898,8 +895,8 @@ async fn the_kernel_refuses_a_helper_leaf_for_another_agent() {
         let me = maknae_io::effective_uid();
         let hobi = AgentId::parse("hobi").unwrap();
         let rubi = AgentId::parse("rubi").unwrap();
-        let helper = MemberSockets::helper(hobi.clone(), me, client, Arc::clone(&trust)).unwrap();
-        let expect = helper.end.san_rule("dev-01").unwrap();
+        let helper = MemberSockets::helper(hobi.clone(), me, client, Arc::clone(&trust));
+        let expect = helper.end.san_rule("dev-01");
         let (kernel_chain, kernel_key) = int.leaf_der(
             &maknae_vault::Plane::Kernel.uri_san("dev-01"),
             &PKCS_ML_DSA_87,

@@ -95,8 +95,25 @@ impl MemberDialError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum Member {
+    Runner(crate::Audience),
+    Egress,
+    Helper(crate::agent_enroll::AgentId),
+}
+
+impl Member {
+    fn role(&self) -> Role {
+        match self {
+            Member::Runner(audience) => Role::Runner(*audience),
+            Member::Egress => Role::Egress,
+            Member::Helper(agent) => Role::Helper(agent.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberEnd {
-    role: Role,
+    member: Member,
     uid: u32,
     walk_from: PathBuf,
     walk_owner: u32,
@@ -105,13 +122,32 @@ pub struct MemberEnd {
 impl MemberEnd {
     /// `None` for a role that is not a member: the kernel, the CLI and an agent serve no endpoint.
     pub fn new(role: Role, uid: u32) -> Option<Self> {
-        member_rule(&role, "")?;
-        Some(Self {
-            role,
+        let member = match role {
+            Role::Runner(audience) => Member::Runner(audience),
+            Role::Egress => Member::Egress,
+            Role::Helper(agent) => Member::Helper(agent),
+            Role::Kernel | Role::Cli | Role::Agent(_) => return None,
+        };
+        Some(Self::of(member, uid))
+    }
+
+    /// A rootful runner, served by root.
+    pub fn runner(audience: crate::Audience) -> Self {
+        Self::of(Member::Runner(audience), 0)
+    }
+
+    /// A rootless agent's helper, served at the agent's uid.
+    pub fn helper(agent: crate::agent_enroll::AgentId, uid: u32) -> Self {
+        Self::of(Member::Helper(agent), uid)
+    }
+
+    fn of(member: Member, uid: u32) -> Self {
+        Self {
+            member,
             uid,
             walk_from: PathBuf::from("/"),
             walk_owner: 0,
-        })
+        }
     }
 
     #[cfg(test)]
@@ -122,15 +158,19 @@ impl MemberEnd {
     }
 
     /// The SAN rule for the role this end dials.
-    pub fn san_rule(&self, trust_domain: &str) -> Option<SanRule> {
-        member_rule(&self.role, trust_domain)
+    pub fn san_rule(&self, trust_domain: &str) -> SanRule {
+        match &self.member {
+            Member::Runner(audience) => SanRule::for_plane(Plane::Runner(*audience), trust_domain),
+            Member::Egress => SanRule::for_plane(Plane::Egress, trust_domain),
+            Member::Helper(agent) => SanRule::Exact(helper_uri_san(trust_domain, agent)),
+        }
     }
 
     /// The server's leaf names the role dialed, and its socket was created by the member's uid or
     /// by root, the init system that creates a socket-activated listener on the member's behalf.
     pub fn admit(&self, stream: &AuthenticatedStream) -> Result<(), RejectReason> {
         let held = member_end_holds(
-            &self.role,
+            &self.member.role(),
             self.uid,
             Role::of(stream.peer()),
             stream.peer_creds(),
@@ -154,9 +194,7 @@ impl MemberEnd {
         client: &PlaneClient,
         trust: &Arc<ControlTrust>,
     ) -> Result<AuthenticatedStream, MemberDialError> {
-        let expect = self.san_rule(client.deployment_id()).ok_or_else(|| {
-            MemberDialError::refused(RejectReason::NotTheMember, "not a member role")
-        })?;
+        let expect = self.san_rule(client.deployment_id());
         let cfg = crate::tls::control_client_config(client, trust, expect)
             .map_err(MemberDialError::Dial)?;
         self.connect_with(path, cfg, client.deployment_id()).await
@@ -194,9 +232,7 @@ impl MemberEnd {
         let resolved = self
             .resolve_path(path)
             .map_err(|e| MemberDialError::refused(RejectReason::NotTheMember, e.to_string()))?;
-        let expect = self.san_rule(trust_domain).ok_or_else(|| {
-            MemberDialError::refused(RejectReason::NotTheMember, "not a member role")
-        })?;
+        let expect = self.san_rule(trust_domain);
         let stream = PlaneConnector::connect_over(&resolved, cfg, expect, read_peer_context)
             .await
             .map_err(MemberDialError::Dial)?;
@@ -211,15 +247,6 @@ impl MemberEnd {
             )
         })?;
         Ok(stream)
-    }
-}
-
-fn member_rule(role: &Role, trust_domain: &str) -> Option<SanRule> {
-    match role {
-        Role::Runner(audience) => Some(SanRule::for_plane(Plane::Runner(*audience), trust_domain)),
-        Role::Egress => Some(SanRule::for_plane(Plane::Egress, trust_domain)),
-        Role::Helper(agent) => Some(SanRule::Exact(helper_uri_san(trust_domain, agent))),
-        Role::Kernel | Role::Cli | Role::Agent(_) => None,
     }
 }
 
@@ -389,11 +416,26 @@ mod tests {
         assert_eq!(
             end,
             MemberEnd {
-                role: people(),
+                member: Member::Runner(Audience::People),
                 uid: 970,
                 walk_from: PathBuf::from("/"),
                 walk_owner: 0,
             }
+        );
+    }
+
+    #[test]
+    fn a_runner_is_served_by_root_and_a_helper_at_its_agents_uid() {
+        let hobi = AgentId::parse("hobi").unwrap();
+        for audience in [Audience::People, Audience::Agents] {
+            assert_eq!(
+                MemberEnd::runner(audience),
+                MemberEnd::new(Role::Runner(audience), 0).unwrap()
+            );
+        }
+        assert_eq!(
+            MemberEnd::helper(hobi.clone(), 2001),
+            MemberEnd::new(Role::Helper(hobi), 2001).unwrap()
         );
     }
 
@@ -413,15 +455,15 @@ mod tests {
         let end = |r| MemberEnd::new(r, 1).unwrap();
         assert_eq!(
             end(people()).san_rule("d"),
-            Some(SanRule::Exact("spiffe://d/plane/runner/people".into()))
+            SanRule::Exact("spiffe://d/plane/runner/people".into())
         );
         assert_eq!(
             end(Role::Egress).san_rule("d"),
-            Some(SanRule::Exact("spiffe://d/plane/egress".into()))
+            SanRule::Exact("spiffe://d/plane/egress".into())
         );
         assert_eq!(
             end(Role::Helper(AgentId::parse("hobi").unwrap())).san_rule("d"),
-            Some(SanRule::Exact("spiffe://d/plane/helper/hobi".into()))
+            SanRule::Exact("spiffe://d/plane/helper/hobi".into())
         );
     }
 }

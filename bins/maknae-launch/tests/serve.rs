@@ -2010,7 +2010,7 @@ mod ordered_874 {
                 chain,
                 key,
                 &self.trust,
-                end.san_rule(self.rig.trust_domain()).unwrap(),
+                end.san_rule(self.rig.trust_domain()),
             )
             .await
         }

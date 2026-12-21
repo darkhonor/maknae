@@ -996,6 +996,11 @@ impl PlaneClient {
         (ttl > 0).then(|| issued.saturating_add(ttl))
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_identity_for_test(&self, identity: PlaneIdentity) {
+        *self.identity.write().expect("identity lock poisoned") = Some(identity);
+    }
+
     /// Non-blocking snapshot of the current identity (for the Stage-2 transport).
     pub fn current_identity(&self) -> Option<PlaneIdentity> {
         self.identity

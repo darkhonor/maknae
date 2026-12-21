@@ -27,7 +27,7 @@ use maknae_security::{
     Resource, RESOURCE_BINDING_KINDS, RESOURCE_TOOL_ARGV, RESOURCE_TOOL_ENTRY,
     RESOURCE_TOOL_LABELS, RESOURCE_TOOL_MODE, RESOURCE_TOOL_PROGRAM, RESOURCE_TOOL_SHAPE,
 };
-use maknae_vault::{AuthenticatedStream, ControlTrust, MemberEnd, PlaneClient, Role};
+use maknae_vault::{AuthenticatedStream, ControlTrust, MemberEnd, PlaneClient};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::os::fd::OwnedFd;
@@ -121,7 +121,7 @@ impl MemberSockets {
         audience: maknae_vault::Audience,
         client: Arc<PlaneClient>,
         trust: Arc<ControlTrust>,
-    ) -> Option<Self> {
+    ) -> Self {
         let (order, relay) = match audience {
             maknae_vault::Audience::People => (
                 maknae_proto::launch::RUNNER_SOCKET,
@@ -132,13 +132,13 @@ impl MemberSockets {
                 maknae_proto::launch::RUNNER_AGENT_RELAY_SOCKET,
             ),
         };
-        Some(Self {
-            end: MemberEnd::new(Role::Runner(audience), 0)?,
+        Self {
+            end: MemberEnd::runner(audience),
             order: order.into(),
             relay: relay.into(),
             client,
             trust,
-        })
+        }
     }
 
     /// A rootless agent's helper, served at the agent's uid on the sockets systemd made for it.
@@ -147,14 +147,14 @@ impl MemberSockets {
         uid: u32,
         client: Arc<PlaneClient>,
         trust: Arc<ControlTrust>,
-    ) -> Option<Self> {
-        Some(Self {
-            end: MemberEnd::new(Role::Helper(agent), uid)?,
+    ) -> Self {
+        Self {
+            end: MemberEnd::helper(agent, uid),
             order: maknae_launch_gate::agent_order_socket(uid),
             relay: maknae_launch_gate::agent_relay_socket(uid),
             client,
             trust,
-        })
+        }
     }
 }
 
@@ -423,8 +423,7 @@ impl Launching {
     ) -> impl Fn(maknae_vault::Audience) -> Result<Arc<dyn LaunchTarget>, String> + 'a {
         move |audience| {
             let control = ControlTrust::from_pin(ca).map_err(|e| e.to_string())?;
-            let dial = MemberSockets::runner(audience, Arc::clone(client), control)
-                .ok_or("the runner's member end is not admitted")?;
+            let dial = MemberSockets::runner(audience, Arc::clone(client), control);
             Ok(Arc::new(RunnerTarget::new(audience, Arc::new(dial))))
         }
     }
@@ -442,7 +441,7 @@ impl Launching {
                 uid,
                 Arc::clone(&client),
                 Arc::clone(&control),
-            )?;
+            );
             Some(
                 Arc::new(HelperTarget::new(agent.clone(), uid, Arc::new(dial)))
                     as Arc<dyn LaunchTarget>,

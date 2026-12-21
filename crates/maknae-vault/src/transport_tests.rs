@@ -2060,6 +2060,119 @@ mod members {
         crate::agent_enroll::AgentId::parse("hobi").unwrap()
     }
 
+    /// A person's plane client under `p`'s trust domain, holding `identity` as its minted leaf.
+    fn plane_client(
+        p: &ControlPki,
+        identity: Option<crate::PlaneIdentity>,
+    ) -> (tempfile::TempDir, crate::PlaneClient) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::create_dir_all(d.join("tls")).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let yaml = d.join("maknae.yaml");
+        std::fs::write(
+            &yaml,
+            "core:\n  deployment_id: d\nvault:\n  addr: https://127.0.0.1:1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&yaml, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(d.join("tls/maknae-root-ca.crt"), p.root.pem()).unwrap();
+        std::fs::write(d.join("tls/maknae-int-ca.crt"), p.int.pem()).unwrap();
+        std::fs::write(d.join("tls/vault-ca.crt"), p.root.pem()).unwrap();
+        let doc = maknae_config::load_config(
+            d,
+            &[maknae_config::SectionSpec {
+                name: "vault".to_string(),
+                required: true,
+            }],
+        )
+        .unwrap();
+        let token = maknae_io::MaknaeSecret::vault_token(maknae_io::Zeroizing::new(
+            "hvs.sentinel-874".into(),
+        ))
+        .unwrap();
+        let client = crate::PlaneClient::for_user(&doc, d, token).unwrap();
+        if let Some(identity) = identity {
+            client.install_identity_for_test(identity);
+        }
+        (dir, client)
+    }
+
+    #[tokio::test]
+    async fn member_end_connects_under_the_clients_minted_leaf() {
+        let p = control_pki();
+        let (_config, client) = plane_client(&p, Some(p.int.kernel(MLDSA87, None)));
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
+        let end = member_end(Role::Runner(crate::Audience::People), me())
+            .with_walk_for_test(dir.path(), me());
+        let stream = end.connect(&path, &client, &p.trust).await.unwrap();
+        assert_eq!(stream.peer(), &ChannelPeer::Certified(PEOPLE.to_string()));
+        let member = served.await.unwrap().unwrap();
+        assert_eq!(
+            member.peer(),
+            &ChannelPeer::Certified(Plane::Kernel.uri_san("d"))
+        );
+    }
+
+    #[tokio::test]
+    async fn member_end_without_a_minted_leaf_dials_nothing() {
+        let p = control_pki();
+        let (_config, client) = plane_client(&p, None);
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
+        let end = member_end(Role::Runner(crate::Audience::People), me())
+            .with_walk_for_test(dir.path(), me());
+        let refused = end.connect(&path, &client, &p.trust).await;
+        assert!(
+            matches!(&refused, Err(crate::MemberDialError::Dial(e)) if e.to_string().contains("no minted identity")),
+            "{:?}",
+            refused.err()
+        );
+        let accepted = tokio::time::timeout(std::time::Duration::from_millis(200), served).await;
+        assert!(accepted.is_err(), "no connection is made without a leaf");
+    }
+
+    #[tokio::test]
+    async fn member_end_refuses_the_right_role_served_at_another_uid() {
+        let p = control_pki();
+        let dir = socket_dir();
+        let path = dir.path().join("order.sock");
+        let _served = serve(&p, PEOPLE, rule(Plane::Kernel), &path, None);
+        let end = member_end(Role::Runner(crate::Audience::People), me() + 1)
+            .with_walk_for_test(dir.path(), me());
+        let refused = end
+            .connect_with(&path, kernel_client(&p, rule(people())), "d")
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::MemberDialError::Refused {
+                    reason: RejectReason::NotTheMember,
+                    detail,
+                }) if detail.contains(&format!("at uid {}", me())) && detail.contains("Runner(People)")
+            ),
+            "{:?}",
+            refused.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn member_end_relay_with_no_listener_is_a_dial_error() {
+        let dir = socket_dir();
+        let path = dir.path().join("relay.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let end = member_end(Role::Runner(crate::Audience::People), me())
+            .with_walk_for_test(dir.path(), me());
+        assert!(matches!(
+            end.connect_relay(&path).await,
+            Err(crate::MemberDialError::Dial(_))
+        ));
+    }
+
     #[tokio::test]
     async fn member_end_admits_the_role_it_dialed_at_the_right_uid() {
         let p = control_pki();
