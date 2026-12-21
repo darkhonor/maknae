@@ -96,8 +96,18 @@ struct Held {
     output: Vec<RunOutput>,
 }
 
+/// A launch still running: a reattach's relay replaces the attached one once it connects.
+struct Live {
+    obligation: WireObligation,
+    relays: mpsc::UnboundedSender<UnixStream>,
+    stop: watch::Sender<bool>,
+    ended: watch::Sender<Option<WireExit>>,
+    attending: AtomicUsize,
+}
+
 #[derive(Default)]
 struct Shared {
+    running: Mutex<BTreeMap<InvocationId, Arc<Live>>>,
     seen: Mutex<Seen>,
     tickets: Mutex<BTreeMap<InvocationId, (RelayTicket, oneshot::Sender<UnixStream>)>>,
     held: Mutex<BTreeMap<InvocationId, Held>>,
@@ -412,6 +422,20 @@ async fn fresh(
     if write_framed(&mut stream, &RunDown::Accepted).await.is_err() {
         return;
     }
+    let (relays, mut replaced) = mpsc::unbounded_channel();
+    let live = Arc::new(Live {
+        obligation: obligation.clone(),
+        relays,
+        stop: watch::channel(false).0,
+        ended: watch::channel(None).0,
+        attending: AtomicUsize::new(0),
+    });
+    shared
+        .running
+        .lock()
+        .unwrap()
+        .insert(invocation, Arc::clone(&live));
+    let mut stopped = live.stop.subscribe();
     let (reader, mut writer) = tokio::io::split(stream);
     let mut up = ups_of(reader);
     let mut release = release;
@@ -429,6 +453,7 @@ async fn fresh(
         };
         tokio::select! {
             () = released => break exit,
+            _ = stopped.wait_for(|s| *s) => break WireExit::Stopped,
             frame = up.recv(), if attended => match frame {
                 Some(RunUp::Stop) => {
                     shared.seen.lock().unwrap().ups.push(Up::Stop(invocation));
@@ -442,7 +467,12 @@ async fn fresh(
             },
         }
     };
-    if !attended {
+    let mut relay = relay;
+    while let Ok(newer) = replaced.try_recv() {
+        relay = newer;
+    }
+    if !attended && live.attending.load(Ordering::SeqCst) == 0 {
+        shared.running.lock().unwrap().remove(&invocation);
         shared.held.lock().unwrap().insert(
             invocation,
             Held {
@@ -455,6 +485,11 @@ async fn fresh(
     }
     send_output(&shared, &mut relay, &output, !skip_end).await;
     drop(relay);
+    live.ended.send_replace(Some(exit));
+    shared.running.lock().unwrap().remove(&invocation);
+    if !attended {
+        return;
+    }
     if write_framed(&mut writer, &RunDown::Exit(exit))
         .await
         .is_err()
@@ -471,6 +506,10 @@ async fn reattach(
     ticket: RelayTicket,
 ) {
     shared.seen.lock().unwrap().reattaches.push(invocation);
+    let live = shared.running.lock().unwrap().get(&invocation).cloned();
+    if let Some(live) = live {
+        return reattach_running(stream, shared, live, invocation, ticket).await;
+    }
     let held = shared
         .held
         .lock()
@@ -499,5 +538,54 @@ async fn reattach(
     send_output(&shared, &mut relay, &output, true).await;
     if delivered(&shared, &mut up, invocation).await {
         shared.held.lock().unwrap().remove(&invocation);
+    }
+}
+
+async fn reattach_running(
+    mut stream: AuthenticatedStream,
+    shared: Arc<Shared>,
+    live: Arc<Live>,
+    invocation: InvocationId,
+    ticket: RelayTicket,
+) {
+    live.attending.fetch_add(1, Ordering::SeqCst);
+    let relay = expect(&shared, invocation, ticket);
+    let relays = live.relays.clone();
+    tokio::spawn(async move {
+        if let Ok(Ok(relay)) = tokio::time::timeout(WITHIN, relay).await {
+            let _ = relays.send(relay);
+        }
+    });
+    let running = RunDown::Running {
+        obligation: live.obligation.clone(),
+    };
+    if write_framed(&mut stream, &running).await.is_err() {
+        live.attending.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut up = ups_of(reader);
+    let mut ended = live.ended.subscribe();
+    let exit = loop {
+        tokio::select! {
+            got = ended.wait_for(Option::is_some) => break got.ok().and_then(|e| *e),
+            frame = up.recv() => match frame {
+                Some(RunUp::Stop) => {
+                    shared.seen.lock().unwrap().ups.push(Up::Stop(invocation));
+                    live.stop.send_replace(true);
+                }
+                Some(_) => {}
+                None => break None,
+            },
+        }
+    };
+    live.attending.fetch_sub(1, Ordering::SeqCst);
+    if let Some(exit) = exit {
+        if write_framed(&mut writer, &RunDown::Exit(exit))
+            .await
+            .is_ok()
+        {
+            delivered(&shared, &mut up, invocation).await;
+        }
     }
 }

@@ -591,6 +591,11 @@ impl Fixture {
         self.daemon.launching = launching;
         self
     }
+    /// The same daemon after a restart: its launch ledger is empty.
+    pub fn restarted(mut self) -> Self {
+        self.daemon.launches = Arc::default();
+        self
+    }
     pub fn with_runtime_mode(self, mode: maknae_config::RuntimeMode) -> Self {
         let file = maknae_config::LaunchFile {
             mode,

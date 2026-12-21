@@ -419,6 +419,15 @@ pub(crate) struct Running {
 }
 
 const NO_TARGET: &str = "tool.invoke: no runner takes this launch in this runtime mode";
+const NOT_SUBJECT: &str = "tool.invoke: reattach: the caller is not the launch's subject";
+
+/// Rootless mode takes no ordered launch; a rootful kernel without the runner is unavailable.
+fn no_target_posture(mode: RuntimeMode) -> Posture {
+    match mode {
+        RuntimeMode::Rootless => Posture::Unauthorized,
+        RuntimeMode::Rootful => Posture::Unavailable,
+    }
+}
 const IDENTITY: &str = "tool.invoke: the front end's credentials carry an identity";
 
 async fn refuse<S, E>(
@@ -510,7 +519,7 @@ pub(crate) async fn serve_tool_run<S, E, P>(
             trail,
             recorded.as_deref(),
             NO_TARGET,
-            Posture::Unauthorized,
+            no_target_posture(mode),
         )
         .await;
     };
@@ -755,6 +764,10 @@ pub(crate) struct Reattaching<P> {
     pub(crate) mode: RuntimeMode,
     pub(crate) launching: Launching,
     pub(crate) kernel: watch::Receiver<bool>,
+    pub(crate) conversations: Arc<dyn crate::conversation::store::ConversationStore>,
+    pub(crate) launches: Arc<crate::launch_ledger::LaunchLedger>,
+    pub(crate) cited: Option<CitedTask>,
+    pub(crate) tasks: Arc<TaskStore>,
 }
 
 fn str_param<'a>(ob: &'a WireObligation, k: &str) -> Option<&'a str> {
@@ -784,16 +797,18 @@ pub(crate) fn bound_to_caller(
     signed == Some(uid) && agent_holds
 }
 
-/// The `tool.invoke` request the reattach is decided on: the signed launch's tool, for the
-/// caller.
+/// The `tool.invoke` request the reattach is decided on: the signed launch's tool and its
+/// conversation's facts now, for the caller.
 pub(crate) fn reattach_request(
     ob: &WireObligation,
     uid: u32,
     home: Option<&std::path::Path>,
     stamp: &Stamp<'_>,
     lane: Lane,
+    conversation: Option<&crate::conversation::facts::ConversationFacts>,
 ) -> Request {
     let mut resource = Attributes::new();
+    crate::handler::stamp_conversation(&mut resource, conversation);
     let copied = [
         (key::ENTRY, RESOURCE_TOOL_ENTRY),
         (key::PROGRAM, RESOURCE_TOOL_PROGRAM),
@@ -862,12 +877,24 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         )
     };
     let agent = reattaching.stamped.as_ref().map(|(a, _)| a.clone());
+    let cited = reattaching.cited.as_ref();
+    if let Some(reason) = untasked(agent.is_some(), cited, &reattaching.tasks) {
+        let rec = refuse(None, reason, Posture::Unauthorized, None);
+        return trail.unauthorized(stream, &rec).await;
+    }
+    let decided_for = reattaching
+        .launches
+        .lookup(&invocation, std::time::SystemTime::now());
+    if decided_for.as_ref().is_some_and(|e| e.uid != uid) {
+        let rec = refuse(None, NOT_SUBJECT, Posture::Unauthorized, None);
+        return trail.unauthorized(stream, &rec).await;
+    }
     let Some(target) = reattaching
         .launching
         .target(agent.is_some(), reattaching.mode)
         .cloned()
     else {
-        let rec = refuse(None, NO_TARGET, Posture::Unauthorized, None);
+        let rec = refuse(None, NO_TARGET, no_target_posture(reattaching.mode), None);
         return trail.unauthorized(stream, &rec).await;
     };
     let mut session = match target.reattach(invocation).await {
@@ -903,11 +930,11 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         return trail.unauthorized(stream, &rec).await;
     }
     if !bound_to_caller(&ob, uid, agent.as_ref(), &*reattaching.view) {
-        let reason = "tool.invoke: reattach: the caller is not the launch's subject";
-        let rec = refuse(Some(&ob), reason, Posture::Unauthorized, None);
+        let rec = refuse(Some(&ob), NOT_SUBJECT, Posture::Unauthorized, None);
         return trail.unauthorized(stream, &rec).await;
     }
     let authorizer = Arc::clone(&reattaching.authorizer);
+    let conversations = Arc::clone(&reattaching.conversations);
     let (stamped, home, lane) = (
         reattaching.stamped.clone(),
         reattaching.home.clone(),
@@ -922,7 +949,10 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
                 task: task.as_ref(),
             },
         };
-        let request = reattach_request(&request_of, uid, home.as_deref(), &stamp, lane);
+        let cited = str_param(&request_of, key::CONVERSATION);
+        let gathered = crate::conversation::facts::gather(&*conversations, uid, cited, None);
+        let facts = gathered.as_ref().map(|(facts, _)| facts);
+        let request = reattach_request(&request_of, uid, home.as_deref(), &stamp, lane, facts);
         let decided = authorizer.decide_cited(&request);
         (finalize(combine(vec![decided.verdict])), decided.role)
     })
@@ -950,6 +980,17 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         let rec = refuse(Some(&ob), &e.audit(), Posture::Unavailable, role);
         return trail.unauthorized(stream, &rec).await;
     }
+    reattaching.launches.insert(
+        invocation,
+        crate::launch_ledger::Entry {
+            uid,
+            conversation: str_param(&ob, key::CONVERSATION).map(str::to_owned),
+            deadline: deadline_of(&ob),
+            stamp: crate::tool_invoke::grant_stamp(&reattaching.stamped),
+            lane: reattaching.lane,
+        },
+        std::time::SystemTime::now(),
+    );
     let rec = reattach_record(
         trail,
         invocation,
@@ -967,11 +1008,29 @@ pub(crate) async fn serve_tool_reattach<S, E, P>(
         return;
     }
     let watch = Watch {
-        task: None,
+        task: reattaching
+            .cited
+            .map(|cited| (Arc::clone(&reattaching.tasks), cited)),
         deadline: deadline_of(&ob),
         kernel: reattaching.kernel,
     };
     relay_launch(stream, &mut session, known_exit, watch, Some(hold)).await;
+}
+
+/// Why an agent's reattach is refused for its task: it must cite one that is still working.
+pub(crate) fn untasked(
+    agent: bool,
+    cited: Option<&CitedTask>,
+    tasks: &TaskStore,
+) -> Option<&'static str> {
+    match (agent, cited) {
+        (false, _) => None,
+        (true, None) => Some(crate::tool_invoke::NO_TASK),
+        (true, Some(cited)) => tasks
+            .while_working(cited, || ())
+            .is_none()
+            .then_some(crate::tool_invoke::NOT_WORKING),
+    }
 }
 
 /// The signed deadline of a launch; one that names none is already past.

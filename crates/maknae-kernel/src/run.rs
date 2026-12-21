@@ -1545,6 +1545,10 @@ async fn serve_connection<S, E, P>(
                     mode: agents.pulls.launch_file().mode,
                     launching: agents.launching.clone(),
                     kernel: lifeline.stop.clone(),
+                    conversations: Arc::clone(&conversations),
+                    launches: Arc::clone(&agents.launches),
+                    cited,
+                    tasks: Arc::clone(&agents.tasks),
                 };
                 crate::launch_order::serve_tool_reattach(
                     &mut stream,

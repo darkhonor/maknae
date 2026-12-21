@@ -1,6 +1,7 @@
 //! #628: submitting, the tasker verbs, and the agent's claim and report, driven through
 //! the real `handle()`, the real composed PDP, and a store with a manual clock.
 mod common;
+mod runner;
 use common::Records;
 use maknae_io::Zeroizing;
 use maknae_kernel::{
@@ -11776,4 +11777,236 @@ async fn an_agent_session_new_with_no_scope_opens_as_before() {
         "{got:?}: {:?}",
         records.snapshot()
     );
+}
+
+/// #874: an agent's reattach cites a working task, and its relay watches that task.
+mod reattach_874 {
+    use super::*;
+    use crate::runner::{Runner, Script, Up};
+    use maknae_kernel::launch_order::{Launching, RunnerTarget};
+    use maknae_proto::launch_wire::{LaunchInputsWire, OutputStream, WireExit};
+    use maknae_proto::run_order::{RunDown, RunOutput};
+
+    impl World {
+        /// One request on the agent channel as `agent`, its connection left open.
+        fn agent_open(
+            &self,
+            agent: &str,
+            verb: Verb,
+            task: Option<TaskId>,
+            records: &Arc<Records>,
+        ) -> (
+            tokio::io::DuplexStream,
+            tokio::task::JoinHandle<()>,
+            Vec<u8>,
+        ) {
+            let (session, gate) = self.agent_session(agent);
+            let wiring = self.wiring();
+            let (client, server) = tokio::io::duplex(1 << 20);
+            let served = maknae_kernel::handle_with_attempt_caps(
+                server,
+                Some("spiffe://d/plane/cli".into()),
+                Arc::new(session),
+                gate,
+                Arc::clone(records),
+                self.cfg.clone(),
+                serde_json::json!({}),
+                Arc::clone(&self.pdp),
+                wiring.live,
+                Arc::new("basic+ceiling".into()),
+                Arc::new("US".into()),
+                Arc::new("ml-dsa-87".to_string()),
+                Arc::new(None),
+                wiring.egress,
+                Duration::from_secs(2),
+                maknae_io::DelegatedFds::new(4),
+                common::no_baseline(),
+                maknae_kernel::AttemptCaps::default(),
+                wiring.conversations,
+                self.agents.clone(),
+            );
+            (client, tokio::spawn(served), request_body(verb, task))
+        }
+    }
+
+    fn rootful(w: &mut World, ca: &maknae_vault::test_pki::TestCa, runner: &Runner) {
+        let trust = ca.trust();
+        w.agents.signer = Arc::new(CaSigner(
+            ca.kernel(maknae_crypto::plane_key::PlaneKey::MlDsa87, None),
+        ));
+        w.agents.launching = Launching {
+            agents: Some(Arc::new(RunnerTarget::new(
+                maknae_vault::Audience::Agents,
+                runner.dial(),
+            ))),
+            verify: Some(Arc::new(move |ob: &maknae_proto::WireObligation| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap();
+                maknae_vault::launch_sig::verify_launch(&trust, runner::TD, ob, now).is_ok()
+            })),
+            ..Launching::default()
+        };
+        let file = maknae_config::LaunchFile {
+            mode: maknae_config::RuntimeMode::Rootful,
+            ..maknae_config::LaunchFile::default()
+        };
+        *w.agents.pulls.launch.write().unwrap() = Arc::new(file);
+    }
+
+    fn tool_run() -> Verb {
+        let Verb::ToolInvoke { call, conversation } = cargo_argv("sentinel-771-open", &["build"])
+        else {
+            unreachable!("a ToolInvoke")
+        };
+        Verb::ToolRun { call, conversation }
+    }
+
+    async fn answer(client: &mut tokio::io::DuplexStream) -> Response {
+        let frame =
+            tokio::time::timeout(Duration::from_secs(10), common::read_frame(client, 1 << 20))
+                .await
+                .expect("answered within the bound")
+                .unwrap();
+        maknae_proto::decode_response(&frame).unwrap()
+    }
+
+    fn started(answer: &Response) -> maknae_proto::InvocationId {
+        match &answer.result {
+            RespResult::Ok(Payload::RunStarted { invocation }) => *invocation,
+            other => panic!("not started: {other:?}"),
+        }
+    }
+
+    /// An agent's launch citing `task`, started; then its kernel gone with it still running.
+    async fn orphaned(w: &World, runner: &Runner, task: TaskId) -> maknae_proto::InvocationId {
+        let records = Records::new(0);
+        let (mut client, serving, body) = w.agent_open("hobi", tool_run(), Some(task), &records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        maknae_launch_gate::credential_frame::write_credentials(
+            &mut client,
+            &maknae_io::credential::LaunchCredentials::new([0; 16]),
+        )
+        .await
+        .unwrap();
+        let inputs = LaunchInputsWire {
+            stdin: None,
+            files: Vec::new(),
+        };
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&inputs, &mut cbor).unwrap();
+        maknae_proto::write_frame(&mut client, maknae_proto::FrameClass::LaunchInput, &cbor)
+            .await
+            .unwrap();
+        let answer = answer(&mut client).await;
+        let invocation = match &answer.result {
+            RespResult::Ok(Payload::RunStarted { invocation }) => *invocation,
+            other => panic!("not started: {other:?} {:?}", tool_records(&records)),
+        };
+        serving.abort();
+        let _ = serving.await;
+        drop(client);
+        runner
+            .until(|s| s.ups.contains(&Up::Closed(invocation)))
+            .await;
+        invocation
+    }
+
+    fn held_script() -> (tokio::sync::watch::Sender<bool>, Script) {
+        let (release, held) = tokio::sync::watch::channel(false);
+        let script = Script {
+            release: Some(held),
+            output: vec![RunOutput::Chunk {
+                stream: OutputStream::Stdout,
+                bytes: maknae_proto::Bytes::new(Zeroizing::new(b"sentinel-874-out".to_vec())),
+            }],
+            exit: WireExit::Code(0),
+            ..Script::default()
+        };
+        (release, script)
+    }
+
+    #[tokio::test]
+    async fn a_task_stop_stops_a_reattached_launch() {
+        let _shared = STORE.read().await;
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (_release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool874-reattach-stop");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let invocation = orphaned(&w, &runner, id).await;
+
+        let records = Records::new(0);
+        let verb = Verb::ToolReattach { invocation };
+        let (mut client, serving, body) = w.agent_open("hobi", verb, Some(id), &records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let reattached = answer(&mut client).await;
+        assert_eq!(
+            started(&reattached),
+            invocation,
+            "{:?}",
+            tool_records(&records)
+        );
+        let stopped = w
+            .raw_alone(Verb::TaskStop { task: r(&id) }, &Records::new(0))
+            .await;
+        assert!(!stopped.is_empty());
+        runner
+            .until(|s| s.ups.contains(&Up::Stop(invocation)))
+            .await;
+        let mut output = Vec::new();
+        while let Ok(frame) = runner::read_framed::<RunOutput, _>(&mut client).await {
+            let end = matches!(frame, RunOutput::End { .. });
+            output.push(frame);
+            if end {
+                break;
+            }
+        }
+        let exit = runner::read_framed::<RunDown, _>(&mut client).await.ok();
+        assert_eq!(exit, Some(RunDown::Exit(WireExit::Stopped)));
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_agents_reattach_that_cites_no_working_task_never_reaches_the_runner() {
+        let _shared = STORE.read().await;
+        let ca = maknae_vault::test_pki::TestCa::new(maknae_crypto::plane_key::PlaneKey::MlDsa87);
+        let (release, script) = held_script();
+        let runner = Runner::start(&ca, script);
+        let mut w = tool_world("tool874-reattach-untasked");
+        rootful(&mut w, &ca, &runner);
+        let id = w.submit("hobi", "a").await;
+        assert_eq!(w.claimed("hobi").await, id);
+        let invocation = orphaned(&w, &runner, id).await;
+
+        let records = Records::new(0);
+        let verb = Verb::ToolReattach { invocation };
+        let (mut client, serving, body) = w.agent_open("hobi", verb.clone(), None, &records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let refused = answer(&mut client).await;
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        let recs = tool_records(&records);
+        assert_eq!(
+            (recs.len(), recs[0].outcome.reason.as_str()),
+            (1, "tool: the agent's request cites no task"),
+            "{recs:?}"
+        );
+        serving.await.unwrap();
+
+        w.raw_alone(Verb::TaskStop { task: r(&id) }, &Records::new(0))
+            .await;
+        let records = Records::new(0);
+        let (mut client, serving, body) = w.agent_open("hobi", verb, Some(id), &records);
+        common::write_frame(&mut client, &body).await.unwrap();
+        let refused = answer(&mut client).await;
+        assert!(unauthorized(&refused.result), "{refused:?}");
+        serving.await.unwrap();
+        assert!(runner.seen(|s| s.reattaches.is_empty()));
+        release.send_replace(true);
+    }
 }

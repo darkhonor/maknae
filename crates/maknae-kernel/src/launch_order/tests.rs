@@ -419,7 +419,14 @@ fn an_agents_reattach_needs_that_uids_enrolled_agent() {
 #[test]
 fn the_reattach_is_decided_on_the_signed_tool_for_the_caller() {
     let home = std::path::Path::new("/home/sentinel");
-    let request = reattach_request(&signed(1000), 1000, Some(home), &Stamp::Client, Lane::Local);
+    let request = reattach_request(
+        &signed(1000),
+        1000,
+        Some(home),
+        &Stamp::Client,
+        Lane::Local,
+        None,
+    );
     assert_eq!(request.action.0, "tool.invoke");
     let r = &request.resource.0;
     assert_eq!(
@@ -455,7 +462,7 @@ fn the_reattach_is_decided_on_the_signed_tool_for_the_caller() {
         .params
         .insert(key::SHAPE.to_owned(), WireAttr::Str("issue.view".into()));
     shaped.params.remove(key::ARGV);
-    let request = reattach_request(&shaped, 1000, None, &Stamp::Client, Lane::Local);
+    let request = reattach_request(&shaped, 1000, None, &Stamp::Client, Lane::Local, None);
     assert_eq!(
         request.resource.0.get(RESOURCE_TOOL_SHAPE),
         Some(&AttrValue::Str("issue.view".into()))
@@ -730,4 +737,24 @@ fn a_reattached_launch_keeps_its_signed_deadline() {
     assert_eq!(deadline_of(&ob), std::time::UNIX_EPOCH);
     ob.params.remove(key::DEADLINE);
     assert_eq!(deadline_of(&ob), std::time::UNIX_EPOCH);
+}
+
+#[test]
+fn an_agents_reattach_must_cite_a_working_task() {
+    let store = TaskStore::new();
+    let cited = crate::test_fixtures::cited_task_in(&store, "hobi", 2001, Vec::new());
+    assert_eq!(untasked(false, None, &store), None);
+    assert_eq!(untasked(true, Some(&cited), &store), None);
+    assert_eq!(
+        untasked(true, None, &store),
+        Some(crate::tool_invoke::NO_TASK)
+    );
+    store
+        .stop(&cited.signed.task.task_id, &maknae_proto::Tasker::Uid(1000))
+        .unwrap();
+    assert_eq!(
+        untasked(true, Some(&cited), &store),
+        Some(crate::tool_invoke::NOT_WORKING)
+    );
+    assert_eq!(untasked(false, Some(&cited), &store), None);
 }

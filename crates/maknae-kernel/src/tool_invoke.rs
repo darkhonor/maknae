@@ -30,8 +30,8 @@ use maknae_audit_append::AuditEmit;
 const ACTION: &str = "tool.invoke";
 const NO_PIN: &str = "tool: the authorizer pins no policy";
 const NO_DESCRIPTOR: &str = "workspace: descriptor missing";
-const NO_TASK: &str = "tool: the agent's request cites no task";
-const NOT_WORKING: &str = "tool.invoke: the cited task is no longer working";
+pub(crate) const NO_TASK: &str = "tool: the agent's request cites no task";
+pub(crate) const NOT_WORKING: &str = "tool.invoke: the cited task is no longer working";
 
 pub(crate) trait Wipe {
     fn wipe(&mut self);

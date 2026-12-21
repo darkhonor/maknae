@@ -2883,20 +2883,20 @@ async fn a_person_tool_run_in_rootless_mode_is_refused() {
     assert!(runner.seen(|s| s.orders.is_empty()));
 }
 
-/// A launch that runs until `release` reads `true`, started and left running.
-async fn running_launch(
-    fx: &Fixture,
-) -> (
+type Started = (
     tokio::io::DuplexStream,
     tokio::task::JoinHandle<()>,
     maknae_proto::InvocationId,
-) {
+);
+
+/// A launch that runs until `release` reads `true`, started and left running.
+async fn running_launch(fx: &Fixture) -> Started {
+    running_launch_of(fx, run("sentinel-771-open", &["build"])).await
+}
+
+async fn running_launch_of(fx: &Fixture, verb: Verb) -> Started {
     let records = Records::new(0);
-    let (mut client, task, body) = fx.start(
-        run("sentinel-771-open", &["build"]),
-        None,
-        Arc::clone(&records),
-    );
+    let (mut client, task, body) = fx.start(verb, None, Arc::clone(&records));
     send_run(&mut client, &body, &front_credentials(), b"").await;
     let frame = tokio::time::timeout(
         Duration::from_secs(10),
@@ -3153,10 +3153,22 @@ async fn after_a_kernel_restart_the_subject_reattaches_to_its_held_output() {
 async fn another_subject_cannot_reattach() {
     let _slot = UID_SLOT.read().await;
     let (fx, _ca, runner, invocation) = held_after_restart("ti874-other").await;
-    let other = maknae_kernel::SessionRecord::for_test(fx.peer_uid + 1, fx.peer_user.clone())
-        .with_session_id(874);
-    let (ran, recs) = reattach_as(&fx, other, invocation).await;
+    let (uid, user) = (fx.peer_uid + 1, fx.peer_user.clone());
+    let other = || maknae_kernel::SessionRecord::for_test(uid, user.clone()).with_session_id(874);
+    let (ran, recs) = reattach_as(&fx, other(), invocation).await;
     assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    assert_eq!(
+        one_reason(&recs).2,
+        "tool.invoke: reattach: the caller is not the launch's subject"
+    );
+    assert!(
+        runner.seen(|s| s.reattaches.is_empty()),
+        "the ledger refuses before the runner is asked"
+    );
+    let fx = fx.restarted();
+    let (ran, recs) = reattach_as(&fx, other(), invocation).await;
+    assert!(not_authorized(&ran.answer), "{:?}", ran.answer);
+    assert_eq!(runner.seen(|s| s.reattaches.len()), 1);
     assert_eq!(
         one_reason(&recs),
         (
@@ -3311,6 +3323,160 @@ async fn a_refused_or_over_budget_tool_run_locks_no_credential_memory() {
     assert_eq!(locked(), granted, "an over-budget run locks nothing");
     release.send_replace(true);
     tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+fn run_in_conversation(verb: Verb) -> Verb {
+    let Verb::ToolRun { call, .. } = verb else {
+        unreachable!("a ToolRun")
+    };
+    Verb::ToolRun {
+        call,
+        conversation: Some(common::CONV.into()),
+    }
+}
+
+/// The output and exit the kernel relays a front end that is still reading.
+async fn relayed(client: &mut tokio::io::DuplexStream) -> (Vec<RunOutput>, Option<RunDown>) {
+    let mut output = Vec::new();
+    let read = async {
+        while let Ok(frame) = runner::read_framed::<RunOutput, _>(client).await {
+            let end = matches!(frame, RunOutput::End { .. });
+            output.push(frame);
+            if end {
+                return runner::read_framed::<RunDown, _>(client).await.ok();
+            }
+        }
+        None
+    };
+    let exit = tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("the relay ends within the bound");
+    (output, exit)
+}
+
+#[tokio::test]
+async fn a_refused_reattach_leaves_the_running_relay_delivering() {
+    let _slot = UID_SLOT.read().await;
+    let (fx, ca) = run_fixture("ti874-survives");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(5)
+        },
+    );
+    let fx = fx.with_launching(launching(&runner, &ca, (1, 1)));
+    let verb = run_in_conversation(run("sentinel-771-open", &["build"]));
+    let (mut client, task, invocation) = running_launch_of(&fx, verb).await;
+
+    let other = maknae_kernel::SessionRecord::for_test(fx.peer_uid + 1, fx.peer_user.clone())
+        .with_session_id(874);
+    let (ran, recs) = reattach_as(&fx, other, invocation).await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        one_reason(&recs).2,
+        "tool.invoke: reattach: the caller is not the launch's subject"
+    );
+    assert!(runner.seen(|s| s.reattaches.is_empty()));
+
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        one_reason(&recs).2,
+        "tool.invoke: the relay budget is spent: relay_max_per_uid"
+    );
+
+    let id = maknae_proto::ConversationId::parse(common::CONV).unwrap();
+    let fence = fx.conversations.get(&id).unwrap().fence;
+    fx.conversations.remove(&id, fence).unwrap();
+    let (ran, recs) = reattach_as(&fx, fx.session(), invocation).await;
+    assert!(not_authorized(&ran.answer));
+    assert_eq!(
+        one_reason(&recs),
+        ("tool.invoke", "deny", "conversation not active"),
+        "a reattach is decided on its conversation as it is now"
+    );
+    assert_eq!(runner.seen(|s| s.reattaches.len()), 2);
+
+    release.send_replace(true);
+    let (output, exit) = relayed(&mut client).await;
+    assert_eq!(
+        output,
+        vec![out(b"sentinel-874-out"), RunOutput::End { cut: false }]
+    );
+    assert_eq!(exit, Some(RunDown::Exit(WireExit::Code(5))));
+    runner
+        .until(|s| s.ups.contains(&Up::Delivered(invocation)))
+        .await;
+    assert!(!runner.seen(|s| s.ups.contains(&Up::Stop(invocation))));
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_subject_reattaches_to_its_running_launch_after_a_restart() {
+    let _slot = UID_SLOT.read().await;
+    let (fx, ca) = run_fixture("ti874-running");
+    let (release, held) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &ca,
+        Script {
+            release: Some(held),
+            ..script(6)
+        },
+    );
+    let fx = fx.with_launching(launching(&runner, &ca, (4, 4)));
+    let (client, task, invocation) = running_launch(&fx).await;
+    task.abort();
+    let _ = task.await;
+    drop(client);
+    runner
+        .until(|s| s.ups.contains(&Up::Closed(invocation)))
+        .await;
+    let fx = fx.restarted();
+    let records = Records::new(0);
+    let verb = Verb::ToolReattach { invocation };
+    let (mut client, task, body) =
+        fx.start_in_session(Arc::new(fx.session()), verb, None, Arc::clone(&records));
+    common::write_frame(&mut client, &body).await.unwrap();
+    let frame = tokio::time::timeout(
+        Duration::from_secs(10),
+        common::read_frame(&mut client, 1 << 20),
+    )
+    .await
+    .expect("the reattach is answered")
+    .unwrap();
+    let answer = maknae_proto::decode_response(&frame).unwrap();
+    assert_eq!(
+        started(&answer),
+        invocation,
+        "{:?}",
+        request_records(&records)
+    );
+    assert_eq!(
+        fx.launches()
+            .lookup(&invocation, std::time::SystemTime::now())
+            .map(|e| e.uid),
+        Some(fx.peer_uid),
+        "a reattached launch is in the ledger"
+    );
+    release.send_replace(true);
+    let (output, exit) = relayed(&mut client).await;
+    assert_eq!(
+        output,
+        vec![out(b"sentinel-874-out"), RunOutput::End { cut: false }]
+    );
+    assert_eq!(exit, Some(RunDown::Exit(WireExit::Code(6))));
+    runner
+        .until(|s| s.ups.contains(&Up::Delivered(invocation)))
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), task)
         .await
         .unwrap()
         .unwrap();
