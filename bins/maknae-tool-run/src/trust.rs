@@ -33,18 +33,14 @@ fn trust_in(etc: &Path, document: &Document) -> Result<HostTrust, String> {
 }
 
 #[cfg(test)]
-fn trust_of(
-    etc: &Path,
-    document: Result<Document, maknae_config::ConfigError>,
-) -> Result<HostTrust, String> {
-    trust_in(etc, &document.map_err(|e| unreadable(etc, e.to_string()))?)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use maknae_config::ConfigError;
     use std::os::unix::fs::PermissionsExt;
+
+    fn trust_of(etc: &Path, document: Result<Document, ConfigError>) -> Result<HostTrust, String> {
+        trust_in(etc, &document.map_err(|e| unreadable(etc, e.to_string()))?)
+    }
 
     const HOST: &str =
         "core:\n  deployment_id: sentinel-845-runner\nvault:\n  addr: https://v.example:8200\n";

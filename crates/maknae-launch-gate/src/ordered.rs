@@ -143,7 +143,14 @@ impl Live {
 }
 
 #[cfg(test)]
-type Hooks = Mutex<BTreeMap<&'static str, (oneshot::Sender<()>, oneshot::Receiver<()>)>>;
+mod hooks {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    pub(super) type Hooks =
+        Mutex<BTreeMap<&'static str, (oneshot::Sender<()>, oneshot::Receiver<()>)>>;
+}
 
 pub struct OrderServer {
     orders: Arc<dyn Orders>,
@@ -160,7 +167,7 @@ pub struct OrderServer {
     refused_orders: crate::throttle::PerUid,
     refused_relays: crate::throttle::PerUid,
     #[cfg(test)]
-    hooks: Hooks,
+    hooks: hooks::Hooks,
 }
 
 /// The relay peer's facts, from `SO_PEERCRED` and its SELinux context.
